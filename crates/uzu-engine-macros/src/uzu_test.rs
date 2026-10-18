@@ -8,11 +8,10 @@ pub fn uzu_test(
 ) -> TokenStream {
     let mut func = parse_macro_input!(input as ItemFn);
 
-    let ignore_attr =
-        func.attrs.iter().position(|attr| attr.path().is_ident("ignore")).map(|index| func.attrs.remove(index));
-    let ignore = match ignore_attr.as_ref().map(|attr| &attr.meta) {
-        None => quote! { false },
-        Some(Meta::Path(_)) => quote! { true },
+    let ignore_attr = func.attrs.extract_if(.., |attr| attr.path().is_ident("ignore")).next();
+    let ignore = match ignore_attr.map(|attr| attr.meta) {
+        None => false,
+        Some(Meta::Path(_)) => true,
         Some(meta) => {
             return syn::Error::new_spanned(meta, "unsupported #[ignore] form").to_compile_error().into();
         },

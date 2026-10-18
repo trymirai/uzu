@@ -3,16 +3,13 @@ use std::{ops::Range, os::raw::c_void, ptr::NonNull, sync::Arc};
 use ash::vk;
 use vk_mem::Alloc;
 
-use crate::{
-    backends::{
-        common::{
-            Buffer, BufferRef, CommandBufferEncoding, CommandBufferExecutable, Context, CpuBuffer, GlobalBufferCpuGpu,
-            GlobalGpuBuffer, GpuBuffer, SparseBuffer, Subbuffer,
-            allocator::{bump::BumpAllocation, pool::PoolAllocation},
-        },
-        vulkan::{Error, VkBufferError, VkContext, VkDevice, Vulkan},
+use crate::backends::{
+    common::{
+        Buffer, BufferRef, CommandBufferEncoding, CommandBufferExecutable, Context, CpuBuffer, GlobalBufferCpuGpu,
+        GlobalGpuBuffer, GpuBuffer, SparseBuffer, Subbuffer,
+        allocator::{bump::BumpAllocation, pool::PoolAllocation},
     },
-    utils::downcast::downcast_ref,
+    vulkan::{Error, VkBufferError, VkContext, VkDevice, Vulkan},
 };
 
 const BUFFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
@@ -159,15 +156,16 @@ impl VkBuffer {
         buffer: &(impl Buffer<Vulkan> + ?Sized),
         range: std::range::Range<usize>,
     ) -> (&Arc<VkBuffer>, Range<u64>) {
-        let (buffer, offset) = if let Some(buffer) = downcast_ref::<Arc<VkBuffer>>(buffer) {
+        let buffer = buffer.as_any();
+        let (buffer, offset) = if let Some(buffer) = buffer.downcast_ref::<Arc<VkBuffer>>() {
             (buffer, 0)
-        } else if let Some(allocation) = downcast_ref::<PoolAllocation<Arc<VkBuffer>>>(buffer) {
+        } else if let Some(allocation) = buffer.downcast_ref::<PoolAllocation<Arc<VkBuffer>>>() {
             (allocation.page(), allocation.range().start)
-        } else if let Some(allocation) = downcast_ref::<BumpAllocation<PoolAllocation<VkHostBuffer>>>(buffer) {
+        } else if let Some(allocation) = buffer.downcast_ref::<BumpAllocation<PoolAllocation<VkHostBuffer>>>() {
             (allocation.page().page().buffer(), allocation.page().range().start + allocation.range().start)
-        } else if let Some(allocation) = downcast_ref::<PoolAllocation<VkHostBuffer>>(buffer) {
+        } else if let Some(allocation) = buffer.downcast_ref::<PoolAllocation<VkHostBuffer>>() {
             (allocation.page().buffer(), allocation.range().start)
-        } else if let Some(buffer) = downcast_ref::<VkHostBuffer>(buffer) {
+        } else if let Some(buffer) = buffer.downcast_ref::<VkHostBuffer>() {
             (buffer.buffer(), 0)
         } else {
             unreachable!("unsupported Vulkan buffer type")

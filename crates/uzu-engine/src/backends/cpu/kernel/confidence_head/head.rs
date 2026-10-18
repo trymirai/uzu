@@ -7,7 +7,7 @@ pub fn weights(
     values: *const bf16,
     len: usize,
 ) -> Vec<f32> {
-    (0..len).map(|index| unsafe { (*values.add(index)).to_f32() }).collect()
+    Vec::from_fn(len, |index| unsafe { (*values.add(index)).to_f32() })
 }
 
 pub fn dense(

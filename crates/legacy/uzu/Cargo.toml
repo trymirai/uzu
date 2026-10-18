@@ -62,7 +62,7 @@ bindings-wasm = [
 
 [dependencies]
 mirai-bindings.workspace = true
-uzu-engine.workspace = true
+uzu-engine = { workspace = true, default-features = false }
 kiban.workspace = true
 shoji.workspace = true
 uniffi = { workspace = true, optional = true }
@@ -116,7 +116,7 @@ async-openai.workspace = true
 fancy-regex.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))'.dependencies]
-uzu-engine = { workspace = true, features = ["vulkan"] }
+uzu-engine = { workspace = true, default-features = false, features = ["vulkan"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni.workspace = true

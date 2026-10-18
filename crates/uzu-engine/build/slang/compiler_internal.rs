@@ -16,7 +16,11 @@ use shader_slang::{
 };
 
 use crate::{
-    common::{caching, identifiers::KernelName, kernel::Kernel},
+    common::{
+        caching,
+        identifiers::{KernelName, KernelPath},
+        kernel::Kernel,
+    },
     debug_log,
     slang::{SlangGpuTypes, reflection::SlangKernel, slang_sys_ext::SessionLoadModuleWithDiagnosticsExt},
 };
@@ -192,19 +196,15 @@ impl<T: SlangTarget> BlockingSlangCompiler<T> {
 
     pub fn compile(
         &self,
-        source_path: PathBuf,
+        source_path: &Path,
         gpu_types: &SlangGpuTypes,
-    ) -> anyhow::Result<(Box<[Box<str>]>, Box<[Kernel]>, Box<[KernelName]>)> {
+    ) -> anyhow::Result<(KernelPath, Box<[Kernel]>, Box<[KernelName]>)> {
         let source_path_relative =
             source_path.strip_prefix(&self.fields.source_directory).context("source is not in src_dir")?;
-        let source_path_relative_str = source_path_relative.to_str().unwrap();
+        let source_path_relative_str = source_path_relative.display();
         debug_log!("compile start: {source_path_relative_str}");
 
-        let source_path_relative_segments: Box<[Box<str>]> = source_path_relative
-            .with_extension("")
-            .components()
-            .map(|s| s.as_os_str().to_str().unwrap().to_string().into_boxed_str())
-            .collect();
+        let kernel_path = KernelPath::from_source(source_path_relative)?;
 
         let output_base_path = self.fields.output_directory.join(source_path_relative).with_extension("");
         fs::create_dir_all(output_base_path.parent().context("cannot get output directory")?)
@@ -227,11 +227,11 @@ impl<T: SlangTarget> BlockingSlangCompiler<T> {
         {
             debug_log!("compile cached: {source_path_relative_str}");
             self.rerun_if_changed(cached.dependency_hashes.keys());
-            return Ok((source_path_relative_segments, cached.public_kernels, cached.private_kernels));
+            return Ok((kernel_path, cached.public_kernels, cached.private_kernels));
         }
 
         let (source_module, source_diagnostics) =
-            self.sessions[0].load_module_with_diagnostics(&source_path).context("cannot load source module")?;
+            self.sessions[0].load_module_with_diagnostics(source_path).context("cannot load source module")?;
 
         if let Some(source_diagnostics) = source_diagnostics {
             for source_diagnostics_line in source_diagnostics.lines() {
@@ -265,7 +265,7 @@ impl<T: SlangTarget> BlockingSlangCompiler<T> {
 
         if !kernels.is_empty() {
             let wrapper_contents =
-                T::wrapper(&self.fields, &source_path, &source_module, &kernels).context("cannot generate wrappers")?;
+                T::wrapper(&self.fields, source_path, &source_module, &kernels).context("cannot generate wrappers")?;
 
             fs::write(&wrapper_file, wrapper_contents.as_bytes()).context("cannot write wrapper file")?;
 
@@ -286,21 +286,18 @@ impl<T: SlangTarget> BlockingSlangCompiler<T> {
             .map(|slang_kernel| KernelName::from(slang_kernel.name.as_str()))
             .collect::<Box<[KernelName]>>();
 
-        fs::write(
-            &cached_file,
-            &serde_json::to_vec_pretty(&Cached {
-                buildsystem_hash: *buildsystem_hash,
-                compiler_version: self.global_session.build_tag_string().to_owned(),
-                dependency_hashes,
-                public_kernels: public_kernels.clone(),
-                private_kernels: private_kernels.clone(),
-            })
-            .context("cannot serialize cache")?,
-        )
-        .context("cannot write cache file")?;
+        let cached = Cached {
+            buildsystem_hash: *buildsystem_hash,
+            compiler_version: self.global_session.build_tag_string().to_owned(),
+            dependency_hashes,
+            public_kernels,
+            private_kernels,
+        };
+        fs::write(&cached_file, serde_json::to_vec_pretty(&cached).context("cannot serialize cache")?)
+            .context("cannot write cache file")?;
 
         debug_log!("compile end: {source_path_relative_str}");
 
-        Ok((source_path_relative_segments, public_kernels, private_kernels))
+        Ok((kernel_path, cached.public_kernels, cached.private_kernels))
     }
 }

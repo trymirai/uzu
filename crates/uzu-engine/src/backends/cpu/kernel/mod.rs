@@ -1,7 +1,4 @@
-use crate::backends::{
-    common::{Kernels, kernel::Unsupported},
-    cpu::Cpu,
-};
+use crate::backends::{common::Kernels, cpu::Cpu};
 
 mod activation;
 pub(crate) mod activation_transform;
@@ -37,9 +34,9 @@ pub struct CpuKernels;
 impl Kernels<Cpu> for CpuKernels {
     autogen_kernels!();
     type AttentionKernel = attention::AttentionCpuKernel;
-    type IndexerKernel = Unsupported<Cpu>;
-    type DeltaNetChunkedPrefill = Unsupported<Cpu>;
-    type DeltaNetTreeVerify = Unsupported<Cpu>;
+    type IndexerKernel = !;
+    type DeltaNetChunkedPrefill = !;
+    type DeltaNetTreeVerify = !;
     type MatmulKernel = matmul::MatmulCpuKernel;
     type GatedResidualReadKernel = gated_residual::gated_residual_read::CpuGatedResidualReadKernel;
     type MoeKernel = moe::CpuMoeKernel;
