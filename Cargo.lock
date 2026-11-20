@@ -10142,7 +10142,6 @@ dependencies = [
 name = "uzu"
 version = "0.7.6"
 dependencies = [
- "anyhow",
  "async-openai",
  "backend-remote",
  "bindings",
