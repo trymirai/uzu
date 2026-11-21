@@ -7,6 +7,7 @@ use crate::{
     common::{
         expr_rewrite::rewrite_paths_with,
         gpu_type_paths::GpuTypePaths,
+        gpu_types::{GpuType, GpuTypeStruct, GpuTypeStructFieldType, GpuTypeStructParam, GpuTypes},
         kernel::{KernelArgumentType, KernelBufferAccess},
     },
     metal::{
@@ -18,9 +19,23 @@ use crate::{
 
 pub enum ArgumentEmission {
     Buffer(BufferArgument),
+    BufferStruct(BufferStructArgument),
     Value(ValueArgument),
     Shared(SharedArgument),
     IndirectDispatch(IndirectDispatchArgument),
+}
+
+pub struct BufferStructArgument {
+    name: Ident,
+    buffer_index: usize,
+    rust_type: TokenStream,
+    struct_def: GpuTypeStruct,
+    condition: Option<ArgumentCondition>,
+}
+
+pub struct EncodeArgument {
+    pub name: Ident,
+    pub rust_type: TokenStream,
 }
 
 pub struct BufferArgument {
@@ -52,7 +67,7 @@ struct ArgumentCondition {
 }
 
 pub struct SharedArgument {
-    condition: ArgumentCondition,
+    condition: Option<ArgumentCondition>,
     threadgroup_index: usize,
     length_expression: TokenStream,
 }
@@ -61,6 +76,7 @@ pub struct IndirectDispatchArgument;
 
 pub fn parse(
     kernel: &MetalKernelInfo,
+    gpu_types: &[&GpuTypes],
     gpu_type_paths: &GpuTypePaths,
     host_expression_rewriter: &mut HostExpressionRewriter,
 ) -> Result<Vec<ArgumentEmission>> {
@@ -77,17 +93,23 @@ pub fn parse(
                 next_buffer_index += 1;
             },
             Some(KernelArgumentType::Value(rust_type_text)) => {
-                let value = parse_value_argument(argument, rust_type_text, next_buffer_index, gpu_type_paths)?;
-                emissions.push(ArgumentEmission::Value(value));
+                let emission = parse_value_or_buffer_struct(
+                    argument,
+                    rust_type_text,
+                    next_buffer_index,
+                    gpu_types,
+                    gpu_type_paths,
+                )?;
+                emissions.push(emission);
                 next_buffer_index += 1;
             },
             None => {},
         }
         match &argument.argument_type {
-            MetalArgumentType::Shared(dimensions) if argument.condition.is_some() => {
+            MetalArgumentType::DynamicShared(dimensions) => {
                 let shared = parse_shared_argument(
                     argument,
-                    dimensions.as_deref(),
+                    dimensions,
                     next_threadgroup_index,
                     gpu_type_paths,
                     host_expression_rewriter,
@@ -110,14 +132,12 @@ pub fn parse(
 
 fn parse_shared_argument(
     argument: &MetalArgument,
-    dimensions: Option<&str>,
+    dimensions: &str,
     threadgroup_index: usize,
     gpu_type_paths: &GpuTypePaths,
     host_expression_rewriter: &mut HostExpressionRewriter,
 ) -> Result<SharedArgument> {
-    let condition = parse_argument_condition(argument, gpu_type_paths)?
-        .context("optional threadgroup argument must carry a condition")?;
-    let dimensions = dimensions.context("optional threadgroup argument must have explicit array dimensions")?;
+    let condition = parse_argument_condition(argument, gpu_type_paths)?;
     let element_size = shared_element_byte_size(&argument.c_type)?;
     let dimension_factors = dimensions
         .split("][")
@@ -151,16 +171,51 @@ fn parse_buffer_argument(
     })
 }
 
-fn parse_value_argument(
+fn find_buffer_struct(
+    gpu_types: &[&GpuTypes],
+    short_name: &str,
+) -> Option<GpuTypeStruct> {
+    gpu_types.iter().flat_map(|g| g.files.iter()).flat_map(|f| f.types.iter()).find_map(|ty| match ty {
+        GpuType::Struct(s) if s.name.as_ref() == short_name && s.has_buffers() => Some(s.clone()),
+        _ => None,
+    })
+}
+
+fn parse_value_or_buffer_struct(
     argument: &MetalArgument,
     rust_type_text: &str,
     buffer_index: usize,
+    gpu_types: &[&GpuTypes],
     gpu_type_paths: &GpuTypePaths,
-) -> Result<ValueArgument> {
+) -> Result<ArgumentEmission> {
     let name = format_ident!("{}", argument.name.as_ref());
     let ty = gpu_type_paths
         .resolve_type(rust_type_text)
         .with_context(|| format!("value rust type `{}` cannot be parsed", rust_type_text))?;
+    let condition = parse_argument_condition(argument, gpu_type_paths)?;
+
+    if let Some(struct_def) = find_buffer_struct(gpu_types, rust_type_text) {
+        let args = struct_def.params.iter().map(|param| match param {
+            GpuTypeStructParam::Lifetime => quote! { '_ },
+            GpuTypeStructParam::Backend => quote! { crate::backends::metal::Metal },
+            GpuTypeStructParam::Buffer => {
+                quote! { impl crate::backends::common::GpuBuffer<Backend = crate::backends::metal::Metal> }
+            },
+        });
+        let rust_type = if struct_def.params.is_empty() {
+            quote! { #ty }
+        } else {
+            quote! { #ty<#(#args),*> }
+        };
+        return Ok(ArgumentEmission::BufferStruct(BufferStructArgument {
+            name,
+            buffer_index,
+            rust_type,
+            struct_def,
+            condition,
+        }));
+    }
+
     let shape = match ty {
         Type::Reference(reference) => match *reference.elem {
             Type::Slice(slice) => ValueShape::UnsizedSlice(*slice.elem),
@@ -172,13 +227,12 @@ fn parse_value_argument(
         },
         ty => ValueShape::Scalar(ty),
     };
-    let condition = parse_argument_condition(argument, gpu_type_paths)?;
-    Ok(ValueArgument {
+    Ok(ArgumentEmission::Value(ValueArgument {
         name,
         buffer_index,
         shape,
         condition,
-    })
+    }))
 }
 
 fn parse_argument_condition(
@@ -221,7 +275,7 @@ impl ArgumentEmission {
                 .iter()
                 .any(|argument| {
                     ident == argument.name.as_ref()
-                        && matches!(argument.argument_type, MetalArgumentType::Specialize(_))
+                        && matches!(argument.argument_type, MetalArgumentType::Specialize { .. })
                         && argument.condition.is_some()
                 })
                 .then(|| syn::parse_quote! { #ident.unwrap() })
@@ -229,15 +283,29 @@ impl ArgumentEmission {
         Some(quote! { #field_name: #expression })
     }
 
-    pub fn encode_argument_definition(&self) -> Option<TokenStream> {
-        match self {
-            ArgumentEmission::Buffer(buffer) => Some(emit_buffer_argument_definition(buffer)),
-            ArgumentEmission::Value(value) => Some(emit_value_argument_definition(value)),
-            ArgumentEmission::Shared(_) => None,
-            ArgumentEmission::IndirectDispatch(_) => Some(quote! {
-                __dsl_indirect_dispatch_buffer: impl crate::backends::common::BufferRef<Backend = crate::backends::metal::Metal>
-            }),
-        }
+    pub fn encode_argument(&self) -> Option<EncodeArgument> {
+        let (name, rust_type) = match self {
+            ArgumentEmission::Buffer(buffer) => (buffer.name.clone(), emit_buffer_argument_type(buffer)),
+            ArgumentEmission::BufferStruct(arg) => {
+                let ty = &arg.rust_type;
+                let rust_type = if arg.condition.is_some() {
+                    quote! { Option<#ty> }
+                } else {
+                    ty.clone()
+                };
+                (arg.name.clone(), rust_type)
+            },
+            ArgumentEmission::Value(value) => (value.name.clone(), emit_value_argument_type(value)),
+            ArgumentEmission::Shared(_) => return None,
+            ArgumentEmission::IndirectDispatch(_) => (
+                format_ident!("__dsl_indirect_dispatch_buffer"),
+                quote! { impl crate::backends::common::BufferRef<Backend = crate::backends::metal::Metal> },
+            ),
+        };
+        Some(EncodeArgument {
+            name,
+            rust_type,
+        })
     }
 
     pub fn encode_deconstruct(&self) -> Option<TokenStream> {
@@ -253,6 +321,7 @@ impl ArgumentEmission {
             ArgumentEmission::IndirectDispatch(_) => Some(quote! {
                 let __dsl_indirect_dispatch_buffer = __dsl_indirect_dispatch_buffer.parts();
             }),
+            ArgumentEmission::BufferStruct(arg) => Some(emit_buffer_struct_deconstruct(arg)),
             ArgumentEmission::Value(value) => {
                 let value_name = &value.name;
                 let buffer_name = format_ident!("__dsl_argument_buffer_{}", value_name);
@@ -301,26 +370,32 @@ impl ArgumentEmission {
         }
     }
 
-    pub fn encode_access(&self) -> Option<TokenStream> {
+    pub fn encode_accesses(&self) -> Vec<TokenStream> {
         match self {
-            ArgumentEmission::Buffer(buffer) => Some(emit_buffer_access(buffer)),
-            ArgumentEmission::IndirectDispatch(_) => Some(quote! {
+            ArgumentEmission::Buffer(buffer) => vec![emit_buffer_access(buffer)],
+            ArgumentEmission::BufferStruct(arg) => emit_buffer_struct_accesses(arg),
+            ArgumentEmission::IndirectDispatch(_) => vec![quote! {
                 Some(crate::backends::metal::command_buffer::Access {
                     range: __dsl_indirect_dispatch_buffer.0.gpu_address_subrange(
                         ((__dsl_indirect_dispatch_buffer.1.start)..(__dsl_indirect_dispatch_buffer.1.start + 12)).into(),
                     ),
                     write: false,
                 })
-            }),
-            ArgumentEmission::Value(value) => Some(emit_value_access(value)),
-            ArgumentEmission::Shared(_) => None,
+            }],
+            ArgumentEmission::Value(value) => vec![emit_value_access(value)],
+            ArgumentEmission::Shared(_) => Vec::new(),
         }
     }
 
     pub fn encode_set(&self) -> Option<TokenStream> {
         match self {
             ArgumentEmission::Buffer(buffer) => Some(emit_buffer_set(buffer)),
-            ArgumentEmission::Value(value) => Some(emit_value_set(value)),
+            ArgumentEmission::BufferStruct(arg) => {
+                Some(emit_constant_buffer_set(&arg.name, arg.buffer_index, arg.condition.as_ref()))
+            },
+            ArgumentEmission::Value(value) => {
+                Some(emit_constant_buffer_set(&value.name, value.buffer_index, value.condition.as_ref()))
+            },
             ArgumentEmission::Shared(shared) => Some(emit_shared_set(shared)),
             ArgumentEmission::IndirectDispatch(_) => None,
         }
@@ -329,15 +404,15 @@ impl ArgumentEmission {
     fn condition(&self) -> Option<&ArgumentCondition> {
         match self {
             ArgumentEmission::Buffer(buffer) => buffer.condition.as_ref(),
+            ArgumentEmission::BufferStruct(arg) => arg.condition.as_ref(),
             ArgumentEmission::Value(value) => value.condition.as_ref(),
-            ArgumentEmission::Shared(shared) => Some(&shared.condition),
+            ArgumentEmission::Shared(shared) => shared.condition.as_ref(),
             ArgumentEmission::IndirectDispatch(_) => None,
         }
     }
 }
 
-fn emit_buffer_argument_definition(buffer: &BufferArgument) -> TokenStream {
-    let name = &buffer.name;
+fn emit_buffer_argument_type(buffer: &BufferArgument) -> TokenStream {
     let buffer_argument_type = match buffer.access {
         KernelBufferAccess::Read => quote! {
             impl crate::backends::common::BufferRef<Backend = crate::backends::metal::Metal>
@@ -347,14 +422,13 @@ fn emit_buffer_argument_definition(buffer: &BufferArgument) -> TokenStream {
         },
     };
     if buffer.condition.is_some() {
-        quote! { #name: Option<#buffer_argument_type> }
+        quote! { Option<#buffer_argument_type> }
     } else {
-        quote! { #name: #buffer_argument_type }
+        buffer_argument_type
     }
 }
 
-fn emit_value_argument_definition(value: &ValueArgument) -> TokenStream {
-    let name = &value.name;
+fn emit_value_argument_type(value: &ValueArgument) -> TokenStream {
     let base_type = match &value.shape {
         ValueShape::Scalar(element_type) => quote! { #element_type },
         ValueShape::UnsizedSlice(element_type) => quote! { &[#element_type] },
@@ -364,9 +438,9 @@ fn emit_value_argument_definition(value: &ValueArgument) -> TokenStream {
         } => quote! { &[#element_type; #size] },
     };
     if value.condition.is_some() {
-        quote! { #name: Option<#base_type> }
+        quote! { Option<#base_type> }
     } else {
-        quote! { #name: #base_type }
+        base_type
     }
 }
 
@@ -421,13 +495,157 @@ fn emit_buffer_set(buffer: &BufferArgument) -> TokenStream {
     }
 }
 
-fn emit_value_set(value: &ValueArgument) -> TokenStream {
-    let parts_name = format_ident!("__dsl_argument_buffer_parts_{}", value.name);
-    let buffer_index = value.buffer_index;
+fn emit_buffer_struct_deconstruct(arg: &BufferStructArgument) -> TokenStream {
+    let value_name = &arg.name;
+    let buffer_name = format_ident!("__dsl_argument_buffer_{}", value_name);
+    let parts_name = format_ident!("__dsl_argument_buffer_parts_{}", value_name);
+    let packed_struct_name = format_ident!("DslPacked{}", arg.buffer_index);
+
+    let mut packed_fields = Vec::new();
+    let mut packed_inits = Vec::new();
+    for field in arg.struct_def.fields.iter() {
+        let field_ident = format_ident!("{}", field.name.as_ref());
+        match &field.ty {
+            GpuTypeStructFieldType::Buffer {
+                optional,
+                ..
+            } => {
+                packed_fields.push(quote! { #field_ident: u64 });
+                if *optional {
+                    packed_inits.push(quote! {
+                        #field_ident: #value_name.#field_ident.as_deref().map_or(0u64, |b| {
+                            let (buf, range) = crate::backends::common::BufferRef::parts(b);
+                            buf.gpu_address() + range.start as u64
+                        })
+                    });
+                } else {
+                    packed_inits.push(quote! {
+                        #field_ident: {
+                            let (buf, range) = crate::backends::common::BufferRef::parts(&*#value_name.#field_ident);
+                            buf.gpu_address() + range.start as u64
+                        }
+                    });
+                }
+            },
+            GpuTypeStructFieldType::Scalar(ty) => {
+                let ty_tokens: TokenStream = ty.parse().expect("valid scalar type");
+                packed_fields.push(quote! { #field_ident: #ty_tokens });
+                packed_inits.push(quote! { #field_ident: #value_name.#field_ident });
+            },
+            GpuTypeStructFieldType::Array {
+                element,
+                length,
+            } => {
+                let elem_tokens: TokenStream = element.parse().expect("valid array element type");
+                packed_fields.push(quote! { #field_ident: [#elem_tokens; #length] });
+                packed_inits.push(quote! { #field_ident: #value_name.#field_ident });
+            },
+        }
+    }
+
+    let pack_and_copy = quote! {
+        #[repr(C)]
+        struct #packed_struct_name {
+            #(#packed_fields,)*
+        }
+        let __dsl_packed = #packed_struct_name {
+            #(#packed_inits,)*
+        };
+        let mut #buffer_name = command_buffer.allocate_constant(std::mem::size_of::<#packed_struct_name>()).unwrap();
+        #buffer_name.copyin(unsafe {
+            std::slice::from_raw_parts((&raw const __dsl_packed) as *const u8, std::mem::size_of::<#packed_struct_name>())
+        });
+    };
+
+    if arg.condition.is_none() {
+        quote! {
+            #pack_and_copy
+            let #parts_name = #buffer_name.parts();
+        }
+    } else {
+        quote! {
+            let #buffer_name;
+            let #parts_name = if let Some(ref #value_name) = #value_name {
+                #pack_and_copy
+                Some(#buffer_name.parts())
+            } else {
+                None
+            };
+        }
+    }
+}
+
+fn emit_buffer_struct_accesses(arg: &BufferStructArgument) -> Vec<TokenStream> {
+    let value_name = &arg.name;
+    let parts_name = format_ident!("__dsl_argument_buffer_parts_{}", value_name);
+    let const_access = quote! {
+        crate::backends::metal::command_buffer::Access {
+            range: #parts_name.0.gpu_address_subrange(#parts_name.1),
+            write: false,
+        }
+    };
+    let mut accesses = vec![if arg.condition.is_some() {
+        quote! { #parts_name.as_ref().map(|#parts_name| #const_access) }
+    } else {
+        quote! { Some(#const_access) }
+    }];
+
+    for field in arg.struct_def.fields.iter() {
+        let GpuTypeStructFieldType::Buffer {
+            access,
+            optional,
+            ..
+        } = &field.ty
+        else {
+            continue;
+        };
+        let field_ident = format_ident!("{}", field.name.as_ref());
+        let write = matches!(access, KernelBufferAccess::ReadWrite);
+        let field_access = quote! {
+            {
+                let (buf, range) = crate::backends::common::BufferRef::parts(__dsl_buf);
+                crate::backends::metal::command_buffer::Access {
+                    range: buf.gpu_address_subrange(range),
+                    write: #write,
+                }
+            }
+        };
+        let expr = match (arg.condition.is_some(), *optional) {
+            (false, false) => quote! {
+                {
+                    let __dsl_buf = &*#value_name.#field_ident;
+                    Some(#field_access)
+                }
+            },
+            (false, true) => quote! {
+                #value_name.#field_ident.as_deref().map(|__dsl_buf| #field_access)
+            },
+            (true, false) => quote! {
+                #value_name.as_ref().map(|__dsl_s| {
+                    let __dsl_buf = &*__dsl_s.#field_ident;
+                    #field_access
+                })
+            },
+            (true, true) => quote! {
+                #value_name.as_ref().and_then(|__dsl_s| __dsl_s.#field_ident.as_deref()).map(|__dsl_buf| #field_access)
+            },
+        };
+        accesses.push(expr);
+    }
+
+    accesses
+}
+
+fn emit_constant_buffer_set(
+    name: &Ident,
+    buffer_index: usize,
+    condition: Option<&ArgumentCondition>,
+) -> TokenStream {
+    let parts_name = format_ident!("__dsl_argument_buffer_parts_{}", name);
     let unconditional_set = quote! {
         command_buffer.argument_table.set_address_at_index(#parts_name.0.gpu_address() + #parts_name.1.start as u64, #buffer_index);
     };
-    match &value.condition {
+    match condition {
         Some(condition) => {
             let field_name = &condition.field_name;
             quote! {
@@ -442,19 +660,23 @@ fn emit_value_set(value: &ValueArgument) -> TokenStream {
 }
 
 fn emit_shared_set(shared: &SharedArgument) -> TokenStream {
-    let field_name = &shared.condition.field_name;
     let threadgroup_index = shared.threadgroup_index;
-    let length_expression = &shared.length_expression;
+    let length = &shared.length_expression;
+    let length = match &shared.condition {
+        Some(condition) => {
+            let guard = &condition.field_name;
+            quote! { if self.#guard { #length } else { 0 } }
+        },
+        None => length.clone(),
+    };
     quote! {
-        if self.#field_name {
-            command_buffer.compute_encoder.set_threadgroup_memory_length_at_index(#length_expression, #threadgroup_index);
-        }
+        command_buffer.compute_encoder.set_threadgroup_memory_length_at_index(#length, #threadgroup_index);
     }
 }
 
 pub fn encode_accesses_call(arguments: &[ArgumentEmission]) -> TokenStream {
     let access_expressions: Vec<TokenStream> =
-        arguments.iter().filter_map(|argument| argument.encode_access()).collect();
+        arguments.iter().flat_map(|argument| argument.encode_accesses()).collect();
     if access_expressions.is_empty() {
         quote! {}
     } else {

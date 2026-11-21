@@ -1,6 +1,6 @@
 #include <metal_stdlib>
 #include "../common/dsl.h"
-#include "../common/sigmoid_gate.h"
+#include "../common/sigmoid.h"
 
 using namespace metal;
 
@@ -28,7 +28,7 @@ PUBLIC KERNEL(GatedResidualLowRankActivation)(
     const uint position AXIS(length, 256)
 ) {
   const float x = float(values[position]) / float(stream_count);
-  values[position] = T(uzu::apply_sigmoid_gate(x, x));
+  values[position] = T(sigmoid_gate(x, x));
 }
 
 template <typename T>
@@ -48,7 +48,7 @@ PUBLIC KERNEL(GatedResidualMix)(
   float sum = 0.0f;
   for (uint stream = 0; stream < stream_count; ++stream) {
     const uint index = row_offset + stream * model_dim;
-    sum += uzu::apply_sigmoid_gate(float(streams[index]), float(logits[index]));
+    sum += sigmoid_gate(float(streams[index]), float(logits[index]));
   }
   output[position] = T(sum / float(stream_count));
 }

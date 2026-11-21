@@ -2,6 +2,7 @@
 #include "../common/thread_context.h"
 #include "../common/defines.h"
 #include "../common/dsl.h"
+#include "../common/logit.h"
 
 #include "../rng.h"
 
@@ -12,40 +13,6 @@
 #define WORDS_PER_OFFSET 4
 
 #define MAX_ITERS 64
-
-struct Logit {
-  float value;
-  uint32_t index;
-
-  static const constant Logit LOWEST;
-
-  template <typename T>
-  static inline Logit load(const device T* logits, uint32_t index) {
-    return {.value = float(logits[index]), .index = index};
-  }
-
-  inline bool operator>(Logit rhs) const { return value > rhs.value || (value == rhs.value && index < rhs.index); }
-};
-
-constexpr constant Logit
-    Logit::LOWEST{.value = -numeric_limits<float>::infinity(), .index = numeric_limits<uint32_t>::max()};
-
-struct SimdReduceMaxLogit {
-  using value_type = Logit;
-  static constant constexpr Logit identity = Logit::LOWEST;
-
-  static Logit simd_reduce(Logit x) {
-    METAL_PRAGMA_UNROLL
-    for (uint32_t offset = 16; offset > 0; offset >>= 1) {
-      Logit y = {
-          .value = simd_shuffle_xor(x.value, offset),
-          .index = simd_shuffle_xor(x.index, offset),
-      };
-      x = y > x ? y : x;
-    }
-    return x;
-  }
-};
 
 // NOTE: top_k + top_p combination is not exactly matching lalamo ("parallel" here, should be top-k then top-p)
 template <typename T>

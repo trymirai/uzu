@@ -132,7 +132,11 @@ pub enum MetalArgumentType {
     Device,
     Constant,
     Shared(Option<Box<str>>),
-    Specialize(Box<str>),
+    DynamicShared(Box<str>),
+    Specialize {
+        ty: Box<str>,
+        initializer: Option<Box<str>>,
+    },
     Axis(Box<str>, Box<str>),
     Groups(MetalGroupsType),
     Threads(Box<str>),
@@ -168,7 +172,7 @@ pub fn shared_element_byte_size(c_type: &str) -> anyhow::Result<usize> {
         "short" | "ushort" | "half" | "bfloat" => 2,
         "int" | "uint" | "float" => 4,
         "long" | "ulong" => 8,
-        other => bail!("unsupported OPTIONAL threadgroup element type `{other}`"),
+        other => bail!("unsupported threadgroup element type `{other}`"),
     };
 
     // MSL pads 3-component vectors to 4 lanes, so `float3` is 16 bytes, not 12.
@@ -278,16 +282,15 @@ impl MetalArgument {
 
     fn to_parameter(&self) -> Option<KernelParameter> {
         match &self.argument_type {
-            MetalArgumentType::Specialize(ty) => Some(KernelParameter {
+            MetalArgumentType::Specialize {
+                ty,
+                initializer: None,
+            } => Some(KernelParameter {
                 name: Box::from(&*self.name),
                 ty: KernelParameterType::Value(ty.clone()),
             }),
             _ => None,
         }
-    }
-
-    pub fn is_optional_shared(&self) -> bool {
-        matches!(self.argument_type, MetalArgumentType::Shared(_)) && self.condition.is_some()
     }
 
     pub fn to_common_argument(
@@ -327,7 +330,13 @@ fn parse_argument_annotation(
             bail!("dsl.specialize_if takes 1 argument, found {}", annotation.len() - 1);
         }
         let ty = MetalArgument::scalar_type_to_rust(c_type)?;
-        return Ok((MetalArgumentType::Specialize(format!("Option < {ty} >").into()), Some(annotation[1].clone())));
+        return Ok((
+            MetalArgumentType::Specialize {
+                ty: format!("Option < {ty} >").into(),
+                initializer: None,
+            },
+            Some(annotation[1].clone()),
+        ));
     }
 
     if let Some(annotation) = annotation
@@ -336,13 +345,11 @@ fn parse_argument_annotation(
         if annotation.len() != 2 {
             bail!("dsl.optional takes 1 argument, found {}", annotation.len() - 1);
         }
-        let argument_type = parse_argument_type(c_type, source, None, integer_defines)?;
-        if !matches!(
-            argument_type,
-            MetalArgumentType::Device | MetalArgumentType::Constant | MetalArgumentType::Shared(_)
-        ) {
-            bail!("Only a buffer, a constant or a threadgroup argument can be optional");
-        }
+        let argument_type = match parse_argument_type(c_type, source, None, integer_defines)? {
+            MetalArgumentType::Shared(Some(dimensions)) => MetalArgumentType::DynamicShared(dimensions),
+            ty @ (MetalArgumentType::Device | MetalArgumentType::Constant) => ty,
+            _ => bail!("Only a buffer, a constant or a threadgroup array can be optional"),
+        };
         return Ok((argument_type, Some(annotation[1].clone())));
     }
 
@@ -364,12 +371,33 @@ fn parse_argument_type(
         let annotation_key = annotation.remove(0);
 
         return match &*annotation_key {
+            "dsl.threadgroup" => {
+                if !c_type.contains("threadgroup") || !c_type.ends_with('*') {
+                    bail!("THREADGROUP requires a threadgroup pointer");
+                }
+                let [count] = annotation.as_slice() else {
+                    bail!("THREADGROUP requires one element count");
+                };
+                Ok(MetalArgumentType::DynamicShared(count.clone()))
+            },
             "dsl.specialize" => {
                 if !annotation.is_empty() {
-                    bail!("dsl.specialize takes no arguments, got {}", annotation.len());
+                    bail!("{annotation_key} takes no arguments, got {}", annotation.len());
                 }
                 let rust_type = MetalArgument::scalar_type_to_rust(c_type)?;
-                Ok(MetalArgumentType::Specialize(rust_type))
+                Ok(MetalArgumentType::Specialize {
+                    ty: rust_type,
+                    initializer: None,
+                })
+            },
+            "dsl.autospecialize" => {
+                if annotation.len() != 1 {
+                    bail!("dsl.autospecialize requires 1 expression, got {}", annotation.len());
+                }
+                Ok(MetalArgumentType::Specialize {
+                    ty: MetalArgument::scalar_type_to_rust(c_type)?,
+                    initializer: Some(annotation.remove(0)),
+                })
             },
             "dsl.axis" => {
                 if annotation.len() != 2 {
@@ -430,6 +458,7 @@ pub struct MetalTemplateParameter {
     pub name: Box<str>,
     pub ty: KernelParameterType,
     pub variants: Box<[Box<str>]>,
+    pub initializer: Option<Box<str>>,
 }
 
 impl MetalTemplateParameter {
@@ -444,6 +473,7 @@ impl MetalTemplateParameter {
 #[derive(Debug)]
 pub struct MetalKernelInfo {
     pub public: bool,
+    pub persistent: bool,
     pub name: KernelName,
     pub arguments: Box<[MetalArgument]>,
     pub variants: Option<Box<[MetalTemplateParameter]>>,
@@ -487,7 +517,7 @@ impl MetalKernelInfo {
             parameters: self
                 .variants
                 .as_ref()
-                .map(|v| v.iter().map(|p| p.to_parameter()).collect::<Vec<_>>())
+                .map(|v| v.iter().filter(|p| p.initializer.is_none()).map(|p| p.to_parameter()).collect::<Vec<_>>())
                 .unwrap_or_default()
                 .into_iter()
                 .chain(self.arguments.iter().filter_map(|a| a.to_parameter()))
@@ -511,14 +541,12 @@ impl MetalKernelInfo {
                     MetalAstKind::TemplateTypeParmDecl {
                         name,
                     } => {
-                        let name = name.context("template parameter missing name")?;
                         template_parameters.push((name, None));
                     },
                     MetalAstKind::NonTypeTemplateParmDecl {
                         name,
                         ty,
                     } => {
-                        let name = name.context("template parameter missing name")?;
                         template_parameters.push((name, Some(ty)));
                     },
                     MetalAstKind::FunctionDecl {
@@ -577,19 +605,27 @@ impl MetalKernelInfo {
             return Ok(None);
         }
 
+        let template_parameters = template_parameters
+            .into_iter()
+            .map(|(name, ty)| Ok((name.context("template parameter missing name")?, ty)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
         let public = annotations.iter().any(|(k, _)| k.as_ref() == "dsl.public");
+        let persistent = annotations.iter().any(|(k, _)| k.as_ref() == "dsl.persistent");
 
         let variants: Box<[_]> = annotations
             .iter()
-            .filter(|(k, _)| k.as_ref() == "dsl.variants")
-            .map(|(_, v)| {
-                let [variant_name, variant_values] = v.as_ref() else {
-                    bail!("malformed dsl.variants annotation");
+            .filter(|(k, _)| matches!(k.as_ref(), "dsl.variants" | "dsl.autovariants"))
+            .map(|(k, v)| {
+                let (variant_name, initializer, variant_values) = match (k.as_ref(), v.as_ref()) {
+                    ("dsl.variants", [name, values]) => (name, None, values),
+                    ("dsl.autovariants", [name, expr, values]) => (name, Some(expr.clone()), values),
+                    _ => bail!("malformed {k} annotation"),
                 };
 
                 let variant_values = variant_values.split(',').map(|v| v.trim().into()).collect::<Box<[Box<str>]>>();
 
-                Ok((variant_name.clone(), variant_values))
+                Ok((variant_name.clone(), variant_values, initializer))
             })
             .collect::<anyhow::Result<_>>()?;
 
@@ -600,7 +636,7 @@ impl MetalKernelInfo {
 
         let variants = if is_template {
             let template_names = template_parameters.iter().map(|(name, _)| name.as_ref()).collect::<Vec<_>>();
-            let variant_names = variants.iter().map(|(name, _)| name.as_ref()).collect::<Vec<_>>();
+            let variant_names = variants.iter().map(|(name, _, _)| name.as_ref()).collect::<Vec<_>>();
             if template_names != variant_names {
                 bail!("template parameters {:?} do not match dsl.variants order {:?}", template_names, variant_names);
             }
@@ -609,7 +645,7 @@ impl MetalKernelInfo {
                 template_parameters
                     .into_iter()
                     .zip(variants)
-                    .map(|((name, ty), (v_name, variants))| {
+                    .map(|((name, ty), (v_name, variants, initializer))| {
                         assert_eq!(name, v_name);
 
                         Ok(MetalTemplateParameter {
@@ -621,6 +657,7 @@ impl MetalKernelInfo {
                                 )?),
                             },
                             variants,
+                            initializer,
                         })
                     })
                     .collect::<anyhow::Result<_>>()?,
@@ -649,6 +686,7 @@ impl MetalKernelInfo {
 
         Ok(Some(MetalKernelInfo {
             public,
+            persistent,
             name: KernelName::from(name),
             arguments,
             variants,

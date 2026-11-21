@@ -15,6 +15,7 @@ mod gdn;
 mod linearize_tree;
 mod logit_transform;
 mod matmul;
+mod moe;
 mod ngram_injection;
 mod normalization;
 mod pooling;
@@ -39,5 +40,6 @@ impl Kernels for CpuKernels {
     type DeltaNetChunkedPrefill = Unsupported<Cpu>;
     type DeltaNetTreeVerify = Unsupported<Cpu>;
     type MatmulKernel = matmul::MatmulCpuKernel;
+    type MoeKernel = moe::CpuMoeKernel;
     type RadixTopKSmall = radix_top_k_small::CpuRadixTopKSmall;
 }

@@ -14,7 +14,7 @@ use crate::{
             error::MetalError,
             gpu_types::gemm::GemmBLayout,
             kernel::{
-                GemvMetalKernel, GemvMxuTiledMetalKernel,
+                GemvMetalKernel, GemvMxuTiledMetalKernel, GemvMxuTiledW4MetalKernel,
                 matmul::{
                     MatmulOutputWork,
                     gemv::policy::{self, DEFAULT_RESULTS_PER_SIMDGROUP, FP_K_BLOCK},
@@ -48,6 +48,7 @@ pub struct GemvSpecialization {
     gemm_b_layout: GemmBLayout,
     full_tile: bool,
     use_w8_fast_path: bool,
+    w4_mxu_k_split: u32,
 }
 
 impl GemvSpecialization {
@@ -84,6 +85,28 @@ impl GemvSpecialization {
             && weights_data_type == DataType::BF16
             && shape.k >= MXU_TILED_KERNEL_MIN_K
             && shape.n >= 32 * gpu_core_count;
+        if gemm_b_layout == GemmBLayout::MxuTiled
+            && bits == 4
+            && matches!(block_k, 32 | 64)
+            && matches!(
+                shape.b_prologue,
+                GemmBPrologueKind::ScaleZeroPointDequant
+                    | GemmBPrologueKind::ScaleBiasDequant
+                    | GemmBPrologueKind::ScaleSymmetricDequant
+            )
+            && shape.m == 1
+            && !shape.gathered
+            && shape.n.is_multiple_of(32)
+            && shape.k.is_multiple_of(block_k)
+            && bf16_io
+            && weights_data_type == DataType::BF16
+        {
+            specialization.w4_mxu_k_split = if shape.n / 32 <= 2 * gpu_core_count {
+                8
+            } else {
+                4
+            };
+        }
         Some(specialization)
     }
 
@@ -145,6 +168,7 @@ impl GemvSpecialization {
             full_tile: full_tile(shape, tile)
                 && (gemm_b_layout != GemmBLayout::MxuTiled || shape.gathered || shape.n.is_multiple_of(32)),
             use_w8_fast_path: false,
+            w4_mxu_k_split: 0,
         };
         Some(specialization)
     }
@@ -235,6 +259,7 @@ pub struct GemvKernel {
     output_data_type: DataType,
     pipelines: HashMap<GemvSpecialization, GemvMetalKernel>,
     mxu_tiled_pipelines: HashMap<GemvSpecialization, GemvMxuTiledMetalKernel>,
+    mxu_tiled_w4_pipelines: HashMap<GemvSpecialization, GemvMxuTiledW4MetalKernel>,
 }
 
 impl GemvKernel {
@@ -249,6 +274,7 @@ impl GemvKernel {
             output_data_type,
             pipelines: HashMap::new(),
             mxu_tiled_pipelines: HashMap::new(),
+            mxu_tiled_w4_pipelines: HashMap::new(),
         }
     }
 
@@ -368,6 +394,46 @@ impl GemvKernel {
                 ab_scale,
                 scale_strides.output_stride,
                 scale_strides.group_stride,
+                soft_cap,
+                command_buffer,
+            );
+            return Ok(());
+        }
+        if specialization.w4_mxu_k_split > 0 {
+            let MatmulB::Quantized(quantized) = b else {
+                return Err(MatmulMetalError::UnsupportedLayout {
+                    path: "Gemv",
+                });
+            };
+            let pipeline = match self.mxu_tiled_w4_pipelines.entry(specialization) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(GemvMxuTiledW4MetalKernel::new(
+                    context,
+                    specialization.b_prologue,
+                    specialization.block_k,
+                    specialization.w4_mxu_k_split,
+                    specialization.output_transform,
+                    specialization.signed_codes,
+                )?),
+            };
+            pipeline.encode(
+                quantized.codes,
+                quantized.scales,
+                zero_points,
+                biases,
+                a,
+                d.reborrow(),
+                gemv_bias,
+                gemv_rht_factors,
+                k,
+                n,
+                specialization.output_transform.contains(GemmDTransform::SCALE).then_some(ab_scale),
+                scale_strides.output_stride,
+                scale_strides.group_stride,
+                (specialization.b_prologue == GemmBPrologueKind::ScaleZeroPointDequant)
+                    .then_some(zero_point_strides.output_stride),
+                (specialization.b_prologue == GemmBPrologueKind::ScaleZeroPointDequant)
+                    .then_some(zero_point_strides.group_stride),
                 soft_cap,
                 command_buffer,
             );

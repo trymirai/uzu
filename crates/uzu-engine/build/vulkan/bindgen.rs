@@ -424,6 +424,11 @@ fn canonical_pointee<'a>(
                 element,
                 length,
             } => (element, Some((*length, 4))),
+            GpuTypeStructFieldType::Buffer {
+                ..
+            } => {
+                bail!("{kernel_name}: buffer pointer fields in {pointee} are not supported in Vulkan")
+            },
         };
         ensure!(
             scalar(element) == Some(reflected.scalar) && reflected.array == length,
@@ -447,6 +452,11 @@ fn canonical_pointee<'a>(
                 element,
                 length,
             } => syn::parse_str(&format!("[{element}; {length}]"))?,
+            GpuTypeStructFieldType::Buffer {
+                ..
+            } => {
+                bail!("{kernel_name}: buffer pointer fields in {pointee} are not supported in Vulkan")
+            },
         };
         let field_name = format_ident!("{}", reflected.name);
         let offset = reflected.offset;

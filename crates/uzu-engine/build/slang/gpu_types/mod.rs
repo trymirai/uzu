@@ -25,8 +25,12 @@ pub fn gpu_type_gen(
 ) -> anyhow::Result<()> {
     let mut files: BTreeMap<&str, Vec<&GpuType>> = BTreeMap::new();
     for gpu_type_file in gpu_types.iter().flat_map(|gpu_types| &gpu_types.files) {
-        files.entry(&gpu_type_file.name).or_default().extend(&gpu_type_file.types);
+        let non_buffer_types =
+            gpu_type_file.types.iter().filter(|ty| !matches!(ty, GpuType::Struct(s) if s.has_buffers()));
+        let entry = files.entry(&gpu_type_file.name).or_default();
+        entry.extend(non_buffer_types);
     }
+    files.retain(|_, types| !types.is_empty());
 
     fs::create_dir_all(gpu_types_dir).context("cannot create output directory")?;
     let mut written = HashSet::new();

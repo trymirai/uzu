@@ -2,10 +2,12 @@ use crate::{
     backends::{
         common::{
             Backend, BufferMut, BufferRef, CommandBufferEncoding, Kernels,
+            gpu_types::moe::{MoeRoutingMode, MoeWeights},
             kernel::{
                 AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, Unsupported,
                 kv_layout::KVLayout,
                 matmul::{MatmulArguments, MatmulKernel},
+                moe::{MoeExpertActivation, MoeKernel},
                 radix_top_k_small::RadixTopKSmall,
             },
         },
@@ -28,6 +30,7 @@ impl Kernels for WebGPUKernels {
     type DeltaNetChunkedPrefill = Unsupported<WebGPU>;
     type DeltaNetTreeVerify = Unsupported<WebGPU>;
     type MatmulKernel = Unsupported<WebGPU>;
+    type MoeKernel = Unsupported<WebGPU>;
     type RadixTopKSmall = Unsupported<WebGPU>;
 }
 
@@ -93,6 +96,37 @@ impl MatmulKernel for Unsupported<WebGPU> {
         _command_buffer: &mut WebGPUCommandBufferEncoding,
     ) -> Result<(), WebGPUError> {
         Err(WebGPUError::NotSupported)
+    }
+}
+
+impl MoeKernel for Unsupported<WebGPU> {
+    type Backend = WebGPU;
+
+    fn new(
+        _context: &WebGPUContext,
+        _model_dim: u32,
+        _hidden_dim: u32,
+        _num_shared_experts: u32,
+        _num_routed_total_experts: u32,
+        _num_routed_active_experts: u32,
+        _has_shared_gate: bool,
+        _has_router_bias: bool,
+        _routing_mode: MoeRoutingMode,
+        _weight_scale: f32,
+        _activation: MoeExpertActivation,
+    ) -> Result<Self, WebGPUError> {
+        Err(WebGPUError::NotSupported)
+    }
+
+    fn encode(
+        &self,
+        _input: &<WebGPU as Backend>::ScratchBuffer,
+        _weights: MoeWeights<'_, WebGPU>,
+        _output: &mut <WebGPU as Backend>::ScratchBuffer,
+        _batch_dim: u32,
+        _command_buffer: &mut WebGPUCommandBufferEncoding,
+    ) -> Result<(), WebGPUError> {
+        unreachable!()
     }
 }
 

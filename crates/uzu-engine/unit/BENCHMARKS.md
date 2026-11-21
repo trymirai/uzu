@@ -38,6 +38,7 @@ Benchmarks live inside the `uzu-engine` library test target (registered with `#[
 | `Metal/Kernel/AttentionPrepare/...`     | `Metal/Kernel/AttentionPrepare`     |
 | `Metal/Kernel/GDNChunkedPrefill/...`    | `Metal/Kernel/GDNChunkedPrefill`    |
 | `Metal/Kernel/RadixTopKSmall/...`       | `Metal/Kernel/RadixTopKSmall`       |
+| `Metal/Kernel/Moe/<model>/<batch>`      | `Metal/Kernel/Moe/`                 |
 | `Metal/Kernel/RMSNorm`                  | `Metal/Kernel/RMSNorm`              |
 | `Metal/Kernel/Sampling/Argmax`          | `Metal/Kernel/Sampling/Argmax`      |
 | `ChatSession run`                       | `ChatSession run`                   |
@@ -45,6 +46,13 @@ Benchmarks live inside the `uzu-engine` library test target (registered with `#[
 
 The prefix `Metal/Kernel/Matmul` runs both `GEMM` and `GEMM_MXU` in one pass. The session and language-model groups
 require the test model path configured by the test helpers.
+
+`Metal/Kernel/Moe/<model>/<batch>` times the whole Metal MoE layer, including routing, the shared and selected
+expert projections, SwiGLU and the output transform. It rotates multiple inputs and enough copies of the weights that
+a router or shared expert is read again only after 128 MiB of other weights, for Qwen3.5-35B-A3B, Inkling-2-Mini and
+Qwen3.8-Flash-Next. Batches cover 1 through 8 and powers of two from 16 through 1024. Effective GB/s counts router
+weights and the quantized weights, scales and zero points for each distinct expert selected by the reference router
+on each input. Weight preparation and reference routing run outside the timed region.
 
 ## Output layout
 
@@ -89,7 +97,7 @@ Key flags:
 ```bash
 DEVICE=<DEVICE_ID>
 
-IPHONEOS_DEPLOYMENT_TARGET=26.4 cargo dinghy \
+IPHONEOS_DEPLOYMENT_TARGET=27.0 cargo dinghy \
   -d "$DEVICE" \
   -e CRITERION_HOME=criterion/a19 \
   --sync-dirs "$(pwd)/target/criterion=Documents/criterion" \

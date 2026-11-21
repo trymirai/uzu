@@ -17,9 +17,10 @@ enum SpecializeLowering {
     OptionSet,
 }
 
-struct SpecializeArgument {
-    name: Ident,
-    rust_type: Type,
+pub struct SpecializeArgument {
+    pub name: Ident,
+    pub rust_type: Type,
+    initializer: Option<TokenStream>,
     function_constant_index: usize,
     lowering: SpecializeLowering,
     optional: bool,
@@ -46,11 +47,14 @@ pub fn parse(
         .arguments
         .iter()
         .filter_map(|argument| match &argument.argument_type {
-            MetalArgumentType::Specialize(rust_type_text) => Some((argument, rust_type_text)),
+            MetalArgumentType::Specialize {
+                ty,
+                initializer,
+            } => Some((argument, ty, initializer)),
             _ => None,
         })
         .enumerate()
-        .map(|(offset, (argument, rust_type_text))| -> Result<SpecializeArgument> {
+        .map(|(offset, (argument, rust_type_text, initializer))| -> Result<SpecializeArgument> {
             let name = format_ident!("{}", argument.name.as_ref());
             let rust_type = gpu_type_paths.resolve_type(rust_type_text).with_context(|| {
                 format!("specialize type `{}` in kernel `{}` cannot be parsed", rust_type_text, kernel_name)
@@ -71,6 +75,7 @@ pub fn parse(
             Ok(SpecializeArgument {
                 name,
                 rust_type,
+                initializer: initializer.as_deref().map(|expr| rewrite_for_rust(gpu_type_paths, expr)).transpose()?,
                 function_constant_index,
                 lowering,
                 optional: argument.condition.is_some(),
@@ -111,15 +116,17 @@ impl SpecializeEmission {
         }
     }
 
-    pub fn constructor_arguments(&self) -> Vec<TokenStream> {
-        self.arguments
-            .iter()
-            .map(|argument| {
-                let name = &argument.name;
-                let rust_type = &argument.rust_type;
-                quote! { #name: #rust_type }
-            })
-            .collect()
+    pub fn constructor_initializers(&self) -> impl Iterator<Item = TokenStream> + '_ {
+        self.arguments.iter().filter_map(|argument| {
+            let initializer = argument.initializer.as_ref()?;
+            let name = &argument.name;
+            let ty = &argument.rust_type;
+            Some(quote! { let #name: #ty = #initializer; })
+        })
+    }
+
+    pub fn constructor_arguments(&self) -> impl Iterator<Item = &SpecializeArgument> {
+        self.arguments.iter().filter(|argument| argument.initializer.is_none())
     }
 
     pub fn function_constants_initialization(&self) -> TokenStream {
