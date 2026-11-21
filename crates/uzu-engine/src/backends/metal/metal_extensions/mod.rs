@@ -1,9 +1,13 @@
+mod compute_pipeline_descriptor_extensions;
+mod compute_pipeline_state_extensions;
 mod data_type;
 mod device_extensions;
 mod function_constant_values_extensions_set_value;
 mod library_extensions_pipeline;
 mod sparse_page_size_extensions;
 
+pub use compute_pipeline_descriptor_extensions::ComputePipelineDescriptorExt;
+pub use compute_pipeline_state_extensions::ComputePipelineStateExt;
 pub use data_type::MetalDataTypeExt;
 pub use device_extensions::DeviceExt;
 pub use function_constant_values_extensions_set_value::FunctionConstantValuesSetValue;

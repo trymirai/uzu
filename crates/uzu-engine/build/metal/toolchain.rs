@@ -216,10 +216,55 @@ impl MetalToolchain {
         Ok((kernel_infos, dependencies))
     }
 
+    pub fn emit_probe_ir(
+        &self,
+        include_dir: &Path,
+        probe: &str,
+    ) -> anyhow::Result<String> {
+        let source = NamedTempFile::new().context("cannot create intrinsic probe")?;
+        fs::write(source.path(), probe).context("cannot write intrinsic probe")?;
+        let mut cmd = self.xcrun();
+        cmd.arg("metal").args(["-x", "metal"]).arg(format!("-std={METAL_STD}")).args(self.extra_options.as_ref());
+        self.add_common_args(&mut cmd);
+        let result = cmd
+            .arg("-I")
+            .arg(include_dir)
+            .args(["-O2", "-S", "-emit-llvm", "-o", "-"])
+            .arg(source.path())
+            .output()
+            .context("cannot compile Metal intrinsic probe")?;
+        if !result.status.success() {
+            bail!("Metal intrinsic probe failed: {}", String::from_utf8_lossy(&result.stderr));
+        }
+        String::from_utf8(result.stdout).context("invalid UTF-8 in intrinsic probe IR")
+    }
+
+    pub fn archive_ir(
+        &self,
+        sources: &[PathBuf],
+        output: &Path,
+    ) -> anyhow::Result<()> {
+        let result = self
+            .xcrun()
+            .arg("metal")
+            .args(self.extra_options.as_ref())
+            .args(["-O2", "--emit-static-lib", "-x", "ir"])
+            .args(sources)
+            .arg("-o")
+            .arg(output)
+            .output()
+            .context("cannot execute Metal static linker")?;
+        if !result.status.success() {
+            bail!("cannot build Metal intrinsics archive: {}", String::from_utf8_lossy(&result.stderr));
+        }
+        Ok(())
+    }
+
     pub fn compile(
         &self,
         source: impl AsRef<Path>,
         footer_path: impl AsRef<Path>,
+        intrinsics: &Path,
         output: impl AsRef<Path>,
     ) -> anyhow::Result<Option<Box<str>>> {
         let mut cmd = self.xcrun();
@@ -234,6 +279,8 @@ impl MetalToolchain {
         cmd.arg("-include")
             .arg(source.as_ref())
             .arg(footer_path.as_ref())
+            .args(["-x", "none"])
+            .arg(intrinsics)
             .arg("-o")
             .arg(output.as_ref())
             .stderr(Stdio::piped());

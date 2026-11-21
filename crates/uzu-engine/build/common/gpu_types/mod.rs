@@ -19,7 +19,7 @@ mod item_struct;
 pub use item_constant::GpuTypeConstant;
 pub use item_enum::GpuTypeEnum;
 pub use item_option_set::{GpuTypeOptionSet, GpuTypeOptionSetVariant};
-pub use item_struct::{GpuTypeStruct, GpuTypeStructFieldType};
+pub use item_struct::{GpuTypeStruct, GpuTypeStructFieldType, GpuTypeStructParam};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, From, AsRef, Deref, Display)]
 #[as_ref(str)]

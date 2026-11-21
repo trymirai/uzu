@@ -52,7 +52,7 @@ impl<B: Backend> DenseMlp<B> {
         ) {
             todo!("soft-capped SiLU activation");
         }
-        let (up, up_input_hadamard_factors) = <dyn Linear<B>>::new_with_input_rht(
+        let (up, input_hadamard_factors) = <dyn Linear<B>>::new_with_input_rht(
             model_dimension,
             2 * hidden_dimension,
             data_type,
@@ -89,7 +89,7 @@ impl<B: Backend> DenseMlp<B> {
                 gate,
                 down,
             },
-            up_input_hadamard_factors,
+            input_hadamard_factors,
         ))
     }
 }

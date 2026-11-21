@@ -10,7 +10,7 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
 use crate::{
-    common::{gpu_type_paths::GpuTypePaths, kernel::Kernel, mangling::dynamic_mangle},
+    common::{gpu_type_paths::GpuTypePaths, gpu_types::GpuTypes, kernel::Kernel, mangling::dynamic_mangle},
     metal::{
         ast::MetalKernelInfo, bindgen::host_expression_rewriter::HostExpressionRewriter, wrapper::SpecializeBaseIndices,
     },
@@ -19,6 +19,7 @@ use crate::{
 pub fn bindgen(
     kernel: &MetalKernelInfo,
     specialize_indices: &SpecializeBaseIndices,
+    gpu_types: &[&GpuTypes],
     gpu_type_paths: &GpuTypePaths,
     library_const: &proc_macro2::Ident,
     num_shards: usize,
@@ -26,15 +27,16 @@ pub fn bindgen(
 ) -> Result<TokenStream> {
     let kernel_name = kernel.name.as_ref();
     let trait_name = format_ident!("{}Kernel", kernel_name);
-    let struct_name = format_ident!("{}MetalKernel", kernel_name);
+    let kernel_struct_name = format_ident!("{}MetalKernel", kernel_name);
 
     let variant_binds = variants::parse(kernel, gpu_type_paths)?;
     let specialize_emission =
         specialize::parse(kernel, specialize_indices.get(&kernel.name).copied(), kernel_name, gpu_type_paths)?;
+    let struct_name = kernel_struct_name;
+    let trait_wiring = trait_wiring::build(kernel, &trait_name);
     let mut host_expression_rewriter =
         HostExpressionRewriter::new(&variant_binds, gpu_type_paths, specialize_emission.argument_names(), kernel_name);
-    let argument_emissions = arguments::parse(kernel, gpu_type_paths, &mut host_expression_rewriter)?;
-    let trait_wiring = trait_wiring::build(kernel, &trait_name);
+    let argument_emissions = arguments::parse(kernel, gpu_types, gpu_type_paths, &mut host_expression_rewriter)?;
 
     let dispatch_emission = dispatch::parse(kernel, &mut host_expression_rewriter)?;
     let referenced_parameter_names = host_expression_rewriter.finish();
@@ -43,8 +45,18 @@ pub fn bindgen(
         argument_emissions.iter().filter_map(|argument| argument.struct_field()).collect();
     let conditional_buffer_initializers: Vec<TokenStream> =
         argument_emissions.iter().filter_map(|argument| argument.struct_initializer(kernel)).collect();
-    let mut encode_argument_definitions: Vec<TokenStream> =
-        argument_emissions.iter().filter_map(|argument| argument.encode_argument_definition()).collect();
+    let encode_arguments: Vec<_> =
+        argument_emissions.iter().filter_map(|argument| argument.encode_argument()).collect();
+    let command_buffer_argument = quote! {
+        command_buffer: &mut <<crate::backends::metal::Metal as crate::backends::common::Backend>::CommandBuffer as crate::backends::common::CommandBuffer>::Encoding
+    };
+    let encode_argument_definitions = encode_arguments
+        .iter()
+        .map(|argument| {
+            let (name, rust_type) = (&argument.name, &argument.rust_type);
+            quote! { #name: #rust_type }
+        })
+        .chain([command_buffer_argument]);
     let encode_deconstructs: Vec<TokenStream> =
         argument_emissions.iter().filter_map(|argument| argument.encode_deconstruct()).collect();
     let encode_set_calls: Vec<TokenStream> =
@@ -55,12 +67,17 @@ pub fn bindgen(
         variant_binds.iter().filter_map(|variant| variant.struct_field(&referenced_parameter_names)).collect();
     let variant_struct_initializers: Vec<TokenStream> =
         variant_binds.iter().filter_map(|variant| variant.struct_initializer(&referenced_parameter_names)).collect();
-    let variant_constructor_arguments: Vec<TokenStream> =
-        variant_binds.iter().map(|variant| variant.constructor_argument()).collect();
     let variant_kernel_format: Vec<TokenStream> = variant_binds.iter().map(|variant| variant.kernel_format()).collect();
     let entry_name = dynamic_mangle(kernel_name, variant_kernel_format);
 
-    let specialize_arguments = specialize_emission.constructor_arguments();
+    let specialize_arguments: Vec<TokenStream> = specialize_emission
+        .constructor_arguments()
+        .map(|argument| {
+            let (name, rust_type) = (&argument.name, &argument.rust_type);
+            quote! { #name: #rust_type }
+        })
+        .collect();
+    let specialize_initializers = specialize_emission.constructor_initializers();
     let specialization_validation = &specialize_emission.presence_checks;
     let specialize::RetainedSpecializations {
         wrapper_fields: retained_specialization_fields,
@@ -72,6 +89,7 @@ pub fn bindgen(
 
     let dispatch_code = &dispatch_emission.dispatch_code;
     let empty_dispatch_guards = &dispatch_emission.empty_dispatch_guards;
+    let persistent_validation = &dispatch_emission.persistent_validation;
 
     let library_data = if num_shards == 1 {
         quote! { #library_const[0] }
@@ -84,10 +102,9 @@ pub fn bindgen(
     let associate_backend = &trait_wiring.associate_backend;
     let method_visibility = &trait_wiring.method_visibility;
 
-    encode_argument_definitions.push(quote! {
-        command_buffer: &mut <<crate::backends::metal::Metal as crate::backends::common::Backend>::CommandBuffer as crate::backends::common::CommandBuffer>::Encoding
-    });
-
+    let is_persistent = kernel.persistent;
+    let variant_arguments = variant_binds.iter().filter_map(|v| v.constructor_argument());
+    let variant_initializers = variant_binds.iter().filter_map(|v| v.initialize());
     let kernel_tokens = quote! {
         pub struct #struct_name {
             pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -100,15 +117,14 @@ pub fn bindgen(
         impl #trait_implementation_for #struct_name {
             #associate_backend
 
-            #method_visibility fn new(
-                context: &MetalContext
-                #(, #variant_constructor_arguments)*
-                #(, #specialize_arguments)*
-            ) -> Result<Self, MetalError> {
+            #method_visibility fn new(context: &MetalContext #(, #variant_arguments)* #(, #specialize_arguments)*) -> Result<Self, MetalError> {
+                #(#variant_initializers)*
+                #(#specialize_initializers)*
                 #(#specialization_validation)*
                 let entry_name = #entry_name;
                 #function_constants_initialization
-                let pipeline = context.compute_pipeline_state(#library_data, #library_compressed, #cache_key, &entry_name, #function_constants_argument)?;
+                let pipeline = context.compute_pipeline_state(#library_data, #library_compressed, #cache_key, &entry_name, #function_constants_argument, #is_persistent)?;
+                #persistent_validation
                 Ok(Self {
                     pipeline
                     #(, #conditional_buffer_initializers)*
@@ -168,7 +184,7 @@ pub fn bindgen_global(kernels: &[(impl AsRef<std::path::Path>, &[Kernel])]) -> R
             metal::{
                 context::MetalContext,
                 error::MetalError,
-                metal_extensions::{FunctionConstantValuesSetValue, MetalDataTypeExt},
+                metal_extensions::{ComputePipelineStateExt, FunctionConstantValuesSetValue, MetalDataTypeExt},
             },
         };
 

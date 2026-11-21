@@ -4,13 +4,21 @@ mod uzu_test;
 
 use proc_macro::TokenStream;
 
-// CPU kernel DSL
+// Kernel DSL
 #[proc_macro_attribute]
 pub fn kernel(
     args: TokenStream,
     input: TokenStream,
 ) -> TokenStream {
     dsl::kernel(args, input)
+}
+
+#[proc_macro_attribute]
+pub fn gpu_type(
+    args: TokenStream,
+    input: TokenStream,
+) -> TokenStream {
+    dsl::gpu_type(args, input)
 }
 
 // Config DSL

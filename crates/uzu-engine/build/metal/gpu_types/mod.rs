@@ -39,9 +39,20 @@ fn rust_to_metal(ty: &str) -> anyhow::Result<&'static str> {
         "u16" => Ok("uint16_t"),
         "u32" => Ok("uint32_t"),
         "u64" => Ok("uint64_t"),
+        "f16" => Ok("half"),
+        "bf16" => Ok("bfloat"),
         "f32" => Ok("float"),
         "bool" => Ok("bool"),
         unknown => anyhow::bail!("Unsupported GPU type: {unknown}"),
+    }
+}
+
+pub(super) fn rust_to_metal_atomic(ty: &str) -> anyhow::Result<&'static str> {
+    match ty {
+        "u32" => Ok("atomic_uint"),
+        "i32" => Ok("atomic_int"),
+        "f32" => Ok("atomic_float"),
+        unknown => anyhow::bail!("Unsupported atomic GPU type: {unknown}"),
     }
 }
 

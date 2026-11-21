@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../common/sigmoid_gate.h"
+#include "../common/sigmoid.h"
 #include "../generated/attention.h"
 #include "../hadamard_transform/hadamard_transform.h"
 #include "kv_layout.h"
@@ -41,7 +41,7 @@ METAL_FUNC void store_output_row(
     const uint channel = value_index * METAL_SIMD_SIZE + lane;
     T result = static_cast<T>(rotated[value_index] * uzu::kv_layout::rotation_sign(channel));
     if (has_gate) {
-      result = uzu::apply_sigmoid_gate(result, gate_row[channel]);
+      result = static_cast<T>(sigmoid_gate(float(result), float(gate_row[channel])));
     }
     output_row[channel] = result;
   }
