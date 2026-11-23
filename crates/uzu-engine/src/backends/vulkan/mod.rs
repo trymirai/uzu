@@ -19,7 +19,7 @@ pub use device::{
 };
 pub use error::{
     Error, VkBufferError, VkCommandBufferError, VkContextError, VkDeviceRejection, VkDeviceRejectionReason,
-    VkKernelError, VkPipelineError,
+    VkKernelError, VkMissingCapability, VkPipelineError,
 };
 pub use kernel::*;
 pub use vk_compute_pipeline::{VkComputePipeline, VkComputePipelineKey, VkPipelines};
