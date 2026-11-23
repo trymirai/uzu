@@ -3,9 +3,19 @@ use std::{ffi::CStr, ops::RangeInclusive};
 use ash::{amd, arm, khr, nv, vk};
 use bitflags::bitflags;
 
-use crate::backends::vulkan::{VkContextError, VkCooperativeMatrix2Features, VkKernelError, VkShaderBfloat16Features};
+use crate::backends::vulkan::{
+    VkContextError, VkCooperativeMatrix2Features, VkDeviceRejection, VkDeviceRejectionReason, VkKernelError,
+    VkShaderBfloat16Features,
+    gpu_types::{attention_gemm::ATTENTION_GEMM_SHARED_BYTES, delta_net::DELTA_NET_CHUNKED_SHARED_BYTES},
+};
 
-pub const API_VERSION_1_4: u32 = vk::make_api_version(0, 1, 4, 0);
+// The largest workgroup any kernel uses: normalization and sampling run 1024 invocations.
+const REQUIRED_WORK_GROUP_INVOCATIONS: u32 = 1024;
+// Every kernel's shared memory fits in 32 KiB; the two largest are asserted below.
+const REQUIRED_SHARED_MEMORY: u32 = 32 * 1024;
+const _: () = assert!(
+    ATTENTION_GEMM_SHARED_BYTES <= REQUIRED_SHARED_MEMORY && DELTA_NET_CHUNKED_SHARED_BYTES <= REQUIRED_SHARED_MEMORY
+);
 
 pub struct VkPhysicalDevice {
     pub handle: vk::PhysicalDevice,
@@ -23,10 +33,15 @@ impl VkPhysicalDevice {
         instance: &ash::Instance,
     ) -> Result<Self, VkContextError> {
         let handles = unsafe { instance.enumerate_physical_devices() }.map_err(VkContextError::DeviceEnumeration)?;
+        if handles.is_empty() {
+            return Err(VkContextError::NoDevice);
+        }
         let mut candidates = Vec::new();
+        let mut rejections = Vec::new();
         for handle in handles {
-            if let Some(candidate) = Self::new(entry, instance, handle)? {
-                candidates.push(candidate);
+            match Self::new(entry, instance, handle)? {
+                Ok(candidate) => candidates.push(candidate),
+                Err(rejection) => rejections.push(rejection),
             }
         }
         candidates
@@ -39,15 +54,15 @@ impl VkPhysicalDevice {
                 vk::PhysicalDeviceType::OTHER => 4,
                 _ => 5,
             })
-            .ok_or(VkContextError::NoSuitableDevice)
+            .ok_or_else(|| VkContextError::NoSuitableDevice(rejections.into()))
     }
 
-    // Returns None for a device the backend cannot run on.
+    // The inner error names a device the backend cannot run on and the reason.
     fn new(
         entry: &ash::Entry,
         instance: &ash::Instance,
         physical_device: vk::PhysicalDevice,
-    ) -> Result<Option<Self>, VkContextError> {
+    ) -> Result<Result<Self, VkDeviceRejection>, VkContextError> {
         let extensions = unsafe { instance.enumerate_device_extension_properties(physical_device) }
             .map_err(VkContextError::CapabilityQuery)?;
         let has_extension = |name: &CStr| {
@@ -65,14 +80,24 @@ impl VkPhysicalDevice {
             .push_next(&mut float_controls);
         unsafe { instance.get_physical_device_properties2(physical_device, &mut properties2) }
         let properties = properties2.properties;
-        if properties.api_version < API_VERSION_1_4 {
-            return Ok(None);
+        let name: Box<str> = properties.device_name_as_c_str().unwrap_or_default().to_string_lossy().into();
+        let reject = |reason| {
+            Ok(Err(VkDeviceRejection {
+                name: name.clone(),
+                reason,
+            }))
+        };
+        if properties.api_version < vk::API_VERSION_1_3 {
+            return reject(VkDeviceRejectionReason::ApiVersion {
+                major: vk::api_version_major(properties.api_version),
+                minor: vk::api_version_minor(properties.api_version),
+            });
         }
         let queue_families = unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
         let Some(queue_family_index) =
             queue_families.iter().position(|family| family.queue_flags.contains(vk::QueueFlags::COMPUTE))
         else {
-            return Ok(None);
+            return reject(VkDeviceRejectionReason::NoComputeQueue);
         };
 
         let mut vk11features = vk::PhysicalDeviceVulkan11Features::default();
@@ -95,25 +120,56 @@ impl VkPhysicalDevice {
             features2 = features2.push_next(&mut bfloat16_features);
         }
         unsafe { instance.get_physical_device_features2(physical_device, &mut features2) }
-        // Vulkan 1.4 mandates every other feature that `create_device` enables.
-        let meets_requirements = [
-            vk12features.storage_push_constant8,
-            vk11features.storage_push_constant16,
-            vk12features.shader_float16,
-            float_controls.shader_rounding_mode_rte_float16,
-            float_controls.shader_rounding_mode_rte_float32,
-            float_controls.shader_signed_zero_inf_nan_preserve_float16,
-            float_controls.shader_signed_zero_inf_nan_preserve_float32,
-        ]
-        .iter()
-        .all(|&supported| supported == vk::TRUE)
-            && device_subgroup_properties.supported_operations.contains(
-                vk::SubgroupFeatureFlags::ARITHMETIC
-                    | vk::SubgroupFeatureFlags::BALLOT
-                    | vk::SubgroupFeatureFlags::SHUFFLE,
-            );
-        if !meets_requirements {
-            return Ok(None);
+        let shader_int16 = features2.features.shader_int16;
+        // Vulkan 1.3 mandates every other feature that `create_device` enables.
+        let subgroup_operations = device_subgroup_properties.supported_operations;
+        let device_limits = properties.limits;
+        let features = [
+            ("shaderInt8", vk12features.shader_int8 == vk::TRUE),
+            ("shaderInt16", shader_int16 == vk::TRUE),
+            ("storageBuffer8BitAccess", vk12features.storage_buffer8_bit_access == vk::TRUE),
+            ("storageBuffer16BitAccess", vk11features.storage_buffer16_bit_access == vk::TRUE),
+            ("shaderFloat16", vk12features.shader_float16 == vk::TRUE),
+            ("shaderRoundingModeRTEFloat16", float_controls.shader_rounding_mode_rte_float16 == vk::TRUE),
+            ("shaderRoundingModeRTEFloat32", float_controls.shader_rounding_mode_rte_float32 == vk::TRUE),
+            (
+                "shaderSignedZeroInfNanPreserveFloat16",
+                float_controls.shader_signed_zero_inf_nan_preserve_float16 == vk::TRUE,
+            ),
+            (
+                "shaderSignedZeroInfNanPreserveFloat32",
+                float_controls.shader_signed_zero_inf_nan_preserve_float32 == vk::TRUE,
+            ),
+            ("subgroup arithmetic operations", subgroup_operations.contains(vk::SubgroupFeatureFlags::ARITHMETIC)),
+            ("subgroup ballot operations", subgroup_operations.contains(vk::SubgroupFeatureFlags::BALLOT)),
+            ("subgroup shuffle operations", subgroup_operations.contains(vk::SubgroupFeatureFlags::SHUFFLE)),
+        ];
+        let required_limits = [
+            (
+                "maxComputeWorkGroupInvocations",
+                device_limits.max_compute_work_group_invocations,
+                REQUIRED_WORK_GROUP_INVOCATIONS,
+            ),
+            (
+                "maxComputeWorkGroupSize.x",
+                device_limits.max_compute_work_group_size[0],
+                REQUIRED_WORK_GROUP_INVOCATIONS,
+            ),
+            ("maxComputeSharedMemorySize", device_limits.max_compute_shared_memory_size, REQUIRED_SHARED_MEMORY),
+        ];
+        let unsupported = features
+            .into_iter()
+            .filter(|&(_, supported)| !supported)
+            .map(|(feature, _)| feature.to_owned())
+            .chain(
+                required_limits
+                    .into_iter()
+                    .filter(|&(_, actual, required)| actual < required)
+                    .map(|(limit, actual, required)| format!("{limit} {required} (has {actual})")),
+            )
+            .collect::<Box<[_]>>();
+        if !unsupported.is_empty() {
+            return reject(VkDeviceRejectionReason::Unsupported(unsupported));
         }
 
         let limits = VkDeviceLimits {
@@ -152,7 +208,6 @@ impl VkPhysicalDevice {
             && vk13properties.integer_dot_product4x8_bit_packed_signed_accelerated != vk::TRUE;
         let capabilities = [
             (VkDeviceCapabilities::SUBGROUP_SIZE_32, limits.subgroup_size_requirable(32)),
-            (VkDeviceCapabilities::BF16_TYPE, bf16_type),
             (
                 VkDeviceCapabilities::BF16_TENSOR_CORES,
                 bf16_type
@@ -170,9 +225,9 @@ impl VkPhysicalDevice {
         .into_iter()
         .filter_map(|(capability, supported)| supported.then_some(capability))
         .collect();
-        Ok(Some(Self {
+        Ok(Ok(Self {
             handle: physical_device,
-            name: properties.device_name_as_c_str().unwrap_or_default().to_string_lossy().into(),
+            name,
             device_type: properties.device_type,
             queue_family_index: queue_family_index as u32,
             limits,
@@ -190,7 +245,7 @@ impl VkPhysicalDevice {
             .queue_family_index(self.queue_family_index)
             .queue_priorities(&queue_priorities);
 
-        let bf16_type = self.capabilities.contains(VkDeviceCapabilities::BF16_TYPE);
+        let bf16_matrices = self.capabilities.contains(VkDeviceCapabilities::BF16_TENSOR_CORES);
         let matrices = self
             .capabilities
             .intersects(VkDeviceCapabilities::BF16_TENSOR_CORES | VkDeviceCapabilities::INT8_TENSOR_CORES);
@@ -199,7 +254,7 @@ impl VkPhysicalDevice {
         if matrices {
             device_extensions.push(khr::cooperative_matrix::NAME.as_ptr());
         }
-        if bf16_type {
+        if bf16_matrices {
             device_extensions.push(VkShaderBfloat16Features::EXTENSION_NAME.as_ptr());
         }
         if element_fold {
@@ -207,13 +262,10 @@ impl VkPhysicalDevice {
         }
 
         let vk10_features = vk::PhysicalDeviceFeatures::default().shader_int16(true);
-        let mut vk11_features = vk::PhysicalDeviceVulkan11Features::default()
-            .storage_buffer16_bit_access(true)
-            .storage_push_constant16(true);
+        let mut vk11_features = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
         let mut vk12_features = vk::PhysicalDeviceVulkan12Features::default()
             .shader_int8(true)
             .storage_buffer8_bit_access(true)
-            .storage_push_constant8(true)
             .shader_float16(true)
             .shader_subgroup_extended_types(true)
             .buffer_device_address(true)
@@ -229,8 +281,7 @@ impl VkPhysicalDevice {
         let mut matrix_features = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
         let mut bfloat16_features = VkShaderBfloat16Features::default();
         bfloat16_features.shader_bfloat16_type = vk::TRUE;
-        bfloat16_features.shader_bfloat16_cooperative_matrix =
-            self.capabilities.contains(VkDeviceCapabilities::BF16_TENSOR_CORES).into();
+        bfloat16_features.shader_bfloat16_cooperative_matrix = vk::TRUE;
         let mut matrix2_features = VkCooperativeMatrix2Features::default();
         matrix2_features.cooperative_matrix_per_element_operations = vk::TRUE;
         let mut device_create_info = vk::DeviceCreateInfo::default()
@@ -243,7 +294,7 @@ impl VkPhysicalDevice {
         if matrices {
             device_create_info = device_create_info.push_next(&mut matrix_features);
         }
-        if bf16_type {
+        if bf16_matrices {
             device_create_info = device_create_info.push_next(&mut bfloat16_features);
         }
         if element_fold {
@@ -336,6 +387,5 @@ bitflags! {
         const INT8_TENSOR_CORES = Self::INT8_TENSOR_CORES_K32.bits() | Self::INT8_TENSOR_CORES_K16.bits();
         const INT8_ELEMENT_FOLD = 1 << 4;
         const UNSIGNED_DOT_PRODUCT = 1 << 5;
-        const BF16_TYPE = 1 << 6;
     }
 }

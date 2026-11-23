@@ -25,7 +25,6 @@ pub trait SlangTarget: Send + Sync + Clone + 'static {
     const TARGET_NAME: &'static str;
     const SOURCE_DIRECTORY: &'static str;
     const PRIVATE_GPU_TYPES: Option<&'static str> = None;
-    const SESSION_DEFINES: &'static [&'static [(&'static str, &'static str)]] = &[&[]];
 
     fn compiler_options(
         _global_session: &GlobalSession,
@@ -50,7 +49,6 @@ pub trait SlangTarget: Send + Sync + Clone + 'static {
     ) -> anyhow::Result<String>;
 
     fn emit(
-        compiler: &BlockingSlangCompiler<Self>,
         gpu_types: &SlangGpuTypes,
         module: &Module,
         kernels: &[SlangKernel],
@@ -115,7 +113,7 @@ struct Cached {
 }
 
 pub struct BlockingSlangCompiler<T: SlangTarget> {
-    sessions: Vec<Session>,
+    session: Session,
     global_session: GlobalSession,
     fields: SlangCompilerFields<T>,
 }
@@ -126,42 +124,32 @@ impl<T: SlangTarget> BlockingSlangCompiler<T> {
     pub fn new(fields: SlangCompilerFields<T>) -> anyhow::Result<Self> {
         let global_session = GlobalSession::new().context("cannot create global session")?;
 
-        let search_path_strings = [CString::new(fields.source_directory.to_string_lossy().as_bytes())
-            .context("cannot convert search path to CString")?];
-        let search_paths = search_path_strings.iter().map(|path| path.as_ptr()).collect::<Vec<_>>();
+        let compiler_options =
+            T::compiler_options(&global_session, CompilerOptions::default().optimization(fields.optimization_level));
 
-        let sessions = T::SESSION_DEFINES
-            .iter()
-            .map(|defines| {
-                let compiler_options = CompilerOptions::default().optimization(fields.optimization_level);
-                let compiler_options = defines
-                    .iter()
-                    .fold(T::compiler_options(&global_session, compiler_options), |compiler_options, (name, value)| {
-                        compiler_options.macro_define(name, value)
-                    });
+        let search_path = CString::new(fields.source_directory.to_string_lossy().as_bytes())
+            .context("cannot convert search path to CString")?;
+        let search_paths = [search_path.as_ptr()];
 
-                let targets = [T::create_target_desc(&global_session)];
+        let targets = [T::create_target_desc(&global_session)];
 
-                let session_desc =
-                    SessionDesc::default().options(&compiler_options).search_paths(&search_paths).targets(&targets);
+        let session_desc =
+            SessionDesc::default().options(&compiler_options).search_paths(&search_paths).targets(&targets);
 
-                global_session.create_session(&session_desc).context("cannot create session")
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let session = global_session.create_session(&session_desc).context("cannot create session")?;
 
         Ok(Self {
-            sessions,
+            session,
             global_session,
             fields,
         })
     }
 
-    pub fn link(
+    fn link(
         &self,
-        session: usize,
         path: &Path,
     ) -> anyhow::Result<ComponentType> {
-        let session = &self.sessions[session];
+        let session = &self.session;
         let (wrapper_module, wrapper_diagnostics) =
             session.load_module_with_diagnostics(path).context("cannot load wrapper module")?;
 
@@ -231,7 +219,7 @@ impl<T: SlangTarget> BlockingSlangCompiler<T> {
         }
 
         let (source_module, source_diagnostics) =
-            self.sessions[0].load_module_with_diagnostics(&source_path).context("cannot load source module")?;
+            self.session.load_module_with_diagnostics(&source_path).context("cannot load source module")?;
 
         if let Some(source_diagnostics) = source_diagnostics {
             for source_diagnostics_line in source_diagnostics.lines() {
@@ -269,9 +257,9 @@ impl<T: SlangTarget> BlockingSlangCompiler<T> {
 
             fs::write(&wrapper_file, wrapper_contents.as_bytes()).context("cannot write wrapper file")?;
 
-            let linked_component = self.link(0, &wrapper_file)?;
+            let linked_component = self.link(&wrapper_file)?;
 
-            T::emit(self, gpu_types, &source_module, &kernels, &descriptors, &linked_component, &output_base_path)
+            T::emit(gpu_types, &source_module, &kernels, &descriptors, &linked_component, &output_base_path)
                 .context("cannot emit kernels")?;
         }
 

@@ -98,10 +98,15 @@ func RadixTopKSmallPass(
   let shift = radix_top_k_shift(pass);
   let score_pass = pass < RADIX_TOP_K_SCORE_PASSES;
   let range = radix_top_k_partition(columns, partitions, partition);
-  for (uint column = range.x + tid; column < range.y; column += RADIX_TOP_K_THREADS) {
-    let key = radix_top_k_key(input, row * columns, column);
-    if (all((key & mask) == prefix)) {
-      InterlockedAdd(radix_top_k_histogram[((score_pass ? key.x : key.y) >> shift) & 0xffu], 1u);
+  // Every invocation runs the same number of iterations: some compilers lose shared-memory atomics from the last
+  // iteration of a loop that invocations leave at different times.
+  for (uint start = range.x; start < range.y; start += RADIX_TOP_K_THREADS) {
+    let column = start + tid;
+    if (column < range.y) {
+      let key = radix_top_k_key(input, row * columns, column);
+      if (all((key & mask) == prefix)) {
+        InterlockedAdd(radix_top_k_histogram[((score_pass ? key.x : key.y) >> shift) & 0xffu], 1u);
+      }
     }
   }
   GroupMemoryBarrierWithGroupSync();

@@ -54,12 +54,14 @@ public R.Value workgroup_reduce<R : IReduction, let THREADS : uint>(R.Value valu
     S.data[subgroup_id()] = partial;
   }
   GroupMemoryBarrierWithGroupSync();
+  // Counted from THREADS rather than read from NumSubgroups, which some drivers report as 1 for large workgroups.
+  let subgroups = (THREADS + WaveGetLaneCount() - 1) / WaveGetLaneCount();
   if (subgroup_id() == 0) {
     let lane = WavePrefixCountBits(true);
     let lanes = WaveActiveCountBits(true);
-    if (lane < WaveGetNumWaves()) {
+    if (lane < subgroups) {
       var total = S.data[lane];
-      for (uint entry = lane + lanes; entry < WaveGetNumWaves(); entry += lanes) {
+      for (uint entry = lane + lanes; entry < subgroups; entry += lanes) {
         total = R.combine(total, S.data[entry]);
       }
       total = R.subgroup(total);

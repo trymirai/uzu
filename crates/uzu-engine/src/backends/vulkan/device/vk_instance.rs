@@ -2,7 +2,7 @@ use std::ffi::{CStr, c_char, c_void};
 
 use ash::{ext, vk};
 
-use crate::backends::vulkan::{API_VERSION_1_4, VkContextError};
+use crate::backends::vulkan::VkContextError;
 
 const VK_LAYER_KHRONOS_VALIDATION: &CStr = c"VK_LAYER_KHRONOS_validation";
 
@@ -37,7 +37,7 @@ impl VkInstance {
         let extensions: Vec<*const c_char> =
             debug_labels.then(|| vk::EXT_DEBUG_UTILS_NAME.as_ptr()).into_iter().collect();
 
-        let app_info = vk::ApplicationInfo::default().api_version(API_VERSION_1_4);
+        let app_info = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         let mut messenger_info = debug_messenger_info();
         let mut instance_info = vk::InstanceCreateInfo::default()
             .application_info(&app_info)
