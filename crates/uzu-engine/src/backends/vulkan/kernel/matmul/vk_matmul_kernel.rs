@@ -74,6 +74,7 @@ impl MatmulKernel for VkMatmulKernel {
             return Err(VkKernelError::KernelVariant {
                 kernel: "Matmul",
                 data_types: Box::new(data_types),
+                values: Box::new([]),
             }
             .into());
         }

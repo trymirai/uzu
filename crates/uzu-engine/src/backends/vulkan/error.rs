@@ -123,10 +123,11 @@ pub enum VkPipelineError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum VkKernelError {
-    #[error("kernel {kernel} has no variant for {data_types:?}")]
+    #[error("kernel {kernel} has no variant for {data_types:?} {values:?}")]
     KernelVariant {
         kernel: &'static str,
         data_types: Box<[DataType]>,
+        values: Box<[u32]>,
     },
     #[error("kernel {kernel} requires {condition}")]
     KernelPrecondition {
