@@ -4,7 +4,8 @@ use crate::{
     backends::{
         common::{
             BufferRef,
-            kernel::matmul::{MatmulB, QuantParamsStrides},
+            gpu_types::trellis::TrellisCodebook,
+            kernel::matmul::{MatmulB, QuantParamsStrides, TrellisFormat},
         },
         cpu::{Cpu, buffer::CpuBufferExt, kernel::matmul::MatmulCpuError},
     },
@@ -18,6 +19,8 @@ pub(super) enum WeightData {
         leading_dimension: usize,
         transpose: bool,
     },
+    /// Row-major `[n][k]` weights decoded from a trellis matrix.
+    Trellis(Vec<f32>),
     Quantized {
         weights: SendPtr<u8>,
         scales: SendPtr<u8>,
@@ -58,10 +61,29 @@ impl WeightData {
                 })
             },
             MatmulB::Trellis {
-                ..
-            } => Err(MatmulCpuError::UnsupportedLayout {
-                path: "CpuMatmul",
-            }),
+                codes,
+                row_scales,
+                codebook,
+                format,
+            } => {
+                if !b_transpose || b_leading_dimension.is_some() {
+                    return Err(MatmulCpuError::UnsupportedLayout {
+                        path: "CpuMatmul",
+                    });
+                }
+                // Gathered matmuls index weight rows past `n`, so take every row the codes buffer holds.
+                let row_bytes = format.code_row_bytes(k as u32) as usize;
+                let rows = codes.size() / row_bytes;
+                let code_bytes = rows * row_bytes;
+                // SAFETY: the slices cover the whole codes and row_scales buffers, which stay alive while encoding.
+                let (codes, row_scales) = unsafe {
+                    (
+                        std::slice::from_raw_parts(buffer_ptr(codes).as_ptr(), code_bytes),
+                        std::slice::from_raw_parts(buffer_ptr(row_scales).as_ptr().cast::<f32>(), rows),
+                    )
+                };
+                Ok(WeightData::Trellis(decode_trellis(format, codes, row_scales, codebook, k)))
+            },
             MatmulB::Quantized(quantized) => Ok(WeightData::Quantized {
                 weights: buffer_ptr(quantized.codes),
                 scales: buffer_ptr(quantized.scales),
@@ -74,6 +96,56 @@ impl WeightData {
             }),
         }
     }
+}
+
+// Tape 2: each block's bits reversed, LSB first; state i is the LE 16-bit field at bit B - 16 - i*T.
+fn decode_state(
+    format: TrellisFormat,
+    row: &[u8],
+    columns: usize,
+    column: usize,
+) -> u16 {
+    let (width, transition_bits) = (format.vector_width as usize, format.transition_bits as usize);
+    let block_columns = format.restart_columns.map_or(columns, |restart| restart as usize);
+    let block_bits = 16 + (block_columns / width - 1) * transition_bits;
+    let start_bit = (column / block_columns + 1) * block_bits - 16 - column % block_columns / width * transition_bits;
+    (start_bit..start_bit + 16).rev().fold(0u32, |state, bit| (state << 1) | u32::from(row[bit / 8] >> (bit % 8) & 1))
+        as u16
+}
+
+fn decode_level(
+    format: TrellisFormat,
+    row: &[u8],
+    columns: usize,
+    column: usize,
+) -> i32 {
+    let state = u32::from(decode_state(format, row, columns, column));
+    let hash = state.wrapping_mul(0xCFCC_B83F).wrapping_add(0x584B_4AA3);
+    let hash = (hash ^ hash >> 16).wrapping_mul(0x85EB_CA6B);
+    let hash_byte = ((hash ^ hash >> 16) >> (8 * (column % format.vector_width as usize))) & 0xFF;
+    let field_sum: u32 = (0..4).map(|field| (hash_byte >> (2 * field)) & 3).sum();
+    (8 * field_sum + ((3 * (hash_byte & 15)) & 15)) as i32 - 54
+}
+
+/// Decodes `n` code rows of `k` columns into `W[n][k] = row_scale * (codebook.scale * level + codebook.offsets[k % 4])`.
+fn decode_trellis(
+    format: TrellisFormat,
+    codes: &[u8],
+    row_scales: &[f32],
+    codebook: TrellisCodebook,
+    k: usize,
+) -> Vec<f32> {
+    let row_bytes = format.code_row_bytes(k as u32) as usize;
+    codes
+        .chunks_exact(row_bytes)
+        .zip(row_scales)
+        .flat_map(move |(row, &row_scale)| {
+            (0..k).map(move |column| {
+                let level = decode_level(format, row, k, column) as f32;
+                row_scale * (codebook.scale * level + codebook.offsets[column % 4])
+            })
+        })
+        .collect()
 }
 
 #[inline]
