@@ -11,7 +11,6 @@ const DEFAULT_NUM_SIMDGROUPS: u32 = 8;
 pub struct VkGemvTile {
     pub input_aligned: bool,
     pub full_tile: bool,
-    pub lane_layout: bool,
     pub num_simdgroups: u32,
     pub results_per_simdgroup: u32,
     pub input_row_tile: u32,
@@ -27,7 +26,6 @@ impl VkGemvTile {
         Self {
             input_aligned: false,
             full_tile: false,
-            lane_layout: true,
             num_simdgroups,
             results_per_simdgroup,
             input_row_tile: 1,
@@ -72,10 +70,7 @@ impl VkGemvTile {
             && (bits != 4 || k.is_multiple_of(2))
             && (!gathered || (m <= 8 && n >= DEFAULT_RESULTS_PER_SIMDGROUP));
         let mut tile = if !lanes {
-            Self {
-                lane_layout: false,
-                ..Self::new(8, 1, 1)
-            }
+            Self::new(8, 1, 1)
         } else if bf16_io
             && m == 1
             && b_layout == GemmBLayout::Tiled
@@ -86,14 +81,14 @@ impl VkGemvTile {
         } else {
             let mut tile = Self::new(DEFAULT_NUM_SIMDGROUPS, DEFAULT_RESULTS_PER_SIMDGROUP, group / lane_run);
             if bf16_io && !gathered && (2..=GEMV_INPUT_ROW_TILE).contains(&m) {
-                tile.input_row_tile = m;
-                tile.results_per_simdgroup = (16 / m.next_power_of_two()).min(4);
+                // The kernel compiles power-of-two input tiles only; a partial tile masks the extra rows.
+                tile.input_row_tile = m.next_power_of_two();
+                tile.results_per_simdgroup = (16 / tile.input_row_tile).min(4);
             }
             tile
         };
-        tile.input_aligned = tile.lane_layout && k.is_multiple_of(group);
-        tile.full_tile =
-            tile.lane_layout && n.is_multiple_of(tile.output_row_tile()) && m.is_multiple_of(tile.input_row_tile);
+        tile.input_aligned = lanes && k.is_multiple_of(group);
+        tile.full_tile = lanes && n.is_multiple_of(tile.output_row_tile()) && m.is_multiple_of(tile.input_row_tile);
         tile
     }
 }
