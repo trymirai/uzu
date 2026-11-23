@@ -14,12 +14,12 @@ pub use command_buffer::{
     VkCommandBufferPending, VkCommandPool, VkCommandQueue, VkDebugGroupSpan, failed_segment,
 };
 pub use device::{
-    VkCooperativeMatrix2Features, VkDevice, VkDeviceCapabilities, VkDeviceLimits, VkInstance, VkPhysicalDevice,
-    VkShaderBfloat16Features,
+    API_VERSION, VkCooperativeMatrix2Features, VkDevice, VkDeviceCapabilities, VkDeviceLimits, VkInstance,
+    VkPhysicalDevice, VkShaderBfloat16Features,
 };
 pub use error::{
     Error, VkBufferError, VkCommandBufferError, VkContextError, VkDeviceRejection, VkDeviceRejectionReason,
-    VkKernelError, VkPipelineError,
+    VkKernelError, VkMissingCapability, VkPipelineError,
 };
 pub use kernel::*;
 pub use vk_compute_pipeline::{VkComputePipeline, VkComputePipelineKey, VkPipelines};

@@ -1,6 +1,9 @@
 use ash::vk;
 
-use crate::{backends::common::kernel::matmul::MatmulOutputError, data_type::DataType};
+use crate::{
+    backends::{common::kernel::matmul::MatmulOutputError, vulkan::API_VERSION},
+    data_type::DataType,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -56,9 +59,6 @@ pub enum VkContextError {
     #[error("cannot enumerate Vulkan devices: {0}")]
     DeviceEnumeration(#[source] vk::Result),
 
-    #[error("cannot query device capabilities: {0}")]
-    CapabilityQuery(#[source] vk::Result),
-
     #[error("cannot enumerate Vulkan layers or instance extensions: {0}")]
     InstanceEnumeration(#[source] vk::Result),
 
@@ -84,15 +84,33 @@ pub struct VkDeviceRejection {
 
 #[derive(Debug, thiserror::Error)]
 pub enum VkDeviceRejectionReason {
-    #[error("supports Vulkan {major}.{minor}, and the backend needs 1.3")]
+    #[error(
+        "supports Vulkan {major}.{minor}, and the backend needs {}.{}",
+        vk::api_version_major(API_VERSION),
+        vk::api_version_minor(API_VERSION)
+    )]
     ApiVersion {
         major: u32,
         minor: u32,
     },
     #[error("has no compute queue")]
     NoComputeQueue,
-    #[error("lacks {}", .0.join(", "))]
-    Unsupported(Box<[String]>),
+    #[error("lacks {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))]
+    Missing(Box<[VkMissingCapability]>),
+    #[error("cannot be queried: {0}")]
+    Query(#[source] vk::Result),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum VkMissingCapability {
+    #[error("{0}")]
+    Feature(&'static str),
+    #[error("{name} {required} (has {actual})")]
+    Limit {
+        name: &'static str,
+        required: u32,
+        actual: u32,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]

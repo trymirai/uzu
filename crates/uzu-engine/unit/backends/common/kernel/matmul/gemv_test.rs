@@ -219,7 +219,8 @@ fn assert_gather<T: DataTypeRepr + Float + Debug + Display>(
     vocab: usize,
     ids_per_row: usize,
     first_row: usize,
-    (rel_tol, abs_tol): (f64, f64),
+    rel_tol: f64,
+    abs_tol: f64,
     name: &str,
 ) {
     let mut expected = vec![T::from(UNWRITTEN).unwrap(); m * ids_per_row];
@@ -249,8 +250,8 @@ fn fp_gather_case<T: DataTypeRepr + Float + Debug + Display>(
     input.gather_first_row = first_row as u32;
     for_each_backend!(|B| {
         let gather = get_output::<T, B>(&input);
-        let tolerance = (0.0, f64::from(eps));
-        assert_gather(&dense, &gather, &ids, m, vocab, ids_per_row, first_row, tolerance, std::any::type_name::<B>());
+        let name = std::any::type_name::<B>();
+        assert_gather(&dense, &gather, &ids, m, vocab, ids_per_row, first_row, 0.0, f64::from(eps), name);
         if soft_cap.is_none() && first_row == 0 {
             let bytes = bytemuck::cast_slice(input.b.as_ref());
             let header = serde_json::to_vec(&serde_json::json!({
@@ -302,7 +303,7 @@ fn fp_gather_case<T: DataTypeRepr + Float + Debug + Display>(
                 } else {
                     (0..m).flat_map(|_| 0..count as u32).collect()
                 };
-                assert_gather(&dense, &actual, &selected, m, vocab, count, 0, (0.0, f64::from(eps)), "stacked readout");
+                assert_gather(&dense, &actual, &selected, m, vocab, count, 0, 0.0, f64::from(eps), "stacked readout");
                 assert_eq!(buffer_to_vec::<B, T>(&context, &source).as_slice(), input.a.as_ref());
             }
         }
@@ -317,7 +318,7 @@ fn quant_gather_case(
     let ids: Vec<u32> = (0..m * ids_per_row).map(|i| ((i * 37 + 11) % vocab) as u32).collect();
     let dense = run_quant_cpu(&input);
     // The dense quantized matmul tests' tolerance: devices that quantize activations to int8 deviate from the CPU.
-    let tolerance = quant_tolerance(ActivationFormat::Bf16, &dense);
+    let (rel_tol, abs_tol) = quant_tolerance(ActivationFormat::Bf16, &dense);
     for_each_backend!(|B| {
         let context = block_on(<B as Backend>::Context::new()).expect("context");
         let buffers = QuantBuffers::<B, bf16>::allocate(&context, &input);
@@ -336,7 +337,8 @@ fn quant_gather_case(
             k,
             None,
         );
-        assert_gather(&dense, &gather, &ids, m, vocab, ids_per_row, first_row, tolerance, std::any::type_name::<B>());
+        let name = std::any::type_name::<B>();
+        assert_gather(&dense, &gather, &ids, m, vocab, ids_per_row, first_row, rel_tol, abs_tol, name);
     });
 }
 
