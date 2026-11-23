@@ -300,13 +300,16 @@ func GemvInt8<B: IStorageFloat, D: IStorageFloat>(
   }
   if (!split) {
     var value = 0.0;
+    // Bounded by the maxima for the same reason as Reduce.run.
     [unroll]
-    for (uint I = 0; I < INPUT_ROWS; I++) {
+    for (uint I = 0; I < GEMV_MAX_INPUT_ROWS; I++) {
       [unroll]
-      for (uint R = 0; R < ROWS; R++) {
-        let total = segment_reduce<Sum<float>, GEMV_THREADS>(sums[R][I], SIMD_SIZE);
-        if (part == I * ROWS + R) {
-          value = total;
+      for (uint R = 0; R < 4; R++) {
+        if (I < INPUT_ROWS && R < ROWS) {
+          let total = segment_reduce<Sum<float>, GEMV_THREADS>(sums[R][I], SIMD_SIZE);
+          if (part == I * ROWS + R) {
+            value = total;
+          }
         }
       }
     }
