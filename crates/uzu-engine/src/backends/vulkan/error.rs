@@ -59,9 +59,6 @@ pub enum VkContextError {
     #[error("cannot enumerate Vulkan devices: {0}")]
     DeviceEnumeration(#[source] vk::Result),
 
-    #[error("cannot query device capabilities: {0}")]
-    CapabilityQuery(#[source] vk::Result),
-
     #[error("cannot enumerate Vulkan layers or instance extensions: {0}")]
     InstanceEnumeration(#[source] vk::Result),
 
@@ -98,8 +95,22 @@ pub enum VkDeviceRejectionReason {
     },
     #[error("has no compute queue")]
     NoComputeQueue,
-    #[error("lacks {}", .0.join(", "))]
-    Unsupported(Box<[String]>),
+    #[error("lacks {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))]
+    Missing(Box<[VkMissingCapability]>),
+    #[error("cannot be queried: {0}")]
+    Query(#[source] vk::Result),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum VkMissingCapability {
+    #[error("{0}")]
+    Feature(&'static str),
+    #[error("{name} {required} (has {actual})")]
+    Limit {
+        name: &'static str,
+        required: u32,
+        actual: u32,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]

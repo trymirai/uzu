@@ -149,9 +149,8 @@ impl<T: SlangTarget> BlockingSlangCompiler<T> {
         &self,
         path: &Path,
     ) -> anyhow::Result<ComponentType> {
-        let session = &self.session;
         let (wrapper_module, wrapper_diagnostics) =
-            session.load_module_with_diagnostics(path).context("cannot load wrapper module")?;
+            self.session.load_module_with_diagnostics(path).context("cannot load wrapper module")?;
 
         for wrapper_diagnostics_line in wrapper_diagnostics.iter().flat_map(|diagnostics| diagnostics.lines()) {
             println!("cargo::warning={wrapper_diagnostics_line}");
@@ -159,7 +158,8 @@ impl<T: SlangTarget> BlockingSlangCompiler<T> {
 
         let entry_points = wrapper_module.entry_points().map(ComponentType::from).collect::<Vec<_>>();
 
-        let composite_component = session
+        let composite_component = self
+            .session
             .create_composite_component_type(&once(wrapper_module.into()).chain(entry_points).collect::<Vec<_>>())
             .context("cannot create composite component")?;
 
