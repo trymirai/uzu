@@ -6,8 +6,7 @@ use crate::{
         },
         vulkan::{
             AttentionGemmVulkanKernel, AttentionTwoPass1VulkanKernel, AttentionTwoPass2VulkanKernel, Error, VkBuffer,
-            VkCommandBufferEncoding, VkContext, Vulkan,
-            gpu_types::attention_gemm::{ATTENTION_GEMM_BLOCK_KEYS, ATTENTION_GEMM_SHARED_BYTES},
+            VkCommandBufferEncoding, VkContext, Vulkan, gpu_types::attention_gemm::ATTENTION_GEMM_BLOCK_KEYS,
         },
     },
     data_type::DataType,
@@ -50,8 +49,7 @@ impl AttentionKernel for VkAttentionKernel {
                 [new(false)?, new(true)?]
             }};
         }
-        let has_gemm = [64, 128, 256].contains(&config.head_dim)
-            && context.device().physical_device.limits.max_shared_memory_size >= ATTENTION_GEMM_SHARED_BYTES;
+        let has_gemm = [64, 128, 256].contains(&config.head_dim);
         Ok(Self {
             config,
             gemm: if has_gemm {

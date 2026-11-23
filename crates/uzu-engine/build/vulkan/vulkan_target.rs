@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     iter::once,
     path::{Path, PathBuf},
@@ -18,8 +18,8 @@ use walkdir::WalkDir;
 use crate::{
     common::{codegen::write_tokens, identifiers::KernelName, kernel::Kernel, mangling::static_mangle},
     slang::{
-        BlockingSlangCompiler, SlangArgumentType, SlangCompilerFields, SlangGpuTypes, SlangKernel, SlangParameterType,
-        SlangTarget, kernel_wrappers, specialization_name,
+        SlangArgumentType, SlangCompilerFields, SlangGpuTypes, SlangKernel, SlangParameterType, SlangTarget,
+        kernel_wrappers, specialization_name,
     },
     vulkan::{SlangEntryPointAbi, SlangEntryPointVariant, bindgen},
 };
@@ -57,7 +57,6 @@ impl SlangTarget for VulkanTarget {
     const TARGET_NAME: &'static str = "vulkan";
     const SOURCE_DIRECTORY: &'static str = "src/backends/vulkan/kernel";
     const PRIVATE_GPU_TYPES: Option<&'static str> = Some("vulkan");
-    const SESSION_DEFINES: &'static [&'static [(&'static str, &'static str)]] = &[&[], &[("NATIVE_BF16", "1")]];
 
     fn compiler_options(
         global_session: &GlobalSession,
@@ -137,7 +136,6 @@ impl SlangTarget for VulkanTarget {
     }
 
     fn emit(
-        compiler: &BlockingSlangCompiler<Self>,
         gpu_types: &SlangGpuTypes,
         _module: &Module,
         kernels: &[SlangKernel],
@@ -158,7 +156,6 @@ impl SlangTarget for VulkanTarget {
                 }
             }
         }
-        let native = compiler.link(1, &output_base.with_extension("slang"))?;
         for (kernel, descriptor) in kernels.iter().zip(descriptors) {
             let required = kernel
                 .preconditions
@@ -177,35 +174,15 @@ impl SlangTarget for VulkanTarget {
                     let types = variant.iter().map(|(_, ty)| ty.to_string()).collect::<Vec<_>>();
                     let name = static_mangle(&kernel.name, &types);
                     let (abi, spirv) = entry_point(linked, &name, &declared)?;
-                    let spirv = spirv()?;
-                    check_capabilities(&name, &required, spirv.as_slice(), false)?;
+                    let spirv = declared_before_use(spirv()?.as_slice())
+                        .with_context(|| format!("{name}: cannot order SPIR-V declarations"))?;
+                    check_capabilities(&name, &required, &spirv)?;
                     let object_file = output_base.with_file_name(&name).with_extension("spv");
-                    fs::write(&object_file, spirv.as_slice())?;
-                    let (native_abi, native_spirv) = entry_point(&native, &name, &declared)?;
-                    let stores_bf16 = types.iter().any(|ty| ty == "bf16")
-                        || native_abi
-                            .fields
-                            .iter()
-                            .any(|field| field.layout.as_ref().is_some_and(|layout| layout.name == "bf16"));
-                    let native_file = object_file.with_extension("bf16.spv");
-                    let native = match stores_bf16.then(native_spirv).transpose()? {
-                        Some(native) if native.as_slice() != spirv.as_slice() => {
-                            check_capabilities(&name, &required, native.as_slice(), true)?;
-                            fs::write(&native_file, native.as_slice())?;
-                            Some((native_abi, artifact_path(&native_file)?))
-                        },
-                        _ => {
-                            if native_file.exists() {
-                                fs::remove_file(&native_file)?;
-                            }
-                            None
-                        },
-                    };
+                    fs::write(&object_file, spirv.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>())?;
                     Ok(SlangEntryPointVariant {
                         types,
                         abi,
                         spirv: artifact_path(&object_file)?,
-                        native_bf16: native,
                     })
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
@@ -235,31 +212,123 @@ impl SlangTarget for VulkanTarget {
     }
 }
 
+fn instructions(words: &[u32]) -> anyhow::Result<Vec<&[u32]>> {
+    let mut instructions = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        anyhow::ensure!(count > 0 && at + count <= words.len(), "malformed SPIR-V");
+        instructions.push(&words[at..at + count]);
+        at += count;
+    }
+    Ok(instructions)
+}
+
+fn opcode(instruction: &[u32]) -> Option<Op> {
+    Op::from_u32(instruction[0] & 0xffff)
+}
+
+// The result id and the ids a type, constant or global variable declaration refers to.
+fn declaration(instruction: &[u32]) -> Option<(u32, Vec<u32>)> {
+    Some(match opcode(instruction)? {
+        Op::TypeVoid | Op::TypeBool | Op::TypeInt | Op::TypeFloat => (instruction[1], Vec::new()),
+        Op::TypeVector | Op::TypeMatrix | Op::TypeRuntimeArray => (instruction[1], vec![instruction[2]]),
+        Op::TypeArray | Op::TypeStruct | Op::TypeFunction | Op::TypeCooperativeMatrixKHR => {
+            (instruction[1], instruction[2..].to_vec())
+        },
+        Op::TypePointer => (instruction[1], vec![instruction[3]]),
+        Op::Undef
+        | Op::ConstantTrue
+        | Op::ConstantFalse
+        | Op::Constant
+        | Op::ConstantNull
+        | Op::SpecConstantTrue
+        | Op::SpecConstantFalse
+        | Op::SpecConstant => (instruction[2], vec![instruction[1]]),
+        Op::ConstantComposite | Op::SpecConstantComposite => {
+            (instruction[2], [&instruction[1..2], &instruction[3..]].concat())
+        },
+        Op::SpecConstantOp | Op::Variable => (instruction[2], [&instruction[1..2], &instruction[4..]].concat()),
+        _ => return None,
+    })
+}
+
+// Declares every type before its users, so no pointer needs OpTypeForwardPointer: Slang forward-declares every pointer
+// to a struct, and some drivers' compilers crash on a struct whose member pointer is still only forward-declared.
+fn declared_before_use(spirv: &[u8]) -> anyhow::Result<Vec<u32>> {
+    let words = spirv.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect::<Vec<_>>();
+    let instructions = instructions(&words)?;
+    let forward = |instruction: &[u32]| opcode(instruction) == Some(Op::TypeForwardPointer);
+    let start = instructions
+        .iter()
+        .position(|instruction| forward(instruction) || declaration(instruction).is_some())
+        .context("SPIR-V declares no types")?;
+    let end = instructions
+        .iter()
+        .position(|instruction| opcode(instruction) == Some(Op::Function))
+        .context("SPIR-V has no function")?;
+    let mut declarations = Vec::new();
+    for &instruction in instructions[start..end].iter().filter(|instruction| !forward(instruction)) {
+        let (result, references) = declaration(instruction)
+            .with_context(|| format!("unexpected {:?} among SPIR-V declarations", opcode(instruction)))?;
+        declarations.push((instruction, result, references));
+    }
+    let positions = declarations
+        .iter()
+        .enumerate()
+        .map(|(position, (_, result, _))| (*result, position))
+        .collect::<HashMap<_, _>>();
+    let mut emitted = vec![None; declarations.len()];
+    let mut ordered = words[..5].to_vec();
+    instructions[..start].iter().for_each(|instruction| ordered.extend_from_slice(instruction));
+    for position in 0..declarations.len() {
+        emit_declaration(position, &declarations, &positions, &mut emitted, &mut ordered)?;
+    }
+    instructions[end..].iter().for_each(|instruction| ordered.extend_from_slice(instruction));
+    Ok(ordered)
+}
+
+// `emitted` is None before a declaration is visited, Some(false) while its dependencies are, Some(true) after.
+fn emit_declaration(
+    position: usize,
+    declarations: &[(&[u32], u32, Vec<u32>)],
+    positions: &HashMap<u32, usize>,
+    emitted: &mut [Option<bool>],
+    ordered: &mut Vec<u32>,
+) -> anyhow::Result<()> {
+    match emitted[position] {
+        Some(true) => return Ok(()),
+        Some(false) => anyhow::bail!("SPIR-V type {} is recursive", declarations[position].1),
+        None => emitted[position] = Some(false),
+    }
+    for reference in &declarations[position].2 {
+        if let Some(&dependency) = positions.get(reference) {
+            emit_declaration(dependency, declarations, positions, emitted, ordered)?;
+        }
+    }
+    emitted[position] = Some(true);
+    ordered.extend_from_slice(declarations[position].0);
+    Ok(())
+}
+
 fn check_capabilities(
     entry_point: &str,
     required: &HashSet<String>,
-    spirv: &[u8],
-    native_bf16: bool,
+    spirv: &[u32],
 ) -> anyhow::Result<()> {
-    let words = spirv.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect::<Vec<_>>();
-    let mut at = 5;
-    while at < words.len() {
-        let (count, opcode) = ((words[at] >> 16) as usize, words[at] & 0xffff);
-        anyhow::ensure!(count > 0 && at + count <= words.len(), "{entry_point}: malformed SPIR-V");
-        if Op::from_u32(opcode) == Some(Op::Capability) {
-            let Some(capability) = Capability::from_u32(words[at + 1]) else {
-                anyhow::bail!("{entry_point}: unknown SPIR-V capability {}", words[at + 1]);
+    for instruction in instructions(spirv)? {
+        if opcode(instruction) == Some(Op::Capability) {
+            let Some(capability) = Capability::from_u32(instruction[1]) else {
+                anyhow::bail!("{entry_point}: unknown SPIR-V capability {}", instruction[1]);
             };
             let gated = GATED_CAPABILITIES.iter().find(|(value, _)| *value == capability);
             let allowed = DEVICE_CAPABILITIES.contains(&capability)
-                || (native_bf16 && capability == Capability::BFloat16TypeKHR)
                 || gated.is_some_and(|(_, gates)| gates.iter().any(|gate| required.contains(*gate)));
             anyhow::ensure!(
                 allowed,
                 "{entry_point}: SPIR-V capability {capability:?} is neither enabled on every device nor gated by a precondition"
             );
         }
-        at += count;
     }
     Ok(())
 }

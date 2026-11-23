@@ -6,7 +6,7 @@ __include definitions.bf16;
 __include definitions.subgroup;
 
 public U load_aligned<U, let ALIGNMENT : int, T, Access access>(Ptr<T, access> pointer, uint element) {
-  return loadAligned<ALIGNMENT>(Ptr<U>(pointer + element));
+  return loadAligned<ALIGNMENT>(Ptr<U>(pointer) + element * __naturalStrideOf<T>() / __naturalStrideOf<U>());
 }
 
 public float4 load_float4<T : IStorageFloat, Access access>(Ptr<T, access> pointer, uint element) {
@@ -17,7 +17,7 @@ public float4 load_float4<T : IStorageFloat, Access access>(Ptr<T, access> point
 }
 
 public void store_aligned<let ALIGNMENT : int, U, T>(Ptr<T, Access.ReadWrite> pointer, uint element, U value) {
-  storeAligned<ALIGNMENT>(Ptr<U>(pointer + element), value);
+  storeAligned<ALIGNMENT>(Ptr<U>(pointer) + element * __naturalStrideOf<T>() / __naturalStrideOf<U>(), value);
 }
 
 public static const float NEGATIVE_INFINITY = asfloat(0xff800000u);

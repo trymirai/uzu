@@ -14,8 +14,16 @@ using namespace linalg;
 [[SpecializationConstant]] public const uint Gemm_specialize_shared_a_elements = 1;
 [[SpecializationConstant]] public const uint Gemm_specialize_shared_b_elements = 1;
 
-public struct GemmStorage<T, let ROLE : int> : IThreadgroupStorage<T> {
-  static groupshared T data[ROLE == 0 ? Gemm_specialize_shared_a_elements : Gemm_specialize_shared_b_elements];
+// One struct per operand rather than one sized by `ROLE == 0 ? a : b`: some drivers mis-evaluate a specialization
+// constant select used as an array length.
+public struct GemmStorageA<T> : IThreadgroupStorage<T> {
+  static groupshared T data[Gemm_specialize_shared_a_elements];
+  public static T read(uint index) { return data[index]; }
+  public static void write(uint index, T value) { data[index] = value; }
+}
+
+public struct GemmStorageB<T> : IThreadgroupStorage<T> {
+  static groupshared T data[Gemm_specialize_shared_b_elements];
   public static T read(uint index) { return data[index]; }
   public static void write(uint index, T value) { data[index] = value; }
 }
@@ -74,7 +82,7 @@ public func Gemm<A: IStorageFloat, B: IStorageFloat, D: IStorageFloat>(
   let position = uint2(column_tile, row_tile);
   if (b_prologue == GemmBPrologueKind.FullPrecision) {
     FullPrecisionRight<B> right = { { Ptr<B, Access.Read>(b), k } };
-    gemm_simdgroup<A, B, D, FullPrecisionRight<B>, GemmStorage<A, 0>, GemmStorage<B, 1>>(
+    gemm_simdgroup<A, B, D, FullPrecisionRight<B>, GemmStorageA<A>, GemmStorageB<B>>(
       tiling, left, right, d, bias, params, position, thread_context
     );
   } else {
@@ -83,7 +91,7 @@ public func Gemm<A: IStorageFloat, B: IStorageFloat, D: IStorageFloat>(
         zero_point_output_stride, zero_point_group_stride, quantization_mode, signed_codes, b_prologue, k,
         GemmBLayout.RowMajor)
     };
-    gemm_simdgroup<A, B, D, QuantizedRight<B>, GemmStorage<A, 0>, GemmStorage<B, 1>>(
+    gemm_simdgroup<A, B, D, QuantizedRight<B>, GemmStorageA<A>, GemmStorageB<B>>(
       tiling, left, right, d, bias, params, position, thread_context
     );
   }

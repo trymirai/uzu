@@ -101,7 +101,9 @@ fn transform_matches_cpu(
                 assert_eq!(column_group_sums, sums_from_codes, "column group sums, token {token}, {message}");
                 let expected_scale = expected_scales[token];
                 let relative_error = (scales[token] - expected_scale).abs() / expected_scale.abs().max(1e-6);
-                assert!(relative_error < 1e-3, "scale, token {token}, {message}");
+                // One bf16 step of the row's largest value: devices may round `fma` as a separate multiply and add,
+                // which can move a transformed value across a bf16 rounding boundary.
+                assert!(relative_error <= 1.0 / 128.0, "scale, token {token}, {message}");
             }
         });
     }
