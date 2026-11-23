@@ -221,6 +221,8 @@ pub fn bindgen(
                 if __dsl_grid.contains(&0) {
                     return;
                 }
+                let command_buffer =
+                    &mut *crate::backends::common::CommandBufferEncoding::debug_group(command_buffer, #kernel_name);
                 let mut __dsl_block = [0u8; #block_size];
                 #(#packing)*
                 let __dsl_reads: [Option<(&std::sync::Arc<VkBuffer>, std::ops::Range<u64>)>; #read_count] = [#(#reads),*];

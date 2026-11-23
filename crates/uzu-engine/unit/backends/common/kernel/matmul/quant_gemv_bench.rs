@@ -62,10 +62,11 @@ fn bench_backend<B: Backend>(c: &mut Criterion) {
     bench_gemv_typed::<B, bf16>(c, &context, "Sym_BF16_gs64_8b", 64, 8, QuantizationMethod::ScaleSymmetric);
 }
 
-// Not Vulkan: the benchmark loop reads GPU execution time, which the Vulkan backend does not report.
 #[uzu_bench]
 fn bench_gemv(c: &mut Criterion) {
     #[cfg(backend = "metal")]
     bench_backend::<crate::backends::metal::Metal>(c);
+    #[cfg(backend = "vulkan")]
+    bench_backend::<crate::backends::vulkan::Vulkan>(c);
     bench_backend::<crate::backends::cpu::Cpu>(c);
 }
