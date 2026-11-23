@@ -21,11 +21,17 @@ float4 gemv_load4<T : IStorageFloat>(Ptr<T, Access.Read> source, uint offset, bo
 }
 
 public struct FullPrecisionBSource {
-  public static void accumulate<A : IStorageFloat, B : IStorageFloat, D : IStorageFloat>(
-    inout float result[GEMV_MAX_INPUT_ROWS][GEMV_MAX_ROWS_PER_LANE],
+  // One activation row: the kernel plans full-precision weights with an input tile of 1.
+  public static void accumulate<
+    A : IStorageFloat,
+    B : IStorageFloat,
+    D : IStorageFloat,
+    let INPUT_ROWS : uint,
+    let ROWS_PER_LANE : uint
+  >(
+    inout float result[INPUT_ROWS][ROWS_PER_LANE],
     GemvOperands<A, B, D> ops,
     GemmParams params,
-    GemvTile Tile,
     OutputTile tile,
     bool INPUT_ALIGNED,
     bool FULL_TILE
@@ -38,10 +44,10 @@ public struct FullPrecisionBSource {
     let vector = params.K % VALUES_PER_THREAD == 0;
     let weights = Ptr<B, Access.Read>(ops.b);
     var input = input_row * params.K + thread_k;
-    uint weight_rows[GEMV_MAX_ROWS_PER_LANE];
+    uint weight_rows[ROWS_PER_LANE];
 
     [unroll]
-    for (uint output_index = 0; output_index < Tile.ROWS_PER_LANE; output_index++) {
+    for (uint output_index = 0; output_index < ROWS_PER_LANE; output_index++) {
       let global_row = tile.row0 + output_index;
       let lookup_row = FULL_TILE ? global_row : min(global_row, params.N - 1);
       let weight_row = params.gathered ? params.gathered_row(ops.gather_indices[input_row * params.N + lookup_row]) : lookup_row;
@@ -52,7 +58,7 @@ public struct FullPrecisionBSource {
     for (; k + BLOCK_SIZE <= params.K; k += BLOCK_SIZE) {
       let input_values = gemv_load4(ops.a, input, vector);
       [unroll]
-      for (uint output_index = 0; output_index < Tile.ROWS_PER_LANE; output_index++) {
+      for (uint output_index = 0; output_index < ROWS_PER_LANE; output_index++) {
         let global_row = tile.row0 + output_index;
         if (FULL_TILE || global_row < params.N) {
           let weight_values = gemv_load4(weights, weight_rows[output_index], vector);
@@ -69,7 +75,7 @@ public struct FullPrecisionBSource {
         : 0;
       if (remaining > 0) {
         [unroll]
-        for (uint output_index = 0; output_index < Tile.ROWS_PER_LANE; output_index++) {
+        for (uint output_index = 0; output_index < ROWS_PER_LANE; output_index++) {
           let global_row = tile.row0 + output_index;
           if (OutputTile.row_in_range(FULL_TILE, global_row, params.N)) {
             for (int index = 0; index < remaining; index++) {

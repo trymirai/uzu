@@ -286,6 +286,8 @@ impl MatmulKernel for VkMatmulKernel {
                         input_type,
                         weights_type,
                         output_type,
+                        tile.input_row_tile,
+                        tile.results_per_simdgroup,
                         key.has_scale,
                         key.has_bias,
                         key.has_soft_cap,
@@ -294,13 +296,10 @@ impl MatmulKernel for VkMatmulKernel {
                         key.quantization_mode,
                         key.signed_codes,
                         key.group_size,
-                        tile.output_row_tile(),
                         tile.num_simdgroups,
-                        tile.input_row_tile,
                         tile.group_lanes,
                         tile.input_aligned,
                         tile.full_tile,
-                        tile.lane_layout,
                         key.b_layout,
                     )
                 })?;

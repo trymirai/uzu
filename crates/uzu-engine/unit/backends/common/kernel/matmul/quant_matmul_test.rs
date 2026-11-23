@@ -25,7 +25,7 @@ const SCHEMES: [(u32, QuantizationMethod); 3] = [
 #[rstest]
 #[test_attr(uzu_test)]
 fn quant_matmul_bf16(
-    #[values(1, 8, 16, 40, 64, 128)] m: u32,
+    #[values(1, 2, 3, 4, 5, 8, 16, 40, 64, 128)] m: u32,
     #[values((256, 64), (256, 72), (1024, 200))] k_n: (u32, u32),
 ) {
     let (k, n) = k_n;
