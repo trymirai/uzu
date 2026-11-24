@@ -18,8 +18,8 @@ use walkdir::WalkDir;
 use crate::{
     common::{codegen::write_tokens, identifiers::KernelName, kernel::Kernel, mangling::static_mangle},
     slang::{
-        SlangArgumentType, SlangCompilerFields, SlangGpuTypes, SlangKernel, SlangParameterType, SlangTarget,
-        kernel_wrappers, specialization_name,
+        BlockingSlangCompiler, SlangArgumentType, SlangCompilerFields, SlangGpuTypes, SlangKernel, SlangParameterType,
+        SlangTarget, kernel_wrappers, specialization_name,
     },
     vulkan::{SlangEntryPointAbi, SlangEntryPointVariant, bindgen},
 };
@@ -57,6 +57,7 @@ impl SlangTarget for VulkanTarget {
     const TARGET_NAME: &'static str = "vulkan";
     const SOURCE_DIRECTORY: &'static str = "src/backends/vulkan/kernel";
     const PRIVATE_GPU_TYPES: Option<&'static str> = Some("vulkan");
+    const SESSION_DEFINES: &'static [&'static [(&'static str, &'static str)]] = &[&[], &[("NATIVE_BF16", "1")]];
 
     fn compiler_options(
         global_session: &GlobalSession,
@@ -136,6 +137,7 @@ impl SlangTarget for VulkanTarget {
     }
 
     fn emit(
+        compiler: &BlockingSlangCompiler<Self>,
         gpu_types: &SlangGpuTypes,
         _module: &Module,
         kernels: &[SlangKernel],
@@ -156,6 +158,7 @@ impl SlangTarget for VulkanTarget {
                 }
             }
         }
+        let native = compiler.link(1, &output_base.with_extension("slang"))?;
         for (kernel, descriptor) in kernels.iter().zip(descriptors) {
             let required = kernel
                 .preconditions
@@ -176,13 +179,43 @@ impl SlangTarget for VulkanTarget {
                     let (abi, spirv) = entry_point(linked, &name, &declared)?;
                     let spirv = declared_before_use(spirv()?.as_slice())
                         .with_context(|| format!("{name}: cannot order SPIR-V declarations"))?;
-                    check_capabilities(&name, &required, &spirv)?;
+                    check_capabilities(&name, &required, &spirv, false)?;
                     let object_file = output_base.with_file_name(&name).with_extension("spv");
                     fs::write(&object_file, spirv.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>())?;
+                    let (native_abi, native_spirv) = entry_point(&native, &name, &declared)?;
+                    let stores_bf16 = types.iter().any(|ty| ty == "bf16")
+                        || native_abi
+                            .fields
+                            .iter()
+                            .any(|field| field.layout.as_ref().is_some_and(|layout| layout.name == "bf16"));
+                    let native_spirv = stores_bf16
+                        .then(|| {
+                            declared_before_use(native_spirv()?.as_slice())
+                                .with_context(|| format!("{name}: cannot order SPIR-V declarations"))
+                        })
+                        .transpose()?;
+                    let native_file = object_file.with_extension("bf16.spv");
+                    let native = match native_spirv {
+                        Some(native) if native != spirv => {
+                            check_capabilities(&name, &required, &native, true)?;
+                            fs::write(
+                                &native_file,
+                                native.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>(),
+                            )?;
+                            Some((native_abi, artifact_path(&native_file)?))
+                        },
+                        _ => {
+                            if native_file.exists() {
+                                fs::remove_file(&native_file)?;
+                            }
+                            None
+                        },
+                    };
                     Ok(SlangEntryPointVariant {
                         types,
                         abi,
                         spirv: artifact_path(&object_file)?,
+                        native_bf16: native,
                     })
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
@@ -315,6 +348,7 @@ fn check_capabilities(
     entry_point: &str,
     required: &HashSet<String>,
     spirv: &[u32],
+    native_bf16: bool,
 ) -> anyhow::Result<()> {
     for instruction in instructions(spirv)? {
         if opcode(instruction) == Some(Op::Capability) {
@@ -323,6 +357,7 @@ fn check_capabilities(
             };
             let gated = GATED_CAPABILITIES.iter().find(|(value, _)| *value == capability);
             let allowed = DEVICE_CAPABILITIES.contains(&capability)
+                || (native_bf16 && capability == Capability::BFloat16TypeKHR)
                 || gated.is_some_and(|(_, gates)| gates.iter().any(|gate| required.contains(*gate)));
             anyhow::ensure!(
                 allowed,

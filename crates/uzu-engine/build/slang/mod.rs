@@ -10,7 +10,7 @@ mod wrapper;
 
 pub use axis_expression::slang_axis_expr;
 pub use compiler::SlangCompiler;
-pub use compiler_internal::{SlangCompilerFields, SlangTarget};
+pub use compiler_internal::{BlockingSlangCompiler, SlangCompilerFields, SlangTarget};
 pub use gpu_types::gpu_type_gen;
 pub use reflection::{SlangArgumentType, SlangKernel, SlangParameterType};
 pub use slang_gpu_types::SlangGpuTypes;
