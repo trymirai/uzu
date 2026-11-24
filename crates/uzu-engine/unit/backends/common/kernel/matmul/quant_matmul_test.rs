@@ -48,6 +48,30 @@ fn quant_matmul_bf16(
 
 #[rstest]
 #[test_attr(uzu_test)]
+fn quant_matmul_u2_bf16(
+    #[values(1, 2, 3, 4)] m: u32,
+    #[values((1024, 200), (4096, 96))] k_n: (u32, u32),
+) {
+    let (k, n) = k_n;
+    for_each_non_cpu_backend!(|B| {
+        let context = create_context::<B>();
+        // Checkpoints store 2-bit weights with scale and bias, read by the GEMV.
+        for group_size in [128, k] {
+            let input =
+                QuantInput::<bf16>::new(m, k, n, group_size, 2, QuantizationMethod::ScaleBias, 0).with_group_output();
+            let expected = run_quant_cpu(&input);
+            let (rel_tol, abs_tol) = quant_tolerance(ActivationFormat::Bf16, &expected);
+            let mut buffers = QuantBuffers::<B, bf16>::allocate(&context, &input);
+            let actual = run_quant_with::<B, bf16>(&context, &mut buffers, &input);
+            let backend = std::any::type_name::<B>();
+            let label = format!("{backend} m={m} k={k} n={n} gs={group_size} bits=2");
+            assert_parity(&label, &expected, &actual, rel_tol, abs_tol);
+        }
+    });
+}
+
+#[rstest]
+#[test_attr(uzu_test)]
 fn quant_matmul_a8_bf16(
     #[values(1, 3, 5, 8, 16, 24, 40, 64, 128)] m: u32,
     #[values((256, 64), (256, 72), (1024, 200), (6144, 64))] k_n: (u32, u32),
