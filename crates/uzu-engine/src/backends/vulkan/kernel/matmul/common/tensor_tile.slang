@@ -425,6 +425,7 @@ public struct Int8Gemm<
     let block_row = tile.y * uint(BM);
     let block_col = tile.x * uint(BN);
     let u4 = weights.bits == 4;
+    let u2 = weights.bits == 2;
     let scale_bias = weights.method == QuantizationMethod.ScaleBias;
     let subgroup = subgroup_id() / uint(SG_K);
     let slice = subgroup_id() % uint(SG_K);
@@ -540,6 +541,15 @@ public struct Int8Gemm<
                   [unroll]
                   for (uint c = 0; c < 8; c++) {
                     words[c / 4][c % 4] = centered_u8(biased[c], metadata.zero_point, false);
+                  }
+                } else if (u2) {
+                  let packed = load_aligned<uint2, 8>(weights.codes, weights.code_byte(row, column));
+                  [unroll]
+                  for (uint half = 0; half < 2; half++) {
+                    [unroll]
+                    for (uint component = 0; component < 4; component++) {
+                      words[half][component] = expand_u2(packed[half], component);
+                    }
                   }
                 } else {
                   let source = weights.code_byte(row, column);

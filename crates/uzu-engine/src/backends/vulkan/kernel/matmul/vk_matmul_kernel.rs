@@ -159,7 +159,9 @@ impl MatmulKernel for VkMatmulKernel {
             *weights = signed.handoff()?;
         }
         let (n, k) = (a8_shape.n, a8_shape.k);
-        let Some(bits) = a8_shape.b_bits.filter(|_| VkMatmulPlan::tiles_weights(n, capabilities)) else {
+        // 2-bit codes stay row-major: there is no tiled 2-bit layout.
+        let Some(bits) = a8_shape.b_bits.filter(|&bits| bits != 2 && VkMatmulPlan::tiles_weights(n, capabilities))
+        else {
             return Ok((GemmBLayout::RowMajor, signed_codes));
         };
         let bytes = u64::from(n) * u64::from(k) * u64::from(bits) / 8;
