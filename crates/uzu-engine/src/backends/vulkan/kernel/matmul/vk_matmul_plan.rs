@@ -166,8 +166,8 @@ impl VkMatmulPlan {
             shape.b_bits != Some(2)
                 || (shape.b_prologue == GemmBPrologueKind::ScaleBiasDequant
                     && !shape.signed_codes
-                    && matches!(self, Self::Gemv(_))),
-            "2-bit codes are unsigned ScaleBias weights on the GEMV",
+                    && matches!(self, Self::Gemv(_) | Self::GemvInt8 { .. } | Self::GemmInt8 { .. })),
+            "2-bit codes are unsigned ScaleBias weights on the GEMV and the A8 kernels",
         )?;
         require(
             shape.b_transpose && shape.b_leading_dimension.is_none(),
@@ -185,7 +185,7 @@ impl VkMatmulPlan {
                 || Self::a8_quantization(shape, data_types, device.capabilities).is_some_and(|quantization| {
                     [ActivationFormat::Bf16, ActivationFormat::Int8(quantization)].contains(&shape.a)
                 }),
-            "A8 takes U4, or U8 symmetric, groups of 32 to 128 over whole 128-value K blocks, with A quantized to match",
+            "A8 takes U2 ScaleBias groups of 128, U4, or U8 symmetric, groups of 32 to 128 over whole 128-value K blocks, with A quantized to match",
         )?;
         require(
             b_layout == GemmBLayout::RowMajor || (!gemm && shape.is_quant() && k % 128 == 0),
@@ -333,6 +333,7 @@ impl VkMatmulPlan {
 
     fn a8_shape(shape: &MatmulShape) -> bool {
         let scheme = match shape.b_bits {
+            Some(2) => shape.b_prologue == GemmBPrologueKind::ScaleBiasDequant && shape.b_group_size == Some(128),
             Some(4) => shape.b_prologue != GemmBPrologueKind::FullPrecision,
             Some(8) => shape.b_prologue == GemmBPrologueKind::ScaleSymmetricDequant,
             _ => false,
