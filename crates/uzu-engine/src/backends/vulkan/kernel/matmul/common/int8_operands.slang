@@ -1,4 +1,5 @@
 import definitions;
+import common.activation_quantization;
 import matmul.common.matmul;
 
 public uint biased_activations(inout uint words[8]) {
@@ -40,6 +41,14 @@ public uint2 centered_u4(uint word, uint zero_point, bool signed_codes) {
 
 public uint centered_u8(uint word, uint zero_point, bool signed_codes) {
   return signed_codes ? word : centered_nibbles(word, zero_point);
+}
+
+// Trellis applies its per-token scale after the dot, so the activation scale is 1 and no scale is read.
+public float int8_activation_scale(Ptr<float, Access.Read> scales, uint input, uint column, uint k, bool trellis) {
+  if (trellis) {
+    return 1.0;
+  }
+  return scales[input * (k / ACTIVATION_QUANTIZATION_TILE) + column / ACTIVATION_QUANTIZATION_TILE];
 }
 
 public float int8_fold(float sum, float activation_scale, WeightGroup weights, int dot, bool scale_bias, int group_sum) {
