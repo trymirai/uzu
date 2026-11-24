@@ -281,11 +281,7 @@ func GemvInt8<B: IStorageFloat, D: IStorageFloat>(
       if (I < INPUT_ROWS && (I == 0 || input < m)) {
         uint activation[8];
         gemv_int8_words(codes, input * k + column, GEMV_INT8_RUN, activation);
-        // Trellis activations carry one scale per token, which the projection applies.
-        var scale = 1.0;
-        if (!trellis) {
-          scale = a_scales[input * (k / ACTIVATION_QUANTIZATION_TILE) + column / ACTIVATION_QUANTIZATION_TILE];
-        }
+        let scale = int8_activation_scale(a_scales, input, column, k, trellis);
         let group_sum = head ? a_group_sums[input * (k / group_size) + group] : 0;
         let activation_sum = unsigned_dot ? int(biased_activations(activation)) - 128 * int(GEMV_INT8_RUN) : 0;
         [ForceUnroll]
