@@ -18,7 +18,7 @@ public struct QuantMetadata<let ROWS_PER_LANE : uint> {
     QuantizedWeights<B> weights
   ) {
     B_PROLOGUE = weights.method;
-    BITS = weights.u4 ? 4 : 8;
+    BITS = weights.bits;
     signed_codes = weights.signed_codes;
     [unroll]
     for (uint R = 0; R < ROWS_PER_LANE; R++) {

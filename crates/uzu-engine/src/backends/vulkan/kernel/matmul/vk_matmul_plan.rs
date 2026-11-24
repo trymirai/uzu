@@ -161,7 +161,14 @@ impl VkMatmulPlan {
         let limits = &device.limits;
         let require = |met: bool, reason: &'static str| met.then_some(()).ok_or(reason);
         require(m > 0 && n > 0 && k > 0, "matmul dimensions must be positive")?;
-        require(shape.b_bits.is_none_or(|bits| matches!(bits, 4 | 8)), "quantized B has 4- or 8-bit codes")?;
+        require(shape.b_bits.is_none_or(|bits| matches!(bits, 2 | 4 | 8)), "quantized B has 2-, 4- or 8-bit codes")?;
+        require(
+            shape.b_bits != Some(2)
+                || (shape.b_prologue == GemmBPrologueKind::ScaleBiasDequant
+                    && !shape.signed_codes
+                    && matches!(self, Self::Gemv(_))),
+            "2-bit codes are unsigned ScaleBias weights on the GEMV",
+        )?;
         require(
             shape.b_transpose && shape.b_leading_dimension.is_none(),
             "B is transposed, without a leading dimension",
