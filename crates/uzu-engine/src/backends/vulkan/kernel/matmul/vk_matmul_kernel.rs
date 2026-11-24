@@ -13,11 +13,15 @@ use crate::{
                 gemm::{GemmBPrologueKind, GemmDTransform},
                 hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
                 quantization::QuantizationMode,
+                trellis::TrellisCodebook,
             },
             kernel::{
                 ActivationQuantization, ActivationTransform,
                 activation_transform::ACTIVATION_SCALE_GROUP_SIZE,
-                matmul::{ActivationFormat, MatmulA, MatmulArguments, MatmulB, MatmulKernel, MatmulShape, QuantizedB},
+                matmul::{
+                    ActivationFormat, MatmulA, MatmulArguments, MatmulB, MatmulKernel, MatmulShape, QuantizedB,
+                    TrellisFormat,
+                },
             },
         },
         vulkan::{
@@ -43,6 +47,15 @@ struct Specialization {
     signed_codes: bool,
     group_size: u32,
     b_layout: GemmBLayout,
+    trellis: Option<TrellisFormat>,
+}
+
+/// Trellis operands that the GEMV reads together: present exactly for trellis A with trellis B.
+struct VkTrellis<'a> {
+    row_scales: (&'a Arc<VkBuffer>, Range<u64>),
+    column_group_sums: (&'a Arc<VkBuffer>, Range<u64>),
+    codebook: TrellisCodebook,
+    format: TrellisFormat,
 }
 
 pub struct VkMatmulKernel {
@@ -192,11 +205,11 @@ impl MatmulKernel for VkMatmulKernel {
         if ops.rht_factors.is_some() && !n.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE) {
             return Err(precondition("n % 32 == 0 under output RHT"));
         }
-        let (a_values, a8) = match a {
+        let (a_values, a8, column_group_sums) = match a {
             MatmulA::FullPrecision {
                 values,
                 offset,
-            } => (Some(VkBuffer::resolve_ref(values.subrange(offset..))), None),
+            } => (Some(VkBuffer::resolve_ref(values.subrange(offset..))), None, None),
             MatmulA::Int8Symmetric {
                 values,
                 scales,
@@ -204,24 +217,49 @@ impl MatmulKernel for VkMatmulKernel {
                 ..
             } => {
                 let a8 = (VkBuffer::resolve_ref(values), VkBuffer::resolve_ref(scales));
-                (None, Some((a8.0, a8.1, group_sums.map(VkBuffer::resolve_ref))))
+                (None, Some((a8.0, a8.1, group_sums.map(VkBuffer::resolve_ref))), None)
             },
+            MatmulA::Trellis {
+                values,
+                column_group_sums,
+                scales,
+            } => (
+                None,
+                Some((VkBuffer::resolve_ref(values), VkBuffer::resolve_ref(scales), None)),
+                Some(VkBuffer::resolve_ref(column_group_sums)),
+            ),
             MatmulA::PackedHalf {
                 ..
-            }
-            | MatmulA::Trellis {
-                ..
-            } => return Err(precondition("full-precision or A8 A with full-precision or quantized B")),
+            } => return Err(precondition("full-precision, A8 or trellis A")),
         };
         let b_layout = b.weights_layout();
-        let (b_values, quantized) = match b {
-            MatmulB::FullPrecision {
-                b,
-            } => (b, None),
-            MatmulB::Quantized(quantized) => (quantized.codes, Some(quantized)),
-            MatmulB::Trellis {
-                ..
-            } => return Err(precondition("full-precision or quantized B")),
+        let (b_values, quantized, trellis) = match (b, column_group_sums) {
+            (
+                MatmulB::FullPrecision {
+                    b,
+                },
+                None,
+            ) => (b, None, None),
+            (MatmulB::Quantized(quantized), None) => (quantized.codes, Some(quantized), None),
+            (
+                MatmulB::Trellis {
+                    codes,
+                    row_scales,
+                    codebook,
+                    format,
+                },
+                Some(column_group_sums),
+            ) => (
+                codes,
+                None,
+                Some(VkTrellis {
+                    row_scales: VkBuffer::resolve_ref(row_scales),
+                    column_group_sums,
+                    codebook,
+                    format,
+                }),
+            ),
+            _ => return Err(precondition("trellis A exactly with trellis B")),
         };
         let quantization_mode = match quantized.as_ref().map_or(QuantizationMode::U8, |quantized| quantized.mode) {
             QuantizationMode::I8 if shape.signed_codes => QuantizationMode::U8,
@@ -237,6 +275,21 @@ impl MatmulKernel for VkMatmulKernel {
             || !a8.as_ref().is_none_or(|(codes, ..)| aligned(codes))
         {
             return Err(precondition("A, A8 codes and B ranges starting 16-byte aligned"));
+        }
+        if let Some(trellis) = &trellis {
+            let format = trellis.format;
+            if !VkMatmulPlan::decodes_trellis(format)
+                || !k.is_multiple_of(32)
+                || format.restart_columns.is_some_and(|columns| !k.is_multiple_of(columns))
+            {
+                return Err(precondition(
+                    "trellis formats the kernel decodes, with K a multiple of 32 and of the restart block",
+                ));
+            }
+            let weight_rows = gather.as_ref().map_or(n, |gather| gather.row_count);
+            if u64::from(weight_rows) * u64::from(format.code_row_bytes(k)) > b_range.1.end - b_range.1.start {
+                return Err(precondition("trellis codes cover every weight row"));
+            }
         }
         let plan = VkMatmulPlan::baseline(&shape, b_layout, self.data_types, physical_device);
         plan.check(&shape, b_layout, self.data_types, physical_device).map_err(precondition)?;
@@ -270,8 +323,13 @@ impl MatmulKernel for VkMatmulKernel {
             b_prologue: shape.b_prologue,
             quantization_mode,
             signed_codes: shape.signed_codes,
-            group_size: shape.b_group_size.unwrap_or(0),
+            // Trellis has no weight groups; the GEMV still divides by the group size, so it takes the A8 tile.
+            group_size: match trellis {
+                Some(_) => ACTIVATION_SCALE_GROUP_SIZE,
+                None => shape.b_group_size.unwrap_or(0),
+            },
             b_layout,
+            trellis: trellis.as_ref().map(|trellis| trellis.format),
         };
         let d = output.values;
         let d_range = VkBuffer::resolve_ref(d.as_ref());
@@ -417,9 +475,6 @@ impl MatmulKernel for VkMatmulKernel {
                 rows,
                 input_rows,
             } => {
-                let (Some(scales), Some(scale_output), Some(scale_group)) = (scales, scale_output, scale_group) else {
-                    unreachable!("the check gives A8 plans quantized B");
-                };
                 let scratch;
                 let (codes, a_scales, group_sums) = match a8 {
                     Some(a8) => a8,
@@ -475,6 +530,10 @@ impl MatmulKernel for VkMatmulKernel {
                         capabilities.contains(VkDeviceCapabilities::UNSIGNED_DOT_PRODUCT),
                         key.gathered,
                         key.has_rht,
+                        key.trellis.is_some(),
+                        key.trellis.map_or(0, |trellis| trellis.vector_width),
+                        key.trellis.map_or(0, |trellis| trellis.transition_bits),
+                        key.trellis.and_then(|trellis| trellis.restart_columns).unwrap_or(0),
                     )
                 })?;
                 kernel.encode(
@@ -489,6 +548,10 @@ impl MatmulKernel for VkMatmulKernel {
                     bias_range,
                     gather,
                     rht_range,
+                    trellis.as_ref().map(|trellis| trellis.row_scales.clone()),
+                    trellis.as_ref().map(|trellis| trellis.column_group_sums.clone()),
+                    trellis.as_ref().map(|trellis| trellis.codebook),
+                    trellis.as_ref().map(|trellis| trellis.format.code_row_bytes(k)),
                     k,
                     n,
                     m,
