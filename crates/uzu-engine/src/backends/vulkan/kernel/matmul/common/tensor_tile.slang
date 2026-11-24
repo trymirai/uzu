@@ -534,7 +534,7 @@ public struct Int8Gemm<
               let column = k0 + run % uint(BK / 32) * 32;
               uint4 words[2] = { uint4(0), uint4(0) };
               if (run < uint(BN * BK / 32) && row < n) {
-                let metadata = weights.metadata(row, column / weights.group_size);
+                let metadata = trellis ? trellis_group() : weights.metadata(row, column / weights.group_size);
                 if (trellis) {
                   uint biased[8];
                   levels.levels(row, column, biased);
@@ -602,7 +602,7 @@ public struct Int8Gemm<
                     let group_sum = scale_bias ? group_sums[input * (k / weights.group_size) + group] : 0;
                     value = float2(a_scale, a_scale * float(group_sum));
                   } else {
-                    let metadata = weights.metadata(min(block_col + index - uint(BM), n - 1), group);
+                    let metadata = trellis ? trellis_group() : weights.metadata(min(block_col + index - uint(BM), n - 1), group);
                     value = float2(metadata.scale, metadata.bias);
                   }
                 }
@@ -674,7 +674,7 @@ public struct Int8Gemm<
                     for (uint value = 0; value < 8; value++) {
                       let col =
                         block_col + (subgroup % uint(SG_N)) * uint(TN * 16) + uint(16 * j) + lane % 2 * 8 + value;
-                      let metadata = weights.metadata(min(col, n - 1), group);
+                      let metadata = trellis ? trellis_group() : weights.metadata(min(col, n - 1), group);
                       let dot = int(value < 4 ? low[value] : high[value - 4]);
                       sums[i][j][value] = int8_fold(sums[i][j][value], a_scale, metadata, dot, scale_bias, group_sum);
                     }
