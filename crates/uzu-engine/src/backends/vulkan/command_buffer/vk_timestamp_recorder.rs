@@ -51,6 +51,9 @@ impl VkTimestampRecorder {
         label: &str,
         command_buffer: vk::CommandBuffer,
     ) -> Option<Arc<VkTimestampQueries>> {
+        if !self.recording() {
+            return None;
+        }
         let name = match self.open_spans.last() {
             Some(&parent) => format!("{}/{label}", self.spans[parent].0),
             None => label.to_owned(),
@@ -65,19 +68,24 @@ impl VkTimestampRecorder {
         &mut self,
         command_buffer: vk::CommandBuffer,
     ) -> Option<Arc<VkTimestampQueries>> {
+        // A start skipped for the same reason left no span to end.
+        if !self.recording() {
+            return None;
+        }
         let span = self.open_spans.pop().expect("timestamp ended without a start");
         let (query, pool) = self.write(command_buffer)?;
         self.spans[span].1.end = query;
         Some(pool)
     }
 
+    fn recording(&self) -> bool {
+        self.error.is_none() && self.device.physical_device.limits.timestamp_valid_bits != 0
+    }
+
     fn write(
         &mut self,
         command_buffer: vk::CommandBuffer,
     ) -> Option<(u32, Arc<VkTimestampQueries>)> {
-        if self.error.is_some() || self.device.physical_device.limits.timestamp_valid_bits == 0 {
-            return None;
-        }
         let query = self.query_count;
         if query / QUERIES_PER_POOL == self.pools.len() as u32 {
             let info =

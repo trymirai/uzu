@@ -167,11 +167,12 @@ impl VkCommandBufferSubmission {
         let waited = unsafe { context.device().wait_for_fences(&[command_pool.fence], true, u64::MAX) };
         let completed = Instant::now();
         context.command_queue().executing.fetch_sub(1, Ordering::Relaxed);
-        let result = match waited.and_then(|()| command_pool.timing(context.device(), completed)) {
-            Ok(timing) => {
+        let result = match waited {
+            Ok(()) => {
+                let timing = command_pool.timing(context.device(), completed);
                 context.command_queue().idle_pools.lock().push(command_pool);
                 drop(retained);
-                Ok(timing)
+                timing.map_err(|error| VkCommandBufferError::from(error).into())
             },
             Err(error) => {
                 // The wait failed, so the device may still use these objects; they are leaked.
