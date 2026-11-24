@@ -6,7 +6,6 @@ import generated.hadamard_order;
 import generated.quantization_method;
 import matmul.common.int8_operands;
 import matmul.common.loader;
-import matmul.common.trellis;
 
 using namespace linalg;
 
@@ -398,11 +397,11 @@ public struct Int8Gemm<
   static const int B_CHUNKS = 2 * B_RUNS;
   static const int M_CHUNKS = (PARTS * (BM + BN) + THREADS - 1) / THREADS;
 
-  public static void run(
+  public static void run<let TRELLIS : bool>(
     Ptr<int8_t, Access.Read> a_codes,
     Ptr<float, Access.Read> a_scales,
     Ptr<int, Access.Read> group_sums,
-    QuantizedWeights<B> weights,
+    Int8Weights<B, TRELLIS> int8,
     Ptr<D, Access.ReadWrite> d,
     Ptr<B, Access.Read> output_bias,
     Ptr<uint, Access.ReadWrite> partials,
@@ -415,17 +414,15 @@ public struct Int8Gemm<
     Ptr<int, Access.Read> rht_factors,
     bool has_rht,
     bool rht_bias,
-    bool trellis,
-    TrellisOperands levels,
   ) {
     static_assert(SG_K == 1 || (SG_M * SG_N == 1 && PREFETCH > 1), "a K slice is one ring subgroup");
+    let weights = int8.quantized;
     let m = params.M;
     let n = params.N;
     let k = params.K;
     let block_row = tile.y * uint(BM);
     let block_col = tile.x * uint(BN);
     let u4 = weights.bits == 4;
-    let u2 = weights.bits == 2;
     let scale_bias = weights.method == QuantizationMethod.ScaleBias;
     let subgroup = subgroup_id() / uint(SG_K);
     let slice = subgroup_id() % uint(SG_K);
@@ -534,47 +531,7 @@ public struct Int8Gemm<
               let column = k0 + run % uint(BK / 32) * 32;
               uint4 words[2] = { uint4(0), uint4(0) };
               if (run < uint(BN * BK / 32) && row < n) {
-                let metadata = trellis ? trellis_group() : weights.metadata(row, column / weights.group_size);
-                if (trellis) {
-                  uint biased[8];
-                  levels.levels(row, column, biased);
-                  [unroll]
-                  for (uint c = 0; c < 8; c++) {
-                    words[c / 4][c % 4] = centered_u8(biased[c], metadata.zero_point, false);
-                  }
-                } else if (u2) {
-                  let packed = load_aligned<uint2, 8>(weights.codes, weights.code_byte(row, column));
-                  [unroll]
-                  for (uint half = 0; half < 2; half++) {
-                    [unroll]
-                    for (uint component = 0; component < 4; component++) {
-                      words[half][component] = expand_u2(packed[half], component);
-                    }
-                  }
-                } else {
-                  let source = weights.code_byte(row, column);
-                  uint4 packed[2];
-                  [unroll]
-                  for (uint half = 0; half < 2; half++) {
-                    packed[half] = uint4(0);
-                    if (half == 0 || !u4) {
-                      packed[half] = load_aligned<uint4, 16>(weights.codes, source + 16 * half);
-                    }
-                  }
-                  [unroll]
-                  for (uint half = 0; half < 2; half++) {
-                    if (u4) {
-                      let low = centered_u4(packed[0][2 * half], metadata.zero_point, weights.signed_codes);
-                      let high = centered_u4(packed[0][2 * half + 1], metadata.zero_point, weights.signed_codes);
-                      words[half] = uint4(low.x, low.y, high.x, high.y);
-                    } else {
-                      [unroll]
-                      for (uint component = 0; component < 4; component++) {
-                        words[half][component] = centered_u8(packed[half][component], 128u, weights.signed_codes);
-                      }
-                    }
-                  }
-                }
+                int8.centered_words(row, column, words);
               }
               b_chunks[slot][2 * i] = words[0];
               b_chunks[slot][2 * i + 1] = words[1];
@@ -597,12 +554,12 @@ public struct Int8Gemm<
                       static_assert(PARTS == 2, "slot 1 is the even stage's last part only with two parts a stage");
                       a_scale = S.fold(false, 128 + index);
                     } else {
-                      a_scale = int8_activation_scale(a_scales, input, end - 1, k, trellis);
+                      a_scale = int8.activation_scale(a_scales, input, end - 1, k);
                     }
                     let group_sum = scale_bias ? group_sums[input * (k / weights.group_size) + group] : 0;
                     value = float2(a_scale, a_scale * float(group_sum));
                   } else {
-                    let metadata = trellis ? trellis_group() : weights.metadata(min(block_col + index - uint(BM), n - 1), group);
+                    let metadata = int8.metadata(min(block_col + index - uint(BM), n - 1), group);
                     value = float2(metadata.scale, metadata.bias);
                   }
                 }
@@ -663,7 +620,7 @@ public struct Int8Gemm<
                 for (int i = 0; i < TM; i++) {
                   let row = block_row + (subgroup / uint(SG_N)) * uint(TM * 16) + uint(16 * i) + lane / 2;
                   let input = min(row, m - 1);
-                  let a_scale = int8_activation_scale(a_scales, input, end - 1, k, trellis);
+                  let a_scale = int8.activation_scale(a_scales, input, end - 1, k);
                   let group_sum = scale_bias ? group_sums[input * (k / weights.group_size) + group] : 0;
                   [unroll]
                   for (int j = 0; j < TN; j++) {
@@ -674,7 +631,7 @@ public struct Int8Gemm<
                     for (uint value = 0; value < 8; value++) {
                       let col =
                         block_col + (subgroup % uint(SG_N)) * uint(TN * 16) + uint(16 * j) + lane % 2 * 8 + value;
-                      let metadata = trellis ? trellis_group() : weights.metadata(min(col, n - 1), group);
+                      let metadata = int8.metadata(min(col, n - 1), group);
                       let dot = int(value < 4 ? low[value] : high[value - 4]);
                       sums[i][j][value] = int8_fold(sums[i][j][value], a_scale, metadata, dot, scale_bias, group_sum);
                     }
@@ -793,9 +750,7 @@ public struct Int8Gemm<
                 sum += asfloat(partials[(split * m + row) * n + col]);
               }
             }
-            if (trellis) {
-              sum = levels.output(sum, row, col);
-            }
+            sum = int8.output(sum, row, col);
             let bias = params.has_bias ? output_bias[col].toFloat() : 0.0;
             let output = D.fromFloat(gemm_output(sum, bias, params));
             staged[value] = asuint(output.toFloat());

@@ -8,7 +8,6 @@ import generated.gemm_b_layout;
 import generated.quantization;
 import generated.trellis;
 import matmul.common.int8_operands;
-import matmul.common.trellis;
 import matmul.gemv.common.arguments;
 import matmul.gemv.common.epilogue;
 import matmul.gemv.common.full_precision_b_source;
@@ -146,36 +145,6 @@ static const uint GEMV_INT8_RUN = 32;
 
 groupshared float gemv_int8_partials[2 * GEMV_THREADS];
 
-void gemv_int8_words(Ptr<uint8_t, Access.Read> source, uint start, uint count, bool u2, out uint words[8]) {
-  if (u2) {
-    // A 2-bit run is 8 bytes; each byte becomes one word of 4 int8 codes.
-    let packed = load_aligned<uint2, 8>(source, start);
-    [unroll]
-    for (uint half = 0; half < 2; half++) {
-      [unroll]
-      for (uint component = 0; component < 4; component++) {
-        words[4 * half + component] = expand_u2(packed[half], component);
-      }
-    }
-    return;
-  }
-  [unroll]
-  for (uint half = 0; half < 2; half++) {
-    if (half * 16 >= count) {
-      words[4 * half] = 0;
-      words[4 * half + 1] = 0;
-      words[4 * half + 2] = 0;
-      words[4 * half + 3] = 0;
-      continue;
-    }
-    let word = load_aligned<uint4, 16>(source, start + 16 * half);
-    [unroll]
-    for (uint component = 0; component < 4; component++) {
-      words[4 * half + component] = word[component];
-    }
-  }
-}
-
 [[Variants("B", "float, bf16")]]
 [[Variants("D", "float, bf16")]]
 [[Variants("TRELLIS", "false, true")]]
@@ -237,12 +206,13 @@ func GemvInt8<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool>(
 ) {
   let invocation = subgroup_invocation();
   let u4 = quantization_mode == QuantizationMode.U4;
-  let u2 = quantization_mode == QuantizationMode.U2;
   let scale_bias = b_prologue == GemmBPrologueKind.ScaleBiasDequant;
-  let weights = gemm_weights<B>(b, scales, biases, zero_points, group_size, scale_output_stride, scale_group_stride,
-    zero_point_output_stride, zero_point_group_stride, quantization_mode, signed_codes, b_prologue, k, b_layout);
-  TrellisOperands levels = { Ptr<uint8_t, Access.Read>(b), row_scales, a_scales, column_group_sums, codebook,
-    vector_width, transition_bits, restart_columns, row_bytes, k };
+  Int8Weights<B, TRELLIS> int8 = {
+    gemm_weights<B>(b, scales, biases, zero_points, group_size, scale_output_stride, scale_group_stride,
+      zero_point_output_stride, zero_point_group_stride, quantization_mode, signed_codes, b_prologue, k, b_layout),
+    { Ptr<uint8_t, Access.Read>(b), row_scales, a_scales, column_group_sums, codebook, vector_width, transition_bits,
+      restart_columns, row_bytes, k }
+  };
   GemmParams params = { m, n, k, ab_scale, soft_cap, has_scale, has_bias && !has_rht, has_soft_cap, gathered, 0,
     d_row_stride, gather_first_row, gather_row_count };
   let split = INPUT_ROWS == 1 || ROWS >= 8;
@@ -258,7 +228,6 @@ func GemvInt8<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool>(
     let clamped_row = min(first_row + R, n - 1);
     rows[R] = gathered && R < held ? params.gathered_row(gather[first_input * n + clamped_row]) : clamped_row;
   }
-  let run_bytes = u4 ? GEMV_INT8_RUN / 2 : GEMV_INT8_RUN;
   let codes = Ptr<uint8_t, Access.Read>(a);
   float sums[4][GEMV_MAX_INPUT_ROWS];
   [ForceUnroll]
@@ -278,12 +247,8 @@ func GemvInt8<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool>(
     [ForceUnroll]
     for (uint R = 0; R < 4; R++) {
       if (R < held) {
-        metadata[R] = TRELLIS ? trellis_group() : weights.metadata(rows[R], group);
-        if (TRELLIS) {
-          levels.levels(rows[R], column, words[R]);
-        } else {
-          gemv_int8_words(weights.codes, weights.code_byte(rows[R], column), run_bytes, u2, words[R]);
-        }
+        metadata[R] = int8.metadata(rows[R], group);
+        int8.words(rows[R], column, words[R]);
         code_sums[R] = unsigned_dot ? unsigned_codes(words[R], u4, signed_codes) : 0u;
       }
     }
@@ -293,7 +258,7 @@ func GemvInt8<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool>(
       if (I < INPUT_ROWS && (I == 0 || input < m)) {
         uint activation[8];
         gemv_int8_words(codes, input * k + column, GEMV_INT8_RUN, false, activation);
-        let scale = int8_activation_scale(a_scales, input, column, k, TRELLIS);
+        let scale = int8.activation_scale(a_scales, input, column, k);
         let group_sum = head ? a_group_sums[input * (k / group_size) + group] : 0;
         let activation_sum = unsigned_dot ? int(biased_activations(activation)) - 128 * int(GEMV_INT8_RUN) : 0;
         [ForceUnroll]
@@ -348,10 +313,7 @@ func GemvInt8<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool>(
       if (gathered) {
         weight_row = params.gathered_row(gather[input * n + row]);
       }
-      var projected = value;
-      if (TRELLIS) {
-        projected = levels.output(value, input, weight_row);
-      }
+      let projected = int8.output(value, input, weight_row);
       let bias_value = has_bias ? bias[row].toFloat() : 0.0;
       d[input * d_row_stride + row] = D.fromFloat(gemm_output(projected, bias_value, params));
     }
@@ -376,13 +338,8 @@ func GemvInt8<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool>(
         for (uint other = 0; other < parts; other++) {
           total += gemv_int8_partials[row_local * parts + other];
         }
-        if (TRELLIS) {
-          var weight_row = output_row;
-          if (gathered) {
-            weight_row = params.gathered_row(gather[input * n + output_row]);
-          }
-          total = levels.output(total, input, weight_row);
-        }
+        let weight_row = gathered ? params.gathered_row(gather[input * n + output_row]) : output_row;
+        total = int8.output(total, input, weight_row);
         let bias_value = params.has_bias ? bias[output_row].toFloat() : 0.0;
         let output = D.fromFloat(gemm_output(total, bias_value, params));
         if (!has_rht && (!gathered || params.gathers(gather[input * n + output_row]))) {
