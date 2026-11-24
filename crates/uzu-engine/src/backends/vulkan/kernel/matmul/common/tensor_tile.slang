@@ -177,10 +177,10 @@ struct TensorStager<B : IStorageFloat, S : ITensorShared, let BM : int, let BN :
       var scale = 0.0;
       var bias = 0.0;
       if (count > 0) {
-        let bytes = weights.u4 ? (count + 1) / 2 : count;
+        let bytes = weights.bits == 4 ? (count + 1) / 2 : count;
         let source = weights.code_byte(row, column);
         if (b_vector && count == 16) {
-          if (weights.u4) {
+          if (weights.bits == 4) {
             word.xy = load_aligned<uint2, 8>(weights.codes, source);
           } else {
             word = load_aligned<uint4, 16>(weights.codes, source);
@@ -250,12 +250,12 @@ struct TensorStager<B : IStorageFloat, S : ITensorShared, let BM : int, let BN :
         if (valid[i] > 0) {
           [unroll]
           for (uint value = 0; value < 16; value++) {
-            let byte = weights.u4 ? value / 2 : value;
+            let byte = weights.bits == 4 ? value / 2 : value;
             B values[2];
             dequantize_code<B>((b_words[i][byte / 4] >> (8 * (byte % 4))) & 0xffu, metadata[i].x, metadata[i].y,
-                               weights.u4, weights.signed_codes, values);
+                               weights.bits == 4, weights.signed_codes, values);
             if (value < valid[i]) {
-              let weight = weights.u4 ? values[value % 2] : values[0];
+              let weight = weights.bits == 4 ? values[value % 2] : values[0];
               staged[value / 8][value / 2 % 4] |= weight.storageBits() << (16 * (value % 2));
             }
           }
@@ -421,7 +421,7 @@ public struct Int8Gemm<
     let k = params.K;
     let block_row = tile.y * uint(BM);
     let block_col = tile.x * uint(BN);
-    let u4 = weights.u4;
+    let u4 = weights.bits == 4;
     let scale_bias = weights.method == QuantizationMethod.ScaleBias;
     let subgroup = subgroup_id() / uint(SG_K);
     let slice = subgroup_id() % uint(SG_K);

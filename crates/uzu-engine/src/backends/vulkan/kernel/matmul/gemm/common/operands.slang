@@ -87,7 +87,7 @@ public struct QuantizedBlockLoader<T : IStorageFloat> : IThreadgroupLoader<T> {
     ThreadContext thread_context,
   ) {
     weights = right;
-    pack_factor = right.u4 ? 2 : 1;
+    pack_factor = right.bits == 4 ? 2 : 1;
     let tile_cols_packed = tile_cols / pack_factor;
     reads_per_thread = (tile_cols_packed * tile_rows) / threadgroup_size;
     group_steps_per_block = int(right.group_size) / tile_cols;
@@ -105,9 +105,10 @@ public struct QuantizedBlockLoader<T : IStorageFloat> : IThreadgroupLoader<T> {
 
   void stage<S : IThreadgroupStorage<T>>(int i, float scale, float bias) {
     T values[2];
-    dequantize_code<T>(uint(weights.codes[src_index + uint(i)]), scale, bias, weights.u4, weights.signed_codes, values);
+    dequantize_code<T>(
+      uint(weights.codes[src_index + uint(i)]), scale, bias, weights.bits == 4, weights.signed_codes, values);
     S.write(dst + uint(i * pack_factor), values[0]);
-    if (weights.u4) {
+    if (weights.bits == 4) {
       S.write(dst + uint(i * pack_factor + 1), values[1]);
     }
   }

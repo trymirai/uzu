@@ -98,7 +98,7 @@ impl MatmulKernel for VkMatmulKernel {
         context: &VkContext,
     ) -> Option<ActivationQuantization> {
         let capabilities = context.device().physical_device.capabilities;
-        VkMatmulPlan::a8_quantization(shape, self.data_types, capabilities)
+        VkMatmulPlan::a8_quantization(&kernel_shape(shape), self.data_types, capabilities)
     }
 
     fn activation_preparation(
@@ -130,6 +130,7 @@ impl MatmulKernel for VkMatmulKernel {
         weights: &mut <Vulkan as Backend>::GlobalGpuBuffer,
         context: &VkContext,
     ) -> Result<(GemmBLayout, bool), Error> {
+        let a8_shape = &kernel_shape(a8_shape);
         let capabilities = context.device().physical_device.capabilities;
         if VkMatmulPlan::a8_quantization(a8_shape, self.data_types, capabilities).is_none() {
             return Ok((GemmBLayout::RowMajor, a8_shape.signed_codes));
@@ -170,7 +171,7 @@ impl MatmulKernel for VkMatmulKernel {
         >,
         command_buffer: &mut VkCommandBufferEncoding,
     ) -> Result<(), Error> {
-        let shape = MatmulShape::from_arguments(&arguments);
+        let shape = kernel_shape(&MatmulShape::from_arguments(&arguments));
         let MatmulArguments {
             a,
             b,
@@ -225,6 +226,7 @@ impl MatmulKernel for VkMatmulKernel {
         let quantization_mode = match quantized.as_ref().map_or(QuantizationMode::U8, |quantized| quantized.mode) {
             QuantizationMode::I8 if shape.signed_codes => QuantizationMode::U8,
             QuantizationMode::I8 => return Err(precondition("I8 codes marked as signed")),
+            QuantizationMode::U2 if shape.signed_codes => return Err(precondition("U2 codes are unsigned")),
             mode => mode,
         };
         let b_range = VkBuffer::resolve_ref(b_values);
@@ -599,6 +601,21 @@ impl MatmulKernel for VkMatmulKernel {
             transform.encode_fp_in_place(d, Some(factors), ops.bias, m, n, command_buffer);
         }
         Ok(())
+    }
+}
+
+/// One group per row has the same scale at every column, so the kernels read it as 128-column groups.
+fn kernel_shape(shape: &MatmulShape) -> MatmulShape {
+    let b_group_size = shape.b_group_size.map(|group| {
+        if group < shape.k {
+            group
+        } else {
+            [128, 64, 32, 16].into_iter().find(|&g| shape.k.is_multiple_of(g)).unwrap_or(group)
+        }
+    });
+    MatmulShape {
+        b_group_size,
+        ..*shape
     }
 }
 
