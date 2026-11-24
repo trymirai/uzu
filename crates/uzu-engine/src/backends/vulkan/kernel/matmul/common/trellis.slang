@@ -1,8 +1,14 @@
 import definitions;
 import generated.trellis;
+import matmul.common.matmul;
 
 // Decoded levels are -54..57; the stored byte is level + 54, so the int8 dot is centered by this zero point.
 public static const uint TRELLIS_LEVEL_BIAS = 54;
+
+// Trellis scales apply to the projection in TrellisOperands.output, so a weight group only centers the levels.
+public WeightGroup trellis_group() {
+  return { 1.0, 0.0, TRELLIS_LEVEL_BIAS };
+}
 
 uint state_field(uint word0, uint word1, uint word2, uint first_bit) {
   let word = first_bit / 32;

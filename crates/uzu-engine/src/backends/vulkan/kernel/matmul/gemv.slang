@@ -178,17 +178,18 @@ void gemv_int8_words(Ptr<uint8_t, Access.Read> source, uint start, uint count, b
 
 [[Variants("B", "float, bf16")]]
 [[Variants("D", "float, bf16")]]
+[[Variants("TRELLIS", "false, true")]]
 [[Kernel]]
-[[Precondition("new", "trellis || (b_prologue != GemmBPrologueKind::FullPrecision && [32, 64, 128].contains(&group_size))")]]
-[[Precondition("new", "(trellis && quantization_mode == QuantizationMode::U8) || quantization_mode == QuantizationMode::U4 || (quantization_mode == QuantizationMode::U8 && b_prologue == GemmBPrologueKind::ScaleSymmetricDequant) || (quantization_mode == QuantizationMode::U2 && b_prologue == GemmBPrologueKind::ScaleBiasDequant && group_size == 128)")]]
-[[Precondition("new", "!trellis || (b_prologue == GemmBPrologueKind::FullPrecision && group_size == 128)")]]
+[[Precondition("new", "TRELLIS || (b_prologue != GemmBPrologueKind::FullPrecision && [32, 64, 128].contains(&group_size))")]]
+[[Precondition("new", "(TRELLIS && quantization_mode == QuantizationMode::U8) || quantization_mode == QuantizationMode::U4 || (quantization_mode == QuantizationMode::U8 && b_prologue == GemmBPrologueKind::ScaleSymmetricDequant) || (quantization_mode == QuantizationMode::U2 && b_prologue == GemmBPrologueKind::ScaleBiasDequant && group_size == 128)")]]
+[[Precondition("new", "!TRELLIS || (b_prologue == GemmBPrologueKind::FullPrecision && group_size == 128 && !signed_codes)")]]
 [[Precondition("new", "[1, 2, 4, 8, 16].contains(&ROWS) && (1..=8).contains(&INPUT_ROWS) && (!gathered || INPUT_ROWS == 1)")]]
 [[Precondition("new", "!has_rht || INPUT_ROWS == 1 && ROWS >= 4")]]
-[[Precondition("encode", "k.is_multiple_of(if trellis { 32 } else { 128 })")]]
+[[Precondition("encode", "k.is_multiple_of(if TRELLIS { 32 } else { 128 })")]]
 [[Precondition("encode", "!has_rht || n.is_multiple_of(32)")]]
-func GemvInt8<B: IStorageFloat, D: IStorageFloat>(
+func GemvInt8<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool>(
   Ptr<uint, Access.Read> b,
-  [[Optional("!trellis")]] Ptr<B, Access.Read> scales,
+  [[Optional("!TRELLIS")]] Ptr<B, Access.Read> scales,
   [[Optional("b_prologue == GemmBPrologueKind::ScaleBiasDequant")]] Ptr<B, Access.Read> biases,
   [[Optional("b_prologue == GemmBPrologueKind::ScaleZeroPointDequant")]] Ptr<uint8_t, Access.Read> zero_points,
   Ptr<int8_t, Access.Read> a,
@@ -198,16 +199,16 @@ func GemvInt8<B: IStorageFloat, D: IStorageFloat>(
   [[Optional("has_bias")]] Ptr<B, Access.Read> bias,
   [[Optional("gathered")]] Ptr<uint, Access.Read> gather,
   [[Optional("has_rht")]] Ptr<int, Access.Read> rht_factors,
-  [[Optional("trellis")]] Ptr<float, Access.Read> row_scales,
-  [[Optional("trellis")]] Ptr<float, Access.Read> column_group_sums,
-  [[Optional("trellis")]] TrellisCodebook codebook,
-  [[Optional("trellis")]] uint row_bytes,
+  [[Optional("TRELLIS")]] Ptr<float, Access.Read> row_scales,
+  [[Optional("TRELLIS")]] Ptr<float, Access.Read> column_group_sums,
+  [[Optional("TRELLIS")]] TrellisCodebook codebook,
+  [[Optional("TRELLIS")]] uint row_bytes,
   uint k,
   uint n,
   uint m,
   uint d_row_stride,
-  [[Optional("!trellis")]] uint scale_output_stride,
-  [[Optional("!trellis")]] uint scale_group_stride,
+  [[Optional("!TRELLIS")]] uint scale_output_stride,
+  [[Optional("!TRELLIS")]] uint scale_group_stride,
   [[Optional("b_prologue == GemmBPrologueKind::ScaleZeroPointDequant")]] uint zero_point_output_stride,
   [[Optional("b_prologue == GemmBPrologueKind::ScaleZeroPointDequant")]] uint zero_point_group_stride,
   [[Optional("has_scale")]] float ab_scale,
@@ -230,7 +231,6 @@ func GemvInt8<B: IStorageFloat, D: IStorageFloat>(
   [[Specialize]] bool unsigned_dot,
   [[Specialize]] bool gathered,
   [[Specialize]] bool has_rht,
-  [[Specialize]] bool trellis,
   [[Specialize]] uint vector_width,
   [[Specialize]] uint transition_bits,
   [[Specialize]] uint restart_columns,
@@ -239,9 +239,8 @@ func GemvInt8<B: IStorageFloat, D: IStorageFloat>(
   let u4 = quantization_mode == QuantizationMode.U4;
   let u2 = quantization_mode == QuantizationMode.U2;
   let scale_bias = b_prologue == GemmBPrologueKind.ScaleBiasDequant;
-  var weights = gemm_weights<B>(b, scales, biases, zero_points, group_size, scale_output_stride, scale_group_stride,
+  let weights = gemm_weights<B>(b, scales, biases, zero_points, group_size, scale_output_stride, scale_group_stride,
     zero_point_output_stride, zero_point_group_stride, quantization_mode, signed_codes, b_prologue, k, b_layout);
-  weights.trellis = trellis;
   TrellisOperands levels = { Ptr<uint8_t, Access.Read>(b), row_scales, a_scales, column_group_sums, codebook,
     vector_width, transition_bits, restart_columns, row_bytes, k };
   GemmParams params = { m, n, k, ab_scale, soft_cap, has_scale, has_bias && !has_rht, has_soft_cap, gathered, 0,
@@ -279,8 +278,8 @@ func GemvInt8<B: IStorageFloat, D: IStorageFloat>(
     [ForceUnroll]
     for (uint R = 0; R < 4; R++) {
       if (R < held) {
-        metadata[R] = weights.metadata(rows[R], group);
-        if (trellis) {
+        metadata[R] = TRELLIS ? trellis_group() : weights.metadata(rows[R], group);
+        if (TRELLIS) {
           levels.levels(rows[R], column, words[R]);
         } else {
           gemv_int8_words(weights.codes, weights.code_byte(rows[R], column), run_bytes, u2, words[R]);
@@ -294,7 +293,7 @@ func GemvInt8<B: IStorageFloat, D: IStorageFloat>(
       if (I < INPUT_ROWS && (I == 0 || input < m)) {
         uint activation[8];
         gemv_int8_words(codes, input * k + column, GEMV_INT8_RUN, false, activation);
-        let scale = int8_activation_scale(a_scales, input, column, k, trellis);
+        let scale = int8_activation_scale(a_scales, input, column, k, TRELLIS);
         let group_sum = head ? a_group_sums[input * (k / group_size) + group] : 0;
         let activation_sum = unsigned_dot ? int(biased_activations(activation)) - 128 * int(GEMV_INT8_RUN) : 0;
         [ForceUnroll]
@@ -350,7 +349,7 @@ func GemvInt8<B: IStorageFloat, D: IStorageFloat>(
         weight_row = params.gathered_row(gather[input * n + row]);
       }
       var projected = value;
-      if (trellis) {
+      if (TRELLIS) {
         projected = levels.output(value, input, weight_row);
       }
       let bias_value = has_bias ? bias[row].toFloat() : 0.0;
@@ -377,7 +376,7 @@ func GemvInt8<B: IStorageFloat, D: IStorageFloat>(
         for (uint other = 0; other < parts; other++) {
           total += gemv_int8_partials[row_local * parts + other];
         }
-        if (trellis) {
+        if (TRELLIS) {
           var weight_row = output_row;
           if (gathered) {
             weight_row = params.gathered_row(gather[input * n + output_row]);
