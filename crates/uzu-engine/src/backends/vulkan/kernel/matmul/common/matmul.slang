@@ -5,7 +5,6 @@ import generated.gemm;
 import generated.gemm_b_layout;
 import generated.quantization;
 import generated.quantization_method;
-import matmul.common.trellis;
 
 public interface IMatmulOperand {
   public float value(uint row, uint inner);
@@ -41,7 +40,6 @@ public struct QuantizedWeights<B : IStorageFloat> : IMatmulOperand {
   public QuantizationMethod method;
   public uint k;
   public GemmBLayout layout;
-  public bool trellis;
 
   public uint code_byte(uint row, uint inner) {
     let shift = bits == 2 ? 2u : bits == 4 ? 1u : 0u;
@@ -53,10 +51,6 @@ public struct QuantizedWeights<B : IStorageFloat> : IMatmulOperand {
   }
 
   public WeightGroup metadata(uint row, uint group) {
-    // Trellis scales apply to the projection in TrellisOperands.output.
-    if (trellis) {
-      return { 1.0, 0.0, TRELLIS_LEVEL_BIAS };
-    }
     let index = row * scale_output_stride + group * scale_group_stride;
     WeightGroup metadata;
     metadata.scale = scales[index].toFloat();
@@ -116,7 +110,7 @@ public QuantizedWeights<B> gemm_weights<B : IStorageFloat>(
     Ptr<uint8_t, Access.Read>(b), scales, biases, zero_points, group_size, scale_output_stride, scale_group_stride,
     zero_point_output_stride, zero_point_group_stride,
     quantization_mode == QuantizationMode.U4 ? 4u : quantization_mode == QuantizationMode.U2 ? 2u : 8u, signed_codes,
-    gemm_quantization_method(b_prologue), k, b_layout, false
+    gemm_quantization_method(b_prologue), k, b_layout
   };
   return weights;
 }
