@@ -5,7 +5,7 @@ use crate::{
             kernel::{
                 ActivationQuantization,
                 activation_transform::ACTIVATION_SCALE_GROUP_SIZE,
-                matmul::{ActivationFormat, Int8CodeLayout, MatmulShape, QuantParamsLayout},
+                matmul::{ActivationFormat, Int8CodeLayout, MatmulShape, QuantParamsLayout, TrellisFormat},
             },
         },
         vulkan::{
@@ -54,6 +54,9 @@ impl VkMatmulPlan {
         let capabilities = device.capabilities;
         let units = device.gpu_core_count;
         let max_shared = device.limits.max_shared_memory_size;
+        if shape.b_is_trellis {
+            return Self::gemv_int8(m, shape.gathered, device.limits.subgroup_size);
+        }
         if shape.a == ActivationFormat::Bf16
             && m <= 8
             && capabilities.contains(VkDeviceCapabilities::UNSIGNED_DOT_PRODUCT)
@@ -176,9 +179,15 @@ impl VkMatmulPlan {
         let gemm = matches!(self, Self::GemmTensor(_) | Self::Gemm(_));
         let a8 = matches!(self, Self::GemvInt8 { .. } | Self::GemmInt8 { .. });
         require(
-            !a8 || Self::a8_quantization(shape, data_types, device.capabilities).is_some_and(|quantization| {
-                [ActivationFormat::Bf16, ActivationFormat::Int8(quantization)].contains(&shape.a)
-            }),
+            shape.b_is_trellis == (shape.a == ActivationFormat::Trellis),
+            "trellis B takes trellis A, and only that",
+        )?;
+        require(!shape.b_is_trellis || matches!(self, Self::GemvInt8 { .. }), "trellis runs on GemvInt8")?;
+        require(
+            !a8 || shape.b_is_trellis
+                || Self::a8_quantization(shape, data_types, device.capabilities).is_some_and(|quantization| {
+                    [ActivationFormat::Bf16, ActivationFormat::Int8(quantization)].contains(&shape.a)
+                }),
             "A8 takes U4, or U8 symmetric, groups of 32 to 128 over whole 128-value K blocks, with A quantized to match",
         )?;
         require(
@@ -196,6 +205,18 @@ impl VkMatmulPlan {
             _ => 0,
         };
         require(shared <= limits.max_shared_memory_size, "the staging exceeds the device's shared memory")
+    }
+
+    /// The formats the kernels decode: 4-wide states with 1 to 16 transition bits, or 2-wide with 1 to 7. Restart
+    /// blocks must be whole 8-column (4-wide) or 16-column (2-wide) windows.
+    pub fn decodes_trellis(format: TrellisFormat) -> bool {
+        let restarts_align = format.restart_columns.is_none_or(|columns| columns > 0 && columns % 8 == 0);
+        restarts_align
+            && match format.vector_width {
+                4 => (1..=16).contains(&format.transition_bits),
+                2 => (1..=7).contains(&format.transition_bits) && format.restart_columns.is_none_or(|c| c % 16 == 0),
+                _ => false,
+            }
     }
 
     pub fn fuses_output_rht(&self) -> bool {

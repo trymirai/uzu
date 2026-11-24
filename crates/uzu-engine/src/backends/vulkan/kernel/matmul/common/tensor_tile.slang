@@ -549,7 +549,7 @@ public struct Int8Gemm<
                   } else {
                     [unroll]
                     for (uint component = 0; component < 4; component++) {
-                      words[half][component] = centered_u8(packed[half][component], weights.signed_codes);
+                      words[half][component] = centered_u8(packed[half][component], 128u, weights.signed_codes);
                     }
                   }
                 }
