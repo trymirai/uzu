@@ -39,6 +39,12 @@ public uint2 centered_u4(uint word, uint zero_point, bool signed_codes) {
   return uint2(centered_nibbles(codes & 0x0f0f0f0fu, zero_point), centered_nibbles((codes >> 4) & 0x0f0f0f0fu, zero_point));
 }
 
+// Four 2-bit codes of byte `index` become four int8 values; ScaleBias codes have zero point 0, so no centering.
+public uint expand_u2(uint word, uint index) {
+  let byte = (word >> (8 * index)) & 0xffu;
+  return (byte & 0x3u) | ((byte & 0xcu) << 6) | ((byte & 0x30u) << 12) | ((byte & 0xc0u) << 18);
+}
+
 public uint centered_u8(uint word, uint zero_point, bool signed_codes) {
   return signed_codes ? word : centered_nibbles(word, zero_point);
 }
