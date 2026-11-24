@@ -576,9 +576,6 @@ impl MatmulKernel for VkMatmulKernel {
                 splits,
                 k_slices,
             } => {
-                let (Some(scales), Some(scale_output), Some(scale_group)) = (scales, scale_output, scale_group) else {
-                    unreachable!("the check gives A8 plans quantized B");
-                };
                 let (codes, a_scales, group_sums) = a8.expect("the baseline plans GemmInt8 for A8 activations only");
                 let partials = (splits > 1)
                     .then(|| command_buffer.allocate_scratch_for_shape(&[splits * m * n], DataType::U32))
@@ -611,6 +608,10 @@ impl MatmulKernel for VkMatmulKernel {
                                 simdgroups,
                                 key.has_rht,
                                 $($depth, $prefetch, $k_slices,)?
+                                key.trellis.is_some(),
+                                key.trellis.map_or(0, |trellis| trellis.vector_width),
+                                key.trellis.map_or(0, |trellis| trellis.transition_bits),
+                                key.trellis.and_then(|trellis| trellis.restart_columns).unwrap_or(0),
                             )
                         })?;
                         kernel.encode(
@@ -625,6 +626,10 @@ impl MatmulKernel for VkMatmulKernel {
                             bias_range.clone(),
                             partials_range.clone(),
                             rht_range.clone(),
+                            trellis.as_ref().map(|trellis| trellis.row_scales.clone()),
+                            trellis.as_ref().map(|trellis| trellis.column_group_sums.clone()),
+                            trellis.as_ref().map(|trellis| trellis.codebook),
+                            trellis.as_ref().map(|trellis| trellis.format.code_row_bytes(k)),
                             k,
                             n,
                             m,

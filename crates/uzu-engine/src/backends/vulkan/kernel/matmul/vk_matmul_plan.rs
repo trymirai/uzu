@@ -54,9 +54,6 @@ impl VkMatmulPlan {
         let capabilities = device.capabilities;
         let units = device.gpu_core_count;
         let max_shared = device.limits.max_shared_memory_size;
-        if shape.b_is_trellis {
-            return Self::gemv_int8(m, shape.gathered, device.limits.subgroup_size);
-        }
         if shape.a == ActivationFormat::Bf16
             && m <= 8
             && capabilities.contains(VkDeviceCapabilities::UNSIGNED_DOT_PRODUCT)
@@ -86,7 +83,7 @@ impl VkMatmulPlan {
                 Self::Gemm(scalar_tiling(m, n, k, shape.b_group_size))
             };
         }
-        if m <= 8 || shape.gathered || !int8_gemm(capabilities) {
+        if m <= 8 || shape.gathered || !int8_gemm(capabilities) || !k.is_multiple_of(ACTIVATION_SCALE_GROUP_SIZE) {
             return Self::gemv_int8(m, shape.gathered, device.limits.subgroup_size);
         }
         let element_fold = capabilities.contains(VkDeviceCapabilities::INT8_ELEMENT_FOLD);
@@ -182,7 +179,7 @@ impl VkMatmulPlan {
             shape.b_is_trellis == (shape.a == ActivationFormat::Trellis),
             "trellis B takes trellis A, and only that",
         )?;
-        require(!shape.b_is_trellis || matches!(self, Self::GemvInt8 { .. }), "trellis runs on GemvInt8")?;
+        require(!shape.b_is_trellis || a8, "trellis runs on the int8 kernels")?;
         require(
             !a8 || shape.b_is_trellis
                 || Self::a8_quantization(shape, data_types, device.capabilities).is_some_and(|quantization| {
