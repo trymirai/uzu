@@ -152,6 +152,7 @@
         commonDevshellPackages = with pkgs;
           [
             nil
+            temurin-bin-27
             playwright-env
             uv
             maturin
