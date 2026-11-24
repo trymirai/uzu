@@ -196,6 +196,7 @@ impl MatmulKernel for MatmulCpuKernel {
         let output_data_type = self.output_data_type;
         let bias_after_rht = post_rht.is_some();
         command_buffer.push_command(move || {
+            let trellis_weights = weight_data.decode_trellis(k_u);
             unsafe {
                 for row in 0..m_u {
                     for col in 0..n_u {
@@ -242,7 +243,9 @@ impl MatmulKernel for MatmulCpuKernel {
                                     };
                                     load(ptr.as_ptr(), weights_data_type, index)
                                 },
-                                WeightData::Trellis(weights) => weights[b_col * k_u + inner],
+                                WeightData::Trellis {
+                                    ..
+                                } => trellis_weights[b_col * k_u + inner],
                                 WeightData::Quantized {
                                     weights,
                                     scales,

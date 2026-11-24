@@ -19,8 +19,14 @@ pub(super) enum WeightData {
         leading_dimension: usize,
         transpose: bool,
     },
-    /// Row-major `[n][k]` weights decoded from a trellis matrix.
-    Trellis(Vec<f32>),
+    /// Trellis codes of `rows` weight rows, decoded by `decode_trellis` when the matmul runs.
+    Trellis {
+        codes: SendPtr<u8>,
+        row_scales: SendPtr<f32>,
+        rows: usize,
+        format: TrellisFormat,
+        codebook: TrellisCodebook,
+    },
     Quantized {
         weights: SendPtr<u8>,
         scales: SendPtr<u8>,
@@ -72,17 +78,19 @@ impl WeightData {
                     });
                 }
                 // Gathered matmuls index weight rows past `n`, so take every row the codes buffer holds.
-                let row_bytes = format.code_row_bytes(k as u32) as usize;
-                let rows = codes.size() / row_bytes;
-                let code_bytes = rows * row_bytes;
-                // SAFETY: the slices cover the whole codes and row_scales buffers, which stay alive while encoding.
-                let (codes, row_scales) = unsafe {
-                    (
-                        std::slice::from_raw_parts(buffer_ptr(codes).as_ptr(), code_bytes),
-                        std::slice::from_raw_parts(buffer_ptr(row_scales).as_ptr().cast::<f32>(), rows),
-                    )
-                };
-                Ok(WeightData::Trellis(decode_trellis(format, codes, row_scales, codebook, k)))
+                let rows = codes.size() / format.code_row_bytes(k as u32) as usize;
+                assert!(
+                    row_scales.size() >= rows * size_of::<f32>(),
+                    "{rows} rows of trellis codes, but row scales for {}",
+                    row_scales.size() / size_of::<f32>()
+                );
+                Ok(WeightData::Trellis {
+                    rows,
+                    codes: buffer_ptr(codes),
+                    row_scales: SendPtr(buffer_ptr(row_scales).as_ptr().cast::<f32>()),
+                    format,
+                    codebook,
+                })
             },
             MatmulB::Quantized(quantized) => Ok(WeightData::Quantized {
                 weights: buffer_ptr(quantized.codes),
@@ -95,6 +103,42 @@ impl WeightData {
                 signed_codes: quantized.signed_codes,
             }),
         }
+    }
+
+    /// Row-major `[rows][k]` trellis weights, `W = row_scale * (codebook.scale * level + codebook.offsets[k % 4])`;
+    /// empty for other weights. A matmul decodes when it runs, so only one decoded matrix is in memory at a time.
+    pub fn decode_trellis(
+        &self,
+        k: usize,
+    ) -> Vec<f32> {
+        let &WeightData::Trellis {
+            codes,
+            row_scales,
+            rows,
+            format,
+            codebook,
+        } = self
+        else {
+            return Vec::new();
+        };
+        let row_bytes = format.code_row_bytes(k as u32) as usize;
+        // SAFETY: the slices cover the codes and row_scales buffers, which stay alive until the matmul runs.
+        let (codes, row_scales) = unsafe {
+            (
+                std::slice::from_raw_parts(codes.as_ptr(), rows * row_bytes),
+                std::slice::from_raw_parts(row_scales.as_ptr(), rows),
+            )
+        };
+        codes
+            .chunks_exact(row_bytes)
+            .zip(row_scales)
+            .flat_map(move |(row, &row_scale)| {
+                (0..k).map(move |column| {
+                    let level = decode_level(format, row, k, column) as f32;
+                    row_scale * (codebook.scale * level + codebook.offsets[column % 4])
+                })
+            })
+            .collect()
     }
 }
 
@@ -125,27 +169,6 @@ fn decode_level(
     let hash_byte = ((hash ^ hash >> 16) >> (8 * (column % format.vector_width as usize))) & 0xFF;
     let field_sum: u32 = (0..4).map(|field| (hash_byte >> (2 * field)) & 3).sum();
     (8 * field_sum + ((3 * (hash_byte & 15)) & 15)) as i32 - 54
-}
-
-/// Decodes `n` code rows of `k` columns into `W[n][k] = row_scale * (codebook.scale * level + codebook.offsets[k % 4])`.
-fn decode_trellis(
-    format: TrellisFormat,
-    codes: &[u8],
-    row_scales: &[f32],
-    codebook: TrellisCodebook,
-    k: usize,
-) -> Vec<f32> {
-    let row_bytes = format.code_row_bytes(k as u32) as usize;
-    codes
-        .chunks_exact(row_bytes)
-        .zip(row_scales)
-        .flat_map(move |(row, &row_scale)| {
-            (0..k).map(move |column| {
-                let level = decode_level(format, row, k, column) as f32;
-                row_scale * (codebook.scale * level + codebook.offsets[column % 4])
-            })
-        })
-        .collect()
 }
 
 #[inline]
