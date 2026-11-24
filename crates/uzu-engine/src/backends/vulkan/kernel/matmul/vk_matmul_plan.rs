@@ -62,9 +62,11 @@ impl VkMatmulPlan {
             return Self::gemv_int8(m, shape.gathered, device.limits.subgroup_size);
         }
         if shape.a == ActivationFormat::Bf16 {
-            let gemm_rows = shape
-                .b_group_size
-                .is_none_or(|group| (shape.b_bits != Some(4) || k.is_multiple_of(2)) && group.is_multiple_of(16));
+            // 2-bit codes have no bf16 GEMM: with bf16 activations every batch runs on the GEMV.
+            let gemm_rows = shape.b_bits != Some(2)
+                && shape
+                    .b_group_size
+                    .is_none_or(|group| (shape.b_bits != Some(4) || k.is_multiple_of(2)) && group.is_multiple_of(16));
             return if shape.gathered || m <= 8 || !gemm_rows {
                 Self::Gemv(if shape.is_quant() {
                     VkGemvTile::quantized(shape, b_layout, input == DataType::BF16 && output == input)
