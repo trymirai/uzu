@@ -38,8 +38,8 @@ public uint2 centered_u4(uint word, uint zero_point, bool signed_codes) {
   return uint2(centered_nibbles(codes & 0x0f0f0f0fu, zero_point), centered_nibbles((codes >> 4) & 0x0f0f0f0fu, zero_point));
 }
 
-public uint centered_u8(uint word, bool signed_codes) {
-  return signed_codes ? word : word ^ 0x80808080u;
+public uint centered_u8(uint word, uint zero_point, bool signed_codes) {
+  return signed_codes ? word : centered_nibbles(word, zero_point);
 }
 
 public float int8_fold(float sum, float activation_scale, WeightGroup weights, int dot, bool scale_bias, int group_sum) {
