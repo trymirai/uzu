@@ -64,18 +64,6 @@ impl Backend for Pyo3 {
         implementation_expansion(context)
     }
 
-    fn method_attributes(metadata: &MethodMetadata) -> TokenStream {
-        match metadata.flavor {
-            MethodFlavor::Constructor => quote! {
-                #[cfg_attr(feature = "bindings-pyo3", new)]
-            },
-            MethodFlavor::Factory => quote! {
-                #[cfg_attr(feature = "bindings-pyo3", staticmethod)]
-            },
-            _ => quote! {},
-        }
-    }
-
     fn method_companions(
         context: &ImplementationContext,
         metadata: &MethodMetadata,
@@ -186,29 +174,10 @@ fn next_item_type_repr(output: &syn::ReturnType) -> Option<String> {
 
 fn build_method_wrapper(metadata: &MethodMetadata) -> TokenStream {
     let method = &metadata.method;
-    let flavor = metadata.flavor;
     let original_ident = &method.sig.ident;
     let original_name = original_ident.to_string();
     let wrapper_ident = format_ident!("__pyo3_{}", original_ident);
     let asyncness = metadata.is_async();
-
-    let pyo3_attribute = if asyncness {
-        match flavor {
-            MethodFlavor::Constructor => quote! { #[new] },
-            MethodFlavor::Factory => quote! { #[staticmethod] },
-            _ => quote! {},
-        }
-    } else {
-        match flavor {
-            MethodFlavor::Constructor => quote! { #[new] },
-            MethodFlavor::Factory => quote! { #[staticmethod] },
-            MethodFlavor::Getter => quote! { #[getter] },
-            MethodFlavor::Setter => quote! { #[setter] },
-            MethodFlavor::Plain | MethodFlavor::FactoryWithCallback | MethodFlavor::StreamNext => {
-                quote! {}
-            },
-        }
-    };
 
     let receiver = metadata.receiver();
     let typed_args = metadata.typed_args();
@@ -242,11 +211,6 @@ fn build_method_wrapper(metadata: &MethodMetadata) -> TokenStream {
         quote! { , }
     } else {
         quote! {}
-    };
-
-    let pyo3_name_attribute = match flavor {
-        MethodFlavor::Constructor => quote! {},
-        _ => quote! { #[pyo3(name = #original_name)] },
     };
 
     let call_target = if receiver.is_some() {
@@ -295,8 +259,7 @@ fn build_method_wrapper(metadata: &MethodMetadata) -> TokenStream {
             }
         };
         quote! {
-            #pyo3_attribute
-            #pyo3_name_attribute
+            #[pyo3(name = #original_name)]
             #stub_attribute
             pub fn #wrapper_ident<'py>(
                 #inputs_with_py
@@ -314,9 +277,14 @@ fn build_method_wrapper(metadata: &MethodMetadata) -> TokenStream {
         } else {
             quote! { #( #typed_arg_tokens ),* }
         };
+        let getter = if metadata.flavor == MethodFlavor::Getter {
+            quote! { #[getter] }
+        } else {
+            quote! {}
+        };
         quote! {
-            #pyo3_attribute
-            #pyo3_name_attribute
+            #getter
+            #[pyo3(name = #original_name)]
             pub fn #wrapper_ident( #inputs ) #output {
                 #call_target( #( #arg_call_tokens ),* )
             }

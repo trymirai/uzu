@@ -43,15 +43,6 @@ impl Backend for Uniffi {
         }
     }
 
-    fn method_attributes(metadata: &MethodMetadata) -> TokenStream {
-        match metadata.flavor {
-            MethodFlavor::Constructor => quote! {
-                #[cfg_attr(feature = "bindings-uniffi", uniffi::constructor)]
-            },
-            _ => quote! {},
-        }
-    }
-
     fn method_companions(
         context: &ImplementationContext,
         metadata: &MethodMetadata,

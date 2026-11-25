@@ -78,17 +78,15 @@ impl Parse for Kind {
                     let flavor_identifier: Ident = content.parse()?;
                     match flavor_identifier.to_string().as_str() {
                         "Plain" => MethodFlavor::Plain,
-                        "Constructor" => MethodFlavor::Constructor,
                         "Factory" => MethodFlavor::Factory,
                         "FactoryWithCallback" => MethodFlavor::FactoryWithCallback,
                         "Getter" => MethodFlavor::Getter,
-                        "Setter" => MethodFlavor::Setter,
                         "StreamNext" => MethodFlavor::StreamNext,
                         other => {
                             return Err(syn::Error::new(
                                 flavor_identifier.span(),
                                 format!(
-                                    "Unknown Method flavor: {other}, expected one of `Plain`, `Constructor`, `Factory`, `FactoryWithCallback`, `Getter`, `Setter`, `StreamNext`"
+                                    "Unknown Method flavor: {other}, expected one of `Plain`, `Factory`, `FactoryWithCallback`, `Getter`, `StreamNext`"
                                 ),
                             ));
                         },

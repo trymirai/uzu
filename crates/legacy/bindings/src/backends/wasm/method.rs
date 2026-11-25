@@ -101,19 +101,14 @@ fn wrapper(
         // napi keeps the Rust name of factories.
         MethodFlavor::Factory => name.to_string(),
         MethodFlavor::StreamNext => "next".to_string(),
-        MethodFlavor::Setter => js_name(name.to_string().trim_start_matches("set_")),
         _ => js_name(&name.to_string()),
     };
     let kind = match metadata.flavor {
-        MethodFlavor::Constructor => quote! { constructor },
         MethodFlavor::Getter => quote! { getter = #js_name },
-        MethodFlavor::Setter => quote! { setter = #js_name },
         _ => quote! { js_name = #js_name },
     };
 
-    let (return_type, attributes, body) = if matches!(metadata.flavor, MethodFlavor::Constructor) {
-        (quote! { ::core::result::Result<Self, ::wasm_bindgen::JsValue> }, quote! { #kind }, quote! { Ok(#call) })
-    } else if is_unit(value_type) {
+    let (return_type, attributes, body) = if is_unit(value_type) {
         (
             quote! { ::core::result::Result<(), ::wasm_bindgen::JsValue> },
             quote! { #kind },

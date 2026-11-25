@@ -89,14 +89,8 @@ impl Backend for Napi {
             MethodFlavor::Plain | MethodFlavor::StreamNext => quote! {
                 #[cfg_attr(feature = "bindings-napi", napi)]
             },
-            MethodFlavor::Constructor => quote! {
-                #[cfg_attr(feature = "bindings-napi", napi(constructor))]
-            },
             MethodFlavor::Getter => quote! {
                 #[cfg_attr(feature = "bindings-napi", napi(getter))]
-            },
-            MethodFlavor::Setter => quote! {
-                #[cfg_attr(feature = "bindings-napi", napi(setter))]
             },
             MethodFlavor::Factory | MethodFlavor::FactoryWithCallback => quote! {},
         }
