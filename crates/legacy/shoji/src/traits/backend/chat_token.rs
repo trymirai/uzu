@@ -33,7 +33,7 @@ pub struct StreamConfig {
 
 pub struct StreamImage {
     pub url: String,
-    pub bytes: Vec<u8>,
+    pub rgb_bytes: Vec<u8>,
 }
 
 #[derive(Default)]

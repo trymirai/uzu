@@ -36,7 +36,7 @@ use crate::util::power::{EnergyRecorder, Error as EnergyError};
 use crate::{
     chat::{
         ChatSessionError,
-        image::{ImageHash, get_image_hashes, get_image_urls, load_images},
+        image::{ImageHash, get_image_hashes, get_msg_image_urls, load_images},
     },
     util::helpers::error_stream,
 };
@@ -275,7 +275,9 @@ impl Session {
         let cached_images_match = image_hashes.starts_with(&self.cached_image_ids);
 
         let pad = self.encoding.image_pad_token_id().map(u64::from);
-        let suffix_urls = get_image_urls(messages).skip(self.cached_image_ids.len());
+
+        let all_image_urls: Vec<&str> = messages.iter().flat_map(get_msg_image_urls).collect();
+        let suffix_urls = all_image_urls.iter().copied().skip(self.cached_image_ids.len());
         let cached = self.encoding.state().tokens.clone();
         if cached_images_match
             && let Some(suffix) = self.encoding.try_append(messages).map_err(ChatSessionError::backend)?
@@ -304,7 +306,8 @@ impl Session {
         } else {
             tracing::warn!("Reprefill: an image in the cached prompt changed");
         }
-        self.input = Self::attach_images(pad, get_image_urls(messages), rendered_ids)?;
+
+        self.input = Self::attach_images(pad, all_image_urls.into_iter(), rendered_ids)?;
         self.cached_image_ids = image_hashes;
         Ok(0)
     }
@@ -334,7 +337,7 @@ impl Session {
         let images: Vec<_> = urls
             .map(|url| StreamImage {
                 url: url.to_owned(),
-                bytes: Vec::new(),
+                rgb_bytes: Vec::new(),
             })
             .collect();
         let pad_count = tokens.iter().filter(|&&token| token == pad).count();
