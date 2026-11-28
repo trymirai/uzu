@@ -17,13 +17,11 @@ fn contains_word(
 
 async fn describe_image(url: &str) -> String {
     let engine = Engine::new(EngineConfig::default()).await.unwrap();
-    let model = engine.model("trymirai/Qwen3.5-9B-M-Vision".to_string()).await.unwrap().expect("Model not found");
+    let model_id = "trymirai/Qwen3.5-9B-M-Vision";
+    let model = engine.model(model_id.to_owned()).await.unwrap().expect("Model not found");
     println!("Loading {model_id}...");
     let download = engine.download(&model).await.unwrap();
     while download.next().await.is_some() {}
-    // let path = dirs::home_dir().unwrap().join(".cache/huggingface/hub/models--trymirai--Qwen3.5-9B-M-Vision/snapshots/214087cc7236233102135f51bd923a43630cb3f2").to_string_lossy().to_string();
-    // let mut model = engine.model(path).await.unwrap().unwrap();
-    // model.encoding = Some(serde_json::json!({"type": "hanashi", "name": "qwen3.5"}).into());
 
     let session = engine.chat(model, ChatConfig::default()).await.unwrap();
     let messages = vec![

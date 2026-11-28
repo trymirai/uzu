@@ -30,13 +30,13 @@ pub enum VisionScalingError {
 
 /// Decodes an image and scales it as HF `smart_resize` does: both sides become multiples of `factor`
 /// (`patch_size * spatial_merge_size`) and the area fits in `min_pixels..=max_pixels`, keeping the aspect ratio.
-pub fn scale(
-    image_bytes: &[u8],
+pub fn image_scale(
+    bytes: &[u8],
     factor: u32,
     min_pixels: u32,
     max_pixels: u32,
 ) -> Result<VisionImage, VisionScalingError> {
-    let image = get_rgb_image(image_bytes, image::Limits::default())?;
+    let image = get_rgb_image(bytes, image::Limits::default())?;
     let (width, height) = get_new_size(&image, factor, min_pixels, max_pixels)?;
     let image = imageops::resize(&image, width, height, FilterType::CatmullRom);
     Ok(VisionImage {

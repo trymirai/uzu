@@ -47,7 +47,7 @@ pub fn scale_images<B: Backend>(
     images
         .iter()
         .map(|image| {
-            let scaled = vision::scale(&image.bytes, factor, min_pixels, max_pixels)
+            let scaled = vision::image_scale(&image.rgb_bytes, factor, min_pixels, max_pixels)
                 .map_err(|err| BackendError::other(format!("{}: {err}", image.url)))?;
             Ok(scaled)
         })
