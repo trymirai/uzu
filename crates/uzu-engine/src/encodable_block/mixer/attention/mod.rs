@@ -26,6 +26,7 @@ use crate::{
         batch_topology::{BatchKind, BatchTopology},
         linear::{InputRhtParameters, Linear, LinearBlockError, LinearEncodeError},
         mixer::{Mixer, MixerEncodeError, MixerState, attention::rope::RoPE},
+        residual::SublayerInput,
     },
     safetensors::{ParameterLoaderError, ParameterTree},
     utils::maybe_mut::MaybeMut,
@@ -300,12 +301,20 @@ impl<B: Backend> Attention<B> {
 
     fn attend(
         &self,
-        hidden: B::ScratchBuffer,
+        hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
         mut state: Option<MaybeMut<AttentionState<B>>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, AttentionEncodeError<B>> {
-        let qkvg = self.projection.encode(hidden, batch_dim.size(), command_buffer)?;
+        let qkvg = match hidden {
+            SublayerInput::Single(hidden) => self.projection.encode(hidden, batch_dim.size(), command_buffer)?,
+            SublayerInput::Separate {
+                query,
+                key,
+                value,
+            } => todo!("separate QKV projections"),
+        };
+
         let gate = self.has_gate.then(|| {
             qkvg.subrange(
                 (self.projection_dim - self.num_q_heads * self.head_dim) as usize * self.data_type.size_in_bytes()..,
@@ -498,7 +507,7 @@ impl<B: Backend> Mixer<B> for Attention<B> {
 
     fn encode(
         &self,
-        hidden: B::ScratchBuffer,
+        hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
         state: Option<MaybeMut<dyn MixerState<B>>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,

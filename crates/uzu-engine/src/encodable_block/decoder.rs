@@ -71,17 +71,21 @@ impl<B: Backend> Decoder<B> {
     ) -> Result<Self, DecoderError<B>> {
         if let Some(budget) = tree_budget
             && budget > GDN_MAX_TREE_SIZE
-            && config
+            && let Some(layer_index) = config
                 .transformer_config
                 .layer_configs
                 .iter()
-                .any(|layer| matches!(layer.mixer.body_config, AnyTokenMixerConfig::DeltaNetConfig(_)))
+                .position(|layer| matches!(layer.mixer.body_config, AnyTokenMixerConfig::DeltaNetConfig(_)))
         {
             let error = DeltaNetNewError::UnsupportedConfiguration(format!(
                 "selected tree budget of {budget} exceeds the GDN verifier limit of {GDN_MAX_TREE_SIZE} nodes"
             ));
             let layer_error = TransformerLayerError::Mixer(MixerNewError::DeltaNet(error));
-            return Err(TransformerNewError::Layer(layer_error).into());
+            return Err(TransformerNewError::Layer {
+                layer_index: layer_index as u32,
+                source: layer_error,
+            }
+            .into());
         }
 
         let (embedding, readout_input_hadamard_factors) = Embedding::new(
