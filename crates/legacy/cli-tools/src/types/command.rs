@@ -180,16 +180,6 @@ impl Command {
         Self::new("rustup").with_argument("show")
     }
 
-    pub fn cargo_install(
-        name: &str,
-        version: &str,
-    ) -> Self {
-        Self::new("cargo")
-            .with_argument("install")
-            .with_argument("--locked")
-            .with_argument(&format!("cargo-{name}@{}", version))
-    }
-
     pub fn cargo_build(
         package: String,
         target: String,
@@ -400,34 +390,6 @@ impl Command {
 }
 
 impl Command {
-    pub fn cargo_swift_package(
-        name: String,
-        target: String,
-        features: Vec<String>,
-        configuration: Configuration,
-    ) -> Self {
-        let mut command = Self::new("cargo")
-            .with_argument("swift")
-            .with_argument("package")
-            .with_arguments(vec!["--name".to_string(), name.clone()])
-            .with_arguments(vec!["--xcframework-name".to_string(), name.clone()])
-            .with_arguments(vec!["--target".to_string(), target])
-            .with_argument("--no-default-features")
-            .with_arguments(vec!["--features".to_string(), features.join(",")])
-            .with_argument("--skip-toolchains-check")
-            .with_argument("-y");
-        command = match configuration {
-            Configuration::Debug => command,
-            Configuration::Release => command.with_argument("--release"),
-        };
-        command.with_arguments(vec![
-            "--platforms".to_string(),
-            "macos".to_string(),
-            "ios".to_string(),
-            "maccatalyst".to_string(),
-        ])
-    }
-
     pub fn xcodebuild() -> Self {
         Self::new("xcodebuild")
     }

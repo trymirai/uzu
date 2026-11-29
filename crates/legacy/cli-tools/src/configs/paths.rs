@@ -122,8 +122,8 @@ impl Paths {
         self.bindings_for_language_path(Language::Swift).join("Sources").join("Uzu").join("Generated")
     }
 
-    pub fn swift_slices_path(&self) -> PathBuf {
-        self.artifacts_path().join("swift").join("slices")
+    pub fn swift_bindings_path(&self) -> PathBuf {
+        self.artifacts_path().join("swift").join("bindings")
     }
 
     pub fn root_package_swift_path(&self) -> PathBuf {

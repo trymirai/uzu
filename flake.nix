@@ -174,7 +174,6 @@
           ++ (with pkgs;
             lib.optionals stdenv.hostPlatform.isDarwin [
               (pkgs.callPackage ./scripts/cargo-instruments.nix {})
-              cargo-swift
               tuist
             ]);
         hostToolchainDevshellPackages = commonDevshellPackages ++ benchmarkDevshellPackages ++ [rustShimHostCC];

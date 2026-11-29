@@ -160,8 +160,6 @@ bitflags = "2.13.2"
 bon = "3.10.2"
 jiff = { version = "0.2.38", features = ["js"] }
 jsonschema = "0.59.0"
-# Please make sure to use compatible versions of the cargo-swift / uniffi pair.
-# See: https://github.com/antoniusnaumann/cargo-swift?tab=readme-ov-file#installing-for-a-different-uniffi-version
 uniffi = { version = "0.31.2", features = ["tokio"] }
 napi = { version = "3.14.2", features = [
     "napi10",

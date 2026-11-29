@@ -6,9 +6,6 @@ TVOS_DEPLOYMENT_TARGET = "26.4"
 WATCHOS_DEPLOYMENT_TARGET = "26.4"
 
 [tools]
-# Please make sure to use compatible versions of the cargo-swift / uniffi pair.
-# See: https://github.com/antoniusnaumann/cargo-swift?tab=readme-ov-file#installing-for-a-different-uniffi-version
-swift = { provider = "cargo", version = "0.11.1" }
 maturin = { provider = "uv", version = "1.15.0" }
 
 [targets."aarch64-apple-darwin"]
@@ -108,7 +105,7 @@ targets = [
     "aarch64-apple-ios-sim",
     "aarch64-apple-ios-macabi",
 ]
-tools = ["swift"]
+tools = []
 bindings = ["uniffi"]
 examples_path = "crates/legacy/uzu/bindings/swift/Sources/Examples"
 metadata = { image_url = "https://artifacts.trymirai.com/social/github/uzu-swift-header.jpg", badges = [
@@ -163,7 +160,7 @@ typescript_downloads = '[![Downloads](https://img.shields.io/npm/dm/@trymirai/uz
 swift = '[![Swift](https://img.shields.io/badge/Swift-blue)](crates/legacy/uzu/bindings/swift)'
 swift_platforms = '[![Platforms](https://img.shields.io/badge/Platforms-iOS%20%7C%20macOS%20%7C%20Mac%20Catalyst-blue)](Package.swift)'
 swift_spm = '[![SPM](https://img.shields.io/badge/SPM-compatible-blue)](Package.swift)'
-swift_version = '[![Swift](https://img.shields.io/badge/Swift-5.9-blue)](https://swift.org)'
+swift_version = '[![Swift](https://img.shields.io/badge/Swift-5.10-blue)](https://swift.org)'
 
 [examples]
 quick-start = { title = "Quick Start", description = "Minimal snippet that downloads a model and generates a single reply" }
