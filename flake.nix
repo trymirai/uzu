@@ -157,7 +157,7 @@
             maturin
             nodejs_26
             pnpm_12
-            wasm-bindgen-cli_0_2_129 # Keep in sync with Cargo.toml.
+            wasm-bindgen-cli_0_2_130 # Keep in sync with Cargo.toml.
             (pkgs.callPackage ./scripts/safetensors-explorer.nix {})
             (pkgs.callPackage ./scripts/urun.nix {})
             evcxr
