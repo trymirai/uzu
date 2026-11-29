@@ -6,7 +6,7 @@ TVOS_DEPLOYMENT_TARGET = "26.4"
 WATCHOS_DEPLOYMENT_TARGET = "26.4"
 
 [tools]
-maturin = { provider = "uv", version = "1.15.0" }
+maturin = { provider = "uv", version = "1.16.0" }
 
 [targets."aarch64-apple-darwin"]
 features = ["metal"]
