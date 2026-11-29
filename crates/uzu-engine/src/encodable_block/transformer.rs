@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding},
-    config::transformer::TransformerConfig,
+    config::{residual::AnyConnectionConfig, transformer::TransformerConfig},
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
@@ -13,7 +13,7 @@ use crate::{
         linear::InputRhtParameters,
         mixer::MixerState,
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
-        residual::{ResidualEncodeError, ResidualHead, ResidualNewError},
+        residual::{ResidualEncodeError, ResidualHead, ResidualNewError, ResidualStream},
         transformer_layer::{StreamOpStates, TransformerLayer, TransformerLayerError},
     },
     safetensors::ParameterTree,
@@ -29,6 +29,7 @@ struct StateId(u32);
 struct CacheStep {
     layer: LayerId,
     state: StepState,
+    // `Some` iff we're using block attention residuals.
     loop_action: Option<LoopAction>,
     captures_hidden: bool,
 }
@@ -62,6 +63,8 @@ struct LayerSchedule {
     hidden_capture_count: u32,
     /// whether any of the readout steps have hidden layers that need to be captured
     has_readout_hiddens: bool,
+    /// The most block attention sources (closed blocks plus the running sum) held at once during a pass.
+    block_source_capacity: u32,
     first_ngram_step: Option<usize>,
 }
 
@@ -82,12 +85,15 @@ pub enum ScheduleError {
     },
     #[error("Looped layer indices skip layer {0}")]
     SkippedLayerIndex(u32),
+    #[error("Loop entry layer {0} doesn't start an attention residual block")]
+    LoopEntryMidBlock(u32),
 }
 
 impl LayerSchedule {
     fn new(
         kv_sources: &[Option<u32>],
         has_ngram_embeddings: &[bool],
+        starts_block: &[bool],
         layer_order: Option<&[u32]>,
         hidden_feature_layer_indices: Option<&[u32]>,
     ) -> Result<Self, ScheduleError> {
@@ -214,6 +220,25 @@ impl LayerSchedule {
             }
         }
 
+        let mut entry_blocks_len = vec![0; kv_sources.len()];
+        let mut blocks_len = 0;
+        let mut max_blocks_len = 0;
+        for step in &cache_steps {
+            let layer = step.layer.0 as usize;
+            match step.loop_action {
+                Some(LoopAction::Start) if !starts_block[layer] => {
+                    return Err(ScheduleError::LoopEntryMidBlock(step.layer.0));
+                },
+                Some(LoopAction::Start) => entry_blocks_len[layer] = blocks_len,
+                Some(LoopAction::Restart) => blocks_len = entry_blocks_len[layer],
+                None => {},
+            }
+            if starts_block[layer] {
+                blocks_len += 1;
+                max_blocks_len = u32::max(max_blocks_len, blocks_len);
+            }
+        }
+
         let last_stateful = cache_steps
             .iter()
             .rposition(|step| matches!(step.state, StepState::Owned(_)) || has_ngram_embeddings[step.layer.0 as usize])
@@ -240,6 +265,7 @@ impl LayerSchedule {
             owned_cache_count,
             hidden_capture_count,
             has_readout_hiddens,
+            block_source_capacity: max_blocks_len + 1,
             first_ngram_step,
         })
     }
@@ -260,7 +286,7 @@ pub struct TransformerEncodeOutput<B: Backend> {
 
 /// See [`Transformer::begin`].
 pub struct TransformerPass<B: Backend> {
-    stream: B::ScratchBuffer,
+    stream: ResidualStream<B>,
     hidden_features: Vec<B::ScratchBuffer>,
     output_range: Option<Range<u32>>,
     next_step: usize,
@@ -319,8 +345,11 @@ impl<B: Backend> TransformerState<B> {
 pub enum TransformerNewError<B: Backend> {
     #[error("Backend error: {0}")]
     Backend(#[source] B::Error),
-    #[error("Layer error: {0}")]
-    Layer(#[from] TransformerLayerError<B>),
+    #[error("Layer {layer_index} error: {source}")]
+    Layer {
+        layer_index: u32,
+        source: TransformerLayerError<B>,
+    },
     #[error("Normalization error: {0}")]
     Normalization(#[from] NormalizationNewError<B>),
     #[error("Residual error: {0}")]
@@ -331,6 +360,8 @@ pub enum TransformerNewError<B: Backend> {
     HiddenFeaturesRequireAdditiveResidual,
     #[error("Layer schedule error: {0}")]
     Schedule(#[from] ScheduleError),
+    #[error("Block attention residuals support only one loop")]
+    MultipleLoops,
 }
 
 #[derive(Debug, Error)]
@@ -363,14 +394,6 @@ impl<B: Backend> Transformer<B> {
         context: &B::Context,
     ) -> Result<Self, TransformerNewError<B>> {
         let residual_config = transformer_config.residual_config.clone();
-        let residual_head = ResidualHead::new(
-            &residual_config,
-            transformer_config.model_dim,
-            input_data_type,
-            &parameter_tree.subtree("residual_head"),
-            context,
-        )
-        .await?;
 
         let num_layers = transformer_config.layer_configs.len() as u32;
         let mut layers = Vec::with_capacity(num_layers as usize);
@@ -390,7 +413,11 @@ impl<B: Backend> Transformer<B> {
                 &mut files,
                 context,
             )
-            .await?;
+            .await
+            .map_err(|source| TransformerNewError::Layer {
+                layer_index,
+                source,
+            })?;
 
             layers.push(layer);
         }
@@ -413,18 +440,43 @@ impl<B: Backend> Transformer<B> {
             (None, None) => None,
         };
 
-        if hidden_feature_layer_indices.is_some() && !matches!(residual_head, ResidualHead::Additive) {
-            return Err(TransformerNewError::HiddenFeaturesRequireAdditiveResidual);
-        }
-
         let kv_sources = layers.iter().map(|layer| layer.kv_source_layer_index).collect::<Box<[_]>>();
         let has_ngram_embeddings = layers.iter().map(|layer| layer.has_ngram_embeddings()).collect::<Box<[_]>>();
+        let starts_block = transformer_config
+            .layer_configs
+            .iter()
+            .map(|layer_config| {
+                matches!(
+                    &layer_config.mixer.common.connection_config,
+                    Some(AnyConnectionConfig::AttnResQKVReadConfig(config)) if config.starts_block
+                )
+            })
+            .collect::<Box<[_]>>();
         let schedule = LayerSchedule::new(
             &kv_sources,
             &has_ngram_embeddings,
+            &starts_block,
             transformer_config.layer_order.as_deref(),
             hidden_feature_layer_indices,
         )?;
+
+        if schedule.cache_steps.iter().filter(|step| step.loop_action == Some(LoopAction::Start)).count() > 1 {
+            return Err(TransformerNewError::MultipleLoops);
+        }
+
+        let residual_head = ResidualHead::new(
+            &residual_config,
+            schedule.block_source_capacity,
+            transformer_config.model_dim,
+            input_data_type,
+            &parameter_tree.subtree("residual_head"),
+            context,
+        )
+        .await?;
+
+        if hidden_feature_layer_indices.is_some() && !matches!(residual_head, ResidualHead::Additive) {
+            return Err(TransformerNewError::HiddenFeaturesRequireAdditiveResidual);
+        }
 
         Ok(Self {
             layers: layers.into_boxed_slice(),
@@ -437,12 +489,17 @@ impl<B: Backend> Transformer<B> {
 
     fn capture_hidden_feature(
         &self,
-        stream: impl BufferRef<Backend = B>,
+        stream: &ResidualStream<B>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, B::Error> {
-        let mut copy = command_buffer.allocate_scratch(stream.size())?;
-        command_buffer.encode_copy(stream, &mut copy);
-        Ok(copy)
+        match stream {
+            ResidualStream::Single(stream) => {
+                let mut copy = command_buffer.allocate_scratch(stream.size())?;
+                command_buffer.encode_copy(stream, &mut copy);
+                Ok(copy)
+            },
+            _ => unreachable!(),
+        }
     }
 
     pub fn model_dim(&self) -> u32 {
@@ -581,7 +638,43 @@ impl<B: Backend> Transformer<B> {
             let step = &self.schedule.cache_steps[step_index];
             let command_buffer =
                 &mut *command_buffer.debug_group(&format!("step {step_index} (layer {})", step.layer.0));
-            // TODO: `step.loop_action` is available here to handle restarts for block attention
+
+            match step.loop_action {
+                None => (),
+                Some(LoopAction::Start) => match &mut stream {
+                    ResidualStream::Single(_) => unreachable!(),
+                    ResidualStream::AttentionBlocks {
+                        blocks: _,
+                        blocks_len,
+                        previous_pass: _,
+                        start_index,
+                    } => {
+                        assert!(start_index.is_none());
+                        *start_index = Some(*blocks_len + 1)
+                    },
+                },
+                Some(LoopAction::Restart) => match &mut stream {
+                    ResidualStream::Single(_) => unreachable!(),
+                    ResidualStream::AttentionBlocks {
+                        blocks,
+                        blocks_len,
+                        previous_pass,
+                        start_index,
+                    } => {
+                        let start_index = start_index.unwrap();
+                        let slot_size = blocks.size() / self.schedule.block_source_capacity as usize;
+                        let pass_range = start_index * slot_size..(*blocks_len + 1) * slot_size;
+
+                        let mut pass = command_buffer
+                            .allocate_scratch(pass_range.end - pass_range.start)
+                            .map_err(TransformerEncodeError::Backend)?;
+                        command_buffer.encode_copy((&*blocks).subrange(pass_range), &mut pass);
+                        *previous_pass = Some(pass);
+                        *blocks_len = start_index - 1;
+                    },
+                },
+            }
+
             let layer_state = state.as_deref_mut().map(|state| {
                 let mixer_state = match step.state {
                     StepState::Owned(state_id) => MaybeMut::Mut(state.states[state_id.0 as usize].as_mut()),
@@ -659,7 +752,7 @@ impl<B: Backend> Transformer<B> {
         let (hidden, row_offset) =
             match self.residual_head.readout(&stream, output_range.start, output_row_count, command_buffer)? {
                 Some(hidden) => (hidden, 0),
-                None => (stream, output_range.start),
+                None => (stream.into_single().unwrap(), output_range.start),
             };
         let output = match &self.output_norm {
             Some(output_norm) => output_norm

@@ -66,7 +66,14 @@ fn build(
     layer_order: Option<&[u32]>,
     hidden_targets: Option<&[u32]>,
 ) -> LayerSchedule {
-    LayerSchedule::new(kv_sources, &vec![false; kv_sources.len()], layer_order, hidden_targets).unwrap()
+    LayerSchedule::new(
+        kv_sources,
+        &vec![false; kv_sources.len()],
+        &vec![true; kv_sources.len()],
+        layer_order,
+        hidden_targets,
+    )
+    .unwrap()
 }
 
 #[uzu_test]
@@ -88,7 +95,8 @@ fn shared_layer_feeding_an_owning_layer_stays_a_cache_step() {
 
 #[uzu_test]
 fn trailing_shared_ngram_layer_stays_a_cache_step() {
-    let schedule = LayerSchedule::new(&[None, Some(0), Some(0)], &[false, true, false], None, None).unwrap();
+    let schedule =
+        LayerSchedule::new(&[None, Some(0), Some(0)], &[false, true, false], &[true; 3], None, None).unwrap();
 
     assert_eq!(*schedule.cache_steps, [owned(0, 0), shared(1, 0)]);
     assert_eq!(*schedule.readout_steps, [readout(2, 0)]);
@@ -97,7 +105,8 @@ fn trailing_shared_ngram_layer_stays_a_cache_step() {
 
 #[uzu_test]
 fn pre_ngram_steps_stop_at_first_ngram_visit() {
-    let schedule = LayerSchedule::new(&[None; 3], &[false, false, true], Some(&[0, 1, 0, 1, 2]), None).unwrap();
+    let schedule =
+        LayerSchedule::new(&[None; 3], &[false, false, true], &[true; 3], Some(&[0, 1, 0, 1, 2]), None).unwrap();
 
     assert_eq!(schedule.first_ngram_step, Some(4));
     assert_eq!(build(&[None; 3], Some(&[0, 1, 0, 1, 2]), None).first_ngram_step, None);
@@ -215,8 +224,10 @@ fn rejects_invalid_configs() {
 
     for (name, kv_sources, layer_order, hidden_targets, expected) in cases {
         let has_ngram_embeddings = vec![false; kv_sources.len()];
+        let starts_block = vec![true; kv_sources.len()];
         assert_eq!(
-            LayerSchedule::new(kv_sources, &has_ngram_embeddings, *layer_order, *hidden_targets).unwrap_err(),
+            LayerSchedule::new(kv_sources, &has_ngram_embeddings, &starts_block, *layer_order, *hidden_targets)
+                .unwrap_err(),
             *expected,
             "{name}"
         );
@@ -248,9 +259,14 @@ fn layer_order() -> impl Strategy<Value = (usize, Vec<u32>)> {
 fn looped_schedule_follows_order() {
     proptest!(|((layer_count, order) in layer_order(), hidden_mask in vec(any::<bool>(), 32))| {
         let hidden_targets = (0..order.len() as u32).filter(|&step| hidden_mask[step as usize]).collect::<Vec<_>>();
-        let schedule =
-            LayerSchedule::new(&vec![None; layer_count], &vec![false; layer_count], Some(&order), Some(&hidden_targets))
-                .unwrap();
+        let schedule = LayerSchedule::new(
+            &vec![None; layer_count],
+            &vec![false; layer_count],
+            &vec![true; layer_count],
+            Some(&order),
+            Some(&hidden_targets),
+        )
+        .unwrap();
 
         let restart_targets = order.windows(2).filter(|pair| pair[1] <= pair[0]).map(|pair| pair[1]).collect::<BTreeSet<_>>();
         let expected = order.iter().enumerate().map(|(step, &layer)| CacheStep {
