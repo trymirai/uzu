@@ -4,12 +4,11 @@
   </picture>
 </p>
 
-<a href="https://discord.com/invite/trymirai"><img src="https://img.shields.io/discord/1377764166764462120?label=Discord&color=brightgreen" alt="Discord"></a> <a href="mailto:contact@getmirai.co?subject=Interested%20in%20Mirai"><img src="https://img.shields.io/badge/Send-Email-brightgreen" alt="Contact us"></a> <a href="https://docs.trymirai.com"><img src="https://img.shields.io/badge/Read-Docs-brightgreen" alt="Read docs"></a> [![License](https://img.shields.io/badge/License-MIT-brightgreen)](LICENSE) [![Build](https://github.com/trymirai/uzu/actions/workflows/tests.yml/badge.svg)](https://github.com/trymirai/uzu/actions) [![Swift](https://img.shields.io/badge/Swift-blue)](crates/legacy/uzu/bindings/swift) [![SPM](https://img.shields.io/badge/SPM-compatible-blue)](Package.swift) [![Platforms](https://img.shields.io/badge/Platforms-iOS%20%7C%20macOS%20%7C%20Mac%20Catalyst-blue)](Package.swift) [![Swift](https://img.shields.io/badge/Swift-5.10-blue)](https://swift.org)
+<a href="https://discord.com/invite/trymirai"><img src="https://img.shields.io/discord/1377764166764462120?label=Discord&color=brightgreen" alt="Discord"></a> <a href="mailto:contact@getmirai.co?subject=Interested%20in%20Mirai"><img src="https://img.shields.io/badge/Send-Email-brightgreen" alt="Contact us"></a> <a href="https://docs.trymirai.com"><img src="https://img.shields.io/badge/Read-Docs-brightgreen" alt="Read docs"></a> [![License](https://img.shields.io/badge/License-MIT-brightgreen)](LICENSE) [![Build](https://github.com/trymirai/uzu/actions/workflows/tests.yml/badge.svg)](https://github.com/trymirai/uzu/actions) [![Swift](https://img.shields.io/badge/Swift-blue)](crates/legacy/uzu/bindings/swift) [![SPM](https://img.shields.io/badge/SPM-compatible-blue)](Package.swift) [![Platforms](https://img.shields.io/badge/Platforms-iOS%20%7C%20macOS%20%7C%20Mac%20Catalyst-blue)](Package.swift) [![Swift](https://img.shields.io/badge/Swift-5.10-blue)](https://swift.org) 
 
 # uzu
 
-A high-performance inference engine for AI models. It allows you to deploy AI directly in your app with **zero
-latency**, **full data privacy**, and **no inference costs**. Key features:
+A high-performance inference engine for AI models. It allows you to deploy AI directly in your app with **zero latency**, **full data privacy**, and **no inference costs**. Key features:
 
 - Simple, high-level API
 - Unified model configurations, making it easy to add support for new models
@@ -18,6 +17,8 @@ latency**, **full data privacy**, and **no inference costs**. Key features:
 - [Broad model support](https://trymirai.com/local-models)
 
 ## Quick Start
+
+
 
 Add the dependency:
 
@@ -64,15 +65,14 @@ public func runQuickStart() async throws {
 }
 ```
 
+
 <br>
 
-Everything from model downloading to inference configuration is handled automatically. Refer to
-the [documentation](https://docs.trymirai.com) for details on how to customize each step of the process.
+Everything from model downloading to inference configuration is handled automatically. Refer to the [documentation](https://docs.trymirai.com) for details on how to customize each step of the process.
 
 ## Examples
 
-You can run any example via `cargo tools example` \<**swift**\> \<**chat** | **chat-cloud** | **chat-shared-instance** |
-**chat-structured-output** | **quick-start** | **tool-calls** | **vision**\>:
+You can run any example via `cargo tools example` \<**swift**\> \<**chat** | **chat-cloud** | **chat-shared-instance** | **chat-structured-output** | **quick-start** | **tool-calls** | **vision**\>:
 
 ### Chat
 
@@ -119,11 +119,7 @@ public func runChat() async throws {
 }
 ```
 
-<br>Once loaded, the same `ChatSession` can be reused for multiple requests until you drop it. Each model may consume a
-significant amount of RAM, so it's important to keep only one session loaded at a time. For iOS apps, we recommend
-adding
-the [Increased Memory Capability](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.kernel.increased-memory-limit)
-entitlement to ensure your app can allocate the required memory.
+<br>Once loaded, the same `ChatSession` can be reused for multiple requests until you drop it. Each model may consume a significant amount of RAM, so it's important to keep only one session loaded at a time. For iOS apps, we recommend adding the [Increased Memory Capability](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.kernel.increased-memory-limit) entitlement to ensure your app can allocate the required memory.
 
 ### Chat with the cloud model
 
@@ -205,8 +201,7 @@ public func runChatSharedInstance() async throws {
 
 ### Chat with structured output
 
-Sometimes you want the generated output to be valid JSON with predefined fields. You can use `Grammar` to manually
-specify a JSON schema for the response you want to receive:
+Sometimes you want the generated output to be valid JSON with predefined fields. You can use `Grammar` to manually specify a JSON schema for the response you want to receive:
 
 ```swift
 import Foundation
@@ -331,6 +326,11 @@ import Foundation
 import Uzu
 
 public func runVision() async throws {
+    let sources = [
+        "https://assets.trymirai.com/images/artifacts/photo-cat.jpeg",
+        "https://assets.trymirai.com/images/artifacts/photo-london.jpeg",
+    ]
+
     let engineConfig = EngineConfig.create()
     let engine = try await Engine.create(config: engineConfig)
 
@@ -343,15 +343,17 @@ public func runVision() async throws {
     }
     print()
 
+    var userMessage = ChatMessage.user()
+    for source in sources {
+        userMessage = userMessage.withBlock(block: .image(bytes: try await loadImage(source: source)))
+    }
+
     let session = try await engine.chat(model: model, config: .create())
     let messages = [
         ChatMessage.system()
             .withText(text: "You are a helpful assistant")
             .withReasoningEffort(reasoningEffort: .disabled),
-        ChatMessage.user()
-            .withBlock(block: .image(url: "https://assets.trymirai.com/images/artifacts/photo-cat.jpeg"))
-            .withBlock(block: .image(url: "https://assets.trymirai.com/images/artifacts/photo-london.jpeg"))
-            .withText(text: "What's on the images?")
+        userMessage.withText(text: "What's on the images?")
     ]
     let replies = try await session.reply(input: messages, config: ChatReplyConfig.create().withTokenLimit(tokenLimit: 256))
     guard let message = replies.last?.message else {
@@ -361,12 +363,21 @@ public func runVision() async throws {
     print("Reasoning: \(message.reasoning() ?? "")")
     print("Text: \(message.text() ?? "")")
 }
+
+private func loadImage(source: String) async throws -> Data {
+    if source.hasPrefix("http://") || source.hasPrefix("https://"), let url = URL(string: source) {
+        let (data, _) = try await URLSession.shared.data(from: url)
+        return data
+    }
+    return try Data(contentsOf: URL(fileURLWithPath: source))
+}
 ```
+
+
 
 ## Troubleshooting
 
-If you experience any problems, please contact us via [Discord](https://discord.com/invite/trymirai)
-or [email](mailto:contact@getmirai.co).
+If you experience any problems, please contact us via [Discord](https://discord.com/invite/trymirai) or [email](mailto:contact@getmirai.co).
 
 ## License
 

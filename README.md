@@ -4,12 +4,11 @@
   </picture>
 </p>
 
-<a href="https://discord.com/invite/trymirai"><img src="https://img.shields.io/discord/1377764166764462120?label=Discord&color=brightgreen" alt="Discord"></a> <a href="mailto:contact@getmirai.co?subject=Interested%20in%20Mirai"><img src="https://img.shields.io/badge/Send-Email-brightgreen" alt="Contact us"></a> <a href="https://docs.trymirai.com"><img src="https://img.shields.io/badge/Read-Docs-brightgreen" alt="Read docs"></a> [![License](https://img.shields.io/badge/License-MIT-brightgreen)](LICENSE) [![Build](https://github.com/trymirai/uzu/actions/workflows/tests.yml/badge.svg)](https://github.com/trymirai/uzu/actions) [![Python](https://img.shields.io/badge/Python-orange)](crates/legacy/uzu/bindings/python) [![Package](https://img.shields.io/pypi/v/uzu?color=orange&label=Package&v=0.7.5)](https://pypi.org/project/uzu/) [![Python](https://img.shields.io/pypi/pyversions/uzu?color=orange&label=Python&v=0.7.5)](https://pypi.org/project/uzu/) [![TypeScript](https://img.shields.io/badge/TypeScript-yellow)](crates/legacy/uzu/bindings/typescript) [![Package](https://img.shields.io/npm/v/@trymirai/uzu?color=yellow&label=Package&v=0.7.5)](https://www.npmjs.com/package/@trymirai/uzu) [![Downloads](https://img.shields.io/npm/dm/@trymirai/uzu?color=yellow&label=Downloads&v=0.7.5)](https://www.npmjs.com/package/@trymirai/uzu) [![Swift](https://img.shields.io/badge/Swift-blue)](crates/legacy/uzu/bindings/swift) [![SPM](https://img.shields.io/badge/SPM-compatible-blue)](Package.swift) [![Platforms](https://img.shields.io/badge/Platforms-iOS%20%7C%20macOS%20%7C%20Mac%20Catalyst-blue)](Package.swift) [![Swift](https://img.shields.io/badge/Swift-5.10-blue)](https://swift.org) [![Kotlin](https://img.shields.io/badge/Kotlin-purple)](crates/legacy/uzu/bindings/kotlin)
+<a href="https://discord.com/invite/trymirai"><img src="https://img.shields.io/discord/1377764166764462120?label=Discord&color=brightgreen" alt="Discord"></a> <a href="mailto:contact@getmirai.co?subject=Interested%20in%20Mirai"><img src="https://img.shields.io/badge/Send-Email-brightgreen" alt="Contact us"></a> <a href="https://docs.trymirai.com"><img src="https://img.shields.io/badge/Read-Docs-brightgreen" alt="Read docs"></a> [![License](https://img.shields.io/badge/License-MIT-brightgreen)](LICENSE) [![Build](https://github.com/trymirai/uzu/actions/workflows/tests.yml/badge.svg)](https://github.com/trymirai/uzu/actions) [![Python](https://img.shields.io/badge/Python-orange)](crates/legacy/uzu/bindings/python) [![Package](https://img.shields.io/pypi/v/uzu?color=orange&label=Package&v=0.7.5)](https://pypi.org/project/uzu/) [![Python](https://img.shields.io/pypi/pyversions/uzu?color=orange&label=Python&v=0.7.5)](https://pypi.org/project/uzu/) [![TypeScript](https://img.shields.io/badge/TypeScript-yellow)](crates/legacy/uzu/bindings/typescript) [![Package](https://img.shields.io/npm/v/@trymirai/uzu?color=yellow&label=Package&v=0.7.5)](https://www.npmjs.com/package/@trymirai/uzu) [![Downloads](https://img.shields.io/npm/dm/@trymirai/uzu?color=yellow&label=Downloads&v=0.7.5)](https://www.npmjs.com/package/@trymirai/uzu) [![Swift](https://img.shields.io/badge/Swift-blue)](crates/legacy/uzu/bindings/swift) [![SPM](https://img.shields.io/badge/SPM-compatible-blue)](Package.swift) [![Platforms](https://img.shields.io/badge/Platforms-iOS%20%7C%20macOS%20%7C%20Mac%20Catalyst-blue)](Package.swift) [![Swift](https://img.shields.io/badge/Swift-5.10-blue)](https://swift.org) [![Kotlin](https://img.shields.io/badge/Kotlin-purple)](crates/legacy/uzu/bindings/kotlin) 
 
 # uzu
 
-A high-performance inference engine for AI models. It allows you to deploy AI directly in your app with **zero
-latency**, **full data privacy**, and **no inference costs**. Key features:
+A high-performance inference engine for AI models. It allows you to deploy AI directly in your app with **zero latency**, **full data privacy**, and **no inference costs**. Key features:
 
 - Simple, high-level API
 - Unified model configurations, making it easy to add support for new models
@@ -18,6 +17,8 @@ latency**, **full data privacy**, and **no inference costs**. Key features:
 - [Broad model support](https://trymirai.com/local-models)
 
 ## Quick Start
+
+
 
 <details>
 <summary>Rust</summary>
@@ -314,14 +315,11 @@ suspend fun runQuickStart() {
 
 <br>
 
-Everything from model downloading to inference configuration is handled automatically. Refer to
-the [documentation](https://docs.trymirai.com) for details on how to customize each step of the process.
+Everything from model downloading to inference configuration is handled automatically. Refer to the [documentation](https://docs.trymirai.com) for details on how to customize each step of the process.
 
 ## Examples
 
-You can run any example via `cargo tools example` \<**rust** | **python** | **swift** | **typescript** | **kotlin**\> \<
-**chat** | **chat-cloud** | **chat-shared-instance** | **chat-structured-output** | **quick-start** | **tool-calls** |
-**vision**\>:
+You can run any example via `cargo tools example` \<**rust** | **python** | **swift** | **typescript** | **kotlin**\> \<**chat** | **chat-cloud** | **chat-shared-instance** | **chat-structured-output** | **quick-start** | **tool-calls** | **vision**\>:
 
 ### Chat
 
@@ -593,11 +591,7 @@ suspend fun runChat() {
 </details>
 
 
-<br>Once loaded, the same `ChatSession` can be reused for multiple requests until you drop it. Each model may consume a
-significant amount of RAM, so it's important to keep only one session loaded at a time. For iOS apps, we recommend
-adding
-the [Increased Memory Capability](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.kernel.increased-memory-limit)
-entitlement to ensure your app can allocate the required memory.
+<br>Once loaded, the same `ChatSession` can be reused for multiple requests until you drop it. Each model may consume a significant amount of RAM, so it's important to keep only one session loaded at a time. For iOS apps, we recommend adding the [Increased Memory Capability](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.kernel.increased-memory-limit) entitlement to ensure your app can allocate the required memory.
 
 ### Chat with the cloud model
 
@@ -781,6 +775,7 @@ suspend fun runChatCloud() {
 ```
 
 </details>
+
 
 ### Chat with shared instance
 
@@ -1048,10 +1043,10 @@ suspend fun runChatSharedInstance() {
 
 </details>
 
+
 ### Chat with structured output
 
-Sometimes you want the generated output to be valid JSON with predefined fields. You can use `Grammar` to manually
-specify a JSON schema for the response you want to receive:
+Sometimes you want the generated output to be valid JSON with predefined fields. You can use `Grammar` to manually specify a JSON schema for the response you want to receive:
 
 <details>
 <summary>Rust</summary>
@@ -1350,6 +1345,7 @@ suspend fun runChatStructuredOutput() {
 ```
 
 </details>
+
 
 ### Tool calls
 
@@ -1763,6 +1759,7 @@ suspend fun runToolCalls() {
 
 </details>
 
+
 ### Vision
 
 This example shows how to ask a model about images:
@@ -1771,7 +1768,7 @@ This example shows how to ask a model about images:
 <summary>Rust</summary>
 
 ```rust
-use std::{io, io::Write};
+use std::{error::Error, fs, io, io::Write};
 
 use shoji::types::{
     basic::ReasoningEffort,
@@ -1780,7 +1777,12 @@ use shoji::types::{
 use uzu::engine::{Engine, EngineConfig};
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), Box<dyn Error>> {
+    let sources: Vec<String> = vec![
+        "https://assets.trymirai.com/images/artifacts/photo-cat.jpeg".to_string(),
+        "https://assets.trymirai.com/images/artifacts/photo-london.jpeg".to_string(),
+    ];
+
     let engine = Engine::new(EngineConfig::default()).await?;
     let model = engine.model("trymirai/Qwen3.5-9B-M".to_string()).await?.ok_or("Model not found")?;
     let downloader = engine.download(&model).await?;
@@ -1790,19 +1792,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!();
 
+    let mut user_message = ChatMessage::user();
+    for source in &sources {
+        user_message = user_message.with_block(ChatContentBlock::Image {
+            bytes: load_image(source).await?,
+        });
+    }
+
     let session = engine.chat(model, ChatConfig::default()).await?;
     let messages = vec![
         ChatMessage::system()
             .with_text("You are a helpful assistant".to_string())
             .with_reasoning_effort(ReasoningEffort::Disabled),
-        ChatMessage::user()
-            .with_block(ChatContentBlock::Image {
-                url: "https://assets.trymirai.com/images/artifacts/photo-cat.jpeg".to_string(),
-            })
-            .with_block(ChatContentBlock::Image {
-                url: "https://assets.trymirai.com/images/artifacts/photo-london.jpeg".to_string(),
-            })
-            .with_text("What's on the images?".to_string()),
+        user_message.with_text("What's on the images?".to_string()),
     ];
     let replies = session
         .reply(
@@ -1820,6 +1822,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
+
+async fn load_image(source: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    if source.starts_with("http://") || source.starts_with("https://") {
+        let response = reqwest::get(source).await?.error_for_status()?;
+        Ok(response.bytes().await?.to_vec())
+    } else {
+        Ok(fs::read(source)?)
+    }
+}
 ```
 
 </details>
@@ -1829,6 +1840,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ```python
 import asyncio
+import urllib.request
+from pathlib import Path
 
 from uzu import (
     ChatConfig,
@@ -1842,6 +1855,11 @@ from uzu import (
 
 
 async def main() -> None:
+    sources = [
+        "https://assets.trymirai.com/images/artifacts/photo-cat.jpeg",
+        "https://assets.trymirai.com/images/artifacts/photo-london.jpeg",
+    ]
+
     engine_config = EngineConfig.create()
     engine = await Engine.create(engine_config)
 
@@ -1852,19 +1870,27 @@ async def main() -> None:
         print(f"\rDownload progress: {update.progress:.2%}", end="", flush=True)
     print()
 
+    user_message = ChatMessage.user()
+    for source in sources:
+        user_message = user_message.with_block(ChatContentBlock.Image(bytes=load_image(source)))
+
     session = await engine.chat(model, ChatConfig.create())
     messages = [
         ChatMessage.system().with_text("You are a helpful assistant").with_reasoning_effort(ReasoningEffort.Disabled),
-        ChatMessage.user()
-        .with_block(ChatContentBlock.Image(url="https://assets.trymirai.com/images/artifacts/photo-cat.jpeg"))
-        .with_block(ChatContentBlock.Image(url="https://assets.trymirai.com/images/artifacts/photo-london.jpeg"))
-        .with_text("What's on the images?"),
+        user_message.with_text("What's on the images?"),
     ]
     replies = await session.reply(messages, ChatReplyConfig.create().with_token_limit(256))
     if replies:
         message = replies[-1].message
         print(f"Reasoning: {message.reasoning or ''}")
         print(f"Text: {message.text or ''}")
+
+
+def load_image(source: str) -> bytes:
+    if source.startswith(("http://", "https://")):
+        with urllib.request.urlopen(source) as response:
+            return response.read()
+    return Path(source).read_bytes()
 
 
 if __name__ == "__main__":
@@ -1881,6 +1907,11 @@ import Foundation
 import Uzu
 
 public func runVision() async throws {
+    let sources = [
+        "https://assets.trymirai.com/images/artifacts/photo-cat.jpeg",
+        "https://assets.trymirai.com/images/artifacts/photo-london.jpeg",
+    ]
+
     let engineConfig = EngineConfig.create()
     let engine = try await Engine.create(config: engineConfig)
 
@@ -1893,15 +1924,17 @@ public func runVision() async throws {
     }
     print()
 
+    var userMessage = ChatMessage.user()
+    for source in sources {
+        userMessage = userMessage.withBlock(block: .image(bytes: try await loadImage(source: source)))
+    }
+
     let session = try await engine.chat(model: model, config: .create())
     let messages = [
         ChatMessage.system()
             .withText(text: "You are a helpful assistant")
             .withReasoningEffort(reasoningEffort: .disabled),
-        ChatMessage.user()
-            .withBlock(block: .image(url: "https://assets.trymirai.com/images/artifacts/photo-cat.jpeg"))
-            .withBlock(block: .image(url: "https://assets.trymirai.com/images/artifacts/photo-london.jpeg"))
-            .withText(text: "What's on the images?")
+        userMessage.withText(text: "What's on the images?")
     ]
     let replies = try await session.reply(input: messages, config: ChatReplyConfig.create().withTokenLimit(tokenLimit: 256))
     guard let message = replies.last?.message else {
@@ -1911,6 +1944,14 @@ public func runVision() async throws {
     print("Reasoning: \(message.reasoning() ?? "")")
     print("Text: \(message.text() ?? "")")
 }
+
+private func loadImage(source: String) async throws -> Data {
+    if source.hasPrefix("http://") || source.hasPrefix("https://"), let url = URL(string: source) {
+        let (data, _) = try await URLSession.shared.data(from: url)
+        return data
+    }
+    return try Data(contentsOf: URL(fileURLWithPath: source))
+}
 ```
 
 </details>
@@ -1919,6 +1960,7 @@ public func runVision() async throws {
 <summary>TypeScript</summary>
 
 ```ts
+import { readFile } from 'node:fs/promises';
 import {
     ChatConfig,
     ChatContentBlockImage,
@@ -1930,6 +1972,11 @@ import {
 } from '@trymirai/uzu';
 
 async function main() {
+    let sources = [
+        'https://assets.trymirai.com/images/artifacts/photo-cat.jpeg',
+        'https://assets.trymirai.com/images/artifacts/photo-london.jpeg',
+    ];
+
     let engineConfig = EngineConfig.create();
     let engine = await Engine.create(engineConfig);
 
@@ -1942,15 +1989,17 @@ async function main() {
     }
     console.log();
 
+    let userMessage = ChatMessage.user();
+    for (const source of sources) {
+        userMessage = userMessage.withBlock(new ChatContentBlockImage(await loadImage(source)));
+    }
+
     let session = await engine.chat(model, ChatConfig.create());
     let messages = [
         ChatMessage.system()
             .withText('You are a helpful assistant')
             .withReasoningEffort("Disabled" as ReasoningEffort),
-        ChatMessage.user()
-            .withBlock(new ChatContentBlockImage('https://assets.trymirai.com/images/artifacts/photo-cat.jpeg'))
-            .withBlock(new ChatContentBlockImage('https://assets.trymirai.com/images/artifacts/photo-london.jpeg'))
-            .withText("What's on the images?")
+        userMessage.withText("What's on the images?")
     ];
     let replies = await session.reply(messages, ChatReplyConfig.create().withTokenLimit(256));
     let message = replies[replies.length - 1]?.message;
@@ -1958,6 +2007,17 @@ async function main() {
         console.log('Reasoning: ', message.reasoning ?? '');
         console.log('Text: ', message.text ?? '');
     }
+}
+
+async function loadImage(source: string): Promise<Uint8Array> {
+    if (source.startsWith('http://') || source.startsWith('https://')) {
+        let response = await fetch(source);
+        if (!response.ok) {
+            throw new Error(`${source}: ${response.status} ${response.statusText}`);
+        }
+        return new Uint8Array(await response.arrayBuffer());
+    }
+    return new Uint8Array(await readFile(source));
 }
 
 main().catch((error) => {
@@ -1984,13 +2044,25 @@ import com.trymirai.uzu.shoji.ChatReplyConfig
 import com.trymirai.uzu.shoji.ReasoningEffort
 import com.trymirai.uzu.system
 import com.trymirai.uzu.user
+import java.io.File
+import java.net.URI
 
 suspend fun runVision() {
+    val sources = listOf(
+        "https://assets.trymirai.com/images/artifacts/photo-cat.jpeg",
+        "https://assets.trymirai.com/images/artifacts/photo-london.jpeg",
+    )
+
     val engine = Engine.create(EngineConfig.create())
 
     val model = checkNotNull(engine.model("trymirai/Qwen3.5-9B-M")) { "Model not found" }
     engine.download(model).asFlow().collect { update ->
         println("Download progress: %.2f%%".format(update.progress() * 100))
+    }
+
+    var userMessage = ChatMessage.user()
+    for (source in sources) {
+        userMessage = userMessage.withBlock(ChatContentBlock.Image(loadImage(source)))
     }
 
     val session = engine.chat(model, ChatConfig.create())
@@ -1999,10 +2071,7 @@ suspend fun runVision() {
         ChatMessage.system()
             .withText("You are a helpful assistant")
             .withReasoningEffort(ReasoningEffort.DISABLED),
-        ChatMessage.user()
-            .withBlock(ChatContentBlock.Image("https://assets.trymirai.com/images/artifacts/photo-cat.jpeg"))
-            .withBlock(ChatContentBlock.Image("https://assets.trymirai.com/images/artifacts/photo-london.jpeg"))
-            .withText("What's on the images?"),
+        userMessage.withText("What's on the images?"),
     )
 
     val replyConfig = ChatReplyConfig.create().withTokenLimit(256u)
@@ -2011,9 +2080,18 @@ suspend fun runVision() {
     println("Reasoning: ${message.reasoning() ?: "empty"}")
     println("Text: ${message.text() ?: "empty"}")
 }
+
+private fun loadImage(source: String): ByteArray =
+    if (source.startsWith("http://") || source.startsWith("https://")) {
+        URI(source).toURL().readBytes()
+    } else {
+        File(source).readBytes()
+    }
 ```
 
 </details>
+
+
 
 ## Development
 
@@ -2060,8 +2138,7 @@ You can run `uzu` in CLI mode:
 cargo run --release -p cli
 ```
 
-On Linux and Windows this runs on Vulkan. The Vulkan backend is experimental: it does not yet match the quality and
-stability of the Metal backend.
+On Linux and Windows this runs on Vulkan. The Vulkan backend is experimental: it does not yet match the quality and stability of the Metal backend.
 
 This launches an interactive app where you can browse, download, and interact with models.
 
@@ -2075,8 +2152,7 @@ If the model is not downloaded yet, the CLI starts downloading it automatically.
 
 On Linux and Windows, Vulkan needs:
 
-- the [Vulkan SDK](https://vulkan.lunarg.com/sdk/home) through `VULKAN_SDK`, or Slang 2026.17 or newer through
-  `SLANG_DIR`, or `SLANG_INCLUDE_DIR` and `SLANG_LIB_DIR`
+- the [Vulkan SDK](https://vulkan.lunarg.com/sdk/home) through `VULKAN_SDK`, or Slang 2026.17 or newer through `SLANG_DIR`, or `SLANG_INCLUDE_DIR` and `SLANG_LIB_DIR`
 - libclang, which Windows finds through `LIBCLANG_PATH`
 - a Vulkan 1.4 driver: a GPU's, or Mesa's lavapipe, which runs Vulkan on the CPU
 - `VK_LAYER_KHRONOS_validation` (part of the SDK) for the library tests
@@ -2091,8 +2167,7 @@ You can also run `uzu` as an OpenAI-compatible HTTP server:
 cargo run --release -p cli -- server --model trymirai/Qwen3.5-4B-M
 ```
 
-The model is loaded on startup (and downloaded first if needed). By default the server listens on `127.0.0.1:8000`;
-override the address with `--host` and `--port`:
+The model is loaded on startup (and downloaded first if needed). By default the server listens on `127.0.0.1:8000`; override the address with `--host` and `--port`:
 
 ```bash
 cargo run --release -p cli -- server --model trymirai/Qwen3.5-4B-M --host 0.0.0.0 --port 8080
@@ -2100,8 +2175,7 @@ cargo run --release -p cli -- server --model trymirai/Qwen3.5-4B-M --host 0.0.0.
 
 It exposes the following endpoints, available both at the root and under `/v1`:
 
-- `POST /v1/chat/completions` — chat completions, with streaming when `"stream": true`. Honors `temperature`, `top_p`,
-  `top_k`, `max_tokens`, and `seed`. Requests without a `seed` use the one passed with `--seed`, or a random one.
+- `POST /v1/chat/completions` — chat completions, with streaming when `"stream": true`. Honors `temperature`, `top_p`, `top_k`, `max_tokens`, and `seed`. Requests without a `seed` use the one passed with `--seed`, or a random one.
 - `GET /v1/models` — lists the loaded model.
 
 ```bash
@@ -2116,8 +2190,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 ### Decision models
 
-When `--model` is a decision model, the server serves the [TypeSafe System One API](https://api.typesafe.ai/redoc)
-instead of chat completions:
+When `--model` is a decision model, the server serves the [TypeSafe System One API](https://api.typesafe.ai/redoc) instead of chat completions:
 
 ```bash
 cargo run --release -p cli -- server --model trymirai/d3-flash-M
@@ -2128,15 +2201,11 @@ It exposes the following endpoints, available both at the root and under `/v1`:
 - `POST /v1/systemone` (or `/v1/decisions`) — answers questions about a `state` text in one request.
 - `GET /v1/models` — lists the loaded model.
 
-The request body has a `state` string and a `questions` object that maps your question names to questions. Each question
-has a `type`, optional `instructions`, and `criteria`:
+The request body has a `state` string and a `questions` object that maps your question names to questions. Each question has a `type`, optional `instructions`, and `criteria`:
 
-- `choice` — picks one option. `criteria` maps 1 to 255 option names to their descriptions (or `null`). The answer has
-  the chosen name, a probability for each name, and a confidence.
-- `noul` — yes or no. `criteria` is optional and may describe the answers as `{"false": "...", "true": "..."}`. The
-  answer `noul` is the probability of yes.
-- `score` — rates on a scale. `criteria` lists 2 to 10 distinct levels from lowest to highest. The answer `score` is the
-  expected level index, with a probability for each level index and a `legend` mapping indices to levels.
+- `choice` — picks one option. `criteria` maps 1 to 255 option names to their descriptions (or `null`). The answer has the chosen name, a probability for each name, and a confidence.
+- `noul` — yes or no. `criteria` is optional and may describe the answers as `{"false": "...", "true": "..."}`. The answer `noul` is the probability of yes.
+- `score` — rates on a scale. `criteria` lists 2 to 10 distinct levels from lowest to highest. The answer `score` is the expected level index, with a probability for each level index and a `legend` mapping indices to levels.
 
 ```bash
 curl http://127.0.0.1:8000/v1/systemone \
@@ -2194,15 +2263,13 @@ The response answers each question under its name (probabilities rounded here):
 }
 ```
 
-Compared to the TypeSafe API, the server is text only: `state`, `instructions`, and criteria are strings, and there are
-no `assets` or `box` questions. `model` is optional and ignored, since the loaded model answers. Errors use the same
-OpenAI-style body as chat completions: an invalid question is rejected with status 400 and names it, for example
-`"param": "questions.satisfaction"`.
+Compared to the TypeSafe API, the server is text only: `state`, `instructions`, and criteria are strings, and there are no `assets` or `box` questions. `model` is optional and ignored, since the loaded model answers. Errors use the same OpenAI-style body as chat completions: an invalid question is rejected with status 400 and names it, for example `"param": "questions.satisfaction"`.
+
+
 
 ## Troubleshooting
 
-If you experience any problems, please contact us via [Discord](https://discord.com/invite/trymirai)
-or [email](mailto:contact@getmirai.co).
+If you experience any problems, please contact us via [Discord](https://discord.com/invite/trymirai) or [email](mailto:contact@getmirai.co).
 
 ## License
 

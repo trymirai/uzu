@@ -272,8 +272,8 @@ export declare class ChatContentBlockIdentity {
 }
 
 export declare class ChatContentBlockImage {
-  url: string
-  constructor(url: string)
+  bytes: Uint8Array
+  constructor(bytes: Uint8Array)
 }
 
 export declare class ChatContentBlockKnowledgeCutoff {
