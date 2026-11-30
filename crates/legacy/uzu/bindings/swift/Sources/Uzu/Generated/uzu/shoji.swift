@@ -2524,8 +2524,9 @@ public func isTranslationCapable() -> Bool  {
     
 public func isVisionCapable() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_model_is_vision_capable(
-            FfiConverterTypeModel_lower(self),$0
+            FfiConverterTypeModel_lower(self),uniffiCallStatus
     )
 })
 }
