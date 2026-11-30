@@ -341,7 +341,7 @@ impl<B: Backend> DFlash<B> {
             )?;
         }
 
-        let stream = stream.as_single().unwrap();
+        let stream = stream.into_single().unwrap();
 
         let draft_hidden = self
             .output_norm

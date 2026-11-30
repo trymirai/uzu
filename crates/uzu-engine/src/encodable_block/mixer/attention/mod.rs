@@ -308,6 +308,7 @@ impl<B: Backend> Attention<B> {
     ) -> Result<B::ScratchBuffer, AttentionEncodeError<B>> {
         let qkvg = match hidden {
             SublayerInput::Single(hidden) => self.projection.encode(hidden, batch_dim.size(), command_buffer)?,
+            #[expect(unused_variables)]
             SublayerInput::Separate {
                 query,
                 key,
