@@ -1,4 +1,5 @@
 use std::{
+    error::Error,
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -96,6 +97,19 @@ fn logits<B: Backend>(
     Ok((logits, longest))
 }
 
+#[cfg(backend = "vulkan")]
+fn does_not_fit(error: &(dyn Error + 'static)) -> bool {
+    use crate::backends::vulkan::{Error as VkError, VkBufferError};
+
+    std::iter::successors(Some(error), |error| (*error).source())
+        .any(|error| matches!(error.downcast_ref(), Some(VkError::Buffer(VkBufferError::DoesNotFit { .. }))))
+}
+
+#[cfg(not(backend = "vulkan"))]
+fn does_not_fit(_error: &(dyn Error + 'static)) -> bool {
+    false
+}
+
 fn log_probabilities(logits: &[bf16]) -> Vec<f64> {
     let max = logits.iter().map(|logit| logit.to_f64()).fold(f64::NEG_INFINITY, f64::max);
     let log_sum = logits.iter().map(|logit| (logit.to_f64() - max).exp()).sum::<f64>().ln() + max;
@@ -170,6 +184,7 @@ fn next_token_distributions_match_cpu_golden() {
                      {MAX_KL_LIMIT:e})"
                 );
             },
+            Err(error) if does_not_fit(&error) => println!("{model_name} on {device}: does not fit ({error})"),
             Err(error) => panic!("{model_name} on {device}: {error}"),
         }
     });

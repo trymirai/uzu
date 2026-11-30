@@ -27,8 +27,20 @@ pub enum Error {
 pub enum VkBufferError {
     #[error("cannot allocate a buffer: {0}")]
     Allocation(#[source] vk::Result),
+    #[error("a buffer of {size} bytes does not fit in memory{}", .available.map(|available| format!(" ({available} bytes available)")).unwrap_or_default())]
+    DoesNotFit {
+        size: u64,
+        available: Option<u64>,
+    },
     #[error("buffers must not be empty")]
     Empty,
+    #[error("a buffer of {size} bytes exceeds the device limit of {limit} bytes")]
+    TooLarge {
+        size: u64,
+        limit: u64,
+    },
+    #[error("cannot read the available system memory: {0}")]
+    SystemMemory(#[source] std::io::Error),
 }
 
 #[derive(Debug, thiserror::Error)]
