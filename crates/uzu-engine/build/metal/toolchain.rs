@@ -60,10 +60,16 @@ impl MetalSdk {
             Self::WatchOS => "watchos",
         }
     }
+
+    fn min_os(&self) -> &'static str {
+        match self {
+            Self::MacOSX | Self::MacCatalyst | Self::IPhoneOS | Self::IPhoneSimulator => "26.4",
+            Self::WatchOS => "27.0",
+        }
+    }
 }
 
 const METAL_STD: &str = "metal4.0";
-const METAL_MIN_OS: &str = "26.4";
 
 #[derive(Debug)]
 pub struct MetalToolchain {
@@ -98,7 +104,9 @@ impl MetalToolchain {
 
         let opt_flags = [opt_level_flags, debug_flags].concat().into_boxed_slice();
 
-        let mut extra_options = vec![OsString::from(format!("-m{}-version-min={METAL_MIN_OS}", sdk.os()))];
+        let mut extra_options = vec![OsString::from(format!("-m{}-version-min={}", sdk.os(), sdk.min_os()))];
+        // The watchOS SDK ships no MetalPerformancePrimitives headers, which the MXU matmul kernels include,
+        // so take them from the iPhoneOS SDK.
         if matches!(sdk, MetalSdk::WatchOS) {
             let output = Command::new("xcrun")
                 .args(["-sdk", MetalSdk::IPhoneOS.to_str(), "--show-sdk-path"])
