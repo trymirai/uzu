@@ -1,0 +1,59 @@
+#![cfg(not(target_family = "wasm"))]
+
+use uzu::{
+    engine::{Engine, EngineConfig},
+    types::{
+        basic::{ReasoningEffort, SamplingMethod},
+        session::chat::{ChatConfig, ChatContentBlock, ChatMessage, ChatReplyConfig},
+    },
+};
+
+fn contains_word(
+    text: &str,
+    word: &str,
+) -> bool {
+    text.split(|character: char| !character.is_alphanumeric()).any(|candidate| candidate.eq_ignore_ascii_case(word))
+}
+
+async fn fetch_image(url: &str) -> Vec<u8> {
+    let response = reqwest::get(url).await.unwrap().error_for_status().unwrap();
+    response.bytes().await.unwrap().to_vec()
+}
+
+async fn describe_image(url: &str) -> String {
+    let engine = Engine::new(EngineConfig::default()).await.unwrap();
+    let model_id = "trymirai/Qwen3.5-9B-M";
+    let model = engine.model(model_id.to_owned()).await.unwrap().expect("Model not found");
+    println!("Loading {model_id}...");
+    let download = engine.download(&model).await.unwrap();
+    while download.next().await.is_some() {}
+
+    let session = engine.chat(model, ChatConfig::default()).await.unwrap();
+    let messages = vec![
+        ChatMessage::system()
+            .with_text("You are a helpful assistant".to_string())
+            .with_reasoning_effort(ReasoningEffort::Disabled),
+        ChatMessage::user()
+            .with_block(ChatContentBlock::Image {
+                bytes: fetch_image(url).await,
+            })
+            .with_text("What's on the image?".to_string()),
+    ];
+    let config = ChatReplyConfig::default().with_token_limit(Some(256)).with_sampling_method(SamplingMethod::Greedy {});
+    let replies = session.reply(messages, config).await.unwrap();
+    replies.last().unwrap().message.text().unwrap_or_default()
+}
+
+#[test_tag::tag(heavy)]
+#[tokio::test]
+async fn test_engine_chat_vision_cat() {
+    let text = describe_image("https://assets.trymirai.com/images/artifacts/photo-cat.jpeg").await;
+    assert!(contains_word(&text, "cat") || contains_word(&text, "cats"), "the image should be a cat: {text}");
+}
+
+#[test_tag::tag(heavy)]
+#[tokio::test]
+async fn test_engine_chat_vision_london() {
+    let text = describe_image("https://assets.trymirai.com/images/artifacts/photo-london.jpeg").await;
+    assert!(contains_word(&text, "London"), "the image should be London: {text}");
+}

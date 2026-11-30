@@ -79,6 +79,18 @@ tokenizers = { version = "0.22.2", features = [
 objc2 = "0.6.5"
 objc2-foundation = "0.3.2"
 objc2-core-foundation = "0.3.2"
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CGBitmapContext",
+    "CGColorSpace",
+    "CGContext",
+    "CGImage",
+] }
+objc2-image-io = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CGImageSource",
+    "objc2-core-graphics",
+] }
 objc2-io-kit = { version = "0.3.2", default-features = false, features = ["libc", "ps"] }
 obfstr = "0.4.6"
 metal = { package = "mtl-rs", version = "0.3.0" }
@@ -193,6 +205,7 @@ async-openai = { version = "0.42.2", features = [
     "responses",
 ] }
 hound = "3.5.1"
+image = "0.25.10"
 ignore = "0.4.35"
 convert_case = "0.12.0"
 heck = "0.5.0"

@@ -9,6 +9,9 @@ pub struct PyClassRegistration {
 #[cfg(feature = "bindings-pyo3")]
 ::inventory::collect!(PyClassRegistration);
 
+#[cfg(feature = "bindings-napi")]
+pub mod napi;
+
 #[cfg(feature = "bindings-wasm")]
 pub use js_sys;
 

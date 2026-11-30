@@ -319,7 +319,7 @@ Everything from model downloading to inference configuration is handled automati
 
 ## Examples
 
-You can run any example via `cargo tools example` \<**rust** | **python** | **swift** | **typescript** | **kotlin**\> \<**chat** | **chat-cloud** | **chat-shared-instance** | **chat-structured-output** | **quick-start** | **tool-calls**\>:
+You can run any example via `cargo tools example` \<**rust** | **python** | **swift** | **typescript** | **kotlin**\> \<**chat** | **chat-cloud** | **chat-shared-instance** | **chat-structured-output** | **quick-start** | **tool-calls** | **vision**\>:
 
 ### Chat
 
@@ -1755,6 +1755,338 @@ suspend fun runToolCalls() {
     println("Reasoning: ${message.reasoning().orEmpty()}")
     println("Text: ${message.text().orEmpty()}")
 }
+```
+
+</details>
+
+
+### Vision
+
+This example shows how to ask a model about images:
+
+<details>
+<summary>Rust</summary>
+
+```rust
+use std::{error::Error, fs, io, io::Write};
+
+use shoji::types::{
+    basic::ReasoningEffort,
+    session::chat::{ChatConfig, ChatContentBlock, ChatMessage, ChatReplyConfig},
+};
+use uzu::engine::{Engine, EngineConfig};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let sources: Vec<String> = vec![
+        "https://assets.trymirai.com/images/artifacts/photo-cat.jpeg".to_string(),
+        "https://assets.trymirai.com/images/artifacts/photo-london.jpeg".to_string(),
+    ];
+
+    let engine = Engine::new(EngineConfig::default()).await?;
+    let model = engine.model("trymirai/Qwen3.5-9B-M".to_string()).await?.ok_or("Model not found")?;
+    let downloader = engine.download(&model).await?;
+    while let Some(update) = downloader.next().await {
+        print!("\r\u{001B}[2KDownload progress: {:.2}%", update.progress() * 100.0);
+        io::stdout().flush()?;
+    }
+    println!();
+
+    let mut user_message = ChatMessage::user();
+    for source in &sources {
+        user_message = user_message.with_block(ChatContentBlock::Image {
+            bytes: load_image(source).await?,
+        });
+    }
+
+    let session = engine.chat(model, ChatConfig::default()).await?;
+    let messages = vec![
+        ChatMessage::system()
+            .with_text("You are a helpful assistant".to_string())
+            .with_reasoning_effort(ReasoningEffort::Disabled),
+        user_message.with_text("What's on the images?".to_string()),
+    ];
+    let replies = session
+        .reply(
+            messages,
+            ChatReplyConfig {
+                token_limit: Some(256),
+                ..Default::default()
+            },
+        )
+        .await?;
+    if let Some(reply) = replies.last() {
+        println!("Reasoning: {}", reply.message.reasoning().unwrap_or_default());
+        println!("Text: {}", reply.message.text().unwrap_or_default());
+    }
+
+    Ok(())
+}
+
+async fn load_image(source: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    if source.starts_with("http://") || source.starts_with("https://") {
+        let response = reqwest::get(source).await?.error_for_status()?;
+        Ok(response.bytes().await?.to_vec())
+    } else {
+        Ok(fs::read(source)?)
+    }
+}
+```
+
+</details>
+
+<details>
+<summary>Python</summary>
+
+```python
+import asyncio
+import urllib.request
+from pathlib import Path
+
+from uzu import (
+    ChatConfig,
+    ChatContentBlock,
+    ChatMessage,
+    ChatReplyConfig,
+    Engine,
+    EngineConfig,
+    ReasoningEffort,
+)
+
+
+async def main() -> None:
+    sources = [
+        "https://assets.trymirai.com/images/artifacts/photo-cat.jpeg",
+        "https://assets.trymirai.com/images/artifacts/photo-london.jpeg",
+    ]
+
+    engine_config = EngineConfig.create()
+    engine = await Engine.create(engine_config)
+
+    model = await engine.model("trymirai/Qwen3.5-9B-M")
+    if model is None:
+        raise RuntimeError("Model not found")
+    async for update in (await engine.download(model)).iterator():
+        print(f"\rDownload progress: {update.progress:.2%}", end="", flush=True)
+    print()
+
+    user_message = ChatMessage.user()
+    for source in sources:
+        user_message = user_message.with_block(ChatContentBlock.Image(bytes=load_image(source)))
+
+    session = await engine.chat(model, ChatConfig.create())
+    messages = [
+        ChatMessage.system().with_text("You are a helpful assistant").with_reasoning_effort(ReasoningEffort.Disabled),
+        user_message.with_text("What's on the images?"),
+    ]
+    replies = await session.reply(messages, ChatReplyConfig.create().with_token_limit(256))
+    if replies:
+        message = replies[-1].message
+        print(f"Reasoning: {message.reasoning or ''}")
+        print(f"Text: {message.text or ''}")
+
+
+def load_image(source: str) -> bytes:
+    if source.startswith(("http://", "https://")):
+        with urllib.request.urlopen(source) as response:
+            return response.read()
+    return Path(source).read_bytes()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+</details>
+
+<details>
+<summary>Swift</summary>
+
+```swift
+import Foundation
+import Uzu
+
+public func runVision() async throws {
+    let sources = [
+        "https://assets.trymirai.com/images/artifacts/photo-cat.jpeg",
+        "https://assets.trymirai.com/images/artifacts/photo-london.jpeg",
+    ]
+
+    let engineConfig = EngineConfig.create()
+    let engine = try await Engine.create(config: engineConfig)
+
+    guard let model = try await engine.model(identifier: "trymirai/Qwen3.5-9B-M") else {
+        return
+    }
+    for try await update in try await engine.download(model: model).iterator() {
+        print(String(format: "\r\u{001B}[2KDownload progress: %.2f%%", update.progress() * 100), terminator: "")
+        fflush(stdout)
+    }
+    print()
+
+    var userMessage = ChatMessage.user()
+    for source in sources {
+        userMessage = userMessage.withBlock(block: .image(bytes: try await loadImage(source: source)))
+    }
+
+    let session = try await engine.chat(model: model, config: .create())
+    let messages = [
+        ChatMessage.system()
+            .withText(text: "You are a helpful assistant")
+            .withReasoningEffort(reasoningEffort: .disabled),
+        userMessage.withText(text: "What's on the images?")
+    ]
+    let replies = try await session.reply(input: messages, config: ChatReplyConfig.create().withTokenLimit(tokenLimit: 256))
+    guard let message = replies.last?.message else {
+        return
+    }
+
+    print("Reasoning: \(message.reasoning() ?? "")")
+    print("Text: \(message.text() ?? "")")
+}
+
+private func loadImage(source: String) async throws -> Data {
+    if source.hasPrefix("http://") || source.hasPrefix("https://"), let url = URL(string: source) {
+        let (data, _) = try await URLSession.shared.data(from: url)
+        return data
+    }
+    return try Data(contentsOf: URL(fileURLWithPath: source))
+}
+```
+
+</details>
+
+<details>
+<summary>TypeScript</summary>
+
+```ts
+import { readFile } from 'node:fs/promises';
+import {
+    ChatConfig,
+    ChatContentBlockImage,
+    ChatMessage,
+    ChatReplyConfig,
+    Engine,
+    EngineConfig,
+    ReasoningEffort
+} from '@trymirai/uzu';
+
+async function main() {
+    let sources = [
+        'https://assets.trymirai.com/images/artifacts/photo-cat.jpeg',
+        'https://assets.trymirai.com/images/artifacts/photo-london.jpeg',
+    ];
+
+    let engineConfig = EngineConfig.create();
+    let engine = await Engine.create(engineConfig);
+
+    let model = await engine.model('trymirai/Qwen3.5-9B-M');
+    if (!model) {
+        throw new Error('Model not found');
+    }
+    for await (const update of await engine.download(model)) {
+        process.stdout.write(`\rDownload progress: ${(update.progress * 100).toFixed(2)}%`);
+    }
+    console.log();
+
+    let userMessage = ChatMessage.user();
+    for (const source of sources) {
+        userMessage = userMessage.withBlock(new ChatContentBlockImage(await loadImage(source)));
+    }
+
+    let session = await engine.chat(model, ChatConfig.create());
+    let messages = [
+        ChatMessage.system()
+            .withText('You are a helpful assistant')
+            .withReasoningEffort("Disabled" as ReasoningEffort),
+        userMessage.withText("What's on the images?")
+    ];
+    let replies = await session.reply(messages, ChatReplyConfig.create().withTokenLimit(256));
+    let message = replies[replies.length - 1]?.message;
+    if (message) {
+        console.log('Reasoning: ', message.reasoning ?? '');
+        console.log('Text: ', message.text ?? '');
+    }
+}
+
+async function loadImage(source: string): Promise<Uint8Array> {
+    if (source.startsWith('http://') || source.startsWith('https://')) {
+        let response = await fetch(source);
+        if (!response.ok) {
+            throw new Error(`${source}: ${response.status} ${response.statusText}`);
+        }
+        return new Uint8Array(await response.arrayBuffer());
+    }
+    return new Uint8Array(await readFile(source));
+}
+
+main().catch((error) => {
+    console.error(error);
+});
+```
+
+</details>
+
+<details>
+<summary>Kotlin</summary>
+
+```kotlin
+package com.trymirai.uzu.examples
+
+import com.trymirai.uzu.Engine
+import com.trymirai.uzu.EngineConfig
+import com.trymirai.uzu.asFlow
+import com.trymirai.uzu.create
+import com.trymirai.uzu.shoji.ChatConfig
+import com.trymirai.uzu.shoji.ChatContentBlock
+import com.trymirai.uzu.shoji.ChatMessage
+import com.trymirai.uzu.shoji.ChatReplyConfig
+import com.trymirai.uzu.shoji.ReasoningEffort
+import com.trymirai.uzu.system
+import com.trymirai.uzu.user
+import java.io.File
+import java.net.URI
+
+suspend fun runVision() {
+    val sources = listOf(
+        "https://assets.trymirai.com/images/artifacts/photo-cat.jpeg",
+        "https://assets.trymirai.com/images/artifacts/photo-london.jpeg",
+    )
+
+    val engine = Engine.create(EngineConfig.create())
+
+    val model = checkNotNull(engine.model("trymirai/Qwen3.5-9B-M")) { "Model not found" }
+    engine.download(model).asFlow().collect { update ->
+        println("Download progress: %.2f%%".format(update.progress() * 100))
+    }
+
+    var userMessage = ChatMessage.user()
+    for (source in sources) {
+        userMessage = userMessage.withBlock(ChatContentBlock.Image(loadImage(source)))
+    }
+
+    val session = engine.chat(model, ChatConfig.create())
+
+    val messages = listOf(
+        ChatMessage.system()
+            .withText("You are a helpful assistant")
+            .withReasoningEffort(ReasoningEffort.DISABLED),
+        userMessage.withText("What's on the images?"),
+    )
+
+    val replyConfig = ChatReplyConfig.create().withTokenLimit(256u)
+    val message = checkNotNull(session.reply(messages, replyConfig).lastOrNull()?.message) { "Reply is empty" }
+
+    println("Reasoning: ${message.reasoning() ?: "empty"}")
+    println("Text: ${message.text() ?: "empty"}")
+}
+
+private fun loadImage(source: String): ByteArray =
+    if (source.startsWith("http://") || source.startsWith("https://")) {
+        URI(source).toURL().readBytes()
+    } else {
+        File(source).readBytes()
+    }
 ```
 
 </details>

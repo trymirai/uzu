@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use uzu::{
     engine::{Engine, EngineConfig},
     session::chat::ChatInstanceKind,
-    traits::backend::chat_token::{Instance, StreamConfig, TokenStreamOutput},
+    traits::backend::chat_token::{Instance, StreamConfig, StreamInput, TokenStreamOutput},
     types::{
         basic::{
             ReasoningEffort, SamplingMethod, SamplingSeed, ToolCall, ToolDescription, ToolFunction, ToolNamespace,
@@ -136,7 +136,7 @@ impl UzuEngine {
 
     async fn run_single(
         &self,
-        tokens: &Vec<u64>,
+        input: &StreamInput,
         config: ChatReplyConfig,
     ) -> anyhow::Result<BenchResponse> {
         // share model weights, but give every run a fresh KV cache and sampling state.
@@ -154,7 +154,7 @@ impl UzuEngine {
             reply: config,
             grammar_trigger: None,
         };
-        let mut stream = self.instance.stream(tokens, state.as_mut(), config, CancellationToken::new());
+        let mut stream = self.instance.stream(input, state.as_mut(), config, CancellationToken::new());
         loop {
             let Some(event) = stream.next().await else {
                 break;
@@ -194,10 +194,10 @@ impl UzuEngine {
         Ok(BenchResponse {
             text,
             finish_reason,
-            input_tokens_count: tokens.len(),
+            input_tokens_count: input.tokens.len(),
             output_tokens_count: tokens_generated,
             time_to_first_token,
-            prefill_tps: rate(tokens.len(), time_to_first_token),
+            prefill_tps: rate(input.tokens.len(), time_to_first_token),
             decode_tps: rate(tokens_generated.saturating_sub(1), decode_duration),
             tokens_per_forward_pass: speculative.then_some(decode_tokens_accepted as f64 / decode_passes as f64),
             forwards_per_second: speculative.then_some(rate(decode_passes, decode_duration)),
@@ -229,7 +229,11 @@ impl InferenceEngine for UzuEngine {
             );
         }
 
-        self.run_single(&tokens, config).await
+        let input = StreamInput {
+            tokens,
+            images: Vec::new(),
+        };
+        self.run_single(&input, config).await
     }
 }
 

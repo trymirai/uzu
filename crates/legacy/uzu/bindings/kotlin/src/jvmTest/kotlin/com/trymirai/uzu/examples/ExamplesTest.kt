@@ -21,4 +21,7 @@ class ExamplesTest {
 
     @Test
     fun toolCalls() = runBlocking { runToolCalls() }
+
+    @Test
+    fun vision() = runBlocking { runVision() }
 }
