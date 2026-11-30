@@ -2433,6 +2433,7 @@ public enum PlayerError: Swift.Error, Equatable, Hashable, Codable, Foundation.L
     )
     case InvalidPcmBatch(message: String
     )
+    case UnsupportedPlatform
 
     
 
@@ -2468,6 +2469,7 @@ public struct FfiConverterTypePlayerError: FfiConverterRustBuffer {
         case 2: return .InvalidPcmBatch(
             message: try FfiConverterString.read(from: &buf)
             )
+        case 3: return .UnsupportedPlatform
 
          default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -2489,6 +2491,10 @@ public struct FfiConverterTypePlayerError: FfiConverterRustBuffer {
             writeInt(&buf, Int32(2))
             FfiConverterString.write(message, into: &buf)
             
+        
+        case .UnsupportedPlatform:
+            writeInt(&buf, Int32(3))
+        
         }
     }
 }

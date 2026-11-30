@@ -1160,6 +1160,7 @@ export type EngineError =
 export type PlayerError =
   | { type: 'RodioError'; message: string }
   | { type: 'InvalidPcmBatch'; message: string }
+  | { type: 'UnsupportedPlatform' }
 
 export type RegistryError =
   | { type: 'UnableToCreate'; message: string }

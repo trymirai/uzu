@@ -4,7 +4,7 @@ mod os;
 pub use error::DeviceError;
 pub(crate) use os::home_path;
 use serde::{Deserialize, Serialize};
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", target_os = "watchos")))]
 use sysinfo::System;
 
 #[bindings::export(Structure(Class))]
@@ -18,7 +18,21 @@ pub struct Device {
 }
 
 impl Device {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(target_os = "watchos")]
+    pub fn new() -> Result<Self, DeviceError> {
+        let process_info = objc2_foundation::NSProcessInfo::processInfo();
+        let version = process_info.operatingSystemVersion();
+        let home_path = home_path().ok_or(DeviceError::UnsupportedDevice {})?;
+
+        Ok(Self {
+            os_name: Some(format!("watchOS {}.{}", version.majorVersion, version.minorVersion)),
+            cpu_name: None,
+            memory_total: Some(process_info.physicalMemory() as i64),
+            home_path: home_path.to_string_lossy().to_string(),
+        })
+    }
+
+    #[cfg(not(any(target_family = "wasm", target_os = "watchos")))]
     pub fn new() -> Result<Self, DeviceError> {
         let mut system_info = System::new_all();
         system_info.refresh_all();

@@ -106,15 +106,17 @@ web-sys = { workspace = true, features = ["Navigator", "Window"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 backend-remote.workspace = true
-rodio.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tokio-stream = { workspace = true, features = ["full"] }
 dirs.workspace = true
-sysinfo.workspace = true
 tracing-subscriber.workspace = true
 tracing-appender.workspace = true
 async-openai.workspace = true
 fancy-regex.workspace = true
+
+[target.'cfg(not(any(target_family = "wasm", target_os = "watchos")))'.dependencies]
+rodio.workspace = true
+sysinfo.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))'.dependencies]
 uzu-engine = { workspace = true, features = ["vulkan"] }

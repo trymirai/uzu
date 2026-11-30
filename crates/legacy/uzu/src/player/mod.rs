@@ -5,7 +5,6 @@ use std::{num::NonZero, sync::Arc};
 
 use context::PlayerContext;
 pub use error::PlayerError;
-use rodio::{DeviceSinkBuilder, Player as RodioPlayer, Sample, buffer::SamplesBuffer};
 use shoji::types::basic::PcmBatch;
 
 #[bindings::export(Class)]
@@ -16,17 +15,8 @@ pub struct Player {
 
 impl Player {
     pub fn new() -> Result<Self, PlayerError> {
-        let mut output = DeviceSinkBuilder::open_default_sink().map_err(|error| PlayerError::RodioError {
-            message: error.to_string(),
-        })?;
-        output.log_on_drop(false);
-
-        let player = RodioPlayer::connect_new(output.mixer());
         Ok(Self {
-            context: Arc::new(PlayerContext {
-                _output: output,
-                player,
-            }),
+            context: Arc::new(PlayerContext::new()?),
         })
     }
 }
@@ -60,14 +50,13 @@ impl Player {
             });
         }
 
-        let samples = batch.samples.into_iter().map(|sample| sample.clamp(-1.0, 1.0) as Sample).collect::<Vec<_>>();
-        self.context.player.append(SamplesBuffer::new(channels, sample_rate, samples));
-        self.context.player.play();
+        let samples = batch.samples.into_iter().map(|sample| sample.clamp(-1.0, 1.0) as f32).collect::<Vec<_>>();
+        self.context.append(channels, sample_rate, samples);
         Ok(())
     }
 
     #[bindings::export(Method)]
     pub fn stop(&self) {
-        self.context.player.stop();
+        self.context.stop();
     }
 }

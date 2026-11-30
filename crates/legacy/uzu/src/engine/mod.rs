@@ -505,13 +505,13 @@ impl Engine {
         }
 
         let models = self.models().await?;
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(any(target_family = "wasm", target_os = "watchos")))]
         let memory_total = {
             let mut system = sysinfo::System::new();
             system.refresh_memory();
             Some(system.total_memory())
         };
-        #[cfg(target_family = "wasm")]
+        #[cfg(any(target_family = "wasm", target_os = "watchos"))]
         let memory_total = Device::new()?.memory_total.map(|memory| memory as u64);
         Ok(shorthand::resolve_model_shorthand(&models, &identifier, memory_total)?.cloned())
     }

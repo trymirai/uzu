@@ -10,4 +10,6 @@ pub enum PlayerError {
     InvalidPcmBatch {
         message: String,
     },
+    #[error("Audio playback is not supported on this platform")]
+    UnsupportedPlatform {},
 }

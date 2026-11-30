@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 #[allow(unreachable_code)]
 pub fn home_path() -> Option<PathBuf> {
-    #[cfg(all(target_os = "ios", not(target_abi = "macabi")))]
+    #[cfg(any(all(target_os = "ios", not(target_abi = "macabi")), target_os = "watchos"))]
     {
         use objc2::rc::autoreleasepool;
         use objc2_foundation::{NSFileManager, NSSearchPathDirectory, NSSearchPathDomainMask};
