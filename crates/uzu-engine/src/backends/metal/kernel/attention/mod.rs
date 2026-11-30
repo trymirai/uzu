@@ -50,6 +50,12 @@ impl AttentionMetalKernel {
         config: &AttentionKernelConfig,
         use_mxu: bool,
     ) -> Result<Self, MetalError> {
+        let has_token_logit_bias = config.token_logit_bias.is_some();
+        if has_token_logit_bias && (config.has_sinks || config.sparse_compression_ratio.is_some()) {
+            return Err(MetalError::CannotCreateFunction(
+                "token logit bias excludes per-head sinks and sparsity".to_string(),
+            ));
+        }
         let slices = (config.head_dim
             / if use_mxu {
                 kv_layout::SLICE_DIMS
@@ -83,6 +89,7 @@ impl AttentionMetalKernel {
                 is_split,
                 !is_split && config.gate_row_stride.is_some(),
                 !is_split && config.has_sinks,
+                has_token_logit_bias,
                 config.num_groups,
                 sparse.map(|(compression_ratio, _)| compression_ratio),
                 sparse.map(|(_, skip_padding)| skip_padding),
@@ -138,6 +145,7 @@ impl AttentionMetalKernel {
                         is_trie,
                         !split_kv && config.gate_row_stride.is_some(),
                         !split_kv && config.has_sinks,
+                        has_token_logit_bias,
                         config.num_groups,
                     )
                 };
@@ -155,6 +163,7 @@ impl AttentionMetalKernel {
                 config.head_dim,
                 config.gate_row_stride.is_some(),
                 config.has_sinks,
+                has_token_logit_bias,
             )?,
             sparse: config
                 .sparse_compression_ratio
@@ -219,7 +228,14 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
     fn encode(
         &self,
         input: AttentionInput<impl BufferRef<Metal>, impl BufferRef<Metal>, impl BufferRef<Metal>>,
-        arguments: AttentionArguments<'_, Metal, impl BufferRef<Metal>, impl BufferRef<Metal>, impl BufferRef<Metal>>,
+        arguments: AttentionArguments<
+            '_,
+            Metal,
+            impl BufferRef<Metal>,
+            impl BufferRef<Metal>,
+            impl BufferRef<Metal>,
+            impl BufferRef<Metal>,
+        >,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<<Metal as Backend>::ScratchBuffer, MetalError> {
         let command_buffer = &mut *command_buffer.debug_group("attention core");
@@ -230,7 +246,16 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
             cache,
             gate,
             sinks,
+            token_logit_bias,
         } = arguments;
+        assert_eq!(
+            token_logit_bias.is_some(),
+            self.config.token_logit_bias.is_some(),
+            "token_logit_bias must match AttentionKernelConfig::token_logit_bias"
+        );
+        let token_sinks = token_logit_bias.as_ref().map(|bias| bias.sinks);
+        let relative_logits = token_logit_bias.as_ref().map(|bias| bias.relative_logits);
+        let relative_extent = self.config.token_logit_bias.map(|bias| bias.relative_extent);
         let config = &self.config;
         let (head_dim, num_q_heads, num_groups) = (config.head_dim, config.num_q_heads, config.num_groups);
         let prefix_len = cache.prefix_len();
@@ -273,7 +298,8 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
         } else {
             None
         };
-        let direct_vector = matrix.is_none() && !self.use_mxu && short_context;
+        // Only the combine kernel reads per-token sinks, so they always split.
+        let direct_vector = matrix.is_none() && !self.use_mxu && short_context && token_sinks.is_none();
         let vector_queries = if grouped_rows.is_multiple_of(2) {
             2
         } else {
@@ -309,7 +335,7 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
 
         let trie_index = trie.map_or(TrieMode::Disabled, |_| TrieMode::Enabled) as usize;
         let matrix_output = matrix
-            .filter(|_| num_splits == 1)
+            .filter(|_| num_splits == 1 && token_sinks.is_none())
             .and_then(|(tile, _)| tile.kernels.output.as_ref())
             .map(|kernels| &kernels[trie_index]);
         let direct_output = direct_vector || matrix_output.is_some();
@@ -374,6 +400,8 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
                     output_gate,
                     output_gate_stride,
                     output_sinks,
+                    relative_logits,
+                    relative_extent,
                     params,
                     query_tiles,
                     num_splits,
@@ -410,6 +438,8 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
                 output_gate,
                 output_sinks,
                 output_gate_stride,
+                relative_logits,
+                relative_extent,
                 params,
                 split_rows,
                 num_splits,
@@ -425,12 +455,14 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
                 &mut output,
                 gate,
                 sinks,
+                token_sinks,
                 params,
                 grouped_rows,
                 padded_rows,
                 num_groups,
                 num_splits,
                 config.gate_row_stride,
+                config.token_logit_bias.map(|bias| bias.sink_row_stride),
                 command_buffer,
             );
         }

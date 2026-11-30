@@ -31,6 +31,8 @@ KERNEL(AttentionVector)(
     const device T* gate OPTIONAL(!SPLIT_KV && has_gate),
     const device T* sinks OPTIONAL(!SPLIT_KV && has_sinks),
     const constant uint& gate_row_stride OPTIONAL(!SPLIT_KV && has_gate),
+    const device bfloat* relative_logits OPTIONAL(has_relative_bias),
+    const constant uint& relative_extent OPTIONAL(has_relative_bias),
     const constant uzu::attention::AttnParams& params,
     const constant uint& rows,
     const constant uint& num_splits,
@@ -40,6 +42,7 @@ KERNEL(AttentionVector)(
     const bool is_trie SPECIALIZE,
     const bool has_gate SPECIALIZE,
     const bool has_sinks SPECIALIZE,
+    const bool has_relative_bias SPECIALIZE,
     const uint num_kv_heads SPECIALIZE,
     const ThreadContext thread_context,
     const uint group GROUPS(rows.div_ceil(4 * QUERIES)),
@@ -138,7 +141,23 @@ KERNEL(AttentionVector)(
         const bool visible = window.sees(oldest_visible[q], key_positions[i]) &&
                              (!(is_trie && is_causal) || seeing_rows[i].contains(q_position[q]));
         const size_t scale_index = shape.scale_index(key, kv_head);
-        scores[q][i] = visible ? scores[q][i] * query_scale[q] * float(key_scales[scale_index]) : -INFINITY;
+        float bias = 0.0f;
+        if (has_relative_bias && visible) {
+          // The frame of `key_positions`.
+          const uint query_position =
+              prefix_length + (is_trie && is_sliding_window ? trie[q_position[q]].height : q_position[q]);
+          bias = relative_bias(
+                     relative_logits,
+                     relative_extent,
+                     q_position[q],
+                     (row + q) / params.q_len,
+                     num_kv_heads * params.gqa_factor,
+                     query_position,
+                     key_positions[i]
+                 ) *
+                 M_LOG2E_F;
+        }
+        scores[q][i] = visible ? scores[q][i] * query_scale[q] * float(key_scales[scale_index]) + bias : -INFINITY;
         value_scale[i] = visible ? float(value_scales[scale_index]) : 0.0f;
       }
       const float tile_max =
@@ -206,6 +225,7 @@ KERNEL(AttentionVector)(
           maximum[q],
           denominator[q],
           sinks,
+          0u,
           has_sinks,
           output,
           gate,
