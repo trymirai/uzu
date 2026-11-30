@@ -13,7 +13,9 @@ tuist generate
 
 Metal is not in the public watchOS SDK. The app links the system framework through
 the stub in `PrivateSDK/watchos/Metal.framework/Metal.tbd`, so it is for internal
-testing only. The Watch Simulator runs the engine on the CPU backend.
+testing only. It also declares the `mindfulness` background mode to stay awake
+during downloads and replies, which App Store review would not accept. The Watch
+Simulator runs the engine on the CPU backend.
 
 Settings → Run check, or launching with `--autorun <model id>`, downloads the model,
 loads it and sends one message. Every step is printed with a `UZU_WATCH` prefix and
