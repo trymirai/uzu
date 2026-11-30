@@ -78,6 +78,8 @@ func AttentionGemm(
   float scale,
   [[Optional("is_trie")]] Ptr<TrieNode, Access.Read> trie,
   [[Optional("is_sliding_window")]] uint sliding_window_size,
+  [[Optional("has_relative_bias")]] Ptr<bf16, Access.Read> relative_logits,
+  [[Optional("has_relative_bias")]] uint relative_extent,
   uint num_heads,
   uint suffix_length,
   uint blocks,
@@ -90,6 +92,7 @@ func AttentionGemm(
   [[Specialize]] bool is_causal,
   [[Specialize]] bool is_trie,
   [[Specialize]] bool is_sliding_window,
+  [[Specialize]] bool has_relative_bias,
 ) {
   static_assert(GEMM_THREADS == ATTENTION_GEMM_QUERIES * GEMM_ROW_LANES, "GEMM_ROW_LANES invocations a query row");
   static_assert(ATTENTION_GEMM_BLOCK_KEYS * GEMM_MAX_ROW_QUADS <= GEMM_VALUE_KEYS * GEMM_MAX_HEAD_DIM / 4, "key rows fit");
@@ -109,6 +112,7 @@ func AttentionGemm(
   let group_row = first_row + row;
   let valid_query = group_row < grouped_rows;
   let query = min(group_row, grouped_rows - 1) % suffix_length;
+  let head = kv_head * gqa_factor + min(group_row, grouped_rows - 1) / suffix_length;
   let mask = AttentionMask(
     sequence_length, suffix_length, ring_params, trie, sliding_window_size, is_kv_cache_ring, is_causal, is_trie,
     is_sliding_window
@@ -180,6 +184,11 @@ func AttentionGemm(
         used[j] = mask.admits(key, query, query_position);
       }
       scores[j] = used[j] ? float(dots[j]) * query_scale * attention_gemm_scales[column] : NEGATIVE_INFINITY;
+      if (has_relative_bias && used[j]) {
+        scores[j] += GEMM_LOG2E * relative_bias(
+          relative_logits, relative_extent, query, head, num_heads, query_position, mask.key_position(key)
+        );
+      }
       block_max = max(block_max, scores[j]);
     }
     block_max = segment_reduce<Max<float>, GEMM_THREADS>(block_max, GEMM_ROW_LANES);

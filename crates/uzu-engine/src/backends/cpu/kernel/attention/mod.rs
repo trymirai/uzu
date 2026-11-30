@@ -33,8 +33,8 @@ impl AttentionKernel for AttentionCpuKernel {
         if config.sparse_compression_ratio.is_some() {
             return Err(CpuError::NotSupported);
         }
-        if config.token_logit_bias.is_some() {
-            todo!("attention token logit bias");
+        if config.token_logit_bias.is_some() && config.has_sinks {
+            return Err(CpuError::NotSupported);
         }
         Ok(Self {
             config,

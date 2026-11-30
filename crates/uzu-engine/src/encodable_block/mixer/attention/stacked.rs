@@ -3,7 +3,7 @@ use crate::{
         Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu,
         Kernels,
         kernel::{
-            AttentionKeyValueConvAcceptKernel, AttentionKeyValueConvKernel, AttentionRelativeStatesKernel,
+            AttentionKeyValueConvAdvanceKernel, AttentionKeyValueConvKernel, AttentionRelativeLogitsKernel,
             attention::{TokenLogitBias, TokenLogitBiasConfig},
         },
     },
@@ -18,7 +18,6 @@ use crate::{
     utils::size_for_shape::size_for_shape,
 };
 
-/// Where the key or value states, and their per-token convolution taps, sit in a projection output.
 #[derive(Clone, Copy)]
 struct KeyValueSource {
     row_stride: u32,
@@ -31,13 +30,6 @@ struct KeyValueConv<B: Backend> {
     biases: Option<B::GlobalGpuBuffer>,
 }
 
-/// The projection-side parts of an attention with stacked projections: per-token sinks, a relative
-/// position bias, and causal convolutions over keys and values.
-///
-/// The query stack, the main attention projection, has columns
-/// `[queries | gate | relative states | sink logits]`, followed by `[keys | values]` for
-/// `ProjectionLayout::StackedQueryFirst`. `ProjectionLayout::GroupedWithConvTaps` instead has
-/// separate key and value projections with columns `[states | convolution taps]`.
 pub struct StackedProjection<B: Backend> {
     data_type: DataType,
     num_heads: u32,
@@ -45,11 +37,10 @@ pub struct StackedProjection<B: Backend> {
     query_stack_dim: u32,
     relative_offset: u32,
     sink_offset: u32,
-    relative_channels: u32,
     relative_extent: u32,
     relative_clip: L2ClipConfig,
     relative_profiles: B::GlobalGpuBuffer,
-    relative_states: <B::Kernels as Kernels>::AttentionRelativeStatesKernel,
+    relative_logits: <B::Kernels as Kernels>::AttentionRelativeLogitsKernel,
     key_value_projections: Option<[Box<dyn Linear<B>>; 2]>,
     key_value_sources: [KeyValueSource; 2],
     convs: [KeyValueConv<B>; 2],
@@ -59,10 +50,8 @@ pub struct StackedProjection<B: Backend> {
     log_scaling: Option<(f32, u32)>,
 }
 
-/// Projection outputs of one encode.
 pub struct StackedProjections<B: Backend> {
     pub query: B::ScratchBuffer,
-    /// Projections of the key and value inputs; `None` when keys and values are read from `query`.
     key_values: Option<[B::ScratchBuffer; 2]>,
 }
 
@@ -182,7 +171,7 @@ impl<B: Backend> StackedProjection<B> {
             .read_buffer("relative_profiles", &[relative_channels, relative_extent], DataType::F32)
             .await?;
         let log_scaling = config.log_scaling_config.as_ref().map(|config| (config.alpha, config.position_floor));
-        let relative_states = <B::Kernels as Kernels>::AttentionRelativeStatesKernel::new(
+        let relative_logits = <B::Kernels as Kernels>::AttentionRelativeLogitsKernel::new(
             context,
             data_type,
             num_heads,
@@ -198,11 +187,10 @@ impl<B: Backend> StackedProjection<B> {
             query_stack_dim,
             relative_offset,
             sink_offset,
-            relative_channels,
             relative_extent,
             relative_clip: relative_config.clip_config.clone(),
             relative_profiles,
-            relative_states,
+            relative_logits,
             key_value_projections,
             key_value_sources,
             convs,
@@ -216,7 +204,6 @@ impl<B: Backend> StackedProjection<B> {
     pub fn token_logit_bias_config(&self) -> TokenLogitBiasConfig {
         TokenLogitBiasConfig {
             sink_row_stride: self.query_stack_dim,
-            relative_channels: self.relative_channels,
             relative_extent: self.relative_extent,
         }
     }
@@ -273,10 +260,6 @@ impl<B: Backend> StackedProjection<B> {
         })
     }
 
-    /// Convolves the projected keys and values into `[row_count, 2 * key_value_dim]`, keys first.
-    ///
-    /// With `state`, the convolution continues from its tail and records the suffix for
-    /// `KeyValueConvState::encode_accept`. Without, the history is zero.
     pub fn encode_key_values(
         &self,
         projections: &StackedProjections<B>,
@@ -316,10 +299,7 @@ impl<B: Backend> StackedProjection<B> {
         Ok(key_values)
     }
 
-    /// Prepares the relative states of `projections` for `TokenLogitBias::relative_states`.
-    ///
-    /// `position_offset` is the absolute position of the first row.
-    pub fn encode_relative_states(
+    pub fn encode_relative_logits(
         &self,
         projections: &StackedProjections<B>,
         row_count: u32,
@@ -327,12 +307,14 @@ impl<B: Backend> StackedProjection<B> {
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let mut output = command_buffer
-            .allocate_scratch_for_shape(&[row_count, self.num_heads, self.relative_channels], DataType::F32)?;
-        self.relative_states.encode(
+            .allocate_scratch_for_shape(&[row_count, self.num_heads, self.relative_extent], DataType::BF16)?;
+        self.relative_logits.encode(
             (&projections.query).subrange(self.relative_offset as usize * self.data_type.size_in_bytes()..),
+            &self.relative_profiles,
             &mut output,
             row_count,
             self.query_stack_dim,
+            self.relative_extent,
             self.relative_clip.threshold,
             self.relative_clip.epsilon,
             self.log_scaling.map(|_| position_offset),
@@ -344,14 +326,13 @@ impl<B: Backend> StackedProjection<B> {
     }
 
     pub fn token_logit_bias<'a>(
-        &'a self,
+        &self,
         projections: &'a StackedProjections<B>,
-        relative_states: &'a B::ScratchBuffer,
-    ) -> TokenLogitBias<'a, B, impl BufferRef<Backend = B> + 'a> {
+        relative_logits: &'a B::ScratchBuffer,
+    ) -> TokenLogitBias<impl BufferRef<Backend = B> + 'a> {
         TokenLogitBias {
             sinks: (&projections.query).subrange(self.sink_offset as usize * self.data_type.size_in_bytes()..),
-            relative_states: relative_states.subrange(..),
-            relative_profiles: &self.relative_profiles,
+            relative_logits: relative_logits.subrange(..),
         }
     }
 }

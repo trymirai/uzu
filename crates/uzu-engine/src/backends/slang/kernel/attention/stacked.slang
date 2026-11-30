@@ -39,11 +39,13 @@ import definitions;
 }
 
 [[Variants("T", "float, BFloat16")]]
-[[Public]] [[Kernel]] func AttentionRelativeStates<T>(
+[[Public]] [[Kernel]] func AttentionRelativeLogits<T>(
   StructuredBuffer<T> input,
-  RWStructuredBuffer<float> output,
+  StructuredBuffer<float> profiles,
+  RWStructuredBuffer<BFloat16> output,
   uint32_t suffix_length,
   uint32_t input_row_stride,
+  uint32_t relative_extent,
   float clip_threshold,
   float clip_epsilon,
   [[Optional("has_log_scaling")]] uint32_t position_offset,
@@ -52,7 +54,8 @@ import definitions;
   [[Specialize]] uint32_t num_heads,
   [[Specialize]] uint32_t num_channels,
   [[Specialize]] bool has_log_scaling,
-  [[Axis("suffix_length * num_heads", "64")]] uint32_t row,
+  [[Axis("suffix_length * num_heads", "1")]] uint32_t row,
+  [[Axis("relative_extent", "256")]] uint32_t distance,
 ) {
   // TODO
 }

@@ -102,6 +102,9 @@ METAL_FUNC void attention_matrix_simd(
     bool is_split,
     bool has_gate,
     bool has_sinks,
+    const device bfloat* relative_logits,
+    const constant uint& relative_extent,
+    bool has_relative_bias,
     const device int* selected_blocks,
     uint blocks_per_query,
     uint compression_ratio,
@@ -277,6 +280,32 @@ METAL_FUNC void attention_matrix_simd(
     scores.map_coords(lane, [&](short, short col, float score) {
       return score * chunk_key_scales[chunk_offset + col];
     });
+    if (has_relative_bias) {
+      const uint q_head = kv_head_index * params.gqa_factor + query_row / params.q_len;
+      // The frame `window` masks in.
+      const uint logical_query =
+          prefix_length + (is_trie && is_sliding_window ? trie[query_position].height : query_position);
+      scores.map_coords(lane, [&](short, short col, float score) {
+        const uint key = key_base + uint(col);
+        // Later keys are masked below.
+        if (key >= params.k_len) {
+          return score;
+        }
+        uint key_position = position_of_key(key, params.k_len, prefix_length, ring_offset);
+        if (is_trie && is_sliding_window && key >= prefix_length) {
+          key_position = prefix_length + trie[key - prefix_length].height;
+        }
+        return score + relative_bias(
+                           relative_logits,
+                           relative_extent,
+                           query_position,
+                           q_head,
+                           num_kv_heads * params.gqa_factor,
+                           logical_query,
+                           key_position
+                       ) * M_LOG2E_F;
+      });
+    }
     if (IS_SPARSE || is_sliding_window || key_base + BK > prefix_length) {
       scores.for_each_lane([&](ushort, ushort lane_col, thread float& score) {
         const uint col = lane_col / Ops::THREAD_ELEMENT_COLS * Ops::FRAGMENT_COLS + uint(position.x) +
@@ -365,6 +394,7 @@ METAL_FUNC void attention_matrix_simd(
             stats.x,
             stats.y,
             sinks,
+            0u,
             has_sinks,
             output_rows,
             gate,
