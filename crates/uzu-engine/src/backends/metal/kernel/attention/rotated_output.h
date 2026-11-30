@@ -5,7 +5,7 @@
 #include "../hadamard_transform/hadamard_transform.h"
 #include "kv_layout.h"
 
-// Sink, single divide, inverse Hadamard + sign, gate, store.
+// Sink (per head when `sink_row_stride` is 0), single divide, inverse Hadamard + sign, gate, store.
 template <typename T, ushort HEAD_DIM>
 METAL_FUNC void store_output_row(
     const ushort lane,
@@ -13,6 +13,7 @@ METAL_FUNC void store_output_row(
     const float row_max,
     const float denominator,
     const device T* sinks,
+    const uint sink_row_stride,
     const bool has_sinks,
     device T* output,
     const device T* gate,
@@ -29,7 +30,9 @@ METAL_FUNC void store_output_row(
   device T* output_row =
       output + size_t(q_head_index) * params.o_strides[1] + size_t(query_position) * params.o_strides[2];
   const device T* gate_row = gate + query_position * gate_row_stride + q_head_index * HEAD_DIM;
-  const float sink_term = has_sinks ? fast::exp2(float(sinks[q_head_index]) * M_LOG2E_F - row_max) : 0.0f;
+  const float sink_term =
+      has_sinks ? fast::exp2(float(sinks[query_position * sink_row_stride + q_head_index]) * M_LOG2E_F - row_max)
+                : 0.0f;
   const float inverse_denominator = denominator > 0.0f ? 1.0f / (denominator + sink_term) : 0.0f;
   METAL_PRAGMA_UNROLL
   for (ushort value_index = 0; value_index < VALUES_PER_LANE; ++value_index) {
