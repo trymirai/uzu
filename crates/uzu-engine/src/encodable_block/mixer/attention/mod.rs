@@ -24,6 +24,7 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         batch_topology::{BatchKind, BatchTopology},
+        convolution::ConvolutionNewError,
         linear::{InputRhtParameters, Linear, LinearBlockError, LinearEncodeError},
         mixer::{
             Mixer, MixerEncodeError, MixerState,
@@ -90,6 +91,8 @@ pub enum AttentionNewError<B: Backend> {
     ParameterLoader(#[from] ParameterLoaderError<B>),
     #[error("Linear error: {0}")]
     Linear(#[from] LinearBlockError<B>),
+    #[error("Convolution error: {0}")]
+    Convolution(#[from] ConvolutionNewError<B>),
 }
 
 #[derive(Debug, Error)]
