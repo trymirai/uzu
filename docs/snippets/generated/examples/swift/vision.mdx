@@ -6,7 +6,7 @@ public func runVision() async throws {
     let engineConfig = EngineConfig.create()
     let engine = try await Engine.create(config: engineConfig)
 
-    guard let model = try await engine.model(identifier: "trymirai/Qwen3.5-9B-M-Vision") else {
+    guard let model = try await engine.model(identifier: "trymirai/Qwen3.5-9B-M") else {
         return
     }
     for try await update in try await engine.download(model: model).iterator() {

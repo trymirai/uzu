@@ -15,7 +15,7 @@ async def main() -> None:
     engine_config = EngineConfig.create()
     engine = await Engine.create(engine_config)
 
-    model = await engine.model("trymirai/Qwen3.5-9B-M-Vision")
+    model = await engine.model("trymirai/Qwen3.5-9B-M")
     if model is None:
         raise RuntimeError("Model not found")
     async for update in (await engine.download(model)).iterator():

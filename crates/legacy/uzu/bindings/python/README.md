@@ -4,11 +4,12 @@
   </picture>
 </p>
 
-<a href="https://discord.com/invite/trymirai"><img src="https://img.shields.io/discord/1377764166764462120?label=Discord&color=brightgreen" alt="Discord"></a> <a href="mailto:contact@getmirai.co?subject=Interested%20in%20Mirai"><img src="https://img.shields.io/badge/Send-Email-brightgreen" alt="Contact us"></a> <a href="https://docs.trymirai.com"><img src="https://img.shields.io/badge/Read-Docs-brightgreen" alt="Read docs"></a> [![License](https://img.shields.io/badge/License-MIT-brightgreen)](LICENSE) [![Build](https://github.com/trymirai/uzu/actions/workflows/tests.yml/badge.svg)](https://github.com/trymirai/uzu/actions) [![Python](https://img.shields.io/badge/Python-orange)](crates/legacy/uzu/bindings/python) [![Package](https://img.shields.io/pypi/v/uzu?color=orange&label=Package&v=0.7.5)](https://pypi.org/project/uzu/) [![Python](https://img.shields.io/pypi/pyversions/uzu?color=orange&label=Python&v=0.7.5)](https://pypi.org/project/uzu/) 
+<a href="https://discord.com/invite/trymirai"><img src="https://img.shields.io/discord/1377764166764462120?label=Discord&color=brightgreen" alt="Discord"></a> <a href="mailto:contact@getmirai.co?subject=Interested%20in%20Mirai"><img src="https://img.shields.io/badge/Send-Email-brightgreen" alt="Contact us"></a> <a href="https://docs.trymirai.com"><img src="https://img.shields.io/badge/Read-Docs-brightgreen" alt="Read docs"></a> [![License](https://img.shields.io/badge/License-MIT-brightgreen)](LICENSE) [![Build](https://github.com/trymirai/uzu/actions/workflows/tests.yml/badge.svg)](https://github.com/trymirai/uzu/actions) [![Python](https://img.shields.io/badge/Python-orange)](crates/legacy/uzu/bindings/python) [![Package](https://img.shields.io/pypi/v/uzu?color=orange&label=Package&v=0.7.5)](https://pypi.org/project/uzu/) [![Python](https://img.shields.io/pypi/pyversions/uzu?color=orange&label=Python&v=0.7.5)](https://pypi.org/project/uzu/)
 
 # uzu
 
-A high-performance inference engine for AI models. It allows you to deploy AI directly in your app with **zero latency**, **full data privacy**, and **no inference costs**. Key features:
+A high-performance inference engine for AI models. It allows you to deploy AI directly in your app with **zero
+latency**, **full data privacy**, and **no inference costs**. Key features:
 
 - Simple, high-level API
 - Unified model configurations, making it easy to add support for new models
@@ -17,8 +18,6 @@ A high-performance inference engine for AI models. It allows you to deploy AI di
 - [Broad model support](https://trymirai.com/local-models)
 
 ## Quick Start
-
-
 
 Add the dependency:
 
@@ -66,14 +65,15 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-
 <br>
 
-Everything from model downloading to inference configuration is handled automatically. Refer to the [documentation](https://docs.trymirai.com) for details on how to customize each step of the process.
+Everything from model downloading to inference configuration is handled automatically. Refer to
+the [documentation](https://docs.trymirai.com) for details on how to customize each step of the process.
 
 ## Examples
 
-You can run any example via `cargo tools example` \<**python**\> \<**chat** | **chat-cloud** | **chat-shared-instance** | **chat-structured-output** | **quick-start** | **tool-calls** | **vision**\>:
+You can run any example via `cargo tools example` \<**python**\> \<**chat** | **chat-cloud** |
+**chat-shared-instance** | **chat-structured-output** | **quick-start** | **tool-calls** | **vision**\>:
 
 ### Chat
 
@@ -128,7 +128,11 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-<br>Once loaded, the same `ChatSession` can be reused for multiple requests until you drop it. Each model may consume a significant amount of RAM, so it's important to keep only one session loaded at a time. For iOS apps, we recommend adding the [Increased Memory Capability](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.kernel.increased-memory-limit) entitlement to ensure your app can allocate the required memory.
+<br>Once loaded, the same `ChatSession` can be reused for multiple requests until you drop it. Each model may consume a
+significant amount of RAM, so it's important to keep only one session loaded at a time. For iOS apps, we recommend
+adding
+the [Increased Memory Capability](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.kernel.increased-memory-limit)
+entitlement to ensure your app can allocate the required memory.
 
 ### Chat with the cloud model
 
@@ -217,7 +221,8 @@ if __name__ == "__main__":
 
 ### Chat with structured output
 
-Sometimes you want the generated output to be valid JSON with predefined fields. You can use `Grammar` to manually specify a JSON schema for the response you want to receive:
+Sometimes you want the generated output to be valid JSON with predefined fields. You can use `Grammar` to manually
+specify a JSON schema for the response you want to receive:
 
 ```python
 import asyncio
@@ -389,7 +394,7 @@ async def main() -> None:
     engine_config = EngineConfig.create()
     engine = await Engine.create(engine_config)
 
-    model = await engine.model("trymirai/Qwen3.5-9B-M-Vision")
+    model = await engine.model("trymirai/Qwen3.5-9B-M")
     if model is None:
         raise RuntimeError("Model not found")
     async for update in (await engine.download(model)).iterator():
@@ -415,11 +420,10 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-
-
 ## Troubleshooting
 
-If you experience any problems, please contact us via [Discord](https://discord.com/invite/trymirai) or [email](mailto:contact@getmirai.co).
+If you experience any problems, please contact us via [Discord](https://discord.com/invite/trymirai)
+or [email](mailto:contact@getmirai.co).
 
 ## License
 

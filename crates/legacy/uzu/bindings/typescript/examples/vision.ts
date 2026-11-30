@@ -12,7 +12,7 @@ async function main() {
     let engineConfig = EngineConfig.create();
     let engine = await Engine.create(engineConfig);
 
-    let model = await engine.model('trymirai/Qwen3.5-9B-M-Vision');
+    let model = await engine.model('trymirai/Qwen3.5-9B-M');
     if (!model) {
         throw new Error('Model not found');
     }
