@@ -3,7 +3,7 @@ MACOSX_DEPLOYMENT_TARGET = "26.4"
 IPHONEOS_DEPLOYMENT_TARGET = "26.4"
 XROS_DEPLOYMENT_TARGET = "26.4"
 TVOS_DEPLOYMENT_TARGET = "26.4"
-WATCHOS_DEPLOYMENT_TARGET = "26.4"
+WATCHOS_DEPLOYMENT_TARGET = "27.0"
 CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "-C target-feature=+crt-static"
 
 [tools]
@@ -33,6 +33,16 @@ required_envs = ["IPHONEOS_DEPLOYMENT_TARGET"]
 features = ["metal"]
 aliases = ["apple", "maccatalyst"]
 required_envs = ["IPHONEOS_DEPLOYMENT_TARGET"]
+
+[targets."aarch64-apple-watchos"]
+features = ["metal"]
+aliases = ["apple", "watchos"]
+required_envs = ["WATCHOS_DEPLOYMENT_TARGET"]
+
+[targets."aarch64-apple-watchos-sim"]
+features = ["cpu"]
+aliases = ["apple", "watchos-sim", "watchos-simulator"]
+required_envs = ["WATCHOS_DEPLOYMENT_TARGET"]
 
 [targets."aarch64-unknown-linux-gnu"]
 features = ["cpu"]
@@ -107,6 +117,8 @@ targets = [
     "aarch64-apple-ios",
     "aarch64-apple-ios-sim",
     "aarch64-apple-ios-macabi",
+    "aarch64-apple-watchos",
+    "aarch64-apple-watchos-sim",
 ]
 tools = []
 bindings = ["uniffi"]

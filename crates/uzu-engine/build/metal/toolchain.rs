@@ -18,6 +18,7 @@ enum MetalSdk {
     MacCatalyst,
     IPhoneOS,
     IPhoneSimulator,
+    WatchOS,
 }
 
 impl MetalSdk {
@@ -36,6 +37,8 @@ impl MetalSdk {
             }
         } else if target_os == "macos" {
             Ok(Self::MacOSX)
+        } else if target_os == "watchos" && target_env != "sim" {
+            Ok(Self::WatchOS)
         } else {
             bail!("cannot find matching metal sdk for ({target:?}, {target_os:?}, {target_env:?})");
         }
@@ -46,6 +49,7 @@ impl MetalSdk {
             Self::MacOSX | Self::MacCatalyst => "macosx",
             Self::IPhoneOS => "iphoneos",
             Self::IPhoneSimulator => "iphonesimulator",
+            Self::WatchOS => "watchos",
         }
     }
 
@@ -53,6 +57,7 @@ impl MetalSdk {
         match self {
             Self::MacOSX | Self::MacCatalyst => "macosx",
             Self::IPhoneOS | Self::IPhoneSimulator => "ios",
+            Self::WatchOS => "watchos",
         }
     }
 }
@@ -93,8 +98,19 @@ impl MetalToolchain {
 
         let opt_flags = [opt_level_flags, debug_flags].concat().into_boxed_slice();
 
-        let extra_options: Box<[OsString]> =
-            Box::new([OsString::from(format!("-m{}-version-min={METAL_MIN_OS}", sdk.os()))]);
+        let mut extra_options = vec![OsString::from(format!("-m{}-version-min={METAL_MIN_OS}", sdk.os()))];
+        if matches!(sdk, MetalSdk::WatchOS) {
+            let output = Command::new("xcrun")
+                .args(["-sdk", MetalSdk::IPhoneOS.to_str(), "--show-sdk-path"])
+                .output()
+                .context("cannot execute xcrun --show-sdk-path")?;
+            if !output.status.success() {
+                bail!("xcrun --show-sdk-path failed: {}", String::from_utf8_lossy(&output.stderr));
+            }
+            let sdk_path = String::from_utf8(output.stdout).context("sdk path is not UTF-8")?;
+            extra_options.push(OsString::from(format!("-iframework{}/System/Library/Frameworks", sdk_path.trim())));
+        }
+        let extra_options = extra_options.into_boxed_slice();
 
         let cache_key = {
             let mut hasher = blake3::Hasher::new();

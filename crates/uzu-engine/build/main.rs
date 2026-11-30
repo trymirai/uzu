@@ -30,7 +30,8 @@ fn main() -> anyhow::Result<ExitCode> {
 
     println!("cargo::rustc-check-cfg=cfg(backend, values(\"metal\", \"vulkan\", \"webgpu\", \"cpu\"))");
 
-    let backend_metal = cfg!(feature = "metal") && matches!(target_os.as_ref(), "macos" | "ios" | "tvos" | "visionos");
+    let backend_metal =
+        cfg!(feature = "metal") && matches!(target_os.as_ref(), "macos" | "ios" | "tvos" | "visionos" | "watchos");
     if backend_metal {
         println!("cargo::rustc-cfg=backend=\"metal\"");
     }
