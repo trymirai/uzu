@@ -25,6 +25,7 @@ pub(crate) fn kv_layout<B: Backend>(
             scale: None,
             data_type: DataType::BF16,
             sparse_compression_ratio: None,
+            token_logit_bias: None,
         },
     )
     .unwrap()
