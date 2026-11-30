@@ -165,15 +165,6 @@ impl<B: Backend> Attention<B> {
             context,
         )
         .await?;
-        let out_projection = <dyn Linear<B>>::new(
-            config.num_heads * config.head_dim,
-            hidden_dim,
-            data_type,
-            config.has_out_biases,
-            &parameter_tree.subtree("out_projection"),
-            context,
-        )
-        .await?;
         let stacked = match &config.stacked_projection_config {
             Some(stacked_config) => Some(
                 StackedProjection::new(hidden_dim, data_type, config, stacked_config, parameter_tree, context).await?,
@@ -205,7 +196,8 @@ impl<B: Backend> Attention<B> {
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, AttentionNewError<B>> {
-        Self::from_parts(data_type, rope, config, projection, out_projection, None, parameter_tree, context).await
+        Self::from_parts(data_type, rope, config, projection, out_projection, None, stacked, parameter_tree, context)
+            .await
     }
 
     async fn from_parts(
@@ -215,6 +207,7 @@ impl<B: Backend> Attention<B> {
         projection: Box<dyn Linear<B>>,
         out_projection: Box<dyn Linear<B>>,
         indexer: Option<Indexer<B>>,
+        stacked: Option<StackedProjection<B>>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, AttentionNewError<B>> {
@@ -222,6 +215,7 @@ impl<B: Backend> Attention<B> {
             todo!("attention logit soft capping");
         }
         assert_eq!(stacked.is_some(), config.stacked_projection_config.is_some());
+        assert!(indexer.is_none() || stacked.is_none(), "sparse attention doesn't support stacked projections");
 
         let is_kv_sharing = config.is_kv_sharing;
 
@@ -406,6 +400,10 @@ impl<B: Backend> Attention<B> {
             let key_blocks = if let Some(indexer) = &self.indexer {
                 let Some(MaybeMut::Mut(state)) = state.as_mut() else {
                     panic!("sparse attention requires mutable state");
+                };
+                let Projections::Fused(qkvg) = &projections else {
+                    // Rejected in `Self::from_parts`.
+                    unreachable!()
                 };
                 let cache = state.cache();
                 let indexer_offset = ((self.num_q_heads + 2 * self.num_groups) * self.head_dim) as usize;

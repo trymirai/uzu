@@ -155,6 +155,10 @@ impl<B: Backend> StatefulCausalConv<B> {
         })
     }
 
+    pub fn channels(&self) -> u32 {
+        self.channels
+    }
+
     pub fn create_tail(
         &self,
         context: &B::Context,
