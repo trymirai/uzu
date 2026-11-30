@@ -21,6 +21,9 @@ impl VkDevice {
         let debug_labels = instance.debug_labels().then(|| ext::debug_utils::Device::new(instance.handle(), &handle));
         let mut allocator_info = vk_mem::AllocatorCreateInfo::new(instance.handle(), &handle, physical_device.handle);
         allocator_info.flags = vk_mem::AllocatorCreateFlags::BUFFER_DEVICE_ADDRESS;
+        if physical_device.memory_budget {
+            allocator_info.flags |= vk_mem::AllocatorCreateFlags::EXT_MEMORY_BUDGET;
+        }
         allocator_info.vulkan_api_version = API_VERSION;
         let memory_allocator = unsafe { vk_mem::Allocator::new(allocator_info) }
             .inspect_err(|_| unsafe { handle.destroy_device(None) })

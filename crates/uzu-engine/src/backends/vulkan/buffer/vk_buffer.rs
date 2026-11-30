@@ -21,6 +21,21 @@ const BUFFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
         | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw(),
 );
 
+// Android kills apps once MemAvailable falls to a few hundred MiB; keep 1 GiB free.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SYSTEM_MEMORY_RESERVE: u64 = 1 << 30;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn available_system_memory() -> std::io::Result<u64> {
+    std::fs::read_to_string("/proc/meminfo")?
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))
+        .and_then(|rest| rest.trim().strip_suffix("kB"))
+        .and_then(|kb| kb.trim().parse::<u64>().ok())
+        .map(|kb| kb * 1024)
+        .ok_or(std::io::ErrorKind::InvalidData.into())
+}
+
 pub struct VkBuffer {
     device: Arc<VkDevice>,
     allocation: vk_mem::Allocation,
@@ -64,7 +79,28 @@ impl VkBuffer {
             return Err(VkBufferError::Empty.into());
         }
         let device = context.device();
-        let buffer_info = vk::BufferCreateInfo::default().size(size as u64).usage(BUFFER_USAGE);
+        let bytes = size as u64;
+        let limits = &device.physical_device.limits;
+        let limit = limits.max_buffer_size.min(limits.max_memory_allocation_size);
+        if bytes > limit {
+            return Err(VkBufferError::TooLarge {
+                size: bytes,
+                limit,
+            }
+            .into());
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if device.physical_device.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU {
+            let available = available_system_memory().map_err(VkBufferError::SystemMemory)?;
+            if bytes + SYSTEM_MEMORY_RESERVE > available {
+                return Err(VkBufferError::DoesNotFit {
+                    size: bytes,
+                    available: Some(available),
+                }
+                .into());
+            }
+        }
+        let buffer_info = vk::BufferCreateInfo::default().size(bytes).usage(BUFFER_USAGE);
         let create = || unsafe { device.memory_allocator.create_buffer(&buffer_info, allocation_info) };
         let (buffer, allocation) = match create() {
             // Work that is still executing may hold the memory this allocation needs.
@@ -74,7 +110,15 @@ impl VkBuffer {
             },
             created => created,
         }
-        .map_err(VkBufferError::Allocation)?;
+        .map_err(|result| match result {
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY => {
+                VkBufferError::DoesNotFit {
+                    size: bytes,
+                    available: None,
+                }
+            },
+            result => VkBufferError::Allocation(result),
+        })?;
         let mapped = device.memory_allocator.get_allocation_info(&allocation).mapped_data;
         let device_address =
             unsafe { device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
