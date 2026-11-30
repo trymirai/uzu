@@ -1,6 +1,6 @@
 use std::{ffi::CStr, ops::RangeInclusive};
 
-use ash::{amd, arm, khr, nv, vk};
+use ash::{amd, arm, ext, khr, nv, vk};
 use bitflags::bitflags;
 
 use crate::backends::vulkan::{
@@ -30,6 +30,7 @@ pub struct VkPhysicalDevice {
     pub limits: VkDeviceLimits,
     pub capabilities: VkDeviceCapabilities,
     pub gpu_core_count: Option<u32>,
+    pub memory_budget: bool,
 }
 
 impl VkPhysicalDevice {
@@ -69,8 +70,10 @@ impl VkPhysicalDevice {
     ) -> Result<Self, VkDeviceRejection> {
         let mut device_subgroup_properties = vk::PhysicalDeviceSubgroupProperties::default();
         let mut float_controls = vk::PhysicalDeviceFloatControlsProperties::default();
+        let mut vk11properties = vk::PhysicalDeviceVulkan11Properties::default();
         let mut vk13properties = vk::PhysicalDeviceVulkan13Properties::default();
         let mut properties2 = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut vk11properties)
             .push_next(&mut vk13properties)
             .push_next(&mut device_subgroup_properties)
             .push_next(&mut float_controls);
@@ -177,6 +180,8 @@ impl VkPhysicalDevice {
                 .required_subgroup_size_stages
                 .contains(vk::ShaderStageFlags::COMPUTE)
                 .then_some(vk13properties.min_subgroup_size..=vk13properties.max_subgroup_size),
+            max_buffer_size: vk13properties.max_buffer_size,
+            max_memory_allocation_size: vk11properties.max_memory_allocation_size,
         };
         let matrices = matrix_extension && matrix_features.cooperative_matrix == vk::TRUE;
         let matrix_instance = khr::cooperative_matrix::Instance::new(entry, instance);
@@ -227,6 +232,7 @@ impl VkPhysicalDevice {
             limits,
             capabilities,
             gpu_core_count: gpu_core_count(instance, physical_device, has_extension),
+            memory_budget: has_extension(ext::memory_budget::NAME),
         })
     }
 
@@ -253,6 +259,9 @@ impl VkPhysicalDevice {
         }
         if element_fold {
             device_extensions.push(VkCooperativeMatrix2Features::EXTENSION_NAME.as_ptr());
+        }
+        if self.memory_budget {
+            device_extensions.push(ext::memory_budget::NAME.as_ptr());
         }
 
         let vk10_features = vk::PhysicalDeviceFeatures::default().shader_int16(true);
@@ -334,6 +343,8 @@ pub struct VkDeviceLimits {
     pub max_shared_memory_size: u32,
     pub subgroup_size: u32,
     pub requirable_subgroup_sizes: Option<RangeInclusive<u32>>,
+    pub max_buffer_size: u64,
+    pub max_memory_allocation_size: u64,
 }
 
 impl VkDeviceLimits {
