@@ -27,8 +27,9 @@ final class ChatModel {
     private var loadingTask: Task<Void, Never>?
     private var generationTask: Task<Void, Never>?
 
-    init(identifier: String) {
+    init(identifier: String, messages: [Message] = []) {
         self.identifier = identifier
+        self.messages = messages
     }
 
     // MARK: - Lifecycle

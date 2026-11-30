@@ -106,47 +106,84 @@ let appTarget: Target = .target(
     ])
 )
 
-let appScheme: Scheme = .scheme(
-    name: projectName,
-    buildAction: .buildAction(
-        targets: [.init(stringLiteral: projectName)],
-        preActions: [
-            .executionAction(
-                title: "Update Uzu Package",
-                scriptText: """
-                    set -euo pipefail
-                    [ -d "$HOME/.cargo/bin" ] && export PATH="$HOME/.cargo/bin:$PATH"
-                    [ -d "/opt/homebrew/bin" ] && export PATH="/opt/homebrew/bin:$PATH"
-                    unset SDKROOT DEVELOPER_DIR_OVERRIDE \
-                          SWIFT_DEBUG_INFORMATION_FORMAT SWIFT_DEBUG_INFORMATION_VERSION \
-                          DEBUG_INFORMATION_FORMAT
-                    case "${PLATFORM_NAME:-macosx}" in
-                      iphonesimulator) TARGET=ios-sim ;;
-                      iphoneos)        TARGET=ios ;;
-                      *)               TARGET=macos ;;
-                    esac
-                    CONFIGURATION_VALUE=release
-                    [ "${CONFIGURATION:-Release}" = "Debug" ] && CONFIGURATION_VALUE=debug
-                    cd "$PROJECT_DIR/../.."
-                    cargo tools build swift "$CONFIGURATION_VALUE" --targets "$TARGET"
-                    """,
-                target: .init(stringLiteral: projectName)
-            )
-        ]
-    ),
-    runAction: .runAction(configuration: .release),
-    archiveAction: .archiveAction(configuration: .release),
-    profileAction: .profileAction(configuration: .release),
-    analyzeAction: .analyzeAction(configuration: .debug)
+let watchName = "MiraiWatch"
+
+let watchTarget: Target = .target(
+    name: watchName,
+    destinations: [.appleWatch],
+    product: .app,
+    bundleId: "com.mirai.tech.playground.watch",
+    deploymentTargets: .watchOS("27.0"),
+    infoPlist: .extendingDefault(with: [
+        "CFBundleDisplayName": "Mirai",
+        "CFBundleShortVersionString": "$(MARKETING_VERSION)",
+        "CFBundleVersion": "$(CURRENT_PROJECT_VERSION)",
+        "ITSAppUsesNonExemptEncryption": false,
+        "WKApplication": true,
+        "WKWatchOnly": true,
+        "WKBackgroundModes": ["mindfulness"],
+    ]),
+    sources: [
+        "Watch/Sources/**",
+        "Sources/ViewModels/ChatModel.swift",
+        "Sources/ViewModels/Message.swift",
+        "Sources/ViewModels/ReplyStats.swift",
+    ],
+    resources: ["Watch/Resources/**"],
+    dependencies: [
+        .package(product: "Uzu")
+    ],
+    settings: .settings(base: [
+        "FRAMEWORK_SEARCH_PATHS[sdk=watchos*]": "$(inherited) $(SRCROOT)/PrivateSDK/watchos",
+        "OTHER_LDFLAGS[sdk=watchos*]": "$(inherited) -framework Metal",
+    ])
 )
+
+func scheme(name: String) -> Scheme {
+    .scheme(
+        name: name,
+        buildAction: .buildAction(
+            targets: [.init(stringLiteral: name)],
+            preActions: [
+                .executionAction(
+                    title: "Update Uzu Package",
+                    scriptText: """
+                        set -euo pipefail
+                        [ -d "$HOME/.cargo/bin" ] && export PATH="$HOME/.cargo/bin:$PATH"
+                        [ -d "/opt/homebrew/bin" ] && export PATH="/opt/homebrew/bin:$PATH"
+                        unset SDKROOT DEVELOPER_DIR_OVERRIDE \
+                              SWIFT_DEBUG_INFORMATION_FORMAT SWIFT_DEBUG_INFORMATION_VERSION \
+                              DEBUG_INFORMATION_FORMAT
+                        case "${PLATFORM_NAME:-macosx}" in
+                          iphonesimulator) TARGET=ios-sim ;;
+                          iphoneos)        TARGET=ios ;;
+                          watchsimulator)  TARGET=watchos-sim ;;
+                          watchos)         TARGET=watchos ;;
+                          *)               TARGET=macos ;;
+                        esac
+                        CONFIGURATION_VALUE=release
+                        [ "${CONFIGURATION:-Release}" = "Debug" ] && CONFIGURATION_VALUE=debug
+                        cd "$PROJECT_DIR/../.."
+                        cargo tools build swift "$CONFIGURATION_VALUE" --targets "$TARGET"
+                        """,
+                    target: .init(stringLiteral: name)
+                )
+            ]
+        ),
+        runAction: .runAction(configuration: .release),
+        archiveAction: .archiveAction(configuration: .release),
+        profileAction: .profileAction(configuration: .release),
+        analyzeAction: .analyzeAction(configuration: .debug)
+    )
+}
 
 let project = Project(
     name: projectName,
     organizationName: "Mirai",
     packages: packages,
     settings: settings,
-    targets: [appTarget],
-    schemes: [appScheme],
+    targets: [appTarget, watchTarget],
+    schemes: [scheme(name: projectName), scheme(name: watchName)],
     resourceSynthesizers: [
         .assets(),
         .plists(),

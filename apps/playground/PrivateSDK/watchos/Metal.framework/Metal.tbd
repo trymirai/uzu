@@ -1,0 +1,16 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [arm64-watchos]
+install-name: /System/Library/Frameworks/Metal.framework/Metal
+current-version: 370.63
+exports:
+-       targets: [arm64-watchos]
+        symbols: [_MTL4CommandQueueErrorDomain, _MTLBinaryArchiveDomain, _MTLCommonCounterClipperInvocations,
+                _MTLCommonCounterClipperPrimitivesOut, _MTLCommonCounterComputeKernelInvocations, _MTLCommonCounterFragmentCycles,
+                _MTLCommonCounterFragmentInvocations, _MTLCommonCounterFragmentsPassed, _MTLCommonCounterPostTessellationVertexCycles,
+                _MTLCommonCounterPostTessellationVertexInvocations, _MTLCommonCounterRenderTargetWriteCycles,
+                _MTLCommonCounterSetStageUtilization, _MTLCommonCounterSetStatistic, _MTLCommonCounterSetTimestamp,
+                _MTLCommonCounterTessellationCycles, _MTLCommonCounterTessellationInputPatches, _MTLCommonCounterTimestamp,
+                _MTLCommonCounterTotalCycles, _MTLCommonCounterVertexCycles, _MTLCommonCounterVertexInvocations, _MTLCopyAllDevices,
+                _MTLCreateSystemDefaultDevice]
+...
