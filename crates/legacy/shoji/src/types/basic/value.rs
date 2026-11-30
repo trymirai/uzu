@@ -13,9 +13,10 @@ impl fmt::Debug for Value {
         &self,
         formatter: &mut fmt::Formatter<'_>,
     ) -> fmt::Result {
-        let serde_value: serde_json::Value = serde_json::from_str(&self.json).map_err(|_| fmt::Error)?;
-        let pretty_json = serde_json::to_string_pretty(&serde_value).map_err(|_| fmt::Error)?;
-        write!(formatter, "{pretty_json}")
+        match serde_json::from_str::<serde_json::Value>(&self.json) {
+            Ok(value) => write!(formatter, "{value:#}"),
+            Err(_) => write!(formatter, "{:?}", self.json),
+        }
     }
 }
 
@@ -151,5 +152,13 @@ mod tests {
             Some(serde_json::json!({ "content": "called \"The Square Mile\" home" }))
         );
         assert_eq!(parse_lenient_json("{oops"), None);
+    }
+
+    #[test]
+    fn debug_prints_invalid_json_as_text() {
+        let value = Value {
+            json: "{oops".to_string(),
+        };
+        assert_eq!(format!("{value:?}"), r#""{oops""#);
     }
 }
