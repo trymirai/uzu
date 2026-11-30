@@ -23,7 +23,7 @@ let package = Package(
         ),
         .target(
             name: "Uzu",
-            dependencies: ["uzu", "UzuMetalIOSimulatorStubs"],
+            dependencies: ["uzu", "UzuMetalStubs"],
             path: "Sources/Uzu",
             linkerSettings: [
                 .linkedFramework("SystemConfiguration", .when(platforms: [.macOS])),
@@ -35,8 +35,8 @@ let package = Package(
             ]
         ),
         .target(
-            name: "UzuMetalIOSimulatorStubs",
-            path: "Sources/UzuMetalIOSimulatorStubs",
+            name: "UzuMetalStubs",
+            path: "Sources/UzuMetalStubs",
             publicHeadersPath: "include"
         ),
         .executableTarget(

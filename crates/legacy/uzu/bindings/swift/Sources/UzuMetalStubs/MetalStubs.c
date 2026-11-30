@@ -1,7 +1,7 @@
 #include <TargetConditionals.h>
 #include <stddef.h>
 
-void uzu_metal_io_simulator_stubs_anchor(void) {}
+void uzu_metal_stubs_anchor(void) {}
 
 #if TARGET_OS_SIMULATOR
 
