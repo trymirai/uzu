@@ -65,6 +65,9 @@ impl AttentionMetalKernel {
         config: &AttentionKernelConfig,
         use_mxu: bool,
     ) -> Result<Self, MetalError> {
+        if config.token_logit_bias.is_some() {
+            todo!("attention token logit bias");
+        }
         let slices = (config.head_dim
             / if use_mxu {
                 kv_layout::SLICE_DIMS
@@ -247,6 +250,7 @@ impl AttentionKernel for AttentionMetalKernel {
             impl BufferRef<Backend = Metal>,
             impl BufferRef<Backend = Metal>,
             impl BufferRef<Backend = Metal>,
+            impl BufferRef<Backend = Metal>,
         >,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<<Metal as Backend>::ScratchBuffer, MetalError> {
@@ -258,6 +262,7 @@ impl AttentionKernel for AttentionMetalKernel {
             cache,
             gate,
             sinks,
+            token_logit_bias,
         } = arguments;
         let config = &self.config;
         let (head_dim, num_q_heads, num_groups) = (config.head_dim, config.num_q_heads, config.num_groups);

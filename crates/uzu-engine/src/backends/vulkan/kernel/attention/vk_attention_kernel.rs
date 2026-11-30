@@ -34,6 +34,9 @@ impl AttentionKernel for VkAttentionKernel {
         if config.sparse_compression_ratio.is_some() {
             return Err(Error::NotSupported);
         }
+        if config.token_logit_bias.is_some() {
+            todo!("attention token logit bias");
+        }
         macro_rules! by_trie {
             ($kernel:ident) => {{
                 let new = |is_trie| {
@@ -82,6 +85,7 @@ impl AttentionKernel for VkAttentionKernel {
         arguments: AttentionArguments<
             '_,
             Vulkan,
+            impl BufferRef<Backend = Vulkan>,
             impl BufferRef<Backend = Vulkan>,
             impl BufferRef<Backend = Vulkan>,
             impl BufferRef<Backend = Vulkan>,

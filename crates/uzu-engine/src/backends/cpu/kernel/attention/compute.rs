@@ -103,6 +103,7 @@ pub(super) fn encode(
         impl BufferRef<Backend = Cpu>,
         impl BufferRef<Backend = Cpu>,
         impl BufferRef<Backend = Cpu>,
+        impl BufferRef<Backend = Cpu>,
     >,
     config: AttentionKernelConfig,
     command_buffer: &mut CpuCommandBufferEncoding,

@@ -10,7 +10,8 @@ use crate::{
             gpu_types::{kv_layout, rope::RoPEKind, trie::TrieNode as GpuTrieNode},
             kernel::{
                 AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, AttentionPrepareKernel,
-                attention::KeyBlocks, indexer::IndexerKernel,
+                attention::{KeyBlocks, TokenLogitBias},
+                indexer::IndexerKernel,
             },
         },
         metal::{
@@ -142,6 +143,7 @@ fn attention_matches_cpu() {
                 scale: Some(1.0 / (head_dim as f32).sqrt()),
                 data_type: DataType::BF16,
                 sparse_compression_ratio: sparse.then_some(COMPRESSION_RATIO as u32),
+                token_logit_bias: None,
             };
             let gate = gates.as_ref().map(|data| create_buffer_with_data::<Metal, bf16>(&metal, data));
             let kernel = AttentionMetalKernel::new_with_mxu(&metal, &config, use_mxu).unwrap();
@@ -316,6 +318,7 @@ fn attention_matches_cpu() {
                         trie: trie.as_ref(),
                         cache: KVCacheState::new(prefix as u32, None),
                         gate: gate.as_ref(),
+                        token_logit_bias: None::<TokenLogitBias<'_, Metal, &<Metal as Backend>::ConstantBuffer>>,
                         key_blocks: key_blocks.as_ref().map(|query_blocks| KeyBlocks {
                             query_blocks,
                             blocks_per_query: blocks_per_query as u32,

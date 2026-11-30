@@ -10,7 +10,7 @@ use crate::{
             gpu_types::{rope::RoPEKind, trie::TrieNode},
             kernel::{
                 AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, AttentionPrepareKernel,
-                attention::KeyBlocks,
+                attention::{KeyBlocks, TokenLogitBias},
             },
         },
         cpu::Cpu,
@@ -143,6 +143,7 @@ fn run<B: Backend, T: DataTypeRepr>(
                 sinks: sinks.as_ref(),
                 cache,
                 gate: gate.as_ref(),
+                token_logit_bias: None::<TokenLogitBias<'_, B, &B::ConstantBuffer>>,
             },
             &mut command,
         )
@@ -222,6 +223,7 @@ fn attention_windows_sinks_and_head_dims() {
                 scale,
                 data_type: DataType::BF16,
                 sparse_compression_ratio: None,
+                token_logit_bias: None,
             };
             let cache = if ring {
                 ring_cache(prefix, 11)
@@ -261,6 +263,7 @@ fn attention_large_tree_and_f32() {
         scale: Some(1.0 / 128.0_f32.sqrt()),
         data_type: DataType::F32,
         sparse_compression_ratio: None,
+        token_logit_bias: None,
     };
     compare::<f32>(config, KVCacheState::new(37, None), nodes, true, "INT8 f32 branching tree with 80 nodes");
     for (causal, ring, window, prefix) in [
@@ -283,6 +286,7 @@ fn attention_large_tree_and_f32() {
             scale: Some(1.0 / 256.0_f32.sqrt()),
             data_type: DataType::BF16,
             sparse_compression_ratio: None,
+            token_logit_bias: None,
         };
         let cache = if ring {
             ring_cache(prefix, 11)
@@ -316,6 +320,7 @@ fn attention_single_query() {
                         scale: Some(1.0 / (dim as f32).sqrt()),
                         data_type: DataType::BF16,
                         sparse_compression_ratio: None,
+                        token_logit_bias: None,
                     };
                     let cache = if ring {
                         ring_cache(
@@ -354,6 +359,7 @@ fn attention_vector_partial_rows() {
                 scale: Some(1.0 / 128.0_f32.sqrt()),
                 data_type: DataType::F32,
                 sparse_compression_ratio: None,
+                token_logit_bias: None,
             };
             let cache = if ring {
                 ring_cache(prefix, 7)
