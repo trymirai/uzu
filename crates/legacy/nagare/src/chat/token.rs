@@ -36,7 +36,7 @@ use crate::util::power::{EnergyRecorder, Error as EnergyError};
 use crate::{
     chat::{
         ChatSessionError,
-        image::{ImageHash, get_image_hashes, get_msg_image_urls, load_images},
+        image::{ImageHash, get_image_hashes, get_msg_images},
     },
     util::helpers::error_stream,
 };
@@ -155,19 +155,6 @@ impl Session {
             Ok(cached_tokens) => cached_tokens,
             Err(error) => return error_stream(error),
         };
-        match cancel_token.run_until_cancelled(load_images(&mut self.input.images)).await {
-            Some(Ok(())) => {},
-            Some(Err(error)) => return error_stream(error),
-            None => {
-                return stream::once(async {
-                    Ok(Output {
-                        finish_reason: Some(ChatReplyFinishReason::Cancelled),
-                        ..Default::default()
-                    })
-                })
-                .boxed();
-            },
-        }
 
         let instance = self.instance.as_ref();
         #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -268,7 +255,7 @@ impl Session {
     ) -> Result<usize, ChatSessionError> {
         // Every image renders to the same tokens, so the cached prefix is reusable only if its images are the same too
         let image_hashes = if self.encoding.image_pad_token_id().is_some() {
-            get_image_hashes(messages)?
+            get_image_hashes(messages)
         } else {
             Vec::new()
         };
@@ -276,13 +263,13 @@ impl Session {
 
         let pad = self.encoding.image_pad_token_id().map(u64::from);
 
-        let all_image_urls: Vec<&str> = messages.iter().flat_map(get_msg_image_urls).collect();
-        let suffix_urls = all_image_urls.iter().copied().skip(self.cached_image_ids.len());
+        let all_images: Vec<&[u8]> = messages.iter().flat_map(get_msg_images).collect();
+        let suffix_images = all_images.iter().copied().skip(self.cached_image_ids.len());
         let cached = self.encoding.state().tokens.clone();
         if cached_images_match
             && let Some(suffix) = self.encoding.try_append(messages).map_err(ChatSessionError::backend)?
         {
-            self.input = Self::attach_images(pad, suffix_urls, suffix.into_iter().map(u64::from).collect())?;
+            self.input = Self::attach_images(pad, suffix_images, suffix.into_iter().map(u64::from).collect())?;
             self.cached_image_ids = image_hashes;
             return Ok(cached.len());
         }
@@ -290,7 +277,7 @@ impl Session {
         let rendered_ids = self.build_tokens_input(messages)?;
         let cached_ids: Vec<_> = cached.iter().map(|token| u64::from(token.id)).collect();
         if cached_images_match && rendered_ids.starts_with(&cached_ids) {
-            self.input = Self::attach_images(pad, suffix_urls, rendered_ids[cached_ids.len()..].to_vec())?;
+            self.input = Self::attach_images(pad, suffix_images, rendered_ids[cached_ids.len()..].to_vec())?;
             self.cached_image_ids = image_hashes;
             return Ok(cached_ids.len());
         }
@@ -307,7 +294,7 @@ impl Session {
             tracing::warn!("Reprefill: an image in the cached prompt changed");
         }
 
-        self.input = Self::attach_images(pad, all_image_urls.into_iter(), rendered_ids)?;
+        self.input = Self::attach_images(pad, all_images.into_iter(), rendered_ids)?;
         self.cached_image_ids = image_hashes;
         Ok(0)
     }
@@ -324,7 +311,7 @@ impl Session {
 
     fn attach_images<'a>(
         pad: Option<u64>,
-        urls: impl Iterator<Item = &'a str>,
+        images: impl Iterator<Item = &'a [u8]>,
         tokens: Vec<u64>,
     ) -> Result<StreamInput, ChatSessionError> {
         let Some(pad) = pad else {
@@ -334,10 +321,9 @@ impl Session {
             });
         };
 
-        let images: Vec<_> = urls
-            .map(|url| StreamImage {
-                url: url.to_owned(),
-                rgb_bytes: Vec::new(),
+        let images: Vec<_> = images
+            .map(|bytes| StreamImage {
+                bytes: bytes.to_vec(),
             })
             .collect();
         let pad_count = tokens.iter().filter(|&&token| token == pad).count();
@@ -650,12 +636,12 @@ mod tests {
 
     #[test]
     fn suffix_image_pads_require_uncached_image_blocks() {
-        let urls = ["cached.png", "new.png"];
-        let suffix = || urls.iter().copied().skip(1);
+        let images: [&[u8]; 2] = [b"cached", b"new"];
+        let suffix = || images.iter().copied().skip(1);
         let input = Session::attach_images(Some(42), suffix(), vec![7, 42]).unwrap();
         assert_eq!(input.images.len(), 1);
-        assert_eq!(input.images[0].url, "new.png");
-        assert!(Session::attach_images(Some(42), urls.iter().copied().skip(2), vec![42]).is_err());
+        assert_eq!(input.images[0].bytes, b"new");
+        assert!(Session::attach_images(Some(42), images.iter().copied().skip(2), vec![42]).is_err());
         assert!(Session::attach_images(Some(42), suffix(), vec![42, 42]).is_err());
         assert!(Session::attach_images(Some(42), suffix(), vec![7]).is_err());
     }
