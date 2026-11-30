@@ -16,7 +16,7 @@ impl AnyActivation {
             AnyActivation::SiLU(silu::SiLU {
                 soft_cap: Some(_),
                 ..
-            }) => todo!("soft-capped SiLU activation"),
+            }) => unimplemented!("soft-capped SiLU activation"),
             AnyActivation::SiLU(_) => ActivationType::SILU,
             AnyActivation::GELU(gelu::GELU {
                 approximate: true,
