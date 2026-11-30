@@ -117,7 +117,7 @@ On Linux and Windows, Vulkan needs:
 
 - the [Vulkan SDK](https://vulkan.lunarg.com/sdk/home) through `VULKAN_SDK`, or Slang 2026.17 or newer through `SLANG_DIR`, or `SLANG_INCLUDE_DIR` and `SLANG_LIB_DIR`
 - libclang, which Windows finds through `LIBCLANG_PATH`
-- a Vulkan 1.3 driver: a GPU's, or Mesa's lavapipe, which runs Vulkan on the CPU
+- a Vulkan 1.4 driver: a GPU's, or Mesa's lavapipe, which runs Vulkan on the CPU
 - `VK_LAYER_KHRONOS_validation` (part of the SDK) for the library tests
 
 On Linux, `nix develop` provides everything but the GPU driver.
