@@ -7,6 +7,7 @@ let package = Package(
         .iOS("26.4"),
         .macOS("26.4"),
         .macCatalyst("26.4"),
+        .watchOS("27.0"),
     ],
     products: [
         .library(name: "Uzu", targets: ["Uzu"]),
@@ -26,9 +27,9 @@ let package = Package(
             path: "Sources/Uzu",
             linkerSettings: [
                 .linkedFramework("SystemConfiguration", .when(platforms: [.macOS])),
-                .linkedFramework("Metal"),
+                .linkedFramework("Metal", .when(platforms: [.iOS, .macOS, .macCatalyst])),
                 .linkedLibrary("compression"),
-                .linkedFramework("AudioToolbox"),
+                .linkedFramework("AudioToolbox", .when(platforms: [.iOS, .macOS, .macCatalyst])),
                 .linkedFramework("CoreAudio", .when(platforms: [.macOS])),
                 .linkedFramework("AVFAudio", .when(platforms: [.iOS, .macCatalyst])),
             ]

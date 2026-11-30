@@ -7,12 +7,17 @@ void uzu_metal_io_simulator_stubs_anchor(void) {}
 
 #include <CoreFoundation/CFString.h>
 
+const CFStringRef MTL4CommandQueueErrorDomain = CFSTR("MTL4CommandQueueErrorDomain");
+
+#endif
+
+#if TARGET_OS_SIMULATOR || TARGET_OS_WATCH
+
 typedef void* MTLIOCompressionContext;
 typedef long MTLIOCompressionMethod;
 typedef long MTLIOCompressionStatus;
 
 const void* MTLIOErrorDomain = 0;
-const CFStringRef MTL4CommandQueueErrorDomain = CFSTR("MTL4CommandQueueErrorDomain");
 
 size_t MTLIOCompressionContextDefaultChunkSize(void) { return 0; }
 
