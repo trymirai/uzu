@@ -40,31 +40,33 @@ public struct AttentionMask {
     return suffix_position + (is_trie ? trie[query].height : query);
   }
 
+  // In the frame of `query_position`.
+  public uint key_position(uint key) {
+    if (key >= prefix_length) {
+      let in_suffix = key - prefix_length;
+      return suffix_position + (is_trie ? trie[in_suffix].height : in_suffix);
+    }
+    return is_kv_cache_ring ? (prefix_length + key - ring_params.ring_offset) % prefix_length : key;
+  }
+
   public bool admits(uint key, uint query, uint query_position) {
     if (!is_trie && !is_kv_cache_ring && !is_sliding_window) {
       return !is_causal || key <= prefix_length + query;
     }
     var use_key = true;
-    uint key_position;
+    let key_position = key_position(key);
     if (key >= prefix_length) {
       let in_suffix = key - prefix_length;
-      if (is_trie) {
-        let node = trie[in_suffix];
-        key_position = suffix_position + node.height;
-        if (is_causal) {
+      if (is_causal) {
+        if (is_trie) {
+          let node = trie[in_suffix];
           use_key = query >= node.trie_start && query <= node.trie_end;
-        }
-      } else {
-        key_position = suffix_position + in_suffix;
-        if (is_causal) {
+        } else {
           use_key = in_suffix <= query;
         }
       }
     } else if (is_kv_cache_ring) {
-      key_position = (prefix_length + key - ring_params.ring_offset) % prefix_length;
       use_key = key_position < ring_params.ring_length;
-    } else {
-      key_position = key;
     }
     if (is_sliding_window) {
       if (is_causal) {
@@ -79,6 +81,21 @@ public struct AttentionMask {
   }
 }
 
+// The logit `relative_logits` adds for `query_position` attending to a key at `key_position`.
+public float relative_bias(
+  Ptr<bf16, Access.Read> relative_logits,
+  uint relative_extent,
+  uint token,
+  uint head,
+  uint num_heads,
+  uint query_position,
+  uint key_position
+) {
+  // Keys after the query wrap to huge distances.
+  let distance = query_position - key_position;
+  return distance < relative_extent ? relative_logits[(token * num_heads + head) * relative_extent + distance].toFloat()
+                                    : 0.0;
+}
 public struct SparseKeys {
   Ptr<int, Access.Read> selected_blocks;
   Ptr<TrieNode, Access.Read> trie;
