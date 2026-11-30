@@ -1,6 +1,5 @@
 mod foreign_extensions;
 mod kotlin;
-mod kotlin_error_renames;
 mod kotlin_extensions;
 mod python;
 mod rust;

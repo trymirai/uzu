@@ -56,10 +56,8 @@ impl LanguageBackend for SwiftLanguageBackend {
             languages: vec![TargetLanguage::Swift],
             source: library.to_str().context("Library path is not UTF-8")?.into(),
             out_dir: bindings_path.to_str().context("Bindings path is not UTF-8")?.into(),
-            config_override: None,
-            format: false,
-            crate_filter: None,
             metadata_no_deps: true,
+            ..Default::default()
         })?;
 
         let generated_sources_path = paths.swift_generated_sources_path();
