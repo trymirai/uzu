@@ -16,6 +16,7 @@ mod radix_top_k_small_test;
 mod repetition_penalty_test;
 mod separable_causal_conv_test;
 mod short_conv;
+mod stateful_causal_conv_test;
 mod tensor_add_bias_test;
 mod tensor_add_scale_test;
 mod trellis_test;
