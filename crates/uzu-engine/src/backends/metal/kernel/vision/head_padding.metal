@@ -2,6 +2,8 @@
 #include "../common/defines.h"
 #include "../common/dsl.h"
 
+#define VALUES_PER_LANE 4
+
 // Copies attention heads between two head widths:
 // a wider output head is zero-padded, a narrower one keeps the leading channels.
 //
@@ -11,9 +13,9 @@
 //
 // @param input            — heads [rows, head_count * input_head_dim]
 // @param output           — heads [rows, head_count * output_head_dim]
-// @param input_head_dim   — head width of the input, a multiple of 4
-// @param output_head_dim  — head width of the output, a multiple of 4
-// @param length           — number of elements in output, one thread per 4 consecutive channels
+// @param input_head_dim   — head width of the input, a multiple of VALUES_PER_LANE
+// @param output_head_dim  — head width of the output, a multiple of VALUES_PER_LANE
+// @param length           — number of elements in output, one thread per VALUES_PER_LANE consecutive channels
 template <typename T>
 VARIANTS(T, bfloat)
 PUBLIC KERNEL(VisionHeadPadding)(
@@ -22,15 +24,15 @@ PUBLIC KERNEL(VisionHeadPadding)(
     constant uint& input_head_dim,
     constant uint& output_head_dim,
     constant uint& length,
-    const uint output_index AXIS(length / 4, 256)
+    const uint output_index AXIS(length / VALUES_PER_LANE, 256)
 ) {
-  const uint first_element = output_index * 4;
+  const uint first_element = output_index * VALUES_PER_LANE;
   const uint head = first_element / output_head_dim;
   const uint channel = first_element % output_head_dim;
 
-  vec<T, 4> values = vec<T, 4>(T(0));
+  vec<T, VALUES_PER_LANE> values = vec<T, VALUES_PER_LANE>(T(0));
   if (channel < input_head_dim) {
-    values = *reinterpret_cast<const device vec<T, 4>*>(input + size_t(head) * input_head_dim + channel);
+    values = *reinterpret_cast<const device vec<T, VALUES_PER_LANE>*>(input + size_t(head) * input_head_dim + channel);
   }
-  *reinterpret_cast<device vec<T, 4>*>(output + first_element) = values;
+  *reinterpret_cast<device vec<T, VALUES_PER_LANE>*>(output + first_element) = values;
 }
