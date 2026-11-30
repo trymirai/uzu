@@ -50,6 +50,10 @@ impl HanashiEncodingImpl {
         self.config.rendering.grammar_trigger(&self.state.messages)
     }
 
+    pub fn image_pad_token_id(&self) -> Option<TokenId> {
+        self.tokenizer.token_to_id(self.config.tokens.image_pad_token.as_deref()?)
+    }
+
     pub fn new(
         config: HanashiConfig,
         tokenizer: Arc<Tokenizer>,

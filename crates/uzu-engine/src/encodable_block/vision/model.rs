@@ -18,6 +18,7 @@ use crate::{
         mlp::{MlpEncodeError, UngatedMlp, UngatedMlpNewError},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         vision::{
+            head_padding::linear_rows_count,
             layer::{VisionLayer, VisionLayerEncodeError, VisionLayerNewError},
             patch_grid::{VisionImageError, patch_grid},
             position_embedding::{VisionPositionEmbedding, VisionPositionEmbeddingNewError},
@@ -213,9 +214,11 @@ impl<B: Backend> VisionModel<B> {
         let command_buffer = &mut *command_buffer.debug_group("vision encode");
 
         let pixels = command_buffer.allocate_constant_from_slice(&image.pixels).map_err(VisionEncodeError::Backend)?;
+        let linear_rows = linear_rows_count(rows);
         let mut patches = command_buffer
-            .allocate_scratch_for_shape(&[rows, patch_dim], self.data_type)
+            .allocate_scratch_for_shape(&[linear_rows, patch_dim], self.data_type)
             .map_err(VisionEncodeError::Backend)?;
+        command_buffer.encode_fill(&mut patches, 0);
 
         self.patchify.encode(
             &pixels,
@@ -230,7 +233,7 @@ impl<B: Backend> VisionModel<B> {
             command_buffer,
         );
 
-        let mut stream = self.patch_emb.encode(patches, rows, command_buffer)?;
+        let mut stream = self.patch_emb.encode(patches, linear_rows, command_buffer)?;
         self.pos_emb.encode(&mut stream, grid, command_buffer);
 
         let batch_dim = BatchTopology::image(grid, 0..rows);
