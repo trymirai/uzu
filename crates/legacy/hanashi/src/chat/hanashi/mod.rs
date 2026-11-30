@@ -51,7 +51,7 @@ impl HanashiEncodingImpl {
     }
 
     pub fn image_pad_token_id(&self) -> Option<TokenId> {
-        self.config.tokens.image_pad_token_id
+        self.tokenizer.token_to_id(self.config.tokens.image_pad_token.as_deref()?)
     }
 
     pub fn new(
