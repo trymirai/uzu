@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-const IMAGE_URL_SCHEMES: [&str; 3] = ["http://", "https://", "data:"];
+use crate::common::image;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OaiContentPart {
@@ -35,8 +35,7 @@ where
                             .ok_or_else(|| {
                                 serde::de::Error::custom("image_url content part is missing image_url.url")
                             })?;
-                        // The engine reads any other string as a local file path, which a client must not reach.
-                        if !IMAGE_URL_SCHEMES.iter().any(|scheme| url.starts_with(scheme)) {
+                        if !image::is_url(url) {
                             return Err(serde::de::Error::custom("image_url.url must be an http(s) or data URL"));
                         }
                         content.push(OaiContentPart::Image(url.to_string()));

@@ -36,6 +36,7 @@ fn path_type(
         },
         "String" | "str" | "char" => "string".to_string(),
         "Option" => format!("{} | null", argument(0)),
+        "Vec" if arguments.first().is_some_and(|argument| is_byte(argument)) => "Uint8Array".to_string(),
         "Vec" | "VecDeque" => format!("Array<{}>", argument(0)),
         "HashMap" | "BTreeMap" | "IndexMap" => format!("Record<{}, {}>", argument(0), argument(1)),
         "Box" | "Arc" | "Rc" | "Result" => argument(0),
@@ -88,6 +89,15 @@ pub fn option_inner(ty: &syn::Type) -> Option<&syn::Type> {
 
 pub fn result_inner(ty: &syn::Type) -> Option<&syn::Type> {
     wrapped_inner(ty, "Result")
+}
+
+/// `Vec<u8>`, which both packages pass as a `Uint8Array`.
+pub fn is_byte_vector(ty: &syn::Type) -> bool {
+    wrapped_inner(ty, "Vec").is_some_and(is_byte)
+}
+
+fn is_byte(ty: &syn::Type) -> bool {
+    matches!(ty, syn::Type::Path(path) if path.qself.is_none() && path.path.is_ident("u8"))
 }
 
 pub fn is_unit(ty: &syn::Type) -> bool {

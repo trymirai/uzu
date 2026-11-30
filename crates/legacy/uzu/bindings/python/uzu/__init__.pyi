@@ -176,10 +176,10 @@ class ChatContentBlock:
     
     @typing.final
     class Image(ChatContentBlock):
-        __match_args__ = ("url",)
+        __match_args__ = ("bytes",)
         @property
-        def url(self) -> builtins.str: ...
-        def __new__(cls, url: builtins.str) -> ChatContentBlock.Image: ...
+        def bytes(self) -> builtins.list[builtins.int]: ...
+        def __new__(cls, bytes: typing.Sequence[builtins.int]) -> ChatContentBlock.Image: ...
     
     @typing.final
     class Video(ChatContentBlock):

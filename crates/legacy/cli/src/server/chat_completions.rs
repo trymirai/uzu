@@ -27,7 +27,7 @@ use uzu::{
 };
 
 use crate::{
-    common::thinking::ThinkingSupport,
+    common::{image, thinking::ThinkingSupport},
     server::{
         ServerState,
         chat_tool_calls::{
@@ -231,11 +231,15 @@ impl<'r> Responder<'r, 'r> for ChatCompletionResult {
     }
 }
 
-fn to_chat_messages(messages: &[OaiMessage]) -> Vec<ChatMessage> {
-    merge_adjacent_system_messages(messages.iter().map(to_chat_message))
+async fn to_chat_messages(messages: &[OaiMessage]) -> Result<Vec<ChatMessage>, MessageBuildError> {
+    let mut chat_messages = Vec::with_capacity(messages.len());
+    for message in messages {
+        chat_messages.push(to_chat_message(message).await?);
+    }
+    Ok(merge_adjacent_system_messages(chat_messages.into_iter()))
 }
 
-fn to_chat_message(message: &OaiMessage) -> ChatMessage {
+async fn to_chat_message(message: &OaiMessage) -> Result<ChatMessage, MessageBuildError> {
     let mut chat_message = ChatMessage::for_role(to_chat_role(&message.role));
     // Block order matches how the session stores generated replies
     // (reasoning, then text, then tool calls) so a client that echoes
@@ -251,16 +255,21 @@ fn to_chat_message(message: &OaiMessage) -> ChatMessage {
             chat_message = match part {
                 OaiContentPart::Text(text) if text.is_empty() => chat_message,
                 OaiContentPart::Text(text) => chat_message.with_text(text.clone()),
-                OaiContentPart::Image(url) => chat_message.with_block(ChatContentBlock::Image {
-                    url: url.clone(),
-                }),
+                OaiContentPart::Image(url) => {
+                    let bytes = image::load_url(url)
+                        .await
+                        .map_err(|error| MessageBuildError::Content(format!("failed to load image_url: {error}")))?;
+                    chat_message.with_block(ChatContentBlock::Image {
+                        bytes,
+                    })
+                },
             };
         }
     }
     for tool_call in message.tool_calls.iter().flatten() {
         chat_message = chat_message.with_tool_call(to_tool_call(tool_call));
     }
-    chat_message
+    Ok(chat_message)
 }
 
 // OpenAI clients send their instructions as `developer` (the system role of o1 and
@@ -448,7 +457,7 @@ fn requested_reasoning_effort(
     }
 }
 
-pub(crate) fn build_messages(
+pub(crate) async fn build_messages(
     request: &ChatCompletionRequest,
     thinking_support: ThinkingSupport,
 ) -> Result<Vec<ChatMessage>, MessageBuildError> {
@@ -461,7 +470,7 @@ pub(crate) fn build_messages(
         )));
     }
 
-    let mut messages = to_chat_messages(&request.messages);
+    let mut messages = to_chat_messages(&request.messages).await?;
     if let Some((effort, source)) = requested_reasoning_effort(request)? {
         let fulfilled = thinking_support.fulfill_requested_effort(effort).map_err(|detail| source.error(detail))?;
         if let Some(effort) = fulfilled {
@@ -1301,7 +1310,7 @@ pub async fn handle_chat_completions(
             return invalid_request_response("response_format", error.code(), error.message());
         },
     };
-    let messages = match build_messages(&request, chat.thinking_support) {
+    let messages = match build_messages(&request, chat.thinking_support).await {
         Ok(messages) => messages,
         Err(error) => {
             let param = error.param();

@@ -4,7 +4,7 @@
   </picture>
 </p>
 
-<a href="https://discord.com/invite/trymirai"><img src="https://img.shields.io/discord/1377764166764462120?label=Discord&color=brightgreen" alt="Discord"></a> <a href="mailto:contact@getmirai.co?subject=Interested%20in%20Mirai"><img src="https://img.shields.io/badge/Send-Email-brightgreen" alt="Contact us"></a> <a href="https://docs.trymirai.com"><img src="https://img.shields.io/badge/Read-Docs-brightgreen" alt="Read docs"></a> [![License](https://img.shields.io/badge/License-MIT-brightgreen)](LICENSE) [![Build](https://github.com/trymirai/uzu/actions/workflows/tests.yml/badge.svg)](https://github.com/trymirai/uzu/actions) [![Swift](https://img.shields.io/badge/Swift-blue)](crates/legacy/uzu/bindings/swift) [![SPM](https://img.shields.io/badge/SPM-compatible-blue)](Package.swift) [![Platforms](https://img.shields.io/badge/Platforms-iOS%20%7C%20macOS%20%7C%20Mac%20Catalyst-blue)](Package.swift) [![Swift](https://img.shields.io/badge/Swift-5.9-blue)](https://swift.org) 
+<a href="https://discord.com/invite/trymirai"><img src="https://img.shields.io/discord/1377764166764462120?label=Discord&color=brightgreen" alt="Discord"></a> <a href="mailto:contact@getmirai.co?subject=Interested%20in%20Mirai"><img src="https://img.shields.io/badge/Send-Email-brightgreen" alt="Contact us"></a> <a href="https://docs.trymirai.com"><img src="https://img.shields.io/badge/Read-Docs-brightgreen" alt="Read docs"></a> [![License](https://img.shields.io/badge/License-MIT-brightgreen)](LICENSE) [![Build](https://github.com/trymirai/uzu/actions/workflows/tests.yml/badge.svg)](https://github.com/trymirai/uzu/actions) [![Swift](https://img.shields.io/badge/Swift-blue)](crates/legacy/uzu/bindings/swift) [![SPM](https://img.shields.io/badge/SPM-compatible-blue)](Package.swift) [![Platforms](https://img.shields.io/badge/Platforms-iOS%20%7C%20macOS%20%7C%20Mac%20Catalyst-blue)](Package.swift) [![Swift](https://img.shields.io/badge/Swift-5.10-blue)](https://swift.org) 
 
 # uzu
 
@@ -326,10 +326,15 @@ import Foundation
 import Uzu
 
 public func runVision() async throws {
+    let sources = [
+        "https://assets.trymirai.com/images/artifacts/photo-cat.jpeg",
+        "https://assets.trymirai.com/images/artifacts/photo-london.jpeg",
+    ]
+
     let engineConfig = EngineConfig.create()
     let engine = try await Engine.create(config: engineConfig)
 
-    guard let model = try await engine.model(identifier: "trymirai/Qwen3.5-9B-M-Vision") else {
+    guard let model = try await engine.model(identifier: "trymirai/Qwen3.5-9B-M") else {
         return
     }
     for try await update in try await engine.download(model: model).iterator() {
@@ -338,15 +343,17 @@ public func runVision() async throws {
     }
     print()
 
+    var userMessage = ChatMessage.user()
+    for source in sources {
+        userMessage = userMessage.withBlock(block: .image(bytes: try await loadImage(source: source)))
+    }
+
     let session = try await engine.chat(model: model, config: .create())
     let messages = [
         ChatMessage.system()
             .withText(text: "You are a helpful assistant")
             .withReasoningEffort(reasoningEffort: .disabled),
-        ChatMessage.user()
-            .withBlock(block: .image(url: "https://assets.trymirai.com/images/artifacts/photo-cat.jpeg"))
-            .withBlock(block: .image(url: "https://assets.trymirai.com/images/artifacts/photo-london.jpeg"))
-            .withText(text: "What's on the images?")
+        userMessage.withText(text: "What's on the images?")
     ]
     let replies = try await session.reply(input: messages, config: ChatReplyConfig.create().withTokenLimit(tokenLimit: 256))
     guard let message = replies.last?.message else {
@@ -355,6 +362,14 @@ public func runVision() async throws {
 
     print("Reasoning: \(message.reasoning() ?? "")")
     print("Text: \(message.text() ?? "")")
+}
+
+private func loadImage(source: String) async throws -> Data {
+    if source.hasPrefix("http://") || source.hasPrefix("https://"), let url = URL(string: source) {
+        let (data, _) = try await URLSession.shared.data(from: url)
+        return data
+    }
+    return try Data(contentsOf: URL(fileURLWithPath: source))
 }
 ```
 

@@ -13,10 +13,13 @@ use shoji::types::{
 };
 use uzu::engine::Engine;
 
-use crate::interactive::{
-    components::{ApplicationState, HistoryCellType, TranscriptItem},
-    helpers::HINT_SESSION_INTERRUPT,
-    sessions::SessionState,
+use crate::{
+    common::image,
+    interactive::{
+        components::{ApplicationState, HistoryCellType, TranscriptItem},
+        helpers::HINT_SESSION_INTERRUPT,
+        sessions::SessionState,
+    },
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -170,8 +173,15 @@ pub async fn create_session(
     Ok(session)
 }
 
-fn parse_user_message(mut prompt: &str) -> Result<ChatMessage, &'static str> {
-    let mut message = ChatMessage::user();
+/// A prompt split into its leading `@image` sources (file paths or URLs) and the text after them.
+#[derive(Debug, PartialEq, Eq)]
+struct UserPrompt {
+    image_sources: Vec<String>,
+    text: String,
+}
+
+fn parse_user_prompt(mut prompt: &str) -> Result<UserPrompt, &'static str> {
+    let mut image_sources = Vec::new();
     while prompt.starts_with("@image") {
         let end = prompt.find(['\r', '\n']).unwrap_or(prompt.len());
         let (line, rest) = prompt.split_at(end);
@@ -183,7 +193,7 @@ fn parse_user_message(mut prompt: &str) -> Result<ChatMessage, &'static str> {
             break;
         };
         let source = source.trim_start();
-        let url = if let Some(path) = source.strip_prefix("~/") {
+        let source = if let Some(path) = source.strip_prefix("~/") {
             let home = dirs::home_dir().ok_or("Cannot resolve ~/ because the home directory is unknown")?;
             home.join(path.trim_start_matches('/'))
                 .into_os_string()
@@ -192,18 +202,38 @@ fn parse_user_message(mut prompt: &str) -> Result<ChatMessage, &'static str> {
         } else {
             source.to_owned()
         };
-        message.content.push(ChatContentBlock::Image {
-            url,
-        });
+        image_sources.push(source);
         let rest = rest.strip_prefix('\r').unwrap_or(rest);
         prompt = rest.strip_prefix('\n').unwrap_or(rest);
     }
-    if !prompt.is_empty() || message.content.is_empty() {
+    Ok(UserPrompt {
+        image_sources,
+        text: prompt.to_owned(),
+    })
+}
+
+async fn load_user_message(prompt: UserPrompt) -> Result<ChatMessage, String> {
+    let mut message = ChatMessage::user();
+    for source in &prompt.image_sources {
+        let bytes = load_image(source).await.map_err(|error| format!("Failed to load image {source}: {error}"))?;
+        message.content.push(ChatContentBlock::Image {
+            bytes,
+        });
+    }
+    if !prompt.text.is_empty() || message.content.is_empty() {
         message.content.push(ChatContentBlock::Text {
-            value: prompt.to_owned(),
+            value: prompt.text,
         });
     }
     Ok(message)
+}
+
+async fn load_image(source: &str) -> Result<Vec<u8>, String> {
+    if image::is_url(source) {
+        image::load_url(source).await
+    } else {
+        tokio::fs::read(source).await.map_err(|error| error.to_string())
+    }
 }
 
 pub async fn run_session(
@@ -241,11 +271,15 @@ pub async fn run_session(
         let system_message = ChatMessage::system().with_reasoning_effort(reasoning_effort);
         messages.push(system_message);
     };
-    match parse_user_message(&text) {
+    let message = match parse_user_prompt(&text) {
+        Ok(prompt) => load_user_message(prompt).await,
+        Err(error) => Err(error.to_owned()),
+    };
+    match message {
         Ok(message) => messages.push(message),
         Err(error) => {
             state.write().history.push(HistoryCellType::CommandResult {
-                result: error.to_owned(),
+                result: error,
             });
             return;
         },

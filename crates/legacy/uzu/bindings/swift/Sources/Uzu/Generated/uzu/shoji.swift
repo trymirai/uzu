@@ -503,7 +503,11 @@ fileprivate struct FfiConverterString: FfiConverter {
             return String()
         }
         let bytes = UnsafeBufferPointer<UInt8>(start: value.data!, count: Int(value.len))
-        return String(bytes: bytes, encoding: String.Encoding.utf8)!
+        // Use Swift's native UTF-8 decoder; `String(bytes:encoding:.utf8)` goes
+        // through Foundation's NSString and silently strips a leading U+FEFF BOM.
+        // Invalid UTF-8 substitutes U+FFFD instead of trapping (unreachable
+        // given Rust's `String` invariant).
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     public static func lower(_ value: String) -> RustBuffer {
@@ -519,13 +523,32 @@ fileprivate struct FfiConverterString: FfiConverter {
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> String {
         let len: Int32 = try readInt(&buf)
-        return String(bytes: try readBytes(&buf, count: Int(len)), encoding: String.Encoding.utf8)!
+        // See `lift` above for why we avoid Foundation's NSString-backed decoder here.
+        return String(decoding: try readBytes(&buf, count: Int(len)), as: UTF8.self)
     }
 
     public static func write(_ value: String, into buf: inout [UInt8]) {
         let len = Int32(value.utf8.count)
         writeInt(&buf, len)
         writeBytes(&buf, value.utf8)
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterData: FfiConverterRustBuffer {
+    typealias SwiftType = Data
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Data {
+        let len: Int32 = try readInt(&buf)
+        return Data(try readBytes(&buf, count: Int(len)))
+    }
+
+    public static func write(_ value: Data, into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        writeBytes(&buf, value)
     }
 }
 
@@ -3663,7 +3686,7 @@ public enum ChatContentBlock: Equatable, Hashable, Codable {
     )
     case text(value: String
     )
-    case image(url: String
+    case image(bytes: Data
     )
     case video(url: String
     )
@@ -3728,7 +3751,7 @@ public struct FfiConverterTypeChatContentBlock: FfiConverterRustBuffer {
         case 7: return .text(value: try FfiConverterString.read(from: &buf)
         )
         
-        case 8: return .image(url: try FfiConverterString.read(from: &buf)
+        case 8: return .image(bytes: try FfiConverterData.read(from: &buf)
         )
         
         case 9: return .video(url: try FfiConverterString.read(from: &buf)
@@ -3801,9 +3824,9 @@ public struct FfiConverterTypeChatContentBlock: FfiConverterRustBuffer {
             FfiConverterString.write(value, into: &buf)
             
         
-        case let .image(url):
+        case let .image(bytes):
             writeInt(&buf, Int32(8))
-            FfiConverterString.write(url, into: &buf)
+            FfiConverterData.write(bytes, into: &buf)
             
         
         case let .video(url):

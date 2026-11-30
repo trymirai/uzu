@@ -15,9 +15,14 @@ fn contains_word(
     text.split(|character: char| !character.is_alphanumeric()).any(|candidate| candidate.eq_ignore_ascii_case(word))
 }
 
+async fn fetch_image(url: &str) -> Vec<u8> {
+    let response = reqwest::get(url).await.unwrap().error_for_status().unwrap();
+    response.bytes().await.unwrap().to_vec()
+}
+
 async fn describe_image(url: &str) -> String {
     let engine = Engine::new(EngineConfig::default()).await.unwrap();
-    let model_id = "trymirai/Qwen3.5-9B-M-Vision";
+    let model_id = "trymirai/Qwen3.5-9B-M";
     let model = engine.model(model_id.to_owned()).await.unwrap().expect("Model not found");
     println!("Loading {model_id}...");
     let download = engine.download(&model).await.unwrap();
@@ -30,7 +35,7 @@ async fn describe_image(url: &str) -> String {
             .with_reasoning_effort(ReasoningEffort::Disabled),
         ChatMessage::user()
             .with_block(ChatContentBlock::Image {
-                url: url.to_string(),
+                bytes: fetch_image(url).await,
             })
             .with_text("What's on the image?".to_string()),
     ];
