@@ -307,6 +307,10 @@ async fn partial_catalog_keeps_existing_models_and_complete_catalog_removes_obso
     let cached_state = timeout(Duration::from_secs(2), storage.ready_state(&cached.identifier)).await??;
     assert_eq!(cached_state.phase, DownloadPhase::Downloaded {});
 
+    let caller_dir = cache_path.parent().unwrap().join("caller-checkpoint");
+    tokio::fs::create_dir(&caller_dir).await?;
+    let caller_file = caller_dir.join("model.bin");
+    tokio::fs::write(&caller_file, HELLO).await?;
     let added = catalog_model("added", &[("model.bin", 3)]);
     storage.refresh(std::slice::from_ref(&added), false).await?;
     assert_eq!(storage.state(&cached.identifier).await?, cached_state);
@@ -321,6 +325,7 @@ async fn partial_catalog_keeps_existing_models_and_complete_catalog_removes_obso
     assert!(storage.state(&cached.identifier).await.is_err());
     assert_eq!(storage.states().await.len(), 1);
     assert!(!destination.exists(), "a complete catalog must clean obsolete model files");
+    assert_eq!(tokio::fs::read(caller_file).await?, HELLO);
     Ok(())
 }
 
@@ -441,4 +446,24 @@ fn catalog_model(
         },
         None,
     )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn recovery_refuses_a_checkpoint_linked_to_a_caller_directory() -> Result<(), Box<dyn std::error::Error>> {
+    let storage =
+        TestStorage::new(RuntimeHandle::current(), vec![], DownloadManagerType::Universal, HUGGING_FACE_URL, None)
+            .await?;
+    let model = catalog_model("linked", &[("model.bin", 1)]);
+    let path = storage.storage.cache_model_path(&model).unwrap();
+    let caller = tempfile::tempdir()?;
+    let caller_file = caller.path().join("model.bin");
+    std::fs::write(&caller_file, HELLO)?;
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::os::unix::fs::symlink(caller.path(), path)?;
+    storage.storage.refresh(std::slice::from_ref(&model), true).await?;
+    assert!(storage.storage.ready_state(&model.identifier).await.is_err());
+    assert_eq!(std::fs::read(caller_file)?, HELLO);
+    assert_eq!(std::fs::read_dir(caller.path())?.count(), 1);
+    Ok(())
 }

@@ -1,8 +1,6 @@
 use std::{sync::Arc, time::Instant};
 
 use hanashi::{DecisionEncoding, DecisionEncodingError};
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-use keisoku::KeisokuError;
 use serde::{Deserialize, Serialize};
 use shoji::{
     traits::{Backend, backend::decision::DecisionInstance},
@@ -17,7 +15,7 @@ use tokio::sync::{Mutex, mpsc};
 
 pub use crate::decision::error::DecisionSessionError;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-use crate::util::power::{EnergyRecorder, Error as EnergyError};
+use crate::util::power::EnergyRecorder;
 
 #[bindings::export(Enumeration)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -46,6 +44,15 @@ impl DecisionSession {
         model: Model,
         path: Option<String>,
     ) -> Result<Self, DecisionSessionError> {
+        Self::with_energy(backend, model, path, true).await
+    }
+
+    pub async fn with_energy(
+        backend: Arc<dyn Backend>,
+        model: Model,
+        path: Option<String>,
+        _measure_energy: bool,
+    ) -> Result<Self, DecisionSessionError> {
         if !model.specializations.contains(&ModelSpecialization::Decision {}) {
             return Err(DecisionSessionError::UnsupportedModel {});
         }
@@ -64,7 +71,7 @@ impl DecisionSession {
                 instance,
                 encoding,
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
-                energy_recorder: EnergyRecorder::new(),
+                energy_recorder: EnergyRecorder::new(_measure_energy),
             })
         })
         .await
@@ -132,11 +139,7 @@ impl DecisionSession {
             let output = output?;
 
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            let energy = match energy {
-                Ok(energy) => Some(energy),
-                Err(EnergyError::Keisoku(KeisokuError::PowerReadingUnavailable)) => None,
-                Err(error) => return Err(error.into()),
-            };
+            let energy = energy?;
 
             #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             let energy = None;

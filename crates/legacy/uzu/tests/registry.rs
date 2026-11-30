@@ -4,7 +4,6 @@ use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
 use uzu::{
-    device::Device,
     registry::{
         CachedRegistry, MergedRegistry, RegistryError,
         mirai::{Backend, HuggingFace, Registry},
@@ -205,7 +204,6 @@ async fn mirai_publishes_healthy_models_before_a_stalled_resolution() -> Result<
     let directory = tempfile::tempdir()?;
     let registry = Arc::new(CachedRegistry::new(Box::new(
         Registry::builder()
-            .device(Device::new()?)
             .backends(vec![Backend {
                 identifier: "uzu".into(),
                 version: "1".into(),
@@ -280,7 +278,6 @@ async fn mirai_only_retains_compatible_cache_when_refresh_fails(
     };
     std::fs::write(directory.path().join("registry.json"), serde_json::to_vec(&vec![previous.clone()])?)?;
     let registry = Registry::builder()
-        .device(Device::new()?)
         .backends(vec![Backend {
             identifier: "uzu".into(),
             version: "1".into(),
@@ -360,7 +357,6 @@ async fn mirai_filters_incompatible_api_models_before_resolving_files() -> Resul
         .await;
     let directory = tempfile::tempdir()?;
     let registry = Registry::builder()
-        .device(Device::new()?)
         .backends(vec![Backend {
             identifier: "uzu".into(),
             version: "1".into(),
@@ -526,7 +522,6 @@ async fn mirai_registry_resolves_pinned_models_once() -> Result<(), Box<dyn std:
 
     for _ in 0..2 {
         let registry = Registry::builder()
-            .device(Device::new()?)
             .backends(vec![Backend {
                 identifier: "uzu".to_string(),
                 version: "1".to_string(),

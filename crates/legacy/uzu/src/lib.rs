@@ -1,3 +1,33 @@
+//! # Embedding Uzu
+//!
+//! [`EngineConfig::default`](engine::EngineConfig) enables the Mirai catalog and managed
+//! downloads under `~/.cache/mirai` on desktop. [`from_env`](engine::EngineConfig::from_env)
+//! also imports provider credentials and `LOCAL_PATH`. Set `base_path` to a directory to
+//! move the managed cache, or to `None` to skip managed storage and automatic catalog
+//! discovery, including provider listings and scans of `LOCAL_PATH`. The caller can
+//! still open a checkpoint with `model_by_path` or register a catalog explicitly.
+//!
+//! ```no_run
+//! # async fn load(checkpoint: String) -> Result<(), Box<dyn std::error::Error>> {
+//! use uzu::engine::{Engine, EngineConfig};
+//! let config = EngineConfig::default().with_base_path(None).with_measure_energy(false);
+//! let engine = Engine::new(config).await?;
+//! let model = engine.model_by_path(checkpoint).await?.ok_or("checkpoint directory missing")?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! [`Engine::model`](engine::Engine::model) accepts a repository ID such as `trymirai/Qwen3.5-9B-M`
+//! or an internal catalog identifier. Use `resolve_model` for paths and shorthand as well.
+//! File logging is an application choice. The CLI and GUI enable it by default and
+//! accept `MIRAI_FILE_LOG=0` to disable their default log files.
+//!
+//! Chat and decision sessions sample energy by default. Setting `measure_energy` to
+//! `false` skips the sampler, including macOS IOReport and the iOS sampling worker.
+//! Metal context creation also queries the private `gpuCoreCount` and `supportsMXU`
+//! selectors. The backend queries `supportsPlacementSparse` when checking sparse
+//! buffer support.
+
 #[cfg(feature = "bindings-uniffi")]
 uniffi::setup_scaffolding!();
 
@@ -41,7 +71,6 @@ inventory::submit! {
     }
 }
 
-pub mod device;
 pub mod engine;
 pub mod helpers;
 #[cfg(not(target_family = "wasm"))]

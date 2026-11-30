@@ -13,6 +13,8 @@ publish = false
 tauri-build.workspace = true
 
 [dependencies]
+tracing.workspace = true
+tracing-appender.workspace = true
 tauri.workspace = true
 tauri-plugin-dialog.workspace = true
 tauri-plugin-notification.workspace = true

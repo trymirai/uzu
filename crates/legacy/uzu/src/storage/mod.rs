@@ -1,4 +1,6 @@
 mod config;
+mod path;
+pub use path::default_base_path;
 mod error;
 mod model_tasks;
 mod storage;

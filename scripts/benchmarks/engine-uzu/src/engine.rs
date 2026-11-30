@@ -39,18 +39,21 @@ const REASONING_LEVELS: [ReasoningEffort; 4] =
 impl UzuEngine {
     pub async fn new(config: &ModelConfig) -> anyhow::Result<Self> {
         let sampling = config.sampling.as_ref().map(get_sampling).transpose()?;
-        let engine =
-            Engine::new(EngineConfig::default().with_allow_ollama_usage(false).with_allow_lmstudio_usage(false))
-                .await?;
-        let model = engine.model(config.model.clone()).await?.context("Model not found")?;
+        let engine = Engine::new(EngineConfig::default()).await?;
+        let model = engine
+            .resolve_model(config.model.clone())
+            .await?
+            .with_context(|| format!("Model not found: {}", config.model))?;
         ensure!(model.is_on_device(), "Uzu benchmarks require an on-device model");
 
-        let downloader = engine.download(&model).await?;
-        while let Some(update) = downloader.next().await {
-            eprint!("\r\u{001B}[2KDownload progress: {:.2}%", update.progress() * 100.0);
-            io::stderr().flush()?;
+        if model.is_downloadable() {
+            let downloader = engine.download(&model).await?;
+            while let Some(update) = downloader.next().await {
+                eprint!("\r\u{001B}[2KDownload progress: {:.2}%", update.progress() * 100.0);
+                io::stderr().flush()?;
+            }
+            eprintln!();
         }
-        eprintln!();
 
         let path = engine.model_path(&model).await.context("Model download did not complete")?;
         // Uzu decodes speculatively whenever the model ships a speculator.
