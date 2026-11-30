@@ -1,22 +1,18 @@
-use half::bf16;
 use thiserror::Error;
 
 use crate::{
     backends::{
         Backend,
-        common::{
-            CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
-            kernel::TensorAddScaleKernel,
-        },
+        common::{CommandBuffer, CommandBufferEncoding, Kernels, kernel::TensorAddScaleKernel},
     },
     config::{
         token_mixer::attention::AttentionConfig,
         vision::{VisionLayerConfig, VisionRoPEConfig},
     },
-    data_type::{DataType, DataTypeRepr},
+    data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
-        linear::{LinearMatmul, LinearMatmulError},
+        linear::{Linear, LinearBlockError},
         mixer::{
             Mixer, MixerEncodeError,
             attention::{
@@ -26,8 +22,9 @@ use crate::{
         },
         mlp::{MlpEncodeError, UngatedMlp, UngatedMlpNewError},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
+        vision::head_padding::{HeadPaddedLinear, PaddedSide, linear_rows_count},
     },
-    safetensors::{ParameterLoaderError, ParameterTree},
+    safetensors::ParameterTree,
 };
 
 #[derive(Debug, Error)]
@@ -44,13 +41,13 @@ pub enum VisionLayerNewError<B: Backend> {
         head_dim: u32,
     },
     #[error("Linear error: {0}")]
-    LinearMatmul(#[from] LinearMatmulError<B>),
+    Linear(#[from] LinearBlockError<B>),
     #[error("Normalization error: {0}")]
     Normalization(#[from] NormalizationNewError<B>),
-    #[error("Parameter loader error: {0}")]
-    ParameterLoader(#[from] ParameterLoaderError<B>),
     #[error("MLP error: {0}")]
     UngatedMlp(#[from] UngatedMlpNewError<B>),
+    #[error("Unsupported attention head width: {0}, expected a multiple of 4")]
+    UnsupportedHeadDim(u32),
 }
 
 #[derive(Debug, Error)]
@@ -91,8 +88,13 @@ impl<B: Backend> VisionLayer<B> {
             });
         }
 
+        // The head padding kernels copy 4 consecutive channels per thread
+        if !head_dim.is_multiple_of(4) {
+            return Err(VisionLayerNewError::UnsupportedHeadDim(head_dim));
+        }
+
         let padded_head_dim = head_dim.next_power_of_two().max(64);
-        let attention = Self::load_padded_attention::<bf16>(
+        let attention = Self::load_padded_attention(
             data_type,
             &config.attention_config,
             rope_config,
@@ -159,11 +161,12 @@ impl<B: Backend> VisionLayer<B> {
     ) -> Result<B::ScratchBuffer, VisionLayerEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("vision layer");
         let row_count = batch_dim.size();
+        let linear_rows = linear_rows_count(row_count);
         let elements = row_count * self.model_dim;
 
         let hidden = self
             .pre_attention_norm
-            .encode(&stream, 0, row_count, None::<&mut B::ScratchBuffer>, command_buffer)
+            .encode(&stream, 0, linear_rows, None::<&mut B::ScratchBuffer>, command_buffer)
             .map_err(VisionLayerEncodeError::Backend)?;
 
         let attention = self.attention.encode(hidden, batch_dim, None, command_buffer)?;
@@ -180,10 +183,10 @@ impl<B: Backend> VisionLayer<B> {
 
         let hidden = self
             .pre_mlp_norm
-            .encode(&stream, 0, row_count, None::<&mut B::ScratchBuffer>, command_buffer)
+            .encode(&stream, 0, linear_rows, None::<&mut B::ScratchBuffer>, command_buffer)
             .map_err(VisionLayerEncodeError::Backend)?;
 
-        let mlp = self.mlp.encode(hidden, row_count, command_buffer)?;
+        let mlp = self.mlp.encode(hidden, linear_rows, command_buffer)?;
 
         self.residual_add.encode(
             None::<&B::ScratchBuffer>,
@@ -198,7 +201,7 @@ impl<B: Backend> VisionLayer<B> {
         Ok(stream)
     }
 
-    async fn load_padded_attention<T: DataTypeRepr>(
+    async fn load_padded_attention(
         data_type: DataType,
         config: &AttentionConfig,
         rope_config: &VisionRoPEConfig,
@@ -208,75 +211,45 @@ impl<B: Backend> VisionLayer<B> {
         context: &B::Context,
     ) -> Result<Attention<B>, VisionLayerNewError<B>> {
         let qkv_heads_count = config.qkvg_head_count();
-        let qkv_proj_tree = tree.subtree("qkvg_projection");
-        let qkv_weights_slice = qkv_proj_tree
-            .subtree("weights")
-            .read_slice::<T>("weights", &[qkv_heads_count * config.head_dim, model_dim])
-            .await?;
-        let qkv_weights_buf = create_padded_buffer::<B, T>(
+        let projection = <dyn Linear<B>>::new(
+            model_dim,
+            qkv_heads_count * config.head_dim,
+            data_type,
+            config.has_qkvg_biases,
+            &tree.subtree("qkvg_projection"),
             context,
-            &qkv_weights_slice,
-            config.head_dim as usize,
-            padded_head_dim as usize,
-            model_dim as usize,
+        )
+        .await?;
+        let projection = HeadPaddedLinear::new(
+            projection,
+            qkv_heads_count,
+            config.head_dim,
+            padded_head_dim,
+            PaddedSide::Output,
+            data_type,
+            context,
         )
         .map_err(VisionLayerNewError::Backend)?;
 
-        let qkv_biases_buf = if config.has_qkvg_biases {
-            let qkv_biases_slice =
-                qkv_proj_tree.read_slice::<T>("biases", &[qkv_heads_count * config.head_dim]).await?;
-            let qkv_biases_buf = create_padded_buffer::<B, T>(
-                context,
-                &qkv_biases_slice,
-                config.head_dim as usize,
-                padded_head_dim as usize,
-                1usize,
-            )
-            .map_err(VisionLayerNewError::Backend)?;
-            Some(qkv_biases_buf)
-        } else {
-            None
-        };
-
-        let projection = LinearMatmul::from_dense(
+        let out_proj = <dyn Linear<B>>::new(
+            config.num_heads * config.head_dim,
             model_dim,
-            qkv_heads_count * padded_head_dim,
             data_type,
-            qkv_weights_buf,
-            qkv_biases_buf,
+            config.has_out_biases,
+            &tree.subtree("out_projection"),
             context,
-        )?;
-
-        let out_proj_tree = tree.subtree("out_projection");
-
-        let out_weights_slice = out_proj_tree
-            .subtree("weights")
-            .read_slice::<T>("weights", &[model_dim, config.num_heads * config.head_dim])
-            .await?;
-        let out_weights_buf = create_padded_buffer::<B, T>(
+        )
+        .await?;
+        let out_proj = HeadPaddedLinear::new(
+            out_proj,
+            config.num_heads,
+            config.head_dim,
+            padded_head_dim,
+            PaddedSide::Input,
+            data_type,
             context,
-            &out_weights_slice,
-            config.head_dim as usize,
-            padded_head_dim as usize,
-            1usize,
         )
         .map_err(VisionLayerNewError::Backend)?;
-
-        let out_biases_buf: Option<B::GlobalGpuBuffer> = if config.has_out_biases {
-            let buffer = out_proj_tree.read_buffer("biases", &[model_dim], data_type).await?;
-            Some(buffer)
-        } else {
-            None
-        };
-
-        let out_proj = LinearMatmul::from_dense(
-            config.num_heads * padded_head_dim,
-            model_dim,
-            data_type,
-            out_weights_buf,
-            out_biases_buf,
-            context,
-        )?;
 
         let mut padded_config = config.clone();
         padded_config.head_dim = padded_head_dim;
@@ -316,25 +289,4 @@ fn create_vision_rope<B: Backend>(
         },
         ..RoPE::from_inverse_frequencies(&inverse_frequencies, 1.0, rope_config.head_dim, u32::MAX, context)?
     })
-}
-
-fn create_padded_buffer<B: Backend, T: DataTypeRepr>(
-    context: &B::Context,
-    data: &[T],
-    head_dim: usize,
-    padded_head_dim: usize,
-    unit: usize,
-) -> Result<B::GlobalGpuBuffer, B::Error> {
-    let head_len = head_dim * unit;
-    let padded_head_len = padded_head_dim * unit;
-    let head_count = data.len() / head_len;
-
-    let mut buffer = context.create_buffer_cpu_gpu(head_count * padded_head_len * size_of::<T>())?;
-    let padded_heads = buffer.as_slice_mut::<T>().chunks_exact_mut(padded_head_len);
-    for (padded_head, head) in padded_heads.zip(data.chunks_exact(head_len)) {
-        let (values, padding) = padded_head.split_at_mut(head_len);
-        values.copy_from_slice(head);
-        padding.fill(T::zeroed());
-    }
-    buffer.handoff()
 }
