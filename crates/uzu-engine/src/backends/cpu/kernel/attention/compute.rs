@@ -13,7 +13,10 @@ use crate::{
             buffer::CpuBufferExt,
             command_buffer::CpuCommandBufferEncoding,
             error::CpuError,
-            kernel::{activation_transform::hadamard_transform, attention::mask::should_use_key},
+            kernel::{
+                activation_transform::hadamard_transform,
+                attention::mask::{key_position, should_use_key},
+            },
         },
     },
     utils::{
@@ -103,6 +106,7 @@ pub(super) fn encode(
         impl BufferRef<Backend = Cpu>,
         impl BufferRef<Backend = Cpu>,
         impl BufferRef<Backend = Cpu>,
+        impl BufferRef<Backend = Cpu>,
     >,
     config: AttentionKernelConfig,
     command_buffer: &mut CpuCommandBufferEncoding,
@@ -125,6 +129,13 @@ pub(super) fn encode(
     let trie = arguments.trie.map(ptr);
     let sinks = arguments.sinks.map(ptr);
     let gate = arguments.gate.map(ptr);
+    let token_sinks = arguments.token_logit_bias.as_ref().map(|bias| ptr(bias.sinks));
+    let relative_logits = arguments.token_logit_bias.as_ref().map(|bias| ptr(bias.relative_logits));
+    assert_eq!(
+        arguments.token_logit_bias.is_some(),
+        config.token_logit_bias.is_some(),
+        "token_logit_bias must match AttentionKernelConfig::token_logit_bias"
+    );
     let prefix = arguments.cache.prefix_len();
     let ring = arguments.cache.ring_params();
     let suffix = arguments.suffix_length;
@@ -142,7 +153,12 @@ pub(super) fn encode(
                     unsafe {
                         let qs = (*q_scales.as_ptr().cast::<bf16>().add(qrow)).to_f32();
                         let position = suffix_position + trie.map_or(query, |p| (*p.add(query as usize)).height);
-                        let mut row = Row::new(dim, sinks.map(|p| (*p.as_ptr().cast::<T>().add(head as usize)).as_()));
+                        let sink_index = match config.token_logit_bias {
+                            Some(bias) => query * bias.sink_row_stride + head,
+                            None => head,
+                        };
+                        let sink = sinks.or(token_sinks).map(|p| (*p.as_ptr().cast::<T>().add(sink_index as usize)).as_());
+                        let mut row = Row::new(dim, sink);
                         for key in 0..prefix + suffix {
                             if !should_use_key(
                                 ring, trie, config.sliding_window_size, query, prefix,
@@ -161,7 +177,18 @@ pub(super) fn encode(
                                 .sum();
                             let ks = (*k_scales.as_ptr().cast::<bf16>().add(kv_row)).to_f32();
                             let vs = (*v_scales.as_ptr().cast::<bf16>().add(kv_row)).to_f32();
-                            row.add(dot as f32 * qs * ks * scale, |c| {
+                            let mut score = dot as f32 * qs * ks * scale;
+                            if let (Some(logits), Some(bias)) = (relative_logits, config.token_logit_bias) {
+                                let distance = i64::from(position)
+                                    - i64::from(key_position(ring, trie, prefix, suffix_position, key));
+                                if (0..i64::from(bias.relative_extent)).contains(&distance) {
+                                    let index = (query * config.num_q_heads + head) as usize
+                                        * bias.relative_extent as usize
+                                        + distance as usize;
+                                    score += (*logits.as_ptr().cast::<bf16>().add(index)).to_f32();
+                                }
+                            }
+                            row.add(score, |c| {
                                 let code = *v_codes.as_ptr().add(kv_row * dim + c);
                                 (i32::from(code) - 128) as f32 * vs
                             });

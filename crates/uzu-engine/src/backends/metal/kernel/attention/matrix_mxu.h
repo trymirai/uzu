@@ -120,6 +120,9 @@ METAL_FUNC void attention_matrix_mxu(
     bool is_split,
     bool has_gate,
     bool has_sinks,
+    const device bfloat* relative_logits,
+    const constant uint& relative_extent,
+    bool has_relative_bias,
     const device int* selected_blocks,
     uint blocks_per_query,
     uint compression_ratio,
@@ -277,6 +280,20 @@ METAL_FUNC void attention_matrix_mxu(
     );
   }
   const uint head_scale_base = shape.scale_index(0u, kv_head_index);
+  // Each lane row's relative logits, and its position in the frame of `key_position`.
+  const device bfloat* row_relative_logits[ROWS_PER_LANE] = {};
+  uint row_positions[ROWS_PER_LANE] = {};
+  if (!IS_SPARSE && has_relative_bias) {
+    METAL_PRAGMA_UNROLL
+    for (int row = 0; row < ROWS_PER_LANE; ++row) {
+      const uint query_row = min(query_row_base + lane_rows[row], num_query_rows - 1u);
+      const uint query_index = query_row % params.q_len;
+      const uint q_head = kv_head_index * params.gqa_factor + query_row / params.q_len;
+      row_relative_logits[row] =
+          relative_logits + (size_t(query_index) * num_kv_heads * params.gqa_factor + q_head) * relative_extent;
+      row_positions[row] = prefix_length + query_index;
+    }
+  }
   auto compute_probabilities = [&](uint block_index,
                                    uint channel_slice,
                                    threadgroup float4* slot_stats,
@@ -387,6 +404,16 @@ METAL_FUNC void attention_matrix_mxu(
         },
         score
     );
+
+    if (!IS_SPARSE && has_relative_bias) {
+      scores.for_each_lane([&](ushort row, ushort column, thread AccumType& value) UZU_ALWAYS_INLINE {
+        // Keys after the query, and invalid keys, wrap to huge distances.
+        const uint distance = row_positions[row] - key_positions[column];
+        if (distance < relative_extent) {
+          value += AccumType(row_relative_logits[row][distance]) * AccumType(M_LOG2E_F);
+        }
+      });
+    }
 
     if (!IS_SPARSE && !mask_free) {
       RowRange seeing_rows[KEYS_PER_LANE];
@@ -633,6 +660,7 @@ METAL_FUNC void attention_matrix_mxu(
           stats.x,
           stats.y,
           sinks,
+          0u,
           has_sinks,
           output,
           gate,

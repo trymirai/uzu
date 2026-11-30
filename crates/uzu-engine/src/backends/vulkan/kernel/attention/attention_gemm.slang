@@ -101,6 +101,8 @@ func AttentionGemm<let HEAD_DIM : uint>(
   float scale,
   [[Optional("is_trie")]] Ptr<TrieNode, Access.Read> trie,
   [[Optional("is_sliding_window")]] uint sliding_window_size,
+  [[Optional("has_relative_bias")]] Ptr<bf16, Access.Read> relative_logits,
+  [[Optional("has_relative_bias")]] uint relative_extent,
   [[Optional("is_sparse")]] Ptr<int, Access.Read> selected_blocks,
   [[Optional("is_sparse")]] uint blocks_per_query,
   uint num_heads,
@@ -114,6 +116,7 @@ func AttentionGemm<let HEAD_DIM : uint>(
   [[Specialize]] bool is_causal,
   [[Specialize]] bool is_trie,
   [[Specialize]] bool is_sliding_window,
+  [[Specialize]] bool has_relative_bias,
   [[Specialize]] bool is_sparse,
   [[Specialize]] uint compression_ratio,
 ) {
@@ -138,6 +141,7 @@ func AttentionGemm<let HEAD_DIM : uint>(
   let valid_query = is_sparse ? (row < gqa_factor) : (dense_group_row < grouped_rows);
   let query = is_sparse ? tile : (min(dense_group_row, grouped_rows - 1) % suffix_length);
   let group_row = is_sparse ? (min(row, gqa_factor - 1u) * suffix_length + query) : dense_group_row;
+  let head = kv_head * gqa_factor + min(group_row, grouped_rows - 1) / suffix_length;
   let mask = AttentionMask(
     sequence_length, suffix_length, ring_params, trie, sliding_window_size, is_kv_cache_ring, is_causal, is_trie,
     is_sliding_window
@@ -220,6 +224,11 @@ func AttentionGemm<let HEAD_DIM : uint>(
         }
       }
       scores[j] = used[j] ? float(dots[j]) * query_scale * Shared.scales[column] : NEGATIVE_INFINITY;
+      if (has_relative_bias && used[j]) {
+        scores[j] += GEMM_LOG2E * relative_bias(
+          relative_logits, relative_extent, query, head, num_heads, query_position, mask.key_position(key)
+        );
+      }
       block_max = max(block_max, scores[j]);
     }
     block_max = segment_reduce<Max<float>, GEMM_THREADS>(block_max, GEMM_ROW_LANES);
