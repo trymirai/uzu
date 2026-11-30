@@ -388,7 +388,7 @@ impl<B: Backend> Attention<B> {
                     key,
                     value,
                 },
-            ) => todo!("separate QKV projections"),
+            ) => unimplemented!("separate QKV projections into fused attention"),
         };
         let query_projection = match &projections {
             Projections::Fused(qkvg) => qkvg,
