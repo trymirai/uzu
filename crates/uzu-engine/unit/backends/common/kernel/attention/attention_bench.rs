@@ -101,9 +101,7 @@ fn bench_attention(c: &mut Criterion) {
                                     sinks: None,
                                     cache: KVCacheState::new(prefix_length, None),
                                     gate: Some(&gate),
-                                    token_logit_bias: None::<
-                                        TokenLogitBias<'_, Metal, &<Metal as Backend>::ConstantBuffer>,
-                                    >,
+                                    token_logit_bias: None::<TokenLogitBias<&<Metal as Backend>::ConstantBuffer>>,
                                 },
                                 command_buffer,
                             )

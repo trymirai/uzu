@@ -116,6 +116,23 @@ struct VisibleKeyBlocks {
   }
 };
 
+// The logit `relative_logits` adds for `query_position` attending to a key at `key_position`.
+static inline float relative_bias(
+    const device bfloat* relative_logits,
+    const uint relative_extent,
+    const uint token,
+    const uint q_head,
+    const uint num_q_heads,
+    const uint query_position,
+    const uint key_position
+) {
+  const uint distance = query_position - key_position;
+  // Keys after the query wrap to huge distances.
+  return distance < relative_extent
+             ? float(relative_logits[(size_t(token) * num_q_heads + q_head) * relative_extent + distance])
+             : 0.0f;
+}
+
 // The incomplete block is always attended independently of top-k.
 struct PartialBlock {
   const device int* token_rows;

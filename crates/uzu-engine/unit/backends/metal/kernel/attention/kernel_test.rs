@@ -318,7 +318,7 @@ fn attention_matches_cpu() {
                         trie: trie.as_ref(),
                         cache: KVCacheState::new(prefix as u32, None),
                         gate: gate.as_ref(),
-                        token_logit_bias: None::<TokenLogitBias<'_, Metal, &<Metal as Backend>::ConstantBuffer>>,
+                        token_logit_bias: None::<TokenLogitBias<&<Metal as Backend>::ConstantBuffer>>,
                         key_blocks: key_blocks.as_ref().map(|query_blocks| KeyBlocks {
                             query_blocks,
                             blocks_per_query: blocks_per_query as u32,

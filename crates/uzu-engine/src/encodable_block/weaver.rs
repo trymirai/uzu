@@ -372,7 +372,7 @@ impl<B: Backend> Weaver<B> {
                         sinks: None,
                         cache,
                         gate: None::<&B::ConstantBuffer>,
-                        token_logit_bias: None::<TokenLogitBias<'_, B, &B::ConstantBuffer>>,
+                        token_logit_bias: None::<TokenLogitBias<&B::ConstantBuffer>>,
                     },
                     command_buffer,
                 )

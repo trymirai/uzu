@@ -56,7 +56,6 @@ pub struct AttentionKernelConfig {
 pub struct TokenLogitBiasConfig {
     /// Distance in elements between consecutive tokens' rows of `TokenLogitBias::sinks`.
     pub sink_row_stride: u32,
-    pub relative_channels: u32,
     pub relative_extent: u32,
 }
 
@@ -74,13 +73,12 @@ pub struct AttentionArguments<
     pub sinks: Option<&'a B::GlobalGpuBuffer>,
     pub cache: KVCacheState,
     pub gate: Option<GT>,
-    pub token_logit_bias: Option<TokenLogitBias<'a, B, BT>>,
+    pub token_logit_bias: Option<TokenLogitBias<BT>>,
 }
 
-pub struct TokenLogitBias<'a, B: Backend, BT: BufferRef<Backend = B>> {
+pub struct TokenLogitBias<BT: BufferRef> {
     pub sinks: BT,
-    pub relative_states: BT,
-    pub relative_profiles: &'a B::GlobalGpuBuffer,
+    pub relative_logits: BT,
 }
 
 pub struct KeyBlocks<ST> {

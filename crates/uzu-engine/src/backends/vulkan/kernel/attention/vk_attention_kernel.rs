@@ -34,8 +34,8 @@ impl AttentionKernel for VkAttentionKernel {
         if config.sparse_compression_ratio.is_some() {
             return Err(Error::NotSupported);
         }
-        if config.token_logit_bias.is_some() {
-            todo!("attention token logit bias");
+        if config.token_logit_bias.is_some() && config.has_sinks {
+            return Err(Error::NotSupported);
         }
         macro_rules! by_trie {
             ($kernel:ident) => {{
@@ -47,6 +47,7 @@ impl AttentionKernel for VkAttentionKernel {
                         config.is_causal,
                         is_trie,
                         config.sliding_window_size.is_some(),
+                        config.token_logit_bias.is_some(),
                     )
                 };
                 [new(false)?, new(true)?]
@@ -65,7 +66,7 @@ impl AttentionKernel for VkAttentionKernel {
                 context,
                 config.data_type,
                 config.head_dim,
-                config.has_sinks,
+                config.has_sinks || config.token_logit_bias.is_some(),
                 config.gate_row_stride.is_some(),
             )?,
         })
@@ -128,6 +129,19 @@ impl AttentionKernel for VkAttentionKernel {
         let is_trie = usize::from(trie.is_some());
         let trie = trie.map(VkBuffer::resolve_ref);
         let ring_params = arguments.cache.ring_params();
+        assert_eq!(
+            arguments.token_logit_bias.is_some(),
+            config.token_logit_bias.is_some(),
+            "token_logit_bias must match AttentionKernelConfig::token_logit_bias"
+        );
+        let relative_logits =
+            arguments.token_logit_bias.as_ref().map(|bias| VkBuffer::resolve_ref(bias.relative_logits));
+        let relative_extent = config.token_logit_bias.map(|bias| bias.relative_extent);
+        // Per-head sinks repeat for every query.
+        let (sinks, sink_row_stride) = match (&arguments.token_logit_bias, config.token_logit_bias) {
+            (Some(bias), Some(bias_config)) => (Some(VkBuffer::resolve_ref(bias.sinks)), bias_config.sink_row_stride),
+            _ => (arguments.sinks.map(VkBuffer::resolve_ref), 0),
+        };
         let scale = config.scale.unwrap_or(1.0 / (config.head_dim as f32).sqrt());
         let command_buffer = &mut *command_buffer.debug_group("attention core");
         macro_rules! partials {
@@ -149,6 +163,8 @@ impl AttentionKernel for VkAttentionKernel {
                     scale,
                     trie,
                     config.sliding_window_size,
+                    relative_logits.clone(),
+                    relative_extent,
                     config.num_q_heads,
                     suffix_length,
                     blocks,
@@ -165,11 +181,12 @@ impl AttentionKernel for VkAttentionKernel {
             sums_ref,
             maxs_ref,
             VkBuffer::resolve_ref(&output),
-            arguments.sinks.map(VkBuffer::resolve_ref),
+            sinks,
             arguments.gate.map(VkBuffer::resolve_ref),
             config.num_q_heads,
             suffix_length,
             config.gate_row_stride,
+            sink_row_stride,
             blocks,
             command_buffer,
         );
