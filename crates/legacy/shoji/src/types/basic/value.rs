@@ -15,7 +15,7 @@ impl fmt::Debug for Value {
     ) -> fmt::Result {
         match serde_json::from_str::<serde_json::Value>(&self.json) {
             Ok(value) => write!(formatter, "{value:#}"),
-            Err(_) => write!(formatter, "{:?}", self.json),
+            Err(_) => write!(formatter, "invalid JSON {:?}", self.json),
         }
     }
 }
@@ -159,6 +159,6 @@ mod tests {
         let value = Value {
             json: "{oops".to_string(),
         };
-        assert_eq!(format!("{value:?}"), r#""{oops""#);
+        assert_eq!(format!("{value:?}"), r#"invalid JSON "{oops""#);
     }
 }
