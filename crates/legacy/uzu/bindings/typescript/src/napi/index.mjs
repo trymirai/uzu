@@ -5,6 +5,7 @@ import cjs from './index.js';
 
 export default cjs;
 
+export const __napiBindingTarget = cjs.__napiBindingTarget;
 export const DownloadPhaseDownloaded = cjs.DownloadPhaseDownloaded;
 export const DownloadPhaseDownloading = cjs.DownloadPhaseDownloading;
 export const DownloadPhaseError = cjs.DownloadPhaseError;

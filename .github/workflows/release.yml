@@ -239,7 +239,6 @@ jobs:
       - name: "Release: Install tools"
         run: |
           cargo tools install python
-          cargo tools install swift
 
       # The wasm package needs wasm-bindgen-cli matching the wasm-bindgen crate, and uzu-engine's
       # webgpu feature compiles shaders with Slang.
