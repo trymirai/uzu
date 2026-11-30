@@ -31,8 +31,8 @@ let package = Package(
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("CoreAudio", .when(platforms: [.macOS])),
                 .linkedFramework("AVFAudio", .when(platforms: [.iOS, .macCatalyst])),
-                .linkedFramework("CoreMedia"),
-                .linkedFramework("VideoToolbox"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("ImageIO"),
             ]
         ),
         .target(

@@ -91,7 +91,6 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 image.workspace = true
-zune-heic.workspace = true
 futures.workspace = true
 tokio-util.workspace = true
 parking_lot = { workspace = true, features = ["send_guard"] }
@@ -123,7 +122,10 @@ uzu-engine = { workspace = true, features = ["vulkan"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2.workspace = true
+objc2-core-foundation.workspace = true
+objc2-core-graphics.workspace = true
 objc2-foundation.workspace = true
+objc2-image-io.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

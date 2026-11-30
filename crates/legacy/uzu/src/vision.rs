@@ -1,14 +1,13 @@
 use std::io::Cursor;
 
-use image::{
-    DynamicImage, GrayAlphaImage, GrayImage, ImageDecoder, ImageError, ImageReader, RgbImage, RgbaImage, imageops,
-    imageops::FilterType,
-};
+use image::{DynamicImage, ImageDecoder, ImageError, ImageReader, RgbImage, imageops, imageops::FilterType};
 use shoji::types::session::vision::VisionImage;
-use zune_heic::{
-    HeicErrors, HeifDecoder,
-    zune_core::{bytestream::ZCursor, colorspace::ColorSpace},
-};
+
+#[cfg(target_vendor = "apple")]
+use self::heic::get_heic_rgb_image;
+
+#[cfg(target_vendor = "apple")]
+mod heic;
 
 const MAX_ASPECT_RATIO: f64 = 200.0;
 
@@ -20,10 +19,8 @@ pub enum VisionScalingError {
         height: u32,
         max_ratio: f64,
     },
-    #[error(transparent)]
-    Heic(#[from] HeicErrors),
-    #[error("Unsupported HEIC pixel format: {0:?}")]
-    HeicPixelFormat(Option<ColorSpace>),
+    #[error("Failed to decode HEIC image: {0}")]
+    Heic(&'static str),
     #[error(transparent)]
     Image(#[from] ImageError),
 }
@@ -65,32 +62,12 @@ fn get_rgb_image(
     Ok(image.into_rgb8())
 }
 
-/// HEIC orientation (`irot`/`imir`) is applied by the decoder.
+#[cfg(not(target_vendor = "apple"))]
 fn get_heic_rgb_image(
-    image_bytes: &[u8],
-    mut limits: image::Limits,
+    _image_bytes: &[u8],
+    _limits: image::Limits,
 ) -> Result<RgbImage, VisionScalingError> {
-    let mut decoder = HeifDecoder::new(ZCursor::new(image_bytes));
-    decoder.decode_headers()?;
-    let output_bytes = decoder.output_buffer_size().ok_or_else(|| {
-        ImageError::Limits(image::error::LimitError::from_kind(image::error::LimitErrorKind::InsufficientMemory))
-    })?;
-    limits.reserve_usize(output_bytes)?;
-
-    let pixels = decoder.decode()?;
-    let colorspace = decoder.colorspace();
-    let (Some(width), Some(height)) = (decoder.width(), decoder.height()) else {
-        return Err(VisionScalingError::HeicPixelFormat(colorspace));
-    };
-    let (width, height) = (width as u32, height as u32);
-    let image = match colorspace {
-        Some(ColorSpace::RGB) => RgbImage::from_raw(width, height, pixels).map(DynamicImage::ImageRgb8),
-        Some(ColorSpace::RGBA) => RgbaImage::from_raw(width, height, pixels).map(DynamicImage::ImageRgba8),
-        Some(ColorSpace::Luma) => GrayImage::from_raw(width, height, pixels).map(DynamicImage::ImageLuma8),
-        Some(ColorSpace::LumaA) => GrayAlphaImage::from_raw(width, height, pixels).map(DynamicImage::ImageLumaA8),
-        _ => None,
-    };
-    image.map(DynamicImage::into_rgb8).ok_or(VisionScalingError::HeicPixelFormat(colorspace))
+    Err(VisionScalingError::Heic("supported only on Apple platforms"))
 }
 
 fn get_new_size(
