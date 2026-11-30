@@ -226,7 +226,7 @@ fn run_conv_chunks<B: Backend>(chunks: &[usize]) -> Vec<f32> {
     let input_buffer = create_buffer_with_data::<B, bf16>(&context, &input);
     let taps_buffer = create_buffer_with_data::<B, bf16>(&context, &taps);
     let weights = create_buffer_with_data::<B, f32>(&context, &values(CHANNELS * KERNEL_SIZE, 13));
-    let mut tail = create_buffer_with_data::<B, f32>(&context, &vec![0.0; HISTORY * CHANNELS]);
+    let mut tail = create_buffer_with_data::<B, f32>(&context, &[0.0; HISTORY * CHANNELS]);
     let mut output = create_buffer::<B, bf16>(&context, TOKENS * CHANNELS);
     let mut command = context.create_command_buffer(None, None).unwrap();
     let mut start = 0;
