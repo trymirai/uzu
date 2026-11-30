@@ -9,10 +9,7 @@ use walkdir::WalkDir;
 
 use crate::{
     configs::{Paths, PlatformsConfig},
-    languages::{
-        LanguageBackend, LanguageBackendTarget, kotlin_error_renames::apply_kotlin_error_renames,
-        kotlin_extensions::generate_kotlin_extensions,
-    },
+    languages::{LanguageBackend, LanguageBackendTarget, kotlin_extensions::generate_kotlin_extensions},
     types::{Command, Configuration, Language},
 };
 
@@ -52,32 +49,6 @@ pub fn kotlin_sources(generated_sources_path: &Path) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(sources)
-}
-
-fn compare_checksums_as_u16(generated_sources_path: &Path) -> Result<()> {
-    for path in kotlin_sources(generated_sources_path)? {
-        let source = fs::read_to_string(&path)?;
-        let mut masked_count = 0;
-        let masked = source
-            .lines()
-            .map(|line| match line.split_once("if (lib.") {
-                Some((indent, check)) if check.contains("_checksum_") => match check.split_once("() != ") {
-                    Some((function, rest)) => {
-                        masked_count += 1;
-                        format!("{indent}if ((lib.{function}() and 0xffff) != {rest}")
-                    },
-                    None => line.to_string(),
-                },
-                _ => line.to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if source.contains("_checksum_") && masked_count == 0 {
-            bail!("No UniFFI checksum check to mask in {}; the generated code changed shape", path.display());
-        }
-        fs::write(&path, masked + "\n")?;
-    }
-    Ok(())
 }
 
 fn check_static_runtime(target: &str) -> Result<()> {
@@ -138,13 +109,8 @@ impl LanguageBackend for KotlinLanguageBackend {
             languages: vec![TargetLanguage::Kotlin],
             source: library_path.to_str().context("Library path is not UTF-8")?.into(),
             out_dir: generated_sources_path.to_str().context("Generated sources path is not UTF-8")?.into(),
-            config_override: None,
-            format: false,
-            crate_filter: None,
-            metadata_no_deps: false,
+            ..Default::default()
         })?;
-        apply_kotlin_error_renames(&paths.crates_path(), &generated_sources_path)?;
-        compare_checksums_as_u16(&generated_sources_path)?;
         generate_kotlin_extensions(&paths.crates_path(), &generated_sources_path, &paths.main_crate)
     }
 
