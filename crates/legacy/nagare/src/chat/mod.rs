@@ -1,3 +1,5 @@
+#[cfg(not(target_family = "wasm"))]
+use tracing::instrument::WithSubscriber;
 #[cfg(feature = "bindings-napi")]
 mod bindings_napi;
 #[cfg(feature = "bindings-pyo3")]
@@ -142,6 +144,13 @@ impl ChatSession {
     }
 
     pub async fn with_instance(instance: &ChatInstance) -> Result<Self, ChatSessionError> {
+        Self::with_instance_and_energy(instance, true).await
+    }
+
+    pub async fn with_instance_and_energy(
+        instance: &ChatInstance,
+        measure_energy: bool,
+    ) -> Result<Self, ChatSessionError> {
         let model = instance.model();
 
         let instance_future = {
@@ -149,7 +158,9 @@ impl ChatSession {
             async move {
                 match instance.kind() {
                     ChatInstanceKind::Token(shared) => {
-                        token::Session::with_instance(shared, instance.reference(), &model).await.map(Instance::Token)
+                        token::Session::with_instance(shared, instance.reference(), &model, measure_energy)
+                            .await
+                            .map(Instance::Token)
                     },
                     ChatInstanceKind::Message(shared) => {
                         message::Session::with_instance(shared).await.map(Instance::Message)
@@ -158,7 +169,8 @@ impl ChatSession {
             }
         };
         #[cfg(not(target_family = "wasm"))]
-        let instance = tokio::spawn(instance_future).await.map_err(ChatSessionError::backend)??;
+        let instance =
+            tokio::spawn(instance_future.with_current_subscriber()).await.map_err(ChatSessionError::backend)??;
         #[cfg(target_family = "wasm")]
         let instance = instance_future.await?;
 

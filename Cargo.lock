@@ -4326,6 +4326,7 @@ dependencies = [
  "async-trait",
  "futures-util",
  "tokio",
+ "tracing",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -4820,6 +4821,8 @@ dependencies = [
  "tauri-plugin-updater",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "tracing-appender",
  "uuid",
  "uzu",
 ]

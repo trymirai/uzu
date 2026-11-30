@@ -2,10 +2,7 @@ use std::sync::Arc;
 
 use kiban::rt::RuntimeHandle;
 use shoji::types::model::Model;
-use uzu::{
-    device::Device,
-    storage::{BearerToken, Config, DownloadManagerType, Storage},
-};
+use uzu::storage::{BearerToken, Config, DownloadManagerType, Storage};
 
 pub struct TestStorage {
     pub storage: Arc<Storage>,
@@ -22,9 +19,7 @@ impl TestStorage {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let temp_dir_guard = tempfile::tempdir()?;
         let config = Config::new(
-            Device::new()?,
             Some(temp_dir_guard.path().to_path_buf()),
-            "test_storage".to_string(),
             download_manager_type,
             huggingface_url.to_string(),
             huggingface_api_key.map(|token| BearerToken::from(token.to_string())),

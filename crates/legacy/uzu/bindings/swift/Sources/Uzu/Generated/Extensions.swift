@@ -81,12 +81,6 @@ extension ClassificationMessage {
     }
 }
 
-extension Device {
-    public static func create() throws -> Device {
-        try deviceCreate()
-    }
-}
-
 extension DownloaderStream {
     public func iterator() -> AsyncThrowingStream<DownloadState, Swift.Error> {
         AsyncThrowingStream<DownloadState, Swift.Error> { continuation in
@@ -136,6 +130,10 @@ extension EngineCallback {
 extension EngineConfig {
     public static func create() -> EngineConfig {
         engineConfigCreate()
+    }
+
+    public static func fromEnv() -> EngineConfig {
+        engineConfigFromEnv()
     }
 }
 

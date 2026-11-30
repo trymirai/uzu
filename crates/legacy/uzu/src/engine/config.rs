@@ -18,6 +18,13 @@ pub const KEY_OPENROUTER_API_KEY: &str = "OPENROUTER_API_KEY";
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct EngineConfig {
+    /// Directory for managed downloads and registry.json. None disables managed storage and automatic catalog discovery.
+    #[serde(default = "default_base_path")]
+    pub base_path: Option<String>,
+    #[serde(default = "enabled")]
+    pub use_mirai_registry: bool,
+    #[serde(default = "enabled")]
+    pub measure_energy: bool,
     pub mirai_api_key: Option<String>,
     pub local_path: Option<String>,
     pub huggingface_api_key: Option<String>,
@@ -33,18 +40,29 @@ pub struct EngineConfig {
     pub download_manager_type: DownloadManagerType,
 }
 
+fn enabled() -> bool {
+    true
+}
+
+fn default_base_path() -> Option<String> {
+    crate::storage::default_base_path().map(|path| path.to_string_lossy().into_owned())
+}
+
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
-            mirai_api_key: env::var(KEY_MIRAI_API_KEY).ok(),
-            local_path: env::var(KEY_LOCAL_PATH).ok(),
-            huggingface_api_key: env::var(KEY_HF_TOKEN).ok(),
-            openai_api_key: env::var(KEY_OPENAI_API_KEY).ok(),
-            anthropic_api_key: env::var(KEY_ANTHROPIC_API_KEY).ok(),
-            gemini_api_key: env::var(KEY_GEMINI_API_KEY).ok(),
-            xai_api_key: env::var(KEY_XAI_API_KEY).ok(),
-            baseten_api_key: env::var(KEY_BASETEN_API_KEY).ok(),
-            openrouter_api_key: env::var(KEY_OPENROUTER_API_KEY).ok(),
+            base_path: default_base_path(),
+            use_mirai_registry: true,
+            measure_energy: true,
+            mirai_api_key: None,
+            local_path: None,
+            huggingface_api_key: None,
+            openai_api_key: None,
+            anthropic_api_key: None,
+            gemini_api_key: None,
+            xai_api_key: None,
+            baseten_api_key: None,
+            openrouter_api_key: None,
             allow_ollama_usage: false,
             allow_lmstudio_usage: false,
             download_manager_type: DownloadManagerType::default(),
@@ -58,10 +76,59 @@ impl EngineConfig {
     pub fn create() -> Self {
         Self::default()
     }
+
+    #[bindings::export(Method(Factory))]
+    pub fn from_env() -> Self {
+        Self {
+            mirai_api_key: env::var(KEY_MIRAI_API_KEY).ok(),
+            local_path: env::var(KEY_LOCAL_PATH).ok(),
+            huggingface_api_key: env::var(KEY_HF_TOKEN).ok(),
+            openai_api_key: env::var(KEY_OPENAI_API_KEY).ok(),
+            anthropic_api_key: env::var(KEY_ANTHROPIC_API_KEY).ok(),
+            gemini_api_key: env::var(KEY_GEMINI_API_KEY).ok(),
+            xai_api_key: env::var(KEY_XAI_API_KEY).ok(),
+            baseten_api_key: env::var(KEY_BASETEN_API_KEY).ok(),
+            openrouter_api_key: env::var(KEY_OPENROUTER_API_KEY).ok(),
+            ..Self::default()
+        }
+    }
 }
 
 #[bindings::export(Implementation)]
 impl EngineConfig {
+    #[bindings::export(Method)]
+    pub fn with_base_path(
+        &self,
+        base_path: Option<String>,
+    ) -> Self {
+        Self {
+            base_path,
+            ..self.clone()
+        }
+    }
+
+    #[bindings::export(Method)]
+    pub fn with_use_mirai_registry(
+        &self,
+        use_mirai_registry: bool,
+    ) -> Self {
+        Self {
+            use_mirai_registry,
+            ..self.clone()
+        }
+    }
+
+    #[bindings::export(Method)]
+    pub fn with_measure_energy(
+        &self,
+        measure_energy: bool,
+    ) -> Self {
+        Self {
+            measure_energy,
+            ..self.clone()
+        }
+    }
+
     #[bindings::export(Method)]
     pub fn with_mirai_api_key(
         &self,
@@ -191,6 +258,31 @@ impl EngineConfig {
         Self {
             download_manager_type,
             ..self.clone()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn environment_is_only_imported_explicitly() {
+        let defaults = EngineConfig::default();
+        let imported = EngineConfig::from_env();
+        for (key, default, value) in [
+            (KEY_MIRAI_API_KEY, defaults.mirai_api_key, imported.mirai_api_key),
+            (KEY_LOCAL_PATH, defaults.local_path, imported.local_path),
+            (KEY_HF_TOKEN, defaults.huggingface_api_key, imported.huggingface_api_key),
+            (KEY_OPENAI_API_KEY, defaults.openai_api_key, imported.openai_api_key),
+            (KEY_ANTHROPIC_API_KEY, defaults.anthropic_api_key, imported.anthropic_api_key),
+            (KEY_GEMINI_API_KEY, defaults.gemini_api_key, imported.gemini_api_key),
+            (KEY_XAI_API_KEY, defaults.xai_api_key, imported.xai_api_key),
+            (KEY_BASETEN_API_KEY, defaults.baseten_api_key, imported.baseten_api_key),
+            (KEY_OPENROUTER_API_KEY, defaults.openrouter_api_key, imported.openrouter_api_key),
+        ] {
+            assert!(default.is_none(), "{key}");
+            assert!(value == env::var(key).ok(), "{key}");
         }
     }
 }

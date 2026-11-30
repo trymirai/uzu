@@ -969,7 +969,6 @@ module.exports.ImageFormat = nativeBinding.ImageFormat
 module.exports.ImageTheme = nativeBinding.ImageTheme
 module.exports.ReasoningEffort = nativeBinding.ReasoningEffort
 module.exports.ChatModelInfo = nativeBinding.ChatModelInfo
-module.exports.Device = nativeBinding.Device
 module.exports.Downloader = nativeBinding.Downloader
 module.exports.DownloaderStream = nativeBinding.DownloaderStream
 module.exports.Engine = nativeBinding.Engine

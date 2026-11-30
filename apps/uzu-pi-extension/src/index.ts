@@ -15,7 +15,7 @@ import { api, discoverModels, modelDefinition, providerId } from "./models.js";
 import { createStream } from "./stream.js";
 
 export default async function uzuExtension(pi: ExtensionAPI) {
-  const config = EngineConfig.create()
+  const config = EngineConfig.from_env()
     .withAllowOllamaUsage(false)
     .withAllowLmstudioUsage(false);
   // This provider owns local inference; Pi already owns cloud provider credentials.

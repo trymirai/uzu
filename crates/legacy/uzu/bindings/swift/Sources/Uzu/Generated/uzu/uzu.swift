@@ -509,22 +509,6 @@ fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterInt64: FfiConverterPrimitive {
-    typealias FfiType = Int64
-    typealias SwiftType = Int64
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Int64 {
-        return try lift(readInt(&buf))
-    }
-
-    public static func write(_ value: Int64, into buf: inout [UInt8]) {
-        writeInt(&buf, lower(value))
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterBool : FfiConverter {
     typealias FfiType = Int8
     typealias SwiftType = Bool
@@ -986,6 +970,11 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func removeBackend(identifier: String) async 
     
     func removeRegistry(registryIdentifier: String) async throws 
+    
+    /**
+     * Resolves an interactive reference as an identifier, repository ID, directory, or shorthand.
+     */
+    func resolveModel(identifier: String) async throws  -> Model?
     
     func textToSpeech(model: Model) async throws  -> TextToSpeechSession
     
@@ -1564,6 +1553,25 @@ open func removeRegistry(registryIdentifier: String)async throws   {
         )
 }
     
+    /**
+     * Resolves an interactive reference as an identifier, repository ID, directory, or shorthand.
+     */
+open func resolveModel(identifier: String)async throws  -> Model?  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_uzu_fn_method_engine_resolve_model(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(identifier)
+                )
+            },
+            pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
+            completeFunc: ffi_uzu_rust_future_complete_rust_buffer,
+            freeFunc: ffi_uzu_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterOptionTypeModel.lift,
+            errorHandler: FfiConverterTypeEngineError_lift
+        )
+}
+    
 open func textToSpeech(model: Model)async throws  -> TextToSpeechSession  {
     return
         try  await uniffiRustCallAsync(
@@ -1958,69 +1966,13 @@ public func FfiConverterTypeChatModelInfo_lift(_ buf: RustBuffer) throws -> Chat
 }
 
 
-public struct Device: Equatable, Hashable, Codable {
-    public var osName: String?
-    public var cpuName: String?
-    public var memoryTotal: Int64?
-    public var homePath: String
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(osName: String?, cpuName: String?, memoryTotal: Int64?, homePath: String) {
-        self.osName = osName
-        self.cpuName = cpuName
-        self.memoryTotal = memoryTotal
-        self.homePath = homePath
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension Device: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeDevice: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Device {
-        return
-            try Device(
-                osName: FfiConverterOptionString.read(from: &buf), 
-                cpuName: FfiConverterOptionString.read(from: &buf), 
-                memoryTotal: FfiConverterOptionInt64.read(from: &buf), 
-                homePath: FfiConverterString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: Device, into buf: inout [UInt8]) {
-        FfiConverterOptionString.write(value.osName, into: &buf)
-        FfiConverterOptionString.write(value.cpuName, into: &buf)
-        FfiConverterOptionInt64.write(value.memoryTotal, into: &buf)
-        FfiConverterString.write(value.homePath, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeDevice_lift(_ buf: RustBuffer) throws -> Device {
-    return try FfiConverterTypeDevice.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-@Sendable public func FfiConverterTypeDevice_lower(_ value: Device) -> RustBuffer {
-    return FfiConverterTypeDevice.lower(value)
-}
-
-
 public struct EngineConfig: Equatable, Hashable, Codable {
+    /**
+     * Directory for managed downloads and registry.json. None disables managed storage and automatic catalog discovery.
+     */
+    public var basePath: String?
+    public var useMiraiRegistry: Bool
+    public var measureEnergy: Bool
     public var miraiApiKey: String?
     public var localPath: String?
     public var huggingfaceApiKey: String?
@@ -2036,7 +1988,13 @@ public struct EngineConfig: Equatable, Hashable, Codable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(miraiApiKey: String?, localPath: String?, huggingfaceApiKey: String?, openaiApiKey: String?, anthropicApiKey: String?, geminiApiKey: String?, xaiApiKey: String?, basetenApiKey: String?, openrouterApiKey: String?, allowOllamaUsage: Bool, allowLmstudioUsage: Bool, downloadManagerType: DownloadManagerType) {
+    public init(
+        /**
+         * Directory for managed downloads and registry.json. None disables managed storage and automatic catalog discovery.
+         */basePath: String?, useMiraiRegistry: Bool, measureEnergy: Bool, miraiApiKey: String?, localPath: String?, huggingfaceApiKey: String?, openaiApiKey: String?, anthropicApiKey: String?, geminiApiKey: String?, xaiApiKey: String?, basetenApiKey: String?, openrouterApiKey: String?, allowOllamaUsage: Bool, allowLmstudioUsage: Bool, downloadManagerType: DownloadManagerType) {
+        self.basePath = basePath
+        self.useMiraiRegistry = useMiraiRegistry
+        self.measureEnergy = measureEnergy
         self.miraiApiKey = miraiApiKey
         self.localPath = localPath
         self.huggingfaceApiKey = huggingfaceApiKey
@@ -2078,6 +2036,16 @@ public func withAnthropicApiKey(anthropicApiKey: String) -> EngineConfig  {
     uniffi_uzu_fn_method_engineconfig_with_anthropic_api_key(
             FfiConverterTypeEngineConfig_lower(self),
         FfiConverterString.lower(anthropicApiKey),uniffiCallStatus
+    )
+})
+}
+    
+public func withBasePath(basePath: String?) -> EngineConfig  {
+    return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_uzu_fn_method_engineconfig_with_base_path(
+            FfiConverterTypeEngineConfig_lower(self),
+        FfiConverterOptionString.lower(basePath),uniffiCallStatus
     )
 })
 }
@@ -2132,6 +2100,16 @@ public func withLocalPath(localPath: String) -> EngineConfig  {
 })
 }
     
+public func withMeasureEnergy(measureEnergy: Bool) -> EngineConfig  {
+    return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_uzu_fn_method_engineconfig_with_measure_energy(
+            FfiConverterTypeEngineConfig_lower(self),
+        FfiConverterBool.lower(measureEnergy),uniffiCallStatus
+    )
+})
+}
+    
 public func withMiraiApiKey(miraiApiKey: String) -> EngineConfig  {
     return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
         uniffiCallStatus in
@@ -2162,6 +2140,16 @@ public func withOpenrouterApiKey(openrouterApiKey: String) -> EngineConfig  {
 })
 }
     
+public func withUseMiraiRegistry(useMiraiRegistry: Bool) -> EngineConfig  {
+    return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_uzu_fn_method_engineconfig_with_use_mirai_registry(
+            FfiConverterTypeEngineConfig_lower(self),
+        FfiConverterBool.lower(useMiraiRegistry),uniffiCallStatus
+    )
+})
+}
+    
 public func withXaiApiKey(xaiApiKey: String) -> EngineConfig  {
     return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
         uniffiCallStatus in
@@ -2187,6 +2175,9 @@ public struct FfiConverterTypeEngineConfig: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> EngineConfig {
         return
             try EngineConfig(
+                basePath: FfiConverterOptionString.read(from: &buf), 
+                useMiraiRegistry: FfiConverterBool.read(from: &buf), 
+                measureEnergy: FfiConverterBool.read(from: &buf), 
                 miraiApiKey: FfiConverterOptionString.read(from: &buf), 
                 localPath: FfiConverterOptionString.read(from: &buf), 
                 huggingfaceApiKey: FfiConverterOptionString.read(from: &buf), 
@@ -2203,6 +2194,9 @@ public struct FfiConverterTypeEngineConfig: FfiConverterRustBuffer {
     }
 
     public static func write(_ value: EngineConfig, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.basePath, into: &buf)
+        FfiConverterBool.write(value.useMiraiRegistry, into: &buf)
+        FfiConverterBool.write(value.measureEnergy, into: &buf)
         FfiConverterOptionString.write(value.miraiApiKey, into: &buf)
         FfiConverterOptionString.write(value.localPath, into: &buf)
         FfiConverterOptionString.write(value.huggingfaceApiKey, into: &buf)
@@ -2235,84 +2229,11 @@ public func FfiConverterTypeEngineConfig_lift(_ buf: RustBuffer) throws -> Engin
 
 
 public 
-enum DeviceError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
-
-    
-    
-    case UnsupportedDevice
-
-    
-
-    
-
-    
-    public var errorDescription: String? {
-        String(reflecting: self)
-    }
-    
-}
-
-#if compiler(>=6)
-extension DeviceError: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeDeviceError: FfiConverterRustBuffer {
-    typealias SwiftType = DeviceError
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DeviceError {
-        let variant: Int32 = try readInt(&buf)
-        switch variant {
-
-        
-
-        
-        case 1: return .UnsupportedDevice
-
-         default: throw UniffiInternalError.unexpectedEnumCase
-        }
-    }
-
-    public static func write(_ value: DeviceError, into buf: inout [UInt8]) {
-        switch value {
-
-        
-
-        
-        
-        case .UnsupportedDevice:
-            writeInt(&buf, Int32(1))
-        
-        }
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeDeviceError_lift(_ buf: RustBuffer) throws -> DeviceError {
-    return try FfiConverterTypeDeviceError.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-@Sendable public func FfiConverterTypeDeviceError_lower(_ value: DeviceError) -> RustBuffer {
-    return FfiConverterTypeDeviceError.lower(value)
-}
-
-
-public 
 enum EngineError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
 
     
     
     case TokioError(message: String
-    )
-    case Device(DeviceError
     )
     case Storage(StorageError
     )
@@ -2362,30 +2283,27 @@ public struct FfiConverterTypeEngineError: FfiConverterRustBuffer {
         case 1: return .TokioError(
             message: try FfiConverterString.read(from: &buf)
             )
-        case 2: return .Device(
-            try FfiConverterTypeDeviceError.read(from: &buf)
-            )
-        case 3: return .Storage(
+        case 2: return .Storage(
             try FfiConverterTypeStorageError.read(from: &buf)
             )
-        case 4: return .Registry(
+        case 3: return .Registry(
             try FfiConverterTypeRegistryError.read(from: &buf)
             )
-        case 5: return .UnableToCreateBackend
-        case 6: return .BackendNotFound
-        case 7: return .ChatSession(
+        case 4: return .UnableToCreateBackend
+        case 5: return .BackendNotFound
+        case 6: return .ChatSession(
             try FfiConverterTypeChatSessionError.read(from: &buf)
             )
-        case 8: return .ClassificationSession(
+        case 7: return .ClassificationSession(
             try FfiConverterTypeClassificationSessionError.read(from: &buf)
             )
-        case 9: return .DecisionSession(
+        case 8: return .DecisionSession(
             try FfiConverterTypeDecisionSessionError.read(from: &buf)
             )
-        case 10: return .TextToSpeechSession(
+        case 9: return .TextToSpeechSession(
             try FfiConverterTypeTextToSpeechSessionError.read(from: &buf)
             )
-        case 11: return .ModelConfig(
+        case 10: return .ModelConfig(
             message: try FfiConverterString.read(from: &buf)
             )
 
@@ -2405,51 +2323,46 @@ public struct FfiConverterTypeEngineError: FfiConverterRustBuffer {
             FfiConverterString.write(message, into: &buf)
             
         
-        case let .Device(v1):
-            writeInt(&buf, Int32(2))
-            FfiConverterTypeDeviceError.write(v1, into: &buf)
-            
-        
         case let .Storage(v1):
-            writeInt(&buf, Int32(3))
+            writeInt(&buf, Int32(2))
             FfiConverterTypeStorageError.write(v1, into: &buf)
             
         
         case let .Registry(v1):
-            writeInt(&buf, Int32(4))
+            writeInt(&buf, Int32(3))
             FfiConverterTypeRegistryError.write(v1, into: &buf)
             
         
         case .UnableToCreateBackend:
-            writeInt(&buf, Int32(5))
+            writeInt(&buf, Int32(4))
         
         
         case .BackendNotFound:
-            writeInt(&buf, Int32(6))
+            writeInt(&buf, Int32(5))
         
         
         case let .ChatSession(v1):
-            writeInt(&buf, Int32(7))
+            writeInt(&buf, Int32(6))
             FfiConverterTypeChatSessionError.write(v1, into: &buf)
             
         
         case let .ClassificationSession(v1):
-            writeInt(&buf, Int32(8))
+            writeInt(&buf, Int32(7))
             FfiConverterTypeClassificationSessionError.write(v1, into: &buf)
             
         
         case let .DecisionSession(v1):
-            writeInt(&buf, Int32(9))
+            writeInt(&buf, Int32(8))
             FfiConverterTypeDecisionSessionError.write(v1, into: &buf)
             
         
         case let .TextToSpeechSession(v1):
-            writeInt(&buf, Int32(10))
+            writeInt(&buf, Int32(9))
             FfiConverterTypeTextToSpeechSessionError.write(v1, into: &buf)
             
         
         case let .ModelConfig(message):
-            writeInt(&buf, Int32(11))
+            writeInt(&buf, Int32(10))
             FfiConverterString.write(message, into: &buf)
             
         }
@@ -2657,6 +2570,7 @@ enum StorageError: Swift.Error, Equatable, Hashable, Codable, Foundation.Localiz
 
     
     
+    case Disabled
     case UnableToCreateDirectory(path: String
     )
     case DownloadManager(message: String
@@ -2695,17 +2609,18 @@ public struct FfiConverterTypeStorageError: FfiConverterRustBuffer {
         
 
         
-        case 1: return .UnableToCreateDirectory(
+        case 1: return .Disabled
+        case 2: return .UnableToCreateDirectory(
             path: try FfiConverterString.read(from: &buf)
             )
-        case 2: return .DownloadManager(
+        case 3: return .DownloadManager(
             message: try FfiConverterString.read(from: &buf)
             )
-        case 3: return .Locked
-        case 4: return .ModelNotFound(
+        case 4: return .Locked
+        case 5: return .ModelNotFound(
             identifier: try FfiConverterString.read(from: &buf)
             )
-        case 5: return .UnsupportedModel(
+        case 6: return .UnsupportedModel(
             identifier: try FfiConverterString.read(from: &buf)
             )
 
@@ -2720,27 +2635,31 @@ public struct FfiConverterTypeStorageError: FfiConverterRustBuffer {
 
         
         
-        case let .UnableToCreateDirectory(path):
+        case .Disabled:
             writeInt(&buf, Int32(1))
+        
+        
+        case let .UnableToCreateDirectory(path):
+            writeInt(&buf, Int32(2))
             FfiConverterString.write(path, into: &buf)
             
         
         case let .DownloadManager(message):
-            writeInt(&buf, Int32(2))
+            writeInt(&buf, Int32(3))
             FfiConverterString.write(message, into: &buf)
             
         
         case .Locked:
-            writeInt(&buf, Int32(3))
+            writeInt(&buf, Int32(4))
         
         
         case let .ModelNotFound(identifier):
-            writeInt(&buf, Int32(4))
+            writeInt(&buf, Int32(5))
             FfiConverterString.write(identifier, into: &buf)
             
         
         case let .UnsupportedModel(identifier):
-            writeInt(&buf, Int32(5))
+            writeInt(&buf, Int32(6))
             FfiConverterString.write(identifier, into: &buf)
             
         }
@@ -2915,30 +2834,6 @@ fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterUInt32.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterOptionInt64: FfiConverterRustBuffer {
-    typealias SwiftType = Int64?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterInt64.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterInt64.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -3237,13 +3132,6 @@ fileprivate func uniffiFutureContinuationCallback(handle: UInt64, pollResult: In
         print("uniffiFutureContinuationCallback invalid handle")
     }
 }
-public func deviceCreate()throws  -> Device  {
-    return try  FfiConverterTypeDevice_lift(try rustCallWithError(FfiConverterTypeDeviceError_lift) {
-        uniffiCallStatus in
-    uniffi_uzu_fn_func_device_create(uniffiCallStatus
-    )
-})
-}
 public func engineCreate(config: EngineConfig)async throws  -> Engine  {
     return
         try  await uniffiRustCallAsync(
@@ -3262,6 +3150,13 @@ public func engineConfigCreate() -> EngineConfig  {
     return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_uzu_fn_func_engine_config_create(uniffiCallStatus
+    )
+})
+}
+public func engineConfigFromEnv() -> EngineConfig  {
+    return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_uzu_fn_func_engine_config_from_env(uniffiCallStatus
     )
 })
 }
@@ -3295,13 +3190,13 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_uzu_checksum_func_device_create() != 61891) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_uzu_checksum_func_engine_create() != 41649) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_uzu_checksum_func_engine_config_create() != 21457) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_uzu_checksum_func_engine_config_from_env() != 13402) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_uzu_checksum_func_player_create() != 25345) {
@@ -3401,6 +3296,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_uzu_checksum_method_engine_remove_registry() != 6712) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_uzu_checksum_method_engine_resolve_model() != 46160) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_uzu_checksum_method_engine_text_to_speech() != 23166) {

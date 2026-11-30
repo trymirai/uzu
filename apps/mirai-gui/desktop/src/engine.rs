@@ -1,29 +1,28 @@
 use tokio::sync::OnceCell;
-use uzu::engine::{Engine, EngineConfig};
+use uzu::engine::{
+    Engine, EngineConfig,
+    config::{KEY_HF_TOKEN, KEY_LOCAL_PATH, KEY_MIRAI_API_KEY},
+};
 
-use crate::error::{AppError, AppResult};
+use crate::{
+    error::{AppError, AppResult},
+    logger::{self, with_engine_log},
+};
 
 static ENGINE: OnceCell<Engine> = OnceCell::const_new();
 
 pub async fn engine() -> AppResult<Engine> {
     ENGINE
         .get_or_try_init(|| async {
-            // Only local models are offered, so cloud provider keys from the
-            // shell and the Ollama/LM Studio probes would be wasted work.
             let config = EngineConfig {
-                openai_api_key: None,
-                anthropic_api_key: None,
-                gemini_api_key: None,
-                xai_api_key: None,
-                baseten_api_key: None,
-                openrouter_api_key: None,
-                allow_ollama_usage: false,
-                allow_lmstudio_usage: false,
+                local_path: std::env::var(KEY_LOCAL_PATH).ok(),
+                huggingface_api_key: std::env::var(KEY_HF_TOKEN).ok(),
+                mirai_api_key: std::env::var(KEY_MIRAI_API_KEY).ok(),
                 ..EngineConfig::default()
             };
-            Engine::new(config).await.map_err(|e| {
+            with_engine_log(Engine::new(config)).await.map_err(|e| {
                 let error = AppError::msg(format!("engine init failed: {e}"));
-                crate::logger::error("engine:init:error", Some(serde_json::json!({ "error": error })));
+                logger::error("engine:init:error", Some(serde_json::json!({ "error": error })));
                 error
             })
         })
