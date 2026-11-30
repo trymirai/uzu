@@ -1,21 +1,20 @@
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu,
-        Kernels,
+        Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
         kernel::{
-            AttentionKeyValueConvAdvanceKernel, AttentionKeyValueConvKernel, AttentionRelativeLogitsKernel,
+            AttentionRelativeLogitsKernel,
             attention::{TokenLogitBias, TokenLogitBiasConfig},
         },
     },
     config::token_mixer::attention::{AttentionConfig, L2ClipConfig, ProjectionLayout, StackedProjectionConfig},
     data_type::DataType,
     encodable_block::{
+        convolution::StatefulCausalConv,
         linear::Linear,
         mixer::attention::{AttentionEncodeError, AttentionNewError},
         residual::SublayerInput,
     },
     safetensors::ParameterTree,
-    utils::size_for_shape::size_for_shape,
 };
 
 #[derive(Clone, Copy)]
@@ -23,11 +22,6 @@ struct KeyValueSource {
     row_stride: u32,
     states_offset: u32,
     taps_offset: Option<u32>,
-}
-
-struct KeyValueConv<B: Backend> {
-    weights: B::GlobalGpuBuffer,
-    biases: Option<B::GlobalGpuBuffer>,
 }
 
 pub struct StackedProjection<B: Backend> {
@@ -43,10 +37,7 @@ pub struct StackedProjection<B: Backend> {
     relative_logits: <B::Kernels as Kernels>::AttentionRelativeLogitsKernel,
     key_value_projections: Option<[Box<dyn Linear<B>>; 2]>,
     key_value_sources: [KeyValueSource; 2],
-    convs: [KeyValueConv<B>; 2],
-    kernel_size: u32,
-    conv: <B::Kernels as Kernels>::AttentionKeyValueConvKernel,
-    stateless_conv: <B::Kernels as Kernels>::AttentionKeyValueConvKernel,
+    convs: [StatefulCausalConv<B>; 2],
     log_scaling: Option<(f32, u32)>,
 }
 
@@ -140,32 +131,21 @@ impl<B: Backend> StackedProjection<B> {
         let conv_config = &stacked_config.key_value_conv_config.conv_config;
         let mut convs = Vec::with_capacity(2);
         for name in ["key_conv", "value_conv"] {
-            let tree = parameter_tree.subtree(name);
-            convs.push(KeyValueConv {
-                weights: tree.read_buffer("weights", &[key_value_dim, kernel_size], DataType::F32).await?,
-                biases: if conv_config.has_biases {
-                    Some(tree.read_buffer("biases", &[key_value_dim], DataType::F32).await?)
-                } else {
-                    None
-                },
-            });
+            convs.push(
+                StatefulCausalConv::new(
+                    key_value_dim,
+                    kernel_size,
+                    config.head_dim,
+                    key_value_projections.is_some(),
+                    data_type,
+                    conv_config,
+                    &parameter_tree.subtree(name),
+                    context,
+                )
+                .await?,
+            );
         }
         let convs: [_; 2] = convs.try_into().unwrap_or_else(|_| unreachable!());
-        let new_conv = |has_state| {
-            <B::Kernels as Kernels>::AttentionKeyValueConvKernel::new(
-                context,
-                data_type,
-                key_value_dim,
-                kernel_size,
-                config.head_dim,
-                key_value_projections.is_some(),
-                conv_config.has_biases,
-                has_state,
-            )
-            .map_err(AttentionNewError::Backend)
-        };
-        let conv = new_conv(true)?;
-        let stateless_conv = new_conv(false)?;
 
         let relative_profiles = parameter_tree
             .read_buffer("relative_profiles", &[relative_channels, relative_extent], DataType::F32)
@@ -194,9 +174,6 @@ impl<B: Backend> StackedProjection<B> {
             key_value_projections,
             key_value_sources,
             convs,
-            kernel_size,
-            conv,
-            stateless_conv,
             log_scaling,
         })
     }
@@ -210,10 +187,6 @@ impl<B: Backend> StackedProjection<B> {
 
     pub fn key_value_dim(&self) -> u32 {
         self.key_value_dim
-    }
-
-    pub fn kernel_size(&self) -> u32 {
-        self.kernel_size
     }
 
     pub fn project(
@@ -271,30 +244,18 @@ impl<B: Backend> StackedProjection<B> {
         let output_row_stride = 2 * self.key_value_dim;
         let mut key_values =
             command_buffer.allocate_scratch_for_shape(&[row_count, output_row_stride], self.data_type)?;
-        let kernel = if state.is_some() {
-            &self.conv
-        } else {
-            &self.stateless_conv
-        };
         for (index, (source, conv)) in self.key_value_sources.iter().zip(&self.convs).enumerate() {
             let input = projections.key_values.as_ref().map_or(&projections.query, |key_values| &key_values[index]);
-            let states = input.subrange(source.states_offset as usize * element_size..);
-            kernel.encode(
-                states,
-                source.taps_offset.map(|offset| input.subrange(offset as usize * element_size..)),
-                &conv.weights,
-                conv.biases.as_ref(),
-                state.as_deref().map(|state| &state.tails[index]),
-                (&mut key_values).subrange_mut(index * self.key_value_dim as usize * element_size..),
-                row_count,
+            conv.encode(
+                input.subrange(source.states_offset as usize * element_size..),
                 source.row_stride,
-                source.taps_offset.map(|_| source.row_stride),
+                source.taps_offset.map(|offset| (input.subrange(offset as usize * element_size..), source.row_stride)),
+                state.as_deref_mut().map(|state| &mut state.tails[index]),
+                (&mut key_values).subrange_mut(index * self.key_value_dim as usize * element_size..),
                 output_row_stride,
+                row_count,
                 command_buffer,
             );
-            if let Some(state) = state.as_deref_mut() {
-                state.advance.encode(&mut state.tails[index], states, row_count, source.row_stride, command_buffer);
-            }
         }
         Ok(key_values)
     }
@@ -344,7 +305,6 @@ pub struct KeyValueConvState<B: Backend> {
     // Advanced during encode rather than on accept, so it needs no copy of the suffix. That's only correct because
     // a flat suffix is always accepted whole, which `AttentionState::encode_accept` asserts.
     tails: [B::GlobalGpuBuffer; 2],
-    advance: <B::Kernels as Kernels>::AttentionKeyValueConvAdvanceKernel,
 }
 
 impl<B: Backend> KeyValueConvState<B> {
@@ -352,23 +312,9 @@ impl<B: Backend> KeyValueConvState<B> {
         stacked: &StackedProjection<B>,
         context: &B::Context,
     ) -> Result<Self, B::Error> {
-        let channels = stacked.key_value_dim();
-        let kernel_size = stacked.kernel_size();
-        let new_tail = || {
-            // The first encode reads the tail, so it has to start as zero history.
-            let mut tail =
-                context.create_buffer_cpu_gpu(size_for_shape(&[kernel_size - 1, channels], DataType::F32))?;
-            tail.as_slice_mut::<u8>().fill(0);
-            tail.handoff()
-        };
+        let [key_conv, value_conv] = &stacked.convs;
         Ok(Self {
-            tails: [new_tail()?, new_tail()?],
-            advance: <B::Kernels as Kernels>::AttentionKeyValueConvAdvanceKernel::new(
-                context,
-                stacked.data_type,
-                channels,
-                kernel_size,
-            )?,
+            tails: [key_conv.create_tail(context)?, value_conv.create_tail(context)?],
         })
     }
 }
