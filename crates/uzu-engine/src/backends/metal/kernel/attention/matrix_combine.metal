@@ -15,14 +15,17 @@ KERNEL(AttentionMatrixCombine)(
     device T* output,
     const device T* gate OPTIONAL(has_gate),
     const device T* sinks OPTIONAL(has_sinks),
+    const device T* token_sinks OPTIONAL(has_token_sinks),
     const constant uzu::attention::AttnParams& params,
     const constant uint& grouped_rows,
     const constant uint& padded_rows,
     const constant uint& kv_heads,
     const constant uint& num_splits,
     const constant uint& gate_row_stride OPTIONAL(has_gate),
+    const constant uint& sink_row_stride OPTIONAL(has_token_sinks),
     const bool has_gate SPECIALIZE,
     const bool has_sinks SPECIALIZE,
+    const bool has_token_sinks SPECIALIZE,
     threadgroup float rotation[2 * BD],
     const uint grouped_row_idx GROUPS(grouped_rows),
     const uint kv_head_idx GROUPS(kv_heads),
@@ -38,7 +41,12 @@ KERNEL(AttentionMatrixCombine)(
   float numerator = 0.0f;
   float denominator = 0.0f;
   constexpr uint SIMDGROUPS = BD / METAL_SIMD_SIZE;
-  const float sink = has_sinks ? float(sinks[q_head_idx]) * M_LOG2E_F : -INFINITY;
+  const device T* sink_source = has_token_sinks ? token_sinks : sinks;
+  const uint sink_stride = has_token_sinks ? sink_row_stride : 0u;
+  const bool has_any_sinks = has_sinks || has_token_sinks;
+  const uint query_position = grouped_row_idx % params.q_len;
+  const float sink =
+      has_any_sinks ? float(sink_source[query_position * sink_stride + q_head_idx]) * M_LOG2E_F : -INFINITY;
   float global_max = sink;
   for (uint s = column; s < num_splits; s += BD) {
     if (row_sums[s * split_rows] > 0.0f) {
@@ -94,8 +102,9 @@ KERNEL(AttentionMatrixCombine)(
       rotated,
       global_max,
       denominator,
-      sinks,
-      has_sinks,
+      sink_source,
+      sink_stride,
+      has_any_sinks,
       output,
       gate,
       params,
