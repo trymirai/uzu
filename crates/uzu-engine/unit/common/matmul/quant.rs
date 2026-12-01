@@ -536,7 +536,7 @@ pub fn production_quant_input<B: Backend, T: DataTypeRepr + Float>(
     input: QuantInput<T>,
 ) -> (QuantInput<T>, ActivationFormat, QuantBuffers<B, T>) {
     let mut input = match input.mode {
-        QuantizationMode::U4 => input,
+        QuantizationMode::U4 | QuantizationMode::U2 => input,
         _ => input.with_signed_weight_codes(),
     };
     let mut buffers = QuantBuffers::<B, T>::allocate(context, &input);

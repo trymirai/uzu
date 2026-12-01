@@ -64,7 +64,8 @@ impl VkBuffer {
             return Err(VkBufferError::Empty.into());
         }
         let device = context.device();
-        let buffer_info = vk::BufferCreateInfo::default().size(size as u64).usage(BUFFER_USAGE);
+        // Trellis windows load aligned words up to 3 bytes past the last code; 16 bytes covers every aligned load.
+        let buffer_info = vk::BufferCreateInfo::default().size((size as u64).next_multiple_of(16)).usage(BUFFER_USAGE);
         let create = || unsafe { device.memory_allocator.create_buffer(&buffer_info, allocation_info) };
         let (buffer, allocation) = match create() {
             // Work that is still executing may hold the memory this allocation needs.

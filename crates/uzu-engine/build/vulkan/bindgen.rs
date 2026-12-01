@@ -804,7 +804,14 @@ fn select_entry(
     let names = generics.iter().map(name).collect::<Vec<_>>();
     let (types, values): (Vec<_>, Vec<_>) =
         generics.iter().partition(|parameter| matches!(parameter.ty, KernelParameterType::Type));
-    let (types, values) = (types.into_iter().map(name), values.into_iter().map(name));
+    let types = types.into_iter().map(name);
+    let values = values.into_iter().map(|parameter| {
+        let value = name(parameter);
+        match &parameter.ty {
+            KernelParameterType::Value(text) if &**text == "bool" => quote! { u32::from(#value) },
+            _ => quote! { #value },
+        }
+    });
     let entry_arms = variants
         .iter()
         .map(|variant| {
@@ -816,13 +823,13 @@ fn select_entry(
                         let data_type = data_type(variant_value)?;
                         Ok(quote! { crate::data_type::DataType::#data_type })
                     },
-                    KernelParameterType::Value(text) => {
-                        ensure!(
-                            &**text == "u32",
-                            "{kernel_name}: value generic '{}' is {text}; entry points are selected by u32 values",
+                    KernelParameterType::Value(text) => match &**text {
+                        "u32" => Ok(syn::parse_str::<syn::LitInt>(variant_value)?.into_token_stream()),
+                        "bool" => Ok(syn::parse_str::<syn::LitBool>(variant_value)?.into_token_stream()),
+                        _ => bail!(
+                            "{kernel_name}: value generic '{}' is {text}; entry points are selected by u32 and bool values",
                             parameter.name
-                        );
-                        Ok(syn::parse_str::<syn::LitInt>(variant_value)?.into_token_stream())
+                        ),
                     },
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
