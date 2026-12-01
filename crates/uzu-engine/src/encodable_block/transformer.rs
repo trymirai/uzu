@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding},
-    config::{residual::AnyConnectionConfig, transformer::TransformerConfig},
+    config::transformer::TransformerConfig,
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
@@ -29,7 +29,6 @@ struct StateId(u32);
 struct CacheStep {
     layer: LayerId,
     state: StepState,
-    // `Some` iff we're using block attention residuals.
     loop_action: Option<LoopAction>,
     captures_hidden: bool,
 }
@@ -91,17 +90,17 @@ pub enum ScheduleError {
 
 impl LayerSchedule {
     fn new(
-        kv_sources: &[Option<u32>],
-        has_ngram_embeddings: &[bool],
-        starts_block: &[bool],
-        layer_order: Option<&[u32]>,
+        transformer_config: &TransformerConfig,
         hidden_feature_layer_indices: Option<&[u32]>,
     ) -> Result<Self, ScheduleError> {
-        if layer_order.map_or(kv_sources.is_empty(), <[u32]>::is_empty) {
+        let layers = &transformer_config.layer_configs;
+        let layer_order = transformer_config.layer_order.as_deref();
+
+        if layer_order.map_or(layers.is_empty(), <[u32]>::is_empty) {
             return Err(ScheduleError::NoSteps);
         }
 
-        let mut cache_steps = Vec::with_capacity(layer_order.map_or(kv_sources.len(), <[u32]>::len));
+        let mut cache_steps = Vec::with_capacity(layer_order.map_or(layers.len(), <[u32]>::len));
         let mut hidden_capture_count = 0;
 
         let mut hidden_targets = hidden_feature_layer_indices.into_iter().flatten();
@@ -119,12 +118,12 @@ impl LayerSchedule {
 
         let owned_cache_count = if let Some(indices) = layer_order {
             for (i, &layer_index) in indices.iter().enumerate() {
-                let kv_source = kv_sources.get(layer_index as usize).ok_or(ScheduleError::LayerIndexOutOfBounds {
+                let layer = layers.get(layer_index as usize).ok_or(ScheduleError::LayerIndexOutOfBounds {
                     index: layer_index,
-                    len: kv_sources.len(),
+                    len: layers.len(),
                 })?;
 
-                if kv_source.is_some() {
+                if layer.kv_source_layer_index.is_some() {
                     return Err(ScheduleError::LoopingAndSharedKVCache(layer_index));
                 }
 
@@ -141,17 +140,17 @@ impl LayerSchedule {
             indices.len() as u32
         } else {
             let mut state_index = 0;
-            let mut layer_to_state_id = vec![None; kv_sources.len()];
-            for (layer_index, &kv_source) in kv_sources.iter().enumerate() {
+            let mut layer_to_state_id = vec![None; layers.len()];
+            for (layer_index, layer) in layers.iter().enumerate() {
                 let step = CacheStep {
                     layer: LayerId(layer_index as u32),
-                    state: match kv_source {
+                    state: match layer.kv_source_layer_index {
                         Some(source_layer_index) => StepState::Shared(StateId(
                             layer_to_state_id
                                 .get(source_layer_index as usize)
                                 .ok_or(ScheduleError::LayerIndexOutOfBounds {
                                     index: source_layer_index,
-                                    len: kv_sources.len(),
+                                    len: layers.len(),
                                 })?
                                 .ok_or(ScheduleError::SharedNotIntoOwned(layer_index as u32, source_layer_index))?,
                         )),
@@ -202,7 +201,7 @@ impl LayerSchedule {
                 }
             }
 
-            if max_so_far.0 != kv_sources.len() as u32 - 1 {
+            if max_so_far.0 != layers.len() as u32 - 1 {
                 return Err(ScheduleError::SkippedLayerIndex(max_so_far.0 + 1));
             }
 
@@ -220,20 +219,21 @@ impl LayerSchedule {
             }
         }
 
-        let mut entry_blocks_len = vec![0; kv_sources.len()];
+        let mut entry_blocks_len = vec![0; layers.len()];
         let mut blocks_len = 0;
         let mut max_blocks_len = 0;
         for step in &cache_steps {
             let layer = step.layer.0 as usize;
+            let starts_block = layers[layer].starts_attention_block();
             match step.loop_action {
-                Some(LoopAction::Start) if !starts_block[layer] => {
+                Some(LoopAction::Start) if !starts_block => {
                     return Err(ScheduleError::LoopEntryMidBlock(step.layer.0));
                 },
                 Some(LoopAction::Start) => entry_blocks_len[layer] = blocks_len,
                 Some(LoopAction::Restart) => blocks_len = entry_blocks_len[layer],
                 None => {},
             }
-            if starts_block[layer] {
+            if starts_block {
                 blocks_len += 1;
                 max_blocks_len = u32::max(max_blocks_len, blocks_len);
             }
@@ -241,7 +241,9 @@ impl LayerSchedule {
 
         let last_stateful = cache_steps
             .iter()
-            .rposition(|step| matches!(step.state, StepState::Owned(_)) || has_ngram_embeddings[step.layer.0 as usize])
+            .rposition(|step| {
+                matches!(step.state, StepState::Owned(_)) || layers[step.layer.0 as usize].has_ngram_embeddings()
+            })
             .unwrap();
         let readout_steps = cache_steps
             .split_off(last_stateful + 1)
@@ -257,7 +259,7 @@ impl LayerSchedule {
             .collect::<Box<[_]>>();
 
         let has_readout_hiddens = readout_steps.iter().any(|step| step.captures_hidden);
-        let first_ngram_step = cache_steps.iter().position(|step| has_ngram_embeddings[step.layer.0 as usize]);
+        let first_ngram_step = cache_steps.iter().position(|step| layers[step.layer.0 as usize].has_ngram_embeddings());
 
         Ok(LayerSchedule {
             cache_steps: cache_steps.into_boxed_slice(),
@@ -440,25 +442,7 @@ impl<B: Backend> Transformer<B> {
             (None, None) => None,
         };
 
-        let kv_sources = layers.iter().map(|layer| layer.kv_source_layer_index).collect::<Box<[_]>>();
-        let has_ngram_embeddings = layers.iter().map(|layer| layer.has_ngram_embeddings()).collect::<Box<[_]>>();
-        let starts_block = transformer_config
-            .layer_configs
-            .iter()
-            .map(|layer_config| {
-                matches!(
-                    &layer_config.mixer.common.connection_config,
-                    Some(AnyConnectionConfig::AttnResQKVReadConfig(config)) if config.starts_block
-                )
-            })
-            .collect::<Box<[_]>>();
-        let schedule = LayerSchedule::new(
-            &kv_sources,
-            &has_ngram_embeddings,
-            &starts_block,
-            transformer_config.layer_order.as_deref(),
-            hidden_feature_layer_indices,
-        )?;
+        let schedule = LayerSchedule::new(transformer_config, hidden_feature_layer_indices)?;
 
         if schedule.cache_steps.iter().filter(|step| step.loop_action == Some(LoopAction::Start)).count() > 1 {
             return Err(TransformerNewError::MultipleLoops);
