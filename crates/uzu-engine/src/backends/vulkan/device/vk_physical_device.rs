@@ -1,11 +1,11 @@
 use std::{ffi::CStr, ops::RangeInclusive};
 
-use ash::{amd, arm, khr, nv, vk};
+use ash::{amd, arm, ext, khr, nv, vk};
 use bitflags::bitflags;
 
 use crate::backends::vulkan::{
     VkContextError, VkCooperativeMatrix2Features, VkDeviceRejection, VkDeviceRejectionReason, VkKernelError,
-    VkShaderBfloat16Features,
+    VkMissingCapability, VkShaderBfloat16Features,
     gpu_types::{attention_gemm::ATTENTION_GEMM_SHARED_BYTES, delta_net::DELTA_NET_CHUNKED_SHARED_BYTES},
 };
 
@@ -15,7 +15,8 @@ use crate::backends::vulkan::{
 pub const API_VERSION: u32 = vk::make_api_version(0, 1, 4, 0);
 // The largest workgroup any kernel uses: normalization and sampling run 1024 invocations.
 const REQUIRED_WORK_GROUP_INVOCATIONS: u32 = 1024;
-// Every kernel's shared memory fits in 32 KiB; the two largest are asserted below.
+// The kernels' fixed shared memory fits in 32 KiB: the two largest totals are asserted below, and matmul staging is
+// planned against the device's own limit.
 const REQUIRED_SHARED_MEMORY: u32 = 32 * 1024;
 const _: () = assert!(
     ATTENTION_GEMM_SHARED_BYTES <= REQUIRED_SHARED_MEMORY && DELTA_NET_CHUNKED_SHARED_BYTES <= REQUIRED_SHARED_MEMORY
@@ -29,6 +30,7 @@ pub struct VkPhysicalDevice {
     pub limits: VkDeviceLimits,
     pub capabilities: VkDeviceCapabilities,
     pub gpu_core_count: Option<u32>,
+    pub memory_budget: bool,
 }
 
 impl VkPhysicalDevice {
@@ -43,7 +45,7 @@ impl VkPhysicalDevice {
         let mut candidates = Vec::new();
         let mut rejections = Vec::new();
         for handle in handles {
-            match Self::new(entry, instance, handle)? {
+            match Self::new(entry, instance, handle) {
                 Ok(candidate) => candidates.push(candidate),
                 Err(rejection) => rejections.push(rejection),
             }
@@ -61,47 +63,45 @@ impl VkPhysicalDevice {
             .ok_or_else(|| VkContextError::NoSuitableDevice(rejections.into()))
     }
 
-    // The inner error names a device the backend cannot run on and the reason.
     fn new(
         entry: &ash::Entry,
         instance: &ash::Instance,
         physical_device: vk::PhysicalDevice,
-    ) -> Result<Result<Self, VkDeviceRejection>, VkContextError> {
-        let extensions = unsafe { instance.enumerate_device_extension_properties(physical_device) }
-            .map_err(VkContextError::CapabilityQuery)?;
-        let has_extension = |name: &CStr| {
-            extensions
-                .iter()
-                .any(|extension| extension.extension_name_as_c_str().is_ok_and(|extension| extension == name))
-        };
-
+    ) -> Result<Self, VkDeviceRejection> {
         let mut device_subgroup_properties = vk::PhysicalDeviceSubgroupProperties::default();
         let mut float_controls = vk::PhysicalDeviceFloatControlsProperties::default();
+        let mut vk11properties = vk::PhysicalDeviceVulkan11Properties::default();
         let mut vk13properties = vk::PhysicalDeviceVulkan13Properties::default();
         let mut properties2 = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut vk11properties)
             .push_next(&mut vk13properties)
             .push_next(&mut device_subgroup_properties)
             .push_next(&mut float_controls);
         unsafe { instance.get_physical_device_properties2(physical_device, &mut properties2) }
         let properties = properties2.properties;
         let name: Box<str> = properties.device_name_as_c_str().unwrap_or_default().to_string_lossy().into();
-        let reject = |reason| {
-            Ok(Err(VkDeviceRejection {
-                name: name.clone(),
-                reason,
-            }))
+        let reject = |reason| VkDeviceRejection {
+            name: name.clone(),
+            reason,
+        };
+        let extensions = unsafe { instance.enumerate_device_extension_properties(physical_device) }
+            .map_err(|error| reject(VkDeviceRejectionReason::Query(error)))?;
+        let has_extension = |name: &CStr| {
+            extensions
+                .iter()
+                .any(|extension| extension.extension_name_as_c_str().is_ok_and(|extension| extension == name))
         };
         if properties.api_version < API_VERSION {
-            return reject(VkDeviceRejectionReason::ApiVersion {
+            return Err(reject(VkDeviceRejectionReason::ApiVersion {
                 major: vk::api_version_major(properties.api_version),
                 minor: vk::api_version_minor(properties.api_version),
-            });
+            }));
         }
         let queue_families = unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
         let Some(queue_family_index) =
             queue_families.iter().position(|family| family.queue_flags.contains(vk::QueueFlags::COMPUTE))
         else {
-            return reject(VkDeviceRejectionReason::NoComputeQueue);
+            return Err(reject(VkDeviceRejectionReason::NoComputeQueue));
         };
 
         let mut vk11features = vk::PhysicalDeviceVulkan11Features::default();
@@ -125,10 +125,9 @@ impl VkPhysicalDevice {
         }
         unsafe { instance.get_physical_device_features2(physical_device, &mut features2) }
         let shader_int16 = features2.features.shader_int16;
+        let subgroup_operations = device_subgroup_properties.supported_operations;
         // Vulkan 1.4 mandates every other feature that `create_device` enables, and preserving signed zero, Inf and
         // NaN in 16- and 32-bit floats.
-        let subgroup_operations = device_subgroup_properties.supported_operations;
-        let device_limits = properties.limits;
         let features = [
             ("shaderInt8", vk12features.shader_int8 == vk::TRUE),
             ("shaderInt16", shader_int16 == vk::TRUE),
@@ -144,29 +143,30 @@ impl VkPhysicalDevice {
         let required_limits = [
             (
                 "maxComputeWorkGroupInvocations",
-                device_limits.max_compute_work_group_invocations,
+                properties.limits.max_compute_work_group_invocations,
                 REQUIRED_WORK_GROUP_INVOCATIONS,
             ),
             (
                 "maxComputeWorkGroupSize.x",
-                device_limits.max_compute_work_group_size[0],
+                properties.limits.max_compute_work_group_size[0],
                 REQUIRED_WORK_GROUP_INVOCATIONS,
             ),
-            ("maxComputeSharedMemorySize", device_limits.max_compute_shared_memory_size, REQUIRED_SHARED_MEMORY),
+            ("maxComputeSharedMemorySize", properties.limits.max_compute_shared_memory_size, REQUIRED_SHARED_MEMORY),
         ];
-        let unsupported = features
+        let missing = features
             .into_iter()
             .filter(|&(_, supported)| !supported)
-            .map(|(feature, _)| feature.to_owned())
-            .chain(
-                required_limits
-                    .into_iter()
-                    .filter(|&(_, actual, required)| actual < required)
-                    .map(|(limit, actual, required)| format!("{limit} {required} (has {actual})")),
-            )
+            .map(|(feature, _)| VkMissingCapability::Feature(feature))
+            .chain(required_limits.into_iter().filter(|&(_, actual, required)| actual < required).map(
+                |(name, actual, required)| VkMissingCapability::Limit {
+                    name,
+                    required,
+                    actual,
+                },
+            ))
             .collect::<Box<[_]>>();
-        if !unsupported.is_empty() {
-            return reject(VkDeviceRejectionReason::Unsupported(unsupported));
+        if !missing.is_empty() {
+            return Err(reject(VkDeviceRejectionReason::Missing(missing)));
         }
 
         let limits = VkDeviceLimits {
@@ -180,12 +180,14 @@ impl VkPhysicalDevice {
                 .required_subgroup_size_stages
                 .contains(vk::ShaderStageFlags::COMPUTE)
                 .then_some(vk13properties.min_subgroup_size..=vk13properties.max_subgroup_size),
+            max_buffer_size: vk13properties.max_buffer_size,
+            max_memory_allocation_size: vk11properties.max_memory_allocation_size,
         };
         let matrices = matrix_extension && matrix_features.cooperative_matrix == vk::TRUE;
         let matrix_instance = khr::cooperative_matrix::Instance::new(entry, instance);
         let shapes = if matrices {
             unsafe { matrix_instance.get_physical_device_cooperative_matrix_properties(physical_device) }
-                .map_err(VkContextError::CapabilityQuery)?
+                .map_err(|error| reject(VkDeviceRejectionReason::Query(error)))?
         } else {
             Vec::new()
         };
@@ -222,7 +224,7 @@ impl VkPhysicalDevice {
         .into_iter()
         .filter_map(|(capability, supported)| supported.then_some(capability))
         .collect();
-        Ok(Ok(Self {
+        Ok(Self {
             handle: physical_device,
             name,
             device_type: properties.device_type,
@@ -230,7 +232,8 @@ impl VkPhysicalDevice {
             limits,
             capabilities,
             gpu_core_count: gpu_core_count(instance, physical_device, has_extension),
-        }))
+            memory_budget: has_extension(ext::memory_budget::NAME),
+        })
     }
 
     pub fn create_device(
@@ -256,6 +259,9 @@ impl VkPhysicalDevice {
         }
         if element_fold {
             device_extensions.push(VkCooperativeMatrix2Features::EXTENSION_NAME.as_ptr());
+        }
+        if self.memory_budget {
+            device_extensions.push(ext::memory_budget::NAME.as_ptr());
         }
 
         let vk10_features = vk::PhysicalDeviceFeatures::default().shader_int16(true);
@@ -337,6 +343,8 @@ pub struct VkDeviceLimits {
     pub max_shared_memory_size: u32,
     pub subgroup_size: u32,
     pub requirable_subgroup_sizes: Option<RangeInclusive<u32>>,
+    pub max_buffer_size: u64,
+    pub max_memory_allocation_size: u64,
 }
 
 impl VkDeviceLimits {
