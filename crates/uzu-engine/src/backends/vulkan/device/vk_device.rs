@@ -1,8 +1,8 @@
 use std::{mem::ManuallyDrop, ops::Deref};
 
-use ash::{ext, vk};
+use ash::ext;
 
-use crate::backends::vulkan::{VkContextError, VkInstance, VkPhysicalDevice};
+use crate::backends::vulkan::{API_VERSION, VkContextError, VkInstance, VkPhysicalDevice};
 
 // The logical device and what it is created from. Everything made from the device holds an `Arc` of this.
 pub struct VkDevice {
@@ -21,7 +21,7 @@ impl VkDevice {
         let debug_labels = instance.debug_labels().then(|| ext::debug_utils::Device::new(instance.handle(), &handle));
         let mut allocator_info = vk_mem::AllocatorCreateInfo::new(instance.handle(), &handle, physical_device.handle);
         allocator_info.flags = vk_mem::AllocatorCreateFlags::BUFFER_DEVICE_ADDRESS;
-        allocator_info.vulkan_api_version = vk::API_VERSION_1_3;
+        allocator_info.vulkan_api_version = API_VERSION;
         let memory_allocator = unsafe { vk_mem::Allocator::new(allocator_info) }
             .inspect_err(|_| unsafe { handle.destroy_device(None) })
             .map_err(VkContextError::MemoryAllocatorCreate)?;

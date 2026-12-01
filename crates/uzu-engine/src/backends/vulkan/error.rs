@@ -1,6 +1,9 @@
 use ash::vk;
 
-use crate::{backends::common::kernel::matmul::MatmulOutputError, data_type::DataType};
+use crate::{
+    backends::{common::kernel::matmul::MatmulOutputError, vulkan::API_VERSION},
+    data_type::DataType,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -84,7 +87,11 @@ pub struct VkDeviceRejection {
 
 #[derive(Debug, thiserror::Error)]
 pub enum VkDeviceRejectionReason {
-    #[error("supports Vulkan {major}.{minor}, and the backend needs 1.3")]
+    #[error(
+        "supports Vulkan {major}.{minor}, and the backend needs {}.{}",
+        vk::api_version_major(API_VERSION),
+        vk::api_version_minor(API_VERSION)
+    )]
     ApiVersion {
         major: u32,
         minor: u32,
