@@ -8,7 +8,10 @@ use crate::{
     },
     encodable_block::{
         batch_topology::BatchTopology,
-        mixer::{Mixer, MixerState, attention::Attention},
+        mixer::{
+            Mixer, MixerState,
+            attention::{Attention, indexer::IndexerCache},
+        },
     },
 };
 
@@ -117,6 +120,7 @@ impl<B: Backend> KVCache<B> {
 }
 
 pub struct AttentionState<B: Backend> {
+    pub indexer: Option<IndexerCache<B>>,
     cache: KVCacheState,
     pub kv: KVCache<B>,
     kv_cache_update: <B::Kernels as Kernels>::KVCacheUpdateKernel,
@@ -177,6 +181,11 @@ impl<B: Backend> AttentionState<B> {
         )?;
 
         Ok(Self {
+            indexer: if let Some(indexer) = &attention.indexer {
+                Some(IndexerCache::new(&indexer.config, max_prefix_elements, context)?)
+            } else {
+                None
+            },
             cache,
             kv,
             kv_cache_update,
@@ -213,6 +222,9 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
         accepted_indices: &[u32],
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), B::Error> {
+        if let Some(indexer) = &mut self.indexer {
+            indexer.encode_accept(self.cache.prefix_len(), accepted_indices, command_buffer);
+        }
         let rope_advance = batch_dim.position_advance(accepted_indices.len() as u32);
         let copies = self.cache.accept(accepted_indices, rope_advance);
         assert!(

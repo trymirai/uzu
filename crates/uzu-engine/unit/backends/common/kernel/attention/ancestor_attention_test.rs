@@ -112,6 +112,7 @@ impl<B: Backend> Runner<B> {
                 false,
                 false,
                 false,
+                false,
                 0,
                 false,
             )
@@ -121,17 +122,14 @@ impl<B: Backend> Runner<B> {
             command.encode_fill(kv.v_codes.as_mut(), 128);
             command.encode_fill(kv.k_scales.as_mut(), 0);
             command.encode_fill(kv.v_scales.as_mut(), 0);
-            let mut unused_q_codes = create_buffer::<B, i8>(&context, 1);
-            let mut unused_q_scales = create_buffer::<B, bf16>(&context, 1);
             prepare.encode(
                 &data,
-                &mut unused_q_codes,
-                &mut unused_q_scales,
+                None::<&mut B::GlobalGpuBuffer>,
+                None::<&mut B::GlobalGpuBuffer>,
                 Some(kv.k_codes.as_mut()),
                 Some(kv.k_scales.as_mut()),
                 Some(kv.v_codes.as_mut()),
                 Some(kv.v_scales.as_mut()),
-                None::<&B::GlobalGpuBuffer>,
                 None::<&B::GlobalGpuBuffer>,
                 None::<&B::GlobalGpuBuffer>,
                 None::<&B::GlobalGpuBuffer>,

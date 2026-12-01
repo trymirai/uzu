@@ -78,6 +78,7 @@ fn run<B: Backend, T: DataTypeRepr>(
             config.num_groups,
             kernel.kv_layout().backend_opaque_layout,
             true,
+            true,
             false,
             false,
             false,
@@ -88,13 +89,12 @@ fn run<B: Backend, T: DataTypeRepr>(
         .unwrap();
         prepare.encode(
             data.subrange(offset..),
-            &mut q,
-            &mut qs,
+            Some(&mut q),
+            Some(&mut qs),
             Some(kv.k_codes.as_mut()),
             Some(kv.k_scales.as_mut()),
             Some(kv.v_codes.as_mut()),
             Some(kv.v_scales.as_mut()),
-            None::<&B::GlobalGpuBuffer>,
             None::<&B::GlobalGpuBuffer>,
             None::<&B::GlobalGpuBuffer>,
             None::<&B::GlobalGpuBuffer>,

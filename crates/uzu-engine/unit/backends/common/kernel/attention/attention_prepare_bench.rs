@@ -52,6 +52,7 @@ fn bench_attention_prepare(c: &mut Criterion) {
         true,
         true,
         true,
+        true,
         false,
         false,
         0,
@@ -100,8 +101,8 @@ fn bench_attention_prepare(c: &mut Criterion) {
                 |command_buffer| {
                     kernel.encode(
                         &qkvg,
-                        &mut q_codes,
-                        &mut q_scales,
+                        Some(&mut q_codes),
+                        Some(&mut q_scales),
                         Some(&mut k_codes),
                         Some(&mut k_scales),
                         Some(&mut v_codes),
@@ -109,7 +110,6 @@ fn bench_attention_prepare(c: &mut Criterion) {
                         Some(&rope_inverse_frequencies),
                         Some(&query_norm_scales),
                         Some(&key_norm_scales),
-                        None::<&<Metal as Backend>::GlobalGpuBuffer>,
                         None::<&<Metal as Backend>::GlobalGpuBuffer>,
                         None::<&<Metal as Backend>::GlobalGpuBuffer>,
                         None::<&mut <Metal as Backend>::GlobalGpuBuffer>,

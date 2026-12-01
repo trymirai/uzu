@@ -13,7 +13,11 @@ use crate::{
             attention::KeyBlocks,
         },
     },
-    config::{normalization::UpcastMode, rope::AnyRoPEConfig, token_mixer::attention::AttentionConfig},
+    config::{
+        normalization::UpcastMode,
+        rope::AnyRoPEConfig,
+        token_mixer::{attention::AttentionConfig, sparse_attention::SparseAttentionIndexerConfig},
+    },
     data_type::DataType,
     encodable_block::{
         batch_topology::{BatchKind, BatchTopology},
@@ -27,13 +31,16 @@ use crate::{
     utils::maybe_mut::MaybeMut,
 };
 
+mod indexer;
 mod state;
 
+use indexer::Indexer;
 pub use state::{ATTENTION_SUFFIX_CAPACITY, AttentionState, KVCache, KVCacheState};
 
 pub mod rope;
 
 pub struct Attention<B: Backend> {
+    indexer: Option<Indexer<B>>,
     head_dim: u32,
     num_q_heads: u32,
     num_groups: u32,
@@ -48,6 +55,7 @@ pub struct Attention<B: Backend> {
     qkv_norm_scales: [Option<B::GlobalGpuBuffer>; 3],
     prepare: <B::Kernels as Kernels>::AttentionPrepareKernel,
     prepare_trie: <B::Kernels as Kernels>::AttentionPrepareKernel,
+    prepare_kv_only: <B::Kernels as Kernels>::AttentionPrepareKernel,
     sinks: Option<B::GlobalGpuBuffer>,
     kernel: <B::Kernels as Kernels>::AttentionKernel,
     out_projection: Box<dyn Linear<B>>,
@@ -55,6 +63,8 @@ pub struct Attention<B: Backend> {
 
 #[derive(Debug, Error)]
 pub enum AttentionNewError<B: Backend> {
+    #[error("Sparse attention indexer is not supported by this backend")]
+    IndexerNotSupported,
     #[error("Attention kernel error: {0}")]
     Kernel(#[source] <<B::Kernels as Kernels>::AttentionKernel as AttentionKernel>::Error),
     #[error("Backend error: {0}")]
@@ -81,12 +91,41 @@ impl<B: Backend> Attention<B> {
         data_type: DataType,
         rope_config: Option<&AnyRoPEConfig>,
         config: &AttentionConfig,
+        indexer_config: Option<&SparseAttentionIndexerConfig>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<(Self, Option<InputRhtParameters<B>>), AttentionNewError<B>> {
+        let rope = rope_config
+            .map(|rope_config| RoPE::new(rope_config, context))
+            .transpose()
+            .map_err(AttentionNewError::Backend)?;
+        let indexer = if let Some(indexer_config) = indexer_config {
+            assert_eq!(data_type, DataType::BF16, "sparse attention requires bf16");
+            assert!(
+                config.is_causal
+                    && !config.is_kv_sharing
+                    && !config.has_sinks
+                    && !config.has_qkvg_biases
+                    && config.sliding_window_size.is_none(),
+                "sparse attention requires causal, no KV sharing, sinks, biases or sliding window"
+            );
+            Some(
+                Indexer::new(
+                    indexer_config.clone(),
+                    rope.as_ref().expect("sparse attention requires RoPE"),
+                    &parameter_tree.subtree("indexer"),
+                    context,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let attention_tree = indexer.as_ref().map(|_| parameter_tree.subtree("attention"));
+        let parameter_tree = attention_tree.as_ref().unwrap_or(parameter_tree);
         let (projection, in_projection_input_hadamard_factors) = <dyn Linear<B>>::new_with_input_rht(
             hidden_dim,
-            config.qkvg_head_count() * config.head_dim,
+            config.qkvg_head_count() * config.head_dim + indexer.as_ref().map_or(0, Indexer::projection_dim),
             data_type,
             config.has_qkvg_biases,
             &parameter_tree.subtree("qkvg_projection"),
@@ -102,12 +141,8 @@ impl<B: Backend> Attention<B> {
             context,
         )
         .await?;
-        let rope = rope_config
-            .map(|rope_config| RoPE::new(rope_config, context))
-            .transpose()
-            .map_err(AttentionNewError::Backend)?;
         let attention =
-            Self::with_projections(data_type, rope, config, projection, out_projection, parameter_tree, context)
+            Self::from_parts(data_type, rope, config, projection, out_projection, indexer, parameter_tree, context)
                 .await?;
         Ok((attention, in_projection_input_hadamard_factors))
     }
@@ -118,6 +153,19 @@ impl<B: Backend> Attention<B> {
         config: &AttentionConfig,
         projection: Box<dyn Linear<B>>,
         out_projection: Box<dyn Linear<B>>,
+        parameter_tree: &ParameterTree<'_, B>,
+        context: &B::Context,
+    ) -> Result<Self, AttentionNewError<B>> {
+        Self::from_parts(data_type, rope, config, projection, out_projection, None, parameter_tree, context).await
+    }
+
+    async fn from_parts(
+        data_type: DataType,
+        rope: Option<RoPE<B>>,
+        config: &AttentionConfig,
+        projection: Box<dyn Linear<B>>,
+        out_projection: Box<dyn Linear<B>>,
+        indexer: Option<Indexer<B>>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, AttentionNewError<B>> {
@@ -165,7 +213,8 @@ impl<B: Backend> Attention<B> {
         let ring_capacity = sliding_window_size;
         let is_kv_cache_ring = ring_capacity.is_some();
 
-        let projection_dim = config.qkvg_head_count() * config.head_dim;
+        let projection_dim =
+            config.qkvg_head_count() * config.head_dim + indexer.as_ref().map_or(0, Indexer::projection_dim);
         let kernel = <B::Kernels as Kernels>::AttentionKernel::new(
             context,
             AttentionKernelConfig {
@@ -179,13 +228,13 @@ impl<B: Backend> Attention<B> {
                 sliding_window_size,
                 scale: config.scale,
                 data_type,
-                sparse_compression_ratio: None,
+                sparse_compression_ratio: indexer.as_ref().map(|indexer| indexer.config.compression_ratio),
             },
         )
         .map_err(AttentionNewError::Kernel)?;
 
         let rope_kind = rope.as_ref().map_or(RoPEKind::None, RoPE::kind);
-        let new_prepare = |has_trie: bool| {
+        let new_prepare = |has_queries: bool, has_trie: bool| {
             <B::Kernels as Kernels>::AttentionPrepareKernel::new(
                 context,
                 data_type,
@@ -194,7 +243,8 @@ impl<B: Backend> Attention<B> {
                 num_groups,
                 kernel.kv_layout().backend_opaque_layout,
                 !is_kv_sharing,
-                qkv_norm_scales[0].is_some(),
+                has_queries,
+                has_queries && qkv_norm_scales[0].is_some(),
                 qkv_norm_scales[1].is_some(),
                 qkv_norm_scales[2].is_some(),
                 false,
@@ -203,10 +253,12 @@ impl<B: Backend> Attention<B> {
             )
             .map_err(AttentionNewError::Backend)
         };
-        let prepare = new_prepare(false)?;
-        let prepare_trie = new_prepare(true)?;
+        let prepare = new_prepare(true, false)?;
+        let prepare_trie = new_prepare(true, true)?;
+        let prepare_kv_only = new_prepare(false, false)?;
 
         Ok(Self {
+            indexer,
             head_dim,
             num_q_heads,
             num_groups,
@@ -221,6 +273,7 @@ impl<B: Backend> Attention<B> {
             qkv_norm_scales,
             prepare,
             prepare_trie,
+            prepare_kv_only,
             sinks,
             kernel,
             out_projection,
@@ -231,7 +284,7 @@ impl<B: Backend> Attention<B> {
         &self,
         hidden: B::ScratchBuffer,
         batch_dim: &BatchTopology<B>,
-        state: Option<MaybeMut<AttentionState<B>>>,
+        mut state: Option<MaybeMut<AttentionState<B>>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, AttentionEncodeError<B>> {
         let qkvg = self.projection.encode(hidden, batch_dim.size(), command_buffer)?;
@@ -242,6 +295,26 @@ impl<B: Backend> Attention<B> {
         });
 
         let attention_output = {
+            let key_blocks = if let Some(indexer) = &self.indexer {
+                let Some(MaybeMut::Mut(state)) = state.as_mut() else {
+                    panic!("sparse attention requires mutable state");
+                };
+                let cache = state.cache();
+                let indexer_offset = ((self.num_q_heads + 2 * self.num_groups) * self.head_dim) as usize;
+                indexer
+                    .encode(
+                        state.indexer.as_mut().expect("missing indexer state"),
+                        qkvg.subrange(indexer_offset * self.data_type.size_in_bytes()..),
+                        self.projection_dim,
+                        self.rope.as_ref().unwrap(),
+                        batch_dim,
+                        cache.prefix_len(),
+                        command_buffer,
+                    )
+                    .map_err(AttentionEncodeError::Backend)?
+            } else {
+                None
+            };
             let mut scratch_kv;
             let (mut kv, cache) = match state {
                 Some(MaybeMut::Mut(state)) => {
@@ -259,18 +332,23 @@ impl<B: Backend> Attention<B> {
             };
 
             let trie = batch_dim.nodes();
-            let (queries, query_scales) = self
-                .prepare(
-                    &qkvg,
-                    &mut kv,
-                    cache,
-                    batch_dim.kind(),
-                    self.num_q_heads,
-                    batch_dim.size(),
-                    trie,
-                    command_buffer,
-                )
+            let query_count = self.num_q_heads as usize * batch_dim.size() as usize;
+            let mut queries = command_buffer
+                .allocate_scratch(query_count * self.head_dim as usize)
                 .map_err(AttentionEncodeError::Backend)?;
+            let mut query_scales = command_buffer
+                .allocate_scratch(query_count * DataType::BF16.size_in_bytes())
+                .map_err(AttentionEncodeError::Backend)?;
+            self.prepare(
+                &qkvg,
+                Some((&mut queries, &mut query_scales)),
+                &mut kv,
+                cache,
+                batch_dim.kind(),
+                batch_dim.size(),
+                trie,
+                command_buffer,
+            );
             let input = AttentionInput {
                 query_codes: &queries,
                 query_scales: &query_scales,
@@ -285,7 +363,10 @@ impl<B: Backend> Attention<B> {
                     AttentionArguments {
                         suffix_length: batch_dim.size(),
                         trie,
-                        key_blocks: None::<KeyBlocks<&B::ConstantBuffer>>,
+                        key_blocks: key_blocks.as_ref().map(|blocks| KeyBlocks {
+                            query_blocks: &blocks.query_blocks,
+                            blocks_per_query: blocks.blocks_per_query,
+                        }),
                         sinks: self.sinks.as_ref(),
                         cache,
                         gate,
@@ -308,7 +389,7 @@ impl<B: Backend> Attention<B> {
         let cache = state.cache();
         let batch_dim = BatchTopology::flat(batch_dim);
         let kv = &mut MaybeMut::Mut(&mut state.kv);
-        self.prepare(key_value, kv, cache, batch_dim.kind(), 0, batch_dim.size(), None, command_buffer)?;
+        self.prepare(key_value, None, kv, cache, batch_dim.kind(), batch_dim.size(), None, command_buffer);
         state.encode_accept(&batch_dim, &(0..batch_dim.size()).collect::<Box<[u32]>>(), command_buffer)?;
         Ok(())
     }
@@ -316,14 +397,14 @@ impl<B: Backend> Attention<B> {
     fn prepare(
         &self,
         qkvg: impl BufferRef<Backend = B>,
+        queries: Option<(&mut B::ScratchBuffer, &mut B::ScratchBuffer)>,
         kv: &mut MaybeMut<'_, KVCache<B>>,
         cache: KVCacheState,
         batch_kind: &BatchKind<B>,
-        num_q_heads: u32,
         suffix_length: u32,
         trie: Option<&B::GlobalGpuBuffer>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<(B::ScratchBuffer, B::ScratchBuffer), B::Error> {
+    ) {
         assert_eq!(kv.layout, self.kernel.kv_layout(), "shared KV layout mismatch");
         let rope = self.rope.as_ref();
         let (k_codes, k_scales, v_codes, v_scales) = match kv {
@@ -335,19 +416,17 @@ impl<B: Backend> Attention<B> {
             ),
             MaybeMut::Const(_) => (None, None, None, None),
         };
-        let input_row_stride = if num_q_heads == 0 {
-            2 * self.num_groups * self.head_dim
+        let (query_codes, query_scales) = queries.unzip();
+        let has_queries = query_codes.is_some();
+        let (prepare, num_q_heads, input_row_stride) = if has_queries {
+            let prepare = if trie.is_some() {
+                &self.prepare_trie
+            } else {
+                &self.prepare
+            };
+            (prepare, self.num_q_heads, self.projection_dim)
         } else {
-            self.projection_dim
-        };
-        let query_count = num_q_heads as usize * suffix_length as usize;
-        // K/V-only calls still need bound query buffers.
-        let mut query_codes = command_buffer.allocate_scratch((query_count * self.head_dim as usize).max(1))?;
-        let mut query_scales = command_buffer.allocate_scratch(query_count.max(1) * DataType::BF16.size_in_bytes())?;
-        let prepare = if trie.is_some() {
-            &self.prepare_trie
-        } else {
-            &self.prepare
+            (&self.prepare_kv_only, 0, 2 * self.num_groups * self.head_dim)
         };
 
         let rope_grid_params = rope.and_then(|rope| rope.grid_params(batch_kind));
@@ -357,17 +436,16 @@ impl<B: Backend> Attention<B> {
         });
         prepare.encode(
             qkvg,
-            &mut query_codes,
-            &mut query_scales,
+            query_codes,
+            query_scales,
             k_codes,
             k_scales,
             v_codes,
             v_scales,
             rope.map(|rope| &rope.inverse_frequencies),
-            self.qkv_norm_scales[0].as_ref(),
+            self.qkv_norm_scales[0].as_ref().filter(|_| has_queries),
             self.qkv_norm_scales[1].as_ref(),
             self.qkv_norm_scales[2].as_ref(),
-            None::<&B::GlobalGpuBuffer>,
             None::<&B::GlobalGpuBuffer>,
             None::<&mut B::GlobalGpuBuffer>,
             self.qkv_norm_params,
@@ -384,7 +462,6 @@ impl<B: Backend> Attention<B> {
             trie,
             command_buffer,
         );
-        Ok((query_codes, query_scales))
     }
 }
 
