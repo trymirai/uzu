@@ -1784,7 +1784,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     ];
 
     let engine = Engine::new(EngineConfig::default()).await?;
-    let model = engine.model("trymirai/Qwen3.5-9B-M".to_string()).await?.ok_or("Model not found")?;
+    let model = engine.model("trymirai/Qwen3.8-27B-S".to_string()).await?.ok_or("Model not found")?;
     let downloader = engine.download(&model).await?;
     while let Some(update) = downloader.next().await {
         print!("\r\u{001B}[2KDownload progress: {:.2}%", update.progress() * 100.0);
@@ -2264,6 +2264,8 @@ The response answers each question under its name (probabilities rounded here):
 ```
 
 Compared to the TypeSafe API, the server is text only: `state`, `instructions`, and criteria are strings, and there are no `assets` or `box` questions. `model` is optional and ignored, since the loaded model answers. Errors use the same OpenAI-style body as chat completions: an invalid question is rejected with status 400 and names it, for example `"param": "questions.satisfaction"`.
+
+
 
 ### Vision models
 
