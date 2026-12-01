@@ -113,6 +113,14 @@ cargo run --release -p cli -- --model trymirai/Qwen3.5-4B-M
 
 If the model is not downloaded yet, the CLI starts downloading it automatically.
 
+If the model accepts images, like `trymirai/Qwen3.5-9B-M`, you can ask about one or more images in a single chat turn. Put each local path or URL on its own `@image` line, then write your question on the next line. Use Shift+Enter or Ctrl+J to insert a line break and Enter to send.
+
+```text
+@image ~/Pictures/before.jpg
+@image ~/Pictures/after.jpg
+What changed between these photos?
+```
+
 On Linux and Windows, Vulkan needs:
 
 - the [Vulkan SDK](https://vulkan.lunarg.com/sdk/home) through `VULKAN_SDK`, or Slang 2026.17 or newer through `SLANG_DIR`, or `SLANG_INCLUDE_DIR` and `SLANG_LIB_DIR`
@@ -150,6 +158,8 @@ curl http://127.0.0.1:8000/v1/chat/completions \
         "stream": true
     }'
 ```
+
+To send images to a model that accepts them, use an array for the user message’s `content`. Include one `{"type":"image_url","image_url":{"url":"..."}}` part per image, using an HTTP(S) URL or a base64 data URL, followed by a `{"type":"text","text":"What changed between these photos?"}` part.
 
 ### Decision models
 
@@ -229,18 +239,6 @@ The response answers each question under its name (probabilities rounded here):
 Compared to the TypeSafe API, the server is text only: `state`, `instructions`, and criteria are strings, and there are no `assets` or `box` questions. `model` is optional and ignored, since the loaded model answers. Errors use the same OpenAI-style body as chat completions: an invalid question is rejected with status 400 and names it, for example `"param": "questions.satisfaction"`.
 
 {% endif %}
-
-### Vision models
-
-With a vision model such as `trymirai/Qwen3.5-9B-M-Vision`, you can ask about one or more images in a single chat turn. In the interactive CLI, put each local path or URL on its own `@image` line, then write your question on the next line. Use Shift+Enter or Ctrl+J to insert a line break and Enter to send.
-
-```text
-@image ~/Pictures/before.jpg
-@image ~/Pictures/after.jpg
-What changed between these photos?
-```
-
-For `POST /v1/chat/completions`, use an array for the user message’s `content`. Include one `{"type":"image_url","image_url":{"url":"..."}}` part per image, using an HTTP(S) URL or a base64 data URL, followed by a `{"type":"text","text":"What changed between these photos?"}` part.
 
 ## Troubleshooting
 
