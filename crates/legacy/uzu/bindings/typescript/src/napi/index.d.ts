@@ -1029,16 +1029,6 @@ export declare class ChatModelInfo {
   constructor(contextLength: number | null | undefined, capabilities: ChatModelCapabilities, defaultReasoningEffort?: ReasoningEffort | null)
 }
 
-export declare class Device {
-  osName?: string | null
-  cpuName?: string | null
-  memoryTotal?: number | null
-  homePath: string
-  constructor(osName: string | null | undefined, cpuName: string | null | undefined, memoryTotal: number | null | undefined, homePath: string)
-
-  static create(): Device
-}
-
 export declare class Downloader {
   get state(): Promise<DownloadState | null>
   resume(): Promise<void>
@@ -1090,6 +1080,8 @@ export declare class Engine {
   get modelFamilies(): Promise<Array<ModelFamily>>
   modelsByFamily(familyIdentifier: string): Promise<Array<Model>>
   model(identifier: string): Promise<Model | null>
+  /** Resolves an interactive reference as an identifier, repository ID, directory, or shorthand. */
+  resolveModel(identifier: string): Promise<Model | null>
   modelByIdentifier(identifier: ModelIdentifier): Promise<Model | null>
   modelByRepoId(repoId: string): Promise<Model | null>
   modelByPath(path: string): Promise<Model | null>
@@ -1111,6 +1103,10 @@ export declare class EngineCallback {
 }
 
 export declare class EngineConfig {
+  /** Directory for managed downloads and registry.json. None disables managed storage and automatic catalog discovery. */
+  basePath?: string | null
+  useMiraiRegistry: boolean
+  measureEnergy: boolean
   miraiApiKey?: string | null
   localPath?: string | null
   huggingfaceApiKey?: string | null
@@ -1123,9 +1119,13 @@ export declare class EngineConfig {
   allowOllamaUsage: boolean
   allowLmstudioUsage: boolean
   downloadManagerType: DownloadManagerType
-  constructor(miraiApiKey: string | null | undefined, localPath: string | null | undefined, huggingfaceApiKey: string | null | undefined, openaiApiKey: string | null | undefined, anthropicApiKey: string | null | undefined, geminiApiKey: string | null | undefined, xaiApiKey: string | null | undefined, basetenApiKey: string | null | undefined, openrouterApiKey: string | null | undefined, allowOllamaUsage: boolean, allowLmstudioUsage: boolean, downloadManagerType: DownloadManagerType)
+  constructor(basePath: string | null | undefined, useMiraiRegistry: boolean, measureEnergy: boolean, miraiApiKey: string | null | undefined, localPath: string | null | undefined, huggingfaceApiKey: string | null | undefined, openaiApiKey: string | null | undefined, anthropicApiKey: string | null | undefined, geminiApiKey: string | null | undefined, xaiApiKey: string | null | undefined, basetenApiKey: string | null | undefined, openrouterApiKey: string | null | undefined, allowOllamaUsage: boolean, allowLmstudioUsage: boolean, downloadManagerType: DownloadManagerType)
 
   static create(): EngineConfig
+  static from_env(): EngineConfig
+  withBasePath(basePath?: string | undefined | null): EngineConfig
+  withUseMiraiRegistry(useMiraiRegistry: boolean): EngineConfig
+  withMeasureEnergy(measureEnergy: boolean): EngineConfig
   withMiraiApiKey(miraiApiKey: string): EngineConfig
   withLocalPath(localPath: string): EngineConfig
   withHuggingfaceApiKey(huggingfaceApiKey: string): EngineConfig
@@ -1146,12 +1146,8 @@ export declare class Player {
   static create(): Promise<Player>
 }
 
-export type DeviceError =
-  | { type: 'UnsupportedDevice' }
-
 export type EngineError =
   | { type: 'TokioError'; message: string }
-  | { type: 'Device'; field0: DeviceError }
   | { type: 'Storage'; field0: StorageError }
   | { type: 'Registry'; field0: RegistryError }
   | { type: 'UnableToCreateBackend' }
@@ -1172,6 +1168,7 @@ export type RegistryError =
   | { type: 'UnableToAddRegistry'; identifier: string }
 
 export type StorageError =
+  | { type: 'Disabled' }
   | { type: 'UnableToCreateDirectory'; path: string }
   | { type: 'DownloadManager'; message: string }
   | { type: 'Locked' }

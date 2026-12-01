@@ -5,8 +5,6 @@ use hanashi::{
     Encoding as EncodingTrait,
     chat::{Encoding, EncodingConfig, hanashi::HanashiEncodingImpl},
 };
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-use keisoku::KeisokuError;
 use kiban::time::Instant;
 use shoji::{
     traits::{
@@ -32,7 +30,7 @@ use shoji::{
 use tokio_util::sync::CancellationToken;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-use crate::util::power::{EnergyRecorder, Error as EnergyError};
+use crate::util::power::EnergyRecorder;
 use crate::{
     chat::{
         ChatSessionError,
@@ -68,6 +66,7 @@ impl Session {
         instance: Arc<dyn ChatTokenBackendInstance>,
         _reference: String,
         model: &Model,
+        _measure_energy: bool,
     ) -> Result<Self, ChatSessionError> {
         let encoding_config: Option<EncodingConfig> = model
             .encoding
@@ -120,7 +119,7 @@ impl Session {
             input: StreamInput::default(),
             stop_token_ids,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            energy_recorder: EnergyRecorder::new(),
+            energy_recorder: EnergyRecorder::new(_measure_energy),
             prefix_valid: true,
             cached_image_ids: Vec::new(),
             image_extra_tokens: 0,
@@ -354,11 +353,7 @@ impl Session {
                     state.time_first_token = Some(now);
                     #[cfg(any(target_os = "macos", target_os = "ios"))]
                     {
-                        match state.energy_recorder.split() {
-                            Ok(energy) => state.input_energy = Some(energy),
-                            Err(EnergyError::Keisoku(KeisokuError::PowerReadingUnavailable)) => {},
-                            Err(error) => return Err(error.into()),
-                        }
+                        state.input_energy = state.energy_recorder.split()?;
                     }
                 }
                 state.total_tokens_output += 1;
@@ -574,11 +569,7 @@ impl StreamingState<'_> {
 
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         let completed_energy = if last_stat {
-            match self.energy_recorder.finish() {
-                Ok(energy) => Some(energy),
-                Err(EnergyError::Keisoku(KeisokuError::PowerReadingUnavailable)) => None,
-                Err(error) => return Err(error.into()),
-            }
+            self.energy_recorder.finish()?
         } else {
             None
         };

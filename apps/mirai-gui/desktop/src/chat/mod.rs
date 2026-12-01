@@ -21,7 +21,12 @@ use uzu::{
     types::basic::{CancelToken, ReasoningEffort},
 };
 
-use crate::{error::AppResult, models::ReasoningSupport};
+use crate::{
+    analytics::{AnalyticsState, Event},
+    error::AppResult,
+    logger::{self, with_engine_log},
+    models::ReasoningSupport,
+};
 
 const MIN_AUTO_EJECT_IDLE_MS: u64 = 60_000;
 const MAX_AUTO_EJECT_IDLE_MS: u64 = 24 * 60 * 60_000;
@@ -220,13 +225,13 @@ pub async fn run_stream(
 ) -> AppResult<()> {
     state.cancel_idle_timer();
     state.register_run(&payload.run_id);
-    let result = run_stream_inner(&app, &state, &payload, &on_event).await;
+    let result = with_engine_log(run_stream_inner(&app, &state, &payload, &on_event)).await;
     state.finish_run(&payload.run_id);
     if let Err(error) = result {
-        app.state::<crate::analytics::AnalyticsState>().report(|| crate::analytics::Event::InferenceFailed {
+        app.state::<AnalyticsState>().report(|| Event::InferenceFailed {
             error: "generation_failed",
         });
-        crate::logger::error(
+        logger::error(
             "chat:run:error",
             Some(serde_json::json!({ "runId": payload.run_id, "repoId": payload.repo_id, "error": error })),
         );
@@ -248,7 +253,7 @@ pub async fn title_gen(
 ) -> AppResult<String> {
     state.cancel_idle_timer();
     state.register_run(TITLE_GEN_RUN_ID);
-    let result = title_gen_inner(&app, &state, &payload).await;
+    let result = with_engine_log(title_gen_inner(&app, &state, &payload)).await;
     state.finish_run(TITLE_GEN_RUN_ID);
     if state.session.lock().await.is_some() {
         arm_idle_timer(&app, &state, &payload.repo_id);

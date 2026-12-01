@@ -10,5 +10,7 @@ mod types;
 
 pub use api::HUGGING_FACE_URL;
 pub use backend::Backend;
+pub use fetch_models::CatalogDevice;
+pub(crate) use fetch_models::memory_total;
 pub use hugging_face::HuggingFace;
 pub use registry::Registry;

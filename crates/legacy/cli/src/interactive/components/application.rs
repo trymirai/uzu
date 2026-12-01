@@ -160,7 +160,7 @@ pub fn Application(
                 state.write().flow = Some(Box::new(ModelRegistriesFlow));
                 return;
             };
-            match engine.model(identifier.clone()).await {
+            match engine.resolve_model(identifier.clone()).await {
                 Ok(Some(model)) => {
                     let model_exists = model.is_downloadable()
                         || !model.is_on_device()

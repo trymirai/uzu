@@ -29,11 +29,37 @@ fn rotate_if_needed(path: &Path) {
 
 static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+static ENGINE_LOG: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+
+pub(crate) fn start_engine_log() -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    if !file_logging_enabled() {
+        return None;
+    }
+    let (dispatch, guard) = uzu::logs::file(&uzu::storage::default_base_path()?).ok()?;
+    ENGINE_LOG.set(dispatch).ok()?;
+    Some(guard)
+}
+
+pub(crate) async fn with_engine_log<F: Future>(future: F) -> F::Output {
+    use tracing::instrument::WithSubscriber;
+    match ENGINE_LOG.get() {
+        Some(dispatch) => future.with_subscriber(dispatch.clone()).await,
+        None => future.await,
+    }
+}
+
+fn file_logging_enabled() -> bool {
+    std::env::var("MIRAI_FILE_LOG").as_deref() != Ok("0")
+}
+
 pub(crate) fn write_line(
     level: &str,
     message: &str,
     data: Option<serde_json::Value>,
 ) {
+    if !file_logging_enabled() {
+        return;
+    }
     let Ok(path) = log_file_path() else {
         return;
     };

@@ -1,7 +1,11 @@
 use std::path::PathBuf;
 
+pub fn default_base_path() -> Option<PathBuf> {
+    home_path().map(|path| path.join(".cache").join("mirai"))
+}
+
 #[allow(unreachable_code)]
-pub fn home_path() -> Option<PathBuf> {
+fn home_path() -> Option<PathBuf> {
     #[cfg(all(target_os = "ios", not(target_abi = "macabi")))]
     {
         use objc2::rc::autoreleasepool;

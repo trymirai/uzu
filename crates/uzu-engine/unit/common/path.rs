@@ -12,28 +12,29 @@ fn resolve_test_model_path() -> PathBuf {
     };
 
     const TEST_MODEL_REPO_ID: &str = "meta-llama/Llama-3.2-1B-Instruct";
-    let repo_id = std::env::var("TEST_MODEL").unwrap_or_else(|_| TEST_MODEL_REPO_ID.to_string());
+    let reference = std::env::var("TEST_MODEL").unwrap_or_else(|_| TEST_MODEL_REPO_ID.to_string());
     let runtime = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
     runtime.block_on(async {
         let config = EngineConfig::default().with_allow_ollama_usage(false).with_allow_lmstudio_usage(false);
         let engine = Engine::new(config).await.expect("failed to create engine");
         let model = engine
-            .model(repo_id.clone())
+            .resolve_model(reference.clone())
             .await
-            .unwrap_or_else(|error| panic!("failed to look up {repo_id} in the registry: {error}"))
-            .unwrap_or_else(|| panic!("model {repo_id} not found in the registry"));
+            .unwrap_or_else(|error| panic!("failed to resolve {reference}: {error}"))
+            .unwrap_or_else(|| panic!("model {reference} not found"));
 
-        let stream = engine.download(&model).await.expect("failed to start model download");
-        while stream.next().await.is_some() {}
+        if model.is_downloadable() {
+            let stream = engine.download(&model).await.expect("failed to start model download");
+            while stream.next().await.is_some() {}
+            let state = engine.download_state(&model).await.expect("model has no download state");
+            assert!(
+                matches!(state.phase, DownloadPhase::Downloaded {}),
+                "model {reference} download did not complete: {:?}",
+                state.phase,
+            );
+        }
 
-        let state = engine.download_state(&model).await.expect("model has no download state");
-        assert!(
-            matches!(state.phase, DownloadPhase::Downloaded {}),
-            "model {repo_id} download did not complete: {:?}",
-            state.phase,
-        );
-
-        let path = engine.model_path(&model).await.expect("model path unavailable after download");
+        let path = engine.model_path(&model).await.unwrap_or_else(|| panic!("model path unavailable for {reference}"));
         PathBuf::from(path)
     })
 }

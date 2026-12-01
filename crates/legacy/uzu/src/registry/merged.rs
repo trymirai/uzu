@@ -10,12 +10,14 @@ use crate::registry::RegistryError;
 #[derive(Clone)]
 pub struct MergedRegistry {
     registries: Vec<Arc<dyn Registry<Error = RegistryError>>>,
+    managed: Option<Arc<dyn Registry<Error = RegistryError>>>,
 }
 
 impl MergedRegistry {
     pub fn new(registries: Vec<Box<dyn Registry<Error = RegistryError>>>) -> Self {
         Self {
             registries: registries.into_iter().map(Arc::from).collect(),
+            managed: None,
         }
     }
 
@@ -32,25 +34,43 @@ impl MergedRegistry {
         Ok(())
     }
 
+    pub(crate) fn add_managed(
+        &mut self,
+        registry: Arc<dyn Registry<Error = RegistryError>>,
+    ) -> Result<(), RegistryError> {
+        self.add(registry.clone())?;
+        self.managed = Some(registry);
+        Ok(())
+    }
+
     pub fn remove(
         &mut self,
         identifier: &str,
     ) -> Result<(), RegistryError> {
+        if self.managed.as_ref().is_some_and(|registry| registry.identifier() == identifier) {
+            self.managed = None;
+        }
         self.registries.retain(|registry| registry.identifier() != identifier);
         Ok(())
+    }
+
+    pub(crate) fn managed_listing(&self) -> Option<(Vec<Model>, bool)> {
+        self.managed.as_ref()?.cached_listing()
     }
 
     pub async fn model(
         &self,
         identifier: &str,
     ) -> Result<Option<Model>, RegistryError> {
-        unique_model(
-            identifier,
-            self.models().await?.into_iter().filter(|model| {
-                model.identifier == identifier || model.repo_ids().iter().any(|repo_id| repo_id == identifier)
-            }),
-        )
+        unique_model(identifier, self.models().await?.into_iter().filter(|model| matches_model_id(model, identifier)))
     }
+}
+
+pub(crate) fn matches_model_id(
+    model: &Model,
+    identifier: &str,
+) -> bool {
+    model.identifier == identifier || model.repo_ids().iter().any(|repo_id| repo_id == identifier)
 }
 
 pub(crate) fn unique_model(

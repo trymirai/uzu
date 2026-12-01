@@ -46,22 +46,19 @@ use shoji::{
 use tokio::sync::{broadcast, oneshot, watch};
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 
+#[cfg(not(target_family = "wasm"))]
+use crate::registry::openai::{Config as OpenAIConfig, Registry as OpenAIRegistry};
 use crate::{
-    device::Device,
     engine::bridge::UzuLlmBackend,
     helpers::SharedAccess,
     registry::{
         CachedRegistry, MergedRegistry, RegistryError,
         local::{Config as LocalRegistryConfig, Registry as LocalRegistry},
+        matches_model_id,
         mirai::{Backend as MiraiBackend, HUGGING_FACE_URL, Registry as MiraiRegistry},
         unique_model,
     },
     storage::{BearerToken, Config as StorageConfig, DownloadPhase, DownloadState, Storage},
-};
-#[cfg(not(target_family = "wasm"))]
-use crate::{
-    logs,
-    registry::openai::{Config as OpenAIConfig, Registry as OpenAIRegistry},
 };
 
 #[bindings::export(Class)]
@@ -69,6 +66,7 @@ use crate::{
 pub struct Engine {
     registry: SharedAccess<MergedRegistry>,
     storage: Arc<Storage>,
+    measure_energy: bool,
     backends: SharedAccess<HashMap<String, Arc<dyn Backend>>>,
     callback: SharedAccess<Option<Arc<EngineCallback>>>,
     catalog_events: broadcast::Sender<()>,
@@ -83,25 +81,22 @@ impl Engine {
             message: error.to_string(),
         })?;
 
-        let device = Device::new()?;
+        let discover_catalogs = config.base_path.is_some();
+        let mirai_cache = config.base_path.filter(|_| config.use_mirai_registry).map(std::path::PathBuf::from);
 
         let registry = SharedAccess::new(MergedRegistry::new(vec![]));
         let huggingface_api_key = config.huggingface_api_key.map(BearerToken::from);
         let storage_config = StorageConfig::new(
-            device.clone(),
-            None,
-            "mirai".to_string(),
+            mirai_cache.clone(),
             config.download_manager_type,
             HUGGING_FACE_URL.to_string(),
             huggingface_api_key.clone(),
         );
-        let storage_cache_path = Storage::cache_path(&storage_config);
-        #[cfg(not(target_family = "wasm"))]
-        logs::start(storage_cache_path.clone(), &format!("{}.log", storage_config.name), false);
         let storage = Arc::new(Storage::new(runtime_handle, storage_config).await?);
 
         let engine = Self {
             storage,
+            measure_energy: config.measure_energy,
             registry,
             backends: SharedAccess::new(HashMap::new()),
             callback: SharedAccess::new(None),
@@ -110,7 +105,9 @@ impl Engine {
             catalog_publish: Arc::new(tokio::sync::Mutex::new(())),
             published_catalog: Arc::new(tokio::sync::Mutex::new((Vec::new(), true))),
         };
-        engine.spawn_storage_listener();
+        if mirai_cache.is_some() {
+            engine.spawn_storage_listener();
+        }
         let mut initializations = FuturesUnordered::new();
 
         {
@@ -118,24 +115,27 @@ impl Engine {
             let uzu_backend_identifier = uzu_backend.identifier();
             let uzu_backend_version = uzu_backend.version();
 
-            let mirai_registry = Box::new(
-                MiraiRegistry::builder()
-                    .maybe_api_key(config.mirai_api_key)
-                    .maybe_huggingface_api_key(huggingface_api_key)
-                    .device(device.clone())
-                    .backends(vec![MiraiBackend {
-                        identifier: uzu_backend_identifier.clone(),
-                        version: uzu_backend_version.clone(),
-                    }])
-                    .cache_path(storage_cache_path)
-                    .build()
-                    .await?,
-            );
-
             engine.add_backend(Arc::new(uzu_backend) as Arc<dyn Backend>).await;
-            initializations.push(engine.start_registry(mirai_registry).await?);
+            if let Some(cache_path) = mirai_cache {
+                let mirai_registry = Box::new(
+                    MiraiRegistry::builder()
+                        .maybe_api_key(config.mirai_api_key)
+                        .maybe_huggingface_api_key(huggingface_api_key)
+                        .backends(vec![MiraiBackend {
+                            identifier: uzu_backend_identifier.clone(),
+                            version: uzu_backend_version.clone(),
+                        }])
+                        .cache_path(cache_path)
+                        .build()
+                        .await?,
+                );
 
-            if let Some(local_path) = config.local_path {
+                let managed: Arc<dyn Registry<Error = RegistryError>> = Arc::new(CachedRegistry::new(mirai_registry));
+                engine.registry.lock().await.add_managed(managed.clone())?;
+                initializations.push(engine.start_registry_refresh(managed).await?);
+            }
+
+            if let Some(local_path) = config.local_path.filter(|_| discover_catalogs) {
                 let local_registry = LocalRegistry::new(LocalRegistryConfig::new(
                     uzu_backend_identifier.clone(),
                     uzu_backend_version.clone(),
@@ -174,9 +174,11 @@ impl Engine {
                 openai_configs.push(OpenAIConfig::openrouter(openrouter_api_key));
             }
             for config in openai_configs {
-                let registry = OpenAIRegistry::new(config.clone())?;
+                if discover_catalogs {
+                    let registry = OpenAIRegistry::new(config.clone())?;
+                    initializations.push(engine.start_registry(Box::new(registry)).await?);
+                }
                 let backend = OpenAIBackend::new(config.into()).map_err(|_| EngineError::UnableToCreateBackend {})?;
-                initializations.push(engine.start_registry(Box::new(registry)).await?);
                 engine.add_backend(Arc::new(backend) as Arc<dyn Backend>).await;
             }
         }
@@ -484,8 +486,17 @@ impl Engine {
         &self,
         identifier: String,
     ) -> Result<Option<Model>, EngineError> {
+        self.find_catalog_model(&identifier, |model| matches_model_id(model, &identifier)).await
+    }
+
+    /// Resolves an interactive reference as an identifier, repository ID, directory, or shorthand.
+    #[bindings::export(Method)]
+    pub async fn resolve_model(
+        &self,
+        identifier: String,
+    ) -> Result<Option<Model>, EngineError> {
         let is_directory = kiban::fs::asyn::is_dir(&identifier).await;
-        let matches = |model: &Model| model.identifier == identifier || model.repo_ids().contains(&identifier);
+        let matches = |model: &Model| matches_model_id(model, &identifier);
         let registered = if is_directory {
             unique_model(&identifier, self.models().await?.into_iter().filter(matches))?
         } else {
@@ -505,14 +516,7 @@ impl Engine {
         }
 
         let models = self.models().await?;
-        #[cfg(not(target_family = "wasm"))]
-        let memory_total = {
-            let mut system = sysinfo::System::new();
-            system.refresh_memory();
-            Some(system.total_memory())
-        };
-        #[cfg(target_family = "wasm")]
-        let memory_total = Device::new()?.memory_total.map(|memory| memory as u64);
+        let memory_total = crate::registry::mirai::memory_total();
         Ok(shorthand::resolve_model_shorthand(&models, &identifier, memory_total)?.cloned())
     }
 
@@ -639,7 +643,7 @@ impl Engine {
         config: ChatConfig,
     ) -> Result<ChatInstance, EngineError> {
         let backend = self.model_backend(&model).await?;
-        let path = self.model_path(&model).await;
+        let path = self.session_model_path(&model).await?;
         Ok(ChatInstance::new(backend, config, model, path).await?)
     }
 
@@ -648,7 +652,7 @@ impl Engine {
         &self,
         instance: &ChatInstance,
     ) -> Result<ChatSession, EngineError> {
-        let session = ChatSession::with_instance(instance).await?;
+        let session = ChatSession::with_instance_and_energy(instance, self.measure_energy).await?;
         Ok(session)
     }
 
@@ -659,7 +663,7 @@ impl Engine {
         model: Model,
     ) -> Result<ClassificationSession, EngineError> {
         let backend = self.model_backend(&model).await?;
-        let path = self.model_path(&model).await;
+        let path = self.session_model_path(&model).await?;
         Ok(ClassificationSession::new(backend, model, path).await?)
     }
 
@@ -669,8 +673,8 @@ impl Engine {
         model: Model,
     ) -> Result<DecisionSession, EngineError> {
         let backend = self.model_backend(&model).await?;
-        let path = self.model_path(&model).await;
-        Ok(DecisionSession::new(backend, model, path).await?)
+        let path = self.session_model_path(&model).await?;
+        Ok(DecisionSession::with_energy(backend, model, path, self.measure_energy).await?)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -680,12 +684,25 @@ impl Engine {
         model: Model,
     ) -> Result<TextToSpeechSession, EngineError> {
         let backend = self.model_backend(&model).await?;
-        let path = self.model_path(&model).await;
+        let path = self.session_model_path(&model).await?;
         Ok(TextToSpeechSession::new(backend, model, path).await?)
     }
 }
 
 impl Engine {
+    async fn session_model_path(
+        &self,
+        model: &Model,
+    ) -> Result<Option<String>, EngineError> {
+        let path = self.model_path(model).await;
+        if path.is_none() && model.is_on_device() {
+            return Err(EngineError::ModelConfig {
+                message: format!("No local checkpoint available for {}", model.identifier),
+            });
+        }
+        Ok(path)
+    }
+
     async fn model_backend(
         &self,
         model: &Model,
@@ -759,7 +776,8 @@ impl Engine {
         let complete = complete && self.catalog_refreshes.load(Ordering::SeqCst) == usize::from(finished_refresh);
         // Register storage entries before exposing their descriptors. Individual
         // download verification continues asynchronously after registration.
-        let result = self.storage.refresh(&models, complete).await;
+        let (managed, managed_complete) = registry.managed_listing().unwrap_or_else(|| (Vec::new(), true));
+        let result = self.storage.refresh(&managed, managed_complete).await;
         let mut published = self.published_catalog.lock().await;
         if result.is_ok() {
             *published = (models, complete);

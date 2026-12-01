@@ -10,6 +10,8 @@ use shoji::{
         session::chat::ChatConfig,
     },
 };
+#[cfg(not(target_family = "wasm"))]
+use tracing::instrument::WithSubscriber;
 
 use crate::chat::{ChatSessionError, message, token};
 
@@ -57,7 +59,7 @@ impl ChatInstance {
             }
         };
         #[cfg(not(target_family = "wasm"))]
-        let kind = tokio::spawn(kind_future).await.map_err(ChatSessionError::backend)??;
+        let kind = tokio::spawn(kind_future.with_current_subscriber()).await.map_err(ChatSessionError::backend)??;
         #[cfg(target_family = "wasm")]
         let kind = kind_future.await?;
 

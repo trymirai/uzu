@@ -17,6 +17,7 @@ use uzu::{
 use crate::{
     engine::engine,
     error::{AppError, AppResult},
+    logger::{self, with_engine_log},
 };
 
 #[derive(Serialize, Clone, Debug, PartialEq, Default)]
@@ -105,7 +106,7 @@ fn parse_encoding_support(
     let config = match serde_json::from_str::<EncodingConfig>(encoding_json) {
         Ok(config) => config,
         Err(error) => {
-            crate::logger::warn(
+            logger::warn(
                 "models:encoding:parse-error",
                 Some(serde_json::json!({ "identifier": model.identifier, "error": error.to_string() })),
             );
@@ -115,7 +116,7 @@ fn parse_encoding_support(
     let capabilities = match config.capabilities() {
         Ok(capabilities) => capabilities,
         Err(error) => {
-            crate::logger::warn(
+            logger::warn(
                 "models:encoding:capabilities-error",
                 Some(serde_json::json!({ "identifier": model.identifier, "error": error.to_string() })),
             );
@@ -413,7 +414,7 @@ pub async fn chat_models_get(
 
 #[tauri::command]
 pub async fn chat_models_refresh() -> AppResult<()> {
-    engine().await?.refresh_catalog().await?;
+    with_engine_log(engine().await?.refresh_catalog()).await?;
     Ok(())
 }
 

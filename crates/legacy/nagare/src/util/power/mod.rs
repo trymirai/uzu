@@ -1,31 +1,46 @@
 mod error;
 
 pub use error::Error;
-use keisoku::{PowerMeter, PowerReading};
+use keisoku::{KeisokuError, PowerMeter, PowerReading};
 use shoji::types::session::chat::ReplyEnergy;
 
 pub struct EnergyRecorder {
-    meter: PowerMeter,
+    meter: Option<PowerMeter>,
 }
 
 impl EnergyRecorder {
-    pub fn new() -> Self {
+    pub fn new(enabled: bool) -> Self {
         Self {
-            meter: PowerMeter::new(),
+            meter: enabled.then(PowerMeter::new),
         }
     }
 
     pub fn begin(&mut self) -> Result<(), Error> {
-        self.meter.start()?;
+        if let Some(meter) = &mut self.meter {
+            meter.start()?;
+        }
         Ok(())
     }
 
-    pub fn split(&mut self) -> Result<ReplyEnergy, Error> {
-        Ok(energy(self.meter.split()?))
+    pub fn split(&mut self) -> Result<Option<ReplyEnergy>, Error> {
+        self.read(PowerMeter::split)
     }
 
-    pub fn finish(&mut self) -> Result<ReplyEnergy, Error> {
-        Ok(energy(self.meter.stop()?))
+    pub fn finish(&mut self) -> Result<Option<ReplyEnergy>, Error> {
+        self.read(PowerMeter::stop)
+    }
+    fn read(
+        &mut self,
+        sample: impl FnOnce(&mut PowerMeter) -> Result<PowerReading, KeisokuError>,
+    ) -> Result<Option<ReplyEnergy>, Error> {
+        let Some(meter) = &mut self.meter else {
+            return Ok(None);
+        };
+        match sample(meter) {
+            Ok(reading) => Ok(Some(energy(reading))),
+            Err(KeisokuError::PowerReadingUnavailable) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
@@ -47,5 +62,18 @@ fn energy(reading: PowerReading) -> ReplyEnergy {
             ane: ane.value() as f64,
             dram: ram.value() as f64,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_meter_returns_no_energy() {
+        let mut recorder = EnergyRecorder::new(false);
+        recorder.begin().unwrap();
+        assert!(recorder.split().unwrap().is_none());
+        assert!(recorder.finish().unwrap().is_none());
     }
 }

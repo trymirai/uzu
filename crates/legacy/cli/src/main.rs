@@ -66,6 +66,18 @@ enum Commands {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    if !matches!(cli.command, Some(Commands::Server { .. }))
+        && std::env::var("MIRAI_FILE_LOG").as_deref() != Ok("0")
+        && let Some(path) = uzu::storage::default_base_path()
+        && let Ok((dispatch, _guard)) = uzu::logs::file(&path)
+    {
+        use tracing::instrument::WithSubscriber;
+        return run(cli).with_subscriber(dispatch).await;
+    }
+    run(cli).await
+}
+
+async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Some(Commands::ListCheckpoints {
             model_id,

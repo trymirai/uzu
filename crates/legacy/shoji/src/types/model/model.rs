@@ -195,6 +195,6 @@ impl Model {
 
     #[bindings::export(Method(Getter))]
     pub fn is_vision_capable(&self) -> bool {
-        self.specializations.contains(&ModelSpecialization::Vision {})
+        false
     }
 }

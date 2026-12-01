@@ -7,8 +7,6 @@ pub enum EngineError {
         message: String,
     },
     #[error(transparent)]
-    Device(#[from] crate::device::DeviceError),
-    #[error(transparent)]
     Storage(#[from] crate::storage::StorageError),
     #[error(transparent)]
     Registry(#[from] crate::registry::RegistryError),

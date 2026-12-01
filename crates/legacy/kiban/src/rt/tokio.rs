@@ -1,6 +1,7 @@
 use std::error::Error;
 
 use tokio::{runtime::Handle, task::JoinHandle};
+use tracing::instrument::WithSubscriber;
 
 use crate::rt::TaskJoinHandle;
 
@@ -26,7 +27,7 @@ impl TokioRuntimeHandle {
         &self,
         future: F,
     ) -> Box<dyn TaskJoinHandle<F::Output>> {
-        Box::new(self.handle.spawn(future))
+        Box::new(self.handle.spawn(future.with_current_subscriber()))
     }
 }
 
@@ -47,5 +48,5 @@ impl<T: Send + 'static> TaskJoinHandle<T> for JoinHandle<T> {
 }
 
 pub fn spawn<F: Future<Output: Send + 'static> + Send + 'static>(future: F) -> Box<dyn TaskJoinHandle<F::Output>> {
-    Box::new(tokio::spawn(future))
+    Box::new(tokio::spawn(future.with_current_subscriber()))
 }

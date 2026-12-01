@@ -27,9 +27,9 @@ pub async fn run_non_interactive(
     seed: Option<i64>,
 ) -> Result<()> {
     let preferences = ApplicationState::load_preferences().unwrap_or_default();
-    let config = EngineConfig::default();
+    let config = EngineConfig::from_env();
     let engine = Engine::new(config).await?;
-    let model = engine.model(model.clone()).await?.with_context(|| format!("Model not found: {model}"))?;
+    let model = engine.resolve_model(model.clone()).await?.with_context(|| format!("Model not found: {model}"))?;
     if !model.is_chat_capable() {
         bail!("--message requires a chat model");
     }

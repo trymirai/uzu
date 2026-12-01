@@ -39,10 +39,10 @@ pub async fn run_server(
     };
     log::init(tracing::Level::INFO, file_logger.clone(), tracing::Level::DEBUG)?;
 
-    let engine_config = EngineConfig::default();
+    let engine_config = EngineConfig::from_env();
     let engine = Engine::new(engine_config).await.context("Failed to create engine")?;
 
-    let resolved = engine.model(model.clone()).await?.with_context(|| format!("Model not found: {model}"))?;
+    let resolved = engine.resolve_model(model.clone()).await?.with_context(|| format!("Model not found: {model}"))?;
 
     let spinner = ProgressBar::new_spinner();
     spinner.enable_steady_tick(Duration::from_millis(100));

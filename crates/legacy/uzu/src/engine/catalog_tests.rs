@@ -89,9 +89,7 @@ fn model_with_repo(
 async fn engine() -> (Engine, TempDir) {
     let directory = tempfile::tempdir().unwrap();
     let config = StorageConfig::new(
-        Device::new().unwrap(),
         Some(directory.path().to_path_buf()),
-        "catalog-test".to_string(),
         DownloadManagerType::Universal,
         "https://example.invalid".to_string(),
         None,
@@ -101,6 +99,7 @@ async fn engine() -> (Engine, TempDir) {
         Engine {
             registry: SharedAccess::new(MergedRegistry::new(vec![])),
             storage,
+            measure_energy: true,
             backends: SharedAccess::new(HashMap::new()),
             callback: SharedAccess::new(None),
             catalog_events: broadcast::channel(64).0,
@@ -326,7 +325,7 @@ async fn exact_lookups_wait_for_discovery_and_finish_after_empty_or_failed_refre
 #[tokio::test]
 async fn exact_lookups_return_cached_hits_without_confusing_identifiers_and_repo_ids() {
     let (engine, _directory) = engine().await;
-    let models = vec![model_with_repo("first", "second"), model_with_repo("second", "third")];
+    let models = vec![model_with_repo("first", "second"), model_with_repo("second", "org/third")];
     let (cached, result, started) = registry("cached", Some(models.clone()));
     let ready = engine.start_registry(cached).await.unwrap();
     started.notified().await;
@@ -342,15 +341,23 @@ async fn exact_lookups_return_cached_hits_without_confusing_identifiers_and_repo
         tokio::time::timeout(Duration::from_secs(1), engine.model_by_repo_id("second".into())).await.unwrap().unwrap(),
         Some(models[0].clone()),
     );
-    result.send(Ok(models)).unwrap();
+    result.send(Ok(models.clone())).unwrap();
     ready.await.unwrap().unwrap();
+    assert_eq!(engine.model("org/third".into()).await.unwrap(), Some(models[1].clone()));
+    assert_eq!(engine.model("first".into()).await.unwrap(), Some(models[0].clone()));
+    assert!(matches!(
+        engine.model("second".into()).await,
+        Err(EngineError::Registry(RegistryError::UnableToGetModels { message })) if message.contains("Ambiguous")
+    ));
 }
 
 #[tokio::test]
 async fn discovered_downloadable_models_have_storage_entries_when_returned() {
     let (engine, _directory) = engine().await;
-    let (pending, sender, started) = registry("pending", Some(vec![model("existing")]));
-    let ready = engine.start_registry(pending).await.unwrap();
+    let (pending, sender, started) = registry("mirai", Some(vec![model("existing")]));
+    let managed: Arc<dyn Registry<Error = RegistryError>> = Arc::new(CachedRegistry::new(pending));
+    engine.registry.lock().await.add_managed(managed.clone()).unwrap();
+    let ready = engine.start_registry_refresh(managed).await.unwrap();
     started.notified().await;
     ready.await.unwrap().unwrap();
     // A previous publication can hold this lock while the registry finishes.
@@ -393,6 +400,27 @@ async fn discovered_downloadable_models_have_storage_entries_when_returned() {
     assert_eq!(found, expected);
     assert!(engine.download_state(&found).await.is_some(), "lookup returned a model before its storage entry existed");
     assert!(!engine.catalog_is_refreshing());
+}
+
+#[tokio::test]
+async fn a_caller_registry_named_mirai_does_not_create_storage_tasks() {
+    let (engine, _directory) = engine().await;
+    let external = Model {
+        accessibility: ModelAccessibility::OnDevice {
+            source: shoji::types::model::ModelSource::Registry {
+                toolchain_version: "1".into(),
+                repository: None,
+                source_repository: None,
+                files: vec![],
+            },
+        },
+        ..model("caller-owned")
+    };
+    let (registry, sender, _) = registry("mirai", None);
+    sender.send(Ok(vec![external.clone()])).unwrap();
+    engine.add_registry(registry).await.unwrap();
+    assert_eq!(engine.model(external.identifier.clone()).await.unwrap(), Some(external));
+    assert!(engine.download_states().await.is_empty());
 }
 
 #[tokio::test]
@@ -466,4 +494,36 @@ async fn incompatible_downloaded_models_are_rejected_by_every_session_loader() {
             assert_eq!(engine.text_to_speech(incompatible).await.err(), Some(expected));
         }
     }
+}
+
+#[tokio::test]
+async fn no_base_path_disables_catalog_discovery_and_managed_storage() {
+    let missing = tempfile::tempdir().unwrap().path().join("missing");
+    let config = EngineConfig::default()
+        .with_base_path(None)
+        .with_local_path(missing.to_string_lossy().into_owned())
+        .with_allow_ollama_usage(true);
+    let engine = Engine::new(config).await.unwrap();
+    assert!(engine.models().await.unwrap().is_empty());
+    assert!(engine.refresh_models().await.unwrap().is_empty());
+    assert!(engine.download_states().await.is_empty());
+    assert!(matches!(engine.storage.download(&"missing".into()).await, Err(crate::storage::StorageError::Disabled {})));
+
+    let checkpoint = tempfile::tempdir().unwrap();
+    let path = checkpoint.path().to_str().unwrap().to_string();
+    assert!(engine.model(path.clone()).await.unwrap().is_none());
+    // Explicit lookup attempts to read the caller's checkpoint, which has no config.json.
+    assert!(engine.model_by_path(path).await.is_err());
+    assert_eq!(std::fs::read_dir(checkpoint.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn disabling_mirai_leaves_the_configured_cache_untouched() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let config =
+        EngineConfig::default().with_base_path(Some(cache.to_str().unwrap().into())).with_use_mirai_registry(false);
+    let engine = Engine::new(config).await.unwrap();
+    assert!(engine.refresh_models().await.unwrap().is_empty());
+    assert!(!cache.exists());
 }
