@@ -50,7 +50,7 @@ async fn test_engine_chat() {
         println!("-------------------------");
     }
 
-    let model = engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4".to_string()).await.unwrap().unwrap();
+    let model = engine.model("trymirai/Qwen3.5-0.8B-M".to_string()).await.unwrap().unwrap();
     while let Some(update) = engine.download(&model).await.unwrap().next().await {
         println!("Downloading: {}", update.progress());
     }
@@ -133,7 +133,7 @@ async fn follow_up_reply(
 #[tokio::test]
 async fn test_engine_chat_reply_seed() {
     let engine = Engine::new(EngineConfig::default()).await.unwrap();
-    let model = engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4".to_string()).await.unwrap().unwrap();
+    let model = engine.model("trymirai/Qwen3.5-0.8B-M".to_string()).await.unwrap().unwrap();
     let download = engine.download(&model).await.unwrap();
     while download.next().await.is_some() {}
 

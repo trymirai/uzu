@@ -46,7 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine_config = EngineConfig::default();
     let engine = Engine::new(engine_config).await?;
 
-    let model = engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4".to_string()).await?.ok_or("Model not found")?;
+    let model = engine.model("trymirai/Qwen3.5-0.8B-M".to_string()).await?.ok_or("Model not found")?;
     let downloader = engine.download(&model).await?;
     while let Some(update) = downloader.next().await {
         print!("\r\u{001B}[2KDownload progress: {:.2}%", update.progress() * 100.0);
@@ -97,7 +97,7 @@ async def main() -> None:
     engine_config = EngineConfig.create()
     engine = await Engine.create(engine_config)
 
-    model = await engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4")
+    model = await engine.model("trymirai/Qwen3.5-0.8B-M")
     if model is None:
         return
 
@@ -151,7 +151,7 @@ public func runQuickStart() async throws {
     let engineConfig = EngineConfig.create()
     let engine = try await Engine.create(config: engineConfig)
     
-    guard let model = try await engine.model(identifier: "alibaba:qwen3.5:0.8b:mirai:mirai-m:4") else {
+    guard let model = try await engine.model(identifier: "trymirai/Qwen3.5-0.8B-M") else {
         return
     }
     
@@ -201,7 +201,7 @@ async function main() {
     let engineConfig = EngineConfig.create();
     let engine = await Engine.create(engineConfig);
 
-    let model = await engine.model('alibaba:qwen3.5:0.8b:mirai:mirai-m:4');
+    let model = await engine.model('trymirai/Qwen3.5-0.8B-M');
     if (!model) {
         throw new Error('Model not found');
     }
@@ -289,7 +289,7 @@ import com.trymirai.uzu.user
 suspend fun runQuickStart() {
     val engine = Engine.create(EngineConfig.create())
 
-    val model = checkNotNull(engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4")) { "Model not found" }
+    val model = checkNotNull(engine.model("trymirai/Qwen3.5-0.8B-M")) { "Model not found" }
     engine.download(model).asFlow().collect { update ->
         println("Download progress: %.2f%%".format(update.progress() * 100))
     }
@@ -342,7 +342,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine_config = EngineConfig::default();
     let engine = Engine::new(engine_config).await?;
 
-    let model = engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4".to_string()).await?.ok_or("Model not found")?;
+    let model = engine.model("trymirai/Qwen3.5-0.8B-M".to_string()).await?.ok_or("Model not found")?;
     let downloader = engine.download(&model).await?;
     while let Some(update) = downloader.next().await {
         print!("\r\u{001B}[2KDownload progress: {:.2}%", update.progress() * 100.0);
@@ -408,7 +408,7 @@ async def main() -> None:
     engine_config = EngineConfig.create()
     engine = await Engine.create(engine_config)
 
-    model = await engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4")
+    model = await engine.model("trymirai/Qwen3.5-0.8B-M")
     if model is None:
         raise RuntimeError("Model not found")
     async for update in (await engine.download(model)).iterator():
@@ -453,7 +453,7 @@ public func runChat() async throws {
     let engineConfig = EngineConfig.create()
     let engine = try await Engine.create(config: engineConfig)
     
-    guard let model = try await engine.model(identifier: "alibaba:qwen3.5:0.8b:mirai:mirai-m:4") else {
+    guard let model = try await engine.model(identifier: "trymirai/Qwen3.5-0.8B-M") else {
         return
     }
     for try await update in try await engine.download(model: model).iterator() {
@@ -506,7 +506,7 @@ async function main() {
     let engineConfig = EngineConfig.create();
     let engine = await Engine.create(engineConfig);
 
-    let model = await engine.model('alibaba:qwen3.5:0.8b:mirai:mirai-m:4');
+    let model = await engine.model('trymirai/Qwen3.5-0.8B-M');
     if (!model) {
         throw new Error('Model not found');
     }
@@ -561,7 +561,7 @@ import com.trymirai.uzu.user
 suspend fun runChat() {
     val engine = Engine.create(EngineConfig.create())
 
-    val model = checkNotNull(engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4")) { "Model not found" }
+    val model = checkNotNull(engine.model("trymirai/Qwen3.5-0.8B-M")) { "Model not found" }
     engine.download(model).asFlow().collect { update ->
         println("Download progress: %.2f%%".format(update.progress() * 100))
     }
@@ -797,7 +797,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine_config = EngineConfig::default();
     let engine = Engine::new(engine_config).await?;
 
-    let model = engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4".to_string()).await?.ok_or("Model not found")?;
+    let model = engine.model("trymirai/Qwen3.5-0.8B-M".to_string()).await?.ok_or("Model not found")?;
     let downloader = engine.download(&model).await?;
     while let Some(update) = downloader.next().await {
         print!("\r\u{001B}[2KDownload progress: {:.2}%", update.progress() * 100.0);
@@ -852,7 +852,7 @@ async def main() -> None:
     engine_config = EngineConfig.create()
     engine = await Engine.create(engine_config)
 
-    model = await engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4")
+    model = await engine.model("trymirai/Qwen3.5-0.8B-M")
     if model is None:
         raise RuntimeError("Model not found")
 
@@ -902,7 +902,7 @@ public func runChatSharedInstance() async throws {
     let engineConfig = EngineConfig.create()
     let engine = try await Engine.create(config: engineConfig)
 
-    guard let model = try await engine.model(identifier: "alibaba:qwen3.5:0.8b:mirai:mirai-m:4") else {
+    guard let model = try await engine.model(identifier: "trymirai/Qwen3.5-0.8B-M") else {
         return
     }
     for try await update in try await engine.download(model: model).iterator() {
@@ -949,7 +949,7 @@ async function main() {
     let engineConfig = EngineConfig.create();
     let engine = await Engine.create(engineConfig);
 
-    let model = await engine.model('alibaba:qwen3.5:0.8b:mirai:mirai-m:4');
+    let model = await engine.model('trymirai/Qwen3.5-0.8B-M');
     if (!model) {
         throw new Error('Model not found');
     }
@@ -1010,7 +1010,7 @@ import com.trymirai.uzu.user
 suspend fun runChatSharedInstance() {
     val engine = Engine.create(EngineConfig.create())
 
-    val model = checkNotNull(engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4")) { "Model not found" }
+    val model = checkNotNull(engine.model("trymirai/Qwen3.5-0.8B-M")) { "Model not found" }
     engine.download(model).asFlow().collect { update ->
         println("Download progress: %.2f%%".format(update.progress() * 100))
     }
@@ -1080,7 +1080,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine_config = EngineConfig::default();
     let engine = Engine::new(engine_config).await?;
 
-    let model = engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4".to_string()).await?.ok_or("Model not found")?;
+    let model = engine.model("trymirai/Qwen3.5-0.8B-M".to_string()).await?.ok_or("Model not found")?;
     let downloader = engine.download(&model).await?;
     while let Some(update) = downloader.next().await {
         print!("\r\u{001B}[2KDownload progress: {:.2}%", update.progress() * 100.0);
@@ -1154,7 +1154,7 @@ async def main() -> None:
     engine_config = EngineConfig.create()
     engine = await Engine.create(engine_config)
 
-    model = await engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4")
+    model = await engine.model("trymirai/Qwen3.5-0.8B-M")
     if model is None:
         raise RuntimeError("Model not found")
     async for update in (await engine.download(model)).iterator():
@@ -1203,7 +1203,7 @@ public func runChatStructuredOutput() async throws {
     let engineConfig = EngineConfig.create()
     let engine = try await Engine.create(config: engineConfig)
     
-    guard let model = try await engine.model(identifier: "alibaba:qwen3.5:0.8b:mirai:mirai-m:4") else {
+    guard let model = try await engine.model(identifier: "trymirai/Qwen3.5-0.8B-M") else {
         return
     }
     for try await update in try await engine.download(model: model).iterator() {
@@ -1257,7 +1257,7 @@ async function main() {
     let engineConfig = EngineConfig.create();
     let engine = await Engine.create(engineConfig);
 
-    let model = await engine.model('alibaba:qwen3.5:0.8b:mirai:mirai-m:4');
+    let model = await engine.model('trymirai/Qwen3.5-0.8B-M');
     if (!model) {
         throw new Error('Model not found');
     }
@@ -1320,7 +1320,7 @@ private const val COUNTRIES_SCHEMA = """
 suspend fun runChatStructuredOutput() {
     val engine = Engine.create(EngineConfig.create())
 
-    val model = checkNotNull(engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4")) { "Model not found" }
+    val model = checkNotNull(engine.model("trymirai/Qwen3.5-0.8B-M")) { "Model not found" }
     engine.download(model).asFlow().collect { update ->
         println("Download progress: %.2f%%".format(update.progress() * 100))
     }
@@ -1387,7 +1387,7 @@ fn get_current_location() -> Result<Coordinate, ErrorFuture> {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = Engine::new(EngineConfig::default()).await?;
-    let model = engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4".to_string()).await?.ok_or("Model not found")?;
+    let model = engine.model("trymirai/Qwen3.5-0.8B-M".to_string()).await?.ok_or("Model not found")?;
     let downloader = engine.download(&model).await?;
     while let Some(update) = downloader.next().await {
         print!("\r\u{001B}[2KDownload progress: {:.2}%", update.progress() * 100.0);
@@ -1489,7 +1489,7 @@ def get_current_temperature(
 
 async def main() -> None:
     engine = await Engine.create(EngineConfig.create())
-    model = await engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4")
+    model = await engine.model("trymirai/Qwen3.5-0.8B-M")
     if model is None:
         raise RuntimeError("Model not found")
     async for update in (await engine.download(model)).iterator():
@@ -1558,7 +1558,7 @@ private struct GetCurrentTemperature: Tool {
 
 public func runToolCalls() async throws {
     let engine = try await Engine.create(config: .create())
-    guard let model = try await engine.model(identifier: "alibaba:qwen3.5:0.8b:mirai:mirai-m:4") else {
+    guard let model = try await engine.model(identifier: "trymirai/Qwen3.5-0.8B-M") else {
         throw ToolCallsExampleError.modelNotFound
     }
     for try await update in try await engine.download(model: model).iterator() {
@@ -1647,7 +1647,7 @@ const getCurrentTemperature = uzuToolFunction({
 
 async function main() {
     const engine = await Engine.create(EngineConfig.create());
-    const model = await engine.model('alibaba:qwen3.5:0.8b:mirai:mirai-m:4');
+    const model = await engine.model('trymirai/Qwen3.5-0.8B-M');
     if (!model) {
         throw new Error('Model not found');
     }
@@ -1736,7 +1736,7 @@ private val getCurrentTemperature = tool(
 
 suspend fun runToolCalls() {
     val engine = Engine.create(EngineConfig.create())
-    val model = engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4") ?: error("Model not found")
+    val model = engine.model("trymirai/Qwen3.5-0.8B-M") ?: error("Model not found")
     engine.download(model).asFlow().collect { update ->
         println("Download progress: %.2f%%".format(update.progress() * 100))
     }

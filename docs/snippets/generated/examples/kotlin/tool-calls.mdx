@@ -49,7 +49,7 @@ private val getCurrentTemperature = tool(
 
 suspend fun runToolCalls() {
     val engine = Engine.create(EngineConfig.create())
-    val model = engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4") ?: error("Model not found")
+    val model = engine.model("trymirai/Qwen3.5-0.8B-M") ?: error("Model not found")
     engine.download(model).asFlow().collect { update ->
         println("Download progress: %.2f%%".format(update.progress() * 100))
     }

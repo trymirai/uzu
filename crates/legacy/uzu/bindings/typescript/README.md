@@ -35,7 +35,7 @@ async function main() {
     let engineConfig = EngineConfig.create();
     let engine = await Engine.create(engineConfig);
 
-    let model = await engine.model('alibaba:qwen3.5:0.8b:mirai:mirai-m:4');
+    let model = await engine.model('trymirai/Qwen3.5-0.8B-M');
     if (!model) {
         throw new Error('Model not found');
     }
@@ -94,7 +94,7 @@ async function main() {
     let engineConfig = EngineConfig.create();
     let engine = await Engine.create(engineConfig);
 
-    let model = await engine.model('alibaba:qwen3.5:0.8b:mirai:mirai-m:4');
+    let model = await engine.model('trymirai/Qwen3.5-0.8B-M');
     if (!model) {
         throw new Error('Model not found');
     }
@@ -175,7 +175,7 @@ async function main() {
     let engineConfig = EngineConfig.create();
     let engine = await Engine.create(engineConfig);
 
-    let model = await engine.model('alibaba:qwen3.5:0.8b:mirai:mirai-m:4');
+    let model = await engine.model('trymirai/Qwen3.5-0.8B-M');
     if (!model) {
         throw new Error('Model not found');
     }
@@ -243,7 +243,7 @@ async function main() {
     let engineConfig = EngineConfig.create();
     let engine = await Engine.create(engineConfig);
 
-    let model = await engine.model('alibaba:qwen3.5:0.8b:mirai:mirai-m:4');
+    let model = await engine.model('trymirai/Qwen3.5-0.8B-M');
     if (!model) {
         throw new Error('Model not found');
     }
@@ -327,7 +327,7 @@ const getCurrentTemperature = uzuToolFunction({
 
 async function main() {
     const engine = await Engine.create(EngineConfig.create());
-    const model = await engine.model('alibaba:qwen3.5:0.8b:mirai:mirai-m:4');
+    const model = await engine.model('trymirai/Qwen3.5-0.8B-M');
     if (!model) {
         throw new Error('Model not found');
     }

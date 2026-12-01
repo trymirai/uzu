@@ -7,7 +7,7 @@ async def main() -> None:
     engine_config = EngineConfig.create()
     engine = await Engine.create(engine_config)
 
-    model = await engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4")
+    model = await engine.model("trymirai/Qwen3.5-0.8B-M")
     if model is None:
         return
 
