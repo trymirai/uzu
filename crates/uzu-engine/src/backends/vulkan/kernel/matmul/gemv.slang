@@ -56,21 +56,27 @@ void gemv_body<X : IMatmulOperand, B : IStorageFloat, D : IStorageFloat, W : IMa
 [[Variants("A", "float, bf16")]]
 [[Variants("B", "float, bf16")]]
 [[Variants("D", "float, bf16")]]
+// The tile shape is compile-time: per-thread arrays sized to cover every shape spill to memory on some compilers.
+// (1, 1) is the one-row-per-subgroup body for quantized layouts the lane path cannot read.
+[[Variants("INPUT_ROW_TILE", "1, 2, 4, 8")]]
+[[Variants("ROWS_PER_LANE", "1, 2, 4")]]
+[[Constraint("(ROWS_PER_LANE == 1 && INPUT_ROW_TILE == 1) || (ROWS_PER_LANE == 2 && (INPUT_ROW_TILE == 1 || INPUT_ROW_TILE == 8)) || (ROWS_PER_LANE == 4 && INPUT_ROW_TILE != 8)")]]
+// Only bf16 input and output plan the shapes other than (1, 1) and (1, 4).
+[[Constraint("(INPUT_ROW_TILE == 1 && ROWS_PER_LANE != 2) || (A == `bf16` && D == `bf16`)")]]
 [[Kernel]]
 [[Precondition("new", "b_prologue == GemmBPrologueKind::FullPrecision || (group_size > 0 && (quantization_mode == QuantizationMode::U4 || quantization_mode == QuantizationMode::U8))")]]
-[[Precondition("new", "LANE_LAYOUT || (b_prologue != GemmBPrologueKind::FullPrecision && OUTPUT_ROW_TILE == 8 && NUM_SIMDGROUPS == 8 && INPUT_ROW_TILE == 1)")]]
-[[Precondition("new", "!LANE_LAYOUT || b_prologue != GemmBPrologueKind::FullPrecision || (NUM_SIMDGROUPS == 8 && INPUT_ROW_TILE == 1 && GROUP_LANES == 1 && [8, 32].contains(&OUTPUT_ROW_TILE))")]]
-[[Precondition("new", "!LANE_LAYOUT || b_prologue == GemmBPrologueKind::FullPrecision || [16, 32, 64, 128].contains(&group_size)")]]
-[[Precondition("new", "!LANE_LAYOUT || b_prologue == GemmBPrologueKind::FullPrecision || (1..=8).contains(&INPUT_ROW_TILE)")]]
-[[Precondition("new", "!LANE_LAYOUT || b_prologue == GemmBPrologueKind::FullPrecision || [1, 2, 4, 8, 16].contains(&GROUP_LANES)")]]
-[[Precondition("new", "!LANE_LAYOUT || b_prologue == GemmBPrologueKind::FullPrecision || (group_size.is_multiple_of(GROUP_LANES) && (group_size / GROUP_LANES).is_multiple_of(if quantization_mode == QuantizationMode::U4 { 16 } else { 8 }))")]]
-[[Precondition("new", "!LANE_LAYOUT || b_prologue == GemmBPrologueKind::FullPrecision || ([2, 4, 8].contains(&NUM_SIMDGROUPS) && OUTPUT_ROW_TILE.is_multiple_of(NUM_SIMDGROUPS) && [1, 2, 4, 8].contains(&(OUTPUT_ROW_TILE / NUM_SIMDGROUPS)))")]]
-[[Precondition("new", "!LANE_LAYOUT || !gathered || INPUT_ROW_TILE == 1")]]
-[[Precondition("encode", "!LANE_LAYOUT || b_prologue == GemmBPrologueKind::FullPrecision || quantization_mode != QuantizationMode::U4 || k.is_multiple_of(2)")]]
-[[Precondition("encode", "!LANE_LAYOUT || !INPUT_ALIGNED || k.is_multiple_of(if b_prologue == GemmBPrologueKind::FullPrecision { 128 } else { group_size })")]]
-[[Precondition("encode", "!LANE_LAYOUT || !FULL_TILE || (n.is_multiple_of(OUTPUT_ROW_TILE) && m.is_multiple_of(INPUT_ROW_TILE))")]]
+[[Precondition("new", "ROWS_PER_LANE != 1 || (b_prologue != GemmBPrologueKind::FullPrecision && NUM_SIMDGROUPS == 8)")]]
+[[Precondition("new", "b_prologue != GemmBPrologueKind::FullPrecision || (INPUT_ROW_TILE == 1 && ROWS_PER_LANE == 4 && NUM_SIMDGROUPS == 8 && GROUP_LANES == 1)")]]
+[[Precondition("new", "ROWS_PER_LANE == 1 || b_prologue == GemmBPrologueKind::FullPrecision || [16, 32, 64, 128].contains(&group_size)")]]
+[[Precondition("new", "ROWS_PER_LANE == 1 || b_prologue == GemmBPrologueKind::FullPrecision || [1, 2, 4, 8, 16].contains(&GROUP_LANES)")]]
+[[Precondition("new", "ROWS_PER_LANE == 1 || b_prologue == GemmBPrologueKind::FullPrecision || (group_size.is_multiple_of(GROUP_LANES) && (group_size / GROUP_LANES).is_multiple_of(if quantization_mode == QuantizationMode::U4 { 16 } else { 8 }))")]]
+[[Precondition("new", "[2, 4, 8].contains(&NUM_SIMDGROUPS)")]]
+[[Precondition("new", "!gathered || INPUT_ROW_TILE == 1")]]
+[[Precondition("encode", "ROWS_PER_LANE == 1 || b_prologue == GemmBPrologueKind::FullPrecision || quantization_mode != QuantizationMode::U4 || k.is_multiple_of(2)")]]
+[[Precondition("encode", "ROWS_PER_LANE == 1 || !INPUT_ALIGNED || k.is_multiple_of(if b_prologue == GemmBPrologueKind::FullPrecision { 128 } else { group_size })")]]
+[[Precondition("encode", "ROWS_PER_LANE == 1 || !FULL_TILE || (n.is_multiple_of(NUM_SIMDGROUPS * ROWS_PER_LANE) && m.is_multiple_of(INPUT_ROW_TILE))")]]
 [[Precondition("encode", "b_layout == GemmBLayout::RowMajor || (b_prologue != GemmBPrologueKind::FullPrecision && k.is_multiple_of(128))")]]
-func Gemv<A: IStorageFloat, B: IStorageFloat, D: IStorageFloat>(
+func Gemv<A: IStorageFloat, B: IStorageFloat, D: IStorageFloat, let INPUT_ROW_TILE: uint, let ROWS_PER_LANE: uint>(
   Ptr<uint, Access.Read> b,
   [[Optional("b_prologue != GemmBPrologueKind::FullPrecision")]] Ptr<B, Access.Read> scales,
   [[Optional("b_prologue == GemmBPrologueKind::ScaleBiasDequant")]] Ptr<B, Access.Read> biases,
@@ -91,7 +97,7 @@ func Gemv<A: IStorageFloat, B: IStorageFloat, D: IStorageFloat>(
   [[Optional("has_soft_cap")]] float soft_cap,
   [[Optional("gathered")]] uint gather_first_row,
   [[Optional("gathered")]] uint gather_row_count,
-  [[Groups("n.div_ceil(OUTPUT_ROW_TILE)")]] uint output_tile_idx,
+  [[Groups("n.div_ceil(NUM_SIMDGROUPS * ROWS_PER_LANE)")]] uint output_tile_idx,
   [[Groups("m.div_ceil(INPUT_ROW_TILE)")]] uint input_tile_idx,
   [[Threads("32")]] uint simd_lane,
   [[Threads("NUM_SIMDGROUPS")]] uint simd_group,
@@ -103,13 +109,10 @@ func Gemv<A: IStorageFloat, B: IStorageFloat, D: IStorageFloat>(
   [[Specialize]] QuantizationMode quantization_mode,
   [[Specialize]] bool signed_codes,
   [[Specialize]] uint group_size,
-  [[Specialize]] uint OUTPUT_ROW_TILE,
   [[Specialize]] uint NUM_SIMDGROUPS,
-  [[Specialize]] uint INPUT_ROW_TILE,
   [[Specialize]] uint GROUP_LANES,
   [[Specialize]] bool INPUT_ALIGNED,
   [[Specialize]] bool FULL_TILE,
-  [[Specialize]] bool LANE_LAYOUT,
   [[Specialize]] GemmBLayout b_layout,
 ) {
   let quantized = b_prologue != GemmBPrologueKind.FullPrecision;
@@ -117,29 +120,22 @@ func Gemv<A: IStorageFloat, B: IStorageFloat, D: IStorageFloat>(
     zero_point_output_stride, zero_point_group_stride, quantization_mode, signed_codes, b_prologue, k, b_layout);
   GemmParams params = { m, n, k, ab_scale, soft_cap, has_scale, has_bias, has_soft_cap, gathered, 0, d_row_stride,
     gather_first_row, gather_row_count };
-  if (!LANE_LAYOUT) {
+  if (ROWS_PER_LANE == 1) {
     DenseOperand<A> activations = { a, k };
     gemv_body<DenseOperand<A>, B, D>(weights, activations, d, bias, gather, params, output_tile_idx, input_tile_idx);
     return;
   }
   GemvOperands<A, B, D> ops = { b, a, d, bias, gather };
-  let Tile = GemvTile(INPUT_ROW_TILE, OUTPUT_ROW_TILE, GROUP_LANES, NUM_SIMDGROUPS);
-  let tile = OutputTile.make(Tile, FULL_TILE, output_tile_idx, input_tile_idx, n);
-  float result[GEMV_MAX_INPUT_ROWS][GEMV_MAX_ROWS_PER_LANE];
-  [unroll]
-  for (uint I = 0; I < GEMV_MAX_INPUT_ROWS; I++) {
-    [unroll]
-    for (uint R = 0; R < GEMV_MAX_ROWS_PER_LANE; R++) {
-      result[I][R] = 0.0;
-    }
-  }
+  let Tile = GemvTile(NUM_SIMDGROUPS * ROWS_PER_LANE, GROUP_LANES);
+  let tile = OutputTile.make<INPUT_ROW_TILE, ROWS_PER_LANE>(Tile, FULL_TILE, output_tile_idx, input_tile_idx, n);
+  float result[INPUT_ROW_TILE][ROWS_PER_LANE] = {};
   if (quantized) {
     QuantBSource.accumulate(result, weights, ops, params, Tile, tile, INPUT_ALIGNED, FULL_TILE);
   } else {
-    FullPrecisionBSource.accumulate(result, ops, params, Tile, tile, INPUT_ALIGNED, FULL_TILE);
+    FullPrecisionBSource.accumulate(result, ops, params, tile, INPUT_ALIGNED, FULL_TILE);
   }
-  Reduce.run(result, Tile);
-  Epilogue.store(result, ops, params, Tile, tile, FULL_TILE);
+  Reduce.run(result);
+  Epilogue.store(result, ops, params, tile, FULL_TILE);
 }
 
 static const uint GEMV_INT8_SIMDGROUPS = 8;
@@ -300,13 +296,17 @@ func GemvInt8<B: IStorageFloat, D: IStorageFloat>(
   }
   if (!split) {
     var value = 0.0;
+    // Bounded by the maxima, not the specialized tile: some compilers miscompile subgroup reductions in loops whose
+    // trip count is a specialization constant.
     [unroll]
-    for (uint I = 0; I < INPUT_ROWS; I++) {
+    for (uint I = 0; I < GEMV_MAX_INPUT_ROWS; I++) {
       [unroll]
-      for (uint R = 0; R < ROWS; R++) {
-        let total = segment_reduce<Sum<float>, GEMV_THREADS>(sums[R][I], SIMD_SIZE);
-        if (part == I * ROWS + R) {
-          value = total;
+      for (uint R = 0; R < 4; R++) {
+        if (I < INPUT_ROWS && R < ROWS) {
+          let total = segment_reduce<Sum<float>, GEMV_THREADS>(sums[R][I], SIMD_SIZE);
+          if (part == I * ROWS + R) {
+            value = total;
+          }
         }
       }
     }

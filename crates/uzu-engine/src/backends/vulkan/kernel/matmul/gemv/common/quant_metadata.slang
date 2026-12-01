@@ -2,12 +2,11 @@ import definitions;
 import matmul.common.matmul;
 import generated.quantization_method;
 import matmul.gemv.common.quant_chunk;
-import matmul.gemv.common.tile;
 
-public struct QuantMetadata {
-  float scale[GEMV_MAX_ROWS_PER_LANE];
-  float origin[GEMV_MAX_ROWS_PER_LANE];
-  float bias[GEMV_MAX_ROWS_PER_LANE];
+public struct QuantMetadata<let ROWS_PER_LANE : uint> {
+  float scale[ROWS_PER_LANE];
+  float origin[ROWS_PER_LANE];
+  float bias[ROWS_PER_LANE];
   bool signed_codes;
   QuantizationMethod B_PROLOGUE;
   uint BITS;
@@ -15,15 +14,14 @@ public struct QuantMetadata {
   [mutating]
   public void load<B : IStorageFloat>(
     uint group_index,
-    uint weight_rows[GEMV_MAX_ROWS_PER_LANE],
-    QuantizedWeights<B> weights,
-    GemvTile Tile
+    uint weight_rows[ROWS_PER_LANE],
+    QuantizedWeights<B> weights
   ) {
     B_PROLOGUE = weights.method;
     BITS = weights.u4 ? 4 : 8;
     signed_codes = weights.signed_codes;
     [unroll]
-    for (uint R = 0; R < Tile.ROWS_PER_LANE; R++) {
+    for (uint R = 0; R < ROWS_PER_LANE; R++) {
       let group = weights.metadata(weight_rows[R], group_index);
       scale[R] = group.scale;
       origin[R] = QuantChunk.MANTISSA_BASE + float(group.zero_point);
@@ -35,16 +33,15 @@ public struct QuantMetadata {
     QuantChunk.decode(words, chunk, values, origin[row], signed_codes, BITS);
   }
 
-  public void fold(
-    inout float result[GEMV_MAX_INPUT_ROWS][GEMV_MAX_ROWS_PER_LANE],
-    float partial[GEMV_MAX_INPUT_ROWS][GEMV_MAX_ROWS_PER_LANE],
-    float input_sum[GEMV_MAX_INPUT_ROWS],
-    GemvTile Tile
+  public void fold<let INPUT_ROWS : uint>(
+    inout float result[INPUT_ROWS][ROWS_PER_LANE],
+    float partial[INPUT_ROWS][ROWS_PER_LANE],
+    float input_sum[INPUT_ROWS]
   ) {
     [unroll]
-    for (uint I = 0; I < Tile.INPUT_ROWS; I++) {
+    for (uint I = 0; I < INPUT_ROWS; I++) {
       [unroll]
-      for (uint R = 0; R < Tile.ROWS_PER_LANE; R++) {
+      for (uint R = 0; R < ROWS_PER_LANE; R++) {
         result[I][R] = finish(result[I][R], partial[I][R], input_sum[I], R);
       }
     }

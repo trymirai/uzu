@@ -1,6 +1,9 @@
 use ash::vk;
 
-use crate::{backends::common::kernel::matmul::MatmulOutputError, data_type::DataType};
+use crate::{
+    backends::{common::kernel::matmul::MatmulOutputError, vulkan::API_VERSION},
+    data_type::DataType,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -65,11 +68,38 @@ pub enum VkContextError {
     #[error("cannot create the debug messenger: {0}")]
     DebugMessengerCreate(#[source] vk::Result),
 
-    #[error("no Vulkan 1.4 device has the features the backend needs")]
-    NoSuitableDevice,
+    #[error("the Vulkan driver reports no devices")]
+    NoDevice,
+
+    #[error("no Vulkan device can run the backend: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    NoSuitableDevice(Box<[VkDeviceRejection]>),
 
     #[error("the Vulkan validation layer is not installed")]
     ValidationNotSupported,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{name} {reason}")]
+pub struct VkDeviceRejection {
+    pub name: Box<str>,
+    pub reason: VkDeviceRejectionReason,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum VkDeviceRejectionReason {
+    #[error(
+        "supports Vulkan {major}.{minor}, and the backend needs {}.{}",
+        vk::api_version_major(API_VERSION),
+        vk::api_version_minor(API_VERSION)
+    )]
+    ApiVersion {
+        major: u32,
+        minor: u32,
+    },
+    #[error("has no compute queue")]
+    NoComputeQueue,
+    #[error("lacks {}", .0.join(", "))]
+    Unsupported(Box<[String]>),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -82,10 +112,11 @@ pub enum VkPipelineError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum VkKernelError {
-    #[error("kernel {kernel} has no variant for {data_types:?}")]
+    #[error("kernel {kernel} has no variant for {data_types:?} {values:?}")]
     KernelVariant {
         kernel: &'static str,
         data_types: Box<[DataType]>,
+        values: Box<[u32]>,
     },
     #[error("kernel {kernel} requires {condition}")]
     KernelPrecondition {

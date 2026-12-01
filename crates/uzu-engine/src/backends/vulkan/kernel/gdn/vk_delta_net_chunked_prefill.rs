@@ -10,10 +10,7 @@ use crate::{
         vulkan::{
             DeltaNetChunkedOutputAndStateVulkanKernel, DeltaNetChunkedPrecomputeVulkanKernel,
             DeltaNetPrefillPrepVulkanKernel, Error, VkBuffer, VkCommandBufferEncoding, VkContext, Vulkan,
-            gpu_types::delta_net::{
-                DELTA_NET_CHUNKED_CHUNK, DELTA_NET_CHUNKED_MAX_GROUPS, DELTA_NET_CHUNKED_SHARED_BYTES,
-                DELTA_NET_HEAD_K_DIM,
-            },
+            gpu_types::delta_net::{DELTA_NET_CHUNKED_CHUNK, DELTA_NET_CHUNKED_MAX_GROUPS, DELTA_NET_HEAD_K_DIM},
         },
     },
     data_type::DataType,
@@ -40,7 +37,6 @@ impl DeltaNetChunkedPrefill for VkDeltaNetChunkedPrefill {
         if !matches!(outer_data_type, DataType::F32 | DataType::BF16)
             || head_dim != DELTA_NET_HEAD_K_DIM
             || groups_per_head > DELTA_NET_CHUNKED_MAX_GROUPS
-            || context.device().physical_device.limits.max_shared_memory_size < DELTA_NET_CHUNKED_SHARED_BYTES
         {
             return Ok(None);
         }

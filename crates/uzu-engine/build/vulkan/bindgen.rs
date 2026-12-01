@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeSet, HashMap},
-    iter::once,
     path::{Path, PathBuf},
 };
 
@@ -17,7 +16,7 @@ use crate::{
         gpu_type_paths::{GpuTypeKind, GpuTypePaths},
         gpu_types::{GpuType, GpuTypeEnum, GpuTypeStructFieldType, GpuTypes},
         identifiers::KernelName,
-        kernel::{Kernel, KernelArgumentType, KernelBufferAccess, KernelParameterType},
+        kernel::{Kernel, KernelArgumentType, KernelBufferAccess, KernelParameter, KernelParameterType},
     },
     slang::{SlangArgumentType, SlangKernel, slang2rust, specialization_name},
     vulkan::{SlangEntryPointAbi, SlangEntryPointVariant, SlangFieldAbi, vulkan_target::AXIS_FOLD_GROUPS},
@@ -78,18 +77,17 @@ pub fn bindgen(
         (abi.block_size, abi.group_size, abi.specialization_ids.clone(), fields)
     };
     ensure!(
-        variant_abis(variants).all(|other| layout(other) == layout(abi)),
+        variants.iter().map(|variant| &variant.abi).all(|other| layout(other) == layout(abi)),
         "{kernel_name}: variants differ in layout"
     );
     ensure!(abi.block_size <= 256, "{kernel_name}: push-constant block of {} bytes exceeds 256", abi.block_size);
 
-    let type_parameters = kernel
+    // Generics select a compiled entry point; the remaining parameters are specialization constants.
+    let (generics, specialized): (Vec<_>, Vec<_>) = kernel
         .parameters
         .iter()
-        .filter(|parameter| matches!(parameter.ty, KernelParameterType::Type))
-        .map(|parameter| format_ident!("{}", parameter.name.as_ref()))
-        .collect::<Vec<_>>();
-    let specializations = specialization_constants(kernel_name, kernel, abi, gpu_type_paths)?;
+        .partition(|parameter| info.parameters.iter().any(|generic| *generic.name == *parameter.name));
+    let specializations = specialization_constants(kernel_name, &specialized, abi, gpu_type_paths)?;
     let pipeline_variants = pipeline_variant_argument(kernel_name, info, kernel, abi, gpu_types, gpu_type_paths)?;
     let mut layout_checks = stride_checks(kernel, variants, gpu_type_paths)?;
     ensure!(
@@ -123,10 +121,17 @@ pub fn bindgen(
 
     let host_expressions = quote! { #(#conditions)* #(#encode_preconditions)* #(#grid)* #dimensions };
     let references = |name: &Ident| find_ident(host_expressions.clone(), &|ident| ident == name).is_some();
-    let (referenced, referenced_types): (Vec<_>, Vec<_>) = specializations
+    let (referenced, referenced_types): (Vec<_>, Vec<_>) = kernel
+        .parameters
         .iter()
-        .filter(|specialization| references(&specialization.name))
-        .map(|specialization| (&specialization.name, &specialization.ty))
+        .filter_map(|parameter| match &parameter.ty {
+            KernelParameterType::Value(text) => Some((format_ident!("{}", parameter.name.as_ref()), text)),
+            KernelParameterType::Type => None,
+        })
+        .filter(|(name, _)| references(name))
+        .map(|(name, text)| Ok((name, gpu_type_paths.resolve_type(text)?)))
+        .collect::<anyhow::Result<Vec<_>>>()?
+        .into_iter()
         .unzip();
 
     let required_subgroup_size = match info
@@ -153,7 +158,7 @@ pub fn bindgen(
     let read_count = reads.len();
     let write_count = writes.len();
 
-    let entry_selection = select_entry(kernel_name, &type_parameters, first, variants)?;
+    let entry_selection = select_entry(kernel_name, &generics, first, variants)?;
     let new_parameters = kernel
         .parameters
         .iter()
@@ -233,8 +238,6 @@ pub fn bindgen(
 }
 
 struct Specialization {
-    name: Ident,
-    ty: Type,
     value: TokenStream,
     id: u32,
 }
@@ -266,14 +269,14 @@ struct PipelineCode {
 
 fn specialization_constants(
     kernel_name: &str,
-    kernel: &Kernel,
+    parameters: &[&KernelParameter],
     abi: &SlangEntryPointAbi,
     gpu_type_paths: &GpuTypePaths,
 ) -> anyhow::Result<Vec<Specialization>> {
     let mut specializations = Vec::new();
-    for parameter in &kernel.parameters {
+    for parameter in parameters {
         let KernelParameterType::Value(text) = &parameter.ty else {
-            continue;
+            bail!("{kernel_name}: specialization '{}' is not a value", parameter.name);
         };
         let name = format_ident!("{}", parameter.name.as_ref());
         let ty: Type = gpu_type_paths.resolve_type(text)?;
@@ -289,8 +292,6 @@ fn specialization_constants(
         };
         let id = specialization_id(kernel_name, abi, &parameter.name)?;
         specializations.push(Specialization {
-            name,
-            ty,
             value,
             id,
         });
@@ -344,7 +345,7 @@ fn stride_checks(
     gpu_type_paths: &GpuTypePaths,
 ) -> anyhow::Result<Vec<TokenStream>> {
     let mut strides = BTreeSet::new();
-    for abi in variant_abis(variants) {
+    for abi in variants.iter().map(|variant| &variant.abi) {
         for field in &abi.fields {
             let buffer = kernel.arguments.iter().any(|argument| {
                 argument.name.as_ref() == field.name && matches!(argument.ty, KernelArgumentType::Buffer(_))
@@ -393,7 +394,7 @@ fn canonical_pointee<'a>(
     };
     let name = &field.name;
     ensure!(
-        variant_abis(variants).all(|other| other.fields.iter().any(|other| other == field)),
+        variants.iter().map(|variant| &variant.abi).all(|other| other.fields.iter().any(|other| other == field)),
         "{kernel_name}: variants differ in the layout of '{name}'"
     );
     let canonical = canonical_types(gpu_types)
@@ -731,7 +732,7 @@ fn dispatch_plan(
 fn pipeline_code(
     pipeline_variants: Option<&PipelineVariants>,
     specializations: &[Specialization],
-    referenced: &[&Ident],
+    referenced: &[Ident],
     block_size: usize,
     required_subgroup_size: &TokenStream,
 ) -> anyhow::Result<PipelineCode> {
@@ -795,30 +796,55 @@ fn pipeline_code(
 
 fn select_entry(
     kernel_name: &str,
-    type_parameters: &[Ident],
+    generics: &[&KernelParameter],
     first: &SlangEntryPointVariant,
     variants: &[SlangEntryPointVariant],
 ) -> anyhow::Result<TokenStream> {
-    if type_parameters.is_empty() {
-        let entry_point = &first.abi.name;
-        let spirv = entry_spirv(&first.spirv, &first.native_bf16);
-        return Ok(quote! { (#entry_point, #spirv) });
+    let entry = |variant: &SlangEntryPointVariant| {
+        let entry_point = &variant.abi.name;
+        let spirv = &variant.spirv;
+        quote! { (#entry_point, include_bytes!(#spirv) as &[u8]) }
+    };
+    if generics.is_empty() {
+        return Ok(entry(first));
     }
+    let name = |parameter: &&KernelParameter| format_ident!("{}", parameter.name.as_ref());
+    let names = generics.iter().map(name).collect::<Vec<_>>();
+    let (types, values): (Vec<_>, Vec<_>) =
+        generics.iter().partition(|parameter| matches!(parameter.ty, KernelParameterType::Type));
+    let (types, values) = (types.into_iter().map(name), values.into_iter().map(name));
     let entry_arms = variants
         .iter()
         .map(|variant| {
-            let data_types = variant.types.iter().map(|ty| data_type(ty)).collect::<Result<Vec<_>, _>>()?;
-            let entry_point = &variant.abi.name;
-            let spirv = entry_spirv(&variant.spirv, &variant.native_bf16);
-            Ok(quote! { (#(crate::data_type::DataType::#data_types,)*) => (#entry_point, #spirv) })
+            let patterns = generics
+                .iter()
+                .zip_eq(&variant.types)
+                .map(|(parameter, variant_value)| match &parameter.ty {
+                    KernelParameterType::Type => {
+                        let data_type = data_type(variant_value)?;
+                        Ok(quote! { crate::data_type::DataType::#data_type })
+                    },
+                    KernelParameterType::Value(text) => {
+                        ensure!(
+                            &**text == "u32",
+                            "{kernel_name}: value generic '{}' is {text}; entry points are selected by u32 values",
+                            parameter.name
+                        );
+                        Ok(syn::parse_str::<syn::LitInt>(variant_value)?.into_token_stream())
+                    },
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let entry = entry(variant);
+            Ok(quote! { (#(#patterns,)*) => #entry })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     Ok(quote! {
-        match (#(#type_parameters,)*) {
+        match (#(#names,)*) {
             #(#entry_arms,)*
             _ => return Err(crate::backends::vulkan::VkKernelError::KernelVariant {
                 kernel: #kernel_name,
-                data_types: Box::new([#(#type_parameters),*]),
+                data_types: Box::new([#(#types),*]),
+                values: Box::new([#(#values),*]),
             }.into()),
         }
     })
@@ -836,10 +862,6 @@ fn canonical_enum<'a>(
         GpuType::Enum(candidate) if candidate.name.as_ref() == short => Some(candidate),
         _ => None,
     })
-}
-
-fn variant_abis(variants: &[SlangEntryPointVariant]) -> impl Iterator<Item = &SlangEntryPointAbi> {
-    variants.iter().flat_map(|variant| once(&variant.abi).chain(variant.native_bf16.iter().map(|(abi, _)| abi)))
 }
 
 fn specialization_id(
@@ -882,22 +904,6 @@ fn word(
         "bool" if scalars.contains(&"bool") => Ok(quote! { u32::from(#name) }),
         scalar if scalars.contains(&scalar) => Ok(quote! { #name }),
         other => bail!("{kernel_name}: unsupported type '{other}' for '{name}'"),
-    }
-}
-
-fn entry_spirv(
-    object: &str,
-    native: &Option<(SlangEntryPointAbi, String)>,
-) -> TokenStream {
-    match native {
-        Some((_, native)) => quote! {
-            if context.device().physical_device.capabilities.contains(crate::backends::vulkan::VkDeviceCapabilities::BF16_TYPE) {
-                include_bytes!(#native) as &[u8]
-            } else {
-                include_bytes!(#object) as &[u8]
-            }
-        },
-        None => quote! { include_bytes!(#object) as &[u8] },
     }
 }
 
