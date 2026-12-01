@@ -107,10 +107,16 @@ impl LanguageBackend for TypeScriptLanguageBackend {
         remove_files_with_extension(&destination, "node")?;
 
         // A package per `napi.targets` entry holding its binary, published before the umbrella package.
+        // napi writes them only inside the package's workspace, so they are made there and then moved.
+        let npm_path = bindings_path.join("npm");
+        recreate_directory(&npm_path)?;
+        Command::napi_create_npm_dirs(&npm_path).with_current_path(&bindings_path).run()?;
+        copy_platform_binaries(&paths.napi_output_path(), &npm_path)?;
         let platforms_path = release_path.join("typescript-npm-platforms");
         recreate_directory(&platforms_path)?;
-        Command::napi_create_npm_dirs(&platforms_path).with_current_path(&bindings_path).run()?;
-        copy_platform_binaries(&paths.napi_output_path(), &platforms_path)
+        copy_directory(&npm_path, &platforms_path)?;
+        fs::remove_dir_all(&npm_path)?;
+        Ok(())
     }
 }
 
