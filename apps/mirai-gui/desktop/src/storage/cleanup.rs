@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use super::chats_dir;
+use super::{attachments_dir, chats_dir};
 use crate::error::AppResult;
 
 #[derive(serde::Serialize, Default)]
@@ -105,8 +105,10 @@ async fn downloaded_models(skip: &[String]) -> ModelsCategory {
 
 #[tauri::command]
 pub async fn cleanup_preview(skip_model_identifiers: Vec<String>) -> AppResult<CleanupPreview> {
+    let mut dialogs = dir_size(&chats_dir()?, Some(".md"));
+    dialogs.size_bytes += dir_size(&attachments_dir()?, None).size_bytes;
     Ok(CleanupPreview {
-        dialogs: dir_size(&chats_dir()?, Some(".md")),
+        dialogs,
         models: downloaded_models(&skip_model_identifiers).await,
         logs: logs_size(),
     })
@@ -157,6 +159,7 @@ pub async fn cleanup_execute(
 
     if categories.contains(&Category::Dialogs) {
         clear_dir(&chats_dir()?, Some(".md"));
+        clear_dir(&attachments_dir()?, None);
         executed.push(Category::Dialogs);
     }
 

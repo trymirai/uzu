@@ -1,5 +1,6 @@
 import { SettingsIcon } from "@/components/left-bar/nav-icons";
 import { Button } from "@headlessui/react";
+import type { ClipboardEvent as ReactClipboardEvent } from "react";
 import { useCallback, useRef } from "react";
 import { twMerge } from "tailwind-merge";
 import { TextArea } from "@/components/ui/text-area";
@@ -11,6 +12,13 @@ import { SendButton } from "./send-button";
 import { CHAT_INPUT_TEXTAREA_CLASSNAME, CHAT_INPUT_TEXTAREA_STYLE } from "./constants";
 import type { ChatInputProps } from "./types";
 import { useChatInputController } from "./use-chat-input-controller";
+import { useWindowFileDrop } from "./use-window-file-drop";
+
+// Office apps copy text together with a picture of it; the text is what gets pasted.
+const hasCopiedText = (clipboard: DataTransfer): boolean => {
+  const html = clipboard.getData("text/html");
+  return !!html && !!new DOMParser().parseFromString(html, "text/html").body.textContent?.trim();
+};
 
 export function ChatInput({
   value,
@@ -20,6 +28,7 @@ export function ChatInput({
   onBlockedSend,
   onAttach,
   attachAccept = ".txt,.md,.json,.csv,.yaml,.yml",
+  imageAccept = ".png,.jpg,.jpeg,.webp",
   placeholder = "Send a message to the model…",
   files,
   onRemoveFile,
@@ -45,21 +54,41 @@ export function ChatInput({
     onBlockedSend,
   });
 
-  const handleFileSelect = useCallback(() => {
-    fileInputRef.current?.click();
+  const openFilePicker = useCallback((accept: string) => {
+    const input = fileInputRef.current;
+    if (!input) return;
+    input.accept = accept;
+    input.click();
   }, []);
 
+  const attachFiles = (files: File[]) => {
+    void Promise.resolve(onAttach?.(files));
+  };
+
+  const handlePaste = (event: ReactClipboardEvent<HTMLTextAreaElement>) => {
+    const files = Array.from(event.clipboardData.files);
+    if (files.length === 0 || hasCopiedText(event.clipboardData)) return;
+    event.preventDefault();
+    attachFiles(files);
+  };
+
+  const filesDragged = useWindowFileDrop(attachFiles);
+
   return (
-    <div className="rounded-[20px] bg-surface-elevated shadow-md px-4 pt-4 pb-3 w-full transition-shadow duration-150 ease-out focus-within:shadow-lg dark:shadow-[inset_0_0_0_0.5px_rgb(255_255_255/0.1)] dark:focus-within:shadow-[inset_0_0_0_0.5px_rgb(255_255_255/0.18)]">
+    <div
+      className={twMerge(
+        "rounded-[20px] bg-surface-elevated shadow-md px-4 pt-4 pb-3 w-full transition-shadow duration-150 ease-out focus-within:shadow-lg dark:shadow-[inset_0_0_0_0.5px_rgb(255_255_255/0.1)] dark:focus-within:shadow-[inset_0_0_0_0.5px_rgb(255_255_255/0.18)]",
+        filesDragged && "outline-2 outline-dashed outline-primary",
+      )}
+    >
       <input
         ref={fileInputRef}
         type="file"
-        accept={attachAccept}
         className="hidden"
         onChange={(e) => {
           const file = e.target.files?.[0];
           if (file) {
-            void Promise.resolve(onAttach?.(file));
+            attachFiles([file]);
           }
           e.target.value = "";
         }}
@@ -79,7 +108,8 @@ export function ChatInput({
         value={value}
         onChange={onChange}
         onKeyDown={controller.handleKeyDown}
-        placeholder={placeholder}
+        onPaste={handlePaste}
+        placeholder={filesDragged ? "Drop files to attach…" : placeholder}
         rows={1}
         maxHeightPx={320}
         className={twMerge(CHAT_INPUT_TEXTAREA_CLASSNAME, "bg-transparent")}
@@ -87,7 +117,10 @@ export function ChatInput({
       />
 
       <div className="flex items-center justify-between gap-2 mt-4">
-        <AttachMenu onSelectFile={handleFileSelect} />
+        <AttachMenu
+          onSelectFile={() => openFilePicker(attachAccept)}
+          onSelectImage={() => openFilePicker(imageAccept)}
+        />
 
         <div className="flex items-center gap-2 min-w-0">
           <ModelPicker

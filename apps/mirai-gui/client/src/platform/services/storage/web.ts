@@ -15,6 +15,9 @@ export const webStorage: StorageService = {
   deleteChat: () => Promise.resolve(),
   exportAllChatsZip: () => Promise.resolve(null),
 
+  saveAttachment: () => Promise.resolve(),
+  deleteAttachments: () => Promise.resolve(),
+
   saveBinaryFile: () => Promise.resolve(false),
   saveGlobalInstructions: () => Promise.resolve(),
   loadGlobalInstructions: () => Promise.resolve(null),

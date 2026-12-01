@@ -1,4 +1,6 @@
 import type { AttachedFile } from "@/types/files";
+import { isImageExtension } from "@/constants/attachments";
+import { getPlatform } from "@/platform/platform-singleton";
 
 const ATTACHMENTS_KEY = "mirai-attached-files";
 
@@ -43,8 +45,14 @@ class AttachmentStorage {
   }
 
   deleteFiles(fileIds: string[]): void {
+    const imageIds = fileIds.filter((id) => isImageExtension(this.storage[id]?.extension ?? ""));
     fileIds.forEach((id) => delete this.storage[id]);
     this.saveToStorage();
+    if (imageIds.length > 0) {
+      void getPlatform()
+        .storage.deleteAttachments(imageIds)
+        .catch((error) => console.error("Error deleting attached images:", error));
+    }
   }
 
   cleanup(): void {

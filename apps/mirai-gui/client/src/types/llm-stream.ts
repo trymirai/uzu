@@ -4,7 +4,7 @@ import type { ReasoningEffort, SamplingPolicyPayload } from "@/types/sampling";
 
 export type LlmRunParams = {
   repoId: string;
-  messages: Array<{ role: ChatRole; content: string; reasoningContent?: string }>;
+  messages: Array<{ role: ChatRole; content: string; reasoningContent?: string; imageIds?: string[] }>;
   samplingPolicy?: SamplingPolicyPayload;
   reasoningEffort?: ReasoningEffort;
   modelChatNamingEnabled?: boolean;

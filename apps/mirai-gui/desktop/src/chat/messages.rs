@@ -1,9 +1,10 @@
 use uzu::types::{
     basic::ReasoningEffort,
-    session::chat::{ChatMessage, ChatRole},
+    session::chat::{ChatContentBlock, ChatMessage, ChatRole},
 };
 
 use super::payloads::{MsgIn, Parsed};
+use crate::{error::AppResult, storage::attachment_read};
 
 // Engine output only: U+FFFD shows up as "�" when the decoder splits a multi-byte
 // character across tokens. Joiners and variation selectors hold composite emoji together.
@@ -18,31 +19,37 @@ pub(super) fn sanitize(s: &str) -> String {
         .collect()
 }
 
-fn build_non_system_message(message: &MsgIn) -> ChatMessage {
+fn build_non_system_message(message: &MsgIn) -> AppResult<ChatMessage> {
     let content = message.content.clone();
     if matches!(message.role, ChatRole::User {}) {
-        return ChatMessage::user().with_text(content);
+        let mut user = ChatMessage::user();
+        for id in &message.image_ids {
+            user = user.with_block(ChatContentBlock::Image {
+                bytes: attachment_read(id)?,
+            });
+        }
+        return Ok(user.with_text(content));
     }
 
     let mut assistant = ChatMessage::assistant();
     if let Some(reasoning) = message.reasoning_content.as_deref().filter(|value| !value.is_empty()) {
         assistant = assistant.with_reasoning(reasoning.to_string());
     }
-    assistant.with_text(content)
+    Ok(assistant.with_text(content))
 }
 
 // uzu reads reasoning effort from a system-message block.
 pub(super) fn build_messages(
     raw: &[MsgIn],
     reasoning_effort: Option<ReasoningEffort>,
-) -> Vec<ChatMessage> {
+) -> AppResult<Vec<ChatMessage>> {
     let mut messages: Vec<ChatMessage> = raw
         .iter()
         .map(|m| match m.role {
-            ChatRole::System {} => ChatMessage::system().with_text(m.content.clone()),
+            ChatRole::System {} => Ok(ChatMessage::system().with_text(m.content.clone())),
             _ => build_non_system_message(m),
         })
-        .collect();
+        .collect::<AppResult<_>>()?;
 
     if let Some(effort) = reasoning_effort {
         if let Some(index) = raw.iter().position(|m| matches!(m.role, ChatRole::System {})) {
@@ -51,11 +58,11 @@ pub(super) fn build_messages(
             messages.insert(0, ChatMessage::system().with_reasoning_effort(effort));
         }
     }
-    messages
+    Ok(messages)
 }
 
 // uzu rejects another system message in an accumulated session.
-pub(super) fn build_tail_messages(tail: &[MsgIn]) -> Vec<ChatMessage> {
+pub(super) fn build_tail_messages(tail: &[MsgIn]) -> AppResult<Vec<ChatMessage>> {
     tail.iter().filter(|m| !matches!(m.role, ChatRole::System {})).map(build_non_system_message).collect()
 }
 
@@ -75,6 +82,7 @@ pub(super) fn assistant_history_message(
         role: ChatRole::Assistant {},
         content,
         reasoning_content: (!reasoning_content.is_empty()).then_some(reasoning_content),
+        image_ids: Vec::new(),
     })
 }
 
@@ -108,20 +116,23 @@ mod tests {
 
     #[test]
     fn user_text_reaches_the_model_as_typed() {
-        let messages = build_messages(&[test_message(ChatRole::User {}, "what does \u{FFFD} mean?", None)], None);
+        let messages =
+            build_messages(&[test_message(ChatRole::User {}, "what does \u{FFFD} mean?", None)], None).unwrap();
         assert_eq!(messages[0].text().as_deref(), Some("what does \u{FFFD} mean?"));
     }
 
     #[test]
     fn incremental_tail_keeps_assistant_reasoning_blocks() {
-        let messages = build_tail_messages(&[test_message(ChatRole::Assistant {}, "answer", Some("reasoning"))]);
+        let messages =
+            build_tail_messages(&[test_message(ChatRole::Assistant {}, "answer", Some("reasoning"))]).unwrap();
         assert_eq!(messages[0].text().as_deref(), Some("answer"));
         assert_eq!(messages[0].reasoning().as_deref(), Some("reasoning"));
     }
 
     #[test]
     fn full_replay_keeps_assistant_reasoning_blocks() {
-        let messages = build_messages(&[test_message(ChatRole::Assistant {}, "answer", Some("reasoning"))], None);
+        let messages =
+            build_messages(&[test_message(ChatRole::Assistant {}, "answer", Some("reasoning"))], None).unwrap();
         assert_eq!(messages[0].text().as_deref(), Some("answer"));
         assert_eq!(messages[0].reasoning().as_deref(), Some("reasoning"));
     }

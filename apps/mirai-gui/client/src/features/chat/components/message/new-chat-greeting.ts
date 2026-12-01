@@ -21,7 +21,7 @@ export const GREETINGS: readonly Greeting[] = [
   { title: "Fresh page, fresh paws", subtitle: "Where should we start?" },
   { title: "Curious about something?", subtitle: "So am I. Let's look into it" },
   { title: "Tell me everything", subtitle: "It won't leave this device" },
-  { title: "Let's think it through", subtitle: "Slowly, privately, together" },
+  { title: "Let's think it through", subtitle: "Privately, together" },
 ];
 
 const SEEN_KEY = "mirai.greeting-seen";

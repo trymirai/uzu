@@ -109,6 +109,7 @@ export const useModelsStore = create<ModelsState>()(
                   kind: ModelKind.Text,
                   reasoning: m.reasoning,
                   supportsTools: m.supportsTools,
+                  ...(m.supportsVision ? { supportsVision: true } : {}),
                   size: totalBytes,
                   ...(typeof m.paramSize === "number" ? { paramSize: m.paramSize } : {}),
                   family: familyName,

@@ -11,6 +11,7 @@ export type UzuModel = {
   vendor: string;
   reasoning: ReasoningSupport;
   supportsTools: boolean;
+  supportsVision?: boolean;
   quantization?: string | null;
   quantizationBits?: number;
 };

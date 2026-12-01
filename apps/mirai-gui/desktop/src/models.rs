@@ -231,6 +231,7 @@ pub struct EngineModel {
     pub param_size: Option<i64>,
     pub reasoning: ReasoningSupport,
     pub supports_tools: bool,
+    pub supports_vision: bool,
     pub quantization: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quantization_bits: Option<u32>,
@@ -328,6 +329,7 @@ pub fn engine_model(
         param_size: model.properties.as_ref().map(|p| p.size),
         reasoning,
         supports_tools: encoding_support(model).is_some_and(|support| support.tools),
+        supports_vision: model.is_vision_capable(),
         quantization: model.quantization.as_ref().map(|q| q.method.clone()),
         quantization_bits: model.quantization.as_ref().map(|q| q.bits_per_weight),
         state,

@@ -10,6 +10,8 @@ export type ChatInputFile = {
   id: string;
   name: string;
   extension: string;
+  /** Thumbnail URL of an image. */
+  preview?: string;
 };
 
 export type ChatInputSendPayload = {
@@ -28,8 +30,9 @@ export type ChatInputProps = {
   onSend?: (payload: ChatInputSendPayload) => void;
   canSend?: (payload: ChatInputSendPayload) => boolean;
   onBlockedSend?: (payload: ChatInputSendPayload) => void;
-  onAttach?: (file: File) => void | Promise<void>;
+  onAttach?: (files: File[]) => void | Promise<void>;
   attachAccept?: string;
+  imageAccept?: string;
   placeholder?: string;
   files?: ChatInputFile[];
   onRemoveFile?: (id: string) => void;

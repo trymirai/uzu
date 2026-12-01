@@ -34,6 +34,7 @@ export type EngineModel = {
   paramSize?: number;
   reasoning: ReasoningSupport;
   supportsTools: boolean;
+  supportsVision?: boolean;
   quantization?: string | null;
   quantizationBits?: number;
   state: ModelDownloadState;

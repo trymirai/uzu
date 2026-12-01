@@ -1,5 +1,8 @@
 import { twMerge } from "tailwind-merge";
 import type { AttachedFile } from "@/types/files";
+import { isImageExtension } from "@/constants/attachments";
+import { getFileNameWithoutExtension } from "../../services/attachment-files";
+import { FileChip } from "./chat-input/file-chip";
 import { FileIcon } from "./file-icon";
 
 type FileType = "document" | "code" | "table" | "other";
@@ -27,11 +30,6 @@ const getFileType = (extension: string): FileType => {
   if (CODE_EXTENSIONS.includes(extension)) return "code";
   if (TABLE_EXTENSIONS.includes(extension)) return "table";
   return "other";
-};
-
-const getFileNameWithoutExtension = (filename: string): string => {
-  const lastDotIndex = filename.lastIndexOf(".");
-  return lastDotIndex > 0 ? filename.substring(0, lastDotIndex) : filename;
 };
 
 function FileCard({ file }: { file: AttachedFile }) {
@@ -62,9 +60,14 @@ export function AttachedFilesDisplay({ files }: { files: AttachedFile[] }) {
 
   return (
     <div className="flex flex-wrap gap-2">
-      {files.map((file) => (
-        <FileCard key={file.id} file={file} />
-      ))}
+      {files.map((file) =>
+        // An image looks the same here as in the message box it was sent from.
+        isImageExtension(file.extension) ? (
+          <FileChip key={file.id} file={file} />
+        ) : (
+          <FileCard key={file.id} file={file} />
+        ),
+      )}
     </div>
   );
 }

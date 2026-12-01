@@ -12,6 +12,7 @@ import { attachmentStorage } from "../services/attachment-storage";
 import { ChatRunBlockReason } from "../types";
 import { getChatRunBlockMessage, prepareChatModelForRun } from "../services/chat-run-preflight";
 import { buildChatRunInput } from "../services/build-chat-run-input";
+import { getImageIds, IMAGES_UNSUPPORTED_MESSAGE } from "../services/message-format";
 import type { ChatComposerState } from "./use-chat-composer-state";
 import type { StartStreamOptions } from "./use-llm-stream";
 import type { ToastApi } from "@/components/ui/toast/use-toast";
@@ -47,10 +48,19 @@ export const useSendChatMessage = (params: UseSendChatMessageParams) => {
       // Captured before any await: the user may open another chat while this
       // one waits for an eject or a write, and the store then holds that chat.
       let history = storeState.messages;
+      let attachments = composer.attachedFiles;
       if (edit) {
         const original = history.find((m) => m.id === edit.messageId && m.sender === Roles.User);
         if (!original) throw new Error("The message is no longer in this chat");
         if (!message.trim() && !original.attachmentIds?.length) return;
+        attachments = attachmentStorage.getFiles(original.attachmentIds ?? []);
+      }
+
+      const supportsVision = !!useModelsStore.getState().models.find((m) => m.repoId === modelId)?.supportsVision;
+      if (!supportsVision && getImageIds(attachments).length > 0) {
+        if (edit) throw new Error(IMAGES_UNSUPPORTED_MESSAGE);
+        toast.error(IMAGES_UNSUPPORTED_MESSAGE);
+        return;
       }
 
       if (runStatusBlockReason !== null) {
@@ -141,6 +151,7 @@ export const useSendChatMessage = (params: UseSendChatMessageParams) => {
               history,
               prompt: message,
               attachments: filesToSend,
+              supportsVision,
               globalInstructions,
             });
 

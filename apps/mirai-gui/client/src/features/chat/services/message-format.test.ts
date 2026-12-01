@@ -11,6 +11,15 @@ it("keeps both texts when two user turns follow each other", () => {
   expect(out).toEqual([{ role: Roles.User, content: "first question\n\na follow-up" }]);
 });
 
+it("keeps the images of both user turns that follow each other", () => {
+  const out = normalizeMessagesForRun([
+    { role: Roles.User, content: "first question", imageIds: ["a"] },
+    { role: Roles.User, content: "a follow-up", imageIds: ["b"] },
+  ]);
+
+  expect(out).toEqual([{ role: Roles.User, content: "first question\n\na follow-up", imageIds: ["a", "b"] }]);
+});
+
 it("drops empty assistant turns and keeps alternation", () => {
   const out = normalizeMessagesForRun([
     { role: Roles.User, content: "q" },

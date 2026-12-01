@@ -82,7 +82,9 @@ pub fn run() {
             let window = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default())
                 .title("Mirai")
                 .inner_size(1200.0, 800.0)
-                .min_inner_size(MIN_WIDTH, MIN_HEIGHT);
+                .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
+                // Tauri's own handler would take dropped files before the page sees them.
+                .disable_drag_drop_handler();
             #[cfg(not(target_os = "macos"))]
             let window = window.decorations(false);
             #[cfg(target_os = "macos")]
@@ -182,6 +184,8 @@ pub fn run() {
             storage::chat_load_file,
             storage::chat_save_file,
             storage::chat_delete_file,
+            storage::attachment_save,
+            storage::attachments_delete,
             storage::global_instructions_save,
             storage::global_instructions_load,
             storage::save_binary_file,
