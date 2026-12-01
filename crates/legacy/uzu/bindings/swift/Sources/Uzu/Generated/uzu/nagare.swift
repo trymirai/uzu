@@ -39,6 +39,74 @@ fileprivate extension ForeignBytes {
     init(bufferPointer: UnsafeBufferPointer<UInt8>) {
         self.init(len: Int32(bufferPointer.count), data: bufferPointer.baseAddress)
     }
+
+    init(rawBufferPointer: UnsafeRawBufferPointer) {
+        self.init(
+            len: Int32(rawBufferPointer.count),
+            data: rawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        )
+    }
+
+    init(mutableRawBufferPointer: UnsafeMutableRawBufferPointer) {
+        self.init(
+            len: Int32(mutableRawBufferPointer.count),
+            data: mutableRawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        )
+    }
+}
+
+// Converter for `&[u8]` / `[ByRef] bytes` arguments.
+//
+// Conforms to `FfiConverter` so the compiler enforces the full converter
+// method set. Only the scope-bound `lower(_:_body:)` overload is sound —
+// zero-copy byte buffers only flow foreign -> Rust, and only in argument
+// position. The four protocol-witness methods (`lift`, `lower`, `read`,
+// `write`) `fatalError` at runtime if anyone reaches them.
+//
+// The scope-bound `lower` takes a closure because the `ForeignBytes`
+// pointer is only guaranteed valid for the duration of
+// `Data.withUnsafeBytes`. Callers must run the full FFI call inside
+// the closure body.
+fileprivate enum FfiConverterByRefBytes: FfiConverter {
+    typealias SwiftType = Data
+    typealias FfiType = ForeignBytes
+
+    static func lower<R>(_ value: Data, _ body: (ForeignBytes) throws -> R) rethrows -> R {
+        return try value.withUnsafeBytes { rawBuf in
+            try body(ForeignBytes(rawBufferPointer: rawBuf))
+        }
+    }
+
+    static func lower(_ value: Data) -> ForeignBytes {
+        fatalError("ByRef bytes cannot use the plain lower: returning ForeignBytes escapes the Data.withUnsafeBytes scope. Use the scope-bound lower(_:_body:) overload instead.")
+    }
+
+    static func lift(_ value: ForeignBytes) throws -> Data {
+        fatalError("ByRef bytes cannot be lifted: zero-copy &[u8] only flows foreign->Rust")
+    }
+
+    static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Data {
+        fatalError("ByRef bytes cannot be read from a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
+
+    static func write(_ value: Data, into buf: inout [UInt8]) {
+        fatalError("ByRef bytes cannot be written to a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
+}
+
+// Converter for `&mut [u8]` / `[ByMutRef] bytes` arguments.
+//
+// Zero-copy and foreign -> Rust only, like `FfiConverterByRefBytes`, but the
+// buffer is writable: Rust's writes through the pointer land directly in the
+// caller's `Data`. The scope-bound `lower(_:_body:)` takes the `Data` `inout`
+// and runs the full FFI call inside `withUnsafeMutableBytes`, whose pointer is
+// only valid for the closure's duration.
+fileprivate enum FfiConverterByMutRefBytes {
+    static func lower<R>(_ value: inout Data, _ body: (ForeignBytes) throws -> R) rethrows -> R {
+        return try value.withUnsafeMutableBytes { rawBuf in
+            try body(ForeignBytes(mutableRawBufferPointer: rawBuf))
+        }
+    }
 }
 
 // For every type used in the interface, we provide helper methods for conveniently
@@ -493,7 +561,11 @@ fileprivate struct FfiConverterString: FfiConverter {
             return String()
         }
         let bytes = UnsafeBufferPointer<UInt8>(start: value.data!, count: Int(value.len))
-        return String(bytes: bytes, encoding: String.Encoding.utf8)!
+        // Use Swift's native UTF-8 decoder; `String(bytes:encoding:.utf8)` goes
+        // through Foundation's NSString and silently strips a leading U+FEFF BOM.
+        // Invalid UTF-8 substitutes U+FFFD instead of trapping (unreachable
+        // given Rust's `String` invariant).
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     public static func lower(_ value: String) -> RustBuffer {
@@ -509,7 +581,8 @@ fileprivate struct FfiConverterString: FfiConverter {
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> String {
         let len: Int32 = try readInt(&buf)
-        return String(bytes: try readBytes(&buf, count: Int(len)), encoding: String.Encoding.utf8)!
+        // See `lift` above for why we avoid Foundation's NSString-backed decoder here.
+        return String(decoding: try readBytes(&buf, count: Int(len)), as: UTF8.self)
     }
 
     public static func write(_ value: String, into buf: inout [UInt8]) {
@@ -592,8 +665,9 @@ open class ChatInstance: ChatInstanceProtocol, @unchecked Sendable {
     
 open func model() -> Model  {
     return try!  FfiConverterTypeModel_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_nagare_fn_method_chatinstance_model(
-            self.uniffiCloneHandle(),$0
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -639,7 +713,7 @@ public func FfiConverterTypeChatInstance_lift(_ handle: UInt64) throws -> ChatIn
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChatInstance_lower(_ value: ChatInstance) -> UInt64 {
+@Sendable public func FfiConverterTypeChatInstance_lower(_ value: ChatInstance) -> UInt64 {
     return FfiConverterTypeChatInstance.lower(value)
 }
 
@@ -727,8 +801,7 @@ open func addForeignTool(tool: ForeignTool)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_nagare_fn_method_chatsession_add_foreign_tool(
-                    self.uniffiCloneHandle(),
-                    FfiConverterTypeForeignTool_lower(tool)
+                        self.uniffiCloneHandle(),FfiConverterTypeForeignTool_lower(tool)
                 )
             },
             pollFunc: ffi_nagare_rust_future_poll_void,
@@ -744,8 +817,7 @@ open func addForeignTools(tools: [ForeignTool])async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_nagare_fn_method_chatsession_add_foreign_tools(
-                    self.uniffiCloneHandle(),
-                    FfiConverterSequenceTypeForeignTool.lower(tools)
+                        self.uniffiCloneHandle(),FfiConverterSequenceTypeForeignTool.lower(tools)
                 )
             },
             pollFunc: ffi_nagare_rust_future_poll_void,
@@ -761,8 +833,7 @@ open func messages()async  -> [ChatMessage]  {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_nagare_fn_method_chatsession_messages(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_nagare_rust_future_poll_rust_buffer,
@@ -779,8 +850,7 @@ open func reply(input: [ChatMessage], config: ChatReplyConfig)async throws  -> [
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_nagare_fn_method_chatsession_reply(
-                    self.uniffiCloneHandle(),
-                    FfiConverterSequenceTypeChatMessage.lower(input),FfiConverterTypeChatReplyConfig_lower(config)
+                        self.uniffiCloneHandle(),FfiConverterSequenceTypeChatMessage.lower(input),FfiConverterTypeChatReplyConfig_lower(config)
                 )
             },
             pollFunc: ffi_nagare_rust_future_poll_rust_buffer,
@@ -796,8 +866,7 @@ open func replyWithStream(input: [ChatMessage], config: ChatReplyConfig)async  -
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_nagare_fn_method_chatsession_reply_with_stream(
-                    self.uniffiCloneHandle(),
-                    FfiConverterSequenceTypeChatMessage.lower(input),FfiConverterTypeChatReplyConfig_lower(config)
+                        self.uniffiCloneHandle(),FfiConverterSequenceTypeChatMessage.lower(input),FfiConverterTypeChatReplyConfig_lower(config)
                 )
             },
             pollFunc: ffi_nagare_rust_future_poll_u64,
@@ -814,8 +883,7 @@ open func reset()async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_nagare_fn_method_chatsession_reset(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_nagare_rust_future_poll_void,
@@ -831,8 +899,7 @@ open func samplingDefaults()async  -> SamplingParameters?  {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_nagare_fn_method_chatsession_sampling_defaults(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_nagare_rust_future_poll_rust_buffer,
@@ -849,8 +916,7 @@ open func state()async  -> ChatSessionState  {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_nagare_fn_method_chatsession_state(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_nagare_rust_future_poll_rust_buffer,
@@ -867,8 +933,7 @@ open func supportsToolCalls()async  -> Bool  {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_nagare_fn_method_chatsession_supports_tool_calls(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_nagare_rust_future_poll_i8,
@@ -921,7 +986,7 @@ public func FfiConverterTypeChatSession_lift(_ handle: UInt64) throws -> ChatSes
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChatSession_lower(_ value: ChatSession) -> UInt64 {
+@Sendable public func FfiConverterTypeChatSession_lower(_ value: ChatSession) -> UInt64 {
     return FfiConverterTypeChatSession.lower(value)
 }
 
@@ -992,8 +1057,9 @@ open class ChatSessionStream: ChatSessionStreamProtocol, @unchecked Sendable {
     
 open func cancelToken() -> CancelToken  {
     return try!  FfiConverterTypeCancelToken_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_nagare_fn_method_chatsessionstream_cancel_token(
-            self.uniffiCloneHandle(),$0
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -1003,8 +1069,7 @@ open func next()async  -> ChatSessionStreamChunk?  {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_nagare_fn_method_chatsessionstream_next(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_nagare_rust_future_poll_rust_buffer,
@@ -1057,7 +1122,7 @@ public func FfiConverterTypeChatSessionStream_lift(_ handle: UInt64) throws -> C
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChatSessionStream_lower(_ value: ChatSessionStream) -> UInt64 {
+@Sendable public func FfiConverterTypeChatSessionStream_lower(_ value: ChatSessionStream) -> UInt64 {
     return FfiConverterTypeChatSessionStream.lower(value)
 }
 
@@ -1131,8 +1196,7 @@ open func classify(input: [ClassificationMessage])async throws  -> Classificatio
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_nagare_fn_method_classificationsession_classify(
-                    self.uniffiCloneHandle(),
-                    FfiConverterSequenceTypeClassificationMessage.lower(input)
+                        self.uniffiCloneHandle(),FfiConverterSequenceTypeClassificationMessage.lower(input)
                 )
             },
             pollFunc: ffi_nagare_rust_future_poll_rust_buffer,
@@ -1148,8 +1212,7 @@ open func state()async  -> ClassificationSessionState  {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_nagare_fn_method_classificationsession_state(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_nagare_rust_future_poll_rust_buffer,
@@ -1202,7 +1265,7 @@ public func FfiConverterTypeClassificationSession_lift(_ handle: UInt64) throws 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeClassificationSession_lower(_ value: ClassificationSession) -> UInt64 {
+@Sendable public func FfiConverterTypeClassificationSession_lower(_ value: ClassificationSession) -> UInt64 {
     return FfiConverterTypeClassificationSession.lower(value)
 }
 
@@ -1276,8 +1339,7 @@ open func decide(input: DecisionInput)async throws  -> DecisionOutput  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_nagare_fn_method_decisionsession_decide(
-                    self.uniffiCloneHandle(),
-                    FfiConverterTypeDecisionInput_lower(input)
+                        self.uniffiCloneHandle(),FfiConverterTypeDecisionInput_lower(input)
                 )
             },
             pollFunc: ffi_nagare_rust_future_poll_rust_buffer,
@@ -1293,8 +1355,7 @@ open func state()async  -> DecisionSessionState  {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_nagare_fn_method_decisionsession_state(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_nagare_rust_future_poll_rust_buffer,
@@ -1347,7 +1408,7 @@ public func FfiConverterTypeDecisionSession_lift(_ handle: UInt64) throws -> Dec
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDecisionSession_lower(_ value: DecisionSession) -> UInt64 {
+@Sendable public func FfiConverterTypeDecisionSession_lower(_ value: DecisionSession) -> UInt64 {
     return FfiConverterTypeDecisionSession.lower(value)
 }
 
@@ -1401,9 +1462,10 @@ open class ForeignTool: ForeignToolProtocol, @unchecked Sendable {
 public convenience init(definition: ToolFunction, handler: ForeignToolHandler) {
     let handle =
         try! rustCall() {
+        uniffiCallStatus in
     uniffi_nagare_fn_constructor_foreigntool_new(
         FfiConverterTypeToolFunction_lower(definition),
-        FfiConverterCallbackInterfaceForeignToolHandler_lower(handler),$0
+        FfiConverterCallbackInterfaceForeignToolHandler_lower(handler),uniffiCallStatus
     )
 }
     self.init(unsafeFromHandle: handle)
@@ -1462,7 +1524,7 @@ public func FfiConverterTypeForeignTool_lift(_ handle: UInt64) throws -> Foreign
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeForeignTool_lower(_ value: ForeignTool) -> UInt64 {
+@Sendable public func FfiConverterTypeForeignTool_lower(_ value: ForeignTool) -> UInt64 {
     return FfiConverterTypeForeignTool.lower(value)
 }
 
@@ -1538,8 +1600,7 @@ open func state()async  -> TextToSpeechSessionState  {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_nagare_fn_method_texttospeechsession_state(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_nagare_rust_future_poll_rust_buffer,
@@ -1556,8 +1617,7 @@ open func synthesize(input: String)async throws  -> TextToSpeechOutput  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_nagare_fn_method_texttospeechsession_synthesize(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(input)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(input)
                 )
             },
             pollFunc: ffi_nagare_rust_future_poll_rust_buffer,
@@ -1573,8 +1633,7 @@ open func synthesizeStream(input: String)async  -> TextToSpeechSessionStream  {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_nagare_fn_method_texttospeechsession_synthesize_stream(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(input)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(input)
                 )
             },
             pollFunc: ffi_nagare_rust_future_poll_u64,
@@ -1627,7 +1686,7 @@ public func FfiConverterTypeTextToSpeechSession_lift(_ handle: UInt64) throws ->
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTextToSpeechSession_lower(_ value: TextToSpeechSession) -> UInt64 {
+@Sendable public func FfiConverterTypeTextToSpeechSession_lower(_ value: TextToSpeechSession) -> UInt64 {
     return FfiConverterTypeTextToSpeechSession.lower(value)
 }
 
@@ -1698,8 +1757,9 @@ open class TextToSpeechSessionStream: TextToSpeechSessionStreamProtocol, @unchec
     
 open func cancelToken() -> CancelToken  {
     return try!  FfiConverterTypeCancelToken_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_nagare_fn_method_texttospeechsessionstream_cancel_token(
-            self.uniffiCloneHandle(),$0
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -1709,8 +1769,7 @@ open func next()async  -> TextToSpeechSessionStreamChunk?  {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_nagare_fn_method_texttospeechsessionstream_next(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_nagare_rust_future_poll_rust_buffer,
@@ -1763,7 +1822,7 @@ public func FfiConverterTypeTextToSpeechSessionStream_lift(_ handle: UInt64) thr
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTextToSpeechSessionStream_lower(_ value: TextToSpeechSessionStream) -> UInt64 {
+@Sendable public func FfiConverterTypeTextToSpeechSessionStream_lower(_ value: TextToSpeechSessionStream) -> UInt64 {
     return FfiConverterTypeTextToSpeechSessionStream.lower(value)
 }
 
@@ -1840,18 +1899,20 @@ open class ToolCallArgumentStream: ToolCallArgumentStreamProtocol, @unchecked Se
     
 open func finish(call: ToolCall)throws  -> ToolCallArgumentDelta  {
     return try  FfiConverterTypeToolCallArgumentDelta_lift(try rustCallWithError(FfiConverterTypeChatSessionError_lift) {
+        uniffiCallStatus in
     uniffi_nagare_fn_method_toolcallargumentstream_finish(
             self.uniffiCloneHandle(),
-        FfiConverterTypeToolCall_lower(call),$0
+        FfiConverterTypeToolCall_lower(call),uniffiCallStatus
     )
 })
 }
     
 open func update(raw: String)throws  -> ToolCallArgumentDelta  {
     return try  FfiConverterTypeToolCallArgumentDelta_lift(try rustCallWithError(FfiConverterTypeChatSessionError_lift) {
+        uniffiCallStatus in
     uniffi_nagare_fn_method_toolcallargumentstream_update(
             self.uniffiCloneHandle(),
-        FfiConverterString.lower(raw),$0
+        FfiConverterString.lower(raw),uniffiCallStatus
     )
 })
 }
@@ -1897,7 +1958,7 @@ public func FfiConverterTypeToolCallArgumentStream_lift(_ handle: UInt64) throws
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeToolCallArgumentStream_lower(_ value: ToolCallArgumentStream) -> UInt64 {
+@Sendable public func FfiConverterTypeToolCallArgumentStream_lower(_ value: ToolCallArgumentStream) -> UInt64 {
     return FfiConverterTypeToolCallArgumentStream.lower(value)
 }
 
@@ -1953,12 +2014,13 @@ public func FfiConverterTypeToolCallArgumentDelta_lift(_ buf: RustBuffer) throws
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeToolCallArgumentDelta_lower(_ value: ToolCallArgumentDelta) -> RustBuffer {
+@Sendable public func FfiConverterTypeToolCallArgumentDelta_lower(_ value: ToolCallArgumentDelta) -> RustBuffer {
     return FfiConverterTypeToolCallArgumentDelta.lower(value)
 }
 
 
-public enum ChatSessionError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
+public 
+enum ChatSessionError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
 
     
     
@@ -2065,12 +2127,11 @@ public func FfiConverterTypeChatSessionError_lift(_ buf: RustBuffer) throws -> C
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChatSessionError_lower(_ value: ChatSessionError) -> RustBuffer {
+@Sendable public func FfiConverterTypeChatSessionError_lower(_ value: ChatSessionError) -> RustBuffer {
     return FfiConverterTypeChatSessionError.lower(value)
 }
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum ChatSessionState: Equatable, Hashable, Codable {
     
@@ -2145,13 +2206,12 @@ public func FfiConverterTypeChatSessionState_lift(_ buf: RustBuffer) throws -> C
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChatSessionState_lower(_ value: ChatSessionState) -> RustBuffer {
+@Sendable public func FfiConverterTypeChatSessionState_lower(_ value: ChatSessionState) -> RustBuffer {
     return FfiConverterTypeChatSessionState.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum ChatSessionStreamChunk: Equatable, Hashable, Codable {
     
@@ -2228,13 +2288,14 @@ public func FfiConverterTypeChatSessionStreamChunk_lift(_ buf: RustBuffer) throw
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChatSessionStreamChunk_lower(_ value: ChatSessionStreamChunk) -> RustBuffer {
+@Sendable public func FfiConverterTypeChatSessionStreamChunk_lower(_ value: ChatSessionStreamChunk) -> RustBuffer {
     return FfiConverterTypeChatSessionStreamChunk.lower(value)
 }
 
 
 
-public enum ClassificationSessionError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
+public 
+enum ClassificationSessionError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
 
     
     
@@ -2321,12 +2382,11 @@ public func FfiConverterTypeClassificationSessionError_lift(_ buf: RustBuffer) t
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeClassificationSessionError_lower(_ value: ClassificationSessionError) -> RustBuffer {
+@Sendable public func FfiConverterTypeClassificationSessionError_lower(_ value: ClassificationSessionError) -> RustBuffer {
     return FfiConverterTypeClassificationSessionError.lower(value)
 }
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum ClassificationSessionState: Equatable, Hashable, Codable {
     
@@ -2387,13 +2447,14 @@ public func FfiConverterTypeClassificationSessionState_lift(_ buf: RustBuffer) t
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeClassificationSessionState_lower(_ value: ClassificationSessionState) -> RustBuffer {
+@Sendable public func FfiConverterTypeClassificationSessionState_lower(_ value: ClassificationSessionState) -> RustBuffer {
     return FfiConverterTypeClassificationSessionState.lower(value)
 }
 
 
 
-public enum DecisionSessionError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
+public 
+enum DecisionSessionError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
 
     
     
@@ -2508,12 +2569,11 @@ public func FfiConverterTypeDecisionSessionError_lift(_ buf: RustBuffer) throws 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDecisionSessionError_lower(_ value: DecisionSessionError) -> RustBuffer {
+@Sendable public func FfiConverterTypeDecisionSessionError_lower(_ value: DecisionSessionError) -> RustBuffer {
     return FfiConverterTypeDecisionSessionError.lower(value)
 }
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum DecisionSessionState: Equatable, Hashable, Codable {
     
@@ -2574,13 +2634,14 @@ public func FfiConverterTypeDecisionSessionState_lift(_ buf: RustBuffer) throws 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDecisionSessionState_lower(_ value: DecisionSessionState) -> RustBuffer {
+@Sendable public func FfiConverterTypeDecisionSessionState_lower(_ value: DecisionSessionState) -> RustBuffer {
     return FfiConverterTypeDecisionSessionState.lower(value)
 }
 
 
 
-public enum ForeignToolError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
+public 
+enum ForeignToolError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
 
     
     
@@ -2649,12 +2710,13 @@ public func FfiConverterTypeForeignToolError_lift(_ buf: RustBuffer) throws -> F
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeForeignToolError_lower(_ value: ForeignToolError) -> RustBuffer {
+@Sendable public func FfiConverterTypeForeignToolError_lower(_ value: ForeignToolError) -> RustBuffer {
     return FfiConverterTypeForeignToolError.lower(value)
 }
 
 
-public enum TextToSpeechSessionError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
+public 
+enum TextToSpeechSessionError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
 
     
     
@@ -2741,12 +2803,11 @@ public func FfiConverterTypeTextToSpeechSessionError_lift(_ buf: RustBuffer) thr
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTextToSpeechSessionError_lower(_ value: TextToSpeechSessionError) -> RustBuffer {
+@Sendable public func FfiConverterTypeTextToSpeechSessionError_lower(_ value: TextToSpeechSessionError) -> RustBuffer {
     return FfiConverterTypeTextToSpeechSessionError.lower(value)
 }
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum TextToSpeechSessionState: Equatable, Hashable, Codable {
     
@@ -2807,13 +2868,12 @@ public func FfiConverterTypeTextToSpeechSessionState_lift(_ buf: RustBuffer) thr
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTextToSpeechSessionState_lower(_ value: TextToSpeechSessionState) -> RustBuffer {
+@Sendable public func FfiConverterTypeTextToSpeechSessionState_lower(_ value: TextToSpeechSessionState) -> RustBuffer {
     return FfiConverterTypeTextToSpeechSessionState.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum TextToSpeechSessionStreamChunk: Equatable, Hashable, Codable {
     
@@ -2880,7 +2940,7 @@ public func FfiConverterTypeTextToSpeechSessionStreamChunk_lift(_ buf: RustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTextToSpeechSessionStreamChunk_lower(_ value: TextToSpeechSessionStreamChunk) -> RustBuffer {
+@Sendable public func FfiConverterTypeTextToSpeechSessionStreamChunk_lower(_ value: TextToSpeechSessionStreamChunk) -> RustBuffer {
     return FfiConverterTypeTextToSpeechSessionStreamChunk.lower(value)
 }
 
@@ -2924,7 +2984,9 @@ fileprivate struct UniffiCallbackInterfaceForeignToolHandler {
             uniffiCallbackData: UInt64,
             uniffiOutDroppedCallback: UnsafeMutablePointer<UniffiForeignFutureDroppedCallbackStruct>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let argumentsJson = argumentsJson
+
+            let makeCall: @Sendable () async throws -> String = {
                 () async throws -> String in
                 guard let uniffiObj = try? FfiConverterCallbackInterfaceForeignToolHandler.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -2934,7 +2996,7 @@ fileprivate struct UniffiCallbackInterfaceForeignToolHandler {
                 )
             }
 
-            let uniffiHandleSuccess = { (returnValue: String) in
+            let uniffiHandleSuccess: @Sendable (String) -> () = { (returnValue) in
                 uniffiFutureCallback(
                     uniffiCallbackData,
                     UniffiForeignFutureResultRustBuffer(
@@ -2943,7 +3005,7 @@ fileprivate struct UniffiCallbackInterfaceForeignToolHandler {
                     )
                 )
             }
-            let uniffiHandleError = { (statusCode, errorBuf) in
+            let uniffiHandleError: @Sendable (Int8, RustBuffer) -> () = { (statusCode, errorBuf) in
                 uniffiFutureCallback(
                     uniffiCallbackData,
                     UniffiForeignFutureResultRustBuffer(
@@ -2964,7 +3026,11 @@ fileprivate struct UniffiCallbackInterfaceForeignToolHandler {
 
     // Rust stores this pointer for future callback invocations, so it must live
     // for the process lifetime (not just for the init function call).
-    static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceForeignToolHandler> = {
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceForeignToolHandler> = {
         let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceForeignToolHandler>.allocate(capacity: 1)
         ptr.initialize(to: vtable)
         return UnsafePointer(ptr)
@@ -3031,7 +3097,7 @@ public func FfiConverterCallbackInterfaceForeignToolHandler_lift(_ handle: UInt6
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterCallbackInterfaceForeignToolHandler_lower(_ v: ForeignToolHandler) -> UInt64 {
+@Sendable public func FfiConverterCallbackInterfaceForeignToolHandler_lower(_ v: ForeignToolHandler) -> UInt64 {
     return FfiConverterCallbackInterfaceForeignToolHandler.lower(v)
 }
 
@@ -3280,9 +3346,9 @@ fileprivate func uniffiFutureContinuationCallback(handle: UInt64, pollResult: In
     }
 }
 private func uniffiTraitInterfaceCallAsync<T>(
-    makeCall: @escaping () async throws -> T,
-    handleSuccess: @escaping (T) -> (),
-    handleError: @escaping (Int8, RustBuffer) -> (),
+    makeCall: @escaping @Sendable () async throws -> T,
+    handleSuccess: @escaping @Sendable (T) -> (),
+    handleError: @escaping @Sendable (Int8, RustBuffer) -> (),
     droppedCallback: UnsafeMutablePointer<UniffiForeignFutureDroppedCallbackStruct>
 ) {
     let task = Task {
@@ -3311,10 +3377,10 @@ private func uniffiTraitInterfaceCallAsync<T>(
 }
 
 private func uniffiTraitInterfaceCallAsyncWithError<T, E>(
-    makeCall: @escaping () async throws -> T,
-    handleSuccess: @escaping (T) -> (),
-    handleError: @escaping (Int8, RustBuffer) -> (),
-    lowerError: @escaping (E) -> RustBuffer,
+    makeCall: @escaping @Sendable () async throws -> T,
+    handleSuccess: @escaping @Sendable (T) -> (),
+    handleError: @escaping @Sendable (Int8, RustBuffer) -> (),
+    lowerError: @escaping @Sendable (E) -> RustBuffer,
     droppedCallback: UnsafeMutablePointer<UniffiForeignFutureDroppedCallbackStruct>
 ) {
     let task = Task {
@@ -3371,8 +3437,9 @@ public func uniffiForeignFutureHandleCountNagare() -> Int {
 }
 public func toolCallArgumentStreamCreate(tools: [ToolNamespace]) -> ToolCallArgumentStream  {
     return try!  FfiConverterTypeToolCallArgumentStream_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_nagare_fn_func_tool_call_argument_stream_create(
-        FfiConverterSequenceTypeToolNamespace.lower(tools),$0
+        FfiConverterSequenceTypeToolNamespace.lower(tools),uniffiCallStatus
     )
 })
 }
@@ -3386,88 +3453,88 @@ private enum InitializationResult {
 // the code inside is only computed once.
 private let initializationResult: InitializationResult = {
     // Get the bindings contract version from our ComponentInterface
-    let bindings_contract_version = 30
+    let bindings_contract_version = 33
     // Get the scaffolding contract version by calling the into the dylib
     let scaffolding_contract_version = ffi_nagare_uniffi_contract_version()
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_nagare_checksum_func_tool_call_argument_stream_create() != 13199) {
+    if (uniffi_nagare_checksum_func_tool_call_argument_stream_create() != 24451) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_chatsession_add_foreign_tool() != 48906) {
+    if (uniffi_nagare_checksum_method_chatsession_add_foreign_tool() != 676) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_chatsession_add_foreign_tools() != 57388) {
+    if (uniffi_nagare_checksum_method_chatsession_add_foreign_tools() != 13972) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_chatsession_messages() != 35188) {
+    if (uniffi_nagare_checksum_method_chatsession_messages() != 60328) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_chatsession_reply() != 25677) {
+    if (uniffi_nagare_checksum_method_chatsession_reply() != 54716) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_chatsession_reply_with_stream() != 12378) {
+    if (uniffi_nagare_checksum_method_chatsession_reply_with_stream() != 3888) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_chatsession_reset() != 1317) {
+    if (uniffi_nagare_checksum_method_chatsession_reset() != 47326) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_chatsession_sampling_defaults() != 47931) {
+    if (uniffi_nagare_checksum_method_chatsession_sampling_defaults() != 65326) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_chatsession_state() != 61854) {
+    if (uniffi_nagare_checksum_method_chatsession_state() != 25631) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_chatsession_supports_tool_calls() != 55549) {
+    if (uniffi_nagare_checksum_method_chatsession_supports_tool_calls() != 12743) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_chatsessionstream_cancel_token() != 18598) {
+    if (uniffi_nagare_checksum_method_chatsessionstream_cancel_token() != 39328) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_chatsessionstream_next() != 38311) {
+    if (uniffi_nagare_checksum_method_chatsessionstream_next() != 19490) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_chatinstance_model() != 52758) {
+    if (uniffi_nagare_checksum_method_chatinstance_model() != 60221) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_toolcallargumentstream_finish() != 39556) {
+    if (uniffi_nagare_checksum_method_toolcallargumentstream_finish() != 8171) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_toolcallargumentstream_update() != 26013) {
+    if (uniffi_nagare_checksum_method_toolcallargumentstream_update() != 47163) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_classificationsession_classify() != 62366) {
+    if (uniffi_nagare_checksum_method_classificationsession_classify() != 48334) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_classificationsession_state() != 63891) {
+    if (uniffi_nagare_checksum_method_classificationsession_state() != 17138) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_decisionsession_decide() != 3185) {
+    if (uniffi_nagare_checksum_method_decisionsession_decide() != 38779) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_decisionsession_state() != 7935) {
+    if (uniffi_nagare_checksum_method_decisionsession_state() != 49411) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_texttospeechsession_state() != 12535) {
+    if (uniffi_nagare_checksum_method_texttospeechsession_state() != 49553) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_texttospeechsession_synthesize() != 37717) {
+    if (uniffi_nagare_checksum_method_texttospeechsession_synthesize() != 58287) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_texttospeechsession_synthesize_stream() != 498) {
+    if (uniffi_nagare_checksum_method_texttospeechsession_synthesize_stream() != 38257) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_texttospeechsessionstream_cancel_token() != 440) {
+    if (uniffi_nagare_checksum_method_texttospeechsessionstream_cancel_token() != 62361) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_texttospeechsessionstream_next() != 21181) {
+    if (uniffi_nagare_checksum_method_texttospeechsessionstream_next() != 40367) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_constructor_foreigntool_new() != 14839) {
+    if (uniffi_nagare_checksum_constructor_foreigntool_new() != 54213) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nagare_checksum_method_foreigntoolhandler_invoke_json() != 764) {
+    if (uniffi_nagare_checksum_method_foreigntoolhandler_invoke_json() != 58813) {
         return InitializationResult.apiChecksumMismatch
     }
 

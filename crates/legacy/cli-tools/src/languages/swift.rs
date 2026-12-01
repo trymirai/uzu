@@ -1,16 +1,13 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{fs, path::Path};
 
-use anyhow::{Context, Result, anyhow};
-use regex::Regex;
+use anyhow::{Context, Result};
+use uniffi::{GenerateOptions, TargetLanguage};
 
 use crate::{
     configs::{ALL_TARGET, Paths, PlatformsConfig},
     languages::{LanguageBackend, LanguageBackendTarget, generate_swift_extensions},
     types::{Command, Configuration, Language},
-    utilities::fs::copy_directory,
+    utilities::fs::recreate_directory,
 };
 
 const FRAMEWORK_URL_TEMPLATE: &str = "https://artifacts.trymirai.com/uzu-swift/releases/{version}.zip";
@@ -42,55 +39,63 @@ impl LanguageBackend for SwiftLanguageBackend {
         targets: Vec<LanguageBackendTarget>,
     ) -> Result<()> {
         let paths = Paths::new()?;
-        let crate_path = paths.crate_path(&paths.main_crate);
-        let xcframework_path = paths.swift_xcframework_path();
+        let mut libraries = Vec::new();
+        for target in &targets {
+            Command::cargo_build(paths.main_crate.clone(), target.name.clone(), target.features.clone(), configuration)
+                .with_envs(self.config.required_envs_for_target(target.name.clone())?)
+                .run()?;
+            libraries.push(
+                paths.target_profile_path(&target.name, configuration).join(format!("lib{}.a", paths.main_crate)),
+            );
+        }
+        let library = libraries.first().context("No targets to build")?;
+
+        let bindings_path = paths.swift_bindings_path();
+        recreate_directory(&bindings_path)?;
+        uniffi::generate(GenerateOptions {
+            languages: vec![TargetLanguage::Swift],
+            source: library.to_str().context("Library path is not UTF-8")?.into(),
+            out_dir: bindings_path.to_str().context("Bindings path is not UTF-8")?.into(),
+            metadata_no_deps: true,
+            ..Default::default()
+        })?;
+
         let generated_sources_path = paths.swift_generated_sources_path();
-        let extensions_path = generated_sources_path.join("Extensions.swift");
-
-        let slices_path = paths.swift_slices_path();
-        let output_path = crate_path.join(&paths.main_crate);
-
-        if slices_path.exists() {
-            fs::remove_dir_all(&slices_path)?;
+        let sources_path = generated_sources_path.join(&paths.main_crate);
+        let headers_path = bindings_path.join("Headers");
+        recreate_directory(&generated_sources_path)?;
+        fs::create_dir_all(&sources_path)?;
+        fs::create_dir_all(&headers_path)?;
+        let mut file_names = fs::read_dir(&bindings_path)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<Result<Vec<_>, _>>()?;
+        file_names.sort();
+        let mut modulemap = String::new();
+        for file_name in file_names {
+            let path = bindings_path.join(&file_name);
+            let destination_path = match path.extension().and_then(|extension| extension.to_str()) {
+                Some("swift") => &sources_path,
+                Some("h") => &headers_path,
+                Some("modulemap") => {
+                    modulemap.push_str(&fs::read_to_string(&path)?);
+                    modulemap.push('\n');
+                    continue;
+                },
+                _ => continue,
+            };
+            fs::copy(&path, destination_path.join(&file_name))?;
         }
-        fs::create_dir_all(&slices_path)?;
+        fs::write(headers_path.join("module.modulemap"), modulemap)?;
 
-        for target in targets.iter() {
-            if output_path.exists() {
-                fs::remove_dir_all(&output_path)?;
-            }
-
-            Command::cargo_swift_package(
-                paths.main_crate.clone(),
-                target.name.clone(),
-                target.features.clone(),
-                configuration,
-            )
-            .with_current_path(&crate_path)
-            .with_envs(self.config.required_envs_for_target(target.name.clone())?)
-            .run()?;
-
-            let slice_dir = slices_path.join(&target.name);
-            fs::rename(&output_path, &slice_dir).context("Moving cargo-swift output to slice dir")?;
-        }
-
+        let xcframework_path = paths.swift_xcframework_path();
         if xcframework_path.exists() {
             fs::remove_dir_all(&xcframework_path)?;
         }
-        let slice_libs_with_headers = collect_slice_libs_with_headers(&paths.main_crate, &slices_path)?;
-        Command::xcodebuild_create_xcframework(slice_libs_with_headers, xcframework_path.clone()).run()?;
+        let libraries_with_headers = libraries.into_iter().map(|library| (library, headers_path.clone())).collect();
+        Command::xcodebuild_create_xcframework(libraries_with_headers, xcframework_path.clone()).run()?;
         Command::codesign_adhoc(xcframework_path).run()?;
 
-        if generated_sources_path.exists() {
-            fs::remove_dir_all(&generated_sources_path)?;
-        }
-        let any_slice_path = fs::read_dir(&slices_path)?.next().context("No slices produced")??;
-        let sources_path = any_slice_path.path().join("Sources");
-        fs::create_dir_all(&generated_sources_path)?;
-        copy_directory(&sources_path, &generated_sources_path)?;
-        generate_swift_extensions(paths.crates_path(), extensions_path.clone())?;
-
-        Ok(())
+        generate_swift_extensions(&paths.crates_path(), &generated_sources_path.join("Extensions.swift"))
     }
 
     fn test_target(
@@ -152,100 +157,10 @@ impl LanguageBackend for SwiftLanguageBackend {
         let url = FRAMEWORK_URL_TEMPLATE.replace("{version}", version);
         let replacement = format!("url: \"{url}\",\n            checksum: \"{checksum}\"");
         let body = body.replace("path: \"uzu.xcframework\"", &replacement);
-        let body = body.replace("path: \"Sources/", "path: \"crates/legacy/uzu/bindings/swift/Sources/");
-
-        // Inject `path:` after `dependencies:` so the resulting argument order
-        // matches PackageDescription's Target initializer (name, dependencies, path, ...).
-        let target_paths = [
-            (r"\.target\(", "Uzu", "crates/legacy/uzu/bindings/swift/Sources/Uzu"),
-            (r"\.executableTarget\(", "Examples", "crates/legacy/uzu/bindings/swift/Sources/Examples"),
-            (r"\.testTarget\(", "UzuTests", "crates/legacy/uzu/bindings/swift/Tests/UzuTests"),
-        ];
-        let mut body = body;
-        for (target_kind, name, source_path) in target_paths {
-            let pattern = format!(
-                r#"(?s){}\s*\n(?P<indent>\s*)name:\s*"{}",\s*\n\s*dependencies:\s*\[.*?\](?P<comma>,?)"#,
-                target_kind, name,
-            );
-            let regex = Regex::new(&pattern)?;
-            let captured =
-                regex.captures(&body).with_context(|| format!("Failed to locate target {name} for path injection"))?;
-            let matched = captured.get(0).unwrap().as_str().to_string();
-            let indent = captured.name("indent").context("Missing indent in captured")?.as_str().to_string();
-            let trailing = captured.name("comma").context("Missing comma in captured")?.as_str().to_string();
-            let comma_after_path = if trailing.is_empty() {
-                ""
-            } else {
-                ","
-            };
-            let stripped = matched.strip_suffix(',').unwrap_or(&matched);
-            let replacement = format!("{stripped},\n{indent}path: \"{source_path}\"{comma_after_path}");
-            body = body.replacen(&matched, &replacement, 1);
-        }
+        let body = body.replace("path: \"", "path: \"crates/legacy/uzu/bindings/swift/");
 
         fs::write(paths.root_package_swift_path(), body)?;
 
         Ok(())
     }
-}
-
-fn collect_slice_libs_with_headers(
-    name: &str,
-    slices_path: &Path,
-) -> Result<Vec<(PathBuf, PathBuf)>> {
-    let mut results = Vec::new();
-    for entry in fs::read_dir(slices_path)? {
-        let entry = entry?;
-        let xcframework_path = entry.path().join(format!("{}.xcframework", name));
-        if !xcframework_path.exists() {
-            continue;
-        }
-        for entry in fs::read_dir(&xcframework_path)? {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let static_lib_path = find_static_lib(&path)?;
-            let headers_path = find_modulemap_directory(&path.join("Headers"))?;
-            results.push((static_lib_path, headers_path));
-        }
-    }
-    if results.is_empty() {
-        return Err(anyhow!("No slices produced"));
-    }
-    Ok(results)
-}
-
-fn find_modulemap_directory(headers_path: &Path) -> Result<PathBuf> {
-    if headers_path.join("module.modulemap").exists() {
-        return Ok(headers_path.to_path_buf());
-    }
-    for entry in fs::read_dir(headers_path)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() && path.join("module.modulemap").exists() {
-            return Ok(path);
-        }
-    }
-    Err(anyhow!("module.modulemap not found in {}", headers_path.display()))
-}
-
-fn find_static_lib(slice_path: &Path) -> Result<PathBuf> {
-    fn walk(path: &Path) -> Option<PathBuf> {
-        let entries = fs::read_dir(path).ok()?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && path.extension().and_then(|extension| extension.to_str()) == Some("a") {
-                return Some(path);
-            }
-            if path.is_dir()
-                && let Some(found) = walk(&path)
-            {
-                return Some(found);
-            }
-        }
-        None
-    }
-    walk(slice_path).context("Static lib (.a) not found in the slice")
 }

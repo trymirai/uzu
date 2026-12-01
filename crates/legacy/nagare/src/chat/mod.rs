@@ -1,3 +1,5 @@
+#[cfg(not(target_family = "wasm"))]
+use tracing::instrument::WithSubscriber;
 #[cfg(feature = "bindings-napi")]
 mod bindings_napi;
 #[cfg(feature = "bindings-pyo3")]
@@ -6,6 +8,7 @@ mod bindings_pyo3;
 mod bindings_wasm;
 mod chat_instance;
 mod error;
+mod image;
 pub mod message;
 pub mod token;
 pub mod tool_call;
@@ -141,6 +144,13 @@ impl ChatSession {
     }
 
     pub async fn with_instance(instance: &ChatInstance) -> Result<Self, ChatSessionError> {
+        Self::with_instance_and_energy(instance, true).await
+    }
+
+    pub async fn with_instance_and_energy(
+        instance: &ChatInstance,
+        measure_energy: bool,
+    ) -> Result<Self, ChatSessionError> {
         let model = instance.model();
 
         let instance_future = {
@@ -148,7 +158,9 @@ impl ChatSession {
             async move {
                 match instance.kind() {
                     ChatInstanceKind::Token(shared) => {
-                        token::Session::with_instance(shared, instance.reference(), &model).await.map(Instance::Token)
+                        token::Session::with_instance(shared, instance.reference(), &model, measure_energy)
+                            .await
+                            .map(Instance::Token)
                     },
                     ChatInstanceKind::Message(shared) => {
                         message::Session::with_instance(shared).await.map(Instance::Message)
@@ -157,7 +169,8 @@ impl ChatSession {
             }
         };
         #[cfg(not(target_family = "wasm"))]
-        let instance = tokio::spawn(instance_future).await.map_err(ChatSessionError::backend)??;
+        let instance =
+            tokio::spawn(instance_future.with_current_subscriber()).await.map_err(ChatSessionError::backend)??;
         #[cfg(target_family = "wasm")]
         let instance = instance_future.await?;
 
@@ -250,8 +263,9 @@ impl ChatSession {
         completed_stats: &mut Vec<ChatReplyStats>,
     ) -> Option<Vec<ChatReply>> {
         // prepare all messages
-        let all_messages = {
+        let (history, all_messages) = {
             let mut messages_guard = self.messages.lock().await;
+            let history = messages_guard.clone();
             messages_guard.extend(input);
 
             // register tools if needed
@@ -262,7 +276,7 @@ impl ChatSession {
                 }
             }
 
-            messages_guard.clone()
+            (history, messages_guard.clone())
         };
 
         let mut outputs: IndexMap<u32, ChatReply> = IndexMap::new();
@@ -316,6 +330,9 @@ impl ChatSession {
                     }
                 },
                 Err(error) => {
+                    if outputs.is_empty() {
+                        *self.messages.lock().await = history;
+                    }
                     let _ = sender.send(ChatSessionStreamChunk::Error {
                         error,
                     });
@@ -998,16 +1015,57 @@ mod tests {
         }
     }
 
+    /// Answers with text unless the input holds a message with the text "broken"; then it fails before any output.
+    struct FailsOnBrokenMessage;
+
+    impl BackendInstance for FailsOnBrokenMessage {
+        type StreamConfig = ChatReplyConfig;
+        type StreamInput = Vec<ChatMessage>;
+        type StreamOutput = BackendOutput;
+        type StreamMetrics = Option<Infallible>;
+
+        fn state(&self) -> Pin<Box<dyn Future<Output = Result<Box<dyn State>, Error>> + Send + '_>> {
+            Box::pin(async { Ok(Box::new(EmptyState) as Box<dyn State>) })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            input: &'a Self::StreamInput,
+            _state: &'a mut dyn State,
+            _config: Self::StreamConfig,
+            _cancel_token: CancellationToken,
+        ) -> Pin<Box<dyn InstanceStream<Item = Result<BackendOutput, Error>, Metrics = Self::StreamMetrics> + Send + 'a>>
+        {
+            Box::pin(NoMetricsStream::new(futures::stream::once(async move {
+                if input.iter().any(|message| message.text().as_deref() == Some("broken")) {
+                    return Err("broken input".into());
+                }
+                Ok(BackendOutput {
+                    text: Some("Answer".to_string()),
+                    finish_reason: Some(ChatReplyFinishReason::Stop),
+                    ..Default::default()
+                })
+            })))
+        }
+
+        fn peak_memory_usage(&self) -> Option<usize> {
+            None
+        }
+    }
+
     async fn tool_session(
         rounds: usize,
         continue_answer: Option<Arc<Notify>>,
     ) -> ChatSession {
-        let instance = message::Session::with_instance(Arc::new(ToolsThenAnswer {
+        clock_session(Arc::new(ToolsThenAnswer {
             rounds,
             continue_answer,
         }))
         .await
-        .unwrap();
+    }
+
+    async fn clock_session(instance: Arc<dyn shoji::traits::backend::chat_message::Instance>) -> ChatSession {
+        let instance = message::Session::with_instance(instance).await.unwrap();
         let mut session = ChatSession {
             instance: Arc::new(Mutex::new(Instance::Message(instance))),
             state: Arc::new(Mutex::new(ChatSessionState::Idle)),
@@ -1142,6 +1200,51 @@ mod tests {
         let messages = session.messages().await;
         assert_eq!(messages.iter().map(|message| message.tool_call_results().len()).sum::<usize>(), 12);
         assert_eq!(messages.last().unwrap().role, ChatRole::Tool {});
+    }
+
+    /// Runs one turn until its stream ends, so the session is idle again, and returns the last reply text or the error.
+    async fn finished_turn(
+        session: &ChatSession,
+        text: &str,
+    ) -> Result<Option<String>, ChatSessionError> {
+        let stream = session
+            .reply_with_stream(vec![ChatMessage::user().with_text(text.to_string())], ChatReplyConfig::default())
+            .await;
+        let mut result = Ok(None);
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                ChatSessionStreamChunk::Replies {
+                    replies,
+                } => result = Ok(replies[0].message.text()),
+                ChatSessionStreamChunk::Error {
+                    error,
+                } => result = Err(error),
+                ChatSessionStreamChunk::ToolResults {
+                    ..
+                } => {},
+            }
+        }
+        result
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_fails_before_replying_leaves_the_history_unchanged() {
+        let session = clock_session(Arc::new(FailsOnBrokenMessage)).await;
+
+        // the registered tools insert their message at the start of a history without one
+        let error = finished_turn(&session, "broken").await.unwrap_err();
+        assert!(error.to_string().contains("broken input"));
+        assert!(session.messages().await.is_empty());
+
+        assert_eq!(finished_turn(&session, "Hello").await.unwrap().as_deref(), Some("Answer"));
+        let history = session.messages().await;
+        assert_eq!(history.len(), 3);
+
+        assert!(finished_turn(&session, "broken").await.is_err());
+        assert_eq!(session.messages().await, history);
+
+        assert_eq!(finished_turn(&session, "Again").await.unwrap().as_deref(), Some("Answer"));
+        assert_eq!(session.messages().await.len(), 5);
     }
 
     #[test]

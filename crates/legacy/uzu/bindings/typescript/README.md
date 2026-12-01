@@ -4,7 +4,7 @@
   </picture>
 </p>
 
-<a href="https://discord.com/invite/trymirai"><img src="https://img.shields.io/discord/1377764166764462120?label=Discord&color=brightgreen" alt="Discord"></a> <a href="mailto:contact@getmirai.co?subject=Interested%20in%20Mirai"><img src="https://img.shields.io/badge/Send-Email-brightgreen" alt="Contact us"></a> <a href="https://docs.trymirai.com"><img src="https://img.shields.io/badge/Read-Docs-brightgreen" alt="Read docs"></a> [![License](https://img.shields.io/badge/License-MIT-brightgreen)](LICENSE) [![Build](https://github.com/trymirai/uzu/actions/workflows/tests.yml/badge.svg)](https://github.com/trymirai/uzu/actions) [![TypeScript](https://img.shields.io/badge/TypeScript-yellow)](crates/legacy/uzu/bindings/typescript) [![Package](https://img.shields.io/npm/v/@trymirai/uzu?color=yellow&label=Package&v=0.7.5)](https://www.npmjs.com/package/@trymirai/uzu) [![Downloads](https://img.shields.io/npm/dm/@trymirai/uzu?color=yellow&label=Downloads&v=0.7.5)](https://www.npmjs.com/package/@trymirai/uzu) 
+<a href="https://discord.com/invite/trymirai"><img src="https://img.shields.io/discord/1377764166764462120?label=Discord&color=brightgreen" alt="Discord"></a> <a href="mailto:contact@getmirai.co?subject=Interested%20in%20Mirai"><img src="https://img.shields.io/badge/Send-Email-brightgreen" alt="Contact us"></a> <a href="https://docs.trymirai.com"><img src="https://img.shields.io/badge/Read-Docs-brightgreen" alt="Read docs"></a> [![License](https://img.shields.io/badge/License-MIT-brightgreen)](LICENSE) [![Build](https://github.com/trymirai/uzu/actions/workflows/tests.yml/badge.svg)](https://github.com/trymirai/uzu/actions) [![TypeScript](https://img.shields.io/badge/TypeScript-yellow)](crates/legacy/uzu/bindings/typescript) [![Package](https://img.shields.io/npm/v/@trymirai/uzu?color=yellow&label=Package&v=0.7.6)](https://www.npmjs.com/package/@trymirai/uzu) [![Downloads](https://img.shields.io/npm/dm/@trymirai/uzu?color=yellow&label=Downloads&v=0.7.6)](https://www.npmjs.com/package/@trymirai/uzu) 
 
 # uzu
 
@@ -23,7 +23,7 @@ A high-performance inference engine for AI models. It allows you to deploy AI di
 Add the dependency:
 
 ```bash
-pnpm add @trymirai/uzu@0.7.5
+pnpm add @trymirai/uzu@0.7.6
 ```
 
 Run the code below:
@@ -35,7 +35,7 @@ async function main() {
     let engineConfig = EngineConfig.create();
     let engine = await Engine.create(engineConfig);
 
-    let model = await engine.model('alibaba:qwen3.5:0.8b:mirai:mirai-m:4');
+    let model = await engine.model('trymirai/Qwen3.5-0.8B-M');
     if (!model) {
         throw new Error('Model not found');
     }
@@ -73,7 +73,7 @@ Everything from model downloading to inference configuration is handled automati
 
 ## Examples
 
-You can run any example via `cargo tools example` \<**typescript**\> \<**chat** | **chat-cloud** | **chat-shared-instance** | **chat-structured-output** | **quick-start** | **tool-calls**\>:
+You can run any example via `cargo tools example` \<**typescript**\> \<**chat** | **chat-cloud** | **chat-shared-instance** | **chat-structured-output** | **quick-start** | **tool-calls** | **vision**\>:
 
 ### Chat
 
@@ -94,7 +94,7 @@ async function main() {
     let engineConfig = EngineConfig.create();
     let engine = await Engine.create(engineConfig);
 
-    let model = await engine.model('alibaba:qwen3.5:0.8b:mirai:mirai-m:4');
+    let model = await engine.model('trymirai/Qwen3.5-0.8B-M');
     if (!model) {
         throw new Error('Model not found');
     }
@@ -175,7 +175,7 @@ async function main() {
     let engineConfig = EngineConfig.create();
     let engine = await Engine.create(engineConfig);
 
-    let model = await engine.model('alibaba:qwen3.5:0.8b:mirai:mirai-m:4');
+    let model = await engine.model('trymirai/Qwen3.5-0.8B-M');
     if (!model) {
         throw new Error('Model not found');
     }
@@ -243,7 +243,7 @@ async function main() {
     let engineConfig = EngineConfig.create();
     let engine = await Engine.create(engineConfig);
 
-    let model = await engine.model('alibaba:qwen3.5:0.8b:mirai:mirai-m:4');
+    let model = await engine.model('trymirai/Qwen3.5-0.8B-M');
     if (!model) {
         throw new Error('Model not found');
     }
@@ -327,7 +327,7 @@ const getCurrentTemperature = uzuToolFunction({
 
 async function main() {
     const engine = await Engine.create(EngineConfig.create());
-    const model = await engine.model('alibaba:qwen3.5:0.8b:mirai:mirai-m:4');
+    const model = await engine.model('trymirai/Qwen3.5-0.8B-M');
     if (!model) {
         throw new Error('Model not found');
     }
@@ -356,6 +356,76 @@ async function main() {
 }
 
 main().catch((error: unknown) => {
+    console.error(error);
+});
+```
+
+### Vision
+
+This example shows how to ask a model about images:
+
+```ts
+import { readFile } from 'node:fs/promises';
+import {
+    ChatConfig,
+    ChatContentBlockImage,
+    ChatMessage,
+    ChatReplyConfig,
+    Engine,
+    EngineConfig,
+    ReasoningEffort
+} from '@trymirai/uzu';
+
+async function main() {
+    let sources = [
+        'https://assets.trymirai.com/images/artifacts/photo-cat.jpeg',
+        'https://assets.trymirai.com/images/artifacts/photo-london.jpeg',
+    ];
+
+    let engineConfig = EngineConfig.create();
+    let engine = await Engine.create(engineConfig);
+
+    let model = await engine.model('trymirai/Qwen3.5-9B-M');
+    if (!model) {
+        throw new Error('Model not found');
+    }
+    for await (const update of await engine.download(model)) {
+        process.stdout.write(`\rDownload progress: ${(update.progress * 100).toFixed(2)}%`);
+    }
+    console.log();
+
+    let userMessage = ChatMessage.user();
+    for (const source of sources) {
+        userMessage = userMessage.withBlock(new ChatContentBlockImage(await loadImage(source)));
+    }
+
+    let session = await engine.chat(model, ChatConfig.create());
+    let messages = [
+        ChatMessage.system()
+            .withText('You are a helpful assistant')
+            .withReasoningEffort("Disabled" as ReasoningEffort),
+        userMessage.withText("What's on the images?")
+    ];
+    let replies = await session.reply(messages, ChatReplyConfig.create().withTokenLimit(256));
+    let message = replies[replies.length - 1]?.message;
+    if (message) {
+        console.log('Reasoning: ', message.reasoning ?? '');
+        console.log('Text: ', message.text ?? '');
+    }
+}
+
+async function loadImage(source: string): Promise<Uint8Array> {
+    if (source.startsWith('http://') || source.startsWith('https://')) {
+        let response = await fetch(source);
+        if (!response.ok) {
+            throw new Error(`${source}: ${response.status} ${response.statusText}`);
+        }
+        return new Uint8Array(await response.arrayBuffer());
+    }
+    return new Uint8Array(await readFile(source));
+}
+
+main().catch((error) => {
     console.error(error);
 });
 ```

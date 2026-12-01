@@ -4,7 +4,7 @@
   </picture>
 </p>
 
-<a href="https://discord.com/invite/trymirai"><img src="https://img.shields.io/discord/1377764166764462120?label=Discord&color=brightgreen" alt="Discord"></a> <a href="mailto:contact@getmirai.co?subject=Interested%20in%20Mirai"><img src="https://img.shields.io/badge/Send-Email-brightgreen" alt="Contact us"></a> <a href="https://docs.trymirai.com"><img src="https://img.shields.io/badge/Read-Docs-brightgreen" alt="Read docs"></a> [![License](https://img.shields.io/badge/License-MIT-brightgreen)](LICENSE) [![Build](https://github.com/trymirai/uzu/actions/workflows/tests.yml/badge.svg)](https://github.com/trymirai/uzu/actions) [![Python](https://img.shields.io/badge/Python-orange)](crates/legacy/uzu/bindings/python) [![Package](https://img.shields.io/pypi/v/uzu?color=orange&label=Package&v=0.7.5)](https://pypi.org/project/uzu/) [![Python](https://img.shields.io/pypi/pyversions/uzu?color=orange&label=Python&v=0.7.5)](https://pypi.org/project/uzu/) 
+<a href="https://discord.com/invite/trymirai"><img src="https://img.shields.io/discord/1377764166764462120?label=Discord&color=brightgreen" alt="Discord"></a> <a href="mailto:contact@getmirai.co?subject=Interested%20in%20Mirai"><img src="https://img.shields.io/badge/Send-Email-brightgreen" alt="Contact us"></a> <a href="https://docs.trymirai.com"><img src="https://img.shields.io/badge/Read-Docs-brightgreen" alt="Read docs"></a> [![License](https://img.shields.io/badge/License-MIT-brightgreen)](LICENSE) [![Build](https://github.com/trymirai/uzu/actions/workflows/tests.yml/badge.svg)](https://github.com/trymirai/uzu/actions) [![Python](https://img.shields.io/badge/Python-orange)](crates/legacy/uzu/bindings/python) [![Package](https://img.shields.io/pypi/v/uzu?color=orange&label=Package&v=0.7.6)](https://pypi.org/project/uzu/) [![Python](https://img.shields.io/pypi/pyversions/uzu?color=orange&label=Python&v=0.7.6)](https://pypi.org/project/uzu/) 
 
 # uzu
 
@@ -23,7 +23,7 @@ A high-performance inference engine for AI models. It allows you to deploy AI di
 Add the dependency:
 
 ```bash
-uv add uzu==0.7.5
+uv add uzu==0.7.6
 ```
 
 Run the code below:
@@ -38,7 +38,7 @@ async def main() -> None:
     engine_config = EngineConfig.create()
     engine = await Engine.create(engine_config)
 
-    model = await engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4")
+    model = await engine.model("trymirai/Qwen3.5-0.8B-M")
     if model is None:
         return
 
@@ -73,7 +73,7 @@ Everything from model downloading to inference configuration is handled automati
 
 ## Examples
 
-You can run any example via `cargo tools example` \<**python**\> \<**chat** | **chat-cloud** | **chat-shared-instance** | **chat-structured-output** | **quick-start** | **tool-calls**\>:
+You can run any example via `cargo tools example` \<**python**\> \<**chat** | **chat-cloud** | **chat-shared-instance** | **chat-structured-output** | **quick-start** | **tool-calls** | **vision**\>:
 
 ### Chat
 
@@ -96,7 +96,7 @@ async def main() -> None:
     engine_config = EngineConfig.create()
     engine = await Engine.create(engine_config)
 
-    model = await engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4")
+    model = await engine.model("trymirai/Qwen3.5-0.8B-M")
     if model is None:
         raise RuntimeError("Model not found")
     async for update in (await engine.download(model)).iterator():
@@ -178,7 +178,7 @@ async def main() -> None:
     engine_config = EngineConfig.create()
     engine = await Engine.create(engine_config)
 
-    model = await engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4")
+    model = await engine.model("trymirai/Qwen3.5-0.8B-M")
     if model is None:
         raise RuntimeError("Model not found")
 
@@ -255,7 +255,7 @@ async def main() -> None:
     engine_config = EngineConfig.create()
     engine = await Engine.create(engine_config)
 
-    model = await engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4")
+    model = await engine.model("trymirai/Qwen3.5-0.8B-M")
     if model is None:
         raise RuntimeError("Model not found")
     async for update in (await engine.download(model)).iterator():
@@ -340,7 +340,7 @@ def get_current_temperature(
 
 async def main() -> None:
     engine = await Engine.create(EngineConfig.create())
-    model = await engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4")
+    model = await engine.model("trymirai/Qwen3.5-0.8B-M")
     if model is None:
         raise RuntimeError("Model not found")
     async for update in (await engine.download(model)).iterator():
@@ -361,6 +361,69 @@ async def main() -> None:
         message = replies[-1].message
         print(f"Reasoning: {message.reasoning or ''}")
         print(f"Text: {message.text or ''}")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+### Vision
+
+This example shows how to ask a model about images:
+
+```python
+import asyncio
+import urllib.request
+from pathlib import Path
+
+from uzu import (
+    ChatConfig,
+    ChatContentBlock,
+    ChatMessage,
+    ChatReplyConfig,
+    Engine,
+    EngineConfig,
+    ReasoningEffort,
+)
+
+
+async def main() -> None:
+    sources = [
+        "https://assets.trymirai.com/images/artifacts/photo-cat.jpeg",
+        "https://assets.trymirai.com/images/artifacts/photo-london.jpeg",
+    ]
+
+    engine_config = EngineConfig.create()
+    engine = await Engine.create(engine_config)
+
+    model = await engine.model("trymirai/Qwen3.5-9B-M")
+    if model is None:
+        raise RuntimeError("Model not found")
+    async for update in (await engine.download(model)).iterator():
+        print(f"\rDownload progress: {update.progress:.2%}", end="", flush=True)
+    print()
+
+    user_message = ChatMessage.user()
+    for source in sources:
+        user_message = user_message.with_block(ChatContentBlock.Image(bytes=load_image(source)))
+
+    session = await engine.chat(model, ChatConfig.create())
+    messages = [
+        ChatMessage.system().with_text("You are a helpful assistant").with_reasoning_effort(ReasoningEffort.Disabled),
+        user_message.with_text("What's on the images?"),
+    ]
+    replies = await session.reply(messages, ChatReplyConfig.create().with_token_limit(256))
+    if replies:
+        message = replies[-1].message
+        print(f"Reasoning: {message.reasoning or ''}")
+        print(f"Text: {message.text or ''}")
+
+
+def load_image(source: str) -> bytes:
+    if source.startswith(("http://", "https://")):
+        with urllib.request.urlopen(source) as response:
+            return response.read()
+    return Path(source).read_bytes()
 
 
 if __name__ == "__main__":

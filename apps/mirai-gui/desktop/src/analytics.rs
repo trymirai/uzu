@@ -4,8 +4,8 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use uzu::{
-    device::Device,
     engine::Engine,
+    registry::mirai::CatalogDevice,
     session::api::{Client, Endpoint, RetryConfig},
     types::session::chat::{ChatReplyJoulesPerToken, ChatReplyStats},
 };
@@ -59,14 +59,6 @@ impl From<ChatReplyStats> for Stats {
     }
 }
 
-// Explicit fields keep local paths and other Device fields off the wire.
-#[derive(Serialize)]
-struct DeviceInfo {
-    os_name: Option<String>,
-    cpu_name: Option<String>,
-    memory_total: Option<i64>,
-}
-
 #[derive(Serialize)]
 struct Context {
     // Retain the server's field name; the ID now belongs only to this app's
@@ -75,7 +67,7 @@ struct Context {
     app_version: &'static str,
     uzu_version: String,
     toolchain_version: String,
-    device: DeviceInfo,
+    device: CatalogDevice,
 }
 
 #[derive(Serialize)]
@@ -114,17 +106,12 @@ impl Drop for Worker {
 
 impl Worker {
     fn start() -> Option<Self> {
-        let device = Device::new().ok()?;
         let context = Context {
             engine_session_id: uuid::Uuid::new_v4().to_string(),
             app_version: env!("CARGO_PKG_VERSION"),
             uzu_version: Engine::version(),
             toolchain_version: Engine::toolchain_version(),
-            device: DeviceInfo {
-                os_name: device.os_name,
-                cpu_name: device.cpu_name,
-                memory_total: device.memory_total,
-            },
+            device: CatalogDevice::current(),
         };
         let client = Client::builder()
             .base_url(BASE_URL)
@@ -256,7 +243,7 @@ mod tests {
             app_version: "0.6.2",
             uzu_version: "0.6.2".into(),
             toolchain_version: "0.1".into(),
-            device: DeviceInfo {
+            device: CatalogDevice {
                 os_name: Some("macOS".into()),
                 cpu_name: Some("Apple".into()),
                 memory_total: Some(64),

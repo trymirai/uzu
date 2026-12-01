@@ -1,18 +1,17 @@
-use std::sync::mpsc::Sender;
-
 use derive_more::Debug;
+use shoji::types::session::vision::VisionImage;
 use thiserror::Error;
 
 use crate::{
-    backends::common::{Backend, TimestampSpan, capture_matcher::CaptureError},
-    encodable_block::decoder::DecoderError,
+    backends::common::{Backend, capture_matcher::CaptureError},
+    encodable_block::{decoder::DecoderError, vision::model::VisionEncodeError},
     engine::language_model::{
         LanguageModel,
         grammar::{Grammar, GrammarError},
         state::LanguageModelState,
     },
     speculators::dflash_tfm::DFlashTreeError,
-    utils::trace,
+    utils::{timestamps::TimestampSender, trace},
 };
 pub use crate::{
     encodable_block::sampling::SamplingMethod, engine::language_model::stream::stream::LanguageModelStream,
@@ -20,9 +19,15 @@ pub use crate::{
 
 mod stream;
 
+#[derive(Clone, Copy)]
+pub enum LanguageModelInput<'a> {
+    Image(&'a VisionImage),
+    Tokens(&'a [u64]),
+}
+
 pub struct LanguageModelStreamOptions {
     pub sampling_method: SamplingMethod,
-    pub timestamps: Option<Sender<Box<[TimestampSpan]>>>,
+    pub timestamps: Option<TimestampSender>,
     pub grammar: Option<Grammar>,
 }
 
@@ -44,6 +49,8 @@ pub enum LanguageModelStreamError<B: Backend> {
     NoSeedToken,
     #[error("Context overflow")]
     ContextOverflow,
+    #[error("Vision error: {0}")]
+    Vision(#[from] VisionEncodeError<B>),
 }
 
 impl<B: Backend> LanguageModel<B> {
@@ -58,7 +65,7 @@ impl<B: Backend> LanguageModel<B> {
 
     pub fn stream<'a>(
         &'a self,
-        input: &[u64],
+        input: &[LanguageModelInput<'_>],
         state: &'a mut LanguageModelState<B>,
         options: LanguageModelStreamOptions,
     ) -> Result<LanguageModelStream<'a, B>, LanguageModelStreamError<B>> {

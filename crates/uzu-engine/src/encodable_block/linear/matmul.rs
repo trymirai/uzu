@@ -81,9 +81,7 @@ impl<B: Backend> LinearMatmul<B> {
         context: &B::Context,
     ) -> Result<Self, LinearMatmulError<B>> {
         for data_type in [weights_data_type, input_data_type, output_data_type] {
-            if !matches!(data_type, DataType::BF16 | DataType::F32) {
-                return Err(LinearMatmulError::UnsupportedDataType(data_type));
-            }
+            Self::ensure_data_type_supported(data_type)?;
         }
 
         let matrix =
@@ -214,6 +212,14 @@ impl<B: Backend> LinearMatmul<B> {
             bias: self.biases.as_ref(),
             rht_factors: self.output_hadamard_factors.as_ref(),
             ..MatmulDOps::none()
+        }
+    }
+
+    fn ensure_data_type_supported(data_type: DataType) -> Result<(), LinearMatmulError<B>> {
+        if matches!(data_type, DataType::BF16 | DataType::F32) {
+            Ok(())
+        } else {
+            Err(LinearMatmulError::UnsupportedDataType(data_type))
         }
     }
 }

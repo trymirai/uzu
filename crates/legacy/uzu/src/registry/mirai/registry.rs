@@ -25,7 +25,7 @@ use super::{
     fetch_models::{CatalogDevice, FetchModels},
     hugging_face::{HuggingFace, is_lower_hex},
 };
-use crate::{device::Device, registry::RegistryError};
+use crate::registry::RegistryError;
 
 const CONCURRENT_RESOLUTIONS: usize = 8;
 
@@ -45,7 +45,6 @@ impl Registry {
     pub async fn new(
         api_key: Option<String>,
         huggingface_api_key: Option<BearerToken>,
-        device: Device,
         backends: Vec<Backend>,
         #[builder(default)] include_traces: bool,
         cache_path: PathBuf,
@@ -67,7 +66,7 @@ impl Registry {
         });
 
         Ok(Self {
-            device: (&device).into(),
+            device: CatalogDevice::current(),
             backends,
             include_traces,
             cache_path,

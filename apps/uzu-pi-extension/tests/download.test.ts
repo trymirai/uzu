@@ -26,7 +26,7 @@ const model = Model.external(
   "uzu",
   "Uzu",
   "1",
-  [new ModelSpecializationChat()],
+  [new ModelSpecializationChat(false)],
   new ModelAccessibilityOnDevice(
     new ModelSourceRegistry("1", undefined, undefined, []),
   ),

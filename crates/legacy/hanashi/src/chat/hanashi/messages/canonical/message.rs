@@ -98,9 +98,9 @@ impl Message {
                 }
             },
             OriginalContentBlock::Image {
-                url,
-            }
-            | OriginalContentBlock::Video {
+                ..
+            } => serde_json::to_value(IndexMap::from([(config.type_key.clone(), type_name)])),
+            OriginalContentBlock::Video {
                 url,
             }
             | OriginalContentBlock::Audio {

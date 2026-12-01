@@ -4,7 +4,7 @@
   </picture>
 </p>
 
-<a href="https://discord.com/invite/trymirai"><img src="https://img.shields.io/discord/1377764166764462120?label=Discord&color=brightgreen" alt="Discord"></a> <a href="mailto:contact@getmirai.co?subject=Interested%20in%20Mirai"><img src="https://img.shields.io/badge/Send-Email-brightgreen" alt="Contact us"></a> <a href="https://docs.trymirai.com"><img src="https://img.shields.io/badge/Read-Docs-brightgreen" alt="Read docs"></a> [![License](https://img.shields.io/badge/License-MIT-brightgreen)](LICENSE) [![Build](https://github.com/trymirai/uzu/actions/workflows/tests.yml/badge.svg)](https://github.com/trymirai/uzu/actions) [![Swift](https://img.shields.io/badge/Swift-blue)](crates/legacy/uzu/bindings/swift) [![SPM](https://img.shields.io/badge/SPM-compatible-blue)](Package.swift) [![Platforms](https://img.shields.io/badge/Platforms-iOS%20%7C%20macOS%20%7C%20Mac%20Catalyst-blue)](Package.swift) [![Swift](https://img.shields.io/badge/Swift-5.9-blue)](https://swift.org) 
+<a href="https://discord.com/invite/trymirai"><img src="https://img.shields.io/discord/1377764166764462120?label=Discord&color=brightgreen" alt="Discord"></a> <a href="mailto:contact@getmirai.co?subject=Interested%20in%20Mirai"><img src="https://img.shields.io/badge/Send-Email-brightgreen" alt="Contact us"></a> <a href="https://docs.trymirai.com"><img src="https://img.shields.io/badge/Read-Docs-brightgreen" alt="Read docs"></a> [![License](https://img.shields.io/badge/License-MIT-brightgreen)](LICENSE) [![Build](https://github.com/trymirai/uzu/actions/workflows/tests.yml/badge.svg)](https://github.com/trymirai/uzu/actions) [![Swift](https://img.shields.io/badge/Swift-blue)](crates/legacy/uzu/bindings/swift) [![SPM](https://img.shields.io/badge/SPM-compatible-blue)](Package.swift) [![Platforms](https://img.shields.io/badge/Platforms-iOS%20%7C%20macOS%20%7C%20Mac%20Catalyst-blue)](Package.swift) [![Swift](https://img.shields.io/badge/Swift-5.10-blue)](https://swift.org) 
 
 # uzu
 
@@ -24,7 +24,7 @@ Add the dependency:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/trymirai/uzu.git", from: "0.7.5")
+    .package(url: "https://github.com/trymirai/uzu.git", from: "0.7.6")
 ]
 ```
 
@@ -38,7 +38,7 @@ public func runQuickStart() async throws {
     let engineConfig = EngineConfig.create()
     let engine = try await Engine.create(config: engineConfig)
     
-    guard let model = try await engine.model(identifier: "alibaba:qwen3.5:0.8b:mirai:mirai-m:4") else {
+    guard let model = try await engine.model(identifier: "trymirai/Qwen3.5-0.8B-M") else {
         return
     }
     
@@ -72,7 +72,7 @@ Everything from model downloading to inference configuration is handled automati
 
 ## Examples
 
-You can run any example via `cargo tools example` \<**swift**\> \<**chat** | **chat-cloud** | **chat-shared-instance** | **chat-structured-output** | **quick-start** | **tool-calls**\>:
+You can run any example via `cargo tools example` \<**swift**\> \<**chat** | **chat-cloud** | **chat-shared-instance** | **chat-structured-output** | **quick-start** | **tool-calls** | **vision**\>:
 
 ### Chat
 
@@ -86,7 +86,7 @@ public func runChat() async throws {
     let engineConfig = EngineConfig.create()
     let engine = try await Engine.create(config: engineConfig)
     
-    guard let model = try await engine.model(identifier: "alibaba:qwen3.5:0.8b:mirai:mirai-m:4") else {
+    guard let model = try await engine.model(identifier: "trymirai/Qwen3.5-0.8B-M") else {
         return
     }
     for try await update in try await engine.download(model: model).iterator() {
@@ -164,7 +164,7 @@ public func runChatSharedInstance() async throws {
     let engineConfig = EngineConfig.create()
     let engine = try await Engine.create(config: engineConfig)
 
-    guard let model = try await engine.model(identifier: "alibaba:qwen3.5:0.8b:mirai:mirai-m:4") else {
+    guard let model = try await engine.model(identifier: "trymirai/Qwen3.5-0.8B-M") else {
         return
     }
     for try await update in try await engine.download(model: model).iterator() {
@@ -218,7 +218,7 @@ public func runChatStructuredOutput() async throws {
     let engineConfig = EngineConfig.create()
     let engine = try await Engine.create(config: engineConfig)
     
-    guard let model = try await engine.model(identifier: "alibaba:qwen3.5:0.8b:mirai:mirai-m:4") else {
+    guard let model = try await engine.model(identifier: "trymirai/Qwen3.5-0.8B-M") else {
         return
     }
     for try await update in try await engine.download(model: model).iterator() {
@@ -285,7 +285,7 @@ private struct GetCurrentTemperature: Tool {
 
 public func runToolCalls() async throws {
     let engine = try await Engine.create(config: .create())
-    guard let model = try await engine.model(identifier: "alibaba:qwen3.5:0.8b:mirai:mirai-m:4") else {
+    guard let model = try await engine.model(identifier: "trymirai/Qwen3.5-0.8B-M") else {
         throw ToolCallsExampleError.modelNotFound
     }
     for try await update in try await engine.download(model: model).iterator() {
@@ -314,6 +314,62 @@ public func runToolCalls() async throws {
 
 private enum ToolCallsExampleError: Swift.Error {
     case modelNotFound
+}
+```
+
+### Vision
+
+This example shows how to ask a model about images:
+
+```swift
+import Foundation
+import Uzu
+
+public func runVision() async throws {
+    let sources = [
+        "https://assets.trymirai.com/images/artifacts/photo-cat.jpeg",
+        "https://assets.trymirai.com/images/artifacts/photo-london.jpeg",
+    ]
+
+    let engineConfig = EngineConfig.create()
+    let engine = try await Engine.create(config: engineConfig)
+
+    guard let model = try await engine.model(identifier: "trymirai/Qwen3.5-9B-M") else {
+        return
+    }
+    for try await update in try await engine.download(model: model).iterator() {
+        print(String(format: "\r\u{001B}[2KDownload progress: %.2f%%", update.progress() * 100), terminator: "")
+        fflush(stdout)
+    }
+    print()
+
+    var userMessage = ChatMessage.user()
+    for source in sources {
+        userMessage = userMessage.withBlock(block: .image(bytes: try await loadImage(source: source)))
+    }
+
+    let session = try await engine.chat(model: model, config: .create())
+    let messages = [
+        ChatMessage.system()
+            .withText(text: "You are a helpful assistant")
+            .withReasoningEffort(reasoningEffort: .disabled),
+        userMessage.withText(text: "What's on the images?")
+    ]
+    let replies = try await session.reply(input: messages, config: ChatReplyConfig.create().withTokenLimit(tokenLimit: 256))
+    guard let message = replies.last?.message else {
+        return
+    }
+
+    print("Reasoning: \(message.reasoning() ?? "")")
+    print("Text: \(message.text() ?? "")")
+}
+
+private func loadImage(source: String) async throws -> Data {
+    if source.hasPrefix("http://") || source.hasPrefix("https://"), let url = URL(string: source) {
+        let (data, _) = try await URLSession.shared.data(from: url)
+        return data
+    }
+    return try Data(contentsOf: URL(fileURLWithPath: source))
 }
 ```
 

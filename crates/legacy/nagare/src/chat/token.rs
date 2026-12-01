@@ -5,8 +5,6 @@ use hanashi::{
     Encoding as EncodingTrait,
     chat::{Encoding, EncodingConfig, hanashi::HanashiEncodingImpl},
 };
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-use keisoku::KeisokuError;
 use kiban::time::Instant;
 use shoji::{
     traits::{
@@ -15,7 +13,7 @@ use shoji::{
             Error,
             chat_message::{Output, ToolCallState},
             chat_token::{
-                Backend, Instance as ChatTokenBackendInstance, StreamConfig, StreamInput, StreamOutput,
+                Backend, Instance as ChatTokenBackendInstance, StreamConfig, StreamImage, StreamInput, StreamOutput,
                 TokenStreamMetrics,
             },
         },
@@ -32,17 +30,26 @@ use shoji::{
 use tokio_util::sync::CancellationToken;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-use crate::util::power::{EnergyRecorder, Error as EnergyError};
-use crate::{chat::ChatSessionError, util::helpers::error_stream};
+use crate::util::power::EnergyRecorder;
+use crate::{
+    chat::{
+        ChatSessionError,
+        image::{ImageHash, get_image_hashes, get_msg_images},
+    },
+    util::helpers::error_stream,
+};
 
 pub struct Session {
     instance: Arc<dyn ChatTokenBackendInstance>,
     state: Box<dyn State>,
     encoding: Encoding,
-    input_tokens: Vec<u64>,
+    input: StreamInput,
     stop_token_ids: Box<[u64]>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     energy_recorder: EnergyRecorder,
+    prefix_valid: bool,
+    cached_image_ids: Vec<ImageHash>,
+    image_extra_tokens: usize,
 }
 
 impl Session {
@@ -59,6 +66,7 @@ impl Session {
         instance: Arc<dyn ChatTokenBackendInstance>,
         _reference: String,
         model: &Model,
+        _measure_energy: bool,
     ) -> Result<Self, ChatSessionError> {
         let encoding_config: Option<EncodingConfig> = model
             .encoding
@@ -95,6 +103,10 @@ impl Session {
                 message: "can not get encoding config".to_string(),
             }),
         }?;
+        let instance = match encoding.image_pad_token_id() {
+            Some(id) => Arc::from(instance.with_image_pad_token_id(u64::from(id)).map_err(ChatSessionError::from)?),
+            None => instance,
+        };
         let state = instance.state().await.map_err(ChatSessionError::from)?;
         let stop_token_ids = instance.stop_token_ids().ok_or_else(|| ChatSessionError::Loading {
             message: "stop_token_ids is None".to_string(),
@@ -104,16 +116,22 @@ impl Session {
             instance,
             state,
             encoding,
-            input_tokens: Vec::new(),
+            input: StreamInput::default(),
             stop_token_ids,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            energy_recorder: EnergyRecorder::new(),
+            energy_recorder: EnergyRecorder::new(_measure_energy),
+            prefix_valid: true,
+            cached_image_ids: Vec::new(),
+            image_extra_tokens: 0,
         })
     }
 
     pub async fn reset(&mut self) -> Result<(), ChatSessionError> {
+        self.prefix_valid = false;
         self.encoding.reset().map_err(ChatSessionError::backend)?;
         self.state_reset().await?;
+        self.cached_image_ids.clear();
+        self.prefix_valid = true;
         Ok(())
     }
 
@@ -125,6 +143,13 @@ impl Session {
     ) -> Pin<Box<dyn Stream<Item = Result<Output, ChatSessionError>> + Send + 'a>> {
         let time_start = Instant::now();
 
+        if !self.prefix_valid
+            && let Err(error) = self.reset().await
+        {
+            return error_stream(error);
+        }
+
+        self.prefix_valid = false;
         let cached_tokens_input = match self.prepare_input(input).await {
             Ok(cached_tokens) => cached_tokens,
             Err(error) => return error_stream(error),
@@ -143,13 +168,14 @@ impl Session {
             reply: config.clone(),
             grammar_trigger: self.encoding.grammar_trigger().map(str::to_owned),
         };
-        let stream = instance.stream(&self.input_tokens, self.state.as_mut(), stream_config, cancel_token.clone());
+        let stream = instance.stream(&self.input, self.state.as_mut(), stream_config, cancel_token.clone());
         let output_tokens_start = self.encoding.state().tokens.len();
 
         let stream_state = StreamingState {
             config: config.clone(),
             cancel_token,
             encoding: &mut self.encoding,
+            prefix_valid: &mut self.prefix_valid,
             output_tokens_start,
             max_context_length: self.instance.max_context_length(),
             stop_token_ids: self.stop_token_ids.clone(),
@@ -161,11 +187,13 @@ impl Session {
             time_prefill_start,
             time_first_token: None,
             input_energy: None,
-            total_tokens_input: self.input_tokens.len(),
+            total_tokens_input: self.input.tokens.len(),
             cached_tokens_input,
+            cached_image_extra_tokens: self.image_extra_tokens,
+            image_extra_tokens: &mut self.image_extra_tokens,
             total_tokens_output: 0,
             memory_usage: None,
-            metrics: None,
+            metrics: stream.metrics(),
         };
 
         stream::unfold(
@@ -181,7 +209,13 @@ impl Session {
                     }
                     state.metrics = inner.metrics();
                     state.memory_usage = instance.peak_memory_usage();
+                    let token_generated = matches!(&event, Ok(StreamOutput::Token(_)));
                     let output = Self::build_output(event, &mut state);
+                    if output.is_err() {
+                        *state.prefix_valid = false;
+                    } else if token_generated {
+                        *state.prefix_valid = true;
+                    }
                     let terminated = terminated || matches!(&output, Ok(out) if out.finish_reason.is_some());
                     if terminated {
                         state.cancel_token.cancel();
@@ -210,6 +244,7 @@ impl Session {
 
     async fn state_reset(&mut self) -> Result<(), ChatSessionError> {
         self.state = self.instance.state().await.map_err(ChatSessionError::from)?;
+        self.image_extra_tokens = 0;
         Ok(())
     }
 
@@ -217,40 +252,91 @@ impl Session {
         &mut self,
         messages: &[ChatMessage],
     ) -> Result<usize, ChatSessionError> {
+        // Every image renders to the same tokens, so the cached prefix is reusable only if its images are the same too
+        let image_hashes = if self.encoding.image_pad_token_id().is_some() {
+            get_image_hashes(messages)
+        } else {
+            Vec::new()
+        };
+        let cached_images_match = image_hashes.starts_with(&self.cached_image_ids);
+
+        let pad = self.encoding.image_pad_token_id().map(u64::from);
+
+        let all_images: Vec<&[u8]> = messages.iter().flat_map(get_msg_images).collect();
+        let suffix_images = all_images.iter().copied().skip(self.cached_image_ids.len());
         let cached = self.encoding.state().tokens.clone();
-        if let Some(suffix) = self.encoding.try_append(messages).map_err(ChatSessionError::backend)? {
-            self.input_tokens = suffix.into_iter().map(u64::from).collect();
+        if cached_images_match
+            && let Some(suffix) = self.encoding.try_append(messages).map_err(ChatSessionError::backend)?
+        {
+            self.input = Self::attach_images(pad, suffix_images, suffix.into_iter().map(u64::from).collect())?;
+            self.cached_image_ids = image_hashes;
             return Ok(cached.len());
         }
 
-        let rendered_ids = self.build_input(messages)?;
+        let rendered_ids = self.build_tokens_input(messages)?;
         let cached_ids: Vec<_> = cached.iter().map(|token| u64::from(token.id)).collect();
-        // Without an append operation preserving the sampled encoding, the newly
-        // built encoding can describe the live backend only if token IDs match.
-        if rendered_ids.starts_with(&cached_ids) {
-            self.input_tokens = rendered_ids[cached_ids.len()..].to_vec();
+        if cached_images_match && rendered_ids.starts_with(&cached_ids) {
+            self.input = Self::attach_images(pad, suffix_images, rendered_ids[cached_ids.len()..].to_vec())?;
+            self.cached_image_ids = image_hashes;
             return Ok(cached_ids.len());
         }
 
         self.state_reset().await?;
-        let cached_text: String = cached.iter().map(|token| token.value.as_str()).collect();
-        let rendered_text = self.encoding.state().text();
-        tracing::warn!(
-            "Reprefill: {}",
-            describe_reprefill(&cached, &self.encoding.state().tokens, &cached_text, &rendered_text)
-        );
-        self.input_tokens = rendered_ids;
+        if cached_images_match {
+            let cached_text: String = cached.iter().map(|token| token.value.as_str()).collect();
+            let rendered_text = self.encoding.state().text();
+            tracing::warn!(
+                "Reprefill: {}",
+                describe_reprefill(&cached, &self.encoding.state().tokens, &cached_text, &rendered_text)
+            );
+        } else {
+            tracing::warn!("Reprefill: an image in the cached prompt changed");
+        }
+
+        self.input = Self::attach_images(pad, all_images.into_iter(), rendered_ids)?;
+        self.cached_image_ids = image_hashes;
         Ok(0)
     }
 
-    fn build_input(
+    fn build_tokens_input(
         &mut self,
         all_messages: &[ChatMessage],
-    ) -> Result<StreamInput, ChatSessionError> {
+    ) -> Result<Vec<u64>, ChatSessionError> {
         self.encoding.reset().map_err(ChatSessionError::backend)?;
         self.encoding.encode(all_messages.to_vec()).map_err(ChatSessionError::backend)?;
         let all_tokens = self.encoding.state().tokens.iter().map(|token| token.id as u64).collect::<Vec<u64>>();
         Ok(all_tokens)
+    }
+
+    fn attach_images<'a>(
+        pad: Option<u64>,
+        images: impl Iterator<Item = &'a [u8]>,
+        tokens: Vec<u64>,
+    ) -> Result<StreamInput, ChatSessionError> {
+        let Some(pad) = pad else {
+            return Ok(StreamInput {
+                tokens,
+                ..Default::default()
+            });
+        };
+
+        let images: Vec<_> = images
+            .map(|bytes| StreamImage {
+                bytes: bytes.to_vec(),
+            })
+            .collect();
+        let pad_count = tokens.iter().filter(|&&token| token == pad).count();
+        if pad_count > images.len() {
+            return Err(ChatSessionError::backend("image pad token has no matching image block"));
+        }
+        if pad_count < images.len() {
+            return Err(ChatSessionError::backend("image block has no matching image pad token"));
+        }
+
+        Ok(StreamInput {
+            tokens,
+            images,
+        })
     }
 
     fn build_output(
@@ -267,11 +353,7 @@ impl Session {
                     state.time_first_token = Some(now);
                     #[cfg(any(target_os = "macos", target_os = "ios"))]
                     {
-                        match state.energy_recorder.split() {
-                            Ok(energy) => state.input_energy = Some(energy),
-                            Err(EnergyError::Keisoku(KeisokuError::PowerReadingUnavailable)) => {},
-                            Err(error) => return Err(error.into()),
-                        }
+                        state.input_energy = state.energy_recorder.split()?;
                     }
                 }
                 state.total_tokens_output += 1;
@@ -402,6 +484,7 @@ struct StreamingState<'a> {
     config: ChatReplyConfig,
     cancel_token: CancellationToken,
     encoding: &'a mut Encoding,
+    prefix_valid: &'a mut bool,
     output_tokens_start: usize,
     max_context_length: Option<usize>,
     stop_token_ids: Box<[u64]>,
@@ -415,6 +498,8 @@ struct StreamingState<'a> {
     input_energy: Option<ReplyEnergy>,
     total_tokens_input: usize,
     cached_tokens_input: usize,
+    cached_image_extra_tokens: usize,
+    image_extra_tokens: &'a mut usize,
     total_tokens_output: usize,
     memory_usage: Option<usize>,
     metrics: Option<TokenStreamMetrics>,
@@ -422,6 +507,8 @@ struct StreamingState<'a> {
 
 impl Drop for StreamingState<'_> {
     fn drop(&mut self) {
+        *self.image_extra_tokens = self.cached_image_extra_tokens + self.input_image_extra_tokens();
+
         // Emit once per generated message, including streams stopped early.
         tracing::debug!(
             "Decoded tokens: {:?}",
@@ -431,11 +518,16 @@ impl Drop for StreamingState<'_> {
 }
 
 impl StreamingState<'_> {
+    fn input_image_extra_tokens(&self) -> usize {
+        self.metrics.as_ref().map_or(0, |metrics| metrics.num_tokens_prefilled.saturating_sub(self.total_tokens_input))
+    }
+
     fn get_finish_reason(
         &self,
         token: u64,
     ) -> Option<ChatReplyFinishReason> {
-        let tokens_count = self.encoding.state().tokens.len();
+        let tokens_count =
+            self.encoding.state().tokens.len() + self.cached_image_extra_tokens + self.input_image_extra_tokens();
         if self.cancel_token.is_cancelled() {
             Some(ChatReplyFinishReason::Cancelled)
         } else if self.stop_token_ids.contains(&token) {
@@ -458,13 +550,14 @@ impl StreamingState<'_> {
         last_stat: bool,
     ) -> Result<ChatReplyStats, ChatSessionError> {
         let speculator_stats = self.metrics.as_ref().and_then(speculator_stats);
+        let tokens_input = self.total_tokens_input + self.input_image_extra_tokens();
+        let tokens_input_cached = self.cached_tokens_input + self.cached_image_extra_tokens;
 
         let total_duration = self.time_last_token.unwrap_or(Instant::now()).duration_since(self.time_start);
         let ttft_duration =
             self.time_first_token.map(|time_first_token| time_first_token.duration_since(self.time_prefill_start));
         let prefill_tps = ttft_duration.and_then(|duration| {
-            (self.total_tokens_input > 0 && !duration.is_zero())
-                .then_some(self.total_tokens_input as f64 / duration.as_secs_f64())
+            (tokens_input > 0 && !duration.is_zero()).then_some(tokens_input as f64 / duration.as_secs_f64())
         });
 
         let generate_duration = if let (Some(start), Some(finish)) = (self.time_first_token, self.time_last_token) {
@@ -476,11 +569,7 @@ impl StreamingState<'_> {
 
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         let completed_energy = if last_stat {
-            match self.energy_recorder.finish() {
-                Ok(energy) => Some(energy),
-                Err(EnergyError::Keisoku(KeisokuError::PowerReadingUnavailable)) => None,
-                Err(error) => return Err(error.into()),
-            }
+            self.energy_recorder.finish()?
         } else {
             None
         };
@@ -496,8 +585,8 @@ impl StreamingState<'_> {
             time_to_first_token: ttft_duration.map(|time| time.as_secs_f64()),
             prefill_tokens_per_second: prefill_tps,
             generate_tokens_per_second: generate_tps,
-            tokens_count_input: Some(self.total_tokens_input as u32),
-            tokens_count_input_cached: Some(self.cached_tokens_input as u32),
+            tokens_count_input: Some(tokens_input as u32),
+            tokens_count_input_cached: Some(tokens_input_cached as u32),
             tokens_count_output: Some(self.total_tokens_output as u32),
             memory_used_bytes: last_stat.then(|| self.memory_usage.map(|bytes| bytes as i64)).flatten(),
             speculator_stats,
@@ -535,6 +624,18 @@ fn calculate_rate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suffix_image_pads_require_uncached_image_blocks() {
+        let images: [&[u8]; 2] = [b"cached", b"new"];
+        let suffix = || images.iter().copied().skip(1);
+        let input = Session::attach_images(Some(42), suffix(), vec![7, 42]).unwrap();
+        assert_eq!(input.images.len(), 1);
+        assert_eq!(input.images[0].bytes, b"new");
+        assert!(Session::attach_images(Some(42), images.iter().copied().skip(2), vec![42]).is_err());
+        assert!(Session::attach_images(Some(42), suffix(), vec![42, 42]).is_err());
+        assert!(Session::attach_images(Some(42), suffix(), vec![7]).is_err());
+    }
 
     #[test]
     fn acceptance_is_reported_only_after_speculative_proposals() {

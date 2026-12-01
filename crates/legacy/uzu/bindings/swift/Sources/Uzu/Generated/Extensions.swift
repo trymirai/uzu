@@ -19,118 +19,34 @@ extension ChatConfig {
 }
 
 extension ChatMessage {
-    public static func assistant() -> ChatMessage {
-        chatMessageAssistant()
-    }
-}
-
-extension ChatMessage {
-    public static func developer() -> ChatMessage {
-        chatMessageDeveloper()
-    }
-}
-
-extension ChatMessage {
     public static func forRole(role: ChatRole) -> ChatMessage {
         chatMessageForRole(role: role)
     }
-}
 
-extension ChatMessage {
     public static func system() -> ChatMessage {
         chatMessageSystem()
     }
-}
 
-extension ChatMessage {
-    public static func tool() -> ChatMessage {
-        chatMessageTool()
+    public static func developer() -> ChatMessage {
+        chatMessageDeveloper()
     }
-}
 
-extension ChatMessage {
     public static func user() -> ChatMessage {
         chatMessageUser()
+    }
+
+    public static func assistant() -> ChatMessage {
+        chatMessageAssistant()
+    }
+
+    public static func tool() -> ChatMessage {
+        chatMessageTool()
     }
 }
 
 extension ChatReplyConfig {
     public static func create() -> ChatReplyConfig {
         chatReplyConfigCreate()
-    }
-}
-
-extension ClassificationMessage {
-    public static func assistant(content: String) -> ClassificationMessage {
-        classificationMessageAssistant(content: content)
-    }
-}
-
-extension ClassificationMessage {
-    public static func user(content: String) -> ClassificationMessage {
-        classificationMessageUser(content: content)
-    }
-}
-
-extension Device {
-    public static func create() throws -> Device {
-        try deviceCreate()
-    }
-}
-
-extension Engine {
-    public static func create(config: EngineConfig) async throws -> Engine {
-        try await engineCreate(config: config)
-    }
-}
-
-extension EngineConfig {
-    public static func create() -> EngineConfig {
-        engineConfigCreate()
-    }
-}
-
-extension Metadata {
-    public static func external(name: String) -> Metadata {
-        metadataExternal(name: name)
-    }
-}
-
-extension Model {
-    public static func external(identifier: ModelIdentifier, registryIdentifier: String, registryName: String, backendIdentifier: String, backendName: String, backendVersion: String, specializations: [ModelSpecialization], accessibility: ModelAccessibility, encoding: Value?) -> Model {
-        modelExternal(identifier: identifier, registryIdentifier: registryIdentifier, registryName: registryName, backendIdentifier: backendIdentifier, backendName: backendName, backendVersion: backendVersion, specializations: specializations, accessibility: accessibility, encoding: encoding)
-    }
-}
-
-extension Player {
-    public static func create() async throws -> Player {
-        try await playerCreate()
-    }
-}
-
-extension ToolCallArgumentStream {
-    public static func create(tools: [ToolNamespace]) -> ToolCallArgumentStream {
-        toolCallArgumentStreamCreate(tools: tools)
-    }
-}
-
-extension EngineCallback {
-    public typealias Closure = @Sendable () -> Void
-
-    private final class EngineCallbackHandlerClosureWrapper: Sendable, EngineCallbackHandler {
-        private let closure: Closure
-
-        init(closure: @escaping Closure) {
-            self.closure = closure
-        }
-
-        func onEvent() {
-            closure()
-        }
-    }
-
-    public static func create(closure: @escaping Closure) -> EngineCallback {
-        EngineCallback.create(handler: EngineCallbackHandlerClosureWrapper(closure: closure))
     }
 }
 
@@ -155,6 +71,16 @@ extension ChatSessionStream {
     }
 }
 
+extension ClassificationMessage {
+    public static func user(content: String) -> ClassificationMessage {
+        classificationMessageUser(content: content)
+    }
+
+    public static func assistant(content: String) -> ClassificationMessage {
+        classificationMessageAssistant(content: content)
+    }
+}
+
 extension DownloaderStream {
     public func iterator() -> AsyncThrowingStream<DownloadState, Swift.Error> {
         AsyncThrowingStream<DownloadState, Swift.Error> { continuation in
@@ -172,6 +98,60 @@ extension DownloaderStream {
                 task.cancel()
             }
         }
+    }
+}
+
+extension Engine {
+    public static func create(config: EngineConfig) async throws -> Engine {
+        try await engineCreate(config: config)
+    }
+}
+
+extension EngineCallback {
+    public typealias Closure = @Sendable () -> Void
+
+    private final class EngineCallbackHandlerClosureWrapper: Sendable, EngineCallbackHandler {
+        private let closure: Closure
+
+        init(closure: @escaping Closure) {
+            self.closure = closure
+        }
+
+        func onEvent() {
+            closure()
+        }
+    }
+
+    public static func create(closure: @escaping Closure) -> EngineCallback {
+        EngineCallback.create(handler: EngineCallbackHandlerClosureWrapper(closure: closure))
+    }
+}
+
+extension EngineConfig {
+    public static func create() -> EngineConfig {
+        engineConfigCreate()
+    }
+
+    public static func fromEnv() -> EngineConfig {
+        engineConfigFromEnv()
+    }
+}
+
+extension Metadata {
+    public static func external(name: String) -> Metadata {
+        metadataExternal(name: name)
+    }
+}
+
+extension Model {
+    public static func external(identifier: ModelIdentifier, registryIdentifier: String, registryName: String, backendIdentifier: String, backendName: String, backendVersion: String, specializations: [ModelSpecialization], accessibility: ModelAccessibility, encoding: Value?) -> Model {
+        modelExternal(identifier: identifier, registryIdentifier: registryIdentifier, registryName: registryName, backendIdentifier: backendIdentifier, backendName: backendName, backendVersion: backendVersion, specializations: specializations, accessibility: accessibility, encoding: encoding)
+    }
+}
+
+extension Player {
+    public static func create() async throws -> Player {
+        try await playerCreate()
     }
 }
 
@@ -196,3 +176,8 @@ extension TextToSpeechSessionStream {
     }
 }
 
+extension ToolCallArgumentStream {
+    public static func create(tools: [ToolNamespace]) -> ToolCallArgumentStream {
+        toolCallArgumentStreamCreate(tools: tools)
+    }
+}

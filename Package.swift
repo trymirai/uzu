@@ -1,4 +1,4 @@
-// swift-tools-version: 5.9
+// swift-tools-version: 5.10
 import PackageDescription
 
 let package = Package(
@@ -18,8 +18,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "uzu",
-            url: "https://artifacts.trymirai.com/uzu-swift/releases/0.7.5.zip",
-            checksum: "80acd00556010a35b637bf922d95f0a0e22f9c65d346abb706921bd29fc25f7d"
+            url: "https://artifacts.trymirai.com/uzu-swift/releases/0.7.6.zip",
+            checksum: "be78d79aa05487b8d08b10187da952b86870a86c59fb125a2d6cc7a8105805bc"
         ),
         .target(
             name: "Uzu",
@@ -32,6 +32,8 @@ let package = Package(
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("CoreAudio", .when(platforms: [.macOS])),
                 .linkedFramework("AVFAudio", .when(platforms: [.iOS, .macCatalyst])),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("ImageIO"),
             ]
         ),
         .target(

@@ -1,7 +1,10 @@
 use crate::{
     backends::common::{
         Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Context, Kernels,
-        gpu_types::qkv_norm::QKVNormParams,
+        gpu_types::{
+            qkv_norm::{QKVL2Op, QKVNormParams},
+            rope::RoPEKind,
+        },
         kernel::{
             AttentionPrepareKernel, IndexerCacheUpdateKernel, attention::KeyBlocks, indexer::IndexerKernel,
             radix_top_k_small::MAX_K,
@@ -9,7 +12,6 @@ use crate::{
     },
     config::{
         normalization::{NormalizationConfig, UpcastMode},
-        rope::AnyRoPEConfig,
         token_mixer::sparse_attention::SparseAttentionIndexerConfig,
     },
     data_type::DataType,
@@ -32,7 +34,7 @@ pub struct Indexer<B: Backend> {
 impl<B: Backend> Indexer<B> {
     pub async fn new(
         config: SparseAttentionIndexerConfig,
-        rope_config: &AnyRoPEConfig,
+        rope: &RoPE<B>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, AttentionNewError<B>> {
@@ -43,14 +45,12 @@ impl<B: Backend> Indexer<B> {
             (1..=ATTENTION_SUFFIX_CAPACITY).contains(&config.compression_ratio)
                 && config.token_budget.is_multiple_of(config.compression_ratio)
         );
-        assert!(
-            (1..=MAX_K).contains(&(config.token_budget / config.compression_ratio))
-                && *rope_config.head_dim() <= config.head_dim
-        );
+        assert!((1..=MAX_K).contains(&(config.token_budget / config.compression_ratio)) && rope.dim <= config.head_dim);
+        assert_eq!(rope.kind(), RoPEKind::Sequential, "sparse attention requires sequential RoPE");
         let mut norm_params = QKVNormParams::default();
         let mut load_norm = async |slot: usize, norm: &NormalizationConfig, name: &str| {
             assert!(!norm.subtract_mean && !norm.has_biases, "indexer requires RMS normalization");
-            norm_params.enabled[slot] = 1;
+            norm_params.op[slot] = QKVL2Op::RmsNorm as u32;
             norm_params.full_layer[slot] = u32::from(norm.upcast_mode == UpcastMode::FullLayer);
             norm_params.epsilon[slot] = norm.epsilon;
             norm_params.scale_offset[slot] = norm.scale_offset.unwrap_or(0.0);
@@ -67,7 +67,7 @@ impl<B: Backend> Indexer<B> {
                 context,
                 DataType::BF16,
                 config.head_dim,
-                true,
+                RoPEKind::Sequential,
                 1,
                 0,
                 true,
@@ -94,6 +94,10 @@ impl<B: Backend> Indexer<B> {
             query_norm_scales,
             key_norm_scales,
         })
+    }
+
+    pub fn projection_dim(&self) -> u32 {
+        (self.config.num_heads + 1) * self.config.head_dim
     }
 
     /// `projected` starts at the indexer Q/K heads.
@@ -156,6 +160,7 @@ impl<B: Backend> Indexer<B> {
             Some(rope.dim),
             Some(rope.scale),
             Some(prefix),
+            None,
             0,
             projected_row_stride,
             suffix,

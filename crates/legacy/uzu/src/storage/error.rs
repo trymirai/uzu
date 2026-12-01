@@ -5,6 +5,8 @@ use shoji::types::model::ModelIdentifier;
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum StorageError {
+    #[error("Managed model storage is disabled")]
+    Disabled {},
     #[error("Unable to create directory: {path}")]
     UnableToCreateDirectory {
         path: String,

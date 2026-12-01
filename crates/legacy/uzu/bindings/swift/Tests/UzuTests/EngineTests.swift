@@ -10,7 +10,7 @@ final class EngineTests: XCTestCase {
     func testChatReplyProducesText() async throws {
         let engine = try await Engine.create(config: .create())
 
-        let maybeModel = try await engine.model(identifier: "alibaba:qwen3.5:0.8b:mirai:mirai-m:4")
+        let maybeModel = try await engine.model(identifier: "trymirai/Qwen3.5-0.8B-M")
         let model = try XCTUnwrap(maybeModel, "Model not found")
 
         for try await update in try await engine.download(model: model).iterator() {

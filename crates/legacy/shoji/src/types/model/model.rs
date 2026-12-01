@@ -170,7 +170,7 @@ impl Model {
 impl Model {
     #[bindings::export(Method(Getter))]
     pub fn is_chat_capable(&self) -> bool {
-        self.specializations.contains(&ModelSpecialization::Chat {})
+        self.specializations.iter().any(|specialization| matches!(specialization, ModelSpecialization::Chat { .. }))
     }
 
     #[bindings::export(Method(Getter))]
@@ -191,5 +191,17 @@ impl Model {
     #[bindings::export(Method(Getter))]
     pub fn is_speculation_capable(&self) -> bool {
         self.specializations.contains(&ModelSpecialization::Speculation {})
+    }
+
+    #[bindings::export(Method(Getter))]
+    pub fn is_vision_capable(&self) -> bool {
+        self.specializations.iter().any(|specialization| {
+            matches!(
+                specialization,
+                ModelSpecialization::Chat {
+                    supports_vision: true
+                }
+            )
+        })
     }
 }

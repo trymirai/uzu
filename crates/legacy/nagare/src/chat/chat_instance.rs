@@ -5,11 +5,10 @@ use shoji::{
         Backend,
         backend::{chat_message::Instance as ChatMessageInstance, chat_token::Instance as ChatTokenInstance},
     },
-    types::{
-        model::{Model, ModelSpecialization},
-        session::chat::ChatConfig,
-    },
+    types::{model::Model, session::chat::ChatConfig},
 };
+#[cfg(not(target_family = "wasm"))]
+use tracing::instrument::WithSubscriber;
 
 use crate::chat::{ChatSessionError, message, token};
 
@@ -37,7 +36,7 @@ impl ChatInstance {
         model: Model,
         path: Option<String>,
     ) -> Result<Self, ChatSessionError> {
-        if !model.specializations.contains(&ModelSpecialization::Chat {}) {
+        if !model.is_chat_capable() {
             return Err(ChatSessionError::UnsupportedModel {});
         }
         let reference = path.unwrap_or_else(|| model.identifier.clone());
@@ -57,7 +56,7 @@ impl ChatInstance {
             }
         };
         #[cfg(not(target_family = "wasm"))]
-        let kind = tokio::spawn(kind_future).await.map_err(ChatSessionError::backend)??;
+        let kind = tokio::spawn(kind_future.with_current_subscriber()).await.map_err(ChatSessionError::backend)??;
         #[cfg(target_family = "wasm")]
         let kind = kind_future.await?;
 

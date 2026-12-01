@@ -5,6 +5,7 @@ import cjs from './index.js';
 
 export default cjs;
 
+export const __napiBindingTarget = cjs.__napiBindingTarget;
 export const DownloadPhaseDownloaded = cjs.DownloadPhaseDownloaded;
 export const DownloadPhaseDownloading = cjs.DownloadPhaseDownloading;
 export const DownloadPhaseError = cjs.DownloadPhaseError;
@@ -138,7 +139,6 @@ export const ImageFormat = cjs.ImageFormat;
 export const ImageTheme = cjs.ImageTheme;
 export const ReasoningEffort = cjs.ReasoningEffort;
 export const ChatModelInfo = cjs.ChatModelInfo;
-export const Device = cjs.Device;
 export const Downloader = cjs.Downloader;
 export const DownloaderStream = cjs.DownloaderStream;
 export const Engine = cjs.Engine;

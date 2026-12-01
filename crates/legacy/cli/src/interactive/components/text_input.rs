@@ -1,4 +1,5 @@
 use std::{
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -46,14 +47,16 @@ pub struct TextInputProps {
     pub maximal_width: u16,
     pub focus: TextInputFocus,
     pub r#type: InputType,
+    pub accepts_images: bool,
+    pub on_paste_status: Handler<String>,
     pub on_change: HandlerMut<'static, String>,
-    pub on_submit: HandlerMut<'static, String>,
+    pub on_submit: HandlerMut<'static, (String, Vec<super::InlineImage>)>,
 }
 
 #[derive(Default)]
 struct TextInputHandlers {
     on_change: HandlerMut<'static, String>,
-    on_submit: HandlerMut<'static, String>,
+    on_submit: HandlerMut<'static, (String, Vec<super::InlineImage>)>,
 }
 
 #[component]
@@ -61,6 +64,8 @@ pub fn TextInput(
     props: &mut TextInputProps,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
+    let accepts_images = props.accepts_images;
+    let on_paste_status = props.on_paste_status.clone();
     let maximal_width = props.maximal_width;
     let focus = props.focus;
     let r#type = props.r#type;
@@ -102,13 +107,14 @@ pub fn TextInput(
                     }
                     continue;
                 }
-                let text = state.original_text.clone();
+                let text = std::mem::take(&mut state.original_text);
+                let images = std::mem::take(&mut state.images);
                 state.reset();
                 drop(state);
 
                 if let Ok(mut handlers) = handlers.lock() {
                     (handlers.on_change)(String::new());
-                    (handlers.on_submit)(text);
+                    (handlers.on_submit)((text, images));
                 }
             }
         }
@@ -116,6 +122,43 @@ pub fn TextInput(
 
     hooks.use_terminal_events(move |event| {
         if focus.is_disabled() {
+            return;
+        }
+        let notify_change = {
+            let handlers = handlers.clone();
+            let state = state;
+            move || {
+                let Some(text) = state.try_read().map(|state| state.original_text.clone()) else {
+                    return;
+                };
+                if let Ok(mut handlers) = handlers.lock() {
+                    (handlers.on_change)(text);
+                }
+            }
+        };
+
+        let mut image_draft = state;
+        let mut attach = |result: Result<Vec<Vec<u8>>, String>| match result {
+            Ok(images) => {
+                {
+                    let mut draft = image_draft.write();
+                    for bytes in images {
+                        draft.insert_image(bytes);
+                    }
+                }
+                on_paste_status(String::new());
+                notify_change();
+            },
+            Err(error) => on_paste_status(error),
+        };
+        if let TerminalEvent::BracketedPaste(paste) = event {
+            pending_enter_identifier.set(None);
+            if accepts_images && let Some(paths) = pasted_image_paths(&paste) {
+                attach(read_images(&paths).map_err(|error| error.to_string()));
+            } else {
+                state.write().insert_text(&paste.replace("\r\n", "\n").replace('\r', "\n"));
+                notify_change();
+            }
             return;
         }
         let TerminalEvent::Key(KeyEvent {
@@ -131,19 +174,6 @@ pub fn TextInput(
             return;
         }
 
-        let notify_change = {
-            let handlers = handlers.clone();
-            let state = state;
-            move || {
-                let Some(text) = state.try_read().map(|state| state.original_text.clone()) else {
-                    return;
-                };
-                if let Ok(mut handlers) = handlers.lock() {
-                    (handlers.on_change)(text);
-                }
-            }
-        };
-
         if pending_enter_identifier.try_get().flatten().is_some() {
             pending_enter_identifier.set(None);
             let Some(mut state) = state.try_write() else {
@@ -155,6 +185,11 @@ pub fn TextInput(
         }
 
         match code {
+            KeyCode::Char('v')
+                if accepts_images && modifiers == KeyModifiers::CONTROL && kind == KeyEventKind::Press =>
+            {
+                attach(clipboard_images().map_err(|error| format!("Could not paste an image: {error}")));
+            },
             KeyCode::Char(character) if types_text(modifiers) => {
                 state.write().add_character(character);
                 notify_change();
@@ -233,11 +268,10 @@ pub fn TextInput(
     let segments = if r#type.is_secret() {
         let state = state.read();
         let hidden_text: String = state.original_text.chars().map(|_| '*').collect();
-        RenderedText {
-            original_text: hidden_text,
-            position: state.position,
-        }
-        .segments(maximal_width as usize)
+        let mut hidden = RenderedText::new();
+        hidden.original_text = hidden_text;
+        hidden.position = state.position;
+        hidden.segments(maximal_width as usize)
     } else {
         state.read().segments(maximal_width as usize)
     };
@@ -249,3 +283,57 @@ pub fn TextInput(
         }
     }
 }
+
+fn clipboard_images() -> anyhow::Result<Vec<Vec<u8>>> {
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+    let mut clipboard = arboard::Clipboard::new()?;
+    if let Ok(paths) = clipboard.get().file_list()
+        && !paths.is_empty()
+        && paths.iter().all(|p| is_image_path(p))
+    {
+        return read_images(&paths);
+    }
+    let image = clipboard.get_image()?;
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes).write_image(
+        &image.bytes,
+        image.width.try_into()?,
+        image.height.try_into()?,
+        ExtendedColorType::Rgba8,
+    )?;
+    Ok(vec![bytes])
+}
+
+fn read_images(paths: &[PathBuf]) -> anyhow::Result<Vec<Vec<u8>>> {
+    use anyhow::Context;
+    paths
+        .iter()
+        .map(|path| std::fs::read(path).with_context(|| format!("Could not attach {}", path.display())))
+        .collect()
+}
+
+fn is_image_path(path: &Path) -> bool {
+    path.is_absolute() && image::ImageFormat::from_path(path).is_ok()
+}
+
+fn pasted_image_paths(paste: &str) -> Option<Vec<PathBuf>> {
+    let paste = paste.trim();
+    let single = Path::new(paste);
+    if is_image_path(single) && single.is_file() {
+        return Some(vec![single.to_owned()]);
+    }
+    let lines: Vec<_> = paste.lines().map(|line| PathBuf::from(line.trim().trim_matches('"'))).collect();
+    if lines.len() > 1 && lines.iter().all(|path| is_image_path(path) && path.is_file()) {
+        return Some(lines);
+    }
+    let paths: Vec<PathBuf> = shlex::split(paste)?.into_iter().map(PathBuf::from).collect();
+    if !paths.is_empty() && paths.iter().all(|p| is_image_path(p)) {
+        Some(paths)
+    } else {
+        is_image_path(single).then(|| vec![single.to_owned()])
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../unit/interactive/text_input_test.rs"]
+mod tests;

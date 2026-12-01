@@ -160,7 +160,7 @@ pub fn Application(
                 state.write().flow = Some(Box::new(ModelRegistriesFlow));
                 return;
             };
-            match engine.model(identifier.clone()).await {
+            match engine.resolve_model(identifier.clone()).await {
                 Ok(Some(model)) => {
                     let model_exists = model.is_downloadable()
                         || !model.is_on_device()
@@ -197,10 +197,12 @@ pub fn Application(
         }
     });
 
-    let on_command = hooks.use_async_handler(move |text: String| async move {
+    let on_command = hooks.use_async_handler(move |(text, images): (String, Vec<super::InlineImage>)| async move {
         let mut state = state;
 
-        if let Some(name) = text.strip_prefix(SYMBOL_COMMAND) {
+        if images.is_empty()
+            && let Some(name) = text.strip_prefix(SYMBOL_COMMAND)
+        {
             state.write().history.push(HistoryCellType::Command {
                 name: name.to_string(),
             });
@@ -257,7 +259,7 @@ pub fn Application(
             let Some(session) = sessions::chat::ensure_session(state, &model).await else {
                 return;
             };
-            sessions::chat::run_session(state, session, text).await;
+            sessions::chat::run_session(state, session, text, images).await;
         } else if model.is_classification_capable() {
             let has_running_session = state.read().session_state().is_some_and(SessionState::is_busy);
             if has_running_session {
