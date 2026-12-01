@@ -61,13 +61,14 @@ impl VkGemvTile {
         } = *shape;
         let bits = shape.b_bits.expect("quantized B has bits");
         let group = shape.b_group_size.expect("quantized B has a group size");
-        let lane_run = if bits == 4 {
-            16
-        } else {
-            8
+        let lane_run = match bits {
+            2 => 32,
+            4 => 16,
+            _ => 8,
         };
         let lanes = matches!(group, 16 | 32 | 64 | 128)
-            && (bits != 4 || k.is_multiple_of(2))
+            && group.is_multiple_of(lane_run)
+            && k.is_multiple_of(8 / bits)
             && (!gathered || (m <= 8 && n >= DEFAULT_RESULTS_PER_SIMDGROUP));
         let mut tile = if !lanes {
             Self::new(8, 1, 1)

@@ -35,14 +35,14 @@ public struct QuantizedWeights<B : IStorageFloat> : IMatmulOperand {
   public uint scale_group_stride;
   public uint zero_point_output_stride;
   public uint zero_point_group_stride;
-  public bool u4;
+  public uint bits;
   public bool signed_codes;
   public QuantizationMethod method;
   public uint k;
   public GemmBLayout layout;
 
   public uint code_byte(uint row, uint inner) {
-    let shift = u4 ? 1u : 0u;
+    let shift = bits == 2 ? 2u : bits == 4 ? 1u : 0u;
     if (layout == GemmBLayout.Tiled) {
       let tile = row / 8 * (k / 64) + inner / 64;
       return tile * (512u >> shift) + (((row % 8) * 64 + inner % 64) >> shift);
@@ -55,23 +55,23 @@ public struct QuantizedWeights<B : IStorageFloat> : IMatmulOperand {
     WeightGroup metadata;
     metadata.scale = scales[index].toFloat();
     metadata.bias = 0.0;
-    metadata.zero_point = u4 ? 8u : 128u;
+    metadata.zero_point = 1u << (bits - 1);
     if (method == QuantizationMethod.ScaleBias) {
       metadata.bias = biases[index].toFloat();
       metadata.zero_point = 0;
     } else if (method == QuantizationMethod.ScaleZeroPoint) {
       let offset = row * zero_point_output_stride + group * zero_point_group_stride;
-      metadata.zero_point = u4 ? read_nibble(zero_points, offset) : uint(zero_points[offset]);
+      metadata.zero_point = bits == 4 ? read_nibble(zero_points, offset) : uint(zero_points[offset]);
     }
     return metadata;
   }
 
   public float value(uint row, uint inner) {
     let byte = uint(codes[code_byte(row, inner)]);
-    let nibble = layout == GemmBLayout.RowMajor ? (row * k + inner) & 1u : inner & 1u;
-    var code = u4 ? (byte >> (4 * nibble)) & 15u : byte;
+    let index = (layout == GemmBLayout.RowMajor ? row * k + inner : inner) % (8 / bits);
+    var code = (byte >> (bits * index)) & ((1u << bits) - 1u);
     if (signed_codes) {
-      code ^= u4 ? 8u : 128u;
+      code ^= 1u << (bits - 1);
     }
     let group = metadata(row, inner / group_size);
     let scale_bias = method == QuantizationMethod.ScaleBias;
@@ -108,7 +108,8 @@ public QuantizedWeights<B> gemm_weights<B : IStorageFloat>(
 ) {
   QuantizedWeights<B> weights = {
     Ptr<uint8_t, Access.Read>(b), scales, biases, zero_points, group_size, scale_output_stride, scale_group_stride,
-    zero_point_output_stride, zero_point_group_stride, quantization_mode == QuantizationMode.U4, signed_codes,
+    zero_point_output_stride, zero_point_group_stride,
+    quantization_mode == QuantizationMode.U4 ? 4u : quantization_mode == QuantizationMode.U2 ? 2u : 8u, signed_codes,
     gemm_quantization_method(b_prologue), k, b_layout
   };
   return weights;

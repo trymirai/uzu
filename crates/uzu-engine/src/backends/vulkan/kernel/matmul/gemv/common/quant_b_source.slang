@@ -22,7 +22,7 @@ public struct QuantBSource {
     bool INPUT_ALIGNED,
     bool FULL_TILE
   ) {
-    var current = QuantSlice<ROWS_PER_LANE>(Tile, weights.group_size, weights.u4 ? 4u : 8u);
+    var current = QuantSlice<ROWS_PER_LANE>(Tile, weights.group_size, weights.bits);
     let groups = (params.K + weights.group_size - 1) / weights.group_size;
     let row_stride = current.row_stride(params);
     let group_slot = tile.reduction_lane / Tile.GROUP_LANES;
