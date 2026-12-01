@@ -256,16 +256,6 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         Ok(record(command_buffer, self.options.timestamps.as_ref()))
     }
 
-    fn submit_and_restart_prefill(
-        &self,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-        pendings: &mut Vec<<B::CommandBuffer as CommandBuffer>::Pending>,
-    ) -> Result<(), LanguageModelStreamError<B>> {
-        let next = self.start_recording("prefill")?;
-        pendings.push(mem::replace(command_buffer, next).end_encoding().submit());
-        Ok(())
-    }
-
     async fn resolve_take(
         &mut self,
         mut job: GenerationJob<B>,
@@ -297,7 +287,10 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         for &part in input {
             let part_length = match part {
                 LanguageModelInput::Tokens(tokens) => tokens.len(),
-                LanguageModelInput::Image(image) => {
+                LanguageModelInput::Image {
+                    image,
+                    ..
+                } => {
                     let vision = self.model.vision_model.as_ref().ok_or(VisionEncodeError::<B>::NoVisionEncoder)?;
                     vision.image_token_count(image).map_err(VisionEncodeError::<B>::from)?
                 },
@@ -355,12 +348,21 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                             false,
                             &mut command_buffer,
                         )?;
-                        self.submit_and_restart_prefill(&mut command_buffer, &mut pendings)?;
+                        pendings.push(command_buffer.end_encoding().submit());
+                        command_buffer = self.start_recording("prefill")?;
                     }
                 },
-                LanguageModelInput::Image(image) => {
-                    Self::prefill_image(self.model, self.model_state, &self.options, image, &mut command_buffer)?
-                },
+                LanguageModelInput::Image {
+                    image,
+                    pad_token_id,
+                } => Self::prefill_image(
+                    self.model,
+                    self.model_state,
+                    &self.options,
+                    image,
+                    pad_token_id,
+                    &mut command_buffer,
+                )?,
             }
         }
 
@@ -375,7 +377,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 false,
                 &mut command_buffer,
             )?;
-            self.submit_and_restart_prefill(&mut command_buffer, &mut pendings)?;
+            pendings.push(command_buffer.end_encoding().submit());
+            command_buffer = self.start_recording("prefill")?;
             final_chunk = last;
         }
 
@@ -606,7 +609,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
 
         // Encode layers up to the ngram to overlap disk fetch.
         let ngram_layer = self.model.decoder.first_ngram_layer_index();
-        if let Some(ngram_layer) = ngram_layer {
+        if let Some(ngram_layer) = ngram_layer
+            && ngram_layer > 0
+        {
             pass = self.model.decoder.encode_layers(
                 pass,
                 ngram_layer,
@@ -920,6 +925,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         model_state: &mut LanguageModelState<B>,
         options: &LanguageModelStreamOptions,
         image: &VisionImage,
+        pad_token_id: u64,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), LanguageModelStreamError<B>> {
         let vision_model = model.vision_model.as_ref().ok_or(VisionEncodeError::<B>::NoVisionEncoder)?;
@@ -932,6 +938,14 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let row_size = image.embeddings.size() / row_count as usize;
         for start in (0..row_count).step_by(ATTENTION_SUFFIX_CAPACITY as usize) {
             let length = (row_count - start).min(ATTENTION_SUFFIX_CAPACITY);
+
+            if model.decoder.has_ngram_embeddings() {
+                let pads = vec![pad_token_id as u32; length as usize];
+                model
+                    .decoder
+                    .prepare_ngram_rows(&mut model_state.transformer_state, &pads, None)
+                    .map_err(LanguageModelStreamError::NGramEmbeddingRead)?;
+            }
 
             let encode_span = CpuSpan::start(options.timestamps.as_ref(), "encode layers");
             let mut embedded = command_buffer

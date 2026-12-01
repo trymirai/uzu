@@ -176,12 +176,20 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
         if images.is_empty() {
             model_input.push(LanguageModelInput::Tokens(&input.tokens));
         } else {
-            let mut chunks = input.tokens.split(|&token| Some(token) == self.image_pad_token_id);
+            let Some(pad_token_id) = self.image_pad_token_id else {
+                return Box::pin(NoMetricsStream::new(error_to_stream_output(BackendError::other(
+                    "input has images but the chat config has no image pad token",
+                ))));
+            };
+            let mut chunks = input.tokens.split(|&token| token == pad_token_id);
             for image in &images {
                 if let Some(tokens) = chunks.next().filter(|tokens| !tokens.is_empty()) {
                     model_input.push(LanguageModelInput::Tokens(tokens));
                 }
-                model_input.push(LanguageModelInput::Image(image));
+                model_input.push(LanguageModelInput::Image {
+                    image,
+                    pad_token_id,
+                });
             }
             if let Some(tokens) = chunks.next().filter(|tokens| !tokens.is_empty()) {
                 model_input.push(LanguageModelInput::Tokens(tokens));

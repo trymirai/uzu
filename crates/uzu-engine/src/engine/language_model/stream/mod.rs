@@ -21,7 +21,10 @@ mod stream;
 
 #[derive(Clone, Copy)]
 pub enum LanguageModelInput<'a> {
-    Image(&'a VisionImage),
+    Image {
+        image: &'a VisionImage,
+        pad_token_id: u64,
+    },
     Tokens(&'a [u64]),
 }
 
