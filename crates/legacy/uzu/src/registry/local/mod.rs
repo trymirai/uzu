@@ -92,8 +92,10 @@ impl Registry {
         let specialization = resolve_model_type(path)
             .await
             .map(|model_type| match model_type {
-                ModelType::LanguageModel => ModelSpecialization::Chat {
-                    supports_vision: false,
+                ModelType::LanguageModel {
+                    supports_vision,
+                } => ModelSpecialization::Chat {
+                    supports_vision,
                 },
                 ModelType::Classifier => ModelSpecialization::Classification {},
                 ModelType::Decision => ModelSpecialization::Decision {},
