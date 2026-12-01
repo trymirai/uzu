@@ -139,9 +139,16 @@ fn run_prepare<B: Backend, const DIM: usize>(
     let layout = kv_layout::<B>(&context, DIM as u32, 1);
     let qkvg = create_buffer_with_data::<B, bf16>(&context, &rows);
     let norm_scales = weights.map(|weights| create_buffer_with_data::<B, f32>(&context, &weights));
-    let mut q_codes = create_buffer_with_data::<B, i8>(&context, &vec![0; num_q_heads.max(1) as usize * SUFFIX * DIM]);
+    let query_heads = if keys_only {
+        0
+    } else {
+        num_q_heads
+    };
+    let has_queries = query_heads != 0;
+    let query_count = query_heads as usize * SUFFIX;
+    let mut q_codes = has_queries.then(|| create_buffer_with_data::<B, i8>(&context, &vec![0; query_count * DIM]));
     let mut q_scales =
-        create_buffer_with_data::<B, bf16>(&context, &vec![bf16::ZERO; num_q_heads.max(1) as usize * SUFFIX]);
+        has_queries.then(|| create_buffer_with_data::<B, bf16>(&context, &vec![bf16::ZERO; query_count]));
     let mut k_codes = create_buffer_with_data::<B, i8>(&context, &vec![0; code_bytes]);
     let mut v_codes = create_buffer_with_data::<B, u8>(&context, &vec![0; code_bytes]);
     let mut k_scales = create_buffer_with_data::<B, bf16>(&context, &[bf16::ZERO; CACHE_TOKENS]);
@@ -151,7 +158,8 @@ fn run_prepare<B: Backend, const DIM: usize>(
         &context,
         &(0..rope_dim / 2).map(|pair| 10_000f32.powf(-2.0 * pair as f32 / rope_dim as f32)).collect::<Vec<_>>(),
     );
-    let affine = normalization.affine.map(|affine| affine && fused);
+    let mut affine = normalization.affine.map(|affine| affine && fused);
+    affine[0] &= has_queries;
     let kernel = <B::Kernels as Kernels>::AttentionPrepareKernel::new(
         &context,
         DataType::BF16,
@@ -164,6 +172,7 @@ fn run_prepare<B: Backend, const DIM: usize>(
         1,
         layout.backend_opaque_layout,
         true,
+        has_queries,
         affine[0],
         affine[1],
         affine[2],
@@ -184,11 +193,6 @@ fn run_prepare<B: Backend, const DIM: usize>(
     let block_token_rows = create_buffer_with_data::<B, i32>(&context, &[0, 0, 3, 3, 3, 3, 4, 4]);
     let mut raw_keys = create_buffer_with_data::<B, bf16>(&context, &[cached_key, vec![bf16::ZERO; 5 * DIM]].concat());
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
-    let query_heads = if keys_only {
-        0
-    } else {
-        num_q_heads
-    };
     let input_offset = if keys_only {
         key_offset * DataType::BF16.size_in_bytes()
     } else {
@@ -196,8 +200,8 @@ fn run_prepare<B: Backend, const DIM: usize>(
     };
     kernel.encode(
         (&qkvg).subrange(input_offset..),
-        &mut q_codes,
-        &mut q_scales,
+        q_codes.as_mut(),
+        q_scales.as_mut(),
         Some(&mut k_codes),
         Some(&mut k_scales),
         (!pool_keys).then_some(&mut v_codes),
@@ -232,8 +236,10 @@ fn run_prepare<B: Backend, const DIM: usize>(
         assert_eq!(&raw_keys[3 * DIM..5 * DIM], keys.concat());
     }
     PrepareOutput {
-        codes: [&q_codes, &k_codes, &v_codes].map(|buffer| buffer_to_vec::<B, u8>(&context, buffer)),
-        scales: [&q_scales, &k_scales, &v_scales].map(|buffer| buffer_to_vec::<B, bf16>(&context, buffer)),
+        codes: [q_codes.as_ref(), Some(&k_codes), Some(&v_codes)]
+            .map(|buffer| buffer.map_or_else(Vec::new, |buffer| buffer_to_vec::<B, u8>(&context, buffer))),
+        scales: [q_scales.as_ref(), Some(&k_scales), Some(&v_scales)]
+            .map(|buffer| buffer.map_or_else(Vec::new, |buffer| buffer_to_vec::<B, bf16>(&context, buffer))),
         raw_keys,
     }
 }
@@ -278,8 +284,8 @@ fn test_attention_prepare_fused_norm() {
                             assert_eq!(pooled.codes[1], keys_only.codes[1]);
                             assert_eq!(pooled.scales[1], keys_only.scales[1]);
                             assert_eq!(pooled.raw_keys, keys_only.raw_keys);
-                            assert!(keys_only.codes[0].iter().all(|&code| code == 0));
-                            assert!(keys_only.scales[0].iter().all(|&scale| scale == bf16::ZERO));
+                            assert!(keys_only.codes[0].is_empty());
+                            assert!(keys_only.scales[0].is_empty());
                             for (head, reference) in [fused, key_reference].iter().enumerate() {
                                 assert_eq!(pooled.codes[head], reference.codes[head]);
                                 assert_eq!(pooled.scales[head], reference.scales[head]);
@@ -314,6 +320,7 @@ fn run_rope_queries<B: Backend>(
         1,
         kv_layout::<B>(context, dim as u32, 1).backend_opaque_layout,
         false,
+        true,
         false,
         false,
         false,
@@ -329,8 +336,8 @@ fn run_rope_queries<B: Backend>(
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     kernel.encode(
         &qkvg,
-        &mut q_codes,
-        &mut q_scales,
+        Some(&mut q_codes),
+        Some(&mut q_scales),
         None::<&mut B::GlobalGpuBuffer>,
         None::<&mut B::GlobalGpuBuffer>,
         None::<&mut B::GlobalGpuBuffer>,

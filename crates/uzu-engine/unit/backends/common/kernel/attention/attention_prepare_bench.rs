@@ -52,6 +52,7 @@ fn bench_attention_prepare(c: &mut Criterion) {
         true,
         true,
         true,
+        true,
         false,
         false,
         0,
@@ -100,8 +101,8 @@ fn bench_attention_prepare(c: &mut Criterion) {
                 |command_buffer| {
                     kernel.encode(
                         &qkvg,
-                        &mut q_codes,
-                        &mut q_scales,
+                        Some(&mut q_codes),
+                        Some(&mut q_scales),
                         Some(&mut k_codes),
                         Some(&mut k_scales),
                         Some(&mut v_codes),

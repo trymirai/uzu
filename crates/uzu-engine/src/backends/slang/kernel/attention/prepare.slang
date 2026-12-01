@@ -8,8 +8,8 @@ import generated.trie;
 [[Variants("HEAD_DIM", "64, 128, 256, 512")]]
 [[Public]] [[Kernel]] func AttentionPrepare<ElementT, let HEAD_DIM: uint32_t>(
   StructuredBuffer<ElementT> qkvg,
-  RWStructuredBuffer<int8_t> q_codes,
-  RWStructuredBuffer<BFloat16> q_scales,
+  [[Optional("has_queries")]] RWStructuredBuffer<int8_t> q_codes,
+  [[Optional("has_queries")]] RWStructuredBuffer<BFloat16> q_scales,
   [[Optional("append_kv")]] RWStructuredBuffer<int8_t> k_codes,
   [[Optional("append_kv")]] RWStructuredBuffer<BFloat16> k_scales,
   [[Optional("append_kv && !pool_keys")]] RWStructuredBuffer<uint8_t> v_codes,
@@ -36,6 +36,7 @@ import generated.trie;
   [[Specialize]] uint32_t num_kv_heads,
   [[Specialize]] uint32_t backend_opaque_layout,
   [[Specialize]] bool append_kv,
+  [[Specialize]] bool has_queries,
   [[Specialize]] bool has_query_norm_scales,
   [[Specialize]] bool has_key_norm_scales,
   [[Specialize]] bool has_value_norm_scales,

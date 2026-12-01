@@ -24,8 +24,8 @@ use crate::{
 #[variants(HEAD_DIM, 64, 128, 256, 512)]
 pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
     qkvg: *const ElementT,
-    q_codes: *mut i8,
-    q_scales: *mut bf16,
+    #[optional(has_queries)] q_codes: Option<*mut i8>,
+    #[optional(has_queries)] q_scales: Option<*mut bf16>,
     #[optional(append_kv)] k_codes: Option<*mut i8>,
     #[optional(append_kv)] k_scales: Option<*mut bf16>,
     #[optional(append_kv && !pool_keys)] v_codes: Option<*mut u8>,
@@ -54,6 +54,7 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
     #[specialize] num_kv_heads: u32,
     #[specialize] backend_opaque_layout: u32,
     #[specialize] append_kv: bool,
+    #[specialize] has_queries: bool,
     #[specialize] has_query_norm_scales: bool,
     #[specialize] has_key_norm_scales: bool,
     #[specialize] has_value_norm_scales: bool,
@@ -90,14 +91,14 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
         v_head_start + num_kv_heads
     };
     for head in 0..head_count {
-        let is_query = head < num_q_heads;
+        let is_query = has_queries && head < num_q_heads;
         if !append_kv && !is_query {
             continue;
         }
         let is_key = !is_query && head < v_head_start;
         let is_pooled_key = pool_keys && is_key;
         let (kv_head, scales) = match (is_query, is_key) {
-            (true, _) => (0, Some(q_scales)),
+            (true, _) => (0, q_scales),
             (_, true) => (head - num_q_heads, k_scales),
             _ => (head - v_head_start, v_scales),
         };
@@ -240,7 +241,7 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
                 let code = (value / scale.to_f32()).round_ties_even().clamp(-INT8_MAX, INT8_MAX) as i8;
                 unsafe {
                     if is_query {
-                        *q_codes.add(scale_index * head_dim + channel) = code;
+                        *q_codes.unwrap().add(scale_index * head_dim + channel) = code;
                     } else if is_key {
                         *k_codes.unwrap().add(scale_index * head_dim + channel) = code;
                     } else {

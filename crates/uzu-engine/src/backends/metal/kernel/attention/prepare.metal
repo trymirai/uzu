@@ -43,8 +43,8 @@ VARIANTS(ElementT, bfloat, float)
 VARIANTS(HEAD_DIM, 64, 128, 256, 512)
 PUBLIC KERNEL(AttentionPrepare)(
     const device ElementT* qkvg, // [token, input_row_stride], with an optional trailing gate
-    device int8_t* q_codes,
-    device bfloat* q_scales,
+    device int8_t* q_codes OPTIONAL(has_queries),
+    device bfloat* q_scales OPTIONAL(has_queries),
     device int8_t* k_codes OPTIONAL(append_kv),
     device bfloat* k_scales OPTIONAL(append_kv),
     device uchar* v_codes OPTIONAL(append_kv && !pool_keys),
@@ -71,6 +71,7 @@ PUBLIC KERNEL(AttentionPrepare)(
     const uint32_t num_kv_heads SPECIALIZE,
     const uint32_t backend_opaque_layout SPECIALIZE,
     const bool append_kv SPECIALIZE,
+    const bool has_queries SPECIALIZE,
     const bool has_query_norm_scales SPECIALIZE,
     const bool has_key_norm_scales SPECIALIZE,
     const bool has_value_norm_scales SPECIALIZE,
@@ -85,7 +86,7 @@ PUBLIC KERNEL(AttentionPrepare)(
   constexpr ushort VALUES_PER_LANE = HEAD_DIM / METAL_SIMD_SIZE;
   const kv_layout::KVShape shape{HEAD_DIM, num_kv_heads, static_cast<kv_layout::KVLayout>(backend_opaque_layout)};
   const ushort lane_index = ushort(lane);
-  const bool is_query = head_idx < num_q_heads;
+  const bool is_query = has_queries && head_idx < num_q_heads;
   if (!append_kv && !is_query) {
     return;
   }

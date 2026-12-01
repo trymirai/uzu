@@ -12,7 +12,7 @@ use crate::{
     tests::{
         attention::kv_layout,
         helpers::{
-            buffer_readback, buffer_to_vec, create_buffer, create_buffer_with_data, create_context, for_each_backend,
+            buffer_readback, buffer_to_vec, create_buffer_with_data, create_context, for_each_backend,
             submit_command_buffer,
         },
     },
@@ -31,8 +31,6 @@ fn prepare_cache<B: Backend>(
     let mut command = context.create_command_buffer(None, None).unwrap();
     let mut kv = KVCache::<B>::allocate_scratch(layout, KEYS, &mut command).unwrap();
     let input = create_buffer_with_data::<B, bf16>(context, rows);
-    let mut q = create_buffer::<B, i8>(context, 1);
-    let mut qs = create_buffer::<B, bf16>(context, 1);
     let prepare = <B::Kernels as Kernels>::AttentionPrepareKernel::new(
         context,
         DataType::BF16,
@@ -45,14 +43,15 @@ fn prepare_cache<B: Backend>(
         false,
         false,
         false,
+        false,
         0,
         false,
     )
     .unwrap();
     prepare.encode(
         &input,
-        &mut q,
-        &mut qs,
+        None::<&mut B::GlobalGpuBuffer>,
+        None::<&mut B::GlobalGpuBuffer>,
         Some(kv.k_codes.as_mut()),
         Some(kv.k_scales.as_mut()),
         Some(kv.v_codes.as_mut()),

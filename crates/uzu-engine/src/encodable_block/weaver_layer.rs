@@ -101,6 +101,7 @@ impl<B: Backend> WeaverLayer<B> {
             num_heads,
             prefix_attention.kv_layout().backend_opaque_layout,
             true,
+            true,
             false,
             false,
             false,
@@ -191,8 +192,8 @@ impl<B: Backend> WeaverLayer<B> {
             .map_err(WeaverEncodeError::Backend)?;
         self.attention_prepare.encode(
             &qkv,
-            &mut query_codes,
-            &mut query_scales,
+            Some(&mut query_codes),
+            Some(&mut query_scales),
             Some(kv_cache.k_codes.as_mut()),
             Some(kv_cache.k_scales.as_mut()),
             Some(kv_cache.v_codes.as_mut()),

@@ -243,6 +243,7 @@ fn attention_matches_cpu() {
                         kv_heads as u32,
                         kernel.kv_layout().backend_opaque_layout,
                         append_kv,
+                        true,
                         false,
                         false,
                         false,
@@ -270,8 +271,8 @@ fn attention_matches_cpu() {
                     });
                     prepare.encode(
                         &create_buffer_with_data::<Metal, bf16>(&metal, rows),
-                        &mut query_codes,
-                        &mut query_scales,
+                        Some(&mut query_codes),
+                        Some(&mut query_scales),
                         append_kv.then_some(kv.k_codes.as_mut()),
                         append_kv.then_some(kv.k_scales.as_mut()),
                         append_kv.then_some(kv.v_codes.as_mut()),

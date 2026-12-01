@@ -27,7 +27,7 @@ pub struct Indexer<B: Backend> {
     norm_params: QKVNormParams,
     query_norm_scales: Option<B::GlobalGpuBuffer>,
     key_norm_scales: Option<B::GlobalGpuBuffer>,
-    prepare: [<B::Kernels as Kernels>::AttentionPrepareKernel; 2],
+    prepare: [[<B::Kernels as Kernels>::AttentionPrepareKernel; 2]; 2],
     kernel: <B::Kernels as Kernels>::IndexerKernel,
 }
 
@@ -62,7 +62,7 @@ impl<B: Backend> Indexer<B> {
         };
         let query_norm_scales = load_norm(0, &config.query_norm_config, "query_norm").await?;
         let key_norm_scales = load_norm(1, &config.key_norm_config, "key_norm").await?;
-        let prepare = |has_trie| {
+        let prepare = |has_queries, has_trie| {
             <B::Kernels as Kernels>::AttentionPrepareKernel::new(
                 context,
                 DataType::BF16,
@@ -71,7 +71,8 @@ impl<B: Backend> Indexer<B> {
                 1,
                 0,
                 true,
-                query_norm_scales.is_some(),
+                has_queries,
+                has_queries && query_norm_scales.is_some(),
                 key_norm_scales.is_some(),
                 false,
                 true,
@@ -81,7 +82,7 @@ impl<B: Backend> Indexer<B> {
             .map_err(AttentionNewError::Backend)
         };
         Ok(Self {
-            prepare: [prepare(false)?, prepare(true)?],
+            prepare: [[prepare(false, false)?, prepare(false, true)?], [prepare(true, false)?, prepare(true, true)?]],
             kernel: <B::Kernels as Kernels>::IndexerKernel::new(
                 context,
                 config.num_heads,
@@ -135,22 +136,25 @@ impl<B: Backend> Indexer<B> {
             command_buffer,
         );
         let query_rows = suffix * query_heads;
-        let mut query_codes =
-            command_buffer.allocate_scratch((query_rows as usize * self.config.head_dim as usize).max(1))?;
-        let mut query_scales =
-            command_buffer.allocate_scratch((query_rows as usize * DataType::BF16.size_in_bytes()).max(1))?;
+        let (mut query_codes, mut query_scales) = if requires_block_ranking {
+            let codes = command_buffer.allocate_scratch(query_rows as usize * self.config.head_dim as usize)?;
+            let scales = command_buffer.allocate_scratch(query_rows as usize * DataType::BF16.size_in_bytes())?;
+            (Some(codes), Some(scales))
+        } else {
+            (None, None)
+        };
         let skipped_query_bytes =
             ((self.config.num_heads - query_heads) * self.config.head_dim) as usize * DataType::BF16.size_in_bytes();
-        self.prepare[usize::from(topology.nodes().is_some())].encode(
+        self.prepare[usize::from(requires_block_ranking)][usize::from(topology.nodes().is_some())].encode(
             projected.subrange(skipped_query_bytes..),
-            &mut query_codes,
-            &mut query_scales,
+            query_codes.as_mut(),
+            query_scales.as_mut(),
             Some(&mut keys.block_codes),
             Some(&mut keys.block_scales),
             None::<&mut B::ScratchBuffer>,
             None::<&mut B::ScratchBuffer>,
             Some(&rope.inverse_frequencies),
-            self.query_norm_scales.as_ref(),
+            self.query_norm_scales.as_ref().filter(|_| requires_block_ranking),
             self.key_norm_scales.as_ref(),
             None::<&B::GlobalGpuBuffer>,
             Some((&query_blocks).subrange(block_ids_bytes..)),
@@ -172,6 +176,7 @@ impl<B: Backend> Indexer<B> {
         if !requires_block_ranking {
             return Ok(None);
         }
+        let (query_codes, query_scales) = query_codes.zip(query_scales).expect("block ranking requires query buffers");
         let candidates = if topology.nodes().is_none() {
             (prefix + suffix) / self.config.compression_ratio
         } else {

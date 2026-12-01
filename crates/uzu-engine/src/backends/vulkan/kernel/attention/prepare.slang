@@ -54,8 +54,8 @@ float prepare_norm<ElementT : IStorageFloat>(
 [[Precondition("encode", "num_q_heads.is_multiple_of(num_kv_heads)")]]
 func AttentionPrepare<ElementT : IStorageFloat>(
     Ptr<ElementT, Access.Read> qkvg,
-    Ptr<int8_t, Access.ReadWrite> q_codes,
-    Ptr<bf16, Access.ReadWrite> q_scales,
+    [[Optional("has_queries")]] Ptr<int8_t, Access.ReadWrite> q_codes,
+    [[Optional("has_queries")]] Ptr<bf16, Access.ReadWrite> q_scales,
     [[Optional("append_kv")]] Ptr<int8_t, Access.ReadWrite> k_codes,
     [[Optional("append_kv")]] Ptr<bf16, Access.ReadWrite> k_scales,
     [[Optional("append_kv && !pool_keys")]] Ptr<uint8_t, Access.ReadWrite> v_codes,
@@ -88,6 +88,7 @@ func AttentionPrepare<ElementT : IStorageFloat>(
     [[Specialize]] uint num_kv_heads,
     [[Specialize]] uint backend_opaque_layout,
     [[Specialize]] bool append_kv,
+    [[Specialize]] bool has_queries,
     [[Specialize]] bool has_query_norm_scales,
     [[Specialize]] bool has_key_norm_scales,
     [[Specialize]] bool has_value_norm_scales,
@@ -96,7 +97,7 @@ func AttentionPrepare<ElementT : IStorageFloat>(
     [[Specialize]] bool has_trie,
 ) {
   static_assert(SIMD_SIZE == 32, "Threads(32)");
-  let is_query = head < num_q_heads;
+  let is_query = has_queries && head < num_q_heads;
   if (!append_kv && !is_query) {
     return;
   }
