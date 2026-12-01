@@ -256,16 +256,6 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         Ok(record(command_buffer, self.options.timestamps.as_ref()))
     }
 
-    fn submit_and_restart_prefill(
-        &self,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-        pendings: &mut Vec<<B::CommandBuffer as CommandBuffer>::Pending>,
-    ) -> Result<(), LanguageModelStreamError<B>> {
-        let next = self.start_recording("prefill")?;
-        pendings.push(mem::replace(command_buffer, next).end_encoding().submit());
-        Ok(())
-    }
-
     async fn resolve_take(
         &mut self,
         mut job: GenerationJob<B>,
@@ -358,7 +348,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                             false,
                             &mut command_buffer,
                         )?;
-                        self.submit_and_restart_prefill(&mut command_buffer, &mut pendings)?;
+                        pendings.push(command_buffer.end_encoding().submit());
+                        command_buffer = self.start_recording("prefill")?;
                     }
                 },
                 LanguageModelInput::Image {
@@ -386,7 +377,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 false,
                 &mut command_buffer,
             )?;
-            self.submit_and_restart_prefill(&mut command_buffer, &mut pendings)?;
+            pendings.push(command_buffer.end_encoding().submit());
+            command_buffer = self.start_recording("prefill")?;
             final_chunk = last;
         }
 
