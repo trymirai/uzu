@@ -617,7 +617,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
 
         // Encode layers up to the ngram to overlap disk fetch.
         let ngram_layer = self.model.decoder.first_ngram_layer_index();
-        if let Some(ngram_layer) = ngram_layer {
+        if let Some(ngram_layer) = ngram_layer
+            && ngram_layer > 0
+        {
             pass = self.model.decoder.encode_layers(
                 pass,
                 ngram_layer,
