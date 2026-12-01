@@ -141,7 +141,7 @@ impl<B: Backend> Attention<B> {
         )
         .await?;
         let attention =
-            Self::with_indexer(data_type, rope, config, projection, out_projection, indexer, parameter_tree, context)
+            Self::from_parts(data_type, rope, config, projection, out_projection, indexer, parameter_tree, context)
                 .await?;
         Ok((attention, in_projection_input_hadamard_factors))
     }
@@ -155,10 +155,10 @@ impl<B: Backend> Attention<B> {
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, AttentionNewError<B>> {
-        Self::with_indexer(data_type, rope, config, projection, out_projection, None, parameter_tree, context).await
+        Self::from_parts(data_type, rope, config, projection, out_projection, None, parameter_tree, context).await
     }
 
-    async fn with_indexer(
+    async fn from_parts(
         data_type: DataType,
         rope: Option<RoPE<B>>,
         config: &AttentionConfig,
