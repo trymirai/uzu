@@ -87,6 +87,23 @@ fn shared_layer_feeding_an_owning_layer_stays_a_cache_step() {
 }
 
 #[uzu_test]
+fn trailing_shared_ngram_layer_stays_a_cache_step() {
+    let schedule = LayerSchedule::new(&[None, Some(0), Some(0)], &[false, true, false], None, None).unwrap();
+
+    assert_eq!(*schedule.cache_steps, [owned(0, 0), shared(1, 0)]);
+    assert_eq!(*schedule.readout_steps, [readout(2, 0)]);
+    assert_eq!(schedule.first_ngram_step, Some(1));
+}
+
+#[uzu_test]
+fn pre_ngram_steps_stop_at_first_ngram_visit() {
+    let schedule = LayerSchedule::new(&[None; 3], &[false, false, true], Some(&[0, 1, 0, 1, 2]), None).unwrap();
+
+    assert_eq!(schedule.first_ngram_step, Some(4));
+    assert_eq!(build(&[None; 3], Some(&[0, 1, 0, 1, 2]), None).first_ngram_step, None);
+}
+
+#[uzu_test]
 fn loop_starts_at_first_visit_and_restarts_at_jump_back() {
     let schedule = build(&[None; 4], Some(&[0, 1, 2, 1, 2, 3]), None);
 

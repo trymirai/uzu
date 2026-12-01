@@ -219,10 +219,10 @@ impl<B: Backend> Decoder<B> {
         })
     }
 
-    pub fn encode_layers(
+    /// See [`Transformer::encode_pre_ngram`].
+    pub fn encode_pre_ngram(
         &self,
         pass: DecoderPass<B>,
-        until: usize,
         batch_dim: &BatchTopology<B>,
         state: &mut TransformerState<B>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
@@ -231,9 +231,8 @@ impl<B: Backend> Decoder<B> {
             transformer,
             per_layer_inputs,
         } = pass;
-        let transformer = self.transformer.encode_layers(
+        let transformer = self.transformer.encode_pre_ngram(
             transformer,
-            until,
             per_layer_inputs.as_ref(),
             batch_dim,
             Some(state),
@@ -286,8 +285,8 @@ impl<B: Backend> Decoder<B> {
         self.transformer.has_ngram_embeddings()
     }
 
-    pub fn first_ngram_layer_index(&self) -> Option<usize> {
-        self.transformer.first_ngram_layer_index()
+    pub fn has_pre_ngram_steps(&self) -> bool {
+        self.transformer.has_pre_ngram_steps()
     }
 
     pub fn prepare_ngram_rows(

@@ -534,7 +534,6 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 &mut command_buffer,
             )?;
 
-            // The draft is its own command buffer so that it runs while the tree is being encoded.
             let draft_pending = command_buffer.end_encoding().submit();
             command_buffer = self.start_recording(&format!("decode {round} (tree)"))?;
 
@@ -604,13 +603,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         )?;
 
         // Encode layers up to the ngram to overlap disk fetch.
-        let ngram_layer = self.model.decoder.first_ngram_layer_index();
-        if let Some(ngram_layer) = ngram_layer
-            && ngram_layer > 0
-        {
-            pass = self.model.decoder.encode_layers(
+        if self.model.decoder.has_pre_ngram_steps() {
+            pass = self.model.decoder.encode_pre_ngram(
                 pass,
-                ngram_layer,
                 &batch_dim,
                 &mut self.model_state.transformer_state,
                 &mut command_buffer,
@@ -620,7 +615,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         }
         drop(encode_span);
 
-        if ngram_layer.is_some()
+        if self.model.decoder.has_ngram_embeddings()
             && let Some(speculator_pendings) = speculator_pendings.take()
         {
             let wait_span = CpuSpan::start(self.options.timestamps.as_ref(), "wait for speculator");
@@ -633,7 +628,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             trie_cpu = Some(copyout_trie(&*self.model.engine.context, &batch_dim, &token_ids).await?);
         }
 
-        if ngram_layer.is_some() {
+        if self.model.decoder.has_ngram_embeddings() {
             if let Some((nodes, tokens)) = &trie_cpu {
                 // trim padding rows
                 let real = nodes.iter().position(|node| node.trie_start == u32::MAX).unwrap_or(nodes.len());

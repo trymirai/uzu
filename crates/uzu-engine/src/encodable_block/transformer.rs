@@ -62,6 +62,7 @@ struct LayerSchedule {
     hidden_capture_count: u32,
     /// whether any of the readout steps have hidden layers that need to be captured
     has_readout_hiddens: bool,
+    first_ngram_step: Option<usize>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -84,8 +85,6 @@ pub enum ScheduleError {
 }
 
 impl LayerSchedule {
-    /// `kv_sources[layer]` is that layer's `kv_source_layer_index`, and `has_ngram_embeddings[layer]` whether that
-    /// layer has n-gram embeddings.
     fn new(
         kv_sources: &[Option<u32>],
         has_ngram_embeddings: &[bool],
@@ -233,6 +232,7 @@ impl LayerSchedule {
             .collect::<Box<[_]>>();
 
         let has_readout_hiddens = readout_steps.iter().any(|step| step.captures_hidden);
+        let first_ngram_step = cache_steps.iter().position(|step| has_ngram_embeddings[step.layer.0 as usize]);
 
         Ok(LayerSchedule {
             cache_steps: cache_steps.into_boxed_slice(),
@@ -240,6 +240,7 @@ impl LayerSchedule {
             owned_cache_count,
             hidden_capture_count,
             has_readout_hiddens,
+            first_ngram_step,
         })
     }
 }
@@ -510,7 +511,7 @@ impl<B: Backend> Transformer<B> {
         self.finish(pass, per_layer_inputs, batch_dim, state, command_buffer)
     }
 
-    /// Starts a pass. See [`Self::encode_layers`] and [`Self::finish`].
+    /// Starts a pass. See [`Self::encode_pre_ngram`] and [`Self::finish`].
     pub fn begin(
         &self,
         input: B::ScratchBuffer,
@@ -531,32 +532,27 @@ impl<B: Backend> Transformer<B> {
         })
     }
 
-    /// Encodes up to the first step that runs the specified layer.
-    pub fn encode_layers(
+    pub fn has_ngram_embeddings(&self) -> bool {
+        self.schedule.first_ngram_step.is_some()
+    }
+
+    pub fn has_pre_ngram_steps(&self) -> bool {
+        self.schedule.first_ngram_step.is_some_and(|step| step > 0)
+    }
+
+    /// Encodes layers that don't need [`Self::prepare_ngram_rows`].
+    pub fn encode_pre_ngram(
         &self,
         pass: TransformerPass<B>,
-        until: usize,
         per_layer_inputs: Option<impl BufferRef<Backend = B>>,
         batch_dim: &BatchTopology<B>,
         state: Option<&mut TransformerState<B>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<TransformerPass<B>, TransformerEncodeError<B>> {
-        // The schedule never skips ahead to an unvisited layer, so the first step at or past `until` is the
-        // first one that runs `until`.
-        let until_step = self
-            .schedule
-            .cache_steps
-            .iter()
-            .map(|step| step.layer)
-            .chain(self.schedule.readout_steps.iter().map(|step| step.layer))
-            .position(|layer| layer.0 as usize >= until)
-            .unwrap_or(usize::MAX);
-
-        self.encode_steps(pass, until_step, per_layer_inputs, batch_dim, state, command_buffer)
+        let until = self.schedule.first_ngram_step.unwrap_or(0);
+        self.encode_steps(pass, until, per_layer_inputs, batch_dim, state, command_buffer)
     }
 
-    /// Encodes up to the specified step, indexing cache steps followed by readout steps. Steps past the end of the
-    /// pass are skipped.
     fn encode_steps(
         &self,
         pass: TransformerPass<B>,
@@ -633,7 +629,7 @@ impl<B: Backend> Transformer<B> {
         })
     }
 
-    /// Encodes all remaining layers, see [`Self::encode_layers`]
+    /// Encodes all remaining layers, see [`Self::encode_pre_ngram`].
     pub fn finish(
         &self,
         pass: TransformerPass<B>,
@@ -684,14 +680,6 @@ impl<B: Backend> Transformer<B> {
             output: Some(output),
             hidden_features,
         })
-    }
-
-    pub fn first_ngram_layer_index(&self) -> Option<usize> {
-        self.layers.iter().position(|layer| layer.has_ngram_embeddings())
-    }
-
-    pub fn has_ngram_embeddings(&self) -> bool {
-        self.first_ngram_layer_index().is_some()
     }
 
     pub fn prepare_ngram_rows(
