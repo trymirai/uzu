@@ -1,8 +1,7 @@
 import type { ComponentType } from "react";
-import { File, Image, Table } from "lucide-react";
+import { File, Table } from "lucide-react";
 
 import { CodeIcon } from "@/components/icons/code-icon";
-import { isImageExtension } from "@/constants/attachments";
 
 type FileIconProps = {
   extension: string;
@@ -28,6 +27,6 @@ const ICON_BY_EXTENSION: Record<string, ComponentType<{ className?: string }>> =
 };
 
 export const FileIcon = ({ extension, className }: FileIconProps) => {
-  const IconComponent = ICON_BY_EXTENSION[extension] ?? (isImageExtension(extension) ? Image : File);
+  const IconComponent = ICON_BY_EXTENSION[extension] ?? File;
   return <IconComponent className={className} />;
 };

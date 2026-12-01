@@ -18,7 +18,8 @@ const EXT_COLORS: Record<string, string> = {
 
 export type FileChipProps = {
   file: ChatInputFile;
-  onRemove: () => void;
+  /** Without it the chip is read-only, as above a sent message. */
+  onRemove?: () => void;
 };
 
 export function FileChip({ file, onRemove }: FileChipProps) {
@@ -36,7 +37,7 @@ export function FileChip({ file, onRemove }: FileChipProps) {
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
     >
-      {hovered && (
+      {hovered && onRemove && (
         <div className="absolute -top-1.5 -right-1.5">
           <Button
             size="xxs"
