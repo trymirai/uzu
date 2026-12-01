@@ -2196,7 +2196,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
     }'
 ```
 
-To send images to a model that accepts them, use an array for the user message’s `content`. Include one `{"type":"image_url","image_url":{"url":"..."}}` part per image, using an HTTP(S) URL or a base64 data URL, followed by a `{"type":"text","text":"What changed between these photos?"}` part.
+To send images to a model that accepts them, use an array for the user message’s `content`. Include one `{"type":"image_url","image_url":{"url":"..."}}` part per image, with the image as a base64 data URL (`data:image/jpeg;base64,...`), followed by a `{"type":"text","text":"What changed between these photos?"}` part.
 
 ### Decision models
 

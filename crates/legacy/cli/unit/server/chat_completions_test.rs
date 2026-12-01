@@ -110,50 +110,49 @@ fn any_levels() -> ThinkingSupport {
     }
 }
 
-async fn messages_with_support(
+fn messages_with_support(
     json: &str,
     thinking_support: ThinkingSupport,
 ) -> Vec<ChatMessage> {
-    build_messages(&request(json), thinking_support).await.expect("valid request")
+    build_messages(&request(json), thinking_support).expect("valid request")
 }
 
-#[tokio::test]
-async fn reasoning_effort_prepends_system_message_for_levels_model() {
+#[test]
+fn reasoning_effort_prepends_system_message_for_levels_model() {
     use uzu::types::session::chat::ChatMessageList;
 
     let messages = messages_with_support(
         r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high"}"#,
         any_levels(),
-    )
-    .await;
+    );
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].reasoning_effort(), Some(ReasoningEffort::High));
     assert_eq!(messages.reasoning_effort(), Some(ReasoningEffort::High));
 }
 
-#[tokio::test]
-async fn reasoning_effort_merges_into_leading_system_message() {
+#[test]
+fn reasoning_effort_merges_into_leading_system_message() {
     let messages = messages_with_support(
         r#"{"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}],"reasoning_effort":"high"}"#,
         any_levels(),
-    ).await;
+    );
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].role, ChatRole::System {});
     assert_eq!(messages[0].reasoning_effort(), Some(ReasoningEffort::High));
     assert_eq!(messages[0].text().as_deref(), Some("be brief"));
 }
 
-#[tokio::test]
-async fn developer_message_becomes_system_message() {
+#[test]
+fn developer_message_becomes_system_message() {
     let request = request(r#"{"messages":[{"role":"developer","content":"be brief"},{"role":"user","content":"hi"}]}"#);
     assert_eq!(
-        to_chat_messages(&request.messages).await.unwrap(),
+        to_chat_messages(&request.messages),
         vec![ChatMessage::system().with_text("be brief".to_string()), ChatMessage::user().with_text("hi".to_string())]
     );
 }
 
-#[tokio::test]
-async fn consecutive_system_messages_merge_into_one_text_block() {
+#[test]
+fn consecutive_system_messages_merge_into_one_text_block() {
     let request = request(
         r#"{"messages":[
             {"role":"system","content":"be brief"},
@@ -164,7 +163,7 @@ async fn consecutive_system_messages_merge_into_one_text_block() {
         ]}"#,
     );
     assert_eq!(
-        to_chat_messages(&request.messages).await.unwrap(),
+        to_chat_messages(&request.messages),
         vec![
             ChatMessage::system().with_text("be brief\n\nanswer in uppercase".to_string()),
             ChatMessage::user().with_text("hi".to_string()),
@@ -173,8 +172,8 @@ async fn consecutive_system_messages_merge_into_one_text_block() {
     );
 }
 
-#[tokio::test]
-async fn developer_instructions_precede_tools_and_carry_reasoning_effort() {
+#[test]
+fn developer_instructions_precede_tools_and_carry_reasoning_effort() {
     let messages = messages_with_support(
         r#"{
             "messages":[{"role":"developer","content":"be brief"},{"role":"user","content":"hi"}],
@@ -182,8 +181,7 @@ async fn developer_instructions_precede_tools_and_carry_reasoning_effort() {
             "reasoning_effort":"high"
         }"#,
         any_levels(),
-    )
-    .await;
+    );
     let roles = messages.iter().map(|message| message.role.clone()).collect::<Vec<_>>();
     assert_eq!(roles, [ChatRole::System {}, ChatRole::Developer {}, ChatRole::User {}]);
     assert_eq!(messages[0].text().as_deref(), Some("be brief"));
@@ -192,31 +190,30 @@ async fn developer_instructions_precede_tools_and_carry_reasoning_effort() {
     assert_eq!(messages[1].tool_namespaces().len(), 1);
 }
 
-#[tokio::test]
-async fn reasoning_effort_default_emits_no_system_message() {
+#[test]
+fn reasoning_effort_default_emits_no_system_message() {
     for body in [
         r#"{"messages":[{"role":"user","content":"hi"}]}"#,
         r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"default"}"#,
     ] {
-        let messages = messages_with_support(body, any_levels()).await;
+        let messages = messages_with_support(body, any_levels());
         assert_eq!(messages.len(), 1);
         assert!(messages.iter().all(|message| message.reasoning_effort().is_none()));
     }
 }
 
-#[tokio::test]
-async fn reasoning_effort_maps_levels_to_on_off_for_toggle_model() {
-    let enabled =
-        messages_with_support(r#"{"messages":[],"reasoning_effort":"low"}"#, ThinkingSupport::Toggle(true)).await;
+#[test]
+fn reasoning_effort_maps_levels_to_on_off_for_toggle_model() {
+    let enabled = messages_with_support(r#"{"messages":[],"reasoning_effort":"low"}"#, ThinkingSupport::Toggle(true));
     assert_eq!(enabled[0].reasoning_effort(), Some(ReasoningEffort::Default));
 
     let disabled =
-        messages_with_support(r#"{"messages":[],"reasoning_effort":"disabled"}"#, ThinkingSupport::Toggle(true)).await;
+        messages_with_support(r#"{"messages":[],"reasoning_effort":"disabled"}"#, ThinkingSupport::Toggle(true));
     assert_eq!(disabled[0].reasoning_effort(), Some(ReasoningEffort::Disabled));
 }
 
-#[tokio::test]
-async fn reasoning_effort_satisfied_without_system_message_when_model_behavior_already_matches() {
+#[test]
+fn reasoning_effort_satisfied_without_system_message_when_model_behavior_already_matches() {
     for (support, body) in [
         (ThinkingSupport::AlwaysOn, r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high"}"#),
         (
@@ -224,21 +221,20 @@ async fn reasoning_effort_satisfied_without_system_message_when_model_behavior_a
             r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"disabled"}"#,
         ),
     ] {
-        let messages = messages_with_support(body, support).await;
+        let messages = messages_with_support(body, support);
         assert_eq!(messages.len(), 1);
         assert!(messages.iter().all(|message| message.reasoning_effort().is_none()));
     }
 }
 
-#[tokio::test]
-async fn reasoning_effort_rejected_when_model_cannot_produce_it() {
+#[test]
+fn reasoning_effort_rejected_when_model_cannot_produce_it() {
     for (support, body) in [
         (ThinkingSupport::AlwaysOn, r#"{"messages":[],"reasoning_effort":"disabled"}"#),
         (ThinkingSupport::Unsupported, r#"{"messages":[],"reasoning_effort":"high"}"#),
     ] {
-        let error = build_messages(&request(body), support)
-            .await
-            .expect_err("unfulfillable reasoning_effort should be rejected");
+        let error =
+            build_messages(&request(body), support).expect_err("unfulfillable reasoning_effort should be rejected");
         assert!(
             matches!(error, MessageBuildError::ReasoningEffort(_)),
             "expected ReasoningEffort error, got {error:?}"
@@ -246,80 +242,73 @@ async fn reasoning_effort_rejected_when_model_cannot_produce_it() {
     }
 }
 
-#[tokio::test]
-async fn enable_thinking_honored_for_toggle_model() {
-    let enabled =
-        messages_with_support(r#"{"messages":[],"enable_thinking":true}"#, ThinkingSupport::Toggle(false)).await;
+#[test]
+fn enable_thinking_honored_for_toggle_model() {
+    let enabled = messages_with_support(r#"{"messages":[],"enable_thinking":true}"#, ThinkingSupport::Toggle(false));
     assert_eq!(enabled[0].reasoning_effort(), Some(ReasoningEffort::Default));
 
     let disabled = messages_with_support(
         r#"{"messages":[],"chat_template_kwargs":{"enable_thinking":false}}"#,
         ThinkingSupport::Toggle(true),
-    )
-    .await;
+    );
     assert_eq!(disabled[0].reasoning_effort(), Some(ReasoningEffort::Disabled));
 }
 
-#[tokio::test]
-async fn enable_thinking_honored_for_levels_model() {
-    let disabled = messages_with_support(r#"{"messages":[],"enable_thinking":false}"#, any_levels()).await;
+#[test]
+fn enable_thinking_honored_for_levels_model() {
+    let disabled = messages_with_support(r#"{"messages":[],"enable_thinking":false}"#, any_levels());
     assert_eq!(disabled[0].reasoning_effort(), Some(ReasoningEffort::Disabled));
 }
 
-#[tokio::test]
-async fn enable_thinking_rejected_when_model_cannot_produce_it() {
+#[test]
+fn enable_thinking_rejected_when_model_cannot_produce_it() {
     let error = build_messages(&request(r#"{"messages":[],"enable_thinking":false}"#), ThinkingSupport::AlwaysOn)
-        .await
         .expect_err("disabling an always-on model should be rejected");
     assert!(matches!(error, MessageBuildError::EnableThinking(_)), "expected EnableThinking error, got {error:?}");
 
     let error = build_messages(&request(r#"{"messages":[],"enable_thinking":true}"#), ThinkingSupport::Unsupported)
-        .await
         .expect_err("enabling reasoning on an unsupported model should be rejected");
     assert!(matches!(error, MessageBuildError::EnableThinking(_)), "expected EnableThinking error, got {error:?}");
 }
 
-#[tokio::test]
-async fn enable_thinking_rejects_contradictions() {
+#[test]
+fn enable_thinking_rejects_contradictions() {
     for body in [
         r#"{"messages":[],"enable_thinking":true,"chat_template_kwargs":{"enable_thinking":false}}"#,
         r#"{"messages":[],"enable_thinking":false,"reasoning_effort":"high"}"#,
         r#"{"messages":[],"enable_thinking":true,"reasoning_effort":"disabled"}"#,
     ] {
-        build_messages(&request(body), any_levels())
-            .await
-            .expect_err("contradictory thinking requests should be rejected");
+        build_messages(&request(body), any_levels()).expect_err("contradictory thinking requests should be rejected");
     }
 }
 
-#[tokio::test]
-async fn enable_thinking_agrees_with_compatible_reasoning_effort() {
+#[test]
+fn enable_thinking_agrees_with_compatible_reasoning_effort() {
     let messages =
-        messages_with_support(r#"{"messages":[],"enable_thinking":true,"reasoning_effort":"low"}"#, any_levels()).await;
+        messages_with_support(r#"{"messages":[],"enable_thinking":true,"reasoning_effort":"low"}"#, any_levels());
     assert_eq!(messages[0].reasoning_effort(), Some(ReasoningEffort::Low));
 }
 
-#[tokio::test]
-async fn enable_thinking_rejects_malformed_values() {
+#[test]
+fn enable_thinking_rejects_malformed_values() {
     for body in [
         r#"{"messages":[],"enable_thinking":"yes"}"#,
         r#"{"messages":[],"chat_template_kwargs":{"enable_thinking":1}}"#,
         r#"{"messages":[],"chat_template_kwargs":"nope"}"#,
     ] {
         build_messages(&request(body), ThinkingSupport::Toggle(true))
-            .await
             .expect_err("malformed enable_thinking should be rejected");
     }
 }
 
-#[tokio::test]
-async fn chat_template_kwargs_ignores_unrelated_keys_and_null() {
+#[test]
+fn chat_template_kwargs_ignores_unrelated_keys_and_null() {
     for body in [
         r#"{"messages":[],"chat_template_kwargs":{"some_other_kwarg":42}}"#,
         r#"{"messages":[],"chat_template_kwargs":{"enable_thinking":null}}"#,
         r#"{"messages":[],"enable_thinking":null}"#,
     ] {
-        let messages = messages_with_support(body, ThinkingSupport::Toggle(true)).await;
+        let messages = messages_with_support(body, ThinkingSupport::Toggle(true));
         assert!(messages.iter().all(|message| message.reasoning_effort().is_none()));
     }
 }
@@ -332,11 +321,10 @@ fn malformed_enable_thinking_passes_json_extraction() {
     }
 }
 
-#[tokio::test]
-async fn reasoning_effort_rejects_unrecognized_values() {
+#[test]
+fn reasoning_effort_rejects_unrecognized_values() {
     for body in [r#"{"messages":[],"reasoning_effort":"totally-bogus"}"#, r#"{"messages":[],"reasoning_effort":42}"#] {
         let error = build_messages(&request(body), ThinkingSupport::default())
-            .await
             .expect_err("bad reasoning_effort should be rejected");
         assert!(
             matches!(error, MessageBuildError::ReasoningEffort(_)),
@@ -431,8 +419,8 @@ fn message_content_accepts_string_null_and_text_parts() {
     assert!(audio.is_err());
 }
 
-#[tokio::test]
-async fn image_url_parts_become_image_blocks_in_order() {
+#[test]
+fn image_url_parts_become_image_blocks_in_order() {
     let messages = messages_with_support(
         r#"{"messages":[{"role":"user","content":[
             {"type":"text","text":"Compare"},
@@ -441,8 +429,7 @@ async fn image_url_parts_become_image_blocks_in_order() {
             {"type":"text","text":"these"}
         ]}]}"#,
         ThinkingSupport::Unsupported,
-    )
-    .await;
+    );
     assert_eq!(
         messages,
         vec![
@@ -459,9 +446,18 @@ async fn image_url_parts_become_image_blocks_in_order() {
     );
 }
 
-#[tokio::test]
-async fn image_url_parts_reject_local_paths_and_non_user_roles() {
-    for url in ["/etc/passwd", "file:///etc/passwd", "cat.jpeg"] {
+#[test]
+fn image_url_parts_reject_non_base64_urls_and_non_user_roles() {
+    for url in [
+        "https://example.com/cat.jpeg",
+        "http://example.com/cat.jpeg",
+        "/etc/passwd",
+        "file:///etc/passwd",
+        "cat.jpeg",
+        "data:image/png,hello",
+        "data:image/png;base64,***",
+        "image/png;base64,AA==",
+    ] {
         let body = format!(
             r#"{{"messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"{url}"}}}}]}}]}}"#
         );
@@ -472,15 +468,15 @@ async fn image_url_parts_reject_local_paths_and_non_user_roles() {
 
     for role in ["system", "assistant", "tool"] {
         let body = format!(
-            r#"{{"messages":[{{"role":"{role}","content":[{{"type":"image_url","image_url":{{"url":"https://example.com/cat.jpeg"}}}}]}}]}}"#
+            r#"{{"messages":[{{"role":"{role}","content":[{{"type":"image_url","image_url":{{"url":"data:image/png;base64,AA=="}}}}]}}]}}"#
         );
-        let error = build_messages(&request(&body), ThinkingSupport::Unsupported).await.unwrap_err();
+        let error = build_messages(&request(&body), ThinkingSupport::Unsupported).unwrap_err();
         assert!(matches!(error, MessageBuildError::Content(_)), "role: {role}, got {error:?}");
     }
 }
 
-#[tokio::test]
-async fn assistant_reasoning_content_round_trips_in_session_block_order() {
+#[test]
+fn assistant_reasoning_content_round_trips_in_session_block_order() {
     let messages = messages_with_support(
         r#"{"messages":[
             {"role":"user","content":"hi"},
@@ -489,7 +485,7 @@ async fn assistant_reasoning_content_round_trips_in_session_block_order() {
             {"role":"user","content":"again"}
         ]}"#,
         any_levels(),
-    ).await;
+    );
     let assistant = &messages[1];
     let kinds = assistant
         .content
@@ -515,8 +511,8 @@ async fn assistant_reasoning_content_round_trips_in_session_block_order() {
     assert_eq!(messages[2].text().as_deref(), Some("no thinking"));
 }
 
-#[tokio::test]
-async fn prefix_match_allows_omitted_assistant_reasoning_across_turns() {
+#[test]
+fn prefix_match_allows_omitted_assistant_reasoning_across_turns() {
     let current = vec![
         ChatMessage::system().with_text("instructions".to_string()),
         ChatMessage::user().with_text("hi".to_string()),
@@ -539,7 +535,7 @@ async fn prefix_match_allows_omitted_assistant_reasoning_across_turns() {
             body["messages"][4]["reasoning_content"] = reasoning;
         }
         let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
-        assert!(messages_have_prefix(&to_chat_messages(&request.messages).await.unwrap(), &current));
+        assert!(messages_have_prefix(&to_chat_messages(&request.messages), &current));
     }
 }
 
@@ -563,8 +559,8 @@ fn prefix_match_still_rejects_edits_when_assistant_reasoning_is_omitted() {
     assert!(!messages_have_prefix(&[ChatMessage::system().with_text("hello".to_string())], &system));
 }
 
-#[tokio::test]
-async fn prefix_match_preserves_tool_calls_with_empty_assistant_content() {
+#[test]
+fn prefix_match_preserves_tool_calls_with_empty_assistant_content() {
     let tool_call = uzu::types::basic::ToolCall {
         identifier: Some("c1".to_string()),
         name: "f".to_string(),
@@ -595,7 +591,7 @@ async fn prefix_match_preserves_tool_calls_with_empty_assistant_content() {
                     body["messages"][1].as_object_mut().unwrap().remove("reasoning_content");
                 }
                 let request: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
-                let messages = to_chat_messages(&request.messages).await.unwrap();
+                let messages = to_chat_messages(&request.messages);
                 assert!(messages.len() > current.len());
                 assert!(messages_have_prefix(&messages, &current), "content: {content:?}, reasoning: {reasoning:?}");
             }
@@ -603,11 +599,11 @@ async fn prefix_match_preserves_tool_calls_with_empty_assistant_content() {
     }
 }
 
-#[tokio::test]
-async fn empty_tool_result_content_is_preserved() {
+#[test]
+fn empty_tool_result_content_is_preserved() {
     let request = request(r#"{"messages":[{"role":"tool","tool_call_id":"c1","content":""}]}"#);
     assert_eq!(
-        to_chat_messages(&request.messages).await.unwrap(),
+        to_chat_messages(&request.messages),
         vec![ChatMessage::tool().with_block(tool_call_result_block("c1", String::new()))]
     );
 }

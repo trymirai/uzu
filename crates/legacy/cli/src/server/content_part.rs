@@ -5,7 +5,7 @@ use crate::common::image;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OaiContentPart {
     Text(String),
-    Image(String),
+    Image(Vec<u8>),
 }
 
 pub fn deserialize_message_content<'de, D>(deserializer: D) -> Result<Vec<OaiContentPart>, D::Error>
@@ -35,10 +35,10 @@ where
                             .ok_or_else(|| {
                                 serde::de::Error::custom("image_url content part is missing image_url.url")
                             })?;
-                        if !image::is_url(url) {
-                            return Err(serde::de::Error::custom("image_url.url must be an http(s) or data URL"));
-                        }
-                        content.push(OaiContentPart::Image(url.to_string()));
+                        let bytes = image::decode_data_url(url).map_err(|error| {
+                            serde::de::Error::custom(format!("image_url.url must be a base64 data URL: {error}"))
+                        })?;
+                        content.push(OaiContentPart::Image(bytes));
                     },
                     Some(other) => {
                         return Err(serde::de::Error::custom(format!(
