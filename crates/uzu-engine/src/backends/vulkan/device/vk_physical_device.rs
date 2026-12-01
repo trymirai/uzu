@@ -9,6 +9,10 @@ use crate::backends::vulkan::{
     gpu_types::{attention_gemm::ATTENTION_GEMM_SHARED_BYTES, delta_net::DELTA_NET_CHUNKED_SHARED_BYTES},
 };
 
+// The Vulkan version the backend is written against, for the instance, the allocator and device selection. Vulkan
+// 1.4 guarantees 256 bytes of push constants, the most the bindings generator accepts (build/vulkan/bindgen.rs).
+// ash 0.38 is generated from 1.3 headers, so it has no API_VERSION_1_4.
+pub const API_VERSION: u32 = vk::make_api_version(0, 1, 4, 0);
 // The largest workgroup any kernel uses: normalization and sampling run 1024 invocations.
 const REQUIRED_WORK_GROUP_INVOCATIONS: u32 = 1024;
 // Every kernel's shared memory fits in 32 KiB; the two largest are asserted below.
@@ -87,7 +91,7 @@ impl VkPhysicalDevice {
                 reason,
             }))
         };
-        if properties.api_version < vk::API_VERSION_1_3 {
+        if properties.api_version < API_VERSION {
             return reject(VkDeviceRejectionReason::ApiVersion {
                 major: vk::api_version_major(properties.api_version),
                 minor: vk::api_version_minor(properties.api_version),
@@ -121,7 +125,8 @@ impl VkPhysicalDevice {
         }
         unsafe { instance.get_physical_device_features2(physical_device, &mut features2) }
         let shader_int16 = features2.features.shader_int16;
-        // Vulkan 1.3 mandates every other feature that `create_device` enables.
+        // Vulkan 1.4 mandates every other feature that `create_device` enables, and preserving signed zero, Inf and
+        // NaN in 16- and 32-bit floats.
         let subgroup_operations = device_subgroup_properties.supported_operations;
         let device_limits = properties.limits;
         let features = [
@@ -132,14 +137,6 @@ impl VkPhysicalDevice {
             ("shaderFloat16", vk12features.shader_float16 == vk::TRUE),
             ("shaderRoundingModeRTEFloat16", float_controls.shader_rounding_mode_rte_float16 == vk::TRUE),
             ("shaderRoundingModeRTEFloat32", float_controls.shader_rounding_mode_rte_float32 == vk::TRUE),
-            (
-                "shaderSignedZeroInfNanPreserveFloat16",
-                float_controls.shader_signed_zero_inf_nan_preserve_float16 == vk::TRUE,
-            ),
-            (
-                "shaderSignedZeroInfNanPreserveFloat32",
-                float_controls.shader_signed_zero_inf_nan_preserve_float32 == vk::TRUE,
-            ),
             ("subgroup arithmetic operations", subgroup_operations.contains(vk::SubgroupFeatureFlags::ARITHMETIC)),
             ("subgroup ballot operations", subgroup_operations.contains(vk::SubgroupFeatureFlags::BALLOT)),
             ("subgroup shuffle operations", subgroup_operations.contains(vk::SubgroupFeatureFlags::SHUFFLE)),
