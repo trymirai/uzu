@@ -144,7 +144,9 @@ async fn chat_model_info_derives_capabilities_from_the_catalog_encoding() {
         "uzu".into(),
         "Uzu".into(),
         "1".into(),
-        vec![ModelSpecialization::Chat {}],
+        vec![ModelSpecialization::Chat {
+            supports_vision: false,
+        }],
         ModelAccessibility::OnDevice {
             source: ModelSource::Registry {
                 toolchain_version: "1".into(),
@@ -194,14 +196,35 @@ async fn chat_model_info_returns_none_for_models_without_a_local_uzu_chat_config
         accessibility: ModelAccessibility::Remote {
             repository: None,
         },
-        ..local(vec![ModelSpecialization::Chat {}], "uzu")
+        ..local(
+            vec![ModelSpecialization::Chat {
+                supports_vision: false,
+            }],
+            "uzu",
+        )
     };
     assert!(engine.chat_model_info(&remote).await.unwrap().is_none());
     assert!(
         engine.chat_model_info(&local(vec![ModelSpecialization::Classification {}], "uzu")).await.unwrap().is_none()
     );
-    assert!(engine.chat_model_info(&local(vec![ModelSpecialization::Chat {}], "other")).await.unwrap().is_none());
-    let mut unencoded = local(vec![ModelSpecialization::Chat {}], "uzu");
+    assert!(
+        engine
+            .chat_model_info(&local(
+                vec![ModelSpecialization::Chat {
+                    supports_vision: false,
+                }],
+                "other"
+            ))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut unencoded = local(
+        vec![ModelSpecialization::Chat {
+            supports_vision: false,
+        }],
+        "uzu",
+    );
     unencoded.encoding = None;
     assert!(engine.chat_model_info(&unencoded).await.is_err());
 }

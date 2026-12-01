@@ -1148,8 +1148,10 @@ class ModelSource:
 class ModelSpecialization:
     @typing.final
     class Chat(ModelSpecialization):
-        __match_args__ = ()
-        def __new__(cls) -> ModelSpecialization.Chat: ...
+        __match_args__ = ("supports_vision",)
+        @property
+        def supports_vision(self) -> builtins.bool: ...
+        def __new__(cls, supports_vision: builtins.bool) -> ModelSpecialization.Chat: ...
     
     @typing.final
     class Classification(ModelSpecialization):
@@ -1175,11 +1177,6 @@ class ModelSpecialization:
     class Speculation(ModelSpecialization):
         __match_args__ = ()
         def __new__(cls) -> ModelSpecialization.Speculation: ...
-    
-    @typing.final
-    class Vision(ModelSpecialization):
-        __match_args__ = ()
-        def __new__(cls) -> ModelSpecialization.Vision: ...
     
     ...
 

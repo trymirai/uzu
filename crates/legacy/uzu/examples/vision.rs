@@ -14,7 +14,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     ];
 
     let engine = Engine::new(EngineConfig::default()).await?;
-    let model = engine.model("trymirai/Qwen3.5-9B-M".to_string()).await?.ok_or("Model not found")?;
+    let model = engine.model("trymirai/Qwen3.8-27B-S".to_string()).await?.ok_or("Model not found")?;
     let downloader = engine.download(&model).await?;
     while let Some(update) = downloader.next().await {
         print!("\r\u{001B}[2KDownload progress: {:.2}%", update.progress() * 100.0);
