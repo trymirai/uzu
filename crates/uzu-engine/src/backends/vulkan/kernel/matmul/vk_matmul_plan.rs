@@ -5,7 +5,7 @@ use crate::{
             kernel::{
                 ActivationQuantization,
                 activation_transform::ACTIVATION_SCALE_GROUP_SIZE,
-                matmul::{ActivationFormat, Int8CodeLayout, MatmulShape, QuantParamsLayout},
+                matmul::{ActivationFormat, Int8CodeLayout, MatmulShape, QuantParamsLayout, TrellisFormat},
             },
         },
         vulkan::{
@@ -62,9 +62,11 @@ impl VkMatmulPlan {
             return Self::gemv_int8(m, shape.gathered, device.limits.subgroup_size);
         }
         if shape.a == ActivationFormat::Bf16 {
-            let gemm_rows = shape
-                .b_group_size
-                .is_none_or(|group| (shape.b_bits != Some(4) || k.is_multiple_of(2)) && group.is_multiple_of(16));
+            // 2-bit codes have no bf16 GEMM: with bf16 activations every batch runs on the GEMV.
+            let gemm_rows = shape.b_bits != Some(2)
+                && shape
+                    .b_group_size
+                    .is_none_or(|group| (shape.b_bits != Some(4) || k.is_multiple_of(2)) && group.is_multiple_of(16));
             return if shape.gathered || m <= 8 || !gemm_rows {
                 Self::Gemv(if shape.is_quant() {
                     VkGemvTile::quantized(shape, b_layout, input == DataType::BF16 && output == input)
@@ -83,7 +85,7 @@ impl VkMatmulPlan {
                 Self::Gemm(scalar_tiling(m, n, k, shape.b_group_size))
             };
         }
-        if m <= 8 || shape.gathered || !int8_gemm(capabilities) {
+        if m <= 8 || shape.gathered || !int8_gemm(capabilities) || !k.is_multiple_of(ACTIVATION_SCALE_GROUP_SIZE) {
             return Self::gemv_int8(m, shape.gathered, device.limits.subgroup_size);
         }
         let element_fold = capabilities.contains(VkDeviceCapabilities::INT8_ELEMENT_FOLD);
@@ -166,8 +168,8 @@ impl VkMatmulPlan {
             shape.b_bits != Some(2)
                 || (shape.b_prologue == GemmBPrologueKind::ScaleBiasDequant
                     && !shape.signed_codes
-                    && matches!(self, Self::Gemv(_))),
-            "2-bit codes are unsigned ScaleBias weights on the GEMV",
+                    && matches!(self, Self::Gemv(_) | Self::GemvInt8 { .. } | Self::GemmInt8 { .. })),
+            "2-bit codes are unsigned ScaleBias weights on the GEMV and the A8 kernels",
         )?;
         require(
             shape.b_transpose && shape.b_leading_dimension.is_none(),
@@ -176,10 +178,16 @@ impl VkMatmulPlan {
         let gemm = matches!(self, Self::GemmTensor(_) | Self::Gemm(_));
         let a8 = matches!(self, Self::GemvInt8 { .. } | Self::GemmInt8 { .. });
         require(
-            !a8 || Self::a8_quantization(shape, data_types, device.capabilities).is_some_and(|quantization| {
-                [ActivationFormat::Bf16, ActivationFormat::Int8(quantization)].contains(&shape.a)
-            }),
-            "A8 takes U4, or U8 symmetric, groups of 32 to 128 over whole 128-value K blocks, with A quantized to match",
+            shape.b_is_trellis == (shape.a == ActivationFormat::Trellis),
+            "trellis B takes trellis A, and only that",
+        )?;
+        require(!shape.b_is_trellis || a8, "trellis runs on the int8 kernels")?;
+        require(
+            !a8 || shape.b_is_trellis
+                || Self::a8_quantization(shape, data_types, device.capabilities).is_some_and(|quantization| {
+                    [ActivationFormat::Bf16, ActivationFormat::Int8(quantization)].contains(&shape.a)
+                }),
+            "A8 takes U2 ScaleBias groups of 128, U4, or U8 symmetric, groups of 32 to 128 over whole 128-value K blocks, with A quantized to match",
         )?;
         require(
             b_layout == GemmBLayout::RowMajor || (!gemm && shape.is_quant() && k % 128 == 0),
@@ -196,6 +204,18 @@ impl VkMatmulPlan {
             _ => 0,
         };
         require(shared <= limits.max_shared_memory_size, "the staging exceeds the device's shared memory")
+    }
+
+    /// The formats the kernels decode: 4-wide states with 1 to 16 transition bits, or 2-wide with 1 to 7. Restart
+    /// blocks must be whole 8-column (4-wide) or 16-column (2-wide) windows.
+    pub fn decodes_trellis(format: TrellisFormat) -> bool {
+        let restarts_align = format.restart_columns.is_none_or(|columns| columns > 0 && columns % 8 == 0);
+        restarts_align
+            && match format.vector_width {
+                4 => (1..=16).contains(&format.transition_bits),
+                2 => (1..=7).contains(&format.transition_bits) && format.restart_columns.is_none_or(|c| c % 16 == 0),
+                _ => false,
+            }
     }
 
     pub fn fuses_output_rht(&self) -> bool {
@@ -315,6 +335,7 @@ impl VkMatmulPlan {
 
     fn a8_shape(shape: &MatmulShape) -> bool {
         let scheme = match shape.b_bits {
+            Some(2) => shape.b_prologue == GemmBPrologueKind::ScaleBiasDequant && shape.b_group_size == Some(128),
             Some(4) => shape.b_prologue != GemmBPrologueKind::FullPrecision,
             Some(8) => shape.b_prologue == GemmBPrologueKind::ScaleSymmetricDequant,
             _ => false,
