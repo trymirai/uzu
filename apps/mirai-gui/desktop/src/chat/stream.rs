@@ -145,14 +145,14 @@ pub(super) async fn run_stream_inner(
     let messages = match plan {
         RunPlan::Continue {
             tail,
-        } => build_tail_messages(&tail),
+        } => build_tail_messages(&tail)?,
         RunPlan::Replay => {
             // Full replay requires resetting uzu's accumulated role validator.
             if let Err(error) = session.reset().await {
                 state.evict(app, &payload.repo_id).await;
                 return Err(error.into());
             }
-            let mut messages = build_messages(&payload.messages, effort);
+            let mut messages = build_messages(&payload.messages, effort)?;
             if naming.is_some() {
                 add_naming_instruction(&mut messages);
             }

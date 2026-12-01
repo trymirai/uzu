@@ -61,6 +61,7 @@ const MODELS: DemoModel[] = [
     paramSize: 27e9,
     reasoning,
     supportsTools: true,
+    supportsVision: true,
     quantization: "MIRAI-M",
     quantizationBits: 4,
     bytes: 16 * GB,
@@ -76,6 +77,7 @@ const MODELS: DemoModel[] = [
     paramSize: 27e9,
     reasoning,
     supportsTools: true,
+    supportsVision: true,
     quantization: "MIRAI-L",
     quantizationBits: 8,
     bytes: 29 * GB,
@@ -481,6 +483,8 @@ const demoStorage: StorageService = {
     chats.delete(chatId);
   },
   exportAllChatsZip: async () => null,
+  saveAttachment: async () => {},
+  deleteAttachments: async () => {},
   saveBinaryFile: async () => false,
   saveGlobalInstructions: async (content) => {
     globalInstructions = content;

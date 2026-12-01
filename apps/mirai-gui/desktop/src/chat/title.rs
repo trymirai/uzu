@@ -43,9 +43,10 @@ pub(super) async fn title_gen_inner(
             role: uzu::types::session::chat::ChatRole::User {},
             content: title_prompt(&payload.user_text),
             reasoning_content: None,
+            image_ids: Vec::new(),
         }],
         support.cheapest(),
-    );
+    )?;
 
     let reply_config = ChatReplyConfig::create()
         .with_token_limit(Some(DEFAULT_TITLE_GEN_TOKENS_LIMIT))

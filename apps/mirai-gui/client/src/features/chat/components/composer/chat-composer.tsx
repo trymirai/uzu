@@ -6,6 +6,7 @@ import { isOtherChatGenerating } from "@/features/runtime/runtime-busy";
 import type { AttachedFile } from "@/types/files";
 import { MAX_FILES_PER_MESSAGE, SUPPORTED_FILE_TYPES } from "@/constants/attachments";
 import { isValidFileSize, isValidFileType, processFile } from "../../services/attachment-files";
+import { attachmentStorage } from "../../services/attachment-storage";
 import { ChatInput } from "./chat-input";
 
 const UNLOCK_HOLD_MS = 300;
@@ -34,6 +35,7 @@ type ChatComposerProps = {
 };
 
 const ATTACH_ACCEPT = SUPPORTED_FILE_TYPES.text.join(",");
+const IMAGE_ACCEPT = SUPPORTED_FILE_TYPES.image.join(",");
 
 export const ChatComposer = ({
   chatId,
@@ -76,25 +78,37 @@ export const ChatComposer = ({
   const isStreaming = useHeldTrue(isChatStreaming || isTitleGeneratingForChat, UNLOCK_HOLD_MS);
   const busy = isStreaming || isLoading || isEjecting;
 
-  const handleAttach = async (file: File) => {
-    if (attachedFiles.length >= MAX_FILES_PER_MESSAGE) {
-      toast.warning(`Maximum ${MAX_FILES_PER_MESSAGE} files allowed per message`);
-      return;
+  const handleAttach = async (files: File[]) => {
+    // Several files can arrive in one paste; each is checked against those accepted before it.
+    const accepted = [...attachedFiles];
+    for (const file of files) {
+      if (accepted.length >= MAX_FILES_PER_MESSAGE) {
+        toast.warning(`Maximum ${MAX_FILES_PER_MESSAGE} files allowed per message`);
+        return;
+      }
+      if (!isValidFileType(file)) {
+        toast.error("Unsupported file type");
+        continue;
+      }
+      if (!isValidFileSize(file, accepted)) {
+        toast.error("File too large or exceeds total attachment size limit");
+        continue;
+      }
+      try {
+        const processed = await processFile(file);
+        accepted.push(processed);
+        onFileSelect(processed);
+      } catch (error) {
+        console.error("Error processing file:", error);
+        toast.error("Error processing file");
+      }
     }
-    if (!isValidFileType(file)) {
-      toast.error("Unsupported file type");
-      return;
-    }
-    if (!isValidFileSize(file, attachedFiles)) {
-      toast.error("File too large or exceeds total attachment size limit");
-      return;
-    }
-    try {
-      onFileSelect(await processFile(file));
-    } catch (error) {
-      console.error("Error processing file:", error);
-      toast.error("Error processing file");
-    }
+  };
+
+  const handleRemoveFile = (fileId: string) => {
+    // An image's bytes are stored as soon as it is attached.
+    attachmentStorage.deleteFiles([fileId]);
+    onRemoveFile(fileId);
   };
 
   return (
@@ -119,8 +133,14 @@ export const ChatComposer = ({
       onStop={onStopResponse}
       onAttach={handleAttach}
       attachAccept={ATTACH_ACCEPT}
-      files={attachedFiles.map((f) => ({ id: f.id, name: f.name, extension: f.extension }))}
-      onRemoveFile={onRemoveFile}
+      imageAccept={IMAGE_ACCEPT}
+      files={attachedFiles.map((f) => ({
+        id: f.id,
+        name: f.name,
+        extension: f.extension,
+        ...(f.preview ? { preview: f.preview } : {}),
+      }))}
+      onRemoveFile={handleRemoveFile}
       models={installedModels}
       activeModelId={selectedModelId}
       onModelChange={(id) => {

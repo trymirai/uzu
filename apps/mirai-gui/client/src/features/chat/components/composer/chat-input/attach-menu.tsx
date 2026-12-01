@@ -1,3 +1,4 @@
+import { Image as ImageIcon } from "lucide-react";
 import { FileTextIcon, PlusIcon } from "@/components/icons/app-icons";
 import { Button } from "@/components/ui/button";
 import { PopoverMenu } from "@/components/ui/popover/popover-menu";
@@ -5,9 +6,10 @@ import { Text } from "@/components/ui/typography";
 
 export type AttachMenuProps = {
   onSelectFile: () => void;
+  onSelectImage: () => void;
 };
 
-export function AttachMenu({ onSelectFile }: AttachMenuProps) {
+export function AttachMenu({ onSelectFile, onSelectImage }: AttachMenuProps) {
   return (
     <PopoverMenu
       side="top"
@@ -40,6 +42,21 @@ export function AttachMenu({ onSelectFile }: AttachMenuProps) {
             </span>
           ),
           onClick: onSelectFile,
+        },
+        {
+          id: "upload-image",
+          icon: <ImageIcon size={18} className="text-text-muted shrink-0" aria-hidden />,
+          label: (
+            <span>
+              <Text as="span" color="primary" className="block text-[13px] font-[500] leading-[1.3]">
+                Upload an image
+              </Text>
+              <Text as="span" color="muted" className="mt-0.5 block text-[12px] leading-[1.35]">
+                Supports PNG, JPEG, WebP and more
+              </Text>
+            </span>
+          ),
+          onClick: onSelectImage,
         },
       ]}
     />

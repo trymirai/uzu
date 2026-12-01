@@ -1,8 +1,10 @@
-import { File as FileIcon, X } from "lucide-react";
+import { File as FileIcon, Image as ImageIcon, X } from "lucide-react";
 import { useState } from "react";
 import { twMerge } from "tailwind-merge";
 import { Button } from "@/components/ui/button";
 import { Text } from "@/components/ui/typography";
+import { isImageExtension } from "@/constants/attachments";
+import { getFileNameWithoutExtension } from "../../../services/attachment-files";
 import type { ChatInputFile } from "./types";
 
 const EXT_COLORS: Record<string, string> = {
@@ -22,10 +24,15 @@ export type FileChipProps = {
 export function FileChip({ file, onRemove }: FileChipProps) {
   const [hovered, setHovered] = useState(false);
   const extColor = EXT_COLORS[file.extension.toLowerCase()] ?? "text-text-muted";
+  const isImage = isImageExtension(file.extension);
+  const Icon = isImage ? ImageIcon : FileIcon;
 
   return (
     <div
-      className="relative group flex items-center gap-2 rounded-md bg-control-fill px-2 py-2 min-w-[80px]"
+      className={twMerge(
+        "relative group flex items-center gap-2 rounded-md bg-control-fill px-2 py-2 min-w-[80px]",
+        file.preview && "rounded-[10px]",
+      )}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
     >
@@ -45,14 +52,23 @@ export function FileChip({ file, onRemove }: FileChipProps) {
           />
         </div>
       )}
-      <FileIcon size={14} className="text-text-muted shrink-0" />
+      {file.preview ? (
+        <img
+          src={file.preview}
+          alt=""
+          draggable={false}
+          className="size-8 shrink-0 rounded-[6px] object-cover outline-1 -outline-offset-1 outline-border-default"
+        />
+      ) : (
+        <Icon size={14} className="text-text-muted shrink-0" />
+      )}
       <Text
         as="span"
         color="primary"
         opticalSize={14}
         className="truncate max-w-[160px] text-[13px] font-[450] leading-[1.3]"
       >
-        {file.name}
+        {isImage ? getFileNameWithoutExtension(file.name) : file.name}
       </Text>
       <Text as="span" opticalSize={14} className={twMerge("text-[13px] font-[450] leading-[1.3]", extColor)}>
         {file.extension.toLowerCase()}

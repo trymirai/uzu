@@ -9,6 +9,7 @@ import { Roles } from "../types";
 import { attachmentStorage } from "../services/attachment-storage";
 import { getChatRunBlockMessage, prepareChatModelForRun } from "../services/chat-run-preflight";
 import { buildChatRunInput } from "../services/build-chat-run-input";
+import { getImageIds, IMAGES_UNSUPPORTED_MESSAGE } from "../services/message-format";
 import { patchActiveVersion, projectAssistantVersion } from "../services/regenerate-versions";
 import type { StartStreamOptions } from "./use-llm-stream";
 import type { ToastApi } from "@/components/ui/toast/use-toast";
@@ -28,6 +29,19 @@ export const useRegenerateMessage = ({
 }: UseRegenerateMessageParams) => {
   return useCallback(
     async (messageId: string, modelId: string, modelName: string) => {
+      const supportsVision = !!useModelsStore.getState().models.find((m) => m.repoId === modelId)?.supportsVision;
+      // Checked before the preflight, which may eject the loaded model for one that can't answer.
+      const earlier = useChatStore.getState().messages;
+      const replyIndex = earlier.findIndex((m) => m.id === messageId);
+      const prompt = earlier
+        .slice(0, Math.max(replyIndex, 0))
+        .reverse()
+        .find((m) => m.sender === Roles.User);
+      if (!supportsVision && getImageIds(attachmentStorage.getFiles(prompt?.attachmentIds ?? [])).length > 0) {
+        toast.error(IMAGES_UNSUPPORTED_MESSAGE);
+        return;
+      }
+
       const target = { repoId: modelId } as const;
       const ready = await prepareChatModelForRun({ chatId, modelId }, target, {
         onEjectStart: () => toast.info("Ejecting previous model…"),
@@ -56,6 +70,7 @@ export const useRegenerateMessage = ({
         history: messages.slice(0, userIndex),
         prompt: userMessage.text,
         attachments: userAttachments,
+        supportsVision,
         globalInstructions,
       });
 
