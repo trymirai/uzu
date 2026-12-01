@@ -13,7 +13,7 @@ class EngineTest {
     fun chatReplyProducesText(): Unit = runBlocking {
         val engine = Engine.create(EngineConfig.create())
 
-        val model = checkNotNull(engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4")) { "Model not found" }
+        val model = checkNotNull(engine.model("trymirai/Qwen3.5-0.8B-M")) { "Model not found" }
         engine.download(model).asFlow().collect()
 
         val session = engine.chat(model, ChatConfig.create())

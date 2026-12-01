@@ -69,7 +69,7 @@ import com.trymirai.uzu.user
 suspend fun runQuickStart() {
     val engine = Engine.create(EngineConfig.create())
 
-    val model = checkNotNull(engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4")) { "Model not found" }
+    val model = checkNotNull(engine.model("trymirai/Qwen3.5-0.8B-M")) { "Model not found" }
     engine.download(model).asFlow().collect { update ->
         println("Download progress: %.2f%%".format(update.progress() * 100))
     }
@@ -120,7 +120,7 @@ import com.trymirai.uzu.user
 suspend fun runChat() {
     val engine = Engine.create(EngineConfig.create())
 
-    val model = checkNotNull(engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4")) { "Model not found" }
+    val model = checkNotNull(engine.model("trymirai/Qwen3.5-0.8B-M")) { "Model not found" }
     engine.download(model).asFlow().collect { update ->
         println("Download progress: %.2f%%".format(update.progress() * 100))
     }
@@ -206,7 +206,7 @@ import com.trymirai.uzu.user
 suspend fun runChatSharedInstance() {
     val engine = Engine.create(EngineConfig.create())
 
-    val model = checkNotNull(engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4")) { "Model not found" }
+    val model = checkNotNull(engine.model("trymirai/Qwen3.5-0.8B-M")) { "Model not found" }
     engine.download(model).asFlow().collect { update ->
         println("Download progress: %.2f%%".format(update.progress() * 100))
     }
@@ -271,7 +271,7 @@ private const val COUNTRIES_SCHEMA = """
 suspend fun runChatStructuredOutput() {
     val engine = Engine.create(EngineConfig.create())
 
-    val model = checkNotNull(engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4")) { "Model not found" }
+    val model = checkNotNull(engine.model("trymirai/Qwen3.5-0.8B-M")) { "Model not found" }
     engine.download(model).asFlow().collect { update ->
         println("Download progress: %.2f%%".format(update.progress() * 100))
     }
@@ -350,7 +350,7 @@ private val getCurrentTemperature = tool(
 
 suspend fun runToolCalls() {
     val engine = Engine.create(EngineConfig.create())
-    val model = engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4") ?: error("Model not found")
+    val model = engine.model("trymirai/Qwen3.5-0.8B-M") ?: error("Model not found")
     engine.download(model).asFlow().collect { update ->
         println("Download progress: %.2f%%".format(update.progress() * 100))
     }
