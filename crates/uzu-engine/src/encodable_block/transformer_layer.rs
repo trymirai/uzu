@@ -106,7 +106,6 @@ impl<B: Backend> StreamOpStates<B> {
 }
 
 pub struct TransformerLayer<B: Backend> {
-    pub kv_source_layer_index: Option<u32>,
     prologue: Box<[StreamOp<B>]>,
     pub mixer: Box<dyn Mixer<B>>,
     mixer_sublayer: Sublayer<B>,
@@ -460,7 +459,6 @@ impl<B: Backend> TransformerLayer<B> {
         .await?;
 
         Ok(Self {
-            kv_source_layer_index: layer_config.kv_source_layer_index,
             prologue,
             mixer,
             mixer_sublayer,

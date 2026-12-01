@@ -57,3 +57,19 @@ pub struct TransformerLayerConfig {
     pub kv_source_layer_index: Option<u32>,
     pub rope_config: Option<AnyRoPEConfig>,
 }
+
+impl TransformerLayerConfig {
+    pub fn has_ngram_embeddings(&self) -> bool {
+        self.prologue_configs
+            .iter()
+            .chain(&self.epilogue_configs)
+            .any(|op| matches!(op, AnyStreamOpConfig::NGramInjectionConfig(_)))
+    }
+
+    pub fn starts_attention_block(&self) -> bool {
+        matches!(
+            &self.mixer.common.connection_config,
+            Some(AnyConnectionConfig::AttnResQKVReadConfig(config)) if config.starts_block
+        )
+    }
+}
