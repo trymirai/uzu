@@ -180,7 +180,10 @@ struct UserPrompt {
     text: String,
 }
 
-fn parse_user_prompt(mut prompt: &str) -> Result<UserPrompt, &'static str> {
+fn parse_user_prompt(
+    mut prompt: &str,
+    accepts_images: bool,
+) -> Result<UserPrompt, &'static str> {
     let mut image_sources = Vec::new();
     while prompt.starts_with("@image") {
         let end = prompt.find(['\r', '\n']).unwrap_or(prompt.len());
@@ -192,6 +195,10 @@ fn parse_user_prompt(mut prompt: &str) -> Result<UserPrompt, &'static str> {
         let Some(source) = line.strip_prefix("@image ") else {
             break;
         };
+        if !accepts_images {
+            return Err("This model does not accept images; @image needs a vision model");
+        }
+
         let source = source.trim_start();
         let source = if let Some(path) = source.strip_prefix("~/") {
             let home = dirs::home_dir().ok_or("Cannot resolve ~/ because the home directory is unknown")?;
@@ -203,6 +210,7 @@ fn parse_user_prompt(mut prompt: &str) -> Result<UserPrompt, &'static str> {
             source.to_owned()
         };
         image_sources.push(source);
+
         let rest = rest.strip_prefix('\r').unwrap_or(rest);
         prompt = rest.strip_prefix('\n').unwrap_or(rest);
     }
@@ -242,12 +250,13 @@ pub async fn run_session(
     text: String,
 ) {
     let mut state = state;
-    let (thinking_support, thinking_override, thinking) = {
+    let (thinking_support, thinking_override, thinking, accepts_images) = {
         let state = state.read();
         (
             state.model_state.as_ref().map(|model_state| model_state.thinking).unwrap_or_default(),
             state.reasoning_effort_override(),
             state.thinking(),
+            state.model_state.as_ref().is_some_and(|model_state| model_state.model.is_vision_capable()),
         )
     };
 
@@ -264,6 +273,17 @@ pub async fn run_session(
         None => thinking_support.with_preference(&thinking).reasoning_effort(),
     };
 
+    {
+        let mut state = state.write();
+        let Some(chat_state) = chat_state_mut(&mut state) else {
+            return;
+        };
+        if chat_state.is_busy() {
+            return;
+        }
+        chat_state.status = ChatSessionStatus::Loading;
+    }
+
     let mut messages = Vec::<ChatMessage>::new();
     if let Some(reasoning_effort) = reasoning_effort
         && session.messages().await.is_empty()
@@ -271,14 +291,18 @@ pub async fn run_session(
         let system_message = ChatMessage::system().with_reasoning_effort(reasoning_effort);
         messages.push(system_message);
     };
-    let message = match parse_user_prompt(&text) {
+    let message = match parse_user_prompt(&text, accepts_images) {
         Ok(prompt) => load_user_message(prompt).await,
         Err(error) => Err(error.to_owned()),
     };
     match message {
         Ok(message) => messages.push(message),
         Err(error) => {
-            state.write().history.push(HistoryCellType::CommandResult {
+            let mut state = state.write();
+            if let Some(chat_state) = chat_state_mut(&mut state) {
+                chat_state.status = ChatSessionStatus::Idle;
+            }
+            state.history.push(HistoryCellType::CommandResult {
                 result: error,
             });
             return;
