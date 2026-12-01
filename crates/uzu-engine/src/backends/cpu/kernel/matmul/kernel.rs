@@ -23,6 +23,33 @@ use crate::{
     utils::pointers::{SendPtr, SendPtrMut},
 };
 
+#[derive(Clone, Copy)]
+enum AData {
+    FullPrecision(SendPtr<u8>),
+    Int8 {
+        values: SendPtr<u8>,
+        scales: SendPtr<u8>,
+        group_size: usize,
+        code_layout: Int8CodeLayout,
+    },
+}
+
+fn int8_a_data(
+    values: impl BufferRef<Backend = Cpu>,
+    scales: impl BufferRef<Backend = Cpu>,
+    group_size: usize,
+    code_layout: Int8CodeLayout,
+) -> AData {
+    let (values, values_range) = values.parts();
+    let (scales, scales_range) = scales.parts();
+    AData::Int8 {
+        values: SendPtr(values.cpu_address().as_ptr().cast::<u8>().cast_const().wrapping_byte_add(values_range.start)),
+        scales: SendPtr(scales.cpu_address().as_ptr().cast::<u8>().cast_const().wrapping_byte_add(scales_range.start)),
+        group_size,
+        code_layout,
+    }
+}
+
 pub struct MatmulCpuKernel {
     weights_data_type: DataType,
     input_data_type: DataType,
@@ -103,16 +130,6 @@ impl MatmulKernel for MatmulCpuKernel {
         let n_u = n as usize;
         let k_u = k as usize;
 
-        #[derive(Clone, Copy)]
-        enum AData {
-            FullPrecision(SendPtr<u8>),
-            Int8 {
-                values: SendPtr<u8>,
-                scales: SendPtr<u8>,
-                group_size: usize,
-                code_layout: Int8CodeLayout,
-            },
-        }
         let a_data = match a {
             MatmulA::FullPrecision {
                 values,
@@ -144,23 +161,15 @@ impl MatmulKernel for MatmulCpuKernel {
                         reason: "symmetric int8 activations require a supported 32/64/128 activation and weight group",
                     });
                 }
-                let (values, values_range) = values.parts();
-                let (scales, scales_range) = scales.parts();
-                AData::Int8 {
-                    values: SendPtr(
-                        values.cpu_address().as_ptr().cast::<u8>().cast_const().wrapping_byte_add(values_range.start),
-                    ),
-                    scales: SendPtr(
-                        scales.cpu_address().as_ptr().cast::<u8>().cast_const().wrapping_byte_add(scales_range.start),
-                    ),
-                    group_size: a_group_size as usize,
-                    code_layout,
-                }
+                int8_a_data(values, scales, a_group_size as usize, code_layout)
             },
-            MatmulA::PackedHalf {
+            // Trellis activations carry one scale per row, so the whole K row is one group.
+            MatmulA::Trellis {
+                values,
+                scales,
                 ..
-            }
-            | MatmulA::Trellis {
+            } => int8_a_data(values, scales, k_u, Int8CodeLayout::Sequential),
+            MatmulA::PackedHalf {
                 ..
             } => {
                 return Err(MatmulCpuError::UnsupportedLayout {
@@ -187,6 +196,7 @@ impl MatmulKernel for MatmulCpuKernel {
         let output_data_type = self.output_data_type;
         let bias_after_rht = post_rht.is_some();
         command_buffer.push_command(move || {
+            let trellis_weights = weight_data.decode_trellis(k_u);
             unsafe {
                 for row in 0..m_u {
                     for col in 0..n_u {
@@ -233,6 +243,9 @@ impl MatmulKernel for MatmulCpuKernel {
                                     };
                                     load(ptr.as_ptr(), weights_data_type, index)
                                 },
+                                WeightData::Trellis {
+                                    ..
+                                } => trellis_weights[b_col * k_u + inner],
                                 WeightData::Quantized {
                                     weights,
                                     scales,
