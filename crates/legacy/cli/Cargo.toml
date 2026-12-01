@@ -20,6 +20,7 @@ cpu = ["uzu/cpu"]
 
 [dependencies]
 anyhow.workspace = true
+arboard = { version = "3", features = ["wayland-data-control"] }
 base64.workspace = true
 uzu-engine.workspace = true
 jiff.workspace = true
@@ -31,6 +32,7 @@ dirs.workspace = true
 dotenvy.workspace = true
 futures-util.workspace = true
 hanashi.workspace = true
+image.workspace = true
 indexmap.workspace = true
 indicatif.workspace = true
 indoc.workspace = true
@@ -38,10 +40,10 @@ iocraft.workspace = true
 jsonschema.workspace = true
 nagare.workspace = true
 ratatui.workspace = true
-reqwest.workspace = true
 rocket.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+shlex = "2"
 shoji.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["full"] }
@@ -53,9 +55,6 @@ unicode-segmentation.workspace = true
 unicode-width.workspace = true
 uuid.workspace = true
 uzu = { workspace = true, default-features = false }
-
-[dev-dependencies]
-http.workspace = true
 
 [lints]
 workspace = true

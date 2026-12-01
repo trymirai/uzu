@@ -57,6 +57,7 @@ impl CliApplication {
             )
         }
         .render_loop()
+        .enable_bracketed_paste()
         .ignore_ctrl_c()
         .await
         .map_err(|error| CliError::RenderingError {

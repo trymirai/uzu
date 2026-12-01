@@ -13,13 +13,10 @@ use shoji::types::{
 };
 use uzu::engine::Engine;
 
-use crate::{
-    common::image,
-    interactive::{
-        components::{ApplicationState, HistoryCellType, TranscriptItem},
-        helpers::HINT_SESSION_INTERRUPT,
-        sessions::SessionState,
-    },
+use crate::interactive::{
+    components::{ApplicationState, HistoryCellType, TranscriptItem},
+    helpers::HINT_SESSION_INTERRUPT,
+    sessions::SessionState,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -173,90 +170,44 @@ pub async fn create_session(
     Ok(session)
 }
 
-/// A prompt split into its leading `@image` sources (file paths or URLs) and the text after them.
-#[derive(Debug, PartialEq, Eq)]
-struct UserPrompt {
-    image_sources: Vec<String>,
+fn user_message(
     text: String,
-}
-
-fn parse_user_prompt(
-    mut prompt: &str,
-    accepts_images: bool,
-) -> Result<UserPrompt, &'static str> {
-    let mut image_sources = Vec::new();
-    while prompt.starts_with("@image") {
-        let end = prompt.find(['\r', '\n']).unwrap_or(prompt.len());
-        let (line, rest) = prompt.split_at(end);
-        let line = line.trim_end();
-        if line == "@image" {
-            return Err("Expected a path or URL after @image");
-        }
-        let Some(source) = line.strip_prefix("@image ") else {
-            break;
-        };
-        if !accepts_images {
-            return Err("This model does not accept images; @image needs a vision model");
-        }
-
-        let source = source.trim_start();
-        let source = if let Some(path) = source.strip_prefix("~/") {
-            let home = dirs::home_dir().ok_or("Cannot resolve ~/ because the home directory is unknown")?;
-            home.join(path.trim_start_matches('/'))
-                .into_os_string()
-                .into_string()
-                .map_err(|_| "Image path is not valid UTF-8")?
-        } else {
-            source.to_owned()
-        };
-        image_sources.push(source);
-
-        let rest = rest.strip_prefix('\r').unwrap_or(rest);
-        prompt = rest.strip_prefix('\n').unwrap_or(rest);
-    }
-    Ok(UserPrompt {
-        image_sources,
-        text: prompt.to_owned(),
-    })
-}
-
-async fn load_user_message(prompt: UserPrompt) -> Result<ChatMessage, String> {
+    images: Vec<crate::interactive::components::InlineImage>,
+) -> ChatMessage {
     let mut message = ChatMessage::user();
-    for source in &prompt.image_sources {
-        let bytes = load_image(source).await.map_err(|error| format!("Failed to load image {source}: {error}"))?;
+    let mut start = 0;
+    for image in images {
+        if start < image.range.start {
+            message.content.push(ChatContentBlock::Text {
+                value: text[start..image.range.start].to_owned(),
+            });
+        }
         message.content.push(ChatContentBlock::Image {
-            bytes,
+            bytes: image.bytes,
         });
+        start = image.range.end;
     }
-    if !prompt.text.is_empty() || message.content.is_empty() {
+    if start < text.len() || message.content.is_empty() {
         message.content.push(ChatContentBlock::Text {
-            value: prompt.text,
+            value: text[start..].to_owned(),
         });
     }
-    Ok(message)
-}
-
-async fn load_image(source: &str) -> Result<Vec<u8>, String> {
-    if image::is_url(source) {
-        image::load_url(source).await
-    } else {
-        tokio::fs::read(source).await.map_err(|error| error.to_string())
-    }
+    message
 }
 
 pub async fn run_session(
     state: State<ApplicationState>,
     session: ChatSession,
     text: String,
+    images: Vec<crate::interactive::components::InlineImage>,
 ) {
     let mut state = state;
-    let (thinking_support, thinking_override, thinking, accepts_images) = {
+    let (thinking_support, thinking_override, thinking) = {
         let state = state.read();
         (
             state.model_state.as_ref().map(|model_state| model_state.thinking).unwrap_or_default(),
             state.reasoning_effort_override(),
             state.thinking(),
-            state.model_state.as_ref().is_some_and(|model_state| model_state.model.is_vision_capable()),
         )
     };
 
@@ -291,23 +242,7 @@ pub async fn run_session(
         let system_message = ChatMessage::system().with_reasoning_effort(reasoning_effort);
         messages.push(system_message);
     };
-    let message = match parse_user_prompt(&text, accepts_images) {
-        Ok(prompt) => load_user_message(prompt).await,
-        Err(error) => Err(error.to_owned()),
-    };
-    match message {
-        Ok(message) => messages.push(message),
-        Err(error) => {
-            let mut state = state.write();
-            if let Some(chat_state) = chat_state_mut(&mut state) {
-                chat_state.status = ChatSessionStatus::Idle;
-            }
-            state.history.push(HistoryCellType::CommandResult {
-                result: error,
-            });
-            return;
-        },
-    }
+    messages.push(user_message(text, images));
 
     let reply_config = ChatReplyConfig::default().with_sampling_policy(state.read().preferences().sampling.policy());
     {

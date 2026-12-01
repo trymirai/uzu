@@ -2150,13 +2150,7 @@ cargo run --release -p cli -- --model trymirai/Qwen3.5-4B-M
 
 If the model is not downloaded yet, the CLI starts downloading it automatically.
 
-If the model accepts images, like `trymirai/Qwen3.5-9B-M`, you can ask about one or more images in a single chat turn. Put each local path or URL on its own `@image` line, then write your question on the next line. Use Shift+Enter or Ctrl+J to insert a line break and Enter to send.
-
-```text
-@image ~/Pictures/before.jpg
-@image ~/Pictures/after.jpg
-What changed between these photos?
-```
+If the model accepts images, like `trymirai/Qwen3.5-9B-M`, you can ask about one or more images in a single chat turn. Copy an image and press Ctrl+V to attach it, or paste its absolute file path into the draft (Cmd+V on macOS). Each attachment appears at the cursor as an inline marker such as `[Image #1]`. You can paste several image paths together or add images one at a time. Type your question and press Enter. Backspace immediately after a marker removes that image.
 
 On Linux and Windows, Vulkan needs:
 
