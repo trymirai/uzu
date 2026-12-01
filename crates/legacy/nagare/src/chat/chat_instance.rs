@@ -5,10 +5,7 @@ use shoji::{
         Backend,
         backend::{chat_message::Instance as ChatMessageInstance, chat_token::Instance as ChatTokenInstance},
     },
-    types::{
-        model::{Model, ModelSpecialization},
-        session::chat::ChatConfig,
-    },
+    types::{model::Model, session::chat::ChatConfig},
 };
 #[cfg(not(target_family = "wasm"))]
 use tracing::instrument::WithSubscriber;
@@ -39,7 +36,7 @@ impl ChatInstance {
         model: Model,
         path: Option<String>,
     ) -> Result<Self, ChatSessionError> {
-        if !model.specializations.contains(&ModelSpecialization::Chat {}) {
+        if !model.is_chat_capable() {
             return Err(ChatSessionError::UnsupportedModel {});
         }
         let reference = path.unwrap_or_else(|| model.identifier.clone());

@@ -729,7 +729,8 @@ export declare class ModelSourceRegistry {
 }
 
 export declare class ModelSpecializationChat {
-  constructor()
+  supportsVision: boolean
+  constructor(supportsVision: boolean)
 }
 
 export declare class ModelSpecializationClassification {
@@ -749,10 +750,6 @@ export declare class ModelSpecializationTextToSpeech {
 }
 
 export declare class ModelSpecializationTranslation {
-  constructor()
-}
-
-export declare class ModelSpecializationVision {
   constructor()
 }
 
@@ -990,7 +987,7 @@ export type ModelIdentifier = string
 
 export type ModelSource = ModelSourceRegistry | ModelSourceFilesystem
 
-export type ModelSpecialization = ModelSpecializationChat | ModelSpecializationClassification | ModelSpecializationDecision | ModelSpecializationTextToSpeech | ModelSpecializationTranslation | ModelSpecializationSpeculation | ModelSpecializationVision
+export type ModelSpecialization = ModelSpecializationChat | ModelSpecializationClassification | ModelSpecializationDecision | ModelSpecializationTextToSpeech | ModelSpecializationTranslation | ModelSpecializationSpeculation
 
 export type PcmBatchError =
   | { type: 'UnableToSaveAsWav'; message: string }

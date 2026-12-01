@@ -67,7 +67,7 @@ const model = Model.external(
   "uzu",
   "Uzu",
   "1",
-  [new ModelSpecializationChat()],
+  [new ModelSpecializationChat(false)],
   new ModelAccessibilityOnDevice(new ModelSourceFilesystem("/test/model")),
 );
 const info = new ChatModelInfo(
@@ -983,7 +983,7 @@ test("model metadata keeps the model's full context and lists models before down
     "uzu",
     "Uzu",
     "1",
-    [new ModelSpecializationChat()],
+    [new ModelSpecializationChat(false)],
     new ModelAccessibilityOnDevice(
       new ModelSourceRegistry(
         "1",
@@ -1078,7 +1078,7 @@ test("model discovery filters tool support and size for downloaded and missing m
         "uzu",
         "Uzu",
         "1",
-        [new ModelSpecializationChat()],
+        [new ModelSpecializationChat(false)],
         new ModelAccessibilityOnDevice(
           new ModelSourceRegistry(
             "1", new Repository(`test/${id}`), undefined, [],

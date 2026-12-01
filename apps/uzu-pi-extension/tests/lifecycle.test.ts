@@ -31,7 +31,7 @@ const model = Model.external(
   "uzu",
   "Uzu",
   "1",
-  [new ModelSpecializationChat()],
+  [new ModelSpecializationChat(false)],
   new ModelAccessibilityOnDevice(new ModelSourceFilesystem("/test/model")),
 );
 const info = new ChatModelInfo(

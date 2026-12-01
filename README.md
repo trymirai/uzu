@@ -2150,6 +2150,8 @@ cargo run --release -p cli -- --model trymirai/Qwen3.5-4B-M
 
 If the model is not downloaded yet, the CLI starts downloading it automatically.
 
+If the model accepts images, like `trymirai/Qwen3.5-9B-M`, you can ask about one or more images in a single chat turn. Copy an image and press Ctrl+V to attach it, or paste its absolute file path into the draft (Cmd+V on macOS). Each attachment appears at the cursor as an inline marker such as `[Image #1]`. You can paste several image paths together or add images one at a time. Type your question and press Enter. Backspace immediately after a marker removes that image.
+
 On Linux and Windows, Vulkan needs:
 
 - the [Vulkan SDK](https://vulkan.lunarg.com/sdk/home) through `VULKAN_SDK`, or Slang 2026.17 or newer through `SLANG_DIR`, or `SLANG_INCLUDE_DIR` and `SLANG_LIB_DIR`
@@ -2187,6 +2189,8 @@ curl http://127.0.0.1:8000/v1/chat/completions \
         "stream": true
     }'
 ```
+
+To send images to a model that accepts them, use an array for the user message’s `content`. Include one `{"type":"image_url","image_url":{"url":"..."}}` part per image, with the image as a base64 data URL (`data:image/jpeg;base64,...`), followed by a `{"type":"text","text":"What changed between these photos?"}` part.
 
 ### Decision models
 

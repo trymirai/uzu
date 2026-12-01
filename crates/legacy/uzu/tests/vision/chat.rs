@@ -23,7 +23,7 @@ async fn fetch_image(url: &str) -> Vec<u8> {
 async fn describe_image(url: &str) -> String {
     let engine = Engine::new(EngineConfig::default()).await.unwrap();
     let repo_id = "trymirai/Qwen3.5-9B-M";
-    let model = engine.model(repo_id.to_owned()).await.unwrap().unwrap_or_else(|| panic!("Model not found: {repo_id}"));
+    let model = engine.model(repo_id.to_owned()).await.unwrap().expect("Model not found");
     println!("Loading {repo_id}...");
     let download = engine.download(&model).await.unwrap();
     while download.next().await.is_some() {}

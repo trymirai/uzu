@@ -9,7 +9,7 @@ use nagare::{
 use shoji::types::{
     basic::{CancelToken, SamplingSeed, ToolCall},
     model::Model,
-    session::chat::{ChatConfig, ChatMessage, ChatReplyConfig, ChatReplyStats, ChatRole},
+    session::chat::{ChatConfig, ChatContentBlock, ChatMessage, ChatReplyConfig, ChatReplyStats, ChatRole},
 };
 use uzu::engine::Engine;
 
@@ -170,10 +170,36 @@ pub async fn create_session(
     Ok(session)
 }
 
+fn user_message(
+    text: String,
+    images: Vec<crate::interactive::components::InlineImage>,
+) -> ChatMessage {
+    let mut message = ChatMessage::user();
+    let mut start = 0;
+    for image in images {
+        if start < image.range.start {
+            message.content.push(ChatContentBlock::Text {
+                value: text[start..image.range.start].to_owned(),
+            });
+        }
+        message.content.push(ChatContentBlock::Image {
+            bytes: image.bytes,
+        });
+        start = image.range.end;
+    }
+    if start < text.len() || message.content.is_empty() {
+        message.content.push(ChatContentBlock::Text {
+            value: text[start..].to_owned(),
+        });
+    }
+    message
+}
+
 pub async fn run_session(
     state: State<ApplicationState>,
     session: ChatSession,
     text: String,
+    images: Vec<crate::interactive::components::InlineImage>,
 ) {
     let mut state = state;
     let (thinking_support, thinking_override, thinking) = {
@@ -198,6 +224,17 @@ pub async fn run_session(
         None => thinking_support.with_preference(&thinking).reasoning_effort(),
     };
 
+    {
+        let mut state = state.write();
+        let Some(chat_state) = chat_state_mut(&mut state) else {
+            return;
+        };
+        if chat_state.is_busy() {
+            return;
+        }
+        chat_state.status = ChatSessionStatus::Loading;
+    }
+
     let mut messages = Vec::<ChatMessage>::new();
     if let Some(reasoning_effort) = reasoning_effort
         && session.messages().await.is_empty()
@@ -205,7 +242,7 @@ pub async fn run_session(
         let system_message = ChatMessage::system().with_reasoning_effort(reasoning_effort);
         messages.push(system_message);
     };
-    messages.push(ChatMessage::user().with_text(text));
+    messages.push(user_message(text, images));
 
     let reply_config = ChatReplyConfig::default().with_sampling_policy(state.read().preferences().sampling.policy());
     {
@@ -359,3 +396,7 @@ async fn sleep(
     tokio::time::sleep(std::time::Duration::from_secs_f64(seconds)).await;
     Ok(format!("Slept for {} seconds", seconds))
 }
+
+#[cfg(test)]
+#[path = "../../../unit/interactive/chat_test.rs"]
+mod tests;

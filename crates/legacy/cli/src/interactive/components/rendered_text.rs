@@ -4,18 +4,23 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::interactive::helpers::{SYMBOL_CURSOR, SYMBOL_NEW_LINE};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
+pub struct InlineImage {
+    number: usize,
+    pub range: std::ops::Range<usize>,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Default)]
 pub struct RenderedText {
     pub original_text: String,
     pub position: usize,
+    pub images: Vec<InlineImage>,
 }
 
 impl RenderedText {
     pub fn new() -> Self {
-        Self {
-            original_text: String::new(),
-            position: 0,
-        }
+        Self::default()
     }
 
     pub fn segments(
@@ -87,29 +92,79 @@ impl RenderedText {
 
 impl RenderedText {
     pub fn reset(&mut self) {
-        self.original_text = String::new();
-        self.position = 0;
+        *self = Self::new();
     }
 
     pub fn add_character(
         &mut self,
         character: char,
     ) {
-        let position_byte_index = self
-            .original_text
+        self.insert_text(character.encode_utf8(&mut [0; 4]));
+    }
+
+    pub fn insert_text(
+        &mut self,
+        text: &str,
+    ) {
+        let at = self.cursor_byte();
+        self.original_text.insert_str(at, text);
+        for image in &mut self.images {
+            if image.range.start >= at {
+                image.range.start += text.len();
+                image.range.end += text.len();
+            }
+        }
+        self.set_cursor_byte(at + text.len());
+    }
+
+    fn cursor_byte(&self) -> usize {
+        self.original_text
             .grapheme_indices(true)
             .nth(self.position)
-            .map(|(byte_index, _)| byte_index)
-            .unwrap_or(self.original_text.len());
+            .map_or(self.original_text.len(), |(index, _)| index)
+    }
 
-        let mut next_text = self.original_text.clone();
-        next_text.insert(position_byte_index, character);
+    fn set_cursor_byte(
+        &mut self,
+        byte: usize,
+    ) {
+        self.position = self.original_text.grapheme_indices(true).take_while(|(index, _)| *index < byte).count();
+    }
 
-        let previous_length = graphemes_length(&self.original_text);
-        let next_length = graphemes_length(&next_text);
+    pub fn insert_image(
+        &mut self,
+        bytes: Vec<u8>,
+    ) {
+        let at = self.cursor_byte();
+        let mut number = 1;
+        while self.images.iter().any(|image| image.number == number) {
+            number += 1;
+        }
+        let label = format!("[Image #{number}]");
+        self.insert_text(&label);
+        let index = self.images.partition_point(|image| image.range.start < at);
+        self.images.insert(
+            index,
+            InlineImage {
+                number,
+                range: at..at + label.len(),
+                bytes,
+            },
+        );
+    }
 
-        self.original_text = next_text;
-        self.position += next_length.saturating_sub(previous_length);
+    fn snap_cursor(
+        &mut self,
+        forward: bool,
+    ) {
+        let at = self.cursor_byte();
+        if let Some(image) = self.images.iter().find(|image| image.range.start < at && at < image.range.end) {
+            self.set_cursor_byte(if forward {
+                image.range.end
+            } else {
+                image.range.start
+            });
+        }
     }
 
     pub fn previous_grapheme(&self) -> Option<&str> {
@@ -121,45 +176,50 @@ impl RenderedText {
             return;
         }
 
-        let position_byte_index = self
-            .original_text
-            .grapheme_indices(true)
-            .nth(self.position)
-            .map(|(byte_index, _)| byte_index)
-            .unwrap_or(self.original_text.len());
+        let end = self.cursor_byte();
+        self.move_position_left();
+        self.delete_bytes(self.cursor_byte(), end);
+    }
 
-        let previous_grapheme_byte_index = self.original_text[..position_byte_index]
-            .grapheme_indices(true)
-            .next_back()
-            .map(|(byte_index, _)| byte_index)
-            .unwrap_or(0);
-
-        let mut next_text = self.original_text.clone();
-        next_text.replace_range(previous_grapheme_byte_index..position_byte_index, "");
-
-        let previous_length = graphemes_length(&self.original_text);
-        let next_length = graphemes_length(&next_text);
-
-        self.original_text = next_text;
-        self.position -= previous_length.saturating_sub(next_length);
+    fn delete_bytes(
+        &mut self,
+        mut start: usize,
+        mut end: usize,
+    ) {
+        self.images.retain_mut(|image| {
+            if image.range.end <= start {
+                true
+            } else if image.range.start >= end {
+                image.range.start -= end - start;
+                image.range.end -= end - start;
+                true
+            } else {
+                start = start.min(image.range.start);
+                end = end.max(image.range.end);
+                false
+            }
+        });
+        self.original_text.replace_range(start..end, "");
+        self.set_cursor_byte(start);
     }
 
     pub fn remove_next_character(&mut self) {
-        if self.position < graphemes_length(&self.original_text) {
-            self.position += 1;
-            self.remove_character();
-        }
+        let start = self.cursor_byte();
+        self.move_position_right();
+        self.delete_bytes(start, self.cursor_byte());
     }
 
     pub fn move_position_left(&mut self) {
         if self.position > 0 {
             self.position -= 1;
+            self.snap_cursor(false);
         }
     }
 
     pub fn move_position_right(&mut self) {
         if self.position < graphemes_length(&self.original_text) {
             self.position += 1;
+            self.snap_cursor(true);
         }
     }
 
@@ -180,6 +240,7 @@ impl RenderedText {
             return;
         }
         self.position = grapheme_at_visual_position(&self.original_text, row - 1, column, maximal_width);
+        self.snap_cursor(false);
     }
 
     pub fn move_position_down(
@@ -188,6 +249,7 @@ impl RenderedText {
     ) {
         let (row, column) = grapheme_visual_position(&self.original_text, self.position, maximal_width);
         self.position = grapheme_at_visual_position(&self.original_text, row + 1, column, maximal_width);
+        self.snap_cursor(true);
     }
 }
 
