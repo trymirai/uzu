@@ -34,6 +34,7 @@ impl TrellisFormat {
 pub enum MatmulB<TB: BufferRef> {
     FullPrecision {
         b: TB,
+        weights_layout: WeightsLayout<TB::Backend>,
     },
     Quantized(QuantizedB<TB>),
     Trellis {
@@ -113,6 +114,13 @@ impl<TB: BufferRef> QuantizedB<TB> {
 }
 
 impl<TB: BufferRef> MatmulB<TB> {
+    pub fn full_precision(b: TB) -> Self {
+        Self::FullPrecision {
+            b,
+            weights_layout: Default::default(),
+        }
+    }
+
     pub fn is_trellis(&self) -> bool {
         matches!(self, Self::Trellis { .. })
     }
@@ -146,7 +154,16 @@ impl<TB: BufferRef> MatmulB<TB> {
     }
 
     pub fn weights_layout(&self) -> WeightsLayout<TB::Backend> {
-        self.quantized().map_or_else(Default::default, |quantized| quantized.weights_layout)
+        match self {
+            Self::FullPrecision {
+                weights_layout,
+                ..
+            } => *weights_layout,
+            Self::Quantized(quantized) => quantized.weights_layout,
+            Self::Trellis {
+                ..
+            } => Default::default(),
+        }
     }
 
     pub fn quant_params_layout(&self) -> Option<QuantParamsLayout> {

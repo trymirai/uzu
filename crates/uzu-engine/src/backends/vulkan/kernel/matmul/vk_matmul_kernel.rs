@@ -25,12 +25,12 @@ use crate::{
             },
         },
         vulkan::{
-            ActivationQuantizeVulkanKernel, Error, GemmInt8K16VulkanKernel, GemmInt8NvVulkanKernel,
-            GemmInt8QcomVulkanKernel, GemmInt8VulkanKernel, GemmPrepareBLayout64VulkanKernel,
-            GemmPrepareBLayoutVulkanKernel, GemmTensorFp16VulkanKernel, GemmTensorVulkanKernel, GemmVulkanKernel,
-            GemvInt8QcomVulkanKernel, GemvInt8VulkanKernel, GemvVulkanKernel, VkBuffer, VkCommandBufferEncoding,
-            VkContext, VkDeviceCapabilities, VkKernelError, Vulkan, gpu_types::gemm_b_layout::GemmBLayout,
-            kernel::matmul::VkMatmulPlan,
+            ActivationQuantizeVulkanKernel, Error, GemmFp16QcomVulkanKernel, GemmInt8K16VulkanKernel,
+            GemmInt8NvVulkanKernel, GemmInt8QcomVulkanKernel, GemmInt8VulkanKernel, GemmPrepareBLayout64VulkanKernel,
+            GemmPrepareBLayoutVulkanKernel, GemmPrepareFp16BLayout64VulkanKernel, GemmTensorFp16VulkanKernel,
+            GemmTensorVulkanKernel, GemmVulkanKernel, GemvFp16QcomVulkanKernel, GemvInt8QcomVulkanKernel,
+            GemvInt8VulkanKernel, GemvVulkanKernel, VkBuffer, VkCommandBufferEncoding, VkContext, VkDeviceCapabilities,
+            VkKernelError, Vulkan, gpu_types::gemm_b_layout::GemmBLayout, kernel::matmul::VkMatmulPlan,
         },
     },
     data_type::DataType,
@@ -68,10 +68,12 @@ pub struct VkMatmulKernel {
     gemm_tensor_fp16: HashMap<Specialization, GemmTensorFp16VulkanKernel>,
     gemv_int8: HashMap<Specialization, GemvInt8VulkanKernel>,
     gemv_int8_qcom: HashMap<Specialization, GemvInt8QcomVulkanKernel>,
+    gemv_fp16_qcom: HashMap<Specialization, GemvFp16QcomVulkanKernel>,
     gemm_int8: HashMap<(Specialization, u32), GemmInt8VulkanKernel>,
     gemm_int8_nv: HashMap<(Specialization, u32), GemmInt8NvVulkanKernel>,
     gemm_int8_k16: HashMap<(Specialization, u32), GemmInt8K16VulkanKernel>,
     gemm_int8_qcom: HashMap<(Specialization, u32), GemmInt8QcomVulkanKernel>,
+    gemm_fp16_qcom: HashMap<(Specialization, u32), GemmFp16QcomVulkanKernel>,
     output_rht: HashMap<bool, ActivationTransform<Vulkan>>,
     quantize_a: HashMap<(bool, u32), ActivationQuantizeVulkanKernel>,
 }
@@ -104,10 +106,12 @@ impl MatmulKernel for VkMatmulKernel {
             gemm_tensor_fp16: HashMap::new(),
             gemv_int8: HashMap::new(),
             gemv_int8_qcom: HashMap::new(),
+            gemv_fp16_qcom: HashMap::new(),
             gemm_int8: HashMap::new(),
             gemm_int8_nv: HashMap::new(),
             gemm_int8_k16: HashMap::new(),
             gemm_int8_qcom: HashMap::new(),
+            gemm_fp16_qcom: HashMap::new(),
             output_rht: HashMap::new(),
             quantize_a: HashMap::new(),
         })
@@ -153,6 +157,22 @@ impl MatmulKernel for VkMatmulKernel {
     ) -> Result<(GemmBLayout, bool), Error> {
         let a8_shape = &kernel_shape(a8_shape);
         let capabilities = context.device().physical_device.capabilities;
+        if !a8_shape.is_quant()
+            && self.data_types == [DataType::BF16; 3]
+            && capabilities.contains(VkDeviceCapabilities::QCOM_COOPMAT_FP)
+            && a8_shape.n.is_multiple_of(64)
+            && a8_shape.k.is_multiple_of(16)
+        {
+            let (n, k) = (a8_shape.n, a8_shape.k);
+            let bytes = u64::from(n) * u64::from(k) * 2;
+            let tiles = context.create_buffer_gpu(bytes as usize)?;
+            let mut command_buffer = context.create_command_buffer(Some("prepare FP16 GEMM B layout"), None)?;
+            let kernel = GemmPrepareFp16BLayout64VulkanKernel::new(context)?;
+            kernel.encode((&*weights, 0..bytes), (&tiles, 0..bytes), k, n, &mut command_buffer);
+            drop(command_buffer.end_encoding().try_submit()?);
+            *weights = tiles;
+            return Ok((GemmBLayout::Tiled64, a8_shape.signed_codes));
+        }
         if VkMatmulPlan::a8_quantization(a8_shape, self.data_types, capabilities).is_none() {
             return Ok((GemmBLayout::RowMajor, a8_shape.signed_codes));
         }
@@ -258,6 +278,7 @@ impl MatmulKernel for VkMatmulKernel {
             (
                 MatmulB::FullPrecision {
                     b,
+                    ..
                 },
                 None,
             ) => (b, None, None),
@@ -758,6 +779,38 @@ impl MatmulKernel for VkMatmulKernel {
                     }
                 }
             },
+            VkMatmulPlan::GemvFp16Qcom {
+                input_rows,
+            } => {
+                let a_range = a_values.expect("the baseline plans GemvFp16Qcom for full-precision A");
+                let kernel = cached(&mut self.gemv_fp16_qcom, key, || {
+                    GemvFp16QcomVulkanKernel::new(
+                        &context,
+                        key.has_scale,
+                        key.has_bias,
+                        key.has_soft_cap,
+                        input_rows,
+                        key.b_layout,
+                        key.gathered,
+                    )
+                })?;
+                kernel.encode(
+                    b_range,
+                    a_range,
+                    d_range,
+                    bias_range,
+                    gather,
+                    k,
+                    n,
+                    m,
+                    d_row_stride,
+                    ab_scale,
+                    soft_cap,
+                    gather_window.map(|(first_row, _)| first_row),
+                    gather_window.map(|(_, row_count)| row_count),
+                    command_buffer,
+                );
+            },
             VkMatmulPlan::GemmInt8Qcom {
                 row_block,
                 subgroups,
@@ -823,6 +876,51 @@ impl MatmulKernel for VkMatmulKernel {
                         scale_group,
                         zero_point_output,
                         zero_point_group,
+                        ab_scale,
+                        soft_cap,
+                        command_buffer,
+                    );
+                }
+            },
+            VkMatmulPlan::GemmFpQcom {
+                row_block,
+                subgroups,
+                splits,
+            } => {
+                let a_range = a_values.expect("the baseline plans GemmFpQcom for full-precision A");
+                let partials = (splits > 1)
+                    .then(|| command_buffer.allocate_scratch_for_shape(&[splits * m * n], DataType::U32))
+                    .transpose()?;
+                let partials_range = partials.as_ref().map(VkBuffer::resolve_ref);
+                let phases = if splits == 1 {
+                    0..1
+                } else {
+                    1..3
+                };
+                for phase in phases {
+                    let kernel = cached(&mut self.gemm_fp16_qcom, (key, phase), || {
+                        GemmFp16QcomVulkanKernel::new(
+                            &context,
+                            key.has_scale,
+                            key.has_bias,
+                            key.has_soft_cap,
+                            row_block,
+                            subgroups,
+                            phase,
+                            splits,
+                            key.b_layout,
+                        )
+                    })?;
+                    kernel.encode(
+                        b_range.clone(),
+                        a_range.clone(),
+                        d_range.clone(),
+                        bias_range.clone(),
+                        partials_range.clone(),
+                        k,
+                        n,
+                        m,
+                        d_row_stride,
                         ab_scale,
                         soft_cap,
                         command_buffer,

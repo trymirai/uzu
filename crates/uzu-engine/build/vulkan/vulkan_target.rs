@@ -50,6 +50,7 @@ const GATED_CAPABILITIES: [(Capability, &[&str]); 4] = [
             "INT8_TENSOR_CORES_K32",
             "INT8_TENSOR_CORES_K16",
             "QCOM_COOPMAT_INT8",
+            "QCOM_COOPMAT_FP",
         ],
     ),
     (Capability::BFloat16TypeKHR, &["BF16_TENSOR_CORES"]),
@@ -364,7 +365,7 @@ fn check_capabilities(
         if opcode(instruction) == Some(Op::Capability) {
             if instruction[1] == CAPABILITY_COOPERATIVE_MATRIX_CONVERSION_QCOM {
                 anyhow::ensure!(
-                    required.contains("QCOM_COOPMAT_INT8"),
+                    required.contains("QCOM_COOPMAT_INT8") || required.contains("QCOM_COOPMAT_FP"),
                     "{entry_point}: SPIR-V capability CooperativeMatrixConversionQCOM (4496) is not gated by a precondition"
                 );
                 continue;

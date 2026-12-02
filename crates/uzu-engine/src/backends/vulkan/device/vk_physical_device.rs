@@ -9,15 +9,16 @@ use crate::backends::vulkan::{
     gpu_types::{attention_gemm::ATTENTION_GEMM_SHARED_BYTES, delta_net::DELTA_NET_CHUNKED_SHARED_BYTES},
 };
 
-// The Vulkan version the backend is written against, for the instance, the allocator and device selection. Vulkan
-// 1.4 guarantees 256 bytes of push constants, the most the bindings generator accepts (build/vulkan/bindgen.rs).
-// ash 0.38 is generated from 1.3 headers, so it has no API_VERSION_1_4.
-pub const API_VERSION: u32 = vk::make_api_version(0, 1, 4, 0);
+// The Vulkan version the backend is written against, for the instance, the allocator and device selection.
+pub const API_VERSION: u32 = vk::API_VERSION_1_3;
 // The largest workgroup any kernel uses: normalization and sampling run 1024 invocations.
 const REQUIRED_WORK_GROUP_INVOCATIONS: u32 = 1024;
 // The kernels' fixed shared memory fits in 32 KiB: the two largest totals are asserted below, and matmul staging is
 // planned against the device's own limit.
 const REQUIRED_SHARED_MEMORY: u32 = 32 * 1024;
+// The bindings generator rejects push-constant blocks over 256 bytes (build/vulkan/bindgen.rs), and Vulkan 1.3
+// guarantees only 128.
+const REQUIRED_PUSH_CONSTANTS: u32 = 256;
 const _: () = assert!(
     ATTENTION_GEMM_SHARED_BYTES <= REQUIRED_SHARED_MEMORY && DELTA_NET_CHUNKED_SHARED_BYTES <= REQUIRED_SHARED_MEMORY
 );
@@ -132,8 +133,7 @@ impl VkPhysicalDevice {
         unsafe { instance.get_physical_device_features2(physical_device, &mut features2) }
         let shader_int16 = features2.features.shader_int16;
         let subgroup_operations = device_subgroup_properties.supported_operations;
-        // Vulkan 1.4 mandates every other feature that `create_device` enables, and preserving signed zero, Inf and
-        // NaN in 16- and 32-bit floats.
+        // Vulkan 1.3 mandates every other feature that `create_device` enables.
         let features = [
             ("shaderInt8", vk12features.shader_int8 == vk::TRUE),
             ("shaderInt16", shader_int16 == vk::TRUE),
@@ -142,6 +142,14 @@ impl VkPhysicalDevice {
             ("shaderFloat16", vk12features.shader_float16 == vk::TRUE),
             ("shaderRoundingModeRTEFloat16", vk12properties.shader_rounding_mode_rte_float16 == vk::TRUE),
             ("shaderRoundingModeRTEFloat32", vk12properties.shader_rounding_mode_rte_float32 == vk::TRUE),
+            (
+                "shaderSignedZeroInfNanPreserveFloat16",
+                vk12properties.shader_signed_zero_inf_nan_preserve_float16 == vk::TRUE,
+            ),
+            (
+                "shaderSignedZeroInfNanPreserveFloat32",
+                vk12properties.shader_signed_zero_inf_nan_preserve_float32 == vk::TRUE,
+            ),
             ("subgroup arithmetic operations", subgroup_operations.contains(vk::SubgroupFeatureFlags::ARITHMETIC)),
             ("subgroup ballot operations", subgroup_operations.contains(vk::SubgroupFeatureFlags::BALLOT)),
             ("subgroup shuffle operations", subgroup_operations.contains(vk::SubgroupFeatureFlags::SHUFFLE)),
@@ -158,6 +166,7 @@ impl VkPhysicalDevice {
                 REQUIRED_WORK_GROUP_INVOCATIONS,
             ),
             ("maxComputeSharedMemorySize", properties.limits.max_compute_shared_memory_size, REQUIRED_SHARED_MEMORY),
+            ("maxPushConstantsSize", properties.limits.max_push_constants_size, REQUIRED_PUSH_CONSTANTS),
         ];
         let missing = features
             .into_iter()
@@ -228,6 +237,11 @@ impl VkPhysicalDevice {
             && [16, 32, 64]
                 .into_iter()
                 .all(|n| supports_shape(64, n, 32, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32));
+        let qcom_coopmat_fp = subgroup_64
+            && qcom_conversion
+            && [16, 32, 64]
+                .into_iter()
+                .all(|n| supports_shape(64, n, 16, vk::ComponentTypeKHR::FLOAT16, vk::ComponentTypeKHR::FLOAT32));
         let fp16_tensor_cores = supports(16, vk::ComponentTypeKHR::FLOAT16, vk::ComponentTypeKHR::FLOAT32);
         let capabilities = [
             (VkDeviceCapabilities::SUBGROUP_SIZE_32, limits.subgroup_size_requirable(32)),
@@ -249,6 +263,7 @@ impl VkPhysicalDevice {
             (VkDeviceCapabilities::FP16_TENSOR_CORES, fp16_tensor_cores),
             (VkDeviceCapabilities::SIGNED_DOT_PRODUCT, signed_dot_product),
             (VkDeviceCapabilities::QCOM_COOPMAT_INT8, qcom_coopmat_int8),
+            (VkDeviceCapabilities::QCOM_COOPMAT_FP, qcom_coopmat_fp),
         ]
         .into_iter()
         .filter_map(|(capability, supported)| supported.then_some(capability))
@@ -275,12 +290,15 @@ impl VkPhysicalDevice {
             .queue_priorities(&queue_priorities);
 
         let bf16_type = self.capabilities.contains(VkDeviceCapabilities::BF16_TYPE);
-        let qcom_conversion = self.capabilities.contains(VkDeviceCapabilities::QCOM_COOPMAT_INT8);
+        let qcom_conversion = self
+            .capabilities
+            .intersects(VkDeviceCapabilities::QCOM_COOPMAT_INT8 | VkDeviceCapabilities::QCOM_COOPMAT_FP);
         let matrices = self.capabilities.intersects(
             VkDeviceCapabilities::BF16_TENSOR_CORES
                 | VkDeviceCapabilities::FP16_TENSOR_CORES
                 | VkDeviceCapabilities::INT8_TENSOR_CORES
-                | VkDeviceCapabilities::QCOM_COOPMAT_INT8,
+                | VkDeviceCapabilities::QCOM_COOPMAT_INT8
+                | VkDeviceCapabilities::QCOM_COOPMAT_FP,
         );
         let element_fold = self.capabilities.contains(VkDeviceCapabilities::INT8_ELEMENT_FOLD);
         let mut device_extensions = Vec::new();
@@ -443,6 +461,7 @@ bitflags! {
         const SUBGROUP_SIZE_64 = 1 << 7;
         const SIGNED_DOT_PRODUCT = 1 << 8;
         const QCOM_COOPMAT_INT8 = 1 << 9;
+        const QCOM_COOPMAT_FP = 1 << 10;
         const FP16_TENSOR_CORES = 1 << 11;
     }
 }
