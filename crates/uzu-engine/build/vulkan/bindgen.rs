@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeSet, HashMap},
+    iter::once,
     path::{Path, PathBuf},
 };
 
@@ -77,7 +78,7 @@ pub fn bindgen(
         (abi.block_size, abi.group_size, abi.specialization_ids.clone(), fields)
     };
     ensure!(
-        variants.iter().map(|variant| &variant.abi).all(|other| layout(other) == layout(abi)),
+        variant_abis(variants).all(|other| layout(other) == layout(abi)),
         "{kernel_name}: variants differ in layout"
     );
     ensure!(abi.block_size <= 256, "{kernel_name}: push-constant block of {} bytes exceeds 256", abi.block_size);
@@ -345,7 +346,7 @@ fn stride_checks(
     gpu_type_paths: &GpuTypePaths,
 ) -> anyhow::Result<Vec<TokenStream>> {
     let mut strides = BTreeSet::new();
-    for abi in variants.iter().map(|variant| &variant.abi) {
+    for abi in variant_abis(variants) {
         for field in &abi.fields {
             let buffer = kernel.arguments.iter().any(|argument| {
                 argument.name.as_ref() == field.name && matches!(argument.ty, KernelArgumentType::Buffer(_))
@@ -394,7 +395,7 @@ fn canonical_pointee<'a>(
     };
     let name = &field.name;
     ensure!(
-        variants.iter().map(|variant| &variant.abi).all(|other| other.fields.iter().any(|other| other == field)),
+        variant_abis(variants).all(|other| other.fields.iter().any(|other| other == field)),
         "{kernel_name}: variants differ in the layout of '{name}'"
     );
     let canonical = canonical_types(gpu_types)
@@ -794,6 +795,28 @@ fn pipeline_code(
     })
 }
 
+// Each variant's portable ABI and, where it stores BF16, the ABI of its native-BF16 module.
+fn variant_abis(variants: &[SlangEntryPointVariant]) -> impl Iterator<Item = &SlangEntryPointAbi> {
+    variants.iter().flat_map(|variant| once(&variant.abi).chain(variant.native_bf16.iter().map(|(abi, _)| abi)))
+}
+
+// Devices with the BF16 type run the module that converts BF16 natively.
+fn entry_spirv(
+    object: &str,
+    native: &Option<(SlangEntryPointAbi, String)>,
+) -> TokenStream {
+    match native {
+        Some((_, native)) => quote! {
+            if context.device().physical_device.capabilities.contains(crate::backends::vulkan::VkDeviceCapabilities::BF16_TYPE) {
+                include_bytes!(#native) as &[u8]
+            } else {
+                include_bytes!(#object) as &[u8]
+            }
+        },
+        None => quote! { include_bytes!(#object) as &[u8] },
+    }
+}
+
 fn select_entry(
     kernel_name: &str,
     generics: &[&KernelParameter],
@@ -802,8 +825,8 @@ fn select_entry(
 ) -> anyhow::Result<TokenStream> {
     let entry = |variant: &SlangEntryPointVariant| {
         let entry_point = &variant.abi.name;
-        let spirv = &variant.spirv;
-        quote! { (#entry_point, include_bytes!(#spirv) as &[u8]) }
+        let spirv = entry_spirv(&variant.spirv, &variant.native_bf16);
+        quote! { (#entry_point, #spirv) }
     };
     if generics.is_empty() {
         return Ok(entry(first));

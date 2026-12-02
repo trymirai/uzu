@@ -16,7 +16,7 @@ use shader_slang::{CompileTarget, ComponentType, GlobalSession, ModifierID, Modu
 
 use crate::{
     common::{codegen::write_tokens, identifiers::KernelName, kernel::Kernel},
-    slang::{SlangCompilerFields, SlangGpuTypes, SlangKernel, SlangTarget, kernel_wrappers},
+    slang::{BlockingSlangCompiler, SlangCompilerFields, SlangGpuTypes, SlangKernel, SlangTarget, kernel_wrappers},
 };
 
 mod bindgen_file;
@@ -83,6 +83,7 @@ impl SlangTarget for WebGPU {
     }
 
     fn emit(
+        _compiler: &BlockingSlangCompiler<Self>,
         gpu_types: &SlangGpuTypes,
         module: &Module,
         kernels: &[SlangKernel],

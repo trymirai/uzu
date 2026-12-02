@@ -69,14 +69,14 @@ impl VkPhysicalDevice {
         physical_device: vk::PhysicalDevice,
     ) -> Result<Self, VkDeviceRejection> {
         let mut device_subgroup_properties = vk::PhysicalDeviceSubgroupProperties::default();
-        let mut float_controls = vk::PhysicalDeviceFloatControlsProperties::default();
         let mut vk11properties = vk::PhysicalDeviceVulkan11Properties::default();
+        let mut vk12properties = vk::PhysicalDeviceVulkan12Properties::default();
         let mut vk13properties = vk::PhysicalDeviceVulkan13Properties::default();
         let mut properties2 = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut vk11properties)
+            .push_next(&mut vk12properties)
             .push_next(&mut vk13properties)
-            .push_next(&mut device_subgroup_properties)
-            .push_next(&mut float_controls);
+            .push_next(&mut device_subgroup_properties);
         unsafe { instance.get_physical_device_properties2(physical_device, &mut properties2) }
         let properties = properties2.properties;
         let name: Box<str> = properties.device_name_as_c_str().unwrap_or_default().to_string_lossy().into();
@@ -134,8 +134,8 @@ impl VkPhysicalDevice {
             ("storageBuffer8BitAccess", vk12features.storage_buffer8_bit_access == vk::TRUE),
             ("storageBuffer16BitAccess", vk11features.storage_buffer16_bit_access == vk::TRUE),
             ("shaderFloat16", vk12features.shader_float16 == vk::TRUE),
-            ("shaderRoundingModeRTEFloat16", float_controls.shader_rounding_mode_rte_float16 == vk::TRUE),
-            ("shaderRoundingModeRTEFloat32", float_controls.shader_rounding_mode_rte_float32 == vk::TRUE),
+            ("shaderRoundingModeRTEFloat16", vk12properties.shader_rounding_mode_rte_float16 == vk::TRUE),
+            ("shaderRoundingModeRTEFloat32", vk12properties.shader_rounding_mode_rte_float32 == vk::TRUE),
             ("subgroup arithmetic operations", subgroup_operations.contains(vk::SubgroupFeatureFlags::ARITHMETIC)),
             ("subgroup ballot operations", subgroup_operations.contains(vk::SubgroupFeatureFlags::BALLOT)),
             ("subgroup shuffle operations", subgroup_operations.contains(vk::SubgroupFeatureFlags::SHUFFLE)),
@@ -202,11 +202,16 @@ impl VkPhysicalDevice {
         };
         let int8_k32 = supports(32, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32);
         let int8_k16 = supports(16, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32);
-        let bf16_type = bfloat16_extension && bfloat16_features.shader_bfloat16_type == vk::TRUE;
+        // This driver's shader compiler rejects or miscompiles SPV_KHR_bfloat16 code, so its devices use the
+        // emulated bf16 modules.
+        let bf16_type = bfloat16_extension
+            && bfloat16_features.shader_bfloat16_type == vk::TRUE
+            && vk12properties.driver_id != vk::DriverId::QUALCOMM_PROPRIETARY;
         let unsigned_dot_product = vk13properties.integer_dot_product4x8_bit_packed_unsigned_accelerated == vk::TRUE
             && vk13properties.integer_dot_product4x8_bit_packed_signed_accelerated != vk::TRUE;
         let capabilities = [
             (VkDeviceCapabilities::SUBGROUP_SIZE_32, limits.subgroup_size_requirable(32)),
+            (VkDeviceCapabilities::BF16_TYPE, bf16_type),
             (
                 VkDeviceCapabilities::BF16_TENSOR_CORES,
                 bf16_type
@@ -245,7 +250,7 @@ impl VkPhysicalDevice {
             .queue_family_index(self.queue_family_index)
             .queue_priorities(&queue_priorities);
 
-        let bf16_matrices = self.capabilities.contains(VkDeviceCapabilities::BF16_TENSOR_CORES);
+        let bf16_type = self.capabilities.contains(VkDeviceCapabilities::BF16_TYPE);
         let matrices = self
             .capabilities
             .intersects(VkDeviceCapabilities::BF16_TENSOR_CORES | VkDeviceCapabilities::INT8_TENSOR_CORES);
@@ -254,7 +259,7 @@ impl VkPhysicalDevice {
         if matrices {
             device_extensions.push(khr::cooperative_matrix::NAME.as_ptr());
         }
-        if bf16_matrices {
+        if bf16_type {
             device_extensions.push(VkShaderBfloat16Features::EXTENSION_NAME.as_ptr());
         }
         if element_fold {
@@ -296,10 +301,11 @@ impl VkPhysicalDevice {
             matrix_features = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
             device_create_info = device_create_info.push_next(&mut matrix_features);
         }
-        if bf16_matrices {
+        if bf16_type {
             bfloat16_features = VkShaderBfloat16Features::default();
             bfloat16_features.shader_bfloat16_type = vk::TRUE;
-            bfloat16_features.shader_bfloat16_cooperative_matrix = vk::TRUE;
+            bfloat16_features.shader_bfloat16_cooperative_matrix =
+                self.capabilities.contains(VkDeviceCapabilities::BF16_TENSOR_CORES).into();
             device_create_info = device_create_info.push_next(&mut bfloat16_features);
         }
         if element_fold {
@@ -396,5 +402,6 @@ bitflags! {
         const INT8_TENSOR_CORES = Self::INT8_TENSOR_CORES_K32.bits() | Self::INT8_TENSOR_CORES_K16.bits();
         const INT8_ELEMENT_FOLD = 1 << 4;
         const UNSIGNED_DOT_PRODUCT = 1 << 5;
+        const BF16_TYPE = 1 << 6;
     }
 }

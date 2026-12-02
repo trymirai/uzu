@@ -3,6 +3,15 @@ implementing definitions;
 public struct bf16 : IStorageFloat {
     uint16_t bits;
 
+#ifdef NATIVE_BF16
+    public float toFloat() {
+        return float(bit_cast<BFloat16>(bits));
+    }
+
+    public static bf16 fromFloat(float value) {
+        return fromStorageBits(bit_cast<uint16_t>(BFloat16(value)));
+    }
+#else
     public float toFloat() {
         return asfloat(uint(bits) << 16);
     }
@@ -17,6 +26,7 @@ public struct bf16 : IStorageFloat {
         }
         return fromStorageBits(x >> 16);
     }
+#endif
 
     public uint storageBits() {
         return uint(bits);
