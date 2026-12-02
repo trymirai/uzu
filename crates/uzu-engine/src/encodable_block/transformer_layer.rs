@@ -32,6 +32,7 @@ use crate::{
         residual::{ResidualConnection, ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput},
         stream_op::{StreamOp, StreamOpEncodeError, StreamOpNewError, StreamOpState},
     },
+    model_state::{StateAllocationError, StateError, StateTransfer},
     safetensors::{ParameterLoaderError, ParameterTree},
     utils::maybe_mut::MaybeMut,
 };
@@ -103,6 +104,16 @@ pub struct StreamOpStates<B: Backend> {
 }
 
 impl<B: Backend> StreamOpStates<B> {
+    pub(crate) fn transfer(
+        &mut self,
+        transfer: &mut StateTransfer<B>,
+    ) -> Result<(), StateError<B>> {
+        for state in self.prologue.iter_mut().chain(self.epilogue.iter_mut()).flatten() {
+            state.transfer(transfer)?;
+        }
+        Ok(())
+    }
+
     pub fn encode_accept(
         &mut self,
         accepted_indices: &[u32],
@@ -603,18 +614,37 @@ impl<B: Backend> TransformerLayer<B> {
         &self,
         max_context_length: Option<u32>,
         context: &B::Context,
-    ) -> Result<LayerState<B>, B::Error> {
+    ) -> Result<LayerState<B>, StateAllocationError<B>> {
         Ok(LayerState {
             mixer: self.mixer.create_empty_state(max_context_length, context)?,
             output_conv_states: [
-                self.mixer_sublayer.output_conv.as_ref().map(|conv| conv.create_state(context)).transpose()?,
-                self.mlp_sublayer.output_conv.as_ref().map(|conv| conv.create_state(context)).transpose()?,
+                self.mixer_sublayer
+                    .output_conv
+                    .as_ref()
+                    .map(|conv| conv.create_state(context).map_err(StateAllocationError::Backend))
+                    .transpose()?,
+                self.mlp_sublayer
+                    .output_conv
+                    .as_ref()
+                    .map(|conv| conv.create_state(context).map_err(StateAllocationError::Backend))
+                    .transpose()?,
             ],
         })
     }
 }
 
 impl<B: Backend> LayerState<B> {
+    pub(crate) fn transfer(
+        &mut self,
+        transfer: &mut StateTransfer<B>,
+    ) -> Result<(), StateError<B>> {
+        self.mixer.transfer(transfer)?;
+        for state in self.output_conv_states.iter_mut().flatten() {
+            state.transfer(transfer)?;
+        }
+        Ok(())
+    }
+
     pub fn encode_accept(
         &mut self,
         batch_dim: &BatchTopology<B>,

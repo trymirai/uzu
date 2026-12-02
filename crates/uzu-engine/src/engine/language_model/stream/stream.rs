@@ -39,6 +39,7 @@ use crate::{
 
 pub struct LanguageModelStream<'a, B: Backend> {
     submitter: StreamEnqueuer<'a, B>,
+    healthy: bool,
     job: Option<GenerationJob<B>>,
     emitting: Option<(ResolvedJob<B>, usize)>,
 }
@@ -376,7 +377,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         }
 
         if self.model_state.max_context_length.is_some_and(|limit| {
-            self.model_state.transformer_state.context_length() as usize + total_input_length > limit as usize
+            total_input_length > limit.saturating_sub(self.model_state.transformer_state.context_length()) as usize
         }) {
             return Err(LanguageModelStreamError::ContextOverflow);
         }
@@ -391,10 +392,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let mut final_chunk = last_chunks.pop().expect("last_tokens is non-empty");
         let prefill_end = self.model_state.transformer_state.context_length() + total_input_length as u32;
         let new_context_length = prefill_end - final_chunk.len() as u32;
-        self.model_state
-            .transformer_state
-            .prepare(new_context_length, max_batch_length as u32)
-            .map_err(LanguageModelStreamError::Backend)?;
+        self.model_state.transformer_state.prepare(new_context_length, max_batch_length as u32)?;
 
         let mut command_buffer = self.start_recording("prefill")?;
         let mut pendings = Vec::with_capacity(number_of_batches);
@@ -406,6 +404,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             number_of_batches
         ));
 
+        self.model_state.ready = false;
         let prefix_steps = prefill_parts
             .flat_map(|part| match part {
                 LanguageModelInput::Tokens(tokens) => prefill_token_chunks(tokens, batch_size, use_ngram_ramp)
@@ -692,10 +691,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             batch_dim.size()
         ));
 
-        self.model_state
-            .transformer_state
-            .prepare(context_length, batch_dim.size())
-            .map_err(LanguageModelStreamError::Backend)?;
+        self.model_state.transformer_state.prepare(context_length, batch_dim.size())?;
 
         let encode_span = CpuSpan::start(self.options.timestamps.as_ref(), "encode layers");
         let mut pass = self.model.decoder.begin(
@@ -1078,11 +1074,12 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let vision_model = model.vision_model.as_ref().ok_or(VisionEncodeError::<B>::NoVisionEncoder)?;
 
         let encode_span = CpuSpan::start(options.timestamps.as_ref(), "vision encode");
-        let image = vision_model.encode(image, command_buffer)?;
+        let encoded = vision_model.encode(image, command_buffer)?;
         drop(encode_span);
 
-        let row_count = image.grid.cell_count();
-        let row_size = image.embeddings.size() / row_count as usize;
+        let row_count = encoded.grid.cell_count();
+        model_state.record_image(model_state.transformer_state.context_length(), row_count, image, pad_token_id);
+        let row_size = encoded.embeddings.size() / row_count as usize;
         for start in (0..row_count).step_by(ATTENTION_SUFFIX_CAPACITY as usize) {
             let length = (row_count - start).min(ATTENTION_SUFFIX_CAPACITY);
 
@@ -1099,10 +1096,10 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 .allocate_scratch(length as usize * row_size)
                 .map_err(LanguageModelStreamError::Backend)?;
             command_buffer.encode_copy(
-                image.embeddings.subrange(start as usize * row_size..(start + length) as usize * row_size),
+                encoded.embeddings.subrange(start as usize * row_size..(start + length) as usize * row_size),
                 &mut embedded,
             );
-            let batch_dim = BatchTopology::image(image.grid, start..start + length);
+            let batch_dim = BatchTopology::image(encoded.grid, start..start + length);
             let output = model
                 .decoder
                 .transformer()
@@ -1168,11 +1165,16 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
         model_state: &'a mut LanguageModelState<B>,
         options: LanguageModelStreamOptions,
     ) -> Result<Self, LanguageModelStreamError<B>> {
+        if model_state.layout != model.state_layout || !Arc::ptr_eq(&model_state.context, &model.engine.context) {
+            return Err(LanguageModelStreamError::IncompatibleState);
+        }
+        let healthy = model_state.ready;
         let mut submitter = StreamEnqueuer::new(model, model_state, options)?;
         let job = submitter.prefill(input)?;
 
         Ok(Self {
             submitter,
+            healthy,
             emitting: None,
             job: Some(job),
         })
@@ -1198,6 +1200,14 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
     }
 
     pub async fn generate(&mut self) -> Result<Option<u64>, LanguageModelStreamError<B>> {
+        let healthy = mem::take(&mut self.healthy);
+        let token = self.generate_next().await?;
+        self.healthy = healthy;
+        self.submitter.model_state.ready = healthy && self.closed();
+        Ok(token)
+    }
+
+    async fn generate_next(&mut self) -> Result<Option<u64>, LanguageModelStreamError<B>> {
         if let Some(token) = self.emit_token() {
             return Ok(Some(token));
         }
@@ -1257,6 +1267,7 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
     }
 
     pub async fn close(&mut self) -> Result<(), LanguageModelStreamError<B>> {
+        let healthy = mem::take(&mut self.healthy);
         if let Some((mut last_resolved, emitted_len)) = self.emitting.take() {
             let output_len = last_resolved.output_tokens.len();
             let accept_len = output_len.min(emitted_len + 1);
@@ -1297,6 +1308,8 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
             self.submitter.resolve_take(job).await?;
         }
 
+        self.healthy = healthy;
+        self.submitter.model_state.ready = healthy;
         Ok(())
     }
 }

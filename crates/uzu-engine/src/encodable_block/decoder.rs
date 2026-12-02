@@ -18,6 +18,7 @@ use crate::{
         },
         transformer_layer::TransformerLayerError,
     },
+    model_state::StateAllocationError,
     safetensors::ParameterTree,
 };
 
@@ -171,7 +172,7 @@ impl<B: Backend> Decoder<B> {
         &self,
         max_context_length: Option<u32>,
         context: &B::Context,
-    ) -> Result<TransformerState<B>, B::Error> {
+    ) -> Result<TransformerState<B>, StateAllocationError<B>> {
         self.transformer.create_empty_state(max_context_length, context)
     }
 

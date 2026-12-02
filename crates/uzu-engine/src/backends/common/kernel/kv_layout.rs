@@ -23,17 +23,34 @@ impl KVLayout {
         }
     }
 
-    pub fn code_bytes(
+    pub fn buffer_sizes(
         &self,
-        keys: u32,
-    ) -> usize {
-        keys.next_multiple_of(self.key_alignment) as usize * self.num_kv_heads as usize * self.head_dim as usize
+        prefix: u32,
+        suffix: u32,
+    ) -> Option<(usize, usize)> {
+        let keys = prefix.checked_add(suffix)?;
+        let aligned_keys = keys.checked_next_multiple_of(self.key_alignment)? as usize;
+        let heads = aligned_keys.checked_mul(self.num_kv_heads as usize)?;
+        Some((heads.checked_mul(self.head_dim as usize)?, heads.checked_mul(size_of::<bf16>())?))
     }
+}
 
-    pub fn scale_bytes(
-        &self,
-        keys: u32,
+#[derive(Clone, Copy)]
+pub enum KVPlane {
+    KeyCodes,
+    ValueCodes,
+    Scales,
+}
+
+impl KVPlane {
+    pub fn row_bytes(
+        self,
+        layout: KVLayout,
     ) -> usize {
-        keys.next_multiple_of(self.key_alignment) as usize * self.num_kv_heads as usize * size_of::<bf16>()
+        layout.num_kv_heads as usize
+            * match self {
+                Self::Scales => size_of::<bf16>(),
+                _ => layout.head_dim as usize,
+            }
     }
 }

@@ -15,6 +15,7 @@ use crate::{
         residual::ResidualStream,
         stream_op::{per_layer_embedding_injection::PerLayerEmbeddingInjection, residual_scale::ResidualScale},
     },
+    model_state::{StateError, StateTransfer},
     safetensors::{ParameterLoaderError, ParameterTree},
 };
 
@@ -55,6 +56,11 @@ pub enum StreamOpEncodeError<B: Backend> {
 }
 
 pub trait StreamOpState<B: Backend>: Any + Send {
+    fn transfer(
+        &mut self,
+        transfer: &mut StateTransfer<B>,
+    ) -> Result<(), StateError<B>>;
+
     fn encode_accept(
         &mut self,
         accepted_indices: &[u32],

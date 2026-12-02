@@ -6,7 +6,10 @@ use crate::{
             rope::RoPEKind,
         },
         kernel::{
-            AttentionPrepareKernel, IndexerCacheUpdateKernel, attention::KeyBlocks, indexer::IndexerKernel,
+            AttentionPrepareKernel, IndexerCacheUpdateKernel,
+            attention::KeyBlocks,
+            indexer::IndexerKernel,
+            kv_layout::{KVLayout, KVPlane},
             radix_top_k_small::MAX_K,
         },
     },
@@ -23,6 +26,7 @@ use crate::{
             state::{allocate_sparse_or_dense, map_sparse},
         },
     },
+    model_state::{StateAllocationError, StateError, StateTransfer},
     safetensors::ParameterTree,
 };
 
@@ -239,28 +243,37 @@ impl<B: Backend> IndexerCache<B> {
         rope_kind: RoPEKind,
         max_elements: u32,
         context: &B::Context,
-    ) -> Result<Self, B::Error> {
+    ) -> Result<Self, StateAllocationError<B>> {
         let head_dim = config.head_dim as usize;
         let has_rope_coordinates = matches!(rope_kind, RoPEKind::ContiguousGrid | RoPEKind::InterleavedGrid);
+        let bf16_bytes = DataType::BF16.size_in_bytes();
+        let overflow = || StateAllocationError::InvalidCapacity("attention indexer cache size overflow");
         let unpooled_rows = (ATTENTION_SUFFIX_CAPACITY + config.compression_ratio - 1) as usize;
         let max_cached_blocks = (max_elements / config.compression_ratio) as usize;
-        let block_rows = max_cached_blocks + ATTENTION_SUFFIX_CAPACITY as usize;
+        let block_rows = max_cached_blocks.checked_add(ATTENTION_SUFFIX_CAPACITY as usize).ok_or_else(overflow)?;
+        let unpooled_bytes =
+            unpooled_rows.checked_mul(head_dim).and_then(|n| n.checked_mul(bf16_bytes)).ok_or_else(overflow)?;
+        let code_bytes = block_rows.checked_mul(head_dim).ok_or_else(overflow)?;
+        let scale_bytes = block_rows.checked_mul(bf16_bytes).ok_or_else(overflow)?;
+        let allocate = |bytes| context.create_buffer_gpu(bytes).map_err(StateAllocationError::Backend);
+        let allocate_sparse = |bytes| allocate_sparse_or_dense(context, bytes).map_err(StateAllocationError::Backend);
         Ok(Self {
             head_dim,
             compression_ratio: config.compression_ratio,
             max_cached_blocks,
-            unpooled_keys: context.create_buffer_gpu(unpooled_rows * head_dim * DataType::BF16.size_in_bytes())?,
-            block_codes: allocate_sparse_or_dense(context, block_rows * head_dim)?,
-            block_scales: allocate_sparse_or_dense(context, block_rows * DataType::BF16.size_in_bytes())?,
+            unpooled_keys: allocate(unpooled_bytes)?,
+            block_codes: allocate_sparse(code_bytes)?,
+            block_scales: allocate_sparse(scale_bytes)?,
             unpooled_rope_coordinates: has_rope_coordinates
-                .then(|| context.create_buffer_gpu(unpooled_rows * 3 * size_of::<u32>()))
+                .then(|| allocate(unpooled_rows * 3 * size_of::<u32>()))
                 .transpose()?,
             accept: <B::Kernels as Kernels<B>>::IndexerCacheUpdateKernel::new(
                 context,
                 config.head_dim,
                 config.compression_ratio,
                 has_rope_coordinates,
-            )?,
+            )
+            .map_err(StateAllocationError::Backend)?,
         })
     }
 
@@ -268,9 +281,11 @@ impl<B: Backend> IndexerCache<B> {
         &mut self,
         prefix_length: u32,
         suffix_length: u32,
-    ) -> Result<(), B::Error> {
-        let cached_blocks =
-            (((prefix_length + suffix_length) / self.compression_ratio) as usize).min(self.max_cached_blocks);
+    ) -> Result<(), StateAllocationError<B>> {
+        let total_elements = prefix_length
+            .checked_add(suffix_length)
+            .ok_or(StateAllocationError::InvalidCapacity("attention indexer cache size overflow"))?;
+        let cached_blocks = ((total_elements / self.compression_ratio) as usize).min(self.max_cached_blocks);
         let required_rows = if cached_blocks > 0 {
             ATTENTION_SUFFIX_CAPACITY as usize + cached_blocks
         } else {
@@ -280,6 +295,34 @@ impl<B: Backend> IndexerCache<B> {
         map_sparse(self.block_scales.as_mut(), required_rows * DataType::BF16.size_in_bytes())
     }
 
+    pub(crate) fn transfer(
+        &mut self,
+        transfer: &mut StateTransfer<B>,
+    ) -> Result<(), StateError<B>> {
+        let layout = KVLayout::new(self.head_dim as u32, 1, 1, 0);
+        transfer.kv(
+            self.block_codes.as_mut(),
+            layout,
+            KVPlane::KeyCodes,
+            None,
+            self.compression_ratio,
+            ATTENTION_SUFFIX_CAPACITY,
+        )?;
+        transfer.kv(
+            self.block_scales.as_mut(),
+            layout,
+            KVPlane::Scales,
+            None,
+            self.compression_ratio,
+            ATTENTION_SUFFIX_CAPACITY,
+        )?;
+        let tail = (transfer.end % self.compression_ratio) as usize;
+        transfer.snapshot(&mut self.unpooled_keys, tail * self.head_dim * DataType::BF16.size_in_bytes())?;
+        if let Some(coordinates) = &mut self.unpooled_rope_coordinates {
+            transfer.snapshot(coordinates, tail * 3 * size_of::<u32>())?;
+        }
+        Ok(())
+    }
     pub fn encode_accept(
         &mut self,
         prefix: u32,

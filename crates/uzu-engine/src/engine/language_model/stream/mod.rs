@@ -10,6 +10,7 @@ use crate::{
         grammar::{Grammar, GrammarError},
         state::LanguageModelState,
     },
+    model_state::StateAllocationError,
     speculators::dflash_tfm::DFlashTreeError,
     utils::{timestamps::TimestampSender, trace},
 };
@@ -36,6 +37,8 @@ pub struct LanguageModelStreamOptions {
 
 #[derive(Debug, Error)]
 pub enum LanguageModelStreamError<B: Backend> {
+    #[error("Incompatible state layout or device context")]
+    IncompatibleState,
     #[error("Backend error: {0}")]
     Backend(#[source] B::Error),
     #[error("Capture error: {0}")]
@@ -56,6 +59,15 @@ pub enum LanguageModelStreamError<B: Backend> {
     ContextOverflow,
     #[error("Vision error: {0}")]
     Vision(#[from] VisionEncodeError<B>),
+}
+
+impl<B: Backend> From<StateAllocationError<B>> for LanguageModelStreamError<B> {
+    fn from(error: StateAllocationError<B>) -> Self {
+        match error {
+            StateAllocationError::InvalidCapacity(_) => Self::ContextOverflow,
+            StateAllocationError::Backend(source) => Self::Backend(source),
+        }
+    }
 }
 
 impl<B: Backend> LanguageModel<B> {

@@ -4,7 +4,10 @@ use std::{
 };
 
 use wasm_bindgen::{JsCast, JsValue};
-use web_sys::{DomException, FileSystemDirectoryHandle, FileSystemFileHandle, js_sys::Uint8Array};
+use web_sys::{
+    DomException, FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemGetFileOptions,
+    FileSystemWritableFileStream, js_sys::Uint8Array,
+};
 
 use crate::utils::wasm_future::JsFuture;
 
@@ -12,12 +15,7 @@ pub struct File(web_sys::File);
 
 impl File {
     pub async fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let path = path.as_ref();
-        let name =
-            path.file_name().and_then(|name| name.to_str()).ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
-        let directory = directory(path.parent().ok_or_else(|| Error::from(ErrorKind::InvalidInput))?).await?;
-        let handle =
-            FileSystemFileHandle::from(JsFuture::from(directory.get_file_handle(name)).await.map_err(io_error)?);
+        let handle = file_handle(path.as_ref(), false).await?;
         let file = JsFuture::from(handle.get_file()).await.map_err(io_error)?.into();
         Ok(Self(file))
     }
@@ -40,6 +38,37 @@ impl File {
         }
         Ok(())
     }
+}
+
+async fn file_handle(
+    path: &Path,
+    create: bool,
+) -> io::Result<FileSystemFileHandle> {
+    let name = path.file_name().and_then(|name| name.to_str()).ok_or(ErrorKind::InvalidInput)?;
+    let directory = directory(path.parent().ok_or(ErrorKind::InvalidInput)?).await?;
+    let options = FileSystemGetFileOptions::new();
+    options.set_create(create);
+    Ok(JsFuture::from(directory.get_file_handle_with_options(name, &options)).await.map_err(io_error)?.into())
+}
+
+pub async fn write(
+    path: impl AsRef<Path>,
+    bytes: &[u8],
+) -> io::Result<()> {
+    let handle = file_handle(path.as_ref(), true).await?;
+    let stream = FileSystemWritableFileStream::from(JsFuture::from(handle.create_writable()).await.map_err(io_error)?);
+    for chunk in bytes.chunks(16 * 1024 * 1024) {
+        let result = match stream.write_with_u8_array(chunk) {
+            Ok(promise) => JsFuture::from(promise).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            let _ = JsFuture::from(stream.abort()).await;
+            return Err(io_error(error));
+        }
+    }
+    JsFuture::from(stream.close()).await.map_err(io_error)?;
+    Ok(())
 }
 
 pub async fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
