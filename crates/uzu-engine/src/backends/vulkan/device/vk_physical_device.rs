@@ -9,15 +9,16 @@ use crate::backends::vulkan::{
     gpu_types::{attention_gemm::ATTENTION_GEMM_SHARED_BYTES, delta_net::DELTA_NET_CHUNKED_SHARED_BYTES},
 };
 
-// The Vulkan version the backend is written against, for the instance, the allocator and device selection. Vulkan
-// 1.4 guarantees 256 bytes of push constants, the most the bindings generator accepts (build/vulkan/bindgen.rs).
-// ash 0.38 is generated from 1.3 headers, so it has no API_VERSION_1_4.
-pub const API_VERSION: u32 = vk::make_api_version(0, 1, 4, 0);
+// The Vulkan version the backend is written against, for the instance, the allocator and device selection.
+pub const API_VERSION: u32 = vk::API_VERSION_1_3;
 // The largest workgroup any kernel uses: normalization and sampling run 1024 invocations.
 const REQUIRED_WORK_GROUP_INVOCATIONS: u32 = 1024;
 // The kernels' fixed shared memory fits in 32 KiB: the two largest totals are asserted below, and matmul staging is
 // planned against the device's own limit.
 const REQUIRED_SHARED_MEMORY: u32 = 32 * 1024;
+// The bindings generator rejects push-constant blocks over 256 bytes (build/vulkan/bindgen.rs), and Vulkan 1.3
+// guarantees only 128.
+const REQUIRED_PUSH_CONSTANTS: u32 = 256;
 const _: () = assert!(
     ATTENTION_GEMM_SHARED_BYTES <= REQUIRED_SHARED_MEMORY && DELTA_NET_CHUNKED_SHARED_BYTES <= REQUIRED_SHARED_MEMORY
 );
@@ -132,8 +133,7 @@ impl VkPhysicalDevice {
         unsafe { instance.get_physical_device_features2(physical_device, &mut features2) }
         let shader_int16 = features2.features.shader_int16;
         let subgroup_operations = device_subgroup_properties.supported_operations;
-        // Vulkan 1.4 mandates every other feature that `create_device` enables, and preserving signed zero, Inf and
-        // NaN in 16- and 32-bit floats.
+        // Vulkan 1.3 mandates every other feature that `create_device` enables.
         let features = [
             ("shaderInt8", vk12features.shader_int8 == vk::TRUE),
             ("shaderInt16", shader_int16 == vk::TRUE),
@@ -142,6 +142,14 @@ impl VkPhysicalDevice {
             ("shaderFloat16", vk12features.shader_float16 == vk::TRUE),
             ("shaderRoundingModeRTEFloat16", vk12properties.shader_rounding_mode_rte_float16 == vk::TRUE),
             ("shaderRoundingModeRTEFloat32", vk12properties.shader_rounding_mode_rte_float32 == vk::TRUE),
+            (
+                "shaderSignedZeroInfNanPreserveFloat16",
+                vk12properties.shader_signed_zero_inf_nan_preserve_float16 == vk::TRUE,
+            ),
+            (
+                "shaderSignedZeroInfNanPreserveFloat32",
+                vk12properties.shader_signed_zero_inf_nan_preserve_float32 == vk::TRUE,
+            ),
             ("subgroup arithmetic operations", subgroup_operations.contains(vk::SubgroupFeatureFlags::ARITHMETIC)),
             ("subgroup ballot operations", subgroup_operations.contains(vk::SubgroupFeatureFlags::BALLOT)),
             ("subgroup shuffle operations", subgroup_operations.contains(vk::SubgroupFeatureFlags::SHUFFLE)),
@@ -158,6 +166,7 @@ impl VkPhysicalDevice {
                 REQUIRED_WORK_GROUP_INVOCATIONS,
             ),
             ("maxComputeSharedMemorySize", properties.limits.max_compute_shared_memory_size, REQUIRED_SHARED_MEMORY),
+            ("maxPushConstantsSize", properties.limits.max_push_constants_size, REQUIRED_PUSH_CONSTANTS),
         ];
         let missing = features
             .into_iter()
