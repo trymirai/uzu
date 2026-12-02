@@ -44,6 +44,7 @@ pub struct StackedProjection<B: Backend> {
 pub struct StackedProjections<B: Backend> {
     pub query: B::ScratchBuffer,
     key_values: Option<[B::ScratchBuffer; 2]>,
+    key_value_rows: [u32; 2],
 }
 
 impl<B: Backend> StackedProjection<B> {
@@ -196,40 +197,41 @@ impl<B: Backend> StackedProjection<B> {
         row_count: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<StackedProjections<B>, AttentionEncodeError<B>> {
-        let (query, key, value) = match hidden {
+        let Some([key_projection, value_projection]) = &self.key_value_projections else {
+            let (hidden, row_count, key_value_rows) = match hidden {
+                SublayerInput::Single(hidden) => (hidden, row_count, [0, 0]),
+                SublayerInput::StackedQkv(hidden) => (hidden, 3 * row_count, [row_count, 2 * row_count]),
+            };
+            return Ok(StackedProjections {
+                query: query_projection.encode(hidden, row_count, command_buffer)?,
+                key_values: None,
+                key_value_rows,
+            });
+        };
+        // TODO(perf): We could skip this copy with a borrowing `Linear::encode` (same as for ngram injections).
+        let (hidden, block_size, key_block, value_block) = match hidden {
             SublayerInput::Single(hidden) => {
-                if self.key_value_projections.is_none() {
-                    return Ok(StackedProjections {
-                        query: query_projection.encode(hidden, row_count, command_buffer)?,
-                        key_values: None,
-                    });
-                }
-                // Projections consume their input.
-                let mut copy = || {
-                    let mut copy =
-                        command_buffer.allocate_scratch((&hidden).size()).map_err(AttentionEncodeError::Backend)?;
-                    command_buffer.encode_copy(&hidden, &mut copy);
-                    Ok::<_, AttentionEncodeError<B>>(copy)
-                };
-                let (key, value) = (copy()?, copy()?);
-                (hidden, key, value)
+                let size = (&hidden).size();
+                (hidden, size, 0, 0)
             },
-            SublayerInput::Separate {
-                query,
-                key,
-                value,
-            } => (query, key, value),
+            SublayerInput::StackedQkv(hidden) => {
+                let size = (&hidden).size() / 3;
+                (hidden, size, 1, 2)
+            },
         };
-        let [key_projection, value_projection] = match &self.key_value_projections {
-            Some([key_projection, value_projection]) => [key_projection.as_ref(), value_projection.as_ref()],
-            None => [query_projection, query_projection],
+        let mut copy = |block: usize| {
+            let mut copy = command_buffer.allocate_scratch(block_size).map_err(AttentionEncodeError::Backend)?;
+            command_buffer.encode_copy((&hidden).subrange(block * block_size..(block + 1) * block_size), &mut copy);
+            Ok::<_, AttentionEncodeError<B>>(copy)
         };
+        let (key, value) = (copy(key_block)?, copy(value_block)?);
         Ok(StackedProjections {
-            query: query_projection.encode(query, row_count, command_buffer)?,
+            query: query_projection.encode(hidden, row_count, command_buffer)?,
             key_values: Some([
                 key_projection.encode(key, row_count, command_buffer)?,
                 value_projection.encode(value, row_count, command_buffer)?,
             ]),
+            key_value_rows: [0, 0],
         })
     }
 
@@ -245,11 +247,15 @@ impl<B: Backend> StackedProjection<B> {
         let mut key_values =
             command_buffer.allocate_scratch_for_shape(&[row_count, output_row_stride], self.data_type)?;
         for (index, (source, conv)) in self.key_value_sources.iter().zip(&self.convs).enumerate() {
-            let input = projections.key_values.as_ref().map_or(&projections.query, |key_values| &key_values[index]);
+            let (input, row_offset) = match &projections.key_values {
+                Some(key_values) => (&key_values[index], 0),
+                None => (&projections.query, projections.key_value_rows[index]),
+            };
+            let offset = |column: u32| (row_offset * source.row_stride + column) as usize * element_size;
             conv.encode(
-                input.subrange(source.states_offset as usize * element_size..),
+                input.subrange(offset(source.states_offset)..),
                 source.row_stride,
-                source.taps_offset.map(|offset| (input.subrange(offset as usize * element_size..), source.row_stride)),
+                source.taps_offset.map(|taps| (input.subrange(offset(taps)..), source.row_stride)),
                 state.as_deref_mut().map(|state| &mut state.tails[index]),
                 (&mut key_values).subrange_mut(index * self.key_value_dim as usize * element_size..),
                 output_row_stride,
