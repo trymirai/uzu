@@ -47,6 +47,14 @@ public struct QuantizedWeights<B : IStorageFloat> : IMatmulOperand {
       let tile = row / 8 * (k / 64) + inner / 64;
       return tile * (512u >> shift) + (((row % 8) * 64 + inner % 64) >> shift);
     }
+    if (layout == GemmBLayout.Tiled64) {
+      if (bits == 2) {
+        let tile = (row / 64) * (k / 64) + inner / 64;
+        return tile * 1024u + (row % 64) * 16u + ((inner % 64) >> 2);
+      }
+      let tile = (row / 64) * (k / 32) + inner / 32;
+      return tile * (2048u >> shift) + (((row % 64) * 32 + inner % 32) >> shift);
+    }
     return (row * k + inner) >> shift;
   }
 

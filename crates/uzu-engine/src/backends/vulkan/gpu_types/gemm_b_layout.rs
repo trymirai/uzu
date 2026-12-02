@@ -6,4 +6,5 @@ pub enum GemmBLayout {
     #[default]
     RowMajor,
     Tiled,
+    Tiled64,
 }

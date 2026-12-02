@@ -724,3 +724,26 @@ public func GemmPrepareBLayout(
   let words = load_aligned<uint4, 16>(rows, 4 * source);
   store_aligned<16>(tiles, 4 * destination, words);
 }
+
+[[Kernel]]
+[[Precondition("encode", "n.is_multiple_of(64) && k.is_multiple_of(if bits == 2 { 64 } else { 32 }) && [2, 4, 8].contains(&bits)")]]
+public func GemmPrepareBLayout64(
+  Ptr<uint, Access.Read> rows,
+  Ptr<uint, Access.ReadWrite> tiles,
+  uint k,
+  uint n,
+  uint bits,
+  [[Groups("k / (if bits == 2 { 64 } else { 32 })")]] uint tile,
+  [[Groups("n / 64")]] uint block,
+  [[Threads("64")]] uint lane,
+) {
+  let k_tiles = k / (bits == 2u ? 64u : 32u);
+  let lane_words = bits == 8u ? 8u : 4u;
+  let row_words = k_tiles * lane_words;
+  let src = (block * 64u + lane) * row_words + tile * lane_words;
+  let dst = (block * k_tiles + tile) * 64u * lane_words + lane * lane_words;
+  store_aligned<16>(tiles, dst, load_aligned<uint4, 16>(rows, src));
+  if (bits == 8u) {
+    store_aligned<16>(tiles, dst + 4u, load_aligned<uint4, 16>(rows, src + 4u));
+  }
+}

@@ -44,12 +44,19 @@ const DEVICE_CAPABILITIES: [Capability; 15] = [
 const GATED_CAPABILITIES: [(Capability, &[&str]); 4] = [
     (
         Capability::CooperativeMatrixKHR,
-        &["BF16_TENSOR_CORES", "FP16_TENSOR_CORES", "INT8_TENSOR_CORES_K32", "INT8_TENSOR_CORES_K16"],
+        &[
+            "BF16_TENSOR_CORES",
+            "FP16_TENSOR_CORES",
+            "INT8_TENSOR_CORES_K32",
+            "INT8_TENSOR_CORES_K16",
+            "QCOM_COOPMAT_INT8",
+        ],
     ),
     (Capability::BFloat16TypeKHR, &["BF16_TENSOR_CORES"]),
     (Capability::BFloat16CooperativeMatrixKHR, &["BF16_TENSOR_CORES"]),
     (Capability::CooperativeMatrixPerElementOperationsNV, &["INT8_ELEMENT_FOLD"]),
 ];
+const CAPABILITY_COOPERATIVE_MATRIX_CONVERSION_QCOM: u32 = 4496;
 
 pub const AXIS_FOLD_GROUPS: u32 = 65_535;
 
@@ -355,6 +362,13 @@ fn check_capabilities(
 ) -> anyhow::Result<()> {
     for instruction in instructions(spirv)? {
         if opcode(instruction) == Some(Op::Capability) {
+            if instruction[1] == CAPABILITY_COOPERATIVE_MATRIX_CONVERSION_QCOM {
+                anyhow::ensure!(
+                    required.contains("QCOM_COOPMAT_INT8"),
+                    "{entry_point}: SPIR-V capability CooperativeMatrixConversionQCOM (4496) is not gated by a precondition"
+                );
+                continue;
+            }
             let Some(capability) = Capability::from_u32(instruction[1]) else {
                 anyhow::bail!("{entry_point}: unknown SPIR-V capability {}", instruction[1]);
             };

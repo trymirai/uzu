@@ -4,8 +4,8 @@ use ash::{amd, arm, ext, khr, nv, vk};
 use bitflags::bitflags;
 
 use crate::backends::vulkan::{
-    VkContextError, VkCooperativeMatrix2Features, VkDeviceRejection, VkDeviceRejectionReason, VkKernelError,
-    VkMissingCapability, VkShaderBfloat16Features,
+    VkContextError, VkCooperativeMatrix2Features, VkCooperativeMatrixConversionFeaturesQcom, VkDeviceRejection,
+    VkDeviceRejectionReason, VkKernelError, VkMissingCapability, VkShaderBfloat16Features,
     gpu_types::{attention_gemm::ATTENTION_GEMM_SHARED_BYTES, delta_net::DELTA_NET_CHUNKED_SHARED_BYTES},
 };
 
@@ -109,6 +109,7 @@ impl VkPhysicalDevice {
         let mut matrix_features = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
         let mut bfloat16_features = VkShaderBfloat16Features::default();
         let mut matrix2_features = VkCooperativeMatrix2Features::default();
+        let mut qcom_coopmat_conversion_features = VkCooperativeMatrixConversionFeaturesQcom::default();
         let mut features2 =
             vk::PhysicalDeviceFeatures2::default().push_next(&mut vk11features).push_next(&mut vk12features);
         let matrix_extension = has_extension(khr::cooperative_matrix::NAME);
@@ -122,6 +123,11 @@ impl VkPhysicalDevice {
         let bfloat16_extension = has_extension(VkShaderBfloat16Features::EXTENSION_NAME);
         if bfloat16_extension {
             features2 = features2.push_next(&mut bfloat16_features);
+        }
+        let qcom_coopmat_conversion_extension =
+            has_extension(VkCooperativeMatrixConversionFeaturesQcom::EXTENSION_NAME);
+        if qcom_coopmat_conversion_extension {
+            features2 = features2.push_next(&mut qcom_coopmat_conversion_features);
         }
         unsafe { instance.get_physical_device_features2(physical_device, &mut features2) }
         let shader_int16 = features2.features.shader_int16;
@@ -191,14 +197,18 @@ impl VkPhysicalDevice {
         } else {
             Vec::new()
         };
+        let supports_shape =
+            |m: u32, n: u32, k: u32, input: vk::ComponentTypeKHR, accumulator: vk::ComponentTypeKHR| {
+                shapes.iter().any(|matrix| {
+                    (matrix.m_size, matrix.n_size, matrix.k_size) == (m, n, k)
+                        && (matrix.a_type, matrix.b_type) == (input, input)
+                        && (matrix.c_type, matrix.result_type) == (accumulator, accumulator)
+                        && matrix.scope == vk::ScopeKHR::SUBGROUP
+                        && matrix.saturating_accumulation == vk::FALSE
+                })
+            };
         let supports = |depth: u32, input: vk::ComponentTypeKHR, accumulator: vk::ComponentTypeKHR| {
-            shapes.iter().any(|matrix| {
-                (matrix.m_size, matrix.n_size, matrix.k_size) == (16, 16, depth)
-                    && (matrix.a_type, matrix.b_type) == (input, input)
-                    && (matrix.c_type, matrix.result_type) == (accumulator, accumulator)
-                    && matrix.scope == vk::ScopeKHR::SUBGROUP
-                    && matrix.saturating_accumulation == vk::FALSE
-            })
+            supports_shape(16, 16, depth, input, accumulator)
         };
         let int8_k32 = supports(32, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32);
         let int8_k16 = supports(16, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32);
@@ -210,6 +220,14 @@ impl VkPhysicalDevice {
         let signed_dot_product = vk13properties.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE;
         let unsigned_dot_product =
             vk13properties.integer_dot_product4x8_bit_packed_unsigned_accelerated == vk::TRUE && !signed_dot_product;
+        let subgroup_64 = limits.subgroup_size_requirable(64);
+        let qcom_conversion = qcom_coopmat_conversion_extension
+            && qcom_coopmat_conversion_features.cooperative_matrix_conversion == vk::TRUE;
+        let qcom_coopmat_int8 = subgroup_64
+            && qcom_conversion
+            && [16, 32, 64]
+                .into_iter()
+                .all(|n| supports_shape(64, n, 32, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32));
         let fp16_tensor_cores = supports(16, vk::ComponentTypeKHR::FLOAT16, vk::ComponentTypeKHR::FLOAT32);
         let capabilities = [
             (VkDeviceCapabilities::SUBGROUP_SIZE_32, limits.subgroup_size_requirable(32)),
@@ -227,8 +245,10 @@ impl VkPhysicalDevice {
                 int8_k32 && matrix2_extension && matrix2_features.cooperative_matrix_per_element_operations == vk::TRUE,
             ),
             (VkDeviceCapabilities::UNSIGNED_DOT_PRODUCT, unsigned_dot_product),
+            (VkDeviceCapabilities::SUBGROUP_SIZE_64, subgroup_64),
             (VkDeviceCapabilities::FP16_TENSOR_CORES, fp16_tensor_cores),
             (VkDeviceCapabilities::SIGNED_DOT_PRODUCT, signed_dot_product),
+            (VkDeviceCapabilities::QCOM_COOPMAT_INT8, qcom_coopmat_int8),
         ]
         .into_iter()
         .filter_map(|(capability, supported)| supported.then_some(capability))
@@ -255,10 +275,12 @@ impl VkPhysicalDevice {
             .queue_priorities(&queue_priorities);
 
         let bf16_type = self.capabilities.contains(VkDeviceCapabilities::BF16_TYPE);
+        let qcom_conversion = self.capabilities.contains(VkDeviceCapabilities::QCOM_COOPMAT_INT8);
         let matrices = self.capabilities.intersects(
             VkDeviceCapabilities::BF16_TENSOR_CORES
                 | VkDeviceCapabilities::FP16_TENSOR_CORES
-                | VkDeviceCapabilities::INT8_TENSOR_CORES,
+                | VkDeviceCapabilities::INT8_TENSOR_CORES
+                | VkDeviceCapabilities::QCOM_COOPMAT_INT8,
         );
         let element_fold = self.capabilities.contains(VkDeviceCapabilities::INT8_ELEMENT_FOLD);
         let mut device_extensions = Vec::new();
@@ -270,6 +292,9 @@ impl VkPhysicalDevice {
         }
         if element_fold {
             device_extensions.push(VkCooperativeMatrix2Features::EXTENSION_NAME.as_ptr());
+        }
+        if qcom_conversion {
+            device_extensions.push(VkCooperativeMatrixConversionFeaturesQcom::EXTENSION_NAME.as_ptr());
         }
         if self.memory_budget {
             device_extensions.push(ext::memory_budget::NAME.as_ptr());
@@ -296,6 +321,7 @@ impl VkPhysicalDevice {
         let mut matrix_features;
         let mut bfloat16_features;
         let mut matrix2_features;
+        let mut qcom_coopmat_conversion_features;
         let mut device_create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(std::slice::from_ref(&queue_create_info))
             .enabled_extension_names(&device_extensions)
@@ -318,6 +344,11 @@ impl VkPhysicalDevice {
             matrix2_features = VkCooperativeMatrix2Features::default();
             matrix2_features.cooperative_matrix_per_element_operations = vk::TRUE;
             device_create_info = device_create_info.push_next(&mut matrix2_features);
+        }
+        if qcom_conversion {
+            qcom_coopmat_conversion_features = VkCooperativeMatrixConversionFeaturesQcom::default();
+            qcom_coopmat_conversion_features.cooperative_matrix_conversion = vk::TRUE;
+            device_create_info = device_create_info.push_next(&mut qcom_coopmat_conversion_features);
         }
         unsafe { instance.create_device(self.handle, &device_create_info, None) }.map_err(VkContextError::DeviceCreate)
     }
@@ -409,7 +440,9 @@ bitflags! {
         const INT8_ELEMENT_FOLD = 1 << 4;
         const UNSIGNED_DOT_PRODUCT = 1 << 5;
         const BF16_TYPE = 1 << 6;
+        const SUBGROUP_SIZE_64 = 1 << 7;
         const SIGNED_DOT_PRODUCT = 1 << 8;
+        const QCOM_COOPMAT_INT8 = 1 << 9;
         const FP16_TENSOR_CORES = 1 << 11;
     }
 }
