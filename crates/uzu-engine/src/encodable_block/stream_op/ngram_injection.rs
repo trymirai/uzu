@@ -17,6 +17,7 @@ use crate::{
         linear::Linear,
         stream_op::{StreamOpEncodeError, StreamOpNewError},
     },
+    model_state::{StateError, StateTransfer},
     safetensors::ParameterTree,
     utils::size_for_shape::size_for_shape,
 };
@@ -47,6 +48,17 @@ pub struct NGramInjectionState<B: Backend> {
 }
 
 impl<B: Backend> NGramInjectionState<B> {
+    pub(crate) fn transfer(
+        &mut self,
+        transfer: &mut StateTransfer<B>,
+    ) -> Result<(), StateError<B>> {
+        transfer.metadata(&mut self.history)?;
+        if self.history.len() > self.history_length {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid n-gram history length").into());
+        }
+        transfer.recurrent(&mut self.is_empty, [&mut self.conv_state])
+    }
+
     pub fn encode_accept(
         &mut self,
         accepted_indices: &[u32],

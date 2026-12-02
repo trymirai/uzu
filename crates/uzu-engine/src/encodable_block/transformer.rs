@@ -16,6 +16,7 @@ use crate::{
         residual::{ResidualEncodeError, ResidualHead, ResidualNewError},
         transformer_layer::{StreamOpStates, TransformerLayer, TransformerLayerError},
     },
+    model_state::{StateAllocationError, StateError, StateTransfer},
     safetensors::ParameterTree,
     utils::maybe_mut::MaybeMut,
 };
@@ -57,6 +58,23 @@ impl<B: Backend> TransformerPass<B> {
 }
 
 impl<B: Backend> TransformerState<B> {
+    pub(crate) fn transfer(
+        &mut self,
+        transfer: &mut StateTransfer<B>,
+    ) -> Result<(), StateError<B>> {
+        if !transfer.restoring() && self.context_length != transfer.end {
+            return Err(StateError::Incomplete);
+        }
+        for layer in &mut self.layer_states {
+            if let LayerMixerState::Owned(state) = &mut layer.mixer {
+                state.transfer(transfer)?;
+            }
+            layer.stream_ops.transfer(transfer)?;
+        }
+        self.context_length = transfer.end;
+        Ok(())
+    }
+
     pub fn context_length(&self) -> u32 {
         self.context_length
     }
@@ -65,7 +83,7 @@ impl<B: Backend> TransformerState<B> {
         &mut self,
         context_length: u32,
         suffix_length: u32,
-    ) -> Result<(), B::Error> {
+    ) -> Result<(), StateAllocationError<B>> {
         for layer_state in &mut self.layer_states {
             let LayerMixerState::Owned(mixer_state) = &mut layer_state.mixer else {
                 continue;
@@ -130,6 +148,7 @@ pub enum TransformerEncodeError<B: Backend> {
 }
 
 pub struct Transformer<B: Backend> {
+    max_context_length: Option<u32>,
     layers: Box<[TransformerLayer<B>]>,
     output_norm: Option<Normalization<B>>,
     model_dim: u32,
@@ -197,6 +216,7 @@ impl<B: Backend> Transformer<B> {
         };
 
         Ok(Self {
+            max_context_length: layers.iter().filter_map(|layer| layer.mixer.max_context_length()).min(),
             layers: layers.into_boxed_slice(),
             output_norm,
             model_dim: transformer_config.model_dim,
@@ -224,11 +244,7 @@ impl<B: Backend> Transformer<B> {
     }
 
     pub fn max_context_length(&self) -> Option<u32> {
-        self.layers.iter().map(|layer| layer.mixer.max_context_length()).fold(None, |acc, el| match (acc, el) {
-            (Some(a), Some(b)) => Some(u32::min(a, b)),
-            (Some(x), None) | (None, Some(x)) => Some(x),
-            (None, None) => None,
-        })
+        self.max_context_length
     }
 
     pub fn prefill_cache_layer_count(&self) -> usize {
@@ -250,7 +266,13 @@ impl<B: Backend> Transformer<B> {
         &self,
         max_context_length: Option<u32>,
         context: &B::Context,
-    ) -> Result<TransformerState<B>, B::Error> {
+    ) -> Result<TransformerState<B>, StateAllocationError<B>> {
+        if let (Some(capacity), Some(limit)) = (max_context_length, self.max_context_length)
+            && capacity > limit
+        {
+            return Err(StateAllocationError::InvalidCapacity("context exceeds the decoder RoPE limit"));
+        }
+        let max_context_length = max_context_length.or(self.max_context_length);
         let layer_states = self
             .layers
             .iter()
@@ -261,10 +283,10 @@ impl<B: Backend> Transformer<B> {
                 };
                 Ok(TransformerLayerState {
                     mixer,
-                    stream_ops: layer.create_stream_op_states(context)?,
+                    stream_ops: layer.create_stream_op_states(context).map_err(StateAllocationError::Backend)?,
                 })
             })
-            .collect::<Result<_, B::Error>>()?;
+            .collect::<Result<_, StateAllocationError<B>>>()?;
 
         let context_length = 0;
 

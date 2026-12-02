@@ -188,8 +188,7 @@ impl<B: Backend> WeaverLayer<B> {
         let mut query_scales = command_buffer
             .allocate_scratch_for_shape(&[token_count, self.num_heads], DATA_TYPE)
             .map_err(WeaverEncodeError::Backend)?;
-        let mut kv_cache = KVCache::allocate_scratch(self.prefix_attention.kv_layout(), token_count, command_buffer)
-            .map_err(WeaverEncodeError::Backend)?;
+        let mut kv_cache = KVCache::allocate_scratch(self.prefix_attention.kv_layout(), token_count, command_buffer)?;
         self.attention_prepare.encode(
             &qkv,
             Some(&mut query_codes),

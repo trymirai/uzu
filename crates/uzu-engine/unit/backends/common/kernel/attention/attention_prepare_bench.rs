@@ -75,10 +75,11 @@ fn bench_attention_prepare(c: &mut Criterion) {
         &context,
         &(0..HEAD_DIM / 2).map(|pair| 10_000f32.powf(-2.0 * pair as f32 / HEAD_DIM as f32)).collect::<Vec<_>>(),
     );
-    let mut k_codes = create_buffer::<Metal, u8>(&context, layout.code_bytes(CACHE_TOKENS));
-    let mut v_codes = create_buffer::<Metal, u8>(&context, layout.code_bytes(CACHE_TOKENS));
-    let mut k_scales = create_buffer::<Metal, u8>(&context, layout.scale_bytes(CACHE_TOKENS));
-    let mut v_scales = create_buffer::<Metal, u8>(&context, layout.scale_bytes(CACHE_TOKENS));
+    let (code_bytes, scale_bytes) = layout.buffer_sizes(CACHE_TOKENS, 0).unwrap();
+    let mut k_codes = create_buffer::<Metal, u8>(&context, code_bytes);
+    let mut v_codes = create_buffer::<Metal, u8>(&context, code_bytes);
+    let mut k_scales = create_buffer::<Metal, u8>(&context, scale_bytes);
+    let mut v_scales = create_buffer::<Metal, u8>(&context, scale_bytes);
     // Queries, keys, values and one gate value per query head.
     let input_row_stride = (2 * NUM_Q_HEADS + 2 * NUM_KV_HEADS) * HEAD_DIM;
 

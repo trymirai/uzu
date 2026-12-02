@@ -24,6 +24,7 @@ use crate::{
     data_type::DataType,
     encodable_block::{batch_topology::BatchTopology, decoder::DecoderError},
     engine::{Engine, language_model::EngineLoadLanguageModelError},
+    model_state::StateAllocationError,
     tests::{helpers::for_each_non_cpu_backend, path::get_test_model_path},
     utils::size_for_shape::size_for_shape,
 };
@@ -37,6 +38,8 @@ const MAX_KL_LIMIT: f64 = 2.5e-2;
 
 #[derive(Debug, Error)]
 enum LogitsError<B: Backend> {
+    #[error(transparent)]
+    StateAllocation(#[from] StateAllocationError<B>),
     #[error("Load error: {0}")]
     Load(#[from] EngineLoadLanguageModelError<B>),
     #[error("Decoder error: {0}")]
@@ -56,8 +59,7 @@ fn logits<B: Backend>(
     let runtime = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
     let model = runtime.block_on(engine.load_language_model(model_path))?;
     let context = &engine.context;
-    let mut state =
-        model.decoder.create_empty_state(model.recommended_context_length(), context).map_err(LogitsError::Backend)?;
+    let mut state = model.decoder.create_empty_state(model.recommended_context_length(), context)?;
     let allocation_pool = context.create_allocation_pool();
 
     let (prefill, decode) = tokens.split_at(tokens.len() - DECODE_STEPS);
@@ -65,7 +67,7 @@ fn logits<B: Backend>(
     let mut longest = None;
     for chunk in std::iter::once(prefill).chain(decode.chunks(1)) {
         let rows = chunk.len() as u32;
-        state.prepare(state.context_length(), rows).map_err(LogitsError::Backend)?;
+        state.prepare(state.context_length(), rows)?;
         let mut command_buffer =
             context.create_command_buffer(None, Some(allocation_pool.clone())).map_err(LogitsError::Backend)?;
         let token_ids = command_buffer.allocate_constant_from_slice(chunk).map_err(LogitsError::Backend)?;

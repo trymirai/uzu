@@ -4,7 +4,10 @@ use crate::{
     backends::{
         common::{
             Backend, BufferMut, BufferRef, CommandBufferEncoding,
-            kernel::{AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, kv_layout::KVLayout},
+            kernel::{
+                AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig,
+                kv_layout::{KVLayout, KVPlane},
+            },
         },
         metal::{
             Metal,
@@ -12,7 +15,10 @@ use crate::{
             context::MetalContext,
             error::MetalError,
             gpu_types::{attention::AttnParams, kv_layout},
-            kernel::{AttentionMatrixCombineMetalKernel, AttentionMatrixMetalKernel, AttentionVectorMetalKernel},
+            kernel::{
+                AttentionMatrixCombineMetalKernel, AttentionMatrixMetalKernel, AttentionVectorMetalKernel,
+                StateCopyKVMetalKernel,
+            },
         },
     },
     data_type::DataType,
@@ -225,6 +231,33 @@ impl AttentionKernel for AttentionMetalKernel {
             kv_layout::KVLayout::RowMajor
         };
         KVLayout::new(self.config.head_dim, self.config.num_groups, kv_layout::TILE_KEYS, layout as u32)
+    }
+
+    fn copy_kv_rows(
+        src: impl BufferRef<Backend = Metal>,
+        dst: impl BufferMut<Backend = Metal>,
+        layout: KVLayout,
+        plane: KVPlane,
+        first: u32,
+        count: u32,
+        restore: bool,
+        command: &mut MetalCommandBufferEncoding,
+    ) -> Result<(), MetalError> {
+        let kernel = StateCopyKVMetalKernel::new(command.context())?;
+        kernel.encode(
+            src,
+            dst,
+            first,
+            count,
+            layout.head_dim,
+            layout.num_kv_heads,
+            layout.backend_opaque_layout,
+            matches!(plane, KVPlane::Scales) as u32,
+            matches!(plane, KVPlane::ValueCodes) as u32,
+            restore as u32,
+            command,
+        );
+        Ok(())
     }
 
     fn new(

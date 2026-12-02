@@ -64,9 +64,10 @@ fn bench_attention(c: &mut Criterion) {
             let scales = |count: usize| vec![bf16::from_f32(0.01); count];
             let query_codes = create_buffer_with_data::<Metal, i8>(&context, &codes(query_count * HEAD_DIM as usize));
             let query_scales = create_buffer_with_data::<Metal, bf16>(&context, &scales(query_count));
-            let k_codes = create_buffer_with_data::<Metal, i8>(&context, &codes(layout.code_bytes(keys)));
-            let v_codes = create_buffer_with_data::<Metal, i8>(&context, &codes(layout.code_bytes(keys)));
-            let scale_count = layout.scale_bytes(keys) / size_of::<bf16>();
+            let (code_bytes, scale_bytes) = layout.buffer_sizes(keys, 0).unwrap();
+            let k_codes = create_buffer_with_data::<Metal, i8>(&context, &codes(code_bytes));
+            let v_codes = create_buffer_with_data::<Metal, i8>(&context, &codes(code_bytes));
+            let scale_count = scale_bytes / size_of::<bf16>();
             let k_scales = create_buffer_with_data::<Metal, bf16>(&context, &scales(scale_count));
             let v_scales = create_buffer_with_data::<Metal, bf16>(&context, &scales(scale_count));
             let gate = create_buffer_with_data::<Metal, bf16>(

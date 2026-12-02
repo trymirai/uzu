@@ -4,15 +4,19 @@ use crate::{
     backends::common::{
         Backend, CommandBuffer, CommandBufferEncoding, Context, DeviceCapabilities, GpuBuffer, Kernels, SparseBuffer,
         gpu_types::{kv_cache_update::Copy, ring::RingParams},
-        kernel::{AttentionKernel, KVCacheUpdateKernel, kv_layout::KVLayout},
+        kernel::{
+            AttentionKernel, KVCacheUpdateKernel,
+            kv_layout::{KVLayout, KVPlane},
+        },
     },
     encodable_block::{
         batch_topology::BatchTopology,
         mixer::{
-            Mixer, MixerState,
+            MixerState,
             attention::{Attention, indexer::IndexerCache},
         },
     },
+    model_state::{StateAllocationError, StateError, StateTransfer},
 };
 
 pub const ATTENTION_SUFFIX_CAPACITY: u32 = 1024; // TODO: remove hardcoded suffix capacity
@@ -104,18 +108,31 @@ pub struct KVCache<B: Backend> {
 }
 
 impl<B: Backend> KVCache<B> {
+    fn allocate(
+        layout: KVLayout,
+        prefix: u32,
+        suffix: u32,
+        mut allocate_buffer: impl FnMut(usize) -> Result<Box<dyn GpuBuffer<Backend = B>>, B::Error>,
+    ) -> Result<Self, StateAllocationError<B>> {
+        let (code_bytes, scale_bytes) = layout
+            .buffer_sizes(prefix, suffix)
+            .ok_or(StateAllocationError::InvalidCapacity("attention KV cache size overflow"))?;
+        let mut allocate = |bytes| allocate_buffer(bytes).map_err(StateAllocationError::Backend);
+        Ok(Self {
+            k_codes: allocate(code_bytes)?,
+            v_codes: allocate(code_bytes)?,
+            k_scales: allocate(scale_bytes)?,
+            v_scales: allocate(scale_bytes)?,
+            layout,
+        })
+    }
+
     pub fn allocate_scratch(
         layout: KVLayout,
         max_elements: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<Self, B::Error> {
-        Ok(Self {
-            k_codes: Box::new(command_buffer.allocate_scratch(layout.code_bytes(max_elements))?),
-            v_codes: Box::new(command_buffer.allocate_scratch(layout.code_bytes(max_elements))?),
-            k_scales: Box::new(command_buffer.allocate_scratch(layout.scale_bytes(max_elements))?),
-            v_scales: Box::new(command_buffer.allocate_scratch(layout.scale_bytes(max_elements))?),
-            layout,
-        })
+    ) -> Result<Self, StateAllocationError<B>> {
+        Self::allocate(layout, 0, max_elements, |bytes| Ok(Box::new(command_buffer.allocate_scratch(bytes)?)))
     }
 }
 
@@ -135,50 +152,28 @@ impl<B: Backend> AttentionState<B> {
         attention: &Attention<B>,
         max_context_length: Option<u32>,
         context: &B::Context,
-    ) -> Result<Self, B::Error> {
-        let max_rope_length = attention.max_context_length();
-        if let Some(max_context_length) = max_context_length {
-            assert!(
-                max_rope_length.is_none_or(|max_rope_length| max_context_length <= max_rope_length),
-                "context exceeds RoPE length"
-            );
-        }
-
-        let max_prefix_elements = attention.ring_capacity.unwrap_or_else(|| {
-            max_context_length
-                .or(max_rope_length)
-                .expect("Cannot create full attention state with unlimited length for with no RoPE")
-        });
-
-        let cache = KVCacheState::new(0, attention.ring_capacity);
-
-        let num_kv_heads = attention.num_kv_heads.unwrap();
-        let head_dim = attention.head_dim;
+    ) -> Result<Self, StateAllocationError<B>> {
+        let max_prefix_elements = attention
+            .ring_capacity
+            .or(max_context_length)
+            .ok_or(StateAllocationError::InvalidCapacity("full attention requires a finite context capacity"))?;
         let layout = attention.kernel.kv_layout();
-        let max_elements = max_prefix_elements + ATTENTION_SUFFIX_CAPACITY;
-        let code_bytes = layout.code_bytes(max_elements);
-        let scale_bytes = layout.scale_bytes(max_elements);
-        let allocate = |bytes| -> Result<Box<dyn GpuBuffer<Backend = B>>, B::Error> {
-            Ok(if context.device_capabilities().contains(DeviceCapabilities::SPARSE_BUFFERS) {
+        let sparse = context.device_capabilities().contains(DeviceCapabilities::SPARSE_BUFFERS);
+        let kv = KVCache::allocate(layout, max_prefix_elements, ATTENTION_SUFFIX_CAPACITY, |bytes| {
+            Ok(if sparse {
                 Box::new(context.create_sparse_buffer(bytes)?)
             } else {
                 Box::new(context.create_buffer_gpu(bytes)?)
             })
-        };
-        let kv = KVCache {
-            k_codes: allocate(code_bytes)?,
-            v_codes: allocate(code_bytes)?,
-            k_scales: allocate(scale_bytes)?,
-            v_scales: allocate(scale_bytes)?,
-            layout,
-        };
+        })?;
         let kv_cache_update = <B::Kernels as Kernels>::KVCacheUpdateKernel::new(
             context,
-            head_dim,
-            num_kv_heads,
+            layout.head_dim,
+            layout.num_kv_heads,
             layout.backend_opaque_layout,
             false,
-        )?;
+        )
+        .map_err(StateAllocationError::Backend)?;
 
         Ok(Self {
             indexer: if let Some(indexer) = &attention.indexer {
@@ -186,7 +181,7 @@ impl<B: Backend> AttentionState<B> {
             } else {
                 None
             },
-            cache,
+            cache: KVCacheState::new(0, attention.ring_capacity),
             kv,
             kv_cache_update,
         })
@@ -194,22 +189,58 @@ impl<B: Backend> AttentionState<B> {
 }
 
 impl<B: Backend> MixerState<B> for AttentionState<B> {
+    fn transfer(
+        &mut self,
+        transfer: &mut StateTransfer<B>,
+    ) -> Result<(), StateError<B>> {
+        if transfer.restoring() {
+            self.cache.context_length = transfer.end;
+            self.prepare(transfer.end, 0)?;
+        } else if self.cache.context_length != transfer.end {
+            return Err(StateError::Incomplete);
+        }
+        transfer.metadata(&mut self.cache.rope_position)?;
+        if self.cache.rope_position > self.cache.context_length {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid attention RoPE position").into());
+        }
+        let kv = &mut self.kv;
+        for (buffer, plane) in [
+            (&mut kv.k_codes, KVPlane::KeyCodes),
+            (&mut kv.v_codes, KVPlane::ValueCodes),
+            (&mut kv.k_scales, KVPlane::Scales),
+            (&mut kv.v_scales, KVPlane::Scales),
+        ] {
+            transfer.kv(buffer.as_mut(), kv.layout, plane, self.cache.ring_capacity, 1, 0)?;
+        }
+        if let Some(indexer) = &mut self.indexer {
+            indexer.transfer(transfer)?;
+        }
+        Ok(())
+    }
+
     fn prepare(
         &mut self,
         context_length: u32,
         suffix_length: u32,
-    ) -> Result<(), B::Error> {
-        assert!(suffix_length <= ATTENTION_SUFFIX_CAPACITY, "suffix exceeds capacity");
+    ) -> Result<(), StateAllocationError<B>> {
+        if suffix_length > ATTENTION_SUFFIX_CAPACITY {
+            return Err(StateAllocationError::InvalidCapacity("attention suffix exceeds capacity"));
+        }
 
-        let map = |buffer: &mut dyn GpuBuffer<Backend = B>, bytes: usize| -> Result<(), B::Error> {
+        let map = |buffer: &mut dyn GpuBuffer<Backend = B>, bytes: usize| -> Result<(), StateAllocationError<B>> {
+            if bytes > buffer.size() {
+                return Err(StateAllocationError::InvalidCapacity("attention KV cache capacity exceeded"));
+            }
             match (buffer as &mut dyn Any).downcast_mut::<B::SparseBuffer>() {
-                Some(sparse) => sparse.map(bytes),
+                Some(sparse) => sparse.map(bytes).map_err(StateAllocationError::Backend),
                 None => Ok(()),
             }
         };
-        let elements_required = self.cache.required_prefix_len(context_length) + suffix_length;
-        let code_bytes = self.kv.layout.code_bytes(elements_required);
-        let scale_bytes = self.kv.layout.scale_bytes(elements_required);
+        let (code_bytes, scale_bytes) = self
+            .kv
+            .layout
+            .buffer_sizes(self.cache.required_prefix_len(context_length), suffix_length)
+            .ok_or(StateAllocationError::InvalidCapacity("attention KV cache size overflow"))?;
         map(self.kv.k_codes.as_mut(), code_bytes)?;
         map(self.kv.v_codes.as_mut(), code_bytes)?;
         map(self.kv.k_scales.as_mut(), scale_bytes)?;

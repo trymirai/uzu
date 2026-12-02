@@ -13,6 +13,7 @@ use crate::{
         linear::{InputRhtParameters, Linear, LinearBlockError},
         mixer::{Mixer, MixerEncodeError, MixerState},
     },
+    model_state::{StateAllocationError, StateError, StateTransfer},
     safetensors::{ParameterLoaderError, ParameterTree},
     utils::{maybe_mut::MaybeMut, size_for_shape::size_for_shape},
 };
@@ -33,11 +34,18 @@ pub struct ShortConvState<B: Backend> {
 }
 
 impl<B: Backend> MixerState<B> for ShortConvState<B> {
+    fn transfer(
+        &mut self,
+        transfer: &mut StateTransfer<B>,
+    ) -> Result<(), StateError<B>> {
+        transfer.recurrent(&mut self.is_empty, [&mut self.conv_state])
+    }
+
     fn prepare(
         &mut self,
         _context_length: u32,
         _suffix_length: u32,
-    ) -> Result<(), B::Error> {
+    ) -> Result<(), StateAllocationError<B>> {
         Ok(())
     }
 
@@ -287,9 +295,10 @@ impl<B: Backend> Mixer<B> for ShortConv<B> {
         &self,
         _max_context_length: Option<u32>,
         context: &B::Context,
-    ) -> Result<Box<dyn MixerState<B>>, B::Error> {
-        let conv_state =
-            context.create_buffer_gpu(size_for_shape(&[self.kernel_size - 1, self.hidden_dim], self.data_type))?;
+    ) -> Result<Box<dyn MixerState<B>>, StateAllocationError<B>> {
+        let conv_state = context
+            .create_buffer_gpu(size_for_shape(&[self.kernel_size - 1, self.hidden_dim], self.data_type))
+            .map_err(StateAllocationError::Backend)?;
 
         Ok(Box::new(ShortConvState {
             conv_state,

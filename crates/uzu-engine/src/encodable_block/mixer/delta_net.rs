@@ -22,6 +22,7 @@ use crate::{
             delta_net::tree_verify::{TreeVerifyEncodeArguments, TreeVerifyNewArguments},
         },
     },
+    model_state::{StateAllocationError, StateError, StateTransfer},
     safetensors::{ParameterLoaderError, ParameterTree},
     utils::{maybe_mut::MaybeMut, size_for_shape::size_for_shape},
 };
@@ -55,11 +56,18 @@ pub struct DeltaNetState<B: Backend> {
 }
 
 impl<B: Backend> MixerState<B> for DeltaNetState<B> {
+    fn transfer(
+        &mut self,
+        transfer: &mut StateTransfer<B>,
+    ) -> Result<(), StateError<B>> {
+        transfer.recurrent(&mut self.is_empty, [&mut self.conv_state, &mut self.ssm_state])
+    }
+
     fn prepare(
         &mut self,
         _context_length: u32,
         _suffix_length: u32,
-    ) -> Result<(), B::Error> {
+    ) -> Result<(), StateAllocationError<B>> {
         Ok(())
     }
 
@@ -636,13 +644,13 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
         &self,
         _max_context_length: Option<u32>,
         context: &B::Context,
-    ) -> Result<Box<dyn MixerState<B>>, B::Error> {
-        let conv_state =
-            context.create_buffer_gpu(size_for_shape(&[self.conv_dim, self.kernel_size - 1], INNER_DATA_TYPE))?;
-        let ssm_state = context.create_buffer_gpu(size_for_shape(
-            &[self.num_heads, self.value_head_dim, self.head_dim],
-            INNER_DATA_TYPE,
-        ))?;
+    ) -> Result<Box<dyn MixerState<B>>, StateAllocationError<B>> {
+        let conv_state = context
+            .create_buffer_gpu(size_for_shape(&[self.conv_dim, self.kernel_size - 1], INNER_DATA_TYPE))
+            .map_err(StateAllocationError::Backend)?;
+        let ssm_state = context
+            .create_buffer_gpu(size_for_shape(&[self.num_heads, self.value_head_dim, self.head_dim], INNER_DATA_TYPE))
+            .map_err(StateAllocationError::Backend)?;
 
         let state_advance = <B::Kernels as Kernels>::StateAdvanceKernel::new(
             context,
@@ -650,7 +658,8 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
             self.head_dim,
             self.num_heads,
             self.num_groups,
-        )?;
+        )
+        .map_err(StateAllocationError::Backend)?;
 
         Ok(Box::new(DeltaNetState {
             conv_state,

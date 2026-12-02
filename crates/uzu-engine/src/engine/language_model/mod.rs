@@ -26,6 +26,7 @@ pub mod stream;
 
 pub struct LanguageModel<B: Backend> {
     engine: Arc<Engine<B>>,
+    state_layout: [u8; 32],
     decoder: Decoder<B>,
     speculator: Option<DFlashTfmSpeculator<B>>,
     sampling: Sampling<B>,
@@ -127,12 +128,17 @@ impl<B: Backend> Engine<B> {
         };
 
         weight_loader.assert_all_tensors_read()?;
+        let state_layout = crate::model_state::layout::key(
+            &config.decoder_config.transformer_config,
+            speculator.as_ref().map(|speculator| speculator.draft_config()),
+        );
 
         let generation_config = config.generation_config;
         let vocab_size = config.decoder_config.vocab_size as usize;
 
         Ok(LanguageModel {
             engine: self.clone(),
+            state_layout,
             decoder,
             speculator,
             sampling,

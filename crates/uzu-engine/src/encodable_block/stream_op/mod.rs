@@ -68,12 +68,6 @@ impl<B: Backend> StreamOpState<B> {
             Self::NGramInjection(state) => state.encode_accept(accepted_indices, command_buffer),
         }
     }
-
-    pub fn as_ngram_injection_mut(&mut self) -> Option<&mut NGramInjectionState<B>> {
-        match self {
-            Self::NGramInjection(state) => Some(state),
-        }
-    }
 }
 
 pub enum StreamOp<B: Backend> {

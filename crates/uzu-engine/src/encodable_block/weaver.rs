@@ -29,6 +29,7 @@ use crate::{
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         weaver_layer::{PreparedPrefixAttention, WeaverLayer},
     },
+    model_state::StateAllocationError,
     safetensors::ParameterTree,
     utils::size_for_shape::size_for_shape,
 };
@@ -128,6 +129,8 @@ pub enum WeaverNewError<B: Backend> {
 
 #[derive(Debug, Error)]
 pub enum WeaverEncodeError<B: Backend> {
+    #[error(transparent)]
+    StateAllocation(#[from] StateAllocationError<B>),
     #[error("backend error: {0}")]
     Backend(#[source] B::Error),
     #[error("confidence head error: {0}")]
@@ -653,8 +656,7 @@ impl<B: Backend> Weaver<B> {
             let mut node_kv_layers = prefix_kv_layers
                 .iter()
                 .map(|prefix| KVCache::allocate_scratch(prefix.layout, tree_slot_count, command_buffer))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(WeaverEncodeError::Backend)?;
+                .collect::<Result<Vec<_>, _>>()?;
 
             let word_bytes = DataType::U32.size_in_bytes();
             assert_eq!(root_token.size(), word_bytes, "root token must be a single u32");

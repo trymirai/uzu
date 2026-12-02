@@ -39,6 +39,7 @@ use crate::{
 
 pub struct LanguageModelStream<'a, B: Backend> {
     submitter: StreamEnqueuer<'a, B>,
+    healthy: bool,
     job: Option<GenerationJob<B>>,
     emitting: Option<(ResolvedJob<B>, usize)>,
 }
@@ -46,6 +47,7 @@ pub struct LanguageModelStream<'a, B: Backend> {
 struct StreamEnqueuer<'a, B: Backend> {
     model: &'a LanguageModel<B>,
     model_state: &'a mut LanguageModelState<B>,
+    max_context_length: Option<u32>,
     options: LanguageModelStreamOptions,
     allocation_pool: Arc<B::AllocationPool>,
     context_ring: Option<B::GlobalGpuBuffer>,
@@ -232,7 +234,13 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
 
         let metrics = TokenStreamMetrics::default();
 
+        let draft_limit =
+            model.speculator.as_ref().map(|draft| *draft.draft_config().rope_config.max_sequence_length());
+        let max_context_length =
+            [model_state.max_context_length, model.max_context_length(), draft_limit].into_iter().flatten().min();
+
         Ok(StreamEnqueuer {
+            max_context_length,
             model,
             model_state,
             options,
@@ -304,8 +312,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             return Err(LanguageModelStreamError::NoSeedToken);
         }
 
-        if self.model_state.max_context_length.is_some_and(|limit| {
-            self.model_state.transformer_state.context_length() as usize + total_input_length > limit as usize
+        if self.max_context_length.is_some_and(|limit| {
+            total_input_length > limit.saturating_sub(self.model_state.transformer_state.context_length()) as usize
         }) {
             return Err(LanguageModelStreamError::ContextOverflow);
         }
@@ -320,10 +328,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let (prefix_tokens, mut final_chunk) = last_tokens.split_at(final_start);
         let new_context_length =
             self.model_state.transformer_state.context_length() + (total_input_length - final_chunk.len()) as u32;
-        self.model_state
-            .transformer_state
-            .prepare(new_context_length, max_batch_length as u32)
-            .map_err(LanguageModelStreamError::Backend)?;
+        self.model_state.transformer_state.prepare(new_context_length, max_batch_length as u32)?;
 
         let mut command_buffer = self.start_recording("prefill")?;
         let mut pendings = Vec::with_capacity(number_of_batches);
@@ -335,6 +340,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             number_of_batches
         ));
 
+        self.model_state.ready = false;
         for part in prefill_parts.chain(once(LanguageModelInput::Tokens(prefix_tokens))) {
             match part {
                 LanguageModelInput::Tokens(tokens) => {
@@ -491,9 +497,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let mut trie_cpu = None;
         let (batch_dim, token_ids, trie_seeds, mut speculator_pendings) = if self.propose_trie
             && let Some(speculator) = &self.model.speculator
-            && let Some(shape) = speculator.make_shape(
-                self.model_state.max_context_length.map(|max_context_length| max_context_length - context_length),
-            ) {
+            && let Some(shape) = speculator
+                .make_shape(self.max_context_length.map(|max_context_length| max_context_length - context_length))
+        {
             let last_batch_dim = last_job.batch_dim();
 
             let (target_output_norm, target_output_token) = if last_batch_dim.full_accept() {
@@ -590,10 +596,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             batch_dim.size()
         ));
 
-        self.model_state
-            .transformer_state
-            .prepare(context_length, batch_dim.size())
-            .map_err(LanguageModelStreamError::Backend)?;
+        self.model_state.transformer_state.prepare(context_length, batch_dim.size())?;
 
         let hidden_feature_layer_indices =
             self.model.speculator.as_ref().map(|speculator| speculator.hidden_feature_layer_indices());
@@ -931,11 +934,12 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let vision_model = model.vision_model.as_ref().ok_or(VisionEncodeError::<B>::NoVisionEncoder)?;
 
         let encode_span = CpuSpan::start(options.timestamps.as_ref(), "vision encode");
-        let image = vision_model.encode(image, command_buffer)?;
+        let encoded = vision_model.encode(image, command_buffer)?;
         drop(encode_span);
 
-        let row_count = image.grid.cell_count();
-        let row_size = image.embeddings.size() / row_count as usize;
+        let row_count = encoded.grid.cell_count();
+        model_state.record_image(model_state.transformer_state.context_length(), row_count, image, pad_token_id);
+        let row_size = encoded.embeddings.size() / row_count as usize;
         for start in (0..row_count).step_by(ATTENTION_SUFFIX_CAPACITY as usize) {
             let length = (row_count - start).min(ATTENTION_SUFFIX_CAPACITY);
 
@@ -952,10 +956,10 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 .allocate_scratch(length as usize * row_size)
                 .map_err(LanguageModelStreamError::Backend)?;
             command_buffer.encode_copy(
-                image.embeddings.subrange(start as usize * row_size..(start + length) as usize * row_size),
+                encoded.embeddings.subrange(start as usize * row_size..(start + length) as usize * row_size),
                 &mut embedded,
             );
-            let batch_dim = BatchTopology::image(image.grid, start..start + length);
+            let batch_dim = BatchTopology::image(encoded.grid, start..start + length);
             let output = model
                 .decoder
                 .transformer()
@@ -1020,11 +1024,16 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
         model_state: &'a mut LanguageModelState<B>,
         options: LanguageModelStreamOptions,
     ) -> Result<Self, LanguageModelStreamError<B>> {
+        if model_state.layout != model.state_layout || !Arc::ptr_eq(&model_state.context, &model.engine.context) {
+            return Err(LanguageModelStreamError::IncompatibleState);
+        }
+        let healthy = model_state.ready;
         let mut submitter = StreamEnqueuer::new(model, model_state, options)?;
         let job = submitter.prefill(input)?;
 
         Ok(Self {
             submitter,
+            healthy,
             emitting: None,
             job: Some(job),
         })
@@ -1050,12 +1059,20 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
     }
 
     pub async fn generate(&mut self) -> Result<Option<u64>, LanguageModelStreamError<B>> {
+        let healthy = mem::take(&mut self.healthy);
+        let token = self.generate_next().await?;
+        self.healthy = healthy;
+        self.submitter.model_state.ready = healthy && self.closed();
+        Ok(token)
+    }
+
+    async fn generate_next(&mut self) -> Result<Option<u64>, LanguageModelStreamError<B>> {
         if let Some(token) = self.emit_token() {
             return Ok(Some(token));
         }
 
         if let Some(job) = self.job.take() {
-            let context_full = self.submitter.model_state.max_context_length.is_some_and(|max_context_length| {
+            let context_full = self.submitter.max_context_length.is_some_and(|max_context_length| {
                 self.submitter.model_state.transformer_state.context_length() >= max_context_length
             });
 
@@ -1070,7 +1087,7 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
         } else if let Some((mut queued, emitted_len)) = self.emitting.take() {
             let accept_pending = self.submitter.encode_accept(&mut queued, emitted_len)?;
 
-            let context_full = self.submitter.model_state.max_context_length.is_some_and(|max_context_length| {
+            let context_full = self.submitter.max_context_length.is_some_and(|max_context_length| {
                 self.submitter.model_state.transformer_state.context_length() >= max_context_length
             });
 
@@ -1106,6 +1123,7 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
     }
 
     pub async fn close(&mut self) -> Result<(), LanguageModelStreamError<B>> {
+        let healthy = mem::take(&mut self.healthy);
         if let Some((mut last_resolved, emitted_len)) = self.emitting.take() {
             let output_len = last_resolved.output_tokens.len();
             let accept_len = output_len.min(emitted_len + 1);
@@ -1116,7 +1134,7 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
                     .map_err(LanguageModelStreamError::Backend)?;
             }
 
-            let context_full = self.submitter.model_state.max_context_length.is_some_and(|max_context_length| {
+            let context_full = self.submitter.max_context_length.is_some_and(|max_context_length| {
                 self.submitter.model_state.transformer_state.context_length() >= max_context_length
             });
 
@@ -1148,6 +1166,8 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
             self.submitter.resolve_take(job).await?;
         }
 
+        self.healthy = healthy;
+        self.submitter.model_state.ready = healthy;
         Ok(())
     }
 }

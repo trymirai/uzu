@@ -130,6 +130,7 @@ spirv = "0.4.0"
 rangemap = "1.8.0"
 parking_lot = "0.12.5"
 futures = "0.3.34"
+futures-lite = "2.6.1"
 tokio = "1.53.3"
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 tokio-util = { version = "0.7.20", default-features = false, features = ["rt"] }

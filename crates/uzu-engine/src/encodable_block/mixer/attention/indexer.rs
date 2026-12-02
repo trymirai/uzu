@@ -6,7 +6,10 @@ use crate::{
             rope::RoPEKind,
         },
         kernel::{
-            AttentionPrepareKernel, IndexerCacheUpdateKernel, attention::KeyBlocks, indexer::IndexerKernel,
+            AttentionPrepareKernel, IndexerCacheUpdateKernel,
+            attention::KeyBlocks,
+            indexer::IndexerKernel,
+            kv_layout::{KVLayout, KVPlane},
             radix_top_k_small::MAX_K,
         },
     },
@@ -19,6 +22,7 @@ use crate::{
         batch_topology::BatchTopology,
         mixer::attention::{ATTENTION_SUFFIX_CAPACITY, AttentionNewError, rope::RoPE},
     },
+    model_state::{StateAllocationError, StateError, StateTransfer},
     safetensors::ParameterTree,
 };
 
@@ -206,6 +210,8 @@ impl<B: Backend> Indexer<B> {
 }
 
 pub struct IndexerCache<B: Backend> {
+    head_dim: u32,
+    compression_ratio: u32,
     unpooled_keys: B::GlobalGpuBuffer,
     block_codes: B::GlobalGpuBuffer,
     block_scales: B::GlobalGpuBuffer,
@@ -217,20 +223,58 @@ impl<B: Backend> IndexerCache<B> {
         config: &SparseAttentionIndexerConfig,
         max_elements: u32,
         context: &B::Context,
-    ) -> Result<Self, B::Error> {
+    ) -> Result<Self, StateAllocationError<B>> {
         let head_dim = config.head_dim as usize;
+        let bf16_bytes = DataType::BF16.size_in_bytes();
+        let overflow = || StateAllocationError::InvalidCapacity("attention indexer cache size overflow");
         let unpooled_rows = (ATTENTION_SUFFIX_CAPACITY + config.compression_ratio - 1) as usize;
-        let block_rows = (max_elements / config.compression_ratio + ATTENTION_SUFFIX_CAPACITY) as usize;
+        let block_rows = (max_elements / config.compression_ratio)
+            .checked_add(ATTENTION_SUFFIX_CAPACITY)
+            .ok_or_else(overflow)? as usize;
+        let unpooled_bytes =
+            unpooled_rows.checked_mul(head_dim).and_then(|n| n.checked_mul(bf16_bytes)).ok_or_else(overflow)?;
+        let code_bytes = block_rows.checked_mul(head_dim).ok_or_else(overflow)?;
+        let scale_bytes = block_rows.checked_mul(bf16_bytes).ok_or_else(overflow)?;
+        let allocate = |bytes| context.create_buffer_gpu(bytes).map_err(StateAllocationError::Backend);
         Ok(Self {
-            unpooled_keys: context.create_buffer_gpu(unpooled_rows * head_dim * DataType::BF16.size_in_bytes())?,
-            block_codes: context.create_buffer_gpu(block_rows * head_dim)?,
-            block_scales: context.create_buffer_gpu(block_rows * DataType::BF16.size_in_bytes())?,
+            head_dim: config.head_dim,
+            compression_ratio: config.compression_ratio,
+            unpooled_keys: allocate(unpooled_bytes)?,
+            block_codes: allocate(code_bytes)?,
+            block_scales: allocate(scale_bytes)?,
             accept: <B::Kernels as Kernels>::IndexerCacheUpdateKernel::new(
                 context,
                 config.head_dim,
                 config.compression_ratio,
-            )?,
+            )
+            .map_err(StateAllocationError::Backend)?,
         })
+    }
+
+    pub(crate) fn transfer(
+        &mut self,
+        transfer: &mut StateTransfer<B>,
+    ) -> Result<(), StateError<B>> {
+        let layout = KVLayout::new(self.head_dim, 1, 1, 0);
+        transfer.kv(
+            &mut self.block_codes,
+            layout,
+            KVPlane::KeyCodes,
+            None,
+            self.compression_ratio,
+            ATTENTION_SUFFIX_CAPACITY,
+        )?;
+        transfer.kv(
+            &mut self.block_scales,
+            layout,
+            KVPlane::Scales,
+            None,
+            self.compression_ratio,
+            ATTENTION_SUFFIX_CAPACITY,
+        )?;
+        let tail_bytes =
+            (transfer.end % self.compression_ratio) as usize * self.head_dim as usize * DataType::BF16.size_in_bytes();
+        transfer.snapshot(&mut self.unpooled_keys, tail_bytes)
     }
 
     pub fn encode_accept(

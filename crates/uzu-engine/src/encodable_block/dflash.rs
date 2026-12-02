@@ -24,6 +24,7 @@ use crate::{
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         transformer_layer::{TransformerLayer, TransformerLayerError},
     },
+    model_state::{StateAllocationError, StateError, StateTransfer},
     safetensors::ParameterTree,
     utils::{maybe_mut::MaybeMut, size_for_shape::size_for_shape},
 };
@@ -35,6 +36,20 @@ pub struct DFlashState<B: Backend> {
 }
 
 impl<B: Backend> DFlashState<B> {
+    pub(crate) fn transfer(
+        &mut self,
+        transfer: &mut StateTransfer<B>,
+    ) -> Result<(), StateError<B>> {
+        if !transfer.restoring() && self.context_length != transfer.end {
+            return Err(StateError::Incomplete);
+        }
+        for state in &mut self.layer_states {
+            state.transfer(transfer)?;
+        }
+        self.context_length = transfer.end;
+        Ok(())
+    }
+
     pub fn context_length(&self) -> u32 {
         self.context_length
     }
@@ -85,6 +100,8 @@ pub enum DFlashNewError<B: Backend> {
 
 #[derive(Debug, Error)]
 pub enum DFlashEncodeError<B: Backend> {
+    #[error(transparent)]
+    StateAllocation(#[from] StateAllocationError<B>),
     #[error("Backend error: {0}")]
     Backend(#[source] B::Error),
     #[error("Linear error: {0}")]
@@ -204,15 +221,19 @@ impl<B: Backend> DFlash<B> {
 
     pub fn empty_state(
         &self,
-        context_capacity: u32,
+        context_capacity: Option<u32>,
         context: &B::Context,
-    ) -> Result<DFlashState<B>, B::Error> {
-        assert!(context_capacity <= self.max_context_length, "DFlash state capacity exceeds configured RoPE capacity");
+    ) -> Result<DFlashState<B>, StateAllocationError<B>> {
+        let context_capacity = context_capacity
+            .ok_or(StateAllocationError::InvalidCapacity("DFlash requires a finite context capacity"))?;
+        if context_capacity > self.max_context_length {
+            return Err(StateAllocationError::InvalidCapacity("context exceeds the DFlash RoPE limit"));
+        }
         let layer_states = self
             .layers
             .iter()
             .map(|layer| layer.mixer.create_empty_state(Some(context_capacity), context))
-            .collect::<Result<Box<[_]>, B::Error>>()?;
+            .collect::<Result<Box<[_]>, _>>()?;
         Ok(DFlashState {
             layer_states,
             context_length: 0,
@@ -283,7 +304,7 @@ impl<B: Backend> DFlash<B> {
         for ((layer, mixer_state), key_value) in
             self.layers.iter().zip(state.layer_states.iter_mut()).zip(layer_key_values)
         {
-            mixer_state.prepare(state.context_length, num_tokens).map_err(DFlashEncodeError::Backend)?;
+            mixer_state.prepare(state.context_length, num_tokens)?;
             let attention = (layer.mixer.as_ref() as &dyn Any)
                 .downcast_ref::<Attention<B>>()
                 .expect("DFlash draft layers must use attention mixers");
@@ -329,7 +350,7 @@ impl<B: Backend> DFlash<B> {
 
         let mut stream = token_embeddings;
         for (layer, mixer_state) in self.layers.iter().zip(state.layer_states.iter_mut()) {
-            mixer_state.prepare(state.context_length, batch_size).map_err(DFlashEncodeError::Backend)?;
+            mixer_state.prepare(state.context_length, batch_size)?;
             stream = layer.encode(
                 stream,
                 None::<&B::ScratchBuffer>,
