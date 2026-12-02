@@ -134,6 +134,14 @@ impl Paths {
         self.bindings_for_language_path(Language::Kotlin).join("src").join("jvmMain").join("natives")
     }
 
+    pub fn kotlin_jni_libs_path(&self) -> PathBuf {
+        self.bindings_for_language_path(Language::Kotlin).join("src").join("androidMain").join("jniLibs")
+    }
+
+    pub fn kotlin_staging_jni_libs_path(&self) -> PathBuf {
+        self.artifacts_path().join("kotlin").join("jniLibs")
+    }
+
     pub fn root_package_swift_path(&self) -> PathBuf {
         self.root_path.join("Package.swift")
     }

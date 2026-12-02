@@ -28,6 +28,8 @@ fn home_path() -> Option<PathBuf> {
         let path = NSHomeDirectory();
         return Some(PathBuf::from(path.to_string()));
     }
+    #[cfg(target_os = "android")]
+    return crate::android::home_path();
     #[cfg(not(target_family = "wasm"))]
     return dirs::home_dir();
 

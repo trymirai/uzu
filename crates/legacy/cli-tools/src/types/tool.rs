@@ -13,6 +13,7 @@ pub struct Tool {
 impl Tool {
     pub fn command(&self) -> Command {
         match self.provider {
+            ToolProvider::Cargo => Command::cargo_install(&self.name, &self.version),
             ToolProvider::Uv => Command::uv_install(&self.name, &self.version),
         }
     }
