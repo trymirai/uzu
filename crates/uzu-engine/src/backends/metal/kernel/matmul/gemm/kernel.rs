@@ -165,6 +165,7 @@ impl GemmKernel {
         match arguments.b {
             MatmulB::FullPrecision {
                 b: weights,
+                ..
             } => self.encode_weights(
                 arguments.a,
                 weights,

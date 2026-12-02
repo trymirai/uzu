@@ -117,7 +117,7 @@ uint4 or_component(uint4 word, uint index, uint bits) {
   return word | uint4(index == 0 ? bits : 0u, index == 1 ? bits : 0u, index == 2 ? bits : 0u, index == 3 ? bits : 0u);
 }
 
-uint4 bf16_word_to_f16(uint4 word) {
+public uint4 bf16_word_to_f16(uint4 word) {
   uint4 out_word;
   [unroll]
   for (uint p = 0u; p < 4u; p++) {

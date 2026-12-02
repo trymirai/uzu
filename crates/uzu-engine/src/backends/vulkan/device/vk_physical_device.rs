@@ -228,6 +228,11 @@ impl VkPhysicalDevice {
             && [16, 32, 64]
                 .into_iter()
                 .all(|n| supports_shape(64, n, 32, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32));
+        let qcom_coopmat_fp = subgroup_64
+            && qcom_conversion
+            && [16, 32, 64]
+                .into_iter()
+                .all(|n| supports_shape(64, n, 16, vk::ComponentTypeKHR::FLOAT16, vk::ComponentTypeKHR::FLOAT32));
         let fp16_tensor_cores = supports(16, vk::ComponentTypeKHR::FLOAT16, vk::ComponentTypeKHR::FLOAT32);
         let capabilities = [
             (VkDeviceCapabilities::SUBGROUP_SIZE_32, limits.subgroup_size_requirable(32)),
@@ -249,6 +254,7 @@ impl VkPhysicalDevice {
             (VkDeviceCapabilities::FP16_TENSOR_CORES, fp16_tensor_cores),
             (VkDeviceCapabilities::SIGNED_DOT_PRODUCT, signed_dot_product),
             (VkDeviceCapabilities::QCOM_COOPMAT_INT8, qcom_coopmat_int8),
+            (VkDeviceCapabilities::QCOM_COOPMAT_FP, qcom_coopmat_fp),
         ]
         .into_iter()
         .filter_map(|(capability, supported)| supported.then_some(capability))
@@ -275,12 +281,15 @@ impl VkPhysicalDevice {
             .queue_priorities(&queue_priorities);
 
         let bf16_type = self.capabilities.contains(VkDeviceCapabilities::BF16_TYPE);
-        let qcom_conversion = self.capabilities.contains(VkDeviceCapabilities::QCOM_COOPMAT_INT8);
+        let qcom_conversion = self
+            .capabilities
+            .intersects(VkDeviceCapabilities::QCOM_COOPMAT_INT8 | VkDeviceCapabilities::QCOM_COOPMAT_FP);
         let matrices = self.capabilities.intersects(
             VkDeviceCapabilities::BF16_TENSOR_CORES
                 | VkDeviceCapabilities::FP16_TENSOR_CORES
                 | VkDeviceCapabilities::INT8_TENSOR_CORES
-                | VkDeviceCapabilities::QCOM_COOPMAT_INT8,
+                | VkDeviceCapabilities::QCOM_COOPMAT_INT8
+                | VkDeviceCapabilities::QCOM_COOPMAT_FP,
         );
         let element_fold = self.capabilities.contains(VkDeviceCapabilities::INT8_ELEMENT_FOLD);
         let mut device_extensions = Vec::new();
@@ -443,6 +452,7 @@ bitflags! {
         const SUBGROUP_SIZE_64 = 1 << 7;
         const SIGNED_DOT_PRODUCT = 1 << 8;
         const QCOM_COOPMAT_INT8 = 1 << 9;
+        const QCOM_COOPMAT_FP = 1 << 10;
         const FP16_TENSOR_CORES = 1 << 11;
     }
 }

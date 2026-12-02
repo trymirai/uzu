@@ -27,6 +27,9 @@ pub enum VkMatmulPlan {
     GemvInt8Qcom {
         input_rows: u32,
     },
+    GemvFp16Qcom {
+        input_rows: u32,
+    },
     GemmInt8 {
         element_fold: bool,
         row_block: u32,
@@ -37,6 +40,11 @@ pub enum VkMatmulPlan {
         k_slices: u32,
     },
     GemmInt8Qcom {
+        row_block: u32,
+        subgroups: u32,
+        splits: u32,
+    },
+    GemmFpQcom {
         row_block: u32,
         subgroups: u32,
         splits: u32,
@@ -82,6 +90,37 @@ impl VkMatmulPlan {
                 && shape
                     .b_group_size
                     .is_none_or(|group| (shape.b_bits != Some(4) || k.is_multiple_of(2)) && group.is_multiple_of(16));
+            let qcom_fp_dense = !shape.is_quant()
+                && capabilities.contains(VkDeviceCapabilities::QCOM_COOPMAT_FP)
+                && [weights, input, output] == [DataType::BF16; 3];
+            if qcom_fp_dense
+                && (b_layout == GemmBLayout::Tiled64
+                    || (!shape.gathered && (m > 4 || (k.is_multiple_of(16) && n >= 64))))
+            {
+                if shape.gathered || m <= 4 {
+                    return Self::GemvFp16Qcom {
+                        input_rows: if shape.gathered {
+                            1
+                        } else {
+                            m.next_power_of_two().min(4)
+                        },
+                    };
+                }
+                let row_block = if m <= 16 {
+                    16
+                } else if m <= 32 {
+                    32
+                } else {
+                    64
+                };
+                let subgroups = qcom_subgroups(n);
+                let tiles = n.div_ceil(64 * subgroups) * m.div_ceil(row_block);
+                return Self::GemmFpQcom {
+                    row_block,
+                    subgroups,
+                    splits: qcom_splits(tiles, k, 64),
+                };
+            }
             return if shape.gathered || m <= 8 || !gemm_rows {
                 Self::Gemv(if shape.is_quant() {
                     VkGemvTile::quantized(shape, b_layout, input == DataType::BF16 && output == input)
@@ -203,7 +242,7 @@ impl VkMatmulPlan {
         data_types: [DataType; 3],
         device: &VkPhysicalDevice,
     ) -> Result<(), &'static str> {
-        let [weights, input, _] = data_types;
+        let [weights, input, output] = data_types;
         let MatmulShape {
             m,
             n,
@@ -250,8 +289,23 @@ impl VkMatmulPlan {
             "A8 takes U2 ScaleBias groups of 128, U4, or U8 symmetric, groups of 32 to 128 over whole 128-value K blocks, with A quantized to match",
         )?;
         require(
-            b_layout == GemmBLayout::RowMajor || (!gemm && shape.is_quant() && k % 128 == 0),
-            "tiled B is whole tiles of codes, which only Gemv and the A8 kernels read",
+            match b_layout {
+                GemmBLayout::RowMajor => true,
+                GemmBLayout::Tiled => {
+                    !gemm
+                        && !matches!(self, Self::GemvFp16Qcom { .. } | Self::GemmFpQcom { .. })
+                        && shape.is_quant()
+                        && k.is_multiple_of(128)
+                },
+                GemmBLayout::Tiled64 => {
+                    (!gemm && shape.is_quant() && k.is_multiple_of(128))
+                        || (matches!(self, Self::GemvFp16Qcom { .. } | Self::GemmFpQcom { .. })
+                            && !shape.is_quant()
+                            && [weights, input, output] == [DataType::BF16; 3]
+                            && k.is_multiple_of(16))
+                },
+            },
+            "tiled B is whole tiles of quantized codes or dense FP16 weights for the kernels that read it",
         )?;
         let shared = match *self {
             Self::GemmInt8 {
@@ -472,6 +526,16 @@ fn scalar_tiling(
     match group {
         Some(group) if !group.is_multiple_of(tiling.block_k()) => GemmTiling::Tile64x64x16_Simdgroups2x2,
         _ => tiling,
+    }
+}
+
+fn qcom_subgroups(n: u32) -> u32 {
+    if n >= 256 {
+        4
+    } else if n >= 128 {
+        2
+    } else {
+        1
     }
 }
 

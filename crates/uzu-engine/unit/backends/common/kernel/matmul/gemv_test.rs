@@ -121,9 +121,7 @@ fn get_output<T: DataTypeRepr + Float, B: Backend>(input: &Input<T>) -> Vec<T> {
     run_gemv::<B, T>(
         &context,
         &a,
-        MatmulB::FullPrecision {
-            b: &weights,
-        },
+        MatmulB::full_precision(&weights),
         ids.as_ref().map(|indices| MatmulGather {
             indices,
             first_row: input.gather_first_row,
