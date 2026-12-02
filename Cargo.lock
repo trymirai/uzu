@@ -10210,6 +10210,7 @@ dependencies = [
  "derive_more",
  "dirs",
  "futures",
+ "futures-lite",
  "half",
  "is_close",
  "itertools 0.15.0",

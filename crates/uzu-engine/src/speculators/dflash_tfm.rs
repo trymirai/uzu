@@ -30,6 +30,7 @@ use crate::{
         sampling::{PRng, Sampling, SamplingMethod},
         weaver::{EncodedWeaverTree, Weaver, WeaverCandidates, WeaverEncodeError, WeaverNewError, WeaverTreeShape},
     },
+    model_state::StateAllocationError,
     safetensors::{ParameterLoader, ParameterLoaderError},
     utils::file,
 };
@@ -151,6 +152,10 @@ pub struct ResolvedDFlashTfmSpeculator {
 }
 
 impl ResolvedDFlashTfmSpeculator {
+    pub(crate) fn draft_config(&self) -> &crate::config::dflash::DFlashDraftConfig {
+        &self.config.draft_config
+    }
+
     pub fn hidden_feature_indices(&self) -> &[u32] {
         &self.config.draft_config.target_layer_ids
     }
@@ -289,8 +294,8 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
 
     pub fn empty_state(
         &self,
-        context_capacity: u32,
-    ) -> Result<DFlashState<B>, B::Error> {
+        context_capacity: Option<u32>,
+    ) -> Result<DFlashState<B>, StateAllocationError<B>> {
         self.dflash.empty_state(context_capacity, &self.context)
     }
 

@@ -31,6 +31,7 @@ use crate::{
             ngram_injection::{NGramInjection, NGramInjectionState},
         },
     },
+    model_state::{StateError, StateTransfer},
     safetensors::{ParameterLoaderError, ParameterTree},
     utils::maybe_mut::MaybeMut,
 };
@@ -94,17 +95,29 @@ struct Sublayer<B: Backend> {
 }
 
 pub struct StreamOpStates<B: Backend> {
-    prologue: Box<[Option<StreamOpState<B>>]>,
-    epilogue: Box<[Option<StreamOpState<B>>]>,
+    prologue: Box<[StreamOpState<B>]>,
+    epilogue: Box<[StreamOpState<B>]>,
 }
 
 impl<B: Backend> StreamOpStates<B> {
+    pub(crate) fn transfer(
+        &mut self,
+        transfer: &mut StateTransfer<B>,
+    ) -> Result<(), StateError<B>> {
+        for state in self.prologue.iter_mut().chain(self.epilogue.iter_mut()) {
+            match state {
+                StreamOpState::NGramInjection(state) => state.transfer(transfer)?,
+            }
+        }
+        Ok(())
+    }
+
     pub fn encode_accept(
         &mut self,
         accepted_indices: &[u32],
         command_buffer: &mut Encoder<B>,
     ) -> Result<(), B::Error> {
-        for state in self.prologue.iter_mut().chain(self.epilogue.iter_mut()).flatten() {
+        for state in self.prologue.iter_mut().chain(self.epilogue.iter_mut()) {
             state.encode_accept(accepted_indices, command_buffer)?;
         }
         Ok(())
@@ -486,8 +499,16 @@ impl<B: Backend> TransformerLayer<B> {
         context: &B::Context,
     ) -> Result<StreamOpStates<B>, B::Error> {
         Ok(StreamOpStates {
-            prologue: self.prologue.iter().map(|op| op.create_empty_state(context)).collect::<Result<_, _>>()?,
-            epilogue: self.epilogue.iter().map(|op| op.create_empty_state(context)).collect::<Result<_, _>>()?,
+            prologue: self
+                .prologue
+                .iter()
+                .filter_map(|op| op.create_empty_state(context).transpose())
+                .collect::<Result<_, _>>()?,
+            epilogue: self
+                .epilogue
+                .iter()
+                .filter_map(|op| op.create_empty_state(context).transpose())
+                .collect::<Result<_, _>>()?,
         })
     }
 
@@ -499,11 +520,11 @@ impl<B: Backend> TransformerLayer<B> {
         &'a self,
         states: &'s mut StreamOpStates<B>,
     ) -> impl Iterator<Item = (&'a NGramInjection<B>, &'s mut NGramInjectionState<B>)> {
-        self.prologue
-            .iter()
-            .zip(states.prologue.iter_mut())
-            .chain(self.epilogue.iter().zip(states.epilogue.iter_mut()))
-            .filter_map(|(op, state)| Some((op.as_ngram_injection()?, state.as_mut()?.as_ngram_injection_mut()?)))
+        self.prologue.iter().chain(self.epilogue.iter()).filter_map(StreamOp::as_ngram_injection).zip(
+            states.prologue.iter_mut().chain(states.epilogue.iter_mut()).map(|state| match state {
+                StreamOpState::NGramInjection(state) => state,
+            }),
+        )
     }
 
     pub fn speculation_supported(&self) -> bool {
@@ -526,8 +547,9 @@ impl<B: Backend> TransformerLayer<B> {
             None => (None, None),
         };
 
-        for (index, op) in self.prologue.iter().enumerate() {
-            let op_state = stream_op_states.as_deref_mut().and_then(|states| states.prologue[index].as_mut());
+        let mut prologue_states = stream_op_states.as_deref_mut().into_iter().flat_map(|states| &mut states.prologue);
+        for op in &self.prologue {
+            let op_state = op.as_ngram_injection().and_then(|_| prologue_states.next());
             stream = op.encode(stream, batch_dim, per_layer_inputs, op_state, command_buffer)?;
         }
 
@@ -544,8 +566,9 @@ impl<B: Backend> TransformerLayer<B> {
             Ok(self.mlp.encode(hidden, row_count, command_buffer)?)
         })?;
 
-        for (index, op) in self.epilogue.iter().enumerate() {
-            let op_state = stream_op_states.as_deref_mut().and_then(|states| states.epilogue[index].as_mut());
+        let mut epilogue_states = stream_op_states.into_iter().flat_map(|states| &mut states.epilogue);
+        for op in &self.epilogue {
+            let op_state = op.as_ngram_injection().and_then(|_| epilogue_states.next());
             stream = op.encode(stream, batch_dim, per_layer_inputs, op_state, command_buffer)?;
         }
 

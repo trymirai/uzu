@@ -16,6 +16,7 @@ use crate::{
         residual::{ResidualEncodeError, ResidualHead, ResidualNewError, ResidualStream},
         transformer_layer::{StreamOpStates, TransformerLayer, TransformerLayerError},
     },
+    model_state::{StateAllocationError, StateError, StateTransfer},
     safetensors::ParameterTree,
     utils::maybe_mut::MaybeMut,
 };
@@ -274,6 +275,7 @@ impl LayerSchedule {
 }
 
 pub struct TransformerState<B: Backend> {
+    schedule: Arc<LayerSchedule>,
     /// referenced by [`StateId`]s.
     states: Box<[Box<dyn MixerState<B>>]>,
     /// referenced by [`LayerId`]s.
@@ -301,6 +303,29 @@ impl<B: Backend> TransformerPass<B> {
 }
 
 impl<B: Backend> TransformerState<B> {
+    pub(crate) fn transfer(
+        &mut self,
+        transfer: &mut StateTransfer<B>,
+    ) -> Result<(), StateError<B>> {
+        if !transfer.restoring() && self.context_length != transfer.end {
+            return Err(StateError::Incomplete);
+        }
+        // Keep the original per-layer wire order. A loop owns a mixer per step,
+        // but the stream operations belong to the layer and occur only once.
+        let mut next_layer = 0;
+        for step in &self.schedule.cache_steps {
+            if let StepState::Owned(id) = step.state {
+                self.states[id.0 as usize].transfer(transfer)?;
+            }
+            if step.layer.0 as usize == next_layer {
+                self.stream_ops[next_layer].transfer(transfer)?;
+                next_layer += 1;
+            }
+        }
+        self.context_length = transfer.end;
+        Ok(())
+    }
+
     pub fn context_length(&self) -> u32 {
         self.context_length
     }
@@ -309,7 +334,7 @@ impl<B: Backend> TransformerState<B> {
         &mut self,
         context_length: u32,
         suffix_length: u32,
-    ) -> Result<(), B::Error> {
+    ) -> Result<(), StateAllocationError<B>> {
         for state in &mut self.states {
             state.prepare(context_length, suffix_length)?;
         }
@@ -377,9 +402,10 @@ pub enum TransformerEncodeError<B: Backend> {
 }
 
 pub struct Transformer<B: Backend> {
+    max_context_length: Option<u32>,
     /// referenced by [`LayerId`]s.
     layers: Box<[TransformerLayer<B>]>,
-    schedule: LayerSchedule,
+    schedule: Arc<LayerSchedule>,
     output_norm: Option<Normalization<B>>,
     model_dim: u32,
     residual_head: ResidualHead<B>,
@@ -463,8 +489,9 @@ impl<B: Backend> Transformer<B> {
         }
 
         Ok(Self {
+            max_context_length: layers.iter().filter_map(|layer| layer.mixer.max_context_length()).min(),
             layers: layers.into_boxed_slice(),
-            schedule,
+            schedule: Arc::new(schedule),
             output_norm,
             model_dim: transformer_config.model_dim,
             residual_head,
@@ -487,10 +514,7 @@ impl<B: Backend> Transformer<B> {
     }
 
     pub fn max_context_length(&self) -> Option<u32> {
-        self.layers
-            .iter()
-            .map(|layer| layer.mixer.max_context_length())
-            .fold(None, |a, b| a.and_then(|a| Some(a.min(b?))).or(a).or(b))
+        self.max_context_length
     }
 
     pub fn prefill_cache_skips_trailing_layers(&self) -> bool {
@@ -501,7 +525,13 @@ impl<B: Backend> Transformer<B> {
         &self,
         max_context_length: Option<u32>,
         context: &B::Context,
-    ) -> Result<TransformerState<B>, B::Error> {
+    ) -> Result<TransformerState<B>, StateAllocationError<B>> {
+        if let (Some(capacity), Some(limit)) = (max_context_length, self.max_context_length)
+            && capacity > limit
+        {
+            return Err(StateAllocationError::InvalidCapacity("context exceeds the decoder RoPE limit"));
+        }
+        let max_context_length = max_context_length.or(self.max_context_length);
         let mut states = Vec::with_capacity(self.schedule.owned_cache_count as usize);
         for step in &self.schedule.cache_steps {
             let StepState::Owned(id) = step.state else {
@@ -512,10 +542,15 @@ impl<B: Backend> Transformer<B> {
             states.push(self.layer(step.layer).mixer.create_empty_state(max_context_length, context)?);
         }
 
-        let stream_ops =
-            self.layers.iter().map(|layer| layer.create_stream_op_states(context)).collect::<Result<_, _>>()?;
+        let stream_ops = self
+            .layers
+            .iter()
+            .map(|layer| layer.create_stream_op_states(context))
+            .collect::<Result<_, _>>()
+            .map_err(StateAllocationError::Backend)?;
 
         Ok(TransformerState {
+            schedule: self.schedule.clone(),
             states: states.into_boxed_slice(),
             stream_ops,
             context_length: 0,

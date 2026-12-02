@@ -80,6 +80,7 @@ pub fn stream_error_to_backend_error<B: Backend>(error: LanguageModelStreamError
         },
         LanguageModelStreamError::NoSeedToken => BackendError::NoSeedToken {},
         LanguageModelStreamError::ContextOverflow => BackendError::ContextOverflow {},
+        LanguageModelStreamError::IncompatibleState => BackendError::other(error),
         LanguageModelStreamError::Vision(error) => BackendError::other(error),
     }
 }

@@ -4,6 +4,7 @@
 mod config;
 mod data_type;
 mod encodable_block;
+mod model_state;
 mod safetensors;
 mod speculators;
 mod trie;
