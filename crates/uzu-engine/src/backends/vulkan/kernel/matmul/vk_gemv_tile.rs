@@ -38,12 +38,18 @@ impl VkGemvTile {
     }
 
     pub fn dense(
+        m: u32,
         n: u32,
         k: u32,
+        bf16_io: bool,
+        gathered: bool,
     ) -> Self {
         let mut selected = Self::new(DEFAULT_NUM_SIMDGROUPS, DEFAULT_RESULTS_PER_SIMDGROUP, 1);
+        if bf16_io && !gathered && (2..=4).contains(&m) {
+            selected.input_row_tile = m.next_power_of_two();
+        }
         selected.input_aligned = k.is_multiple_of(FP_K_BLOCK);
-        selected.full_tile = n.is_multiple_of(selected.output_row_tile());
+        selected.full_tile = n.is_multiple_of(selected.output_row_tile()) && m.is_multiple_of(selected.input_row_tile);
         selected
     }
 
