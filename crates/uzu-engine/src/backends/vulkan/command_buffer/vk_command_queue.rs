@@ -64,7 +64,7 @@ impl VkCommandQueue {
                 self.device.reset_query_pool(timestamps, 0, 2);
                 self.device.cmd_write_timestamp2(
                     command_pool.command_buffer,
-                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
                     timestamps,
                     0,
                 );
@@ -110,7 +110,7 @@ impl VkCommandQueue {
             unsafe {
                 self.device.cmd_write_timestamp2(
                     command_pool.command_buffer,
-                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
                     timestamps,
                     1,
                 );
@@ -243,7 +243,14 @@ impl VkCommandPool {
             return Ok(None);
         };
         let mut ticks = [0u64; 2];
-        unsafe { device.get_query_pool_results(timestamps, 0, &mut ticks, vk::QueryResultFlags::TYPE_64) }?;
+        unsafe {
+            device.get_query_pool_results(
+                timestamps,
+                0,
+                &mut ticks,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            )
+        }?;
         Ok(Some(VkSegmentTiming {
             duration: device.physical_device.limits.timestamp_duration(ticks[0], ticks[1]),
             end_tick: ticks[1],

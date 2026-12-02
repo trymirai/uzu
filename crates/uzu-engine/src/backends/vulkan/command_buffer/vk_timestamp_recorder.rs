@@ -108,7 +108,7 @@ impl VkTimestampRecorder {
         unsafe {
             self.device.cmd_write_timestamp2(
                 command_buffer,
-                vk::PipelineStageFlags2::ALL_COMMANDS,
+                vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
                 pool.pool,
                 query % QUERIES_PER_POOL,
             );
@@ -131,8 +131,15 @@ impl VkTimestampRecorder {
         };
         let mut ticks = vec![0u64; self.query_count as usize];
         for (pool, chunk) in self.pools.iter().zip(ticks.chunks_mut(QUERIES_PER_POOL as usize)) {
-            unsafe { self.device.get_query_pool_results(pool.pool, 0, chunk, vk::QueryResultFlags::TYPE_64) }
-                .map_err(VkCommandBufferError::Vulkan)?;
+            unsafe {
+                self.device.get_query_pool_results(
+                    pool.pool,
+                    0,
+                    chunk,
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                )
+            }
+            .map_err(VkCommandBufferError::Vulkan)?;
         }
         let limits = &self.device.physical_device.limits;
         let mask = u64::MAX >> (64 - limits.timestamp_valid_bits);
