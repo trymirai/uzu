@@ -177,16 +177,6 @@ PUBLIC KERNEL(TreeVerify)(
   const TrieNode node = lane_valid ? trie[lane] : TrieNode{.trie_start = 1, .trie_end = 0, .parent = -1};
   const ConvAncestors ancestors(node.parent);
 
-  // Overlap the first state reads with projection prep.
-  const device float* h0_rows = h0 + (value_base + dv_base) * HEAD_K_DIM;
-  StateFragment prefetched_h0[PREFETCH_STEPS];
-  if (is_value_simdgroup) {
-    METAL_PRAGMA_UNROLL
-    for (ushort step = 0; step < PREFETCH_STEPS; ++step) {
-      prefetched_h0[step].load_from(lane, fragment_source(h0_rows + step * Ops::FRAGMENT_ROWS, int(HEAD_K_DIM)));
-    }
-  }
-
   ValueFragment v_frag;
   if (is_value_simdgroup) {
     v_frag.map_coords(lane, [&](short value_col, short token, float) UZU_ALWAYS_INLINE {
@@ -215,6 +205,15 @@ PUBLIC KERNEL(TreeVerify)(
     const uint offset = token * QK_STRIDE + key_col;
     *reinterpret_cast<threadgroup KeyChannels*>(q_tile + offset) = q;
     *reinterpret_cast<threadgroup KeyChannels*>(k_tile + offset) = k;
+  }
+
+  const device float* h0_rows = h0 + (value_base + dv_base) * HEAD_K_DIM;
+  StateFragment prefetched_h0[PREFETCH_STEPS];
+  if (is_value_simdgroup) {
+    METAL_PRAGMA_UNROLL
+    for (ushort step = 0; step < PREFETCH_STEPS; ++step) {
+      prefetched_h0[step].load_from(lane, fragment_source(h0_rows + step * Ops::FRAGMENT_ROWS, int(HEAD_K_DIM)));
+    }
   }
 
   {
