@@ -12,7 +12,7 @@ pub mod indexer;
 pub mod kv_layout;
 pub mod matmul;
 pub mod radix_top_k_small;
-#[cfg(any(backend = "metal", backend = "vulkan"))]
+#[cfg(backend = "metal")]
 pub mod tree_verify_blocks;
 mod trellis;
 
@@ -37,7 +37,7 @@ pub trait Kernels: Sized {
     type RadixTopKSmall: radix_top_k_small::RadixTopKSmall<Backend = Self::Backend>;
 }
 
-#[cfg(any(backend = "webgpu", backend = "cpu"))]
+#[cfg(any(backend = "webgpu", backend = "cpu", backend = "vulkan"))]
 pub struct Unsupported<B: Backend> {
     never: Infallible,
     _marker: PhantomData<fn() -> B>,

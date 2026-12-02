@@ -99,7 +99,6 @@ fn run_prefill<B: Backend>(
             DataType::F32,
             HEAD_K_DIM as u32,
             false,
-            false,
         )
         .expect("prep")
         .encode(
@@ -108,7 +107,6 @@ fn run_prefill<B: Backend>(
             &dt_bias,
             &mut q,
             &mut k,
-            None::<&mut B::GlobalGpuBuffer>,
             &mut beta,
             &mut decay,
             NUM_V_HEADS as u32,

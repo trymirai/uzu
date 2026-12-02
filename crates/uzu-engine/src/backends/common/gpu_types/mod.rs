@@ -10,6 +10,7 @@ pub mod confidence_head;
 pub mod d4s4;
 pub mod embedding;
 pub mod gated_act_mul;
+pub mod gdn_conv;
 pub mod gemm;
 pub mod hadamard_order;
 pub mod kv_cache_update;

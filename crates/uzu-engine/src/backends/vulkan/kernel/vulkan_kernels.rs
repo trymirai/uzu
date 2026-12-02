@@ -1,11 +1,8 @@
 use crate::backends::{
-    common::{
-        Kernels,
-        kernel::{Unsupported, tree_verify_blocks::TreeVerifyBlocks},
-    },
+    common::{Kernels, kernel::Unsupported},
     vulkan::{
         VkAttentionKernel, VkDeltaNetChunkedPrefill, VkDeltaNetUpdateKernel, VkLinearizeChain, VkLinearizeTree,
-        VkMatmulKernel, VkRadixTopKSmall, VkTreeVerify, Vulkan,
+        VkMatmulKernel, VkRadixTopKSmall, Vulkan,
     },
 };
 
@@ -20,11 +17,10 @@ impl Kernels for VulkanKernels {
     type AttentionKernel = VkAttentionKernel;
     type IndexerKernel = Unsupported<Vulkan>;
     type DeltaNetChunkedPrefill = VkDeltaNetChunkedPrefill;
-    type DeltaNetTreeVerify = TreeVerifyBlocks<Vulkan>;
+    type DeltaNetTreeVerify = Unsupported<Vulkan>;
     type DeltaNetUpdateKernel = VkDeltaNetUpdateKernel;
     type LinearizeChainKernel = VkLinearizeChain;
     type LinearizeTreeKernel = VkLinearizeTree;
     type MatmulKernel = VkMatmulKernel;
     type RadixTopKSmall = VkRadixTopKSmall;
-    type TreeVerifyKernel = VkTreeVerify;
 }

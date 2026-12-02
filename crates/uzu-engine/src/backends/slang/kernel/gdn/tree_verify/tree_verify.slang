@@ -3,35 +3,34 @@ import definitions;
 import generated.activation_type;
 import generated.trie;
 
-[[Variants("T", "float, BFloat16")]]
-[[Variants("NB", "1, 2")]]
-[[Public]] [[Kernel]] func TreeVerify<T, let NB: uint32_t>(
-  StructuredBuffer<T> q,
-  StructuredBuffer<T> k,
-  StructuredBuffer<T> v,
-  StructuredBuffer<TrieNode> trie,
-  StructuredBuffer<float> log_decay,
-  StructuredBuffer<float> beta,
-  StructuredBuffer<float> h0,
+[[Variants("T", "BFloat16")]]
+[[Variants("TOKENS", "8, 16, 32")]]
+[[Public]] [[Kernel]] func TreeVerify<T, let TOKENS: uint32_t>(
   StructuredBuffer<T> in_proj,
+  StructuredBuffer<float> conv_weight,
+  [[Optional("has_bias")]] StructuredBuffer<float> bias,
+  StructuredBuffer<float> base_state,
+  StructuredBuffer<float> a_log,
+  StructuredBuffer<float> dt_bias,
+  StructuredBuffer<TrieNode> trie,
+  StructuredBuffer<float> h0,
   StructuredBuffer<float> norm_weight,
   RWStructuredBuffer<T> o,
-  float scale,
+  RWStructuredBuffer<T> k_out,
+  RWStructuredBuffer<T> v_out,
+  RWStructuredBuffer<float> beta_out,
+  RWStructuredBuffer<float> log_decay_out,
   float norm_epsilon,
   float activation_alpha,
-  uint32_t batch_size,
   uint32_t tree_size,
   uint32_t num_k_heads,
   uint32_t num_v_heads,
-  uint32_t head_k_dim,
   uint32_t head_v_dim,
-  uint32_t conv_dim,
-  uint32_t total_proj_dim,
+  [[Specialize]] bool has_bias,
   [[Specialize]] ActivationType act_type,
   ThreadContext thread_context,
-  [[Groups("batch_size")]] uint32_t batch_idx,
   [[Groups("num_v_heads")]] uint32_t hv_idx,
-  [[Threads("(8 + NB) * 32")]] uint32_t thread_idx,
+  [[Threads("(8 + (TOKENS + 15) / 16) * 32")]] uint32_t thread_idx,
 ) {
   // TODO
 }
