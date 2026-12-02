@@ -44,8 +44,8 @@ fn bench_delta_net_tree_verify(c: &mut Criterion) {
     const TOTAL_PROJ_DIM: usize = CONV_DIM + V_HEADS * HEAD_DIM + 2 * V_HEADS;
     let conv_weight = create_buffer_with_data::<Metal, f32>(&context, &vec![0.1; CONV_DIM * 4]);
     let conv_state = create_buffer_with_data::<Metal, f32>(&context, &vec![0.0; CONV_DIM * 3]);
-    let a_log = create_buffer_with_data::<Metal, f32>(&context, &vec![0.0; V_HEADS]);
-    let dt_bias = create_buffer_with_data::<Metal, f32>(&context, &vec![0.0; V_HEADS]);
+    let a_log = create_buffer_with_data::<Metal, f32>(&context, &[0.0; V_HEADS]);
+    let dt_bias = create_buffer_with_data::<Metal, f32>(&context, &[0.0; V_HEADS]);
     let mut group = c.benchmark_group("Metal/Kernel/GDNTreeVerify");
     group.sample_size(20).warm_up_time(Duration::from_millis(300)).measurement_time(Duration::from_secs(1));
 
