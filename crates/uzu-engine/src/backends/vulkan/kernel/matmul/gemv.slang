@@ -67,7 +67,7 @@ void gemv_body<X : IMatmulOperand, B : IStorageFloat, D : IStorageFloat, W : IMa
 [[Kernel]]
 [[Precondition("new", "b_prologue == GemmBPrologueKind::FullPrecision || (group_size > 0 && (quantization_mode == QuantizationMode::U4 || quantization_mode == QuantizationMode::U8 || (quantization_mode == QuantizationMode::U2 && b_prologue == GemmBPrologueKind::ScaleBiasDequant)))")]]
 [[Precondition("new", "ROWS_PER_LANE != 1 || (b_prologue != GemmBPrologueKind::FullPrecision && NUM_SIMDGROUPS == 8)")]]
-[[Precondition("new", "b_prologue != GemmBPrologueKind::FullPrecision || (INPUT_ROW_TILE == 1 && ROWS_PER_LANE == 4 && NUM_SIMDGROUPS == 8 && GROUP_LANES == 1)")]]
+[[Precondition("new", "b_prologue != GemmBPrologueKind::FullPrecision || ([1, 2, 4].contains(&INPUT_ROW_TILE) && ROWS_PER_LANE == 4 && NUM_SIMDGROUPS == 8 && GROUP_LANES == 1)")]]
 [[Precondition("new", "ROWS_PER_LANE == 1 || b_prologue == GemmBPrologueKind::FullPrecision || [16, 32, 64, 128].contains(&group_size)")]]
 [[Precondition("new", "ROWS_PER_LANE == 1 || b_prologue == GemmBPrologueKind::FullPrecision || [1, 2, 4, 8, 16].contains(&GROUP_LANES)")]]
 [[Precondition("new", "ROWS_PER_LANE == 1 || b_prologue == GemmBPrologueKind::FullPrecision || (group_size.is_multiple_of(GROUP_LANES) && (group_size / GROUP_LANES).is_multiple_of(if quantization_mode == QuantizationMode::U2 { 32 } else if quantization_mode == QuantizationMode::U4 { 16 } else { 8 }))")]]

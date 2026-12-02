@@ -109,3 +109,42 @@ unsafe impl vk::TaggedStructure for VkCooperativeMatrix2Features {
 
 unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for VkCooperativeMatrix2Features {}
 unsafe impl vk::ExtendsDeviceCreateInfo for VkCooperativeMatrix2Features {}
+
+// VK_QCOM_cooperative_matrix_conversion (extension 173): lets wave64 shaders construct and extract cooperative
+// matrices directly from invocation registers without staging through shared memory.
+#[repr(C)]
+pub struct VkCooperativeMatrixConversionFeaturesQcom {
+    s_type: vk::StructureType,
+    p_next: *mut c_void,
+    pub cooperative_matrix_conversion: vk::Bool32,
+}
+
+const _: () = {
+    assert!(offset_of!(VkCooperativeMatrixConversionFeaturesQcom, s_type) == offset_of!(vk::BaseOutStructure, s_type));
+    assert!(offset_of!(VkCooperativeMatrixConversionFeaturesQcom, p_next) == offset_of!(vk::BaseOutStructure, p_next));
+    assert!(
+        offset_of!(VkCooperativeMatrixConversionFeaturesQcom, cooperative_matrix_conversion)
+            == size_of::<vk::BaseOutStructure>()
+    );
+};
+
+impl VkCooperativeMatrixConversionFeaturesQcom {
+    pub const EXTENSION_NAME: &CStr = c"VK_QCOM_cooperative_matrix_conversion";
+}
+
+impl Default for VkCooperativeMatrixConversionFeaturesQcom {
+    fn default() -> Self {
+        Self {
+            s_type: <Self as vk::TaggedStructure>::STRUCTURE_TYPE,
+            p_next: ptr::null_mut(),
+            cooperative_matrix_conversion: vk::FALSE,
+        }
+    }
+}
+
+unsafe impl vk::TaggedStructure for VkCooperativeMatrixConversionFeaturesQcom {
+    const STRUCTURE_TYPE: vk::StructureType = vk::StructureType::from_raw(1_000_172_000);
+}
+
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for VkCooperativeMatrixConversionFeaturesQcom {}
+unsafe impl vk::ExtendsDeviceCreateInfo for VkCooperativeMatrixConversionFeaturesQcom {}

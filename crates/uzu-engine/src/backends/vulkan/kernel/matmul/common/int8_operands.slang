@@ -42,8 +42,9 @@ public uint2 centered_u4(uint word, uint zero_point, bool signed_codes) {
 
 // Four 2-bit codes of byte `index` become four int8 values; ScaleBias codes have zero point 0, so no centering.
 public uint expand_u2(uint word, uint index) {
-  let byte = (word >> (8 * index)) & 0xffu;
-  return (byte & 0x3u) | ((byte & 0xcu) << 6) | ((byte & 0x30u) << 12) | ((byte & 0xc0u) << 18);
+  let byte = (word >> (8u * index)) & 0xffu;
+  let t = (byte | (byte << 12u)) & 0x000f000fu;
+  return (t | (t << 6u)) & 0x03030303u;
 }
 
 public uint centered_u8(uint word, uint zero_point, bool signed_codes) {
@@ -166,4 +167,62 @@ public float int8_fold(float sum, float activation_scale, WeightGroup weights, i
     value = fma(weights.bias, activation_scale * float(group_sum), value);
   }
   return value;
+}
+
+public void load_w_raw<B : IStorageFloat>(
+  QuantizedWeights<B> q,
+  uint row,
+  uint k_col,
+  out uint4 raw0,
+  out uint4 raw1,
+  out uint2 raw2,
+) {
+  let src = q.code_byte(row, k_col);
+  raw0 = uint4(0u);
+  raw1 = uint4(0u);
+  raw2 = uint2(0u);
+  if (q.bits == 2u) {
+    raw2 = load_aligned<uint2, 8>(q.codes, src);
+  } else if (q.bits == 4u) {
+    raw0 = load_aligned<uint4, 16>(q.codes, src);
+  } else {
+    raw0 = load_aligned<uint4, 16>(q.codes, src);
+    raw1 = load_aligned<uint4, 16>(q.codes, src + 16u);
+  }
+}
+
+public void unpack_w_raw(
+  uint4 raw0,
+  uint4 raw1,
+  uint2 raw2,
+  uint bits,
+  bool signed_codes,
+  uint zero_point,
+  out Array<uint, 8> w_u32,
+) {
+  if (bits == 2u) {
+    [unroll]
+    for (uint half_i = 0u; half_i < 2u; half_i++) {
+      [unroll]
+      for (uint comp = 0u; comp < 4u; comp++) {
+        w_u32[half_i * 4u + comp] = expand_u2(raw2[half_i], comp);
+      }
+    }
+  } else if (bits == 4u) {
+    [unroll]
+    for (uint half_i = 0u; half_i < 2u; half_i++) {
+      let low = centered_u4(raw0[2u * half_i], zero_point, signed_codes);
+      let high = centered_u4(raw0[2u * half_i + 1u], zero_point, signed_codes);
+      w_u32[half_i * 4u] = low.x;
+      w_u32[half_i * 4u + 1u] = low.y;
+      w_u32[half_i * 4u + 2u] = high.x;
+      w_u32[half_i * 4u + 3u] = high.y;
+    }
+  } else {
+    [unroll]
+    for (uint comp = 0u; comp < 4u; comp++) {
+      w_u32[comp] = centered_u8(raw0[comp], 128u, signed_codes);
+      w_u32[4u + comp] = centered_u8(raw1[comp], 128u, signed_codes);
+    }
+  }
 }

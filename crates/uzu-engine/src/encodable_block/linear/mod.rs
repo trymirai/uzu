@@ -241,23 +241,9 @@ impl<B: Backend> dyn Linear<B> {
         match spec {
             spec @ (AnyWeightMatrixSpec::FullPrecisionSpec(_)
             | AnyWeightMatrixSpec::MLXSpec(_)
-            | AnyWeightMatrixSpec::IntSpec(_)) => {
-                let matrix = LinearMatmul::load(
-                    input_dimension,
-                    output_dimension,
-                    weights_data_type,
-                    input_data_type,
-                    output_data_type,
-                    spec,
-                    None,
-                    &weights_tree,
-                    has_biases.then_some(parameter_tree),
-                    context,
-                )
-                .await?;
-                Ok((Box::new(matrix), None))
-            },
-            spec @ (AnyWeightMatrixSpec::OutputStackSpec(_) | AnyWeightMatrixSpec::HybridSpec(_)) => {
+            | AnyWeightMatrixSpec::IntSpec(_)
+            | AnyWeightMatrixSpec::OutputStackSpec(_)
+            | AnyWeightMatrixSpec::HybridSpec(_)) => {
                 let (linear, preparation) = OutputStack::load(
                     input_dimension,
                     output_dimension,
