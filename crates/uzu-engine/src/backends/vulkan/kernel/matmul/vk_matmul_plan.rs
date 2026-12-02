@@ -63,7 +63,8 @@ impl VkMatmulPlan {
         }
         if shape.a == ActivationFormat::Bf16 {
             // 2-bit codes have no bf16 GEMM: with bf16 activations every batch runs on the GEMV.
-            let gemm_rows = shape.b_bits != Some(2)
+            let gemm_rows = b_layout == GemmBLayout::RowMajor
+                && shape.b_bits != Some(2)
                 && shape
                     .b_group_size
                     .is_none_or(|group| (shape.b_bits != Some(4) || k.is_multiple_of(2)) && group.is_multiple_of(16));
@@ -71,10 +72,11 @@ impl VkMatmulPlan {
                 Self::Gemv(if shape.is_quant() {
                     VkGemvTile::quantized(shape, b_layout, input == DataType::BF16 && output == input)
                 } else {
-                    VkGemvTile::dense(n, k)
+                    VkGemvTile::dense(m, n, k, input == DataType::BF16 && output == input, shape.gathered)
                 })
-            } else if capabilities
-                .contains(VkDeviceCapabilities::BF16_TENSOR_CORES | VkDeviceCapabilities::SUBGROUP_SIZE_32)
+            } else if capabilities.contains(VkDeviceCapabilities::SUBGROUP_SIZE_32)
+                && capabilities
+                    .intersects(VkDeviceCapabilities::BF16_TENSOR_CORES | VkDeviceCapabilities::FP16_TENSOR_CORES)
                 && [input, weights] == [DataType::BF16; 2]
                 && let Some(tiling) = [tensor_tiling(m), tensor_tiling(m.min(64))]
                     .into_iter()
@@ -302,6 +304,7 @@ impl VkMatmulPlan {
     ) -> bool {
         m >= 1
             && (capabilities.contains(VkDeviceCapabilities::UNSIGNED_DOT_PRODUCT)
+                || (capabilities.contains(VkDeviceCapabilities::SIGNED_DOT_PRODUCT) && m <= 8)
                 || (m >= 2 && (m <= 8 || int8_gemm(capabilities))))
     }
 

@@ -42,7 +42,10 @@ const DEVICE_CAPABILITIES: [Capability; 15] = [
     Capability::DotProduct,
 ];
 const GATED_CAPABILITIES: [(Capability, &[&str]); 4] = [
-    (Capability::CooperativeMatrixKHR, &["BF16_TENSOR_CORES", "INT8_TENSOR_CORES_K32", "INT8_TENSOR_CORES_K16"]),
+    (
+        Capability::CooperativeMatrixKHR,
+        &["BF16_TENSOR_CORES", "FP16_TENSOR_CORES", "INT8_TENSOR_CORES_K32", "INT8_TENSOR_CORES_K16"],
+    ),
     (Capability::BFloat16TypeKHR, &["BF16_TENSOR_CORES"]),
     (Capability::BFloat16CooperativeMatrixKHR, &["BF16_TENSOR_CORES"]),
     (Capability::CooperativeMatrixPerElementOperationsNV, &["INT8_ELEMENT_FOLD"]),

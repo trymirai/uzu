@@ -207,8 +207,10 @@ impl VkPhysicalDevice {
         let bf16_type = bfloat16_extension
             && bfloat16_features.shader_bfloat16_type == vk::TRUE
             && vk12properties.driver_id != vk::DriverId::QUALCOMM_PROPRIETARY;
-        let unsigned_dot_product = vk13properties.integer_dot_product4x8_bit_packed_unsigned_accelerated == vk::TRUE
-            && vk13properties.integer_dot_product4x8_bit_packed_signed_accelerated != vk::TRUE;
+        let signed_dot_product = vk13properties.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE;
+        let unsigned_dot_product =
+            vk13properties.integer_dot_product4x8_bit_packed_unsigned_accelerated == vk::TRUE && !signed_dot_product;
+        let fp16_tensor_cores = supports(16, vk::ComponentTypeKHR::FLOAT16, vk::ComponentTypeKHR::FLOAT32);
         let capabilities = [
             (VkDeviceCapabilities::SUBGROUP_SIZE_32, limits.subgroup_size_requirable(32)),
             (VkDeviceCapabilities::BF16_TYPE, bf16_type),
@@ -225,6 +227,8 @@ impl VkPhysicalDevice {
                 int8_k32 && matrix2_extension && matrix2_features.cooperative_matrix_per_element_operations == vk::TRUE,
             ),
             (VkDeviceCapabilities::UNSIGNED_DOT_PRODUCT, unsigned_dot_product),
+            (VkDeviceCapabilities::FP16_TENSOR_CORES, fp16_tensor_cores),
+            (VkDeviceCapabilities::SIGNED_DOT_PRODUCT, signed_dot_product),
         ]
         .into_iter()
         .filter_map(|(capability, supported)| supported.then_some(capability))
@@ -251,9 +255,11 @@ impl VkPhysicalDevice {
             .queue_priorities(&queue_priorities);
 
         let bf16_type = self.capabilities.contains(VkDeviceCapabilities::BF16_TYPE);
-        let matrices = self
-            .capabilities
-            .intersects(VkDeviceCapabilities::BF16_TENSOR_CORES | VkDeviceCapabilities::INT8_TENSOR_CORES);
+        let matrices = self.capabilities.intersects(
+            VkDeviceCapabilities::BF16_TENSOR_CORES
+                | VkDeviceCapabilities::FP16_TENSOR_CORES
+                | VkDeviceCapabilities::INT8_TENSOR_CORES,
+        );
         let element_fold = self.capabilities.contains(VkDeviceCapabilities::INT8_ELEMENT_FOLD);
         let mut device_extensions = Vec::new();
         if matrices {
@@ -403,5 +409,7 @@ bitflags! {
         const INT8_ELEMENT_FOLD = 1 << 4;
         const UNSIGNED_DOT_PRODUCT = 1 << 5;
         const BF16_TYPE = 1 << 6;
+        const SIGNED_DOT_PRODUCT = 1 << 8;
+        const FP16_TENSOR_CORES = 1 << 11;
     }
 }
