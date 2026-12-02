@@ -17,6 +17,7 @@ use crate::{
         },
         residual::SublayerInput,
     },
+    model_state::{StateAllocationError, StateError, StateTransfer},
     safetensors::ParameterTree,
     utils::maybe_mut::MaybeMut,
 };
@@ -27,11 +28,16 @@ pub mod short_conv;
 
 // TODO(arch): This should be associated types on `Mixer`.
 pub trait MixerState<B: Backend>: Any + Send {
+    fn transfer(
+        &mut self,
+        transfer: &mut StateTransfer<B>,
+    ) -> Result<(), StateError<B>>;
+
     fn prepare(
         &mut self,
         context_length: u32,
         suffix_length: u32,
-    ) -> Result<(), B::Error>;
+    ) -> Result<(), StateAllocationError<B>>;
 
     fn encode_accept(
         &mut self,
@@ -69,7 +75,7 @@ pub trait Mixer<B: Backend>: Any + Send + Sync {
         &self,
         max_context_length: Option<u32>,
         context: &B::Context,
-    ) -> Result<Box<dyn MixerState<B>>, B::Error>;
+    ) -> Result<Box<dyn MixerState<B>>, StateAllocationError<B>>;
 
     fn encode(
         &self,

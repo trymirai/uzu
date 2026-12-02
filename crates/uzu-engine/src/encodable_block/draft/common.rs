@@ -26,6 +26,7 @@ use crate::{
         residual::ResidualStream,
         transformer_layer::{LayerState, TransformerLayer, TransformerLayerError},
     },
+    model_state::{StateAllocationError, StateError, StateTransfer},
     safetensors::{ParameterLoaderError, ParameterTree},
     utils::{maybe_mut::MaybeMut, size_for_shape::size_for_shape},
 };
@@ -37,6 +38,20 @@ pub struct DraftState<B: Backend> {
 }
 
 impl<B: Backend> DraftState<B> {
+    pub(crate) fn transfer(
+        &mut self,
+        transfer: &mut StateTransfer<B>,
+    ) -> Result<(), StateError<B>> {
+        if !transfer.restoring() && self.context_length != transfer.end {
+            return Err(StateError::Incomplete);
+        }
+        for state in &mut self.layer_states {
+            state.transfer(transfer)?;
+        }
+        self.context_length = transfer.end;
+        Ok(())
+    }
+
     pub fn context_length(&self) -> u32 {
         self.context_length
     }
@@ -73,6 +88,8 @@ pub enum DraftNewError<B: Backend> {
 
 #[derive(Debug, Error)]
 pub enum DraftEncodeError<B: Backend> {
+    #[error(transparent)]
+    StateAllocation(#[from] StateAllocationError<B>),
     #[error("Backend error: {0}")]
     Backend(#[source] B::Error),
     #[error("Linear error: {0}")]
@@ -229,15 +246,19 @@ impl<B: Backend> DraftModel<B> {
 
     pub fn empty_state(
         &self,
-        context_capacity: u32,
+        context_capacity: Option<u32>,
         context: &B::Context,
-    ) -> Result<DraftState<B>, B::Error> {
-        assert!(context_capacity <= self.max_context_length, "draft state capacity exceeds configured RoPE capacity");
+    ) -> Result<DraftState<B>, StateAllocationError<B>> {
+        let context_capacity = context_capacity
+            .ok_or(StateAllocationError::InvalidCapacity("draft model requires a finite context capacity"))?;
+        if context_capacity > self.max_context_length {
+            return Err(StateAllocationError::InvalidCapacity("context exceeds the draft RoPE limit"));
+        }
         let layer_states = self
             .layers
             .iter()
             .map(|layer| layer.create_empty_state(Some(context_capacity), context))
-            .collect::<Result<Box<[_]>, B::Error>>()?;
+            .collect::<Result<Box<[_]>, _>>()?;
         Ok(DraftState {
             layer_states,
             context_length: 0,
@@ -283,7 +304,7 @@ impl<B: Backend> DraftModel<B> {
 
         // Map every cache before advancing any layer's accepted prefix.
         for layer_state in state.layer_states.iter_mut() {
-            layer_state.mixer.prepare(state.context_length, num_tokens).map_err(DraftEncodeError::Backend)?;
+            layer_state.mixer.prepare(state.context_length, num_tokens)?;
         }
         let layers = self.layers.iter().zip(state.layer_states.iter_mut()).enumerate();
         match &self.variant {
@@ -433,7 +454,7 @@ impl<B: Backend> DraftModel<B> {
         let mut stream = ResidualStream::Single(block_embeddings);
         for (layer_index, (layer, layer_state)) in self.layers.iter().zip(state.layer_states.iter_mut()).enumerate() {
             let command_buffer = &mut *command_buffer.debug_group(&format!("layer {layer_index}"));
-            layer_state.mixer.prepare(state.context_length, batch_size).map_err(DraftEncodeError::Backend)?;
+            layer_state.mixer.prepare(state.context_length, batch_size)?;
             stream = layer.encode(
                 stream,
                 None::<&B::ScratchBuffer>,

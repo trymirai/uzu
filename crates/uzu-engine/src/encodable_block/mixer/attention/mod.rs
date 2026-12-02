@@ -35,6 +35,7 @@ use crate::{
         },
         residual::SublayerInput,
     },
+    model_state::StateAllocationError,
     safetensors::{ParameterLoaderError, ParameterTree},
     utils::maybe_mut::MaybeMut,
 };
@@ -99,6 +100,8 @@ pub enum AttentionNewError<B: Backend> {
 
 #[derive(Debug, Error)]
 pub enum AttentionEncodeError<B: Backend> {
+    #[error(transparent)]
+    StateAllocation(#[from] StateAllocationError<B>),
     #[error("Backend error: {0}")]
     Backend(#[source] B::Error),
     #[error("Linear error: {0}")]
@@ -456,8 +459,7 @@ impl<B: Backend> Attention<B> {
                 None => {
                     assert!(self.num_kv_heads.is_some(), "stateless query-only attention");
                     assert!(batch_dim.is_flat(), "stateless attention doesn't support trie");
-                    scratch_kv = KVCache::allocate_scratch(self.kernel.kv_layout(), suffix_length, command_buffer)
-                        .map_err(AttentionEncodeError::Backend)?;
+                    scratch_kv = KVCache::allocate_scratch(self.kernel.kv_layout(), suffix_length, command_buffer)?;
                     (MaybeMut::Mut(&mut scratch_kv), KVCacheState::new(0, self.ring_capacity), None)
                 },
             };
@@ -679,7 +681,7 @@ impl<B: Backend> Mixer<B> for Attention<B> {
         &self,
         max_context_length: Option<u32>,
         context: &B::Context,
-    ) -> Result<Box<dyn MixerState<B>>, B::Error> {
+    ) -> Result<Box<dyn MixerState<B>>, StateAllocationError<B>> {
         Ok(Box::new(AttentionState::create_empty(self, max_context_length, context)?))
     }
 

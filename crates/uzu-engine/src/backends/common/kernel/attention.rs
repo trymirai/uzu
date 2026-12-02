@@ -1,7 +1,10 @@
 use std::error::Error;
 
 use crate::{
-    backends::common::{Backend, BufferRef, kernel::kv_layout::KVLayout},
+    backends::common::{
+        Backend, BufferMut, BufferRef, CommandBufferEncoding,
+        kernel::kv_layout::{KVLayout, KVPlane},
+    },
     data_type::DataType,
     encodable_block::mixer::attention::KVCacheState,
 };
@@ -15,6 +18,28 @@ pub trait AttentionKernel<B: Backend>: Sized + Send + Sync {
     ) -> Result<Self, Self::Error>;
 
     fn kv_layout(&self) -> KVLayout;
+
+    /// Copies between logical token-major rows and this backend's physical KV layout.
+    fn copy_kv_rows(
+        src: impl BufferRef<B>,
+        dst: impl BufferMut<B>,
+        layout: KVLayout,
+        plane: KVPlane,
+        first: u32,
+        count: u32,
+        restore: bool,
+        command: &mut B::Encoder,
+    ) -> Result<(), B::Error> {
+        let stride = plane.row_bytes(layout);
+        let offset = first as usize * stride;
+        let range = offset..offset + count as usize * stride;
+        if restore {
+            command.encode_copy(src, dst.subrange_mut(range));
+        } else {
+            command.encode_copy(src.subrange(range), dst);
+        }
+        Ok(())
+    }
 
     fn encode(
         &self,

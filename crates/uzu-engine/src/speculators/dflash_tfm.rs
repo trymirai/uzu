@@ -17,7 +17,7 @@ use crate::{
         gpu_types::trie::TrieNode as GpuTrieNode,
         kernel::{LinearizeChainKernel, LinearizeTreeKernel},
     },
-    config::{AnyDraftAdapterConfig, speculator::AnySpeculatorConfig},
+    config::{AnyDraftAdapterConfig, dflash::DraftConfig, speculator::AnySpeculatorConfig},
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
@@ -31,6 +31,7 @@ use crate::{
         sampling::{PRng, Sampling, SamplingMethod},
         weaver::{EncodedWeaverTree, Weaver, WeaverCandidates, WeaverEncodeError, WeaverNewError, WeaverTreeShape},
     },
+    model_state::StateAllocationError,
     safetensors::{ParameterLoader, ParameterLoaderError},
     utils::file,
 };
@@ -166,6 +167,13 @@ pub struct ResolvedDFlashTfmSpeculator {
 }
 
 impl ResolvedDFlashTfmSpeculator {
+    pub(crate) fn draft_config(&self) -> &dyn DraftConfig {
+        match &self.config {
+            AnySpeculatorConfig::DFlashSpeculatorConfig(config) => &config.draft_config,
+            AnySpeculatorConfig::DFlareSpeculatorConfig(config) => &config.draft_config,
+        }
+    }
+
     pub fn hidden_feature_indices(&self) -> &[u32] {
         match &self.config {
             AnySpeculatorConfig::DFlashSpeculatorConfig(config) => &config.draft_config.target_layer_ids,
@@ -346,8 +354,8 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
 
     pub fn empty_state(
         &self,
-        context_capacity: u32,
-    ) -> Result<DraftState<B>, B::Error> {
+        context_capacity: Option<u32>,
+    ) -> Result<DraftState<B>, StateAllocationError<B>> {
         self.draft.empty_state(context_capacity, &self.context)
     }
 

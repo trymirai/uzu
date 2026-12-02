@@ -10,6 +10,7 @@ use crate::{
     config::token_mixer::convolutions::SeparableCausalConvConfig,
     data_type::DataType,
     encodable_block::batch_topology::BatchTopology,
+    model_state::{StateError, StateTransfer},
     safetensors::{ParameterLoaderError, ParameterTree},
     utils::size_for_shape::size_for_shape,
 };
@@ -107,6 +108,18 @@ pub struct CausalConvState<B: Backend> {
 }
 
 impl<B: Backend> CausalConvState<B> {
+    pub(crate) fn transfer(
+        &mut self,
+        transfer: &mut StateTransfer<B>,
+    ) -> Result<(), StateError<B>> {
+        let size = self.tail.size();
+        transfer.snapshot(&mut self.tail, size)?;
+        if transfer.restoring() {
+            self.node_states = None;
+        }
+        Ok(())
+    }
+
     pub fn encode_accept(
         &mut self,
         batch_dim: &BatchTopology<B>,

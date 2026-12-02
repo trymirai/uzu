@@ -1,6 +1,6 @@
 use uzu_engine_macros::uzu_test;
 
-use super::KVCacheState;
+use super::{KVCache, KVCacheState, KVLayout, StateAllocationError};
 use crate::{
     backends::cpu::Cpu,
     encodable_block::{batch_topology::BatchTopology, cell_grid::CellGrid},
@@ -18,6 +18,18 @@ fn accept_all(
     batch: BatchTopology<Cpu>,
 ) {
     state.accept(&(0..batch.size()).collect::<Box<[u32]>>(), batch.position_advance(batch.size()));
+}
+
+#[uzu_test]
+fn kv_cache_allocation_sizes() {
+    let layout = KVLayout::new(128, 2, 32, 0);
+    assert_eq!(layout.buffer_sizes(32, 1), Some((64 * 2 * 128, 64 * 2 * 2)));
+    for (layout, prefix, suffix) in
+        [(layout, u32::MAX, 1), (layout, u32::MAX, 0), (KVLayout::new(u32::MAX, u32::MAX, 1, 0), 2, 0)]
+    {
+        let result = KVCache::<Cpu>::allocate(layout, prefix, suffix, |_| panic!("invalid size reached the backend"));
+        assert!(matches!(result, Err(StateAllocationError::InvalidCapacity(_))));
+    }
 }
 
 #[uzu_test]
