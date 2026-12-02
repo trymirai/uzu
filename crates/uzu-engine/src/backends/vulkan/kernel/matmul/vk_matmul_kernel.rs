@@ -26,9 +26,10 @@ use crate::{
         },
         vulkan::{
             ActivationQuantizeVulkanKernel, Error, GemmInt8K16VulkanKernel, GemmInt8NvVulkanKernel,
-            GemmInt8VulkanKernel, GemmPrepareBLayoutVulkanKernel, GemmTensorFp16VulkanKernel, GemmTensorVulkanKernel,
-            GemmVulkanKernel, GemvInt8VulkanKernel, GemvVulkanKernel, VkBuffer, VkCommandBufferEncoding, VkContext,
-            VkDeviceCapabilities, VkKernelError, Vulkan, gpu_types::gemm_b_layout::GemmBLayout,
+            GemmInt8QcomVulkanKernel, GemmInt8VulkanKernel, GemmPrepareBLayout64VulkanKernel,
+            GemmPrepareBLayoutVulkanKernel, GemmTensorFp16VulkanKernel, GemmTensorVulkanKernel, GemmVulkanKernel,
+            GemvInt8QcomVulkanKernel, GemvInt8VulkanKernel, GemvVulkanKernel, VkBuffer, VkCommandBufferEncoding,
+            VkContext, VkDeviceCapabilities, VkKernelError, Vulkan, gpu_types::gemm_b_layout::GemmBLayout,
             kernel::matmul::VkMatmulPlan,
         },
     },
@@ -66,9 +67,11 @@ pub struct VkMatmulKernel {
     gemm_tensor: HashMap<Specialization, GemmTensorVulkanKernel>,
     gemm_tensor_fp16: HashMap<Specialization, GemmTensorFp16VulkanKernel>,
     gemv_int8: HashMap<Specialization, GemvInt8VulkanKernel>,
+    gemv_int8_qcom: HashMap<Specialization, GemvInt8QcomVulkanKernel>,
     gemm_int8: HashMap<(Specialization, u32), GemmInt8VulkanKernel>,
     gemm_int8_nv: HashMap<(Specialization, u32), GemmInt8NvVulkanKernel>,
     gemm_int8_k16: HashMap<(Specialization, u32), GemmInt8K16VulkanKernel>,
+    gemm_int8_qcom: HashMap<(Specialization, u32), GemmInt8QcomVulkanKernel>,
     output_rht: HashMap<bool, ActivationTransform<Vulkan>>,
     quantize_a: HashMap<(bool, u32), ActivationQuantizeVulkanKernel>,
 }
@@ -100,9 +103,11 @@ impl MatmulKernel for VkMatmulKernel {
             gemm_tensor: HashMap::new(),
             gemm_tensor_fp16: HashMap::new(),
             gemv_int8: HashMap::new(),
+            gemv_int8_qcom: HashMap::new(),
             gemm_int8: HashMap::new(),
             gemm_int8_nv: HashMap::new(),
             gemm_int8_k16: HashMap::new(),
+            gemm_int8_qcom: HashMap::new(),
             output_rht: HashMap::new(),
             quantize_a: HashMap::new(),
         })
@@ -162,17 +167,30 @@ impl MatmulKernel for VkMatmulKernel {
             *weights = signed.handoff()?;
         }
         let (n, k) = (a8_shape.n, a8_shape.k);
-        let Some(bits) = a8_shape.b_bits.filter(|_| VkMatmulPlan::tiles_weights(n, capabilities)) else {
+        let Some(bits) = a8_shape.b_bits else {
             return Ok((GemmBLayout::RowMajor, signed_codes));
         };
+        let layout = VkMatmulPlan::tiled_layout(n, capabilities);
+        if layout == GemmBLayout::RowMajor {
+            return Ok((GemmBLayout::RowMajor, signed_codes));
+        }
         let bytes = u64::from(n) * u64::from(k) * u64::from(bits) / 8;
         let tiles = context.create_buffer_gpu(bytes as usize)?;
         let mut command_buffer = context.create_command_buffer(Some("prepare GEMM B layout"), None)?;
-        let kernel = GemmPrepareBLayoutVulkanKernel::new(context)?;
-        kernel.encode((&*weights, 0..bytes), (&tiles, 0..bytes), k, n, bits / 2, &mut command_buffer);
+        match layout {
+            GemmBLayout::Tiled64 => {
+                let kernel = GemmPrepareBLayout64VulkanKernel::new(context)?;
+                kernel.encode((&*weights, 0..bytes), (&tiles, 0..bytes), k, n, bits, &mut command_buffer);
+            },
+            GemmBLayout::Tiled => {
+                let kernel = GemmPrepareBLayoutVulkanKernel::new(context)?;
+                kernel.encode((&*weights, 0..bytes), (&tiles, 0..bytes), k, n, bits / 2, &mut command_buffer);
+            },
+            GemmBLayout::RowMajor => unreachable!(),
+        }
         drop(command_buffer.end_encoding().try_submit()?);
         *weights = tiles;
-        Ok((GemmBLayout::Tiled, signed_codes))
+        Ok((layout, signed_codes))
     }
 
     fn encode(
@@ -346,7 +364,13 @@ impl MatmulKernel for VkMatmulKernel {
                 VkMatmulPlan::GemvInt8 {
                     ..
                 }
+                | VkMatmulPlan::GemvInt8Qcom {
+                    ..
+                }
                 | VkMatmulPlan::GemmInt8 {
+                    ..
+                }
+                | VkMatmulPlan::GemmInt8Qcom {
                     ..
                 },
                 None,
@@ -590,6 +614,63 @@ impl MatmulKernel for VkMatmulKernel {
                     command_buffer,
                 );
             },
+            VkMatmulPlan::GemvInt8Qcom {
+                input_rows,
+            } => {
+                let (codes, a_scales, group_sums) = a8.expect("A8 scratch is populated for GemvInt8Qcom");
+                let kernel = cached(&mut self.gemv_int8_qcom, key, || {
+                    GemvInt8QcomVulkanKernel::new(
+                        &context,
+                        weights_type,
+                        output_type,
+                        key.trellis.is_some(),
+                        key.has_scale,
+                        key.has_bias,
+                        key.has_soft_cap,
+                        key.b_prologue,
+                        key.quantization_mode,
+                        key.signed_codes,
+                        key.group_size,
+                        input_rows,
+                        key.b_layout,
+                        key.gathered,
+                        key.has_rht,
+                        key.trellis.map_or(0, |trellis| trellis.vector_width),
+                        key.trellis.map_or(0, |trellis| trellis.transition_bits),
+                        key.trellis.and_then(|trellis| trellis.restart_columns).unwrap_or(0),
+                    )
+                })?;
+                kernel.encode(
+                    b_range,
+                    scales,
+                    biases,
+                    zero_points,
+                    codes,
+                    a_scales,
+                    group_sums,
+                    d_range,
+                    bias_range,
+                    gather,
+                    rht_range,
+                    trellis.as_ref().map(|trellis| trellis.row_scales.clone()),
+                    trellis.as_ref().map(|trellis| trellis.column_group_sums.clone()),
+                    trellis.as_ref().map(|trellis| trellis.codebook),
+                    trellis.as_ref().map(|trellis| trellis.format.code_row_bytes(k)),
+                    k,
+                    n,
+                    m,
+                    d_row_stride,
+                    scale_output,
+                    scale_group,
+                    zero_point_output,
+                    zero_point_group,
+                    ab_scale,
+                    soft_cap,
+                    gather_window.map(|(first_row, _)| first_row),
+                    gather_window.map(|(_, row_count)| row_count),
+                    command_buffer,
+                );
+            },
             VkMatmulPlan::GemmInt8 {
                 element_fold,
                 row_block,
@@ -675,6 +756,77 @@ impl MatmulKernel for VkMatmulKernel {
                     } else {
                         gemm_int8!(self.gemm_int8_k16, GemmInt8K16VulkanKernel, phase);
                     }
+                }
+            },
+            VkMatmulPlan::GemmInt8Qcom {
+                row_block,
+                subgroups,
+                splits,
+            } => {
+                let (codes, a_scales, group_sums) =
+                    a8.expect("the baseline plans GemmInt8Qcom for A8 or trellis activations only");
+                let partials = (splits > 1)
+                    .then(|| command_buffer.allocate_scratch_for_shape(&[splits * m * n], DataType::U32))
+                    .transpose()?;
+                let partials_range = partials.as_ref().map(VkBuffer::resolve_ref);
+                let phases = if splits == 1 {
+                    0..1
+                } else {
+                    1..3
+                };
+                for phase in phases {
+                    let kernel = cached(&mut self.gemm_int8_qcom, (key, phase), || {
+                        GemmInt8QcomVulkanKernel::new(
+                            &context,
+                            weights_type,
+                            output_type,
+                            key.trellis.is_some(),
+                            key.has_scale,
+                            key.has_bias,
+                            key.has_soft_cap,
+                            key.b_prologue,
+                            key.quantization_mode,
+                            key.signed_codes,
+                            key.group_size,
+                            row_block,
+                            subgroups,
+                            phase,
+                            splits,
+                            key.b_layout,
+                            key.has_rht,
+                            key.trellis.map_or(0, |trellis| trellis.vector_width),
+                            key.trellis.map_or(0, |trellis| trellis.transition_bits),
+                            key.trellis.and_then(|trellis| trellis.restart_columns).unwrap_or(0),
+                        )
+                    })?;
+                    kernel.encode(
+                        b_range.clone(),
+                        scales.clone(),
+                        biases.clone(),
+                        zero_points.clone(),
+                        codes.clone(),
+                        a_scales.clone(),
+                        group_sums.clone(),
+                        d_range.clone(),
+                        bias_range.clone(),
+                        partials_range.clone(),
+                        rht_range.clone(),
+                        trellis.as_ref().map(|trellis| trellis.row_scales.clone()),
+                        trellis.as_ref().map(|trellis| trellis.column_group_sums.clone()),
+                        trellis.as_ref().map(|trellis| trellis.codebook),
+                        trellis.as_ref().map(|trellis| trellis.format.code_row_bytes(k)),
+                        k,
+                        n,
+                        m,
+                        d_row_stride,
+                        scale_output,
+                        scale_group,
+                        zero_point_output,
+                        zero_point_group,
+                        ab_scale,
+                        soft_cap,
+                        command_buffer,
+                    );
                 }
             },
         }
