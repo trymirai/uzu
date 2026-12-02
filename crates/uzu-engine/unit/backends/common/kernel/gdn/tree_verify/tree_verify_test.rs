@@ -80,7 +80,11 @@ fn verify<B: Backend>(
     let kernel = <B::Kernels as Kernels>::TreeVerifyKernel::new(
         &context,
         DataType::BF16,
-        [8, 16, 32].into_iter().find(|&size| size as usize >= n).unwrap(),
+        if n <= 8 {
+            8
+        } else {
+            16
+        },
         has_bias,
         act,
     )
@@ -137,8 +141,6 @@ fn test_tree_verify() {
         (8, true, SILU, true),
         (9, true, SIGMOID, false),
         (16, false, SILU, true),
-        (17, true, SIGMOID, true),
-        (32, true, SILU, true),
     ];
     for (n, branching, act, has_bias) in cases {
         let nodes = trie_nodes(n, branching);

@@ -2,7 +2,6 @@
 #include "../../activation/activations.h"
 #include "../../common/defines.h"
 #include "../../common/dsl.h"
-#include "../../common/integral_constant.h"
 #include "../../common/thread_context.h"
 #include "../../generated/gdn_conv.h"
 #include "../../generated/trie.h"
@@ -20,9 +19,8 @@ using uzu::gdn_conv::CONV_STATE_TAPS;
 
 #define HEAD_V_DIM 128u
 #define HEAD_K_DIM 128u
-#define GRAM_BLOCK_SIZE 16u
-#define GRAM_BLOCKS(TOKENS) (((TOKENS) + GRAM_BLOCK_SIZE - 1) / GRAM_BLOCK_SIZE)
 #define VALUE_SIMDGROUPS 8u
+#define SIMDGROUPS (1u + VALUE_SIMDGROUPS)
 #define VALUE_COLS (HEAD_V_DIM / VALUE_SIMDGROUPS)
 #define OUT_STRIDE (HEAD_V_DIM + 1u)
 #define QK_STRIDE (HEAD_K_DIM + 8u)
@@ -111,7 +109,7 @@ struct TreeConvolution {
 
 template <typename T, uint TOKENS>
 VARIANTS(T, bfloat)
-VARIANTS(TOKENS, 8, 16, 32)
+VARIANTS(TOKENS, 8, 16)
 PUBLIC KERNEL(TreeVerify)(
     const device T* in_proj,
     const device float* conv_weight,
@@ -137,9 +135,9 @@ PUBLIC KERNEL(TreeVerify)(
     const ActivationType act_type SPECIALIZE,
     threadgroup T q_tile[TOKENS * QK_STRIDE],
     threadgroup T k_tile[TOKENS * QK_STRIDE],
-    threadgroup float a_tiles[TOKENS * TOKENS],
+    threadgroup float a_tile[TOKENS * TOKENS],
     threadgroup float qkd_tile[TOKENS * TOKENS],
-    threadgroup float diag_inverses[TOKENS * TOKENS / GRAM_BLOCKS(TOKENS)],
+    threadgroup float a_inverse[TOKENS * TOKENS],
     threadgroup float row_prefix[TOKENS],
     threadgroup float row_beta[TOKENS],
     threadgroup float row_decay[TOKENS],
@@ -147,25 +145,21 @@ PUBLIC KERNEL(TreeVerify)(
     threadgroup uint trie_end[TOKENS],
     const ThreadContext thread_context,
     const uint hv_idx GROUPS(num_v_heads),
-    const uint thread_idx THREADS((VALUE_SIMDGROUPS + GRAM_BLOCKS(TOKENS)) * METAL_SIMD_SIZE)
+    const uint thread_idx THREADS(SIMDGROUPS * METAL_SIMD_SIZE)
 ) {
   using Ops = SimdgroupFragmentOps;
   using KeyChannels = typename TreeConvolution<T>::KeyChannels;
   using ValueChannels = vec<T, VALUE_CHANNELS_PER_LANE>;
-  constexpr uint BLOCKS = GRAM_BLOCKS(TOKENS);
-  constexpr uint BLOCK = TOKENS / BLOCKS;
-  constexpr uint SIMDGROUPS = VALUE_SIMDGROUPS + BLOCKS;
   constexpr uint PREFETCH_STEPS = 40 / TOKENS;
   constexpr ushort TOKEN_FRAGMENTS = TOKENS / Ops::FRAGMENT_COLS;
-  constexpr ushort BLOCK_FRAGMENTS = BLOCK / Ops::FRAGMENT_ROWS;
-  using GramAccFragment = Fragment<float, BLOCK_FRAGMENTS, BLOCK_FRAGMENTS, Ops>;
+  using GramAccFragment = Fragment<float, TOKEN_FRAGMENTS, TOKEN_FRAGMENTS, Ops>;
   using ValueFragment = Fragment<float, VALUE_COLS / Ops::FRAGMENT_ROWS, TOKEN_FRAGMENTS, Ops>;
   using StateFragment = OperandFragment<float, VALUE_COLS / Ops::FRAGMENT_ROWS, 1, Ops>;
   using BlockRightFragment = OperandFragment<float, TOKEN_FRAGMENTS, TOKEN_FRAGMENTS, Ops, ReadTranspose>;
 
   const ushort lane = thread_context.simd_lane_id;
   const uint simdgroup_idx = thread_context.simdgroup_index;
-  const bool is_value_simdgroup = simdgroup_idx >= BLOCKS;
+  const bool is_value_simdgroup = simdgroup_idx != 0;
   const uint groups_per_head = num_v_heads / num_k_heads;
   const uint hk_idx = hv_idx / groups_per_head;
   const uint key_dim = num_k_heads * HEAD_K_DIM;
@@ -173,7 +167,7 @@ PUBLIC KERNEL(TreeVerify)(
   const uint conv_dim = 2 * key_dim + value_dim;
   const uint total_proj_dim = conv_dim + value_dim + 2 * num_v_heads;
   const uint value_base = hv_idx * head_v_dim;
-  const uint dv_base = (simdgroup_idx - BLOCKS) * VALUE_COLS;
+  const uint dv_base = (simdgroup_idx - 1) * VALUE_COLS;
   const short valid_tokens = short(tree_size);
   const TreeConvolution<T> conv{in_proj, conv_weight, bias, base_state, total_proj_dim, has_bias};
   const auto load_qk_fragment = [&](thread auto& frag, auto base)
@@ -256,75 +250,36 @@ PUBLIC KERNEL(TreeVerify)(
   kh0.clear();
   qh0.clear();
   if (!is_value_simdgroup) {
-    const auto build_gram_blocks = [&](auto builder) UZU_ALWAYS_INLINE {
-      constexpr uint B = decltype(builder)::value;
-      GramAccFragment kk_diag;
-      GramAccFragment qk_diag;
-      GramAccFragment off_diag;
-      const threadgroup T* k_rows = k_tile + B * BLOCK * QK_STRIDE;
-      const threadgroup T* q_rows = q_tile + B * BLOCK * QK_STRIDE;
-      using GramLeftFragment = OperandFragment<float, BLOCK_FRAGMENTS, 1, Ops>;
-      using GramRightFragment = OperandFragment<float, 1, BLOCK_FRAGMENTS, Ops, ReadTranspose>;
-      kk_diag.clear();
-      qk_diag.clear();
-      off_diag.clear();
-      _Pragma("clang loop unroll_count(2)") for (ushort step = 0; step < HEAD_K_DIM / Ops::FRAGMENT_ROWS; ++step) {
-        const uint kb = step * Ops::FRAGMENT_ROWS;
-        GramLeftFragment k_left;
-        GramLeftFragment q_left;
-        GramRightFragment k_right;
-        load_qk_fragment(k_left, k_rows + kb);
-        load_qk_fragment(q_left, q_rows + kb);
-        load_qk_fragment(k_right, k_rows + kb);
-        fragment_mma(kk_diag, k_left, k_right);
-        fragment_mma(qk_diag, q_left, k_right);
-        if constexpr (BLOCKS == 2 && B == 0) {
-          GramLeftFragment k_below;
-          load_qk_fragment(k_below, k_rows + BLOCK * QK_STRIDE + kb);
-          fragment_mma(off_diag, k_below, k_right);
-        } else if constexpr (BLOCKS == 2) {
-          GramRightFragment k_first;
-          load_qk_fragment(k_first, k_tile + kb);
-          fragment_mma(off_diag, q_left, k_first);
-        }
-      }
-      const auto store =
-          [&](thread GramAccFragment& block, const bool is_qkd, const uint i, const uint j) UZU_ALWAYS_INLINE {
-            block.map_coords(lane, [&](short r, short c, float value) UZU_ALWAYS_INLINE {
-              const uint row = i * BLOCK + r;
-              const uint col = j * BLOCK + c;
-              const bool in_subtree = row >= trie_start[col] && row <= trie_end[col];
-              const float decay = exp(row_prefix[row] - row_prefix[col]);
-              if (is_qkd) {
-                return in_subtree ? decay * value : 0.0f;
-              }
-              return in_subtree && row != col ? row_beta[row] * decay * value : 0.0f;
-            });
-            block.store(lane, (is_qkd ? qkd_tile : a_tiles) + i * BLOCK * TOKENS + j * BLOCK, int(TOKENS));
-          };
-      store(kk_diag, false, B, B);
-      store(qk_diag, true, B, B);
-      if constexpr (BLOCKS == 2) {
-        store(off_diag, B == 1, 1, 0);
-        if constexpr (B == 0) {
-          GramAccFragment zero;
-          zero.clear();
-          zero.store(lane, qkd_tile + BLOCK, int(TOKENS));
-        }
-      }
-    };
-    if (simdgroup_idx == 0) {
-      build_gram_blocks(metal::integral_constant<uint, 0>{});
-    } else if constexpr (BLOCKS == 2) {
-      build_gram_blocks(metal::integral_constant<uint, 1>{});
+    using GramLeftFragment = OperandFragment<float, TOKEN_FRAGMENTS, 1, Ops>;
+    using GramRightFragment = OperandFragment<float, 1, TOKEN_FRAGMENTS, Ops, ReadTranspose>;
+    GramAccFragment kk, qk;
+    kk.clear();
+    qk.clear();
+    _Pragma("clang loop unroll_count(2)") for (ushort step = 0; step < HEAD_K_DIM / Ops::FRAGMENT_ROWS; ++step) {
+      const uint kb = step * Ops::FRAGMENT_ROWS;
+      GramLeftFragment k_left, q_left;
+      GramRightFragment k_right;
+      load_qk_fragment(k_left, k_tile + kb);
+      load_qk_fragment(q_left, q_tile + kb);
+      load_qk_fragment(k_right, k_tile + kb);
+      fragment_mma(kk, k_left, k_right);
+      fragment_mma(qk, q_left, k_right);
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    invert_lower_triangular_block<BLOCK, TOKENS>(
-        diag_inverses + simdgroup_idx * (BLOCK * BLOCK),
-        a_tiles + simdgroup_idx * BLOCK * (TOKENS + 1),
-        tree_size - simdgroup_idx * BLOCK,
-        lane
+    GramAccFragment::zip_for_each_coord(
+        lane,
+        [&](ushort row, ushort col, thread float& kk_value, thread float& qk_value) UZU_ALWAYS_INLINE {
+          const bool in_subtree = row >= trie_start[col] && row <= trie_end[col];
+          const float decay = exp(row_prefix[row] - row_prefix[col]);
+          kk_value = in_subtree && row != col ? row_beta[row] * decay * kk_value : 0.0f;
+          qk_value = in_subtree ? decay * qk_value : 0.0f;
+        },
+        kk,
+        qk
     );
+    kk.store(lane, a_tile, int(TOKENS));
+    qk.store(lane, qkd_tile, int(TOKENS));
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    invert_lower_triangular_block<TOKENS>(a_inverse, a_tile, tree_size, lane);
   } else {
     using TokenRightFragment = OperandFragment<float, 1, TOKEN_FRAGMENTS, Ops, ReadTranspose>;
     METAL_PRAGMA_UNROLL
@@ -346,26 +301,6 @@ PUBLIC KERNEL(TreeVerify)(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Each Gram simdgroup inverts one column block in place.
-  const threadgroup float* ainv = diag_inverses;
-  if constexpr (BLOCKS > 1) {
-    ainv = a_tiles;
-    if (!is_value_simdgroup) {
-      solve_lower_triangular_slice<BLOCK, BLOCKS, float>(
-          [&](uint b) UZU_ALWAYS_INLINE { return static_cast<const threadgroup float*>(a_tiles + b * BLOCK * TOKENS); },
-          [](const threadgroup float* row, uint m) UZU_ALWAYS_INLINE { return row + m * BLOCK; },
-          TOKENS,
-          diag_inverses,
-          [&](uint b, thread GramAccFragment& t_block) UZU_ALWAYS_INLINE {
-            t_block.store(lane, a_tiles + b * BLOCK * TOKENS + simdgroup_idx * BLOCK, int(TOKENS));
-          },
-          simdgroup_idx,
-          lane
-      );
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
   if (is_value_simdgroup) {
     ValueFragment::zip_for_each_coord(
         lane,
@@ -375,7 +310,7 @@ PUBLIC KERNEL(TreeVerify)(
         v_frag
     );
     BlockRightFragment ainv_right;
-    ainv_right.load_from(lane, fragment_source(ainv, int(TOKENS)));
+    ainv_right.load_from(lane, fragment_source(a_inverse, int(TOKENS)));
     ValueFragment u;
     u.clear();
     fragment_mma(u, kh0, ainv_right);

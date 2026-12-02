@@ -4,7 +4,7 @@ import generated.trie;
 
 // Not implemented on Vulkan: the engine reports tree verification as unsupported.
 [[Variants("T", "bf16")]]
-[[Variants("TOKENS", "8, 16, 32")]]
+[[Variants("TOKENS", "8, 16")]]
 [[Kernel]] [[Public]]
 func TreeVerify<T: IStorageFloat, let TOKENS: uint>(
   Ptr<T, Access.Read> in_proj,

@@ -4,7 +4,7 @@ import generated.activation_type;
 import generated.trie;
 
 [[Variants("T", "BFloat16")]]
-[[Variants("TOKENS", "8, 16, 32")]]
+[[Variants("TOKENS", "8, 16")]]
 [[Public]] [[Kernel]] func TreeVerify<T, let TOKENS: uint32_t>(
   StructuredBuffer<T> in_proj,
   StructuredBuffer<float> conv_weight,
@@ -30,7 +30,7 @@ import generated.trie;
   [[Specialize]] ActivationType act_type,
   ThreadContext thread_context,
   [[Groups("num_v_heads")]] uint32_t hv_idx,
-  [[Threads("(8 + (TOKENS + 15) / 16) * 32")]] uint32_t thread_idx,
+  [[Threads("(8 + 1) * 32")]] uint32_t thread_idx,
 ) {
   // TODO
 }

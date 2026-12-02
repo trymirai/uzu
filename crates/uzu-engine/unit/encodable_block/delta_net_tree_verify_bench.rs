@@ -49,7 +49,7 @@ fn bench_delta_net_tree_verify(c: &mut Criterion) {
     let mut group = c.benchmark_group("Metal/Kernel/GDNTreeVerify");
     group.sample_size(20).warm_up_time(Duration::from_millis(300)).measurement_time(Duration::from_secs(1));
 
-    for tree_size in [16usize, 32] {
+    for tree_size in [8usize, 16] {
         let mut command_buffer = context.create_command_buffer(None, None).unwrap();
         let mut in_proj = command_buffer.allocate_scratch(tree_size * TOTAL_PROJ_DIM * size_of::<bf16>()).unwrap();
         in_proj.copyin(&vec![bf16::from_f32(0.04); tree_size * TOTAL_PROJ_DIM]);

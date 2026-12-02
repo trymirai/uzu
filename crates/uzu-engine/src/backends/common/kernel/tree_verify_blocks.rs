@@ -10,7 +10,6 @@ pub struct TreeVerifyBlocks<B: Backend> {
     arguments: TreeVerifyNewArguments,
     up_to_8: <B::Kernels as Kernels>::TreeVerifyKernel,
     up_to_16: <B::Kernels as Kernels>::TreeVerifyKernel,
-    up_to_32: <B::Kernels as Kernels>::TreeVerifyKernel,
 }
 
 impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = TreeVerifyBlocks<B>>>> DeltaNetTreeVerify
@@ -39,7 +38,6 @@ impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = TreeVerifyBlocks<B>>>> Del
             arguments: *arguments,
             up_to_8: new_kernel(8)?,
             up_to_16: new_kernel(16)?,
-            up_to_32: new_kernel(32)?,
         })
     }
 
@@ -51,7 +49,6 @@ impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = TreeVerifyBlocks<B>>>> Del
         let kernel = match arguments.tree_size {
             1..=8 => &self.up_to_8,
             9..=16 => &self.up_to_16,
-            17..=32 => &self.up_to_32,
             size => panic!("GDN tree verification of {size} nodes is unsupported"),
         };
         let mut output = command_buffer.allocate_scratch_for_shape(
