@@ -335,6 +335,10 @@ jobs:
         working-directory: crates/legacy/uzu/bindings/kotlin
         run: ./gradlew assembleAndroidMain assembleAndroidDeviceTest
 
+      - name: Build the playground
+        working-directory: apps/playground-android
+        run: ./gradlew assembleDebug
+
   build-uzu-pi-extension:
     name: check and build (uzu-pi-extension)
     runs-on: prefect-github-actions

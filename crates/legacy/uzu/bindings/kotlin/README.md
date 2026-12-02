@@ -82,7 +82,8 @@ android {
 
 Set `minSdk = 31` and run on an arm64 device with Vulkan 1.3. An androidx.startup initializer merged into the app's
 manifest sets the SDK up when the app's main process starts, so use the SDK from that process. It stores models in the
-app's no-backup files directory.
+app's no-backup files directory. [`apps/playground-android`](https://github.com/trymirai/uzu/tree/main/apps/playground-android)
+is a complete app.
 
 Run the code below:
 
