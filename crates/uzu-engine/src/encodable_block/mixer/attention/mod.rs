@@ -377,15 +377,7 @@ impl<B: Backend> Attention<B> {
             (None, SublayerInput::Single(hidden)) => {
                 Projections::Fused(self.projection.encode(hidden, suffix_length, command_buffer)?)
             },
-            #[expect(unused_variables)]
-            (
-                None,
-                SublayerInput::Separate {
-                    query,
-                    key,
-                    value,
-                },
-            ) => unimplemented!("separate QKV projections into fused attention"),
+            (None, SublayerInput::StackedQkv(_)) => unimplemented!("stacked QKV inputs into fused attention"),
         };
         let query_projection = match &projections {
             Projections::Fused(qkvg) => qkvg,
