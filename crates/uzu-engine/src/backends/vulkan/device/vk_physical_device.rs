@@ -1,4 +1,4 @@
-use std::{ffi::CStr, ops::RangeInclusive};
+use std::{ffi::CStr, ops::RangeInclusive, time::Duration};
 
 use ash::{amd, arm, ext, khr, nv, vk};
 use bitflags::bitflags;
@@ -197,6 +197,8 @@ impl VkPhysicalDevice {
                 .then_some(vk13properties.min_subgroup_size..=vk13properties.max_subgroup_size),
             max_buffer_size: vk13properties.max_buffer_size,
             max_memory_allocation_size: vk11properties.max_memory_allocation_size,
+            timestamp_period: properties.limits.timestamp_period,
+            timestamp_valid_bits: queue_families[queue_family_index].timestamp_valid_bits,
         };
         let matrices = matrix_extension && matrix_features.cooperative_matrix == vk::TRUE;
         let matrix_instance = khr::cooperative_matrix::Instance::new(entry, instance);
@@ -327,7 +329,8 @@ impl VkPhysicalDevice {
             .shader_subgroup_extended_types(true)
             .buffer_device_address(true)
             .vulkan_memory_model(true)
-            .vulkan_memory_model_device_scope(true);
+            .vulkan_memory_model_device_scope(true)
+            .host_query_reset(true);
         let mut vk13_features = vk::PhysicalDeviceVulkan13Features::default()
             .maintenance4(true)
             .synchronization2(true)
@@ -406,9 +409,22 @@ pub struct VkDeviceLimits {
     pub requirable_subgroup_sizes: Option<RangeInclusive<u32>>,
     pub max_buffer_size: u64,
     pub max_memory_allocation_size: u64,
+    // Nanoseconds per timestamp tick, and how many low bits of a timestamp the compute queue writes (0: none).
+    pub timestamp_period: f32,
+    pub timestamp_valid_bits: u32,
 }
 
 impl VkDeviceLimits {
+    // The time between two timestamps of the compute queue, which wrap at its valid bits.
+    pub fn timestamp_duration(
+        &self,
+        from: u64,
+        to: u64,
+    ) -> Duration {
+        let ticks = to.wrapping_sub(from) & (u64::MAX >> (64 - self.timestamp_valid_bits));
+        Duration::from_secs_f64(ticks as f64 * f64::from(self.timestamp_period) * 1e-9)
+    }
+
     pub fn subgroup_size_requirable(
         &self,
         size: u32,

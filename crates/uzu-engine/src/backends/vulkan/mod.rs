@@ -11,7 +11,8 @@ mod vulkan;
 pub use buffer::{VkBuffer, VkBufferCpuGpu, VkSparseBuffer};
 pub use command_buffer::{
     VkCommandBuffer, VkCommandBufferCompleted, VkCommandBufferEncoding, VkCommandBufferExecutable,
-    VkCommandBufferPending, VkCommandPool, VkCommandQueue, VkDebugGroupSpan, failed_segment,
+    VkCommandBufferPending, VkCommandPool, VkCommandQueue, VkDebugGroupSpan, VkSegmentTiming, VkTimestampQueries,
+    VkTimestampRecorder, failed_segment,
 };
 pub use device::{
     API_VERSION, VkCooperativeMatrix2Features, VkCooperativeMatrixConversionFeaturesQcom, VkDevice,

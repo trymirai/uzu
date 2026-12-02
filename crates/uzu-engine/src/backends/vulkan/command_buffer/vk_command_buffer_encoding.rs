@@ -17,7 +17,7 @@ use crate::backends::{
     },
     vulkan::{
         Error, VkBuffer, VkBufferCpuGpu, VkCommandBuffer, VkCommandBufferExecutable, VkCommandPool, VkComputePipeline,
-        VkContext, Vulkan, failed_segment,
+        VkContext, VkSegmentTiming, VkTimestampRecorder, Vulkan, failed_segment,
     },
 };
 
@@ -37,9 +37,10 @@ pub struct VkCommandBufferEncoding {
     writes: RangeSet<u64>,
     uploads: BumpAllocator<VkBufferCpuGpu>,
     allocation_pool: Arc<PoolAllocator<Arc<VkBuffer>>>,
-    segments: Vec<oneshot::Receiver<Result<(), Error>>>,
+    segments: Vec<oneshot::Receiver<Result<Option<VkSegmentTiming>, Error>>>,
     segment_work: u64,
     named: bool,
+    timestamps: Option<VkTimestampRecorder>,
 }
 
 impl VkCommandBufferEncoding {
@@ -60,6 +61,7 @@ impl VkCommandBufferEncoding {
             segments: Vec::new(),
             segment_work: 0,
             named: name.is_some(),
+            timestamps: None,
         };
         encoding.begin_segment();
         if let Some(name) = name {
@@ -345,6 +347,12 @@ impl CommandBufferEncoding for VkCommandBufferEncoding {
         name: &str,
     ) -> VkDebugGroupSpan<'_> {
         self.begin_debug_label(name);
+        let command_buffer = self.command_buffer();
+        if let Some(recorder) = &mut self.timestamps
+            && let Some(queries) = recorder.start(name, command_buffer)
+        {
+            self.retained.push(queries);
+        }
         VkDebugGroupSpan {
             encoding: self,
         }
@@ -361,8 +369,9 @@ impl CommandBufferEncoding for VkCommandBufferEncoding {
         }
     }
 
-    fn with_timestamps(self) -> Self {
-        unimplemented!()
+    fn with_timestamps(mut self) -> Self {
+        self.timestamps = Some(VkTimestampRecorder::new(self.context.device().clone()));
+        self
     }
 
     fn end_encoding(mut self) -> VkCommandBufferExecutable {
@@ -377,6 +386,7 @@ impl CommandBufferEncoding for VkCommandBufferEncoding {
             command_pool,
             take(&mut self.retained),
             take(&mut self.segments),
+            self.timestamps.take(),
         )
     }
 }
@@ -417,6 +427,12 @@ impl DerefMut for VkDebugGroupSpan<'_> {
 
 impl Drop for VkDebugGroupSpan<'_> {
     fn drop(&mut self) {
+        let command_buffer = self.encoding.command_buffer();
+        if let Some(recorder) = &mut self.encoding.timestamps
+            && let Some(queries) = recorder.end(command_buffer)
+        {
+            self.encoding.retained.push(queries);
+        }
         self.encoding.end_debug_label();
     }
 }

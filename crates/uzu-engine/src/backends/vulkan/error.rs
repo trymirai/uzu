@@ -47,6 +47,8 @@ pub enum VkBufferError {
 pub enum VkCommandBufferError {
     #[error("the completion thread stopped before the command buffer completed")]
     Wait,
+    #[error("a GPU timestamp lies before the host clock's range")]
+    TimestampRange,
     #[error(transparent)]
     Vulkan(#[from] vk::Result),
 }
