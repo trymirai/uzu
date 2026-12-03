@@ -8,7 +8,7 @@ use crate::{
     },
     data_type::DataType,
     encodable_block::{
-        draft::common::{DFlashEncodeError, DFlashNewError},
+        draft::common::{DraftEncodeError, DraftNewError},
         embedding::Embedding,
         linear::Linear,
         normalization::{Normalization, ShortcutMode},
@@ -39,19 +39,19 @@ impl<B: Backend> DFlare<B> {
         config: &DFlareDraftConfig,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
-    ) -> Result<Self, DFlashNewError<B>> {
+    ) -> Result<Self, DraftNewError<B>> {
         let tap_count = config.target_layer_ids.len() as u32;
         let contexts_tree = parameter_tree.subtree("contexts");
         let mut layer_contexts = Vec::with_capacity(config.layer_configs.len());
         for (layer_config, index) in config.layer_configs.iter().zip(0u32..) {
             let AnyTokenMixerConfig::AttentionConfig(attention_config) = &layer_config.mixer.body_config else {
-                return Err(DFlashNewError::InvalidAttentionConfig("DFlare layers must use attention mixers"));
+                return Err(DraftNewError::InvalidAttentionConfig("DFlare layers must use attention mixers"));
             };
             if !matches!(
                 &attention_config.key_norm_config,
                 Some(HeadNormConfig::Normalization(key_norm_config)) if *key_norm_config == config.context_norm_config
             ) {
-                return Err(DFlashNewError::InvalidAttentionConfig(
+                return Err(DraftNewError::InvalidAttentionConfig(
                     "DFlare layer key norms must match the context norm, which normalizes the context keys",
                 ));
             }
@@ -95,7 +95,7 @@ impl<B: Backend> DFlare<B> {
 
         Ok(Self {
             layer_contexts: layer_contexts.into_boxed_slice(),
-            tap_mix: <B::Kernels as Kernels>::TapMixKernel::new(context, data_type).map_err(DFlashNewError::Backend)?,
+            tap_mix: <B::Kernels as Kernels>::TapMixKernel::new(context, data_type).map_err(DraftNewError::Backend)?,
             mask_embedding: parameter_tree.read_buffer("mask_embedding", &[config.model_dim], data_type).await?,
             model_dim: config.model_dim,
             tap_count,
@@ -108,13 +108,13 @@ impl<B: Backend> DFlare<B> {
         packed_target_features: B::ScratchBuffer,
         num_tokens: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<Vec<(B::ScratchBuffer, Option<&B::GlobalGpuBuffer>)>, DFlashEncodeError<B>> {
+    ) -> Result<Vec<(B::ScratchBuffer, Option<&B::GlobalGpuBuffer>)>, DraftEncodeError<B>> {
         self.layer_contexts
             .iter()
             .map(|layer_context| {
                 let mut mixed = command_buffer
                     .allocate_scratch_for_shape(&[num_tokens, self.model_dim], DataType::F32)
-                    .map_err(DFlashEncodeError::Backend)?;
+                    .map_err(DraftEncodeError::Backend)?;
                 self.tap_mix.encode(
                     &packed_target_features,
                     &layer_context.tap_weights,
@@ -127,7 +127,7 @@ impl<B: Backend> DFlare<B> {
                 let normalized = layer_context
                     .norm
                     .encode(&mixed, 0, num_tokens, None::<&mut B::ScratchBuffer>, command_buffer)
-                    .map_err(DFlashEncodeError::Backend)?;
+                    .map_err(DraftEncodeError::Backend)?;
                 let key_value = layer_context.key_value_projection.encode(normalized, num_tokens, command_buffer)?;
                 Ok((key_value, layer_context.key_norm_scales.as_ref()))
             })
@@ -140,12 +140,12 @@ impl<B: Backend> DFlare<B> {
         target_output_token: impl BufferRef<Backend = B>,
         batch_size: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<B::ScratchBuffer, DFlashEncodeError<B>> {
+    ) -> Result<B::ScratchBuffer, DraftEncodeError<B>> {
         let row_bytes = size_for_shape(&[self.model_dim], self.data_type);
         let root_embedding = target_embedding.encode_lookup(target_output_token, 1, command_buffer)?;
         let mut block = command_buffer
             .allocate_scratch_for_shape(&[batch_size, self.model_dim], self.data_type)
-            .map_err(DFlashEncodeError::Backend)?;
+            .map_err(DraftEncodeError::Backend)?;
         command_buffer.encode_copy(&root_embedding, block.subrange_mut(..row_bytes));
         for row in 1..batch_size as usize {
             command_buffer

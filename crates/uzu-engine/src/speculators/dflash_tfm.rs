@@ -10,7 +10,7 @@ use derive_more::Debug;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use crate::encodable_block::draft::common::DFlashState;
+pub use crate::encodable_block::draft::common::DraftState;
 use crate::{
     backends::common::{
         Backend, BufferRef, CommandBuffer, CommandBufferEncoding, Context, Kernels,
@@ -23,7 +23,7 @@ use crate::{
         batch_topology::BatchTopology,
         confidence_head::{ConfidenceHead, ConfidenceHeadError},
         draft::{
-            common::{DFlashEncodeError, DFlashNewError, DFlashOutput, DraftModel, DraftVariant},
+            common::{DraftEncodeError, DraftModel, DraftNewError, DraftOutput, DraftVariant},
             dflare::DFlare,
             dflash::DFlash,
         },
@@ -40,7 +40,7 @@ pub enum DFlashTreeError<B: Backend> {
     #[error("backend error: {0}")]
     Backend(#[source] B::Error),
     #[error("DFlash draft error: {0}")]
-    DFlash(#[from] DFlashEncodeError<B>),
+    DFlash(#[from] DraftEncodeError<B>),
     #[error("Weaver error: {0}")]
     Weaver(#[from] WeaverEncodeError<B>),
     #[error("invalid tree shape: {0}")]
@@ -58,7 +58,7 @@ pub enum DFlashSpeculatorLoadError<B: Backend> {
     #[error("ParameterLoader error: {0}")]
     ParameterLoader(#[from] ParameterLoaderError<B>),
     #[error("DFlash error: {0}")]
-    DFlash(#[from] DFlashNewError<B>),
+    DFlash(#[from] DraftNewError<B>),
     #[error("Weaver error: {0}")]
     Weaver(#[from] WeaverNewError<B>),
     #[error("confidence head error: {0}")]
@@ -108,7 +108,7 @@ pub struct TreeProposal<B: Backend> {
 
 /// A draft whose tree is still to be proposed.
 pub struct TreeDraft<B: Backend> {
-    dflash_output: DFlashOutput<B>,
+    dflash_output: DraftOutput<B>,
     dflash_depth: u32,
     root_position: u32,
 }
@@ -300,13 +300,13 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
     pub fn empty_state(
         &self,
         context_capacity: u32,
-    ) -> Result<DFlashState<B>, B::Error> {
+    ) -> Result<DraftState<B>, B::Error> {
         self.draft.empty_state(context_capacity, &self.context)
     }
 
     pub fn encode_accept(
         &self,
-        state: &mut DFlashState<B>,
+        state: &mut DraftState<B>,
         target_features: impl ExactSizeIterator<Item = impl BufferRef<Backend = B>>,
         accepted_indices: &[u32],
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
@@ -397,7 +397,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
     /// Encodes the draft that [`Self::propose_tree`] builds a tree of `shape` from.
     pub fn encode_draft(
         &self,
-        state: &mut DFlashState<B>,
+        state: &mut DraftState<B>,
         target_output_token: impl BufferRef<Backend = B>,
         target_embedding: &Embedding<B>,
         shape: &DFlashTfmTreeShape,

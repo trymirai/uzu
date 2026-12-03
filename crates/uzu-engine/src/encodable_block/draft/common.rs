@@ -26,25 +26,25 @@ use crate::{
     utils::{maybe_mut::MaybeMut, size_for_shape::size_for_shape},
 };
 
-pub struct DFlashState<B: Backend> {
+pub struct DraftState<B: Backend> {
     layer_states: Box<[LayerState<B>]>,
     context_length: u32,
     context_capacity: u32,
 }
 
-impl<B: Backend> DFlashState<B> {
+impl<B: Backend> DraftState<B> {
     pub fn context_length(&self) -> u32 {
         self.context_length
     }
 }
 
-pub struct DFlashOutput<B: Backend> {
+pub struct DraftOutput<B: Backend> {
     pub draft_hidden: B::ScratchBuffer,
     pub logits: B::ScratchBuffer,
 }
 
 #[derive(Debug, Error)]
-pub enum DFlashNewError<B: Backend> {
+pub enum DraftNewError<B: Backend> {
     #[error("Linear error: {0}")]
     Linear(#[from] LinearBlockError<B>),
     #[error("Normalization error: {0}")]
@@ -59,16 +59,16 @@ pub enum DFlashNewError<B: Backend> {
     Parameter(#[from] ParameterLoaderError<B>),
     #[error("Backend error: {0}")]
     Backend(#[source] B::Error),
-    #[error("invalid DFlash attention config: {0}")]
+    #[error("invalid draft attention config: {0}")]
     InvalidAttentionConfig(&'static str),
-    #[error("DFlash draft layer {layer_index} has a stateful stream op, which DFlash doesn't support")]
+    #[error("draft layer {layer_index} has a stateful stream op, which draft models don't support")]
     StatefulStreamOp {
         layer_index: u32,
     },
 }
 
 #[derive(Debug, Error)]
-pub enum DFlashEncodeError<B: Backend> {
+pub enum DraftEncodeError<B: Backend> {
     #[error("Backend error: {0}")]
     Backend(#[source] B::Error),
     #[error("Linear error: {0}")]
@@ -104,20 +104,17 @@ impl<B: Backend> DraftModel<B> {
         readout_input_hadamard_factors: Option<Arc<B::GlobalGpuBuffer>>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
-    ) -> Result<Self, DFlashNewError<B>> {
-        assert!(
-            config.block_size() <= ATTENTION_SUFFIX_CAPACITY,
-            "DFlash block_size exceeds attention suffix capacity"
-        );
+    ) -> Result<Self, DraftNewError<B>> {
+        assert!(config.block_size() <= ATTENTION_SUFFIX_CAPACITY, "draft block_size exceeds attention suffix capacity");
         let layers_tree = parameter_tree.subtree("layers");
         let num_layers = config.layer_configs().len() as u32;
-        // DFlash draft models are hard-coded with an additive residual.
+        // Draft models are hard-coded with an additive residual.
         let residual_config = AnyResidualConfig::AdditiveResidualConfig(AdditiveResidualConfig::default());
         let mut layers = Vec::with_capacity(num_layers as usize);
         let mut files = SharedFiles::default();
         for (layer_config, index) in config.layer_configs().iter().zip(0u32..) {
             if layer_config.rope_config.as_ref() != Some(config.rope_config()) {
-                return Err(DFlashNewError::InvalidAttentionConfig("DFlash layers must use the draft RoPE config"));
+                return Err(DraftNewError::InvalidAttentionConfig("draft layers must use the draft RoPE config"));
             }
             let layer = TransformerLayer::new(
                 config.model_dim(),
@@ -133,7 +130,7 @@ impl<B: Backend> DraftModel<B> {
             )
             .await?;
             if layer.has_ngram_embeddings() {
-                return Err(DFlashNewError::StatefulStreamOp {
+                return Err(DraftNewError::StatefulStreamOp {
                     layer_index: index,
                 });
             }
@@ -180,14 +177,14 @@ impl<B: Backend> DraftModel<B> {
         &self,
         context_capacity: u32,
         context: &B::Context,
-    ) -> Result<DFlashState<B>, B::Error> {
-        assert!(context_capacity <= self.max_context_length, "DFlash state capacity exceeds configured RoPE capacity");
+    ) -> Result<DraftState<B>, B::Error> {
+        assert!(context_capacity <= self.max_context_length, "draft state capacity exceeds configured RoPE capacity");
         let layer_states = self
             .layers
             .iter()
             .map(|layer| layer.create_empty_state(Some(context_capacity), context))
             .collect::<Result<Box<[_]>, B::Error>>()?;
-        Ok(DFlashState {
+        Ok(DraftState {
             layer_states,
             context_length: 0,
             context_capacity,
@@ -198,9 +195,9 @@ impl<B: Backend> DraftModel<B> {
         &self,
         target_features: impl ExactSizeIterator<Item = impl BufferRef<Backend = B>>,
         accepted_indices: &[u32],
-        state: &mut DFlashState<B>,
+        state: &mut DraftState<B>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<(), DFlashEncodeError<B>> {
+    ) -> Result<(), DraftEncodeError<B>> {
         if accepted_indices.is_empty() {
             return Ok(());
         }
@@ -211,12 +208,12 @@ impl<B: Backend> DraftModel<B> {
         assert_eq!(target_features.len() as u32, self.tap_count);
         let layer_feature_bytes = size_for_shape(&[self.model_dim], self.data_type);
         let context_length = state.context_length + num_tokens;
-        assert!(context_length <= state.context_capacity, "DFlash state capacity exceeded");
-        assert!(context_length <= self.max_context_length, "DFlash context exceeds configured RoPE capacity");
+        assert!(context_length <= state.context_capacity, "draft state capacity exceeded");
+        assert!(context_length <= self.max_context_length, "draft context exceeds configured RoPE capacity");
 
         let mut packed_target_features = command_buffer
             .allocate_scratch_for_shape(&[num_tokens, self.tap_count, self.model_dim], self.data_type)
-            .map_err(DFlashEncodeError::Backend)?;
+            .map_err(DraftEncodeError::Backend)?;
         for (tap_index, features) in target_features.enumerate() {
             assert!(features.size() % layer_feature_bytes == 0);
             for (token_index, &accepted_index) in accepted_indices.iter().enumerate() {
@@ -241,16 +238,16 @@ impl<B: Backend> DraftModel<B> {
         for ((layer, layer_state), (key_value, key_norm_scales)) in
             self.layers.iter().zip(state.layer_states.iter_mut()).zip(layer_key_values)
         {
-            layer_state.prepare(state.context_length, num_tokens).map_err(DFlashEncodeError::Backend)?;
+            layer_state.prepare(state.context_length, num_tokens).map_err(DraftEncodeError::Backend)?;
             let attention = (layer.mixer.as_ref() as &dyn Any)
                 .downcast_ref::<Attention<B>>()
-                .expect("DFlash draft layers must use attention mixers");
+                .expect("draft layers must use attention mixers");
             let attention_state = (layer_state.mixer_mut() as &mut dyn Any)
                 .downcast_mut::<AttentionState<B>>()
-                .expect("DFlash draft layer states must be attention states");
+                .expect("draft layer states must be attention states");
             attention
                 .append_projected_kv(&key_value, num_tokens, key_norm_scales, attention_state, command_buffer)
-                .map_err(DFlashEncodeError::Backend)?;
+                .map_err(DraftEncodeError::Backend)?;
         }
         state.context_length = context_length;
         Ok(())
@@ -261,15 +258,15 @@ impl<B: Backend> DraftModel<B> {
         target_embedding: &Embedding<B>,
         target_output_token: impl BufferRef<Backend = B>,
         batch_size: u32,
-        state: &mut DFlashState<B>,
+        state: &mut DraftState<B>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<DFlashOutput<B>, DFlashEncodeError<B>> {
+    ) -> Result<DraftOutput<B>, DraftEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("draft");
 
-        assert!(batch_size >= 2 && batch_size <= self.block_size, "batch size exceeds DFlash block size");
+        assert!(batch_size >= 2 && batch_size <= self.block_size, "batch size exceeds the draft block size");
         assert!(
             state.context_length + batch_size <= self.max_context_length,
-            "DFlash block positions exceed configured RoPE capacity"
+            "draft block positions exceed configured RoPE capacity"
         );
         assert_eq!(
             target_output_token.size(),
@@ -291,7 +288,7 @@ impl<B: Backend> DraftModel<B> {
         let mut stream = ResidualStream::Single(block_embeddings);
         for (layer_index, (layer, layer_state)) in self.layers.iter().zip(state.layer_states.iter_mut()).enumerate() {
             let command_buffer = &mut *command_buffer.debug_group(&format!("layer {layer_index}"));
-            layer_state.prepare(state.context_length, batch_size).map_err(DFlashEncodeError::Backend)?;
+            layer_state.prepare(state.context_length, batch_size).map_err(DraftEncodeError::Backend)?;
             stream = layer.encode(
                 stream,
                 None::<&B::ScratchBuffer>,
@@ -306,12 +303,12 @@ impl<B: Backend> DraftModel<B> {
         let draft_hidden = self
             .output_norm
             .encode(&stream, 0, batch_size, None::<&mut B::ScratchBuffer>, command_buffer)
-            .map_err(DFlashEncodeError::Backend)?;
+            .map_err(DraftEncodeError::Backend)?;
 
         let row_bytes = size_for_shape(&[target_embedding.model_dim()], DataType::BF16);
         let lookahead_rows = Range::from(row_bytes..batch_size as usize * row_bytes);
         let mut lookahead_hidden =
-            command_buffer.allocate_scratch(lookahead_rows.iter().len()).map_err(DFlashEncodeError::Backend)?;
+            command_buffer.allocate_scratch(lookahead_rows.iter().len()).map_err(DraftEncodeError::Backend)?;
         command_buffer.encode_copy(draft_hidden.subrange(lookahead_rows), &mut lookahead_hidden);
         let logits = target_embedding.encode_readout(
             &lookahead_hidden,
@@ -322,7 +319,7 @@ impl<B: Backend> DraftModel<B> {
             command_buffer,
         )?;
 
-        Ok(DFlashOutput {
+        Ok(DraftOutput {
             draft_hidden,
             logits,
         })
