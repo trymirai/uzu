@@ -182,7 +182,12 @@ impl<B: Backend> AttentionState<B> {
 
         Ok(Self {
             indexer: if let Some(indexer) = &attention.indexer {
-                Some(IndexerCache::new(&indexer.config, max_prefix_elements, context)?)
+                Some(IndexerCache::new(
+                    &indexer.config,
+                    attention.rope.as_ref().expect("sparse attention requires RoPE").kind(),
+                    max_prefix_elements,
+                    context,
+                )?)
             } else {
                 None
             },

@@ -2,6 +2,8 @@ import definitions;
 import common.hadamard;
 import common.workgroup_reduction;
 import generated.kv_layout;
+import generated.rope;
+import vision.patch_grid;
 
 public static const uint ATTENTION_THREADS = 1024;
 static const uint ATTENTION_MAX_HEAD_DIM = 512;
@@ -68,6 +70,13 @@ public uint mrope_axis_offset(
     return grid_column;
   }
   return 0;
+}
+
+public uint3 mrope_coordinates(RoPEGridParams grid, uint position_offset, uint row) {
+  let cell = grid.first_cell + row;
+  let grid_size = grid.grid_width * grid.grid_height;
+  let patch = vision_patch_coordinates(cell % grid_size, grid.grid_width, grid.merge_size);
+  return uint3(position_offset + cell / grid_size * max(grid.grid_width, grid.grid_height), patch);
 }
 
 float rotation_sign(uint channel) {

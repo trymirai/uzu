@@ -10,8 +10,10 @@ pub fn indexer_cache_update(
     accepted_count: u32,
     prefix_tokens: u32,
     cached_block_row: u32,
+    #[optional(has_rope_coordinates)] unpooled_rope_coordinates: Option<*mut u32>,
     #[specialize] head_dim: u32,
     #[specialize] compression_ratio: u32,
+    #[specialize] has_rope_coordinates: bool,
 ) {
     let partial_block_start = (prefix_tokens + accepted_count) / compression_ratio * compression_ratio;
     for (index, &draft_node) in accepted_indices.iter().take(accepted_count as usize).enumerate() {
@@ -34,6 +36,14 @@ pub fn indexer_cache_update(
                     unpooled_keys.add((tail_row * head_dim) as usize),
                     head_dim as usize,
                 );
+                if has_rope_coordinates {
+                    let coordinates = unpooled_rope_coordinates.unwrap();
+                    std::ptr::copy_nonoverlapping(
+                        coordinates.add(draft_row as usize * 3),
+                        coordinates.add(tail_row as usize * 3),
+                        3,
+                    );
+                }
             }
         }
     }

@@ -5,7 +5,6 @@ import generated.kv_layout;
 import generated.qkv_norm;
 import generated.rope;
 import generated.trie;
-import vision.patch_grid;
 
 groupshared float prepare_pooled_key[ATTENTION_DIMS * SIMD_SIZE];
 
@@ -80,6 +79,7 @@ func AttentionPrepare<ElementT : IStorageFloat>(
     uint query_rows,
     [[Optional("pool_keys")]] uint prefix_tokens,
     [[Optional("has_trie")]] Ptr<TrieNode, Access.Read> trie,
+    [[Optional("pool_keys && (rope_kind == RoPEKind::ContiguousGrid || rope_kind == RoPEKind::InterleavedGrid)")]] Ptr<uint, Access.ReadWrite> raw_rope_coordinates,
     [[Groups("suffix_length")]] uint token,
     [[Groups("num_q_heads + num_kv_heads * (if pool_keys { 1 } else { 2 })")]] uint head,
     [[Threads("32")]] uint tid,
@@ -115,8 +115,15 @@ func AttentionPrepare<ElementT : IStorageFloat>(
   let scales = is_query ? query_norm_scales : is_key ? key_norm_scales : value_norm_scales;
   let row = token * input_row_stride + head * HEAD_DIM;
   let token_height = has_trie ? trie[token].height : token;
+  let has_mrope = rope_kind == RoPEKind.ContiguousGrid || rope_kind == RoPEKind.InterleavedGrid;
   if (is_pooled_key) {
     // One key head: cached partial block, then one raw row per draft node.
+    if (has_mrope && lane == 0) {
+      let coordinates = mrope_coordinates(rope_grid, rope_position_offset, token_height);
+      for (uint axis = 0; axis < 3; axis++) {
+        raw_rope_coordinates[(compression_ratio - 1 + token) * 3 + axis] = coordinates[axis];
+      }
+    }
     let block_start = prefix_tokens - prefix_tokens % compression_ratio;
     let completes_block = (prefix_tokens + token_height + 1) % compression_ratio == 0;
     for (uint a = 0; a < dims; a++) {
@@ -171,15 +178,14 @@ func AttentionPrepare<ElementT : IStorageFloat>(
     : rope_position_offset + token_height;
   var grid_row = 0u;
   var grid_column = 0u;
-  let has_mrope = rope_kind == RoPEKind.ContiguousGrid || rope_kind == RoPEKind.InterleavedGrid;
   if (has_mrope) {
-    // Rows are cells of grids in raster order: a text token is a 1x1 grid.
-    let cell = rope_grid.first_cell + (has_trie ? trie[token].height : token);
-    let grid_size = rope_grid.grid_width * rope_grid.grid_height;
-    rope_position = rope_position_offset + cell / grid_size * max(rope_grid.grid_width, rope_grid.grid_height);
-    let patch = vision_patch_coordinates(cell % grid_size, rope_grid.grid_width, rope_grid.merge_size);
-    grid_row = patch.y;
-    grid_column = patch.x;
+    let is_cached_block_start = is_pooled_key && rope_position < prefix_tokens;
+    let coordinates = is_cached_block_start
+      ? uint3(raw_rope_coordinates[0], raw_rope_coordinates[1], raw_rope_coordinates[2])
+      : mrope_coordinates(rope_grid, rope_position_offset, is_pooled_key ? rope_position - prefix_tokens : token_height);
+    rope_position = coordinates.x;
+    grid_column = coordinates.y;
+    grid_row = coordinates.z;
   }
 
   float values[ATTENTION_DIMS];

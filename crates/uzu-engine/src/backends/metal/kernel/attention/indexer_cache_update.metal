@@ -13,8 +13,10 @@ PUBLIC KERNEL(IndexerCacheUpdate)(
     const constant uint& accepted_count,
     const constant uint& prefix_tokens,
     const constant uint& cached_block_row,
+    device uint* unpooled_rope_coordinates OPTIONAL(has_rope_coordinates),
     const uint head_dim SPECIALIZE,
     const uint compression_ratio SPECIALIZE,
+    const bool has_rope_coordinates SPECIALIZE,
     const uint element AXIS(accepted_count* head_dim, 256)
 ) {
   const uint accepted_index = element / head_dim;
@@ -35,5 +37,8 @@ PUBLIC KERNEL(IndexerCacheUpdate)(
     const uint tail_row = token_position % compression_ratio;
     const uint draft_row = compression_ratio - 1 + draft_node;
     unpooled_keys[size_t(tail_row) * head_dim + channel] = unpooled_keys[size_t(draft_row) * head_dim + channel];
+    if (has_rope_coordinates && channel < 3) {
+      unpooled_rope_coordinates[tail_row * 3 + channel] = unpooled_rope_coordinates[draft_row * 3 + channel];
+    }
   }
 }
