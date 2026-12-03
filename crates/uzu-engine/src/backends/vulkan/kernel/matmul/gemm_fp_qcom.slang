@@ -1,6 +1,5 @@
 import definitions;
 import generated.gemm;
-import generated.gemm_b_layout;
 import matmul.common.matmul;
 import matmul.common.qcom_coopmat;
 
@@ -8,12 +7,6 @@ using namespace linalg;
 
 groupshared float qcom_fp_gemv_partials[4][4][64];
 groupshared uint qcom_fp_a_stage[4][512];
-
-uint bf16_pair_to_f16_pair(uint packed) {
-  let lo = half(asfloat(packed << 16u)).storageBits();
-  let hi = half(asfloat(packed & 0xffff0000u)).storageBits();
-  return (lo & 0xffffu) | (hi << 16u);
-}
 
 void stage_a_fp16_block<let BM : int>(
   Ptr<bf16, Access.Read> a_bf16,
@@ -39,13 +32,7 @@ void stage_a_fp16_block<let BM : int>(
     uint4 words = uint4(0u);
     if (m_row < m && a_off < k_end) {
       if (a_aligned && a_off + 8u <= k_end) {
-        let raw = load_aligned<uint4, 16>(a_u32, m_row * a_row_words + (a_off >> 1));
-        words = uint4(
-          bf16_pair_to_f16_pair(raw.x),
-          bf16_pair_to_f16_pair(raw.y),
-          bf16_pair_to_f16_pair(raw.z),
-          bf16_pair_to_f16_pair(raw.w)
-        );
+        words = bf16_word_to_f16(load_aligned<uint4, 16>(a_u32, m_row * a_row_words + (a_off >> 1)));
       } else {
         [unroll]
         for (uint p = 0u; p < 4u; p++) {
@@ -133,8 +120,8 @@ void gemm_fp16_qcom_run<let BM : int>(
             let w1 = load_aligned<uint4, 16>(b, base + 4u);
             [unroll]
             for (uint p = 0u; p < 4u; p++) {
-              w_u32[p] = bf16_pair_to_f16_pair(w0[p]);
-              w_u32[4u + p] = bf16_pair_to_f16_pair(w1[p]);
+              w_u32[p] = bf16_word_to_f16(w0[p]);
+              w_u32[4u + p] = bf16_word_to_f16(w1[p]);
             }
           } else {
             [unroll]
@@ -147,7 +134,7 @@ void gemm_fp16_qcom_run<let BM : int>(
             }
           }
           let mat_a = qcom_construct_coopmat<half, 64, 16, CoopMatMatrixUse.MatrixA, 16>(
-            qcom_bitcast_u32x8_to_f16x16(w_u32)
+            qcom_bitcast_array<half, 16>(w_u32)
           );
           CoopMat<half, MemoryScope.Subgroup, 16, BM, CoopMatMatrixUse.MatrixB> mat_b;
           if (BM == 64) {
@@ -157,7 +144,7 @@ void gemm_fp16_qcom_run<let BM : int>(
               a_u32[i] = qcom_fp_a_stage[sub][lane * 8u + i];
             }
             mat_b = qcom_construct_coopmat<half, 16, BM, CoopMatMatrixUse.MatrixB, 16>(
-              qcom_bitcast_u32x8_to_f16x16(a_u32)
+              qcom_bitcast_array<half, 16>(a_u32)
             );
           } else {
             mat_b = CoopMat<half, MemoryScope.Subgroup, 16, BM, CoopMatMatrixUse.MatrixB>

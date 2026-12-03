@@ -10,12 +10,108 @@ use crate::{
         },
         vulkan::{
             VkDeviceCapabilities, VkPhysicalDevice,
-            gpu_types::{gemm::INT8_FOLD_ENTRIES, gemm_b_layout::GemmBLayout, gemm_tiling::GemmTiling},
-            kernel::matmul::VkGemvTile,
+            gpu_types::gemm::{GEMV_INPUT_ROW_TILE, GemmBLayout, GemmTiling, INT8_FOLD_ENTRIES},
         },
     },
     data_type::DataType,
 };
+
+const FP_K_BLOCK: u32 = 128;
+const DEFAULT_RESULTS_PER_SIMDGROUP: u32 = 4;
+const DEFAULT_NUM_SIMDGROUPS: u32 = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VkGemvTile {
+    pub input_aligned: bool,
+    pub full_tile: bool,
+    pub num_simdgroups: u32,
+    pub results_per_simdgroup: u32,
+    pub input_row_tile: u32,
+    pub group_lanes: u32,
+}
+
+impl VkGemvTile {
+    const fn new(
+        num_simdgroups: u32,
+        results_per_simdgroup: u32,
+        group_lanes: u32,
+    ) -> Self {
+        Self {
+            input_aligned: false,
+            full_tile: false,
+            num_simdgroups,
+            results_per_simdgroup,
+            input_row_tile: 1,
+            group_lanes,
+        }
+    }
+
+    pub const fn output_row_tile(self) -> u32 {
+        self.num_simdgroups * self.results_per_simdgroup
+    }
+
+    pub fn dense(
+        m: u32,
+        n: u32,
+        k: u32,
+        bf16_io: bool,
+        gathered: bool,
+    ) -> Self {
+        let mut selected = Self::new(DEFAULT_NUM_SIMDGROUPS, DEFAULT_RESULTS_PER_SIMDGROUP, 1);
+        if bf16_io && !gathered && (2..=4).contains(&m) {
+            selected.input_row_tile = m.next_power_of_two();
+        }
+        selected.input_aligned = k.is_multiple_of(FP_K_BLOCK);
+        selected.full_tile = n.is_multiple_of(selected.output_row_tile());
+        selected
+    }
+
+    pub fn quantized(
+        shape: &MatmulShape,
+        b_layout: GemmBLayout,
+        bf16_io: bool,
+    ) -> Self {
+        let MatmulShape {
+            m,
+            n,
+            k,
+            gathered,
+            ..
+        } = *shape;
+        let bits = shape.b_bits.expect("quantized B has bits");
+        let group = shape.b_group_size.expect("quantized B has a group size");
+        let lane_run = match bits {
+            2 => 32,
+            4 => 16,
+            _ => 8,
+        };
+        let lanes = matches!(group, 16 | 32 | 64 | 128)
+            && group.is_multiple_of(lane_run)
+            && k.is_multiple_of(8 / bits)
+            && (!gathered || (m <= 8 && n >= DEFAULT_RESULTS_PER_SIMDGROUP));
+        let mut tile = if !lanes {
+            Self::new(8, 1, 1)
+        } else if bf16_io
+            && m == 1
+            && b_layout == GemmBLayout::Tiled
+            && !gathered
+            && (group / 2).is_multiple_of(lane_run)
+        {
+            Self::new(4, 2, 2)
+        } else {
+            let mut tile = Self::new(DEFAULT_NUM_SIMDGROUPS, DEFAULT_RESULTS_PER_SIMDGROUP, group / lane_run);
+            if bf16_io && !gathered && (2..=GEMV_INPUT_ROW_TILE).contains(&m) {
+                // The kernel compiles power-of-two input tiles only; the shader clamps out-of-range rows.
+                tile.input_row_tile = m.next_power_of_two();
+                tile.results_per_simdgroup = (16 / tile.input_row_tile).min(4);
+            }
+            tile
+        };
+        tile.input_aligned = lanes && k.is_multiple_of(group);
+        tile.full_tile = lanes && n.is_multiple_of(tile.output_row_tile());
+        tile
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VkMatmulPlan {
@@ -70,11 +166,13 @@ impl VkMatmulPlan {
         let capabilities = device.capabilities;
         let units = device.gpu_core_count;
         let max_shared = device.limits.max_shared_memory_size;
+        let qcom_gemv_int8 =
+            capabilities.contains(VkDeviceCapabilities::QCOM_COOPMAT_INT8 | VkDeviceCapabilities::SIGNED_DOT_PRODUCT);
         if shape.a == ActivationFormat::Bf16
             && m <= 8
             && Self::a8_quantization(shape, data_types, capabilities).is_some()
         {
-            if shape.gathered && capabilities.contains(VkDeviceCapabilities::QCOM_COOPMAT_INT8) {
+            if shape.gathered && qcom_gemv_int8 {
                 return Self::GemvInt8Qcom {
                     input_rows: 1,
                 };
@@ -144,13 +242,16 @@ impl VkMatmulPlan {
             && (shape.b_is_trellis || k.is_multiple_of(ACTIVATION_SCALE_GROUP_SIZE))
         {
             if shape.gathered || m <= 2 {
-                return Self::GemvInt8Qcom {
-                    input_rows: if shape.gathered {
-                        1
-                    } else {
-                        m
-                    },
-                };
+                if qcom_gemv_int8 {
+                    return Self::GemvInt8Qcom {
+                        input_rows: if shape.gathered {
+                            1
+                        } else {
+                            m
+                        },
+                    };
+                }
+                return Self::gemv_int8(m, shape.gathered, device.limits.subgroup_size);
             }
             let row_block = if m <= 16 {
                 16
@@ -257,14 +358,7 @@ impl VkMatmulPlan {
             shape.b_bits != Some(2)
                 || (shape.b_prologue == GemmBPrologueKind::ScaleBiasDequant
                     && !shape.signed_codes
-                    && matches!(
-                        self,
-                        Self::Gemv(_)
-                            | Self::GemvInt8 { .. }
-                            | Self::GemvInt8Qcom { .. }
-                            | Self::GemmInt8 { .. }
-                            | Self::GemmInt8Qcom { .. }
-                    )),
+                    && (matches!(self, Self::Gemv(_)) || self.is_a8())),
             "2-bit codes are unsigned ScaleBias weights on the GEMV and the A8 kernels",
         )?;
         require(
@@ -272,10 +366,7 @@ impl VkMatmulPlan {
             "B is transposed, without a leading dimension",
         )?;
         let gemm = matches!(self, Self::GemmTensor(_) | Self::Gemm(_));
-        let a8 = matches!(
-            self,
-            Self::GemvInt8 { .. } | Self::GemvInt8Qcom { .. } | Self::GemmInt8 { .. } | Self::GemmInt8Qcom { .. }
-        );
+        let a8 = self.is_a8();
         require(
             shape.b_is_trellis == (shape.a == ActivationFormat::Trellis),
             "trellis B takes trellis A, and only that",
@@ -311,6 +402,7 @@ impl VkMatmulPlan {
             Self::GemmInt8 {
                 ..
             } => self.int8_shared_bytes(shape),
+            Self::GemmTensor(tiling) => 16 * tiling.tensor_staging(),
             Self::Gemm(tiling) => {
                 let bytes = |left: bool, size: u32| tiling.scalar_staging(left, size) * size;
                 bytes(true, input.size_in_bytes() as u32) + bytes(false, weights.size_in_bytes() as u32)
@@ -318,6 +410,31 @@ impl VkMatmulPlan {
             _ => 0,
         };
         require(shared <= limits.max_shared_memory_size, "the staging exceeds the device's shared memory")
+    }
+
+    pub fn is_a8(&self) -> bool {
+        matches!(
+            self,
+            Self::GemvInt8 { .. } | Self::GemvInt8Qcom { .. } | Self::GemmInt8 { .. } | Self::GemmInt8Qcom { .. }
+        )
+    }
+
+    pub fn splits(&self) -> u32 {
+        match *self {
+            Self::GemmInt8 {
+                splits,
+                ..
+            }
+            | Self::GemmInt8Qcom {
+                splits,
+                ..
+            }
+            | Self::GemmFpQcom {
+                splits,
+                ..
+            } => splits,
+            _ => 1,
+        }
     }
 
     /// The formats the kernels decode: 4-wide states with 1 to 16 transition bits, or 2-wide with 1 to 7. Restart
@@ -332,7 +449,13 @@ impl VkMatmulPlan {
             }
     }
 
-    pub fn fuses_output_rht(&self) -> bool {
+    pub fn fuses_output_rht(
+        &self,
+        gathered: bool,
+    ) -> bool {
+        if gathered {
+            return false;
+        }
         match *self {
             Self::GemmInt8 {
                 ..
@@ -346,7 +469,6 @@ impl VkMatmulPlan {
             Self::GemvInt8 {
                 rows,
                 input_rows,
-                ..
             } => input_rows == 1 && rows >= 4,
             _ => false,
         }
@@ -420,11 +542,20 @@ impl VkMatmulPlan {
         m: u32,
         capabilities: VkDeviceCapabilities,
     ) -> bool {
-        m >= 1
-            && (capabilities.contains(VkDeviceCapabilities::UNSIGNED_DOT_PRODUCT)
-                || capabilities.contains(VkDeviceCapabilities::QCOM_COOPMAT_INT8)
-                || (capabilities.contains(VkDeviceCapabilities::SIGNED_DOT_PRODUCT) && m <= 8)
-                || (m >= 2 && (m <= 8 || int8_gemm(capabilities))))
+        match m {
+            0 => false,
+            1 => capabilities.intersects(
+                VkDeviceCapabilities::UNSIGNED_DOT_PRODUCT
+                    | VkDeviceCapabilities::SIGNED_DOT_PRODUCT
+                    | VkDeviceCapabilities::QCOM_COOPMAT_INT8,
+            ),
+            2..=8 => true,
+            _ => {
+                capabilities
+                    .intersects(VkDeviceCapabilities::UNSIGNED_DOT_PRODUCT | VkDeviceCapabilities::QCOM_COOPMAT_INT8)
+                    || int8_gemm(capabilities)
+            },
+        }
     }
 
     pub fn tiled_layout(
@@ -445,19 +576,23 @@ impl VkMatmulPlan {
         gathered: bool,
         subgroup_size: u32,
     ) -> Self {
+        let input_rows = if gathered {
+            1
+        } else {
+            m.min(8)
+        };
         Self::GemvInt8 {
-            rows: match m {
-                _ if subgroup_size > 64 => 8,
-                0..=1 => 8,
-                2 => 4,
-                3..=4 => 2,
-                _ => 1,
-            },
-            input_rows: if gathered {
-                1
+            rows: if subgroup_size > 64 {
+                8
             } else {
-                m.min(8)
+                match input_rows {
+                    0..=1 => 8,
+                    2 => 4,
+                    3..=4 => 2,
+                    _ => 1,
+                }
             },
+            input_rows,
         }
     }
 
@@ -491,10 +626,10 @@ fn int8_block_n(k_slices: u32) -> u32 {
 
 fn tensor_tiling(m: u32) -> GemmTiling {
     match m {
-        0..=16 => GemmTiling::Tile16x64x64_Simdgroups1x4x2,
-        17..=32 => GemmTiling::Tile32x64x64_Simdgroups1x4x2,
-        33..=64 => GemmTiling::Tile64x128x32_Simdgroups2x4x1,
-        _ => GemmTiling::Tile128x128x32_Simdgroups2x4x1,
+        0..=16 => GemmTiling::Tile16x64x64Simdgroups1x4x2,
+        17..=32 => GemmTiling::Tile32x64x64Simdgroups1x4x2,
+        33..=64 => GemmTiling::Tile64x128x32Simdgroups2x4x1,
+        _ => GemmTiling::Tile128x128x32Simdgroups2x4x1,
     }
 }
 
@@ -509,22 +644,22 @@ fn scalar_tiling(
     const SIMDGROUP_QUANT_LARGE_M_MIN: u32 = 64;
     const SIMDGROUP_QUANT_WIDE_N_MIN: u32 = 6144;
     let tiling = match group {
-        None if 2 * m.max(n) > k => GemmTiling::Tile64x64x16_Simdgroups2x2,
-        None => GemmTiling::Tile64x32x32_Simdgroups2x2,
+        None if 2 * m.max(n) > k => GemmTiling::Tile64x64x16Simdgroups2x2,
+        None => GemmTiling::Tile64x32x32Simdgroups2x2,
         Some(_) if m < SIMDGROUP_QUANT_SMALL_M_MAX => {
-            if m <= SIMDGROUP_QUANT_NARROW_BLOCK_M || m.is_multiple_of(SIMDGROUP_QUANT_NARROW_BLOCK_M) {
-                GemmTiling::Tile8x32x32_Simdgroups1x1
+            if m.is_multiple_of(SIMDGROUP_QUANT_NARROW_BLOCK_M) {
+                GemmTiling::Tile8x32x32Simdgroups1x1
             } else {
-                GemmTiling::Tile32x32x32_Simdgroups2x2
+                GemmTiling::Tile32x32x32Simdgroups2x2
             }
         },
         Some(_) if m >= SIMDGROUP_QUANT_LARGE_M_MIN && n >= SIMDGROUP_QUANT_WIDE_N_MIN && n.is_multiple_of(64) => {
-            GemmTiling::Tile64x64x32_Simdgroups2x2
+            GemmTiling::Tile64x64x32Simdgroups2x2
         },
-        Some(_) => GemmTiling::Tile32x32x32_Simdgroups2x2,
+        Some(_) => GemmTiling::Tile32x32x32Simdgroups2x2,
     };
     match group {
-        Some(group) if !group.is_multiple_of(tiling.block_k()) => GemmTiling::Tile64x64x16_Simdgroups2x2,
+        Some(group) if !group.is_multiple_of(tiling.block_k()) => GemmTiling::Tile64x64x16Simdgroups2x2,
         _ => tiling,
     }
 }

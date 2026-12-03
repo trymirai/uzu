@@ -4,6 +4,10 @@ import generated.trie;
 
 static const uint NGRAM_GATE_THREADS = 256;
 
+float silu(float x) {
+  return x / (1.0 + exp(-x));
+}
+
 [[Variants("T", "float, half, bf16")]]
 [[Kernel]] [[Public]] func NGramGate<T: IStorageFloat>(
   Ptr<T, Access.Read> keys,
@@ -30,25 +34,17 @@ static const uint NGRAM_GATE_THREADS = 256;
   let scale_row_offset = stream_index * model_dim;
   let dim = float(model_dim);
 
-  float key_square_sum = 0.0;
-  float query_square_sum = 0.0;
-  float scaled_dot = 0.0;
-  float value_square_sum = 0.0;
+  float4 local_sums = 0.0;
   for (uint i = thread_in_row; i < model_dim; i += NGRAM_GATE_THREADS) {
     let key = keys[row_offset + i].toFloat();
     let query = stream[row_offset + i].toFloat();
     let value = values[value_offset + i].toFloat();
     let key_scale = key_scales[scale_row_offset + i] + scale_offset;
     let query_scale = query_scales[scale_row_offset + i] + scale_offset;
-    key_square_sum += key * key;
-    query_square_sum += query * query;
-    scaled_dot += key * key_scale * query * query_scale;
-    value_square_sum += value * value;
+    local_sums += float4(key * key, query * query, key * key_scale * query * query_scale, value * value);
   }
 
-  let sums = workgroup_reduce<VectorSum<4>, NGRAM_GATE_THREADS>(
-    float4(key_square_sum, query_square_sum, scaled_dot, value_square_sum)
-  );
+  let sums = workgroup_reduce<VectorSum<4>, NGRAM_GATE_THREADS>(local_sums);
 
   let key_rms_inv = rsqrt(sums.x / dim + epsilon);
   let query_rms_inv = rsqrt(sums.y / dim + epsilon);
@@ -65,7 +61,7 @@ static const uint NGRAM_GATE_THREADS = 256;
   }
 }
 
-float ngram_conv_sample<T: IStorageFloat>(
+T ngram_conv_sample<T: IStorageFloat>(
   Ptr<T, Access.Read> conv_input,
   Ptr<T, Access.Read> state,
   uint padded_row,
@@ -74,9 +70,9 @@ float ngram_conv_sample<T: IStorageFloat>(
   uint channel,
 ) {
   if (padded_row < state_rows) {
-    return state[padded_row * channels + channel].toFloat();
+    return state[padded_row * channels + channel];
   }
-  return conv_input[(padded_row - state_rows) * channels + channel].toFloat();
+  return conv_input[(padded_row - state_rows) * channels + channel];
 }
 
 [[Variants("T", "float, half, bf16")]]
@@ -99,15 +95,14 @@ float ngram_conv_sample<T: IStorageFloat>(
     float accumulator = 0.0;
     for (uint tap = 0; tap < kernel_size; ++tap) {
       accumulator += weights[channel * kernel_size + tap] *
-                     ngram_conv_sample(conv_input, state, row + tap, state_rows, channels, channel);
+                     ngram_conv_sample(conv_input, state, row + tap, state_rows, channels, channel).toFloat();
     }
-    let activated = accumulator / (1.0 + exp(-accumulator));
     let index = row * channels + channel;
-    stream[index] = T.fromFloat(stream[index].toFloat() + gated[index].toFloat() + activated);
+    stream[index] = T.fromFloat(stream[index].toFloat() + gated[index].toFloat() + silu(accumulator));
   } else {
     let state_row = row - num_tokens;
     next_state[state_row * channels + channel] =
-        T.fromFloat(ngram_conv_sample(conv_input, state, num_tokens + state_row, state_rows, channels, channel));
+        ngram_conv_sample(conv_input, state, num_tokens + state_row, state_rows, channels, channel);
   }
 }
 
@@ -150,24 +145,21 @@ T ngram_parent_state<T: IStorageFloat>(
 
   for (uint node = 0; node < num_tokens; ++node) {
     let parent = trie[node].parent;
-    let own = conv_input[node * channels + channel].toFloat();
-    let own_offset = node * state_rows * channels;
+    let index = node * channels + channel;
+    let own = conv_input[index];
+    let own_offset = node * state_rows * channels + channel;
 
-    float accumulator = weights[weight_row + state_rows] * own;
+    float accumulator = weights[weight_row + state_rows] * own.toFloat();
     for (uint tap = 0; tap < state_rows; ++tap) {
       let value = ngram_parent_state(state, node_states, parent, tap, state_rows, channels, channel);
       accumulator += weights[weight_row + tap] * value.toFloat();
-    }
-    let activated = accumulator / (1.0 + exp(-accumulator));
-    let index = node * channels + channel;
-    stream[index] = T.fromFloat(stream[index].toFloat() + gated[index].toFloat() + activated);
-
-    for (uint row = 0; row + 1 < state_rows; ++row) {
-      node_states[own_offset + row * channels + channel] =
-          ngram_parent_state(state, node_states, parent, row + 1, state_rows, channels, channel);
+      if (tap > 0) {
+        node_states[own_offset + (tap - 1) * channels] = value;
+      }
     }
     if (state_rows > 0) {
-      node_states[own_offset + (state_rows - 1) * channels + channel] = T.fromFloat(own);
+      node_states[own_offset + (state_rows - 1) * channels] = own;
     }
+    stream[index] = T.fromFloat(stream[index].toFloat() + gated[index].toFloat() + silu(accumulator));
   }
 }

@@ -4,7 +4,6 @@ import common.activation_quantization;
 import common.hadamard;
 import common.workgroup_reduction;
 import generated.gemm;
-import generated.gemm_b_layout;
 import generated.quantization;
 import generated.trellis;
 import matmul.common.int8_operands;
@@ -76,7 +75,7 @@ void gemv_body<X : IMatmulOperand, B : IStorageFloat, D : IStorageFloat, W : IMa
 [[Precondition("encode", "ROWS_PER_LANE == 1 || b_prologue == GemmBPrologueKind::FullPrecision || quantization_mode != QuantizationMode::U4 || k.is_multiple_of(2)")]]
 [[Precondition("encode", "ROWS_PER_LANE == 1 || b_prologue == GemmBPrologueKind::FullPrecision || quantization_mode != QuantizationMode::U2 || k.is_multiple_of(4)")]]
 [[Precondition("encode", "ROWS_PER_LANE == 1 || !INPUT_ALIGNED || k.is_multiple_of(if b_prologue == GemmBPrologueKind::FullPrecision { 128 } else { group_size })")]]
-[[Precondition("encode", "ROWS_PER_LANE == 1 || !FULL_TILE || (n.is_multiple_of(NUM_SIMDGROUPS * ROWS_PER_LANE) && m.is_multiple_of(INPUT_ROW_TILE))")]]
+[[Precondition("encode", "ROWS_PER_LANE == 1 || !FULL_TILE || n.is_multiple_of(NUM_SIMDGROUPS * ROWS_PER_LANE)")]]
 [[Precondition("encode", "b_layout == GemmBLayout::RowMajor || (b_prologue != GemmBPrologueKind::FullPrecision && k.is_multiple_of(128))")]]
 func Gemv<A: IStorageFloat, B: IStorageFloat, D: IStorageFloat, let INPUT_ROW_TILE: uint, let ROWS_PER_LANE: uint>(
   Ptr<uint, Access.Read> b,
@@ -308,12 +307,8 @@ func GemvInt8<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool>(
     }
     let input = first_input + part / ROWS;
     let row = first_row + part % ROWS;
-    if (part < INPUT_ROWS * ROWS && input < m && row < n && (!gathered || params.gathers(gather[input * n + row]))) {
-      var weight_row = row;
-      if (gathered) {
-        weight_row = params.gathered_row(gather[input * n + row]);
-      }
-      let projected = int8.output(value, input, weight_row);
+    if (part < INPUT_ROWS * ROWS && input < m && row < n) {
+      let projected = int8.output(value, input, row);
       let bias_value = has_bias ? bias[row].toFloat() : 0.0;
       d[input * d_row_stride + row] = D.fromFloat(gemm_output(projected, bias_value, params));
     }
@@ -347,7 +342,7 @@ func GemvInt8<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool>(
         }
         stored = output.toFloat();
       }
-      if (has_rht) {
+      if (I == 0 && has_rht) {
         GroupMemoryBarrierWithGroupSync();
         if (part < held) {
           gemv_int8_partials[row_local] = stored;

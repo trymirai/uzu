@@ -6,8 +6,8 @@ use crate::{
             kernel::{DeltaNetNormGateKernel, DeltaNetUpdateKernel},
         },
         vulkan::{
-            DeltaNetNormGateVulkanKernel, DeltaNetUpdateVulkanKernel, Error, VkBuffer, VkCommandBufferEncoding,
-            VkContext, Vulkan,
+            Error, VkCommandBufferEncoding, VkContext, Vulkan,
+            kernel::{DeltaNetNormGateVulkanKernel, DeltaNetUpdateVulkanKernel},
         },
     },
     data_type::DataType,
@@ -50,14 +50,12 @@ impl DeltaNetUpdateKernel for VkDeltaNetUpdateKernel {
         activation_alpha: f32,
         command_buffer: &mut VkCommandBufferEncoding,
     ) {
-        let (state, state_range) = state.parts();
-        let (output, output_range) = out.reborrow().parts();
         self.update.encode(
-            VkBuffer::resolve_ref(in_proj),
-            VkBuffer::resolve_ref(a_log),
-            VkBuffer::resolve_ref(dt_bias),
-            VkBuffer::resolve(state, state_range),
-            VkBuffer::resolve(output, output_range),
+            in_proj,
+            a_log,
+            dt_bias,
+            state,
+            out.reborrow(),
             num_v_heads,
             num_k_heads,
             head_v_dim,

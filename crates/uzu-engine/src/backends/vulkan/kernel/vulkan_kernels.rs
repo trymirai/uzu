@@ -9,8 +9,11 @@ use crate::backends::{
         },
     },
     vulkan::{
-        Error, VkAttentionKernel, VkContext, VkDeltaNetChunkedPrefill, VkDeltaNetUpdateKernel, VkLinearizeChain,
-        VkLinearizeTree, VkMatmulKernel, VkRadixTopKSmall, Vulkan,
+        Error, VkContext, Vulkan,
+        kernel::{
+            VkAttentionKernel, VkDeltaNetChunkedPrefill, VkDeltaNetUpdateKernel, VkLinearizeChain, VkLinearizeTree,
+            VkMatmulKernel, VkRadixTopKSmall,
+        },
     },
 };
 

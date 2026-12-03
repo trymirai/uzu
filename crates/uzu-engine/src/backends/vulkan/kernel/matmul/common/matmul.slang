@@ -2,7 +2,6 @@ import definitions;
 import common.activation;
 import common.quantized_value;
 import generated.gemm;
-import generated.gemm_b_layout;
 import generated.quantization;
 import generated.quantization_method;
 

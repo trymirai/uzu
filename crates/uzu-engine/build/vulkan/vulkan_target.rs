@@ -10,6 +10,7 @@ use itertools::Itertools;
 use proc_macro2::TokenStream;
 use shader_slang::{
     Blob, CompileTarget, CompilerOptions, ComponentType, GlobalSession, Module, ScalarType, TargetDesc,
+    reflection::Shader,
 };
 use spirv::{Capability, Op};
 use syn::{BinOp, Expr};
@@ -21,7 +22,10 @@ use crate::{
         BlockingSlangCompiler, SlangArgumentType, SlangCompilerFields, SlangGpuTypes, SlangKernel, SlangParameterType,
         SlangTarget, kernel_wrappers, specialization_name,
     },
-    vulkan::{SlangEntryPointAbi, SlangEntryPointVariant, bindgen},
+    vulkan::{
+        bindgen,
+        slang_entry_point_abi::{SlangEntryPointAbi, SlangEntryPointVariant, specialization_ids},
+    },
 };
 
 const DEVICE_CAPABILITIES: [Capability; 15] = [
@@ -41,7 +45,7 @@ const DEVICE_CAPABILITIES: [Capability; 15] = [
     Capability::DotProductInput4x8BitPacked,
     Capability::DotProduct,
 ];
-const GATED_CAPABILITIES: [(Capability, &[&str]); 4] = [
+const GATED_CAPABILITIES: [(Capability, &[&str]); 5] = [
     (
         Capability::CooperativeMatrixKHR,
         &[
@@ -56,8 +60,8 @@ const GATED_CAPABILITIES: [(Capability, &[&str]); 4] = [
     (Capability::BFloat16TypeKHR, &["BF16_TENSOR_CORES"]),
     (Capability::BFloat16CooperativeMatrixKHR, &["BF16_TENSOR_CORES"]),
     (Capability::CooperativeMatrixPerElementOperationsNV, &["INT8_ELEMENT_FOLD"]),
+    (Capability::CooperativeMatrixConversionQCOM, &["QCOM_COOPMAT_INT8", "QCOM_COOPMAT_FP"]),
 ];
-const CAPABILITY_COOPERATIVE_MATRIX_CONVERSION_QCOM: u32 = 4496;
 
 pub const AXIS_FOLD_GROUPS: u32 = 65_535;
 
@@ -169,7 +173,10 @@ impl SlangTarget for VulkanTarget {
                 }
             }
         }
-        let native = compiler.link(1, &output_base.with_extension("slang"))?;
+        let program = linked.layout(0).context("linked Slang program has no layout")?;
+        let spec_ids = specialization_ids(program, &declared)?;
+        let mut native: Option<ComponentType> = None;
+
         for (kernel, descriptor) in kernels.iter().zip(descriptors) {
             let required = kernel
                 .preconditions
@@ -187,51 +194,63 @@ impl SlangTarget for VulkanTarget {
                 .map(|variant| {
                     let types = variant.iter().map(|(_, ty)| ty.to_string()).collect::<Vec<_>>();
                     let name = static_mangle(&kernel.name, &types);
-                    let (abi, spirv) = entry_point(linked, &name, &declared)?;
+                    let (abi, spirv) = entry_point(linked, program, &name)?;
                     let spirv = declared_before_use(spirv()?.as_slice())
                         .with_context(|| format!("{name}: cannot order SPIR-V declarations"))?;
                     check_capabilities(&name, &required, &spirv, false)?;
                     let object_file = output_base.with_file_name(&name).with_extension("spv");
-                    fs::write(&object_file, spirv.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>())?;
-                    let (native_abi, native_spirv) = entry_point(&native, &name, &declared)?;
+                    write_spirv(&object_file, &spirv)?;
+
                     let stores_bf16 = types.iter().any(|ty| ty == "bf16")
-                        || native_abi
-                            .fields
-                            .iter()
-                            .any(|field| field.layout.as_ref().is_some_and(|layout| layout.name == "bf16"));
-                    let native_spirv = stores_bf16
-                        .then(|| {
-                            declared_before_use(native_spirv()?.as_slice())
-                                .with_context(|| format!("{name}: cannot order SPIR-V declarations"))
-                        })
-                        .transpose()?;
+                        || abi.fields.iter().any(|field| field.layout.as_ref().is_some_and(|l| l.name == "bf16"));
                     let native_file = object_file.with_extension("bf16.spv");
-                    let native = match native_spirv {
-                        Some(native) if native != spirv => {
-                            check_capabilities(&name, &required, &native, true)?;
-                            fs::write(
-                                &native_file,
-                                native.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>(),
-                            )?;
-                            Some((native_abi, artifact_path(&native_file)?))
-                        },
-                        _ => {
+                    let native_bf16 = if stores_bf16 {
+                        let native_component = match &native {
+                            Some(component) => component,
+                            None => {
+                                let component = compiler.link(1, &output_base.with_extension("slang"))?;
+                                let native_program =
+                                    component.layout(0).context("linked native-BF16 program has no layout")?;
+                                anyhow::ensure!(
+                                    specialization_ids(native_program, &declared)? == spec_ids,
+                                    "{}: native-BF16 specialization constants differ",
+                                    output_base.display()
+                                );
+                                native.insert(component)
+                            },
+                        };
+                        let native_program =
+                            native_component.layout(0).context("linked native-BF16 program has no layout")?;
+                        let (native_abi, native_spirv) = entry_point(native_component, native_program, &name)?;
+                        anyhow::ensure!(native_abi == abi, "{name}: native-BF16 ABI differs from portable ABI");
+                        let native_spirv = declared_before_use(native_spirv()?.as_slice())
+                            .with_context(|| format!("{name}: cannot order SPIR-V declarations"))?;
+                        if native_spirv != spirv {
+                            check_capabilities(&name, &required, &native_spirv, true)?;
+                            write_spirv(&native_file, &native_spirv)?;
+                            Some(artifact_path(&native_file)?)
+                        } else {
                             if native_file.exists() {
                                 fs::remove_file(&native_file)?;
                             }
                             None
-                        },
+                        }
+                    } else {
+                        if native_file.exists() {
+                            fs::remove_file(&native_file)?;
+                        }
+                        None
                     };
                     Ok(SlangEntryPointVariant {
                         types,
                         abi,
                         spirv: artifact_path(&object_file)?,
-                        native_bf16: native,
+                        native_bf16,
                     })
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
             write_tokens(
-                bindgen::bindgen(kernel, descriptor, &variants, &gpu_types.paths, &gpu_types.definitions)?,
+                bindgen::bindgen(kernel, descriptor, &variants, &spec_ids, &gpu_types.paths, &gpu_types.definitions)?,
                 bindgen::binding_file(output_base, &kernel.name),
             )
             .with_context(|| format!("cannot write {} binding", kernel.name))?;
@@ -256,6 +275,14 @@ impl SlangTarget for VulkanTarget {
     }
 }
 
+fn write_spirv(
+    path: &Path,
+    words: &[u32],
+) -> anyhow::Result<()> {
+    let bytes = words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>();
+    fs::write(path, bytes).with_context(|| format!("cannot write {}", path.display()))
+}
+
 fn instructions(words: &[u32]) -> anyhow::Result<Vec<&[u32]>> {
     let mut instructions = Vec::new();
     let mut at = 5;
@@ -277,9 +304,11 @@ fn declaration(instruction: &[u32]) -> Option<(u32, Vec<u32>)> {
     Some(match opcode(instruction)? {
         Op::TypeVoid | Op::TypeBool | Op::TypeInt | Op::TypeFloat => (instruction[1], Vec::new()),
         Op::TypeVector | Op::TypeMatrix | Op::TypeRuntimeArray => (instruction[1], vec![instruction[2]]),
-        Op::TypeArray | Op::TypeStruct | Op::TypeFunction | Op::TypeCooperativeMatrixKHR => {
-            (instruction[1], instruction[2..].to_vec())
-        },
+        Op::TypeArray
+        | Op::TypeStruct
+        | Op::TypeFunction
+        | Op::TypeCooperativeMatrixKHR
+        | Op::TypeCooperativeMatrixNV => (instruction[1], instruction[2..].to_vec()),
         Op::TypePointer => (instruction[1], vec![instruction[3]]),
         Op::Undef
         | Op::ConstantTrue
@@ -289,10 +318,19 @@ fn declaration(instruction: &[u32]) -> Option<(u32, Vec<u32>)> {
         | Op::SpecConstantTrue
         | Op::SpecConstantFalse
         | Op::SpecConstant => (instruction[2], vec![instruction[1]]),
-        Op::ConstantComposite | Op::SpecConstantComposite => {
-            (instruction[2], [&instruction[1..2], &instruction[3..]].concat())
+        Op::ConstantComposite
+        | Op::SpecConstantComposite
+        | Op::ConstantCompositeReplicateEXT
+        | Op::SpecConstantCompositeReplicateEXT => (instruction[2], [&instruction[1..2], &instruction[3..]].concat()),
+        Op::Variable => (instruction[2], [&instruction[1..2], &instruction[4..]].concat()),
+        Op::SpecConstantOp => {
+            let id_operands = match Op::from_u32(instruction[3]) {
+                Some(Op::CompositeExtract) => &instruction[4..5],
+                Some(Op::CompositeInsert | Op::VectorShuffle) => &instruction[4..6],
+                _ => &instruction[4..],
+            };
+            (instruction[2], [&instruction[1..2], id_operands].concat())
         },
-        Op::SpecConstantOp | Op::Variable => (instruction[2], [&instruction[1..2], &instruction[4..]].concat()),
         _ => return None,
     })
 }
@@ -300,35 +338,39 @@ fn declaration(instruction: &[u32]) -> Option<(u32, Vec<u32>)> {
 // Declares every type before its users, so no pointer needs OpTypeForwardPointer: Slang forward-declares every pointer
 // to a struct, and some drivers' compilers crash on a struct whose member pointer is still only forward-declared.
 fn declared_before_use(spirv: &[u8]) -> anyhow::Result<Vec<u32>> {
-    let words = spirv.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect::<Vec<_>>();
+    let (chunks, tail) = spirv.as_chunks::<4>();
+    anyhow::ensure!(tail.is_empty() && chunks.len() >= 5, "malformed SPIR-V header");
+    let words: Vec<u32> = chunks.iter().map(|word| u32::from_le_bytes(*word)).collect();
     let instructions = instructions(&words)?;
-    let forward = |instruction: &[u32]| opcode(instruction) == Some(Op::TypeForwardPointer);
+    let is_forward = |inst: &[u32]| opcode(inst) == Some(Op::TypeForwardPointer);
+    if !instructions.iter().any(|inst| is_forward(inst)) {
+        return Ok(words);
+    }
     let start = instructions
         .iter()
-        .position(|instruction| forward(instruction) || declaration(instruction).is_some())
+        .position(|inst| is_forward(inst) || declaration(inst).is_some())
         .context("SPIR-V declares no types")?;
-    let end = instructions
-        .iter()
-        .position(|instruction| opcode(instruction) == Some(Op::Function))
-        .context("SPIR-V has no function")?;
+    let end =
+        instructions.iter().position(|inst| opcode(inst) == Some(Op::Function)).context("SPIR-V has no function")?;
     let mut declarations = Vec::new();
-    for &instruction in instructions[start..end].iter().filter(|instruction| !forward(instruction)) {
-        let (result, references) = declaration(instruction)
-            .with_context(|| format!("unexpected {:?} among SPIR-V declarations", opcode(instruction)))?;
-        declarations.push((instruction, result, references));
-    }
-    let positions = declarations
+    for &inst in instructions[start..end]
         .iter()
-        .enumerate()
-        .map(|(position, (_, result, _))| (*result, position))
-        .collect::<HashMap<_, _>>();
+        .filter(|inst| !matches!(opcode(inst), Some(Op::TypeForwardPointer | Op::Line | Op::NoLine)))
+    {
+        let (result, references) =
+            declaration(inst).with_context(|| format!("unexpected {:?} among SPIR-V declarations", opcode(inst)))?;
+        declarations.push((inst, result, references));
+    }
+    let positions: HashMap<u32, usize> =
+        declarations.iter().enumerate().map(|(pos, (_, result, _))| (*result, pos)).collect();
     let mut emitted = vec![None; declarations.len()];
-    let mut ordered = words[..5].to_vec();
-    instructions[..start].iter().for_each(|instruction| ordered.extend_from_slice(instruction));
+    let mut ordered = Vec::with_capacity(words.len());
+    ordered.extend_from_slice(&words[..5]);
+    instructions[..start].iter().for_each(|inst| ordered.extend_from_slice(inst));
     for position in 0..declarations.len() {
         emit_declaration(position, &declarations, &positions, &mut emitted, &mut ordered)?;
     }
-    instructions[end..].iter().for_each(|instruction| ordered.extend_from_slice(instruction));
+    instructions[end..].iter().for_each(|inst| ordered.extend_from_slice(inst));
     Ok(ordered)
 }
 
@@ -363,13 +405,6 @@ fn check_capabilities(
 ) -> anyhow::Result<()> {
     for instruction in instructions(spirv)? {
         if opcode(instruction) == Some(Op::Capability) {
-            if instruction[1] == CAPABILITY_COOPERATIVE_MATRIX_CONVERSION_QCOM {
-                anyhow::ensure!(
-                    required.contains("QCOM_COOPMAT_INT8") || required.contains("QCOM_COOPMAT_FP"),
-                    "{entry_point}: SPIR-V capability CooperativeMatrixConversionQCOM (4496) is not gated by a precondition"
-                );
-                continue;
-            }
             let Some(capability) = Capability::from_u32(instruction[1]) else {
                 anyhow::bail!("{entry_point}: unknown SPIR-V capability {}", instruction[1]);
             };
@@ -407,15 +442,16 @@ fn required_capabilities(
 
 fn entry_point<'a>(
     compiled: &'a ComponentType,
+    program: &Shader,
     name: &str,
-    declared: &BTreeMap<String, ScalarType>,
 ) -> anyhow::Result<(SlangEntryPointAbi, impl FnOnce() -> anyhow::Result<Blob> + 'a)> {
-    let program = compiled.layout(0).context("linked Slang program has no layout")?;
-    let entry_point = program.find_entry_point_by_name(name).context("entry point not linked")?;
-    let index =
-        program.entry_points().position(|entry| entry.name() == Some(name)).context("entry point has no index")?;
+    let (index, entry_point) = program
+        .entry_points()
+        .enumerate()
+        .find(|(_, entry)| entry.name() == Some(name))
+        .context("entry point not linked")?;
     let spirv = move || compiled.entry_point_code(index as i64, 0).context("cannot emit entry point SPIR-V");
-    Ok((SlangEntryPointAbi::from_reflection(program, entry_point, declared)?, spirv))
+    Ok((SlangEntryPointAbi::from_reflection(entry_point)?, spirv))
 }
 
 fn artifact_path(file: &Path) -> anyhow::Result<String> {

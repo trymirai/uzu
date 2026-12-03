@@ -2,28 +2,30 @@ use std::{
     convert::Infallible,
     path::Path,
     sync::{Arc, Weak},
-    thread,
 };
 
 use bytemuck::AnyBitPattern;
-use futures::executor::block_on;
 
 use crate::backends::{
     common::{
-        Backend, BufferRef, CommandBufferEncoding, CommandBufferPending, Context, CpuBuffer, DeviceCapabilities,
-        allocator::pool::PoolAllocator,
+        Backend, BufferRef, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context, CpuBuffer,
+        DeviceCapabilities, allocator::pool::PoolAllocator,
     },
     vulkan::{
-        Error, VkBuffer, VkBufferCpuGpu, VkCommandBufferEncoding, VkCommandQueue, VkDevice, VkPipelines,
+        Error, VkBuffer, VkBufferCpuGpu, VkCommandBufferEncoding, VkCommandQueue, VkDevice, VkHostBuffer, VkPipelines,
         VkSparseBuffer, Vulkan,
     },
 };
 
 pub struct VkContext {
-    weak_self: Weak<VkContext>,
-    device: Arc<VkDevice>,
+    // Drop order is load-bearing: `command_queue` drains all in-flight GPU work first,
+    // then `pipelines` and host pools drop their Vulkan handles, then `device` tears down VMA/device/instance.
     command_queue: VkCommandQueue,
-    pipelines: VkPipelines,
+    pipelines: Arc<VkPipelines>,
+    constant_pool: Arc<PoolAllocator<VkHostBuffer>>,
+    readback_pool: Arc<PoolAllocator<VkHostBuffer>>,
+    device: Arc<VkDevice>,
+    weak_self: Weak<VkContext>,
 }
 
 impl VkContext {
@@ -43,15 +45,8 @@ impl VkContext {
         &self.pipelines
     }
 
-    pub fn wait_for_submitted(&self) -> Result<(), Error> {
-        let submitted = self.create_command_buffer(None, None)?.end_encoding().try_submit()?;
-        Self::wait(submitted.wait_until_completed())?;
-        Ok(())
-    }
-
-    // Blocks on a future from another thread, because `block_on` panics when the caller already runs inside one.
-    pub fn wait<T: Send>(future: impl Future<Output = T> + Send) -> T {
-        thread::scope(|scope| scope.spawn(|| block_on(future)).join().expect("a Vulkan wait panicked"))
+    pub fn constant_pool(&self) -> &Arc<PoolAllocator<VkHostBuffer>> {
+        &self.constant_pool
     }
 }
 
@@ -59,18 +54,22 @@ impl Context for VkContext {
     type Backend = Vulkan;
 
     async fn new() -> Result<Arc<Self>, Error> {
-        let device = Arc::new(VkDevice::new(cfg!(test) && !cfg!(target_os = "android"))?);
-        // Tests compile their pipelines without the user's cache file.
-        let pipeline_cache_path = (!cfg!(test)).then(dirs::home_dir).flatten().map(|home| {
+        let is_bench = std::env::args().any(|arg| arg == "--bench");
+        let validation = cfg!(test) && !is_bench && !cfg!(target_os = "android");
+        let device = Arc::new(VkDevice::new(validation)?);
+        // Unit tests compile pipelines isolated from the persistent user cache.
+        let pipeline_cache_path = (is_bench || !cfg!(test)).then(dirs::home_dir).flatten().map(|home| {
             home.join(".cache").join("uzu").join(format!("vulkan-pipeline-cache-{}.bin", env!("UZU_VULKAN_SPIRV_HASH")))
         });
-        let pipelines = VkPipelines::new(device.clone(), pipeline_cache_path)?;
-        let command_queue = VkCommandQueue::new(device.clone())?;
+        let pipelines = Arc::new(VkPipelines::new(device.clone(), pipeline_cache_path)?);
+        let command_queue = VkCommandQueue::new(device.clone(), pipelines.clone())?;
         Ok(Arc::new_cyclic(|weak_self| Self {
-            weak_self: weak_self.clone(),
-            device,
             command_queue,
             pipelines,
+            constant_pool: PoolAllocator::new(),
+            readback_pool: PoolAllocator::new(),
+            device,
+            weak_self: weak_self.clone(),
         }))
     }
 
@@ -98,7 +97,7 @@ impl Context for VkContext {
         &self,
         size: usize,
     ) -> Result<VkBufferCpuGpu, Error> {
-        VkBufferCpuGpu::staging(self.arc(), size)
+        VkBufferCpuGpu::new(self, size)
     }
 
     fn create_sparse_buffer(
@@ -112,13 +111,14 @@ impl Context for VkContext {
         &self,
         buffer: impl BufferRef<Backend = Vulkan, Buffer = Arc<VkBuffer>>,
     ) -> Result<Vec<T>, Error> {
-        if buffer.size() == 0 {
+        let size = buffer.size();
+        if size == 0 {
             return Ok(Vec::new());
         }
-        let mut readback = VkBufferCpuGpu::readback(self.arc(), buffer.size())?;
+        let mut readback = self.readback_pool.allocate(size, |size| VkHostBuffer::readback(self, size))?;
         let mut encoding = self.create_command_buffer(None, None)?;
         encoding.encode_copy(buffer, &mut readback);
-        encoding.end_encoding().try_submit()?.wait_until_completed().await?;
+        encoding.end_encoding().submit().wait_until_completed().await?;
         Ok(readback.copyout())
     }
 

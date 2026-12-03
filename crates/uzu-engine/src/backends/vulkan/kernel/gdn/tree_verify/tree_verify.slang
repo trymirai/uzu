@@ -1,7 +1,7 @@
 import definitions;
 import common.activation;
 import generated.activation_type;
-import generated.delta_net;
+import generated.constants;
 import generated.gdn_conv;
 import generated.trie;
 
@@ -74,7 +74,7 @@ float tree_verify_dot(uint left, uint right, bool left_is_query) {
 [[Variants("T", "bf16")]]
 [[Variants("TOKENS", "8, 16")]]
 [[Kernel]] [[Public]]
-[[Precondition("encode", "tree_size <= TOKENS && head_v_dim == crate::backends::vulkan::gpu_types::delta_net::DELTA_NET_HEAD_K_DIM")]]
+[[Precondition("encode", "tree_size <= TOKENS && head_v_dim == crate::backends::vulkan::gpu_types::constants::DELTA_NET_HEAD_K_DIM")]]
 [[Precondition("encode", "num_k_heads != 0 && num_v_heads.is_multiple_of(num_k_heads)")]]
 func TreeVerify<T: IStorageFloat, let TOKENS: uint>(
   Ptr<T, Access.Read> in_proj,

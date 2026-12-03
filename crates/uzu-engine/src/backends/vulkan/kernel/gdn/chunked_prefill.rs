@@ -8,9 +8,12 @@ use crate::{
             },
         },
         vulkan::{
-            DeltaNetChunkedOutputAndStateVulkanKernel, DeltaNetChunkedPrecomputeVulkanKernel,
-            DeltaNetPrefillPrepVulkanKernel, Error, VkBuffer, VkCommandBufferEncoding, VkContext, Vulkan,
-            gpu_types::delta_net::{DELTA_NET_CHUNKED_CHUNK, DELTA_NET_CHUNKED_MAX_GROUPS, DELTA_NET_HEAD_K_DIM},
+            Error, VkCommandBufferEncoding, VkContext, Vulkan,
+            gpu_types::constants::{DELTA_NET_CHUNKED_CHUNK, DELTA_NET_CHUNKED_MAX_GROUPS, DELTA_NET_HEAD_K_DIM},
+            kernel::{
+                DeltaNetChunkedOutputAndStateVulkanKernel, DeltaNetChunkedPrecomputeVulkanKernel,
+                DeltaNetPrefillPrepVulkanKernel,
+            },
         },
     },
     data_type::DataType,
@@ -61,18 +64,17 @@ impl DeltaNetChunkedPrefill for VkDeltaNetChunkedPrefill {
     ) -> Result<(), Error> {
         let suffix_len = args.suffix_len;
         let num_chunks = suffix_len.div_ceil(DELTA_NET_CHUNKED_CHUNK);
-
         let mut q_norm = command_buffer.allocate_scratch_for_shape(&[suffix_len, args.key_dim], INNER_DATA_TYPE)?;
         let mut k_norm = command_buffer.allocate_scratch_for_shape(&[suffix_len, args.key_dim], INNER_DATA_TYPE)?;
         let mut beta = command_buffer.allocate_scratch_for_shape(&[suffix_len, args.num_heads], INNER_DATA_TYPE)?;
         let mut log_decay =
             command_buffer.allocate_scratch_for_shape(&[suffix_len, args.num_heads], INNER_DATA_TYPE)?;
-        let g = command_buffer.allocate_scratch_for_shape(&[args.num_heads, suffix_len], INNER_DATA_TYPE)?;
-        let qk = command_buffer.allocate_scratch_for_shape(
+        let mut g = command_buffer.allocate_scratch_for_shape(&[args.num_heads, suffix_len], INNER_DATA_TYPE)?;
+        let mut qk = command_buffer.allocate_scratch_for_shape(
             &[num_chunks, args.num_heads, DELTA_NET_CHUNKED_CHUNK, DELTA_NET_CHUNKED_CHUNK],
             INNER_DATA_TYPE,
         )?;
-        let t_mat = command_buffer.allocate_scratch_for_shape(
+        let mut t_mat = command_buffer.allocate_scratch_for_shape(
             &[num_chunks, args.num_heads, DELTA_NET_CHUNKED_CHUNK, DELTA_NET_CHUNKED_CHUNK],
             INNER_DATA_TYPE,
         )?;
@@ -93,13 +95,13 @@ impl DeltaNetChunkedPrefill for VkDeltaNetChunkedPrefill {
             command_buffer,
         );
         self.precompute.encode(
-            VkBuffer::resolve_ref(&q_norm),
-            VkBuffer::resolve_ref(&k_norm),
-            VkBuffer::resolve_ref(&log_decay),
-            VkBuffer::resolve_ref(&beta),
-            VkBuffer::resolve_ref(&g),
-            VkBuffer::resolve_ref(&qk),
-            VkBuffer::resolve_ref(&t_mat),
+            &q_norm,
+            &k_norm,
+            &log_decay,
+            &beta,
+            &mut g,
+            &mut qk,
+            &mut t_mat,
             args.num_heads,
             args.num_groups,
             args.key_dim,
@@ -107,15 +109,15 @@ impl DeltaNetChunkedPrefill for VkDeltaNetChunkedPrefill {
             command_buffer,
         );
         self.output_and_state.encode(
-            VkBuffer::resolve_ref(&q_norm),
-            VkBuffer::resolve_ref(&k_norm),
-            VkBuffer::resolve_ref(args.in_projected),
-            VkBuffer::resolve_ref(&qk),
-            VkBuffer::resolve_ref(&t_mat),
-            VkBuffer::resolve_ref(&g),
-            VkBuffer::resolve_ref(&beta),
-            VkBuffer::resolve_ref(&*args.ssm_state),
-            VkBuffer::resolve_ref(&*args.delta_output),
+            &q_norm,
+            &k_norm,
+            args.in_projected,
+            &qk,
+            &t_mat,
+            &g,
+            &beta,
+            args.ssm_state,
+            args.delta_output,
             args.num_heads,
             args.num_groups,
             args.value_head_dim,

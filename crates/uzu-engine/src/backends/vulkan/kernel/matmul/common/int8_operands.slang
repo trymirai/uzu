@@ -1,5 +1,7 @@
 import definitions;
 import common.activation_quantization;
+import common.hadamard;
+import generated.hadamard_order;
 import matmul.common.matmul;
 import matmul.common.trellis;
 
@@ -101,38 +103,16 @@ public struct Int8Weights<B : IStorageFloat, let TRELLIS : bool> {
       for (uint c = 0; c < 8; c++) {
         words[c / 4][c % 4] = centered_u8(levels[c], zero_point, false);
       }
-    } else if (quantized.bits == 2) {
-      let packed = load_aligned<uint2, 8>(quantized.codes, quantized.code_byte(row, column));
-      [unroll]
-      for (uint half = 0; half < 2; half++) {
-        [unroll]
-        for (uint component = 0; component < 4; component++) {
-          words[half][component] = expand_u2(packed[half], component);
-        }
-      }
     } else {
-      let u4 = quantized.bits == 4;
-      let source = quantized.code_byte(row, column);
-      uint4 packed[2];
+      uint4 raw0, raw1;
+      uint2 raw2;
+      load_w_raw(quantized, row, column, raw0, raw1, raw2);
+      Array<uint, 8> w_u32;
+      unpack_w_raw(raw0, raw1, raw2, quantized.bits, quantized.signed_codes, zero_point, w_u32);
       [unroll]
-      for (uint half = 0; half < 2; half++) {
-        packed[half] = uint4(0);
-        if (half == 0 || !u4) {
-          packed[half] = load_aligned<uint4, 16>(quantized.codes, source + 16 * half);
-        }
-      }
-      [unroll]
-      for (uint half = 0; half < 2; half++) {
-        if (u4) {
-          let low = centered_u4(packed[0][2 * half], zero_point, quantized.signed_codes);
-          let high = centered_u4(packed[0][2 * half + 1], zero_point, quantized.signed_codes);
-          words[half] = uint4(low.x, low.y, high.x, high.y);
-        } else {
-          [unroll]
-          for (uint component = 0; component < 4; component++) {
-            words[half][component] = centered_u8(packed[half][component], 128u, quantized.signed_codes);
-          }
-        }
+      for (uint i = 0; i < 4; i++) {
+        words[0][i] = w_u32[i];
+        words[1][i] = w_u32[4 + i];
       }
     }
   }
@@ -224,5 +204,50 @@ public void unpack_w_raw(
       w_u32[comp] = centered_u8(raw0[comp], 128u, signed_codes);
       w_u32[4u + comp] = centered_u8(raw1[comp], 128u, signed_codes);
     }
+  }
+}
+
+public int dot_int8_32(Ptr<uint8_t, Access.Read> a_bytes, uint a_offset, Array<uint, 8> w_u32) {
+  let a0 = load_aligned<uint4, 16>(a_bytes, a_offset);
+  let a1 = load_aligned<uint4, 16>(a_bytes, a_offset + 16u);
+  var dot = 0;
+  [unroll]
+  for (uint c = 0u; c < 4u; c++) {
+    dot += dot_i8x4(a0[c], w_u32[c]) + dot_i8x4(a1[c], w_u32[4u + c]);
+  }
+  return dot;
+}
+
+public void store_int8_wave_rht<B : IStorageFloat, D : IStorageFloat, let TRELLIS : bool>(
+  Int8Weights<B, TRELLIS> int8,
+  Ptr<D, Access.ReadWrite> d,
+  GemmParams params,
+  float total,
+  float col_bias,
+  float rht_factor,
+  uint row,
+  uint col,
+  uint weight_row,
+  bool active,
+  bool valid_col,
+  bool has_bias,
+  bool has_rht,
+) {
+  var val = 0.0;
+  if (active) {
+    let projected = int8.output(total, row, weight_row);
+    val = D.fromFloat(gemm_output(projected, has_rht ? 0.0 : col_bias, params)).toFloat();
+  }
+  if (has_rht) {
+    var transformed = hadamard_butterflies(val, HADAMARD_TRANSFORM_BLOCK_SIZE)
+      / sqrt(float(HADAMARD_TRANSFORM_BLOCK_SIZE)) * rht_factor;
+    if (has_bias) {
+      transformed = D.fromFloat(transformed).toFloat() + col_bias;
+    }
+    if (valid_col) {
+      d[row * params.d_row_stride + col] = D.fromFloat(transformed);
+    }
+  } else if (active) {
+    d[row * params.d_row_stride + col] = D.fromFloat(val);
   }
 }

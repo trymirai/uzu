@@ -1,7 +1,5 @@
-mod vk_gemv_tile;
-mod vk_matmul_kernel;
-mod vk_matmul_plan;
+mod kernel;
+mod plan;
 
-pub use vk_gemv_tile::VkGemvTile;
-pub use vk_matmul_kernel::VkMatmulKernel;
-pub use vk_matmul_plan::VkMatmulPlan;
+pub use kernel::VkMatmulKernel;
+pub use plan::VkMatmulPlan;

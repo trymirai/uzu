@@ -28,7 +28,8 @@ func IndexerCacheUpdate(
       block_scales[block_row] = block_scales[draft_node];
     }
   }
-  let partial_block_start = (prefix_tokens + accepted_count) / compression_ratio * compression_ratio;
+  let end_tokens = prefix_tokens + accepted_count;
+  let partial_block_start = end_tokens - end_tokens % compression_ratio;
   if (position >= partial_block_start) {
     let tail_row = position % compression_ratio;
     let draft_row = compression_ratio - 1 + draft_node;

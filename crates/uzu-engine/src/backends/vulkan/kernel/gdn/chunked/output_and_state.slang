@@ -1,5 +1,5 @@
 import definitions;
-import generated.delta_net;
+import generated.constants;
 
 static const uint CHUNKED_OUTPUT_THREADS = 256;
 static const uint CHUNKED_OUTPUT_VT = 16;

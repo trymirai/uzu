@@ -1,4 +1,5 @@
-//! Vulkan has no 64-bit integers in kernel arguments, so these wrappers pass the PRNG seed as two words.
+//! Vulkan does not require `shaderInt64`, so these wrappers split `prng_seed` into two `u32` words
+//! and drop the unused `stack` buffer from `LinearizeTree`.
 
 use crate::backends::{
     common::{
@@ -6,14 +7,10 @@ use crate::backends::{
         kernel::{LinearizeChainKernel, LinearizeTreeKernel},
     },
     vulkan::{
-        Error, LinearizeChainVulkanKernel, LinearizeTreeVulkanKernel, VkBuffer, VkCommandBufferEncoding, VkContext,
-        Vulkan,
+        Error, VkCommandBufferEncoding, VkContext, Vulkan,
+        kernel::{LinearizeChainVulkanKernel, LinearizeTreeVulkanKernel},
     },
 };
-
-fn seed_words(seed: u64) -> (u32, u32) {
-    (seed as u32, (seed >> 32) as u32)
-}
 
 pub struct VkLinearizeChain(LinearizeChainVulkanKernel);
 
@@ -40,20 +37,16 @@ impl LinearizeChainKernel for VkLinearizeChain {
         root_position: u32,
         command_buffer: &mut VkCommandBufferEncoding,
     ) {
-        let (nodes, nodes_range) = nodes.parts();
-        let (token_ids, token_ids_range) = token_ids.parts();
-        let seeds = seeds.map(BufferMut::parts);
-        let (prng_seed_low, prng_seed_high) = seed_words(prng_seed);
         self.0.encode(
-            VkBuffer::resolve_ref(sampled),
-            VkBuffer::resolve_ref(target_output_token),
-            VkBuffer::resolve(nodes, nodes_range),
-            VkBuffer::resolve(token_ids, token_ids_range),
-            seeds.map(|(seeds, range)| VkBuffer::resolve(seeds, range)),
+            sampled,
+            target_output_token,
+            nodes,
+            token_ids,
+            seeds,
             chain_length,
             budget,
-            prng_seed_low,
-            prng_seed_high,
+            prng_seed as u32,
+            (prng_seed >> 32) as u32,
             root_position,
             command_buffer,
         );
@@ -79,7 +72,6 @@ impl LinearizeTreeKernel for VkLinearizeTree {
         nodes: impl BufferMut<Backend = Vulkan>,
         token_ids: impl BufferMut<Backend = Vulkan>,
         seeds: Option<impl BufferMut<Backend = Vulkan>>,
-        // The Vulkan kernel keeps its slot-to-flat map in shared memory instead.
         _stack: impl BufferMut<Backend = Vulkan>,
         tree_slot_count: u32,
         frontier_capacity: u32,
@@ -88,21 +80,17 @@ impl LinearizeTreeKernel for VkLinearizeTree {
         root_position: u32,
         command_buffer: &mut VkCommandBufferEncoding,
     ) {
-        let (nodes, nodes_range) = nodes.parts();
-        let (token_ids, token_ids_range) = token_ids.parts();
-        let seeds = seeds.map(BufferMut::parts);
-        let (prng_seed_low, prng_seed_high) = seed_words(prng_seed);
         self.0.encode(
-            VkBuffer::resolve_ref(packed_tree),
-            VkBuffer::resolve_ref(frontier),
-            VkBuffer::resolve(nodes, nodes_range),
-            VkBuffer::resolve(token_ids, token_ids_range),
-            seeds.map(|(seeds, range)| VkBuffer::resolve(seeds, range)),
+            packed_tree,
+            frontier,
+            nodes,
+            token_ids,
+            seeds,
             tree_slot_count,
             frontier_capacity,
             budget,
-            prng_seed_low,
-            prng_seed_high,
+            prng_seed as u32,
+            (prng_seed >> 32) as u32,
             root_position,
             command_buffer,
         );

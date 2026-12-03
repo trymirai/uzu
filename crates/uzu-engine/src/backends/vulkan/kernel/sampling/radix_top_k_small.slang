@@ -1,7 +1,7 @@
 import definitions;
 import common.ranking;
 import common.workgroup_reduction;
-import generated.radix_top_k;
+import generated.constants;
 
 static const uint RADIX_TOP_K_THREADS = 256;
 static const uint RADIX_TOP_K_SCORE_PASSES = 2;
@@ -29,7 +29,7 @@ uint radix_top_k_shift(uint pass) {
   return 24 - 8 * (pass < RADIX_TOP_K_SCORE_PASSES ? pass : pass - RADIX_TOP_K_SCORE_PASSES);
 }
 
-void radix_top_k_replay(Ptr<uint, Access.ReadWrite> histograms, uint row, uint k, uint passes) {
+void radix_top_k_replay<let HistAccess : Access>(Ptr<uint, HistAccess> histograms, uint row, uint k, uint passes) {
   static_assert(RADIX_TOP_K_SCORE_PASSES + 4 == RADIX_TOP_K_PASSES, "two score passes, four column passes");
   static_assert(RADIX_TOP_K_THREADS == RADIX_TOP_K_BUCKETS, "an invocation per bucket");
   if (subgroup_invocation() == 0) {
@@ -119,7 +119,7 @@ func RadixTopKSmallPass(
 [[Kernel]]
 func RadixTopKSmallCollect(
   Ptr<bf16, Access.Read> input,
-  Ptr<uint, Access.ReadWrite> histograms,
+  Ptr<uint, Access.Read> histograms,
   Ptr<uint, Access.ReadWrite> counts,
   Ptr<uint, Access.ReadWrite> keys,
   uint rows,

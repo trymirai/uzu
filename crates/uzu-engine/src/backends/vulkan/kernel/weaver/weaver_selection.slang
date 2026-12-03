@@ -2,6 +2,7 @@ import definitions;
 import common.sampling;
 import common.ranking;
 import common.workgroup_reduction;
+import generated.constants;
 import generated.weaver;
 
 groupshared uint weaver_select_winners[FRONTIER_MAX_WIDTH];

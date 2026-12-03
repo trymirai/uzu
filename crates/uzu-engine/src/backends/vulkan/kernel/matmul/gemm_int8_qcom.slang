@@ -2,7 +2,6 @@ import definitions;
 import common.activation_quantization;
 import common.hadamard;
 import generated.gemm;
-import generated.gemm_b_layout;
 import generated.hadamard_order;
 import generated.quantization;
 import generated.trellis;
@@ -111,7 +110,7 @@ void gemm_int8_qcom_run<B : IStorageFloat, D : IStorageFloat, let TRELLIS : bool
               w_u32[4u + i] = w_quads[1][i];
             }
             let mat_a = qcom_construct_coopmat<int8_t, 64, 32, CoopMatMatrixUse.MatrixA, 32>(
-              qcom_bitcast_u32x8_to_i8x32(w_u32)
+              qcom_bitcast_array<int8_t, 32>(w_u32)
             );
             let mat_b = CoopMat<int8_t, MemoryScope.Subgroup, 32, BM, CoopMatMatrixUse.MatrixB>
               .Load<CoopMatMatrixLayout.ColumnMajor, uint>(qcom_a_stage[sub], 0, 32);
@@ -159,7 +158,7 @@ void gemm_int8_qcom_run<B : IStorageFloat, D : IStorageFloat, let TRELLIS : bool
               Array<uint, 8> w_u32;
               unpack_w_raw(raw0, raw1, raw2, int8.quantized.bits, int8.quantized.signed_codes, wg_meta.zero_point, w_u32);
               let mat_a = qcom_construct_coopmat<int8_t, 64, 32, CoopMatMatrixUse.MatrixA, 32>(
-                qcom_bitcast_u32x8_to_i8x32(w_u32)
+                qcom_bitcast_array<int8_t, 32>(w_u32)
               );
               let mat_b = CoopMat<int8_t, MemoryScope.Subgroup, 32, BM, CoopMatMatrixUse.MatrixB>
                 .Load<CoopMatMatrixLayout.ColumnMajor, uint>(qcom_a_stage[sub_in_block], 0, 32);
@@ -223,23 +222,9 @@ void gemm_int8_qcom_run<B : IStorageFloat, D : IStorageFloat, let TRELLIS : bool
               total += asfloat(partials[(s * params.M + row) * params.N + col]);
             }
           }
-          var val = 0.0;
-          if (valid_col) {
-            let projected = int8.output(total, row, col);
-            val = D.fromFloat(gemm_output(projected, has_rht ? 0.0 : col_bias, params)).toFloat();
-          }
-          if (has_rht) {
-            var transformed = hadamard_butterflies(val, HADAMARD_TRANSFORM_BLOCK_SIZE)
-              / sqrt(float(HADAMARD_TRANSFORM_BLOCK_SIZE)) * rht_factor;
-            if (has_bias) {
-              transformed = D.fromFloat(transformed).toFloat() + col_bias;
-            }
-            if (valid_col) {
-              d[row * params.d_row_stride + col] = D.fromFloat(transformed);
-            }
-          } else if (valid_col) {
-            d[row * params.d_row_stride + col] = D.fromFloat(val);
-          }
+          store_int8_wave_rht(
+            int8, d, params, total, col_bias, rht_factor, row, col, col, valid_col, valid_col, has_bias, has_rht
+          );
         }
       }
     }
