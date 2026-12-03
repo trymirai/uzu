@@ -1,4 +1,4 @@
-use std::{range::Range, sync::Arc};
+use std::{cmp::Reverse, range::Range, sync::Arc};
 
 use derive_more::Debug;
 use thiserror::Error;
@@ -20,34 +20,250 @@ use crate::{
     utils::maybe_mut::MaybeMut,
 };
 
-enum LayerMixerState<B: Backend> {
-    Owned(Box<dyn MixerState<B>>),
-    Shared(u32),
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct LayerId(u32);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StateId(u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CacheStep {
+    layer: LayerId,
+    state: StepState,
+    loop_action: Option<LoopAction>,
+    captures_hidden: bool,
 }
 
-struct TransformerLayerState<B: Backend> {
-    mixer: LayerMixerState<B>,
-    stream_ops: StreamOpStates<B>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopAction {
+    /// A step will restart into this step.
+    Start,
+    Restart,
+}
+
+/// A step that does *not* write anything into cache
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReadoutStep {
+    layer: LayerId,
+    state: StateId,
+    captures_hidden: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepState {
+    Owned(StateId),
+    Shared(StateId),
+}
+
+#[derive(Debug, Clone)]
+struct LayerSchedule {
+    cache_steps: Box<[CacheStep]>,
+    readout_steps: Box<[ReadoutStep]>,
+    owned_cache_count: u32,
+    hidden_capture_count: u32,
+    /// whether any of the readout steps have hidden layers that need to be captured
+    has_readout_hiddens: bool,
+    first_ngram_step: Option<usize>,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ScheduleError {
+    #[error("Transformer has no steps to run")]
+    NoSteps,
+    #[error("Hidden layer capture {0} is out of order")]
+    HiddenIndicesOutOfOrder(u32),
+    #[error("Layer {0}'s state points to layer {1}, which does not own state")]
+    SharedNotIntoOwned(u32, u32),
+    #[error("Layer {0} has a shared KV cache, which is incompatible with looping architectures")]
+    LoopingAndSharedKVCache(u32),
+    #[error("Tried to reference layer index {index} out of {len} layers")]
+    LayerIndexOutOfBounds {
+        index: u32,
+        len: usize,
+    },
+    #[error("Looped layer indices skip layer {0}")]
+    SkippedLayerIndex(u32),
+}
+
+impl LayerSchedule {
+    fn new(
+        kv_sources: &[Option<u32>],
+        has_ngram_embeddings: &[bool],
+        layer_order: Option<&[u32]>,
+        hidden_feature_layer_indices: Option<&[u32]>,
+    ) -> Result<Self, ScheduleError> {
+        if layer_order.map_or(kv_sources.is_empty(), <[u32]>::is_empty) {
+            return Err(ScheduleError::NoSteps);
+        }
+
+        let mut cache_steps = Vec::with_capacity(layer_order.map_or(kv_sources.len(), <[u32]>::len));
+        let mut hidden_capture_count = 0;
+
+        let mut hidden_targets = hidden_feature_layer_indices.into_iter().flatten();
+        let mut hidden_target = hidden_targets.next();
+        let mut captures_hidden = |step_index: usize| {
+            if hidden_target != Some(&(step_index as u32)) {
+                return false;
+            }
+
+            hidden_capture_count += 1;
+            hidden_target = hidden_targets.next();
+
+            true
+        };
+
+        let owned_cache_count = if let Some(indices) = layer_order {
+            for (i, &layer_index) in indices.iter().enumerate() {
+                let kv_source = kv_sources.get(layer_index as usize).ok_or(ScheduleError::LayerIndexOutOfBounds {
+                    index: layer_index,
+                    len: kv_sources.len(),
+                })?;
+
+                if kv_source.is_some() {
+                    return Err(ScheduleError::LoopingAndSharedKVCache(layer_index));
+                }
+
+                let step = CacheStep {
+                    layer: LayerId(layer_index),
+                    state: StepState::Owned(StateId(i as u32)),
+                    loop_action: None,
+                    captures_hidden: captures_hidden(i),
+                };
+
+                cache_steps.push(step);
+            }
+
+            indices.len() as u32
+        } else {
+            let mut state_index = 0;
+            let mut layer_to_state_id = vec![None; kv_sources.len()];
+            for (layer_index, &kv_source) in kv_sources.iter().enumerate() {
+                let step = CacheStep {
+                    layer: LayerId(layer_index as u32),
+                    state: match kv_source {
+                        Some(source_layer_index) => StepState::Shared(StateId(
+                            layer_to_state_id
+                                .get(source_layer_index as usize)
+                                .ok_or(ScheduleError::LayerIndexOutOfBounds {
+                                    index: source_layer_index,
+                                    len: kv_sources.len(),
+                                })?
+                                .ok_or(ScheduleError::SharedNotIntoOwned(layer_index as u32, source_layer_index))?,
+                        )),
+                        None => {
+                            let id = StateId(state_index);
+                            debug_assert!(layer_to_state_id[layer_index].is_none());
+                            layer_to_state_id[layer_index] = Some(state_index);
+                            state_index += 1;
+                            StepState::Owned(id)
+                        },
+                    },
+                    loop_action: None,
+                    captures_hidden: captures_hidden(layer_index),
+                };
+
+                cache_steps.push(step);
+            }
+
+            state_index
+        };
+
+        if let Some(target) = hidden_target {
+            return Err(ScheduleError::HiddenIndicesOutOfOrder(*target));
+        }
+
+        // No need to check for looping and other invariants unless we have custom order
+        if layer_order.is_some() {
+            let mut max_so_far = cache_steps[0].layer;
+            if max_so_far != LayerId(0) {
+                return Err(ScheduleError::SkippedLayerIndex(0));
+            }
+            let mut starts = Vec::new();
+            for step in 1..cache_steps.len() {
+                let ([.., prev], [next, ..]) = cache_steps.split_at_mut(step) else {
+                    unreachable!()
+                };
+
+                if next.layer > max_so_far {
+                    if next.layer.0 != max_so_far.0 + 1 {
+                        return Err(ScheduleError::SkippedLayerIndex(max_so_far.0 + 1));
+                    }
+                    max_so_far = next.layer;
+                }
+
+                if next.layer <= prev.layer {
+                    next.loop_action = Some(LoopAction::Restart);
+                    starts.push(next.layer);
+                }
+            }
+
+            if max_so_far.0 != kv_sources.len() as u32 - 1 {
+                return Err(ScheduleError::SkippedLayerIndex(max_so_far.0 + 1));
+            }
+
+            starts.sort_unstable_by_key(|&x| Reverse(x));
+            starts.dedup();
+            let mut steps = cache_steps.iter_mut();
+            while let Some(start_target) = starts.pop() {
+                loop {
+                    let step = steps.next().unwrap();
+                    if step.layer == start_target {
+                        step.loop_action = Some(LoopAction::Start);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let last_stateful = cache_steps
+            .iter()
+            .rposition(|step| matches!(step.state, StepState::Owned(_)) || has_ngram_embeddings[step.layer.0 as usize])
+            .unwrap();
+        let readout_steps = cache_steps
+            .split_off(last_stateful + 1)
+            .into_iter()
+            .map(|step| ReadoutStep {
+                layer: step.layer,
+                state: match step.state {
+                    StepState::Shared(id) => id,
+                    StepState::Owned(_) => unreachable!(),
+                },
+                captures_hidden: step.captures_hidden,
+            })
+            .collect::<Box<[_]>>();
+
+        let has_readout_hiddens = readout_steps.iter().any(|step| step.captures_hidden);
+        let first_ngram_step = cache_steps.iter().position(|step| has_ngram_embeddings[step.layer.0 as usize]);
+
+        Ok(LayerSchedule {
+            cache_steps: cache_steps.into_boxed_slice(),
+            readout_steps,
+            owned_cache_count,
+            hidden_capture_count,
+            has_readout_hiddens,
+            first_ngram_step,
+        })
+    }
 }
 
 pub struct TransformerState<B: Backend> {
-    layer_states: Box<[TransformerLayerState<B>]>,
+    /// referenced by [`StateId`]s.
+    states: Box<[Box<dyn MixerState<B>>]>,
+    /// referenced by [`LayerId`]s.
+    stream_ops: Box<[StreamOpStates<B>]>,
     context_length: u32,
 }
 
 pub struct TransformerEncodeOutput<B: Backend> {
     pub output: Option<B::ScratchBuffer>,
-    pub hidden_features: Option<Box<[B::ScratchBuffer]>>,
+    pub hidden_features: Box<[B::ScratchBuffer]>,
 }
 
 /// See [`Transformer::begin`].
 pub struct TransformerPass<B: Backend> {
     stream: B::ScratchBuffer,
-    hidden_features: Option<Vec<Option<B::ScratchBuffer>>>,
-    hidden_feature_layer_indices: Option<Box<[u32]>>,
+    hidden_features: Vec<B::ScratchBuffer>,
     output_range: Option<Range<u32>>,
-    layer_count: usize,
-    next_layer: usize,
+    next_step: usize,
 }
 
 impl<B: Backend> TransformerPass<B> {
@@ -66,12 +282,8 @@ impl<B: Backend> TransformerState<B> {
         context_length: u32,
         suffix_length: u32,
     ) -> Result<(), B::Error> {
-        for layer_state in &mut self.layer_states {
-            let LayerMixerState::Owned(mixer_state) = &mut layer_state.mixer else {
-                continue;
-            };
-
-            mixer_state.prepare(context_length, suffix_length)?;
+        for state in &mut self.states {
+            state.prepare(context_length, suffix_length)?;
         }
 
         Ok(())
@@ -86,12 +298,12 @@ impl<B: Backend> TransformerState<B> {
         {
             let command_buffer = &mut *command_buffer.debug_group("transformer accept");
 
-            for layer_state in &mut self.layer_states {
-                if let LayerMixerState::Owned(mixer_state) = &mut layer_state.mixer {
-                    mixer_state.encode_accept(batch_dim, accepted_indices, command_buffer)?;
-                }
+            for state in &mut self.states {
+                state.encode_accept(batch_dim, accepted_indices, command_buffer)?;
+            }
 
-                layer_state.stream_ops.encode_accept(accepted_indices, command_buffer)?;
+            for stream_ops in &mut self.stream_ops {
+                stream_ops.encode_accept(accepted_indices, command_buffer)?;
             }
 
             self.context_length += accepted_indices.len() as u32;
@@ -115,6 +327,10 @@ pub enum TransformerNewError<B: Backend> {
     Residual(#[from] ResidualNewError<B>),
     #[error("Readout expects RHT-rotated input but there is no output norm to apply it")]
     UnappliedReadoutRht,
+    #[error("Hidden features require an additive residual")]
+    HiddenFeaturesRequireAdditiveResidual,
+    #[error("Layer schedule error: {0}")]
+    Schedule(#[from] ScheduleError),
 }
 
 #[derive(Debug, Error)]
@@ -125,12 +341,12 @@ pub enum TransformerEncodeError<B: Backend> {
     Layer(#[from] TransformerLayerError<B>),
     #[error("Residual encoding error: {0}")]
     Residual(#[from] ResidualEncodeError<B>),
-    #[error("Hidden features require an additive residual")]
-    HiddenFeaturesRequireAdditiveResidual,
 }
 
 pub struct Transformer<B: Backend> {
+    /// referenced by [`LayerId`]s.
     layers: Box<[TransformerLayer<B>]>,
+    schedule: LayerSchedule,
     output_norm: Option<Normalization<B>>,
     model_dim: u32,
     residual_head: ResidualHead<B>,
@@ -142,12 +358,10 @@ impl<B: Backend> Transformer<B> {
         output_data_type: DataType,
         output_norm_hadamard_factors: Option<Arc<B::GlobalGpuBuffer>>,
         transformer_config: &TransformerConfig,
+        hidden_feature_layer_indices: Option<&[u32]>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, TransformerNewError<B>> {
-        if transformer_config.layer_order.is_some() {
-            todo!("custom layer order");
-        }
         let residual_config = transformer_config.residual_config.clone();
         let residual_head = ResidualHead::new(
             &residual_config,
@@ -199,8 +413,22 @@ impl<B: Backend> Transformer<B> {
             (None, None) => None,
         };
 
+        if hidden_feature_layer_indices.is_some() && !matches!(residual_head, ResidualHead::Additive) {
+            return Err(TransformerNewError::HiddenFeaturesRequireAdditiveResidual);
+        }
+
+        let kv_sources = layers.iter().map(|layer| layer.kv_source_layer_index).collect::<Box<[_]>>();
+        let has_ngram_embeddings = layers.iter().map(|layer| layer.has_ngram_embeddings()).collect::<Box<[_]>>();
+        let schedule = LayerSchedule::new(
+            &kv_sources,
+            &has_ngram_embeddings,
+            transformer_config.layer_order.as_deref(),
+            hidden_feature_layer_indices,
+        )?;
+
         Ok(Self {
             layers: layers.into_boxed_slice(),
+            schedule,
             output_norm,
             model_dim: transformer_config.model_dim,
             residual_head,
@@ -221,32 +449,27 @@ impl<B: Backend> Transformer<B> {
         self.model_dim
     }
 
+    fn layer(
+        &self,
+        id: LayerId,
+    ) -> &TransformerLayer<B> {
+        &self.layers[id.0 as usize]
+    }
+
     pub fn speculation_supported(&self) -> bool {
         matches!(self.residual_head, ResidualHead::Additive)
             && self.layers.iter().all(|layer| layer.speculation_supported())
     }
 
     pub fn max_context_length(&self) -> Option<u32> {
-        self.layers.iter().map(|layer| layer.mixer.max_context_length()).fold(None, |acc, el| match (acc, el) {
-            (Some(a), Some(b)) => Some(u32::min(a, b)),
-            (Some(x), None) | (None, Some(x)) => Some(x),
-            (None, None) => None,
-        })
-    }
-
-    pub fn prefill_cache_layer_count(&self) -> usize {
-        let num_layers = self.layers.len();
-        let Some(last_stateful_layer_index) =
-            self.layers.iter().rposition(|layer| layer.kv_source_layer_index.is_none() || layer.has_ngram_embeddings())
-        else {
-            return num_layers;
-        };
-
-        last_stateful_layer_index + 1
+        self.layers
+            .iter()
+            .map(|layer| layer.mixer.max_context_length())
+            .fold(None, |a, b| a.and_then(|a| Some(a.min(b?))).or(a).or(b))
     }
 
     pub fn prefill_cache_skips_trailing_layers(&self) -> bool {
-        self.prefill_cache_layer_count() < self.layers.len()
+        !self.schedule.readout_steps.is_empty()
     }
 
     pub fn create_empty_state(
@@ -254,26 +477,23 @@ impl<B: Backend> Transformer<B> {
         max_context_length: Option<u32>,
         context: &B::Context,
     ) -> Result<TransformerState<B>, B::Error> {
-        let layer_states = self
-            .layers
-            .iter()
-            .map(|layer| {
-                let mixer = match layer.kv_source_layer_index {
-                    None => LayerMixerState::Owned(layer.mixer.create_empty_state(max_context_length, context)?),
-                    Some(kv_source_layer_index) => LayerMixerState::Shared(kv_source_layer_index),
-                };
-                Ok(TransformerLayerState {
-                    mixer,
-                    stream_ops: layer.create_stream_op_states(context)?,
-                })
-            })
-            .collect::<Result<_, B::Error>>()?;
+        let mut states = Vec::with_capacity(self.schedule.owned_cache_count as usize);
+        for step in &self.schedule.cache_steps {
+            let StepState::Owned(id) = step.state else {
+                continue;
+            };
 
-        let context_length = 0;
+            assert_eq!(id.0 as usize, states.len());
+            states.push(self.layer(step.layer).mixer.create_empty_state(max_context_length, context)?);
+        }
+
+        let stream_ops =
+            self.layers.iter().map(|layer| layer.create_stream_op_states(context)).collect::<Result<_, _>>()?;
 
         Ok(TransformerState {
-            layer_states,
-            context_length,
+            states: states.into_boxed_slice(),
+            stream_ops,
+            context_length: 0,
         })
     }
 
@@ -284,52 +504,56 @@ impl<B: Backend> Transformer<B> {
         per_layer_inputs: Option<impl BufferRef<Backend = B>>,
         batch_dim: &BatchTopology<B>,
         output_range: Option<Range<u32>>,
-        hidden_feature_layer_indices: Option<&[u32]>,
         state: Option<&mut TransformerState<B>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<TransformerEncodeOutput<B>, TransformerEncodeError<B>> {
-        let pass = self.begin(input, batch_dim, output_range, hidden_feature_layer_indices, command_buffer)?;
+        let pass = self.begin(input, batch_dim, output_range, command_buffer)?;
         self.finish(pass, per_layer_inputs, batch_dim, state, command_buffer)
     }
 
-    /// Starts a pass. See [`Self::encode_layers`] and [`Self::finish`].
+    /// Starts a pass. See [`Self::encode_pre_ngram`] and [`Self::finish`].
     pub fn begin(
         &self,
         input: B::ScratchBuffer,
         batch_dim: &BatchTopology<B>,
         output_range: Option<Range<u32>>,
-        hidden_feature_layer_indices: Option<&[u32]>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<TransformerPass<B>, TransformerEncodeError<B>> {
-        if hidden_feature_layer_indices.is_some() && !matches!(self.residual_head, ResidualHead::Additive) {
-            return Err(TransformerEncodeError::HiddenFeaturesRequireAdditiveResidual);
-        }
-
         let stream = self
             .residual_head
             .expand(input, batch_dim.size(), command_buffer)
             .map_err(TransformerEncodeError::Backend)?;
-        let layer_count = if output_range.is_none() && hidden_feature_layer_indices.is_none() {
-            self.prefill_cache_layer_count()
-        } else {
-            self.layers.len()
-        };
-
-        let hidden_features =
-            hidden_feature_layer_indices.map(|indices| (0..indices.len()).map(|_| None).collect::<Vec<_>>());
 
         Ok(TransformerPass {
             stream,
-            hidden_features,
-            hidden_feature_layer_indices: hidden_feature_layer_indices.map(Box::from),
+            hidden_features: Vec::with_capacity(self.schedule.hidden_capture_count as usize),
             output_range,
-            layer_count,
-            next_layer: 0,
+            next_step: 0,
         })
     }
 
-    /// Encodes up to the specified layer.
-    pub fn encode_layers(
+    pub fn has_ngram_embeddings(&self) -> bool {
+        self.schedule.first_ngram_step.is_some()
+    }
+
+    pub fn has_pre_ngram_steps(&self) -> bool {
+        self.schedule.first_ngram_step.is_some_and(|step| step > 0)
+    }
+
+    /// Encodes layers that don't need [`Self::prepare_ngram_rows`].
+    pub fn encode_pre_ngram(
+        &self,
+        pass: TransformerPass<B>,
+        per_layer_inputs: Option<impl BufferRef<Backend = B>>,
+        batch_dim: &BatchTopology<B>,
+        state: Option<&mut TransformerState<B>>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<TransformerPass<B>, TransformerEncodeError<B>> {
+        let until = self.schedule.first_ngram_step.unwrap_or(0);
+        self.encode_steps(pass, until, per_layer_inputs, batch_dim, state, command_buffer)
+    }
+
+    fn encode_steps(
         &self,
         pass: TransformerPass<B>,
         until: usize,
@@ -341,61 +565,71 @@ impl<B: Backend> Transformer<B> {
         let TransformerPass {
             mut stream,
             mut hidden_features,
-            hidden_feature_layer_indices,
             output_range,
-            layer_count,
-            next_layer,
+            next_step,
         } = pass;
-        let until = usize::min(until, layer_count);
-        assert!(until >= next_layer, "transformer layers {until}..{next_layer} were already encoded");
+        let readout_step_count = if self.schedule.has_readout_hiddens || output_range.is_some() {
+            self.schedule.readout_steps.len()
+        } else {
+            0
+        };
+        let until = usize::min(until, self.schedule.cache_steps.len() + readout_step_count);
+        assert!(until >= next_step, "transformer steps {until}..{next_step} were already encoded");
 
-        for layer in &self.layers[next_layer..until] {
+        let cache_step_count = self.schedule.cache_steps.len();
+        for step_index in next_step..usize::min(until, cache_step_count) {
+            let step = &self.schedule.cache_steps[step_index];
+            let command_buffer =
+                &mut *command_buffer.debug_group(&format!("step {step_index} (layer {})", step.layer.0));
+            // TODO: `step.loop_action` is available here to handle restarts for block attention
             let layer_state = state.as_deref_mut().map(|state| {
-                let layer_index = layer.layer_index as usize;
-                if let LayerMixerState::Shared(owner_index) = state.layer_states[layer_index].mixer {
-                    let [layer_state, owner_state] =
-                        state.layer_states.get_disjoint_mut([layer_index, owner_index as usize]).unwrap();
-                    let LayerMixerState::Owned(owner_mixer_state) = &owner_state.mixer else {
-                        panic!("shared layer doesn't point to an owned layer");
-                    };
-                    (MaybeMut::Const(owner_mixer_state.as_ref()), Some(&mut layer_state.stream_ops))
-                } else {
-                    let TransformerLayerState {
-                        mixer: LayerMixerState::Owned(mixer_state),
-                        stream_ops,
-                    } = &mut state.layer_states[layer_index]
-                    else {
-                        unreachable!()
-                    };
-                    (MaybeMut::Mut(mixer_state.as_mut()), Some(stream_ops))
-                }
+                let mixer_state = match step.state {
+                    StepState::Owned(state_id) => MaybeMut::Mut(state.states[state_id.0 as usize].as_mut()),
+                    StepState::Shared(state_id) => MaybeMut::Const(state.states[state_id.0 as usize].as_ref()),
+                };
+                (mixer_state, Some(&mut state.stream_ops[step.layer.0 as usize]))
             });
 
+            let layer = &self.layers[step.layer.0 as usize];
             stream = layer.encode(stream, per_layer_inputs, batch_dim, layer_state, command_buffer)?;
 
-            if let (Some(hidden_features), Some(indices)) = (&mut hidden_features, &hidden_feature_layer_indices) {
-                for (feature_index, &layer_index) in indices.iter().enumerate() {
-                    if layer_index == layer.layer_index {
-                        let feature = self
-                            .capture_hidden_feature(&stream, command_buffer)
-                            .map_err(TransformerEncodeError::Backend)?;
-                        hidden_features[feature_index] = Some(feature);
-                    }
-                }
+            if step.captures_hidden {
+                let feature =
+                    self.capture_hidden_feature(&stream, command_buffer).map_err(TransformerEncodeError::Backend)?;
+                hidden_features.push(feature);
+            }
+        }
+
+        for readout_step_index in next_step.saturating_sub(cache_step_count)..until.saturating_sub(cache_step_count) {
+            let step = &self.schedule.readout_steps[readout_step_index];
+            let command_buffer = &mut *command_buffer
+                .debug_group(&format!("readout step {readout_step_index} (layer {})", step.layer.0));
+            let layer_state = state.as_deref_mut().map(|state| {
+                (
+                    MaybeMut::Const(state.states[step.state.0 as usize].as_ref()),
+                    Some(&mut state.stream_ops[step.layer.0 as usize]),
+                )
+            });
+
+            let layer = &self.layers[step.layer.0 as usize];
+            stream = layer.encode(stream, per_layer_inputs, batch_dim, layer_state, command_buffer)?;
+
+            if step.captures_hidden {
+                let feature =
+                    self.capture_hidden_feature(&stream, command_buffer).map_err(TransformerEncodeError::Backend)?;
+                hidden_features.push(feature);
             }
         }
 
         Ok(TransformerPass {
             stream,
             hidden_features,
-            hidden_feature_layer_indices,
             output_range,
-            layer_count,
-            next_layer: until,
+            next_step: until,
         })
     }
 
-    /// Encodes all remaining layers, see [`Self::encode_layers`]
+    /// Encodes all remaining layers, see [`Self::encode_pre_ngram`].
     pub fn finish(
         &self,
         pass: TransformerPass<B>,
@@ -404,30 +638,15 @@ impl<B: Backend> Transformer<B> {
         state: Option<&mut TransformerState<B>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<TransformerEncodeOutput<B>, TransformerEncodeError<B>> {
-        let layer_count = pass.layer_count;
         let TransformerPass {
             stream,
             hidden_features,
-            hidden_feature_layer_indices,
             output_range,
             ..
-        } = self.encode_layers(pass, layer_count, per_layer_inputs, batch_dim, state, command_buffer)?;
-        let hidden_feature_layer_indices = hidden_feature_layer_indices.as_deref();
+        } = self.encode_steps(pass, usize::MAX, per_layer_inputs, batch_dim, state, command_buffer)?;
 
-        let hidden_features = hidden_features.map(|hidden_features| {
-            hidden_features
-                .into_iter()
-                .enumerate()
-                .map(|(feature_index, feature)| {
-                    feature.unwrap_or_else(|| {
-                        panic!(
-                            "requested hidden feature for missing layer {}",
-                            hidden_feature_layer_indices.unwrap()[feature_index]
-                        )
-                    })
-                })
-                .collect::<Box<[_]>>()
-        });
+        debug_assert_eq!(hidden_features.len(), self.schedule.hidden_capture_count as usize);
+        let hidden_features = hidden_features.into_boxed_slice();
 
         let Some(output_range) = output_range else {
             return Ok(TransformerEncodeOutput {
@@ -463,14 +682,6 @@ impl<B: Backend> Transformer<B> {
         })
     }
 
-    pub fn first_ngram_layer_index(&self) -> Option<usize> {
-        self.layers.iter().position(|layer| layer.has_ngram_embeddings())
-    }
-
-    pub fn has_ngram_embeddings(&self) -> bool {
-        self.first_ngram_layer_index().is_some()
-    }
-
     pub fn prepare_ngram_rows(
         &self,
         state: &mut TransformerState<B>,
@@ -478,8 +689,8 @@ impl<B: Backend> Transformer<B> {
         parents: Option<&[i32]>,
     ) -> std::io::Result<()> {
         let mut injections = Vec::new();
-        for (layer, layer_state) in self.layers.iter().zip(&mut state.layer_states) {
-            injections.extend(layer.ngram_injections(&mut layer_state.stream_ops));
+        for (layer, stream_ops) in self.layers.iter().zip(&mut state.stream_ops) {
+            injections.extend(layer.ngram_injections(stream_ops));
         }
 
         let lookups = injections
@@ -497,3 +708,7 @@ impl<B: Backend> Transformer<B> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../../unit/encodable_block/layer_schedule_test.rs"]
+mod tests;

@@ -46,7 +46,7 @@ pub struct Decoder<B: Backend> {
 
 pub struct DecoderEncodeOutput<B: Backend> {
     pub logits: Option<B::ScratchBuffer>,
-    pub hidden_features: Option<Box<[B::ScratchBuffer]>>,
+    pub hidden_features: Box<[B::ScratchBuffer]>,
     pub final_hidden: Option<B::ScratchBuffer>,
 }
 
@@ -65,6 +65,7 @@ impl<B: Backend> Decoder<B> {
         data_type: DataType,
         config: &DecoderConfig,
         tree_budget: Option<u32>,
+        hidden_feature_indices: Option<&[u32]>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, DecoderError<B>> {
@@ -136,6 +137,7 @@ impl<B: Backend> Decoder<B> {
             data_type,
             readout_input_hadamard_factors,
             &config.transformer_config,
+            hidden_feature_indices,
             &parameter_tree.subtree("transformer"),
             context,
         )
@@ -178,13 +180,12 @@ impl<B: Backend> Decoder<B> {
         token_ids: impl BufferRef<Backend = B>,
         batch_dim: &BatchTopology<B>,
         output_range: Option<Range<u32>>,
-        hidden_feature_layer_indices: Option<&[u32]>,
         state: &mut TransformerState<B>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<DecoderEncodeOutput<B>, DecoderError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("decoder");
 
-        let pass = self.begin(token_ids, batch_dim, output_range, hidden_feature_layer_indices, command_buffer)?;
+        let pass = self.begin(token_ids, batch_dim, output_range, command_buffer)?;
         self.finish(pass, batch_dim, state, command_buffer)
     }
 
@@ -193,7 +194,6 @@ impl<B: Backend> Decoder<B> {
         token_ids: impl BufferRef<Backend = B>,
         batch_dim: &BatchTopology<B>,
         output_range: Option<Range<u32>>,
-        hidden_feature_layer_indices: Option<&[u32]>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<DecoderPass<B>, DecoderError<B>> {
         let embedded = self.embedding.encode_lookup(token_ids, batch_dim.size(), command_buffer)?;
@@ -211,8 +211,7 @@ impl<B: Backend> Decoder<B> {
             None
         };
 
-        let transformer =
-            self.transformer.begin(embedded, batch_dim, output_range, hidden_feature_layer_indices, command_buffer)?;
+        let transformer = self.transformer.begin(embedded, batch_dim, output_range, command_buffer)?;
 
         Ok(DecoderPass {
             transformer,
@@ -220,10 +219,10 @@ impl<B: Backend> Decoder<B> {
         })
     }
 
-    pub fn encode_layers(
+    /// See [`Transformer::encode_pre_ngram`].
+    pub fn encode_pre_ngram(
         &self,
         pass: DecoderPass<B>,
-        until: usize,
         batch_dim: &BatchTopology<B>,
         state: &mut TransformerState<B>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
@@ -232,9 +231,8 @@ impl<B: Backend> Decoder<B> {
             transformer,
             per_layer_inputs,
         } = pass;
-        let transformer = self.transformer.encode_layers(
+        let transformer = self.transformer.encode_pre_ngram(
             transformer,
-            until,
             per_layer_inputs.as_ref(),
             batch_dim,
             Some(state),
@@ -278,8 +276,8 @@ impl<B: Backend> Decoder<B> {
 
         Ok(DecoderEncodeOutput {
             logits,
-            final_hidden: transformer_output.hidden_features.as_ref().and(transformer_output.output),
             hidden_features: transformer_output.hidden_features,
+            final_hidden: transformer_output.output,
         })
     }
 
@@ -287,8 +285,8 @@ impl<B: Backend> Decoder<B> {
         self.transformer.has_ngram_embeddings()
     }
 
-    pub fn first_ngram_layer_index(&self) -> Option<usize> {
-        self.transformer.first_ngram_layer_index()
+    pub fn has_pre_ngram_steps(&self) -> bool {
+        self.transformer.has_pre_ngram_steps()
     }
 
     pub fn prepare_ngram_rows(
