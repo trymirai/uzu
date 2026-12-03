@@ -24,7 +24,7 @@ use uzu_engine::{
     },
 };
 
-use crate::vision;
+use crate::{vision, vision::AlphaBackground};
 
 pub fn error_to_stream_output<'a>(
     error: BackendError
@@ -48,7 +48,7 @@ pub fn scale_images<B: Backend>(
         .iter()
         .enumerate()
         .map(|(index, image)| {
-            let scaled = vision::image_scale(&image.bytes, factor, min_pixels, max_pixels)
+            let scaled = vision::image_scale(&image.bytes, factor, min_pixels, max_pixels, AlphaBackground::WHITE)
                 .map_err(|err| BackendError::other(format!("image {index}: {err}")))?;
             Ok(scaled)
         })

@@ -4,15 +4,15 @@ use image::{DynamicImage, ImageDecoder, ImageError, ImageReader, RgbImage, image
 use shoji::types::session::vision::VisionImage;
 
 #[cfg(target_vendor = "apple")]
-use self::heic::get_heic_rgb_image;
-
-#[cfg(target_vendor = "apple")]
-mod heic;
+use super::heic::get_heic_rgb_image;
+use crate::vision::{AlphaBackground, alpha::blend_alpha};
 
 const MAX_ASPECT_RATIO: f64 = 200.0;
 
 #[derive(Debug, thiserror::Error)]
-pub enum VisionScalingError {
+pub enum VisionImageError {
+    #[error("AlphaBackground::ChessBoard::cell_size could not be zero")]
+    AlphaBackgroundCellSizeZero,
     #[error("Aspect ratio too large: {width}x{height}, max ratio: {max_ratio}")]
     AspectRatio {
         width: u32,
@@ -25,15 +25,27 @@ pub enum VisionScalingError {
     Image(#[from] ImageError),
 }
 
-/// Decodes an image and scales it as HF `smart_resize` does: both sides become multiples of `factor`
-/// (`patch_size * spatial_merge_size`) and the area fits in `min_pixels..=max_pixels`, keeping the aspect ratio.
+/// Decodes an image and scales it as HF `smart_resize` does:
+/// 1. both sides become multiples of `factor`
+/// 2. the area fits in `min_pixels..=max_pixels`, keeping the aspect ratio
 pub fn image_scale(
     bytes: &[u8],
     factor: u32,
     min_pixels: u32,
     max_pixels: u32,
-) -> Result<VisionImage, VisionScalingError> {
-    let image = get_rgb_image(bytes, image::Limits::default())?;
+    alpha: AlphaBackground,
+) -> Result<VisionImage, VisionImageError> {
+    if matches!(
+        alpha,
+        AlphaBackground::ChessBoard {
+            cell_size: 0,
+            ..
+        }
+    ) {
+        return Err(VisionImageError::AlphaBackgroundCellSizeZero);
+    }
+
+    let image = get_rgb_image(bytes, image::Limits::default(), alpha)?;
     let (width, height) = get_new_size(&image, factor, min_pixels, max_pixels)?;
     let image = imageops::resize(&image, width, height, FilterType::CatmullRom);
     Ok(VisionImage {
@@ -46,10 +58,11 @@ pub fn image_scale(
 fn get_rgb_image(
     image_bytes: &[u8],
     mut limits: image::Limits,
-) -> Result<RgbImage, VisionScalingError> {
+    alpha: AlphaBackground,
+) -> Result<RgbImage, VisionImageError> {
     let mut reader = ImageReader::new(Cursor::new(image_bytes)).with_guessed_format().map_err(ImageError::from)?;
     if reader.format().is_none() && image_bytes.get(4..8) == Some(b"ftyp".as_slice()) {
-        return get_heic_rgb_image(image_bytes, limits);
+        return get_heic_rgb_image(image_bytes, limits, alpha);
     }
 
     reader.limits(limits.clone());
@@ -57,17 +70,23 @@ fn get_rgb_image(
     limits.reserve(decoder.total_bytes())?;
     decoder.set_limits(limits)?;
     let orientation = decoder.orientation()?;
+
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
-    Ok(image.into_rgb8())
+    if image.color().has_alpha() {
+        Ok(blend_alpha(image.into_rgba8(), alpha))
+    } else {
+        Ok(image.into_rgb8())
+    }
 }
 
 #[cfg(not(target_vendor = "apple"))]
 fn get_heic_rgb_image(
     _image_bytes: &[u8],
     _limits: image::Limits,
-) -> Result<RgbImage, VisionScalingError> {
-    Err(VisionScalingError::Heic("supported only on Apple platforms"))
+    _alpha: AlphaBackground,
+) -> Result<RgbImage, VisionImageError> {
+    Err(VisionImageError::Heic("supported only on Apple platforms"))
 }
 
 fn get_new_size(
@@ -75,10 +94,10 @@ fn get_new_size(
     factor: u32,
     min_pixels: u32,
     max_pixels: u32,
-) -> Result<(u32, u32), VisionScalingError> {
+) -> Result<(u32, u32), VisionImageError> {
     let (width, height) = (f64::from(image.width()), f64::from(image.height()));
     if width.max(height) / width.min(height) > MAX_ASPECT_RATIO {
-        return Err(VisionScalingError::AspectRatio {
+        return Err(VisionImageError::AspectRatio {
             width: image.width(),
             height: image.height(),
             max_ratio: MAX_ASPECT_RATIO,
