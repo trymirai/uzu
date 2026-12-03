@@ -14,12 +14,14 @@ use crate::{
             kernel::{ConvStateAdvanceKernel, TreeVerifyKernel},
         },
         cpu::Cpu,
-        metal::Metal,
     },
     data_type::DataType,
     tests::{
         assert::assert_eq_float,
-        helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, create_context, submit_command_buffer},
+        helpers::{
+            buffer_to_vec, create_buffer, create_buffer_with_data, create_context, for_each_non_cpu_backend,
+            submit_command_buffer,
+        },
     },
 };
 
@@ -145,10 +147,13 @@ fn test_tree_verify() {
     for (n, branching, act, has_bias) in cases {
         let nodes = trie_nodes(n, branching);
         let cpu = verify::<Cpu>(&nodes, has_bias, act);
-        let gpu = verify::<Metal>(&nodes, has_bias, act);
-        for (name, (cpu, gpu)) in ["o", "k", "v", "beta", "decay"].into_iter().zip(cpu.iter().zip(&gpu)) {
-            assert_eq_float(cpu, gpu, 1.6e-2, &format!("{name} n={n} branching={branching} {act:?}"));
-        }
+        for_each_non_cpu_backend!(|B| {
+            let gpu = verify::<B>(&nodes, has_bias, act);
+            for (name, (cpu, gpu)) in ["o", "k", "v", "beta", "decay"].into_iter().zip(cpu.iter().zip(&gpu)) {
+                let message = format!("{} {name} n={n} branching={branching} {act:?}", B::NAME);
+                assert_eq_float(cpu, gpu, 1.6e-2, &message);
+            }
+        });
     }
 }
 
@@ -171,6 +176,9 @@ fn test_conv_state_advance() {
     let path = [0, 2, 4, 6, 8];
     for len in 1..=path.len() {
         let prefix = &path[..len];
-        assert_eq!(advance_conv_state::<Cpu>(prefix), advance_conv_state::<Metal>(prefix), "accept {prefix:?}");
+        let cpu = advance_conv_state::<Cpu>(prefix);
+        for_each_non_cpu_backend!(|B| {
+            assert_eq!(cpu, advance_conv_state::<B>(prefix), "{} accept {prefix:?}", B::NAME);
+        });
     }
 }

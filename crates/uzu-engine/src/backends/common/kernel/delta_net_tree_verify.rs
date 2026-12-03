@@ -1,4 +1,4 @@
-#[cfg(any(backend = "webgpu", backend = "cpu", backend = "vulkan"))]
+#[cfg(any(backend = "webgpu", backend = "cpu"))]
 use crate::backends::common::kernel::Unsupported;
 use crate::{
     backends::common::{Backend, CommandBuffer, Kernels},
@@ -22,7 +22,7 @@ pub trait DeltaNetTreeVerify: Sized + Send + Sync {
     ) -> Result<<Self::Backend as Backend>::ScratchBuffer, <Self::Backend as Backend>::Error>;
 }
 
-#[cfg(any(backend = "webgpu", backend = "cpu", backend = "vulkan"))]
+#[cfg(any(backend = "webgpu", backend = "cpu"))]
 impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = Unsupported<B>>>> DeltaNetTreeVerify for Unsupported<B> {
     type Backend = B;
 

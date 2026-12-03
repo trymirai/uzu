@@ -1,6 +1,6 @@
 import definitions;
+import generated.gdn_conv;
 
-// Not implemented on Vulkan: the engine reports tree verification as unsupported.
 [[Variants("T", "bf16")]]
 [[Kernel]] [[Public]]
 func ConvStateAdvance<T: IStorageFloat>(
@@ -12,4 +12,16 @@ func ConvStateAdvance<T: IStorageFloat>(
   uint conv_dim,
   [[Axis("conv_dim", "64")]] uint channel,
 ) {
+  float old_state[CONV_STATE_TAPS];
+  [unroll]
+  for (uint tap = 0; tap < CONV_STATE_TAPS; tap++) {
+    old_state[tap] = conv_state[channel * CONV_STATE_TAPS + tap];
+  }
+  [unroll]
+  for (uint tap = 0; tap < CONV_STATE_TAPS; tap++) {
+    let position = accepted_len + tap;
+    conv_state[channel * CONV_STATE_TAPS + tap] = position < CONV_STATE_TAPS
+      ? old_state[position]
+      : in_proj[accepted_indices[position - CONV_STATE_TAPS] * total_proj_dim + channel].toFloat();
+  }
 }
