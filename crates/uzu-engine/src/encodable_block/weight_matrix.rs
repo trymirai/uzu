@@ -30,7 +30,9 @@ pub struct WeightMatrix<B: Backend> {
 }
 
 enum WeightEncoding<B: Backend> {
-    Dense,
+    Dense {
+        weights_layout: WeightsLayout<B>,
+    },
     Quantized {
         scales: B::GlobalGpuBuffer,
         correction: QuantizedCorrection<B::GlobalGpuBuffer>,
@@ -113,7 +115,9 @@ impl<B: Backend> WeightMatrix<B> {
             let values = tree.read_buffer("weights", &[rows, columns], data_type).await?;
             return Ok(Self {
                 values,
-                encoding: WeightEncoding::Dense,
+                encoding: WeightEncoding::Dense {
+                    weights_layout: Default::default(),
+                },
             });
         };
         let mode = QuantizationMode::from_unsigned_bits(bits).ok_or_else(|| {
@@ -176,8 +180,11 @@ impl<B: Backend> WeightMatrix<B> {
 
     pub fn matmul_b(&self) -> MatmulB<&B::GlobalGpuBuffer> {
         match &self.encoding {
-            WeightEncoding::Dense => MatmulB::FullPrecision {
+            WeightEncoding::Dense {
+                weights_layout,
+            } => MatmulB::FullPrecision {
                 b: &self.values,
+                weights_layout: *weights_layout,
             },
             WeightEncoding::Quantized {
                 scales,
@@ -214,18 +221,31 @@ impl<B: Backend> WeightMatrix<B> {
         &mut self,
         optimize: impl FnOnce(&mut B::GlobalGpuBuffer) -> Result<(WeightsLayout<B>, bool), E>,
     ) -> Result<(), E> {
-        let WeightEncoding::Quantized {
-            weights_layout,
-            signed_codes,
-            ..
-        } = &mut self.encoding
-        else {
-            return Ok(());
-        };
-        if *weights_layout != WeightsLayout::<B>::default() {
-            return Ok(());
+        let default_layout = WeightsLayout::<B>::default();
+        match &mut self.encoding {
+            WeightEncoding::Dense {
+                weights_layout,
+            } => {
+                if *weights_layout != default_layout {
+                    return Ok(());
+                }
+                (*weights_layout, _) = optimize(&mut self.values)?;
+                Ok(())
+            },
+            WeightEncoding::Quantized {
+                weights_layout,
+                signed_codes,
+                ..
+            } => {
+                if *weights_layout != default_layout {
+                    return Ok(());
+                }
+                (*weights_layout, *signed_codes) = optimize(&mut self.values)?;
+                Ok(())
+            },
+            WeightEncoding::Trellis {
+                ..
+            } => Ok(()),
         }
-        (*weights_layout, *signed_codes) = optimize(&mut self.values)?;
-        Ok(())
     }
 }

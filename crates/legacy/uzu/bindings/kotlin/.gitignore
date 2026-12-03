@@ -1,5 +1,7 @@
 /.gradle/
 /.kotlin/
 /build/
+/local.properties
+/src/androidMain/jniLibs/
 /src/commonMain/generated/
 /src/jvmMain/natives/

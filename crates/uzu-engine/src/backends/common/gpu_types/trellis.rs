@@ -1,3 +1,4 @@
+use bytemuck::NoUninit;
 use uzu_engine_macros::uzu_config;
 
 pub const COLUMN_GROUP_COUNT: u32 = 4;
@@ -6,7 +7,7 @@ pub const MIN_HADAMARD_SIZE: u32 = 512;
 pub const MAX_HADAMARD_SIZE: u32 = 4096;
 
 #[repr(C)]
-#[derive(Copy)]
+#[derive(Copy, NoUninit)]
 #[uzu_config]
 pub struct TrellisCodebook {
     pub scale: f32,

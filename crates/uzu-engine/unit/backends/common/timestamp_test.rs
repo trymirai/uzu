@@ -1,20 +1,14 @@
-// Only the Metal backend records timestamps.
-#![cfg(backend = "metal")]
-
 use std::time::Instant;
 
 use futures::executor::block_on;
 use uzu_engine_macros::uzu_test;
 
 use crate::{
-    backends::{
-        common::{
-            Backend, CommandBuffer, CommandBufferCompleted, CommandBufferEncoding, CommandBufferExecutable,
-            CommandBufferPending, Context, TimestampSpan,
-        },
-        metal::Metal,
+    backends::common::{
+        Backend, CommandBuffer, CommandBufferCompleted, CommandBufferEncoding, CommandBufferExecutable,
+        CommandBufferPending, Context, TimestampSpan,
     },
-    tests::helpers::create_context,
+    tests::helpers::{create_context, for_each_non_cpu_backend},
 };
 
 const GROUPS: [&str; 3] = ["decoder", "decoder/layer 0", "decoder/layer 1"];
@@ -34,9 +28,12 @@ fn record<B: Backend>(mut command_buffer: <B::CommandBuffer as CommandBuffer>::E
     completed.timestamps().into()
 }
 
-// Metal's generated kernels and its fill are debug groups too, so its spans reach each kernel.
+// Metal's fill is a debug group too, so its spans reach each command.
+#[cfg(backend = "metal")]
 #[uzu_test]
 fn debug_groups_time_their_full_path_down_to_kernels() {
+    use crate::backends::metal::Metal;
+
     let context = create_context::<Metal>();
     let spans = record::<Metal>(context.create_command_buffer(None, None).unwrap().with_timestamps());
     assert_eq!(
@@ -54,30 +51,35 @@ fn debug_groups_time_their_full_path_down_to_kernels() {
 
 #[uzu_test]
 fn only_command_buffers_asked_for_timestamps_record_them() {
-    let context = create_context::<Metal>();
-    let spans = record::<Metal>(context.create_command_buffer(None, None).unwrap().with_timestamps());
-    let groups = spans.iter().map(|span| span.name.as_str()).filter(|name| GROUPS.contains(name)).collect::<Vec<_>>();
-    assert_eq!(groups, GROUPS);
-    for span in &spans {
-        assert!(span.start <= span.end, "{} ends before it starts", span.name);
-        if let Some((parent_name, _)) = span.name.rsplit_once('/') {
-            let parent = spans.iter().find(|parent| parent.name == parent_name).unwrap();
-            assert!(parent.start <= span.start && span.end <= parent.end, "{} is outside {parent_name}", span.name);
+    for_each_non_cpu_backend!(|B| {
+        let context = create_context::<B>();
+        let spans = record::<B>(context.create_command_buffer(None, None).unwrap().with_timestamps());
+        let groups =
+            spans.iter().map(|span| span.name.as_str()).filter(|name| GROUPS.contains(name)).collect::<Vec<_>>();
+        assert_eq!(groups, GROUPS);
+        for span in &spans {
+            assert!(span.start <= span.end, "{} ends before it starts", span.name);
+            if let Some((parent_name, _)) = span.name.rsplit_once('/') {
+                let parent = spans.iter().find(|parent| parent.name == parent_name).unwrap();
+                assert!(parent.start <= span.start && span.end <= parent.end, "{} is outside {parent_name}", span.name);
+            }
         }
-    }
-    assert!(record::<Metal>(context.create_command_buffer(None, None).unwrap()).is_empty());
+        assert!(record::<B>(context.create_command_buffer(None, None).unwrap()).is_empty());
+    });
 }
 
 // CPU spans are compared against these directly in traces, so they must land on the host clock.
 #[uzu_test]
 fn spans_fall_between_submission_and_completion_on_the_host_clock() {
-    let context = create_context::<Metal>();
-    let command_buffer = context.create_command_buffer(None, None).unwrap().with_timestamps();
-    let submitted = Instant::now();
-    let spans = record::<Metal>(command_buffer);
-    let completed = Instant::now();
-    for span in &spans {
-        assert!(submitted <= span.start, "{} starts {:?} before submission", span.name, submitted - span.start);
-        assert!(span.end <= completed, "{} ends {:?} after completion", span.name, span.end - completed);
-    }
+    for_each_non_cpu_backend!(|B| {
+        let context = create_context::<B>();
+        let command_buffer = context.create_command_buffer(None, None).unwrap().with_timestamps();
+        let submitted = Instant::now();
+        let spans = record::<B>(command_buffer);
+        let completed = Instant::now();
+        for span in &spans {
+            assert!(submitted <= span.start, "{} starts {:?} before submission", span.name, submitted - span.start);
+            assert!(span.end <= completed, "{} ends {:?} after completion", span.name, span.end - completed);
+        }
+    });
 }

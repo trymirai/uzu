@@ -71,6 +71,8 @@ inventory::submit! {
     }
 }
 
+#[cfg(target_os = "android")]
+mod android;
 pub mod engine;
 pub mod helpers;
 #[cfg(not(target_family = "wasm"))]

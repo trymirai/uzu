@@ -25,7 +25,7 @@ const SCHEMES: [(u32, QuantizationMethod); 3] = [
 #[rstest]
 #[test_attr(uzu_test)]
 fn quant_matmul_bf16(
-    #[values(1, 8, 16, 40, 64, 128)] m: u32,
+    #[values(1, 2, 3, 4, 5, 8, 16, 40, 64, 128)] m: u32,
     #[values((256, 64), (256, 72), (1024, 200))] k_n: (u32, u32),
 ) {
     let (k, n) = k_n;
@@ -48,12 +48,56 @@ fn quant_matmul_bf16(
 
 #[rstest]
 #[test_attr(uzu_test)]
+fn quant_matmul_u2_bf16(
+    #[values(1, 2, 3, 4)] m: u32,
+    #[values((1024, 200), (4096, 96))] k_n: (u32, u32),
+) {
+    let (k, n) = k_n;
+    for_each_non_cpu_backend!(|B| {
+        let context = create_context::<B>();
+        // Checkpoints store 2-bit weights with scale and bias, read by the GEMV.
+        for group_size in [128, k] {
+            let mut input =
+                QuantInput::<bf16>::new(m, k, n, group_size, 2, QuantizationMethod::ScaleBias, 0).with_group_output();
+            // Biases large enough that a dropped or misgrouped bias exceeds the tolerance.
+            input.biases =
+                input.biases.map(|biases| biases.into_iter().map(|bias| bias * bf16::from_f32(20.0)).collect());
+            let expected = run_quant_cpu(&input);
+            let (rel_tol, abs_tol) = quant_tolerance(ActivationFormat::Bf16, &expected);
+            let mut buffers = QuantBuffers::<B, bf16>::allocate(&context, &input);
+            let actual = run_quant_with::<B, bf16>(&context, &mut buffers, &input);
+            let backend = std::any::type_name::<B>();
+            let label = format!("{backend} m={m} k={k} n={n} gs={group_size} bits=2");
+            assert_parity(&label, &expected, &actual, rel_tol, abs_tol);
+        }
+    });
+}
+
+#[rstest]
+#[test_attr(uzu_test)]
 fn quant_matmul_a8_bf16(
     #[values(1, 3, 5, 8, 16, 24, 40, 64, 128)] m: u32,
     #[values((256, 64), (256, 72), (1024, 200), (6144, 64))] k_n: (u32, u32),
 ) {
     let (k, n) = k_n;
-    for_each_non_cpu_backend!(|B| quant_matmul_a8_bf16_impl::<B>(m, k, n));
+    for_each_non_cpu_backend!(|B| quant_matmul_a8_bf16_impl::<B>(m, k, n, &[32, 64], &SCHEMES));
+}
+
+// From 8 rows Metal picks bf16 activations for these 2-bit shapes and has no kernel for them.
+#[rstest]
+#[test_attr(uzu_test)]
+fn quant_matmul_a8_u2_bf16(
+    #[values(1, 3)] m: u32,
+    #[values((1024, 200), (4096, 96))] k_n: (u32, u32),
+) {
+    let (k, n) = k_n;
+    for_each_non_cpu_backend!(|B| quant_matmul_a8_bf16_impl::<B>(
+        m,
+        k,
+        n,
+        &[128],
+        &[(2, QuantizationMethod::ScaleBias)]
+    ));
 }
 
 #[rstest]
@@ -63,13 +107,15 @@ fn quant_matmul_a8_narrow_bf16(
     #[values((4096, 5120), (5120, 6144), (17408, 5120))] k_n: (u32, u32),
 ) {
     let (k, n) = k_n;
-    for_each_non_cpu_backend!(|B| quant_matmul_a8_bf16_impl::<B>(m, k, n));
+    for_each_non_cpu_backend!(|B| quant_matmul_a8_bf16_impl::<B>(m, k, n, &[32, 64], &SCHEMES));
 }
 
 fn quant_matmul_a8_bf16_impl<B: Backend>(
     m: u32,
     k: u32,
     n: u32,
+    group_sizes: &[u32],
+    schemes: &[(u32, QuantizationMethod)],
 ) {
     let context = create_context::<B>();
     let matmul = <<B as Backend>::Kernels as Kernels>::MatmulKernel::new(
@@ -79,8 +125,8 @@ fn quant_matmul_a8_bf16_impl<B: Backend>(
         DataType::BF16,
     )
     .expect("MatmulKernel");
-    for group_size in [32, 64] {
-        for (bits, method) in SCHEMES {
+    for &group_size in group_sizes {
+        for &(bits, method) in schemes {
             let input = QuantInput::<bf16>::new(m, k, n, group_size, bits, method, 0).with_group_output();
             let input = if n.is_multiple_of(32) && method != QuantizationMethod::ScaleSymmetric {
                 input.with_output_rht(method == QuantizationMethod::ScaleZeroPoint)

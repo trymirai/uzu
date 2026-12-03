@@ -26,15 +26,11 @@ public struct QuantChunk {
   ) {
     let CODES_PER_WORD = WORD_BITS / BITS;
     let bits_mask = (1u << BITS) - 1u;
-    let word = chunk * (BITS == 4 ? 1u : 2u);
-    var word0 = words[word / 4u][word % 4u];
-    if (BITS == 4) {
-      word0 ^= signed_codes ? 0x88888888u : 0u;
-      [unroll]
-      for (uint i = 0; i < VALUES; i++) {
-        values[i] = asfloat(((word0 >> (BITS * i)) & bits_mask) | MANTISSA_BASE_BITS) - origin;
-      }
-    } else {
+    // The 8 codes of a chunk span 8 * BITS bits: half a word at 2 bits, one word at 4 bits, two words at 8 bits.
+    let bit = chunk * VALUES * BITS;
+    let word = bit / WORD_BITS;
+    var word0 = words[word / 4u][word % 4u] >> (bit % WORD_BITS);
+    if (BITS == 8) {
       let mask = signed_codes ? 0x80808080u : 0u;
       word0 ^= mask;
       let word1 = words[(word + 1u) / 4u][(word + 1u) % 4u] ^ mask;
@@ -42,6 +38,13 @@ public struct QuantChunk {
       for (uint i = 0; i < CODES_PER_WORD; i++) {
         values[i] = asfloat(((word0 >> (BITS * i)) & bits_mask) | MANTISSA_BASE_BITS) - origin;
         values[CODES_PER_WORD + i] = asfloat(((word1 >> (BITS * i)) & bits_mask) | MANTISSA_BASE_BITS) - origin;
+      }
+    } else {
+      // Signed 2-bit codes are rejected before encode, so this flip only has to be right for 4 bits.
+      word0 ^= signed_codes ? 0x88888888u : 0u;
+      [unroll]
+      for (uint i = 0; i < VALUES; i++) {
+        values[i] = asfloat(((word0 >> (BITS * i)) & bits_mask) | MANTISSA_BASE_BITS) - origin;
       }
     }
   }

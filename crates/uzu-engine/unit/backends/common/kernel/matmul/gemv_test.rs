@@ -15,7 +15,10 @@ use crate::{
             gpu_types::quantization_method::QuantizationMethod,
             kernel::{
                 Kernels,
-                matmul::{MatmulA, MatmulArguments, MatmulB, MatmulDOps, MatmulGather, MatmulKernel, MatmulOutput},
+                matmul::{
+                    ActivationFormat, MatmulA, MatmulArguments, MatmulB, MatmulDOps, MatmulGather, MatmulKernel,
+                    MatmulOutput,
+                },
             },
         },
         cpu::Cpu,
@@ -24,11 +27,11 @@ use crate::{
     encodable_block::linear::{InputAccess, InputPreparationMode, OutputBasis, OutputRows, OutputStack},
     safetensors::ParameterLoader,
     tests::{
-        assert::assert_eq_float,
+        assert::{assert_eq_float, assert_parity},
         helpers::{
             buffer_readback, buffer_to_vec, create_buffer_with_data, for_each_backend, for_each_non_cpu_backend,
         },
-        matmul::{QuantBuffers, QuantInput, run_quant_cpu},
+        matmul::{QuantBuffers, QuantInput, quant_tolerance, run_quant_cpu},
     },
 };
 
@@ -118,9 +121,7 @@ fn get_output<T: DataTypeRepr + Float, B: Backend>(input: &Input<T>) -> Vec<T> {
     run_gemv::<B, T>(
         &context,
         &a,
-        MatmulB::FullPrecision {
-            b: &weights,
-        },
+        MatmulB::full_precision(&weights),
         ids.as_ref().map(|indices| MatmulGather {
             indices,
             first_row: input.gather_first_row,
@@ -216,7 +217,7 @@ fn assert_gather<T: DataTypeRepr + Float + Debug + Display>(
     vocab: usize,
     ids_per_row: usize,
     first_row: usize,
-    eps: f32,
+    (rel_tol, abs_tol): (f64, f64),
     name: &str,
 ) {
     let mut expected = vec![T::from(UNWRITTEN).unwrap(); m * ids_per_row];
@@ -228,7 +229,7 @@ fn assert_gather<T: DataTypeRepr + Float + Debug + Display>(
             }
         }
     }
-    assert_eq_float(&expected, gather, eps, &format!("gather vs dense ({name})"));
+    assert_parity(&format!("gather vs dense ({name})"), &expected, gather, rel_tol, abs_tol);
 }
 
 fn fp_gather_case<T: DataTypeRepr + Float + Debug + Display>(
@@ -246,7 +247,8 @@ fn fp_gather_case<T: DataTypeRepr + Float + Debug + Display>(
     input.gather_first_row = first_row as u32;
     for_each_backend!(|B| {
         let gather = get_output::<T, B>(&input);
-        assert_gather(&dense, &gather, &ids, m, vocab, ids_per_row, first_row, eps, std::any::type_name::<B>());
+        let tolerance = (0.0, f64::from(eps));
+        assert_gather(&dense, &gather, &ids, m, vocab, ids_per_row, first_row, tolerance, std::any::type_name::<B>());
         if soft_cap.is_none() && first_row == 0 {
             let bytes = bytemuck::cast_slice(input.b.as_ref());
             let header = serde_json::to_vec(&serde_json::json!({
@@ -298,7 +300,7 @@ fn fp_gather_case<T: DataTypeRepr + Float + Debug + Display>(
                 } else {
                     (0..m).flat_map(|_| 0..count as u32).collect()
                 };
-                assert_gather(&dense, &actual, &selected, m, vocab, count, 0, eps, "stacked readout");
+                assert_gather(&dense, &actual, &selected, m, vocab, count, 0, (0.0, f64::from(eps)), "stacked readout");
                 assert_eq!(buffer_to_vec::<B, T>(&context, &source).as_slice(), input.a.as_ref());
             }
         }
@@ -314,6 +316,12 @@ fn quant_gather_case(
     let ids: Vec<u32> = (0..m * ids_per_row).map(|i| ((i * 37 + 11) % vocab) as u32).collect();
     let dense = run_quant_cpu(&input);
     for_each_backend!(|B| {
+        // Vulkan quantizes activations to int8, so it gets the dense quantized matmul tests' tolerance.
+        let tolerance = if <B as Backend>::NAME == "vulkan" {
+            quant_tolerance(ActivationFormat::Bf16, &dense)
+        } else {
+            (0.0, f64::from(eps))
+        };
         let context = block_on(<B as Backend>::Context::new()).expect("context");
         let buffers = QuantBuffers::<B, bf16>::allocate(&context, &input);
         let ids_alloc = create_buffer_with_data::<B, u32>(&context, &ids);
@@ -331,7 +339,7 @@ fn quant_gather_case(
             k,
             None,
         );
-        assert_gather(&dense, &gather, &ids, m, vocab, ids_per_row, first_row, eps, std::any::type_name::<B>());
+        assert_gather(&dense, &gather, &ids, m, vocab, ids_per_row, first_row, tolerance, std::any::type_name::<B>());
     });
 }
 

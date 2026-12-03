@@ -377,6 +377,7 @@ impl GemvKernel {
         let weights = match b {
             MatmulB::FullPrecision {
                 b,
+                ..
             } => b,
             MatmulB::Quantized(quantized) => quantized.codes,
             MatmulB::Trellis {

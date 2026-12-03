@@ -197,3 +197,7 @@ impl<B: Backend> LanguageModel<B> {
         self.vision_model.as_ref().map(|vision_model| &vision_model.config)
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../../../unit/engine/language_model/logits_test.rs"]
+mod tests;

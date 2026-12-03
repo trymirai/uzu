@@ -30,9 +30,9 @@ void add_k_slices<S : ISharedWords, let SLICES : int>(uint word, uint lane, out 
   }
 }
 
-public interface ITensorShared : ISharedWords {
+public interface ITensorShared<M : ICoopElement> : ISharedWords {
   static void write(uint word, uint4 value);
-  static CoopMat<BFloat16, MemoryScope.Subgroup, 16, 16, USE> load<
+  static CoopMat<M, MemoryScope.Subgroup, 16, 16, USE> load<
     let USE : CoopMatMatrixUse,
     let LAYOUT : CoopMatMatrixLayout
   >(uint word, uint stride);
@@ -44,7 +44,8 @@ public interface ITensorShared : ISharedWords {
 }
 
 public struct TensorCore<
-  S : ITensorShared,
+  M : ICoopElement,
+  S : ITensorShared<M>,
   let BM : int,
   let BN : int,
   let BK : int,
@@ -83,8 +84,8 @@ public struct TensorCore<
     [unroll]
     for (int step = 0; step < BK / (16 * SG_K); step++) {
       let depth = (uint(step * SG_K) + slice) * 2;
-      CoopMat<BFloat16, MemoryScope.Subgroup, 16, 16, CoopMatMatrixUse.MatrixA> a[TM];
-      CoopMat<BFloat16, MemoryScope.Subgroup, 16, 16, CoopMatMatrixUse.MatrixB> b[TN];
+      CoopMat<M, MemoryScope.Subgroup, 16, 16, CoopMatMatrixUse.MatrixA> a[TM];
+      CoopMat<M, MemoryScope.Subgroup, 16, 16, CoopMatMatrixUse.MatrixB> b[TN];
       [unroll]
       for (int i = 0; i < TM; i++) {
         a[i] = S.load<CoopMatMatrixUse.MatrixA, CoopMatMatrixLayout.RowMajor>(
@@ -116,7 +117,28 @@ uint4 or_component(uint4 word, uint index, uint bits) {
   return word | uint4(index == 0 ? bits : 0u, index == 1 ? bits : 0u, index == 2 ? bits : 0u, index == 3 ? bits : 0u);
 }
 
-struct TensorStager<B : IStorageFloat, S : ITensorShared, let BM : int, let BN : int, let BK : int, let THREADS : int> {
+public uint4 bf16_word_to_f16(uint4 word) {
+  uint4 out_word;
+  [unroll]
+  for (uint p = 0u; p < 4u; p++) {
+    let lo = half(asfloat(word[p] << 16u)).storageBits();
+    let hi = half(asfloat(word[p] & 0xffff0000u)).storageBits();
+    out_word[p] = (lo & 0xffffu) | (hi << 16u);
+  }
+  return out_word;
+}
+
+struct TensorStager<
+  B : IStorageFloat,
+  M : ICoopElement,
+  MStorage : IStorageFloat,
+  S : ITensorShared<M>,
+  let PACK_F16 : bool,
+  let BM : int,
+  let BN : int,
+  let BK : int,
+  let THREADS : int
+> {
   static const uint STRIDE = uint(BK + 8) / 8;
   static const uint STAGE = uint(BM + BN) * STRIDE;
   static const uint A_COUNT = uint(BM * BK / 8);
@@ -177,10 +199,10 @@ struct TensorStager<B : IStorageFloat, S : ITensorShared, let BM : int, let BN :
       var scale = 0.0;
       var bias = 0.0;
       if (count > 0) {
-        let bytes = weights.u4 ? (count + 1) / 2 : count;
+        let bytes = weights.bits == 4 ? (count + 1) / 2 : count;
         let source = weights.code_byte(row, column);
         if (b_vector && count == 16) {
-          if (weights.u4) {
+          if (weights.bits == 4) {
             word.xy = load_aligned<uint2, 8>(weights.codes, source);
           } else {
             word = load_aligned<uint4, 16>(weights.codes, source);
@@ -195,7 +217,7 @@ struct TensorStager<B : IStorageFloat, S : ITensorShared, let BM : int, let BN :
         }
         let group = weights.metadata(row, column / weights.group_size);
         scale = group.scale;
-        bias = staged_bias<B>(group, weights.method);
+        bias = staged_bias<MStorage>(group, weights.method);
       }
       b_words[i] = word;
       metadata[i] = float2(scale, bias);
@@ -228,7 +250,8 @@ struct TensorStager<B : IStorageFloat, S : ITensorShared, let BM : int, let BN :
     for (int i = 0; i < A_CHUNKS; i++) {
       let chunk = tid + uint(i * THREADS);
       if (chunk < A_COUNT) {
-        S.write(base + chunk / uint(BK / 8) * STRIDE + chunk % uint(BK / 8), a_words[i]);
+        let word = PACK_F16 ? bf16_word_to_f16(a_words[i]) : a_words[i];
+        S.write(base + chunk / uint(BK / 8) * STRIDE + chunk % uint(BK / 8), word);
       }
     }
     let b_base = base + uint(BM) * STRIDE;
@@ -237,7 +260,8 @@ struct TensorStager<B : IStorageFloat, S : ITensorShared, let BM : int, let BN :
       for (int i = 0; i < B_CHUNKS; i++) {
         let chunk = tid + uint(i * THREADS);
         if (chunk < B_COUNT) {
-          S.write(b_base + chunk / uint(BK / 8) * STRIDE + chunk % uint(BK / 8), b_words[i]);
+          let word = PACK_F16 ? bf16_word_to_f16(b_words[i]) : b_words[i];
+          S.write(b_base + chunk / uint(BK / 8) * STRIDE + chunk % uint(BK / 8), word);
         }
       }
       return;
@@ -250,12 +274,12 @@ struct TensorStager<B : IStorageFloat, S : ITensorShared, let BM : int, let BN :
         if (valid[i] > 0) {
           [unroll]
           for (uint value = 0; value < 16; value++) {
-            let byte = weights.u4 ? value / 2 : value;
-            B values[2];
-            dequantize_code<B>((b_words[i][byte / 4] >> (8 * (byte % 4))) & 0xffu, metadata[i].x, metadata[i].y,
-                               weights.u4, weights.signed_codes, values);
+            let byte = weights.bits == 4 ? value / 2 : value;
+            MStorage values[2];
+            dequantize_code<MStorage>((b_words[i][byte / 4] >> (8 * (byte % 4))) & 0xffu, metadata[i].x, metadata[i].y,
+                                      weights.bits == 4, weights.signed_codes, values);
             if (value < valid[i]) {
-              let weight = weights.u4 ? values[value % 2] : values[0];
+              let weight = weights.bits == 4 ? values[value % 2] : values[0];
               staged[value / 8][value / 2 % 4] |= weight.storageBits() << (16 * (value % 2));
             }
           }
@@ -271,7 +295,10 @@ struct TensorStager<B : IStorageFloat, S : ITensorShared, let BM : int, let BN :
 public void gemm_tensor_run<
   B : IStorageFloat,
   D : IStorageFloat,
-  S : ITensorShared,
+  M : ICoopElement,
+  MStorage : IStorageFloat,
+  S : ITensorShared<M>,
+  let PACK_F16 : bool,
   let BM : int,
   let BN : int,
   let BK : int,
@@ -291,7 +318,7 @@ public void gemm_tensor_run<
 ) {
   let TM = BM / (16 * SG_M);
   let TN = BN / (16 * SG_N);
-  TensorStager<B, S, BM, BN, BK, SG_M * SG_N * SG_K * 32> stager;
+  TensorStager<B, M, MStorage, S, PACK_F16, BM, BN, BK, SG_M * SG_N * SG_K * 32> stager;
   stager.a = a;
   stager.dense = dense;
   stager.weights = weights;
@@ -305,7 +332,7 @@ public void gemm_tensor_run<
   stager.a_vector = params.K % 8 == 0;
   stager.b_vector = quantized ? params.K % 16 == 0 : params.K % 8 == 0;
 
-  var core = TensorCore<S, BM, BN, BK, SG_M, SG_N, SG_K>();
+  var core = TensorCore<M, S, BM, BN, BK, SG_M, SG_N, SG_K>();
   let stages = (params.K + uint(BK) - 1) / uint(BK);
   if (stages > 0) {
     stager.load(0);
@@ -397,11 +424,11 @@ public struct Int8Gemm<
   static const int B_CHUNKS = 2 * B_RUNS;
   static const int M_CHUNKS = (PARTS * (BM + BN) + THREADS - 1) / THREADS;
 
-  public static void run(
+  public static void run<let TRELLIS : bool>(
     Ptr<int8_t, Access.Read> a_codes,
     Ptr<float, Access.Read> a_scales,
     Ptr<int, Access.Read> group_sums,
-    QuantizedWeights<B> weights,
+    Int8Weights<B, TRELLIS> int8,
     Ptr<D, Access.ReadWrite> d,
     Ptr<B, Access.Read> output_bias,
     Ptr<uint, Access.ReadWrite> partials,
@@ -416,12 +443,13 @@ public struct Int8Gemm<
     bool rht_bias,
   ) {
     static_assert(SG_K == 1 || (SG_M * SG_N == 1 && PREFETCH > 1), "a K slice is one ring subgroup");
+    let weights = int8.quantized;
     let m = params.M;
     let n = params.N;
     let k = params.K;
     let block_row = tile.y * uint(BM);
     let block_col = tile.x * uint(BN);
-    let u4 = weights.u4;
+    let u4 = weights.bits == 4;
     let scale_bias = weights.method == QuantizationMethod.ScaleBias;
     let subgroup = subgroup_id() / uint(SG_K);
     let slice = subgroup_id() % uint(SG_K);
@@ -530,29 +558,7 @@ public struct Int8Gemm<
               let column = k0 + run % uint(BK / 32) * 32;
               uint4 words[2] = { uint4(0), uint4(0) };
               if (run < uint(BN * BK / 32) && row < n) {
-                let metadata = weights.metadata(row, column / weights.group_size);
-                let source = weights.code_byte(row, column);
-                uint4 packed[2];
-                [unroll]
-                for (uint half = 0; half < 2; half++) {
-                  packed[half] = uint4(0);
-                  if (half == 0 || !u4) {
-                    packed[half] = load_aligned<uint4, 16>(weights.codes, source + 16 * half);
-                  }
-                }
-                [unroll]
-                for (uint half = 0; half < 2; half++) {
-                  if (u4) {
-                    let low = centered_u4(packed[0][2 * half], metadata.zero_point, weights.signed_codes);
-                    let high = centered_u4(packed[0][2 * half + 1], metadata.zero_point, weights.signed_codes);
-                    words[half] = uint4(low.x, low.y, high.x, high.y);
-                  } else {
-                    [unroll]
-                    for (uint component = 0; component < 4; component++) {
-                      words[half][component] = centered_u8(packed[half][component], weights.signed_codes);
-                    }
-                  }
-                }
+                int8.centered_words(row, column, words);
               }
               b_chunks[slot][2 * i] = words[0];
               b_chunks[slot][2 * i + 1] = words[1];
@@ -575,14 +581,12 @@ public struct Int8Gemm<
                       static_assert(PARTS == 2, "slot 1 is the even stage's last part only with two parts a stage");
                       a_scale = S.fold(false, 128 + index);
                     } else {
-                      a_scale = a_scales[
-                        input * (k / ACTIVATION_QUANTIZATION_TILE) + (end - 1) / ACTIVATION_QUANTIZATION_TILE
-                      ];
+                      a_scale = int8.activation_scale(a_scales, input, end - 1, k);
                     }
                     let group_sum = scale_bias ? group_sums[input * (k / weights.group_size) + group] : 0;
                     value = float2(a_scale, a_scale * float(group_sum));
                   } else {
-                    let metadata = weights.metadata(min(block_col + index - uint(BM), n - 1), group);
+                    let metadata = int8.metadata(min(block_col + index - uint(BM), n - 1), group);
                     value = float2(metadata.scale, metadata.bias);
                   }
                 }
@@ -643,9 +647,7 @@ public struct Int8Gemm<
                 for (int i = 0; i < TM; i++) {
                   let row = block_row + (subgroup / uint(SG_N)) * uint(TM * 16) + uint(16 * i) + lane / 2;
                   let input = min(row, m - 1);
-                  let a_scale = a_scales[
-                    input * (k / ACTIVATION_QUANTIZATION_TILE) + (end - 1) / ACTIVATION_QUANTIZATION_TILE
-                  ];
+                  let a_scale = int8.activation_scale(a_scales, input, end - 1, k);
                   let group_sum = scale_bias ? group_sums[input * (k / weights.group_size) + group] : 0;
                   [unroll]
                   for (int j = 0; j < TN; j++) {
@@ -656,7 +658,7 @@ public struct Int8Gemm<
                     for (uint value = 0; value < 8; value++) {
                       let col =
                         block_col + (subgroup % uint(SG_N)) * uint(TN * 16) + uint(16 * j) + lane % 2 * 8 + value;
-                      let metadata = weights.metadata(min(col, n - 1), group);
+                      let metadata = int8.metadata(min(col, n - 1), group);
                       let dot = int(value < 4 ? low[value] : high[value - 4]);
                       sums[i][j][value] = int8_fold(sums[i][j][value], a_scale, metadata, dot, scale_bias, group_sum);
                     }
@@ -775,6 +777,7 @@ public struct Int8Gemm<
                 sum += asfloat(partials[(split * m + row) * n + col]);
               }
             }
+            sum = int8.output(sum, row, col);
             let bias = params.has_bias ? output_bias[col].toFloat() : 0.0;
             let output = D.fromFloat(gemm_output(sum, bias, params));
             staged[value] = asuint(output.toFloat());
