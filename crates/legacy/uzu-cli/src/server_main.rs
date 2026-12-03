@@ -44,6 +44,17 @@ pub async fn run(raw: Vec<String>) -> Result<()> {
         );
     }
 
+    let context_tokens = match &context_length {
+        shoji::types::basic::ContextLength::Custom { length } => u64::try_from(*length).ok(),
+        _ => None,
+    };
+    crate::report::print(&crate::report::Report {
+        model_dir: &model,
+        alias: args.alias.as_deref(),
+        context: context_tokens,
+        kv_bits: 8,
+    });
+
     run_server_with(ServerOptions {
         model,
         host: args.host,

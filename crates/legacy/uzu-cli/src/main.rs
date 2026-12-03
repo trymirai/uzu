@@ -1,4 +1,5 @@
 mod args;
+mod report;
 mod sampling;
 mod server_args;
 mod server_main;
@@ -84,6 +85,18 @@ async fn run(args: Args) -> Result<i32> {
 
     let engine = Engine::new(EngineConfig::from_env()).await?;
     let reference = model_reference(&args.model);
+    if !args.no_perf {
+        let context = match shared::parse_ctx_size(&args.ctx_size)? {
+            shoji::types::basic::ContextLength::Custom { length } => u64::try_from(length).ok(),
+            _ => None,
+        };
+        report::print(&report::Report {
+            model_dir: &reference,
+            alias: None,
+            context,
+            kv_bits: 8,
+        });
+    }
     let model = engine.resolve_model(reference.clone()).await?.with_context(|| {
         format!("model not found: {reference} (pass a model folder, its model.safetensors file, a Hugging Face repo id, or a registry id)")
     })?;
