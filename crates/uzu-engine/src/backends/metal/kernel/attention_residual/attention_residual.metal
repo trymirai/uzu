@@ -13,8 +13,8 @@ using namespace uzu::attention_residual;
 static_assert(READ_THREADS == ATTN_RES_READ_THREADS, "THREADS(READ_THREADS)");
 
 template <typename SourceT, typename OutputT>
-VARIANTS(SourceT, float, half, bfloat)
-VARIANTS(OutputT, float, half, bfloat)
+VARIANTS(SourceT, bfloat)
+VARIANTS(OutputT, float, bfloat)
 PUBLIC KERNEL(AttnResRead)(
     const device SourceT* sources,
     const device float* queries,
@@ -48,12 +48,18 @@ PUBLIC KERNEL(AttnResRead)(
       }
     }
 
-    const float total_sum_of_squares =
-        threadgroup_cooperative_reduce<SimdReduceSum<float>, ATTN_RES_READ_THREADS>(sum_of_squares, shared_sum, thread_context);
+    const float total_sum_of_squares = threadgroup_cooperative_reduce<SimdReduceSum<float>, ATTN_RES_READ_THREADS>(
+        sum_of_squares,
+        shared_sum,
+        thread_context
+    );
     const float scale = rsqrt(total_sum_of_squares / float(model_dim) + epsilon);
     for (uint query = 0; query < query_count; ++query) {
-      const float dot =
-          threadgroup_cooperative_reduce<SimdReduceSum<float>, ATTN_RES_READ_THREADS>(dots[query], shared_sum, thread_context);
+      const float dot = threadgroup_cooperative_reduce<SimdReduceSum<float>, ATTN_RES_READ_THREADS>(
+          dots[query],
+          shared_sum,
+          thread_context
+      );
       if (thread_in_row == 0) {
         weights[query * ATTN_RES_MAX_SOURCES + source] = dot * scale;
       }
@@ -94,8 +100,8 @@ PUBLIC KERNEL(AttnResRead)(
 }
 
 template <typename ReadT, typename T>
-VARIANTS(ReadT, float, half, bfloat)
-VARIANTS(T, float, half, bfloat)
+VARIANTS(ReadT, float, bfloat)
+VARIANTS(T, bfloat)
 PUBLIC KERNEL(AttnResMessageGate)(
     const device ReadT* input,
     const device ReadT* message,

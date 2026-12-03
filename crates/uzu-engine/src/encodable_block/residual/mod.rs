@@ -70,6 +70,8 @@ pub enum ResidualNewError<B: Backend> {
     TooManyBlockAttentionSources {
         capacity: u32,
     },
+    #[error("Block attention only supports bf16, got {0:?}")]
+    UnsupportedBlockAttentionDataType(DataType),
 }
 
 #[derive(Debug, Error)]

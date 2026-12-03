@@ -5,8 +5,8 @@ import generated.attention_residual;
 groupshared float attn_res_weights[ATTN_RES_MAX_QUERIES * ATTN_RES_MAX_SOURCES];
 groupshared float attn_res_scales[ATTN_RES_MAX_SOURCES];
 
-[[Variants("SourceT", "float, half, bf16")]]
-[[Variants("OutputT", "float, half, bf16")]]
+[[Variants("SourceT", "bf16")]]
+[[Variants("OutputT", "float, bf16")]]
 [[Kernel]] [[Public]]
 [[Precondition("new", "(1..=3).contains(&query_count)")]]
 func AttnResRead<SourceT: IStorageFloat, OutputT: IStorageFloat>(
@@ -107,8 +107,8 @@ func AttnResRead<SourceT: IStorageFloat, OutputT: IStorageFloat>(
 // `input_low_rank` is `[row_count, input_low_rank_stride]` and only its first `rank` columns are
 // read, so one gate can read its slice of a projection fused across gates.
 // `message_low_rank` is `[row_count, rank]`. `forget_gain` is `[2, model_dim, rank]`.
-[[Variants("ReadT", "float, half, bf16")]]
-[[Variants("T", "float, half, bf16")]]
+[[Variants("ReadT", "float, bf16")]]
+[[Variants("T", "bf16")]]
 [[Kernel]] [[Public]]
 func AttnResMessageGate<ReadT: IStorageFloat, T: IStorageFloat>(
   Ptr<ReadT, Access.Read> input,
