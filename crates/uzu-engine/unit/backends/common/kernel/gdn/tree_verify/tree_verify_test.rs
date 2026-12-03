@@ -5,19 +5,19 @@ use uzu_engine_macros::uzu_test;
 use crate::{
     backends::{
         common::{
-            Backend, Context, Kernels,
+            Backend, BufferMut, Context, Kernels,
             gpu_types::{
                 activation_type::ActivationType,
                 gdn_conv::{CONV_KERNEL_SIZE, CONV_STATE_TAPS},
                 trie::TrieNode,
             },
-            kernel::{ConvStateAdvanceKernel, TreeVerifyKernel},
+            kernel::{ConvStateAdvanceKernel, DeltaNetConvUpdateKernel, DeltaNetUpdateKernel, TreeVerifyKernel},
         },
         cpu::Cpu,
     },
     data_type::DataType,
     tests::{
-        assert::assert_eq_float,
+        assert::{assert_eq_float, assert_parity},
         helpers::{
             buffer_to_vec, create_buffer, create_buffer_with_data, create_context, for_each_non_cpu_backend,
             submit_command_buffer,
@@ -92,13 +92,13 @@ fn verify<B: Backend>(
     )
     .unwrap();
     let buffer = |values: Vec<f32>| create_buffer_with_data::<B, f32>(&context, &values);
-    let in_proj = create_buffer_with_data::<B, bf16>(&context, &wave(n * PROJ_DIM, 0.031, 1.5, -0.1));
+    let mut in_proj = create_buffer_with_data::<B, bf16>(&context, &wave(n * PROJ_DIM, 0.031, 1.5, -0.1));
     let conv_weight = buffer(wave(CONV_DIM * CONV_KERNEL_SIZE as usize, 0.37, 0.5, 0.05));
     let bias = buffer(wave(CONV_DIM, 0.11, 0.3, 0.02));
-    let base_state = buffer(wave(CONV_DIM * CONV_STATE_TAPS as usize, 0.29, 0.8, 0.1));
+    let mut base_state = buffer(wave(CONV_DIM * CONV_STATE_TAPS as usize, 0.29, 0.8, 0.1));
     let a_log = buffer(wave(V_HEADS, 0.9, 0.5, -0.2));
     let dt_bias = buffer(wave(V_HEADS, 1.3, 0.4, 0.1));
-    let h0 = buffer(wave(VALUE_DIM * DIM, 0.007, 0.05, -0.01));
+    let mut h0 = buffer(wave(VALUE_DIM * DIM, 0.007, 0.05, -0.01));
     let norm_weight = buffer(wave(DIM, 0.05, 0.2, 1.0));
     let trie = create_buffer_with_data::<B, u32>(&context, bytemuck::cast_slice(nodes));
     let [mut o, mut k, mut v] =
@@ -130,7 +130,54 @@ fn verify<B: Backend>(
         &mut cmd,
     );
     submit_command_buffer(cmd);
-    let [o, k, v] = [o, k, v].map(|buf| buffer_to_vec::<B, bf16>(&context, &buf).into_iter().map(f32::from).collect());
+    let [o, k, v] =
+        [o, k, v].map(|buf| buffer_to_vec::<B, bf16>(&context, &buf).into_iter().map(f32::from).collect::<Vec<_>>());
+
+    let is_chain = nodes.last().is_some_and(|node| node.height as usize + 1 == n);
+    if is_chain && n > 1 {
+        let conv_update =
+            <B::Kernels as Kernels>::DeltaNetConvUpdateKernel::new(&context, DataType::BF16, has_bias).unwrap();
+        let update =
+            <B::Kernels as Kernels>::DeltaNetUpdateKernel::new(&context, DataType::BF16, DIM as u32, act).unwrap();
+        let mut flat = create_buffer::<B, bf16>(&context, n * VALUE_DIM);
+        let [projection_bytes, value_bytes] = [PROJ_DIM, VALUE_DIM].map(|dim| dim * size_of::<bf16>());
+        let mut cmd = context.create_command_buffer(None, None).unwrap();
+        for token in 0..n {
+            let mut projected_row =
+                (&mut in_proj).subrange_mut(token * projection_bytes..(token + 1) * projection_bytes);
+            conv_update.encode(
+                &conv_weight,
+                has_bias.then_some(&bias),
+                projected_row.reborrow(),
+                &mut base_state,
+                CONV_KERNEL_SIZE,
+                CONV_DIM as u32,
+                CONV_STATE_TAPS,
+                &mut cmd,
+            );
+            update.encode(
+                projected_row.as_ref(),
+                &a_log,
+                &dt_bias,
+                &norm_weight,
+                &mut h0,
+                (&mut flat).subrange_mut(token * value_bytes..(token + 1) * value_bytes),
+                V_HEADS as u32,
+                K_HEADS as u32,
+                DIM as u32,
+                KEY_DIM as u32,
+                VALUE_DIM as u32,
+                1e-6,
+                1.0,
+                &mut cmd,
+            );
+        }
+        submit_command_buffer(cmd);
+        let flat: Vec<_> = buffer_to_vec::<B, bf16>(&context, &flat).into_iter().map(f32::from).collect();
+        // The verifier and sequential update round at different points.
+        assert_parity(&format!("{} chain n={n} vs. sequential decode", B::NAME), &flat, &o, 1.5e-2, 1.6e-2);
+    }
+
     [o, k, v, buffer_to_vec::<B, f32>(&context, &beta), buffer_to_vec::<B, f32>(&context, &decay)]
 }
 
