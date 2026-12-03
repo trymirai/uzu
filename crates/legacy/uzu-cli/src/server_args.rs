@@ -168,7 +168,7 @@ mod tests {
     fn llama_server_command_line() {
         let args = parse(&[
             "-m", "x", "--host", "0.0.0.0", "--port", "9000", "-c", "32768", "-ngl", "99", "--no-webui", "--jinja",
-            "-np", "4", "-fa", "on", "--temp", "0.6", "-a", "qwen",
+            "-np", "1", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0", "--temp", "0.6", "-a", "qwen",
         ])
         .unwrap();
         assert_eq!((args.host.as_str(), args.port, args.ctx_size.as_str()), ("0.0.0.0", 9000, "32768"));

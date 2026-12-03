@@ -31,18 +31,12 @@ const IGNORED_FLAGS: &[(&str, bool)] = &[
     ("--batch-size", true),
     ("-ub", true),
     ("--ubatch-size", true),
-    ("-ctk", true),
-    ("--cache-type-k", true),
-    ("-ctv", true),
-    ("--cache-type-v", true),
     ("-mg", true),
     ("--main-gpu", true),
     ("-sm", true),
     ("--split-mode", true),
     ("-ts", true),
     ("--tensor-split", true),
-    ("-np", true),
-    ("--parallel", true),
     ("--keep", true),
     ("--numa", true),
     ("--rope-scaling", true),
@@ -288,9 +282,40 @@ pub fn preprocess_with(
         }
 
         if flag == "-fa" || flag == "--flash-attn" {
-            eprintln!("warning: {flag} ignored: uzu always uses its own attention kernels");
-            if inline_value.is_none() && matches!(rest.peek().map(String::as_str), Some("on" | "off" | "auto")) {
-                rest.next();
+            let value = match inline_value.clone() {
+                Some(value) => Some(value),
+                None if matches!(rest.peek().map(String::as_str), Some("on" | "off" | "auto")) => rest.next(),
+                None => None,
+            };
+            // uzu always runs its fused attention kernels, which is what `-fa on` asks for.
+            if matches!(value.as_deref(), Some("off" | "0" | "false")) {
+                eprintln!("warning: {flag} off ignored: uzu always uses its fused attention kernels");
+            }
+            continue;
+        }
+
+        if matches!(flag.as_str(), "-ctk" | "--cache-type-k" | "-ctv" | "--cache-type-v") {
+            let value = match inline_value {
+                Some(value) => value,
+                None => rest.next().unwrap_or_default(),
+            };
+            // uzu's KV cache is always int8 with a bf16 scale per key and head (the same size class as q8_0).
+            match value.as_str() {
+                "q8_0" | "q8" | "int8" => {}
+                other => eprintln!(
+                    "warning: {flag} {other} ignored: the uzu KV cache is always int8 (like q8_0); other cache types are not available"
+                ),
+            }
+            continue;
+        }
+
+        if matches!(flag.as_str(), "-np" | "--parallel") {
+            let value = match inline_value {
+                Some(value) => value,
+                None => rest.next().unwrap_or_default(),
+            };
+            if value != "1" {
+                eprintln!("warning: {flag} {value} ignored: uzu serves one request at a time (-np 1)");
             }
             continue;
         }
