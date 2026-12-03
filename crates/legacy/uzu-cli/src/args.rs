@@ -27,10 +27,6 @@ const IGNORED_FLAGS: &[(&str, bool)] = &[
     ("-ngl", true),
     ("--n-gpu-layers", true),
     ("--gpu-layers", true),
-    ("-b", true),
-    ("--batch-size", true),
-    ("-ub", true),
-    ("--ubatch-size", true),
     ("-mg", true),
     ("--main-gpu", true),
     ("-sm", true),
@@ -306,6 +302,15 @@ pub fn preprocess_with(
                     "warning: {flag} {other} ignored: the uzu KV cache is always int8 (like q8_0); other cache types are not available"
                 ),
             }
+            continue;
+        }
+
+        if matches!(flag.as_str(), "-b" | "--batch-size" | "-ub" | "--ubatch-size") {
+            let value = match inline_value {
+                Some(value) => value,
+                None => rest.next().unwrap_or_default(),
+            };
+            eprintln!("note: {flag} {value} is not supported by uzu (it picks its own prefill chunking); starting without it");
             continue;
         }
 

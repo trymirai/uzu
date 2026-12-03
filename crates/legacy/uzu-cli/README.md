@@ -145,7 +145,8 @@ Sampling flags you do not set keep the model's recommended values. Flags you set
 | llama.cpp flag | Behaviour |
 |---|---|
 | `-fa on`, `-np 1`, `-ctk q8_0`, `-ctv q8_0` | Accepted silently: they describe what uzu already does. It always uses its fused attention kernels, serves one request at a time, and stores the KV cache as int8 with a bf16 scale per key and head (the same size class as q8_0, so long contexts cost about half of an f16 cache). `-fa off`, `-np N>1` and other `-ctk/-ctv` types (f16, q4_0, ...) print a warning and are ignored |
-| `-t`, `-tb`, `-ngl`, `-b`, `-ub`, `--mlock`, `--no-mmap`, `--rope-*`, `--chat-template*`, `--samplers`, ... | Accepted, ignored, warning printed. The engine always runs on the GPU with its own kernels and uses the model's built-in chat template |
+| `-b`, `-ub` | **Not supported.** A note is printed and the model starts without them (uzu chooses its own prefill chunking) |
+| `-t`, `-tb`, `-ngl`, `--mlock`, `--no-mmap`, `--rope-*`, `--chat-template*`, `--samplers`, ... | Accepted, ignored, warning printed. The engine always runs on the GPU with its own kernels and uses the model's built-in chat template |
 | `--presence-penalty`, `--frequency-penalty`, `--typical`, `--tfs`, `--mirostat*`, `--xtc-*`, `--dry-*`, `--top-n-sigma`, `--dynatemp-*`, `-l/--logit-bias`, `--ignore-eos` | **Not supported yet.** Error unless set to the neutral value (for example `--mirostat 0`). The GPU sampling kernel would need new code |
 | `--grammar`, `--grammar-file` (GBNF) | **Not supported.** uzu constrains output with JSON schema or regex instead: use `-j`, `-J`, `-Z`, `-x` |
 | Raw text completion (`--no-cnv` as plain continuation) | Not supported. Prompts always go through the chat template |
