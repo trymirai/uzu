@@ -70,8 +70,8 @@ uzu-cli -m $M -p "Write a haiku about rain" -g -B 0 -n 256 -o
 # long context: read a big file as the prompt, use the model's maximum context
 uzu-cli -m $M -f report.txt -c max -o
 
-# stop at a string, custom sampling
-uzu-cli -m $M -p "List fruits:" -r "\n\n" -T 0.8 -K 40 -P 0.95 -R 1.1 -o
+# stop at a blank line (bash/zsh $'..' quoting), custom sampling
+uzu-cli -m $M -p "List fruits:" -r $'\n\n' -T 0.8 -K 40 -P 0.95 -R 1.1 -o
 
 # structured output
 uzu-cli -m $M -p "Give a person" -j '{"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer"}},"required":["name","age"]}' -o
