@@ -10207,6 +10207,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "uzu-cli"
+version = "0.7.7"
+dependencies = [
+ "anyhow",
+ "clap",
+ "nagare",
+ "shoji",
+ "tokio",
+ "uzu",
+]
+
+[[package]]
 name = "uzu-engine"
 version = "0.7.7"
 dependencies = [

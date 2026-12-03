@@ -1,0 +1,31 @@
+[package]
+name = "uzu-cli"
+description = "llama.cpp-style command line interface for uzu"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "uzu-cli"
+path = "src/main.rs"
+
+[features]
+default = ["metal", "cpu"]
+metal = ["uzu/metal"]
+webgpu = ["uzu/webgpu"]
+cpu = ["uzu/cpu"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+nagare.workspace = true
+shoji.workspace = true
+tokio = { workspace = true, features = ["full"] }
+uzu = { workspace = true, default-features = false }
+
+[lints]
+workspace = true

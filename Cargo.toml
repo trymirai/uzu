@@ -21,6 +21,7 @@ members = [
     "crates/legacy/mock-registry",
     "crates/legacy/uzu",
     "crates/legacy/cli",
+    "crates/legacy/uzu-cli",
     "crates/legacy/cli-tools",
     "crates/legacy/keisoku",
     "crates/legacy/kanka",
