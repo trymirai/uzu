@@ -78,7 +78,7 @@ async fn run(args: Args) -> Result<i32> {
     }
 
     let load_started = Instant::now();
-    let session = engine.chat(model.clone(), config).await?;
+    let session = engine.chat(model.clone(), config).await.map_err(|error| explain_load_error(error.into(), &reference))?;
     eprintln!("model loaded in {:.1}s", load_started.elapsed().as_secs_f64());
 
     let defaults = session.sampling_defaults().await;
@@ -300,7 +300,41 @@ fn model_reference(value: &str) -> String {
         return value.to_string();
     };
     let folder = if path.is_file() { path.parent().map(std::path::Path::to_path_buf).unwrap_or(path) } else { path };
-    folder.to_string_lossy().into_owned()
+    descend_into_snapshot(folder).to_string_lossy().into_owned()
+}
+
+/// Downloaded models live in `<name>/<hash>/`. If the given folder has no `config.json` but has
+/// exactly one subfolder that does, use the subfolder.
+fn descend_into_snapshot(folder: std::path::PathBuf) -> std::path::PathBuf {
+    if folder.join("config.json").exists() {
+        return folder;
+    }
+    let Ok(entries) = std::fs::read_dir(&folder) else {
+        return folder;
+    };
+    let candidates: Vec<_> =
+        entries.filter_map(Result::ok).map(|entry| entry.path()).filter(|path| path.join("config.json").exists()).collect();
+    match candidates.as_slice() {
+        [only] => only.clone(),
+        _ => folder,
+    }
+}
+
+/// Explains the common failure of a model folder outside Mirai's cache that lacks `encoding.json`.
+fn explain_load_error(
+    error: anyhow::Error,
+    reference: &str,
+) -> anyhow::Error {
+    let folder = std::path::Path::new(reference);
+    if error.to_string().contains("encoding config") && folder.is_dir() && !folder.join("encoding.json").exists() {
+        return error.context(format!(
+            "this folder has no encoding.json, which tells uzu which chat format the model uses. \
+             Mirai normally supplies it from its catalog for models inside ~/.cache/mirai. \
+             Create it next to config.json, for example for Qwen3.8:\n  echo '{{\"name\":\"qwen3.8\",\"type\":\"hanashi\"}}' > {}/encoding.json",
+            folder.display()
+        ));
+    }
+    error
 }
 
 fn build_configs(args: &Args) -> Result<(ChatConfig, Option<Grammar>)> {

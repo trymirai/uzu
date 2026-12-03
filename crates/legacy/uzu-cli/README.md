@@ -50,6 +50,20 @@ cp target/release/uzu-cli /usr/local/bin/        # or any folder on your PATH
 cargo test --release -p uzu-cli
 ```
 
+### Model folders outside `~/.cache/mirai`
+
+Models that `mirai` downloaded work from their cache folder as they are. If you move or copy a model somewhere else,
+uzu also needs a small `encoding.json` next to `config.json`, because Mirai normally takes the chat format from its
+online catalog. For Qwen3.8 models:
+
+```sh
+echo '{"name":"qwen3.8","type":"hanashi"}' > /path/to/model/<hash>/encoding.json
+```
+
+(The `name` is the model family, as listed in `~/.cache/mirai/registry.json` under `"encoding"`.) You can pass either the
+`<hash>` folder, the folder above it, or the `model.safetensors` file to `-m`. If the file is missing, `uzu-cli` tells you
+exactly this.
+
 ## Use
 
 `-m` takes the model **folder**, the `model.safetensors` file inside it, a Hugging Face repo id, or a Mirai registry id.
