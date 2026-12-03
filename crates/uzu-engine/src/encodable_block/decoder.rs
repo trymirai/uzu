@@ -4,15 +4,19 @@ use derive_more::Debug;
 use thiserror::Error;
 
 use crate::{
-    backends::common::{Backend, BufferRef, CommandBuffer, CommandBufferEncoding},
-    config::decoder::DecoderConfig,
+    backends::common::{
+        Backend, BufferRef, CommandBuffer, CommandBufferEncoding, kernel::delta_net_tree_verify::GDN_MAX_TREE_SIZE,
+    },
+    config::{decoder::DecoderConfig, token_mixer::AnyTokenMixerConfig},
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
         embedding::{Embedding, EmbeddingError},
+        mixer::{MixerNewError, delta_net::DeltaNetNewError},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         per_layer_embedding::{PerLayerEmbedding, PerLayerEmbeddingError},
         transformer::{Transformer, TransformerEncodeError, TransformerNewError, TransformerPass, TransformerState},
+        transformer_layer::TransformerLayerError,
     },
     safetensors::ParameterTree,
 };
@@ -60,9 +64,25 @@ impl<B: Backend> Decoder<B> {
     pub async fn new(
         data_type: DataType,
         config: &DecoderConfig,
+        tree_budget: Option<u32>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, DecoderError<B>> {
+        if let Some(budget) = tree_budget
+            && budget > GDN_MAX_TREE_SIZE
+            && config
+                .transformer_config
+                .layer_configs
+                .iter()
+                .any(|layer| matches!(layer.mixer.body_config, AnyTokenMixerConfig::DeltaNetConfig(_)))
+        {
+            let error = DeltaNetNewError::UnsupportedConfiguration(format!(
+                "selected tree budget of {budget} exceeds the GDN verifier limit of {GDN_MAX_TREE_SIZE} nodes"
+            ));
+            let layer_error = TransformerLayerError::Mixer(MixerNewError::DeltaNet(error));
+            return Err(TransformerNewError::Layer(layer_error).into());
+        }
+
         let (embedding, readout_input_hadamard_factors) = Embedding::new(
             config.vocab_size,
             config.transformer_config.model_dim,

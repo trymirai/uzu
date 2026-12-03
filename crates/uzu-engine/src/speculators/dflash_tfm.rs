@@ -119,22 +119,25 @@ pub struct DFlashTfmSpeculator<B: Backend> {
 }
 
 impl<B: Backend> DFlashTfmSpeculator<B> {
+    pub async fn select_shape(
+        model_path: &Path,
+        context: &B::Context,
+    ) -> Result<Option<DFlashTfmTreeShape>, DFlashSpeculatorLoadError<B>> {
+        let mut shapes: HashMap<String, DFlashTfmTreeShape> =
+            serde_json::from_slice(&file::read(model_path.join("shapes.json")).await?)?;
+
+        Ok(context
+            .device_name()
+            .and_then(|device_name| shapes.remove(device_name))
+            .or_else(|| shapes.remove("default")))
+    }
+
     pub async fn new(
         model_path: &Path,
         target_embedding: &Embedding<B>,
         context: Arc<B::Context>,
-    ) -> Result<Option<Self>, DFlashSpeculatorLoadError<B>> {
-        let mut shapes: HashMap<String, DFlashTfmTreeShape> =
-            serde_json::from_slice(&file::read(model_path.join("shapes.json")).await?)?;
-
-        let Some(shape) = context
-            .device_name()
-            .and_then(|device_name| shapes.remove(device_name))
-            .or_else(|| shapes.remove("default"))
-        else {
-            return Ok(None);
-        };
-
+        shape: DFlashTfmTreeShape,
+    ) -> Result<Self, DFlashSpeculatorLoadError<B>> {
         let data_type = DataType::BF16;
 
         let AnySpeculatorConfig::DFlashSpeculatorConfig(config) =
@@ -197,7 +200,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 .map_err(DFlashSpeculatorLoadError::Backend)?,
         ];
 
-        Ok(Some(Self {
+        Ok(Self {
             context,
             dflash,
             weaver,
@@ -207,7 +210,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             linearize_tree,
             config,
             shape,
-        }))
+        })
     }
 
     pub fn hidden_feature_layer_indices(&self) -> &[u32] {

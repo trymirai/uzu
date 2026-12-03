@@ -1,7 +1,10 @@
 use crate::{
     backends::common::{
         Backend, CommandBuffer, CommandBufferEncoding, Kernels,
-        kernel::{TreeVerifyKernel, delta_net_tree_verify::DeltaNetTreeVerify},
+        kernel::{
+            TreeVerifyKernel,
+            delta_net_tree_verify::{DeltaNetTreeVerify, GDN_MAX_TREE_SIZE},
+        },
     },
     encodable_block::mixer::delta_net::tree_verify::{TreeVerifyEncodeArguments, TreeVerifyNewArguments},
 };
@@ -37,7 +40,7 @@ impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = TreeVerifyBlocks<B>>>> Del
         Ok(Self {
             arguments: *arguments,
             up_to_8: new_kernel(8)?,
-            up_to_16: new_kernel(16)?,
+            up_to_16: new_kernel(GDN_MAX_TREE_SIZE)?,
         })
     }
 
@@ -46,10 +49,10 @@ impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = TreeVerifyBlocks<B>>>> Del
         arguments: TreeVerifyEncodeArguments<'_, B>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, B::Error> {
-        let kernel = match arguments.tree_size {
-            1..=8 => &self.up_to_8,
-            9..=16 => &self.up_to_16,
-            size => panic!("GDN tree verification of {size} nodes is unsupported"),
+        let kernel = if arguments.tree_size <= 8 {
+            &self.up_to_8
+        } else {
+            &self.up_to_16
         };
         let mut output = command_buffer.allocate_scratch_for_shape(
             &[arguments.tree_size, self.arguments.num_v_heads, self.arguments.head_v_dim],
