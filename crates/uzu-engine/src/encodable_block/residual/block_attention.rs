@@ -2,7 +2,8 @@ use super::{ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput
 use crate::{
     backends::common::{
         Backend, Buffer, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
-        kernel::{AttnResMessageGateKernel, AttnResReadKernel, TensorAddScaleKernel, attention_residual},
+        gpu_types::attention_residual::ATTN_RES_MAX_SOURCES,
+        kernel::{AttnResMessageGateKernel, AttnResReadKernel, TensorAddScaleKernel},
     },
     config::{
         normalization::{NormalizationConfig, UpcastMode},
@@ -445,7 +446,7 @@ impl<B: Backend> BlockAttnResHead<B> {
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, ResidualNewError<B>> {
-        if block_source_capacity > attention_residual::MAX_SOURCES {
+        if block_source_capacity > ATTN_RES_MAX_SOURCES {
             return Err(ResidualNewError::TooManyBlockAttentionSources {
                 capacity: block_source_capacity,
             });

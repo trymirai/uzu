@@ -3,13 +3,14 @@
 #include "../common/dsl.h"
 #include "../common/thread_context.h"
 #include "../common/threadgroup_reduce.h"
+#include "../generated/attention_residual.h"
 
 using namespace metal;
+using namespace uzu::attention_residual;
 
-#define BLOCK_SIZE 1024
-// Must match `MAX_SOURCES` in `backends/common/kernel/attention_residual.rs`, which explains the limit.
-constant uint MAX_SOURCES = 64;
-#define MAX_QUERIES 3
+// `THREADS` can't see gpu_types constants.
+#define READ_THREADS 1024
+static_assert(READ_THREADS == ATTN_RES_READ_THREADS, "THREADS(READ_THREADS)");
 
 template <typename SourceT, typename OutputT>
 VARIANTS(SourceT, float, half, bfloat)
@@ -26,11 +27,11 @@ PUBLIC KERNEL(AttnResRead)(
     constant float& epsilon,
     const uint query_count SPECIALIZE,
     threadgroup float shared_sum[METAL_SIMD_SIZE],
-    threadgroup float weights[MAX_QUERIES * MAX_SOURCES],
-    threadgroup float scales[MAX_SOURCES],
+    threadgroup float weights[ATTN_RES_MAX_QUERIES * ATTN_RES_MAX_SOURCES],
+    threadgroup float scales[ATTN_RES_MAX_SOURCES],
     const ThreadContext thread_context,
     const uint row GROUPS(row_count),
-    const uint thread_in_row THREADS(BLOCK_SIZE)
+    const uint thread_in_row THREADS(READ_THREADS)
 ) {
   const ulong source_stride = ulong(source_row_count) * model_dim;
   const device SourceT* row_sources = sources + ulong(row_offset + row) * model_dim;
@@ -38,8 +39,8 @@ PUBLIC KERNEL(AttnResRead)(
   for (uint source = 0; source < source_count; ++source) {
     const device SourceT* values = row_sources + source * source_stride;
     float sum_of_squares = 0.0f;
-    float dots[MAX_QUERIES] = {0.0f, 0.0f, 0.0f};
-    for (uint channel = thread_in_row; channel < model_dim; channel += BLOCK_SIZE) {
+    float dots[ATTN_RES_MAX_QUERIES] = {};
+    for (uint channel = thread_in_row; channel < model_dim; channel += ATTN_RES_READ_THREADS) {
       const float value = float(values[channel]);
       sum_of_squares += value * value;
       for (uint query = 0; query < query_count; ++query) {
@@ -48,13 +49,13 @@ PUBLIC KERNEL(AttnResRead)(
     }
 
     const float total_sum_of_squares =
-        threadgroup_cooperative_reduce<SimdReduceSum<float>, BLOCK_SIZE>(sum_of_squares, shared_sum, thread_context);
+        threadgroup_cooperative_reduce<SimdReduceSum<float>, ATTN_RES_READ_THREADS>(sum_of_squares, shared_sum, thread_context);
     const float scale = rsqrt(total_sum_of_squares / float(model_dim) + epsilon);
     for (uint query = 0; query < query_count; ++query) {
       const float dot =
-          threadgroup_cooperative_reduce<SimdReduceSum<float>, BLOCK_SIZE>(dots[query], shared_sum, thread_context);
+          threadgroup_cooperative_reduce<SimdReduceSum<float>, ATTN_RES_READ_THREADS>(dots[query], shared_sum, thread_context);
       if (thread_in_row == 0) {
-        weights[query * MAX_SOURCES + source] = dot * scale;
+        weights[query * ATTN_RES_MAX_SOURCES + source] = dot * scale;
       }
     }
     if (thread_in_row == 0) {
@@ -64,7 +65,7 @@ PUBLIC KERNEL(AttnResRead)(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (thread_in_row < query_count) {
-    threadgroup float* query_weights = weights + thread_in_row * MAX_SOURCES;
+    threadgroup float* query_weights = weights + thread_in_row * ATTN_RES_MAX_SOURCES;
     float maximum = -numeric_limits<float>::infinity();
     for (uint source = 0; source < source_count; ++source) {
       maximum = max(maximum, query_weights[source]);
@@ -81,11 +82,11 @@ PUBLIC KERNEL(AttnResRead)(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (uint channel = thread_in_row; channel < model_dim; channel += BLOCK_SIZE) {
+  for (uint channel = thread_in_row; channel < model_dim; channel += ATTN_RES_READ_THREADS) {
     for (uint query = 0; query < query_count; ++query) {
       float mixed = 0.0f;
       for (uint source = 0; source < source_count; ++source) {
-        mixed += weights[query * MAX_SOURCES + source] * float(row_sources[source * source_stride + channel]);
+        mixed += weights[query * ATTN_RES_MAX_SOURCES + source] * float(row_sources[source * source_stride + channel]);
       }
       output[(ulong(query) * row_count + row) * model_dim + channel] = OutputT(mixed);
     }

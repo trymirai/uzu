@@ -5,7 +5,6 @@ use crate::backends::common::Backend;
 
 pub mod activation_transform;
 pub mod attention;
-pub mod attention_residual;
 pub mod delta_net_chunked_prefill;
 pub mod delta_net_tree_verify;
 pub mod gated_act_mul;

@@ -10,7 +10,9 @@ use self::{
     gated::{GatedResidualConnection, GatedResidualHead},
 };
 use crate::{
-    backends::common::{Backend, Buffer, CommandBuffer, CommandBufferEncoding, kernel::attention_residual},
+    backends::common::{
+        Backend, Buffer, CommandBuffer, CommandBufferEncoding, gpu_types::attention_residual::ATTN_RES_MAX_SOURCES,
+    },
     config::residual::{AnyConnectionConfig, AnyResidualConfig},
     data_type::DataType,
     encodable_block::{
@@ -63,7 +65,7 @@ pub enum ResidualNewError<B: Backend> {
     ParameterLoader(#[from] ParameterLoaderError<B>),
     #[error(
         "Block attention holds up to {capacity} sources, but at most {} are supported",
-        attention_residual::MAX_SOURCES
+        ATTN_RES_MAX_SOURCES
     )]
     TooManyBlockAttentionSources {
         capacity: u32,

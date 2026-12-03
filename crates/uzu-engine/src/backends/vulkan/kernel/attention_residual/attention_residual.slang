@@ -1,10 +1,6 @@
 import definitions;
 import common.workgroup_reduction;
-
-static const uint ATTN_RES_READ_THREADS = 1024;
-// Must match `MAX_SOURCES` in `backends/common/kernel/attention_residual.rs`, which explains the limit.
-static const uint ATTN_RES_MAX_SOURCES = 64;
-static const uint ATTN_RES_MAX_QUERIES = 3;
+import generated.attention_residual;
 
 groupshared float attn_res_weights[ATTN_RES_MAX_QUERIES * ATTN_RES_MAX_SOURCES];
 groupshared float attn_res_scales[ATTN_RES_MAX_SOURCES];
@@ -27,6 +23,7 @@ func AttnResRead<SourceT: IStorageFloat, OutputT: IStorageFloat>(
   [[Groups("row_count")]] uint row,
   [[Threads("1024")]] uint thread_in_row,
 ) {
+  // `Threads` can't see gpu_types constants.
   static_assert(ATTN_RES_READ_THREADS == 1024, "Threads(1024)");
   // One lane for the sum of squares plus one per query, so a single reduction per source covers them all.
   static_assert(ATTN_RES_MAX_QUERIES < 4, "partials fit a float4");
