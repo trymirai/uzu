@@ -1,4 +1,4 @@
-use std::{pin::Pin, sync::Arc, time::Duration};
+use std::{path::Path, pin::Pin, sync::Arc, time::Duration};
 
 use futures::{Stream, StreamExt, stream};
 use hanashi::{
@@ -13,8 +13,8 @@ use shoji::{
             Error,
             chat_message::{Output, ToolCallState},
             chat_token::{
-                Backend, Instance as ChatTokenBackendInstance, StreamConfig, StreamImage, StreamInput, StreamOutput,
-                TokenStreamMetrics,
+                Backend, InitialState, Instance as ChatTokenBackendInstance, StreamConfig, StreamImage, StreamInput,
+                StreamOutput, TokenStreamMetrics,
             },
         },
     },
@@ -48,6 +48,7 @@ pub struct Session {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     energy_recorder: EnergyRecorder,
     prefix_valid: bool,
+    initial_tokens: Option<Vec<u64>>,
     cached_image_ids: Vec<ImageHash>,
     image_extra_tokens: usize,
 }
@@ -64,9 +65,21 @@ impl Session {
 
     pub async fn with_instance(
         instance: Arc<dyn ChatTokenBackendInstance>,
+        reference: String,
+        model: &Model,
+        measure_energy: bool,
+    ) -> Result<Self, ChatSessionError> {
+        Self::with_instance_and_state(instance, reference, model, measure_energy, None).await
+    }
+
+    /// Creates a session with an optional state file for the same checkpoint and settings.
+    /// The first request reuses the saved tokens if they match its rendered prompt prefix.
+    pub async fn with_instance_and_state(
+        instance: Arc<dyn ChatTokenBackendInstance>,
         _reference: String,
         model: &Model,
         _measure_energy: bool,
+        initial_state: Option<&Path>,
     ) -> Result<Self, ChatSessionError> {
         let encoding_config: Option<EncodingConfig> = model
             .encoding
@@ -107,7 +120,15 @@ impl Session {
             Some(id) => Arc::from(instance.with_image_pad_token_id(u64::from(id)).map_err(ChatSessionError::from)?),
             None => instance,
         };
-        let state = instance.state().await.map_err(ChatSessionError::from)?;
+        let (state, initial_tokens) = if let Some(path) = initial_state {
+            let InitialState {
+                state,
+                tokens,
+            } = instance.restore_state(path).await?;
+            (state, Some(tokens))
+        } else {
+            (instance.state().await?, None)
+        };
         let stop_token_ids = instance.stop_token_ids().ok_or_else(|| ChatSessionError::Loading {
             message: "stop_token_ids is None".to_string(),
         })?;
@@ -121,9 +142,18 @@ impl Session {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             energy_recorder: EnergyRecorder::new(_measure_energy),
             prefix_valid: true,
+            initial_tokens,
             cached_image_ids: Vec::new(),
             image_extra_tokens: 0,
         })
+    }
+
+    /// Saves the accepted state after the generation stream has closed.
+    pub async fn save_state(
+        &mut self,
+        path: &Path,
+    ) -> Result<(), ChatSessionError> {
+        self.instance.save_state(self.state.as_mut(), path).await.map_err(ChatSessionError::from)
     }
 
     pub async fn reset(&mut self) -> Result<(), ChatSessionError> {
@@ -244,6 +274,7 @@ impl Session {
 
     async fn state_reset(&mut self) -> Result<(), ChatSessionError> {
         self.state = self.instance.state().await.map_err(ChatSessionError::from)?;
+        self.initial_tokens = None;
         self.image_extra_tokens = 0;
         Ok(())
     }
@@ -264,8 +295,10 @@ impl Session {
 
         let all_images: Vec<&[u8]> = messages.iter().flat_map(get_msg_images).collect();
         let suffix_images = all_images.iter().copied().skip(self.cached_image_ids.len());
+        let initial_tokens = self.initial_tokens.take();
         let cached = self.encoding.state().tokens.clone();
-        if cached_images_match
+        if initial_tokens.is_none()
+            && cached_images_match
             && let Some(suffix) = self.encoding.try_append(messages).map_err(ChatSessionError::backend)?
         {
             self.input = Self::attach_images(pad, suffix_images, suffix.into_iter().map(u64::from).collect())?;
@@ -274,7 +307,7 @@ impl Session {
         }
 
         let rendered_ids = self.build_tokens_input(messages)?;
-        let cached_ids: Vec<_> = cached.iter().map(|token| u64::from(token.id)).collect();
+        let cached_ids = initial_tokens.unwrap_or_else(|| cached.iter().map(|token| u64::from(token.id)).collect());
         if cached_images_match && rendered_ids.starts_with(&cached_ids) {
             self.input = Self::attach_images(pad, suffix_images, rendered_ids[cached_ids.len()..].to_vec())?;
             self.cached_image_ids = image_hashes;
