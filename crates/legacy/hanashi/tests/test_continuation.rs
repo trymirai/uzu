@@ -11,6 +11,13 @@ use shoji::types::{
 use tokenizers::{AddedToken, Tokenizer, models::bpe::BPE, pre_tokenizers::byte_level::ByteLevel};
 
 fn encoding(config: HanashiConfig) -> HanashiEncodingImpl {
+    encoding_with_eos(config, "<eos>")
+}
+
+fn encoding_with_eos(
+    config: HanashiConfig,
+    eos: &str,
+) -> HanashiEncodingImpl {
     let mut config = config.resolve().unwrap();
     let mut alphabet: Vec<_> = ByteLevel::alphabet().into_iter().collect();
     alphabet.sort_unstable();
@@ -29,10 +36,10 @@ fn encoding(config: HanashiConfig) -> HanashiEncodingImpl {
         &["system", "user", "assistant", "tool", "model", "inspect"].map(|value| AddedToken::from(value, false)),
     );
     let mut markers = config.parsing.framing_config().tokens;
-    markers.extend(["<bos>".to_string(), "<eos>".to_string()]);
+    markers.extend(["<bos>".to_string(), eos.to_string()]);
     tokenizer.add_special_tokens(&markers.into_iter().map(|value| AddedToken::from(value, true)).collect::<Vec<_>>());
     config.tokens.bos_token_id = tokenizer.token_to_id("<bos>");
-    config.tokens.eos_token_id = tokenizer.token_to_id("<eos>");
+    config.tokens.eos_token_id = tokenizer.token_to_id(eos);
     HanashiEncodingImpl::new(
         HanashiConfig::Custom {
             config,
@@ -414,4 +421,81 @@ fn unicode_survives_prefix_boundary_detection() {
     let sampled = encoding.state().tokens.clone();
     assert!(encoding.try_append(&history).unwrap().is_some());
     assert_eq!(&encoding.state().tokens[..sampled.len()], sampled);
+}
+
+#[test]
+fn inkling_renders_and_streams_tool_turns() {
+    let mut encoding = encoding_with_eos(HanashiConfig::Inkling2Mini, "<|content_model_end_sampling|>");
+    let mut messages = history();
+    encoding.encode(messages.clone()).unwrap();
+    let prompt = encoding.state().text();
+    assert_eq!(
+        prompt,
+        concat!(
+            "<|message_system|>tool_declare<|content_xml|>",
+            r#"[{"description":"","name":"inspect","parameters":{"type":"object"},"type":"function"}]"#,
+            "<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|>",
+            "<|message_user|><|content_text|>Inspect the repository.<|end_message|>"
+        )
+    );
+    assert_eq!(encoding.grammar_trigger(), Some("<|content_text|>"));
+    assert_eq!(encoding.state().messages.last(), Some(&ChatMessage::assistant()));
+
+    let completion = concat!(
+        "<|message_model|><|content_thinking|> why?\n<|end_message|>",
+        "<|message_model|><|content_text|> A<|end_message|>",
+        "<|content_tool_error|>B<|end_message|><|content_invoke_tool_text|>C <|end_message|>",
+        r#"<|message_model|>inspect<|content_invoke_tool_json|>{"name":"inspect","args":{"a":[1,2],"z":3}}<|end_message|>"#,
+        r#"<|content_invoke_tool_json|>{"name":"other","args":{}}<|end_message|>"#,
+        "<|content_model_end_sampling|>"
+    );
+    decode(&mut encoding, completion);
+    let mut reply = encoding.state().messages.last().unwrap().clone();
+    assert!(
+        matches!(&reply.content[..], [
+        ChatContentBlock::Reasoning { value: reasoning },
+        ChatContentBlock::Text { value: text },
+        ChatContentBlock::ToolCall { value: first },
+        ChatContentBlock::ToolCall { value: second },
+    ] if reasoning == " why?\n" && text == " ABC " && first.name == "inspect"
+        && serde_json::to_value(&first.arguments).unwrap() == serde_json::json!({"z":3,"a":[1,2]}) && second.name == "other"),
+        "{reply:?}"
+    );
+    let ChatContentBlock::ToolCall {
+        value,
+    } = &mut reply.content[2]
+    else {
+        unreachable!()
+    };
+    value.identifier = Some("call-1".into());
+    messages.push(reply);
+    messages.push(
+        ChatMessage::tool()
+            .with_block(ChatContentBlock::ToolCallResult {
+                identifier: Some("call-1".into()),
+                name: None,
+                value: Value::from(serde_json::json!("ok")),
+            })
+            .with_block(ChatContentBlock::Image {
+                bytes: vec![],
+            }),
+    );
+    let result = concat!(
+        "<|message_tool|>inspect<|content_text|>ok<|end_message|>",
+        "<|message_tool|>inspect<|content_image|><|unused_200054|><|end_message|>"
+    );
+    let sampled = encoding.state().tokens.clone();
+    let appended = encoding.try_append(&messages).unwrap().unwrap();
+    assert_eq!(appended, encoding.tokenize(result).unwrap());
+    assert!(encoding.state().tokens.starts_with(&sampled));
+    decode(&mut encoding, "<|content_text|> done <|end_message|><|content_model_end_sampling|>");
+    assert_eq!(encoding.state().messages.last(), Some(&ChatMessage::assistant().with_text(" done ".into())));
+    encoding.reset().unwrap();
+    encoding.encode(messages).unwrap();
+    let calls = concat!(
+        r#"<|message_model|>inspect<|content_invoke_tool_json|>{"name":"inspect","args":{"a":[1,2],"z":3}}<|end_message|>"#,
+        r#"<|message_model|>other<|content_invoke_tool_json|>{"name":"other","args":{}}<|end_message|>"#,
+        "<|content_model_end_sampling|>"
+    );
+    assert!(encoding.state().text().ends_with(&format!("{calls}{result}")));
 }

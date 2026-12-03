@@ -24,29 +24,38 @@ impl HanashiEncodingImpl {
             return Ok(None);
         }
 
-        let Some((group, close)) = Self::completed_boundary(&self.parser) else {
+        let has_preamble = self.config.rendering.jinja.preamble_control_key.is_some();
+        let Some(last) = self.state.tokens.last().filter(|token| token.is_special) else {
             return Ok(None);
         };
-
-        if !self
-            .state
-            .tokens
-            .last()
-            .is_some_and(|token| token.is_special && token.id == close.id && token.value == close.value)
-        {
+        let boundary = if has_preamble {
+            let Some((group, close)) = Self::completed_boundary(&self.parser) else {
+                return Ok(None);
+            };
+            if last.id != close.id || last.value != close.value {
+                return Ok(None);
+            }
+            Some((group.to_string(), close.value.clone()))
+        } else if Some(last.id) == self.config.tokens.eos_token_id {
+            None
+        } else {
+            return Ok(None);
+        };
+        let close = last.value.clone();
+        let previous = self.fill_default_content(&self.state.messages)?;
+        let mut previous_text = self.render_messages(&previous, false)?;
+        if let Some(boundary) = boundary {
+            let Some(prefix_end) = self.rendered_boundary(&previous_text, &boundary)? else {
+                return Ok(None);
+            };
+            previous_text.truncate(prefix_end);
+        } else if !previous_text.ends_with(&close) {
             return Ok(None);
         }
 
-        let boundary = (group.to_string(), close.value.clone());
-        let previous = self.fill_default_content(&self.state.messages)?;
-        let previous_text = self.render_messages(&previous, false)?;
-        let Some(prefix_end) = self.rendered_boundary(&previous_text, &boundary)? else {
-            return Ok(None);
-        };
-
         let messages = self.fill_default_content(messages)?;
         let next_text = self.render_messages(&messages, true)?;
-        let Some(suffix) = next_text.strip_prefix(&previous_text[..prefix_end]) else {
+        let Some(suffix) = next_text.strip_prefix(&previous_text) else {
             return Ok(None);
         };
 
@@ -68,8 +77,13 @@ impl HanashiEncodingImpl {
             candidate.parser.set_variable("tools", serde_json::Value::Bool(true));
         }
         candidate.state.messages = messages;
-        for token in &self.state.tokens {
-            candidate.push_token_to_parser(token, true)?;
+        if has_preamble {
+            for token in &self.state.tokens {
+                candidate.push_token_to_parser(token, true)?;
+            }
+        } else {
+            candidate.validator.validate_next(&ChatRole::Assistant {})?;
+            candidate.state.messages.push(ChatMessage::assistant());
         }
         candidate.state.tokens = self.state.tokens.clone();
         candidate.tokenizer_decode_ids = self.tokenizer_decode_ids.clone();
@@ -77,7 +91,9 @@ impl HanashiEncodingImpl {
         candidate.tokenizer_decode_prefix_index = self.tokenizer_decode_prefix_index;
         for id in &suffix_ids {
             let token = candidate.resolve_token(*id, true)?;
-            candidate.push_token_to_parser(&token, true)?;
+            if has_preamble {
+                candidate.push_token_to_parser(&token, true)?;
+            }
             candidate.state.tokens.push(token);
         }
         candidate.parser.flush_extraction();

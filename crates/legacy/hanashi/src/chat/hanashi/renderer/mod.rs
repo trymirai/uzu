@@ -101,11 +101,9 @@ impl Renderer {
                 }
             }
         }
-        insert_into_context(
-            &mut jinja_context,
-            self.config.jinja.preamble_control_key.clone(),
-            minijinja::Value::from(should_add_preamble),
-        )?;
+        if let Some(key) = &self.config.jinja.preamble_control_key {
+            insert_into_context(&mut jinja_context, key.clone(), minijinja::Value::from(should_add_preamble))?;
+        }
         if let Some(bos_token_key) = &self.config.jinja.bos_token_key {
             let bos_token = bos_token.ok_or(Error::BosTokenRequired)?;
             insert_into_context(
