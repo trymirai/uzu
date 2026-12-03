@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::Backend,
-    encodable_block::{dflash::DFlashState, sampling::PRng, transformer::TransformerState},
+    encodable_block::{draft::common::DFlashState, sampling::PRng, transformer::TransformerState},
     engine::language_model::LanguageModel,
 };
 

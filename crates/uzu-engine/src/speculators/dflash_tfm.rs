@@ -10,7 +10,7 @@ use derive_more::Debug;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use crate::encodable_block::dflash::DFlashState;
+pub use crate::encodable_block::draft::common::DFlashState;
 use crate::{
     backends::common::{
         Backend, BufferRef, CommandBuffer, CommandBufferEncoding, Context, Kernels,
@@ -22,8 +22,11 @@ use crate::{
     encodable_block::{
         batch_topology::BatchTopology,
         confidence_head::{ConfidenceHead, ConfidenceHeadError},
-        dflare::DFlare,
-        dflash::{DFlash, DFlashEncodeError, DFlashNewError, DFlashOutput, DraftModel},
+        draft::{
+            common::{DFlashEncodeError, DFlashNewError, DFlashOutput, DraftModel},
+            dflare::DFlare,
+            dflash::DFlash,
+        },
         embedding::Embedding,
         sampling::{PRng, Sampling, SamplingMethod},
         weaver::{EncodedWeaverTree, Weaver, WeaverEncodeError, WeaverNewError, WeaverTreeShape},

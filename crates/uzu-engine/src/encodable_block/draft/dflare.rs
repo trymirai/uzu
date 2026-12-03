@@ -10,7 +10,7 @@ use crate::{
     },
     data_type::DataType,
     encodable_block::{
-        dflash::{DFlashEncodeError, DFlashNewError, DFlashOutput, DFlashState, DraftModel},
+        draft::common::{DFlashEncodeError, DFlashNewError, DFlashOutput, DFlashState, DraftModel},
         embedding::Embedding,
         linear::Linear,
         normalization::{Normalization, ShortcutMode},
