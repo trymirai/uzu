@@ -151,10 +151,11 @@ func RadixTopKSmallCollect(
 func RadixTopKSmallSort(
   Ptr<uint, Access.Read> keys,
   Ptr<uint, Access.ReadWrite> output_ids,
-  Ptr<float, Access.ReadWrite> output_scores,
+  [[Optional("has_scores")]] Ptr<float, Access.ReadWrite> output_scores,
   uint rows,
   uint k,
   [[Specialize]] bool sorted,
+  [[Specialize]] bool has_scores,
   [[Groups("rows")]] uint row,
   [[Threads("256")]] uint tid,
 ) {
@@ -185,6 +186,8 @@ func RadixTopKSmallSort(
   for (uint index = tid; index < k; index += RADIX_TOP_K_THREADS) {
     let key = radix_top_k_keys[index];
     output_ids[row * k + index] = ~key.y;
-    output_scores[row * k + index] = asfloat(float_order_bits(key.x));
+    if (has_scores) {
+      output_scores[row * k + index] = asfloat(float_order_bits(key.x));
+    }
   }
 }

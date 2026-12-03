@@ -1,4 +1,4 @@
-#[cfg(any(backend = "cpu", backend = "vulkan", backend = "webgpu"))]
+#[cfg(any(backend = "cpu", backend = "webgpu"))]
 use crate::backends::common::kernel::Unsupported;
 use crate::backends::common::{Backend, BufferMut, BufferRef, CommandBuffer, Kernels, kernel::attention::KeyBlocks};
 
@@ -39,7 +39,7 @@ pub trait IndexerKernel: Sized + Send + Sync {
     ) -> Result<(), <Self::Backend as Backend>::Error>;
 }
 
-#[cfg(any(backend = "cpu", backend = "vulkan", backend = "webgpu"))]
+#[cfg(any(backend = "cpu", backend = "webgpu"))]
 impl<B: Backend<Kernels: Kernels<IndexerKernel = Unsupported<B>>>> IndexerKernel for Unsupported<B> {
     type Backend = B;
 
