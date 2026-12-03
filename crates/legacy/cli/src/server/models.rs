@@ -1,7 +1,7 @@
 use rocket::{State, get, serde::json::Json};
 use serde::{Deserialize, Serialize};
 
-use crate::server::{ServerState, request_info::RequestInfo};
+use crate::server::{ServerState, auth::Authorized, request_info::RequestInfo};
 
 #[derive(Serialize, Deserialize)]
 pub struct Model {
@@ -20,6 +20,7 @@ pub struct ModelsResponse {
 #[get("/models")]
 #[tracing::instrument(skip_all, parent = &request_info.span)]
 pub fn handle_models(
+    _authorized: Authorized,
     state: &State<ServerState>,
     request_info: &RequestInfo,
 ) -> Json<ModelsResponse> {
@@ -32,4 +33,10 @@ pub fn handle_models(
             owned_by: "uzu".to_string(),
         }],
     })
+}
+
+/// llama-server compatible liveness probe.
+#[get("/health")]
+pub fn handle_health() -> Json<serde_json::Value> {
+    Json(serde_json::json!({"status": "ok"}))
 }

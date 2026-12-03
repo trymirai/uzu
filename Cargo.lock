@@ -10211,11 +10211,29 @@ name = "uzu-cli"
 version = "0.7.7"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "clap",
+ "dirs",
+ "futures-util",
+ "hanashi",
+ "image",
+ "indexmap 2.14.2",
+ "indicatif",
+ "jiff",
+ "jsonschema",
  "nagare",
+ "rocket",
+ "serde",
+ "serde_json",
  "shoji",
+ "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
  "uzu",
+ "uzu-engine",
 ]
 
 [[package]]

@@ -21,11 +21,29 @@ cpu = ["uzu/cpu"]
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 clap.workspace = true
+dirs.workspace = true
+futures-util.workspace = true
+hanashi.workspace = true
+image.workspace = true
+indexmap.workspace = true
+indicatif.workspace = true
+jiff.workspace = true
+jsonschema.workspace = true
 nagare.workspace = true
+rocket.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 shoji.workspace = true
+thiserror.workspace = true
 tokio = { workspace = true, features = ["full"] }
+tokio-stream.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
 uzu = { workspace = true, default-features = false }
+uzu-engine.workspace = true
 
 [lints]
 workspace = true

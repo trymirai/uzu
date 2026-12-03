@@ -149,6 +149,54 @@ Sampling flags you do not set keep the model's recommended values. Flags you set
 | `--grammar`, `--grammar-file` (GBNF) | **Not supported.** uzu constrains output with JSON schema or regex instead: use `-j`, `-J`, `-Z`, `-x` |
 | Raw text completion (`--no-cnv` as plain continuation) | Not supported. Prompts always go through the chat template |
 
+## Server (OpenAI-compatible, llama-server style)
+
+`uzu-cli server` starts an HTTP server with the flags of `llama-server`. It reuses the stock Mirai server code, so
+the endpoints, streaming, tool calls, JSON mode and prefix cache are the same.
+
+```sh
+uzu-cli server -m $M -c 32768 --host 127.0.0.1 --port 8080
+# a llama-server look-alike: a link named *server* starts server mode directly
+ln -s uzu-cli uzu-server && ./uzu-server -m $M --port 8080
+```
+
+```sh
+curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "Say hi"}],
+  "max_tokens": 100, "stop": ["\n\n"], "min_p": 0.05, "enable_thinking": false }'
+```
+
+Endpoints: `POST /v1/chat/completions` (also `/chat/completions`), `GET /v1/models`, `GET /health`.
+Point OpenAI-compatible apps at base URL `http://127.0.0.1:8080/v1`.
+
+| Short | Long | What it does |
+|---|---|---|
+| `-m` | `--model` | Model folder, weights file, HF repo id, or registry id (required) |
+| `-a` | `--alias` | Model name shown in `/v1/models` and responses |
+| `-H` | `--host` | Listen address (default `127.0.0.1`; `0.0.0.0` for the network) |
+| `-p` | `--port` | Port (default `8080`, as llama-server) |
+| `-k` | `--api-key` | Require `Authorization: Bearer <key>` (`/health` stays open) |
+| `-A` | `--api-key-file` | Read the key from a file |
+| `-c` | `--ctx-size` | Context tokens. `0` = model default, `max` = model maximum |
+| `-n` | `--predict` | Default max new tokens when a request has no `max_tokens` |
+| `-s` | `--seed` | Sampling seed |
+| `-T` `-K` `-P` `-M` | `--temp` `--top-k` `--top-p` `--min-p` | Default sampling |
+| `-R` `-L` | `--repeat-penalty` `--repeat-last-n` | Default repetition penalty |
+| `-g` | `--greedy` | Greedy by default |
+| `-j` `-J` `-Z` `-x` | `--json-schema` `--json-schema-file` `--json` `--regex` | Default output constraint for requests without `response_format` |
+| `-E` `-B` | `--reasoning-effort` `--reasoning-budget` | Default thinking mode (`-B 0` = off) |
+| `-C` / `-N` | `--cache-prompt` / `--no-cache-prompt` | Reuse the previous request's state (default on) or not |
+| `-v` | `--verbose` | Also write verbose request logs to `~/.cache/mirai/server/logs` |
+
+Flags you set are server-wide defaults; a request field of the same name wins. Requests may also send `min_p`,
+`repeat_penalty` (or `repetition_penalty`), `repeat_last_n`, `stop` (string or list), `seed`, `max_tokens`
+(or `n_predict`), `response_format`, `tools`, `reasoning_effort` and `enable_thinking`.
+`presence_penalty`, `frequency_penalty`, `logit_bias` and `n > 1` are rejected with HTTP 400 rather than ignored.
+llama-server flags that do not apply (`--no-webui`, `--metrics`, `-np`, `--threads-http`, ...) are accepted and ignored with a warning.
+
+The server runs one request at a time (one shared session), and is intended for local use. If you listen on a
+non-local address, set `--api-key`.
+
 ## Performance and context
 
 `uzu-cli` calls the same engine as `mirai`, so speed matches it. Measured on an Apple M-series Mac with 16 GB, model
@@ -172,7 +220,14 @@ crates/legacy/uzu-cli/
   src/sampling.rs       llama.cpp sampling values -> uzu sampling policy
   src/stream_filter.rs  stop strings and partial UTF-8 handling
   src/main.rs           model loading, chat loop, streaming output, timing
+  src/server_args.rs    llama-server flags for `uzu-cli server`
+  src/server_main.rs    starts the stock server with those defaults
+  src/shared.rs         option parsing shared by both modes
 ```
+
+The server code itself lives in `crates/legacy/cli/src/server` and is included by `uzu-cli` with `#[path]`. Small,
+additive changes there add the defaults, `stop`, `min_p`, repetition penalty, `--api-key` and `/health`. The stock
+`mirai`-style `cli server` behaves exactly as before.
 
 The engine and the stock `mirai` CLI are untouched, so you can merge upstream changes easily:
 
@@ -183,4 +238,5 @@ git fetch upstream && git merge upstream/main
 ## Roadmap
 
 - GPU kernels for presence/frequency penalty, logit bias and `--ignore-eos`, then typical-p, mirostat, XTC and DRY, without slowing the existing sampler path.
-- Raw completion mode.
+- Raw completion mode and a `/v1/completions` endpoint.
+- Parallel requests in the server (it currently serves one at a time).

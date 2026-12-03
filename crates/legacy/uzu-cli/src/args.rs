@@ -260,7 +260,15 @@ pub fn parse_from(raw: Vec<String>) -> anyhow::Result<Args> {
     Ok(Args::parse_from(cleaned))
 }
 
-fn preprocess(raw: Vec<String>) -> anyhow::Result<Vec<String>> {
+pub fn preprocess(raw: Vec<String>) -> anyhow::Result<Vec<String>> {
+    preprocess_with(raw, &[])
+}
+
+/// `extra_ignored` are mode-specific flags that are accepted and ignored (name, takes a value).
+pub fn preprocess_with(
+    raw: Vec<String>,
+    extra_ignored: &[(&str, bool)],
+) -> anyhow::Result<Vec<String>> {
     let mut out = Vec::with_capacity(raw.len());
     let mut iter = raw.into_iter();
     out.extend(iter.next()); // program name
@@ -287,7 +295,7 @@ fn preprocess(raw: Vec<String>) -> anyhow::Result<Vec<String>> {
             continue;
         }
 
-        if let Some((_, takes_value)) = IGNORED_FLAGS.iter().find(|(name, _)| *name == flag) {
+        if let Some((_, takes_value)) = IGNORED_FLAGS.iter().chain(extra_ignored).find(|(name, _)| *name == flag) {
             eprintln!("warning: {flag} ignored: not applicable to the uzu engine");
             if *takes_value && inline_value.is_none() {
                 rest.next();

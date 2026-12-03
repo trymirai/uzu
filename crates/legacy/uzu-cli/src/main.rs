@@ -1,6 +1,17 @@
 mod args;
 mod sampling;
+mod server_args;
+mod server_main;
+mod shared;
 mod stream_filter;
+
+// The OpenAI-compatible server is the one from the stock `cli` crate, reused as-is.
+#[path = "../../cli/src/common/mod.rs"]
+#[allow(dead_code)]
+mod common;
+#[path = "../../cli/src/server/mod.rs"]
+#[allow(dead_code)]
+mod server;
 
 use std::{
     io::{self, BufRead, IsTerminal, Write},
@@ -10,7 +21,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use nagare::chat::{ChatSession, ChatSessionStreamChunk};
 use shoji::types::{
-    basic::{ContextLength, Grammar, ReasoningEffort, SamplingSeed},
+    basic::{Grammar, SamplingSeed},
     session::chat::{
         ChatConfig, ChatContentBlock, ChatMessage, ChatReplyConfig, ChatReplyFinishReason, ChatReplyStats,
     },
@@ -26,8 +37,28 @@ use crate::{
     stream_filter::DeltaPrinter,
 };
 
+fn wants_server(raw: &[String]) -> bool {
+    let program = raw.first().map(|path| std::path::Path::new(path).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()).unwrap_or_default();
+    raw.get(1).is_some_and(|arg| arg == "server") || program.contains("server")
+}
+
 #[tokio::main]
 async fn main() {
+    let raw: Vec<String> = std::env::args().collect();
+    if wants_server(&raw) {
+        let mut raw = raw;
+        if raw.get(1).is_some_and(|arg| arg == "server") {
+            raw.remove(1);
+        }
+        let code = match server_main::run(raw).await {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("error: {error:#}");
+                1
+            },
+        };
+        std::process::exit(code);
+    }
     let code = match args::parse() {
         Ok(args) => match run(args).await {
             Ok(code) => code,
@@ -45,11 +76,11 @@ async fn main() {
 }
 
 async fn run(args: Args) -> Result<i32> {
-    let system_prompt = read_text_arg(args.system_prompt.clone(), args.system_prompt_file.as_deref())?
+    let system_prompt = shared::read_text_arg(args.system_prompt.clone(), args.system_prompt_file.as_deref())?
         .map(|text| unescape_if(args.escape, text));
-    let prompt = read_text_arg(args.prompt.clone(), args.file.as_deref())?.map(|text| unescape_if(args.escape, text));
+    let prompt = shared::read_text_arg(args.prompt.clone(), args.file.as_deref())?.map(|text| unescape_if(args.escape, text));
     let (config, grammar) = build_configs(&args)?;
-    let effort = reasoning_effort(&args)?;
+    let effort = shared::effort_from(args.reasoning_effort.as_deref(), args.reasoning_budget)?;
 
     let engine = Engine::new(EngineConfig::from_env()).await?;
     let reference = model_reference(&args.model);
@@ -295,7 +326,7 @@ fn print_perf(stats: &ChatReplyStats) {
 }
 
 /// Local paths are made absolute; a path to a weights file is replaced by its folder.
-fn model_reference(value: &str) -> String {
+pub fn model_reference(value: &str) -> String {
     let path = std::path::Path::new(value);
     let Ok(path) = path.canonicalize() else {
         return value.to_string();
@@ -339,19 +370,7 @@ fn explain_load_error(
 }
 
 fn build_configs(args: &Args) -> Result<(ChatConfig, Option<Grammar>)> {
-    let context_length = match args.ctx_size.as_str() {
-        "max" | "maximal" => ContextLength::Maximal {},
-        other => {
-            let length: i64 = other.parse().with_context(|| format!("invalid --ctx-size {other:?}"))?;
-            match length {
-                0 => ContextLength::Default {},
-                n if n > 0 => ContextLength::Custom {
-                    length: n,
-                },
-                _ => bail!("--ctx-size must be >= 0"),
-            }
-        },
-    };
+    let context_length = shared::parse_ctx_size(&args.ctx_size)?;
     let mut config = ChatConfig::default().with_context_length(context_length);
     if let Some(seed) = args.seed.filter(|seed| *seed >= 0) {
         config = config.with_sampling_seed(SamplingSeed::Custom {
@@ -359,44 +378,9 @@ fn build_configs(args: &Args) -> Result<(ChatConfig, Option<Grammar>)> {
         });
     }
 
-    let schema = read_text_arg(args.json_schema.clone(), args.json_schema_file.as_deref())?;
-    let grammar = match (schema, &args.regex, args.json) {
-        (Some(_), Some(_), _) | (Some(_), _, true) | (_, Some(_), true) => {
-            bail!("use only one of --json-schema, --json, --regex")
-        },
-        (Some(schema), None, false) => Some(Grammar::JsonSchema {
-            schema,
-        }),
-        (None, Some(pattern), false) => Some(Grammar::Regex {
-            pattern: pattern.clone(),
-        }),
-        (None, None, true) => Some(Grammar::JsonAny {}),
-        (None, None, false) => None,
-    };
+    let schema = shared::read_text_arg(args.json_schema.clone(), args.json_schema_file.as_deref())?;
+    let grammar = shared::grammar_from(schema, args.regex.as_ref(), args.json)?;
     Ok((config, grammar))
-}
-
-fn reasoning_effort(args: &Args) -> Result<Option<ReasoningEffort>> {
-    if let Some(effort) = &args.reasoning_effort {
-        return effort.parse::<ReasoningEffort>().map(Some).map_err(anyhow::Error::msg);
-    }
-    Ok(match args.reasoning_budget {
-        Some(0) => Some(ReasoningEffort::Disabled),
-        _ => None,
-    })
-}
-
-fn read_text_arg(
-    inline: Option<String>,
-    file: Option<&str>,
-) -> Result<Option<String>> {
-    match (inline, file) {
-        (Some(text), _) => Ok(Some(text)),
-        (None, Some(path)) => {
-            Ok(Some(std::fs::read_to_string(path).with_context(|| format!("cannot read {path}"))?))
-        },
-        (None, None) => Ok(None),
-    }
 }
 
 /// Reads one user turn. A trailing backslash continues the message on the next line (llama.cpp convention).

@@ -19,7 +19,7 @@ use tracing::Instrument;
 use uzu::{
     session::chat::{ChatSession, ChatSessionError, ChatSessionStream, ChatSessionStreamChunk, UNPARSED_ARGUMENTS_KEY},
     types::{
-        basic::{BackendError, Grammar, ReasoningEffort, SamplingMethod, SamplingSeed},
+        basic::{BackendError, Grammar, ReasoningEffort, SamplingMethod, SamplingPolicy, SamplingSeed},
         session::chat::{
             ChatContentBlock, ChatMessage, ChatReplyConfig, ChatReplyFinishReason, ChatReplyStats, ChatRole,
         },
@@ -30,6 +30,9 @@ use crate::{
     common::thinking::ThinkingSupport,
     server::{
         ServerState,
+        auth::Authorized,
+        defaults::ServerDefaults,
+        stop::StopWatcher,
         chat_tool_calls::{
             OaiTool, OaiToolCall, ToolCallStreamer, ToolParameterTypes, backfill_tool_result_names, choose_tools,
             coerce_tool_call, insert_tools_message, oai_tool_call, parse_parameter_text, reply_tool_calls,
@@ -46,6 +49,7 @@ pub struct ChatState {
     pub session: Arc<Mutex<ChatSession>>,
     pub thinking_support: ThinkingSupport,
     pub prefix_cache: bool,
+    pub defaults: ServerDefaults,
 }
 
 #[derive(Deserialize, Clone)]
@@ -93,7 +97,7 @@ pub struct ChatCompletionRequest {
     pub messages: Vec<OaiMessage>,
     #[serde(default)]
     pub stream: Option<bool>,
-    #[serde(default)]
+    #[serde(default, alias = "n_predict")]
     pub max_tokens: Option<u32>,
     #[serde(default)]
     pub max_completion_tokens: Option<u32>,
@@ -103,6 +107,25 @@ pub struct ChatCompletionRequest {
     pub top_p: Option<f64>,
     #[serde(default)]
     pub top_k: Option<i64>,
+    #[serde(default)]
+    pub min_p: Option<f64>,
+    /// llama.cpp name `repeat_penalty`; vLLM name `repetition_penalty`.
+    #[serde(default, alias = "repetition_penalty")]
+    pub repeat_penalty: Option<f64>,
+    #[serde(default)]
+    pub repeat_last_n: Option<i64>,
+    /// A string or an array of strings that end generation (not included in the output).
+    #[serde(default)]
+    pub stop: Option<serde_json::Value>,
+    // Accepted so clients can send them; only rejected when the server runs in strict mode.
+    #[serde(default)]
+    pub presence_penalty: Option<f64>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f64>,
+    #[serde(default)]
+    pub logit_bias: Option<serde_json::Value>,
+    #[serde(default)]
+    pub n: Option<u32>,
     #[serde(default)]
     pub seed: Option<i64>,
     // Raw value (not typed) so a bad response_format is our 400, not Rocket's 422.
@@ -554,23 +577,116 @@ fn validate_sampling(request: &ChatCompletionRequest) -> Result<(), (&'static st
     {
         return Err(("top_k", format!("top_k must be at least 1, got {top_k}")));
     }
+    if let Some(min_p) = request.min_p
+        && !(0.0..=1.0).contains(&min_p)
+    {
+        return Err(("min_p", format!("min_p must be between 0 and 1, got {min_p}")));
+    }
+    if let Some(penalty) = request.repeat_penalty
+        && !(penalty > 0.0)
+    {
+        return Err(("repeat_penalty", format!("repeat_penalty must be greater than 0, got {penalty}")));
+    }
+    if let Some(last_n) = request.repeat_last_n
+        && last_n < 0
+    {
+        return Err(("repeat_last_n", format!("repeat_last_n must be 0 or more, got {last_n}")));
+    }
     Ok(())
 }
 
-fn build_reply_config(request: &ChatCompletionRequest) -> Result<ChatReplyConfig, ResponseFormatError> {
-    let token_limit = request.max_completion_tokens.or(request.max_tokens);
-    let mut config = ChatReplyConfig::default().with_token_limit(token_limit);
+/// Fields the engine cannot honour. Only enforced when the server runs with strict defaults.
+fn validate_unsupported(request: &ChatCompletionRequest) -> Result<(), (&'static str, String)> {
+    let nonzero = |value: Option<f64>| value.is_some_and(|value| value != 0.0);
+    if nonzero(request.presence_penalty) {
+        return Err(("presence_penalty", "presence_penalty is not supported by this engine yet".to_string()));
+    }
+    if nonzero(request.frequency_penalty) {
+        return Err(("frequency_penalty", "frequency_penalty is not supported by this engine yet".to_string()));
+    }
+    if request.logit_bias.as_ref().is_some_and(|bias| bias.as_object().is_none_or(|map| !map.is_empty())) {
+        return Err(("logit_bias", "logit_bias is not supported by this engine yet".to_string()));
+    }
+    if request.n.is_some_and(|n| n != 1) {
+        return Err(("n", "only n = 1 is supported".to_string()));
+    }
+    Ok(())
+}
 
+/// `stop` may be a string or an array of strings.
+fn parse_stop(request: &ChatCompletionRequest) -> Result<Vec<String>, String> {
+    match &request.stop {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::String(stop)) => Ok(vec![stop.clone()]),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_string).ok_or_else(|| "stop must be a string or an array of strings".to_string()))
+            .collect(),
+        Some(_) => Err("stop must be a string or an array of strings".to_string()),
+    }
+}
+
+const DEFAULT_REPEAT_LAST_N: i64 = 64;
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn build_reply_config(request: &ChatCompletionRequest) -> Result<ChatReplyConfig, ResponseFormatError> {
+    build_reply_config_with(request, &ServerDefaults::default())
+}
+
+/// Request values win over the server's flags, which win over the model's own defaults.
+fn build_reply_config_with(
+    request: &ChatCompletionRequest,
+    defaults: &ServerDefaults,
+) -> Result<ChatReplyConfig, ResponseFormatError> {
+    let token_limit = request.max_completion_tokens.or(request.max_tokens).or(defaults.n_predict);
+    let mut config = ChatReplyConfig::default().with_token_limit(token_limit).with_sampling_policy(defaults.sampling.clone());
+
+    let request_sets_sampling = request.temperature.is_some()
+        || request.top_p.is_some()
+        || request.top_k.is_some()
+        || request.min_p.is_some()
+        || request.repeat_penalty.is_some()
+        || request.repeat_last_n.is_some();
     if request.temperature.is_some_and(|temperature| temperature <= 0.0) {
         config = config.with_sampling_method(SamplingMethod::Greedy {});
-    } else if request.temperature.is_some() || request.top_p.is_some() || request.top_k.is_some() {
+    } else if request_sets_sampling {
+        let (mut temperature, mut top_k, mut top_p, mut min_p, mut penalty, mut window) = (None, None, None, None, None, None);
+        if let SamplingPolicy::Custom {
+            method:
+                SamplingMethod::Stochastic {
+                    temperature: base_temperature,
+                    top_k: base_top_k,
+                    top_p: base_top_p,
+                    min_p: base_min_p,
+                    repetition_penalty: base_penalty,
+                    suffix_repetition_length: base_window,
+                },
+        } = &defaults.sampling
+        {
+            (temperature, top_k, top_p, min_p, penalty, window) =
+                (*base_temperature, *base_top_k, *base_top_p, *base_min_p, *base_penalty, *base_window);
+        }
+        temperature = request.temperature.or(temperature);
+        top_k = request.top_k.or(top_k);
+        top_p = request.top_p.or(top_p);
+        min_p = request.min_p.or(min_p);
+        if let Some(requested) = request.repeat_penalty {
+            // llama.cpp: 1.0 means "off".
+            penalty = (requested != 1.0).then_some(requested);
+            window = penalty.map(|_| request.repeat_last_n.unwrap_or(window.unwrap_or(DEFAULT_REPEAT_LAST_N)));
+        } else if let Some(requested_window) = request.repeat_last_n {
+            window = penalty.map(|_| requested_window);
+        }
+        if window == Some(0) {
+            (penalty, window) = (None, None);
+        }
         config = config.with_sampling_method(SamplingMethod::Stochastic {
-            temperature: request.temperature,
-            top_k: request.top_k,
-            top_p: request.top_p,
-            min_p: None,
-            repetition_penalty: None,
-            suffix_repetition_length: None,
+            temperature,
+            top_k,
+            top_p,
+            min_p,
+            repetition_penalty: penalty,
+            suffix_repetition_length: window,
         });
     }
     if let Some(seed) = request.seed {
@@ -592,7 +708,8 @@ fn build_reply_config(request: &ChatCompletionRequest) -> Result<ChatReplyConfig
         Some(ResponseFormat::JsonSchema {
             json_schema,
         }) => config.with_grammar(Some(json_schema_grammar(&json_schema)?)),
-        Some(ResponseFormat::Text) | None => config,
+        Some(ResponseFormat::Text) => config,
+        None => config.with_grammar(defaults.grammar.clone()),
     };
 
     Ok(config)
@@ -815,6 +932,7 @@ async fn run_blocking(
     created: i64,
     prefix_cache: bool,
     parameter_types: ToolParameterTypes,
+    stops: Vec<String>,
     sender: mpsc::UnboundedSender<Vec<u8>>,
     log: RequestLog,
 ) {
@@ -855,6 +973,8 @@ async fn run_blocking(
     // next token boundary and lets the session run its cancelled-turn cleanup.
     let stream = session.reply_with_stream(input, config).await;
     let mut final_replies = Vec::new();
+    let mut stop_watcher = StopWatcher::new(stops);
+    let mut stop_cancelled = false;
     loop {
         let chunk = tokio::select! {
             chunk = stream.next() => chunk,
@@ -875,6 +995,18 @@ async fn run_blocking(
             ChatSessionStreamChunk::Replies {
                 replies,
             } => {
+                if stop_watcher.is_active()
+                    && !stop_cancelled
+                    && let Some(reply) = replies.last()
+                {
+                    let done = reply.finish_reason.is_some();
+                    let _ = stop_watcher.view(&reply.message.text().unwrap_or_default(), done);
+                    if stop_watcher.hit() {
+                        // Stops the backend at the next token; keep draining until the stream closes.
+                        stream.cancel_token().cancel();
+                        stop_cancelled = true;
+                    }
+                }
                 final_replies = replies;
             },
             ChatSessionStreamChunk::ToolResults {
@@ -898,6 +1030,10 @@ async fn run_blocking(
     let tool_calls = reply_tool_calls(&reply.message, &parameter_types);
     // OpenAI sets content to null (not "") on tool call replies.
     let content = reply.message.text().or_else(|| tool_calls.is_none().then(String::new));
+    let content = match (stop_watcher.is_active(), content) {
+        (true, Some(text)) => Some(stop_watcher.view(&text, true).to_string()),
+        (_, content) => content,
+    };
     let mut finish_reason = reply.finish_reason.as_ref().map(map_finish_reason).unwrap_or_else(|| "stop".to_string());
     // Calls the parser could not finalize must not execute as a partial batch.
     // OpenAI has no finish reason for this; providers signal terminal errors with
@@ -947,6 +1083,7 @@ async fn run_stream(
     created: i64,
     prefix_cache: bool,
     parameter_types: ToolParameterTypes,
+    stops: Vec<String>,
     sender: mpsc::UnboundedSender<Event>,
     log: RequestLog,
 ) {
@@ -996,6 +1133,8 @@ async fn run_stream(
     let mut final_had_candidates = false;
     let mut wrapped_arguments = 0usize;
     let mut errored = false;
+    let mut stop_watcher = StopWatcher::new(stops);
+    let mut stop_cancelled = false;
 
     loop {
         // Rocket drops the SSE receiver as soon as the connection dies, so racing each chunk
@@ -1044,7 +1183,18 @@ async fn run_stream(
                         return;
                     }
                 }
-                let text = reply.message.text().unwrap_or_default();
+                let full_text = reply.message.text().unwrap_or_default();
+                let text = if stop_watcher.is_active() {
+                    let visible = stop_watcher.view(&full_text, reply.finish_reason.is_some()).to_string();
+                    if stop_watcher.hit() && !stop_cancelled {
+                        // Stops the backend at the next token; the loop keeps draining until it closes.
+                        stream.cancel_token().cancel();
+                        stop_cancelled = true;
+                    }
+                    visible
+                } else {
+                    full_text
+                };
                 let start = (emitted..=text.len()).find(|&index| text.is_char_boundary(index)).unwrap_or(text.len());
                 if !withhold_stream_text(has_tools, &text) && text.len() > start {
                     let delta = text[start..].to_string();
@@ -1246,6 +1396,7 @@ async fn run_stream(
 #[post("/chat/completions", format = "json", data = "<body>")]
 #[tracing::instrument(skip_all, parent = &request_info.span)]
 pub async fn handle_chat_completions(
+    _authorized: Authorized,
     body: Data<'_>,
     state: &State<ServerState>,
     chat: &State<ChatState>,
@@ -1268,7 +1419,7 @@ pub async fn handle_chat_completions(
     };
     tracing::debug!("--> {} {} body={}", request_info.method, request_info.uri, log_body);
 
-    let request = match serde_json::from_str::<ChatCompletionRequest>(&body) {
+    let mut request = match serde_json::from_str::<ChatCompletionRequest>(&body) {
         Ok(request) => request,
         Err(error) => {
             tracing::info!("rejected: {error}");
@@ -1279,6 +1430,15 @@ pub async fn handle_chat_completions(
             );
         },
     };
+
+    // Server-wide reasoning default, unless the request chose a thinking mode itself.
+    if let Some(effort) = chat.defaults.reasoning_effort
+        && request.reasoning_effort.is_none()
+        && request.enable_thinking.is_none()
+        && request.chat_template_kwargs.is_none()
+    {
+        request.reasoning_effort = Some(serde_json::Value::String(effort.to_string()));
+    }
 
     let model = state.model_name.clone();
     let created = request_info.created_at;
@@ -1294,7 +1454,20 @@ pub async fn handle_chat_completions(
         log.fail(&message);
         return invalid_request_response(param, "out_of_range", message);
     }
-    let config = match build_reply_config(&request) {
+    if chat.defaults.strict
+        && let Err((param, message)) = validate_unsupported(&request)
+    {
+        log.fail(&message);
+        return invalid_request_response(param, "unsupported_parameter", message);
+    }
+    let stops = match parse_stop(&request) {
+        Ok(stops) => stops,
+        Err(message) => {
+            log.fail(&message);
+            return invalid_request_response("stop", "invalid_stop", message);
+        },
+    };
+    let config = match build_reply_config_with(&request, &chat.defaults) {
         Ok(config) => config,
         Err(error) => {
             log.fail(&error.message());
@@ -1321,7 +1494,7 @@ pub async fn handle_chat_completions(
         let session = Arc::clone(&chat.session);
         let (sender, receiver) = mpsc::unbounded_channel::<Event>();
         tokio::spawn(
-            run_stream(session, messages, config, id, model, created, chat.prefix_cache, parameter_types, sender, log)
+            run_stream(session, messages, config, id, model, created, chat.prefix_cache, parameter_types, stops, sender, log)
                 .in_current_span(),
         );
         let body: Pin<Box<dyn Stream<Item = Event> + Send>> = Box::pin(UnboundedReceiverStream::new(receiver));
@@ -1339,6 +1512,7 @@ pub async fn handle_chat_completions(
                 created,
                 chat.prefix_cache,
                 parameter_types,
+                stops,
                 sender,
                 log,
             )

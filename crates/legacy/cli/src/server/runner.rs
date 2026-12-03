@@ -6,17 +6,42 @@ use rocket::{Config, config::LogLevel, routes};
 use tokio::sync::Mutex;
 use uzu::{
     engine::{Engine, EngineConfig},
-    types::{basic::SamplingSeed, model::ModelSpecialization, session::chat::ChatConfig},
+    types::{
+        basic::{ContextLength, SamplingParameters, SamplingPolicy, SamplingSeed},
+        model::ModelSpecialization,
+        session::chat::ChatConfig,
+    },
 };
 
 use crate::{
     common::thinking::ThinkingSupport,
     server::{
-        ChatState, DecisionState, ServerState, handle_chat_completions, handle_decisions, handle_models,
-        handle_system_one,
+        ChatState, DecisionState, ServerDefaults, ServerState, handle_chat_completions, handle_decisions,
+        handle_health, handle_models, handle_system_one,
+        auth::{ApiKey, unauthorized},
         log::{self, FileLogger, RequestLoggingFairing},
     },
 };
+
+/// Builds the server's sampling policy once the model's own defaults are known.
+pub type SamplingBuilder = Box<dyn FnOnce(Option<SamplingParameters>) -> Result<SamplingPolicy> + Send>;
+
+pub struct ServerOptions {
+    pub model: String,
+    pub host: String,
+    pub port: u16,
+    pub prefix_cache: bool,
+    pub verbose_file_logs: bool,
+    pub seed: Option<i64>,
+    /// Context length for the chat session. `None` keeps the engine default.
+    pub context_length: Option<ContextLength>,
+    /// Name reported by `/v1/models` and in responses. `None` uses the model identifier.
+    pub alias: Option<String>,
+    /// Bearer token clients must send. `None` disables authentication.
+    pub api_key: Option<String>,
+    pub defaults: ServerDefaults,
+    pub sampling_builder: Option<SamplingBuilder>,
+}
 
 pub async fn run_server(
     model: String,
@@ -26,6 +51,36 @@ pub async fn run_server(
     verbose_file_logs: bool,
     seed: Option<i64>,
 ) -> Result<()> {
+    run_server_with(ServerOptions {
+        model,
+        host,
+        port,
+        prefix_cache,
+        verbose_file_logs,
+        seed,
+        context_length: None,
+        alias: None,
+        api_key: None,
+        defaults: ServerDefaults::default(),
+        sampling_builder: None,
+    })
+    .await
+}
+
+pub async fn run_server_with(options: ServerOptions) -> Result<()> {
+    let ServerOptions {
+        model,
+        host,
+        port,
+        prefix_cache,
+        verbose_file_logs,
+        seed,
+        context_length,
+        alias,
+        api_key,
+        mut defaults,
+        sampling_builder,
+    } = options;
     let file_logger = if verbose_file_logs {
         let cache_dir = std::env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
@@ -54,7 +109,7 @@ pub async fn run_server(
     }
     spinner.finish_with_message(format!("Loaded: {}", resolved.identifier));
 
-    let model_name = resolved.identifier.clone();
+    let model_name = alias.unwrap_or_else(|| resolved.identifier.clone());
     let address: IpAddr = host.parse().with_context(|| format!("Invalid host: {host}"))?;
     let config = Config {
         port,
@@ -67,6 +122,8 @@ pub async fn run_server(
         .manage(ServerState {
             model_name: model_name.clone(),
         })
+        .manage(ApiKey(api_key.clone()))
+        .register("/", rocket::catchers![unauthorized])
         .attach(RequestLoggingFairing);
 
     let (rocket, title, details) = if resolved.specializations.contains(&ModelSpecialization::Decision {}) {
@@ -86,20 +143,27 @@ pub async fn run_server(
         (rocket, "System One server", details.to_string())
     } else {
         let thinking_support = ThinkingSupport::for_model(&resolved);
-        let chat_config = seed.map_or_else(ChatConfig::default, |seed| {
+        let mut chat_config = seed.map_or_else(ChatConfig::default, |seed| {
             ChatConfig::default().with_sampling_seed(SamplingSeed::Custom {
                 seed,
             })
         });
+        if let Some(context_length) = context_length {
+            chat_config = chat_config.with_context_length(context_length);
+        }
         let session = engine.chat(resolved, chat_config).await.context("Failed to create chat session")?;
+        if let Some(builder) = sampling_builder {
+            defaults.sampling = builder(session.sampling_defaults().await)?;
+        }
         let state = ChatState {
             session: Arc::new(Mutex::new(session)),
             thinking_support,
             prefix_cache,
+            defaults,
         };
         let rocket = rocket
             .manage(state)
-            .mount("/", routes![handle_chat_completions, handle_models])
+            .mount("/", routes![handle_chat_completions, handle_models, handle_health])
             .mount("/v1", routes![handle_chat_completions, handle_models]);
         let prefix_cache_enabled = if prefix_cache {
             "enabled"
@@ -111,6 +175,7 @@ pub async fn run_server(
                 "🗄️  Prefix cache: {prefix_cache_enabled}\n",
                 "📝 Endpoints:\n",
                 "   POST /v1/chat/completions (or /chat/completions)\n",
+                "   GET  /health\n",
             ),
             prefix_cache_enabled = prefix_cache_enabled,
         );
