@@ -121,7 +121,7 @@ impl<B: Backend> DFlare<B> {
                     &mut mixed,
                     self.tap_count,
                     self.model_dim,
-                    num_tokens * self.model_dim,
+                    num_tokens * self.model_dim / 4,
                     command_buffer,
                 );
                 let normalized = layer_context

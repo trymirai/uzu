@@ -34,7 +34,7 @@ fn mix<B: Backend>(
         &mut output,
         TAPS as u32,
         MODEL_DIM as u32,
-        (ROWS * MODEL_DIM) as u32,
+        (ROWS * MODEL_DIM / 4) as u32,
         &mut command_buffer,
     );
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
