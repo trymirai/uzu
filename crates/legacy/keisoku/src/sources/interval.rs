@@ -1,5 +1,5 @@
 use crate::{
-    marker::IntervalSet,
+    marker::{IntervalSet, Sample},
     sys::ioreport::{IoReport, IoReportGroups, RawIOReportSample},
 };
 
@@ -7,8 +7,8 @@ pub struct IntervalEngine {
     ioreport: Option<IoReport>,
 }
 
-pub struct IntervalSession {
-    begin: Option<RawIOReportSample>,
+pub struct IntervalSnapshot {
+    raw: Option<RawIOReportSample>,
 }
 
 impl IntervalEngine {
@@ -18,28 +18,26 @@ impl IntervalEngine {
         }
     }
 
-    pub fn begin(&self) -> IntervalSession {
-        IntervalSession {
-            begin: self.ioreport.as_ref().and_then(IoReport::snapshot),
+    pub fn is_available(&self) -> bool {
+        self.ioreport.is_some()
+    }
+
+    pub fn snapshot(&self) -> IntervalSnapshot {
+        IntervalSnapshot {
+            raw: self.ioreport.as_ref().and_then(IoReport::snapshot),
         }
     }
 
-    pub fn fold_end<M: IntervalSet>(
+    pub fn sample_delta<M: IntervalSet>(
         &self,
-        session: IntervalSession,
-        values: &mut M::Value,
-    ) {
-        let Some(ioreport) = self.ioreport.as_ref() else {
-            return;
-        };
-        let Some(begin) = session.begin.as_ref() else {
-            return;
-        };
-        let Some(end) = ioreport.snapshot() else {
-            return;
-        };
-        ioreport.for_each_channel(begin, &end, |channel, raw| {
-            M::apply(channel, raw, values);
+        start: &IntervalSnapshot,
+        end: &IntervalSnapshot,
+    ) -> Option<Sample<M>> {
+        let (ioreport, start, end) = (self.ioreport.as_ref()?, start.raw.as_ref()?, end.raw.as_ref()?);
+        let mut values = M::default_values();
+        let sampled = ioreport.for_each_channel(start, end, |channel, raw| {
+            M::apply(channel, raw, &mut values);
         });
+        sampled.then(|| Sample::new(values))
     }
 }

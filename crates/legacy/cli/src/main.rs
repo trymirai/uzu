@@ -55,6 +55,9 @@ enum Commands {
         /// Print verbose information into the file log
         #[arg(long)]
         verbose_file_log: bool,
+        /// Collect energy readings during requests on macOS and iOS.
+        #[arg(long)]
+        measure_energy: bool,
     },
     Storage {
         #[arg(long, value_enum, default_value_t = storage::DownloadManagerCliType::default())]
@@ -90,8 +93,18 @@ async fn run(cli: Cli) -> Result<()> {
             prefix_cache,
             no_prefix_cache,
             verbose_file_log,
+            measure_energy,
         }) => {
-            server::run_server(model, host, port, prefix_cache || !no_prefix_cache, verbose_file_log, cli.seed).await?
+            server::run_server(
+                model,
+                host,
+                port,
+                prefix_cache || !no_prefix_cache,
+                verbose_file_log,
+                cli.seed,
+                measure_energy,
+            )
+            .await?
         },
         Some(Commands::Storage {
             download_manager,

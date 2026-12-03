@@ -124,7 +124,7 @@ impl DecisionSession {
             let tokens = prompt.into_iter().map(u64::from).collect::<Vec<_>>();
 
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            holder.energy_recorder.begin()?;
+            let mut energy_measurement = holder.energy_recorder.begin()?;
 
             let output = holder.instance.probabilities(&tokens, option_count(question)).await.map_err(|error| {
                 DecisionSessionError::Backend {
@@ -134,7 +134,7 @@ impl DecisionSession {
 
             // Stop sampling before propagating an inference error.
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            let energy = holder.energy_recorder.finish();
+            let energy = energy_measurement.finish();
 
             let output = output?;
 

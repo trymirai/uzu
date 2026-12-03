@@ -13,16 +13,19 @@ pub fn for_each_channel(
     functions: &IoReportFunctions,
     delta: &CFDictionary,
     visit: &mut impl FnMut(Channel, &RawChannel),
-) {
+) -> bool {
     let Some(channels) = dictionary_get::<CFArray>(delta, obfstr!("IOReportChannels")) else {
-        return;
+        return false;
     };
     let channels: CFRetained<CFArray<CFType>> = unsafe { CFRetained::from_raw(CFRetained::into_raw(channels).cast()) };
+    let mut decoded_any = false;
     for channel in channels.iter() {
         if let Some((classified, decoded)) = decode_channel(functions, &channel) {
             visit(classified, &decoded);
+            decoded_any = true;
         }
     }
+    decoded_any
 }
 
 fn decode_channel(
