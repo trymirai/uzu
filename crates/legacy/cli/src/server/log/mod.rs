@@ -18,7 +18,7 @@ pub fn init(
     file_max_level: tracing::Level,
 ) -> anyhow::Result<()> {
     let subscriber = tracing_subscriber::registry()
-        .with(EnvFilter::new("off,cli=debug,hanashi=debug,nagare::chat::token=debug"))
+        .with(EnvFilter::new("off,cli=debug,uzu_cli=debug,hanashi=debug,nagare::chat::token=debug"))
         .with(RequestContextLayer);
     let format = tracing_subscriber::fmt::layer().event_format(RequestFormatter).with_ansi(false);
 
