@@ -227,7 +227,7 @@ crates/legacy/uzu-cli/
 
 The server code itself lives in `crates/legacy/cli/src/server` and is included by `uzu-cli` with `#[path]`. Small,
 additive changes there add the defaults, `stop`, `min_p`, repetition penalty, `--api-key` and `/health`. The stock
-`mirai`-style `cli server` behaves exactly as before.
+stock `cli server` behaves as before, apart from the extra `/health` route.
 
 The engine and the stock `mirai` CLI are untouched, so you can merge upstream changes easily:
 
