@@ -9,6 +9,7 @@ use crate::{
         embedding_table_disk::{EmbeddingTableDiskError, SharedFiles},
         linear::{LinearBlockError, LinearEncodeError},
         normalization::NormalizationNewError,
+        residual::ResidualStream,
         stream_op::{
             ngram_injection::{NGramInjection, NGramInjectionState},
             per_layer_embedding_injection::PerLayerEmbeddingInjection,
@@ -155,27 +156,29 @@ impl<B: Backend> StreamOp<B> {
 
     pub fn encode(
         &self,
-        stream: B::ScratchBuffer,
+        stream: ResidualStream<B>,
         batch_dim: &BatchTopology<B>,
         per_layer_inputs: Option<impl BufferRef<Backend = B>>,
         state: Option<&mut StreamOpState<B>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<B::ScratchBuffer, StreamOpEncodeError<B>> {
+    ) -> Result<ResidualStream<B>, StreamOpEncodeError<B>> {
         let row_count = batch_dim.size();
-        match self {
+        let out = match self {
             Self::NGramInjection(op) => {
                 let Some(StreamOpState::NGramInjection(state)) = state else {
                     // technically, lalamo supports stateless ngram embeddings
                     // by essentially throwing out its work each time
                     return Err(StreamOpEncodeError::MissingState);
                 };
-                op.encode(stream, batch_dim, state, command_buffer)
+                op.encode(stream.into_single().unwrap(), batch_dim, state, command_buffer)?
             },
             Self::PerLayerEmbeddingInjection(op) => {
                 let per_layer_inputs = per_layer_inputs.ok_or(StreamOpEncodeError::MissingPerLayerInputs)?;
-                op.encode(stream, per_layer_inputs, row_count, command_buffer)
+                op.encode(stream.into_single().unwrap(), per_layer_inputs, row_count, command_buffer)?
             },
-            Self::ResidualScale(op) => Ok(op.encode(stream, row_count, command_buffer)),
-        }
+            Self::ResidualScale(op) => op.encode(stream.into_single().unwrap(), row_count, command_buffer),
+        };
+
+        Ok(ResidualStream::Single(out))
     }
 }

@@ -22,6 +22,7 @@ use crate::{
         },
         mlp::MlpBlockNewError,
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
+        residual::ResidualStream,
         transformer_layer::{TransformerLayer, TransformerLayerError},
     },
     safetensors::ParameterTree,
@@ -327,7 +328,7 @@ impl<B: Backend> DFlash<B> {
 
         let batch_topology = BatchTopology::flat(batch_size);
 
-        let mut stream = token_embeddings;
+        let mut stream = ResidualStream::Single(token_embeddings);
         for (layer_index, (layer, mixer_state)) in self.layers.iter().zip(state.layer_states.iter_mut()).enumerate() {
             let command_buffer = &mut *command_buffer.debug_group(&format!("layer {layer_index}"));
             mixer_state.prepare(state.context_length, batch_size).map_err(DFlashEncodeError::Backend)?;
@@ -339,6 +340,9 @@ impl<B: Backend> DFlash<B> {
                 command_buffer,
             )?;
         }
+
+        let stream = stream.into_single().unwrap();
+
         let draft_hidden = self
             .output_norm
             .encode(&stream, 0, batch_size, None::<&mut B::ScratchBuffer>, command_buffer)

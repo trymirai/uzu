@@ -1,9 +1,122 @@
 use std::collections::BTreeSet;
 
 use proptest::{collection::vec, option, prelude::*, sample::Index};
+use serde::de::DeserializeOwned;
+use serde_json::json;
 use uzu_engine_macros::uzu_test;
 
 use super::{CacheStep, LayerId, LayerSchedule, LoopAction, ReadoutStep, ScheduleError, StateId, StepState};
+use crate::config::{
+    stream_op::AnyStreamOpConfig,
+    transformer::TransformerConfig,
+    transformer_layer::{MixerSublayerConfig, MlpSublayerConfig, SublayerConfigCommon, TransformerLayerConfig},
+};
+
+/// Builds a config that carries a private `type` tag, which only serde can fill in.
+fn tagged<T: DeserializeOwned>(value: serde_json::Value) -> T {
+    serde_json::from_value(value).unwrap()
+}
+
+/// A layer that only owns its KV cache. Everything [`LayerSchedule`] doesn't read is a placeholder. Every layer
+/// starts an attention residual block, so any layer can be a loop entry.
+fn layer() -> TransformerLayerConfig {
+    let common = |connection_config| SublayerConfigCommon {
+        pre_norm_config: None,
+        conv_config: None,
+        post_norm_config: None,
+        connection_config,
+        output_conv_config: None,
+    };
+
+    TransformerLayerConfig {
+        prologue_configs: [].into(),
+        mixer: MixerSublayerConfig {
+            common: common(Some(tagged(json!({
+                "type": "AttnResQKVReadConfig",
+                "read_mode": "shared",
+                "starts_block": true,
+                "message_gate_config": null,
+            })))),
+            body_config: tagged(json!({
+                "type": "ShortConvConfig",
+                "in_projection_config": {},
+                "conv_config": { "has_biases": false },
+                "out_projection_config": {},
+                "kernel_size": 1,
+            })),
+        },
+        mlp: MlpSublayerConfig {
+            common: common(None),
+            body_config: tagged(json!({
+                "type": "DenseMLPConfig",
+                "linear_config": {},
+                "activation": { "type": "SiLU", "alpha": 1.0, "soft_cap": null },
+                "has_up_biases": false,
+                "has_down_biases": false,
+                "gate_clipping": null,
+                "up_clipping": null,
+                "up_soft_cap": null,
+            })),
+        },
+        epilogue_configs: [].into(),
+        hidden_dim: None,
+        kv_source_layer_index: None,
+        rope_config: None,
+    }
+}
+
+fn ngram_injection() -> AnyStreamOpConfig {
+    tagged(json!({
+        "type": "NGramInjectionConfig",
+        "hash_config": {
+            "token_vocab_size": 1,
+            "ngram_size": 2,
+            "heads_per_ngram": 1,
+            "eos_token_id": 0,
+            "multipliers": [1],
+            "head_vocab_sizes": [1],
+        },
+        "linear_config": {},
+        "norm_config": {
+            "epsilon": 1e-6,
+            "scale_offset": null,
+            "upcast_mode": "only_normalization",
+            "subtract_mean": false,
+            "has_scale": true,
+            "has_biases": false,
+        },
+        "conv_config": { "has_biases": false },
+        "embedding_dim": 1,
+        "conv_kernel_size": 1,
+    }))
+}
+
+/// One [`layer`] per entry, sharing the KV cache of the given layer if any.
+fn layers(kv_sources: &[Option<u32>]) -> Vec<TransformerLayerConfig> {
+    kv_sources
+        .iter()
+        .map(|&kv_source_layer_index| TransformerLayerConfig {
+            kv_source_layer_index,
+            ..layer()
+        })
+        .collect()
+}
+
+fn schedule(
+    layers: Vec<TransformerLayerConfig>,
+    layer_order: Option<&[u32]>,
+    hidden_targets: Option<&[u32]>,
+) -> Result<LayerSchedule, ScheduleError> {
+    let config = TransformerConfig {
+        residual_config: tagged(json!({ "type": "BlockAttnResConfig", "epsilon": 1e-6 })),
+        layer_configs: layers.into(),
+        output_norm_config: None,
+        model_dim: 1,
+        hidden_dim: 1,
+        layer_order: layer_order.map(Box::from),
+    };
+    LayerSchedule::new(&config, hidden_targets)
+}
 
 fn owned(
     layer: u32,
@@ -66,7 +179,7 @@ fn build(
     layer_order: Option<&[u32]>,
     hidden_targets: Option<&[u32]>,
 ) -> LayerSchedule {
-    LayerSchedule::new(kv_sources, &vec![false; kv_sources.len()], layer_order, hidden_targets).unwrap()
+    schedule(layers(kv_sources), layer_order, hidden_targets).unwrap()
 }
 
 #[uzu_test]
@@ -88,7 +201,9 @@ fn shared_layer_feeding_an_owning_layer_stays_a_cache_step() {
 
 #[uzu_test]
 fn trailing_shared_ngram_layer_stays_a_cache_step() {
-    let schedule = LayerSchedule::new(&[None, Some(0), Some(0)], &[false, true, false], None, None).unwrap();
+    let mut layers = layers(&[None, Some(0), Some(0)]);
+    layers[1].prologue_configs = [ngram_injection()].into();
+    let schedule = schedule(layers, None, None).unwrap();
 
     assert_eq!(*schedule.cache_steps, [owned(0, 0), shared(1, 0)]);
     assert_eq!(*schedule.readout_steps, [readout(2, 0)]);
@@ -97,7 +212,9 @@ fn trailing_shared_ngram_layer_stays_a_cache_step() {
 
 #[uzu_test]
 fn pre_ngram_steps_stop_at_first_ngram_visit() {
-    let schedule = LayerSchedule::new(&[None; 3], &[false, false, true], Some(&[0, 1, 0, 1, 2]), None).unwrap();
+    let mut layers = layers(&[None; 3]);
+    layers[2].prologue_configs = [ngram_injection()].into();
+    let schedule = schedule(layers, Some(&[0, 1, 0, 1, 2]), None).unwrap();
 
     assert_eq!(schedule.first_ngram_step, Some(4));
     assert_eq!(build(&[None; 3], Some(&[0, 1, 0, 1, 2]), None).first_ngram_step, None);
@@ -214,12 +331,7 @@ fn rejects_invalid_configs() {
     ];
 
     for (name, kv_sources, layer_order, hidden_targets, expected) in cases {
-        let has_ngram_embeddings = vec![false; kv_sources.len()];
-        assert_eq!(
-            LayerSchedule::new(kv_sources, &has_ngram_embeddings, *layer_order, *hidden_targets).unwrap_err(),
-            *expected,
-            "{name}"
-        );
+        assert_eq!(schedule(layers(kv_sources), *layer_order, *hidden_targets).unwrap_err(), *expected, "{name}");
     }
 }
 
@@ -248,9 +360,7 @@ fn layer_order() -> impl Strategy<Value = (usize, Vec<u32>)> {
 fn looped_schedule_follows_order() {
     proptest!(|((layer_count, order) in layer_order(), hidden_mask in vec(any::<bool>(), 32))| {
         let hidden_targets = (0..order.len() as u32).filter(|&step| hidden_mask[step as usize]).collect::<Vec<_>>();
-        let schedule =
-            LayerSchedule::new(&vec![None; layer_count], &vec![false; layer_count], Some(&order), Some(&hidden_targets))
-                .unwrap();
+        let schedule = schedule(layers(&vec![None; layer_count]), Some(&order), Some(&hidden_targets)).unwrap();
 
         let restart_targets = order.windows(2).filter(|pair| pair[1] <= pair[0]).map(|pair| pair[1]).collect::<BTreeSet<_>>();
         let expected = order.iter().enumerate().map(|(step, &layer)| CacheStep {
