@@ -23,6 +23,17 @@ public float4 load_float4<T : IStorageFloat, Access access>(Ptr<T, access> point
   );
 }
 
+public float4 load_float4_aligned<T : IStorageFloat, Access access>(Ptr<T, access> pointer, uint element) {
+  if (__naturalStrideOf<T>() == 4) {
+    return load_aligned<float4, 16>(pointer, element);
+  }
+  let words = load_aligned<uint2, 8>(pointer, element);
+  return float4(
+    T.fromStorageBits(words.x).toFloat(), T.fromStorageBits(words.x >> 16).toFloat(),
+    T.fromStorageBits(words.y).toFloat(), T.fromStorageBits(words.y >> 16).toFloat()
+  );
+}
+
 public void store_aligned<let ALIGNMENT : int, U, T>(Ptr<T, Access.ReadWrite> pointer, uint element, U value) {
   static_assert(
     __naturalStrideOf<U>() >= __naturalStrideOf<T>() && __naturalStrideOf<U>() % __naturalStrideOf<T>() == 0,
@@ -30,6 +41,16 @@ public void store_aligned<let ALIGNMENT : int, U, T>(Ptr<T, Access.ReadWrite> po
   );
   static_assert(ALIGNMENT > 0 && (ALIGNMENT & (ALIGNMENT - 1)) == 0, "ALIGNMENT must be a power of two");
   storeAligned<ALIGNMENT>(Ptr<U>(pointer) + element / (__naturalStrideOf<U>() / __naturalStrideOf<T>()), value);
+}
+
+public void store_float4_aligned<T : IStorageFloat>(Ptr<T, Access.ReadWrite> pointer, uint element, float4 value) {
+  if (__naturalStrideOf<T>() == 4) {
+    store_aligned<16>(pointer, element, value);
+    return;
+  }
+  let w0 = T.fromFloat(value.x).storageBits() | (T.fromFloat(value.y).storageBits() << 16);
+  let w1 = T.fromFloat(value.z).storageBits() | (T.fromFloat(value.w).storageBits() << 16);
+  store_aligned<8>(pointer, element, uint2(w0, w1));
 }
 
 public uint2 multiply_extended(uint a, uint b) {

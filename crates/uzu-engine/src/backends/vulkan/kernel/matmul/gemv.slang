@@ -72,11 +72,11 @@ void gemv_body<X : IMatmulOperand, B : IStorageFloat, D : IStorageFloat, W : IMa
 [[Precondition("new", "ROWS_PER_LANE == 1 || b_prologue == GemmBPrologueKind::FullPrecision || (group_size.is_multiple_of(GROUP_LANES) && (group_size / GROUP_LANES).is_multiple_of(if quantization_mode == QuantizationMode::U2 { 32 } else if quantization_mode == QuantizationMode::U4 { 16 } else { 8 }))")]]
 [[Precondition("new", "[2, 4, 8].contains(&NUM_SIMDGROUPS)")]]
 [[Precondition("new", "!gathered || INPUT_ROW_TILE == 1")]]
-[[Precondition("encode", "ROWS_PER_LANE == 1 || b_prologue == GemmBPrologueKind::FullPrecision || quantization_mode != QuantizationMode::U4 || k.is_multiple_of(2)")]]
-[[Precondition("encode", "ROWS_PER_LANE == 1 || b_prologue == GemmBPrologueKind::FullPrecision || quantization_mode != QuantizationMode::U2 || k.is_multiple_of(4)")]]
-[[Precondition("encode", "ROWS_PER_LANE == 1 || !INPUT_ALIGNED || k.is_multiple_of(if b_prologue == GemmBPrologueKind::FullPrecision { 128 } else { group_size })")]]
-[[Precondition("encode", "ROWS_PER_LANE == 1 || !FULL_TILE || n.is_multiple_of(NUM_SIMDGROUPS * ROWS_PER_LANE)")]]
-[[Precondition("encode", "b_layout == GemmBLayout::RowMajor || (b_prologue != GemmBPrologueKind::FullPrecision && k.is_multiple_of(128))")]]
+[[Precondition("encode", "ROWS_PER_LANE == 1 || b_prologue == GemmBPrologueKind::FullPrecision || quantization_mode != QuantizationMode::U4 || args.k.is_multiple_of(2)")]]
+[[Precondition("encode", "ROWS_PER_LANE == 1 || b_prologue == GemmBPrologueKind::FullPrecision || quantization_mode != QuantizationMode::U2 || args.k.is_multiple_of(4)")]]
+[[Precondition("encode", "ROWS_PER_LANE == 1 || !INPUT_ALIGNED || args.k.is_multiple_of(if b_prologue == GemmBPrologueKind::FullPrecision { 128 } else { group_size })")]]
+[[Precondition("encode", "ROWS_PER_LANE == 1 || !FULL_TILE || args.n.is_multiple_of(NUM_SIMDGROUPS * ROWS_PER_LANE)")]]
+[[Precondition("encode", "b_layout == GemmBLayout::RowMajor || (b_prologue != GemmBPrologueKind::FullPrecision && args.k.is_multiple_of(128))")]]
 func Gemv<A: IStorageFloat, B: IStorageFloat, D: IStorageFloat, let INPUT_ROW_TILE: uint, let ROWS_PER_LANE: uint>(
   Ptr<uint, Access.Read> b,
   [[Optional("b_prologue != GemmBPrologueKind::FullPrecision")]] Ptr<B, Access.Read> scales,
@@ -86,20 +86,9 @@ func Gemv<A: IStorageFloat, B: IStorageFloat, D: IStorageFloat, let INPUT_ROW_TI
   Ptr<D, Access.ReadWrite> d,
   [[Optional("has_bias")]] Ptr<B, Access.Read> bias,
   [[Optional("gathered")]] Ptr<uint, Access.Read> gather,
-  uint k,
-  uint n,
-  uint m,
-  uint d_row_stride,
-  [[Optional("b_prologue != GemmBPrologueKind::FullPrecision")]] uint scale_output_stride,
-  [[Optional("b_prologue != GemmBPrologueKind::FullPrecision")]] uint scale_group_stride,
-  [[Optional("b_prologue == GemmBPrologueKind::ScaleZeroPointDequant")]] uint zero_point_output_stride,
-  [[Optional("b_prologue == GemmBPrologueKind::ScaleZeroPointDequant")]] uint zero_point_group_stride,
-  [[Optional("has_scale")]] float ab_scale,
-  [[Optional("has_soft_cap")]] float soft_cap,
-  [[Optional("gathered")]] uint gather_first_row,
-  [[Optional("gathered")]] uint gather_row_count,
-  [[Groups("n.div_ceil(NUM_SIMDGROUPS * ROWS_PER_LANE)")]] uint output_tile_idx,
-  [[Groups("m.div_ceil(INPUT_ROW_TILE)")]] uint input_tile_idx,
+  GemmArgs args,
+  [[Groups("args.n.div_ceil(NUM_SIMDGROUPS * ROWS_PER_LANE)")]] uint output_tile_idx,
+  [[Groups("args.m.div_ceil(INPUT_ROW_TILE)")]] uint input_tile_idx,
   [[Threads("32")]] uint simd_lane,
   [[Threads("NUM_SIMDGROUPS")]] uint simd_group,
   [[Specialize]] bool has_scale,
@@ -117,18 +106,17 @@ func Gemv<A: IStorageFloat, B: IStorageFloat, D: IStorageFloat, let INPUT_ROW_TI
   [[Specialize]] GemmBLayout b_layout,
 ) {
   let quantized = b_prologue != GemmBPrologueKind.FullPrecision;
-  let weights = gemm_weights<B>(b, scales, biases, zero_points, group_size, scale_output_stride, scale_group_stride,
-    zero_point_output_stride, zero_point_group_stride, quantization_mode, signed_codes, b_prologue, k, b_layout);
-  GemmParams params = { m, n, k, ab_scale, soft_cap, has_scale, has_bias, has_soft_cap, gathered, 0, d_row_stride,
-    gather_first_row, gather_row_count };
+  let weights = gemm_weights<B>(b, scales, biases, zero_points, group_size, args, quantization_mode, signed_codes,
+    b_prologue, b_layout);
+  let params = gemm_params(args, has_scale, has_bias, has_soft_cap, gathered);
   if (ROWS_PER_LANE == 1) {
-    DenseOperand<A> activations = { a, k };
+    DenseOperand<A> activations = { a, args.k };
     gemv_body<DenseOperand<A>, B, D>(weights, activations, d, bias, gather, params, output_tile_idx, input_tile_idx);
     return;
   }
   GemvOperands<A, B, D> ops = { b, a, d, bias, gather };
   let Tile = GemvTile(NUM_SIMDGROUPS * ROWS_PER_LANE, GROUP_LANES);
-  let tile = OutputTile.make<INPUT_ROW_TILE, ROWS_PER_LANE>(Tile, FULL_TILE, output_tile_idx, input_tile_idx, n);
+  let tile = OutputTile.make<INPUT_ROW_TILE, ROWS_PER_LANE>(Tile, FULL_TILE, output_tile_idx, input_tile_idx, args.n);
   float result[INPUT_ROW_TILE][ROWS_PER_LANE] = {};
   if (quantized) {
     QuantBSource.accumulate(result, weights, ops, params, Tile, tile, INPUT_ALIGNED, FULL_TILE);
@@ -153,8 +141,8 @@ groupshared float gemv_int8_partials[2 * GEMV_THREADS];
 [[Precondition("new", "!TRELLIS || (b_prologue == GemmBPrologueKind::FullPrecision && group_size == 128 && !signed_codes)")]]
 [[Precondition("new", "[1, 2, 4, 8, 16].contains(&ROWS) && (1..=8).contains(&INPUT_ROWS) && (!gathered || INPUT_ROWS == 1)")]]
 [[Precondition("new", "!has_rht || INPUT_ROWS == 1 && ROWS >= 4")]]
-[[Precondition("encode", "k.is_multiple_of(if TRELLIS { 32 } else { 128 })")]]
-[[Precondition("encode", "!has_rht || n.is_multiple_of(32)")]]
+[[Precondition("encode", "args.k.is_multiple_of(if TRELLIS { 32 } else { 128 })")]]
+[[Precondition("encode", "!has_rht || args.n.is_multiple_of(32)")]]
 func GemvInt8<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool>(
   Ptr<uint, Access.Read> b,
   [[Optional("!TRELLIS")]] Ptr<B, Access.Read> scales,
@@ -171,20 +159,9 @@ func GemvInt8<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool>(
   [[Optional("TRELLIS")]] Ptr<float, Access.Read> column_group_sums,
   [[Optional("TRELLIS")]] TrellisCodebook codebook,
   [[Optional("TRELLIS")]] uint row_bytes,
-  uint k,
-  uint n,
-  uint m,
-  uint d_row_stride,
-  [[Optional("!TRELLIS")]] uint scale_output_stride,
-  [[Optional("!TRELLIS")]] uint scale_group_stride,
-  [[Optional("b_prologue == GemmBPrologueKind::ScaleZeroPointDequant")]] uint zero_point_output_stride,
-  [[Optional("b_prologue == GemmBPrologueKind::ScaleZeroPointDequant")]] uint zero_point_group_stride,
-  [[Optional("has_scale")]] float ab_scale,
-  [[Optional("has_soft_cap")]] float soft_cap,
-  [[Optional("gathered")]] uint gather_first_row,
-  [[Optional("gathered")]] uint gather_row_count,
-  [[Groups("m.div_ceil(INPUT_ROWS)")]] uint input_tile,
-  [[Groups("n.div_ceil(8 * ROWS)")]] uint output_tile,
+  GemmArgs args,
+  [[Groups("args.m.div_ceil(INPUT_ROWS)")]] uint input_tile,
+  [[Groups("args.n.div_ceil(8 * ROWS)")]] uint output_tile,
   [[Threads("256")]] uint tid,
   [[Specialize]] bool has_scale,
   [[Specialize]] bool has_bias,
@@ -203,17 +180,20 @@ func GemvInt8<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool>(
   [[Specialize]] uint transition_bits,
   [[Specialize]] uint restart_columns,
 ) {
+  let k = args.k;
+  let n = args.n;
+  let m = args.m;
+  let d_row_stride = args.d_row_stride;
   let invocation = subgroup_invocation();
   let u4 = quantization_mode == QuantizationMode.U4;
   let scale_bias = b_prologue == GemmBPrologueKind.ScaleBiasDequant;
   Int8Weights<B, TRELLIS> int8 = {
-    gemm_weights<B>(b, scales, biases, zero_points, group_size, scale_output_stride, scale_group_stride,
-      zero_point_output_stride, zero_point_group_stride, quantization_mode, signed_codes, b_prologue, k, b_layout),
+    gemm_weights<B>(b, scales, biases, zero_points, group_size, args, quantization_mode, signed_codes, b_prologue,
+      b_layout),
     { Ptr<uint8_t, Access.Read>(b), row_scales, a_scales, column_group_sums, codebook, vector_width, transition_bits,
       restart_columns, row_bytes, k }
   };
-  GemmParams params = { m, n, k, ab_scale, soft_cap, has_scale, has_bias && !has_rht, has_soft_cap, gathered, 0,
-    d_row_stride, gather_first_row, gather_row_count };
+  let params = gemm_params(args, has_scale, has_bias && !has_rht, has_soft_cap, gathered);
   let split = INPUT_ROWS == 1 || ROWS >= 8;
   let held = split ? (INPUT_ROWS > 1 ? 2u : 1u) : ROWS;
   let parts = held * SIMD_SIZE / ROWS;

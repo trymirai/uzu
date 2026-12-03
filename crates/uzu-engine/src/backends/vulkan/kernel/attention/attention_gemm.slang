@@ -8,17 +8,22 @@ import generated.trie;
 
 static const uint GEMM_THREADS = 256;
 static const uint GEMM_ROW_LANES = 8;
-static const uint GEMM_MAX_HEAD_DIM = 256;
 static const uint GEMM_VALUE_KEYS = ATTENTION_GEMM_BLOCK_KEYS / 2;
-static const uint GEMM_MAX_ROW_QUADS = GEMM_MAX_HEAD_DIM / 16 + 1;
 static const float GEMM_LOG2E = 1.4426950408889634;
 
-groupshared uint4 attention_gemm_queries[ATTENTION_GEMM_QUERIES * GEMM_MAX_ROW_QUADS];
-groupshared uint4 attention_gemm_block[GEMM_VALUE_KEYS * GEMM_MAX_HEAD_DIM / 4];
-groupshared float attention_gemm_weights[ATTENTION_GEMM_QUERIES * ATTENTION_GEMM_BLOCK_KEYS];
-groupshared float attention_gemm_scales[ATTENTION_GEMM_BLOCK_KEYS];
+struct AttentionGemmShared<let HEAD_DIM : uint> {
+  static const uint QUADS = HEAD_DIM / 16;
+  static const uint ROW_QUADS = QUADS + 1;
+  static const uint KEY_QUADS = ATTENTION_GEMM_BLOCK_KEYS * ROW_QUADS;
+  static const uint VAL_QUADS = GEMM_VALUE_KEYS * HEAD_DIM / 4;
+  static const uint BLOCK_QUADS = KEY_QUADS > VAL_QUADS ? KEY_QUADS : VAL_QUADS;
+  static groupshared uint4 queries[ATTENTION_GEMM_QUERIES * ROW_QUADS];
+  static groupshared uint4 block[BLOCK_QUADS];
+  static groupshared float weights[ATTENTION_GEMM_QUERIES * ATTENTION_GEMM_BLOCK_KEYS];
+  static groupshared float scales[ATTENTION_GEMM_BLOCK_KEYS];
+}
 
-void attention_gemm_stage<T>(
+void attention_gemm_stage<T, let HEAD_DIM : uint>(
   Ptr<T, Access.Read> codes,
   Ptr<bf16, Access.Read> scales,
   uint head,
@@ -26,26 +31,26 @@ void attention_gemm_stage<T>(
   uint first_row,
   uint rows,
   uint valid_rows,
-  uint head_dim,
   uint invocation,
   bool values
 ) {
-  let quads = head_dim / 16;
+  typealias Shared = AttentionGemmShared<HEAD_DIM>;
+  let quads = HEAD_DIM / 16;
   for (uint chunk = invocation; chunk < rows * quads; chunk += GEMM_THREADS) {
     let row = chunk / quads;
     let column = chunk % quads;
     var words = uint4(0);
     if (first_row + row < valid_rows) {
-      words = load_aligned<uint4, 16>(codes, ((first_row + row) * num_kv_heads + head) * head_dim + 16 * column);
+      words = load_aligned<uint4, 16>(codes, ((first_row + row) * num_kv_heads + head) * HEAD_DIM + 16 * column);
     }
     if (values) {
       [unroll]
       for (uint word = 0; word < 4; word++) {
         let centered = (int4(words[word] >> uint4(0, 8, 16, 24)) & 0xff) - int(V_CODE_BIAS);
-        attention_gemm_block[row * (head_dim / 4) + 4 * column + word] = asuint(float4(centered));
+        Shared.block[row * (HEAD_DIM / 4) + 4 * column + word] = asuint(float4(centered));
       }
     } else {
-      attention_gemm_block[row * (quads + 1) + column] = words;
+      Shared.block[row * (quads + 1) + column] = words;
     }
   }
   if (invocation < rows) {
@@ -53,15 +58,15 @@ void attention_gemm_stage<T>(
     if (first_row + invocation < valid_rows) {
       scale = scales[(first_row + invocation) * num_kv_heads + head].toFloat();
     }
-    attention_gemm_scales[invocation] = scale;
+    Shared.scales[invocation] = scale;
   }
 }
 
+[[Variants("HEAD_DIM", "64, 128, 256")]]
 [[Kernel]]
-[[Precondition("new", "HEAD_DIM == 64 || HEAD_DIM == 128 || HEAD_DIM == 256")]]
 [[Precondition("encode", "gqa_factor > 0 && num_heads == gqa_factor * num_kv_heads")]]
 [[Precondition("encode", "suffix_length <= sequence_length")]]
-func AttentionGemm(
+func AttentionGemm<let HEAD_DIM : uint>(
   Ptr<int8_t, Access.Read> q_codes,
   Ptr<bf16, Access.Read> q_scales,
   Ptr<int8_t, Access.Read> k_codes,
@@ -85,19 +90,20 @@ func AttentionGemm(
   [[Groups("num_kv_heads")]] uint kv_head,
   [[Groups("blocks")]] uint split,
   [[Threads("256")]] uint tid,
-  [[Specialize]] uint HEAD_DIM,
   [[Specialize]] bool is_kv_cache_ring,
   [[Specialize]] bool is_causal,
   [[Specialize]] bool is_trie,
   [[Specialize]] bool is_sliding_window,
 ) {
+  typealias Shared = AttentionGemmShared<HEAD_DIM>;
   static_assert(GEMM_THREADS == ATTENTION_GEMM_QUERIES * GEMM_ROW_LANES, "GEMM_ROW_LANES invocations a query row");
-  static_assert(ATTENTION_GEMM_BLOCK_KEYS * GEMM_MAX_ROW_QUADS <= GEMM_VALUE_KEYS * GEMM_MAX_HEAD_DIM / 4, "key rows fit");
+  static_assert(Shared.KEY_QUADS <= Shared.VAL_QUADS || HEAD_DIM != 256, "key rows fit at HEAD_DIM=256");
   static_assert(
-    16 * (ATTENTION_GEMM_QUERIES * GEMM_MAX_ROW_QUADS + GEMM_VALUE_KEYS * GEMM_MAX_HEAD_DIM / 4) +
+    HEAD_DIM != 256 ||
+    16 * (ATTENTION_GEMM_QUERIES * Shared.ROW_QUADS + Shared.BLOCK_QUADS) +
         4 * (ATTENTION_GEMM_QUERIES * ATTENTION_GEMM_BLOCK_KEYS + ATTENTION_GEMM_BLOCK_KEYS + GEMM_THREADS) ==
       ATTENTION_GEMM_SHARED_BYTES,
-    "the shared memory the host checks: queries, keys, weights, scales and the scratch of the reductions"
+    "the shared memory bound checked by the host at HEAD_DIM=256"
   );
   let invocation = subgroup_invocation();
   let row = invocation / GEMM_ROW_LANES;
@@ -123,7 +129,7 @@ func AttentionGemm(
     if (first_row + chunk_row < grouped_rows) {
       words = load_aligned<uint4, 16>(q_codes, (query_rows + first_row + chunk_row) * HEAD_DIM + 16 * column);
     }
-    attention_gemm_queries[chunk_row * row_quads + column] = words;
+    Shared.queries[chunk_row * row_quads + column] = words;
   }
   var query_scale = 0.0;
   if (valid_query) {
@@ -132,9 +138,9 @@ func AttentionGemm(
 
   var row_max = NEGATIVE_INFINITY;
   var row_sum = 0.0;
-  float output[GEMM_MAX_HEAD_DIM / GEMM_ROW_LANES];
+  float output[HEAD_DIM / GEMM_ROW_LANES];
   [unroll]
-  for (uint i = 0; i < GEMM_MAX_HEAD_DIM / GEMM_ROW_LANES; i++) {
+  for (uint i = 0; i < HEAD_DIM / GEMM_ROW_LANES; i++) {
     output[i] = 0.0;
   }
 
@@ -148,9 +154,9 @@ func AttentionGemm(
   for (uint block = split; block < key_blocks; block += blocks) {
     let first_key = block * ATTENTION_GEMM_BLOCK_KEYS;
     GroupMemoryBarrierWithGroupSync();
-    attention_gemm_stage(
-      k_codes, k_scales, kv_head, num_kv_heads, first_key, ATTENTION_GEMM_BLOCK_KEYS, sequence_length, HEAD_DIM,
-      invocation, false
+    attention_gemm_stage<int8_t, HEAD_DIM>(
+      k_codes, k_scales, kv_head, num_kv_heads, first_key, ATTENTION_GEMM_BLOCK_KEYS, sequence_length, invocation,
+      false
     );
     GroupMemoryBarrierWithGroupSync();
 
@@ -160,10 +166,10 @@ func AttentionGemm(
       dots[j] = 0;
     }
     for (uint quad = 0; quad < quads; quad++) {
-      let q = attention_gemm_queries[row * row_quads + quad];
+      let q = Shared.queries[row * row_quads + quad];
       [unroll]
       for (uint j = 0; j < ATTENTION_GEMM_BLOCK_KEYS / GEMM_ROW_LANES; j++) {
-        let k = attention_gemm_block[(lane + GEMM_ROW_LANES * j) * row_quads + quad];
+        let k = Shared.block[(lane + GEMM_ROW_LANES * j) * row_quads + quad];
         dots[j] += dot_i8x4(q.x, k.x) + dot_i8x4(q.y, k.y) + dot_i8x4(q.z, k.z) + dot_i8x4(q.w, k.w);
       }
     }
@@ -179,7 +185,7 @@ func AttentionGemm(
       if (used[j]) {
         used[j] = mask.admits(key, query, query_position);
       }
-      scores[j] = used[j] ? float(dots[j]) * query_scale * attention_gemm_scales[column] : NEGATIVE_INFINITY;
+      scores[j] = used[j] ? float(dots[j]) * query_scale * Shared.scales[column] : NEGATIVE_INFINITY;
       block_max = max(block_max, scores[j]);
     }
     block_max = segment_reduce<Max<float>, GEMM_THREADS>(block_max, GEMM_ROW_LANES);
@@ -190,34 +196,32 @@ func AttentionGemm(
     [unroll]
     for (uint j = 0; j < ATTENTION_GEMM_BLOCK_KEYS / GEMM_ROW_LANES; j++) {
       let weight = used[j] ? exp2(scores[j] - new_max) : 0.0;
-      attention_gemm_weights[row * ATTENTION_GEMM_BLOCK_KEYS + lane + GEMM_ROW_LANES * j] = weight;
+      Shared.weights[row * ATTENTION_GEMM_BLOCK_KEYS + lane + GEMM_ROW_LANES * j] = weight;
       block_sum += weight;
     }
     row_sum = row_sum * factor + segment_reduce<Sum<float>, GEMM_THREADS>(block_sum, GEMM_ROW_LANES);
     [unroll]
-    for (uint i = 0; i < GEMM_MAX_HEAD_DIM / GEMM_ROW_LANES; i++) {
+    for (uint i = 0; i < HEAD_DIM / GEMM_ROW_LANES; i++) {
       output[i] *= factor;
     }
 
     for (uint first_value = 0; first_value < ATTENTION_GEMM_BLOCK_KEYS; first_value += GEMM_VALUE_KEYS) {
       GroupMemoryBarrierWithGroupSync();
-      attention_gemm_stage(
-        v_codes, v_scales, kv_head, num_kv_heads, first_key + first_value, GEMM_VALUE_KEYS, sequence_length, HEAD_DIM,
+      attention_gemm_stage<uint8_t, HEAD_DIM>(
+        v_codes, v_scales, kv_head, num_kv_heads, first_key + first_value, GEMM_VALUE_KEYS, sequence_length,
         invocation, true
       );
       GroupMemoryBarrierWithGroupSync();
 
       for (uint key = 0; key < GEMM_VALUE_KEYS; key++) {
         let weight =
-          attention_gemm_weights[row * ATTENTION_GEMM_BLOCK_KEYS + first_value + key] * attention_gemm_scales[key];
+          Shared.weights[row * ATTENTION_GEMM_BLOCK_KEYS + first_value + key] * Shared.scales[key];
         [unroll]
-        for (uint m = 0; m < GEMM_MAX_HEAD_DIM / (4 * GEMM_ROW_LANES); m++) {
-          if (m < HEAD_DIM / (4 * GEMM_ROW_LANES)) {
-            let values = asfloat(attention_gemm_block[key * (HEAD_DIM / 4) + lane + GEMM_ROW_LANES * m]);
-            [unroll]
-            for (uint e = 0; e < 4; e++) {
-              output[4 * m + e] += weight * values[e];
-            }
+        for (uint m = 0; m < HEAD_DIM / (4 * GEMM_ROW_LANES); m++) {
+          let values = asfloat(Shared.block[key * (HEAD_DIM / 4) + lane + GEMM_ROW_LANES * m]);
+          [unroll]
+          for (uint e = 0; e < 4; e++) {
+            output[4 * m + e] += weight * values[e];
           }
         }
       }
@@ -231,12 +235,10 @@ func AttentionGemm(
       maxs[partial] = row_max / GEMM_LOG2E;
     }
     [unroll]
-    for (uint m = 0; m < GEMM_MAX_HEAD_DIM / (4 * GEMM_ROW_LANES); m++) {
-      if (m < HEAD_DIM / (4 * GEMM_ROW_LANES)) {
-        [unroll]
-        for (uint e = 0; e < 4; e++) {
-          out[partial * HEAD_DIM + 4 * (lane + GEMM_ROW_LANES * m) + e] = output[4 * m + e];
-        }
+    for (uint m = 0; m < HEAD_DIM / (4 * GEMM_ROW_LANES); m++) {
+      [unroll]
+      for (uint e = 0; e < 4; e++) {
+        out[partial * HEAD_DIM + 4 * (lane + GEMM_ROW_LANES * m) + e] = output[4 * m + e];
       }
     }
   }

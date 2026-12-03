@@ -19,6 +19,22 @@ static const uint INT8_FOLD_ENTRIES = 2 * 64;
 
 static const uint GEMV_INPUT_ROW_TILE = 8;
 
+struct GemmArgs {
+  uint m;
+  uint n;
+  uint k;
+  uint d_row_stride;
+  uint scale_output_stride;
+  uint scale_group_stride;
+  uint zero_point_output_stride;
+  uint zero_point_group_stride;
+  float ab_scale;
+  float soft_cap;
+  uint gather_first_row;
+  uint gather_row_count;
+  uint flags;
+};
+
 enum GemmBLayout : uint32_t {
   RowMajor = 0,
   Tiled = 1,
