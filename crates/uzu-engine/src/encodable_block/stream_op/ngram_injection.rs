@@ -3,7 +3,8 @@ use std::mem;
 use crate::{
     backends::common::{
         Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, Context, Kernels,
-        kernel::{NGramConvInjectKernel, NGramConvInjectTrieKernel, NGramGateKernel},
+        gpu_types::{embedding::EmbeddingTableKind, quantization_method::QuantizationMethod},
+        kernel::{InputEmbeddingLookupKernel, NGramConvInjectKernel, NGramConvInjectTrieKernel, NGramGateKernel},
     },
     config::{
         normalization::NormalizationConfig,
@@ -88,6 +89,8 @@ impl<B: Backend> NGramInjectionState<B> {
 
 pub struct NGramInjection<B: Backend> {
     ngram_embedding: EmbeddingTableDisk,
+    /// Decodes a quantized [`Self::ngram_embedding`], with its output Hadamard signs.
+    ngram_lookup: Option<(<B::Kernels as Kernels>::InputEmbeddingLookupKernel, B::GlobalGpuBuffer)>,
     /// `embedding_dim -> stream_count * model_dim`
     key_projection: Box<dyn Linear<B>>,
     /// `embedding_dim -> model_dim`
@@ -167,14 +170,25 @@ impl<B: Backend> NGramInjection<B> {
 
         let num_rows = hash_config.head_vocab_sizes.iter().sum::<u32>();
 
-        let ngram_embedding = EmbeddingTableDisk::load(
-            num_rows,
-            config.embedding_dim / num_heads,
-            data_type,
-            &parameter_tree.subtree("ngram_embedding"),
-            files,
-        )
-        .await?;
+        let row_dim = config.embedding_dim / num_heads;
+        let ngram_tree = parameter_tree.subtree("ngram_embedding");
+        let ngram_embedding = EmbeddingTableDisk::load(num_rows, row_dim, data_type, &ngram_tree, files).await?;
+        let ngram_lookup = match ngram_embedding.quantized() {
+            Some(quantized) => Some((
+                <B::Kernels as Kernels>::InputEmbeddingLookupKernel::new(
+                    context,
+                    data_type,
+                    EmbeddingTableKind::Quantized,
+                    Some(quantized.group_size),
+                    Some(quantized.mode),
+                    Some(quantized.method),
+                    quantized.hadamard_size,
+                )
+                .map_err(StreamOpNewError::Backend)?,
+                ngram_tree.read_buffer("incoherence_signs.output_signs", &[row_dim], DataType::I32).await?,
+            )),
+            None => None,
+        };
         let key_projection = <dyn Linear<B>>::new(
             config.embedding_dim,
             stream_count * model_dim,
@@ -214,6 +228,7 @@ impl<B: Backend> NGramInjection<B> {
 
         Ok(Self {
             ngram_embedding,
+            ngram_lookup,
             key_projection,
             value_projection,
             key_scales,
@@ -311,20 +326,59 @@ impl<B: Backend> NGramInjection<B> {
             assert!(prepared <= num_tokens as usize, "n-gram rows were prepared for more nodes than the trie has");
         }
         let mut rows = mem::take(&mut state.pending_rows);
-        let row_size = size_for_shape(&[1, self.embedding_dim], self.data_type);
-        assert_eq!(rows.len(), prepared * row_size, "wrong rows size");
-        // pad back trie
-        rows.resize(num_tokens as usize * row_size, 0);
 
         if state.is_empty {
             command_buffer.encode_fill(&mut state.conv_state, 0);
         }
 
-        let rows = command_buffer.allocate_constant_from_slice(&rows).map_err(StreamOpEncodeError::Backend)?;
         let mut embeddings = command_buffer
             .allocate_scratch_for_shape(&[num_tokens, self.embedding_dim], self.data_type)
             .map_err(StreamOpEncodeError::Backend)?;
-        command_buffer.encode_copy(&rows, &mut embeddings);
+        if let (Some((kernel, output_signs)), Some(quantized)) = (&self.ngram_lookup, self.ngram_embedding.quantized())
+        {
+            let (heads, looked_up) = (self.num_heads(), prepared * self.num_heads() as usize);
+            let row_bytes = quantized.code_bytes + quantized.scale_bytes + quantized.correction_bytes;
+            assert_eq!(rows.len(), looked_up * row_bytes, "wrong rows size");
+            let (codes, rest) = rows.split_at(looked_up * quantized.code_bytes);
+            let (scales, corrections) = rest.split_at(looked_up * quantized.scale_bytes);
+            // Ids past the looked-up rows decode to zeros, padding the trie.
+            let ids = (0..num_tokens * heads).map(|id| id.min(looked_up as u32)).collect::<Vec<_>>();
+            let backend = StreamOpEncodeError::Backend;
+            let ids = command_buffer.allocate_constant_from_slice(&ids).map_err(backend)?;
+            let codes = command_buffer.allocate_constant_from_slice(codes).map_err(backend)?;
+            let scales = command_buffer.allocate_constant_from_slice(scales).map_err(backend)?;
+            let corrections = (quantized.method != QuantizationMethod::ScaleSymmetric)
+                .then(|| command_buffer.allocate_constant_from_slice(corrections))
+                .transpose()
+                .map_err(backend)?;
+            let zero_points = corrections.as_ref().filter(|_| quantized.method == QuantizationMethod::ScaleZeroPoint);
+            let biases = corrections.as_ref().filter(|_| quantized.method == QuantizationMethod::ScaleBias);
+            kernel.encode(
+                &ids,
+                &codes,
+                Some(&scales),
+                zero_points,
+                biases,
+                Some(output_signs),
+                None::<&B::GlobalGpuBuffer>,
+                None::<&B::GlobalGpuBuffer>,
+                None::<&B::GlobalGpuBuffer>,
+                &mut embeddings,
+                num_tokens * heads,
+                looked_up as u32,
+                0,
+                self.embedding_dim / heads,
+                1.0,
+                command_buffer,
+            );
+        } else {
+            let row_size = size_for_shape(&[1, self.embedding_dim], self.data_type);
+            assert_eq!(rows.len(), prepared * row_size, "wrong rows size");
+            // pad back trie
+            rows.resize(num_tokens as usize * row_size, 0);
+            let rows = command_buffer.allocate_constant_from_slice(&rows).map_err(StreamOpEncodeError::Backend)?;
+            command_buffer.encode_copy(&rows, &mut embeddings);
+        }
 
         // TODO: this copy could be avoided if `Linear::encode` borrowed its
         // input (or if the key and value projections were fused into one linear
