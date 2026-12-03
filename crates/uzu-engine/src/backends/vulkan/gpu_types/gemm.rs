@@ -1,8 +1,27 @@
+use bytemuck::NoUninit;
 use derive_more::Display;
 
 pub const INT8_FOLD_ENTRIES: u32 = 2 * 64;
 
 pub const GEMV_INPUT_ROW_TILE: u32 = 8;
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, NoUninit)]
+pub struct GemmArgs {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub d_row_stride: u32,
+    pub scale_output_stride: u32,
+    pub scale_group_stride: u32,
+    pub zero_point_output_stride: u32,
+    pub zero_point_group_stride: u32,
+    pub ab_scale: f32,
+    pub soft_cap: f32,
+    pub gather_first_row: u32,
+    pub gather_row_count: u32,
+    pub flags: u32,
+}
 
 #[repr(C)]
 #[derive(Debug, Display, Default, Clone, Copy, PartialEq, Eq, Hash)]
