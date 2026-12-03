@@ -13,6 +13,15 @@ public Array<int8_t, 32> qcom_bitcast_u32x8_to_i8x32(Array<uint, 8> words) {
   };
 }
 
+public Array<half, 16> qcom_bitcast_u32x8_to_f16x16(Array<uint, 8> words) {
+  return spirv_asm {
+    OpExtension "SPV_QCOM_cooperative_matrix_conversion";
+    OpCapability CooperativeMatrixKHR;
+    OpCapability CooperativeMatrixConversionQCOM;
+    result:$$Array<half, 16> = OpBitCastArrayQCOM $words;
+  };
+}
+
 public CoopMat<T, MemoryScope.Subgroup, R, C, USE> qcom_construct_coopmat<
   T : ICoopElement,
   let R : int,

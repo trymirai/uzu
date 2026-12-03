@@ -54,6 +54,7 @@ impl WeightData {
         match b {
             MatmulB::FullPrecision {
                 b: weights,
+                ..
             } => {
                 let leading_dimension = b_leading_dimension.map(|ld| ld as usize).unwrap_or(if b_transpose {
                     k
