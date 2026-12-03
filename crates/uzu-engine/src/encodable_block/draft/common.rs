@@ -6,14 +6,13 @@ use thiserror::Error;
 use crate::{
     backends::common::{Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding},
     config::{
-        normalization::NormalizationConfig,
+        dflash::DraftConfig,
         residual::{AnyResidualConfig, additive::AdditiveResidualConfig},
-        rope::AnyRoPEConfig,
-        transformer_layer::TransformerLayerConfig,
     },
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
+        draft::{dflare::DFlare, dflash::DFlash},
         embedding::{Embedding, EmbeddingError},
         embedding_table_disk::SharedFiles,
         linear::{InputRhtParameters, LinearBlockError, LinearEncodeError},
@@ -80,7 +79,13 @@ pub enum DFlashEncodeError<B: Backend> {
     Embedding(#[from] EmbeddingError<B>),
 }
 
+pub enum DraftVariant<B: Backend> {
+    DFlash(DFlash<B>),
+    DFlare(DFlare<B>),
+}
+
 pub struct DraftModel<B: Backend> {
+    variant: DraftVariant<B>,
     layers: Box<[TransformerLayer<B>]>,
     output_norm: Normalization<B>,
     model_dim: u32,
@@ -93,33 +98,30 @@ pub struct DraftModel<B: Backend> {
 
 impl<B: Backend> DraftModel<B> {
     pub async fn new(
+        variant: DraftVariant<B>,
+        config: &impl DraftConfig,
         data_type: DataType,
-        model_dim: u32,
-        hidden_dim: u32,
-        block_size: u32,
-        tap_count: u32,
-        vocab_size: u32,
-        rope_config: &AnyRoPEConfig,
-        layer_configs: &[TransformerLayerConfig],
-        output_norm_config: &NormalizationConfig,
         readout_input_hadamard_factors: Option<Arc<B::GlobalGpuBuffer>>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, DFlashNewError<B>> {
-        assert!(block_size <= ATTENTION_SUFFIX_CAPACITY, "DFlash block_size exceeds attention suffix capacity");
+        assert!(
+            config.block_size() <= ATTENTION_SUFFIX_CAPACITY,
+            "DFlash block_size exceeds attention suffix capacity"
+        );
         let layers_tree = parameter_tree.subtree("layers");
-        let num_layers = layer_configs.len() as u32;
+        let num_layers = config.layer_configs().len() as u32;
         // DFlash draft models are hard-coded with an additive residual.
         let residual_config = AnyResidualConfig::AdditiveResidualConfig(AdditiveResidualConfig::default());
         let mut layers = Vec::with_capacity(num_layers as usize);
         let mut files = SharedFiles::default();
-        for (layer_config, index) in layer_configs.iter().zip(0u32..) {
-            if layer_config.rope_config.as_ref() != Some(rope_config) {
+        for (layer_config, index) in config.layer_configs().iter().zip(0u32..) {
+            if layer_config.rope_config.as_ref() != Some(config.rope_config()) {
                 return Err(DFlashNewError::InvalidAttentionConfig("DFlash layers must use the draft RoPE config"));
             }
             let layer = TransformerLayer::new(
-                model_dim,
-                hidden_dim,
+                config.model_dim(),
+                config.hidden_dim(),
                 num_layers,
                 index,
                 data_type,
@@ -138,25 +140,26 @@ impl<B: Backend> DraftModel<B> {
             layers.push(layer);
         }
         let output_norm = Normalization::new(
-            model_dim,
+            config.model_dim(),
             data_type,
             data_type,
             readout_input_hadamard_factors.map(InputRhtParameters::h32),
             ShortcutMode::None,
-            output_norm_config,
+            config.output_norm_config(),
             &parameter_tree.subtree("output_norm"),
             context,
         )
         .await?;
 
         Ok(Self {
+            variant,
             layers: layers.into_boxed_slice(),
             output_norm,
-            model_dim,
-            max_context_length: *rope_config.max_sequence_length(),
-            block_size,
-            vocab_size,
-            tap_count,
+            model_dim: config.model_dim(),
+            max_context_length: *config.rope_config().max_sequence_length(),
+            block_size: config.block_size(),
+            vocab_size: config.vocab_size(),
+            tap_count: config.target_layer_ids().len() as u32,
             data_type,
         })
     }
@@ -169,20 +172,8 @@ impl<B: Backend> DraftModel<B> {
         self.vocab_size
     }
 
-    pub fn num_layers(&self) -> usize {
-        self.layers.len()
-    }
-
     pub fn model_dim(&self) -> u32 {
         self.model_dim
-    }
-
-    pub fn tap_count(&self) -> u32 {
-        self.tap_count
-    }
-
-    pub fn data_type(&self) -> DataType {
-        self.data_type
     }
 
     pub fn empty_state(
@@ -203,13 +194,19 @@ impl<B: Backend> DraftModel<B> {
         })
     }
 
-    pub fn encode_packed_taps(
+    pub fn encode_accept(
         &self,
         target_features: impl ExactSizeIterator<Item = impl BufferRef<Backend = B>>,
         accepted_indices: &[u32],
-        state: &DFlashState<B>,
+        state: &mut DFlashState<B>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<B::ScratchBuffer, DFlashEncodeError<B>> {
+    ) -> Result<(), DFlashEncodeError<B>> {
+        if accepted_indices.is_empty() {
+            return Ok(());
+        }
+
+        let command_buffer = &mut *command_buffer.debug_group("draft accept");
+
         let num_tokens = accepted_indices.len() as u32;
         assert_eq!(target_features.len() as u32, self.tap_count);
         let layer_feature_bytes = size_for_shape(&[self.model_dim], self.data_type);
@@ -232,17 +229,15 @@ impl<B: Backend> DraftModel<B> {
                 );
             }
         }
-        Ok(packed_target_features)
-    }
 
-    pub fn encode_append_key_values<'a>(
-        &self,
-        layer_key_values: impl ExactSizeIterator<Item = (B::ScratchBuffer, Option<&'a B::GlobalGpuBuffer>)>,
-        num_tokens: u32,
-        state: &mut DFlashState<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<(), DFlashEncodeError<B>> {
-        assert_eq!(layer_key_values.len(), self.layers.len());
+        let layer_key_values = match &self.variant {
+            DraftVariant::DFlash(dflash) => {
+                dflash.encode_layer_key_values(packed_target_features, num_tokens, command_buffer)?
+            },
+            DraftVariant::DFlare(dflare) => {
+                dflare.encode_layer_key_values(packed_target_features, num_tokens, command_buffer)?
+            },
+        };
         for ((layer, layer_state), (key_value, key_norm_scales)) in
             self.layers.iter().zip(state.layer_states.iter_mut()).zip(layer_key_values)
         {
@@ -257,23 +252,39 @@ impl<B: Backend> DraftModel<B> {
                 .append_projected_kv(&key_value, num_tokens, key_norm_scales, attention_state, command_buffer)
                 .map_err(DFlashEncodeError::Backend)?;
         }
-        state.context_length += num_tokens;
+        state.context_length = context_length;
         Ok(())
     }
 
     pub fn encode_draft(
         &self,
-        block_embeddings: B::ScratchBuffer,
         target_embedding: &Embedding<B>,
+        target_output_token: impl BufferRef<Backend = B>,
         batch_size: u32,
         state: &mut DFlashState<B>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<DFlashOutput<B>, DFlashEncodeError<B>> {
+        let command_buffer = &mut *command_buffer.debug_group("draft");
+
         assert!(batch_size >= 2 && batch_size <= self.block_size, "batch size exceeds DFlash block size");
         assert!(
             state.context_length + batch_size <= self.max_context_length,
             "DFlash block positions exceed configured RoPE capacity"
         );
+        assert_eq!(
+            target_output_token.size(),
+            DataType::U32.size_in_bytes(),
+            "target output token must be a single u32"
+        );
+
+        let block_embeddings = match &self.variant {
+            DraftVariant::DFlash(dflash) => {
+                dflash.encode_block_embeddings(target_embedding, target_output_token, batch_size, command_buffer)?
+            },
+            DraftVariant::DFlare(dflare) => {
+                dflare.encode_block_embeddings(target_embedding, target_output_token, batch_size, command_buffer)?
+            },
+        };
 
         let batch_topology = BatchTopology::flat(batch_size);
 

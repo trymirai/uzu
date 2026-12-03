@@ -23,7 +23,7 @@ use crate::{
         batch_topology::BatchTopology,
         confidence_head::{ConfidenceHead, ConfidenceHeadError},
         draft::{
-            common::{DFlashEncodeError, DFlashNewError, DFlashOutput, DraftModel},
+            common::{DFlashEncodeError, DFlashNewError, DFlashOutput, DraftModel, DraftVariant},
             dflare::DFlare,
             dflash::DFlash,
         },
@@ -63,10 +63,14 @@ pub enum DFlashSpeculatorLoadError<B: Backend> {
     Weaver(#[from] WeaverNewError<B>),
     #[error("confidence head error: {0}")]
     ConfidenceHead(#[from] ConfidenceHeadError<B>),
-    #[error("draft vocabulary of {draft} tokens exceeds the target's {target}")]
-    VocabularyMismatch {
-        draft: u32,
-        target: u32,
+    #[error(
+        "draft model dim {draft_model_dim} and vocabulary {draft_vocab_size} don't fit the target's {target_model_dim} and {target_vocab_size}"
+    )]
+    TargetMismatch {
+        draft_model_dim: u32,
+        draft_vocab_size: u32,
+        target_model_dim: u32,
+        target_vocab_size: u32,
     },
 }
 
@@ -121,54 +125,9 @@ enum ProposalSource<B: Backend> {
     },
 }
 
-enum Draft<B: Backend> {
-    DFlash(DFlash<B>),
-    DFlare(DFlare<B>),
-}
-
-impl<B: Backend> Draft<B> {
-    fn model(&self) -> &DraftModel<B> {
-        match self {
-            Self::DFlash(dflash) => dflash.model(),
-            Self::DFlare(dflare) => dflare.model(),
-        }
-    }
-
-    fn encode_accept(
-        &self,
-        target_features: impl ExactSizeIterator<Item = impl BufferRef<Backend = B>>,
-        accepted_indices: &[u32],
-        state: &mut DFlashState<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<(), DFlashEncodeError<B>> {
-        match self {
-            Self::DFlash(dflash) => dflash.encode_accept(target_features, accepted_indices, state, command_buffer),
-            Self::DFlare(dflare) => dflare.encode_accept(target_features, accepted_indices, state, command_buffer),
-        }
-    }
-
-    fn encode_draft(
-        &self,
-        target_embedding: &Embedding<B>,
-        target_output_token: impl BufferRef<Backend = B>,
-        batch_size: u32,
-        state: &mut DFlashState<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<DFlashOutput<B>, DFlashEncodeError<B>> {
-        match self {
-            Self::DFlash(dflash) => {
-                dflash.encode_draft(target_embedding, target_output_token, batch_size, state, command_buffer)
-            },
-            Self::DFlare(dflare) => {
-                dflare.encode_draft(target_embedding, target_output_token, batch_size, state, command_buffer)
-            },
-        }
-    }
-}
-
 pub struct DFlashTfmSpeculator<B: Backend> {
     context: Arc<B::Context>,
-    draft: Draft<B>,
+    draft: DraftModel<B>,
     weaver: Option<Weaver<B>>,
     confidence_head: Option<ConfidenceHead<B>>,
     sampling: Sampling<B>,
@@ -240,44 +199,44 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         let draft_tree = speculator_tree.subtree("draft_model");
         let readout_input_hadamard_factors = target_embedding.readout_input_hadamard_factors();
 
-        let (draft, adapter_config, confidence_head_config) = match &config {
-            AnySpeculatorConfig::DFlashSpeculatorConfig(config) => (
-                Draft::DFlash(
-                    DFlash::new(
-                        data_type,
-                        &config.draft_config,
-                        readout_input_hadamard_factors,
-                        &draft_tree,
-                        &*context,
-                    )
-                    .await?,
-                ),
-                &config.adapter_config,
-                config.confidence_head_config.as_ref(),
-            ),
-            AnySpeculatorConfig::DFlareSpeculatorConfig(config) => (
-                Draft::DFlare(
-                    DFlare::new(
-                        data_type,
-                        &config.draft_config,
-                        readout_input_hadamard_factors,
-                        &draft_tree,
-                        &*context,
-                    )
-                    .await?,
-                ),
-                &config.adapter_config,
-                None,
-            ),
+        let draft = match &config {
+            AnySpeculatorConfig::DFlashSpeculatorConfig(config) => {
+                let variant =
+                    DraftVariant::DFlash(DFlash::new(data_type, &config.draft_config, &draft_tree, &*context).await?);
+                DraftModel::new(
+                    variant,
+                    &config.draft_config,
+                    data_type,
+                    readout_input_hadamard_factors,
+                    &draft_tree,
+                    &*context,
+                )
+                .await?
+            },
+            AnySpeculatorConfig::DFlareSpeculatorConfig(config) => {
+                let variant =
+                    DraftVariant::DFlare(DFlare::new(data_type, &config.draft_config, &draft_tree, &*context).await?);
+                DraftModel::new(
+                    variant,
+                    &config.draft_config,
+                    data_type,
+                    readout_input_hadamard_factors,
+                    &draft_tree,
+                    &*context,
+                )
+                .await?
+            },
         };
-        let draft_vocab_size = draft.model().vocab_size();
-        if draft_vocab_size > target_embedding.vocab_size() {
-            return Err(DFlashSpeculatorLoadError::VocabularyMismatch {
-                draft: draft_vocab_size,
-                target: target_embedding.vocab_size(),
+        let draft_vocab_size = draft.vocab_size();
+        if draft.model_dim() != target_embedding.model_dim() || draft_vocab_size > target_embedding.vocab_size() {
+            return Err(DFlashSpeculatorLoadError::TargetMismatch {
+                draft_model_dim: draft.model_dim(),
+                draft_vocab_size,
+                target_model_dim: target_embedding.model_dim(),
+                target_vocab_size: target_embedding.vocab_size(),
             });
         }
-        let weaver = match adapter_config {
+        let weaver = match config.adapter_config() {
             Some(AnyDraftAdapterConfig::WeaverConfig(weaver_config)) => Some(
                 Weaver::new(
                     draft_vocab_size,
@@ -290,6 +249,10 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             ),
             Some(AnyDraftAdapterConfig::DSparkConfig(_)) => todo!("DSpark adapter"),
             None => None,
+        };
+        let confidence_head_config = match &config {
+            AnySpeculatorConfig::DFlashSpeculatorConfig(config) => config.confidence_head_config.as_ref(),
+            AnySpeculatorConfig::DFlareSpeculatorConfig(_) => None,
         };
         let confidence_head = match confidence_head_config {
             Some(head_config) => Some(
@@ -338,7 +301,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         &self,
         context_capacity: u32,
     ) -> Result<DFlashState<B>, B::Error> {
-        self.draft.model().empty_state(context_capacity, &self.context)
+        self.draft.empty_state(context_capacity, &self.context)
     }
 
     pub fn encode_accept(
@@ -385,7 +348,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
     ) -> Result<u32, DFlashTreeError<B>> {
         assert!(shape.tree_budget >= 2, "tree budget needs at least a root and one draft token");
 
-        let block_size = self.draft.model().block_size();
+        let block_size = self.draft.block_size();
         let dflash_depth = shape.dflash_depth_override.unwrap_or(block_size);
         if !(2..=block_size).contains(&dflash_depth) {
             return Err(DFlashTreeError::InvalidTreeShape(format!(
