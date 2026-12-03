@@ -126,6 +126,7 @@ async fn run(args: Args) -> Result<i32> {
                     break;
                 }
                 match read_user_input(interactive_input).await? {
+                    Some(text) if is_exit_command(&text) => break,
                     Some(text) => unescape_if(args.escape, text),
                     None => break,
                 }
@@ -399,7 +400,22 @@ fn read_text_arg(
 }
 
 /// Reads one user turn. A trailing backslash continues the message on the next line (llama.cpp convention).
+/// Ctrl-C at the prompt ends the chat (Ctrl-D and `/exit` do too).
 async fn read_user_input(interactive: bool) -> Result<Option<String>> {
+    tokio::select! {
+        input = read_line_blocking(interactive) => input,
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!();
+            Ok(None)
+        }
+    }
+}
+
+fn is_exit_command(text: &str) -> bool {
+    matches!(text.trim(), "/exit" | "/quit" | "/bye" | "exit" | "quit")
+}
+
+async fn read_line_blocking(interactive: bool) -> Result<Option<String>> {
     tokio::task::spawn_blocking(move || {
         let stdin = io::stdin();
         let mut message = String::new();
@@ -459,6 +475,13 @@ fn unescape_if(
 #[cfg(test)]
 mod tests {
     use super::unescape_if;
+
+    #[test]
+    fn exit_commands() {
+        assert!(super::is_exit_command(" /exit\n"));
+        assert!(super::is_exit_command("quit"));
+        assert!(!super::is_exit_command("exit the building"));
+    }
 
     #[test]
     fn escapes_only_when_enabled() {
