@@ -1,12 +1,12 @@
-use half::{bf16, f16};
+use half::bf16;
 use num_traits::Float;
 use uzu_engine_macros::kernel;
 
 use crate::data_type::DataTypeRepr;
 
 #[kernel(AttnResRead)]
-#[variants(SourceT, f32, f16, bf16)]
-#[variants(OutputT, f32, f16, bf16)]
+#[variants(SourceT, bf16)]
+#[variants(OutputT, f32, bf16)]
 pub fn attn_res_read<SourceT: DataTypeRepr + Float, OutputT: DataTypeRepr + Float>(
     sources: *const SourceT,
     queries: *const f32,
@@ -66,8 +66,8 @@ pub fn attn_res_read<SourceT: DataTypeRepr + Float, OutputT: DataTypeRepr + Floa
 }
 
 #[kernel(AttnResMessageGate)]
-#[variants(ReadT, f32, f16, bf16)]
-#[variants(T, f32, f16, bf16)]
+#[variants(ReadT, f32, bf16)]
+#[variants(T, bf16)]
 pub fn attn_res_message_gate<ReadT: DataTypeRepr + Float, T: DataTypeRepr + Float>(
     input: *const ReadT,
     message: *const ReadT,
