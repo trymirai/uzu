@@ -452,6 +452,7 @@ impl<B: Backend> Attention<B> {
                     batch_dim.kind(),
                     suffix_length,
                     trie,
+                    self.qkv_norm_scales[1].as_ref(),
                     command_buffer,
                 ),
                 Projections::Stacked(projections) => {
@@ -472,6 +473,7 @@ impl<B: Backend> Attention<B> {
                             batch_dim.kind(),
                             suffix_length,
                             None,
+                            self.qkv_norm_scales[1].as_ref(),
                             command_buffer,
                         );
                     }
@@ -485,6 +487,7 @@ impl<B: Backend> Attention<B> {
                         batch_dim.kind(),
                         suffix_length,
                         None,
+                        self.qkv_norm_scales[1].as_ref(),
                         command_buffer,
                     );
                 },
@@ -553,6 +556,7 @@ impl<B: Backend> Attention<B> {
         &self,
         key_value: impl BufferRef<Backend = B>,
         batch_dim: u32,
+        key_norm_scales: Option<&B::GlobalGpuBuffer>,
         state: &mut AttentionState<B>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), B::Error> {
@@ -570,6 +574,7 @@ impl<B: Backend> Attention<B> {
             batch_dim.kind(),
             batch_dim.size(),
             None,
+            key_norm_scales.or(self.qkv_norm_scales[1].as_ref()),
             command_buffer,
         );
         state.encode_accept(&batch_dim, &(0..batch_dim.size()).collect::<Box<[u32]>>(), command_buffer)?;
@@ -587,6 +592,7 @@ impl<B: Backend> Attention<B> {
         batch_kind: &BatchKind<B>,
         suffix_length: u32,
         trie: Option<&B::GlobalGpuBuffer>,
+        key_norm_scales: Option<&B::GlobalGpuBuffer>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) {
         assert_eq!(kv.layout, self.kernel.kv_layout(), "shared KV layout mismatch");
@@ -618,7 +624,7 @@ impl<B: Backend> Attention<B> {
             v_scales,
             rope.as_ref().map(|rope| rope.inverse_frequencies),
             self.qkv_norm_scales[0].as_ref().filter(|_| has_queries),
-            self.qkv_norm_scales[1].as_ref(),
+            key_norm_scales,
             self.qkv_norm_scales[2].as_ref(),
             None::<&B::GlobalGpuBuffer>,
             None::<&mut B::GlobalGpuBuffer>,

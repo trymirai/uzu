@@ -17,10 +17,7 @@ use crate::{
         gpu_types::trie::TrieNode as GpuTrieNode,
         kernel::{LinearizeChainKernel, LinearizeTreeKernel},
     },
-    config::{
-        AnyDraftAdapterConfig,
-        speculator::{AnySpeculatorConfig, dflash::DFlashSpeculatorConfig},
-    },
+    config::{AnyDraftAdapterConfig, speculator::AnySpeculatorConfig},
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
@@ -62,6 +59,11 @@ pub enum DFlashSpeculatorLoadError<B: Backend> {
     Weaver(#[from] WeaverNewError<B>),
     #[error("confidence head error: {0}")]
     ConfidenceHead(#[from] ConfidenceHeadError<B>),
+    #[error("draft vocabulary of {draft} tokens exceeds the target's {target}")]
+    VocabularyMismatch {
+        draft: u32,
+        target: u32,
+    },
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
@@ -128,13 +130,16 @@ pub struct DFlashTfmSpeculator<B: Backend> {
 
 pub struct ResolvedDFlashTfmSpeculator {
     model_path: PathBuf,
-    config: DFlashSpeculatorConfig,
+    config: AnySpeculatorConfig,
     shape: DFlashTfmTreeShape,
 }
 
 impl ResolvedDFlashTfmSpeculator {
     pub fn hidden_feature_indices(&self) -> &[u32] {
-        &self.config.draft_config.target_layer_ids
+        match &self.config {
+            AnySpeculatorConfig::DFlashSpeculatorConfig(config) => &config.draft_config.target_layer_ids,
+            AnySpeculatorConfig::DFlareSpeculatorConfig(config) => &config.draft_config.target_layer_ids,
+        }
     }
 
     pub fn tree_budget(&self) -> u32 {
@@ -159,10 +164,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             return Ok(None);
         };
 
-        let config = match serde_json::from_slice(&file::read(model_path.join("config.json")).await?)? {
-            AnySpeculatorConfig::DFlashSpeculatorConfig(config) => config,
-            AnySpeculatorConfig::DFlareSpeculatorConfig(_) => todo!("DFlare speculator"),
-        };
+        let config = serde_json::from_slice(&file::read(model_path.join("config.json")).await?)?;
 
         Ok(Some(ResolvedDFlashTfmSpeculator {
             model_path: model_path.to_path_buf(),
@@ -184,20 +186,39 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
 
         let data_type = DataType::BF16;
 
-        let draft_vocab_size = config.draft_config.vocab_size;
-
         let weight_loader = ParameterLoader::new(model_path.join("model.safetensors"), &*context).await?;
         let speculator_tree = weight_loader.tree();
+        let draft_tree = speculator_tree.subtree("draft_model");
+        let readout_input_hadamard_factors = target_embedding.readout_input_hadamard_factors();
 
-        let dflash = DFlash::new(
-            data_type,
-            &config.draft_config,
-            target_embedding.readout_input_hadamard_factors(),
-            &speculator_tree.subtree("draft_model"),
-            &*context,
-        )
-        .await?;
-        let weaver = match &config.adapter_config {
+        let (dflash, adapter_config, confidence_head_config) = match &config {
+            AnySpeculatorConfig::DFlashSpeculatorConfig(config) => (
+                DFlash::new(data_type, &config.draft_config, readout_input_hadamard_factors, &draft_tree, &*context)
+                    .await?,
+                &config.adapter_config,
+                config.confidence_head_config.as_ref(),
+            ),
+            AnySpeculatorConfig::DFlareSpeculatorConfig(config) => (
+                DFlash::new_dflare(
+                    data_type,
+                    &config.draft_config,
+                    readout_input_hadamard_factors,
+                    &draft_tree,
+                    &*context,
+                )
+                .await?,
+                &config.adapter_config,
+                None,
+            ),
+        };
+        let draft_vocab_size = dflash.vocab_size();
+        if draft_vocab_size > target_embedding.vocab_size() {
+            return Err(DFlashSpeculatorLoadError::VocabularyMismatch {
+                draft: draft_vocab_size,
+                target: target_embedding.vocab_size(),
+            });
+        }
+        let weaver = match adapter_config {
             Some(AnyDraftAdapterConfig::WeaverConfig(weaver_config)) => Some(
                 Weaver::new(
                     draft_vocab_size,
@@ -211,7 +232,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             Some(AnyDraftAdapterConfig::DSparkConfig(_)) => todo!("DSpark adapter"),
             None => None,
         };
-        let confidence_head = match &config.confidence_head_config {
+        let confidence_head = match confidence_head_config {
             Some(head_config) => Some(
                 ConfidenceHead::new(
                     head_config,
