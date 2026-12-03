@@ -392,7 +392,6 @@ fn run_prefill_with_norm_gate_typed<B: Backend, T: DataTypeRepr>(
         DataType::F32,
         head_k_dim as u32,
         false,
-        false,
     )
     .unwrap();
     let prefill_k =
@@ -408,7 +407,6 @@ fn run_prefill_with_norm_gate_typed<B: Backend, T: DataTypeRepr>(
         &dt_bias_array,
         &mut q_norm_array,
         &mut k_norm_array,
-        None::<&mut B::GlobalGpuBuffer>,
         &mut beta_array,
         &mut decay_array,
         num_v_heads as u32,
@@ -604,7 +602,6 @@ fn test_delta_net_prefill_prep() {
     let cpu_dt_bias = create_buffer_with_data::<Cpu, f32>(&cpu_ctx, &dt_bias);
     let mut cpu_q = create_buffer::<Cpu, bf16>(&cpu_ctx, suffix_len * key_dim);
     let mut cpu_k = create_buffer::<Cpu, bf16>(&cpu_ctx, suffix_len * key_dim);
-    let mut cpu_v = create_buffer::<Cpu, bf16>(&cpu_ctx, suffix_len * value_dim);
     let mut cpu_beta = create_buffer::<Cpu, f32>(&cpu_ctx, suffix_len * num_v_heads);
     let mut cpu_decay = create_buffer::<Cpu, f32>(&cpu_ctx, suffix_len * num_v_heads);
 
@@ -614,7 +611,6 @@ fn test_delta_net_prefill_prep() {
         DataType::BF16,
         head_k_dim as u32,
         false,
-        true,
     )
     .unwrap();
     let mut cpu_enc = cpu_ctx.create_command_buffer(None, None).expect("command buffer");
@@ -624,7 +620,6 @@ fn test_delta_net_prefill_prep() {
         &cpu_dt_bias,
         &mut cpu_q,
         &mut cpu_k,
-        Some(&mut cpu_v),
         &mut cpu_beta,
         &mut cpu_decay,
         num_v_heads as u32,
@@ -638,14 +633,8 @@ fn test_delta_net_prefill_prep() {
 
     let ref_q = buffer_to_vec::<Cpu, bf16>(&cpu_ctx, &cpu_q).into_iter().map(f32::from).collect::<Vec<_>>();
     let ref_k = buffer_to_vec::<Cpu, bf16>(&cpu_ctx, &cpu_k).into_iter().map(f32::from).collect::<Vec<_>>();
-    let ref_v: Vec<bf16> = buffer_to_vec(&*cpu_ctx, &cpu_v);
     let ref_beta: Vec<f32> = buffer_to_vec(&*cpu_ctx, &cpu_beta);
     let ref_decay: Vec<f32> = buffer_to_vec(&*cpu_ctx, &cpu_decay);
-    let expected_v = in_proj
-        .chunks_exact(total_proj_dim)
-        .flat_map(|row| row[2 * key_dim..2 * key_dim + value_dim].iter().copied())
-        .collect::<Vec<_>>();
-    assert_eq!(ref_v, expected_v);
 
     for_each_non_cpu_backend!(|B| {
         let context = block_on(<B as Backend>::Context::new()).expect("context");
@@ -654,7 +643,6 @@ fn test_delta_net_prefill_prep() {
         let dt_bias_array = create_buffer_with_data::<B, f32>(&context, &dt_bias);
         let mut q_norm_array = create_buffer::<B, bf16>(&context, suffix_len * key_dim);
         let mut k_norm_array = create_buffer::<B, bf16>(&context, suffix_len * key_dim);
-        let mut compact_v_array = create_buffer::<B, bf16>(&context, suffix_len * value_dim);
 
         let mut beta_array = create_buffer::<B, f32>(&context, suffix_len * num_v_heads);
         let mut decay_array = create_buffer::<B, f32>(&context, suffix_len * num_v_heads);
@@ -665,7 +653,6 @@ fn test_delta_net_prefill_prep() {
             DataType::BF16,
             head_k_dim as u32,
             false,
-            true,
         )
         .unwrap();
 
@@ -676,7 +663,6 @@ fn test_delta_net_prefill_prep() {
             &dt_bias_array,
             &mut q_norm_array,
             &mut k_norm_array,
-            Some(&mut compact_v_array),
             &mut beta_array,
             &mut decay_array,
             num_v_heads as u32,
@@ -690,13 +676,11 @@ fn test_delta_net_prefill_prep() {
 
         let gpu_q = buffer_to_vec::<B, bf16>(&context, &q_norm_array).into_iter().map(f32::from).collect::<Vec<_>>();
         let gpu_k = buffer_to_vec::<B, bf16>(&context, &k_norm_array).into_iter().map(f32::from).collect::<Vec<_>>();
-        let gpu_v: Vec<bf16> = buffer_to_vec(&*context, &compact_v_array);
         let gpu_beta: Vec<f32> = buffer_to_vec(&*context, &beta_array);
         let gpu_decay: Vec<f32> = buffer_to_vec(&*context, &decay_array);
 
         assert_close(&gpu_q, &ref_q, 1e-4, 1e-3, "prep q_norm");
         assert_close(&gpu_k, &ref_k, 1e-4, 1e-3, "prep k_norm");
-        assert_eq!(gpu_v, ref_v);
         assert_close(&gpu_beta, &ref_beta, 1e-4, 1e-3, "prep beta");
         assert_close(&gpu_decay, &ref_decay, 1e-4, 1e-3, "prep decay");
     });
@@ -745,7 +729,6 @@ fn bench_delta_net_prefill() {
         DataType::F32,
         head_k_dim as u32,
         false,
-        false,
     )
     .unwrap();
     let prefill_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetPrefillKernel::new(
@@ -775,7 +758,6 @@ fn bench_delta_net_prefill() {
             &dt_bias_array,
             &mut q_norm_array,
             &mut k_norm_array,
-            None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
             &mut beta_array,
             &mut decay_array,
             num_v_heads as u32,
@@ -801,7 +783,6 @@ fn bench_delta_net_prefill() {
             &dt_bias_array,
             &mut q_norm_array,
             &mut k_norm_array,
-            None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
             &mut beta_array,
             &mut decay_array,
             num_v_heads as u32,

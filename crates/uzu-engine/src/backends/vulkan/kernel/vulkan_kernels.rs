@@ -5,7 +5,7 @@ use crate::backends::{
     },
     vulkan::{
         VkAttentionKernel, VkDeltaNetChunkedPrefill, VkDeltaNetUpdateKernel, VkLinearizeChain, VkLinearizeTree,
-        VkMatmulKernel, VkRadixTopKSmall, VkTreeVerify, Vulkan,
+        VkMatmulKernel, VkRadixTopKSmall, Vulkan,
     },
 };
 
@@ -26,5 +26,4 @@ impl Kernels for VulkanKernels {
     type LinearizeTreeKernel = VkLinearizeTree;
     type MatmulKernel = VkMatmulKernel;
     type RadixTopKSmall = VkRadixTopKSmall;
-    type TreeVerifyKernel = VkTreeVerify;
 }

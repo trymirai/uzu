@@ -1,6 +1,3 @@
-use super::super::{
-    DeltaNetChunkedOutputAndStateMetalKernel, DeltaNetChunkedPrecomputeMetalKernel, DeltaNetPrefillPrepMetalKernel,
-};
 use crate::{
     backends::{
         common::{
@@ -10,7 +7,15 @@ use crate::{
                 delta_net_chunked_prefill::{DeltaNetChunkedPrefill, DeltaNetChunkedPrefillArgs},
             },
         },
-        metal::{Metal, command_buffer::MetalCommandBufferEncoding, context::MetalContext},
+        metal::{
+            Metal,
+            command_buffer::MetalCommandBufferEncoding,
+            context::MetalContext,
+            kernel::{
+                DeltaNetChunkedOutputAndStateMetalKernel, DeltaNetChunkedPrecomputeMetalKernel,
+                DeltaNetPrefillPrepMetalKernel,
+            },
+        },
     },
     data_type::DataType,
 };
@@ -57,14 +62,7 @@ impl DeltaNetChunkedPrefill for MetalDeltaNetChunkedPrefill {
 
         Ok(Some(Self {
             min_t: MXU_MIN_T,
-            prep: DeltaNetPrefillPrepMetalKernel::new(
-                context,
-                outer_data_type,
-                INNER_DATA_TYPE,
-                head_dim,
-                true,
-                false,
-            )?,
+            prep: DeltaNetPrefillPrepMetalKernel::new(context, outer_data_type, INNER_DATA_TYPE, head_dim, true)?,
             precompute: DeltaNetChunkedPrecomputeMetalKernel::new(context, head_dim, CHUNK_SIZE)?,
             output_and_state: DeltaNetChunkedOutputAndStateMetalKernel::new(
                 context,
@@ -110,7 +108,6 @@ impl DeltaNetChunkedPrefill for MetalDeltaNetChunkedPrefill {
             args.dt_bias,
             &mut q_norm,
             &mut k_norm,
-            None::<&mut <Metal as Backend>::ScratchBuffer>,
             &mut beta,
             &mut log_decay,
             args.num_heads,

@@ -15,7 +15,6 @@ pub fn delta_net_prefill_prep<T: DataTypeRepr + Float, QKT: DataTypeRepr + Float
     dt_bias: *const f32,
     q_norm_out: *mut QKT,
     k_norm_out: *mut QKT,
-    #[optional(write_compact_v)] compact_v_out: Option<*mut T>,
     beta_out: *mut f32,
     decay_out: *mut f32,
     num_v_heads: u32,
@@ -24,10 +23,7 @@ pub fn delta_net_prefill_prep<T: DataTypeRepr + Float, QKT: DataTypeRepr + Float
     value_dim: u32,
     suffix_len: u32,
     #[specialize] write_log_decay: bool,
-    #[specialize] write_compact_v: bool,
 ) {
-    assert_eq!(compact_v_out.is_some(), write_compact_v, "compact V output presence mismatch");
-
     let num_v_heads = num_v_heads as usize;
     let num_k_heads = num_k_heads as usize;
     let head_k_dim = HEAD_K_DIM as usize;
@@ -40,14 +36,6 @@ pub fn delta_net_prefill_prep<T: DataTypeRepr + Float, QKT: DataTypeRepr + Float
 
     for token in 0..suffix_len {
         let tok_offset = token * total_proj_dim;
-
-        if let Some(compact_v_out) = compact_v_out {
-            unsafe {
-                in_proj
-                    .add(tok_offset + 2 * key_dim)
-                    .copy_to_nonoverlapping(compact_v_out.add(token * value_dim), value_dim)
-            };
-        }
 
         for hk in 0..num_k_heads {
             // Load and L2-normalize q

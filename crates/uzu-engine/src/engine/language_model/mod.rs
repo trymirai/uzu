@@ -82,6 +82,11 @@ impl<B: Backend> Engine<B> {
         // TODO
         let speculator_path = model_path.join("speculator");
         let speculator_path = file::exists(&speculator_path).await.then_some(speculator_path);
+        let selected_speculator = if let Some(path) = speculator_path.as_deref() {
+            DFlashTfmSpeculator::<B>::select_shape(path, &self.context).await?.map(|shape| (path, shape))
+        } else {
+            None
+        };
 
         let tokenizer = Arc::new(Tokenizer::from_bytes(file::read(model_path.join("tokenizer.json")).await?)?);
 
@@ -90,6 +95,7 @@ impl<B: Backend> Engine<B> {
         let decoder = Decoder::new(
             data_type,
             &config.decoder_config,
+            selected_speculator.as_ref().map(|(_, shape)| shape.tree_budget),
             &weight_loader.tree().subtree("decoder"),
             self.context.as_ref(),
         )
@@ -100,8 +106,8 @@ impl<B: Backend> Engine<B> {
             "attempted to load speculator for a model that doesn't support one"
         );
 
-        let speculator = if let Some(speculator_path) = speculator_path.as_deref() {
-            DFlashTfmSpeculator::new(speculator_path, decoder.embedding(), self.context.clone()).await?
+        let speculator = if let Some((path, shape)) = selected_speculator {
+            Some(DFlashTfmSpeculator::new(path, decoder.embedding(), self.context.clone(), shape).await?)
         } else {
             None
         };
