@@ -53,10 +53,20 @@ fn run_prepare<B: Backend, const DIM: usize>(
     num_q_heads: u32,
     normalization: NormCase,
     fused: bool,
-    rope: bool,
+    rope: Option<RoPEKind>,
     mode: PrepareMode,
     has_trie: bool,
 ) -> PrepareOutput {
+    let grid = (rope == Some(RoPEKind::InterleavedGrid)).then_some(RoPEGridParams {
+        first_cell: 4,
+        grid_width: 3,
+        grid_height: 2,
+        height_pairs: 2,
+        width_pairs: 2,
+        merge_size: 1,
+    });
+    let rope_kind = rope.unwrap_or(RoPEKind::None);
+    let rope = rope.is_some();
     const CACHE_TOKENS: usize = 64;
     const SUFFIX: usize = 2;
     const ROW_PADDING: usize = 5;
@@ -164,11 +174,7 @@ fn run_prepare<B: Backend, const DIM: usize>(
         &context,
         DataType::BF16,
         DIM as u32,
-        if rope {
-            RoPEKind::Sequential
-        } else {
-            RoPEKind::None
-        },
+        rope_kind,
         1,
         layout.backend_opaque_layout,
         true,
@@ -192,6 +198,8 @@ fn run_prepare<B: Backend, const DIM: usize>(
     );
     let block_token_rows = create_buffer_with_data::<B, i32>(&context, &[0, 0, 3, 3, 3, 3, 4, 4]);
     let mut raw_keys = create_buffer_with_data::<B, bf16>(&context, &[cached_key, vec![bf16::ZERO; 5 * DIM]].concat());
+    let mut rope_coordinates =
+        create_buffer_with_data::<B, u32>(&context, &[[0, 1, 1], [0; 3], [0; 3], [0; 3], [0; 3]].concat());
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     let input_offset = if keys_only {
         key_offset * DataType::BF16.size_in_bytes()
@@ -221,13 +229,14 @@ fn run_prepare<B: Backend, const DIM: usize>(
         rope.then_some(rope_dim),
         rope.then_some(1.0),
         rope.then_some(rope_offset),
-        None,
+        grid,
         33,
         (num_q_heads + 2) * DIM as u32 + ROW_PADDING as u32,
         SUFFIX as u32,
         query_heads * SUFFIX as u32,
         pool_keys.then_some(PREFIX),
         has_trie.then_some(&nodes),
+        (pool_keys && grid.is_some()).then_some(&mut rope_coordinates),
         &mut command_buffer,
     );
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
@@ -263,14 +272,19 @@ fn test_attention_prepare_fused_norm() {
                         ops,
                         affine,
                     };
-                    for (rope, has_trie) in [(false, true), (true, true), (true, false)] {
+                    for (rope, has_trie) in [
+                        (None, true),
+                        (Some(RoPEKind::Sequential), true),
+                        (Some(RoPEKind::Sequential), false),
+                        (Some(RoPEKind::InterleavedGrid), false),
+                    ] {
                         for_each_backend!(|B| {
                             let separate =
                                 run_prepare::<B, DIM>(queries, case, false, rope, PrepareMode::Normal, has_trie);
                             let fused = run_prepare::<B, DIM>(queries, case, true, rope, PrepareMode::Normal, has_trie);
                             assert_eq!(
                                 separate, fused,
-                                "fused norm mismatch D{DIM} queries={queries} full_layer={full_layer} rope={rope}"
+                                "fused norm mismatch D{DIM} queries={queries} full_layer={full_layer} rope={rope:?}"
                             );
                             if ops.contains(&Clip) {
                                 return;
@@ -360,6 +374,7 @@ fn run_rope_queries<B: Backend>(
         suffix as u32,
         None,
         None::<&B::GlobalGpuBuffer>,
+        None::<&mut B::GlobalGpuBuffer>,
         &mut command_buffer,
     );
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();

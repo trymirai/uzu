@@ -32,6 +32,7 @@ import generated.trie;
   uint32_t query_rows,
   [[Optional("pool_keys")]] uint32_t prefix_tokens,
   [[Optional("has_trie")]] StructuredBuffer<TrieNode> trie,
+  [[Optional("pool_keys && (rope_kind == RoPEKind::ContiguousGrid || rope_kind == RoPEKind::InterleavedGrid)")]] RWStructuredBuffer<uint32_t> raw_rope_coordinates,
   [[Specialize]] RoPEKind rope_kind,
   [[Specialize]] uint32_t num_kv_heads,
   [[Specialize]] uint32_t backend_opaque_layout,

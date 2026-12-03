@@ -148,6 +148,7 @@ impl<B: Backend> Runner<B> {
                 0,
                 None,
                 None::<&B::GlobalGpuBuffer>,
+                None::<&mut B::GlobalGpuBuffer>,
                 &mut command,
             );
             block_on(command.end_encoding().submit().wait_until_completed()).unwrap();

@@ -125,6 +125,7 @@ fn bench_attention_prepare(c: &mut Criterion) {
                         NUM_Q_HEADS / NUM_KV_HEADS * suffix_length,
                         None,
                         None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                        None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
                         command_buffer,
                     );
                 },

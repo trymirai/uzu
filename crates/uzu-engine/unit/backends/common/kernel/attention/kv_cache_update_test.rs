@@ -74,6 +74,7 @@ fn prepare_cache<B: Backend>(
         0,
         None,
         None::<&B::GlobalGpuBuffer>,
+        None::<&mut B::GlobalGpuBuffer>,
         &mut command,
     );
     submit_command_buffer(command);
@@ -155,8 +156,11 @@ fn test_indexer_cache_update() {
         let mut block_codes = create_buffer_with_data::<B, i8>(&context, &codes);
         let mut block_scales = create_buffer_with_data::<B, bf16>(&context, &scales);
         let mut unpooled_keys = create_buffer_with_data::<B, bf16>(&context, &unpooled);
+        let mut rope: Vec<u32> = (0..(DRAFT_ROWS as u32 + RATIO - 1) * 3).collect();
+        let mut rope_coordinates = create_buffer_with_data::<B, u32>(&context, &rope);
         let kernel =
-            <<B as Backend>::Kernels as Kernels>::IndexerCacheUpdateKernel::new(&context, DIM as u32, RATIO).unwrap();
+            <<B as Backend>::Kernels as Kernels>::IndexerCacheUpdateKernel::new(&context, DIM as u32, RATIO, true)
+                .unwrap();
         let accepted = [0, 2, 3, 5, 7, 8, 10];
         let mut command = context.create_command_buffer(None, None).unwrap();
         kernel.encode(
@@ -167,6 +171,7 @@ fn test_indexer_cache_update() {
             accepted.len() as u32,
             2,
             DRAFT_ROWS as u32,
+            Some(&mut rope_coordinates),
             &mut command,
         );
         submit_command_buffer(command);
@@ -175,8 +180,10 @@ fn test_indexer_cache_update() {
         scales[DRAFT_ROWS] = scales[2];
         scales[DRAFT_ROWS + 1] = scales[8];
         unpooled.copy_within(13 * DIM..14 * DIM, 0);
+        rope.copy_within(13 * 3..14 * 3, 0);
         assert_eq!(buffer_to_vec::<B, i8>(&context, &block_codes), codes);
         assert_eq!(buffer_to_vec::<B, bf16>(&context, &block_scales), scales);
         assert_eq!(buffer_to_vec::<B, bf16>(&context, &unpooled_keys), unpooled);
+        assert_eq!(buffer_to_vec::<B, u32>(&context, &rope_coordinates), rope);
     });
 }

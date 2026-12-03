@@ -113,6 +113,7 @@ fn run<B: Backend, T: DataTypeRepr>(
             heads / config.num_groups * length,
             None,
             trie,
+            None::<&mut B::GlobalGpuBuffer>,
             &mut command,
         );
     }

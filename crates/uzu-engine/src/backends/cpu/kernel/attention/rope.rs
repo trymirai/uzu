@@ -1,6 +1,20 @@
 use num_traits::Float;
 
-use crate::data_type::DataTypeRepr;
+use crate::{
+    backends::{common::gpu_types::rope::RoPEGridParams, cpu::kernel::vision::patch_grid::vision_patch_coordinates},
+    data_type::DataTypeRepr,
+};
+
+pub(super) fn mrope_coordinates(
+    grid: RoPEGridParams,
+    position_offset: u32,
+    row: u32,
+) -> [u32; 3] {
+    let cell = grid.first_cell + row;
+    let grid_size = grid.grid_width * grid.grid_height;
+    let (column, row) = vision_patch_coordinates(cell % grid_size, grid.grid_width, grid.merge_size);
+    [position_offset + cell / grid_size * grid.grid_width.max(grid.grid_height), column, row]
+}
 
 pub(super) fn mrope_axis_offset(
     pair: u32,

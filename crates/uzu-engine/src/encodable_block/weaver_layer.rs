@@ -10,8 +10,9 @@ use crate::{
         weaver::WeaverConfig,
     },
     encodable_block::{
+        batch_topology::BatchKind,
         linear::Linear,
-        mixer::attention::{KVCache, rope::RoPE},
+        mixer::attention::{KVCache, KVCacheState, rope::RoPE},
         mlp::Mlp,
         normalization::{Normalization, ShortcutMode},
         weaver::{DATA_TYPE, WeaverEncodeError, WeaverNewError},
@@ -190,6 +191,7 @@ impl<B: Backend> WeaverLayer<B> {
             .map_err(WeaverEncodeError::Backend)?;
         let mut kv_cache = KVCache::allocate_scratch(self.prefix_attention.kv_layout(), token_count, command_buffer)
             .map_err(WeaverEncodeError::Backend)?;
+        let rope = rope.arguments(&BatchKind::Flat, KVCacheState::new(0, None));
         self.attention_prepare.encode(
             &qkv,
             Some(&mut query_codes),
@@ -198,7 +200,7 @@ impl<B: Backend> WeaverLayer<B> {
             Some(kv_cache.k_scales.as_mut()),
             Some(kv_cache.v_codes.as_mut()),
             Some(kv_cache.v_scales.as_mut()),
-            Some(&rope.inverse_frequencies),
+            Some(rope.inverse_frequencies),
             None::<&B::GlobalGpuBuffer>,
             None::<&B::GlobalGpuBuffer>,
             None::<&B::GlobalGpuBuffer>,
@@ -208,14 +210,15 @@ impl<B: Backend> WeaverLayer<B> {
             self.num_heads,
             Some(rope.dim),
             Some(rope.scale),
-            Some(0),
-            None,
+            Some(rope.position_offset),
+            rope.grid,
             0,
             3 * self.model_dim,
             token_count,
             token_count,
             None,
             None::<&B::GlobalGpuBuffer>,
+            None::<&mut B::GlobalGpuBuffer>,
             command_buffer,
         );
         Ok(PreparedPrefixAttention {

@@ -4,7 +4,7 @@ use crate::{
         gpu_types::rope::{RoPEGridParams, RoPEKind},
     },
     config::rope::AnyRoPEConfig,
-    encodable_block::{batch_topology::BatchKind, cell_grid::CellGrid},
+    encodable_block::{batch_topology::BatchKind, cell_grid::CellGrid, mixer::attention::KVCacheState},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +18,14 @@ pub enum RoPEAxes {
         height_pairs: u32,
         width_pairs: u32,
     },
+}
+
+pub struct RoPEArguments<'a, B: Backend> {
+    pub inverse_frequencies: &'a B::GlobalGpuBuffer,
+    pub dim: u32,
+    pub scale: f32,
+    pub position_offset: u32,
+    pub grid: Option<RoPEGridParams>,
 }
 
 pub struct RoPE<B: Backend> {
@@ -157,6 +165,23 @@ impl<B: Backend> RoPE<B> {
             RoPEAxes::InterleavedGrid {
                 ..
             } => RoPEKind::InterleavedGrid,
+        }
+    }
+
+    pub fn arguments(
+        &self,
+        batch_kind: &BatchKind<B>,
+        cache: KVCacheState,
+    ) -> RoPEArguments<'_, B> {
+        RoPEArguments {
+            inverse_frequencies: &self.inverse_frequencies,
+            dim: self.dim,
+            scale: self.scale,
+            position_offset: match self.axes {
+                RoPEAxes::Sequential => cache.context_length(),
+                _ => cache.rope_position(),
+            },
+            grid: self.grid_params(batch_kind),
         }
     }
 

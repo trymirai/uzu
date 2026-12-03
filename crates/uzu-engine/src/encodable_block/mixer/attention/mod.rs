@@ -22,10 +22,7 @@ use crate::{
     encodable_block::{
         batch_topology::{BatchKind, BatchTopology},
         linear::{InputRhtParameters, Linear, LinearBlockError, LinearEncodeError},
-        mixer::{
-            Mixer, MixerEncodeError, MixerState,
-            attention::rope::{RoPE, RoPEAxes},
-        },
+        mixer::{Mixer, MixerEncodeError, MixerState, attention::rope::RoPE},
     },
     safetensors::{ParameterLoaderError, ParameterTree},
     utils::maybe_mut::MaybeMut,
@@ -308,7 +305,7 @@ impl<B: Backend> Attention<B> {
                         self.projection_dim,
                         self.rope.as_ref().unwrap(),
                         batch_dim,
-                        cache.prefix_len(),
+                        cache,
                         command_buffer,
                     )
                     .map_err(AttentionEncodeError::Backend)?
@@ -406,7 +403,7 @@ impl<B: Backend> Attention<B> {
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) {
         assert_eq!(kv.layout, self.kernel.kv_layout(), "shared KV layout mismatch");
-        let rope = self.rope.as_ref();
+        let rope = self.rope.as_ref().map(|rope| rope.arguments(batch_kind, cache));
         let (k_codes, k_scales, v_codes, v_scales) = match kv {
             MaybeMut::Mut(kv) => (
                 Some(kv.k_codes.as_mut()),
@@ -429,11 +426,6 @@ impl<B: Backend> Attention<B> {
             (&self.prepare_kv_only, 0, 2 * self.num_groups * self.head_dim)
         };
 
-        let rope_grid_params = rope.and_then(|rope| rope.grid_params(batch_kind));
-        let rope_position_offset = rope.map(|rope| match rope.axes {
-            RoPEAxes::Sequential => cache.context_length(),
-            _ => cache.rope_position(),
-        });
         prepare.encode(
             qkvg,
             query_codes,
@@ -442,7 +434,7 @@ impl<B: Backend> Attention<B> {
             k_scales,
             v_codes,
             v_scales,
-            rope.map(|rope| &rope.inverse_frequencies),
+            rope.as_ref().map(|rope| rope.inverse_frequencies),
             self.qkv_norm_scales[0].as_ref().filter(|_| has_queries),
             self.qkv_norm_scales[1].as_ref(),
             self.qkv_norm_scales[2].as_ref(),
@@ -450,16 +442,17 @@ impl<B: Backend> Attention<B> {
             None::<&mut B::GlobalGpuBuffer>,
             self.qkv_norm_params,
             num_q_heads,
-            rope.map(|rope| rope.dim),
-            rope.map(|rope| rope.scale),
-            rope_position_offset,
-            rope_grid_params,
+            rope.as_ref().map(|rope| rope.dim),
+            rope.as_ref().map(|rope| rope.scale),
+            rope.as_ref().map(|rope| rope.position_offset),
+            rope.and_then(|rope| rope.grid),
             cache.prefix_len(),
             input_row_stride,
             suffix_length,
             num_q_heads / self.num_groups * suffix_length,
             None,
             trie,
+            None::<&mut B::GlobalGpuBuffer>,
             command_buffer,
         );
     }
