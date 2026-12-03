@@ -23,10 +23,6 @@ groupshared uint tree_verify_start[TREE_VERIFY_MAX_TOKENS];
 groupshared uint tree_verify_end[TREE_VERIFY_MAX_TOKENS];
 groupshared int tree_verify_parent[TREE_VERIFY_MAX_TOKENS];
 
-float tree_verify_round<T: IStorageFloat>(float value) {
-  return T.fromFloat(value).toFloat();
-}
-
 struct TreeVerifyConv<T: IStorageFloat> {
   Ptr<T, Access.Read> in_proj;
   Ptr<float, Access.Read> weight;
@@ -41,17 +37,28 @@ struct TreeVerifyConv<T: IStorageFloat> {
     [unroll]
     for (uint tap = CONV_STATE_TAPS; tap > 0; tap--) {
       let row = rows[tap];
-      rows[tap - 1] = row >= 0 ? tree_verify_parent[row] : row - 1;
+      if (row >= 0) {
+        rows[tap - 1] = tree_verify_parent[row];
+      } else {
+        rows[tap - 1] = row - 1;
+      }
     }
-    var sum = has_bias ? bias[channel] : 0.0;
+    var sum = 0.0;
+    if (has_bias) {
+      sum = bias[channel];
+    }
     [unroll]
     for (uint tap = 0; tap < CONV_KERNEL_SIZE; tap++) {
       let row = rows[tap];
-      let input = row >= 0 ? in_proj[uint(row) * total_proj_dim + channel].toFloat()
-                           : state[channel * CONV_STATE_TAPS + uint(int(CONV_STATE_TAPS) + row)];
+      var input = 0.0;
+      if (row >= 0) {
+        input = in_proj[uint(row) * total_proj_dim + channel].toFloat();
+      } else {
+        input = state[channel * CONV_STATE_TAPS + uint(int(CONV_STATE_TAPS) + row)];
+      }
       sum = fma(weight[channel * CONV_KERNEL_SIZE + tap], input, sum);
     }
-    return tree_verify_round<T>(activate(sum, ActivationType.SILU));
+    return round_to<T>(activate(sum, ActivationType.SILU));
   }
 }
 
@@ -97,7 +104,7 @@ func TreeVerify<T: IStorageFloat, let TOKENS: uint>(
 ) {
   static_assert(TREE_VERIFY_THREADS == 256, "Threads(256)");
   static_assert(TOKENS <= TREE_VERIFY_MAX_TOKENS && TREE_VERIFY_THREADS == 2 * TREE_VERIFY_HEAD_DIM, "tile shape");
-  let i = subgroup_invocation();
+  let i = thread_idx;
   let hk = hv / (num_v_heads / num_k_heads);
   let key_dim = num_k_heads * TREE_VERIFY_HEAD_DIM;
   let value_dim = num_v_heads * TREE_VERIFY_HEAD_DIM;
@@ -163,8 +170,8 @@ func TreeVerify<T: IStorageFloat, let TOKENS: uint>(
   for (uint e = i; e < TOKENS * TREE_VERIFY_HEAD_DIM; e += TREE_VERIFY_THREADS) {
     let token = e / TREE_VERIFY_HEAD_DIM;
     let channel = e % TREE_VERIFY_HEAD_DIM;
-    let k = tree_verify_round<T>(tree_verify_k[e] * tree_verify_k_scale[token]);
-    tree_verify_q[e] = tree_verify_round<T>(tree_verify_q[e] * tree_verify_q_scale[token]);
+    let k = round_to<T>(tree_verify_k[e] * tree_verify_k_scale[token]);
+    tree_verify_q[e] = round_to<T>(tree_verify_q[e] * tree_verify_q_scale[token]);
     tree_verify_k[e] = k;
     if (writes_key && token < tree_size) {
       k_out[token * key_dim + key_base + channel] = T.fromFloat(k);
@@ -248,7 +255,7 @@ func TreeVerify<T: IStorageFloat, let TOKENS: uint>(
     for (uint col = 0; col < TOKENS; col++) {
       value = fma(tree_verify_qkd[qkd_row + col], tree_verify_v[col * TREE_VERIFY_HEAD_DIM + dv], value);
     }
-    tree_verify_q[token * TREE_VERIFY_HEAD_DIM + dv] = tree_verify_round<T>(value);
+    tree_verify_q[token * TREE_VERIFY_HEAD_DIM + dv] = round_to<T>(value);
   }
   GroupMemoryBarrierWithGroupSync();
 
