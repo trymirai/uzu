@@ -15,32 +15,50 @@ impl EnergyRecorder {
         }
     }
 
-    pub fn begin(&mut self) -> Result<(), Error> {
-        if let Some(meter) = &mut self.meter {
+    pub fn begin(&mut self) -> Result<EnergyMeasurement<'_>, Error> {
+        let mut meter = self.meter.as_mut();
+        if let Some(meter) = meter.as_deref_mut() {
             meter.start()?;
         }
-        Ok(())
+        Ok(EnergyMeasurement {
+            meter,
+        })
     }
+}
 
+pub struct EnergyMeasurement<'a> {
+    meter: Option<&'a mut PowerMeter>,
+}
+
+impl EnergyMeasurement<'_> {
     pub fn split(&mut self) -> Result<Option<ReplyEnergy>, Error> {
-        self.read(PowerMeter::split)
+        read(self.meter.as_deref_mut(), PowerMeter::split)
     }
 
     pub fn finish(&mut self) -> Result<Option<ReplyEnergy>, Error> {
-        self.read(PowerMeter::stop)
+        read(self.meter.take(), PowerMeter::stop)
     }
-    fn read(
-        &mut self,
-        sample: impl FnOnce(&mut PowerMeter) -> Result<PowerReading, KeisokuError>,
-    ) -> Result<Option<ReplyEnergy>, Error> {
-        let Some(meter) = &mut self.meter else {
-            return Ok(None);
-        };
-        match sample(meter) {
-            Ok(reading) => Ok(Some(energy(reading))),
-            Err(KeisokuError::PowerReadingUnavailable) => Ok(None),
-            Err(error) => Err(error.into()),
+}
+
+impl Drop for EnergyMeasurement<'_> {
+    fn drop(&mut self) {
+        if let Some(meter) = self.meter.take() {
+            meter.cancel();
         }
+    }
+}
+
+fn read(
+    meter: Option<&mut PowerMeter>,
+    sample: impl FnOnce(&mut PowerMeter) -> Result<PowerReading, KeisokuError>,
+) -> Result<Option<ReplyEnergy>, Error> {
+    let Some(meter) = meter else {
+        return Ok(None);
+    };
+    match sample(meter) {
+        Ok(reading) => Ok(Some(energy(reading))),
+        Err(KeisokuError::PowerReadingUnavailable) => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -72,8 +90,8 @@ mod tests {
     #[test]
     fn disabled_meter_returns_no_energy() {
         let mut recorder = EnergyRecorder::new(false);
-        recorder.begin().unwrap();
-        assert!(recorder.split().unwrap().is_none());
-        assert!(recorder.finish().unwrap().is_none());
+        let mut measurement = recorder.begin().unwrap();
+        assert!(measurement.split().unwrap().is_none());
+        assert!(measurement.finish().unwrap().is_none());
     }
 }
