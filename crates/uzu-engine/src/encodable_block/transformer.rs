@@ -625,38 +625,11 @@ impl<B: Backend> Transformer<B> {
 
             match step.loop_action {
                 None => (),
-                Some(LoopAction::Start) => match &mut stream {
-                    ResidualStream::Single(_) => unreachable!(),
-                    ResidualStream::AttentionBlocks {
-                        blocks: _,
-                        blocks_len,
-                        previous_pass: _,
-                        start_index,
-                    } => {
-                        assert!(start_index.is_none());
-                        *start_index = Some(*blocks_len + 1)
-                    },
-                },
-                Some(LoopAction::Restart) => match &mut stream {
-                    ResidualStream::Single(_) => unreachable!(),
-                    ResidualStream::AttentionBlocks {
-                        blocks,
-                        blocks_len,
-                        previous_pass,
-                        start_index,
-                    } => {
-                        let start_index = start_index.unwrap();
-                        let slot_size = blocks.size() / self.schedule.block_source_capacity as usize;
-                        let pass_range = start_index * slot_size..(*blocks_len + 1) * slot_size;
-
-                        let mut pass = command_buffer
-                            .allocate_scratch(pass_range.end - pass_range.start)
-                            .map_err(TransformerEncodeError::Backend)?;
-                        command_buffer.encode_copy((&*blocks).subrange(pass_range), &mut pass);
-                        *previous_pass = Some(pass);
-                        *blocks_len = start_index - 1;
-                    },
-                },
+                Some(LoopAction::Start) => self.residual_head.start_loop(&mut stream),
+                Some(LoopAction::Restart) => self
+                    .residual_head
+                    .restart_loop(&mut stream, command_buffer)
+                    .map_err(TransformerEncodeError::Backend)?,
             }
 
             let layer_state = state.as_deref_mut().map(|state| {

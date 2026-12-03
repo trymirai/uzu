@@ -63,10 +63,7 @@ pub enum ResidualNewError<B: Backend> {
     MismatchedConnectionConfig,
     #[error("Parameter loading error: {0}")]
     ParameterLoader(#[from] ParameterLoaderError<B>),
-    #[error(
-        "Block attention holds up to {capacity} sources, but at most {} are supported",
-        ATTN_RES_MAX_SOURCES
-    )]
+    #[error("Block attention holds up to {capacity} sources, but at most {} are supported", ATTN_RES_MAX_SOURCES)]
     TooManyBlockAttentionSources {
         capacity: u32,
     },
@@ -211,6 +208,29 @@ impl<B: Backend> ResidualHead<B> {
             Self::Additive => Ok(ResidualStream::Single(embeddings)),
             Self::Gated(head) => head.expand(embeddings, row_count, command_buffer),
             Self::BlockAttention(head) => head.expand(embeddings, row_count, command_buffer),
+        }
+    }
+
+    pub fn start_loop(
+        &self,
+        stream: &mut ResidualStream<B>,
+    ) {
+        match self {
+            Self::BlockAttention(head) => head.start_loop(stream),
+            // Rejected in `LayerSchedule::new`
+            Self::Additive | Self::Gated(_) => unreachable!(),
+        }
+    }
+
+    pub fn restart_loop(
+        &self,
+        stream: &mut ResidualStream<B>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), B::Error> {
+        match self {
+            Self::BlockAttention(head) => head.restart_loop(stream, command_buffer),
+            // Rejected in `LayerSchedule::new`
+            Self::Additive | Self::Gated(_) => unreachable!(),
         }
     }
 

@@ -486,6 +486,47 @@ impl<B: Backend> BlockAttnResHead<B> {
         })
     }
 
+    pub(super) fn start_loop(
+        &self,
+        stream: &mut ResidualStream<B>,
+    ) {
+        let ResidualStream::AttentionBlocks {
+            blocks_len,
+            start_index,
+            ..
+        } = stream
+        else {
+            unreachable!();
+        };
+        assert!(start_index.is_none());
+        *start_index = Some(*blocks_len + 1);
+    }
+
+    pub(super) fn restart_loop(
+        &self,
+        stream: &mut ResidualStream<B>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), B::Error> {
+        let ResidualStream::AttentionBlocks {
+            blocks,
+            blocks_len,
+            previous_pass,
+            start_index,
+        } = stream
+        else {
+            unreachable!();
+        };
+        let start_index = start_index.unwrap();
+        let slot_size = blocks.size() / self.source_capacity as usize;
+        let pass_range = start_index * slot_size..(*blocks_len + 1) * slot_size;
+
+        let mut pass = command_buffer.allocate_scratch(pass_range.len())?;
+        command_buffer.encode_copy((&*blocks).subrange(pass_range), &mut pass);
+        *previous_pass = Some(pass);
+        *blocks_len = start_index - 1;
+        Ok(())
+    }
+
     pub(super) fn readout(
         &self,
         stream: &ResidualStream<B>,
@@ -499,7 +540,7 @@ impl<B: Backend> BlockAttnResHead<B> {
             ..
         } = stream
         else {
-            unreachable!("block attention heads only read block attention streams");
+            unreachable!();
         };
         let row_size = self.model_dim as usize * self.data_type.size_in_bytes();
         // Scratch buffers are exactly the size requested, so this recovers the row count `expand` sized for.
