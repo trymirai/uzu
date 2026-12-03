@@ -22,7 +22,8 @@ use crate::{
     encodable_block::{
         batch_topology::BatchTopology,
         confidence_head::{ConfidenceHead, ConfidenceHeadError},
-        dflash::{DFlash, DFlashEncodeError, DFlashNewError, DFlashOutput},
+        dflare::DFlare,
+        dflash::{DFlash, DFlashEncodeError, DFlashNewError, DFlashOutput, DraftModel},
         embedding::Embedding,
         sampling::{PRng, Sampling, SamplingMethod},
         weaver::{EncodedWeaverTree, Weaver, WeaverEncodeError, WeaverNewError, WeaverTreeShape},
@@ -117,9 +118,54 @@ enum ProposalSource<B: Backend> {
     },
 }
 
+enum Draft<B: Backend> {
+    DFlash(DFlash<B>),
+    DFlare(DFlare<B>),
+}
+
+impl<B: Backend> Draft<B> {
+    fn model(&self) -> &DraftModel<B> {
+        match self {
+            Self::DFlash(dflash) => dflash.model(),
+            Self::DFlare(dflare) => dflare.model(),
+        }
+    }
+
+    fn encode_accept(
+        &self,
+        target_features: impl ExactSizeIterator<Item = impl BufferRef<Backend = B>>,
+        accepted_indices: &[u32],
+        state: &mut DFlashState<B>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), DFlashEncodeError<B>> {
+        match self {
+            Self::DFlash(dflash) => dflash.encode_accept(target_features, accepted_indices, state, command_buffer),
+            Self::DFlare(dflare) => dflare.encode_accept(target_features, accepted_indices, state, command_buffer),
+        }
+    }
+
+    fn encode_draft(
+        &self,
+        target_embedding: &Embedding<B>,
+        target_output_token: impl BufferRef<Backend = B>,
+        batch_size: u32,
+        state: &mut DFlashState<B>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<DFlashOutput<B>, DFlashEncodeError<B>> {
+        match self {
+            Self::DFlash(dflash) => {
+                dflash.encode_draft(target_embedding, target_output_token, batch_size, state, command_buffer)
+            },
+            Self::DFlare(dflare) => {
+                dflare.encode_draft(target_embedding, target_output_token, batch_size, state, command_buffer)
+            },
+        }
+    }
+}
+
 pub struct DFlashTfmSpeculator<B: Backend> {
     context: Arc<B::Context>,
-    dflash: DFlash<B>,
+    draft: Draft<B>,
     weaver: Option<Weaver<B>>,
     confidence_head: Option<ConfidenceHead<B>>,
     sampling: Sampling<B>,
@@ -191,27 +237,37 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         let draft_tree = speculator_tree.subtree("draft_model");
         let readout_input_hadamard_factors = target_embedding.readout_input_hadamard_factors();
 
-        let (dflash, adapter_config, confidence_head_config) = match &config {
+        let (draft, adapter_config, confidence_head_config) = match &config {
             AnySpeculatorConfig::DFlashSpeculatorConfig(config) => (
-                DFlash::new(data_type, &config.draft_config, readout_input_hadamard_factors, &draft_tree, &*context)
+                Draft::DFlash(
+                    DFlash::new(
+                        data_type,
+                        &config.draft_config,
+                        readout_input_hadamard_factors,
+                        &draft_tree,
+                        &*context,
+                    )
                     .await?,
+                ),
                 &config.adapter_config,
                 config.confidence_head_config.as_ref(),
             ),
             AnySpeculatorConfig::DFlareSpeculatorConfig(config) => (
-                DFlash::new_dflare(
-                    data_type,
-                    &config.draft_config,
-                    readout_input_hadamard_factors,
-                    &draft_tree,
-                    &*context,
-                )
-                .await?,
+                Draft::DFlare(
+                    DFlare::new(
+                        data_type,
+                        &config.draft_config,
+                        readout_input_hadamard_factors,
+                        &draft_tree,
+                        &*context,
+                    )
+                    .await?,
+                ),
                 &config.adapter_config,
                 None,
             ),
         };
-        let draft_vocab_size = dflash.vocab_size();
+        let draft_vocab_size = draft.model().vocab_size();
         if draft_vocab_size > target_embedding.vocab_size() {
             return Err(DFlashSpeculatorLoadError::VocabularyMismatch {
                 draft: draft_vocab_size,
@@ -265,7 +321,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
 
         Ok(Self {
             context,
-            dflash,
+            draft,
             weaver,
             confidence_head,
             sampling,
@@ -279,7 +335,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         &self,
         context_capacity: u32,
     ) -> Result<DFlashState<B>, B::Error> {
-        self.dflash.empty_state(context_capacity, &self.context)
+        self.draft.model().empty_state(context_capacity, &self.context)
     }
 
     pub fn encode_accept(
@@ -289,7 +345,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         accepted_indices: &[u32],
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), DFlashTreeError<B>> {
-        self.dflash
+        self.draft
             .encode_accept(target_features, accepted_indices, state, command_buffer)
             .map_err(DFlashTreeError::DFlash)
     }
@@ -326,7 +382,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
     ) -> Result<u32, DFlashTreeError<B>> {
         assert!(shape.tree_budget >= 2, "tree budget needs at least a root and one draft token");
 
-        let block_size = self.dflash.block_size();
+        let block_size = self.draft.model().block_size();
         let dflash_depth = shape.dflash_depth_override.unwrap_or(block_size);
         if !(2..=block_size).contains(&dflash_depth) {
             return Err(DFlashTreeError::InvalidTreeShape(format!(
@@ -384,7 +440,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         let dflash_depth = self.dflash_depth(shape)?;
         let root_position = state.context_length();
         let dflash_output =
-            self.dflash.encode_draft(target_embedding, target_output_token, dflash_depth, state, command_buffer)?;
+            self.draft.encode_draft(target_embedding, target_output_token, dflash_depth, state, command_buffer)?;
 
         Ok(TreeDraft {
             dflash_output,

@@ -5,6 +5,7 @@ pub mod confidence_head;
 pub mod convolution;
 pub mod decision;
 pub mod decoder;
+pub mod dflare;
 pub mod dflash;
 pub mod embedding;
 pub mod embedding_table;
