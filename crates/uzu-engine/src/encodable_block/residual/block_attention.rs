@@ -37,6 +37,7 @@ struct MessageGates<B: Backend> {
     hidden_projections: Box<[Box<dyn Linear<B>>]>,
     gates: Box<[MessageGate<B>]>,
     read: <B::Kernels as Kernels>::AttnResReadKernel,
+    message_read: <B::Kernels as Kernels>::AttnResReadKernel,
     gate: <B::Kernels as Kernels>::AttnResMessageGateKernel,
 }
 
@@ -49,6 +50,7 @@ impl<B: Backend> MessageGates<B> {
         config: &MessageGateConfig,
         gate_count: u32,
         shares_hidden_projection: bool,
+        query_count: u32,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, ResidualNewError<B>> {
@@ -113,30 +115,32 @@ impl<B: Backend> MessageGates<B> {
             rms_norm,
             hidden_projections: hidden_projections.into_boxed_slice(),
             gates: gates.into_boxed_slice(),
-            read: <B::Kernels as Kernels>::AttnResReadKernel::new(context, data_type, read_data_type, 1)
+            read: <B::Kernels as Kernels>::AttnResReadKernel::new(context, data_type, read_data_type, query_count)
+                .map_err(ResidualNewError::Backend)?,
+            message_read: <B::Kernels as Kernels>::AttnResReadKernel::new(context, data_type, read_data_type, 1)
                 .map_err(ResidualNewError::Backend)?,
             gate: <B::Kernels as Kernels>::AttnResMessageGateKernel::new(context, read_data_type, data_type)
                 .map_err(ResidualNewError::Backend)?,
         })
     }
 
-    /// `inputs` holds either one read per gate or a single read that every gate takes.
     fn encode(
         &self,
-        inputs: &[B::ScratchBuffer],
+        inputs: &B::ScratchBuffer,
+        input_count: u32,
         previous_pass: &B::ScratchBuffer,
         row_count: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<Vec<B::ScratchBuffer>, ResidualEncodeError<B>> {
+    ) -> Result<B::ScratchBuffer, ResidualEncodeError<B>> {
         let read_size = row_count as usize * self.model_dim as usize * self.read_data_type.size_in_bytes();
         let slot_size = row_count as usize * self.model_dim as usize * self.data_type.size_in_bytes();
         let previous_source_count = (previous_pass.size() / slot_size) as u32;
 
         let mut hidden_low_ranks = Vec::with_capacity(self.hidden_projections.len());
-        for (projection, input) in self.hidden_projections.iter().zip(inputs) {
+        for (index, projection) in self.hidden_projections.iter().enumerate() {
             let normalized = self
                 .rms_norm
-                .encode(input, 0, row_count, None::<&mut B::ScratchBuffer>, command_buffer)
+                .encode(inputs, index as u32 * row_count, row_count, None::<&mut B::ScratchBuffer>, command_buffer)
                 .map_err(ResidualEncodeError::Backend)?;
             hidden_low_ranks.push(projection.encode(normalized, row_count, command_buffer)?);
         }
@@ -146,13 +150,15 @@ impl<B: Backend> MessageGates<B> {
             self.rank
         };
 
-        let mut outputs = Vec::with_capacity(self.gates.len());
+        let mut outputs =
+            command_buffer.allocate_scratch(self.gates.len() * slot_size).map_err(ResidualEncodeError::Backend)?;
         for (index, gate) in self.gates.iter().enumerate() {
-            let input = &inputs[if inputs.len() == self.gates.len() {
+            let input_index = if input_count as usize == self.gates.len() {
                 index
             } else {
                 0
-            }];
+            };
+            let input = inputs.subrange(input_index * read_size..(input_index + 1) * read_size);
             let (hidden_low_rank, first_column) = if self.hidden_projections.len() == 1 {
                 (&hidden_low_ranks[0], index as u32 * self.rank)
             } else {
@@ -160,7 +166,7 @@ impl<B: Backend> MessageGates<B> {
             };
 
             let mut message = command_buffer.allocate_scratch(read_size).map_err(ResidualEncodeError::Backend)?;
-            self.read.encode(
+            self.message_read.encode(
                 previous_pass,
                 &gate.scaled_query,
                 &mut message,
@@ -178,21 +184,19 @@ impl<B: Backend> MessageGates<B> {
                 .map_err(ResidualEncodeError::Backend)?;
             let message_low_rank = gate.message_projection.encode(normalized_message, row_count, command_buffer)?;
 
-            let mut output = command_buffer.allocate_scratch(slot_size).map_err(ResidualEncodeError::Backend)?;
             self.gate.encode(
                 input,
                 &message,
                 hidden_low_rank.subrange(first_column as usize * self.data_type.size_in_bytes()..),
                 &message_low_rank,
                 &gate.forget_gain,
-                &mut output,
+                (&mut outputs).subrange_mut(index * slot_size..(index + 1) * slot_size),
                 row_count,
                 self.model_dim,
                 self.rank,
                 low_rank_stride,
                 command_buffer,
             );
-            outputs.push(output);
         }
 
         Ok(outputs)
@@ -268,11 +272,12 @@ impl<B: Backend> BlockAttnResConnection<B> {
             },
         };
 
-        let read_data_type = match reads {
-            BlockAttnResReads::RunningSum => data_type,
+        let (read_data_type, query_count) = match &reads {
+            BlockAttnResReads::RunningSum => (data_type, 1),
             BlockAttnResReads::Queries {
+                count,
                 ..
-            } => DataType::F32,
+            } => (DataType::F32, *count),
         };
         let message_gates = match message_gate_config {
             Some(message_gate_config) => Some(
@@ -284,6 +289,7 @@ impl<B: Backend> BlockAttnResConnection<B> {
                     message_gate_config,
                     gate_count,
                     shares_hidden_projection,
+                    query_count,
                     &parameter_tree.subtree("message_gates"),
                     context,
                 )
@@ -299,7 +305,7 @@ impl<B: Backend> BlockAttnResConnection<B> {
             reads,
             starts_block,
             message_gates,
-            read: <B::Kernels as Kernels>::AttnResReadKernel::new(context, data_type, data_type, 1)
+            read: <B::Kernels as Kernels>::AttnResReadKernel::new(context, data_type, data_type, query_count)
                 .map_err(ResidualNewError::Backend)?,
             add: <B::Kernels as Kernels>::TensorAddScaleKernel::new(context, data_type, true, true)
                 .map_err(ResidualNewError::Backend)?,
@@ -332,8 +338,7 @@ impl<B: Backend> BlockAttnResConnection<B> {
         // Gates only blend once a previous pass exists, and layers after a loop have none to blend with.
         let gates = self.message_gates.as_ref().zip(previous_pass.as_ref());
 
-        let mut reads = Vec::new();
-        match &self.reads {
+        let (reads, read_count) = match &self.reads {
             BlockAttnResReads::RunningSum => {
                 let mut running_sum =
                     command_buffer.allocate_scratch(slot_size).map_err(ResidualEncodeError::Backend)?;
@@ -341,7 +346,7 @@ impl<B: Backend> BlockAttnResConnection<B> {
                     (&blocks).subrange(blocks_len * slot_size..source_count * slot_size),
                     &mut running_sum,
                 );
-                reads.push(running_sum);
+                (running_sum, 1)
             },
             BlockAttnResReads::Queries {
                 queries,
@@ -351,51 +356,37 @@ impl<B: Backend> BlockAttnResConnection<B> {
                     Some((gates, _)) => (&gates.read, gates.read_data_type),
                     None => (&self.read, self.data_type),
                 };
-                let query_size = self.model_dim as usize * DataType::F32.size_in_bytes();
-                // TODO(perf): `AttnResRead` can do all the queries in one dispatch (`query_count`), which reads the
-                // blocks once instead of once per query. We don't because everything after this wants one owned
-                // buffer per read (see `SublayerInput::Separate`).
-                for index in 0..*count as usize {
-                    let mut output = command_buffer
-                        .allocate_scratch(row_count as usize * self.model_dim as usize * read_data_type.size_in_bytes())
-                        .map_err(ResidualEncodeError::Backend)?;
-                    read.encode(
-                        (&blocks).subrange(..source_count * slot_size),
-                        queries.subrange(index * query_size..(index + 1) * query_size),
-                        &mut output,
-                        row_count,
-                        0,
-                        row_count,
-                        source_count as u32,
-                        self.model_dim,
-                        self.epsilon,
-                        command_buffer,
-                    );
-                    reads.push(output);
-                }
+                let mut output = command_buffer
+                    .allocate_scratch(
+                        *count as usize * row_count as usize * self.model_dim as usize * read_data_type.size_in_bytes(),
+                    )
+                    .map_err(ResidualEncodeError::Backend)?;
+                read.encode(
+                    (&blocks).subrange(..source_count * slot_size),
+                    queries,
+                    &mut output,
+                    row_count,
+                    0,
+                    row_count,
+                    source_count as u32,
+                    self.model_dim,
+                    self.epsilon,
+                    command_buffer,
+                );
+                (output, *count)
             },
-        }
-
-        let inputs = match gates {
-            Some((gates, previous_pass)) => gates.encode(&reads, previous_pass, row_count, command_buffer)?,
-            None => reads,
         };
-        let mut inputs = inputs
-            .into_iter()
-            .map(|input| encode_pre_norm(pre_norm, MaybeOwned::Owned(input), row_count, command_buffer))
-            .collect::<Result<Vec<_>, _>>()?;
-        let input = match inputs.len() {
-            1 => SublayerInput::Single(inputs.pop().unwrap()),
-            3 => {
-                let value = inputs.pop().unwrap();
-                let key = inputs.pop().unwrap();
-                let query = inputs.pop().unwrap();
-                SublayerInput::Separate {
-                    key,
-                    value,
-                    query,
-                }
+
+        let (inputs, input_count) = match gates {
+            Some((gates, previous_pass)) => {
+                (gates.encode(&reads, read_count, previous_pass, row_count, command_buffer)?, gates.gates.len() as u32)
             },
+            None => (reads, read_count),
+        };
+        let inputs = encode_pre_norm(pre_norm, MaybeOwned::Owned(inputs), input_count * row_count, command_buffer)?;
+        let input = match input_count {
+            1 => SublayerInput::Single(inputs),
+            3 => SublayerInput::StackedQkv(inputs),
             count => unreachable!("expected 1 or 3 inputs, got {count}"),
         };
 

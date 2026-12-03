@@ -13,7 +13,7 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
-        convolution::{ConvolutionNewError, SeparableCausalConv},
+        convolution::{ConvolutionNewError, SeparableCausalConv, StatefulCausalConv},
         embedding_table_disk::SharedFiles,
         linear::{InputRhtParameters, Linear, LinearBlockError, LinearEncodeError},
         mixer::{Mixer, MixerEncodeError, MixerNewError, MixerState},
@@ -69,6 +69,8 @@ pub enum TransformerLayerError<B: Backend> {
     SeparateReadIntoNonAttentionMixer,
     #[error("Mixer reads separate query/key/value inputs, but its sublayer convolution needs a single input")]
     SeparateReadWithSublayerConv,
+    #[error("Output convolutions need their own state, which KV-sharing layers don't have")]
+    OutputConvWithSharedState,
 }
 
 struct TransformerLayerConv<B: Backend> {
@@ -84,6 +86,7 @@ struct Sublayer<B: Backend> {
     pre_norm: Option<Normalization<B>>,
     conv: Option<TransformerLayerConv<B>>,
     post_norm: Option<Normalization<B>>,
+    output_conv: Option<StatefulCausalConv<B>>,
     connection: ResidualConnection<B>,
 }
 
@@ -103,6 +106,11 @@ impl<B: Backend> StreamOpStates<B> {
         }
         Ok(())
     }
+}
+
+pub struct LayerState<B: Backend> {
+    mixer: Box<dyn MixerState<B>>,
+    output_conv_tails: [Option<B::GlobalGpuBuffer>; 2],
 }
 
 pub struct TransformerLayer<B: Backend> {
@@ -230,10 +238,6 @@ impl<B: Backend> Sublayer<B> {
         layer_parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, TransformerLayerError<B>> {
-        if config.output_conv_config.is_some() {
-            todo!("sublayer output convolution");
-        }
-
         let parameter_tree = layer_parameter_tree.subtree(name);
 
         let conv = if let Some(conv_config) = &config.conv_config {
@@ -294,6 +298,24 @@ impl<B: Backend> Sublayer<B> {
             None
         };
 
+        let output_conv = if let Some(output_conv_config) = &config.output_conv_config {
+            Some(
+                StatefulCausalConv::new(
+                    model_dim,
+                    output_conv_config.kernel_size,
+                    model_dim,
+                    false,
+                    data_type,
+                    &output_conv_config.conv_config,
+                    &parameter_tree.subtree("output_conv"),
+                    context,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
         let connection = ResidualConnection::new(
             residual_config,
             config.connection_config.as_ref(),
@@ -308,6 +330,7 @@ impl<B: Backend> Sublayer<B> {
             pre_norm,
             conv,
             post_norm,
+            output_conv,
             connection,
         })
     }
@@ -317,6 +340,7 @@ impl<B: Backend> Sublayer<B> {
         stream: ResidualStream<B>,
         row_count: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        tail: Option<&mut B::GlobalGpuBuffer>,
         body: impl FnOnce(
             SublayerInput<B>,
             &mut <B::CommandBuffer as CommandBuffer>::Encoding,
@@ -337,6 +361,23 @@ impl<B: Backend> Sublayer<B> {
                 body(input, command_buffer)?
             };
 
+            if let Some(output_conv) = &self.output_conv {
+                let mut output =
+                    command_buffer.allocate_scratch((&hidden).size()).map_err(TransformerLayerError::Backend)?;
+
+                output_conv.encode(
+                    &hidden,
+                    output_conv.channels(),
+                    None::<(&B::ScratchBuffer, u32)>,
+                    tail,
+                    &mut output,
+                    output_conv.channels(),
+                    row_count,
+                    command_buffer,
+                );
+                hidden = output;
+            }
+
             if let Some(post_norm) = &self.post_norm {
                 hidden = post_norm
                     .encode(&hidden, 0, row_count, None::<&mut B::ScratchBuffer>, command_buffer)
@@ -345,6 +386,17 @@ impl<B: Backend> Sublayer<B> {
 
             Ok(hidden)
         })
+    }
+
+    fn create_output_conv_tail(
+        &self,
+        context: &<B as Backend>::Context,
+    ) -> Result<Option<B::GlobalGpuBuffer>, B::Error> {
+        let Some(conv) = &self.output_conv else {
+            return Ok(None);
+        };
+
+        Ok(Some(conv.create_tail(context)?))
     }
 }
 
@@ -374,6 +426,12 @@ impl<B: Backend> TransformerLayer<B> {
         }
         if mixer_reads_separately && layer_config.mixer.common.conv_config.is_some() {
             return Err(TransformerLayerError::SeparateReadWithSublayerConv);
+        }
+        if layer_config.kv_source_layer_index.is_some()
+            && (layer_config.mixer.common.output_conv_config.is_some()
+                || layer_config.mlp.common.output_conv_config.is_some())
+        {
+            return Err(TransformerLayerError::OutputConvWithSharedState);
         }
 
         let prologue_params = parameter_tree.subtree("prologue");
@@ -503,7 +561,7 @@ impl<B: Backend> TransformerLayer<B> {
         mut stream: ResidualStream<B>,
         per_layer_inputs: Option<impl BufferRef<Backend = B>>,
         batch_dim: &BatchTopology<B>,
-        state: Option<(MaybeMut<dyn MixerState<B>>, Option<&mut StreamOpStates<B>>)>,
+        state: Option<(MaybeMut<LayerState<B>>, Option<&mut StreamOpStates<B>>)>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
         let row_count = batch_dim.size();
@@ -518,11 +576,26 @@ impl<B: Backend> TransformerLayer<B> {
             stream = op.encode(stream, batch_dim, per_layer_inputs, op_state, command_buffer)?;
         }
 
-        stream = self.mixer_sublayer.encode(stream, row_count, command_buffer, |hidden, command_buffer| {
-            Ok(self.mixer.encode(hidden, batch_dim, state, command_buffer)?)
-        })?;
+        let (mixer_state, mixer_tail, mlp_tail) = match state {
+            Some(MaybeMut::Mut(LayerState {
+                mixer,
+                output_conv_tails: [mixer_tail, mlp_tail],
+            })) => {
+                assert_eq!(mixer_tail.is_some(), self.mixer_sublayer.output_conv.is_some());
+                assert_eq!(mlp_tail.is_some(), self.mlp_sublayer.output_conv.is_some());
 
-        stream = self.mlp_sublayer.encode(stream, row_count, command_buffer, |hidden, command_buffer| {
+                (Some(MaybeMut::Mut(mixer.as_mut())), mixer_tail.as_mut(), mlp_tail.as_mut())
+            },
+            Some(MaybeMut::Const(state)) => (Some(MaybeMut::Const(state.mixer.as_ref())), None, None),
+            None => (None, None, None),
+        };
+
+        stream =
+            self.mixer_sublayer.encode(stream, row_count, command_buffer, mixer_tail, |hidden, command_buffer| {
+                Ok(self.mixer.encode(hidden, batch_dim, mixer_state, command_buffer)?)
+            })?;
+
+        stream = self.mlp_sublayer.encode(stream, row_count, command_buffer, mlp_tail, |hidden, command_buffer| {
             let SublayerInput::Single(hidden) = hidden else {
                 // Rejected in `TransformerLayer::new`.
                 unreachable!()
@@ -537,5 +610,51 @@ impl<B: Backend> TransformerLayer<B> {
         }
 
         Ok(stream)
+    }
+
+    pub fn create_empty_state(
+        &self,
+        max_context_length: Option<u32>,
+        context: &B::Context,
+    ) -> Result<LayerState<B>, B::Error> {
+        Ok(LayerState {
+            mixer: self.mixer.create_empty_state(max_context_length, context)?,
+            output_conv_tails: [
+                self.mixer_sublayer.create_output_conv_tail(context)?,
+                self.mlp_sublayer.create_output_conv_tail(context)?,
+            ],
+        })
+    }
+
+    pub fn has_output_convs(&self) -> bool {
+        self.mixer_sublayer.output_conv.is_some() || self.mlp_sublayer.output_conv.is_some()
+    }
+}
+
+impl<B: Backend> LayerState<B> {
+    pub fn prepare(
+        &mut self,
+        context_length: u32,
+        suffix_length: u32,
+    ) -> Result<(), B::Error> {
+        self.mixer.prepare(context_length, suffix_length)
+    }
+
+    pub fn mixer_mut(&mut self) -> &mut dyn MixerState<B> {
+        self.mixer.as_mut()
+    }
+
+    pub(crate) fn encode_accept(
+        &mut self,
+        batch_dim: &BatchTopology<B>,
+        accepted_indices: &[u32],
+        command_buffer: &mut <<B as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), B::Error> {
+        self.mixer.encode_accept(batch_dim, accepted_indices, command_buffer)?;
+        if self.output_conv_tails.iter().any(|t| t.is_some()) {
+            assert!(batch_dim.full_accept(), "output convolutions only accept a whole flat suffix");
+        }
+
+        Ok(())
     }
 }

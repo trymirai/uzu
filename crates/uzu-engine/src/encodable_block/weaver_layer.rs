@@ -91,6 +91,7 @@ impl<B: Backend> WeaverLayer<B> {
                 scale: Some(attention_scale),
                 data_type: DATA_TYPE,
                 sparse_compression_ratio: None,
+                token_logit_bias: None,
             },
         )
         .map_err(WeaverNewError::Attention)?;

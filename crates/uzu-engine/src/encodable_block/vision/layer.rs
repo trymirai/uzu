@@ -263,6 +263,7 @@ impl<B: Backend> VisionLayer<B> {
             &padded_config,
             Box::new(projection),
             Box::new(out_proj),
+            None,
             tree,
             context,
         )

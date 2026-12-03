@@ -16,21 +16,18 @@ use crate::{
         embedding::{Embedding, EmbeddingError},
         embedding_table_disk::SharedFiles,
         linear::{InputRhtParameters, Linear, LinearBlockError, LinearEncodeError},
-        mixer::{
-            MixerState,
-            attention::{ATTENTION_SUFFIX_CAPACITY, Attention, AttentionNewError, AttentionState},
-        },
+        mixer::attention::{ATTENTION_SUFFIX_CAPACITY, Attention, AttentionNewError, AttentionState},
         mlp::MlpBlockNewError,
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         residual::ResidualStream,
-        transformer_layer::{TransformerLayer, TransformerLayerError},
+        transformer_layer::{LayerState, TransformerLayer, TransformerLayerError},
     },
     safetensors::ParameterTree,
     utils::{maybe_mut::MaybeMut, size_for_shape::size_for_shape},
 };
 
 pub struct DFlashState<B: Backend> {
-    layer_states: Box<[Box<dyn MixerState<B>>]>,
+    layer_states: Box<[LayerState<B>]>,
     context_length: u32,
     context_capacity: u32,
 }
@@ -212,7 +209,7 @@ impl<B: Backend> DFlash<B> {
         let layer_states = self
             .layers
             .iter()
-            .map(|layer| layer.mixer.create_empty_state(Some(context_capacity), context))
+            .map(|layer| layer.create_empty_state(Some(context_capacity), context))
             .collect::<Result<Box<[_]>, B::Error>>()?;
         Ok(DFlashState {
             layer_states,
@@ -281,14 +278,14 @@ impl<B: Backend> DFlash<B> {
                 );
             }
         }
-        for ((layer, mixer_state), key_value) in
+        for ((layer, layer_state), key_value) in
             self.layers.iter().zip(state.layer_states.iter_mut()).zip(layer_key_values)
         {
-            mixer_state.prepare(state.context_length, num_tokens).map_err(DFlashEncodeError::Backend)?;
+            layer_state.prepare(state.context_length, num_tokens).map_err(DFlashEncodeError::Backend)?;
             let attention = (layer.mixer.as_ref() as &dyn Any)
                 .downcast_ref::<Attention<B>>()
                 .expect("DFlash draft layers must use attention mixers");
-            let attention_state = (mixer_state.as_mut() as &mut dyn Any)
+            let attention_state = (layer_state.mixer_mut() as &mut dyn Any)
                 .downcast_mut::<AttentionState<B>>()
                 .expect("DFlash draft layer states must be attention states");
             attention
@@ -329,14 +326,14 @@ impl<B: Backend> DFlash<B> {
         let batch_topology = BatchTopology::flat(batch_size);
 
         let mut stream = ResidualStream::Single(token_embeddings);
-        for (layer_index, (layer, mixer_state)) in self.layers.iter().zip(state.layer_states.iter_mut()).enumerate() {
+        for (layer_index, (layer, layer_state)) in self.layers.iter().zip(state.layer_states.iter_mut()).enumerate() {
             let command_buffer = &mut *command_buffer.debug_group(&format!("layer {layer_index}"));
-            mixer_state.prepare(state.context_length, batch_size).map_err(DFlashEncodeError::Backend)?;
+            layer_state.prepare(state.context_length, batch_size).map_err(DFlashEncodeError::Backend)?;
             stream = layer.encode(
                 stream,
                 None::<&B::ScratchBuffer>,
                 &batch_topology,
-                Some((MaybeMut::Mut(mixer_state.as_mut()), None)),
+                Some((MaybeMut::Mut(layer_state), None)),
                 command_buffer,
             )?;
         }

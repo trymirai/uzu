@@ -10,7 +10,8 @@ use crate::{
         common::{
             Backend, Kernels,
             kernel::{
-                AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, attention::KeyBlocks,
+                AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig,
+                attention::{KeyBlocks, TokenLogitBias},
             },
         },
         metal::Metal,
@@ -49,6 +50,7 @@ fn bench_attention(c: &mut Criterion) {
             scale: None,
             data_type: DataType::BF16,
             sparse_compression_ratio: None,
+            token_logit_bias: None,
         },
     )
     .expect("kernel");
@@ -99,6 +101,7 @@ fn bench_attention(c: &mut Criterion) {
                                     sinks: None,
                                     cache: KVCacheState::new(prefix_length, None),
                                     gate: Some(&gate),
+                                    token_logit_bias: None::<TokenLogitBias<&<Metal as Backend>::ConstantBuffer>>,
                                 },
                                 command_buffer,
                             )

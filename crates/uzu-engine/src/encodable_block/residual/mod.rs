@@ -161,14 +161,7 @@ fn encode_pre_norm<B: Backend>(
 
 pub enum SublayerInput<B: Backend> {
     Single(B::ScratchBuffer),
-    // TODO(perf): These could be slices of one buffer, so the read and the pre-norm run once for all three.
-    // Everything downstream takes an owned buffer per input though, so it'd need to take views instead
-    // (`MatmulA::FullPrecision` already has an `offset`).
-    Separate {
-        key: B::ScratchBuffer,
-        value: B::ScratchBuffer,
-        query: B::ScratchBuffer,
-    },
+    StackedQkv(B::ScratchBuffer),
 }
 
 pub enum ResidualHead<B: Backend> {
