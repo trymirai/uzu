@@ -186,12 +186,14 @@ fn run<B: Backend, T: DataTypeRepr>(
     submit_command_buffer(command);
     // Just over two bf16 steps in [0.5, 1).
     let tolerance = 8e-3;
-    // MXU also quantizes attention probabilities to u8.
+    // MXU also quantizes attention probabilities to u8, which costs more when token biases sharpen them.
     #[cfg(backend = "metal")]
-    let tolerance = if kernel.kv_layout().backend_opaque_layout == KVLayout::MxuTiled as u32 {
-        1.5e-2
-    } else {
+    let tolerance = if kernel.kv_layout().backend_opaque_layout != KVLayout::MxuTiled as u32 {
         tolerance
+    } else if config.token_logit_bias.is_some() {
+        3e-2
+    } else {
+        1.5e-2
     };
     (buffer_to_vec::<B, T>(&context, &output), tolerance)
 }
