@@ -30,10 +30,10 @@ impl IoReport {
         begin: &RawIOReportSample,
         end: &RawIOReportSample,
         mut visit: impl FnMut(Channel, &RawChannel),
-    ) {
+    ) -> bool {
         let Some(delta) = self.functions.create_samples_delta(&begin.0, &end.0) else {
-            return;
+            return false;
         };
-        for_each_channel(self.functions, &delta, &mut visit);
+        for_each_channel(self.functions, &delta, &mut visit)
     }
 }

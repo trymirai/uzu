@@ -25,6 +25,7 @@ pub async fn run_server(
     prefix_cache: bool,
     verbose_file_logs: bool,
     seed: Option<i64>,
+    measure_energy: bool,
 ) -> Result<()> {
     let file_logger = if verbose_file_logs {
         let cache_dir = std::env::var_os("XDG_CACHE_HOME")
@@ -39,7 +40,7 @@ pub async fn run_server(
     };
     log::init(tracing::Level::INFO, file_logger.clone(), tracing::Level::DEBUG)?;
 
-    let engine_config = EngineConfig::from_env();
+    let engine_config = EngineConfig::from_env().with_measure_energy(measure_energy);
     let engine = Engine::new(engine_config).await.context("Failed to create engine")?;
 
     let resolved = engine.resolve_model(model.clone()).await?.with_context(|| format!("Model not found: {model}"))?;
