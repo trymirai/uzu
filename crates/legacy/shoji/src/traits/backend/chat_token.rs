@@ -1,9 +1,13 @@
-use std::{pin::Pin, sync::Arc};
+use std::{path::Path, pin::Pin, sync::Arc};
 
+use futures::future::BoxFuture;
 use tokenizers::Tokenizer;
 
 use crate::{
-    traits::backend::{Error, Instance as InstanceTrait},
+    traits::{
+        State,
+        backend::{Error, Instance as InstanceTrait},
+    },
     types::{
         basic::SamplingParameters,
         session::chat::{ChatConfig, ChatReplyConfig},
@@ -43,6 +47,12 @@ pub struct StreamInput {
 pub type StreamOutput = TokenStreamOutput;
 pub type StreamMetrics = Option<TokenStreamMetrics>;
 
+/// A restored state and the prompt tokens it already contains.
+pub struct InitialState {
+    pub state: Box<dyn State>,
+    pub tokens: Vec<u64>,
+}
+
 pub trait Backend: Send + Sync {
     fn instance<'a>(
         &'a self,
@@ -78,4 +88,19 @@ pub trait Instance:
     fn stop_token_ids(&self) -> Option<Box<[u64]>>;
 
     fn sampling_defaults(&self) -> SamplingParameters;
+
+    fn restore_state<'a>(
+        &'a self,
+        _path: &'a Path,
+    ) -> BoxFuture<'a, Result<InitialState, Error>> {
+        Box::pin(async { Err("Backend does not support restoring token session state".into()) })
+    }
+
+    fn save_state<'a>(
+        &'a self,
+        _state: &'a mut dyn State,
+        _path: &'a Path,
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async { Err("Backend does not support saving token session state".into()) })
+    }
 }

@@ -1,19 +1,19 @@
 use std::{
     any::Any,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
 };
 
-use futures::{Stream, stream};
+use futures::{Stream, future::BoxFuture, stream};
 use shoji::{
     traits::{
         State,
         backend::{
             Error as ShojiBackendError, Instance as BackendInstance, InstanceStream, NoMetricsStream,
             chat_token::{
-                Instance as ChatTokenBackendInstance, StreamConfig as ChatTokenStreamConfig,
+                InitialState, Instance as ChatTokenBackendInstance, StreamConfig as ChatTokenStreamConfig,
                 StreamInput as ChatTokenStreamInput, StreamMetrics as ChatTokenStreamMetrics,
                 StreamOutput as ChatTokenStreamOutput, TokenStreamMetrics, TokenStreamOutput,
             },
@@ -30,7 +30,7 @@ use uzu_engine::{
     backends::Backend,
     engine::{
         Engine,
-        language_model::{LanguageModel, stream::LanguageModelInput},
+        language_model::{LanguageModel, state::StatePiece, stream::LanguageModelInput},
     },
 };
 
@@ -85,6 +85,15 @@ impl<B: Backend> UzuChatTokenBackendInstance<B> {
             sampling_defaults,
         })
     }
+
+    fn sampling_seed(&self) -> u64 {
+        match &self.config.sampling_seed {
+            SamplingSeed::Default {} => rand::random(),
+            SamplingSeed::Custom {
+                seed,
+            } => *seed as u64,
+        }
+    }
 }
 
 impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
@@ -95,12 +104,7 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
 
     fn state(&self) -> Pin<Box<dyn Future<Output = Result<Box<dyn State>, ShojiBackendError>> + Send + '_>> {
         Box::pin(async move {
-            let sampling_seed = match &self.config.sampling_seed {
-                SamplingSeed::Default {} => rand::random(),
-                SamplingSeed::Custom {
-                    seed,
-                } => *seed as u64,
-            };
+            let sampling_seed = self.sampling_seed();
             self.model
                 .create_empty_state(self.max_context_length, sampling_seed)
                 .map_err(|err| ShojiBackendError::from(err.to_string()))
@@ -252,6 +256,41 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
 }
 
 impl<B: Backend> ChatTokenBackendInstance for UzuChatTokenBackendInstance<B> {
+    fn restore_state<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> BoxFuture<'a, Result<InitialState, ShojiBackendError>> {
+        Box::pin(async move {
+            let piece = StatePiece::load(path);
+            #[cfg(target_arch = "wasm32")]
+            let piece = piece.await;
+            let piece = piece?;
+            let state = self.model.restore_state(&piece).await.map_err(|error| error.to_string())?;
+            let tokens = state.tokens().to_vec();
+            Ok(InitialState {
+                state: Box::new(UzuChatTokenBackendInstanceState::new(state, self.sampling_seed())),
+                tokens,
+            })
+        })
+    }
+
+    fn save_state<'a>(
+        &'a self,
+        state: &'a mut dyn State,
+        path: &'a Path,
+    ) -> BoxFuture<'a, Result<(), ShojiBackendError>> {
+        Box::pin(async move {
+            let state = (state as &mut dyn Any)
+                .downcast_mut::<UzuChatTokenBackendInstanceState<B>>()
+                .ok_or("State does not belong to the Uzu token backend")?;
+            let piece = state.value.get_mut().capture().await.map_err(|error| error.to_string())?;
+            let result = piece.save(path);
+            #[cfg(target_arch = "wasm32")]
+            let result = result.await;
+            result.map_err(Into::into)
+        })
+    }
+
     fn with_config(
         &self,
         config: ChatConfig,
