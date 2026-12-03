@@ -9,12 +9,22 @@ use std::{
 use thiserror::Error;
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::utils::{
-    file::{open_random_access, read_exact_at},
-    size_for_shape::size_for_shape,
+use crate::{
+    backends::common::kernel::matmul::{QuantParams, QuantParamsLayout},
+    config::weight_matrix::{
+        AnyWeightMatrixSpec,
+        hybrid_spec::{AnyIncoherenceProcessorSpec, HadamardSpec, HybridSpec, IncoherenceProcessingMode},
+    },
+    utils::{
+        file::{open_random_access, read_exact_at},
+        size_for_shape::size_for_shape,
+    },
 };
 use crate::{
-    backends::Backend,
+    backends::{
+        Backend,
+        common::gpu_types::{quantization::QuantizationMode, quantization_method::QuantizationMethod},
+    },
     data_type::DataType,
     safetensors::{ParameterLoaderError, ParameterTree},
 };
@@ -28,6 +38,21 @@ pub struct EmbeddingTableDisk {
     range: std::range::Range<u64>,
     num_rows: u32,
     row_size: usize,
+    quantized: Option<QuantizedRows>,
+}
+
+/// Lookup settings of a quantized table, and its scales and zero points or biases, kept in memory.
+#[cfg_attr(target_arch = "wasm32", expect(dead_code))]
+pub struct QuantizedRows {
+    pub mode: QuantizationMode,
+    pub group_size: u32,
+    pub method: QuantizationMethod,
+    pub hadamard_size: u32,
+    pub code_bytes: usize,
+    pub scale_bytes: usize,
+    pub correction_bytes: usize,
+    scales: Box<[u8]>,
+    corrections: Box<[u8]>,
 }
 
 // Uninhabited type on wasm
@@ -63,6 +88,8 @@ pub enum EmbeddingTableDiskError<B: Backend> {
     ParameterLoaderError(#[from] ParameterLoaderError<B>),
     #[error("Failed to open table: {0}")]
     Open(#[source] io::Error),
+    #[error("Unsupported on-disk embedding table: {0}")]
+    UnsupportedConfiguration(String),
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -75,6 +102,10 @@ impl EmbeddingTableDisk {
         _: &mut SharedFiles,
     ) -> Result<Self, EmbeddingTableDiskError<B>> {
         Err(EmbeddingTableDiskError::UnsupportedPlatform)
+    }
+
+    pub fn quantized(&self) -> Option<&QuantizedRows> {
+        match *self {}
     }
 }
 
@@ -95,6 +126,68 @@ impl EmbeddingTableDisk {
         subtree: &ParameterTree<'_, B>,
         files: &mut SharedFiles,
     ) -> Result<Self, EmbeddingTableDiskError<B>> {
+        if let Ok(AnyWeightMatrixSpec::HybridSpec(HybridSpec {
+            quantization_spec,
+            incoherence_spec:
+                Some(AnyIncoherenceProcessorSpec::HadamardSpec(HadamardSpec {
+                    block_size,
+                    processing_mode: IncoherenceProcessingMode::Output,
+                    ..
+                })),
+            ..
+        })) = subtree.metadata::<AnyWeightMatrixSpec>("spec")
+        {
+            let (bits, group_size, method) = match &*quantization_spec {
+                AnyWeightMatrixSpec::IntSpec(spec) if spec.is_symmetric => {
+                    (spec.bits, spec.group_size, QuantizationMethod::ScaleSymmetric)
+                },
+                AnyWeightMatrixSpec::IntSpec(spec) => (spec.bits, spec.group_size, QuantizationMethod::ScaleZeroPoint),
+                AnyWeightMatrixSpec::MLXSpec(spec) => (spec.bits, spec.group_size, QuantizationMethod::ScaleBias),
+                spec => return Err(EmbeddingTableDiskError::UnsupportedConfiguration(format!("{spec:?}"))),
+            };
+            let mode = QuantizationMode::from_unsigned_bits(bits)
+                .ok_or_else(|| EmbeddingTableDiskError::UnsupportedConfiguration(format!("{bits} bits")))?;
+            let quantized = subtree.subtree("quantized");
+            let codes = [num_rows, row_dim / mode.packing_divisor()];
+            let region = quantized.claim("weights", &codes, mode.storage_type())?;
+            let file = files.open(&region.path).map_err(EmbeddingTableDiskError::Open)?;
+            let read = |name: &str, shape: [u32; 2], data_type| {
+                let region = quantized.claim(name, &shape, data_type)?;
+                let mut data = vec![0; size_for_shape(&shape, data_type)].into_boxed_slice();
+                read_exact_at(vec![(&*file, region.range.start, &mut data)]).map_err(EmbeddingTableDiskError::Open)?;
+                Ok::<_, EmbeddingTableDiskError<B>>(data)
+            };
+            let params = QuantParams::new(QuantParamsLayout::OutputGroup, num_rows, row_dim.div_ceil(group_size));
+            let scales = read("scales", params.scale_shape(), data_type)?;
+            let corrections = match method {
+                QuantizationMethod::ScaleSymmetric => Box::default(),
+                QuantizationMethod::ScaleBias => read("biases", params.scale_shape(), data_type)?,
+                QuantizationMethod::ScaleZeroPoint => {
+                    read("zero_points", params.zero_point_shape(mode), mode.storage_type())?
+                },
+            };
+            let (scale_bytes, correction_bytes) =
+                (scales.len() / num_rows as usize, corrections.len() / num_rows as usize);
+            let code_bytes = size_for_shape(&codes[1..], mode.storage_type());
+            let quantized = QuantizedRows {
+                mode,
+                group_size,
+                method,
+                hadamard_size: block_size,
+                code_bytes,
+                scale_bytes,
+                correction_bytes,
+                scales,
+                corrections,
+            };
+            return Ok(Self {
+                file,
+                range: region.range,
+                num_rows,
+                row_size: code_bytes,
+                quantized: Some(quantized),
+            });
+        }
         let region = subtree.claim("weights", &[num_rows, row_dim], data_type)?;
         let file = files.open(&region.path).map_err(EmbeddingTableDiskError::Open)?;
 
@@ -103,7 +196,12 @@ impl EmbeddingTableDisk {
             range: region.range,
             num_rows,
             row_size: size_for_shape(&[1, row_dim], data_type),
+            quantized: None,
         })
+    }
+
+    pub fn quantized(&self) -> Option<&QuantizedRows> {
+        self.quantized.as_ref()
     }
 
     fn offset(
@@ -155,11 +253,18 @@ pub fn lookup(query: &[(&EmbeddingTableDisk, impl AsRef<[u32]>)]) -> io::Result<
     let outputs = query
         .iter()
         .zip(&unique)
-        .map(|((table, _), (_, indices, unique_rows))| {
+        .map(|((table, ids), (_, indices, unique_rows))| {
             let row_size = table.row_size;
             let mut rows = Vec::with_capacity(indices.len() * row_size);
             for &index in indices {
                 rows.extend_from_slice(&unique_rows[index * row_size..(index + 1) * row_size]);
+            }
+            if let Some(quantized) = &table.quantized {
+                for (resident, bytes) in
+                    [(&quantized.scales, quantized.scale_bytes), (&quantized.corrections, quantized.correction_bytes)]
+                {
+                    rows.extend(ids.as_ref().iter().flat_map(|&id| &resident[id as usize * bytes..][..bytes]));
+                }
             }
             rows
         })
