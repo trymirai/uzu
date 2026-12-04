@@ -1,0 +1,168 @@
+{
+    "reduction": {
+        "groups": [
+            {
+                "type": "bounded",
+                "name": "reasoning",
+                "open_token": "<|content_thinking|>",
+                "close_tokens": [
+                    "<|end_message|>"
+                ]
+            },
+            {
+                "type": "bounded",
+                "name": "text",
+                "open_token": "<|content_text|>",
+                "close_tokens": [
+                    "<|end_message|>"
+                ]
+            },
+            {
+                "type": "bounded",
+                "name": "tool_error",
+                "open_token": "<|content_tool_error|>",
+                "close_tokens": [
+                    "<|end_message|>"
+                ]
+            },
+            {
+                "type": "bounded",
+                "name": "invoke_tool_text",
+                "open_token": "<|content_invoke_tool_text|>",
+                "close_tokens": [
+                    "<|end_message|>"
+                ]
+            },
+            {
+                "type": "bounded",
+                "name": "tool_call",
+                "open_token": "<|content_invoke_tool_json|>",
+                "close_tokens": [
+                    "<|end_message|>"
+                ]
+            }
+        ]
+    },
+    "transformation": {
+        "root": [
+            {
+                "type": "object",
+                "fields": {
+                    "role": [
+                        {
+                            "type": "literal",
+                            "value": "assistant"
+                        }
+                    ],
+                    "content": [
+                        {
+                            "type": "get",
+                            "key": "$value"
+                        }
+                    ],
+                    "preserve_whitespace": [
+                        {
+                            "type": "literal",
+                            "value": true
+                        }
+                    ]
+                }
+            },
+            {
+                "type": "to_array"
+            }
+        ],
+        "reasoning": [
+            {
+                "type": "object",
+                "fields": {
+                    "type": [
+                        {
+                            "type": "literal",
+                            "value": "reasoning"
+                        }
+                    ],
+                    "value": [
+                        {
+                            "type": "get",
+                            "key": "$value"
+                        }
+                    ]
+                }
+            }
+        ],
+        "text": [
+            {
+                "type": "object",
+                "fields": {
+                    "type": [
+                        {
+                            "type": "literal",
+                            "value": "$text"
+                        }
+                    ],
+                    "value": [
+                        {
+                            "type": "get",
+                            "key": "$value"
+                        }
+                    ]
+                }
+            }
+        ],
+        "tool_error": [
+            {
+                "type": "call",
+                "name": "text"
+            }
+        ],
+        "invoke_tool_text": [
+            {
+                "type": "call",
+                "name": "text"
+            }
+        ],
+        "tool_call": [
+            {
+                "type": "object",
+                "fields": {
+                    "type": [
+                        {
+                            "type": "literal",
+                            "value": "tool_call"
+                        }
+                    ],
+                    "value": [
+                        {
+                            "type": "on",
+                            "field": "$finished",
+                            "with": "$value",
+                            "do": [
+                                {
+                                    "type": "parse_json"
+                                },
+                                {
+                                    "type": "object",
+                                    "fields": {
+                                        "name": [
+                                            {
+                                                "type": "get",
+                                                "key": "name"
+                                            }
+                                        ],
+                                        "arguments": [
+                                            {
+                                                "type": "get",
+                                                "key": "args"
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+}
