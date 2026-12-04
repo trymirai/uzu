@@ -737,7 +737,9 @@ METAL_FUNC void route_small_batch(
         }
       }
     };
-    if (sh.batch == 1) {
+    // Use shorter router load bursts when at least half the grid can prefetch shared expert weights.
+    bool prefetch_shared = sh.tiled_weights && sh.num_shared > 0 && workers - row_groups >= row_groups;
+    if (sh.batch == 1 && !prefetch_shared) {
       UZU_UNROLL(16)
       for (uint k = 0; k < sh.model_dim; k += 256)
         step_k(k);
@@ -1336,11 +1338,11 @@ KERNEL(MoeMega)(
   uint free_begin = tiles * router_parts;
   uint activators = router_side == 1 ? 0u : min(workers, div_ceil(batch_dim, MOE_SIMDGROUPS));
   uint free_end = workers - activators;
-  // Behind the matrix router idle threadgroups project the shared experts ahead. Behind the scalar router, which
-  // leaves the memory bus more of the time, they read ahead instead.
-  uint shared_done = router_side == 1 ? 0u
-                                      : min(free_end - min(free_begin, free_end),
-                                            num_shared_experts * div_ceil(batch_dim, 32u) * ctx.sh.hidden_blocks());
+  // The scalar router can overlap the entire shared gate/up projection when enough MXU threadgroups are idle.
+  uint idle = free_end - min(free_begin, free_end);
+  uint shared_blocks = num_shared_experts * div_ceil(batch_dim, 32u) * ctx.sh.hidden_blocks();
+  bool project_shared = router_side > 1 || (MATMUL == MoeMatmul::Mxu16x16x16 && idle >= shared_blocks);
+  uint shared_done = project_shared ? min(idle, shared_blocks) : 0u;
   uint participants = workers - shared_done;
   auto gate_up = [&](WorkChunk w) {
     project_expert_block<MATMUL>(w, GateUpBlock{ctx, w.expert, w.block_idx * 32, simdgroup, lane});
