@@ -316,7 +316,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         };
 
         // Only the last nonempty text chunk supplies logits for sampling.
-        let final_start = (last_tokens.len() - 1) / batch_size * batch_size;
+        let final_start = last_tokens.len().saturating_sub(batch_size);
         let (prefix_tokens, mut final_chunk) = last_tokens.split_at(final_start);
         let prefill_end = self.model_state.transformer_state.context_length() + total_input_length as u32;
         let new_context_length = prefill_end - final_chunk.len() as u32;
@@ -338,7 +338,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         for part in prefill_parts.chain(once(LanguageModelInput::Tokens(prefix_tokens))) {
             match part {
                 LanguageModelInput::Tokens(tokens) => {
-                    for chunk in tokens.chunks(batch_size) {
+                    // We start with reminder chunk, which can be smaller, to
+                    // decrease ngram fetch delay.
+                    for chunk in tokens.rchunks(batch_size).rev() {
                         Self::prefill_tokens(
                             self.model,
                             self.model_state,
