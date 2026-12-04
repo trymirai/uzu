@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use derive_more::Debug;
 use thiserror::Error;
 
@@ -11,13 +13,14 @@ use crate::{
             StateAdvanceKernel,
             delta_net_chunked_prefill::{DeltaNetChunkedPrefill, DeltaNetChunkedPrefillArgs},
             delta_net_tree_verify::DeltaNetTreeVerify as DeltaNetTreeVerifyTrait,
+            matmul::{ActivationFormat, MatmulA, MatmulKernel},
         },
     },
     config::token_mixer::delta_net::DeltaNetConfig,
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
-        linear::{InputRhtParameters, Linear, LinearBlockError},
+        linear::{InputRhtParameters, Linear, LinearBlockError, LinearInput, ScalarPreparation},
         mixer::{
             Mixer, MixerEncodeError, MixerState,
             delta_net::tree_verify::{TreeVerifyEncodeArguments, TreeVerifyNewArguments},
@@ -145,6 +148,7 @@ pub struct DeltaNet<B: Backend> {
     tree_verify: Option<<B::Kernels as Kernels>::DeltaNetTreeVerify>,
     chunked: Option<<B::Kernels as Kernels>::DeltaNetChunkedPrefill>,
     out_projection: Box<dyn Linear<B>>,
+    out_preparation: Option<(Arc<B::GlobalGpuBuffer>, ScalarPreparation<B>, ActivationFormat)>,
 }
 
 #[derive(Debug, Error)]
@@ -261,6 +265,36 @@ impl<B: Backend> DeltaNet<B> {
             config.output_gate.act_type(),
         )
         .map_err(DeltaNetNewError::Backend)?;
+        let out_tree = parameter_tree.subtree("out_proj");
+        let (out_projection, out_input_preparation) =
+            if <B::Kernels as Kernels>::MatmulKernel::prefers_fused_input_preparation(context) {
+                <dyn Linear<B>>::new_for_fused_input(value_dim, hidden_dim, outer_data_type, false, &out_tree, context)
+                    .await?
+            } else {
+                (<dyn Linear<B>>::new(value_dim, hidden_dim, outer_data_type, false, &out_tree, context).await?, None)
+            };
+        let output_quantization =
+            out_input_preparation.as_ref().and_then(|preparation| match preparation.activation_format {
+                ActivationFormat::Int8(quantization) if quantization.sum_group_size().is_none() => {
+                    Some((preparation.rht.hadamard_size, quantization))
+                },
+                _ => None,
+            });
+        let out_preparation = out_input_preparation
+            .map(|preparation| {
+                ScalarPreparation::new(
+                    value_dim,
+                    outer_data_type,
+                    Some(&preparation.rht),
+                    preparation.activation_format,
+                    true,
+                    context,
+                )
+                .map(|scalar| (preparation.rht.signs, scalar, preparation.activation_format))
+            })
+            .transpose()
+            .map_err(DeltaNetNewError::Backend)?;
+
         // Tree verification loads four channels at a time (even head count) and keeps q / k tiles of up to 32 nodes in
         // threadgroup memory, which f32 does not fit.
         let tree_verify = if outer_data_type == DataType::BF16
@@ -277,6 +311,7 @@ impl<B: Backend> DeltaNet<B> {
                         head_v_dim: config.value_head_dim,
                         has_conv_bias: conv_config.has_biases,
                         act_type: config.output_gate.act_type(),
+                        output_quantization,
                     },
                 )
                 .map_err(DeltaNetNewError::Backend)?,
@@ -292,16 +327,6 @@ impl<B: Backend> DeltaNet<B> {
             config.num_heads / config.num_groups,
         )
         .map_err(DeltaNetNewError::Backend)?;
-
-        let out_projection = <dyn Linear<B>>::new(
-            value_dim,
-            hidden_dim,
-            outer_data_type,
-            false,
-            &parameter_tree.subtree("out_proj"),
-            context,
-        )
-        .await?;
 
         Ok((
             Self {
@@ -333,6 +358,7 @@ impl<B: Backend> DeltaNet<B> {
                 tree_verify,
                 chunked,
                 out_projection,
+                out_preparation,
             },
             in_projection_input_hadamard_factors,
         ))
@@ -381,12 +407,17 @@ impl<B: Backend> DeltaNet<B> {
                     norm_epsilon: self.norm_epsilon,
                     activation_alpha: self.output_gate_alpha,
                     tree_size,
+                    output_rht: self.out_preparation.as_ref().and_then(|(signs, _, format)| {
+                        (self.out_projection.select_activation_format(tree_size, None, command_buffer.context())
+                            == *format)
+                            .then_some(&**signs)
+                    }),
                 },
                 command_buffer,
             )
             .map_err(MixerEncodeError::Backend)?;
 
-        let output = self.out_projection.encode(delta_output, tree_size, command_buffer)?;
+        let output = self.encode_out_projection(delta_output, tree_size, command_buffer)?;
         state.suffix_status = Some(DeltaNetSuffixStatus::Tree {
             in_proj: in_projected,
             k,
@@ -569,7 +600,31 @@ impl<B: Backend> DeltaNet<B> {
             );
         }
 
-        Ok(self.out_projection.encode(delta_output, suffix_length, command_buffer)?)
+        self.encode_out_projection(MatmulA::full_precision(delta_output), suffix_length, command_buffer)
+    }
+
+    fn encode_out_projection(
+        &self,
+        input: LinearInput<B>,
+        rows: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
+        let input = match (input, &self.out_preparation) {
+            (
+                MatmulA::FullPrecision {
+                    values,
+                    offset,
+                },
+                Some((_, preparation, _)),
+            ) => {
+                let format = self.out_projection.select_activation_format(rows, None, command_buffer.context());
+                preparation
+                    .prepare_owned(values, offset, rows, format, command_buffer)
+                    .map_err(MixerEncodeError::Backend)?
+            },
+            (input, _) => input,
+        };
+        Ok(self.out_projection.encode_input(input, rows, command_buffer)?)
     }
 }
 

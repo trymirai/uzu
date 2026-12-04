@@ -2,7 +2,10 @@
 use crate::backends::common::kernel::Unsupported;
 use crate::{
     backends::common::{Backend, CommandBuffer, Kernels},
-    encodable_block::mixer::delta_net::tree_verify::{TreeVerifyEncodeArguments, TreeVerifyNewArguments},
+    encodable_block::{
+        linear::LinearInput,
+        mixer::delta_net::tree_verify::{TreeVerifyEncodeArguments, TreeVerifyNewArguments},
+    },
 };
 
 pub const GDN_MAX_TREE_SIZE: u32 = 16;
@@ -17,12 +20,13 @@ pub trait DeltaNetTreeVerify: Sized + Send + Sync {
         arguments: &TreeVerifyNewArguments,
     ) -> Result<Self, <Self::Backend as Backend>::Error>;
 
-    /// The caller must supply a tree size in `1..=GDN_MAX_TREE_SIZE`.
+    /// The caller must supply a tree size in `1..=GDN_MAX_TREE_SIZE`. Returns the out projection's input: quantized when
+    /// `output_rht` is given and the kernel was built with an output quantization, else the full-precision output.
     fn encode(
         &self,
         arguments: TreeVerifyEncodeArguments<'_, Self::Backend>,
         command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<<Self::Backend as Backend>::ScratchBuffer, <Self::Backend as Backend>::Error>;
+    ) -> Result<LinearInput<Self::Backend>, <Self::Backend as Backend>::Error>;
 }
 
 #[cfg(any(backend = "webgpu", backend = "cpu"))]
@@ -44,7 +48,7 @@ impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = Unsupported<B>>>> DeltaNet
         &self,
         _arguments: TreeVerifyEncodeArguments<'_, B>,
         _command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<B::ScratchBuffer, B::Error> {
+    ) -> Result<LinearInput<B>, B::Error> {
         unreachable!("unsupported DeltaNet tree verifier cannot encode")
     }
 }
