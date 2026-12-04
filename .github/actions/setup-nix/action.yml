@@ -3,13 +3,9 @@ description: Load the Nix development environment
 
 inputs:
   shader-cache:
-    description: "Shader backend cache namespace (metal, vulkan, webgpu, metal-webgpu)"
+    description: "Shader backend cache namespace (metal, vulkan, webgpu, metal-webgpu); empty disables caching"
     required: false
     default: ''
-  rust-cache:
-    description: "Cache Cargo dependencies"
-    required: false
-    default: 'false'
   rust-cache-key:
     description: "Shared key for Swatinem/rust-cache"
     required: false
@@ -35,24 +31,9 @@ runs:
       with:
         arguments: ${{ runner.os == 'macOS' && '.#host-xcode' || '.#default' }}
 
-    - name: Enable shader cache
-      if: inputs.shader-cache != ''
-      shell: bash
-      run: echo "BUILD_CACHE_DIR=${GITHUB_WORKSPACE}/.shader-cache" >> "$GITHUB_ENV"
-
-    - name: Cache compiled shaders
-      if: inputs.shader-cache != ''
-      uses: actions/cache@v6
+    - if: inputs.shader-cache != ''
+      uses: ./.github/actions/setup-cache
       with:
-        path: .shader-cache
-        key: shaders-v1-nix-${{ runner.os }}-${{ inputs.shader-cache }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'flake.nix', 'flake.lock', '.github/actions/setup-nix/action.yml', 'crates/uzu-engine/Cargo.toml', 'crates/uzu-engine/build/**') }}-${{ hashFiles('crates/uzu-engine/src/backends/common/gpu_types/**', 'crates/uzu-engine/src/backends/metal/gpu_types/**', 'crates/uzu-engine/src/backends/metal/kernel/**', 'crates/uzu-engine/src/backends/vulkan/gpu_types/**', 'crates/uzu-engine/src/backends/vulkan/kernel/**', 'crates/uzu-engine/src/backends/slang/**') }}
-        restore-keys: |
-          shaders-v1-nix-${{ runner.os }}-${{ inputs.shader-cache }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'flake.nix', 'flake.lock', '.github/actions/setup-nix/action.yml', 'crates/uzu-engine/Cargo.toml', 'crates/uzu-engine/build/**') }}-
-
-    - name: Cache Cargo dependencies
-      if: inputs.rust-cache == 'true'
-      uses: Swatinem/rust-cache@v2
-      with:
-        shared-key: ${{ inputs.rust-cache-key }}
-        cache-targets: ${{ runner.os != 'macOS' }}
-        cache-on-failure: true
+        toolchain: nix
+        shader-cache: ${{ inputs.shader-cache }}
+        rust-cache-key: ${{ inputs.rust-cache-key }}

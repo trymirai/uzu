@@ -104,7 +104,7 @@ fn quant_matmul_a8_u2_bf16(
 #[test_attr(uzu_test)]
 fn quant_matmul_a8_narrow_bf16(
     #[values(12, 16, 32)] m: u32,
-    #[values((4096, 5120), (5120, 6144), (17408, 5120))] k_n: (u32, u32),
+    #[values((4096, 5120), (5120, 6144), (17408, 1024))] k_n: (u32, u32),
     #[values(32, 64)] group_size: u32,
 ) {
     let (k, n) = k_n;

@@ -13,13 +13,13 @@ use crate::{
     utils::{dispatch_dtype::dispatch_dtype, pointers::SendPtr},
 };
 
-pub enum WeightData {
+pub(super) enum WeightData {
     FullPrecision {
         ptr: SendPtr<u8>,
         leading_dimension: usize,
         transpose: bool,
     },
-    /// Trellis codes of `rows` weight rows, decoded per column by `decode_column` when the matmul runs.
+    /// Trellis codes of `rows` weight rows, decoded by `decode_trellis` when the matmul runs.
     Trellis {
         codes: SendPtr<u8>,
         row_scales: SendPtr<f32>,
@@ -40,7 +40,7 @@ pub enum WeightData {
 }
 
 impl WeightData {
-    pub fn from_b(
+    pub(super) fn from_b(
         b: MatmulB<impl BufferRef<Backend = Cpu>>,
         b_leading_dimension: Option<u32>,
         b_transpose: bool,
@@ -106,101 +106,40 @@ impl WeightData {
         }
     }
 
-    pub unsafe fn decode_column(
+    /// Row-major `[rows][k]` trellis weights, `W = row_scale * (codebook.scale * level + codebook.offsets[k % 4])`;
+    /// empty for other weights. A matmul decodes when it runs, so only one decoded matrix is in memory at a time.
+    pub fn decode_trellis(
         &self,
-        b_col: usize,
         k: usize,
-        weights_data_type: DataType,
-        out: &mut [f32],
-    ) {
-        debug_assert_eq!(out.len(), k);
-        match self {
-            Self::FullPrecision {
-                ptr,
-                leading_dimension,
-                transpose,
-            } => {
-                for (inner, slot) in out.iter_mut().enumerate() {
-                    let index = if *transpose {
-                        b_col * leading_dimension + inner
-                    } else {
-                        inner * leading_dimension + b_col
-                    };
-                    *slot = unsafe { load(ptr.as_ptr(), weights_data_type, index) };
-                }
-            },
-            Self::Trellis {
-                codes,
-                row_scales,
-                rows,
-                format,
-                codebook,
-            } => {
-                assert!(b_col < *rows, "trellis row {b_col} exceeds {rows}");
-                let row_bytes = format.code_row_bytes(k as u32) as usize;
-                let row = unsafe { std::slice::from_raw_parts(codes.as_ptr().add(b_col * row_bytes), row_bytes) };
-                let row_scale = unsafe { *row_scales.as_ptr().add(b_col) };
-                for (column, slot) in out.iter_mut().enumerate() {
-                    let level = decode_level(*format, row, k, column) as f32;
-                    *slot = row_scale * (codebook.scale * level + codebook.offsets[column % 4]);
-                }
-            },
-            Self::Quantized {
-                weights,
-                scales,
-                zero_points,
-                biases,
-                scale_strides,
-                bits,
-                group_size,
-                signed_codes,
-            } => {
-                let pack_factor = 32 / *bits;
-                let code_mask = (1u32 << bits) - 1;
-                let midpoint = (1u32 << (bits - 1)) as f32;
-                let sign_xor = if *signed_codes {
-                    1u8 << (bits - 1)
-                } else {
-                    0
-                };
-                let weights_words = weights.as_ptr() as *const u32;
-                let row_linear_base = b_col * k;
-                for (group_index, group_out) in out.chunks_mut(*group_size).enumerate() {
-                    let metadata_index = b_col * scale_strides.output_stride as usize
-                        + group_index * scale_strides.group_stride as usize;
-                    let scale = unsafe { load(scales.as_ptr(), weights_data_type, metadata_index) };
-                    let zero_point = zero_points.as_ref().map(|(zp, strides)| unsafe {
-                        let zero_point_index =
-                            b_col * strides.output_stride as usize + group_index * strides.group_stride as usize;
-                        if *bits == 4 {
-                            let byte_value = *zp.as_ptr().add(zero_point_index / 2);
-                            if zero_point_index.is_multiple_of(2) {
-                                (byte_value & 0x0F) as f32
-                            } else {
-                                ((byte_value >> 4) & 0x0F) as f32
-                            }
-                        } else {
-                            *zp.as_ptr().add(zero_point_index) as f32
-                        }
-                    });
-                    let bias_term = if let Some(zp) = zero_point {
-                        -scale * zp
-                    } else if let Some(b) = biases {
-                        unsafe { load(b.as_ptr(), weights_data_type, metadata_index) }
-                    } else {
-                        -scale * midpoint
-                    };
-                    let group_base = row_linear_base + group_index * *group_size;
-                    for (offset, slot) in group_out.iter_mut().enumerate() {
-                        let linear_index = group_base + offset;
-                        let word = unsafe { weights_words.add(linear_index / pack_factor).read_unaligned() };
-                        let bit_offset = (linear_index % pack_factor) * *bits;
-                        let weight_code = (((word >> bit_offset) & code_mask) as u8) ^ sign_xor;
-                        *slot = scale * f32::from(weight_code) + bias_term;
-                    }
-                }
-            },
-        }
+    ) -> Vec<f32> {
+        let &WeightData::Trellis {
+            codes,
+            row_scales,
+            rows,
+            format,
+            codebook,
+        } = self
+        else {
+            return Vec::new();
+        };
+        let row_bytes = format.code_row_bytes(k as u32) as usize;
+        // SAFETY: the slices cover the codes and row_scales buffers, which stay alive until the matmul runs.
+        let (codes, row_scales) = unsafe {
+            (
+                std::slice::from_raw_parts(codes.as_ptr(), rows * row_bytes),
+                std::slice::from_raw_parts(row_scales.as_ptr(), rows),
+            )
+        };
+        codes
+            .chunks_exact(row_bytes)
+            .zip(row_scales)
+            .flat_map(move |(row, &row_scale)| {
+                (0..k).map(move |column| {
+                    let level = decode_level(format, row, k, column) as f32;
+                    row_scale * (codebook.scale * level + codebook.offsets[column % 4])
+                })
+            })
+            .collect()
     }
 }
 
@@ -234,7 +173,7 @@ fn decode_level(
 }
 
 #[inline]
-pub unsafe fn load(
+pub(super) unsafe fn load(
     base: *const u8,
     data_type: DataType,
     index: usize,
@@ -243,7 +182,7 @@ pub unsafe fn load(
 }
 
 #[inline]
-pub unsafe fn store(
+pub(super) unsafe fn store(
     base: *mut u8,
     data_type: DataType,
     index: usize,
