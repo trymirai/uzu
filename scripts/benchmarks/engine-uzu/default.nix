@@ -2,6 +2,7 @@
   pkgs,
   craneLib,
   metal-toolchain,
+  macosMinVersionHook,
 }:
 craneLib.buildPackage {
   pname = "engine-uzu";
@@ -17,7 +18,7 @@ craneLib.buildPackage {
     ];
   };
   nativeBuildInputs = [pkgs.cmake pkgs.rustPlatform.bindgenHook metal-toolchain];
-  buildInputs = [pkgs.apple-sdk_27];
+  buildInputs = [pkgs.apple-sdk_27 macosMinVersionHook];
   cargoExtraArgs = "-p benchmarks-uzu";
   doCheck = false;
   doNotPostBuildInstallCargoBinaries = true;

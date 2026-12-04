@@ -18,6 +18,8 @@ A high-performance inference engine for AI models. It allows you to deploy AI di
 
 ## Quick Start
 
+On Mac, Uzu requires Apple silicon and macOS 27.0 or later.
+
 
 
 Add the dependency:
