@@ -34,6 +34,45 @@ enum AData {
     },
 }
 
+impl AData {
+    unsafe fn decode(
+        self,
+        m: usize,
+        k: usize,
+        input_data_type: DataType,
+    ) -> Vec<f32> {
+        let mut out = Vec::with_capacity(m * k);
+        match self {
+            Self::FullPrecision(ptr) => {
+                for index in 0..m * k {
+                    out.push(unsafe { load(ptr.as_ptr(), input_data_type, index) });
+                }
+            },
+            Self::Int8 {
+                values,
+                scales,
+                group_size,
+                code_layout,
+            } => {
+                let groups = k.div_ceil(group_size);
+                for row in 0..m {
+                    let values_row = unsafe { (values.as_ptr() as *const i8).add(row * k) };
+                    for group in 0..groups {
+                        let scale = unsafe { *(scales.as_ptr() as *const f32).add(row * groups + group) };
+                        let start = group * group_size;
+                        let end = (start + group_size).min(k);
+                        for inner in start..end {
+                            let q = unsafe { *values_row.add(code_layout.index(inner)) } as f32;
+                            out.push(q * scale);
+                        }
+                    }
+                }
+            },
+        }
+        out
+    }
+}
+
 fn int8_a_data(
     values: impl BufferRef<Backend = Cpu>,
     scales: impl BufferRef<Backend = Cpu>,
@@ -196,10 +235,12 @@ impl MatmulKernel for MatmulCpuKernel {
         let output_data_type = self.output_data_type;
         let bias_after_rht = post_rht.is_some();
         command_buffer.push_command(move || {
-            let trellis_weights = weight_data.decode_trellis(k_u);
+            let a_rows = unsafe { a_data.decode(m_u, k_u, input_data_type) };
+            let mut b_row = vec![0.0f32; k_u];
+            let mut cached_b_col = None;
             unsafe {
-                for row in 0..m_u {
-                    for col in 0..n_u {
+                for col in 0..n_u {
+                    for row in 0..m_u {
                         // Gather remaps output column `col` to B-row `gather_indices[row * n + col] - first_row`.
                         let b_col = match gather_window {
                             Some((indices, first_row, row_count)) => {
@@ -212,93 +253,13 @@ impl MatmulKernel for MatmulCpuKernel {
                             },
                             None => col,
                         };
+                        if cached_b_col != Some(b_col) {
+                            weight_data.decode_column(b_col, k_u, weights_data_type, &mut b_row);
+                            cached_b_col = Some(b_col);
+                        }
+                        let a_row = &a_rows[row * k_u..(row + 1) * k_u];
                         let mut accumulator = 0.0f32;
-                        for inner in 0..k_u {
-                            let a_value = match a_data {
-                                AData::FullPrecision(ptr) => load(ptr.as_ptr(), input_data_type, row * k_u + inner),
-                                AData::Int8 {
-                                    values,
-                                    scales,
-                                    group_size,
-                                    code_layout,
-                                } => {
-                                    let groups = k_u.div_ceil(group_size);
-                                    let group = inner / group_size;
-                                    let code_index = code_layout.index(inner);
-                                    let q = *(values.as_ptr() as *const i8).add(row * k_u + code_index) as f32;
-                                    let scale = *(scales.as_ptr() as *const f32).add(row * groups + group);
-                                    q * scale
-                                },
-                            };
-                            let b_value = match &weight_data {
-                                WeightData::FullPrecision {
-                                    ptr,
-                                    leading_dimension,
-                                    transpose,
-                                } => {
-                                    let index = if *transpose {
-                                        b_col * leading_dimension + inner
-                                    } else {
-                                        inner * leading_dimension + b_col
-                                    };
-                                    load(ptr.as_ptr(), weights_data_type, index)
-                                },
-                                WeightData::Trellis {
-                                    ..
-                                } => trellis_weights[b_col * k_u + inner],
-                                WeightData::Quantized {
-                                    weights,
-                                    scales,
-                                    zero_points,
-                                    biases,
-                                    scale_strides,
-                                    bits,
-                                    group_size,
-                                    signed_codes,
-                                } => {
-                                    let pack_factor = 32 / *bits;
-                                    let weight_linear_index = b_col * k_u + inner;
-                                    let word_index = weight_linear_index / pack_factor;
-                                    let code_index_in_word = weight_linear_index % pack_factor;
-                                    let bit_offset = code_index_in_word * *bits;
-                                    let weights_words = weights.as_ptr() as *const u32;
-                                    let word = weights_words.add(word_index).read_unaligned();
-                                    let code_mask = (1u32 << bits) - 1;
-                                    let mut weight_code = ((word >> bit_offset) & code_mask) as u8;
-                                    if *signed_codes {
-                                        weight_code ^= 1u8 << (bits - 1);
-                                    }
-                                    let quantized_value = f32::from(weight_code);
-                                    let group_index = inner / group_size;
-                                    let metadata_index = b_col * scale_strides.output_stride as usize
-                                        + group_index * scale_strides.group_stride as usize;
-                                    let scale = load(scales.as_ptr(), weights_data_type, metadata_index);
-                                    let midpoint = (1u32 << (bits - 1)) as f32;
-                                    let zero_point = zero_points.as_ref().map(|(zp, strides)| {
-                                        let zero_point_index = b_col * strides.output_stride as usize
-                                            + group_index * strides.group_stride as usize;
-                                        if *bits == 4 {
-                                            let byte_index = zero_point_index / 2;
-                                            let byte_value = *zp.as_ptr().add(byte_index);
-                                            if zero_point_index.is_multiple_of(2) {
-                                                (byte_value & 0x0F) as f32
-                                            } else {
-                                                ((byte_value >> 4) & 0x0F) as f32
-                                            }
-                                        } else {
-                                            *zp.as_ptr().add(zero_point_index) as f32
-                                        }
-                                    });
-                                    let bias_term = if let Some(zp) = zero_point {
-                                        -scale * zp
-                                    } else if let Some(b) = biases {
-                                        load(b.as_ptr(), weights_data_type, metadata_index)
-                                    } else {
-                                        -scale * midpoint
-                                    };
-                                    scale * quantized_value + bias_term
-                                },
-                            };
+                        for (&a_value, &b_value) in a_row.iter().zip(&b_row) {
                             accumulator += a_value * b_value;
                         }
 

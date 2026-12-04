@@ -83,7 +83,7 @@ impl SlangTarget for WebGPU {
     }
 
     fn emit(
-        _compiler: &BlockingSlangCompiler<Self>,
+        compiler: &BlockingSlangCompiler<Self>,
         gpu_types: &SlangGpuTypes,
         module: &Module,
         kernels: &[SlangKernel],
@@ -107,13 +107,20 @@ impl SlangTarget for WebGPU {
 
         Self::validate_output(&output_file).with_context(|| format!("cannot validate {}", output_file.display()))?;
 
+        let relative_file = output_file
+            .strip_prefix(&compiler.fields.output_directory)
+            .context("WGSL output is outside output directory")?
+            .to_str()
+            .context("WGSL path is not UTF-8")?
+            .replace('\\', "/");
+
         let bindgen_tokens = bindgen_file::bindgen_file(
             linked,
             kernels,
             &gpu_types.paths.entries().map(|(name, path)| (name.to_owned(), path.to_owned())).collect(),
             &gpu_types.paths,
             &constants,
-            &output_file,
+            &relative_file,
         )
         .context("cannot generate bindings")?;
 
@@ -121,9 +128,10 @@ impl SlangTarget for WebGPU {
     }
 
     fn bindgen_global(
-        _fields: &SlangCompilerFields<Self>,
+        fields: &SlangCompilerFields<Self>,
         modules: &[(PathBuf, &[Kernel], &[KernelName])],
     ) -> anyhow::Result<TokenStream> {
+        println!("cargo::rustc-env=UZU_WEBGPU_SHADER_DIR={}", fields.output_directory.display());
         let kernels = modules
             .iter()
             .filter(|(_, public, _)| !public.is_empty())

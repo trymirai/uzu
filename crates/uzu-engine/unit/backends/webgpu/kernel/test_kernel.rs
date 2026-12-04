@@ -22,7 +22,7 @@ use crate::{
     tests::helpers::{buffer_to_vec, create_buffer_with_data, submit_command_buffer},
 };
 
-include!(concat!(env!("OUT_DIR"), "/webgpu/test_kernel.rs"));
+include!(concat!(env!("UZU_WEBGPU_SHADER_DIR"), "/test_kernel.rs"));
 
 fn data<T: DataTypeRepr>(count: usize) -> Vec<T> {
     (0..count).map(|i| T::from((i % 31) as f32 / 4.0 - 3.75).unwrap()).collect()

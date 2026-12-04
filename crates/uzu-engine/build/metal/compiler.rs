@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     env, fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::Context;
@@ -68,7 +69,7 @@ fn shard_footers(kernel_wrappers: &[KernelWrappers]) -> Vec<String> {
 #[derive(Serialize, Deserialize)]
 struct Cached {
     cache_key: [u8; blake3::OUT_LEN],
-    dependency_hashes: HashMap<Box<str>, [u8; blake3::OUT_LEN]>,
+    dependency_hashes: HashMap<String, [u8; blake3::OUT_LEN]>,
     public_kernels: Box<[Kernel]>,
     has_kernels: bool,
 }
@@ -78,9 +79,11 @@ pub struct MetalCompiler {
     source_directory: PathBuf,
     gpu_types_directory: PathBuf,
     output_directory: PathBuf,
+    bindgen_file: PathBuf,
     metallib_compressed: bool,
     toolchain: MetalToolchain,
     cache_key: [u8; blake3::OUT_LEN],
+    _lock: Option<Arc<fs::File>>,
 }
 
 impl MetalCompiler {
@@ -92,11 +95,7 @@ impl MetalCompiler {
         let gpu_types_directory = source_directory.join("generated");
 
         let out_dir = PathBuf::from(env::var("OUT_DIR").context("missing OUT_DIR")?);
-
-        let output_directory = out_dir.join("metal");
-        fs::create_dir_all(&output_directory)
-            .with_context(|| format!("cannot create {}", output_directory.display()))?;
-
+        let bindgen_file = out_dir.join("metal.rs");
         let modules_cache_path = out_dir.join("metal_modules_cache");
 
         let metallib_compressed = match env::var("OPT_LEVEL").context("missing OPT_LEVEL")?.as_str() {
@@ -118,22 +117,26 @@ impl MetalCompiler {
             hasher.finalize().into()
         };
 
+        let (output_directory, lock) = caching::shader_output_directory(&out_dir, "metal", &cache_key)?;
+
         Ok(Self {
             source_directory,
             gpu_types_directory,
             output_directory,
+            bindgen_file,
             metallib_compressed,
             toolchain,
             cache_key,
+            _lock: lock,
         })
     }
 
     fn emit_rerun_if_changed_for_dependency(
         &self,
-        path: &str,
+        path: &Path,
     ) {
-        if !Path::new(path).starts_with(&self.source_directory) {
-            println!("cargo::rerun-if-changed={path}");
+        if !path.starts_with(&self.source_directory) {
+            println!("cargo::rerun-if-changed={}", path.display());
         }
     }
 
@@ -164,11 +167,18 @@ impl MetalCompiler {
         if let Ok(cached_contents) = fs::read(&cached_file)
             && let Ok(cached) = serde_json::from_slice::<Cached>(&cached_contents)
             && cached.cache_key == *cache_key
-            && cached.dependency_hashes.iter().all(|(path, hash)| {
-                fs::read(path.as_ref()).map(|contents| blake3::hash(&contents).as_bytes() == hash).unwrap_or(false)
-            })
+            && let Ok(resolved_paths) = cached
+                .dependency_hashes
+                .iter()
+                .map(|(stored, hash)| {
+                    let resolved = caching::resolve_path(stored)?;
+                    let contents = fs::read(&resolved)?;
+                    anyhow::ensure!(blake3::hash(&contents).as_bytes() == hash);
+                    Ok(resolved)
+                })
+                .collect::<anyhow::Result<Vec<_>>>()
         {
-            for path in cached.dependency_hashes.keys() {
+            for path in &resolved_paths {
                 self.emit_rerun_if_changed_for_dependency(path);
             }
             debug_log!("compile cached: {source_path_relative_str}");
@@ -182,14 +192,13 @@ impl MetalCompiler {
 
         let dependency_hashes = dependencies
             .into_iter()
-            .map(|path| {
-                self.emit_rerun_if_changed_for_dependency(&path);
-                Ok((
-                    path.clone(),
-                    blake3::hash(&fs::read(path.as_ref()).with_context(|| format!("cannot read {path}"))?).into(),
-                ))
+            .map(|dependency| {
+                let path = Path::new(dependency.as_ref());
+                self.emit_rerun_if_changed_for_dependency(path);
+                let contents = fs::read(path).with_context(|| format!("cannot read {dependency}"))?;
+                Ok((caching::relativize_path(path)?, blake3::hash(&contents).into()))
             })
-            .collect::<anyhow::Result<HashMap<Box<str>, [u8; blake3::OUT_LEN]>>>()
+            .collect::<anyhow::Result<HashMap<String, [u8; blake3::OUT_LEN]>>>()
             .context("cannot hash dependencies")?;
 
         let mut num_variants = 0;
@@ -249,7 +258,14 @@ impl MetalCompiler {
                 format_ident!("MTLB_{}", blake3::hash(source_path_relative_str.as_bytes()).to_hex().to_uppercase());
             let metallib_file_strs = metallib_maybe_compressed_files
                 .iter()
-                .map(|file| file.to_str().context("metallib path is not utf-8"))
+                .map(|file| {
+                    Ok(file
+                        .strip_prefix(&self.output_directory)
+                        .context("metallib is outside output directory")?
+                        .to_str()
+                        .context("metallib path is not utf-8")?
+                        .replace('\\', "/"))
+                })
                 .collect::<anyhow::Result<Vec<_>>>()?;
 
             let bindings = kernel_infos
@@ -268,7 +284,9 @@ impl MetalCompiler {
                 .collect::<anyhow::Result<Vec<_>>>()?;
 
             let tokens = quote! {
-                const #library_const: [&[u8]; #num_shards] = [#(include_bytes!(#metallib_file_strs)),*];
+                const #library_const: [&[u8]; #num_shards] = [
+                    #(include_bytes!(concat!(env!("UZU_METAL_SHADER_DIR"), "/", #metallib_file_strs))),*
+                ];
 
                 #(#bindings)*
             };
@@ -340,8 +358,9 @@ impl Compiler for MetalCompiler {
             .collect::<Vec<(PathBuf, &[Kernel])>>();
         kernels_bindgen.sort_by(|(a_path, _a_kernels), (b_path, _b_kernels)| a_path.cmp(b_path));
 
+        println!("cargo::rustc-env=UZU_METAL_SHADER_DIR={}", self.output_directory.display());
         let tokens = bindgen_global(&kernels_bindgen).context("cannot generate bindings")?;
-        write_tokens(tokens, self.output_directory.with_extension("rs")).context("cannot write bindings")?;
+        write_tokens(tokens, &self.bindgen_file).context("cannot write bindings")?;
 
         Ok(compiled.into_iter().map(|(path, kernels, _has_kernels)| (path, kernels)).collect())
     }

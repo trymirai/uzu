@@ -29,6 +29,10 @@ jobs:
       - uses: actions/checkout@v7
       - id: setup
         uses: ./.github/actions/setup-nix
+        with:
+          shader-cache: metal-webgpu
+          rust-cache: 'true'
+          rust-cache-key: linters
 
       - name: Check that Cargo.lock is consistent with Cargo.toml
         run: cargo metadata --locked --format-version=1 > /dev/null
@@ -73,6 +77,7 @@ jobs:
             backend: 'metal'
             tests: true
             benches: true
+            hanashi-data: true
           - host: 'macos'
             backend: 'webgpu'
             tests: true
@@ -102,12 +107,16 @@ jobs:
       - uses: actions/checkout@v7
       - id: setup
         uses: ./.github/actions/setup-nix
+        with:
+          shader-cache: ${{ matrix.backend || (matrix.target == 'wasm32-unknown-unknown' && 'webgpu' || 'vulkan') }}
+          rust-cache: 'true'
+          rust-cache-key: ${{ matrix.host }}-${{ matrix.backend || matrix.target || 'cli' }}
 
       - name: Check that Cargo.lock is consistent with Cargo.toml
         run: cargo metadata --locked --format-version=1 > /dev/null
 
       - name: Download test data
-        if: ${{ matrix.tests == true }}
+        if: ${{ matrix.hanashi-data == true }}
         run: cargo tools hanashi-tokenizers
 
       - name: Lint with clippy
@@ -120,6 +129,8 @@ jobs:
             -- -D warnings
 
       - name: Build crates
+        env:
+          CARGO_TARGET_DIR: ${{ matrix.tests && format('{0}/target-stable', runner.temp) || format('{0}/target', github.workspace) }}
         run: |
           cargo +stable build \
             ${{ matrix.target && format('--target {0}', matrix.target) || '' }} \
@@ -138,6 +149,8 @@ jobs:
 
       - name: Run tests
         if: ${{ matrix.tests }}
+        env:
+          LP_NUM_THREADS: '1'
         run: |
           cargo +nightly nextest run --profile=ci \
             ${{ matrix.target && format('--target {0}', matrix.target) || '' }} \
@@ -180,8 +193,16 @@ jobs:
       - uses: actions/checkout@v7
       - if: ${{ runner.os != 'Windows' }}
         uses: ./.github/actions/setup-nix
+        with:
+          shader-cache: ${{ matrix.host == 'macos' && 'metal' || 'vulkan' }}
+          rust-cache: 'true'
+          rust-cache-key: validate-bindings-${{ matrix.host }}
       - if: ${{ runner.os == 'Windows' }}
         uses: ./.github/actions/setup-legacy
+        with:
+          shader-cache: vulkan
+          rust-cache: 'true'
+          rust-cache-key: validate-bindings-windows
       - if: ${{ runner.os == 'Windows' }}
         uses: actions/setup-java@v5
         with:
@@ -297,8 +318,16 @@ jobs:
       - uses: actions/checkout@v7
       - if: ${{ runner.os == 'macOS' }}
         uses: ./.github/actions/setup-nix
+        with:
+          shader-cache: metal
+          rust-cache: 'true'
+          rust-cache-key: mirai-gui-macos
       - if: ${{ runner.os != 'macOS' }}
         uses: ./.github/actions/setup-legacy
+        with:
+          shader-cache: vulkan
+          rust-cache: 'true'
+          rust-cache-key: mirai-gui-${{ matrix.host }}
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -321,6 +350,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-legacy
+        with:
+          shader-cache: vulkan
+          rust-cache: 'true'
+          rust-cache-key: kotlin-android
       - uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
@@ -351,6 +384,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-nix
+        with:
+          shader-cache: metal
+          rust-cache: 'true'
+          rust-cache-key: uzu-pi-extension
 
       - name: Build monorepo bindings
         working-directory: crates/legacy/uzu/bindings/typescript

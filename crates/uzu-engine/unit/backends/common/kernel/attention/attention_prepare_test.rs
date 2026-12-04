@@ -50,6 +50,7 @@ const CLIP_THRESHOLDS: [f32; 3] = [2.0, 22.627417, 0.0];
 const CLIP_NORM_RATIOS: [f32; 2] = [0.5, 3.0];
 
 fn run_prepare<B: Backend, const DIM: usize>(
+    context: &B::Context,
     num_q_heads: u32,
     normalization: NormCase,
     fused: bool,
@@ -145,10 +146,9 @@ fn run_prepare<B: Backend, const DIM: usize>(
     if key_reference && !has_trie {
         rows[row_stride + key_offset..row_stride + key_offset + DIM].fill(bf16::ZERO);
     }
-    let context = block_on(B::Context::new()).unwrap();
-    let layout = kv_layout::<B>(&context, DIM as u32, 1);
-    let qkvg = create_buffer_with_data::<B, bf16>(&context, &rows);
-    let norm_scales = weights.map(|weights| create_buffer_with_data::<B, f32>(&context, &weights));
+    let layout = kv_layout::<B>(context, DIM as u32, 1);
+    let qkvg = create_buffer_with_data::<B, bf16>(context, &rows);
+    let norm_scales = weights.map(|weights| create_buffer_with_data::<B, f32>(context, &weights));
     let query_heads = if keys_only {
         0
     } else {
@@ -156,22 +156,21 @@ fn run_prepare<B: Backend, const DIM: usize>(
     };
     let has_queries = query_heads != 0;
     let query_count = query_heads as usize * SUFFIX;
-    let mut q_codes = has_queries.then(|| create_buffer_with_data::<B, i8>(&context, &vec![0; query_count * DIM]));
-    let mut q_scales =
-        has_queries.then(|| create_buffer_with_data::<B, bf16>(&context, &vec![bf16::ZERO; query_count]));
-    let mut k_codes = create_buffer_with_data::<B, i8>(&context, &vec![0; code_bytes]);
-    let mut v_codes = create_buffer_with_data::<B, u8>(&context, &vec![0; code_bytes]);
-    let mut k_scales = create_buffer_with_data::<B, bf16>(&context, &[bf16::ZERO; CACHE_TOKENS]);
-    let mut v_scales = create_buffer_with_data::<B, bf16>(&context, &[bf16::ZERO; CACHE_TOKENS]);
+    let mut q_codes = has_queries.then(|| create_buffer_with_data::<B, i8>(context, &vec![0; query_count * DIM]));
+    let mut q_scales = has_queries.then(|| create_buffer_with_data::<B, bf16>(context, &vec![bf16::ZERO; query_count]));
+    let mut k_codes = create_buffer_with_data::<B, i8>(context, &vec![0; code_bytes]);
+    let mut v_codes = create_buffer_with_data::<B, u8>(context, &vec![0; code_bytes]);
+    let mut k_scales = create_buffer_with_data::<B, bf16>(context, &[bf16::ZERO; CACHE_TOKENS]);
+    let mut v_scales = create_buffer_with_data::<B, bf16>(context, &[bf16::ZERO; CACHE_TOKENS]);
     let rope_dim = DIM as u32 / 2;
     let rope_inverse_frequencies = create_buffer_with_data::<B, f32>(
-        &context,
+        context,
         &(0..rope_dim / 2).map(|pair| 10_000f32.powf(-2.0 * pair as f32 / rope_dim as f32)).collect::<Vec<_>>(),
     );
     let mut affine = normalization.affine.map(|affine| affine && fused);
     affine[0] &= has_queries;
     let kernel = <B::Kernels as Kernels>::AttentionPrepareKernel::new(
-        &context,
+        context,
         DataType::BF16,
         DIM as u32,
         rope_kind,
@@ -188,7 +187,7 @@ fn run_prepare<B: Backend, const DIM: usize>(
     )
     .unwrap();
     let nodes = create_buffer_with_data::<B, u32>(
-        &context,
+        context,
         bytemuck::cast_slice(&[0, 4].map(|height| TrieNode {
             trie_start: 0,
             trie_end: 0,
@@ -196,10 +195,10 @@ fn run_prepare<B: Backend, const DIM: usize>(
             parent: -1,
         })),
     );
-    let block_token_rows = create_buffer_with_data::<B, i32>(&context, &[0, 0, 3, 3, 3, 3, 4, 4]);
-    let mut raw_keys = create_buffer_with_data::<B, bf16>(&context, &[cached_key, vec![bf16::ZERO; 5 * DIM]].concat());
+    let block_token_rows = create_buffer_with_data::<B, i32>(context, &[0, 0, 3, 3, 3, 3, 4, 4]);
+    let mut raw_keys = create_buffer_with_data::<B, bf16>(context, &[cached_key, vec![bf16::ZERO; 5 * DIM]].concat());
     let mut rope_coordinates =
-        create_buffer_with_data::<B, u32>(&context, &[[0, 1, 1], [0; 3], [0; 3], [0; 3], [0; 3]].concat());
+        create_buffer_with_data::<B, u32>(context, &[[0, 1, 1], [0; 3], [0; 3], [0; 3], [0; 3]].concat());
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     let input_offset = if keys_only {
         key_offset * DataType::BF16.size_in_bytes()
@@ -240,15 +239,15 @@ fn run_prepare<B: Backend, const DIM: usize>(
         &mut command_buffer,
     );
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
-    let raw_keys = pool_keys.then(|| buffer_to_vec::<B, bf16>(&context, &raw_keys));
+    let raw_keys = pool_keys.then(|| buffer_to_vec::<B, bf16>(context, &raw_keys));
     if let Some(raw_keys) = &raw_keys {
         assert_eq!(&raw_keys[3 * DIM..5 * DIM], keys.concat());
     }
     PrepareOutput {
         codes: [q_codes.as_ref(), Some(&k_codes), Some(&v_codes)]
-            .map(|buffer| buffer.map_or_else(Vec::new, |buffer| buffer_to_vec::<B, u8>(&context, buffer))),
+            .map(|buffer| buffer.map_or_else(Vec::new, |buffer| buffer_to_vec::<B, u8>(context, buffer))),
         scales: [q_scales.as_ref(), Some(&k_scales), Some(&v_scales)]
-            .map(|buffer| buffer.map_or_else(Vec::new, |buffer| buffer_to_vec::<B, bf16>(&context, buffer))),
+            .map(|buffer| buffer.map_or_else(Vec::new, |buffer| buffer_to_vec::<B, bf16>(context, buffer))),
         raw_keys,
     }
 }
@@ -257,7 +256,7 @@ fn run_prepare<B: Backend, const DIM: usize>(
 fn test_attention_prepare_fused_norm() {
     use QKVL2Op::{Clip, RmsNorm};
 
-    fn check<const DIM: usize>() {
+    fn check<B: Backend, const DIM: usize>(context: &B::Context) {
         for queries in [0, 1, 4] {
             for full_layer in [false, true] {
                 for (ops, affine) in [
@@ -278,42 +277,51 @@ fn test_attention_prepare_fused_norm() {
                         (Some(RoPEKind::Sequential), false),
                         (Some(RoPEKind::InterleavedGrid), false),
                     ] {
-                        for_each_backend!(|B| {
-                            let separate =
-                                run_prepare::<B, DIM>(queries, case, false, rope, PrepareMode::Normal, has_trie);
-                            let fused = run_prepare::<B, DIM>(queries, case, true, rope, PrepareMode::Normal, has_trie);
-                            assert_eq!(
-                                separate, fused,
-                                "fused norm mismatch D{DIM} queries={queries} full_layer={full_layer} rope={rope:?}"
-                            );
-                            if ops.contains(&Clip) {
-                                return;
-                            }
-                            let pooled =
-                                run_prepare::<B, DIM>(queries, case, true, rope, PrepareMode::PoolKeys, has_trie);
-                            let key_reference =
-                                run_prepare::<B, DIM>(queries, case, true, rope, PrepareMode::KeyReference, has_trie);
-                            let keys_only =
-                                run_prepare::<B, DIM>(queries, case, true, rope, PrepareMode::KeysOnly, has_trie);
-                            assert_eq!(pooled.codes[1], keys_only.codes[1]);
-                            assert_eq!(pooled.scales[1], keys_only.scales[1]);
-                            assert_eq!(pooled.raw_keys, keys_only.raw_keys);
-                            assert!(keys_only.codes[0].is_empty());
-                            assert!(keys_only.scales[0].is_empty());
-                            for (head, reference) in [fused, key_reference].iter().enumerate() {
-                                assert_eq!(pooled.codes[head], reference.codes[head]);
-                                assert_eq!(pooled.scales[head], reference.scales[head]);
-                            }
-                        });
+                        let separate =
+                            run_prepare::<B, DIM>(context, queries, case, false, rope, PrepareMode::Normal, has_trie);
+                        let fused =
+                            run_prepare::<B, DIM>(context, queries, case, true, rope, PrepareMode::Normal, has_trie);
+                        assert_eq!(
+                            separate, fused,
+                            "fused norm mismatch D{DIM} queries={queries} full_layer={full_layer} rope={rope:?}"
+                        );
+                        if ops.contains(&Clip) {
+                            return;
+                        }
+                        let pooled =
+                            run_prepare::<B, DIM>(context, queries, case, true, rope, PrepareMode::PoolKeys, has_trie);
+                        let key_reference = run_prepare::<B, DIM>(
+                            context,
+                            queries,
+                            case,
+                            true,
+                            rope,
+                            PrepareMode::KeyReference,
+                            has_trie,
+                        );
+                        let keys_only =
+                            run_prepare::<B, DIM>(context, queries, case, true, rope, PrepareMode::KeysOnly, has_trie);
+                        assert_eq!(pooled.codes[1], keys_only.codes[1]);
+                        assert_eq!(pooled.scales[1], keys_only.scales[1]);
+                        assert_eq!(pooled.raw_keys, keys_only.raw_keys);
+                        assert!(keys_only.codes[0].is_empty());
+                        assert!(keys_only.scales[0].is_empty());
+                        for (head, reference) in [fused, key_reference].iter().enumerate() {
+                            assert_eq!(pooled.codes[head], reference.codes[head]);
+                            assert_eq!(pooled.scales[head], reference.scales[head]);
+                        }
                     }
                 }
             }
         }
     }
-    check::<64>();
-    check::<128>();
-    check::<256>();
-    check::<512>();
+    for_each_backend!(|B| {
+        let context = block_on(<B as Backend>::Context::new()).unwrap();
+        check::<B, 64>(&context);
+        check::<B, 128>(&context);
+        check::<B, 256>(&context);
+        check::<B, 512>(&context);
+    });
 }
 
 /// Codes and scales of the query head of each of `rows`, rotated at `position_offset + row` or over `grid`

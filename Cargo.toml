@@ -274,4 +274,5 @@ lto = "thin"
 
 [profile.test]
 opt-level = 2
+debug = "line-tables-only"
 overflow-checks = true

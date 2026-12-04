@@ -15,6 +15,7 @@ result
 # Rust
 /debug/
 /target/
+/.shader-cache/
 **/*.rs.bk
 
 # Python
