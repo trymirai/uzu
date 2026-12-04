@@ -125,7 +125,7 @@ struct Cached {
 pub struct BlockingSlangCompiler<T: SlangTarget> {
     sessions: Vec<Session>,
     global_session: GlobalSession,
-    pub fields: SlangCompilerFields<T>,
+    fields: SlangCompilerFields<T>,
 }
 
 unsafe impl<T: SlangTarget> Send for BlockingSlangCompiler<T> {}

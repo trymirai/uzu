@@ -1,4 +1,7 @@
-use std::collections::{HashMap, hash_map::Entry};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    path::Path,
+};
 
 use anyhow::{Context, bail, ensure};
 use proc_macro2::TokenStream;
@@ -24,9 +27,11 @@ pub fn bindgen_file(
     gpu_type_map: &HashMap<String, String>,
     gpu_type_paths: &GpuTypePaths,
     constants: &HashMap<String, String>,
-    object_file: &str,
+    object_file: &Path,
 ) -> anyhow::Result<TokenStream> {
     let shader = linked_component.layout(0).context("cannot get layout")?;
+    let object_name = object_file.file_name().and_then(|name| name.to_str()).context("WGSL path is not UTF-8")?;
+    let object_file = object_file.to_str().unwrap();
     let object_constant = format_ident!("WGSL_{}", blake3::hash(object_file.as_bytes()).to_hex().to_uppercase());
 
     let generated_kernels = kernels
@@ -38,7 +43,7 @@ pub fn bindgen_file(
 
     Ok(quote! {
         #[allow(dead_code)]
-        const #object_constant: &str = include_str!(concat!(env!("UZU_WEBGPU_SHADER_DIR"), "/", #object_file));
+        const #object_constant: &str = include_str!(#object_name);
 
         #(#generated_kernels)*
     })

@@ -258,14 +258,7 @@ impl MetalCompiler {
                 format_ident!("MTLB_{}", blake3::hash(source_path_relative_str.as_bytes()).to_hex().to_uppercase());
             let metallib_file_strs = metallib_maybe_compressed_files
                 .iter()
-                .map(|file| {
-                    Ok(file
-                        .strip_prefix(&self.output_directory)
-                        .context("metallib is outside output directory")?
-                        .to_str()
-                        .context("metallib path is not utf-8")?
-                        .replace('\\', "/"))
-                })
+                .map(|file| file.file_name().and_then(|name| name.to_str()).context("metallib path is not utf-8"))
                 .collect::<anyhow::Result<Vec<_>>>()?;
 
             let bindings = kernel_infos
@@ -284,9 +277,7 @@ impl MetalCompiler {
                 .collect::<anyhow::Result<Vec<_>>>()?;
 
             let tokens = quote! {
-                const #library_const: [&[u8]; #num_shards] = [
-                    #(include_bytes!(concat!(env!("UZU_METAL_SHADER_DIR"), "/", #metallib_file_strs))),*
-                ];
+                const #library_const: [&[u8]; #num_shards] = [#(include_bytes!(#metallib_file_strs)),*];
 
                 #(#bindings)*
             };
@@ -358,7 +349,6 @@ impl Compiler for MetalCompiler {
             .collect::<Vec<(PathBuf, &[Kernel])>>();
         kernels_bindgen.sort_by(|(a_path, _a_kernels), (b_path, _b_kernels)| a_path.cmp(b_path));
 
-        println!("cargo::rustc-env=UZU_METAL_SHADER_DIR={}", self.output_directory.display());
         let tokens = bindgen_global(&kernels_bindgen).context("cannot generate bindings")?;
         write_tokens(tokens, &self.bindgen_file).context("cannot write bindings")?;
 

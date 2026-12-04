@@ -27,25 +27,16 @@ pub fn workspace_dir() -> anyhow::Result<&'static Path> {
     Ok(WORKSPACE_DIR.get_or_init(|| workspace_dir))
 }
 
-fn normalized_relative(
-    base: &Path,
-    path: &Path,
-) -> String {
-    let relative = path.strip_prefix(base).unwrap_or(path);
-    relative.to_string_lossy().replace('\\', "/")
-}
-
 pub fn relativize_path(path: &Path) -> anyhow::Result<String> {
     let base = workspace_dir()?;
     let relative = path.strip_prefix(base).unwrap_or(path);
-    Ok(relative.to_str().context("dependency path is not UTF-8")?.replace('\\', "/"))
+    Ok(relative.to_str().context("path is not UTF-8")?.replace('\\', "/"))
 }
 
 pub fn resolve_path(stored: &str) -> anyhow::Result<PathBuf> {
     Ok(workspace_dir()?.join(stored))
 }
 
-// Holds an advisory file lock on the keyed cache directory when `BUILD_CACHE_DIR` is enabled.
 pub fn shader_output_directory(
     out_dir: &Path,
     target_name: &str,
@@ -73,7 +64,6 @@ pub fn shader_output_directory(
 
 fn hash_directory(
     hasher: &mut blake3::Hasher,
-    base: &Path,
     directory: &Path,
 ) -> anyhow::Result<()> {
     let mut files: Vec<PathBuf> = WalkDir::new(directory)
@@ -87,7 +77,7 @@ fn hash_directory(
     files.sort();
 
     for file in files {
-        hash_file(hasher, base, &file)?;
+        hash_file(hasher, &file)?;
     }
 
     Ok(())
@@ -95,10 +85,9 @@ fn hash_directory(
 
 fn hash_file(
     hasher: &mut blake3::Hasher,
-    base: &Path,
     file: &Path,
 ) -> anyhow::Result<()> {
-    hasher.update(normalized_relative(base, file).as_bytes());
+    hasher.update(relativize_path(file)?.as_bytes());
     hasher.update(b"\0");
     hasher.update(&fs::read(file).with_context(|| format!("cannot read {}", file.display()))?);
     hasher.update(b"\0");
@@ -114,10 +103,10 @@ pub fn build_system_hash() -> anyhow::Result<&'static blake3::Hash> {
         let workspace_dir = workspace_dir()?;
 
         let mut hasher = blake3::Hasher::new();
-        hash_file(&mut hasher, workspace_dir, &workspace_dir.join("Cargo.toml")).context("cannot hash Cargo.toml")?;
-        hash_file(&mut hasher, workspace_dir, &workspace_dir.join("Cargo.lock")).context("cannot hash Cargo.lock")?;
-        hash_file(&mut hasher, workspace_dir, &crate_dir.join("Cargo.toml")).context("cannot hash Cargo.toml")?;
-        hash_directory(&mut hasher, workspace_dir, &crate_dir.join("build")).context("cannot hash build/")?;
+        hash_file(&mut hasher, &workspace_dir.join("Cargo.toml")).context("cannot hash Cargo.toml")?;
+        hash_file(&mut hasher, &workspace_dir.join("Cargo.lock")).context("cannot hash Cargo.lock")?;
+        hash_file(&mut hasher, &crate_dir.join("Cargo.toml")).context("cannot hash Cargo.toml")?;
+        hash_directory(&mut hasher, &crate_dir.join("build")).context("cannot hash build/")?;
 
         Ok(BUILD_SYSTEM_HASH.get_or_init(|| hasher.finalize()))
     }

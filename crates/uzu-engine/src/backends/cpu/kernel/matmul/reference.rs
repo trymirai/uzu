@@ -106,7 +106,6 @@ impl WeightData {
         }
     }
 
-    /// Decodes column `b_col` (`0..k` elements) of B into `out`.
     pub unsafe fn decode_column(
         &self,
         b_col: usize,
@@ -139,7 +138,6 @@ impl WeightData {
             } => {
                 assert!(b_col < *rows, "trellis row {b_col} exceeds {rows}");
                 let row_bytes = format.code_row_bytes(k as u32) as usize;
-                // SAFETY: caller ensures the codes and row_scales buffers stay alive until completion.
                 let row = unsafe { std::slice::from_raw_parts(codes.as_ptr().add(b_col * row_bytes), row_bytes) };
                 let row_scale = unsafe { *row_scales.as_ptr().add(b_col) };
                 for (column, slot) in out.iter_mut().enumerate() {

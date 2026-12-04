@@ -83,7 +83,7 @@ impl SlangTarget for WebGPU {
     }
 
     fn emit(
-        compiler: &BlockingSlangCompiler<Self>,
+        _compiler: &BlockingSlangCompiler<Self>,
         gpu_types: &SlangGpuTypes,
         module: &Module,
         kernels: &[SlangKernel],
@@ -107,20 +107,13 @@ impl SlangTarget for WebGPU {
 
         Self::validate_output(&output_file).with_context(|| format!("cannot validate {}", output_file.display()))?;
 
-        let relative_file = output_file
-            .strip_prefix(&compiler.fields.output_directory)
-            .context("WGSL output is outside output directory")?
-            .to_str()
-            .context("WGSL path is not UTF-8")?
-            .replace('\\', "/");
-
         let bindgen_tokens = bindgen_file::bindgen_file(
             linked,
             kernels,
             &gpu_types.paths.entries().map(|(name, path)| (name.to_owned(), path.to_owned())).collect(),
             &gpu_types.paths,
             &constants,
-            &relative_file,
+            &output_file,
         )
         .context("cannot generate bindings")?;
 

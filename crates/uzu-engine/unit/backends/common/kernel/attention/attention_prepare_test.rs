@@ -286,7 +286,7 @@ fn test_attention_prepare_fused_norm() {
                             "fused norm mismatch D{DIM} queries={queries} full_layer={full_layer} rope={rope:?}"
                         );
                         if ops.contains(&Clip) {
-                            return;
+                            continue;
                         }
                         let pooled =
                             run_prepare::<B, DIM>(context, queries, case, true, rope, PrepareMode::PoolKeys, has_trie);
