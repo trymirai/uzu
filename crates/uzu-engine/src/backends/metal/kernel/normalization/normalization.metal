@@ -25,6 +25,7 @@ PUBLIC KERNEL(Normalization)(
     const device AffineT* biases OPTIONAL(has_biases),
     device OutputT* output,
     device InputT* shortcut OPTIONAL(copy_to_shortcut),
+    const device InputT* injection_logits OPTIONAL(gated_add),
     const device int32_t* hadamard_factors OPTIONAL(use_hadamard),
     constant uint& batch_size,
     constant uint& element_count,
@@ -36,6 +37,7 @@ PUBLIC KERNEL(Normalization)(
     const bool full_layer SPECIALIZE,
     const bool copy_to_shortcut SPECIALIZE,
     const bool residual_add SPECIALIZE,
+    const bool gated_add SPECIALIZE,
     const bool use_hadamard SPECIALIZE,
     const uint hadamard_size SPECIALIZE,
     const bool has_biases SPECIALIZE,
@@ -51,11 +53,13 @@ PUBLIC KERNEL(Normalization)(
 
   const uint batch_offset = batch_idx * element_count;
   const uint affine_offset = (batch_idx % mixture_size) * element_count;
-  input += batch_offset;
+  input += gated_add ? batch_idx / mixture_size * element_count : batch_offset;
   output += batch_offset;
   if (copy_to_shortcut) {
     shortcut += batch_offset;
   }
+  const float gate =
+      gated_add ? 2.0f / (1.0f + exp(-(float(injection_logits[batch_idx]) / float(mixture_size)))) : 0.0f;
 
   // Step 1 - threads read from global and accumulate sum / sum of squares
   AccumT thread_sum = static_cast<AccumT>(0.0f);
@@ -66,9 +70,12 @@ PUBLIC KERNEL(Normalization)(
     // We can also fuse:
     // - TensorCopy (copy_to_shortcut)
     // - TensorAddSwap (copy_to_shortcut + residual_add)
+    // - GatedResidualUpdate (+ gated_add): input is the update, one row per mixture
     // Normalization in TensorAddSwap fusion mode operates on input + shortcut
     if (copy_to_shortcut) {
-      if (residual_add) {
+      if (gated_add) {
+        vals = vec<InputT, VALUES_PER_THREAD>(float4(load_vec4(shortcut + first)) + gate * float4(vals));
+      } else if (residual_add) {
         vals += load_vec4(shortcut + first);
       }
       store_vec4(shortcut + first, vals);

@@ -43,6 +43,7 @@ pub struct Normalization<B: Backend> {
     input_data_type: DataType,
     output_data_type: DataType,
     kernel: <B::Kernels as Kernels>::NormalizationKernel,
+    gated_add_kernel: Option<<B::Kernels as Kernels>::NormalizationKernel>,
 }
 
 impl<B: Backend> Normalization<B> {
@@ -70,6 +71,7 @@ impl<B: Backend> Normalization<B> {
         .await
     }
 
+    /// A mixture norm also supports [`Self::encode_gated_add`].
     pub async fn new_mixture(
         mixture_size: Option<u32>,
         element_count: u32,
@@ -105,23 +107,28 @@ impl<B: Backend> Normalization<B> {
             None
         };
 
-        let kernel = <B::Kernels as Kernels>::NormalizationKernel::new(
-            context,
-            input_data_type,
-            DataType::F32,
-            output_data_type,
-            DataType::F32,
-            false,
-            config.subtract_mean,
-            config.upcast_mode == UpcastMode::FullLayer,
-            copy_to_shortcut,
-            residual_add,
-            hadamard_factors.is_some(),
-            hadamard_size.unwrap_or(HADAMARD_TRANSFORM_BLOCK_SIZE),
-            biases.is_some(),
-            scales.is_some(),
-        )
-        .map_err(NormalizationNewError::Backend)?;
+        let new_kernel = |copy_to_shortcut, residual_add, gated_add| {
+            <B::Kernels as Kernels>::NormalizationKernel::new(
+                context,
+                input_data_type,
+                DataType::F32,
+                output_data_type,
+                DataType::F32,
+                false,
+                config.subtract_mean,
+                config.upcast_mode == UpcastMode::FullLayer,
+                copy_to_shortcut,
+                residual_add,
+                gated_add,
+                hadamard_factors.is_some(),
+                hadamard_size.unwrap_or(HADAMARD_TRANSFORM_BLOCK_SIZE),
+                biases.is_some(),
+                scales.is_some(),
+            )
+            .map_err(NormalizationNewError::Backend)
+        };
+        let kernel = new_kernel(copy_to_shortcut, residual_add, false)?;
+        let gated_add_kernel = mixture_size.map(|_| new_kernel(true, true, true)).transpose()?;
 
         Ok(Self {
             epsilon: config.epsilon,
@@ -134,6 +141,7 @@ impl<B: Backend> Normalization<B> {
             input_data_type,
             output_data_type,
             kernel,
+            gated_add_kernel,
         })
     }
 
@@ -145,18 +153,65 @@ impl<B: Backend> Normalization<B> {
         shortcut: Option<impl BufferMut<Backend = B>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, B::Error> {
+        let row_offset_bytes = self.row_offset_bytes(row_offset);
+        self.encode_rows(
+            &self.kernel,
+            input.subrange(row_offset_bytes..),
+            None::<&B::ScratchBuffer>,
+            shortcut.map(|shortcut| shortcut.subrange_mut(row_offset_bytes..)),
+            row_count,
+            command_buffer,
+        )
+    }
+
+    /// Adds `2 * sigmoid(injection_logit / mixture_size) * update` into `streams` in place (the pending
+    /// `GatedResidualUpdate`), then normalizes them. `update` has one row per mixture.
+    pub fn encode_gated_add(
+        &self,
+        update: impl BufferRef<Backend = B>,
+        injection_logits: impl BufferRef<Backend = B>,
+        streams: impl BufferMut<Backend = B>,
+        row_offset: u32,
+        row_count: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, B::Error> {
+        let row_offset_bytes = self.row_offset_bytes(row_offset);
+        self.encode_rows(
+            self.gated_add_kernel.as_ref().expect("gated add needs a mixture norm"),
+            update.subrange(row_offset_bytes / self.mixture_size as usize..),
+            Some(injection_logits.subrange(row_offset as usize * self.input_data_type.size_in_bytes()..)),
+            Some(streams.subrange_mut(row_offset_bytes..)),
+            row_count,
+            command_buffer,
+        )
+    }
+
+    fn row_offset_bytes(
+        &self,
+        row_offset: u32,
+    ) -> usize {
         debug_assert!(row_offset.is_multiple_of(self.mixture_size));
-        let row_size = size_for_shape(&[self.element_count], self.input_data_type);
-        let row_offset_bytes = row_offset as usize * row_size;
-        let shortcut = shortcut.map(|shortcut| shortcut.subrange_mut(row_offset_bytes..));
+        row_offset as usize * size_for_shape(&[self.element_count], self.input_data_type)
+    }
+
+    fn encode_rows(
+        &self,
+        kernel: &<B::Kernels as Kernels>::NormalizationKernel,
+        input: impl BufferRef<Backend = B>,
+        injection_logits: Option<impl BufferRef<Backend = B>>,
+        shortcut: Option<impl BufferMut<Backend = B>>,
+        row_count: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, B::Error> {
         let mut output =
             command_buffer.allocate_scratch_for_shape(&[row_count, self.element_count], self.output_data_type)?;
-        self.kernel.encode(
-            Some(input.subrange(row_offset_bytes..)),
+        kernel.encode(
+            Some(input),
             self.scales.as_ref(),
             self.biases.as_ref(),
             &mut output,
             shortcut,
+            injection_logits,
             self.hadamard_factors.as_deref(),
             row_count,
             self.element_count,

@@ -48,6 +48,7 @@ fn get_output<
         full_layer,
         false,
         false,
+        false,
         rht.is_some(),
         rht.map_or(HADAMARD_TRANSFORM_BLOCK_SIZE, |(_, hadamard_size)| hadamard_size),
         false,
@@ -67,6 +68,7 @@ fn get_output<
         None::<&B::GlobalGpuBuffer>,
         &mut output_buffer,
         None::<&mut B::GlobalGpuBuffer>,
+        None::<&B::GlobalGpuBuffer>,
         hadamard_factors_buffer.as_ref(),
         batch_size,
         element_count,
@@ -295,4 +297,82 @@ fn test_normalization_f32_f32_f32() {
 #[uzu_test]
 fn test_normalization_bf16_bf16_bf16() {
     test_normalization::<bf16, bf16, bf16>();
+}
+
+// A pending gated update added into the streams in place, then normalized.
+fn gated_add_outputs<B: Backend>(
+    streams: &[bf16],
+    update: &[bf16],
+    logits: &[f32],
+    scales: &[bf16],
+) -> (Vec<bf16>, Vec<bf16>) {
+    let context = block_on(B::Context::new()).expect("Failed to create Context");
+    let stream_count = 4;
+    let model_dim = (scales.len() / stream_count) as u32;
+    let row_count = (streams.len() as u32) / model_dim;
+    let kernel = <<B as Backend>::Kernels as Kernels>::NormalizationKernel::new(
+        &context,
+        DataType::BF16,
+        DataType::BF16,
+        DataType::BF16,
+        DataType::F32,
+        false,
+        false,
+        true,
+        true,
+        true,
+        true,
+        false,
+        HADAMARD_TRANSFORM_BLOCK_SIZE,
+        false,
+        true,
+    )
+    .expect("Failed to create NormalizationKernel");
+
+    let mut streams_buffer = create_buffer_with_data::<B, bf16>(&context, streams);
+    let update_buffer = create_buffer_with_data::<B, bf16>(&context, update);
+    let logits: Vec<bf16> = logits.iter().map(|&logit| bf16::from_f32(logit)).collect();
+    let logits_buffer = create_buffer_with_data::<B, bf16>(&context, &logits);
+    let scales_buffer = create_buffer_with_data::<B, bf16>(&context, scales);
+    let mut output_buffer = create_buffer::<B, bf16>(&context, streams.len());
+
+    let mut command_buffer = context.create_command_buffer(None, None).expect("Failed to create command buffer");
+    kernel.encode(
+        Some(&update_buffer),
+        Some(&scales_buffer),
+        None::<&B::GlobalGpuBuffer>,
+        &mut output_buffer,
+        Some(&mut streams_buffer),
+        Some(&logits_buffer),
+        None::<&B::GlobalGpuBuffer>,
+        row_count,
+        model_dim,
+        1e-6,
+        1.0,
+        stream_count as u32,
+        &mut command_buffer,
+    );
+    block_on(command_buffer.end_encoding().submit().wait_until_completed()).expect("Failed to wait command buffer");
+
+    (buffer_to_vec::<B, bf16>(&context, &output_buffer), buffer_to_vec::<B, bf16>(&context, &streams_buffer))
+}
+
+#[uzu_test]
+fn test_normalization_gated_add_bf16() {
+    let (stream_count, model_dim, rows) = (4, 2048, 3);
+    let streams: Vec<bf16> =
+        (0..rows * stream_count * model_dim).map(|i| bf16::from_f32(((i * 37) % 101) as f32 * 0.03 - 1.5)).collect();
+    let update: Vec<bf16> =
+        (0..rows * model_dim).map(|i| bf16::from_f32(((i * 53) % 97) as f32 * 0.02 - 1.0)).collect();
+    let logits: Vec<f32> = (0..rows * stream_count).map(|i| i as f32 * 0.7 - 4.0).collect();
+    let scales: Vec<bf16> =
+        (0..stream_count * model_dim).map(|i| bf16::from_f32(((i * 13) % 29) as f32 * 0.05 - 0.5)).collect();
+
+    let expected = gated_add_outputs::<Cpu>(&streams, &update, &logits, &scales);
+    for_each_non_cpu_backend!(|B| {
+        let actual = gated_add_outputs::<B>(&streams, &update, &logits, &scales);
+        let backend = std::any::type_name::<B>();
+        assert_eq_float::<bf16>(&expected.1, &actual.1, 5e-2, &format!("gated add streams vs CPU on {backend}"));
+        assert_eq_float::<bf16>(&expected.0, &actual.0, 5e-2, &format!("gated add output vs CPU on {backend}"));
+    });
 }

@@ -1,4 +1,5 @@
 import definitions;
+import common.activation;
 import common.hadamard;
 import common.workgroup_reduction;
 
@@ -22,6 +23,7 @@ func Normalization<
   [[Optional("has_biases")]] Ptr<AffineT, Access.Read> biases,
   Ptr<OutputT, Access.ReadWrite> output,
   [[Optional("copy_to_shortcut")]] Ptr<InputT, Access.ReadWrite> shortcut,
+  [[Optional("gated_add")]] Ptr<InputT, Access.Read> injection_logits,
   [[Optional("use_hadamard")]] Ptr<int, Access.Read> hadamard_factors,
   uint batch_size,
   uint element_count,
@@ -35,6 +37,7 @@ func Normalization<
   [[Specialize]] bool full_layer,
   [[Specialize]] bool copy_to_shortcut,
   [[Specialize]] bool residual_add,
+  [[Specialize]] bool gated_add,
   [[Specialize]] bool use_hadamard,
   [[Specialize]] uint hadamard_size,
   [[Specialize]] bool has_biases,
@@ -43,6 +46,11 @@ func Normalization<
   static_assert(NORMALIZATION_THREADS == 1024, "Threads(1024)");
   let row = batch_idx * element_count;
   let affine_row = (batch_idx % mixture_size) * element_count;
+  let input_row = gated_add ? batch_idx / mixture_size * element_count : row;
+  float gate = 0.0;
+  if (gated_add) {
+    gate = 2.0 * sigmoid(injection_logits[batch_idx].toFloat() / float(mixture_size));
+  }
   let invocation = subgroup_invocation();
 
   float sum = 0.0;
@@ -52,10 +60,12 @@ func Normalization<
     if (in_place) {
       value = InputT.fromFloat(output[row + i].toFloat());
     } else {
-      value = input[row + i];
+      value = input[input_row + i];
     }
     if (copy_to_shortcut) {
-      if (residual_add) {
+      if (gated_add) {
+        value = InputT.fromFloat(shortcut[row + i].toFloat() + gate * value.toFloat());
+      } else if (residual_add) {
         value = InputT.fromFloat(value.toFloat() + shortcut[row + i].toFloat());
       }
       shortcut[row + i] = value;

@@ -20,6 +20,7 @@ pub fn normalization<
     #[optional(has_biases)] biases: Option<*const AffineT>,
     output: *mut OutputT,
     #[optional(copy_to_shortcut)] shortcut: Option<*mut InputT>,
+    #[optional(gated_add)] injection_logits: Option<*const InputT>,
     #[optional(use_hadamard)] hadamard_factors: Option<*const i32>,
     batch_size: u32,
     element_count: u32,
@@ -31,6 +32,7 @@ pub fn normalization<
     #[specialize] full_layer: bool,
     #[specialize] copy_to_shortcut: bool,
     #[specialize] residual_add: bool,
+    #[specialize] gated_add: bool,
     #[specialize] use_hadamard: bool,
     #[specialize] hadamard_size: u32,
     #[specialize] has_biases: bool,
@@ -41,6 +43,8 @@ pub fn normalization<
     assert_eq!(biases.is_some(), has_biases);
     assert_eq!(scales.is_some(), has_scales);
     assert!(copy_to_shortcut || !residual_add);
+    assert_eq!(injection_logits.is_some(), gated_add);
+    assert!(residual_add || !gated_add);
     assert!(!use_hadamard || element_count.is_multiple_of(hadamard_size));
 
     let input = match in_place {
@@ -58,16 +62,28 @@ pub fn normalization<
     for batch in 0..(batch_size as usize) {
         let batch_offset = batch * element_count;
         let affine_offset = (batch % mixture_size as usize) * element_count;
+        let input_offset = if gated_add {
+            batch / mixture_size as usize * element_count
+        } else {
+            batch_offset
+        };
+        let gate = injection_logits.map(|logits| {
+            let logit = unsafe { *logits.add(batch) }.to_f32().unwrap() / mixture_size as f32;
+            2.0 / (1.0 + (-logit).exp())
+        });
 
         // Compute mean / rms_inv (+ residual add or copy to shortcut)
         let mut sum = AccumT::zero();
         let mut sum_sq = AccumT::zero();
         for i in 0..element_count {
-            let input_val = unsafe { *input.add(batch_offset + i) };
+            let input_val = unsafe { *input.add(input_offset + i) };
             let mut val = input_val;
             if copy_to_shortcut {
                 let skip_ptr = unsafe { shortcut.unwrap().add(batch_offset + i) };
-                if residual_add {
+                if let Some(gate) = gate {
+                    let shortcut_val = unsafe { *skip_ptr }.to_f32().unwrap();
+                    val = InputT::from(shortcut_val + gate * val.to_f32().unwrap()).unwrap();
+                } else if residual_add {
                     val = val + unsafe { *skip_ptr };
                 }
                 unsafe { *skip_ptr = val };

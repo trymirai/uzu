@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use super::{ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput, encode_pre_norm};
+use super::{PendingUpdate, ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput, encode_pre_norm};
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
+        Backend, Buffer, CommandBuffer, CommandBufferEncoding, Kernels,
         gpu_types::activation_transform::ActivationTransformOp,
         kernel::{
             ActivationFormat, ActivationQuantization, GatedResidualExpandKernel, GatedResidualLowRankActivationKernel,
@@ -182,24 +182,34 @@ impl<B: Backend> GatedStreamReader<B> {
         })
     }
 
-    /// Returns the normalized streams (`[row_count, stream_count, model_dim]`) and their mix (`[row_count, model_dim]`).
+    /// Adds `pending` into `stream`, returns the normalized streams (`[row_count, stream_count, model_dim]`) and their
+    /// mix (`[row_count, model_dim]`).
     fn encode(
         &self,
-        stream: impl BufferRef<Backend = B>,
+        stream: &mut B::ScratchBuffer,
+        pending: Option<PendingUpdate<B>>,
         row_offset: u32,
         row_count: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(B::ScratchBuffer, B::ScratchBuffer), ResidualEncodeError<B>> {
-        let normalized = self
-            .norm
-            .encode(
+        let normalized = match pending {
+            Some(pending) => self.norm.encode_gated_add(
+                &pending.update,
+                &pending.injection_logits,
                 stream,
+                row_offset * self.stream_count,
+                row_count * self.stream_count,
+                command_buffer,
+            ),
+            None => self.norm.encode(
+                &*stream,
                 row_offset * self.stream_count,
                 row_count * self.stream_count,
                 None::<&mut B::ScratchBuffer>,
                 command_buffer,
-            )
-            .map_err(ResidualEncodeError::Backend)?;
+            ),
+        }
+        .map_err(ResidualEncodeError::Backend)?;
 
         let up_input = match &self.fused_activation {
             None => {
@@ -322,7 +332,8 @@ impl<B: Backend> GatedResidualConnection<B> {
 
     pub(super) fn encode<E: From<ResidualEncodeError<B>>>(
         &self,
-        stream: B::ScratchBuffer,
+        mut stream: B::ScratchBuffer,
+        pending: &mut Option<PendingUpdate<B>>,
         row_count: u32,
         pre_norm: Option<&Normalization<B>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
@@ -331,20 +342,34 @@ impl<B: Backend> GatedResidualConnection<B> {
             &mut <B::CommandBuffer as CommandBuffer>::Encoding,
         ) -> Result<B::ScratchBuffer, E>,
     ) -> Result<B::ScratchBuffer, E> {
-        let (normalized, mixed) = self.reader.encode(&stream, 0, row_count, command_buffer)?;
+        let (normalized, mixed) = self.reader.encode(&mut stream, pending.take(), 0, row_count, command_buffer)?;
         let injection_logits =
             self.injection.encode(normalized, row_count, command_buffer).map_err(ResidualEncodeError::LinearEncode)?;
 
         let input = encode_pre_norm(pre_norm, MaybeOwned::Owned(mixed), row_count, command_buffer)?;
         let update = sublayer_body(SublayerInput::Single(input), command_buffer)?;
 
-        let mut output = command_buffer.allocate_scratch(stream.size()).map_err(ResidualEncodeError::Backend)?;
+        *pending = Some(PendingUpdate {
+            update,
+            injection_logits,
+        });
+        Ok(stream)
+    }
+
+    pub(super) fn materialize(
+        &self,
+        stream: B::ScratchBuffer,
+        pending: PendingUpdate<B>,
+        row_count: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, B::Error> {
+        let mut output = command_buffer.allocate_scratch(stream.size())?;
         let model_dim = self.reader.model_dim;
         let stream_count = self.reader.stream_count;
         self.update.encode(
             &stream,
-            &injection_logits,
-            &update,
+            &pending.injection_logits,
+            &pending.update,
             &mut output,
             model_dim,
             stream_count,
@@ -421,13 +446,16 @@ impl<B: Backend> GatedResidualHead<B> {
 
     pub(super) fn readout(
         &self,
-        stream: &ResidualStream<B>,
+        stream: &mut ResidualStream<B>,
+        pending: Option<PendingUpdate<B>>,
         row_offset: u32,
         row_count: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, ResidualEncodeError<B>> {
-        let stream = stream.as_single().unwrap();
-        let (_, mixed) = self.reader.encode(stream, row_offset, row_count, command_buffer)?;
+        let ResidualStream::Single(stream) = stream else {
+            unreachable!()
+        };
+        let (_, mixed) = self.reader.encode(stream, pending, row_offset, row_count, command_buffer)?;
         Ok(mixed)
     }
 }
