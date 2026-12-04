@@ -51,6 +51,7 @@ pub struct DFlash<B: Backend> {
     state_kv_projection: Box<dyn Linear<B>>,
     layer_kv_dim: u32,
     layers: Box<[TransformerLayer<B>]>,
+    attention_window: Option<u32>,
     output_norm: Normalization<B>,
     model_dim: u32,
     max_context_length: u32,
@@ -115,6 +116,14 @@ impl<B: Backend> DFlash<B> {
             return Err(DFlashNewError::InvalidConfig("at least one target layer is required"));
         }
         let layer_kv_dim = Self::draft_kv_width(config)?;
+        // A draft layer without a sliding window reads every row.
+        let attention_window =
+            config.layer_configs.iter().try_fold(0, |window, layer| match &layer.mixer.body_config {
+                AnyTokenMixerConfig::AttentionConfig(attention) => {
+                    attention.sliding_window_size.map(|size| window.max(size))
+                },
+                _ => None,
+            });
         let num_layers = config.layer_configs.len() as u32;
         let target_feature_projection = <dyn Linear<B>>::new(
             config.model_dim * target_layer_count,
@@ -201,6 +210,7 @@ impl<B: Backend> DFlash<B> {
             state_kv_projection,
             layer_kv_dim,
             layers: layers.into_boxed_slice(),
+            attention_window,
             output_norm,
             model_dim: config.model_dim,
             max_context_length: *config.rope_config.max_sequence_length(),
@@ -252,10 +262,12 @@ impl<B: Backend> DFlash<B> {
         })
     }
 
+    /// `prefill_end` is the context length at the end of the prefill that these rows belong to, if any.
     pub fn encode_accept(
         &self,
         target_features: &[B::ScratchBuffer],
         accepted_indices: &[u32],
+        prefill_end: Option<u32>,
         state: &mut DFlashState<B>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), DFlashEncodeError<B>> {
@@ -269,6 +281,18 @@ impl<B: Backend> DFlash<B> {
         let context_length = state.context_length + num_tokens;
         assert!(context_length <= state.context_capacity, "DFlash state capacity exceeded");
         assert!(context_length <= self.max_context_length, "DFlash context exceeds configured RoPE capacity");
+
+        // Prefill rows that end before the draft attention window of the prefill's end are never read.
+        if prefill_end.zip(self.attention_window).is_some_and(|(end, window)| context_length + window <= end) {
+            for mixer_state in state.layer_states.iter_mut() {
+                (mixer_state.as_mut() as &mut dyn Any)
+                    .downcast_mut::<AttentionState<B>>()
+                    .expect("DFlash draft layer states must be attention states")
+                    .skip(num_tokens);
+            }
+            state.context_length = context_length;
+            return Ok(());
+        }
 
         let packed_features = self
             .gather_accepted_features(target_features, accepted_indices, command_buffer)

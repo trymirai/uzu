@@ -266,10 +266,11 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         state: &mut DFlashState<B>,
         target_features: &[B::ScratchBuffer],
         accepted_indices: &[u32],
+        prefill_end: Option<u32>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), DFlashTreeError<B>> {
         self.dflash
-            .encode_accept(target_features, accepted_indices, state, command_buffer)
+            .encode_accept(target_features, accepted_indices, prefill_end, state, command_buffer)
             .map_err(DFlashTreeError::DFlash)
     }
 
