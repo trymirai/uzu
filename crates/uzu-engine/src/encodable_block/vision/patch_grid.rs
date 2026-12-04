@@ -1,20 +1,30 @@
-use shoji::types::session::vision::VisionImage;
+use shoji::types::session::vision::{VisionImage, VisionPixelLayout};
 use thiserror::Error;
 
-use crate::{backends::common::gpu_types::vision::CHANNELS, encodable_block::cell_grid::CellGrid};
+use crate::{
+    backends::common::gpu_types::vision::{CHANNELS, PixelLayout},
+    encodable_block::cell_grid::CellGrid,
+};
+
+const MAX_ASPECT_RATIO: f64 = 200.0;
 
 #[derive(Debug, Error)]
 pub enum VisionImageError {
+    #[error("Aspect ratio too large: {width}x{height}, max ratio: {max_ratio}")]
+    AspectRatio {
+        width: u32,
+        height: u32,
+        max_ratio: f64,
+    },
     #[error("Invalid vision patch size {patch_size} or spatial merge size {merge_size}")]
     InvalidBlockSize {
         patch_size: u32,
         merge_size: u32,
     },
-    #[error("Image dimensions {width}x{height} must both be positive multiples of {block_size}")]
+    #[error("Image dimensions {width}x{height} must both be positive")]
     InvalidDimensions {
         width: u32,
         height: u32,
-        block_size: u32,
     },
     #[error("Image has {pixels} pixels, expected from {min_pixels} to {max_pixels}")]
     PixelCount {
@@ -22,7 +32,7 @@ pub enum VisionImageError {
         min_pixels: u32,
         max_pixels: u32,
     },
-    #[error("RGB buffer contains {actual} bytes, expected {expected}")]
+    #[error("Pixel buffer contains {actual} bytes, expected {expected}")]
     PixelLength {
         actual: usize,
         expected: u32,
@@ -31,7 +41,8 @@ pub enum VisionImageError {
     ImageTooLarge,
 }
 
-/// Checks the pixel count, the RGB buffer and the two vision kernel dispatch sizes before returning the patch grid.
+/// Checks the pixel buffer, scales the image size and checks the vision kernel dispatch sizes before returning the
+/// patch grid of the scaled image.
 pub(super) fn patch_grid(
     image: &VisionImage,
     patch_size: u32,
@@ -46,12 +57,28 @@ pub(super) fn patch_grid(
             patch_size,
             merge_size,
         })?;
-    let (width, height) = (image.width, image.height);
-    if width == 0 || height == 0 || !width.is_multiple_of(block_size) || !height.is_multiple_of(block_size) {
+    if image.width == 0 || image.height == 0 {
+        return Err(VisionImageError::InvalidDimensions {
+            width: image.width,
+            height: image.height,
+        });
+    }
+
+    let source_pixels = image.width.checked_mul(image.height).ok_or(VisionImageError::ImageTooLarge)?;
+    let source_bytes =
+        source_pixels.checked_mul(pixel_layout(&image.layout).pixel_size()).ok_or(VisionImageError::ImageTooLarge)?;
+    if image.pixels.len() != source_bytes as usize {
+        return Err(VisionImageError::PixelLength {
+            actual: image.pixels.len(),
+            expected: source_bytes,
+        });
+    }
+
+    let (width, height) = target_size(image.width, image.height, block_size, min_pixels, max_pixels)?;
+    if width == 0 || height == 0 {
         return Err(VisionImageError::InvalidDimensions {
             width,
             height,
-            block_size,
         });
     }
 
@@ -64,20 +91,57 @@ pub(super) fn patch_grid(
         });
     }
 
-    let expected = pixels.checked_mul(CHANNELS).ok_or(VisionImageError::ImageTooLarge)?;
-    if image.pixels.len() != expected as usize {
-        return Err(VisionImageError::PixelLength {
-            actual: image.pixels.len(),
-            expected,
-        });
-    }
-
-    expected.checked_mul(temporal_patch_size).ok_or(VisionImageError::ImageTooLarge)?;
+    let bytes = pixels.checked_mul(CHANNELS).ok_or(VisionImageError::ImageTooLarge)?;
+    bytes.checked_mul(temporal_patch_size).ok_or(VisionImageError::ImageTooLarge)?;
 
     let patches = (width / patch_size) * (height / patch_size);
     patches.checked_mul(model_dim).ok_or(VisionImageError::ImageTooLarge)?;
 
     Ok(CellGrid::new(width / patch_size, height / patch_size, merge_size))
+}
+
+pub(super) fn pixel_layout(layout: &VisionPixelLayout) -> PixelLayout {
+    match layout {
+        VisionPixelLayout::RGB => PixelLayout::RGB,
+        VisionPixelLayout::RGBA => PixelLayout::RGBA,
+    }
+}
+
+/// Scales the image size as HF `smart_resize` does:
+/// 1. both sides become multiples of `factor`
+/// 2. the area fits in `min_pixels..=max_pixels`, keeping the aspect ratio
+fn target_size(
+    source_width: u32,
+    source_height: u32,
+    factor: u32,
+    min_pixels: u32,
+    max_pixels: u32,
+) -> Result<(u32, u32), VisionImageError> {
+    let (width, height) = (f64::from(source_width), f64::from(source_height));
+    if width.max(height) / width.min(height) > MAX_ASPECT_RATIO {
+        return Err(VisionImageError::AspectRatio {
+            width: source_width,
+            height: source_height,
+            max_ratio: MAX_ASPECT_RATIO,
+        });
+    }
+
+    let factor = f64::from(factor);
+    let min_pixels = f64::from(min_pixels);
+    let max_pixels = f64::from(max_pixels);
+    let mut new_width = (width / factor).round_ties_even() * factor;
+    let mut new_height = (height / factor).round_ties_even() * factor;
+    if new_width * new_height > max_pixels {
+        let scale = (width * height / max_pixels).sqrt();
+        new_width = factor.max((width / scale / factor).floor() * factor);
+        new_height = factor.max((height / scale / factor).floor() * factor);
+    } else if new_width * new_height < min_pixels {
+        let scale = (min_pixels / (width * height)).sqrt();
+        new_width = (width * scale / factor).ceil() * factor;
+        new_height = (height * scale / factor).ceil() * factor;
+    }
+
+    Ok((new_width as u32, new_height as u32))
 }
 
 #[cfg(test)]

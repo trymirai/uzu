@@ -1,4 +1,4 @@
-use image::{DynamicImage, RgbImage, RgbaImage};
+use image::RgbaImage;
 use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, kCGColorSpaceSRGB,
@@ -7,15 +7,14 @@ use objc2_image_io::{
     CGImageSource, kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
 };
 
-use crate::vision::{AlphaBackground, image::VisionImageError};
+use crate::vision::image::VisionImageError;
 
 /// ImageIO applies the orientation (`irot`/`imir`) and converts colors to sRGB.
-/// CoreGraphics blends transparent pixels onto `background` itself, so a semi-transparent pixel may differ by 1 from `vision::blend`.
-pub fn get_heic_rgb_image(
+/// CoreGraphics blends transparent pixels onto white itself and returns opaque pixels.
+pub fn get_heic_rgba_image(
     image_bytes: &[u8],
     mut limits: image::Limits,
-    alpha: AlphaBackground,
-) -> Result<RgbImage, VisionImageError> {
+) -> Result<RgbaImage, VisionImageError> {
     let data = CFData::from_bytes(image_bytes);
     let source = unsafe { CGImageSource::with_data(&data, None) }.ok_or(VisionImageError::Heic("unreadable data"))?;
     let options = full_size_options();
@@ -27,12 +26,11 @@ pub fn get_heic_rgb_image(
     limits.reserve_usize(bytes_per_row * height)?;
     let mut pixels = vec![0u8; bytes_per_row * height];
     if has_alpha(&image) {
-        fill_background(&mut pixels, bytes_per_row, alpha);
+        pixels.fill(u8::MAX);
     }
     draw_image(&image, &mut pixels, width, height)?;
 
-    let image = RgbaImage::from_raw(width as u32, height as u32, pixels).ok_or(VisionImageError::Heic("bad size"))?;
-    Ok(DynamicImage::ImageRgba8(image).into_rgb8())
+    RgbaImage::from_raw(width as u32, height as u32, pixels).ok_or(VisionImageError::Heic("bad size"))
 }
 
 /// A thumbnail without a size limit is the full image, and only thumbnails apply the orientation.
@@ -42,7 +40,7 @@ fn full_size_options() -> CFRetained<CFDictionary<CFString, CFType>> {
     CFDictionary::from_slices(&keys, &[yes, yes])
 }
 
-/// Draws `image` into `pixels` as 8-bit sRGB RGBX.
+/// Draws `image` onto `pixels` as opaque 8-bit sRGB RGBA.
 fn draw_image(
     image: &CGImage,
     pixels: &mut [u8],
@@ -64,18 +62,4 @@ fn draw_image(
 fn has_alpha(image: &CGImage) -> bool {
     let alpha_info = CGImage::alpha_info(Some(image));
     ![CGImageAlphaInfo::None, CGImageAlphaInfo::NoneSkipLast, CGImageAlphaInfo::NoneSkipFirst].contains(&alpha_info)
-}
-
-/// Fills RGBX `pixels` with `background`, which `draw_image` then blends the image onto.
-fn fill_background(
-    pixels: &mut [u8],
-    bytes_per_row: usize,
-    alpha: AlphaBackground,
-) {
-    for (y, row) in pixels.chunks_exact_mut(bytes_per_row).enumerate() {
-        for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let value = alpha.at(x as u32, y as u32);
-            *pixel = [value, value, value, u8::MAX];
-        }
-    }
 }

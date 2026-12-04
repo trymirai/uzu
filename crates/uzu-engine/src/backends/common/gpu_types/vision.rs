@@ -3,9 +3,6 @@ use bytemuck::NoUninit;
 /// Color channels of a vision encoder input image (RGB)
 pub const CHANNELS: u32 = 3;
 
-/// Color channels of a raw source image before preprocessing (RGBA)
-pub const SOURCE_CHANNELS: u32 = 4;
-
 /// Maximum value of an 8-bit color channel
 pub const MAX_CHANNEL_VALUE: f32 = 255.0;
 
@@ -20,5 +17,15 @@ pub struct AlphaBackground {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PixelLayout {
+    RGB,
     RGBA,
+}
+
+impl PixelLayout {
+    pub fn pixel_size(self) -> u32 {
+        match self {
+            PixelLayout::RGB => 3,
+            PixelLayout::RGBA => 4,
+        }
+    }
 }

@@ -7,8 +7,6 @@ using namespace metal;
 namespace uzu::vision {
 static constant constexpr uint32_t CHANNELS = 3;
 
-static constant constexpr uint32_t SOURCE_CHANNELS = 4;
-
 static constant constexpr float MAX_CHANNEL_VALUE = 255.0;
 
 typedef struct {
@@ -18,6 +16,7 @@ typedef struct {
 } AlphaBackground;
 
 enum class PixelLayout : uint32_t {
-  RGBA = 0,
+  RGB = 0,
+  RGBA = 1,
 };
 } // namespace uzu::vision

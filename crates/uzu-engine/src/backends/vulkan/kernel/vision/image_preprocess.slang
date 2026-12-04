@@ -10,7 +10,7 @@ uint8_t round_channel(float value) {
   return uint8_t(clamped - whole >= 0.5 ? whole + 1.0 : whole);
 }
 
-// Blends an RGBA image over the alpha background and resizes it with CatmullRom into an RGB image,
+// Blends an RGB or RGBA image over the alpha background and resizes it with CatmullRom into an RGB image,
 // see `metal/kernel/vision/image_preprocess.metal`.
 [[Kernel]] [[Public]] func VisionImagePreprocess(
   Ptr<uint8_t, Access.Read> pixels,
@@ -30,7 +30,7 @@ uint8_t round_channel(float value) {
   for (uint source_x = taps_x.first; source_x < taps_x.end; ++source_x) {
     var column = float3(0.0);
     for (uint source_y = taps_y.first; source_y < taps_y.end; ++source_y) {
-      let pixel_idx = (source_y * source_width + source_x) * SOURCE_CHANNELS;
+      let pixel_idx = (source_y * source_width + source_x) * pixel_size(pixel_layout);
       let pixel = pixels + pixel_idx;
       let alpha = get_channel(pixel, pixel_layout, ColorChannel.Alpha);
       let background = background_alpha(source_x, source_y, alpha_background);

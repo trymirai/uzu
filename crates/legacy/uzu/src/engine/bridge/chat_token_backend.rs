@@ -37,9 +37,8 @@ use uzu_engine::{
 use crate::engine::bridge::{
     chat_token_state::UzuChatTokenBackendInstanceState,
     helpers::{
-        error_to_stream_output, get_grammar, get_max_context_length, get_sampling_method,
-        grammar_trigger_token_sequence, grammar_trigger_token_sequence_for_prompt, scale_images,
-        stream_error_to_backend_error,
+        decode_images, error_to_stream_output, get_grammar, get_max_context_length, get_sampling_method,
+        grammar_trigger_token_sequence, grammar_trigger_token_sequence_for_prompt, stream_error_to_backend_error,
     },
 };
 
@@ -169,7 +168,7 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
         options.grammar = grammar;
 
         let mut model_input = Vec::<LanguageModelInput>::new();
-        let images = match scale_images(&self.model, &input.images) {
+        let images = match decode_images(&self.model, &input.images) {
             Ok(images) => images,
             Err(err) => return Box::pin(NoMetricsStream::new(error_to_stream_output(err))),
         };

@@ -7,8 +7,29 @@ public enum ColorChannel : uint8_t {
   Alpha = 3,
 };
 
+public uint pixel_size(PixelLayout pixel_layout) {
+  switch (pixel_layout) {
+  case PixelLayout.RGB:
+    return 3;
+  case PixelLayout.RGBA:
+    return 4;
+  }
+  return 0;
+}
+
 public uint get_channel(Ptr<uint8_t, Access.Read> pixels, PixelLayout pixel_layout, ColorChannel channel) {
   switch (pixel_layout) {
+  case PixelLayout.RGB:
+    switch (channel) {
+    case ColorChannel.Red:
+      return uint(pixels[0]);
+    case ColorChannel.Green:
+      return uint(pixels[1]);
+    case ColorChannel.Blue:
+      return uint(pixels[2]);
+    case ColorChannel.Alpha:
+      return 255;
+    }
   case PixelLayout.RGBA:
     switch (channel) {
     case ColorChannel.Red:

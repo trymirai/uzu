@@ -6,11 +6,11 @@
 
 using namespace uzu::vision;
 
-// Blends an RGBA image over the alpha background and resizes it with CatmullRom into an RGB image, the same as
+// Blends an RGB or RGBA image over the alpha background and resizes it with CatmullRom into an RGB image, the same as
 // `image::imageops::resize(.., FilterType::CatmullRom)` of the blended image: vertical sums first, then horizontal,
 // rounded to 8 bits once. The background is drawn in source pixels, so the checkerboard is exact at any scale.
 //
-// @param pixels            — source image [source_height, source_width, SOURCE_CHANNELS], straight alpha
+// @param pixels            — source image [source_height, source_width, pixel_size(pixel_layout)], straight alpha
 // @param target            — result image [height, width, CHANNELS]
 // @param source_width      — source image width
 // @param source_height     — source image height
@@ -38,7 +38,7 @@ PUBLIC KERNEL(VisionImagePreprocess)(
   for (uint source_x = taps_x.first; source_x < taps_x.end; ++source_x) {
     float3 column = float3(0.0f);
     for (uint source_y = taps_y.first; source_y < taps_y.end; ++source_y) {
-      const uint pixel_idx = (source_y * source_width + source_x) * SOURCE_CHANNELS;
+      const uint pixel_idx = (source_y * source_width + source_x) * pixel_size(pixel_layout);
       const device uchar* pixel = pixels + pixel_idx;
       const uint alpha = get_channel(pixel, pixel_layout, ColorChannel::Alpha);
       const uint background = background_alpha(source_x, source_y, alpha_background);

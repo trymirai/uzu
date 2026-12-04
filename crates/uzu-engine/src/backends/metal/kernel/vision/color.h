@@ -10,8 +10,28 @@ enum class ColorChannel : uint8_t {
   Alpha = 3,
 };
 
+METAL_FUNC uint pixel_size(uzu::vision::PixelLayout pixel_layout) {
+  switch (pixel_layout) {
+  case uzu::vision::PixelLayout::RGB:
+    return 3;
+  case uzu::vision::PixelLayout::RGBA:
+    return 4;
+  }
+}
+
 METAL_FUNC uint get_channel(const device uchar* pixels, uzu::vision::PixelLayout pixel_layout, ColorChannel channel) {
   switch (pixel_layout) {
+  case uzu::vision::PixelLayout::RGB:
+    switch (channel) {
+    case ColorChannel::Red:
+      return pixels[0];
+    case ColorChannel::Green:
+      return pixels[1];
+    case ColorChannel::Blue:
+      return pixels[2];
+    case ColorChannel::Alpha:
+      return 255;
+    }
   case uzu::vision::PixelLayout::RGBA:
     switch (channel) {
     case ColorChannel::Red:
