@@ -54,6 +54,8 @@ pub enum DFlashSpeculatorLoadError<B: Backend> {
     IO(#[from] io::Error),
     #[error("Serde error: {0}")]
     Serde(#[from] serde_json::Error),
+    #[error("Invalide shape override: {0}")]
+    InvalidShapeOverride(#[source] serde_json::Error),
     #[error("ParameterLoader error: {0}")]
     ParameterLoader(#[from] ParameterLoaderError<B>),
     #[error("DFlash error: {0}")]
@@ -143,19 +145,20 @@ impl ResolvedDFlashTfmSpeculator {
 }
 
 impl<B: Backend> DFlashTfmSpeculator<B> {
-    /// Loads the kind of speculator but not the weights (see [`Self::load`])
+    /// Resolves the speculator before loading its weights. `UZU_TFM_SHAPE` can supply the shape as JSON
+    /// or disable speculation with `null`. When unset, the device entry in `shapes.json` takes priority over `default`.
     pub async fn resolve(
         model_path: &Path,
         context: &B::Context,
     ) -> Result<Option<ResolvedDFlashTfmSpeculator>, DFlashSpeculatorLoadError<B>> {
-        let mut shapes: HashMap<String, DFlashTfmTreeShape> =
-            serde_json::from_slice(&file::read(model_path.join("shapes.json")).await?)?;
-
-        let Some(shape) = context
-            .device_name()
-            .and_then(|device_name| shapes.remove(device_name))
-            .or_else(|| shapes.remove("default"))
-        else {
+        let shape = if let Some(value) = std::env::var_os("UZU_TFM_SHAPE") {
+            serde_json::from_slice(value.as_encoded_bytes()).map_err(DFlashSpeculatorLoadError::InvalidShapeOverride)?
+        } else {
+            let mut shapes: HashMap<String, DFlashTfmTreeShape> =
+                serde_json::from_slice(&file::read(model_path.join("shapes.json")).await?)?;
+            context.device_name().and_then(|device| shapes.remove(device)).or_else(|| shapes.remove("default"))
+        };
+        let Some(shape) = shape else {
             return Ok(None);
         };
 
