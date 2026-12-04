@@ -51,16 +51,6 @@ impl SyncTask for ReadmeSyncTask {
 
         let paths = Paths::new()?;
 
-        let primary_language = self.languages.first().copied().context("Languages list is empty")?;
-        let metadata = platforms
-            .languages
-            .get(&primary_language)
-            .with_context(|| format!("Missing [languages.{}]", primary_language.name()))?
-            .metadata
-            .clone()
-            .with_context(|| format!("Missing [languages.{}].metadata", primary_language.name()))?;
-        let badges = resolve_badges(platforms, &metadata.badges, &workspace.workspace.metadata.published.version)?;
-
         let template_body = fs::read_to_string(paths.readme_template_path())?;
         let mut environment = Environment::new();
         environment.add_template("readme", &template_body)?;
@@ -87,9 +77,6 @@ impl SyncTask for ReadmeSyncTask {
         let rendered = template.render(context! {
             title => "uzu",
             version => &workspace.workspace.metadata.published.version,
-            envs => Serde(&platforms.envs),
-            image_url => metadata.image_url,
-            badges => badges,
             has_multiple_languages => self.languages.len() > 1,
             intro => intro,
             languages => Serde(language_contexts),
@@ -98,26 +85,6 @@ impl SyncTask for ReadmeSyncTask {
 
         Ok(format!("{}\n", rendered.trim_end()))
     }
-}
-
-fn resolve_badges(
-    platforms: &PlatformsConfig,
-    badge_ids: &[String],
-    version: &str,
-) -> Result<Vec<String>> {
-    let mut environment = Environment::new();
-    badge_ids
-        .iter()
-        .map(|id| {
-            let body = platforms
-                .badges
-                .get(id)
-                .with_context(|| format!("Unknown badge id '{id}' in platforms.toml [badges]"))?;
-            environment.add_template(id, body)?;
-            let rendered = environment.get_template(id)?.render(context! { version => version })?;
-            Ok(rendered)
-        })
-        .collect()
 }
 
 fn language_context(

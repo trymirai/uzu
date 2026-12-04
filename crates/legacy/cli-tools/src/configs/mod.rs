@@ -8,7 +8,7 @@ mod tool;
 mod workspace;
 
 pub use binary::BinaryConfig;
-pub use language::{LanguageConfig, LanguageMetadata};
+pub use language::LanguageConfig;
 pub use lockfile::{CargoLock, LockedPackage};
 pub use paths::Paths;
 pub use platforms::{ALL_TARGET, ExampleConfig, HOST_TARGET, PlatformsConfig};

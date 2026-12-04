@@ -24,7 +24,6 @@ pub struct ExampleConfig {
 #[serde(rename_all = "snake_case")]
 pub struct PlatformsConfig {
     pub envs: IndexMap<String, String>,
-    pub badges: IndexMap<String, String>,
     pub examples: IndexMap<String, ExampleConfig>,
     pub tools: IndexMap<String, ToolConfig>,
     pub targets: IndexMap<String, TargetConfig>,

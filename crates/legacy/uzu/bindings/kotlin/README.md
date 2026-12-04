@@ -1,26 +1,49 @@
-<p align="center">
-  <picture>
-    <img alt="Mirai" src="https://artifacts.trymirai.com/social/github/uzu-header.jpg" style="max-width: 100%;">
-  </picture>
-</p>
-
-<a href="https://discord.com/invite/trymirai"><img src="https://img.shields.io/discord/1377764166764462120?label=Discord&color=brightgreen" alt="Discord"></a> <a href="mailto:contact@getmirai.co?subject=Interested%20in%20Mirai"><img src="https://img.shields.io/badge/Send-Email-brightgreen" alt="Contact us"></a> <a href="https://docs.trymirai.com"><img src="https://img.shields.io/badge/Read-Docs-brightgreen" alt="Read docs"></a> [![License](https://img.shields.io/badge/License-MIT-brightgreen)](LICENSE) [![Build](https://github.com/trymirai/uzu/actions/workflows/tests.yml/badge.svg)](https://github.com/trymirai/uzu/actions) [![Kotlin](https://img.shields.io/badge/Kotlin-purple)](crates/legacy/uzu/bindings/kotlin) 
-
 # uzu
 
-A high-performance inference engine for AI models. It allows you to deploy AI directly in your app with **zero latency**, **full data privacy**, and **no inference costs**. Key features:
+A high-performance inference engine for AI models.
 
-- Simple, high-level API
-- Unified model configurations, making it easy to add support for new models
-- Traceable computations to ensure correctness against the source-of-truth implementation
-- Utilizes unified memory on Apple devices
-- [Broad model support](https://trymirai.com/local-models)
+[![Qwen3.8 27B output speed, input speed and memory on Apple M5 Max](https://raw.githubusercontent.com/trymirai/uzu/main/docs/images/benchmarks/qwen3.8-27b-m5-max.png)](https://trymirai.com/models/alibaba-qwen3-8-27b-mirai-mirai-m-4?device=macos-m5-max-pool)
 
-## Quick Start
+<details>
+<summary>Apple M5 Pro and M5</summary>
+
+[![Qwen3.8 27B output speed, input speed and memory on Apple M5 Pro](https://raw.githubusercontent.com/trymirai/uzu/main/docs/images/benchmarks/qwen3.8-27b-m5-pro.png)](https://trymirai.com/models/alibaba-qwen3-8-27b-mirai-mirai-m-4?device=macos-m5-pro-pool)
+
+[![Qwen3.8 27B output speed, input speed and memory on Apple M5](https://raw.githubusercontent.com/trymirai/uzu/main/docs/images/benchmarks/qwen3.8-27b-m5.png)](https://trymirai.com/models/alibaba-qwen3-8-27b-mirai-mirai-m-4?device=macos-m5-pool)
+
+</details>
+
+For more benchmarks details, see [trymirai.com/metrics](https://trymirai.com/metrics).
+
+## Mirai Quantization
+
+<p align="center">
+  <a href="https://huggingface.co/trymirai/Qwen3.8-27B-M"><img alt="KL divergence versus checkpoint size for Qwen3.8 27B Mirai-M" src="https://raw.githubusercontent.com/trymirai/uzu/main/docs/images/benchmarks/qwen3.8-27b-m-kl-vs-size.png" width="70%"></a>
+</p>
+
+<details>
+<summary>Mirai-L and Mirai-S</summary>
+
+<p align="center">
+  <a href="https://huggingface.co/trymirai/Qwen3.8-27B-L"><img alt="KL divergence versus checkpoint size for Qwen3.8 27B Mirai-L" src="https://raw.githubusercontent.com/trymirai/uzu/main/docs/images/benchmarks/qwen3.8-27b-l-kl-vs-size.png" width="70%"></a>
+</p>
+
+<p align="center">
+  <a href="https://huggingface.co/trymirai/Qwen3.8-27B-S"><img alt="KL divergence versus checkpoint size for Qwen3.8 27B Mirai-S" src="https://raw.githubusercontent.com/trymirai/uzu/main/docs/images/benchmarks/qwen3.8-27b-s-kl-vs-size.png" width="70%"></a>
+</p>
+
+</details>
+
+We designed our quantization format with the goal of maximising decode performance, and we deliberately traded off rate/distortion profile for hardware friendliness. Read how it works in the [blog post](https://trymirai.com/blog/quantization), and find every Mirai checkpoint in our [Hugging Face collections](https://huggingface.co/trymirai/collections). Checkpoints are exported to the uzu format with [lalamo](https://github.com/trymirai/lalamo).
+
+## SDK
 
 On Mac, Uzu requires Apple silicon and macOS 27.0 or later.
 
 
+<details>
+<summary>Kotlin</summary>
+<br>
 
 Add the dependency:
 
@@ -126,351 +149,11 @@ suspend fun runQuickStart() {
 }
 ```
 
+</details>
 
 <br>
 
-Everything from model downloading to inference configuration is handled automatically. Refer to the [documentation](https://docs.trymirai.com) for details on how to customize each step of the process.
-
-## Examples
-
-You can run any example via `cargo tools example` \<**kotlin**\> \<**chat** | **chat-cloud** | **chat-shared-instance** | **chat-structured-output** | **quick-start** | **tool-calls** | **vision**\>:
-
-### Chat
-
-In this example, we will download a model and get a reply to a specific list of messages:
-
-```kotlin
-package com.trymirai.uzu.examples
-
-import com.trymirai.uzu.Engine
-import com.trymirai.uzu.EngineConfig
-import com.trymirai.uzu.asFlow
-import com.trymirai.uzu.create
-import com.trymirai.uzu.nagare.ChatSessionStreamChunk
-import com.trymirai.uzu.shoji.ChatConfig
-import com.trymirai.uzu.shoji.ChatMessage
-import com.trymirai.uzu.shoji.ChatReplyConfig
-import com.trymirai.uzu.system
-import com.trymirai.uzu.user
-
-suspend fun runChat() {
-    val engine = Engine.create(EngineConfig.create())
-
-    val model = checkNotNull(engine.model("trymirai/Qwen3.5-0.8B-M")) { "Model not found" }
-    engine.download(model).asFlow().collect { update ->
-        println("Download progress: %.2f%%".format(update.progress() * 100))
-    }
-
-    val messages = listOf(
-        ChatMessage.system().withText("You are a helpful assistant"),
-        ChatMessage.user().withText("Tell me a short, funny story about a robot"),
-    )
-    val session = engine.chat(model, ChatConfig.create())
-    var message: ChatMessage? = null
-    session.replyWithStream(messages, ChatReplyConfig.create()).asFlow().collect { update ->
-        when (update) {
-            is ChatSessionStreamChunk.Replies -> {
-                val reply = update.replies.lastOrNull()
-                message = reply?.message
-                println("Generated tokens: ${reply?.stats?.tokensCountOutput ?: 0u}")
-            }
-            is ChatSessionStreamChunk.Error -> println("Error: ${update.error}")
-            is ChatSessionStreamChunk.ToolResults -> Unit
-        }
-    }
-    println("Reasoning: ${message?.reasoning() ?: "empty"}")
-    println("Text: ${message?.text() ?: "empty"}")
-}
-```
-
-<br>Once loaded, the same `ChatSession` can be reused for multiple requests until you drop it. Each model may consume a significant amount of RAM, so it's important to keep only one session loaded at a time. For iOS apps, we recommend adding the [Increased Memory Capability](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.kernel.increased-memory-limit) entitlement to ensure your app can allocate the required memory.
-
-### Chat with the cloud model
-
-In this example, we will get a reply to a specific list of messages from a cloud model:
-
-```kotlin
-package com.trymirai.uzu.examples
-
-import com.trymirai.uzu.Engine
-import com.trymirai.uzu.EngineConfig
-import com.trymirai.uzu.create
-import com.trymirai.uzu.shoji.ChatConfig
-import com.trymirai.uzu.shoji.ChatMessage
-import com.trymirai.uzu.shoji.ChatReplyConfig
-import com.trymirai.uzu.shoji.ReasoningEffort
-import com.trymirai.uzu.system
-import com.trymirai.uzu.user
-
-suspend fun runChatCloud() {
-    val engineConfig = EngineConfig.create().withOpenaiApiKey("OPENAI_API_KEY")
-    val engine = Engine.create(engineConfig)
-
-    val model = checkNotNull(engine.model("gpt-5")) { "Model not found" }
-
-    val messages = listOf(
-        ChatMessage.system().withReasoningEffort(ReasoningEffort.LOW),
-        ChatMessage.user().withText("How LLMs work"),
-    )
-
-    val session = engine.chat(model, ChatConfig.create())
-    val message = checkNotNull(session.reply(messages, ChatReplyConfig.create()).lastOrNull()?.message) {
-        "Reply is empty"
-    }
-
-    println("Reasoning: ${message.reasoning() ?: "empty"}")
-    println("Text: ${message.text() ?: "empty"}")
-}
-```
-
-### Chat with shared instance
-
-This example shows how to reuse chat instance without reloading model into memory:
-
-```kotlin
-package com.trymirai.uzu.examples
-
-import com.trymirai.uzu.Engine
-import com.trymirai.uzu.EngineConfig
-import com.trymirai.uzu.asFlow
-import com.trymirai.uzu.create
-import com.trymirai.uzu.shoji.ChatConfig
-import com.trymirai.uzu.shoji.ChatMessage
-import com.trymirai.uzu.shoji.ChatReplyConfig
-import com.trymirai.uzu.user
-
-suspend fun runChatSharedInstance() {
-    val engine = Engine.create(EngineConfig.create())
-
-    val model = checkNotNull(engine.model("trymirai/Qwen3.5-0.8B-M")) { "Model not found" }
-    engine.download(model).asFlow().collect { update ->
-        println("Download progress: %.2f%%".format(update.progress() * 100))
-    }
-
-    // The chatInstance owns the loaded model and can be shared between sessions.
-    val chatInstance = engine.chatInstance(model, ChatConfig.create())
-
-    val firstSession = engine.chatWithInstance(chatInstance)
-    val replies = firstSession.reply(
-        listOf(ChatMessage.user().withText("Tell me a short, funny story about a robot")),
-        ChatReplyConfig.create(),
-    )
-    replies.lastOrNull()?.message?.let { message ->
-        println("First session reasoning: ${message.reasoning().orEmpty()}")
-        println("First session text: ${message.text().orEmpty()}")
-    }
-
-    // The second session reuses the already-loaded weights instead of loading the model again.
-    val secondSession = engine.chatWithInstance(chatInstance)
-    val secondReplies = secondSession.reply(
-        listOf(ChatMessage.user().withText("What is the capital of France?")),
-        ChatReplyConfig.create(),
-    )
-    secondReplies.lastOrNull()?.message?.let { message ->
-        println("\nSecond session reasoning: ${message.reasoning().orEmpty()}")
-        println("Second session text: ${message.text().orEmpty()}")
-    }
-}
-```
-
-### Chat with structured output
-
-Sometimes you want the generated output to be valid JSON with predefined fields. You can use `Grammar` to manually specify a JSON schema for the response you want to receive:
-
-```kotlin
-package com.trymirai.uzu.examples
-
-import com.trymirai.uzu.Engine
-import com.trymirai.uzu.EngineConfig
-import com.trymirai.uzu.asFlow
-import com.trymirai.uzu.create
-import com.trymirai.uzu.shoji.ChatConfig
-import com.trymirai.uzu.shoji.ChatMessage
-import com.trymirai.uzu.shoji.ChatReplyConfig
-import com.trymirai.uzu.shoji.Grammar
-import com.trymirai.uzu.shoji.ReasoningEffort
-import com.trymirai.uzu.system
-import com.trymirai.uzu.user
-import org.json.JSONArray
-
-private const val COUNTRIES_SCHEMA = """
-{
-  "type": "array",
-  "items": {
-    "type": "object",
-    "properties": { "name": { "type": "string" }, "capital": { "type": "string" } },
-    "required": ["name", "capital"]
-  }
-}
-"""
-
-suspend fun runChatStructuredOutput() {
-    val engine = Engine.create(EngineConfig.create())
-
-    val model = checkNotNull(engine.model("trymirai/Qwen3.5-0.8B-M")) { "Model not found" }
-    engine.download(model).asFlow().collect { update ->
-        println("Download progress: %.2f%%".format(update.progress() * 100))
-    }
-
-    val messages = listOf(
-        ChatMessage.system().withReasoningEffort(ReasoningEffort.DISABLED),
-        ChatMessage.user().withText(
-            "Give me a JSON object containing a list of 3 countries, where each country has name and capital fields",
-        ),
-    )
-
-    val session = engine.chat(model, ChatConfig.create())
-    val config = ChatReplyConfig.create().withGrammar(Grammar.JsonSchema(COUNTRIES_SCHEMA))
-    val text = checkNotNull(session.reply(messages, config).lastOrNull()?.message?.text()) { "Reply is empty" }
-
-    val countries = JSONArray(text)
-    for (index in 0 until countries.length()) {
-        val country = countries.getJSONObject(index)
-        println("${country.getString("name")}: ${country.getString("capital")}")
-    }
-}
-```
-
-### Tool calls
-
-This example shows how to use external tools:
-
-```kotlin
-package com.trymirai.uzu.examples
-
-import com.trymirai.uzu.Engine
-import com.trymirai.uzu.EngineConfig
-import com.trymirai.uzu.asFlow
-import com.trymirai.uzu.create
-import com.trymirai.uzu.nagare.ForeignTool
-import com.trymirai.uzu.nagare.ForeignToolHandler
-import com.trymirai.uzu.shoji.ChatConfig
-import com.trymirai.uzu.shoji.ChatMessage
-import com.trymirai.uzu.shoji.ChatReplyConfig
-import com.trymirai.uzu.shoji.SamplingMethod
-import com.trymirai.uzu.shoji.ToolFunction
-import com.trymirai.uzu.shoji.Value
-import com.trymirai.uzu.system
-import com.trymirai.uzu.user
-
-private const val COORDINATE_SCHEMA = """
-{
-  "type": "object",
-  "properties": {
-    "latitude": { "type": "number", "description": "Latitude in decimal degrees." },
-    "longitude": { "type": "number", "description": "Longitude in decimal degrees." }
-  },
-  "required": ["latitude", "longitude"]
-}
-"""
-
-private fun tool(name: String, description: String, parameters: String, call: suspend (String) -> String) =
-    ForeignTool(
-        ToolFunction(name, description, Value(parameters), returnDefinition = null),
-        object : ForeignToolHandler {
-            override suspend fun invokeJson(argumentsJson: String) = call(argumentsJson)
-        },
-    )
-
-private val getCurrentLocation = tool(
-    "get_current_location",
-    "Returns current location in coordinates",
-    """{ "type": "object", "properties": {} }""",
-) { """{ "latitude": 51.5074, "longitude": -0.1278 }""" }
-
-private val getCurrentTemperature = tool(
-    "get_current_temperature",
-    "Returns temperature in provided location",
-    COORDINATE_SCHEMA,
-) { "25.0" }
-
-suspend fun runToolCalls() {
-    val engine = Engine.create(EngineConfig.create())
-    val model = engine.model("trymirai/Qwen3.5-0.8B-M") ?: error("Model not found")
-    engine.download(model).asFlow().collect { update ->
-        println("Download progress: %.2f%%".format(update.progress() * 100))
-    }
-
-    val session = engine.chat(model, ChatConfig.create())
-    session.addForeignTool(getCurrentLocation)
-    session.addForeignTool(getCurrentTemperature)
-
-    val messages = listOf(
-        ChatMessage.system().withText("You are a helpful assistant"),
-        ChatMessage.user().withText("What temperature is it now at my location?"),
-    )
-    val replyConfig = ChatReplyConfig.create().withSamplingMethod(SamplingMethod.Greedy)
-    val message = checkNotNull(session.reply(messages, replyConfig).lastOrNull()?.message) { "Reply is empty" }
-
-    println("Reasoning: ${message.reasoning().orEmpty()}")
-    println("Text: ${message.text().orEmpty()}")
-}
-```
-
-### Vision
-
-This example shows how to ask a model about images:
-
-```kotlin
-package com.trymirai.uzu.examples
-
-import com.trymirai.uzu.Engine
-import com.trymirai.uzu.EngineConfig
-import com.trymirai.uzu.asFlow
-import com.trymirai.uzu.create
-import com.trymirai.uzu.shoji.ChatConfig
-import com.trymirai.uzu.shoji.ChatContentBlock
-import com.trymirai.uzu.shoji.ChatMessage
-import com.trymirai.uzu.shoji.ChatReplyConfig
-import com.trymirai.uzu.shoji.ReasoningEffort
-import com.trymirai.uzu.system
-import com.trymirai.uzu.user
-import java.io.File
-import java.net.URI
-
-suspend fun runVision() {
-    val sources = listOf(
-        "https://assets.trymirai.com/images/artifacts/photo-cat.jpeg",
-        "https://assets.trymirai.com/images/artifacts/photo-london.jpeg",
-    )
-
-    val engine = Engine.create(EngineConfig.create())
-
-    val model = checkNotNull(engine.model("trymirai/Qwen3.5-9B-M")) { "Model not found" }
-    engine.download(model).asFlow().collect { update ->
-        println("Download progress: %.2f%%".format(update.progress() * 100))
-    }
-
-    var userMessage = ChatMessage.user()
-    for (source in sources) {
-        userMessage = userMessage.withBlock(ChatContentBlock.Image(loadImage(source)))
-    }
-
-    val session = engine.chat(model, ChatConfig.create())
-
-    val messages = listOf(
-        ChatMessage.system()
-            .withText("You are a helpful assistant")
-            .withReasoningEffort(ReasoningEffort.DISABLED),
-        userMessage.withText("What's on the images?"),
-    )
-
-    val replyConfig = ChatReplyConfig.create().withTokenLimit(256u)
-    val message = checkNotNull(session.reply(messages, replyConfig).lastOrNull()?.message) { "Reply is empty" }
-
-    println("Reasoning: ${message.reasoning() ?: "empty"}")
-    println("Text: ${message.text() ?: "empty"}")
-}
-
-private fun loadImage(source: String): ByteArray =
-    if (source.startsWith("http://") || source.startsWith("https://")) {
-        URI(source).toURL().readBytes()
-    } else {
-        File(source).readBytes()
-    }
-```
-
-
+Everything from model downloading to inference configuration is handled automatically. Refer to the [documentation](https://docs.trymirai.com) for more examples and details on how to customize each step of the process.
 
 ## Troubleshooting
 
