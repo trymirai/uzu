@@ -244,6 +244,10 @@ impl<B: Backend> DFlash<B> {
         self.block_size
     }
 
+    pub fn max_context_length(&self) -> u32 {
+        self.max_context_length
+    }
+
     pub fn empty_state(
         &self,
         context_capacity: u32,
