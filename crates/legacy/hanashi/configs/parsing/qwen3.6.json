@@ -71,7 +71,7 @@
                             "arguments": [
                                 {
                                     "type": "regex_capture_object",
-                                    "pattern": "<parameter=(\\w+)>\\n([\\s\\S]*?)\\n</parameter>"
+                                    "pattern": "<parameter=([^>\\n]+)>\\n?([\\s\\S]*?)\\n?</parameter>"
                                 }
                             ]
                         }
