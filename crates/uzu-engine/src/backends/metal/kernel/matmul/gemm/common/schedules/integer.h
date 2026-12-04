@@ -95,9 +95,11 @@ struct IntegerSchedule {
     METAL_FUNC void load(
         const typename Core::LeftStorage left,
         const MetadataContext metadata_context,
-        const uint k_offset
+        const uint k_offset,
+        const bool first_group_in_k_slice
     ) thread {
-      if (LeftOperand::GROUP_SIZE == RightOperand::GROUP_SIZE || (k_offset % uint(LeftOperand::GROUP_SIZE)) == 0u) {
+      const bool starts_left_group = (k_offset % uint(LeftOperand::GROUP_SIZE)) == 0u;
+      if (LeftOperand::GROUP_SIZE == RightOperand::GROUP_SIZE || first_group_in_k_slice || starts_left_group) {
         const uint left_group_index = k_offset / uint(LeftOperand::GROUP_SIZE);
         for_each_static_index<int(LEFT_VALUE_COUNT)>([&](const ushort index) {
           const LeftSlot slot = left_slot(metadata_context, index);
@@ -221,8 +223,10 @@ struct IntegerSchedule {
         extents<int, RIGHT_GROUP_SIZE, Core::SIMDGROUP_BLOCK_M>{},
         array<int, 2>{1, int(params->leading_dimension_a)}
     );
-    auto destination =
-        op.template get_destination_cooperative_tensor<decltype(left_tensor), decltype(cooperative_right), int>();
+    auto destination = op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(left_tensor)>,
+        metal::remove_addrspace_t<decltype(cooperative_right)>,
+        int>();
     op.run(left_tensor, cooperative_right, destination);
     GroupProducts<Core> product;
     for_each_static_index<int(Core::TILES_M) * int(Core::TILES_N) * int(Ops::ELEMENTS_PER_THREAD)>(
@@ -401,7 +405,7 @@ struct IntegerSchedule {
       left_cursor.begin_k_group(right_group_offset);
       right_cursor.begin_k_group(right_group_offset);
       auto load_metadata = [&]() {
-        left_metadata.load(left_storage, metadata_context, tile.k_offset + right_group_offset);
+        left_metadata.load(left_storage, metadata_context, tile.k_offset + right_group_offset, right_group_index == 0);
         if (!hoist_row_metadata) {
           right_metadata.load(right_storage, metadata_context, first_right_group + uint(right_group_index));
         }

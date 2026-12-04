@@ -22,7 +22,7 @@ defaults:
 
 jobs:
   release:
-    runs-on: macos-26
+    runs-on: xcode-27
     env:
       VERSION: ${{ inputs.version }}
 
@@ -110,7 +110,7 @@ jobs:
           # The umbrella package and its platform packages (one per [languages.typescript] target in
           # .config/platforms.toml). @trymirai/uzu-wasm, which the umbrella re-exports for browsers,
           # joins them once the WebGPU kernels land.
-          for npm_package_name in @trymirai/uzu @trymirai/uzu-darwin-arm64 @trymirai/uzu-darwin-x64; do
+          for npm_package_name in @trymirai/uzu @trymirai/uzu-darwin-arm64; do
             # With --json npm reports errors on stdout, so stderr is kept out of the JSON.
             if ! npm_package_versions_json=$(npm view "$npm_package_name" versions --json --registry=https://registry.npmjs.org 2>"$npm_view_stderr"); then
               if grep -q E404 <<<"$npm_package_versions_json"; then
@@ -362,23 +362,6 @@ jobs:
           git add -A
           git commit -m "Release ${VERSION}"
           git tag "${VERSION}"
-
-      # ---------------------------------------------------------------
-      # Publish Platform
-      # ---------------------------------------------------------------
-      - name: "Publish Platform: Authenticate to GCS"
-        uses: google-github-actions/auth@v3
-        with:
-          credentials_json: ${{ secrets.PLATFORM_BUCKET_JSON_CREDENTIALS }}
-
-      - name: "Publish Platform: Setup gcloud"
-        uses: google-github-actions/setup-gcloud@v3
-
-      - name: "Publish Platform: Upload snippets"
-        run: |
-          gcloud storage rsync "$UZU_RELEASE_PATH/platform" \
-            "gs://platform-bucket-0485e11/snippets" \
-            --recursive --delete-unmatched-destination-objects
 
       # ---------------------------------------------------------------
       # Publish Swift

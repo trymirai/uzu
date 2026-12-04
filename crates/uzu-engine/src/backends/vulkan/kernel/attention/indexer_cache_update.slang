@@ -11,8 +11,10 @@ func IndexerCacheUpdate(
   uint accepted_count,
   uint prefix_tokens,
   uint cached_block_row,
+  [[Optional("has_rope_coordinates")]] Ptr<uint, Access.ReadWrite> unpooled_rope_coordinates,
   [[Specialize]] uint head_dim,
   [[Specialize]] uint compression_ratio,
+  [[Specialize]] bool has_rope_coordinates,
   [[Axis("accepted_count * head_dim", "256")]] uint element,
 ) {
   let accepted_index = element / head_dim;
@@ -31,5 +33,8 @@ func IndexerCacheUpdate(
     let tail_row = position % compression_ratio;
     let draft_row = compression_ratio - 1 + draft_node;
     unpooled_keys[tail_row * head_dim + channel] = unpooled_keys[draft_row * head_dim + channel];
+    if (has_rope_coordinates && channel < 3) {
+      unpooled_rope_coordinates[tail_row * 3 + channel] = unpooled_rope_coordinates[draft_row * 3 + channel];
+    }
   }
 }

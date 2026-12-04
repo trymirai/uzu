@@ -17,7 +17,7 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
-        mixer::attention::{ATTENTION_SUFFIX_CAPACITY, AttentionNewError, rope::RoPE},
+        mixer::attention::{ATTENTION_SUFFIX_CAPACITY, AttentionNewError, KVCacheState, rope::RoPE},
     },
     safetensors::ParameterTree,
 };
@@ -46,7 +46,6 @@ impl<B: Backend> Indexer<B> {
                 && config.token_budget.is_multiple_of(config.compression_ratio)
         );
         assert!((1..=MAX_K).contains(&(config.token_budget / config.compression_ratio)) && rope.dim <= config.head_dim);
-        assert_eq!(rope.kind(), RoPEKind::Sequential, "sparse attention requires sequential RoPE");
         let mut norm_params = QKVNormParams::default();
         let mut load_norm = async |slot: usize, norm: &NormalizationConfig, name: &str| {
             assert!(!norm.subtract_mean && !norm.has_biases, "indexer requires RMS normalization");
@@ -67,7 +66,7 @@ impl<B: Backend> Indexer<B> {
                 context,
                 DataType::BF16,
                 config.head_dim,
-                RoPEKind::Sequential,
+                rope.kind(),
                 1,
                 0,
                 true,
@@ -109,9 +108,11 @@ impl<B: Backend> Indexer<B> {
         projected_row_stride: u32,
         rope: &RoPE<B>,
         topology: &BatchTopology<B>,
-        prefix: u32,
+        cache: KVCacheState,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<Option<KeyBlocks<B::ScratchBuffer>>, B::Error> {
+        let prefix = cache.prefix_len();
+        let rope = rope.arguments(topology.kind(), cache);
         let block_budget = self.config.token_budget / self.config.compression_ratio;
         let suffix = topology.size();
         assert!(suffix <= ATTENTION_SUFFIX_CAPACITY);
@@ -153,7 +154,7 @@ impl<B: Backend> Indexer<B> {
             Some(&mut keys.block_scales),
             None::<&mut B::ScratchBuffer>,
             None::<&mut B::ScratchBuffer>,
-            Some(&rope.inverse_frequencies),
+            Some(rope.inverse_frequencies),
             self.query_norm_scales.as_ref().filter(|_| requires_block_ranking),
             self.key_norm_scales.as_ref(),
             None::<&B::GlobalGpuBuffer>,
@@ -163,14 +164,15 @@ impl<B: Backend> Indexer<B> {
             query_heads,
             Some(rope.dim),
             Some(rope.scale),
-            Some(prefix),
-            None,
+            Some(rope.position_offset),
+            rope.grid,
             0,
             projected_row_stride,
             suffix,
             query_rows,
             Some(prefix),
             topology.nodes(),
+            keys.unpooled_rope_coordinates.as_mut(),
             command_buffer,
         );
         if !requires_block_ranking {
@@ -209,26 +211,33 @@ pub struct IndexerCache<B: Backend> {
     unpooled_keys: B::GlobalGpuBuffer,
     block_codes: B::GlobalGpuBuffer,
     block_scales: B::GlobalGpuBuffer,
+    unpooled_rope_coordinates: Option<B::GlobalGpuBuffer>,
     accept: <B::Kernels as Kernels>::IndexerCacheUpdateKernel,
 }
 
 impl<B: Backend> IndexerCache<B> {
     pub fn new(
         config: &SparseAttentionIndexerConfig,
+        rope_kind: RoPEKind,
         max_elements: u32,
         context: &B::Context,
     ) -> Result<Self, B::Error> {
         let head_dim = config.head_dim as usize;
+        let has_rope_coordinates = matches!(rope_kind, RoPEKind::ContiguousGrid | RoPEKind::InterleavedGrid);
         let unpooled_rows = (ATTENTION_SUFFIX_CAPACITY + config.compression_ratio - 1) as usize;
         let block_rows = (max_elements / config.compression_ratio + ATTENTION_SUFFIX_CAPACITY) as usize;
         Ok(Self {
             unpooled_keys: context.create_buffer_gpu(unpooled_rows * head_dim * DataType::BF16.size_in_bytes())?,
             block_codes: context.create_buffer_gpu(block_rows * head_dim)?,
             block_scales: context.create_buffer_gpu(block_rows * DataType::BF16.size_in_bytes())?,
+            unpooled_rope_coordinates: has_rope_coordinates
+                .then(|| context.create_buffer_gpu(unpooled_rows * 3 * size_of::<u32>()))
+                .transpose()?,
             accept: <B::Kernels as Kernels>::IndexerCacheUpdateKernel::new(
                 context,
                 config.head_dim,
                 config.compression_ratio,
+                has_rope_coordinates,
             )?,
         })
     }
@@ -248,6 +257,7 @@ impl<B: Backend> IndexerCache<B> {
                 accepted.len() as u32,
                 prefix,
                 ATTENTION_SUFFIX_CAPACITY,
+                self.unpooled_rope_coordinates.as_mut(),
                 command_buffer,
             );
         }

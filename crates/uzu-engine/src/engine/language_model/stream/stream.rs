@@ -60,7 +60,7 @@ enum GenerationJob<B: Backend> {
         batch_dim: BatchTopology<B>,
         input_token_ids: Option<B::GlobalGpuBuffer>,
         trie_cpu: Option<(Vec<TrieNodeGpu>, Vec<u32>)>,
-        hidden_features: Option<Box<[B::ScratchBuffer]>>,
+        hidden_features: Box<[B::ScratchBuffer]>,
         capture_span: Option<CaptureMatcherSpan>,
         pendings: Box<[<<B as Backend>::CommandBuffer as CommandBuffer>::Pending]>,
     },
@@ -73,7 +73,7 @@ struct ResolvedJob<B: Backend> {
     output_norm_buffer: Option<B::ScratchBuffer>,
     output_tokens_buffer: B::GlobalGpuBuffer,
     batch_dim: BatchTopology<B>,
-    hidden_features: Option<Box<[B::ScratchBuffer]>>,
+    hidden_features: Box<[B::ScratchBuffer]>,
     accepted_indices_and_input_tokens: Option<(Box<[u32]>, Box<[u64]>)>,
     capture_span: Option<CaptureMatcherSpan>,
 }
@@ -318,8 +318,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         // Only the last nonempty text chunk supplies logits for sampling.
         let final_start = (last_tokens.len() - 1) / batch_size * batch_size;
         let (prefix_tokens, mut final_chunk) = last_tokens.split_at(final_start);
-        let new_context_length =
-            self.model_state.transformer_state.context_length() + (total_input_length - final_chunk.len()) as u32;
+        let prefill_end = self.model_state.transformer_state.context_length() + total_input_length as u32;
+        let new_context_length = prefill_end - final_chunk.len() as u32;
         self.model_state
             .transformer_state
             .prepare(new_context_length, max_batch_length as u32)
@@ -346,6 +346,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                             self.context_ring.as_mut(),
                             chunk,
                             false,
+                            prefill_end,
                             &mut command_buffer,
                         )?;
                         pendings.push(command_buffer.end_encoding().submit());
@@ -361,6 +362,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                     &self.options,
                     image,
                     pad_token_id,
+                    prefill_end,
                     &mut command_buffer,
                 )?,
             }
@@ -375,6 +377,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 self.context_ring.as_mut(),
                 prefix,
                 false,
+                prefill_end,
                 &mut command_buffer,
             )?;
             pendings.push(command_buffer.end_encoding().submit());
@@ -389,6 +392,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             self.context_ring.as_mut(),
             final_chunk,
             true,
+            prefill_end,
             &mut command_buffer,
         )?;
         let batch_dim = BatchTopology::flat(final_chunk.len() as u32);
@@ -423,7 +427,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             None
         };
 
-        let output_norm = decoder_output.final_hidden;
+        let output_norm = decoder_output.final_hidden.filter(|_| self.model.speculator.is_some());
         let sampled_row = batch_dim.size() - 1;
         let output_token = self
             .model
@@ -534,7 +538,6 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 &mut command_buffer,
             )?;
 
-            // The draft is its own command buffer so that it runs while the tree is being encoded.
             let draft_pending = command_buffer.end_encoding().submit();
             command_buffer = self.start_recording(&format!("decode {round} (tree)"))?;
 
@@ -595,26 +598,18 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             .prepare(context_length, batch_dim.size())
             .map_err(LanguageModelStreamError::Backend)?;
 
-        let hidden_feature_layer_indices =
-            self.model.speculator.as_ref().map(|speculator| speculator.hidden_feature_layer_indices());
-
         let encode_span = CpuSpan::start(self.options.timestamps.as_ref(), "encode layers");
         let mut pass = self.model.decoder.begin(
             &token_ids,
             &batch_dim,
             Some((0..batch_dim.size()).into()),
-            hidden_feature_layer_indices,
             &mut command_buffer,
         )?;
 
         // Encode layers up to the ngram to overlap disk fetch.
-        let ngram_layer = self.model.decoder.first_ngram_layer_index();
-        if let Some(ngram_layer) = ngram_layer
-            && ngram_layer > 0
-        {
-            pass = self.model.decoder.encode_layers(
+        if self.model.decoder.has_pre_ngram_steps() {
+            pass = self.model.decoder.encode_pre_ngram(
                 pass,
-                ngram_layer,
                 &batch_dim,
                 &mut self.model_state.transformer_state,
                 &mut command_buffer,
@@ -624,7 +619,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         }
         drop(encode_span);
 
-        if ngram_layer.is_some()
+        if self.model.decoder.has_ngram_embeddings()
             && let Some(speculator_pendings) = speculator_pendings.take()
         {
             let wait_span = CpuSpan::start(self.options.timestamps.as_ref(), "wait for speculator");
@@ -637,7 +632,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             trie_cpu = Some(copyout_trie(&*self.model.engine.context, &batch_dim, &token_ids).await?);
         }
 
-        if ngram_layer.is_some() {
+        if self.model.decoder.has_ngram_embeddings() {
             if let Some((nodes, tokens)) = &trie_cpu {
                 // trim padding rows
                 let real = nodes.iter().position(|node| node.trie_start == u32::MAX).unwrap_or(nodes.len());
@@ -774,8 +769,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 let speculator_state = self.model_state.speculator_state.as_mut().unwrap();
                 speculator.encode_accept(
                     speculator_state,
-                    decoder_output.hidden_features.as_ref().unwrap().iter(),
+                    &decoder_output.hidden_features,
                     &(0..batch_dim.size()).collect::<Box<[u32]>>(),
+                    None,
                     &mut command_buffer,
                 )?;
             }
@@ -801,7 +797,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         }
 
         let new_job = GenerationJob::Pending {
-            output_norm: decoder_output.final_hidden,
+            output_norm: decoder_output.final_hidden.filter(|_| self.model.speculator.is_some()),
             output_tokens,
             batch_dim,
             input_token_ids: Some(token_ids),
@@ -844,8 +840,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         if let Some(speculator) = self.model.speculator.as_ref() {
             speculator.encode_accept(
                 self.model_state.speculator_state.as_mut().unwrap(),
-                resolved.hidden_features.as_ref().unwrap().iter(),
+                &resolved.hidden_features,
                 accepted_token_indices,
+                None,
                 &mut command_buffer,
             )?;
         }
@@ -881,6 +878,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         context_ring: Option<&mut B::GlobalGpuBuffer>,
         tokens: &[u64],
         sample: bool,
+        prefill_end: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(DecoderEncodeOutput<B>, B::ConstantBuffer), LanguageModelStreamError<B>> {
         let row_count = tokens.len() as u32;
@@ -904,13 +902,12 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             &token_ids,
             &batch_dim,
             sample.then(|| (row_count - 1..row_count).into()),
-            model.speculator.as_ref().map(|speculator| speculator.hidden_feature_layer_indices()),
             &mut model_state.transformer_state,
             command_buffer,
         )?;
         drop(encode_span);
 
-        Self::accept_prefill(model, model_state, &batch_dim, output.hidden_features.as_deref(), command_buffer)?;
+        Self::accept_prefill(model, model_state, &batch_dim, &output.hidden_features, prefill_end, command_buffer)?;
         model_state.tokens.extend_from_slice(tokens);
 
         if !sample && let Some(length) = options.sampling_method.suffix_repetition_length() {
@@ -926,6 +923,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         options: &LanguageModelStreamOptions,
         image: &VisionImage,
         pad_token_id: u64,
+        prefill_end: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), LanguageModelStreamError<B>> {
         let vision_model = model.vision_model.as_ref().ok_or(VisionEncodeError::<B>::NoVisionEncoder)?;
@@ -964,14 +962,13 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                     None::<&B::ScratchBuffer>,
                     &batch_dim,
                     None,
-                    model.speculator.as_ref().map(|speculator| speculator.hidden_feature_layer_indices()),
                     Some(&mut model_state.transformer_state),
                     command_buffer,
                 )
                 .map_err(DecoderError::from)?;
             drop(encode_span);
 
-            Self::accept_prefill(model, model_state, &batch_dim, output.hidden_features.as_deref(), command_buffer)?;
+            Self::accept_prefill(model, model_state, &batch_dim, &output.hidden_features, prefill_end, command_buffer)?;
         }
         Ok(())
     }
@@ -980,7 +977,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         model: &LanguageModel<B>,
         model_state: &mut LanguageModelState<B>,
         batch_dim: &BatchTopology<B>,
-        hidden_features: Option<&[B::ScratchBuffer]>,
+        hidden_features: &[B::ScratchBuffer],
+        prefill_end: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), LanguageModelStreamError<B>> {
         let rows = (0..batch_dim.size()).collect::<Box<[_]>>();
@@ -991,8 +989,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         if let Some(speculator) = model.speculator.as_ref() {
             speculator.encode_accept(
                 model_state.speculator_state.as_mut().unwrap(),
-                hidden_features.expect("speculator requires hidden features").iter(),
+                hidden_features,
                 &rows,
+                Some(prefill_end),
                 command_buffer,
             )?;
         }

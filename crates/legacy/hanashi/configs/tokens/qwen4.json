@@ -1,0 +1,10 @@
+{
+  "bos_token_id": null,
+  "eos_token_id": 12413,
+  "stop_token_ids": [
+    12413,
+    248047
+  ],
+  "banned_token_ids": [],
+  "image_pad_token": "<|image_pad|>"
+}

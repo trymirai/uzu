@@ -131,6 +131,15 @@ impl<B: Backend> AttentionState<B> {
         self.cache
     }
 
+    /// Advances past `length` positions that are never read, leaving their keys and values unwritten.
+    pub fn skip(
+        &mut self,
+        length: u32,
+    ) {
+        self.cache.context_length += length;
+        self.cache.rope_position += length;
+    }
+
     pub fn create_empty(
         attention: &Attention<B>,
         max_context_length: Option<u32>,
@@ -182,7 +191,12 @@ impl<B: Backend> AttentionState<B> {
 
         Ok(Self {
             indexer: if let Some(indexer) = &attention.indexer {
-                Some(IndexerCache::new(&indexer.config, max_prefix_elements, context)?)
+                Some(IndexerCache::new(
+                    &indexer.config,
+                    attention.rope.as_ref().expect("sparse attention requires RoPE").kind(),
+                    max_prefix_elements,
+                    context,
+                )?)
             } else {
                 None
             },

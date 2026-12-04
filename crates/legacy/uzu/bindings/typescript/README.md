@@ -38,6 +38,8 @@ We designed our quantization format with the goal of maximising decode performan
 
 ## SDK
 
+On Mac, Uzu requires Apple silicon and macOS 27.0 or later.
+
 
 <details>
 <summary>TypeScript</summary>

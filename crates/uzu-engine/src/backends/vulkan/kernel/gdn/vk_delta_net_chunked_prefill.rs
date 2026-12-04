@@ -1,7 +1,7 @@
 use crate::{
     backends::{
         common::{
-            Backend, CommandBufferEncoding,
+            CommandBufferEncoding,
             kernel::{
                 DeltaNetPrefillPrepKernel,
                 delta_net_chunked_prefill::{DeltaNetChunkedPrefill, DeltaNetChunkedPrefillArgs},
@@ -41,7 +41,7 @@ impl DeltaNetChunkedPrefill for VkDeltaNetChunkedPrefill {
             return Ok(None);
         }
         Ok(Some(Self {
-            prep: DeltaNetPrefillPrepKernel::new(context, outer_data_type, INNER_DATA_TYPE, head_dim, true, false)?,
+            prep: DeltaNetPrefillPrepKernel::new(context, outer_data_type, INNER_DATA_TYPE, head_dim, true)?,
             precompute: DeltaNetChunkedPrecomputeVulkanKernel::new(context)?,
             output_and_state: DeltaNetChunkedOutputAndStateVulkanKernel::new(context, outer_data_type)?,
         }))
@@ -83,7 +83,6 @@ impl DeltaNetChunkedPrefill for VkDeltaNetChunkedPrefill {
             args.dt_bias,
             &mut q_norm,
             &mut k_norm,
-            None::<&mut <Vulkan as Backend>::ScratchBuffer>,
             &mut beta,
             &mut log_decay,
             args.num_heads,

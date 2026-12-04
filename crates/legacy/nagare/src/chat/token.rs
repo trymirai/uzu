@@ -30,7 +30,7 @@ use shoji::{
 use tokio_util::sync::CancellationToken;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-use crate::util::power::EnergyRecorder;
+use crate::util::power::{EnergyMeasurement, EnergyRecorder};
 use crate::{
     chat::{
         ChatSessionError,
@@ -157,11 +157,10 @@ impl Session {
 
         let instance = self.instance.as_ref();
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        {
-            if let Err(error) = self.energy_recorder.begin() {
-                return error_stream(error.into());
-            }
-        }
+        let energy_measurement = match self.energy_recorder.begin() {
+            Ok(measurement) => measurement,
+            Err(error) => return error_stream(error.into()),
+        };
         let time_prefill_start = Instant::now();
         let cancel_token = cancel_token.child_token();
         let stream_config = StreamConfig {
@@ -180,7 +179,7 @@ impl Session {
             max_context_length: self.instance.max_context_length(),
             stop_token_ids: self.stop_token_ids.clone(),
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            energy_recorder: &mut self.energy_recorder,
+            energy_measurement,
 
             time_start,
             time_last_token: None,
@@ -353,7 +352,7 @@ impl Session {
                     state.time_first_token = Some(now);
                     #[cfg(any(target_os = "macos", target_os = "ios"))]
                     {
-                        state.input_energy = state.energy_recorder.split()?;
+                        state.input_energy = state.energy_measurement.split()?;
                     }
                 }
                 state.total_tokens_output += 1;
@@ -489,7 +488,7 @@ struct StreamingState<'a> {
     max_context_length: Option<usize>,
     stop_token_ids: Box<[u64]>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    energy_recorder: &'a mut EnergyRecorder,
+    energy_measurement: EnergyMeasurement<'a>,
 
     time_start: Instant,
     time_last_token: Option<Instant>,
@@ -569,7 +568,7 @@ impl StreamingState<'_> {
 
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         let completed_energy = if last_stat {
-            self.energy_recorder.finish()?
+            self.energy_measurement.finish()?
         } else {
             None
         };

@@ -67,6 +67,7 @@ PUBLIC KERNEL(AttentionPrepare)(
     const constant uint32_t& query_rows,
     const constant uint32_t& prefix_tokens OPTIONAL(pool_keys),
     const device uzu::trie::TrieNode* trie OPTIONAL(has_trie),
+    device uint* raw_rope_coordinates OPTIONAL(pool_keys && (rope_kind == RoPEKind::ContiguousGrid || rope_kind == RoPEKind::InterleavedGrid)),
     const RoPEKind rope_kind SPECIALIZE,
     const uint32_t num_kv_heads SPECIALIZE,
     const uint32_t backend_opaque_layout SPECIALIZE,
@@ -110,9 +111,15 @@ PUBLIC KERNEL(AttentionPrepare)(
   if (has_scales) {
     norm_scales = is_query ? query_norm_scales : is_key ? key_norm_scales : value_norm_scales;
   }
+  const bool has_mrope = rope_kind == RoPEKind::ContiguousGrid || rope_kind == RoPEKind::InterleavedGrid;
   if (is_pooled_key) {
     // One key head: cached partial block, then one raw row per draft node.
     const uint tail_rows = compression_ratio - 1;
+    if (has_mrope && lane == 0) {
+      const uint3 coordinates = mrope_coordinates(rope_grid, rope_position_offset, token_height);
+      for (uint axis = 0; axis < 3; ++axis)
+        raw_rope_coordinates[(tail_rows + token_idx) * 3 + axis] = coordinates[axis];
+    }
     const uint block_start = prefix_tokens - prefix_tokens % compression_ratio;
     const uint position = prefix_tokens + token_height;
     const bool completes_block = (position + 1) % compression_ratio == 0;
@@ -170,14 +177,18 @@ PUBLIC KERNEL(AttentionPrepare)(
                                : rope_position_offset + token_height;
   uint32_t grid_row = 0;
   uint32_t grid_column = 0;
-  const bool has_mrope = rope_kind == RoPEKind::ContiguousGrid || rope_kind == RoPEKind::InterleavedGrid;
   if (has_mrope) {
-    const uint32_t cell = rope_grid.first_cell + (has_trie ? trie[token_idx].height : token_idx);
-    const uint32_t grid_size = rope_grid.grid_width * rope_grid.grid_height;
-    rope_position = rope_position_offset + cell / grid_size * metal::max(rope_grid.grid_width, rope_grid.grid_height);
-    const uint2 patch = vision_patch_coordinates(cell % grid_size, rope_grid.grid_width, rope_grid.merge_size);
-    grid_row = patch.y;
-    grid_column = patch.x;
+    const bool is_cached_block_start = is_pooled_key && rope_position < prefix_tokens;
+    const uint3 coordinates = is_cached_block_start
+                                  ? uint3(raw_rope_coordinates[0], raw_rope_coordinates[1], raw_rope_coordinates[2])
+                                  : mrope_coordinates(
+                                        rope_grid,
+                                        rope_position_offset,
+                                        is_pooled_key ? rope_position - prefix_tokens : token_height
+                                    );
+    rope_position = coordinates.x;
+    grid_column = coordinates.y;
+    grid_row = coordinates.z;
   }
 
   float values[VALUES_PER_LANE];

@@ -1,9 +1,9 @@
 [envs]
-MACOSX_DEPLOYMENT_TARGET = "26.4"
-IPHONEOS_DEPLOYMENT_TARGET = "26.4"
-XROS_DEPLOYMENT_TARGET = "26.4"
-TVOS_DEPLOYMENT_TARGET = "26.4"
-WATCHOS_DEPLOYMENT_TARGET = "26.4"
+MACOSX_DEPLOYMENT_TARGET = "27.0"
+IPHONEOS_DEPLOYMENT_TARGET = "27.0"
+XROS_DEPLOYMENT_TARGET = "27.0"
+TVOS_DEPLOYMENT_TARGET = "27.0"
+WATCHOS_DEPLOYMENT_TARGET = "27.0"
 CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "-C target-feature=+crt-static"
 CARGO_NDK_PLATFORM = "31"
 
@@ -14,11 +14,6 @@ cargo-ndk = { provider = "cargo", version = "4.1.2" }
 [targets."aarch64-apple-darwin"]
 features = ["metal"]
 aliases = ["apple", "macos"]
-required_envs = ["MACOSX_DEPLOYMENT_TARGET"]
-
-[targets."x86_64-apple-darwin"]
-features = ["cpu"]
-aliases = ["apple", "macos-intel"]
 required_envs = ["MACOSX_DEPLOYMENT_TARGET"]
 
 [targets."aarch64-apple-ios"]
@@ -65,7 +60,6 @@ aliases = ["wasm"]
 [languages.rust]
 targets = [
     "aarch64-apple-darwin",
-    "x86_64-apple-darwin",
     "aarch64-apple-ios",
     "aarch64-apple-ios-sim",
     "aarch64-apple-ios-macabi",
@@ -75,7 +69,7 @@ bindings = []
 examples_path = "crates/legacy/uzu/examples"
 
 [languages.python]
-targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+targets = ["aarch64-apple-darwin"]
 tools = ["maturin"]
 bindings = ["pyo3"]
 examples_path = "crates/legacy/uzu/bindings/python/examples"
@@ -92,7 +86,7 @@ bindings = ["uniffi"]
 examples_path = "crates/legacy/uzu/bindings/swift/Sources/Examples"
 
 [languages.typescript]
-targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+targets = ["aarch64-apple-darwin"]
 tools = []
 bindings = ["napi"]
 examples_path = "crates/legacy/uzu/bindings/typescript/examples"
@@ -115,7 +109,7 @@ examples_path = "crates/legacy/uzu/bindings/kotlin/src/commonTest/kotlin/com/try
 
 [binaries.mirai]
 crate = "cli"
-targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+targets = ["aarch64-apple-darwin"]
 
 [examples]
 quick-start = { title = "Quick Start", description = "Minimal snippet that downloads a model and generates a single reply" }

@@ -148,7 +148,9 @@ fn check<T: DataTypeRepr + Float + Display>(
     hadamard_size: u32,
 ) {
     let expected = lookup::<Cpu, T>(table_kind, quantization, hadamard_size);
-    if let Some((U2, method, group_size)) = quantization {
+    if let Some((U2, method, group_size)) = quantization
+        && hadamard_size == 0
+    {
         let groups = MODEL_DIM.div_ceil(group_size);
         let codes = pattern(VOCAB_SIZE * MODEL_DIM / 4, 37);
         let zero_points = pattern(VOCAB_SIZE * groups.div_ceil(4), 53);
@@ -214,6 +216,9 @@ fn check<T: DataTypeRepr + Float + Display>(
 #[case::i8_symmetric(Quantized, Some((I8, ScaleSymmetric, 32)), 0)]
 #[case::i8_hadamard128(Quantized, Some((I8, ScaleSymmetric, 64)), 128)]
 #[case::u4_bias_hadamard(Quantized, Some((U4, ScaleBias, 32)), 32)]
+#[case::u4_zero_point_hadamard(Quantized, Some((U4, ScaleZeroPoint, 64)), 32)]
+#[case::u4_zero_point_hadamard128(Quantized, Some((U4, ScaleZeroPoint, 64)), 128)]
+#[case::u2_bias_hadamard128(Quantized, Some((U2, ScaleBias, 128)), 128)]
 #[case::d4s4(D4S4, None, 32)]
 fn input_embedding_lookup_bf16(
     #[case] table_kind: EmbeddingTableKind,

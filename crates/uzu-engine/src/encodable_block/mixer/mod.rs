@@ -15,6 +15,7 @@ use crate::{
             delta_net::{DeltaNet, DeltaNetNewError},
             short_conv::{ShortConv, ShortConvNewError},
         },
+        residual::SublayerInput,
     },
     safetensors::ParameterTree,
     utils::maybe_mut::MaybeMut,
@@ -24,6 +25,7 @@ pub mod attention;
 pub mod delta_net;
 pub mod short_conv;
 
+// TODO(arch): This should be associated types on `Mixer`.
 pub trait MixerState<B: Backend>: Any + Send {
     fn prepare(
         &mut self,
@@ -71,7 +73,10 @@ pub trait Mixer<B: Backend>: Any + Send + Sync {
 
     fn encode(
         &self,
-        hidden: B::ScratchBuffer,
+        // TODO(arch): We should have another trait (i.e., `SeparableMixer`) that takes
+        // the separated inputs for the mixer that supports it. And then model everything
+        // properly with traits, generics, and enum dispatch.
+        hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
         state: Option<MaybeMut<dyn MixerState<B>>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,

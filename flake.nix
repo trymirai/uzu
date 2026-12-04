@@ -67,8 +67,8 @@
         );
 
         metal-toolchain = import ./scripts/metal-toolchain.nix pkgs {
-          build = "27A266a";
-          hash = "sha256-vpSn2ZVUo5tNRgJ89KMBCmPE4JFefP70DfCarVagniU=";
+          build = "27B47";
+          hash = "sha256-5vz4xjlXt6U6BTe8UIKC/FG+DQkm4L9m272GlMKC7As=";
         };
 
         shader-slang-env = with pkgs; let
@@ -116,8 +116,11 @@
             export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD="1"
           '');
 
-        hostToolchainBuildInputs = with pkgs; (lib.optionals stdenv.hostPlatform.isLinux [alsa-lib]);
-        nixToolchainBuildInputs = hostToolchainBuildInputs ++ (with pkgs; lib.optionals stdenv.hostPlatform.isDarwin [apple-sdk_26]);
+        platformEnvs = (builtins.fromTOML (builtins.readFile ./.config/platforms.toml)).envs;
+        macosMinVersionHook = pkgs.darwinMinVersionHook platformEnvs.MACOSX_DEPLOYMENT_TARGET;
+        hostToolchainBuildInputs = with pkgs;
+          lib.optionals stdenv.hostPlatform.isLinux [alsa-lib] ++ lib.optionals stdenv.hostPlatform.isDarwin [macosMinVersionHook];
+        nixToolchainBuildInputs = hostToolchainBuildInputs ++ (with pkgs; lib.optionals stdenv.hostPlatform.isDarwin [apple-sdk_27]);
 
         hostToolchainNativeBuildInputs = with pkgs; [cmake shader-slang-env] ++ (lib.optionals stdenv.hostPlatform.isLinux [pkg-config bindgen-env]);
         nixToolchainNativeBuildInputs = hostToolchainNativeBuildInputs ++ (with pkgs; lib.optionals stdenv.hostPlatform.isDarwin [metal-toolchain]);
@@ -206,7 +209,7 @@
           doCheck = false;
         };
         benchmarks = import ./scripts/benchmarks {
-          inherit pkgs metal-toolchain pyproject-nix uv2nix pyproject-build-systems;
+          inherit pkgs metal-toolchain macosMinVersionHook pyproject-nix uv2nix pyproject-build-systems;
           craneLib = craneLibNixCC;
         };
       in {

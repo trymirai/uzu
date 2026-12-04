@@ -28,6 +28,13 @@
         "ordering": "default"
     },
     {
+        "name": "inkling-2-mini",
+        "parsing": "inkling-2-mini",
+        "rendering": "inkling-2-mini",
+        "tokens": "inkling-2-mini",
+        "ordering": "default"
+    },
+    {
         "name": "lfm2",
         "parsing": "lfm2",
         "rendering": "lfm2",
@@ -95,6 +102,13 @@
         "parsing": "qwen3.6",
         "rendering": "qwen3.8",
         "tokens": "qwen3.6",
+        "ordering": "default"
+    },
+    {
+        "name": "qwen4",
+        "parsing": "qwen3.6",
+        "rendering": "qwen4",
+        "tokens": "qwen4",
         "ordering": "default"
     },
     {

@@ -70,14 +70,8 @@ fn logits<B: Backend>(
             context.create_command_buffer(None, Some(allocation_pool.clone())).map_err(LogitsError::Backend)?;
         let token_ids = command_buffer.allocate_constant_from_slice(chunk).map_err(LogitsError::Backend)?;
         let topology = BatchTopology::flat(rows);
-        let output = model.decoder.encode(
-            &token_ids,
-            &topology,
-            Some((0..rows).into()),
-            None,
-            &mut state,
-            &mut command_buffer,
-        )?;
+        let output =
+            model.decoder.encode(&token_ids, &topology, Some((0..rows).into()), &mut state, &mut command_buffer)?;
         state
             .encode_accept(&topology, &(0..rows).collect::<Box<[u32]>>(), &mut command_buffer)
             .map_err(LogitsError::Backend)?;

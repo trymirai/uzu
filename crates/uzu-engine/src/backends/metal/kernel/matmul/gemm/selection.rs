@@ -31,6 +31,7 @@ pub struct GemmProblem {
     weights_data_type: DataType,
     output_data_type: DataType,
     supports_mxu: bool,
+    gpu_core_count: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Error)]
@@ -91,12 +92,14 @@ impl GemmProblem {
         weights_data_type: DataType,
         output_data_type: DataType,
         supports_mxu: bool,
+        gpu_core_count: u32,
     ) -> Self {
         Self {
             shape,
             weights_data_type,
             output_data_type,
             supports_mxu,
+            gpu_core_count,
         }
     }
 
@@ -192,7 +195,12 @@ impl GemmProblem {
             return 1;
         };
         let align = step.max(ACTIVATION_SCALE_GROUP_SIZE) * tiling.simdgroups_k();
-        let target_tiles = policy::split_k_target_tiles(shape.a_is_quantized(), tiling, shape.b_bits);
+        // The four K simdgroups of this tile already split K inside a threadgroup: once every core has a tile, a
+        // split across threadgroups only adds the partial buffer and the reduce dispatch.
+        if tiling == GemmTiling::Tile16x32x256_Simdgroups1x1x4 && base_tiles >= self.gpu_core_count {
+            return 1;
+        }
+        let target_tiles = policy::split_k_target_tiles(shape.a_is_quantized(), tiling, shape.b_bits, shape.m);
         let mut split_k = (target_tiles / base_tiles).max(1).min((shape.k / align).max(1));
         if shape.a_is_quantized() && engine == GemmEngine::Mxu && tiling.block_k() != 0 {
             split_k = split_k.min((shape.k / tiling.block_k()).max(1));
@@ -289,14 +297,16 @@ fn select_tiling(
     match engine {
         GemmEngine::Simdgroup if shape.is_quant() => policy::simdgroup_quant_tile(shape.m),
         GemmEngine::Simdgroup => GemmTiling::Tile64x32x32_Simdgroups2x2,
-        GemmEngine::Mxu if shape.a_is_quantized() => match policy::mxu_int8_gemm_tile(shape.m, shape.n, shape.b_bits) {
-            tiling
-                if tiling.simdgroups_k() > 1
-                    && !shape.k.is_multiple_of(tiling.simdgroups_k() * ACTIVATION_SCALE_GROUP_SIZE) =>
-            {
+        GemmEngine::Mxu if shape.a_is_quantized() => {
+            let tiling = policy::mxu_int8_gemm_tile(shape.m, shape.n, shape.b_bits);
+            let weight_group_k =
+                weight_block_k(shape.b_bits, shape.b_group_size).unwrap_or(ACTIVATION_SCALE_GROUP_SIZE);
+            let simdgroup_k_alignment = tiling.simdgroups_k() * weight_group_k;
+            if tiling.simdgroups_k() > 1 && !shape.k.is_multiple_of(simdgroup_k_alignment) {
                 GemmTiling::Tile16x32x256_Simdgroups1x1
-            },
-            tiling => tiling,
+            } else {
+                tiling
+            }
         },
         GemmEngine::Mxu if shape.is_quant() => policy::mxu_mn_tile(false, shape.m, shape.n),
         GemmEngine::Mxu if shape.b_transpose => policy::mxu_fp_tile(shape.m, shape.n, shape.k),

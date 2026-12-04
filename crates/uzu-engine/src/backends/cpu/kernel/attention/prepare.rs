@@ -12,8 +12,7 @@ use crate::{
         },
         cpu::kernel::{
             activation_transform::{INT8_SYMMETRIC_QUANTIZATION_MAXIMUM as INT8_MAX, hadamard_transform},
-            attention::rope::{apply_rope, mrope_axis_offset},
-            vision::patch_grid::vision_patch_coordinates,
+            attention::rope::{apply_rope, mrope_axis_offset, mrope_coordinates},
         },
     },
     data_type::DataTypeRepr,
@@ -50,6 +49,8 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
     query_rows: u32,
     #[optional(pool_keys)] prefix_tokens: Option<u32>,
     #[optional(has_trie)] trie: Option<*const TrieNode>,
+    #[optional(pool_keys && (rope_kind == RoPEKind::ContiguousGrid || rope_kind == RoPEKind::InterleavedGrid))]
+    raw_rope_coordinates: Option<*mut u32>,
     #[specialize] rope_kind: RoPEKind,
     #[specialize] num_kv_heads: u32,
     #[specialize] backend_opaque_layout: u32,
@@ -83,6 +84,7 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
     // One key head: cached partial block, then one raw row per draft node.
     let block_start = prefix - prefix % ratio.max(1);
     let raw_row = |row: usize| unsafe { raw_keys.unwrap().add(row * head_dim) };
+    let rope_coordinates = raw_rope_coordinates.map(|coordinates| coordinates.cast::<[u32; 3]>());
     let gqa_factor = num_q_heads / num_kv_heads;
     let v_head_start = num_q_heads + num_kv_heads;
     let head_count = if pool_keys {
@@ -128,17 +130,27 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
             let (mut grid_row, mut grid_column) = (0, 0);
             if has_mrope {
                 // Rows are cells of grids in raster order: a text token is a 1x1 grid, a trie node sits at its height
-                let grid = rope_grid.unwrap();
-                let cell = grid.first_cell + rope_row;
-                let grid_size = grid.grid_width * grid.grid_height;
-                rope_position =
-                    rope_position_offset.unwrap() + cell / grid_size * grid.grid_width.max(grid.grid_height);
-                (grid_column, grid_row) = vision_patch_coordinates(cell % grid_size, grid.grid_width, grid.merge_size);
+                let batch_row = rope_row.checked_sub(if is_pooled_key {
+                    prefix as u32
+                } else {
+                    0
+                });
+                [rope_position, grid_column, grid_row] = match batch_row {
+                    Some(row) => mrope_coordinates(rope_grid.unwrap(), rope_position_offset.unwrap(), row),
+                    None => unsafe { *rope_coordinates.unwrap() },
+                };
             }
             let mut source = unsafe { qkvg.add((token * input_row_stride + head * HEAD_DIM) as usize) };
             if is_pooled_key {
                 let token = token as usize;
-                unsafe { std::ptr::copy_nonoverlapping(source, raw_row(ratio - 1 + token), head_dim) };
+                let slot = ratio - 1 + token;
+                unsafe { std::ptr::copy_nonoverlapping(source, raw_row(slot), head_dim) };
+                if let Some(coordinates) = rope_coordinates {
+                    unsafe {
+                        *coordinates.add(slot) =
+                            mrope_coordinates(rope_grid.unwrap(), rope_position_offset.unwrap(), height)
+                    };
+                }
                 if !(prefix + height as usize + 1).is_multiple_of(ratio) {
                     let row = (kv_token_offset as usize + token) * num_kv_heads as usize + kv_head as usize;
                     unsafe {

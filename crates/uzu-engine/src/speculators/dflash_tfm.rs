@@ -1,4 +1,10 @@
-use std::{collections::HashMap, io, mem::size_of, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    io,
+    mem::size_of,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use derive_more::Debug;
 use serde::{Deserialize, Serialize};
@@ -11,7 +17,10 @@ use crate::{
         gpu_types::trie::TrieNode as GpuTrieNode,
         kernel::{LinearizeChainKernel, LinearizeTreeKernel},
     },
-    config::speculator::{AnySpeculatorConfig, dflash::DFlashSpeculatorConfig},
+    config::{
+        AnyDraftAdapterConfig,
+        speculator::{AnySpeculatorConfig, dflash::DFlashSpeculatorConfig},
+    },
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
@@ -114,16 +123,31 @@ pub struct DFlashTfmSpeculator<B: Backend> {
     sampling: Sampling<B>,
     linearize_chain: [<B::Kernels as Kernels>::LinearizeChainKernel; 2],
     linearize_tree: [<B::Kernels as Kernels>::LinearizeTreeKernel; 2],
+    shape: DFlashTfmTreeShape,
+}
+
+pub struct ResolvedDFlashTfmSpeculator {
+    model_path: PathBuf,
     config: DFlashSpeculatorConfig,
     shape: DFlashTfmTreeShape,
 }
 
+impl ResolvedDFlashTfmSpeculator {
+    pub fn hidden_feature_indices(&self) -> &[u32] {
+        &self.config.draft_config.target_layer_ids
+    }
+
+    pub fn tree_budget(&self) -> u32 {
+        self.shape.tree_budget
+    }
+}
+
 impl<B: Backend> DFlashTfmSpeculator<B> {
-    pub async fn new(
+    /// Loads the kind of speculator but not the weights (see [`Self::load`])
+    pub async fn resolve(
         model_path: &Path,
-        target_embedding: &Embedding<B>,
-        context: Arc<B::Context>,
-    ) -> Result<Option<Self>, DFlashSpeculatorLoadError<B>> {
+        context: &B::Context,
+    ) -> Result<Option<ResolvedDFlashTfmSpeculator>, DFlashSpeculatorLoadError<B>> {
         let mut shapes: HashMap<String, DFlashTfmTreeShape> =
             serde_json::from_slice(&file::read(model_path.join("shapes.json")).await?)?;
 
@@ -135,10 +159,31 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             return Ok(None);
         };
 
+        let config = match serde_json::from_slice(&file::read(model_path.join("config.json")).await?)? {
+            AnySpeculatorConfig::DFlashSpeculatorConfig(config) => config,
+            AnySpeculatorConfig::DFlareSpeculatorConfig(_) => todo!("DFlare speculator"),
+        };
+
+        Ok(Some(ResolvedDFlashTfmSpeculator {
+            model_path: model_path.to_path_buf(),
+            config,
+            shape,
+        }))
+    }
+
+    pub async fn load(
+        resolved: ResolvedDFlashTfmSpeculator,
+        target_embedding: &Embedding<B>,
+        context: Arc<B::Context>,
+    ) -> Result<Self, DFlashSpeculatorLoadError<B>> {
+        let ResolvedDFlashTfmSpeculator {
+            model_path,
+            config,
+            shape,
+        } = resolved;
+
         let data_type = DataType::BF16;
 
-        let AnySpeculatorConfig::DFlashSpeculatorConfig(config) =
-            serde_json::from_slice(&file::read(model_path.join("config.json")).await?)?;
         let draft_vocab_size = config.draft_config.vocab_size;
 
         let weight_loader = ParameterLoader::new(model_path.join("model.safetensors"), &*context).await?;
@@ -152,19 +197,19 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             &*context,
         )
         .await?;
-        let weaver = if let Some(weaver_config) = &config.weaver_config {
-            Some(
+        let weaver = match &config.adapter_config {
+            Some(AnyDraftAdapterConfig::WeaverConfig(weaver_config)) => Some(
                 Weaver::new(
                     draft_vocab_size,
                     weaver_config,
                     target_embedding.readout_input_hadamard_factors(),
-                    &speculator_tree.subtree("weaver"),
+                    &speculator_tree.subtree("adapter"),
                     &*context,
                 )
                 .await?,
-            )
-        } else {
-            None
+            ),
+            Some(AnyDraftAdapterConfig::DSparkConfig(_)) => todo!("DSpark adapter"),
+            None => None,
         };
         let confidence_head = match &config.confidence_head_config {
             Some(head_config) => Some(
@@ -197,7 +242,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 .map_err(DFlashSpeculatorLoadError::Backend)?,
         ];
 
-        Ok(Some(Self {
+        Ok(Self {
             context,
             dflash,
             weaver,
@@ -205,13 +250,12 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             sampling,
             linearize_chain,
             linearize_tree,
-            config,
             shape,
-        }))
+        })
     }
 
-    pub fn hidden_feature_layer_indices(&self) -> &[u32] {
-        &self.config.draft_config.target_layer_ids
+    pub fn max_context_length(&self) -> u32 {
+        self.dflash.max_context_length()
     }
 
     pub fn empty_state(
@@ -224,37 +268,36 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
     pub fn encode_accept(
         &self,
         state: &mut DFlashState<B>,
-        target_features: impl ExactSizeIterator<Item = impl BufferRef<Backend = B>>,
+        target_features: &[B::ScratchBuffer],
         accepted_indices: &[u32],
+        prefill_end: Option<u32>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), DFlashTreeError<B>> {
         self.dflash
-            .encode_accept(target_features, accepted_indices, state, command_buffer)
+            .encode_accept(target_features, accepted_indices, prefill_end, state, command_buffer)
             .map_err(DFlashTreeError::DFlash)
     }
 
     pub fn make_shape(
         &self,
-        max_depth: Option<u32>,
+        remaining_context: Option<u32>,
     ) -> Option<DFlashTfmTreeShape> {
-        if max_depth.is_some_and(|max_depth| max_depth < 2) {
+        let draft_depth = self.shape.dflash_depth_override.unwrap_or(self.dflash.block_size());
+        if remaining_context.is_some_and(|remaining| remaining < draft_depth.max(2)) {
             return None;
         }
 
         let mut shape = self.shape.clone();
-
-        if let Some(max_depth) = max_depth {
-            shape.max_tree_depth = u32::min(shape.max_tree_depth, max_depth);
-
+        if let Some(remaining) = remaining_context {
+            shape.max_tree_depth = shape.max_tree_depth.min(remaining);
             if let DFlashTfmTreeConstructionMethod::Weaver {
                 rounds,
                 ..
             } = &mut shape.construction_method
             {
-                *rounds = u32::min(*rounds, max_depth);
+                *rounds = (*rounds).min(remaining);
             }
         }
-
         Some(shape)
     }
 

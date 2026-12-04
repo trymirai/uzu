@@ -29,8 +29,8 @@ fn bench_delta_net_tree_verify(c: &mut Criterion) {
         data_type: DataType::BF16,
         num_k_heads: K_HEADS as u32,
         num_v_heads: V_HEADS as u32,
-        head_k_dim: HEAD_DIM as u32,
         head_v_dim: HEAD_DIM as u32,
+        has_conv_bias: false,
         act_type: ActivationType::SILU,
     };
     let context = block_on(<Metal as Backend>::Context::new()).unwrap();
@@ -42,17 +42,15 @@ fn bench_delta_net_tree_verify(c: &mut Criterion) {
     let norm_weight = create_buffer_with_data::<Metal, f32>(&context, &vec![1.0; HEAD_DIM]);
     const CONV_DIM: usize = 2 * K_HEADS * HEAD_DIM + V_HEADS * HEAD_DIM;
     const TOTAL_PROJ_DIM: usize = CONV_DIM + V_HEADS * HEAD_DIM + 2 * V_HEADS;
+    let conv_weight = create_buffer_with_data::<Metal, f32>(&context, &vec![0.1; CONV_DIM * 4]);
+    let conv_state = create_buffer_with_data::<Metal, f32>(&context, &vec![0.0; CONV_DIM * 3]);
+    let a_log = create_buffer_with_data::<Metal, f32>(&context, &[0.0; V_HEADS]);
+    let dt_bias = create_buffer_with_data::<Metal, f32>(&context, &[0.0; V_HEADS]);
     let mut group = c.benchmark_group("Metal/Kernel/GDNTreeVerify");
     group.sample_size(20).warm_up_time(Duration::from_millis(300)).measurement_time(Duration::from_secs(1));
 
-    for tree_size in [16usize, 32] {
+    for tree_size in [8usize, 16] {
         let mut command_buffer = context.create_command_buffer(None, None).unwrap();
-        let mut q = command_buffer.allocate_scratch(tree_size * K_HEADS * HEAD_DIM * size_of::<bf16>()).unwrap();
-        q.copyin(&vec![bf16::from_f32(0.01); tree_size * K_HEADS * HEAD_DIM]);
-        let mut k = command_buffer.allocate_scratch(tree_size * K_HEADS * HEAD_DIM * size_of::<bf16>()).unwrap();
-        k.copyin(&vec![bf16::from_f32(0.02); tree_size * K_HEADS * HEAD_DIM]);
-        let mut v = command_buffer.allocate_scratch(tree_size * V_HEADS * HEAD_DIM * size_of::<bf16>()).unwrap();
-        v.copyin(&vec![bf16::from_f32(0.03); tree_size * V_HEADS * HEAD_DIM]);
         let mut in_proj = command_buffer.allocate_scratch(tree_size * TOTAL_PROJ_DIM * size_of::<bf16>()).unwrap();
         in_proj.copyin(&vec![bf16::from_f32(0.04); tree_size * TOTAL_PROJ_DIM]);
         let trie_nodes = (0..tree_size as u32)
@@ -60,27 +58,29 @@ fn bench_delta_net_tree_verify(c: &mut Criterion) {
             .flat_map(|node| [node, tree_size as u32 - 1, node, node.wrapping_sub(1)])
             .collect::<Vec<_>>();
         let trie = create_buffer_with_data::<Metal, u32>(&context, &trie_nodes);
+        let mut k = command_buffer.allocate_scratch(tree_size * K_HEADS * HEAD_DIM * size_of::<bf16>()).unwrap();
+        let mut v = command_buffer.allocate_scratch(tree_size * V_HEADS * HEAD_DIM * size_of::<bf16>()).unwrap();
         let mut log_decay = command_buffer.allocate_scratch(tree_size * V_HEADS * size_of::<f32>()).unwrap();
-        log_decay.copyin(&vec![-0.01f32; tree_size * V_HEADS]);
         let mut beta = command_buffer.allocate_scratch(tree_size * V_HEADS * size_of::<f32>()).unwrap();
-        beta.copyin(&vec![0.2f32; tree_size * V_HEADS]);
         let benchmark_path = format!("Metal/Kernel/GDNTreeVerify/T{tree_size}");
         group.bench_function(format!("T{tree_size}"), |bencher| {
             iter_encode_loop_named::<Metal, _>(context.as_ref(), bencher, &benchmark_path, |command_buffer| {
                 tree_verify
                     .encode(
                         TreeVerifyEncodeArguments {
-                            q: &q,
-                            k: &k,
-                            v: &v,
-                            trie: &trie,
-                            log_decay: &log_decay,
-                            beta: &beta,
-                            h0: &h0,
                             in_proj: &in_proj,
+                            conv_weight: &conv_weight,
+                            conv_bias: None,
+                            conv_state: &conv_state,
+                            a_log: &a_log,
+                            dt_bias: &dt_bias,
+                            trie: &trie,
+                            k: &mut k,
+                            v: &mut v,
+                            log_decay: &mut log_decay,
+                            beta: &mut beta,
+                            h0: &h0,
                             norm_weight: &norm_weight,
-                            conv_dim: CONV_DIM as u32,
-                            total_proj_dim: TOTAL_PROJ_DIM as u32,
                             norm_epsilon: 1e-6,
                             activation_alpha: 1.0,
                             tree_size: tree_size as u32,

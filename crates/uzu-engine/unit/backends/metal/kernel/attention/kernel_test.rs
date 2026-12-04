@@ -295,6 +295,7 @@ fn attention_matches_cpu() {
                         query_rows as u32,
                         None,
                         trie.as_ref(),
+                        None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
                         &mut command_buffer,
                     );
                     if !attend {

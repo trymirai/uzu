@@ -115,13 +115,20 @@ impl EncodingTrait for HanashiEncodingImpl {
         let text = self.render_messages(&messages, true)?;
         let text_encoding = self.tokenizer.encode(text, false).map_err(|_| Error::UnableToEncodeText)?;
         tracing::debug!("Encoded tokens: {:?}", text_encoding.get_ids());
+        let has_preamble = self.config.rendering.jinja.preamble_control_key.is_some();
         for token_id in text_encoding.get_ids() {
             let token = self.resolve_token(*token_id, true)?;
-            self.push_token_to_parser(&token, true)?;
+            if has_preamble {
+                self.push_token_to_parser(&token, true)?;
+            }
             self.state.tokens.push(token);
         }
 
-        if self.state.messages.last().is_some_and(|message| message.role != (ChatRole::Tool {})) {
+        if !has_preamble {
+            self.parser.reset();
+            self.validator.validate_next(&ChatRole::Assistant {})?;
+            self.state.messages.push(ChatMessage::assistant());
+        } else if self.state.messages.last().is_some_and(|message| message.role != (ChatRole::Tool {})) {
             // Parse from the generation prompt's open frame. Re-parsing history
             // can reinterpret literal markup as tool results or merge assistant
             // turns, so it must not determine the boundary of the new reply.
@@ -268,10 +275,12 @@ impl HanashiEncodingImpl {
     fn message_from_sections(
         sections: Vec<StreamedSection>,
         role: ChatRole,
+        preserve_whitespace: bool,
     ) -> ChatMessage {
         ChatMessage::from(StreamedMessage {
             role,
             content: Some(StreamedContent::Sections(sections)),
+            preserve_whitespace,
         })
     }
 
@@ -306,16 +315,24 @@ impl HanashiEncodingImpl {
                                 value: Some(serde_json::Value::Object(_))
                             }
                         ) {
-                            let message = Self::message_from_sections(std::mem::take(&mut pending), role.clone());
+                            let message = Self::message_from_sections(
+                                std::mem::take(&mut pending),
+                                role.clone(),
+                                msg.preserve_whitespace,
+                            );
                             if !message.content.is_empty() {
                                 streamed_messages.push(message);
                             }
-                            streamed_messages.push(Self::message_from_sections(vec![section], ChatRole::Tool {}));
+                            streamed_messages.push(Self::message_from_sections(
+                                vec![section],
+                                ChatRole::Tool {},
+                                msg.preserve_whitespace,
+                            ));
                         } else {
                             pending.push(section);
                         }
                     }
-                    let message = Self::message_from_sections(pending, role.clone());
+                    let message = Self::message_from_sections(pending, role.clone(), msg.preserve_whitespace);
                     if !message.content.is_empty() {
                         streamed_messages.push(message);
                     }
@@ -324,6 +341,7 @@ impl HanashiEncodingImpl {
                     let mut message = ChatMessage::from(StreamedMessage {
                         role: role.clone(),
                         content,
+                        preserve_whitespace: msg.preserve_whitespace,
                     });
                     if !message.content.is_empty()
                         && message.content.iter().all(|block| matches!(block, ChatContentBlock::ToolCallResult { .. }))

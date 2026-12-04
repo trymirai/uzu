@@ -2,6 +2,7 @@
   pkgs,
   craneLib,
   metal-toolchain,
+  macosMinVersionHook,
   pyproject-nix,
   uv2nix,
   pyproject-build-systems,
@@ -34,7 +35,7 @@
       });
   callPackage = lib.callPackageWith (pkgs // {inherit craneLib metal-toolchain sources python benchmarksPython server native;});
 in {
-  engine-uzu = callPackage ./engine-uzu {};
+  engine-uzu = callPackage ./engine-uzu {inherit macosMinVersionHook;};
   engine-splash = callPackage ./engine-splash {};
   engine-mlx = callPackage ./engine-mlx {};
   engine-mtplx = callPackage ./engine-mtplx {};
