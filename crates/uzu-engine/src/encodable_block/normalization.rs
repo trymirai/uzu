@@ -44,6 +44,10 @@ pub struct Normalization<B: Backend> {
     output_data_type: DataType,
     kernel: <B::Kernels as Kernels>::NormalizationKernel,
     gated_add_kernel: Option<<B::Kernels as Kernels>::NormalizationKernel>,
+    dots_gated_add_kernel: Option<<B::Kernels as Kernels>::NormalizationKernel>,
+    /// The injection weights (`[4, 4 * element_count]`) and the kernels that also write each row's partial injection
+    /// dots, indexed by whether a pending update gated by such dots is added first.
+    injection_dot_kernels: Option<(B::GlobalGpuBuffer, [<B::Kernels as Kernels>::NormalizationKernel; 2])>,
 }
 
 impl<B: Backend> Normalization<B> {
@@ -59,6 +63,7 @@ impl<B: Backend> Normalization<B> {
     ) -> Result<Self, NormalizationNewError<B>> {
         Self::new_mixture(
             None,
+            None,
             element_count,
             input_data_type,
             output_data_type,
@@ -71,9 +76,11 @@ impl<B: Backend> Normalization<B> {
         .await
     }
 
-    /// A mixture norm also supports [`Self::encode_gated_add`].
+    /// A mixture norm also supports [`Self::encode_gated_add`], and with `injection_weights` (a mixture of 4)
+    /// [`Self::encode_injection_dots`].
     pub async fn new_mixture(
         mixture_size: Option<u32>,
+        injection_weights: Option<B::GlobalGpuBuffer>,
         element_count: u32,
         input_data_type: DataType,
         output_data_type: DataType,
@@ -107,7 +114,7 @@ impl<B: Backend> Normalization<B> {
             None
         };
 
-        let new_kernel = |copy_to_shortcut, residual_add, gated_add| {
+        let new_kernel = |copy_to_shortcut, residual_add, gated_add, injection_dot, gate_from_dots| {
             <B::Kernels as Kernels>::NormalizationKernel::new(
                 context,
                 input_data_type,
@@ -120,6 +127,8 @@ impl<B: Backend> Normalization<B> {
                 copy_to_shortcut,
                 residual_add,
                 gated_add,
+                injection_dot,
+                gate_from_dots,
                 hadamard_factors.is_some(),
                 hadamard_size.unwrap_or(HADAMARD_TRANSFORM_BLOCK_SIZE),
                 biases.is_some(),
@@ -127,8 +136,19 @@ impl<B: Backend> Normalization<B> {
             )
             .map_err(NormalizationNewError::Backend)
         };
-        let kernel = new_kernel(copy_to_shortcut, residual_add, false)?;
-        let gated_add_kernel = mixture_size.map(|_| new_kernel(true, true, true)).transpose()?;
+        let kernel = new_kernel(copy_to_shortcut, residual_add, false, false, false)?;
+        let gated_add_kernel = mixture_size.map(|_| new_kernel(true, true, true, false, false)).transpose()?;
+        let dots_gated_add_kernel = mixture_size.map(|_| new_kernel(true, true, true, false, true)).transpose()?;
+        let injection_dot_kernels = match injection_weights {
+            Some(weights) => Some((
+                weights,
+                [
+                    new_kernel(copy_to_shortcut, residual_add, false, true, false)?,
+                    new_kernel(true, true, true, true, true)?,
+                ],
+            )),
+            None => None,
+        };
 
         Ok(Self {
             epsilon: config.epsilon,
@@ -142,6 +162,8 @@ impl<B: Backend> Normalization<B> {
             output_data_type,
             kernel,
             gated_add_kernel,
+            dots_gated_add_kernel,
+            injection_dot_kernels,
         })
     }
 
@@ -157,33 +179,87 @@ impl<B: Backend> Normalization<B> {
         self.encode_rows(
             &self.kernel,
             input.subrange(row_offset_bytes..),
-            None::<&B::ScratchBuffer>,
+            None::<(&B::ScratchBuffer, bool)>,
             shortcut.map(|shortcut| shortcut.subrange_mut(row_offset_bytes..)),
+            None,
             row_count,
             command_buffer,
         )
     }
 
     /// Adds `2 * sigmoid(injection_logit / mixture_size) * update` into `streams` in place (the pending
-    /// `GatedResidualUpdate`), then normalizes them. `update` has one row per mixture.
+    /// `GatedResidualUpdate`), then normalizes them. `update` has one row per mixture. With `from_dots` the logits are
+    /// given as the partial injection dots of [`Self::encode_injection_dots`].
     pub fn encode_gated_add(
         &self,
         update: impl BufferRef<Backend = B>,
         injection_logits: impl BufferRef<Backend = B>,
+        from_dots: bool,
         streams: impl BufferMut<Backend = B>,
         row_offset: u32,
         row_count: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let row_offset_bytes = self.row_offset_bytes(row_offset);
+        let (kernel, logit_bytes) = if from_dots {
+            (&self.dots_gated_add_kernel, self.injection_dot_simdgroups() as usize * 4 * DataType::F32.size_in_bytes())
+        } else {
+            (&self.gated_add_kernel, self.input_data_type.size_in_bytes())
+        };
         self.encode_rows(
-            self.gated_add_kernel.as_ref().expect("gated add needs a mixture norm"),
+            kernel.as_ref().expect("gated add needs a mixture norm"),
             update.subrange(row_offset_bytes / self.mixture_size as usize..),
-            Some(injection_logits.subrange(row_offset as usize * self.input_data_type.size_in_bytes()..)),
+            Some((injection_logits.subrange(row_offset as usize * logit_bytes..), from_dots)),
             Some(streams.subrange_mut(row_offset_bytes..)),
+            None,
             row_count,
             command_buffer,
         )
+    }
+
+    /// Normalizes all rows of `streams` and returns each row's partial injection dots (`[row_count, simdgroups, 4]` f32,
+    /// summed by the next gated add). With `pending` (`update`, its partial dots) it first adds that gated update into
+    /// `streams` in place, as [`Self::encode_gated_add`] does.
+    pub fn encode_injection_dots(
+        &self,
+        streams: &mut B::ScratchBuffer,
+        pending: Option<(&B::ScratchBuffer, &B::ScratchBuffer)>,
+        row_count: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(B::ScratchBuffer, B::ScratchBuffer), B::Error> {
+        let (weights, kernels) = self.injection_dot_kernels.as_ref().expect("injection dots need injection weights");
+        let mut dots = command_buffer
+            .allocate_scratch_for_shape(&[row_count, self.injection_dot_simdgroups(), 4], DataType::F32)?;
+        let output = match pending {
+            Some((update, update_dots)) => self.encode_rows(
+                &kernels[1],
+                update,
+                Some((update_dots, true)),
+                Some(streams),
+                Some((weights, &mut dots)),
+                row_count,
+                command_buffer,
+            ),
+            None => self.encode_rows(
+                &kernels[0],
+                &*streams,
+                None::<(&B::ScratchBuffer, bool)>,
+                None::<&mut B::ScratchBuffer>,
+                Some((weights, &mut dots)),
+                row_count,
+                command_buffer,
+            ),
+        }?;
+        Ok((output, dots))
+    }
+
+    pub fn has_injection_dots(&self) -> bool {
+        self.injection_dot_kernels.is_some()
+    }
+
+    /// The kernel writes one float4 of partial dots per simdgroup that holds columns (1024 threads, 4 columns each).
+    fn injection_dot_simdgroups(&self) -> u32 {
+        self.element_count.min(1024 * 4).div_ceil(32 * 4)
     }
 
     fn row_offset_bytes(
@@ -198,13 +274,19 @@ impl<B: Backend> Normalization<B> {
         &self,
         kernel: &<B::Kernels as Kernels>::NormalizationKernel,
         input: impl BufferRef<Backend = B>,
-        injection_logits: Option<impl BufferRef<Backend = B>>,
+        logits: Option<(impl BufferRef<Backend = B>, bool)>,
         shortcut: Option<impl BufferMut<Backend = B>>,
+        injection_dots: Option<(&B::GlobalGpuBuffer, &mut B::ScratchBuffer)>,
         row_count: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let mut output =
             command_buffer.allocate_scratch_for_shape(&[row_count, self.element_count], self.output_data_type)?;
+        let (weights, dots) = injection_dots.unzip();
+        let (injection_logits, update_dots) = match logits {
+            Some((dots, true)) => (None, Some(dots)),
+            logits => (logits.map(|(logits, _)| logits), None),
+        };
         kernel.encode(
             Some(input),
             self.scales.as_ref(),
@@ -212,6 +294,9 @@ impl<B: Backend> Normalization<B> {
             &mut output,
             shortcut,
             injection_logits,
+            update_dots,
+            weights,
+            dots,
             self.hadamard_factors.as_deref(),
             row_count,
             self.element_count,

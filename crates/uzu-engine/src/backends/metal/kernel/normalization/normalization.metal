@@ -12,6 +12,11 @@ using namespace metal;
 UZU_CONST uint VALUES_PER_THREAD = 4;
 static_assert(VALUES_PER_THREAD == hadamard::VECTOR_SIZE, "rotation needs 4 values per lane");
 
+static uint injection_dot_simdgroups(uint element_count) {
+  return (min(element_count, uint(BLOCK_SIZE * VALUES_PER_THREAD)) + METAL_SIMD_SIZE * VALUES_PER_THREAD - 1) /
+         (METAL_SIMD_SIZE * VALUES_PER_THREAD);
+}
+
 // TODO: Are numerics of subtract_mean fine?
 
 template <typename InputT, typename AffineT, typename OutputT, typename AccumT>
@@ -25,7 +30,10 @@ PUBLIC KERNEL(Normalization)(
     const device AffineT* biases OPTIONAL(has_biases),
     device OutputT* output,
     device InputT* shortcut OPTIONAL(copy_to_shortcut),
-    const device InputT* injection_logits OPTIONAL(gated_add),
+    const device InputT* injection_logits OPTIONAL(gated_add && !gate_from_dots),
+    const device float* update_logits OPTIONAL(gated_add && gate_from_dots),
+    const device InputT* injection_weights OPTIONAL(injection_dot),
+    device float* injection_dots OPTIONAL(injection_dot),
     const device int32_t* hadamard_factors OPTIONAL(use_hadamard),
     constant uint& batch_size,
     constant uint& element_count,
@@ -38,6 +46,8 @@ PUBLIC KERNEL(Normalization)(
     const bool copy_to_shortcut SPECIALIZE,
     const bool residual_add SPECIALIZE,
     const bool gated_add SPECIALIZE,
+    const bool injection_dot SPECIALIZE,
+    const bool gate_from_dots SPECIALIZE,
     const bool use_hadamard SPECIALIZE,
     const uint hadamard_size SPECIALIZE,
     const bool has_biases SPECIALIZE,
@@ -58,8 +68,20 @@ PUBLIC KERNEL(Normalization)(
   if (copy_to_shortcut) {
     shortcut += batch_offset;
   }
-  const float gate =
-      gated_add ? 2.0f / (1.0f + exp(-(float(injection_logits[batch_idx]) / float(mixture_size)))) : 0.0f;
+  // update_logits: the previous norm's injection_dots of this row; a stream's logit sums its partials
+  float gate = gated_add && !gate_from_dots
+                   ? 2.0f / (1.0f + exp(-(float(injection_logits[batch_idx]) / float(mixture_size))))
+                   : 0.0f;
+  if (gated_add && gate_from_dots) {
+    const uint partials = mixture_size * injection_dot_simdgroups(element_count);
+    const device float* row_dots = update_logits + batch_idx / mixture_size * partials * 4 + batch_idx % mixture_size;
+    float logit = 0.0f;
+    for (uint partial = thread_context.simd_lane_id; partial < partials; partial += METAL_SIMD_SIZE) {
+      logit += row_dots[partial * 4];
+    }
+    logit = simd_sum(logit);
+    gate = 2.0f / (1.0f + exp(-(float(InputT(logit)) / float(mixture_size))));
+  }
 
   // Step 1 - threads read from global and accumulate sum / sum of squares
   AccumT thread_sum = static_cast<AccumT>(0.0f);
@@ -113,6 +135,7 @@ PUBLIC KERNEL(Normalization)(
   AccumT rms_inv = rsqrt(var + static_cast<AccumT>(epsilon));
 
   // Step 3 - elementwise normalization
+  float4 dots = 0.0f;
   for (uint base = 0; base < element_count; base += BLOCK_SIZE * VALUES_PER_THREAD) {
     const uint first = base + thread_in_row * VALUES_PER_THREAD;
     const bool in_bounds = first < element_count;
@@ -153,6 +176,21 @@ PUBLIC KERNEL(Normalization)(
     }
     if (in_bounds) {
       store_vec4(output + first, outs);
+      if (injection_dot) {
+        const device InputT* weights = injection_weights + affine_offset + first;
+        for (uint output_index = 0; output_index < 4; ++output_index) {
+          dots[output_index] +=
+              dot(float4(outs), float4(load_vec4(weights + output_index * mixture_size * element_count)));
+        }
+      }
+    }
+  }
+  // One float4 of partial dots per simdgroup that has columns: [batch, simdgroup, output]
+  if (injection_dot) {
+    const uint simdgroups = injection_dot_simdgroups(element_count);
+    dots = simd_sum(dots);
+    if (thread_context.simd_lane_id == 0 && thread_context.simdgroup_index < simdgroups) {
+      store_vec4(injection_dots + (batch_idx * simdgroups + thread_context.simdgroup_index) * 4, dots);
     }
   }
 }

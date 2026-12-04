@@ -49,6 +49,8 @@ fn get_output<
         false,
         false,
         false,
+        false,
+        false,
         rht.is_some(),
         rht.map_or(HADAMARD_TRANSFORM_BLOCK_SIZE, |(_, hadamard_size)| hadamard_size),
         false,
@@ -69,6 +71,9 @@ fn get_output<
         &mut output_buffer,
         None::<&mut B::GlobalGpuBuffer>,
         None::<&B::GlobalGpuBuffer>,
+        None::<&B::GlobalGpuBuffer>,
+        None::<&B::GlobalGpuBuffer>,
+        None::<&mut B::GlobalGpuBuffer>,
         hadamard_factors_buffer.as_ref(),
         batch_size,
         element_count,
@@ -299,17 +304,20 @@ fn test_normalization_bf16_bf16_bf16() {
     test_normalization::<bf16, bf16, bf16>();
 }
 
-// A pending gated update added into the streams in place, then normalized.
+// A pending gated update added into the streams in place, then normalized. With `injection_weights` the update is
+// gated by the previous norm's partial injection dots (`logits`), and the kernel also writes the next partial dots.
 fn gated_add_outputs<B: Backend>(
     streams: &[bf16],
     update: &[bf16],
     logits: &[f32],
     scales: &[bf16],
-) -> (Vec<bf16>, Vec<bf16>) {
+    injection_weights: Option<&[bf16]>,
+) -> (Vec<bf16>, Vec<bf16>, Vec<f32>) {
     let context = block_on(B::Context::new()).expect("Failed to create Context");
     let stream_count = 4;
     let model_dim = (scales.len() / stream_count) as u32;
     let row_count = (streams.len() as u32) / model_dim;
+    let dots = injection_weights.is_some();
     let kernel = <<B as Backend>::Kernels as Kernels>::NormalizationKernel::new(
         &context,
         DataType::BF16,
@@ -322,6 +330,8 @@ fn gated_add_outputs<B: Backend>(
         true,
         true,
         true,
+        dots,
+        dots,
         false,
         HADAMARD_TRANSFORM_BLOCK_SIZE,
         false,
@@ -331,10 +341,17 @@ fn gated_add_outputs<B: Backend>(
 
     let mut streams_buffer = create_buffer_with_data::<B, bf16>(&context, streams);
     let update_buffer = create_buffer_with_data::<B, bf16>(&context, update);
-    let logits: Vec<bf16> = logits.iter().map(|&logit| bf16::from_f32(logit)).collect();
-    let logits_buffer = create_buffer_with_data::<B, bf16>(&context, &logits);
+    let logits_buffer = match dots {
+        true => create_buffer_with_data::<B, f32>(&context, logits),
+        false => create_buffer_with_data::<B, bf16>(
+            &context,
+            &logits.iter().copied().map(bf16::from_f32).collect::<Vec<_>>(),
+        ),
+    };
     let scales_buffer = create_buffer_with_data::<B, bf16>(&context, scales);
+    let weights_buffer = injection_weights.map(|weights| create_buffer_with_data::<B, bf16>(&context, weights));
     let mut output_buffer = create_buffer::<B, bf16>(&context, streams.len());
+    let mut dots_buffer = create_buffer_with_data::<B, f32>(&context, &vec![0.0; logits.len()]);
 
     let mut command_buffer = context.create_command_buffer(None, None).expect("Failed to create command buffer");
     kernel.encode(
@@ -343,7 +360,10 @@ fn gated_add_outputs<B: Backend>(
         None::<&B::GlobalGpuBuffer>,
         &mut output_buffer,
         Some(&mut streams_buffer),
-        Some(&logits_buffer),
+        (!dots).then_some(&logits_buffer),
+        dots.then_some(&logits_buffer),
+        weights_buffer.as_ref(),
+        dots.then_some(&mut dots_buffer),
         None::<&B::GlobalGpuBuffer>,
         row_count,
         model_dim,
@@ -354,7 +374,11 @@ fn gated_add_outputs<B: Backend>(
     );
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).expect("Failed to wait command buffer");
 
-    (buffer_to_vec::<B, bf16>(&context, &output_buffer), buffer_to_vec::<B, bf16>(&context, &streams_buffer))
+    (
+        buffer_to_vec::<B, bf16>(&context, &output_buffer),
+        buffer_to_vec::<B, bf16>(&context, &streams_buffer),
+        buffer_to_vec::<B, f32>(&context, &dots_buffer),
+    )
 }
 
 #[uzu_test]
@@ -365,14 +389,23 @@ fn test_normalization_gated_add_bf16() {
     let update: Vec<bf16> =
         (0..rows * model_dim).map(|i| bf16::from_f32(((i * 53) % 97) as f32 * 0.02 - 1.0)).collect();
     let logits: Vec<f32> = (0..rows * stream_count).map(|i| i as f32 * 0.7 - 4.0).collect();
+    // Per row: each stream's float4 of partial dots for each of its 16 simdgroups.
+    let partial_dots: Vec<f32> =
+        (0..rows * stream_count * 16 * 4).map(|i| ((i * 29) % 61) as f32 * 0.01 - 0.3).collect();
     let scales: Vec<bf16> =
         (0..stream_count * model_dim).map(|i| bf16::from_f32(((i * 13) % 29) as f32 * 0.05 - 0.5)).collect();
+    let injection_weights: Vec<bf16> = (0..stream_count * stream_count * model_dim)
+        .map(|i| bf16::from_f32(((i * 7) % 31) as f32 * 0.002 - 0.03))
+        .collect();
 
-    let expected = gated_add_outputs::<Cpu>(&streams, &update, &logits, &scales);
-    for_each_non_cpu_backend!(|B| {
-        let actual = gated_add_outputs::<B>(&streams, &update, &logits, &scales);
-        let backend = std::any::type_name::<B>();
-        assert_eq_float::<bf16>(&expected.1, &actual.1, 5e-2, &format!("gated add streams vs CPU on {backend}"));
-        assert_eq_float::<bf16>(&expected.0, &actual.0, 5e-2, &format!("gated add output vs CPU on {backend}"));
-    });
+    for (logits, weights) in [(&logits, None), (&partial_dots, Some(&injection_weights[..]))] {
+        let expected = gated_add_outputs::<Cpu>(&streams, &update, logits, &scales, weights);
+        for_each_non_cpu_backend!(|B| {
+            let actual = gated_add_outputs::<B>(&streams, &update, logits, &scales, weights);
+            let backend = std::any::type_name::<B>();
+            assert_eq_float::<bf16>(&expected.1, &actual.1, 5e-2, &format!("gated add streams vs CPU on {backend}"));
+            assert_eq_float::<bf16>(&expected.0, &actual.0, 5e-2, &format!("gated add output vs CPU on {backend}"));
+            assert_eq_float::<f32>(&expected.2, &actual.2, 1e-3, &format!("injection dots vs CPU on {backend}"));
+        });
+    }
 }

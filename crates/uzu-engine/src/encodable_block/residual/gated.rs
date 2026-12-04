@@ -52,6 +52,7 @@ impl<B: Backend> GatedStreamReader<B> {
         data_type: DataType,
         config: &GatedResidualConfig,
         input_rht: Option<InputRhtParameters<B>>,
+        injection_weights: Option<B::GlobalGpuBuffer>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, ResidualNewError<B>> {
@@ -64,6 +65,7 @@ impl<B: Backend> GatedStreamReader<B> {
         let stream_dim = config.stream_count * model_dim;
         let norm = Normalization::new_mixture(
             Some(config.stream_count),
+            injection_weights,
             model_dim,
             data_type,
             data_type,
@@ -182,8 +184,9 @@ impl<B: Backend> GatedStreamReader<B> {
         })
     }
 
-    /// Adds `pending` into `stream`, returns the normalized streams (`[row_count, stream_count, model_dim]`) and their
-    /// mix (`[row_count, model_dim]`).
+    /// Adds `pending` into `stream`, returns the normalized streams (`[row_count, stream_count, model_dim]`), their
+    /// mix (`[row_count, model_dim]`) and, from a norm with injection weights, the partial injection dots: always after
+    /// a pending update gated by dots, otherwise up to `INJECTION_DOT_MAX_ROWS` rows.
     fn encode(
         &self,
         stream: &mut B::ScratchBuffer,
@@ -191,25 +194,50 @@ impl<B: Backend> GatedStreamReader<B> {
         row_offset: u32,
         row_count: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<(B::ScratchBuffer, B::ScratchBuffer), ResidualEncodeError<B>> {
-        let normalized = match pending {
-            Some(pending) => self.norm.encode_gated_add(
-                &pending.update,
-                &pending.injection_logits,
-                stream,
-                row_offset * self.stream_count,
-                row_count * self.stream_count,
-                command_buffer,
+    ) -> Result<(B::ScratchBuffer, B::ScratchBuffer, Option<B::ScratchBuffer>), ResidualEncodeError<B>> {
+        let injection_dots = self.norm.has_injection_dots()
+            && pending.as_ref().map_or(row_count <= INJECTION_DOT_MAX_ROWS, |pending| pending.from_dots);
+        let (normalized, dots) = match pending {
+            _ if injection_dots => {
+                debug_assert_eq!(row_offset, 0);
+                let (normalized, dots) = self
+                    .norm
+                    .encode_injection_dots(
+                        stream,
+                        pending.as_ref().map(|pending| (&pending.update, &pending.injection_logits)),
+                        row_count * self.stream_count,
+                        command_buffer,
+                    )
+                    .map_err(ResidualEncodeError::Backend)?;
+                (normalized, Some(dots))
+            },
+            Some(pending) => (
+                self.norm
+                    .encode_gated_add(
+                        &pending.update,
+                        &pending.injection_logits,
+                        pending.from_dots,
+                        stream,
+                        row_offset * self.stream_count,
+                        row_count * self.stream_count,
+                        command_buffer,
+                    )
+                    .map_err(ResidualEncodeError::Backend)?,
+                None,
             ),
-            None => self.norm.encode(
-                &*stream,
-                row_offset * self.stream_count,
-                row_count * self.stream_count,
-                None::<&mut B::ScratchBuffer>,
-                command_buffer,
+            None => (
+                self.norm
+                    .encode(
+                        &*stream,
+                        row_offset * self.stream_count,
+                        row_count * self.stream_count,
+                        None::<&mut B::ScratchBuffer>,
+                        command_buffer,
+                    )
+                    .map_err(ResidualEncodeError::Backend)?,
+                None,
             ),
-        }
-        .map_err(ResidualEncodeError::Backend)?;
+        };
 
         let up_input = match &self.fused_activation {
             None => {
@@ -289,9 +317,13 @@ impl<B: Backend> GatedStreamReader<B> {
             command_buffer,
         );
 
-        Ok((normalized, mixed))
+        Ok((normalized, mixed, dots))
     }
 }
+
+/// Up to this many rows the reader norm computes the injection logits' partial dots, so the injection projection does
+/// not run; above it (prefill) re-reading the injection weights per row costs more than the projection.
+const INJECTION_DOT_MAX_ROWS: u32 = 8;
 
 pub struct GatedResidualConnection<B: Backend> {
     reader: GatedStreamReader<B>,
@@ -308,9 +340,22 @@ impl<B: Backend> GatedResidualConnection<B> {
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, ResidualNewError<B>> {
-        let reader =
-            GatedStreamReader::new(model_dim, data_type, config, input_rht, &parameter_tree.subtree("reader"), context)
-                .await?;
+        let injection_weights = parameter_tree
+            .subtree("injection")
+            .subtree("weights")
+            .read_buffer("weights", &[config.stream_count, config.stream_count * model_dim], data_type)
+            .await
+            .map_err(LinearBlockError::from)?;
+        let reader = GatedStreamReader::new(
+            model_dim,
+            data_type,
+            config,
+            input_rht,
+            Some(injection_weights),
+            &parameter_tree.subtree("reader"),
+            context,
+        )
+        .await?;
         let injection = <dyn Linear<B>>::new(
             config.stream_count * model_dim,
             config.stream_count,
@@ -342,9 +387,16 @@ impl<B: Backend> GatedResidualConnection<B> {
             &mut <B::CommandBuffer as CommandBuffer>::Encoding,
         ) -> Result<B::ScratchBuffer, E>,
     ) -> Result<B::ScratchBuffer, E> {
-        let (normalized, mixed) = self.reader.encode(&mut stream, pending.take(), 0, row_count, command_buffer)?;
-        let injection_logits =
-            self.injection.encode(normalized, row_count, command_buffer).map_err(ResidualEncodeError::LinearEncode)?;
+        let (normalized, mixed, dots) =
+            self.reader.encode(&mut stream, pending.take(), 0, row_count, command_buffer)?;
+        let from_dots = dots.is_some();
+        let injection_logits = match dots {
+            Some(dots) => dots,
+            None => self
+                .injection
+                .encode(normalized, row_count, command_buffer)
+                .map_err(ResidualEncodeError::LinearEncode)?,
+        };
 
         let input = encode_pre_norm(pre_norm, MaybeOwned::Owned(mixed), row_count, command_buffer)?;
         let update = sublayer_body(SublayerInput::Single(input), command_buffer)?;
@@ -352,17 +404,31 @@ impl<B: Backend> GatedResidualConnection<B> {
         *pending = Some(PendingUpdate {
             update,
             injection_logits,
+            from_dots,
         });
         Ok(stream)
     }
 
     pub(super) fn materialize(
         &self,
-        stream: B::ScratchBuffer,
+        mut stream: B::ScratchBuffer,
         pending: PendingUpdate<B>,
         row_count: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, B::Error> {
+        if pending.from_dots {
+            // The reader norm adds a dots-gated update in place; its normalized output is not needed.
+            self.reader.norm.encode_gated_add(
+                &pending.update,
+                &pending.injection_logits,
+                true,
+                &mut stream,
+                0,
+                row_count * self.reader.stream_count,
+                command_buffer,
+            )?;
+            return Ok(stream);
+        }
         let mut output = command_buffer.allocate_scratch(stream.size())?;
         let model_dim = self.reader.model_dim;
         let stream_count = self.reader.stream_count;
@@ -399,6 +465,7 @@ impl<B: Backend> GatedResidualHead<B> {
                 model_dim,
                 data_type,
                 config,
+                None,
                 None,
                 &parameter_tree.subtree("reader"),
                 context,
@@ -455,7 +522,7 @@ impl<B: Backend> GatedResidualHead<B> {
         let ResidualStream::Single(stream) = stream else {
             unreachable!()
         };
-        let (_, mixed) = self.reader.encode(stream, pending, row_offset, row_count, command_buffer)?;
+        let (_, mixed, _) = self.reader.encode(stream, pending, row_offset, row_count, command_buffer)?;
         Ok(mixed)
     }
 }

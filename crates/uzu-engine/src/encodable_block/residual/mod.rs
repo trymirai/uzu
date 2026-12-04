@@ -48,7 +48,9 @@ impl<B: Backend> ResidualStream<B> {
 /// consumer of the stream first calls [`ResidualConnection::materialize`].
 pub struct PendingUpdate<B: Backend> {
     update: B::ScratchBuffer,
+    /// The injection logits, or with `from_dots` the reader norm's partial injection dots that sum to them.
     injection_logits: B::ScratchBuffer,
+    from_dots: bool,
 }
 
 #[derive(Debug, Error)]
