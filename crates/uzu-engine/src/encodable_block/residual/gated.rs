@@ -6,13 +6,16 @@ use crate::{
         Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
         kernel::{
             GatedResidualExpandKernel, GatedResidualLowRankActivationKernel, GatedResidualMixKernel,
-            GatedResidualUpdateKernel, PoolingMeanKernel,
+            GatedResidualUpdateKernel, PoolingMeanKernel, matmul::MatmulA,
         },
     },
     config::residual::gated::GatedResidualConfig,
     data_type::DataType,
     encodable_block::{
-        linear::{InputRhtParameters, Linear},
+        linear::{
+            InputAccess, InputPreparationMode, InputRhtParameters, Linear, LinearBlockError, OutputBasis, OutputRows,
+            OutputStack,
+        },
         normalization::{Normalization, ShortcutMode},
     },
     safetensors::ParameterTree,
@@ -24,7 +27,7 @@ struct GatedStreamReader<B: Backend> {
     stream_count: u32,
     low_rank_dim: u32,
     norm: Normalization<B>,
-    down_projection: Box<dyn Linear<B>>,
+    down_projection: OutputStack<B>,
     up_projection: Box<dyn Linear<B>>,
     low_rank_activation: <B::Kernels as Kernels>::GatedResidualLowRankActivationKernel,
     mix: <B::Kernels as Kernels>::GatedResidualMixKernel,
@@ -59,12 +62,19 @@ impl<B: Backend> GatedStreamReader<B> {
             context,
         )
         .await?;
-        let down_projection = <dyn Linear<B>>::new(
+        let down_tree = parameter_tree.subtree("down_projection").subtree("weights");
+        let (down_projection, _) = OutputStack::load(
             stream_dim,
             config.low_rank_dim,
             data_type,
-            false,
-            &parameter_tree.subtree("down_projection"),
+            data_type,
+            data_type,
+            down_tree.metadata("spec").map_err(LinearBlockError::from)?,
+            &down_tree,
+            None,
+            InputPreparationMode::InLinear,
+            InputAccess::Preserve,
+            OutputBasis::Original,
             context,
         )
         .await?;
@@ -113,12 +123,12 @@ impl<B: Backend> GatedStreamReader<B> {
             )
             .map_err(ResidualEncodeError::Backend)?;
 
-        // TODO: We could avoid this copy if we make a method on `Linear` that
-        // doesn't modify the input.
-        let mut down_input =
-            command_buffer.allocate_scratch(normalized.size()).map_err(ResidualEncodeError::Backend)?;
-        command_buffer.encode_copy(&normalized, &mut down_input);
-        let mut low_rank = self.down_projection.encode(down_input, row_count, command_buffer)?;
+        let mut low_rank = self.down_projection.encode_input(
+            MatmulA::full_precision(&normalized),
+            row_count,
+            OutputRows::<&B::ScratchBuffer>::Prefix(self.low_rank_dim),
+            command_buffer,
+        )?;
 
         self.low_rank_activation.encode(
             &mut low_rank,
