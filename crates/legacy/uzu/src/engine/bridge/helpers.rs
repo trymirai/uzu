@@ -24,7 +24,7 @@ use uzu_engine::{
     },
 };
 
-use crate::{vision, vision::AlphaBackground};
+use crate::vision;
 
 pub fn error_to_stream_output<'a>(
     error: BackendError
@@ -32,25 +32,22 @@ pub fn error_to_stream_output<'a>(
     Box::pin(stream::once(async move { Err::<ChatTokenStreamOutput, ShojiBackendError>(error.into()) }))
 }
 
-pub fn scale_images<B: Backend>(
+pub fn decode_images<B: Backend>(
     model: &LanguageModel<B>,
     images: &[StreamImage],
 ) -> Result<Vec<VisionImage>, BackendError> {
     if images.is_empty() {
         return Ok(Vec::new());
     }
+    if model.vision_config().is_none() {
+        return Err(BackendError::other("Model has no vision encoder"));
+    }
 
-    let config = model.vision_config().ok_or_else(|| BackendError::other("Model has no vision encoder"))?;
-    let factor = config.encoder_config.patch_size * config.encoder_config.spatial_merge_size;
-    let min_pixels = config.preprocessing_config.min_pixels;
-    let max_pixels = config.preprocessing_config.max_pixels;
     images
         .iter()
         .enumerate()
         .map(|(index, image)| {
-            let scaled = vision::image_scale(&image.bytes, factor, min_pixels, max_pixels, AlphaBackground::WHITE)
-                .map_err(|err| BackendError::other(format!("image {index}: {err}")))?;
-            Ok(scaled)
+            vision::decode_image(&image.bytes).map_err(|err| BackendError::other(format!("image {index}: {err}")))
         })
         .collect()
 }

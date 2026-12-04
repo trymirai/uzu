@@ -6,7 +6,8 @@ use crate::{
         Backend,
         common::{
             CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
-            gpu_types::vision::CHANNELS, kernel::VisionPatchifyKernel,
+            gpu_types::vision::{AlphaBackground, CHANNELS},
+            kernel::{VisionImagePreprocessKernel, VisionPatchifyKernel},
         },
     },
     config::vision::VisionConfig,
@@ -20,11 +21,18 @@ use crate::{
         vision::{
             head_padding::linear_rows_count,
             layer::{VisionLayer, VisionLayerEncodeError, VisionLayerNewError},
-            patch_grid::{VisionImageError, patch_grid},
+            patch_grid::{VisionImageError, patch_grid, pixel_layout},
             position_embedding::{VisionPositionEmbedding, VisionPositionEmbeddingNewError},
         },
     },
     safetensors::ParameterTree,
+};
+
+/// Transparent pixels are blended over white
+const ALPHA_BACKGROUND: AlphaBackground = AlphaBackground {
+    cell_size: 0,
+    light: u8::MAX as u32,
+    dark: u8::MAX as u32,
 };
 
 #[derive(Debug, Error)]
@@ -81,6 +89,7 @@ pub struct VisionModel<B: Backend> {
     data_type: DataType,
     image_mean: B::GlobalGpuBuffer,
     image_std: B::GlobalGpuBuffer,
+    image_preprocess: <B::Kernels as Kernels>::VisionImagePreprocessKernel,
     patchify: <B::Kernels as Kernels>::VisionPatchifyKernel,
     patch_emb: Box<dyn Linear<B>>,
     pos_emb: VisionPositionEmbedding<B>,
@@ -114,6 +123,8 @@ impl<B: Backend> VisionModel<B> {
             });
         }
 
+        let image_preprocess =
+            <B::Kernels as Kernels>::VisionImagePreprocessKernel::new(context).map_err(VisionLoadError::Backend)?;
         let patchify =
             <B::Kernels as Kernels>::VisionPatchifyKernel::new(context, data_type).map_err(VisionLoadError::Backend)?;
 
@@ -191,6 +202,7 @@ impl<B: Backend> VisionModel<B> {
             data_type,
             image_mean,
             image_std,
+            image_preprocess,
             patchify,
             patch_emb,
             pos_emb,
@@ -213,7 +225,24 @@ impl<B: Backend> VisionModel<B> {
 
         let command_buffer = &mut *command_buffer.debug_group("vision encode");
 
-        let pixels = command_buffer.allocate_constant_from_slice(&image.pixels).map_err(VisionEncodeError::Backend)?;
+        let width = grid.width * patch_size;
+        let height = grid.height * patch_size;
+        let source = command_buffer.allocate_constant_from_slice(&image.pixels).map_err(VisionEncodeError::Backend)?;
+        let mut pixels = command_buffer
+            .allocate_scratch((width * height * CHANNELS) as usize)
+            .map_err(VisionEncodeError::Backend)?;
+        self.image_preprocess.encode(
+            &source,
+            &mut pixels,
+            image.width,
+            image.height,
+            width,
+            height,
+            pixel_layout(&image.layout),
+            ALPHA_BACKGROUND,
+            command_buffer,
+        );
+
         let linear_rows = linear_rows_count(rows);
         let mut patches = command_buffer
             .allocate_scratch_for_shape(&[linear_rows, patch_dim], self.data_type)
@@ -225,7 +254,7 @@ impl<B: Backend> VisionModel<B> {
             &mut patches,
             &self.image_mean,
             &self.image_std,
-            image.width,
+            width,
             patch_size,
             grid.merge_size,
             encoder_config.temporal_patch_size,

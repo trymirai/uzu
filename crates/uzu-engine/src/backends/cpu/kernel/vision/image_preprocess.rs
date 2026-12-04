@@ -3,7 +3,7 @@ use std::slice;
 use uzu_engine_macros::kernel;
 
 use crate::backends::{
-    common::gpu_types::vision::{AlphaBackground, CHANNELS, MAX_CHANNEL_VALUE, PixelLayout, SOURCE_CHANNELS},
+    common::gpu_types::vision::{AlphaBackground, CHANNELS, MAX_CHANNEL_VALUE, PixelLayout},
     cpu::kernel::vision::{
         color::{ColorChannel, background_alpha, blend_alpha, get_channel},
         resize::{resize_taps, resize_weight},
@@ -12,7 +12,7 @@ use crate::backends::{
 
 const COLOR_CHANNELS: [ColorChannel; CHANNELS as usize] = [ColorChannel::Red, ColorChannel::Green, ColorChannel::Blue];
 
-/// Blends an RGBA image over the alpha background and resizes it with CatmullRom into an RGB image,
+/// Blends an RGB or RGBA image over the alpha background and resizes it with CatmullRom into an RGB image,
 /// see `metal/kernel/vision/image_preprocess.metal`.
 #[kernel(VisionImagePreprocess)]
 pub fn vision_image_preprocess(
@@ -25,7 +25,8 @@ pub fn vision_image_preprocess(
     pixel_layout: PixelLayout,
     alpha_background: AlphaBackground,
 ) {
-    let source_length = source_width as usize * source_height as usize * SOURCE_CHANNELS as usize;
+    let pixel_size = pixel_layout.pixel_size();
+    let source_length = source_width as usize * source_height as usize * pixel_size as usize;
     let target_length = width as usize * height as usize * CHANNELS as usize;
     let pixels = unsafe { slice::from_raw_parts(pixels, source_length) };
     let target = unsafe { slice::from_raw_parts_mut(target, target_length) };
@@ -38,7 +39,7 @@ pub fn vision_image_preprocess(
             for source_x in taps_x.first..taps_x.end {
                 let mut column = [0.0f32; CHANNELS as usize];
                 for source_y in taps_y.first..taps_y.end {
-                    let pixel_idx = ((source_y * source_width + source_x) * SOURCE_CHANNELS) as usize;
+                    let pixel_idx = ((source_y * source_width + source_x) * pixel_size) as usize;
                     let pixel = &pixels[pixel_idx..];
                     let alpha = get_channel(pixel, pixel_layout, ColorChannel::Alpha);
                     let background = background_alpha(source_x, source_y, &alpha_background);

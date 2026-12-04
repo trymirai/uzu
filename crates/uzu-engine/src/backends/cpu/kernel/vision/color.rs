@@ -16,15 +16,20 @@ pub fn get_channel(
     pixel_layout: PixelLayout,
     channel: ColorChannel,
 ) -> u32 {
-    let offset = match pixel_layout {
-        PixelLayout::RGBA => match channel {
-            ColorChannel::Red => 0,
-            ColorChannel::Green => 1,
-            ColorChannel::Blue => 2,
-            ColorChannel::Alpha => 3,
+    match pixel_layout {
+        PixelLayout::RGB => match channel {
+            ColorChannel::Red => u32::from(pixel[0]),
+            ColorChannel::Green => u32::from(pixel[1]),
+            ColorChannel::Blue => u32::from(pixel[2]),
+            ColorChannel::Alpha => u32::from(u8::MAX),
         },
-    };
-    u32::from(pixel[offset])
+        PixelLayout::RGBA => match channel {
+            ColorChannel::Red => u32::from(pixel[0]),
+            ColorChannel::Green => u32::from(pixel[1]),
+            ColorChannel::Blue => u32::from(pixel[2]),
+            ColorChannel::Alpha => u32::from(pixel[3]),
+        },
+    }
 }
 
 pub fn background_alpha(
