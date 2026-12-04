@@ -765,7 +765,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 let speculator_state = self.model_state.speculator_state.as_mut().unwrap();
                 speculator.encode_accept(
                     speculator_state,
-                    decoder_output.hidden_features.as_ref().iter(),
+                    &decoder_output.hidden_features,
                     &(0..batch_dim.size()).collect::<Box<[u32]>>(),
                     &mut command_buffer,
                 )?;
@@ -835,7 +835,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         if let Some(speculator) = self.model.speculator.as_ref() {
             speculator.encode_accept(
                 self.model_state.speculator_state.as_mut().unwrap(),
-                resolved.hidden_features.as_ref().iter(),
+                &resolved.hidden_features,
                 accepted_token_indices,
                 &mut command_buffer,
             )?;
@@ -980,7 +980,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         if let Some(speculator) = model.speculator.as_ref() {
             speculator.encode_accept(
                 model_state.speculator_state.as_mut().unwrap(),
-                hidden_features.iter(),
+                hidden_features,
                 &rows,
                 command_buffer,
             )?;

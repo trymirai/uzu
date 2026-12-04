@@ -25,7 +25,7 @@ use crate::{
 
 // TODO(arch): Residual should be a trait and these should be associated types.
 pub enum ResidualStream<B: Backend> {
-    /// For additive and gated
+    /// One buffer holding the additive residual or all of the gated residual paths.
     Single(B::ScratchBuffer),
     AttentionBlocks {
         blocks: B::ScratchBuffer,
@@ -251,7 +251,9 @@ impl<B: Backend> ResidualHead<B> {
                 command_buffer.encode_copy(stream, &mut copy);
                 Ok(copy)
             },
-            (Self::Gated(head), ResidualStream::Single(stream)) => head.stream_mean(stream, row_count, command_buffer),
+            (Self::Gated(head), ResidualStream::Single(stream)) => {
+                head.average_residuals(stream, row_count, command_buffer)
+            },
             _ => unreachable!("hidden feature capture requires an additive or gated residual stream"),
         }
     }

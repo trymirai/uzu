@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
+        Backend, Buffer, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
         gpu_types::embedding::EmbeddingTableKind, kernel::InputEmbeddingLookupKernel,
     },
     config::{
@@ -46,7 +46,7 @@ impl<B: Backend> DFlashState<B> {
 
 pub struct DFlash<B: Backend> {
     target_feature_projection: Box<dyn Linear<B>>,
-    feature_gather: <B::Kernels as Kernels>::InputEmbeddingLookupKernel,
+    accepted_feature_lookup: <B::Kernels as Kernels>::InputEmbeddingLookupKernel,
     projected_feature_norm: Normalization<B>,
     state_kv_projection: Box<dyn Linear<B>>,
     layer_kv_dim: u32,
@@ -57,7 +57,7 @@ pub struct DFlash<B: Backend> {
     block_size: u32,
     mask_token_id: u32,
     vocab_size: u32,
-    target_feature_input_dim: u32,
+    target_layer_count: u32,
     data_type: DataType,
 }
 
@@ -80,10 +80,8 @@ pub enum DFlashNewError<B: Backend> {
     TransformerLayer(#[from] TransformerLayerError<B>),
     #[error("Backend error: {0}")]
     Backend(#[source] B::Error),
-    #[error("invalid DFlash attention config: {0}")]
-    InvalidAttentionConfig(&'static str),
-    #[error("DFlash requires at least one target layer")]
-    NoTargetLayers,
+    #[error("Invalid DFlash config: {0}")]
+    InvalidConfig(&'static str),
     #[error("DFlash draft layer {layer_index} has a stateful stream op, which DFlash doesn't support")]
     StatefulStreamOp {
         layer_index: u32,
@@ -112,12 +110,14 @@ impl<B: Backend> DFlash<B> {
     ) -> Result<Self, DFlashNewError<B>> {
         let mask_token_id = config.mask_token_id as u32;
         assert!(config.block_size <= ATTENTION_SUFFIX_CAPACITY, "DFlash block_size exceeds attention suffix capacity");
-        if config.target_layer_ids.is_empty() {
-            return Err(DFlashNewError::NoTargetLayers);
+        let target_layer_count = config.target_layer_ids.len() as u32;
+        if target_layer_count == 0 {
+            return Err(DFlashNewError::InvalidConfig("at least one target layer is required"));
         }
-        let target_feature_input_dim = config.model_dim * config.target_layer_ids.len() as u32;
+        let layer_kv_dim = Self::draft_kv_width(config)?;
+        let num_layers = config.layer_configs.len() as u32;
         let target_feature_projection = <dyn Linear<B>>::new(
-            target_feature_input_dim,
+            config.model_dim * target_layer_count,
             config.model_dim,
             data_type,
             false,
@@ -137,15 +137,6 @@ impl<B: Backend> DFlash<B> {
         )
         .await?;
         let layers_tree = parameter_tree.subtree("layers");
-        let first_layer_config = config
-            .layer_configs
-            .first()
-            .ok_or(DFlashNewError::InvalidAttentionConfig("DFlash requires at least one draft layer"))?;
-        let AnyTokenMixerConfig::AttentionConfig(attention_config) = &first_layer_config.mixer.body_config else {
-            return Err(DFlashNewError::InvalidAttentionConfig("DFlash layers must use attention mixers"));
-        };
-        let layer_kv_dim = 2 * attention_config.num_groups * attention_config.head_dim;
-        let num_layers = config.layer_configs.len() as u32;
         let state_kv_projection = <dyn Linear<B>>::new(
             config.model_dim,
             num_layers * layer_kv_dim,
@@ -160,18 +151,6 @@ impl<B: Backend> DFlash<B> {
         let mut layers = Vec::with_capacity(num_layers as usize);
         let mut files = SharedFiles::default();
         for (layer_config, index) in config.layer_configs.iter().zip(0u32..) {
-            let AnyTokenMixerConfig::AttentionConfig(attention_config) = &layer_config.mixer.body_config else {
-                return Err(DFlashNewError::InvalidAttentionConfig("DFlash layers must use attention mixers"));
-            };
-            if attention_config.is_kv_sharing || layer_config.kv_source_layer_index.is_some() {
-                return Err(DFlashNewError::InvalidAttentionConfig("DFlash layers must own their KV caches"));
-            }
-            if 2 * attention_config.num_groups * attention_config.head_dim != layer_kv_dim {
-                return Err(DFlashNewError::InvalidAttentionConfig("DFlash layers must have the same KV width"));
-            }
-            if layer_config.rope_config.as_ref() != Some(&config.rope_config) {
-                return Err(DFlashNewError::InvalidAttentionConfig("DFlash layers must use the draft RoPE config"));
-            }
             let layer = TransformerLayer::new(
                 config.model_dim,
                 config.hidden_dim,
@@ -204,7 +183,7 @@ impl<B: Backend> DFlash<B> {
         )
         .await?;
 
-        let feature_gather = <B::Kernels as Kernels>::InputEmbeddingLookupKernel::new(
+        let accepted_feature_lookup = <B::Kernels as Kernels>::InputEmbeddingLookupKernel::new(
             context,
             data_type,
             EmbeddingTableKind::Dense,
@@ -217,7 +196,7 @@ impl<B: Backend> DFlash<B> {
 
         Ok(Self {
             target_feature_projection,
-            feature_gather,
+            accepted_feature_lookup,
             projected_feature_norm,
             state_kv_projection,
             layer_kv_dim,
@@ -228,9 +207,27 @@ impl<B: Backend> DFlash<B> {
             block_size: config.block_size,
             mask_token_id,
             vocab_size: config.vocab_size,
-            target_feature_input_dim,
+            target_layer_count,
             data_type,
         })
+    }
+
+    fn draft_kv_width(config: &DFlashDraftConfig) -> Result<u32, DFlashNewError<B>> {
+        let mut kv_width = None;
+        for layer in &config.layer_configs {
+            let AnyTokenMixerConfig::AttentionConfig(attention) = &layer.mixer.body_config else {
+                return Err(DFlashNewError::InvalidConfig("draft layers must use attention mixers"));
+            };
+            let width = 2 * attention.num_groups * attention.head_dim;
+            let expected_width = *kv_width.get_or_insert(width);
+            if attention.is_kv_sharing || layer.kv_source_layer_index.is_some() || width != expected_width {
+                return Err(DFlashNewError::InvalidConfig("draft layers must own KV caches of the same width"));
+            }
+            if layer.rope_config.as_ref() != Some(&config.rope_config) {
+                return Err(DFlashNewError::InvalidConfig("draft layers must use the draft RoPE config"));
+            }
+        }
+        kv_width.ok_or(DFlashNewError::InvalidConfig("at least one draft layer is required"))
     }
 
     pub fn block_size(&self) -> u32 {
@@ -257,7 +254,7 @@ impl<B: Backend> DFlash<B> {
 
     pub fn encode_accept(
         &self,
-        target_features: impl ExactSizeIterator<Item = impl BufferRef<Backend = B>>,
+        target_features: &[B::ScratchBuffer],
         accepted_indices: &[u32],
         state: &mut DFlashState<B>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
@@ -274,7 +271,7 @@ impl<B: Backend> DFlash<B> {
         assert!(context_length <= self.max_context_length, "DFlash context exceeds configured RoPE capacity");
 
         let packed_features = self
-            .pack_target_features(target_features, accepted_indices, command_buffer)
+            .gather_accepted_features(target_features, accepted_indices, command_buffer)
             .map_err(DFlashEncodeError::Backend)?;
         let projected_features = self.target_feature_projection.encode(packed_features, num_tokens, command_buffer)?;
         let normalized_features = self
@@ -311,50 +308,46 @@ impl<B: Backend> DFlash<B> {
         Ok(())
     }
 
-    fn pack_target_features(
+    fn gather_accepted_features(
         &self,
-        target_features: impl ExactSizeIterator<Item = impl BufferRef<Backend = B>>,
+        target_features: &[B::ScratchBuffer],
         accepted_indices: &[u32],
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, B::Error> {
-        let layer_count = self.target_feature_input_dim / self.model_dim;
+        let layer_count = self.target_layer_count;
         assert_eq!(target_features.len(), layer_count as usize, "incorrect number of captured layers");
-        let mut target_features = target_features.peekable();
-        let layer_bytes = target_features.peek().expect("DFlash requires captured features").size();
+        let layer_bytes = target_features[0].size();
         let row_bytes = size_for_shape(&[self.model_dim], self.data_type);
         assert_eq!(layer_bytes % row_bytes, 0, "captured layer has a partial feature row");
         let rows_per_layer = (layer_bytes / row_bytes) as u32;
 
-        // Stack the captured layers as [layer, row, feature], then gather in accepted token order.
+        // Treat the layer-major captures as a dense table and gather in [accepted token, layer] order.
         let mut stacked_features = command_buffer.allocate_scratch(target_features.len() * layer_bytes)?;
-        for (layer_index, features) in target_features.enumerate() {
+        for (layer_index, features) in target_features.iter().enumerate() {
             assert_eq!(features.size(), layer_bytes, "captured layers differ in row count");
-            command_buffer.encode_copy(
-                features,
-                stacked_features.subrange_mut(layer_index * layer_bytes..(layer_index + 1) * layer_bytes),
-            );
+            let start = layer_index * layer_bytes;
+            command_buffer.encode_copy(features, stacked_features.subrange_mut(start..start + layer_bytes));
         }
-        let feature_ids = accepted_indices
-            .iter()
-            .flat_map(|&row| {
-                assert!(row < rows_per_layer, "accepted index out of feature bounds");
-                (0..layer_count).map(move |layer| layer * rows_per_layer + row)
-            })
-            .collect::<Box<[u32]>>();
-        let gather_rows = feature_ids.len() as u32;
-        let feature_ids = command_buffer.allocate_constant_from_slice(&feature_ids)?;
+        let gather_rows = accepted_indices.len() as u32 * layer_count;
+        let mut row_ids = Vec::with_capacity(gather_rows as usize);
+        for &row in accepted_indices {
+            assert!(row < rows_per_layer, "accepted index out of feature bounds");
+            row_ids.extend((0..layer_count).map(|layer| layer * rows_per_layer + row));
+        }
+        let row_ids = command_buffer.allocate_constant_from_slice(&row_ids)?;
         let mut packed_features =
             command_buffer.allocate_scratch_for_shape(&[gather_rows, self.model_dim], self.data_type)?;
-        self.feature_gather.encode(
-            &feature_ids,
+        let no_buffer = None::<&B::GlobalGpuBuffer>;
+        self.accepted_feature_lookup.encode(
+            &row_ids,
             &stacked_features,
-            None::<&B::GlobalGpuBuffer>,
-            None::<&B::GlobalGpuBuffer>,
-            None::<&B::GlobalGpuBuffer>,
-            None::<&B::GlobalGpuBuffer>,
-            None::<&B::GlobalGpuBuffer>,
-            None::<&B::GlobalGpuBuffer>,
-            None::<&B::GlobalGpuBuffer>,
+            no_buffer,
+            no_buffer,
+            no_buffer,
+            no_buffer,
+            no_buffer,
+            no_buffer,
+            no_buffer,
             &mut packed_features,
             gather_rows,
             layer_count * rows_per_layer,

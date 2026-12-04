@@ -264,7 +264,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
     pub fn encode_accept(
         &self,
         state: &mut DFlashState<B>,
-        target_features: impl ExactSizeIterator<Item = impl BufferRef<Backend = B>>,
+        target_features: &[B::ScratchBuffer],
         accepted_indices: &[u32],
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), DFlashTreeError<B>> {

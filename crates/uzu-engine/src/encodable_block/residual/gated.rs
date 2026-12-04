@@ -206,7 +206,7 @@ impl<B: Backend> GatedResidualConnection<B> {
 pub struct GatedResidualHead<B: Backend> {
     reader: GatedStreamReader<B>,
     expand: <B::Kernels as Kernels>::GatedResidualExpandKernel,
-    stream_mean: <B::Kernels as Kernels>::PoolingMeanKernel,
+    mean_pool: <B::Kernels as Kernels>::PoolingMeanKernel,
 }
 
 impl<B: Backend> GatedResidualHead<B> {
@@ -222,7 +222,7 @@ impl<B: Backend> GatedResidualHead<B> {
                 .await?,
             expand: <B::Kernels as Kernels>::GatedResidualExpandKernel::new(context, data_type)
                 .map_err(ResidualNewError::Backend)?,
-            stream_mean: <B::Kernels as Kernels>::PoolingMeanKernel::new(context, data_type)
+            mean_pool: <B::Kernels as Kernels>::PoolingMeanKernel::new(context, data_type)
                 .map_err(ResidualNewError::Backend)?,
         })
     }
@@ -247,17 +247,17 @@ impl<B: Backend> GatedResidualHead<B> {
         Ok(ResidualStream::Single(stream))
     }
 
-    /// The mean of the streams, `[row_count, model_dim]`.
-    pub(super) fn stream_mean(
+    /// Averages the parallel residual paths for each token.
+    pub(super) fn average_residuals(
         &self,
-        stream: &B::ScratchBuffer,
+        residuals: &B::ScratchBuffer,
         row_count: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let stream_count = self.reader.stream_count;
-        let mut mean = command_buffer.allocate_scratch(stream.size() / stream_count as usize)?;
-        self.stream_mean.encode(stream, &mut mean, stream_count, self.reader.model_dim, row_count, command_buffer);
-        Ok(mean)
+        let mut features = command_buffer.allocate_scratch(residuals.size() / stream_count as usize)?;
+        self.mean_pool.encode(residuals, &mut features, stream_count, self.reader.model_dim, row_count, command_buffer);
+        Ok(features)
     }
 
     pub(super) fn readout(
