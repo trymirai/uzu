@@ -87,6 +87,7 @@ impl SyncTask for ReadmeSyncTask {
         let rendered = template.render(context! {
             title => "uzu",
             version => &workspace.workspace.metadata.published.version,
+            envs => Serde(&platforms.envs),
             image_url => metadata.image_url,
             badges => badges,
             has_multiple_languages => self.languages.len() > 1,

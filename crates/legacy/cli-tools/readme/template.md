@@ -12,6 +12,8 @@
 
 ## Quick Start
 
+On Mac, Uzu requires Apple silicon and macOS {{ envs.MACOSX_DEPLOYMENT_TARGET }} or later.
+
 {% for language in languages %}
 {% if has_multiple_languages %}
 <details>
