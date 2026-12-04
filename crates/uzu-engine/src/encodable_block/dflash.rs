@@ -4,7 +4,10 @@ use derive_more::Debug;
 use thiserror::Error;
 
 use crate::{
-    backends::common::{Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding},
+    backends::common::{
+        Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
+        gpu_types::embedding::EmbeddingTableKind, kernel::InputEmbeddingLookupKernel,
+    },
     config::{
         dflash::DFlashDraftConfig,
         residual::{AnyResidualConfig, additive::AdditiveResidualConfig},
@@ -43,6 +46,7 @@ impl<B: Backend> DFlashState<B> {
 
 pub struct DFlash<B: Backend> {
     target_feature_projection: Box<dyn Linear<B>>,
+    feature_gather: <B::Kernels as Kernels>::InputEmbeddingLookupKernel,
     projected_feature_norm: Normalization<B>,
     state_kv_projection: Box<dyn Linear<B>>,
     layer_kv_dim: u32,
@@ -78,6 +82,8 @@ pub enum DFlashNewError<B: Backend> {
     Backend(#[source] B::Error),
     #[error("invalid DFlash attention config: {0}")]
     InvalidAttentionConfig(&'static str),
+    #[error("DFlash requires at least one target layer")]
+    NoTargetLayers,
     #[error("DFlash draft layer {layer_index} has a stateful stream op, which DFlash doesn't support")]
     StatefulStreamOp {
         layer_index: u32,
@@ -106,8 +112,12 @@ impl<B: Backend> DFlash<B> {
     ) -> Result<Self, DFlashNewError<B>> {
         let mask_token_id = config.mask_token_id as u32;
         assert!(config.block_size <= ATTENTION_SUFFIX_CAPACITY, "DFlash block_size exceeds attention suffix capacity");
+        if config.target_layer_ids.is_empty() {
+            return Err(DFlashNewError::NoTargetLayers);
+        }
+        let target_feature_input_dim = config.model_dim * config.target_layer_ids.len() as u32;
         let target_feature_projection = <dyn Linear<B>>::new(
-            config.model_dim * config.target_layer_ids.len() as u32,
+            target_feature_input_dim,
             config.model_dim,
             data_type,
             false,
@@ -127,7 +137,10 @@ impl<B: Backend> DFlash<B> {
         )
         .await?;
         let layers_tree = parameter_tree.subtree("layers");
-        let first_layer_config = config.layer_configs.first().expect("DFlash draft model must have at least one layer");
+        let first_layer_config = config
+            .layer_configs
+            .first()
+            .ok_or(DFlashNewError::InvalidAttentionConfig("DFlash requires at least one draft layer"))?;
         let AnyTokenMixerConfig::AttentionConfig(attention_config) = &first_layer_config.mixer.body_config else {
             return Err(DFlashNewError::InvalidAttentionConfig("DFlash layers must use attention mixers"));
         };
@@ -147,6 +160,15 @@ impl<B: Backend> DFlash<B> {
         let mut layers = Vec::with_capacity(num_layers as usize);
         let mut files = SharedFiles::default();
         for (layer_config, index) in config.layer_configs.iter().zip(0u32..) {
+            let AnyTokenMixerConfig::AttentionConfig(attention_config) = &layer_config.mixer.body_config else {
+                return Err(DFlashNewError::InvalidAttentionConfig("DFlash layers must use attention mixers"));
+            };
+            if attention_config.is_kv_sharing || layer_config.kv_source_layer_index.is_some() {
+                return Err(DFlashNewError::InvalidAttentionConfig("DFlash layers must own their KV caches"));
+            }
+            if 2 * attention_config.num_groups * attention_config.head_dim != layer_kv_dim {
+                return Err(DFlashNewError::InvalidAttentionConfig("DFlash layers must have the same KV width"));
+            }
             if layer_config.rope_config.as_ref() != Some(&config.rope_config) {
                 return Err(DFlashNewError::InvalidAttentionConfig("DFlash layers must use the draft RoPE config"));
             }
@@ -182,8 +204,20 @@ impl<B: Backend> DFlash<B> {
         )
         .await?;
 
+        let feature_gather = <B::Kernels as Kernels>::InputEmbeddingLookupKernel::new(
+            context,
+            data_type,
+            EmbeddingTableKind::Dense,
+            None,
+            None,
+            None,
+            0,
+        )
+        .map_err(DFlashNewError::Backend)?;
+
         Ok(Self {
             target_feature_projection,
+            feature_gather,
             projected_feature_norm,
             state_kv_projection,
             layer_kv_dim,
@@ -194,7 +228,7 @@ impl<B: Backend> DFlash<B> {
             block_size: config.block_size,
             mask_token_id,
             vocab_size: config.vocab_size,
-            target_feature_input_dim: config.model_dim * config.target_layer_ids.len() as u32,
+            target_feature_input_dim,
             data_type,
         })
     }
@@ -235,56 +269,27 @@ impl<B: Backend> DFlash<B> {
         let command_buffer = &mut *command_buffer.debug_group("dflash accept");
 
         let num_tokens = accepted_indices.len() as u32;
-        let captured_layer_count = self.target_feature_input_dim / self.model_dim;
-        assert_eq!(target_features.len() as u32, captured_layer_count);
-        let layer_feature_bytes = size_for_shape(&[self.model_dim], self.data_type);
         let context_length = state.context_length + num_tokens;
         assert!(context_length <= state.context_capacity, "DFlash state capacity exceeded");
         assert!(context_length <= self.max_context_length, "DFlash context exceeds configured RoPE capacity");
 
-        let mut packed_target_features = command_buffer
-            .allocate_scratch_for_shape(&[num_tokens, self.target_feature_input_dim], self.data_type)
+        let packed_features = self
+            .pack_target_features(target_features, accepted_indices, command_buffer)
             .map_err(DFlashEncodeError::Backend)?;
-        for (layer_index, features) in target_features.enumerate() {
-            assert!(features.size() % layer_feature_bytes == 0);
-            for (token_index, &accepted_index) in accepted_indices.iter().enumerate() {
-                let source_start = accepted_index as usize * layer_feature_bytes;
-                assert!(source_start + layer_feature_bytes <= features.size(), "accepted index out of feature bounds");
-                let destination_start =
-                    (token_index * captured_layer_count as usize + layer_index) * layer_feature_bytes;
-                command_buffer.encode_copy(
-                    features.subrange(source_start..source_start + layer_feature_bytes),
-                    packed_target_features.subrange_mut(destination_start..destination_start + layer_feature_bytes),
-                );
-            }
-        }
-        let projected_features =
-            self.target_feature_projection.encode(packed_target_features, num_tokens, command_buffer)?;
+        let projected_features = self.target_feature_projection.encode(packed_features, num_tokens, command_buffer)?;
         let normalized_features = self
             .projected_feature_norm
             .encode(&projected_features, 0, num_tokens, None::<&mut B::ScratchBuffer>, command_buffer)
             .map_err(DFlashEncodeError::Backend)?;
-
         let projected_kv = self.state_kv_projection.encode(normalized_features, num_tokens, command_buffer)?;
-        let layer_kv_bytes = size_for_shape(&[self.layer_kv_dim], self.data_type);
-        let kv_chunk =
-            |chunk_index: usize| Range::from(chunk_index * layer_kv_bytes..(chunk_index + 1) * layer_kv_bytes);
-        let mut layer_key_values = (0..self.layers.len())
-            .map(|_| command_buffer.allocate_scratch(num_tokens as usize * layer_kv_bytes))
-            .collect::<Result<Box<[_]>, _>>()
-            .map_err(DFlashEncodeError::Backend)?;
-        for (layer_index, key_value) in layer_key_values.iter_mut().enumerate() {
-            for token_index in 0..num_tokens as usize {
-                command_buffer.encode_copy(
-                    projected_kv.subrange(kv_chunk(token_index * self.layers.len() + layer_index)),
-                    key_value.subrange_mut(kv_chunk(token_index)),
-                );
-            }
-        }
-        for ((layer, mixer_state), key_value) in
-            self.layers.iter().zip(state.layer_states.iter_mut()).zip(layer_key_values)
-        {
+
+        // Map every cache before advancing any layer's accepted prefix.
+        for mixer_state in state.layer_states.iter_mut() {
             mixer_state.prepare(state.context_length, num_tokens).map_err(DFlashEncodeError::Backend)?;
+        }
+        let layer_kv_bytes = size_for_shape(&[self.layer_kv_dim], self.data_type);
+        let kv_row_stride = self.layers.len() as u32 * self.layer_kv_dim;
+        for (layer_index, (layer, mixer_state)) in self.layers.iter().zip(state.layer_states.iter_mut()).enumerate() {
             let attention = (layer.mixer.as_ref() as &dyn Any)
                 .downcast_ref::<Attention<B>>()
                 .expect("DFlash draft layers must use attention mixers");
@@ -292,13 +297,73 @@ impl<B: Backend> DFlash<B> {
                 .downcast_mut::<AttentionState<B>>()
                 .expect("DFlash draft layer states must be attention states");
             attention
-                .append_projected_kv(&key_value, num_tokens, attention_state, command_buffer)
+                .append_projected_kv(
+                    (&projected_kv).subrange(layer_index * layer_kv_bytes..),
+                    kv_row_stride,
+                    num_tokens,
+                    attention_state,
+                    command_buffer,
+                )
                 .map_err(DFlashEncodeError::Backend)?;
         }
 
-        state.context_length += num_tokens;
-
+        state.context_length = context_length;
         Ok(())
+    }
+
+    fn pack_target_features(
+        &self,
+        target_features: impl ExactSizeIterator<Item = impl BufferRef<Backend = B>>,
+        accepted_indices: &[u32],
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, B::Error> {
+        let layer_count = self.target_feature_input_dim / self.model_dim;
+        assert_eq!(target_features.len(), layer_count as usize, "incorrect number of captured layers");
+        let mut target_features = target_features.peekable();
+        let layer_bytes = target_features.peek().expect("DFlash requires captured features").size();
+        let row_bytes = size_for_shape(&[self.model_dim], self.data_type);
+        assert_eq!(layer_bytes % row_bytes, 0, "captured layer has a partial feature row");
+        let rows_per_layer = (layer_bytes / row_bytes) as u32;
+
+        // Stack the captured layers as [layer, row, feature], then gather in accepted token order.
+        let mut stacked_features = command_buffer.allocate_scratch(target_features.len() * layer_bytes)?;
+        for (layer_index, features) in target_features.enumerate() {
+            assert_eq!(features.size(), layer_bytes, "captured layers differ in row count");
+            command_buffer.encode_copy(
+                features,
+                stacked_features.subrange_mut(layer_index * layer_bytes..(layer_index + 1) * layer_bytes),
+            );
+        }
+        let feature_ids = accepted_indices
+            .iter()
+            .flat_map(|&row| {
+                assert!(row < rows_per_layer, "accepted index out of feature bounds");
+                (0..layer_count).map(move |layer| layer * rows_per_layer + row)
+            })
+            .collect::<Box<[u32]>>();
+        let gather_rows = feature_ids.len() as u32;
+        let feature_ids = command_buffer.allocate_constant_from_slice(&feature_ids)?;
+        let mut packed_features =
+            command_buffer.allocate_scratch_for_shape(&[gather_rows, self.model_dim], self.data_type)?;
+        self.feature_gather.encode(
+            &feature_ids,
+            &stacked_features,
+            None::<&B::GlobalGpuBuffer>,
+            None::<&B::GlobalGpuBuffer>,
+            None::<&B::GlobalGpuBuffer>,
+            None::<&B::GlobalGpuBuffer>,
+            None::<&B::GlobalGpuBuffer>,
+            None::<&B::GlobalGpuBuffer>,
+            None::<&B::GlobalGpuBuffer>,
+            &mut packed_features,
+            gather_rows,
+            layer_count * rows_per_layer,
+            0,
+            self.model_dim,
+            1.0,
+            command_buffer,
+        );
+        Ok(packed_features)
     }
 
     pub fn encode_draft(

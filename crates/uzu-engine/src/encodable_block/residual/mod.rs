@@ -234,6 +234,28 @@ impl<B: Backend> ResidualHead<B> {
         }
     }
 
+    pub fn supports_hidden_features(&self) -> bool {
+        matches!(self, Self::Additive | Self::Gated(_))
+    }
+
+    /// Snapshots one feature row per token. Gated residuals average their streams.
+    pub fn capture_hidden_feature(
+        &self,
+        stream: &ResidualStream<B>,
+        row_count: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, B::Error> {
+        match (self, stream) {
+            (Self::Additive, ResidualStream::Single(stream)) => {
+                let mut copy = command_buffer.allocate_scratch(stream.size())?;
+                command_buffer.encode_copy(stream, &mut copy);
+                Ok(copy)
+            },
+            (Self::Gated(head), ResidualStream::Single(stream)) => head.stream_mean(stream, row_count, command_buffer),
+            _ => unreachable!("hidden feature capture requires an additive or gated residual stream"),
+        }
+    }
+
     pub fn readout(
         &self,
         stream: &ResidualStream<B>,
