@@ -4,17 +4,20 @@ use super::{ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput
 use crate::{
     backends::common::{
         Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
+        gpu_types::activation_transform::ActivationTransformOp,
         kernel::{
-            GatedResidualExpandKernel, GatedResidualLowRankActivationKernel, GatedResidualMixKernel,
-            GatedResidualUpdateKernel, PoolingMeanKernel, matmul::MatmulA,
+            ActivationFormat, ActivationQuantization, GatedResidualExpandKernel, GatedResidualLowRankActivationKernel,
+            GatedResidualMixKernel, GatedResidualUpdateKernel, PoolingMeanKernel,
+            activation_transform::ACTIVATION_SCALE_GROUP_SIZE,
+            matmul::{MatmulA, MatmulKernel},
         },
     },
     config::residual::gated::GatedResidualConfig,
     data_type::DataType,
     encodable_block::{
         linear::{
-            InputAccess, InputPreparationMode, InputRhtParameters, Linear, LinearBlockError, OutputBasis, OutputRows,
-            OutputStack,
+            InputAccess, InputPreparationMode, InputRhtParameters, Linear, LinearBlockError, LinearInputPreparation,
+            OutputBasis, OutputRows, OutputStack,
         },
         normalization::{Normalization, ShortcutMode},
     },
@@ -30,8 +33,17 @@ struct GatedStreamReader<B: Backend> {
     down_projection: OutputStack<B>,
     up_projection: Box<dyn Linear<B>>,
     low_rank_activation: <B::Kernels as Kernels>::GatedResidualLowRankActivationKernel,
+    fused_activation: Option<FusedActivation<B>>,
     mix: <B::Kernels as Kernels>::GatedResidualMixKernel,
     rht_signs: Option<Arc<B::GlobalGpuBuffer>>,
+}
+
+/// The low-rank activation writing the up projection's prepared input: rotated by `rht_signs`, quantized when the
+/// batch's format is `quantized`'s. Each pair is indexed by whether it sums the down projection's split-K partials.
+struct FusedActivation<B: Backend> {
+    rht_signs: Arc<B::GlobalGpuBuffer>,
+    rotated: [<B::Kernels as Kernels>::GatedResidualLowRankActivationKernel; 2],
+    quantized: Option<(ActivationQuantization, [<B::Kernels as Kernels>::GatedResidualLowRankActivationKernel; 2])>,
 }
 
 impl<B: Backend> GatedStreamReader<B> {
@@ -78,15 +90,81 @@ impl<B: Backend> GatedStreamReader<B> {
             context,
         )
         .await?;
-        let up_projection = <dyn Linear<B>>::new(
-            config.low_rank_dim,
-            stream_dim,
-            data_type,
-            false,
-            &parameter_tree.subtree("up_projection"),
-            context,
-        )
-        .await?;
+        let up_tree = parameter_tree.subtree("up_projection");
+        let (up_projection, up_preparation) =
+            if <B::Kernels as Kernels>::MatmulKernel::prefers_fused_input_preparation(context) {
+                <dyn Linear<B>>::new_for_fused_input(
+                    config.low_rank_dim,
+                    stream_dim,
+                    data_type,
+                    false,
+                    &up_tree,
+                    context,
+                )
+                .await?
+            } else {
+                (
+                    <dyn Linear<B>>::new(config.low_rank_dim, stream_dim, data_type, false, &up_tree, context).await?,
+                    None,
+                )
+            };
+        let low_rank_activation = |ops, hadamard_size, grouped_by_weight_nibble, sum_group_size, sums_partials| {
+            <B::Kernels as Kernels>::GatedResidualLowRankActivationKernel::new(
+                context,
+                data_type,
+                ops,
+                hadamard_size,
+                grouped_by_weight_nibble,
+                sum_group_size,
+                sums_partials,
+            )
+            .map_err(ResidualNewError::Backend)
+        };
+        let fused_activation = up_preparation
+            .map(
+                |LinearInputPreparation {
+                     rht,
+                     activation_format,
+                 }| {
+                    assert!(
+                        config.low_rank_dim.is_multiple_of(ACTIVATION_SCALE_GROUP_SIZE),
+                        "rotates whole simdgroups"
+                    );
+                    let pair = |ops, grouped_by_weight_nibble, sum_group_size| {
+                        let new = |sums_partials| {
+                            low_rank_activation(
+                                ops,
+                                rht.hadamard_size,
+                                grouped_by_weight_nibble,
+                                sum_group_size,
+                                sums_partials,
+                            )
+                        };
+                        Ok::<_, ResidualNewError<B>>([new(false)?, new(true)?])
+                    };
+                    let quantized = match activation_format {
+                        ActivationFormat::Int8(quantization) => Some((
+                            quantization,
+                            pair(
+                                if quantization.sum_group_size().is_some() {
+                                    ActivationTransformOp::QuantizeWithGroupSums
+                                } else {
+                                    ActivationTransformOp::Quantize
+                                },
+                                quantization.code_layout().is_grouped_by_nibble(),
+                                quantization.sum_group_size().unwrap_or(quantization.scale_group_size()),
+                            )?,
+                        )),
+                        _ => None,
+                    };
+                    Ok::<_, ResidualNewError<B>>(FusedActivation {
+                        rotated: pair(ActivationTransformOp::InputRht, false, 0)?,
+                        quantized,
+                        rht_signs: rht.signs,
+                    })
+                },
+            )
+            .transpose()?;
 
         let (hadamard_size, rht_signs) = input_rht.map(|rht| (rht.hadamard_size, rht.signs)).unzip();
         Ok(Self {
@@ -96,8 +174,8 @@ impl<B: Backend> GatedStreamReader<B> {
             norm,
             down_projection,
             up_projection,
-            low_rank_activation: <B::Kernels as Kernels>::GatedResidualLowRankActivationKernel::new(context, data_type)
-                .map_err(ResidualNewError::Backend)?,
+            low_rank_activation: low_rank_activation(ActivationTransformOp::InputRht, 0, false, 0, false)?,
+            fused_activation,
             mix: <B::Kernels as Kernels>::GatedResidualMixKernel::new(context, data_type, hadamard_size.unwrap_or(0))
                 .map_err(ResidualNewError::Backend)?,
             rht_signs,
@@ -123,20 +201,69 @@ impl<B: Backend> GatedStreamReader<B> {
             )
             .map_err(ResidualEncodeError::Backend)?;
 
-        let mut low_rank = self.down_projection.encode_input(
-            MatmulA::full_precision(&normalized),
-            row_count,
-            OutputRows::<&B::ScratchBuffer>::Prefix(self.low_rank_dim),
-            command_buffer,
-        )?;
-
-        self.low_rank_activation.encode(
-            &mut low_rank,
-            self.stream_count,
-            row_count * self.low_rank_dim,
-            command_buffer,
-        );
-        let mix_logits = self.up_projection.encode(low_rank, row_count, command_buffer)?;
+        let up_input = match &self.fused_activation {
+            None => {
+                let mut low_rank = self.down_projection.encode_input(
+                    MatmulA::full_precision(&normalized),
+                    row_count,
+                    OutputRows::<&B::ScratchBuffer>::Prefix(self.low_rank_dim),
+                    command_buffer,
+                )?;
+                self.low_rank_activation.encode(
+                    &mut low_rank,
+                    None::<&B::ScratchBuffer>,
+                    None,
+                    None::<&mut B::ScratchBuffer>,
+                    None::<&mut B::ScratchBuffer>,
+                    None::<&mut B::ScratchBuffer>,
+                    None::<&B::GlobalGpuBuffer>,
+                    self.stream_count,
+                    self.low_rank_dim,
+                    row_count * self.low_rank_dim,
+                    command_buffer,
+                );
+                MatmulA::full_precision(low_rank)
+            },
+            Some(fused) => {
+                let (mut low_rank, partials) =
+                    self.down_projection.encode_unreduced(&normalized, row_count, command_buffer)?;
+                let (partial_sums, partition_count) = partials.unzip();
+                let format = self.up_projection.select_activation_format(row_count, None, command_buffer.context());
+                let quantized = fused
+                    .quantized
+                    .as_ref()
+                    .filter(|(quantization, _)| format == ActivationFormat::Int8(*quantization));
+                let mut prepared = quantized
+                    .map(|(quantization, _)| quantization.allocate::<B>(row_count, self.low_rank_dim, command_buffer))
+                    .transpose()
+                    .map_err(ResidualEncodeError::Backend)?;
+                let (codes, scales, group_sums) = match &mut prepared {
+                    Some(MatmulA::Int8Symmetric {
+                        values,
+                        scales,
+                        group_sums,
+                        ..
+                    }) => (Some(values), Some(scales), group_sums.as_mut()),
+                    _ => (None, None, None),
+                };
+                let kernels = quantized.map_or(&fused.rotated, |(_, kernels)| kernels);
+                kernels[usize::from(partial_sums.is_some())].encode(
+                    &mut low_rank,
+                    partial_sums.as_ref(),
+                    partition_count,
+                    codes,
+                    scales,
+                    group_sums,
+                    Some(&*fused.rht_signs),
+                    self.stream_count,
+                    self.low_rank_dim,
+                    row_count * self.low_rank_dim,
+                    command_buffer,
+                );
+                prepared.unwrap_or_else(|| MatmulA::full_precision(low_rank))
+            },
+        };
+        let mix_logits = self.up_projection.encode_input(up_input, row_count, command_buffer)?;
 
         let mut mixed = command_buffer
             .allocate_scratch(normalized.size() / self.stream_count as usize)

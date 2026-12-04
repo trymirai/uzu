@@ -55,6 +55,24 @@ impl ActivationQuantization {
     pub const fn code_layout(self) -> Int8CodeLayout {
         self.code_layout
     }
+
+    /// Scratch for `rows` quantized rows of `columns` activations.
+    pub fn allocate<B: Backend>(
+        self,
+        rows: u32,
+        columns: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<MatmulA<B::ScratchBuffer>, B::Error> {
+        let mut allocate = |group_size: u32, data_type| {
+            command_buffer.allocate_scratch_for_shape(&[rows, columns.div_ceil(group_size)], data_type)
+        };
+        Ok(MatmulA::Int8Symmetric {
+            values: allocate(1, DataType::I8)?,
+            scales: allocate(self.scale_group_size, DataType::F32)?,
+            group_sums: self.sum_group_size.map(|size| allocate(size, DataType::I32)).transpose()?,
+            quantization: self,
+        })
+    }
 }
 
 pub struct ActivationTransform<B: Backend> {

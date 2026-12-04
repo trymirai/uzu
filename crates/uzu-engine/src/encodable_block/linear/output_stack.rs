@@ -357,6 +357,27 @@ impl<B: Backend> OutputStack<B> {
         Ok(output)
     }
 
+    /// `encode_input` of all rows, through `LinearMatmul::encode_unreduced` for a one-part stack.
+    pub fn encode_unreduced(
+        &self,
+        input: &B::ScratchBuffer,
+        batch_dim: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(B::ScratchBuffer, Option<(B::ScratchBuffer, u32)>), LinearEncodeError<B>> {
+        let ([part], None) = (&*self.parts, &self.output_rotation) else {
+            let rows = OutputRows::<&B::ScratchBuffer>::Prefix(self.output_dim);
+            return Ok((self.encode_input(MatmulA::full_precision(input), batch_dim, rows, command_buffer)?, None));
+        };
+        let command_buffer = &mut *command_buffer.debug_group("linear projection");
+        let format = part.preparation.select_format(ActivationFormat::Trellis, || {
+            part.matrix.select_activation_format(batch_dim, None, command_buffer.context())
+        });
+        match part.preparation.prepare(input, batch_dim, format, command_buffer).map_err(LinearEncodeError::Backend)? {
+            Some(prepared) => part.matrix.encode_unreduced(prepared.as_ref(), batch_dim, command_buffer),
+            None => part.matrix.encode_unreduced(MatmulA::full_precision(input), batch_dim, command_buffer),
+        }
+    }
+
     fn rotate_output(
         &self,
         output: &mut B::ScratchBuffer,
