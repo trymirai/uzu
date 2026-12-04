@@ -364,23 +364,6 @@ jobs:
           git tag "${VERSION}"
 
       # ---------------------------------------------------------------
-      # Publish Platform
-      # ---------------------------------------------------------------
-      - name: "Publish Platform: Authenticate to GCS"
-        uses: google-github-actions/auth@v3
-        with:
-          credentials_json: ${{ secrets.PLATFORM_BUCKET_JSON_CREDENTIALS }}
-
-      - name: "Publish Platform: Setup gcloud"
-        uses: google-github-actions/setup-gcloud@v3
-
-      - name: "Publish Platform: Upload snippets"
-        run: |
-          gcloud storage rsync "$UZU_RELEASE_PATH/platform" \
-            "gs://platform-bucket-0485e11/snippets" \
-            --recursive --delete-unmatched-destination-objects
-
-      # ---------------------------------------------------------------
       # Publish Swift
       # ---------------------------------------------------------------
       - name: "Publish Swift: Authenticate to GCS"
