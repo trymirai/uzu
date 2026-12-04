@@ -97,7 +97,7 @@ impl MatmulMetalKernel {
         input_data_type: DataType,
         output_data_type: DataType,
     ) -> MatmulDispatch {
-        let problem = GemmProblem::new(*shape, weights_data_type, output_data_type, supports_mxu);
+        let problem = GemmProblem::new(*shape, weights_data_type, output_data_type, supports_mxu, gpu_core_count);
         if shape.b_is_trellis {
             return MatmulDispatch::Gemm(problem.select_plan());
         }
