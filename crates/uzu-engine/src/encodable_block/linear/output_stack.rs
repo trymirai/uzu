@@ -276,6 +276,7 @@ impl<B: Backend> OutputStack<B> {
             .allocate_scratch_for_shape(&[batch_dim, output_dim], self.data_type)
             .map_err(LinearEncodeError::Backend)?;
         let mut prepared: Vec<(Option<usize>, ActivationFormat, LinearInput<B>)> = Vec::new();
+        let mut columns = Vec::with_capacity(self.parts.len());
         for part in &self.parts {
             let (column, column_count, gather) = match rows {
                 OutputRows::Gather {
@@ -329,29 +330,41 @@ impl<B: Backend> OutputStack<B> {
             } else {
                 None
             };
-            if let Some(index) = index {
-                part.matrix.encode_columns(
-                    prepared[index].2.as_ref(),
-                    batch_dim,
-                    &mut output,
-                    column,
-                    column_count,
-                    output_dim,
-                    gather,
-                    command_buffer,
-                )?;
-            } else {
-                part.matrix.encode_columns(
-                    input,
-                    batch_dim,
-                    &mut output,
-                    column,
-                    column_count,
-                    output_dim,
-                    gather,
-                    command_buffer,
-                )?;
+            columns.push((part, column, column_count, gather, index));
+        }
+        let encode = |command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding| {
+            for (part, column, column_count, gather, index) in columns {
+                if let Some(index) = index {
+                    part.matrix.encode_columns(
+                        prepared[index].2.as_ref(),
+                        batch_dim,
+                        &mut output,
+                        column,
+                        column_count,
+                        output_dim,
+                        gather,
+                        command_buffer,
+                    )?;
+                } else {
+                    part.matrix.encode_columns(
+                        input,
+                        batch_dim,
+                        &mut output,
+                        column,
+                        column_count,
+                        output_dim,
+                        gather,
+                        command_buffer,
+                    )?;
+                }
             }
+            Ok::<_, LinearEncodeError<B>>(())
+        };
+        // A gathered part is one Gemv that writes only the columns whose index falls in its rows.
+        if matches!(rows, OutputRows::Gather { .. }) {
+            command_buffer.encode_disjoint_writes(encode)?;
+        } else {
+            encode(command_buffer)?;
         }
         self.rotate_output(&mut output, batch_dim, command_buffer);
         Ok(output)

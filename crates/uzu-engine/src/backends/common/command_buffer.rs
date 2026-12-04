@@ -86,6 +86,19 @@ pub trait CommandBufferEncoding: Send {
 
     fn with_timestamps(self) -> Self;
 
+    /// Encodes `encode` without barriers between the writes of its dispatches: the caller guarantees that every element is
+    /// written by at most one of them and that none of them reads what another writes (kernels declare read-write
+    /// buffers as writes).
+    fn encode_disjoint_writes<R>(
+        &mut self,
+        encode: impl FnOnce(&mut Self) -> R,
+    ) -> R
+    where
+        Self: Sized,
+    {
+        encode(self)
+    }
+
     #[track_caller]
     fn end_encoding(self) -> <Self::CommandBuffer as CommandBuffer>::Executable;
 }
