@@ -39,7 +39,7 @@ We designed our quantization format with the goal of maximising decode performan
 {% if has_multiple_languages %}
 ## Installation
 
-Install the Mirai app together with `mirai`, the uzu command line tool, using [Homebrew](https://formulae.brew.sh/cask/mirai#default). It needs an Apple Silicon Mac with macOS Tahoe or newer:
+Install the Mirai app together with `mirai`, the uzu command line tool, using [Homebrew](https://formulae.brew.sh/cask/mirai#default). It needs an Apple Silicon Mac with macOS 27 Golden Gate or newer:
 
 ```bash
 brew install --cask mirai
