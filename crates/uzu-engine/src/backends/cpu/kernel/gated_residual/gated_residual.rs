@@ -1,15 +1,21 @@
-use half::{bf16, f16};
+use half::bf16;
 use num_traits::Float;
 use uzu_engine_macros::kernel;
 
-use crate::data_type::DataTypeRepr;
+use crate::{
+    backends::{
+        common::kernel::activation_transform::MAX_HADAMARD_BLOCK_SIZE,
+        cpu::kernel::activation_transform::hadamard_transform,
+    },
+    data_type::DataTypeRepr,
+};
 
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
 #[kernel(GatedResidualExpand)]
-#[variants(T, f32, f16, bf16)]
+#[variants(T, bf16)]
 pub fn gated_residual_expand<T: DataTypeRepr + Float>(
     input: *const T,
     output: *mut T,
@@ -27,7 +33,7 @@ pub fn gated_residual_expand<T: DataTypeRepr + Float>(
 }
 
 #[kernel(GatedResidualLowRankActivation)]
-#[variants(T, f32, f16, bf16)]
+#[variants(T, bf16)]
 pub fn gated_residual_low_rank_activation<T: DataTypeRepr + Float>(
     values: *mut T,
     stream_count: u32,
@@ -42,34 +48,60 @@ pub fn gated_residual_low_rank_activation<T: DataTypeRepr + Float>(
 }
 
 #[kernel(GatedResidualMix)]
-#[variants(T, f32, f16, bf16)]
+#[variants(T, bf16)]
 pub fn gated_residual_mix<T: DataTypeRepr + Float>(
     streams: *const T,
     logits: *const T,
+    #[optional(hadamard_size != 0)] rht_factors: Option<*const i32>,
     output: *mut T,
     model_dim: u32,
     stream_count: u32,
     length: u32,
+    #[specialize] hadamard_size: u32,
 ) {
     let model_dim = model_dim as usize;
     let stream_count = stream_count as usize;
-    for position in 0..length as usize {
-        let row = position / model_dim;
-        let channel = position % model_dim;
-        let row_offset = row * stream_count * model_dim + channel;
-        let sum: f32 = (0..stream_count)
+    let length = length as usize;
+    let row_stride = stream_count * model_dim;
+    let mix = |offset| {
+        (0..stream_count)
             .map(|stream| {
-                let index = row_offset + stream * model_dim;
+                let index = offset + stream * model_dim;
                 let (logit, value) = unsafe { (*logits.add(index), *streams.add(index)) };
                 sigmoid(logit.to_f32().unwrap()) * value.to_f32().unwrap()
             })
-            .sum();
-        unsafe { *output.add(position) = T::from(sum / stream_count as f32).unwrap() };
+            .sum::<f32>()
+            / stream_count as f32
+    };
+
+    let Some(factors) = rht_factors else {
+        for position in 0..length {
+            let offset = position / model_dim * row_stride + position % model_dim;
+            unsafe { *output.add(position) = T::from(mix(offset)).unwrap() };
+        }
+        return;
+    };
+
+    let hadamard_size = hadamard_size as usize;
+    assert!(model_dim > 0 && model_dim.is_multiple_of(hadamard_size));
+    assert!(length.is_multiple_of(hadamard_size));
+    let mut block = [0.0; MAX_HADAMARD_BLOCK_SIZE as usize];
+    let block = &mut block[..hadamard_size];
+    for position in (0..length).step_by(hadamard_size) {
+        let channel = position % model_dim;
+        let offset = position / model_dim * row_stride + channel;
+        for (lane, value) in block.iter_mut().enumerate() {
+            *value = mix(offset + lane) * unsafe { *factors.add(channel + lane) } as f32;
+        }
+        hadamard_transform(block);
+        for (lane, value) in block.iter().enumerate() {
+            unsafe { *output.add(position + lane) = T::from(*value).unwrap() };
+        }
     }
 }
 
 #[kernel(GatedResidualUpdate)]
-#[variants(T, f32, f16, bf16)]
+#[variants(T, bf16)]
 pub fn gated_residual_update<T: DataTypeRepr + Float>(
     streams: *const T,
     injection_logits: *const T,

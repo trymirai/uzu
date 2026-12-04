@@ -228,7 +228,10 @@ impl<B: Backend> BlockAttnResConnection<B> {
         context: &B::Context,
     ) -> Result<Self, ResidualNewError<B>> {
         if data_type != DataType::BF16 {
-            return Err(ResidualNewError::UnsupportedBlockAttentionDataType(data_type));
+            return Err(ResidualNewError::UnsupportedDataType {
+                residual: "Block attention",
+                data_type,
+            });
         }
         let (reads, starts_block, message_gate_config, gate_count, shares_hidden_projection) = match connection_config {
             AnyConnectionConfig::AttnResReadConfig(read_config) => (
@@ -450,7 +453,10 @@ impl<B: Backend> BlockAttnResHead<B> {
         context: &B::Context,
     ) -> Result<Self, ResidualNewError<B>> {
         if data_type != DataType::BF16 {
-            return Err(ResidualNewError::UnsupportedBlockAttentionDataType(data_type));
+            return Err(ResidualNewError::UnsupportedDataType {
+                residual: "Block attention",
+                data_type,
+            });
         }
         if block_source_capacity > ATTN_RES_MAX_SOURCES {
             return Err(ResidualNewError::TooManyBlockAttentionSources {
