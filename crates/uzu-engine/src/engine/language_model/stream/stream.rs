@@ -344,10 +344,12 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                             self.model_state,
                             &self.options,
                             self.context_ring.as_mut(),
+                            &self.allocation_pool,
                             chunk,
                             false,
                             prefill_end,
                             &mut command_buffer,
+                            &mut pendings,
                         )?;
                         pendings.push(command_buffer.end_encoding().submit());
                         command_buffer = self.start_recording("prefill")?;
@@ -375,10 +377,12 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 self.model_state,
                 &self.options,
                 self.context_ring.as_mut(),
+                &self.allocation_pool,
                 prefix,
                 false,
                 prefill_end,
                 &mut command_buffer,
+                &mut pendings,
             )?;
             pendings.push(command_buffer.end_encoding().submit());
             command_buffer = self.start_recording("prefill")?;
@@ -390,10 +394,12 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             self.model_state,
             &self.options,
             self.context_ring.as_mut(),
+            &self.allocation_pool,
             final_chunk,
             true,
             prefill_end,
             &mut command_buffer,
+            &mut pendings,
         )?;
         let batch_dim = BatchTopology::flat(final_chunk.len() as u32);
         let logits = decoder_output.logits.unwrap();
@@ -637,6 +643,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 // trim padding rows
                 let real = nodes.iter().position(|node| node.trie_start == u32::MAX).unwrap_or(nodes.len());
                 let parents = nodes[..real].iter().map(|node| node.parent).collect::<Box<[_]>>();
+                let _read_span = CpuSpan::start(self.options.timestamps.as_ref(), "read n-gram rows");
                 self.model
                     .decoder
                     .prepare_ngram_rows(&mut self.model_state.transformer_state, &tokens[..real], Some(&parents))
@@ -656,6 +663,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                             .1
                     },
                 };
+                let _read_span = CpuSpan::start(self.options.timestamps.as_ref(), "read n-gram rows");
                 self.model
                     .decoder
                     .prepare_ngram_rows(&mut self.model_state.transformer_state, &[token], None)
@@ -876,18 +884,44 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         model_state: &mut LanguageModelState<B>,
         options: &LanguageModelStreamOptions,
         context_ring: Option<&mut B::GlobalGpuBuffer>,
+        allocation_pool: &Arc<B::AllocationPool>,
         tokens: &[u64],
         sample: bool,
         prefill_end: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        pendings: &mut Vec<<B::CommandBuffer as CommandBuffer>::Pending>,
     ) -> Result<(DecoderEncodeOutput<B>, B::ConstantBuffer), LanguageModelStreamError<B>> {
         let row_count = tokens.len() as u32;
         let tokens_u32 = tokens.iter().map(|&id| id as u32).collect::<Box<[_]>>();
 
+        let encode_span = CpuSpan::start(options.timestamps.as_ref(), "encode layers");
+        let mut token_ids =
+            command_buffer.allocate_constant_from_slice(&tokens_u32).map_err(LanguageModelStreamError::Backend)?;
+        let batch_dim = BatchTopology::flat(row_count);
+        let output_range = sample.then(|| (row_count - 1..row_count).into());
+        let mut pass = model.decoder.begin(&token_ids, &batch_dim, output_range, command_buffer)?;
+
+        // Overlap first layer (this is mostly for chunk 0, later chunks are overllaped with entire earlier chunks)
+        if model.decoder.has_pre_ngram_steps() {
+            pass =
+                model.decoder.encode_pre_ngram(pass, &batch_dim, &mut model_state.transformer_state, command_buffer)?;
+            let next = model
+                .engine
+                .context
+                .create_command_buffer(Some("prefill (n-gram layers)"), Some(allocation_pool.clone()))
+                .map_err(LanguageModelStreamError::Backend)?;
+            let next = record(next, options.timestamps.as_ref());
+            drop(token_ids);
+            pendings.push(mem::replace(command_buffer, next).end_encoding().submit());
+            token_ids =
+                command_buffer.allocate_constant_from_slice(&tokens_u32).map_err(LanguageModelStreamError::Backend)?;
+        }
+        drop(encode_span);
+
         if model.decoder.has_ngram_embeddings() {
-            // Prevous worked overlapped here.
-            // TODO(perf): we could also overlap the encoding if we do the thing of filling the
-            // buffer after encoding and dispatching an event
+            let _read_span = CpuSpan::start(options.timestamps.as_ref(), "read n-gram rows");
+            // TODO(perf): the remaining layers could be encoded during the read too, filling the rows
+            // buffer afterwards and signaling an event.
             model
                 .decoder
                 .prepare_ngram_rows(&mut model_state.transformer_state, &tokens_u32, None)
@@ -895,16 +929,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         }
 
         let encode_span = CpuSpan::start(options.timestamps.as_ref(), "encode layers");
-        let token_ids =
-            command_buffer.allocate_constant_from_slice(&tokens_u32).map_err(LanguageModelStreamError::Backend)?;
-        let batch_dim = BatchTopology::flat(row_count);
-        let output = model.decoder.encode(
-            &token_ids,
-            &batch_dim,
-            sample.then(|| (row_count - 1..row_count).into()),
-            &mut model_state.transformer_state,
-            command_buffer,
-        )?;
+        let output = model.decoder.finish(pass, &batch_dim, &mut model_state.transformer_state, command_buffer)?;
         drop(encode_span);
 
         Self::accept_prefill(model, model_state, &batch_dim, &output.hidden_features, prefill_end, command_buffer)?;

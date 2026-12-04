@@ -4,9 +4,7 @@ use derive_more::Debug;
 use thiserror::Error;
 
 use crate::{
-    backends::common::{
-        Backend, BufferRef, CommandBuffer, CommandBufferEncoding, kernel::delta_net_tree_verify::GDN_MAX_TREE_SIZE,
-    },
+    backends::common::{Backend, BufferRef, CommandBuffer, kernel::delta_net_tree_verify::GDN_MAX_TREE_SIZE},
     config::{decoder::DecoderConfig, token_mixer::AnyTokenMixerConfig},
     data_type::DataType,
     encodable_block::{
@@ -177,20 +175,6 @@ impl<B: Backend> Decoder<B> {
         context: &B::Context,
     ) -> Result<TransformerState<B>, B::Error> {
         self.transformer.create_empty_state(max_context_length, context)
-    }
-
-    pub fn encode(
-        &self,
-        token_ids: impl BufferRef<Backend = B>,
-        batch_dim: &BatchTopology<B>,
-        output_range: Option<Range<u32>>,
-        state: &mut TransformerState<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<DecoderEncodeOutput<B>, DecoderError<B>> {
-        let command_buffer = &mut *command_buffer.debug_group("decoder");
-
-        let pass = self.begin(token_ids, batch_dim, output_range, command_buffer)?;
-        self.finish(pass, batch_dim, state, command_buffer)
     }
 
     pub fn begin(
