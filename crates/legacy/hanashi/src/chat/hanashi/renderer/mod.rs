@@ -2,6 +2,8 @@ mod config;
 mod error;
 mod functions;
 
+use std::collections::HashMap;
+
 pub use config::{JinjaFunction, RendererConfig};
 pub use error::Error;
 pub use functions::{raise_exception, strftime_now, to_json};
@@ -10,7 +12,7 @@ use minijinja::{Environment, value::Serde};
 use minijinja_contrib::pycompat::unknown_method_callback;
 use shoji::types::{
     basic::{ReasoningEffort, Token},
-    session::chat::ChatMessage,
+    session::chat::{ChatContentBlock, ChatMessage, ChatRole},
 };
 
 use crate::chat::hanashi::messages::rendered::{FieldConfig, Message as RenderedMessage};
@@ -57,6 +59,10 @@ impl Renderer {
 
         let mut jinja_context = IndexMap::<String, minijinja::Value>::new();
         let mut jinja_messages = Vec::new();
+        let mut messages = messages.iter().collect::<Vec<_>>();
+        if self.config.order_tool_results_by_call {
+            order_tool_results(&mut messages);
+        }
         for message in messages {
             let rendered = RenderedMessage::from_message(message, &self.config.canonization, &self.config.rendering)?;
             for (key, value) in &rendered.context {
@@ -134,6 +140,39 @@ impl Renderer {
     }
 }
 
+fn order_tool_results(messages: &mut [&ChatMessage]) {
+    let mut call_positions = HashMap::new();
+    let is_tool = |message: &&ChatMessage| matches!(message.role, ChatRole::Tool {});
+    for run in messages.chunk_by_mut(|left, right| is_tool(left) && is_tool(right)) {
+        if matches!(run[0].role, ChatRole::Assistant {}) {
+            call_positions.clear();
+            for (position, block) in run[0].content.iter().enumerate() {
+                if let ChatContentBlock::ToolCall {
+                    value,
+                } = block
+                    && let Some(id) = &value.identifier
+                {
+                    call_positions.entry(id.as_str()).or_insert(position);
+                }
+            }
+        } else if run.len() > 1 {
+            let position = |message: &&ChatMessage| match message.content.as_slice() {
+                [
+                    ChatContentBlock::ToolCallResult {
+                        identifier: Some(id),
+                        ..
+                    },
+                ] => call_positions.get(id.as_str()).copied(),
+                _ => None,
+            };
+            // An unresolved result makes the order of the entire run ambiguous.
+            if run.iter().all(|message| position(message).is_some()) {
+                run.sort_by_key(position);
+            }
+        }
+    }
+}
+
 fn insert_into_context(
     context: &mut IndexMap<String, minijinja::Value>,
     key: String,
@@ -150,10 +189,7 @@ fn insert_into_context(
 
 #[cfg(test)]
 mod tests {
-    use shoji::types::{
-        basic::{ToolCall, Value},
-        session::chat::ChatContentBlock,
-    };
+    use shoji::types::basic::{ToolCall, Value};
 
     use super::*;
     use crate::chat::hanashi::config::HanashiConfig;
@@ -416,6 +452,31 @@ mod tests {
             let rendered = render(&renderer, continuation);
             assert!(rendered.starts_with(&cached_text), "cached prefix changed for {items}: {rendered}");
         }
+    }
+
+    #[test]
+    fn qwen4_efforts_set_the_system_preamble_and_generation_prompt() {
+        let renderer = renderer(HanashiConfig::Qwen4);
+        let render_effort =
+            |effort| renderer.render(&[system_message_with_effort(effort), user_message()], true, None, None, None);
+
+        for (effort, name, generation_prompt) in [
+            (ReasoningEffort::Disabled, "off", "<think></think>"),
+            (ReasoningEffort::Default, "high", "<think>"),
+            (ReasoningEffort::Low, "low", "<think>"),
+            (ReasoningEffort::High, "high", "<think>"),
+            (ReasoningEffort::XHigh, "xhigh", "<think>"),
+        ] {
+            assert_eq!(
+                render_effort(effort).unwrap(),
+                format!(
+                    "<|im_start|>system\nReasoning effort is set to {name}.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n{generation_prompt}"
+                )
+            );
+        }
+        assert_eq!(render(&renderer, vec![user_message()]), render_effort(ReasoningEffort::High).unwrap());
+        assert!(matches!(render_effort(ReasoningEffort::Medium),
+            Err(Error::Message(crate::chat::hanashi::messages::Error::UnmappedValue { value, .. })) if value == "medium"));
     }
 
     #[test]

@@ -98,6 +98,13 @@
         "ordering": "default"
     },
     {
+        "name": "qwen4",
+        "parsing": "qwen3.6",
+        "rendering": "qwen4",
+        "tokens": "qwen4",
+        "ordering": "default"
+    },
+    {
         "name": "muse-glimmer",
         "parsing": "muse-glimmer",
         "rendering": "muse-glimmer",

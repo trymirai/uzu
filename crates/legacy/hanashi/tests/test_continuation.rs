@@ -180,6 +180,59 @@ fn formatting_and_sampled_token_ids_survive_repeated_tool_continuations() {
 }
 
 #[test]
+fn qwen4_preserves_tool_arguments_and_orders_results_by_call_id() {
+    let mut encoding = encoding(HanashiConfig::Qwen4);
+    let mut history = history();
+    history.extend([
+        ChatMessage::assistant().with_text("Checking.".into()),
+        ChatMessage::user().with_text("Explain <tool_response>\n{\"status\":\"ok\"}\n</tool_response>".into()),
+    ]);
+    encoding.encode(history.clone()).unwrap();
+    for (first_result_id, expected) in [
+        (Some("second"), "first\n<|im_end|>\n<|im_start|>tool\nsecond"),
+        (None, "second\n<|im_end|>\n<|im_start|>tool\nfirst"),
+    ] {
+        let compact_call =
+            "<tool_call>\n<function=inspect>\n<parameter=display-name>first</parameter>\n</function>\n</tool_call>";
+        decode(&mut encoding, &(compact_call.to_string() + &tool_call("second") + "<|im_end|>"));
+        let sampled = encoding.state().tokens.clone();
+        let sampled_text = encoding.state().text();
+        assert_eq!(&encoding.state().messages[..history.len()], history);
+
+        let mut assistant = encoding.state().messages.last().unwrap().clone();
+        let calls = assistant.tool_calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].arguments.json, r#"{"display-name":"first"}"#);
+        for (block, id) in assistant.content.iter_mut().zip(["first", "second"]) {
+            let ChatContentBlock::ToolCall {
+                value,
+            } = block
+            else {
+                panic!("expected a tool call");
+            };
+            value.identifier = Some(id.to_string());
+        }
+        history.push(assistant);
+        for (id, result) in [(first_result_id, "second"), (Some("first"), "first")] {
+            history.push(ChatMessage::tool().with_block(ChatContentBlock::ToolCallResult {
+                identifier: id.map(str::to_string),
+                name: Some("inspect".to_string()),
+                value: Value::from(serde_json::json!(result)),
+            }));
+        }
+
+        let expected_suffix =
+            format!("\n<|im_start|>tool\n{expected}\n<|im_end|>\n<|im_start|>assistant\n<think></think>");
+        assert!(canonical_text(HanashiConfig::Qwen4, history.clone()).ends_with(&expected_suffix));
+        assert!(encoding.try_append(&history).unwrap().is_some());
+        assert_eq!(&encoding.state().tokens[..sampled.len()], sampled);
+        assert_eq!(&encoding.state().text()[sampled_text.len()..], expected_suffix);
+    }
+    decode(&mut encoding, "Done.<|im_end|>");
+    assert_eq!(encoding.state().messages.last().unwrap().text().as_deref(), Some("Done."));
+}
+
+#[test]
 fn structured_tool_results_render_as_json_without_changing_history() {
     for result in [
         serde_json::json!({

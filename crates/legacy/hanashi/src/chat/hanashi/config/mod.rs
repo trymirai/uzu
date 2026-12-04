@@ -58,6 +58,8 @@ pub enum HanashiConfig {
     Qwen36,
     #[serde(rename = "qwen3.8")]
     Qwen38,
+    #[serde(rename = "qwen4")]
+    Qwen4,
     #[serde(rename = "muse-glimmer")]
     MuseGlimmer,
 }
@@ -133,6 +135,7 @@ impl HanashiConfig {
             HanashiConfig::Qwen35 => resolve_bundled_config("qwen3.5"),
             HanashiConfig::Qwen36 => resolve_bundled_config("qwen3.6"),
             HanashiConfig::Qwen38 => resolve_bundled_config("qwen3.8"),
+            HanashiConfig::Qwen4 => resolve_bundled_config("qwen4"),
             HanashiConfig::MuseGlimmer => resolve_bundled_config("muse-glimmer"),
             HanashiConfig::Custom {
                 config,

@@ -20,6 +20,8 @@ pub struct RendererConfig {
     pub jinja: JinjaConfig,
     pub canonization: CanonicalConfig,
     pub rendering: IndexMap<ChatRole, RenderedConfig>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub order_tool_results_by_call: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grammar_trigger: Option<String>,
     // Needed when the default lives inside the template rather than its field mapping.
@@ -177,6 +179,7 @@ mod tests {
             (HanashiConfig::Qwen35, Some("</think>")),
             (HanashiConfig::Qwen36, Some("</think>")),
             (HanashiConfig::Qwen38, Some("</think>")),
+            (HanashiConfig::Qwen4, Some("</think>")),
             (HanashiConfig::FunctionGemma, None),
             (HanashiConfig::Gemma3, None),
             (HanashiConfig::Lfm2, None),
@@ -196,6 +199,7 @@ mod tests {
             HanashiConfig::Qwen35,
             HanashiConfig::Qwen36,
             HanashiConfig::Qwen38,
+            HanashiConfig::Qwen4,
         ] {
             let config = config.resolve().unwrap().rendering;
             let disabled = [ChatMessage::system().with_reasoning_effort(ReasoningEffort::Disabled)];
