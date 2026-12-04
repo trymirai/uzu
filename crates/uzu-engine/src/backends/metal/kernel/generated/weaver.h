@@ -52,7 +52,5 @@ static constant constexpr uint32_t TOP_CHILDREN_SIMDGROUPS = 8;
 
 static constant constexpr uint32_t FRONTIER_SELECT_THREADS = 256;
 
-static constant constexpr uint32_t FRONTIER_SELECT_SIMDGROUPS = 8;
-
 static constant constexpr uint32_t FRONTIER_ENTRIES_PER_THREAD = 8;
 } // namespace uzu::weaver

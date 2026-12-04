@@ -610,6 +610,7 @@ impl<B: Backend> Weaver<B> {
                 || shape.expand_per_round > FRONTIER_MAX_WIDTH
                 || shape.expand_width == 0
                 || shape.expand_width > self.candidate_pool_size
+                || shape.expand_width > FRONTIER_MAX_WIDTH
                 || tree_slot_count > FRONTIER_MAX_SLOTS / shape.expand_width
                 || depth_seeds.len() as u32 != self.max_depth
                 || !(shape.noise_scale > 0.0 && shape.noise_scale.is_finite())
