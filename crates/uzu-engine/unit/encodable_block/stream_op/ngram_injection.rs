@@ -212,11 +212,12 @@ impl Block {
     ) -> Vec<f32> {
         let num_tokens = tokens.len() as u32;
         let ngram_ids = self.block.ngram_ids(state, tokens, parents);
-        let rows = embedding_table_disk::lookup(&[(self.block.ngram_embedding(), ngram_ids)])
+        let rows = embedding_table_disk::start_lookup(&[(self.block.ngram_embedding(), ngram_ids)])
+            .finish()
             .expect("lookup")
             .pop()
             .expect("one lookup, one result");
-        self.block.prepare(state, tokens, rows);
+        self.block.fill_rows(state, tokens, rows);
 
         let batch_dim = match parents {
             None => BatchTopology::flat(num_tokens),

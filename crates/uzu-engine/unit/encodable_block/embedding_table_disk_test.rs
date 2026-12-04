@@ -6,7 +6,7 @@ use uzu_engine_macros::uzu_test;
 use crate::{
     backends::cpu::Cpu,
     data_type::DataType,
-    encodable_block::embedding_table_disk::{EmbeddingTableDisk, EmbeddingTableDiskError, SharedFiles, lookup},
+    encodable_block::embedding_table_disk::{EmbeddingTableDisk, EmbeddingTableDiskError, SharedFiles, start_lookup},
     safetensors::{ParameterLoader, ParameterLoaderError},
     tests::helpers::create_context,
 };
@@ -76,6 +76,10 @@ fn load_shares_file_handles() {
 
     assert!(Arc::ptr_eq(&first.file, &second.file), "tables loaded with the same `SharedFiles` share a handle");
     assert!(!Arc::ptr_eq(&first.file, &separate.file), "tables loaded with different `SharedFiles` don't");
+}
+
+fn lookup(query: &[(&EmbeddingTableDisk, impl AsRef<[u32]>)]) -> std::io::Result<Vec<Vec<u8>>> {
+    start_lookup(query).finish()
 }
 
 #[uzu_test]

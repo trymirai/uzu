@@ -4,9 +4,7 @@ use derive_more::Debug;
 use thiserror::Error;
 
 use crate::{
-    backends::common::{
-        Backend, BufferRef, CommandBuffer, CommandBufferEncoding, kernel::delta_net_tree_verify::GDN_MAX_TREE_SIZE,
-    },
+    backends::common::{Backend, BufferRef, CommandBuffer, kernel::delta_net_tree_verify::GDN_MAX_TREE_SIZE},
     config::{decoder::DecoderConfig, token_mixer::AnyTokenMixerConfig},
     data_type::DataType,
     encodable_block::{
@@ -15,7 +13,9 @@ use crate::{
         mixer::{MixerNewError, delta_net::DeltaNetNewError},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         per_layer_embedding::{PerLayerEmbedding, PerLayerEmbeddingError},
-        transformer::{Transformer, TransformerEncodeError, TransformerNewError, TransformerPass, TransformerState},
+        transformer::{
+            NGramRead, Transformer, TransformerEncodeError, TransformerNewError, TransformerPass, TransformerState,
+        },
         transformer_layer::TransformerLayerError,
     },
     safetensors::ParameterTree,
@@ -179,20 +179,6 @@ impl<B: Backend> Decoder<B> {
         self.transformer.create_empty_state(max_context_length, context)
     }
 
-    pub fn encode(
-        &self,
-        token_ids: impl BufferRef<Backend = B>,
-        batch_dim: &BatchTopology<B>,
-        output_range: Option<Range<u32>>,
-        state: &mut TransformerState<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<DecoderEncodeOutput<B>, DecoderError<B>> {
-        let command_buffer = &mut *command_buffer.debug_group("decoder");
-
-        let pass = self.begin(token_ids, batch_dim, output_range, command_buffer)?;
-        self.finish(pass, batch_dim, state, command_buffer)
-    }
-
     pub fn begin(
         &self,
         token_ids: impl BufferRef<Backend = B>,
@@ -291,6 +277,23 @@ impl<B: Backend> Decoder<B> {
 
     pub fn has_pre_ngram_steps(&self) -> bool {
         self.transformer.has_pre_ngram_steps()
+    }
+
+    pub fn start_ngram_read(
+        &self,
+        state: &mut TransformerState<B>,
+        token_ids: &[u32],
+        parents: Option<&[i32]>,
+    ) -> NGramRead<'_> {
+        self.transformer.start_ngram_read(state, token_ids, parents)
+    }
+
+    pub fn finish_ngram_read(
+        &self,
+        state: &mut TransformerState<B>,
+        read: NGramRead<'_>,
+    ) -> std::io::Result<()> {
+        self.transformer.finish_ngram_read(state, read)
     }
 
     pub fn prepare_ngram_rows(

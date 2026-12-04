@@ -2,7 +2,7 @@ use std::mem;
 
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, Context, Kernels,
+        Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, Kernels,
         gpu_types::{embedding::EmbeddingTableKind, quantization_method::QuantizationMethod},
         kernel::{InputEmbeddingLookupKernel, NGramConvInjectKernel, NGramConvInjectTrieKernel, NGramGateKernel},
     },
@@ -37,10 +37,12 @@ pub struct NGramInjectionState<B: Backend> {
     /// Up to the last `ngram_size - 1` accepted token ids, most recent last.
     history: Vec<u32>,
     history_length: usize,
-    /// Token ids of the batch whose rows were prepared and not yet accepted.
+    /// Token ids of the batch whose rows were filled and not yet accepted.
     pending_tokens: Vec<u32>,
-    /// Embedding rows of the pending batch, `[tokens, embedding_dim]` in the model data type, until encoded.
-    pending_rows: Vec<u8>,
+    /// Rows that arrived before `encode`, until encoded.
+    pending_rows: Option<Vec<u8>>,
+    /// Buffers `encode` left for `fill_rows`, each with its bytes per row.
+    row_buffers: Vec<(B::ConstantBuffer, usize)>,
     conv_state: B::GlobalGpuBuffer,
     pending_conv_state: B::GlobalGpuBuffer,
     suffix_status: Option<NGramSuffixStatus<B>>,
@@ -54,7 +56,8 @@ impl<B: Backend> NGramInjectionState<B> {
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), B::Error> {
         let pending_tokens = mem::take(&mut self.pending_tokens);
-        self.pending_rows.clear();
+        self.pending_rows = None;
+        self.row_buffers.clear();
         if !pending_tokens.is_empty() {
             self.history.extend(accepted_indices.iter().map(|&index| pending_tokens[index as usize]));
             let excess = self.history.len().saturating_sub(self.history_length);
@@ -266,7 +269,8 @@ impl<B: Backend> NGramInjection<B> {
             history: Vec::new(),
             history_length: self.hash_config.ngram_size as usize - 1,
             pending_tokens: Vec::new(),
-            pending_rows: Vec::new(),
+            pending_rows: None,
+            row_buffers: Vec::new(),
             conv_state: context.create_buffer_gpu(conv_state_size)?,
             pending_conv_state: context.create_buffer_gpu(conv_state_size)?,
             suffix_status: None,
@@ -290,20 +294,45 @@ impl<B: Backend> NGramInjection<B> {
         ngram_ids
     }
 
-    /// Takes the rows looked up for [`Self::ngram_ids`]. Needs to be called before [`Self::encode`]
+    /// Takes the batch's tokens and their rows, before or after [`Self::encode`] but before its command buffer
+    /// encoding ends. A trie's rows may stop short of its padding nodes.
     // TODO(arch): use typestate?
-    pub fn prepare(
+    pub fn fill_rows(
         &self,
         state: &mut NGramInjectionState<B>,
         token_ids: &[u32],
         rows: Vec<u8>,
     ) {
-        assert!(state.pending_tokens.is_empty(), "n-gram rows prepared with unaccepted tokens");
+        assert!(state.pending_tokens.is_empty(), "n-gram rows filled with unaccepted tokens");
         state.pending_tokens = token_ids.to_vec();
-        state.pending_rows = rows;
+        if state.row_buffers.is_empty() {
+            state.pending_rows = Some(rows);
+        } else {
+            Self::copy_rows(state, rows);
+        }
     }
 
-    // TODO(arch): use typestate with `Self::prepare`?
+    fn copy_rows(
+        state: &mut NGramInjectionState<B>,
+        rows: Vec<u8>,
+    ) {
+        let buffers = mem::take(&mut state.row_buffers);
+        let row_bytes = buffers.iter().map(|(_, bytes)| bytes).sum::<usize>();
+        assert_eq!(rows.len() % row_bytes, 0, "wrong rows size");
+        let looked_up = rows.len() / row_bytes;
+        let mut rest = rows.as_slice();
+        for (mut buffer, bytes) in buffers {
+            let (head, tail) = rest.split_at(looked_up * bytes);
+            let slot = buffer.as_slice_mut::<u8>();
+            assert!(head.len() <= slot.len(), "n-gram rows were looked up for more nodes than the trie has");
+            slot[..head.len()].copy_from_slice(head);
+            // Zero rows decode to zero embeddings, padding the trie.
+            slot[head.len()..].fill(0);
+            rest = tail;
+        }
+    }
+
+    // TODO(arch): use typestate with `Self::fill_rows`?
     pub fn encode(
         &self,
         mut stream: B::ScratchBuffer,
@@ -316,17 +345,6 @@ impl<B: Backend> NGramInjection<B> {
         assert!(state.suffix_status.is_none(), "n-gram injection called with state with unaccepted tokens");
 
         let num_tokens = batch_dim.size();
-        if state.pending_tokens.is_empty() {
-            panic!("Should have prepared ngram rows earlier");
-        }
-        let prepared = state.pending_tokens.len();
-        if batch_dim.full_accept() {
-            assert_eq!(prepared, num_tokens as usize, "n-gram rows were prepared for another batch");
-        } else {
-            assert!(prepared <= num_tokens as usize, "n-gram rows were prepared for more nodes than the trie has");
-        }
-        let mut rows = mem::take(&mut state.pending_rows);
-
         if state.is_empty {
             command_buffer.encode_fill(&mut state.conv_state, 0);
         }
@@ -334,23 +352,21 @@ impl<B: Backend> NGramInjection<B> {
         let mut embeddings = command_buffer
             .allocate_scratch_for_shape(&[num_tokens, self.embedding_dim], self.data_type)
             .map_err(StreamOpEncodeError::Backend)?;
+        // The rows come later, through `fill_rows`, which splits them in this order: codes, scales, corrections.
+        let mut row_buffers = Vec::new();
         if let (Some((kernel, output_signs)), Some(quantized)) = (&self.ngram_lookup, self.ngram_embedding.quantized())
         {
-            let (heads, looked_up) = (self.num_heads(), prepared * self.num_heads() as usize);
-            let row_bytes = quantized.code_bytes + quantized.scale_bytes + quantized.correction_bytes;
-            assert_eq!(rows.len(), looked_up * row_bytes, "wrong rows size");
-            let (codes, rest) = rows.split_at(looked_up * quantized.code_bytes);
-            let (scales, corrections) = rest.split_at(looked_up * quantized.scale_bytes);
-            // Ids past the looked-up rows decode to zeros, padding the trie.
-            let ids = (0..num_tokens * heads).map(|id| id.min(looked_up as u32)).collect::<Vec<_>>();
+            let (heads, rows) = (self.num_heads(), num_tokens as usize * self.num_heads() as usize);
+            let ids = (0..num_tokens * heads).collect::<Vec<_>>();
             let backend = StreamOpEncodeError::Backend;
             let ids = command_buffer.allocate_constant_from_slice(&ids).map_err(backend)?;
-            let codes = command_buffer.allocate_constant_from_slice(codes).map_err(backend)?;
-            let scales = command_buffer.allocate_constant_from_slice(scales).map_err(backend)?;
-            let corrections = (quantized.method != QuantizationMethod::ScaleSymmetric)
-                .then(|| command_buffer.allocate_constant_from_slice(corrections))
+            let codes = command_buffer.allocate_constant(rows * quantized.code_bytes).map_err(backend)?;
+            let scales = command_buffer.allocate_constant(rows * quantized.scale_bytes).map_err(backend)?;
+            let corrections = (quantized.correction_bytes > 0)
+                .then(|| command_buffer.allocate_constant(rows * quantized.correction_bytes))
                 .transpose()
                 .map_err(backend)?;
+            let corrections = corrections.filter(|_| quantized.method != QuantizationMethod::ScaleSymmetric);
             let zero_points = corrections.as_ref().filter(|_| quantized.method == QuantizationMethod::ScaleZeroPoint);
             let biases = corrections.as_ref().filter(|_| quantized.method == QuantizationMethod::ScaleBias);
             kernel.encode(
@@ -365,19 +381,27 @@ impl<B: Backend> NGramInjection<B> {
                 None::<&B::GlobalGpuBuffer>,
                 &mut embeddings,
                 num_tokens * heads,
-                looked_up as u32,
+                num_tokens * heads,
                 0,
                 self.embedding_dim / heads,
                 1.0,
                 command_buffer,
             );
+            row_buffers.extend([codes, scales].into_iter().chain(corrections).map(|buffer| {
+                let bytes = buffer.size() / rows;
+                (buffer, bytes)
+            }));
         } else {
             let row_size = size_for_shape(&[1, self.embedding_dim], self.data_type);
-            assert_eq!(rows.len(), prepared * row_size, "wrong rows size");
-            // pad back trie
-            rows.resize(num_tokens as usize * row_size, 0);
-            let rows = command_buffer.allocate_constant_from_slice(&rows).map_err(StreamOpEncodeError::Backend)?;
+            let rows = command_buffer
+                .allocate_constant(num_tokens as usize * row_size)
+                .map_err(StreamOpEncodeError::Backend)?;
             command_buffer.encode_copy(&rows, &mut embeddings);
+            row_buffers.push((rows, row_size));
+        }
+        state.row_buffers = row_buffers;
+        if let Some(rows) = state.pending_rows.take() {
+            Self::copy_rows(state, rows);
         }
 
         // TODO: this copy could be avoided if `Linear::encode` borrowed its

@@ -70,8 +70,10 @@ fn logits<B: Backend>(
             context.create_command_buffer(None, Some(allocation_pool.clone())).map_err(LogitsError::Backend)?;
         let token_ids = command_buffer.allocate_constant_from_slice(chunk).map_err(LogitsError::Backend)?;
         let topology = BatchTopology::flat(rows);
-        let output =
-            model.decoder.encode(&token_ids, &topology, Some((0..rows).into()), &mut state, &mut command_buffer)?;
+
+        let pass = model.decoder.begin(&token_ids, &topology, Some((0..rows).into()), &mut command_buffer)?;
+        let output = model.decoder.finish(pass, &topology, &mut state, &mut command_buffer)?;
+
         state
             .encode_accept(&topology, &(0..rows).collect::<Box<[u32]>>(), &mut command_buffer)
             .map_err(LogitsError::Backend)?;
@@ -98,6 +100,8 @@ fn does_not_fit(error: &(dyn Error + 'static)) -> bool {
     std::iter::successors(Some(error), |error| (*error).source())
         .any(|error| matches!(error.downcast_ref(), Some(VkError::Buffer(VkBufferError::DoesNotFit { .. }))))
 }
+// Constants can't outlive the command buffer they were allocated from, so the rest of the pass gets
+// its own copy of the ids.
 
 #[cfg(not(backend = "vulkan"))]
 fn does_not_fit(_error: &(dyn Error + 'static)) -> bool {

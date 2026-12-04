@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    io,
+    io, mem,
     path::Path,
     sync::{
         Arc, Once, OnceLock,
@@ -66,13 +66,51 @@ pub fn read_exact_at(reads: Vec<(&std::fs::File, u64, &mut [u8])>) -> io::Result
     // TODO(perf): This is bound by SSD latency, not CPU, so threads are *mostly* fine. However,
     // using io_uring on Linux or IoRing on Windows might be the more proper way to do this. On
     // macOS, Metal IO (`MTLIOCommandQueue`) seems to be slower (~2-5x) for small random reads.
-    if reads.is_empty() {
-        return Ok(());
-    }
-    let job = Arc::new(ReadJob::new(reads));
+    let job = Arc::new(ReadJob::new(reads.into_iter().map(|(file, offset, buffer)| Read {
+        file,
+        offset,
+        buffer: buffer.as_mut_ptr(),
+        len: buffer.len(),
+    })));
     io_pool().submit(job.clone());
     // Wait to make sure that borrowed buffers to the pool are sound
     job.wait()
+}
+
+/// Starts filling each buffer from its offset, see [`PendingRead`].
+pub fn start_read_exact_at(mut reads: Vec<(Arc<std::fs::File>, u64, Vec<u8>)>) -> PendingRead {
+    let job = Arc::new(ReadJob::new(reads.iter_mut().map(|(file, offset, buffer)| Read {
+        file: Arc::as_ptr(file),
+        offset: *offset,
+        buffer: buffer.as_mut_ptr(),
+        len: buffer.len(),
+    })));
+    io_pool().submit(job.clone());
+    PendingRead {
+        job,
+        reads,
+    }
+}
+
+/// Reads in flight. Dropping it waits for them.
+pub struct PendingRead {
+    job: Arc<ReadJob>,
+    reads: Vec<(Arc<std::fs::File>, u64, Vec<u8>)>,
+}
+
+impl PendingRead {
+    /// Returns the filled buffers in the order they were given.
+    pub fn wait(mut self) -> io::Result<Vec<Vec<u8>>> {
+        self.job.wait()?;
+        Ok(mem::take(&mut self.reads).into_iter().map(|(_, _, buffer)| buffer).collect())
+    }
+}
+
+impl Drop for PendingRead {
+    fn drop(&mut self) {
+        // The pool may still be writing into the buffers.
+        let _ = self.job.wait();
+    }
 }
 
 // TODO(perf): The best count depends on the storage device and on how many reads a call has (fewer
@@ -155,30 +193,24 @@ struct ReadJob {
     done_signal: Condvar,
 }
 
-// SAFETY: `read_exact_at` keeps the files and buffers borrowed until every read
-// has finished, each read touches a different buffer, and `std::fs::File` is `Sync`.
+// SAFETY: the files and buffers outlive the reads (`read_exact_at` borrows them until it returns,
+// `PendingRead` owns them and waits when dropped), each read touches a different buffer, and
+// `std::fs::File` is `Sync`.
 unsafe impl Send for ReadJob {}
 unsafe impl Sync for ReadJob {}
 
 impl ReadJob {
-    fn new(reads: Vec<(&std::fs::File, u64, &mut [u8])>) -> Self {
-        let reads = reads
-            .into_iter()
-            .map(|(file, offset, buffer)| Read {
-                file,
-                offset,
-                buffer: buffer.as_mut_ptr(),
-                len: buffer.len(),
-            })
-            .collect::<Box<[_]>>();
+    fn new(reads: impl Iterator<Item = Read>) -> Self {
+        let reads = reads.collect::<Box<[_]>>();
         Self {
             next: AtomicUsize::new(0),
             remaining: AtomicUsize::new(reads.len()),
-            reads,
             failed: AtomicBool::new(false),
             error: Mutex::new(None),
-            done: Mutex::new(false),
+            // Nothing will decrement `remaining` for an empty job.
+            done: Mutex::new(reads.is_empty()),
             done_signal: Condvar::new(),
+            reads,
         }
     }
 
