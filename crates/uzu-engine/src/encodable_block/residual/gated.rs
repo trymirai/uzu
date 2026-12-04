@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::{ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput, encode_pre_norm};
 use crate::{
     backends::common::{
@@ -10,7 +12,7 @@ use crate::{
     config::residual::gated::GatedResidualConfig,
     data_type::DataType,
     encodable_block::{
-        linear::Linear,
+        linear::{InputRhtParameters, Linear},
         normalization::{Normalization, ShortcutMode},
     },
     safetensors::ParameterTree,
@@ -26,6 +28,7 @@ struct GatedStreamReader<B: Backend> {
     up_projection: Box<dyn Linear<B>>,
     low_rank_activation: <B::Kernels as Kernels>::GatedResidualLowRankActivationKernel,
     mix: <B::Kernels as Kernels>::GatedResidualMixKernel,
+    rht_signs: Option<Arc<B::GlobalGpuBuffer>>,
 }
 
 impl<B: Backend> GatedStreamReader<B> {
@@ -33,9 +36,16 @@ impl<B: Backend> GatedStreamReader<B> {
         model_dim: u32,
         data_type: DataType,
         config: &GatedResidualConfig,
+        input_rht: Option<InputRhtParameters<B>>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, ResidualNewError<B>> {
+        if data_type != DataType::BF16 {
+            return Err(ResidualNewError::UnsupportedDataType {
+                residual: "Gated residual",
+                data_type,
+            });
+        }
         let stream_dim = config.stream_count * model_dim;
         let norm = Normalization::new_mixture(
             Some(config.stream_count),
@@ -68,6 +78,7 @@ impl<B: Backend> GatedStreamReader<B> {
         )
         .await?;
 
+        let (hadamard_size, rht_signs) = input_rht.map(|rht| (rht.hadamard_size, rht.signs)).unzip();
         Ok(Self {
             model_dim,
             stream_count: config.stream_count,
@@ -77,8 +88,9 @@ impl<B: Backend> GatedStreamReader<B> {
             up_projection,
             low_rank_activation: <B::Kernels as Kernels>::GatedResidualLowRankActivationKernel::new(context, data_type)
                 .map_err(ResidualNewError::Backend)?,
-            mix: <B::Kernels as Kernels>::GatedResidualMixKernel::new(context, data_type)
+            mix: <B::Kernels as Kernels>::GatedResidualMixKernel::new(context, data_type, hadamard_size.unwrap_or(0))
                 .map_err(ResidualNewError::Backend)?,
+            rht_signs,
         })
     }
 
@@ -122,6 +134,7 @@ impl<B: Backend> GatedStreamReader<B> {
         self.mix.encode(
             &normalized,
             &mix_logits,
+            self.rht_signs.as_deref(),
             &mut mixed,
             self.model_dim,
             self.stream_count,
@@ -144,11 +157,13 @@ impl<B: Backend> GatedResidualConnection<B> {
         model_dim: u32,
         data_type: DataType,
         config: &GatedResidualConfig,
+        input_rht: Option<InputRhtParameters<B>>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, ResidualNewError<B>> {
         let reader =
-            GatedStreamReader::new(model_dim, data_type, config, &parameter_tree.subtree("reader"), context).await?;
+            GatedStreamReader::new(model_dim, data_type, config, input_rht, &parameter_tree.subtree("reader"), context)
+                .await?;
         let injection = <dyn Linear<B>>::new(
             config.stream_count * model_dim,
             config.stream_count,
@@ -217,8 +232,15 @@ impl<B: Backend> GatedResidualHead<B> {
         context: &B::Context,
     ) -> Result<Self, ResidualNewError<B>> {
         Ok(Self {
-            reader: GatedStreamReader::new(model_dim, data_type, config, &parameter_tree.subtree("reader"), context)
-                .await?,
+            reader: GatedStreamReader::new(
+                model_dim,
+                data_type,
+                config,
+                None,
+                &parameter_tree.subtree("reader"),
+                context,
+            )
+            .await?,
             expand: <B::Kernels as Kernels>::GatedResidualExpandKernel::new(context, data_type)
                 .map_err(ResidualNewError::Backend)?,
         })
