@@ -98,7 +98,7 @@ index 0000000..f059c8d
 +
 +    kill = terminate
 diff --git a/install/models.py b/install/models.py
-index a39003e..ccda474 100644
+index 09c5ab8..a840555 100644
 --- a/install/models.py
 +++ b/install/models.py
 @@ -41,9 +41,11 @@ if __name__ == "__main__" and not __package__:
@@ -114,7 +114,7 @@ index a39003e..ccda474 100644
  # The bound on one JSON metadata file the installer reads, a larger one being
  # refused unread: configs are kilobytes, and a shard index names every tensor,
  # 14 MB for a checkpoint that stores each routed expert's tensors of its own
-@@ -105,7 +107,7 @@ def run_engine(arguments, check):
+@@ -114,7 +116,7 @@ def run_engine(arguments, check):
      engine = paths.BINARY
      replace = "reinstall Splash" if paths.PACKAGED else "rebuild it with make"
      try:
@@ -124,24 +124,33 @@ index a39003e..ccda474 100644
          )
      except OSError as error:
 diff --git a/install/paths.py b/install/paths.py
-index 4509cc6..89cc969 100644
+index 65271af..f05d437 100644
 --- a/install/paths.py
 +++ b/install/paths.py
-@@ -1,11 +1,17 @@
+@@ -1,10 +1,12 @@
  """Immutable program files and writable per-user data, for source or release."""
  
+ import os
 +import sys
  from pathlib import Path
  
  ROOT = Path(__file__).resolve().parents[1]
  PACKAGED = (ROOT / "release.json").is_file()
--DATA = Path.home() / "Library/Application Support/Splash" if PACKAGED else ROOT
--MODELS = DATA / "models" if PACKAGED else ROOT / "install/models"
--RUNTIME = DATA / "runtime" if PACKAGED else ROOT / "build/runtime"
 +SANDBOXED = sys.platform == "ios"
-+DATA = Path.home() / "Library/Application Support/Splash"
+ 
+ 
+ def data_directory(value):
+@@ -28,10 +30,14 @@ _SUPPORT = Path.home() / "Library/Application Support/Splash"
+ # SPLASH_DATA_DIR names, else Application Support, where a source checkout
+ # keeps the key alone, its models in its tree.
+ DATA = _NAMED or _SUPPORT
+-MODELS = DATA / "models" if PACKAGED or _NAMED else ROOT / "install/models"
 +MODELS = DATA / "models"
-+RUNTIME = DATA / "runtime"
+ # The locks and serve records of the servers, which SPLASH_DATA_DIR never
+ # moves: every server, an upgrade (dev/tools/install.sh) and a source build see
+ # all of them, whatever data directory each runs with.
+-RUNTIME = _SUPPORT / "runtime" if PACKAGED else ROOT / "build/runtime"
++RUNTIME = _SUPPORT / "runtime"
  PYTHON = ROOT / ("python/bin/python3" if PACKAGED else ".venv/bin/python")
 -BINARY = ROOT / ("engine/splash" if PACKAGED else "build/splash")
 +BINARY = (
@@ -150,7 +159,7 @@ index 4509cc6..89cc969 100644
 +    else ROOT / ("engine/splash" if PACKAGED else "build/splash")
 +)
 diff --git a/runtime/ane/Program.mm b/runtime/ane/Program.mm
-index 887241d..1cd6e9a 100644
+index 3f76cd7..88b5c31 100644
 --- a/runtime/ane/Program.mm
 +++ b/runtime/ane/Program.mm
 @@ -6,7 +6,7 @@
@@ -180,8 +189,82 @@ index 0000000..1d64a26
 +#ifdef __cplusplus
 +}
 +#endif
+diff --git a/runtime/engine/FdTransport.cpp b/runtime/engine/FdTransport.cpp
+index 9fffd86..2c5bafd 100644
+--- a/runtime/engine/FdTransport.cpp
++++ b/runtime/engine/FdTransport.cpp
+@@ -459,6 +459,11 @@ void requestShutdownFromSignal(int number, siginfo_t *info, void *) {
+ 
+ } // namespace
+ 
++void requestStop() {
++  if (FdTransport *transport = gStoppingTransport.load(std::memory_order_acquire))
++    transport->requestShutdown();
++}
++
+ StopSignals::StopSignals(FdTransport &transport) {
+   gStoppingTransport.store(&transport, std::memory_order_release);
+   // A parent already gone left the engine to launchd (pid 1).
+@@ -468,15 +473,21 @@ StopSignals::StopSignals(FdTransport &transport) {
+   action.sa_sigaction = requestShutdownFromSignal;
+   sigemptyset(&action.sa_mask);
+   action.sa_flags = SA_SIGINFO;
+-  for (const int number : {SIGTERM, SIGINT, SIGHUP}) {
+-    struct sigaction inherited {};
+-    if (number == SIGHUP && sigaction(number, nullptr, &inherited) == 0 && inherited.sa_handler == SIG_IGN)
++  struct sigaction ignore {};
++  ignore.sa_handler = SIG_IGN;
++  for (std::size_t index = 0; index < std::size(kSignals); ++index) {
++    const int number = kSignals[index];
++    sigaction(number, nullptr, &inherited_[index]);
++    if (number == SIGHUP && inherited_[index].sa_handler == SIG_IGN)
+       continue;
+-    sigaction(number, &action, nullptr);
++    sigaction(number, number == SIGPIPE ? &ignore : &action, nullptr);
+   }
+-  std::signal(SIGPIPE, SIG_IGN);
+ }
+ 
+-StopSignals::~StopSignals() { gStoppingTransport.store(nullptr, std::memory_order_release); }
++StopSignals::~StopSignals() {
++  for (std::size_t index = 0; index < std::size(kSignals); ++index)
++    sigaction(kSignals[index], &inherited_[index], nullptr);
++  gStoppingTransport.store(nullptr, std::memory_order_release);
++}
+ 
+ } // namespace splash::engine
+diff --git a/runtime/engine/FdTransport.hpp b/runtime/engine/FdTransport.hpp
+index 85b236a..65be070 100644
+--- a/runtime/engine/FdTransport.hpp
++++ b/runtime/engine/FdTransport.hpp
+@@ -6,9 +6,11 @@
+ #include <sysexits.h>
+ 
+ #include <chrono>
++#include <csignal>
+ #include <cstddef>
+ #include <cstdint>
+ #include <functional>
++#include <iterator>
+ #include <memory>
+ #include <string>
+ 
+@@ -120,6 +122,13 @@ public:
+   ~StopSignals();
+   StopSignals(const StopSignals &) = delete;
+   StopSignals &operator=(const StopSignals &) = delete;
++
++private:
++  static constexpr int kSignals[] = {SIGTERM, SIGINT, SIGHUP, SIGPIPE};
++  struct sigaction inherited_[std::size(kSignals)] {};
+ };
++
++// Requests the shutdown a stop signal would, for an engine run in process.
++void requestStop();
+ 
+ } // namespace splash::engine
 diff --git a/runtime/main.mm b/runtime/main.mm
-index 27c5deb..3f18426 100644
+index dac0183..f66ab24 100644
 --- a/runtime/main.mm
 +++ b/runtime/main.mm
 @@ -8,9 +8,14 @@
@@ -200,7 +283,7 @@ index 27c5deb..3f18426 100644
  #include <mach/mach_error.h>
  #include <sysexits.h>
  #include <unistd.h>
-@@ -23,7 +28,6 @@
+@@ -22,7 +27,6 @@
  #include <cstdint>
  #include <cstdlib>
  #include <filesystem>
@@ -208,7 +291,7 @@ index 27c5deb..3f18426 100644
  #include <memory>
  #include <optional>
  #include <stdexcept>
-@@ -32,7 +36,6 @@
+@@ -31,7 +35,6 @@
  #include <system_error>
  #include <thread>
  #include <utility>
@@ -216,7 +299,7 @@ index 27c5deb..3f18426 100644
  
  #ifndef SPLASH_BUILD_ID
  #error "production build requires the generated BuildIdentity.hpp"
-@@ -109,6 +112,7 @@ private:
+@@ -108,6 +111,7 @@ explicit MemoryPressureMonitor(std::function<void()> notify)
  // does: the display may still sleep, and the lid, the Sleep command or a low
  // battery still sleep the Mac; requests continue when it wakes. Without the
  // assertion the engine serves on and says so once.
@@ -224,7 +307,7 @@ index 27c5deb..3f18426 100644
  class IdleSleepAssertion final {
  public:
    IdleSleepAssertion() = default;
-@@ -141,6 +145,7 @@ private:
+@@ -140,6 +144,7 @@ void hold(bool held) noexcept {
    IOPMAssertionID assertion_ = kIOPMNullAssertionID;
    bool reported_ = false;
  };
@@ -232,7 +315,7 @@ index 27c5deb..3f18426 100644
  
  void printUsage(std::string_view executable) {
    const std::string command(executable);
-@@ -185,16 +190,11 @@ int reportFailure(std::string_view executable) {
+@@ -187,16 +192,11 @@ int reportFailure(std::string_view executable) {
  }
  
  std::filesystem::path executablePath() {
@@ -253,41 +336,7 @@ index 27c5deb..3f18426 100644
    if (error) {
      throw std::runtime_error("could not canonicalize executable path: " +
                               error.message());
-@@ -269,20 +269,27 @@ public:
-     action.sa_handler = requestShutdownFromSignal;
-     sigemptyset(&action.sa_mask);
-     action.sa_flags = 0;
--    for (const int number : {SIGTERM, SIGINT, SIGHUP}) {
--      struct sigaction inherited {};
--      if (number == SIGHUP && sigaction(number, nullptr, &inherited) == 0 &&
--          inherited.sa_handler == SIG_IGN)
-+    struct sigaction ignore {};
-+    ignore.sa_handler = SIG_IGN;
-+    for (std::size_t index = 0; index < std::size(kSignals); ++index) {
-+      const int number = kSignals[index];
-+      sigaction(number, nullptr, &inherited_[index]);
-+      if (number == SIGHUP && inherited_[index].sa_handler == SIG_IGN)
-         continue;
--      sigaction(number, &action, nullptr);
-+      sigaction(number, number == SIGPIPE ? &ignore : &action, nullptr);
-     }
--    std::signal(SIGPIPE, SIG_IGN);
-   }
-   ShutdownSignals(const ShutdownSignals &) = delete;
-   ShutdownSignals &operator=(const ShutdownSignals &) = delete;
-   ~ShutdownSignals() {
-+    for (std::size_t index = 0; index < std::size(kSignals); ++index)
-+      sigaction(kSignals[index], &inherited_[index], nullptr);
-     gShutdownTransport.store(nullptr, std::memory_order_release);
-   }
-+
-+private:
-+  static constexpr int kSignals[] = {SIGTERM, SIGINT, SIGHUP, SIGPIPE};
-+  struct sigaction inherited_[std::size(kSignals)] {};
- };
- 
- // The time the newest restore points of a persistent cache get to reach the
-@@ -345,13 +352,15 @@ int refuseStart(engine::FdTransport &transport, std::string_view executable) {
+@@ -309,13 +309,15 @@ int refuseStart(engine::FdTransport &transport, std::string_view executable) {
  // line is read, so that every start that fails before Ready tells the server
  // why (refuseStart), and a start whose server has gone stops: the input's end
  // before run() requests a shutdown (FdTransport).
@@ -297,7 +346,7 @@ index 27c5deb..3f18426 100644
      reportLegacyWeightCache(caches / "weights");
 -  engine::FdTransport transport(STDIN_FILENO, STDOUT_FILENO);
 +  engine::FdTransport transport(input, output);
-   ShutdownSignals signals(transport);
+   engine::StopSignals signals(transport);
    std::optional<MemoryPressureMonitor> pressureMonitor;
 +#if TARGET_OS_OSX
    IdleSleepAssertion idleSleep;
@@ -305,7 +354,7 @@ index 27c5deb..3f18426 100644
  
    std::unique_ptr<engine::ServingRuntime> runtime;
    try {
-@@ -365,8 +374,10 @@ int serveNative(int argc, char **argv) {
+@@ -329,8 +331,10 @@ int serveNative(int argc, char **argv) {
        engine::RuntimeBootstrapConfig config = bootstrapConfig(arguments);
        config.resources.memoryPressure = [&] { return pressureMonitor->pressure(); };
        config.resources.cancelled = [&] { return transport.shutdownRequested(); };
@@ -316,18 +365,18 @@ index 27c5deb..3f18426 100644
        try {
          runtime = engine::ServingRuntime::start(std::move(config), transport.outputSink(),
                                                  [&transport] { return transport.maxTickMilliseconds(); });
-@@ -502,7 +513,9 @@ int printFamilies(int argc) {
+@@ -488,7 +492,9 @@ int printFamilies(int argc) {
  } // namespace
  } // namespace splash
  
 -int main(int argc, char **argv) {
-+extern "C" void benchmarks_splash_terminate() { splash::requestShutdownFromSignal(SIGTERM); }
++extern "C" void benchmarks_splash_terminate() { splash::engine::requestStop(); }
 +
 +static int splashMain(int argc, char **argv, int input, int output) {
    @autoreleasepool {
      try {
        const std::string_view command = argc > 1 ? argv[1] : "";
-@@ -513,7 +526,7 @@ int main(int argc, char **argv) {
+@@ -501,7 +507,7 @@ int main(int argc, char **argv) {
        if (command == "families")
          return splash::printFamilies(argc);
        if (command == "serve-native")
@@ -336,7 +385,7 @@ index 27c5deb..3f18426 100644
        throw splash::engine::UsageError(command.empty() ? std::string("expected a command")
                                                         : "unknown command " + std::string(command));
      } catch (const std::exception &) {
-@@ -521,3 +534,13 @@ int main(int argc, char **argv) {
+@@ -509,3 +515,13 @@ int main(int argc, char **argv) {
      }
    }
  }
