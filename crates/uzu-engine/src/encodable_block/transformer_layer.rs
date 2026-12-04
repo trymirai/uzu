@@ -483,10 +483,10 @@ impl<B: Backend> TransformerLayer<B> {
         self.prologue.iter().chain(self.epilogue.iter()).any(|op| op.as_ngram_injection().is_some())
     }
 
-    pub fn ngram_injections<'a>(
+    pub fn ngram_injections<'a, 's>(
         &'a self,
-        states: &'a mut StreamOpStates<B>,
-    ) -> impl Iterator<Item = (&'a NGramInjection<B>, &'a mut NGramInjectionState<B>)> {
+        states: &'s mut StreamOpStates<B>,
+    ) -> impl Iterator<Item = (&'a NGramInjection<B>, &'s mut NGramInjectionState<B>)> {
         self.prologue
             .iter()
             .zip(states.prologue.iter_mut())

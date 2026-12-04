@@ -720,31 +720,55 @@ impl<B: Backend> Transformer<B> {
         })
     }
 
+    pub fn start_ngram_read(
+        &self,
+        state: &mut TransformerState<B>,
+        token_ids: &[u32],
+        parents: Option<&[i32]>,
+    ) -> NGramRead<'_> {
+        let mut lookups = Vec::new();
+        for (layer, stream_ops) in self.layers.iter().zip(&mut state.stream_ops) {
+            for (op, op_state) in layer.ngram_injections(stream_ops) {
+                lookups.push((op.ngram_embedding(), op.ngram_ids(op_state, token_ids, parents)));
+            }
+        }
+        NGramRead {
+            lookup: embedding_table_disk::start_lookup(&lookups),
+            token_ids: token_ids.into(),
+        }
+    }
+
+    pub fn finish_ngram_read(
+        &self,
+        state: &mut TransformerState<B>,
+        read: NGramRead<'_>,
+    ) -> std::io::Result<()> {
+        let rows = read.lookup.finish()?;
+        let injections = self
+            .layers
+            .iter()
+            .zip(&mut state.stream_ops)
+            .flat_map(|(layer, stream_ops)| layer.ngram_injections(stream_ops));
+        for ((op, op_state), row) in injections.zip(rows) {
+            op.fill_rows(op_state, &read.token_ids, row);
+        }
+        Ok(())
+    }
+
     pub fn prepare_ngram_rows(
         &self,
         state: &mut TransformerState<B>,
         token_ids: &[u32],
         parents: Option<&[i32]>,
     ) -> std::io::Result<()> {
-        let mut injections = Vec::new();
-        for (layer, stream_ops) in self.layers.iter().zip(&mut state.stream_ops) {
-            injections.extend(layer.ngram_injections(stream_ops));
-        }
-
-        let lookups = injections
-            .iter()
-            .map(|(op, op_state)| (op.ngram_embedding(), op.ngram_ids(op_state, token_ids, parents)))
-            .collect::<Vec<_>>();
-
-        // TODO(perf): currently we have at most one ngam layer per model, but if we had more we should start
-        // working on earlier layers while waiting for the rest of the lookups to resolve.
-        let rows = embedding_table_disk::lookup(&lookups)?;
-
-        for ((op, op_state), row) in injections.into_iter().zip(rows) {
-            op.prepare(op_state, token_ids, row);
-        }
-        Ok(())
+        let read = self.start_ngram_read(state, token_ids, parents);
+        self.finish_ngram_read(state, read)
     }
+}
+
+pub struct NGramRead<'a> {
+    lookup: embedding_table_disk::PendingLookup<'a>,
+    token_ids: Box<[u32]>,
 }
 
 #[cfg(test)]

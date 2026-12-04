@@ -640,16 +640,19 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             trie_cpu = Some(copyout_trie(&*self.model.engine.context, &batch_dim, &token_ids).await?);
         }
 
+        // The rows are read while the remaining layers are encoded, and must be in place before they are submitted.
+        let mut ngram_read = None;
         if self.model.decoder.has_ngram_embeddings() {
             if let Some((nodes, tokens)) = &trie_cpu {
                 // trim padding rows
                 let real = nodes.iter().position(|node| node.trie_start == u32::MAX).unwrap_or(nodes.len());
                 let parents = nodes[..real].iter().map(|node| node.parent).collect::<Box<[_]>>();
-                let _read_span = CpuSpan::start(self.options.timestamps.as_ref(), "read n-gram rows");
-                self.model
-                    .decoder
-                    .prepare_ngram_rows(&mut self.model_state.transformer_state, &tokens[..real], Some(&parents))
-                    .map_err(LanguageModelStreamError::NGramEmbeddingRead)?;
+                let _read_span = CpuSpan::start(self.options.timestamps.as_ref(), "start n-gram read");
+                ngram_read = Some(self.model.decoder.start_ngram_read(
+                    &mut self.model_state.transformer_state,
+                    &tokens[..real],
+                    Some(&parents),
+                ));
             } else {
                 let token = match cpu_token {
                     Some(token) => token,
@@ -665,11 +668,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                             .1
                     },
                 };
-                let _read_span = CpuSpan::start(self.options.timestamps.as_ref(), "read n-gram rows");
-                self.model
-                    .decoder
-                    .prepare_ngram_rows(&mut self.model_state.transformer_state, &[token], None)
-                    .map_err(LanguageModelStreamError::NGramEmbeddingRead)?;
+                let _read_span = CpuSpan::start(self.options.timestamps.as_ref(), "start n-gram read");
+                ngram_read =
+                    Some(self.model.decoder.start_ngram_read(&mut self.model_state.transformer_state, &[token], None));
             }
         }
 
@@ -681,6 +682,14 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             &mut command_buffer,
         )?;
         drop(encode_span);
+
+        if let Some(read) = ngram_read {
+            let _wait_span = CpuSpan::start(self.options.timestamps.as_ref(), "wait for n-gram rows");
+            self.model
+                .decoder
+                .finish_ngram_read(&mut self.model_state.transformer_state, read)
+                .map_err(LanguageModelStreamError::NGramEmbeddingRead)?;
+        }
 
         if self.options.grammar.is_some() {
             pendings.push(command_buffer.end_encoding().submit());
@@ -920,19 +929,22 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         }
         drop(encode_span);
 
-        if model.decoder.has_ngram_embeddings() {
-            let _read_span = CpuSpan::start(options.timestamps.as_ref(), "read n-gram rows");
-            // TODO(perf): the remaining layers could be encoded during the read too, filling the rows
-            // buffer afterwards and signaling an event.
-            model
-                .decoder
-                .prepare_ngram_rows(&mut model_state.transformer_state, &tokens_u32, None)
-                .map_err(LanguageModelStreamError::NGramEmbeddingRead)?;
-        }
+        let ngram_read = model.decoder.has_ngram_embeddings().then(|| {
+            let _read_span = CpuSpan::start(options.timestamps.as_ref(), "start n-gram read");
+            model.decoder.start_ngram_read(&mut model_state.transformer_state, &tokens_u32, None)
+        });
 
         let encode_span = CpuSpan::start(options.timestamps.as_ref(), "encode layers");
         let output = model.decoder.finish(pass, &batch_dim, &mut model_state.transformer_state, command_buffer)?;
         drop(encode_span);
+
+        if let Some(read) = ngram_read {
+            let _wait_span = CpuSpan::start(options.timestamps.as_ref(), "wait for n-gram rows");
+            model
+                .decoder
+                .finish_ngram_read(&mut model_state.transformer_state, read)
+                .map_err(LanguageModelStreamError::NGramEmbeddingRead)?;
+        }
 
         Self::accept_prefill(model, model_state, &batch_dim, &output.hidden_features, prefill_end, command_buffer)?;
         model_state.tokens.extend_from_slice(tokens);
