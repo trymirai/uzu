@@ -10,7 +10,10 @@ use crate::{
         common::{
             Backend, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context, Kernels,
             gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
-            kernel::{ActivationTransform, NormalizationKernel},
+            kernel::{
+                ActivationFormat, ActivationQuantization, ActivationTransform, NormalizationKernel,
+                matmul::Int8CodeLayout,
+            },
         },
         cpu::Cpu,
     },
@@ -55,6 +58,9 @@ fn get_output<
         rht.map_or(HADAMARD_TRANSFORM_BLOCK_SIZE, |(_, hadamard_size)| hadamard_size),
         false,
         scales.is_some(),
+        false,
+        false,
+        0,
     )
     .expect("Failed to create NormalizationKernel");
 
@@ -73,6 +79,9 @@ fn get_output<
         None::<&B::GlobalGpuBuffer>,
         None::<&B::GlobalGpuBuffer>,
         None::<&B::GlobalGpuBuffer>,
+        None::<&mut B::GlobalGpuBuffer>,
+        None::<&mut B::GlobalGpuBuffer>,
+        None::<&mut B::GlobalGpuBuffer>,
         None::<&mut B::GlobalGpuBuffer>,
         hadamard_factors_buffer.as_ref(),
         batch_size,
@@ -306,18 +315,22 @@ fn test_normalization_bf16_bf16_bf16() {
 
 // A pending gated update added into the streams in place, then normalized. With `injection_weights` the update is
 // gated by the previous norm's partial injection dots (`logits`), and the kernel also writes the next partial dots.
+// With `signs`, it also writes the down projection's prepared input, returned beside the ActivationTransform
+// quantization of the same output.
 fn gated_add_outputs<B: Backend>(
     streams: &[bf16],
     update: &[bf16],
     logits: &[f32],
     scales: &[bf16],
     injection_weights: Option<&[bf16]>,
-) -> (Vec<bf16>, Vec<bf16>, Vec<f32>) {
+    signs: Option<&[i32]>,
+) -> (Vec<bf16>, Vec<bf16>, Vec<f32>, Option<[(Vec<i8>, Vec<f32>, Vec<i32>); 2]>) {
     let context = block_on(B::Context::new()).expect("Failed to create Context");
     let stream_count = 4;
     let model_dim = (scales.len() / stream_count) as u32;
     let row_count = (streams.len() as u32) / model_dim;
     let dots = injection_weights.is_some();
+    let prepare = signs.is_some();
     let kernel = <<B as Backend>::Kernels as Kernels>::NormalizationKernel::new(
         &context,
         DataType::BF16,
@@ -332,10 +345,13 @@ fn gated_add_outputs<B: Backend>(
         true,
         dots,
         dots,
-        false,
+        prepare,
         HADAMARD_TRANSFORM_BLOCK_SIZE,
         false,
         true,
+        prepare,
+        false,
+        64,
     )
     .expect("Failed to create NormalizationKernel");
 
@@ -352,6 +368,19 @@ fn gated_add_outputs<B: Backend>(
     let weights_buffer = injection_weights.map(|weights| create_buffer_with_data::<B, bf16>(&context, weights));
     let mut output_buffer = create_buffer::<B, bf16>(&context, streams.len());
     let mut dots_buffer = create_buffer_with_data::<B, f32>(&context, &vec![0.0; logits.len()]);
+    let signs_buffer = signs.map(|signs| create_buffer_with_data::<B, i32>(&context, signs));
+    let int8_buffers = || {
+        (
+            create_buffer::<B, i8>(&context, streams.len()),
+            create_buffer::<B, f32>(&context, streams.len() / 128),
+            create_buffer::<B, i32>(&context, streams.len() / 64),
+        )
+    };
+    let mut prepared = signs.map(|_| int8_buffers());
+    let (codes, prepared_scales, group_sums) = match prepared.as_mut() {
+        Some((codes, scales, sums)) => (Some(codes), Some(scales), Some(sums)),
+        None => (None, None, None),
+    };
 
     let mut command_buffer = context.create_command_buffer(None, None).expect("Failed to create command buffer");
     kernel.encode(
@@ -364,7 +393,10 @@ fn gated_add_outputs<B: Backend>(
         dots.then_some(&logits_buffer),
         weights_buffer.as_ref(),
         dots.then_some(&mut dots_buffer),
-        None::<&B::GlobalGpuBuffer>,
+        codes,
+        prepared_scales,
+        group_sums,
+        signs_buffer.as_ref(),
         row_count,
         model_dim,
         1e-6,
@@ -372,12 +404,39 @@ fn gated_add_outputs<B: Backend>(
         stream_count as u32,
         &mut command_buffer,
     );
+    let reference = signs_buffer.as_ref().map(|signs_buffer| {
+        let int8 = ActivationFormat::Int8(
+            ActivationQuantization::new(128, 64, true, Int8CodeLayout::Sequential).expect("activation quantization"),
+        );
+        let (mut codes, mut scales, mut sums) = int8_buffers();
+        ActivationTransform::<B>::quantize(&context, DataType::BF16, HADAMARD_TRANSFORM_BLOCK_SIZE, int8)
+            .expect("Failed to create ActivationTransform")
+            .encode_quantize(
+                &output_buffer,
+                &mut codes,
+                &mut scales,
+                Some(&mut sums),
+                Some(signs_buffer),
+                row_count / stream_count as u32,
+                model_dim * stream_count as u32,
+                &mut command_buffer,
+            );
+        (codes, scales, sums)
+    });
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).expect("Failed to wait command buffer");
 
+    let read = |(codes, scales, sums): &(B::GlobalGpuBuffer, B::GlobalGpuBuffer, B::GlobalGpuBuffer)| {
+        (
+            buffer_to_vec::<B, i8>(&context, codes),
+            buffer_to_vec::<B, f32>(&context, scales),
+            buffer_to_vec::<B, i32>(&context, sums),
+        )
+    };
     (
         buffer_to_vec::<B, bf16>(&context, &output_buffer),
         buffer_to_vec::<B, bf16>(&context, &streams_buffer),
         buffer_to_vec::<B, f32>(&context, &dots_buffer),
+        prepared.as_ref().zip(reference.as_ref()).map(|(prepared, reference)| [read(prepared), read(reference)]),
     )
 }
 
@@ -397,15 +456,21 @@ fn test_normalization_gated_add_bf16() {
     let injection_weights: Vec<bf16> = (0..stream_count * stream_count * model_dim)
         .map(|i| bf16::from_f32(((i * 7) % 31) as f32 * 0.002 - 0.03))
         .collect();
+    // The down projection's input signs over the 4 * model_dim prepared row.
+    let signs: Vec<i32> = (0..stream_count * model_dim).map(|i| 1 - 2 * ((i * 7) % 5 / 3) as i32).collect();
 
     for (logits, weights) in [(&logits, None), (&partial_dots, Some(&injection_weights[..]))] {
-        let expected = gated_add_outputs::<Cpu>(&streams, &update, logits, &scales, weights);
+        let expected = gated_add_outputs::<Cpu>(&streams, &update, logits, &scales, weights, None);
         for_each_non_cpu_backend!(|B| {
-            let actual = gated_add_outputs::<B>(&streams, &update, logits, &scales, weights);
+            let actual =
+                gated_add_outputs::<B>(&streams, &update, logits, &scales, weights, weights.map(|_| &signs[..]));
             let backend = std::any::type_name::<B>();
             assert_eq_float::<bf16>(&expected.1, &actual.1, 5e-2, &format!("gated add streams vs CPU on {backend}"));
             assert_eq_float::<bf16>(&expected.0, &actual.0, 5e-2, &format!("gated add output vs CPU on {backend}"));
             assert_eq_float::<f32>(&expected.2, &actual.2, 1e-3, &format!("injection dots vs CPU on {backend}"));
+            if let Some([prepared, reference]) = actual.3 {
+                assert_eq!(prepared, reference, "prepared input vs ActivationTransform on {backend}");
+            }
         });
     }
 }

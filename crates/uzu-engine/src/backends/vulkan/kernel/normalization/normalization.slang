@@ -16,6 +16,7 @@ uint injection_dot_simdgroups(uint element_count) {
 [[Kernel]] [[Public]]
 [[Precondition("new", "hadamard_size.is_power_of_two() && hadamard_size <= 128")]]
 [[Precondition("new", "!in_place || InputT == OutputT")]]
+[[Precondition("new", "!prepare_input")]]
 func Normalization<
   InputT: IStorageFloat,
   AffineT: IStorageFloat,
@@ -31,6 +32,9 @@ func Normalization<
   [[Optional("gated_add && gate_from_dots")]] Ptr<float, Access.Read> update_logits,
   [[Optional("injection_dot")]] Ptr<InputT, Access.Read> injection_weights,
   [[Optional("injection_dot")]] Ptr<float, Access.ReadWrite> injection_dots,
+  [[Optional("prepare_input")]] Ptr<int8_t, Access.ReadWrite> prepared_codes,
+  [[Optional("prepare_input")]] Ptr<float, Access.ReadWrite> prepared_scales,
+  [[Optional("prepare_input && sum_group_size != 0")]] Ptr<int, Access.ReadWrite> prepared_group_sums,
   [[Optional("use_hadamard")]] Ptr<int, Access.Read> hadamard_factors,
   uint batch_size,
   uint element_count,
@@ -51,6 +55,9 @@ func Normalization<
   [[Specialize]] uint hadamard_size,
   [[Specialize]] bool has_biases,
   [[Specialize]] bool has_scales,
+  [[Specialize]] bool prepare_input,
+  [[Specialize]] bool grouped_by_weight_nibble,
+  [[Specialize]] uint sum_group_size,
 ) {
   static_assert(NORMALIZATION_THREADS == 1024, "Threads(1024)");
   let row = batch_idx * element_count;

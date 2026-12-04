@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include "../common/activation_quantization.h"
 #include "../common/defines.h"
 #include "../common/dsl.h"
 #include "../common/thread_context.h"
@@ -34,6 +35,9 @@ PUBLIC KERNEL(Normalization)(
     const device float* update_logits OPTIONAL(gated_add && gate_from_dots),
     const device InputT* injection_weights OPTIONAL(injection_dot),
     device float* injection_dots OPTIONAL(injection_dot),
+    device int8_t* prepared_codes OPTIONAL(prepare_input),
+    device float* prepared_scales OPTIONAL(prepare_input),
+    device int32_t* prepared_group_sums OPTIONAL(prepare_input && sum_group_size != 0),
     const device int32_t* hadamard_factors OPTIONAL(use_hadamard),
     constant uint& batch_size,
     constant uint& element_count,
@@ -52,6 +56,12 @@ PUBLIC KERNEL(Normalization)(
     const uint hadamard_size SPECIALIZE,
     const bool has_biases SPECIALIZE,
     const bool has_scales SPECIALIZE,
+    // Also quantizes the rounded output into the next linear's int8 input (group sums unless `sum_group_size` is 0),
+    // rotated with `hadamard_factors` (requires `use_hadamard`; `output` then stays unrotated), one row of
+    // `mixture_size * element_count` per mixture.
+    const bool prepare_input SPECIALIZE,
+    const bool grouped_by_weight_nibble SPECIALIZE,
+    const uint sum_group_size SPECIALIZE,
     threadgroup AccumT shared_sum[METAL_SIMD_SIZE],
     const ThreadContext thread_context,
     const uint batch_idx GROUPS(batch_size),
@@ -156,7 +166,7 @@ PUBLIC KERNEL(Normalization)(
           normalized = full_layer ? normalized * scale
                                   : static_cast<AccumT>(static_cast<OutputT>(normalized) * static_cast<OutputT>(scale));
         }
-        if (!use_hadamard) {
+        if (!use_hadamard || prepare_input) {
           normalized = static_cast<AccumT>(static_cast<OutputT>(normalized));
         }
         if (has_biases) {
@@ -165,11 +175,11 @@ PUBLIC KERNEL(Normalization)(
         values[k] = normalized;
         outs[k] = static_cast<OutputT>(normalized);
       }
-      if (use_hadamard) {
+      if (use_hadamard && !prepare_input) {
         values *= float4(load_vec4(hadamard_factors + first));
       }
     }
-    if (use_hadamard) {
+    if (use_hadamard && !prepare_input) {
       outs = vec<OutputT, VALUES_PER_THREAD>(
           hadamard::simdgroup_transform_vector(thread_context.simd_lane_id, values, hadamard_size)
       );
@@ -183,6 +193,30 @@ PUBLIC KERNEL(Normalization)(
               dot(float4(outs), float4(load_vec4(weights + output_index * mixture_size * element_count)));
         }
       }
+    }
+    // A simdgroup covers 128 prepared columns that are all in bounds or all out.
+    if (prepare_input && in_bounds) {
+      const uint prepared_column = affine_offset + first;
+      const float4 prepared_values = hadamard::simdgroup_transform_vector(
+          thread_context.simd_lane_id,
+          float4(outs) * float4(load_vec4(hadamard_factors + prepared_column)),
+          hadamard_size
+      );
+      store_quantized_activation_vector(
+          prepared_values,
+          thread_context.simd_lane_id,
+          true,
+          prepared_column,
+          mixture_size * element_count,
+          batch_idx / mixture_size,
+          METAL_SIMD_SIZE * VALUES_PER_THREAD,
+          grouped_by_weight_nibble,
+          sum_group_size != 0,
+          sum_group_size,
+          prepared_codes,
+          prepared_scales,
+          prepared_group_sums
+      );
     }
   }
   // One float4 of partial dots per simdgroup that has columns: [batch, simdgroup, output]

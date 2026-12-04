@@ -32,6 +32,9 @@ pub fn normalization<
     #[optional(gated_add && gate_from_dots)] update_logits: Option<*const f32>,
     #[optional(injection_dot)] injection_weights: Option<*const InputT>,
     #[optional(injection_dot)] injection_dots: Option<*mut f32>,
+    #[optional(prepare_input)] prepared_codes: Option<*mut i8>,
+    #[optional(prepare_input)] prepared_scales: Option<*mut f32>,
+    #[optional(prepare_input && sum_group_size != 0)] prepared_group_sums: Option<*mut i32>,
     #[optional(use_hadamard)] hadamard_factors: Option<*const i32>,
     batch_size: u32,
     element_count: u32,
@@ -50,6 +53,9 @@ pub fn normalization<
     #[specialize] hadamard_size: u32,
     #[specialize] has_biases: bool,
     #[specialize] has_scales: bool,
+    #[specialize] prepare_input: bool,
+    #[specialize] grouped_by_weight_nibble: bool,
+    #[specialize] sum_group_size: u32,
 ) {
     assert_eq!(shortcut.is_some(), copy_to_shortcut);
     assert_eq!(hadamard_factors.is_some(), use_hadamard);
@@ -62,6 +68,9 @@ pub fn normalization<
     assert!(!injection_dot || mixture_size == 4);
     assert!(residual_add || !gated_add);
     assert!(!use_hadamard || element_count.is_multiple_of(hadamard_size));
+    // The prepared input is a Metal (MXU) fusion only.
+    let _ = (prepared_codes, prepared_scales, prepared_group_sums, grouped_by_weight_nibble, sum_group_size);
+    assert!(!prepare_input, "the CPU normalization does not prepare a linear's input");
 
     let input = match in_place {
         true => output as *const InputT,

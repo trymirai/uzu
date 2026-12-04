@@ -17,7 +17,7 @@ use crate::{
     encodable_block::{
         linear::{
             InputAccess, InputPreparationMode, InputRhtParameters, Linear, LinearBlockError, LinearInputPreparation,
-            OutputBasis, OutputRows, OutputStack,
+            OutputBasis, OutputRows, OutputStack, ScalarPreparation,
         },
         normalization::{Normalization, ShortcutMode},
     },
@@ -31,6 +31,8 @@ struct GatedStreamReader<B: Backend> {
     low_rank_dim: u32,
     norm: Normalization<B>,
     down_projection: OutputStack<B>,
+    /// Prepares the down projection's input when the norm did not (`None`: the projection prepares it itself).
+    down_input: Option<ScalarPreparation<B>>,
     up_projection: Box<dyn Linear<B>>,
     low_rank_activation: <B::Kernels as Kernels>::GatedResidualLowRankActivationKernel,
     fused_activation: Option<FusedActivation<B>>,
@@ -63,9 +65,49 @@ impl<B: Backend> GatedStreamReader<B> {
             });
         }
         let stream_dim = config.stream_count * model_dim;
+        let down_tree = parameter_tree.subtree("down_projection").subtree("weights");
+        let fused_input = <B::Kernels as Kernels>::MatmulKernel::prefers_fused_input_preparation(context);
+        let (down_projection, down_preparation) = OutputStack::load(
+            stream_dim,
+            config.low_rank_dim,
+            data_type,
+            data_type,
+            data_type,
+            down_tree.metadata("spec").map_err(LinearBlockError::from)?,
+            &down_tree,
+            None,
+            if fused_input {
+                InputPreparationMode::AllowExternal {
+                    allow_quantized_activations: true,
+                }
+            } else {
+                InputPreparationMode::InLinear
+            },
+            InputAccess::Preserve,
+            OutputBasis::Original,
+            context,
+        )
+        .await?;
+        let (down_input, prepared_input) = match down_preparation {
+            Some(LinearInputPreparation {
+                rht,
+                activation_format,
+            }) => (
+                Some(
+                    ScalarPreparation::new(stream_dim, data_type, Some(&rht), activation_format, false, context)
+                        .map_err(ResidualNewError::Backend)?,
+                ),
+                match activation_format {
+                    ActivationFormat::Int8(quantization) => Some((rht, quantization)),
+                    _ => None,
+                },
+            ),
+            None => (None, None),
+        };
         let norm = Normalization::new_mixture(
             Some(config.stream_count),
             injection_weights,
+            prepared_input,
             model_dim,
             data_type,
             data_type,
@@ -76,40 +118,13 @@ impl<B: Backend> GatedStreamReader<B> {
             context,
         )
         .await?;
-        let down_tree = parameter_tree.subtree("down_projection").subtree("weights");
-        let (down_projection, _) = OutputStack::load(
-            stream_dim,
-            config.low_rank_dim,
-            data_type,
-            data_type,
-            data_type,
-            down_tree.metadata("spec").map_err(LinearBlockError::from)?,
-            &down_tree,
-            None,
-            InputPreparationMode::InLinear,
-            InputAccess::Preserve,
-            OutputBasis::Original,
-            context,
-        )
-        .await?;
         let up_tree = parameter_tree.subtree("up_projection");
-        let (up_projection, up_preparation) =
-            if <B::Kernels as Kernels>::MatmulKernel::prefers_fused_input_preparation(context) {
-                <dyn Linear<B>>::new_for_fused_input(
-                    config.low_rank_dim,
-                    stream_dim,
-                    data_type,
-                    false,
-                    &up_tree,
-                    context,
-                )
+        let (up_projection, up_preparation) = if fused_input {
+            <dyn Linear<B>>::new_for_fused_input(config.low_rank_dim, stream_dim, data_type, false, &up_tree, context)
                 .await?
-            } else {
-                (
-                    <dyn Linear<B>>::new(config.low_rank_dim, stream_dim, data_type, false, &up_tree, context).await?,
-                    None,
-                )
-            };
+        } else {
+            (<dyn Linear<B>>::new(config.low_rank_dim, stream_dim, data_type, false, &up_tree, context).await?, None)
+        };
         let low_rank_activation = |ops, hadamard_size, grouped_by_weight_nibble, sum_group_size, sums_partials| {
             <B::Kernels as Kernels>::GatedResidualLowRankActivationKernel::new(
                 context,
@@ -175,6 +190,7 @@ impl<B: Backend> GatedStreamReader<B> {
             low_rank_dim: config.low_rank_dim,
             norm,
             down_projection,
+            down_input,
             up_projection,
             low_rank_activation: low_rank_activation(ActivationTransformOp::InputRht, 0, false, 0, false)?,
             fused_activation,
@@ -197,10 +213,10 @@ impl<B: Backend> GatedStreamReader<B> {
     ) -> Result<(B::ScratchBuffer, B::ScratchBuffer, Option<B::ScratchBuffer>), ResidualEncodeError<B>> {
         let injection_dots = self.norm.has_injection_dots()
             && pending.as_ref().map_or(row_count <= INJECTION_DOT_MAX_ROWS, |pending| pending.from_dots);
-        let (normalized, dots) = match pending {
+        let (normalized, dots, prepared) = match pending {
             _ if injection_dots => {
                 debug_assert_eq!(row_offset, 0);
-                let (normalized, dots) = self
+                let (normalized, dots, prepared) = self
                     .norm
                     .encode_injection_dots(
                         stream,
@@ -209,7 +225,7 @@ impl<B: Backend> GatedStreamReader<B> {
                         command_buffer,
                     )
                     .map_err(ResidualEncodeError::Backend)?;
-                (normalized, Some(dots))
+                (normalized, Some(dots), prepared)
             },
             Some(pending) => (
                 self.norm
@@ -224,6 +240,7 @@ impl<B: Backend> GatedStreamReader<B> {
                     )
                     .map_err(ResidualEncodeError::Backend)?,
                 None,
+                None,
             ),
             None => (
                 self.norm
@@ -236,13 +253,29 @@ impl<B: Backend> GatedStreamReader<B> {
                     )
                     .map_err(ResidualEncodeError::Backend)?,
                 None,
+                None,
             ),
         };
 
+        // The norm's int8 output when it matches this batch's format, else prepared here or by the projection.
+        let down_format = self.down_projection.select_activation_format(row_count, None, command_buffer.context());
+        let prepared = match (prepared, &self.down_input) {
+            (Some(prepared), _)
+                if matches!(&prepared, MatmulA::Int8Symmetric { quantization, .. }
+                    if down_format == ActivationFormat::Int8(*quantization)) =>
+            {
+                Some(prepared)
+            },
+            (_, Some(preparation)) => preparation
+                .prepare(&normalized, row_count, down_format, command_buffer)
+                .map_err(ResidualEncodeError::Backend)?,
+            (_, None) => None,
+        };
+        let down_input = prepared.as_ref().map_or(MatmulA::full_precision(&normalized), MatmulA::as_ref);
         let up_input = match &self.fused_activation {
             None => {
                 let mut low_rank = self.down_projection.encode_input(
-                    MatmulA::full_precision(&normalized),
+                    down_input,
                     row_count,
                     OutputRows::<&B::ScratchBuffer>::Prefix(self.low_rank_dim),
                     command_buffer,
@@ -264,7 +297,7 @@ impl<B: Backend> GatedStreamReader<B> {
             },
             Some(fused) => {
                 let (mut low_rank, partials) =
-                    self.down_projection.encode_unreduced(&normalized, row_count, command_buffer)?;
+                    self.down_projection.encode_unreduced(down_input, row_count, command_buffer)?;
                 let (partial_sums, partition_count) = partials.unzip();
                 let format = self.up_projection.select_activation_format(row_count, None, command_buffer.context());
                 let quantized = fused

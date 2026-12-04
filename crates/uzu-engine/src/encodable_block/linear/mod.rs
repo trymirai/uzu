@@ -5,7 +5,7 @@ mod input_preparation;
 mod matmul;
 mod output_stack;
 
-pub use input_preparation::InputRhtParameters;
+pub use input_preparation::{InputRhtParameters, ScalarPreparation};
 pub use matmul::{LinearMatmul, LinearMatmulError};
 pub use output_stack::{OutputRows, OutputStack};
 

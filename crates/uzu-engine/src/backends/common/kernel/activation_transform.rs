@@ -205,31 +205,27 @@ impl<B: Backend> ActivationTransform<B> {
         let ActivationFormat::Int8(quantization) = self.format else {
             panic!("quantized activation transform required")
         };
-        let groups_per_row = input_dim.div_ceil(quantization.scale_group_size());
-        let mut values = command_buffer.allocate_scratch_for_shape(&[batch_dim, input_dim], DataType::I8)?;
-        let mut scales = command_buffer.allocate_scratch_for_shape(&[batch_dim, groups_per_row], DataType::F32)?;
-        let mut group_sums = quantization
-            .sum_group_size()
-            .map(|group_size| {
-                command_buffer.allocate_scratch_for_shape(&[batch_dim, input_dim.div_ceil(group_size)], DataType::I32)
-            })
-            .transpose()?;
+        let mut prepared = quantization.allocate::<B>(batch_dim, input_dim, command_buffer)?;
+        let MatmulA::Int8Symmetric {
+            values,
+            scales,
+            group_sums,
+            ..
+        } = &mut prepared
+        else {
+            unreachable!()
+        };
         self.encode_quantize(
             input,
-            &mut values,
-            &mut scales,
+            values,
+            scales,
             group_sums.as_mut(),
             rht_factors,
             batch_dim,
             input_dim,
             command_buffer,
         );
-        Ok(MatmulA::Int8Symmetric {
-            values,
-            scales,
-            group_sums,
-            quantization,
-        })
+        Ok(prepared)
     }
 
     pub fn is_in_place(&self) -> bool {

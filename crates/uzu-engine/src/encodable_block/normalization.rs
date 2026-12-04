@@ -7,11 +7,14 @@ use crate::{
     backends::common::{
         Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding,
         gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
-        kernel::{Kernels, NormalizationKernel},
+        kernel::{
+            ActivationQuantization, Kernels, NormalizationKernel, activation_transform::ACTIVATION_SCALE_GROUP_SIZE,
+            matmul::MatmulA,
+        },
     },
     config::normalization::{NormalizationConfig, UpcastMode},
     data_type::DataType,
-    encodable_block::linear::InputRhtParameters,
+    encodable_block::linear::{InputRhtParameters, LinearInput},
     safetensors::{ParameterLoaderError, ParameterTree},
     utils::size_for_shape::size_for_shape,
 };
@@ -48,6 +51,8 @@ pub struct Normalization<B: Backend> {
     /// The injection weights (`[4, 4 * element_count]`) and the kernels that also write each row's partial injection
     /// dots, indexed by whether a pending update gated by such dots is added first.
     injection_dot_kernels: Option<(B::GlobalGpuBuffer, [<B::Kernels as Kernels>::NormalizationKernel; 2])>,
+    /// With injection dots, those kernels also write the next linear's int8 input, rotated by these signs.
+    prepared_input: Option<(InputRhtParameters<B>, ActivationQuantization)>,
 }
 
 impl<B: Backend> Normalization<B> {
@@ -62,6 +67,7 @@ impl<B: Backend> Normalization<B> {
         context: &B::Context,
     ) -> Result<Self, NormalizationNewError<B>> {
         Self::new_mixture(
+            None,
             None,
             None,
             element_count,
@@ -81,6 +87,7 @@ impl<B: Backend> Normalization<B> {
     pub async fn new_mixture(
         mixture_size: Option<u32>,
         injection_weights: Option<B::GlobalGpuBuffer>,
+        prepared_input: Option<(InputRhtParameters<B>, ActivationQuantization)>,
         element_count: u32,
         input_data_type: DataType,
         output_data_type: DataType,
@@ -92,6 +99,10 @@ impl<B: Backend> Normalization<B> {
     ) -> Result<Self, NormalizationNewError<B>> {
         let (hadamard_size, hadamard_factors) = hadamard_factors.map(|rht| (rht.hadamard_size, rht.signs)).unzip();
         assert!(element_count.is_multiple_of(4), "normalization width ({element_count}) must be a multiple of 4");
+        assert!(
+            prepared_input.is_none() || element_count.is_multiple_of(ACTIVATION_SCALE_GROUP_SIZE),
+            "a prepared input rotates and quantizes whole simdgroups"
+        );
         let affine_shape: &[u32] = if let Some(mixture_size) = mixture_size {
             &[mixture_size, element_count]
         } else {
@@ -114,7 +125,9 @@ impl<B: Backend> Normalization<B> {
             None
         };
 
-        let new_kernel = |copy_to_shortcut, residual_add, gated_add, injection_dot, gate_from_dots| {
+        let new_kernel = |copy_to_shortcut, residual_add, gated_add, injection_dot: bool, gate_from_dots| {
+            let prepared = prepared_input.as_ref().filter(|_| injection_dot);
+            let quantization = prepared.map(|(_, quantization)| *quantization);
             <B::Kernels as Kernels>::NormalizationKernel::new(
                 context,
                 input_data_type,
@@ -129,10 +142,13 @@ impl<B: Backend> Normalization<B> {
                 gated_add,
                 injection_dot,
                 gate_from_dots,
-                hadamard_factors.is_some(),
-                hadamard_size.unwrap_or(HADAMARD_TRANSFORM_BLOCK_SIZE),
+                hadamard_factors.is_some() || prepared.is_some(),
+                prepared.map(|(rht, _)| rht.hadamard_size).or(hadamard_size).unwrap_or(HADAMARD_TRANSFORM_BLOCK_SIZE),
                 biases.is_some(),
                 scales.is_some(),
+                prepared.is_some(),
+                quantization.is_some_and(|quantization| quantization.code_layout().is_grouped_by_nibble()),
+                quantization.and_then(|quantization| quantization.sum_group_size()).unwrap_or(0),
             )
             .map_err(NormalizationNewError::Backend)
         };
@@ -163,6 +179,7 @@ impl<B: Backend> Normalization<B> {
             kernel,
             gated_add_kernel,
             dots_gated_add_kernel,
+            prepared_input,
             injection_dot_kernels,
         })
     }
@@ -181,6 +198,7 @@ impl<B: Backend> Normalization<B> {
             input.subrange(row_offset_bytes..),
             None::<(&B::ScratchBuffer, bool)>,
             shortcut.map(|shortcut| shortcut.subrange_mut(row_offset_bytes..)),
+            None,
             None,
             row_count,
             command_buffer,
@@ -212,6 +230,7 @@ impl<B: Backend> Normalization<B> {
             Some((injection_logits.subrange(row_offset as usize * logit_bytes..), from_dots)),
             Some(streams.subrange_mut(row_offset_bytes..)),
             None,
+            None,
             row_count,
             command_buffer,
         )
@@ -220,16 +239,28 @@ impl<B: Backend> Normalization<B> {
     /// Normalizes all rows of `streams` and returns each row's partial injection dots (`[row_count, simdgroups, 4]` f32,
     /// summed by the next gated add). With `pending` (`update`, its partial dots) it first adds that gated update into
     /// `streams` in place, as [`Self::encode_gated_add`] does.
+    /// With a prepared input it also returns the next linear's int8 input (one row per mixture).
     pub fn encode_injection_dots(
         &self,
         streams: &mut B::ScratchBuffer,
         pending: Option<(&B::ScratchBuffer, &B::ScratchBuffer)>,
         row_count: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<(B::ScratchBuffer, B::ScratchBuffer), B::Error> {
+    ) -> Result<(B::ScratchBuffer, B::ScratchBuffer, Option<LinearInput<B>>), B::Error> {
         let (weights, kernels) = self.injection_dot_kernels.as_ref().expect("injection dots need injection weights");
         let mut dots = command_buffer
             .allocate_scratch_for_shape(&[row_count, self.injection_dot_simdgroups(), 4], DataType::F32)?;
+        let mut prepared = self
+            .prepared_input
+            .as_ref()
+            .map(|(_, quantization)| {
+                quantization.allocate::<B>(
+                    row_count / self.mixture_size,
+                    self.mixture_size * self.element_count,
+                    command_buffer,
+                )
+            })
+            .transpose()?;
         let output = match pending {
             Some((update, update_dots)) => self.encode_rows(
                 &kernels[1],
@@ -237,6 +268,7 @@ impl<B: Backend> Normalization<B> {
                 Some((update_dots, true)),
                 Some(streams),
                 Some((weights, &mut dots)),
+                prepared.as_mut(),
                 row_count,
                 command_buffer,
             ),
@@ -246,11 +278,12 @@ impl<B: Backend> Normalization<B> {
                 None::<(&B::ScratchBuffer, bool)>,
                 None::<&mut B::ScratchBuffer>,
                 Some((weights, &mut dots)),
+                prepared.as_mut(),
                 row_count,
                 command_buffer,
             ),
         }?;
-        Ok((output, dots))
+        Ok((output, dots, prepared))
     }
 
     pub fn has_injection_dots(&self) -> bool {
@@ -277,9 +310,24 @@ impl<B: Backend> Normalization<B> {
         logits: Option<(impl BufferRef<Backend = B>, bool)>,
         shortcut: Option<impl BufferMut<Backend = B>>,
         injection_dots: Option<(&B::GlobalGpuBuffer, &mut B::ScratchBuffer)>,
+        prepared: Option<&mut LinearInput<B>>,
         row_count: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, B::Error> {
+        let (codes, scales, group_sums) = match prepared {
+            Some(MatmulA::Int8Symmetric {
+                values,
+                scales,
+                group_sums,
+                ..
+            }) => (Some(values), Some(scales), group_sums.as_mut()),
+            _ => (None, None, None),
+        };
+        // A prepared input is rotated by its linear's signs; the output then stays unrotated.
+        let factors = match &self.prepared_input {
+            Some((rht, _)) if codes.is_some() => Some(&*rht.signs),
+            _ => self.hadamard_factors.as_deref(),
+        };
         let mut output =
             command_buffer.allocate_scratch_for_shape(&[row_count, self.element_count], self.output_data_type)?;
         let (weights, dots) = injection_dots.unzip();
@@ -297,7 +345,10 @@ impl<B: Backend> Normalization<B> {
             update_dots,
             weights,
             dots,
-            self.hadamard_factors.as_deref(),
+            codes,
+            scales,
+            group_sums,
+            factors,
             row_count,
             self.element_count,
             self.epsilon,
