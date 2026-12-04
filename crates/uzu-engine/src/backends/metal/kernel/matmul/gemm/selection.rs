@@ -289,14 +289,16 @@ fn select_tiling(
     match engine {
         GemmEngine::Simdgroup if shape.is_quant() => policy::simdgroup_quant_tile(shape.m),
         GemmEngine::Simdgroup => GemmTiling::Tile64x32x32_Simdgroups2x2,
-        GemmEngine::Mxu if shape.a_is_quantized() => match policy::mxu_int8_gemm_tile(shape.m, shape.n, shape.b_bits) {
-            tiling
-                if tiling.simdgroups_k() > 1
-                    && !shape.k.is_multiple_of(tiling.simdgroups_k() * ACTIVATION_SCALE_GROUP_SIZE) =>
-            {
+        GemmEngine::Mxu if shape.a_is_quantized() => {
+            let tiling = policy::mxu_int8_gemm_tile(shape.m, shape.n, shape.b_bits);
+            let weight_group_k =
+                weight_block_k(shape.b_bits, shape.b_group_size).unwrap_or(ACTIVATION_SCALE_GROUP_SIZE);
+            let simdgroup_k_alignment = tiling.simdgroups_k() * weight_group_k;
+            if tiling.simdgroups_k() > 1 && !shape.k.is_multiple_of(simdgroup_k_alignment) {
                 GemmTiling::Tile16x32x256_Simdgroups1x1
-            },
-            tiling => tiling,
+            } else {
+                tiling
+            }
         },
         GemmEngine::Mxu if shape.is_quant() => policy::mxu_mn_tile(false, shape.m, shape.n),
         GemmEngine::Mxu if shape.b_transpose => policy::mxu_fp_tile(shape.m, shape.n, shape.k),
