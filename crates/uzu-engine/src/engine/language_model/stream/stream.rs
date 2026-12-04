@@ -614,7 +614,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             &mut command_buffer,
         )?;
 
-        // Encode layers up to the ngram to overlap disk fetch.
+        // The layers before the n-gram get their own command buffer, so they run during
+        // the read, but we can still *encode* the rest while we're fetching rows.
         if self.model.decoder.has_pre_ngram_steps() {
             pass = self.model.decoder.encode_pre_ngram(
                 pass,
@@ -625,6 +626,12 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             pendings.push(command_buffer.end_encoding().submit());
             command_buffer = self.start_recording(&format!("decode {round} (n-gram layers)"))?;
         }
+        let decoder_output = self.model.decoder.finish(
+            pass,
+            &batch_dim,
+            &mut self.model_state.transformer_state,
+            &mut command_buffer,
+        )?;
         drop(encode_span);
 
         if self.model.decoder.has_ngram_embeddings()
@@ -640,7 +647,6 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             trie_cpu = Some(copyout_trie(&*self.model.engine.context, &batch_dim, &token_ids).await?);
         }
 
-        // The rows are read while the remaining layers are encoded, and must be in place before they are submitted.
         let mut ngram_read = None;
         if self.model.decoder.has_ngram_embeddings() {
             if let Some((nodes, tokens)) = &trie_cpu {
@@ -673,15 +679,6 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                     Some(self.model.decoder.start_ngram_read(&mut self.model_state.transformer_state, &[token], None));
             }
         }
-
-        let encode_span = CpuSpan::start(self.options.timestamps.as_ref(), "encode layers");
-        let decoder_output = self.model.decoder.finish(
-            pass,
-            &batch_dim,
-            &mut self.model_state.transformer_state,
-            &mut command_buffer,
-        )?;
-        drop(encode_span);
 
         if let Some(read) = ngram_read {
             let _wait_span = CpuSpan::start(self.options.timestamps.as_ref(), "wait for n-gram rows");
