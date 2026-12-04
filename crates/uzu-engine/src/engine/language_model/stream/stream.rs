@@ -318,8 +318,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         // Only the last nonempty text chunk supplies logits for sampling.
         let final_start = (last_tokens.len() - 1) / batch_size * batch_size;
         let (prefix_tokens, mut final_chunk) = last_tokens.split_at(final_start);
-        let new_context_length =
-            self.model_state.transformer_state.context_length() + (total_input_length - final_chunk.len()) as u32;
+        let prefill_end = self.model_state.transformer_state.context_length() + total_input_length as u32;
+        let new_context_length = prefill_end - final_chunk.len() as u32;
         self.model_state
             .transformer_state
             .prepare(new_context_length, max_batch_length as u32)
@@ -346,6 +346,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                             self.context_ring.as_mut(),
                             chunk,
                             false,
+                            prefill_end,
                             &mut command_buffer,
                         )?;
                         pendings.push(command_buffer.end_encoding().submit());
@@ -361,6 +362,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                     &self.options,
                     image,
                     pad_token_id,
+                    prefill_end,
                     &mut command_buffer,
                 )?,
             }
@@ -375,6 +377,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 self.context_ring.as_mut(),
                 prefix,
                 false,
+                prefill_end,
                 &mut command_buffer,
             )?;
             pendings.push(command_buffer.end_encoding().submit());
@@ -389,6 +392,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             self.context_ring.as_mut(),
             final_chunk,
             true,
+            prefill_end,
             &mut command_buffer,
         )?;
         let batch_dim = BatchTopology::flat(final_chunk.len() as u32);
@@ -765,8 +769,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 let speculator_state = self.model_state.speculator_state.as_mut().unwrap();
                 speculator.encode_accept(
                     speculator_state,
-                    decoder_output.hidden_features.as_ref().iter(),
+                    &decoder_output.hidden_features,
                     &(0..batch_dim.size()).collect::<Box<[u32]>>(),
+                    None,
                     &mut command_buffer,
                 )?;
             }
@@ -835,8 +840,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         if let Some(speculator) = self.model.speculator.as_ref() {
             speculator.encode_accept(
                 self.model_state.speculator_state.as_mut().unwrap(),
-                resolved.hidden_features.as_ref().iter(),
+                &resolved.hidden_features,
                 accepted_token_indices,
+                None,
                 &mut command_buffer,
             )?;
         }
@@ -872,6 +878,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         context_ring: Option<&mut B::GlobalGpuBuffer>,
         tokens: &[u64],
         sample: bool,
+        prefill_end: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(DecoderEncodeOutput<B>, B::ConstantBuffer), LanguageModelStreamError<B>> {
         let row_count = tokens.len() as u32;
@@ -900,7 +907,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         )?;
         drop(encode_span);
 
-        Self::accept_prefill(model, model_state, &batch_dim, &output.hidden_features, command_buffer)?;
+        Self::accept_prefill(model, model_state, &batch_dim, &output.hidden_features, prefill_end, command_buffer)?;
         model_state.tokens.extend_from_slice(tokens);
 
         if !sample && let Some(length) = options.sampling_method.suffix_repetition_length() {
@@ -916,6 +923,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         options: &LanguageModelStreamOptions,
         image: &VisionImage,
         pad_token_id: u64,
+        prefill_end: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), LanguageModelStreamError<B>> {
         let vision_model = model.vision_model.as_ref().ok_or(VisionEncodeError::<B>::NoVisionEncoder)?;
@@ -960,7 +968,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 .map_err(DecoderError::from)?;
             drop(encode_span);
 
-            Self::accept_prefill(model, model_state, &batch_dim, &output.hidden_features, command_buffer)?;
+            Self::accept_prefill(model, model_state, &batch_dim, &output.hidden_features, prefill_end, command_buffer)?;
         }
         Ok(())
     }
@@ -970,6 +978,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         model_state: &mut LanguageModelState<B>,
         batch_dim: &BatchTopology<B>,
         hidden_features: &[B::ScratchBuffer],
+        prefill_end: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), LanguageModelStreamError<B>> {
         let rows = (0..batch_dim.size()).collect::<Box<[_]>>();
@@ -980,8 +989,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         if let Some(speculator) = model.speculator.as_ref() {
             speculator.encode_accept(
                 model_state.speculator_state.as_mut().unwrap(),
-                hidden_features.iter(),
+                hidden_features,
                 &rows,
+                Some(prefill_end),
                 command_buffer,
             )?;
         }

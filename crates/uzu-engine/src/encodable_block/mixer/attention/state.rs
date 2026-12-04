@@ -131,6 +131,15 @@ impl<B: Backend> AttentionState<B> {
         self.cache
     }
 
+    /// Advances past `length` positions that are never read, leaving their keys and values unwritten.
+    pub fn skip(
+        &mut self,
+        length: u32,
+    ) {
+        self.cache.context_length += length;
+        self.cache.rope_position += length;
+    }
+
     pub fn create_empty(
         attention: &Attention<B>,
         max_context_length: Option<u32>,
