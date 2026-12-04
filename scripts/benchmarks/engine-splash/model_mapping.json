@@ -1,4 +1,5 @@
 {
   "trymirai/Qwen3.8-27B-L": "mlx-community/Qwen3.8-27B-4bit",
-  "trymirai/Qwen3.8-27B-M": "mlx-community/Qwen3.8-27B-4bit"
+  "trymirai/Qwen3.8-27B-M": "mlx-community/Qwen3.8-27B-4bit",
+  "trymirai/Qwen4-35B-A3B-M": "mlx-community/Qwen4-35B-A3B-4bit"
 }

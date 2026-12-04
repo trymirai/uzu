@@ -13,8 +13,13 @@ source "$PROJECT_DIR/../sources.sh"
 benchmark_source mlxserve "$SOURCE_DIR" "$PROJECT_DIR"/patches/*.patch
 
 # Only source dependencies of the MLX backend. No released inference binaries.
-git -C "$SOURCE_DIR" submodule update --init --depth 1 \
-    lib/mlx-src lib/mlxc-src >&2
+# build-mlx.sh patches these checkouts. Replace its patches when the pin moves,
+# and keep them in place when reusing the staged build at the same revision.
+for module in lib/mlx-src lib/mlxc-src; do
+    if [[ "$(git -C "$SOURCE_DIR" submodule status -- "$module")" != " "* ]]; then
+        git -C "$SOURCE_DIR" submodule update --init --depth 1 --force -- "$module" >&2
+    fi
+done
 "$SOURCE_DIR/scripts/build-mlx.sh" >&2
 
 cp "$PROJECT_DIR"/src/* "$SOURCE_DIR/src/"

@@ -145,9 +145,14 @@
           install -Dm644 ${./scripts/benchmarks/benchman/src/completion.fish} $out/share/fish/vendor_completions.d/benchman.fish
         '';
 
+        # TensorFold checks its exact .zig-version when building the native engine.
+        benchmarkZig = pkgs.zig_0_17.override {
+          version = "0.17.0";
+          hash = "sha256-dXy3DrGQHDpXCnr+Wi/1tPEktPm9bBDJQiQ/0VyiMaM=";
+        };
         benchmarkDevshellPackages = with pkgs;
           [bash git curl gnumake ninja huggingface-cli prefect benchman benchmanCompletions]
-          ++ lib.optionals stdenv.hostPlatform.isDarwin [zig_0_17 pkg-config libwebp];
+          ++ lib.optionals stdenv.hostPlatform.isDarwin [benchmarkZig pkg-config libwebp];
         benchmarkDevshellEnvironment = {
           dontAddPythonPath = true;
         };
@@ -209,7 +214,7 @@
           doCheck = false;
         };
         benchmarks = import ./scripts/benchmarks {
-          inherit pkgs metal-toolchain macosMinVersionHook pyproject-nix uv2nix pyproject-build-systems;
+          inherit pkgs benchmarkZig metal-toolchain macosMinVersionHook pyproject-nix uv2nix pyproject-build-systems;
           craneLib = craneLibNixCC;
         };
       in {
