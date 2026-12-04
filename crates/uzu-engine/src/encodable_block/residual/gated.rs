@@ -4,7 +4,7 @@ use crate::{
         Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
         kernel::{
             GatedResidualExpandKernel, GatedResidualLowRankActivationKernel, GatedResidualMixKernel,
-            GatedResidualUpdateKernel,
+            GatedResidualUpdateKernel, PoolingMeanKernel,
         },
     },
     config::residual::gated::GatedResidualConfig,
@@ -206,6 +206,7 @@ impl<B: Backend> GatedResidualConnection<B> {
 pub struct GatedResidualHead<B: Backend> {
     reader: GatedStreamReader<B>,
     expand: <B::Kernels as Kernels>::GatedResidualExpandKernel,
+    mean_pool: <B::Kernels as Kernels>::PoolingMeanKernel,
 }
 
 impl<B: Backend> GatedResidualHead<B> {
@@ -220,6 +221,8 @@ impl<B: Backend> GatedResidualHead<B> {
             reader: GatedStreamReader::new(model_dim, data_type, config, &parameter_tree.subtree("reader"), context)
                 .await?,
             expand: <B::Kernels as Kernels>::GatedResidualExpandKernel::new(context, data_type)
+                .map_err(ResidualNewError::Backend)?,
+            mean_pool: <B::Kernels as Kernels>::PoolingMeanKernel::new(context, data_type)
                 .map_err(ResidualNewError::Backend)?,
         })
     }
@@ -242,6 +245,19 @@ impl<B: Backend> GatedResidualHead<B> {
             command_buffer,
         );
         Ok(ResidualStream::Single(stream))
+    }
+
+    /// Averages the parallel residual paths for each token.
+    pub(super) fn average_residuals(
+        &self,
+        residuals: &B::ScratchBuffer,
+        row_count: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, B::Error> {
+        let stream_count = self.reader.stream_count;
+        let mut features = command_buffer.allocate_scratch(residuals.size() / stream_count as usize)?;
+        self.mean_pool.encode(residuals, &mut features, stream_count, self.reader.model_dim, row_count, command_buffer);
+        Ok(features)
     }
 
     pub(super) fn readout(
