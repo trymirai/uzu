@@ -1,4 +1,4 @@
-use std::{collections::HashSet, fmt::Debug, ops::Range};
+use std::{collections::HashSet, fmt::Debug, num::NonZeroU32, ops::Range};
 
 use futures::executor::block_on;
 use half::bf16;
@@ -13,7 +13,7 @@ use crate::{
     data_type::DataTypeRepr,
     encodable_block::{
         batch_topology::BatchTopology,
-        sampling::{Sampling, SamplingMethod},
+        sampling::{RepetitionPenalty, Sampling, SamplingMethod},
     },
     tests::helpers::{buffer_to_vec, create_buffer_with_data, for_each_backend},
 };
@@ -162,8 +162,10 @@ fn check_sampling<B: Backend, T: DataTypeRepr + Float + Debug>() {
         top_k: Some(1),
         top_p: None,
         min_p: None,
-        repetition_penalty: Some(2.0),
-        suffix_repetition_length: Some(3),
+        repetition_penalty: Some(RepetitionPenalty {
+            factor: 2.0,
+            window: NonZeroU32::new(3).unwrap(),
+        }),
     };
     for flat in [false, true] {
         let topology = batch_topology(&*context, &nodes(flat), flat);

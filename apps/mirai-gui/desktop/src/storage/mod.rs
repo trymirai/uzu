@@ -20,19 +20,11 @@ pub fn settings_path() -> AppResult<PathBuf> {
 }
 
 // tmp-then-rename so a crash mid-write can't leave a truncated file behind.
-pub(crate) fn write_atomic(
+pub fn write_atomic(
     path: &Path,
     content: &[u8],
 ) -> AppResult<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, content)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    uzu_app_core::write_atomic(path, content).map_err(AppError::from)
 }
 
 // Confines a client-supplied path to the chats dir: strips any directory

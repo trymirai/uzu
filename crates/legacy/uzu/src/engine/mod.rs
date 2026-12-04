@@ -12,7 +12,7 @@ mod shorthand;
 
 use std::{
     collections::HashMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -29,13 +29,13 @@ pub use error::EngineError;
 use futures_util::stream::FuturesUnordered;
 use indexmap::IndexSet;
 use kiban::rt::RuntimeHandle;
-pub use model_info::ChatModelInfo;
+pub use model_info::{ChatModelInfo, ModelScope, ReasoningSupport, reasoning_support, supports_tools, supports_vision};
+#[cfg(not(target_family = "wasm"))]
+use nagare::classification::ClassificationSession;
 use nagare::{
     chat::{ChatInstance, ChatSession},
     decision::DecisionSession,
 };
-#[cfg(not(target_family = "wasm"))]
-use nagare::{classification::ClassificationSession, text_to_speech::TextToSpeechSession};
 use shoji::{
     traits::{Backend, Registry},
     types::{
@@ -77,41 +77,22 @@ pub struct Engine {
 
 impl Engine {
     pub async fn new(config: EngineConfig) -> Result<Self, EngineError> {
-        let runtime_handle = RuntimeHandle::try_current().map_err(|error| EngineError::TokioError {
-            message: error.to_string(),
-        })?;
+        let pipeline_cache_dir = config.base_path.as_deref().map(|base| PathBuf::from(base).join("pipeline_cache"));
+        Self::new_with_pipeline_cache(config, pipeline_cache_dir).await
+    }
 
+    pub async fn new_with_pipeline_cache(
+        config: EngineConfig,
+        pipeline_cache_dir: Option<PathBuf>,
+    ) -> Result<Self, EngineError> {
+        let engine = Self::create_empty(config.clone()).await?;
         let discover_catalogs = config.base_path.is_some();
-        let mirai_cache = config.base_path.filter(|_| config.use_mirai_registry).map(std::path::PathBuf::from);
-
-        let registry = SharedAccess::new(MergedRegistry::new(vec![]));
-        let huggingface_api_key = config.huggingface_api_key.map(BearerToken::from);
-        let storage_config = StorageConfig::new(
-            mirai_cache.clone(),
-            config.download_manager_type,
-            HUGGING_FACE_URL.to_string(),
-            huggingface_api_key.clone(),
-        );
-        let storage = Arc::new(Storage::new(runtime_handle, storage_config).await?);
-
-        let engine = Self {
-            storage,
-            measure_energy: config.measure_energy,
-            registry,
-            backends: SharedAccess::new(HashMap::new()),
-            callback: SharedAccess::new(None),
-            catalog_events: broadcast::channel(64).0,
-            catalog_refreshes: Arc::new(AtomicUsize::new(0)),
-            catalog_publish: Arc::new(tokio::sync::Mutex::new(())),
-            published_catalog: Arc::new(tokio::sync::Mutex::new((Vec::new(), true))),
-        };
-        if mirai_cache.is_some() {
-            engine.spawn_storage_listener();
-        }
+        let mirai_cache = config.base_path.as_deref().filter(|_| config.use_mirai_registry).map(PathBuf::from);
+        let huggingface_api_key = config.huggingface_api_key.clone().map(BearerToken::from);
         let mut initializations = FuturesUnordered::new();
 
         {
-            let uzu_backend = UzuLlmBackend::new();
+            let uzu_backend = UzuLlmBackend::new(pipeline_cache_dir);
             let uzu_backend_identifier = uzu_backend.identifier();
             let uzu_backend_version = uzu_backend.version();
 
@@ -119,7 +100,7 @@ impl Engine {
             if let Some(cache_path) = mirai_cache {
                 let mirai_registry = Box::new(
                     MiraiRegistry::builder()
-                        .maybe_api_key(config.mirai_api_key)
+                        .maybe_api_key(config.mirai_api_key.clone())
                         .maybe_huggingface_api_key(huggingface_api_key)
                         .backends(vec![MiraiBackend {
                             identifier: uzu_backend_identifier.clone(),
@@ -135,7 +116,7 @@ impl Engine {
                 initializations.push(engine.start_registry_refresh(managed).await?);
             }
 
-            if let Some(local_path) = config.local_path.filter(|_| discover_catalogs) {
+            if let Some(local_path) = config.local_path.clone().filter(|_| discover_catalogs) {
                 let local_registry = LocalRegistry::new(LocalRegistryConfig::new(
                     uzu_backend_identifier.clone(),
                     uzu_backend_version.clone(),
@@ -148,37 +129,13 @@ impl Engine {
 
         #[cfg(not(target_family = "wasm"))]
         {
-            let mut openai_configs: Vec<OpenAIConfig> = vec![];
-            if config.allow_ollama_usage {
-                openai_configs.push(OpenAIConfig::ollama());
-            }
-            if config.allow_lmstudio_usage {
-                openai_configs.push(OpenAIConfig::lmstudio());
-            }
-            if let Some(openai_api_key) = config.openai_api_key {
-                openai_configs.push(OpenAIConfig::openai(openai_api_key));
-            }
-            if let Some(anthropic_api_key) = config.anthropic_api_key {
-                openai_configs.push(OpenAIConfig::anthropic(anthropic_api_key));
-            }
-            if let Some(gemini_api_key) = config.gemini_api_key {
-                openai_configs.push(OpenAIConfig::gemini(gemini_api_key));
-            }
-            if let Some(xai_api_key) = config.xai_api_key {
-                openai_configs.push(OpenAIConfig::xai(xai_api_key));
-            }
-            if let Some(baseten_api_key) = config.baseten_api_key {
-                openai_configs.push(OpenAIConfig::baseten(baseten_api_key));
-            }
-            if let Some(openrouter_api_key) = config.openrouter_api_key {
-                openai_configs.push(OpenAIConfig::openrouter(openrouter_api_key));
-            }
-            for config in openai_configs {
+            for provider_config in collect_remote_configs(&config) {
                 if discover_catalogs {
-                    let registry = OpenAIRegistry::new(config.clone())?;
+                    let registry = OpenAIRegistry::new(provider_config.clone())?;
                     initializations.push(engine.start_registry(Box::new(registry)).await?);
                 }
-                let backend = OpenAIBackend::new(config.into()).map_err(|_| EngineError::UnableToCreateBackend {})?;
+                let backend =
+                    OpenAIBackend::new(provider_config.into()).map_err(|_| EngineError::UnableToCreateBackend {})?;
                 engine.add_backend(Arc::new(backend) as Arc<dyn Backend>).await;
             }
         }
@@ -203,6 +160,89 @@ impl Engine {
         Ok(engine)
     }
 
+    pub async fn local_only(config: EngineConfig) -> Result<Self, EngineError> {
+        let pipeline_cache_dir = config.base_path.as_deref().map(|base| PathBuf::from(base).join("pipeline_cache"));
+        Self::local_only_with_pipeline_cache(config, pipeline_cache_dir).await
+    }
+
+    pub async fn local_only_with_pipeline_cache(
+        config: EngineConfig,
+        pipeline_cache_dir: Option<PathBuf>,
+    ) -> Result<Self, EngineError> {
+        let engine = Self::create_empty(config.clone()).await?;
+        let discover_catalogs = config.base_path.is_some();
+        let mirai_cache = config.base_path.as_deref().filter(|_| config.use_mirai_registry).map(PathBuf::from);
+        let huggingface_api_key = config.huggingface_api_key.clone().map(BearerToken::from);
+
+        let uzu_backend = UzuLlmBackend::new(pipeline_cache_dir);
+        let uzu_backend_identifier = uzu_backend.identifier();
+        let uzu_backend_version = uzu_backend.version();
+        engine.add_backend(Arc::new(uzu_backend) as Arc<dyn Backend>).await;
+
+        if let Some(cache_path) = mirai_cache {
+            let mirai_registry = Box::new(
+                MiraiRegistry::builder()
+                    .maybe_api_key(config.mirai_api_key.clone())
+                    .maybe_huggingface_api_key(huggingface_api_key)
+                    .backends(vec![MiraiBackend {
+                        identifier: uzu_backend_identifier.clone(),
+                        version: uzu_backend_version.clone(),
+                    }])
+                    .cache_path(cache_path)
+                    .build()
+                    .await?,
+            );
+            let managed: Arc<dyn Registry<Error = RegistryError>> = Arc::new(CachedRegistry::new(mirai_registry));
+            engine.registry.lock().await.add_managed(managed)?;
+        }
+
+        if let Some(local_path) = config.local_path.filter(|_| discover_catalogs) {
+            let local_registry =
+                LocalRegistry::new(LocalRegistryConfig::new(uzu_backend_identifier, uzu_backend_version, local_path))
+                    .await?;
+            let cached_local = Arc::new(CachedRegistry::new(Box::new(local_registry)));
+            cached_local.listing().await?;
+            engine.registry.lock().await.add(cached_local)?;
+        }
+
+        engine.handle_registry_refresh(false).await?;
+        Ok(engine)
+    }
+
+    async fn create_empty(config: EngineConfig) -> Result<Self, EngineError> {
+        let runtime_handle = RuntimeHandle::try_current().map_err(|error| EngineError::TokioError {
+            message: error.to_string(),
+        })?;
+
+        let mirai_cache = config.base_path.filter(|_| config.use_mirai_registry).map(PathBuf::from);
+
+        let registry = SharedAccess::new(MergedRegistry::new(vec![]));
+        let huggingface_api_key = config.huggingface_api_key.map(BearerToken::from);
+        let storage_config = StorageConfig::new(
+            mirai_cache.clone(),
+            config.download_manager_type,
+            HUGGING_FACE_URL.to_string(),
+            huggingface_api_key,
+        );
+        let storage = Arc::new(Storage::new(runtime_handle, storage_config).await?);
+
+        let engine = Self {
+            storage,
+            measure_energy: config.measure_energy,
+            registry,
+            backends: SharedAccess::new(HashMap::new()),
+            callback: SharedAccess::new(None),
+            catalog_events: broadcast::channel(64).0,
+            catalog_refreshes: Arc::new(AtomicUsize::new(0)),
+            catalog_publish: Arc::new(tokio::sync::Mutex::new(())),
+            published_catalog: Arc::new(tokio::sync::Mutex::new((Vec::new(), true))),
+        };
+        if mirai_cache.is_some() {
+            engine.spawn_storage_listener();
+        }
+        Ok(engine)
+    }
+
     pub fn toolchain_version() -> String {
         uzu_engine::TOOLCHAIN_VERSION.to_string()
     }
@@ -210,6 +250,36 @@ impl Engine {
     pub fn version() -> String {
         uzu_engine::VERSION.to_string()
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn collect_remote_configs(config: &EngineConfig) -> Vec<OpenAIConfig> {
+    let mut configs = Vec::new();
+    if config.allow_ollama_usage {
+        configs.push(OpenAIConfig::ollama());
+    }
+    if config.allow_lmstudio_usage {
+        configs.push(OpenAIConfig::lmstudio());
+    }
+    if let Some(api_key) = &config.openai_api_key {
+        configs.push(OpenAIConfig::openai(api_key.clone()));
+    }
+    if let Some(api_key) = &config.anthropic_api_key {
+        configs.push(OpenAIConfig::anthropic(api_key.clone()));
+    }
+    if let Some(api_key) = &config.gemini_api_key {
+        configs.push(OpenAIConfig::gemini(api_key.clone()));
+    }
+    if let Some(api_key) = &config.xai_api_key {
+        configs.push(OpenAIConfig::xai(api_key.clone()));
+    }
+    if let Some(api_key) = &config.baseten_api_key {
+        configs.push(OpenAIConfig::baseten(api_key.clone()));
+    }
+    if let Some(api_key) = &config.openrouter_api_key {
+        configs.push(OpenAIConfig::openrouter(api_key.clone()));
+    }
+    configs
 }
 
 #[bindings::export(Implementation)]
@@ -372,11 +442,6 @@ impl Engine {
     #[bindings::export(Method(Getter))]
     pub async fn models_for_classification(&self) -> Result<Vec<Model>, EngineError> {
         Ok(self.models().await?.into_iter().filter(|model| model.is_classification_capable()).collect())
-    }
-
-    #[bindings::export(Method(Getter))]
-    pub async fn models_for_text_to_speech(&self) -> Result<Vec<Model>, EngineError> {
-        Ok(self.models().await?.into_iter().filter(|model| model.is_text_to_speech_capable()).collect())
     }
 
     #[bindings::export(Method(Getter))]
@@ -557,7 +622,7 @@ impl Engine {
             return Ok(Some(model));
         }
         if kiban::fs::asyn::is_dir(&path).await {
-            let backend = UzuLlmBackend::new();
+            let backend = UzuLlmBackend::new(None);
             return LocalRegistry::model_at_path(Path::new(&path), backend.identifier(), backend.version())
                 .await
                 .map(Some)
@@ -676,17 +741,6 @@ impl Engine {
         let path = self.session_model_path(&model).await?;
         Ok(DecisionSession::with_energy(backend, model, path, self.measure_energy).await?)
     }
-
-    #[cfg(not(target_family = "wasm"))]
-    #[bindings::export(Method)]
-    pub async fn text_to_speech(
-        &self,
-        model: Model,
-    ) -> Result<TextToSpeechSession, EngineError> {
-        let backend = self.model_backend(&model).await?;
-        let path = self.session_model_path(&model).await?;
-        Ok(TextToSpeechSession::new(backend, model, path).await?)
-    }
 }
 
 impl Engine {
@@ -729,6 +783,18 @@ impl Engine {
 
     pub fn storage_subscribe(&self) -> BroadcastStream<(ModelIdentifier, DownloadState)> {
         self.storage.subscribe()
+    }
+
+    pub fn download_seq(&self) -> u64 {
+        self.storage.current_seq()
+    }
+
+    pub async fn suspend_all_downloads_for_os(&self) -> Result<Vec<ModelIdentifier>, EngineError> {
+        Ok(self.storage.suspend_all_for_os().await?)
+    }
+
+    pub async fn resume_os_suspended_downloads(&self) -> Result<(), EngineError> {
+        Ok(self.storage.resume_os_suspended().await?)
     }
 
     pub async fn ready_download_state(

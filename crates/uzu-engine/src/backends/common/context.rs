@@ -9,6 +9,13 @@ pub trait Context: Sized + Send + Sync {
 
     fn new() -> impl Future<Output = Result<Arc<Self>, <Self::Backend as Backend>::Error>> + Send;
 
+    fn new_with_pipeline_cache(
+        pipeline_cache_dir: Option<&Path>
+    ) -> impl Future<Output = Result<Arc<Self>, <Self::Backend as Backend>::Error>> + Send {
+        let _ = pipeline_cache_dir;
+        Self::new()
+    }
+
     fn device_name(&self) -> Option<&str>;
 
     fn create_command_buffer(

@@ -31,6 +31,7 @@ pub struct UniversalStream {
 
 impl UniversalStream {
     pub fn new(
+        client: Client,
         config: Arc<DownloadConfig>,
         generation: DownloadGeneration,
         events: BackendEventSender,
@@ -38,7 +39,7 @@ impl UniversalStream {
         completion: TokioOneshotSender<()>,
     ) -> Self {
         Self {
-            client: Client::new(),
+            client,
             config,
             generation,
             events,

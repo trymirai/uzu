@@ -428,7 +428,7 @@ async fn incompatible_downloaded_models_are_rejected_by_every_session_loader() {
     use shoji::types::{basic::File, model::ModelSource};
 
     let (engine, _directory) = engine().await;
-    engine.add_backend(Arc::new(UzuLlmBackend::new())).await;
+    engine.add_backend(Arc::new(UzuLlmBackend::new(None))).await;
     let current = Engine::toolchain_version();
     let mut compatible = model("downloaded");
     compatible.backends[0].identifier = "uzu".into();
@@ -491,7 +491,6 @@ async fn incompatible_downloaded_models_are_rejected_by_every_session_loader() {
         #[cfg(not(target_family = "wasm"))]
         {
             assert_eq!(engine.classification(incompatible.clone()).await.err(), Some(expected.clone()));
-            assert_eq!(engine.text_to_speech(incompatible).await.err(), Some(expected));
         }
     }
 }

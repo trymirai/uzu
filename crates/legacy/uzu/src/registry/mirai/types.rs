@@ -159,7 +159,7 @@ pub struct ResponseModel {
     pub family: Option<Family>,
     pub properties: Option<Properties>,
     pub quantization: Option<Quantization>,
-    pub specializations: Vec<ModelSpecialization>,
+    pub specializations: Vec<serde_json::Value>,
     pub accessibility: ModelAccessibility,
     #[serde(rename = "encodings", default, deserialize_with = "deserialize_encoding")]
     pub encoding: Option<Value>,
@@ -171,6 +171,14 @@ fn deserialize_encoding<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Op
 }
 
 impl ResponseModel {
+    fn known_specializations(&self) -> Vec<ModelSpecialization> {
+        self.specializations.iter().filter_map(|value| serde_json::from_value(value.clone()).ok()).collect()
+    }
+
+    fn all_specializations_unknown(&self) -> bool {
+        !self.specializations.is_empty() && self.known_specializations().is_empty()
+    }
+
     fn to(
         &self,
         metadatas: &[Metadata],
@@ -199,7 +207,7 @@ impl ResponseModel {
             family,
             properties,
             quantization,
-            specializations: self.specializations.clone(),
+            specializations: self.known_specializations(),
             accessibility: self.accessibility.clone(),
             encoding: self.encoding.clone(),
         })
@@ -215,11 +223,53 @@ pub struct Response {
 
 impl Response {
     pub fn models(&self) -> Option<Vec<Model>> {
-        let models =
-            self.models.iter().flat_map(|response_model| response_model.to(&self.metadatas)).collect::<Vec<_>>();
-        if models.len() != self.models.len() {
+        let supported: Vec<_> = self.models.iter().filter(|model| !model.all_specializations_unknown()).collect();
+        let models = supported.iter().flat_map(|response_model| response_model.to(&self.metadatas)).collect::<Vec<_>>();
+        if models.len() != supported.len() {
             return None;
         }
         Some(models)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use shoji::types::{basic::Metadata, model::ModelSpecialization};
+
+    use crate::registry::mirai::types::Response;
+
+    #[test]
+    fn deserializing_unknown_or_tts_specialization_is_tolerated() {
+        let metadata = Metadata {
+            identifier: "m".to_string(),
+            name: "Model".to_string(),
+            description: None,
+            icons: vec![],
+        };
+        let base_model = |specs: serde_json::Value| {
+            json!({
+                "id": "model-id",
+                "registry": { "id": "mirai", "metadata_id": "m" },
+                "backends": [{ "id": "uzu", "version": "0.7.6", "metadata_id": "m" }],
+                "family": null,
+                "properties": null,
+                "quantization": null,
+                "specializations": specs,
+                "accessibility": { "type": "remote" },
+                "encodings": []
+            })
+        };
+        let payload = json!({
+            "models": [
+                base_model(json!([{"type": "text_to_speech"}])),
+                base_model(json!([{"type": "chat"}, {"type": "text_to_speech"}]))
+            ],
+            "metadatas": [metadata]
+        });
+        let response: Response = serde_json::from_value(payload).unwrap();
+        let models = response.models().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].specializations, vec![ModelSpecialization::Chat {}]);
     }
 }

@@ -124,17 +124,6 @@ impl<B: Backend> WeaverLayer<B> {
             context,
         )
         .await?;
-        let pre_mlp_norm = Normalization::new(
-            model_dim,
-            DATA_TYPE,
-            DATA_TYPE,
-            None,
-            ShortcutMode::Add,
-            norm_config,
-            &parameter_tree.subtree("pre_mlp_norm"),
-            context,
-        )
-        .await?;
         let mlp_config = AnyMLPConfig::DenseMLPConfig(DenseMLPConfig::unclipped(
             linear_config.clone(),
             AnyActivation::SiLU(SiLU::default()),
@@ -144,7 +133,17 @@ impl<B: Backend> WeaverLayer<B> {
         let (mlp, up_input_hadamard_factors) =
             <dyn Mlp<B>>::new(model_dim, hidden_dim, DATA_TYPE, &mlp_config, &parameter_tree.subtree("mlp"), context)
                 .await?;
-        assert!(up_input_hadamard_factors.is_none(), "Weaver MLP does not support input Hadamard factors");
+        let pre_mlp_norm = Normalization::new(
+            model_dim,
+            DATA_TYPE,
+            DATA_TYPE,
+            up_input_hadamard_factors,
+            ShortcutMode::Add,
+            norm_config,
+            &parameter_tree.subtree("pre_mlp_norm"),
+            context,
+        )
+        .await?;
         let ancestor_attention = <B::Kernels as Kernels>::AncestorAttentionKernel::new(
             context,
             head_dim,

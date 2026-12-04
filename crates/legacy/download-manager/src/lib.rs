@@ -16,8 +16,6 @@ mod file_download;
 mod group_download_task;
 mod locks;
 
-#[cfg(target_vendor = "apple")]
-pub use backends::AppleBackendError;
 pub use backends::BackendError;
 pub use bearer_token::BearerToken;
 pub use download_error::DownloadError;

@@ -242,8 +242,24 @@ impl Registry {
                 message: format!("Unable to read registry: {}", error),
             }
         })?;
-        serde_json::from_str(&contents).map_err(|error| RegistryError::UnableToGetModels {
-            message: format!("Unable to parse registry: {}", error),
-        })
+        let raw_models: Vec<serde_json::Value> =
+            serde_json::from_str(&contents).map_err(|error| RegistryError::UnableToGetModels {
+                message: format!("Unable to parse registry: {}", error),
+            })?;
+        let mut models = Vec::with_capacity(raw_models.len());
+        for raw_model in raw_models {
+            let had_specializations = raw_model
+                .get("specializations")
+                .and_then(|value| value.as_array())
+                .is_some_and(|list| !list.is_empty());
+            let model: Model = serde_json::from_value(raw_model).map_err(|error| RegistryError::UnableToGetModels {
+                message: format!("Unable to parse registry: {}", error),
+            })?;
+            if had_specializations && model.specializations.is_empty() {
+                continue;
+            }
+            models.push(model);
+        }
+        Ok(models)
     }
 }

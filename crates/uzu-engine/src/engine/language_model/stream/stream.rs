@@ -2,11 +2,25 @@ use std::{
     iter::{once, repeat_n},
     mem,
     range::Range,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use futures::executor::block_on;
-use shoji::{traits::backend::chat_token::TokenStreamMetrics, types::session::vision::VisionImage};
+
+use crate::encodable_block::vision::VisionImage;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TokenStreamMetrics {
+    pub num_prefill_forward_passes: usize,
+    pub num_decode_forward_passes: usize,
+    pub num_tokens_prefilled: usize,
+    pub num_tokens_proposed: usize,
+    pub num_tokens_accepted: usize,
+    pub num_tokens_returned: usize,
+}
 
 use crate::{
     backends::common::{
@@ -51,6 +65,7 @@ struct StreamEnqueuer<'a, B: Backend> {
     context_ring: Option<B::GlobalGpuBuffer>,
     metrics: TokenStreamMetrics,
     propose_trie: bool,
+    cancel_flag: Option<Arc<AtomicBool>>,
 }
 
 enum GenerationJob<B: Backend> {
@@ -190,6 +205,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         model: &'a LanguageModel<B>,
         model_state: &'a mut LanguageModelState<B>,
         options: LanguageModelStreamOptions,
+        cancel_flag: Option<Arc<AtomicBool>>,
     ) -> Result<Self, LanguageModelStreamError<B>> {
         let allocation_pool = model.engine.context.create_allocation_pool();
 
@@ -228,7 +244,20 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             context_ring,
             metrics,
             propose_trie: true,
+            cancel_flag,
         })
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn check_cancelled(&self) -> Result<(), LanguageModelStreamError<B>> {
+        if self.is_cancelled() {
+            Err(LanguageModelStreamError::Cancelled)
+        } else {
+            Ok(())
+        }
     }
 
     async fn resolve_take(
@@ -313,9 +342,11 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         ));
 
         for part in prefill_parts.chain(once(LanguageModelInput::Tokens(prefix_tokens))) {
+            self.check_cancelled()?;
             match part {
                 LanguageModelInput::Tokens(tokens) => {
                     for chunk in tokens.chunks(batch_size) {
+                        self.check_cancelled()?;
                         Self::prefill_tokens(
                             self.model,
                             self.model_state,
@@ -327,11 +358,18 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                         )?;
                     }
                 },
-                LanguageModelInput::Image(image) => {
-                    Self::prefill_image(self.model, self.model_state, &self.options, image, &mut command_buffer)?
-                },
+                LanguageModelInput::Image(image) => Self::prefill_image(
+                    self.model,
+                    self.model_state,
+                    &self.options,
+                    image,
+                    &mut command_buffer,
+                    self.cancel_flag.as_deref(),
+                )?,
             }
         }
+
+        self.check_cancelled()?;
 
         if self.model.decoder.prefill_cache_skips_trailing_layers() && final_chunk.len() > 1 {
             let (prefix, last) = final_chunk.split_at(final_chunk.len() - 1);
@@ -861,6 +899,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         options: &LanguageModelStreamOptions,
         image: &VisionImage,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        cancel_flag: Option<&AtomicBool>,
     ) -> Result<(), LanguageModelStreamError<B>> {
         let vision_model = model.vision_model.as_ref().ok_or(VisionEncodeError::<B>::NoVisionEncoder)?;
 
@@ -871,6 +910,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let row_count = image.grid.cell_count();
         let row_size = image.embeddings.size() / row_count as usize;
         for start in (0..row_count).step_by(ATTENTION_SUFFIX_CAPACITY as usize) {
+            if cancel_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(LanguageModelStreamError::Cancelled);
+            }
             let length = (row_count - start).min(ATTENTION_SUFFIX_CAPACITY);
 
             let encode_span = CpuSpan::start(options.timestamps.as_ref(), "encode layers");
@@ -933,7 +975,18 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
         model_state: &'a mut LanguageModelState<B>,
         options: LanguageModelStreamOptions,
     ) -> Result<Self, LanguageModelStreamError<B>> {
-        let mut submitter = StreamEnqueuer::new(model, model_state, options)?;
+        Self::new_with_cancel(model, input, model_state, options, None)
+    }
+
+    pub fn new_with_cancel(
+        model: &'a LanguageModel<B>,
+        input: &[LanguageModelInput<'_>],
+        model_state: &'a mut LanguageModelState<B>,
+        options: LanguageModelStreamOptions,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, LanguageModelStreamError<B>> {
+        let mut submitter = StreamEnqueuer::new(model, model_state, options, cancel_flag)?;
+        submitter.check_cancelled()?;
         let job = submitter.prefill(input)?;
 
         Ok(Self {
@@ -963,6 +1016,7 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
     }
 
     pub async fn generate(&mut self) -> Result<Option<u64>, LanguageModelStreamError<B>> {
+        self.submitter.check_cancelled()?;
         if let Some(token) = self.emit_token() {
             return Ok(Some(token));
         }

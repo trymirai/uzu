@@ -3,10 +3,13 @@ members = [
     # -- core
     "crates/uzu-engine",
     "crates/uzu-engine-macros",
+    "crates/uzu-app-core",
+    "crates/uzu-app-ffi",
     # -- benches
     "scripts/benchmarks/engine-uzu",
     # -- apps
     "apps/mirai-gui/desktop",
+    "apps/uzu-windows",
     # --- to be rewritten
     "crates/legacy/bindings-types",
     "crates/legacy/bindings",
@@ -20,7 +23,7 @@ members = [
     "crates/legacy/download-manager",
     "crates/legacy/mock-registry",
     "crates/legacy/uzu",
-    "crates/legacy/cli",
+    "apps/cli",
     "crates/legacy/cli-tools",
     "crates/legacy/keisoku",
     "crates/legacy/kanka",
@@ -45,7 +48,6 @@ keywords = [
     "high-performance",
     "inference",
     "llm",
-    "tts",
 ]
 
 [workspace.dependencies]
@@ -54,6 +56,7 @@ bindings = { path = "crates/legacy/bindings", default-features = false }
 shoji = { path = "crates/legacy/shoji", default-features = false }
 uzu-engine = { path = "crates/uzu-engine", default-features = false }
 uzu-engine-macros = { path = "crates/uzu-engine-macros" }
+uzu-app-core = { path = "crates/uzu-app-core", default-features = false }
 backend-remote = { path = "crates/legacy/backend-remote", default-features = false }
 json-transform = { path = "crates/legacy/json-transform", default-features = false }
 token-stream-parser = { path = "crates/legacy/token-stream-parser", default-features = false }
@@ -95,7 +98,6 @@ objc2-io-kit = { version = "0.3.2", default-features = false, features = ["libc"
 obfstr = "0.4.6"
 metal = { package = "mtl-rs", version = "0.3.0" }
 wgpu = { git = "https://github.com/gfx-rs/wgpu", branch = "v30" } # TODO: switch to published version after upstream releases one with next trait solver overflow fix
-block2 = "0.6.2"
 bytemuck = "1.25.2"
 bytesize = "2.7.0"
 xxhash-rust = "0.8.19"
@@ -110,7 +112,7 @@ clap = { version = "4.6.7", features = ["derive"] }
 rand = "0.10.3"
 rand_distr = "0.6.0"
 getrandom = "0.4"
-sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
+sysinfo = { version = "0.39.6", default-features = false, features = ["system", "disk"] }
 itertools = "0.15.0"
 schemars = { version = "1.2.3", features = ["derive", "preserve_order"] }
 semver = "1.0.28"
@@ -196,7 +198,6 @@ wasm-bindgen-test = "=0.3.80" # Matches wasm-bindgen and wasm-bindgen-cli in fla
 openai-harmony = "0.0.8"
 dirs = "7.0.0"
 dotenvy = "0.15.7"
-ratatui = "0.30.2"
 crossterm = "0.29.0"
 async-openai = { version = "0.42.2", features = [
     "chat-completion",
@@ -204,23 +205,16 @@ async-openai = { version = "0.42.2", features = [
     "byot",
     "responses",
 ] }
-hound = "3.5.1"
 image = "0.25.10"
 ignore = "0.4.35"
 convert_case = "0.12.0"
 heck = "0.5.0"
-confy = "2.0.0"
 toml = "1.1.8"
 toml_edit = "0.25.17"
 colored = "3.1.1"
 iocraft = "0.9.3"
-indoc = "2.0.8"
 unicode-segmentation = "1.13.3"
 unicode-width = "0.2.2"
-rodio = { version = "0.23.0", default-features = false, features = [
-    "playback",
-    "wav",
-] }
 web-sys = "0.3.107"
 js-sys = "0.3.107"
 web-time = "1.1.0"
@@ -230,9 +224,42 @@ tauri-plugin-dialog = "2.8.3"
 tauri-plugin-notification = "2.7.0"
 tauri-plugin-single-instance = "2.5.5"
 tauri-plugin-updater = "2.14.0"
-plist = "1.10.1"
 ash = "0.38.0"
 vk-mem = "0.5.0"
+ndk-context = "0.1.1"
+zip = { version = "4.6.1", default-features = false }
+windows-core = "0.62.2"
+windows-numerics = "0.3.1"
+windows = { version = "0.62.2", features = [
+    "Foundation_Numerics",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemInformation",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [workspace.lints.clippy]
 # TODO: add large_stack_frames, large_stack_arrays, trivially_copy_pass_by_ref, needless_pass_by_value, map_err_ignore, use_self, cloned_instead_of_copied, manual_let_else, semicolon_if_nothing_returned, uninlined_format_args, lossy_float_literal

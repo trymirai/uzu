@@ -28,9 +28,6 @@ let package = Package(
                 .linkedFramework("SystemConfiguration", .when(platforms: [.macOS])),
                 .linkedFramework("Metal"),
                 .linkedLibrary("compression"),
-                .linkedFramework("AudioToolbox"),
-                .linkedFramework("CoreAudio", .when(platforms: [.macOS])),
-                .linkedFramework("AVFAudio", .when(platforms: [.iOS, .macCatalyst])),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("ImageIO"),
             ]

@@ -1,4 +1,4 @@
-use std::pin::Pin;
+use std::{num::NonZeroU32, pin::Pin};
 
 use futures::{Stream, stream};
 use shoji::{
@@ -11,20 +11,41 @@ use shoji::{
             BackendError, ContextLength, Grammar as ShojiGrammar, SamplingMethod as ShojiSamplingMethod,
             SamplingPolicy as ShojiSamplingPolicy,
         },
-        session::vision::VisionImage,
+        session::classification::{
+            ChatTokenCodecConfig as ShojiChatTokenCodecConfig, TokenCodecConfig as ShojiTokenCodecConfig,
+        },
     },
 };
 use tokenizers::Tokenizer;
 use uzu_engine::{
     backends::Backend,
-    engine::language_model::{
-        LanguageModel,
-        grammar::{Grammar as UzuGrammar, GrammarConfig, GrammarError},
-        stream::{LanguageModelStreamError, SamplingMethod as UzuSamplingMethod},
+    engine::{
+        language_model::{
+            LanguageModel,
+            grammar::{Grammar as UzuGrammar, GrammarConfig, GrammarError},
+            stream::{LanguageModelStreamError, RepetitionPenalty, SamplingMethod as UzuSamplingMethod, VisionImage},
+        },
+        token_codec::TokenCodecConfig as UzuTokenCodecConfig,
     },
 };
 
 use crate::vision;
+
+pub fn shoji_token_codec_config(config: UzuTokenCodecConfig) -> ShojiTokenCodecConfig {
+    match config {
+        UzuTokenCodecConfig::Chat(config) => ShojiTokenCodecConfig::Chat(ShojiChatTokenCodecConfig {
+            prompt_template: config.prompt_template,
+            output_parser_regex: config.output_parser_regex,
+            system_role_name: config.system_role_name,
+            user_role_name: config.user_role_name,
+            assistant_role_name: config.assistant_role_name,
+            eos_token: config.eos_token,
+            bos_token: config.bos_token,
+            default_system_prompt: config.default_system_prompt,
+        }),
+        UzuTokenCodecConfig::RawText => ShojiTokenCodecConfig::RawText,
+    }
+}
 
 pub fn error_to_stream_output<'a>(
     error: BackendError
@@ -78,6 +99,7 @@ pub fn stream_error_to_backend_error<B: Backend>(error: LanguageModelStreamError
         LanguageModelStreamError::NoSeedToken => BackendError::NoSeedToken {},
         LanguageModelStreamError::ContextOverflow => BackendError::ContextOverflow {},
         LanguageModelStreamError::Vision(error) => BackendError::other(error),
+        LanguageModelStreamError::Cancelled => BackendError::other("Cancelled"),
     }
 }
 
@@ -229,13 +251,17 @@ fn get_custom_sampling_method(method: &ShojiSamplingMethod) -> Result<UzuSamplin
             if repetition_penalty.is_some() && suffix_repetition_length.is_none() {
                 return Err("repetition_penalty needs suffix_repetition_length".to_string());
             }
+            let repetition_penalty = repetition_penalty.map(|factor| RepetitionPenalty {
+                factor: factor as f32,
+                window: NonZeroU32::new(suffix_repetition_length.expect("checked above") as u32)
+                    .expect("checked >= 1 above"),
+            });
             Ok(UzuSamplingMethod::Stochastic {
                 temperature: temperature.map(|value| value as f32),
                 top_k: top_k.map(|value| value as u32),
                 top_p: top_p.map(|value| value as f32),
                 min_p: min_p.map(|value| value as f32),
-                repetition_penalty: repetition_penalty.map(|value| value as f32),
-                suffix_repetition_length: suffix_repetition_length.map(|value| value as u32),
+                repetition_penalty,
             })
         },
     }

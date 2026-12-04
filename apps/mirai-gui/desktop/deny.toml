@@ -1,5 +1,5 @@
 [graph]
-targets = ["aarch64-apple-darwin"]
+targets = ["x86_64-unknown-linux-gnu"]
 
 [advisories]
 ignore = [

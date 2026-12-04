@@ -13,4 +13,3 @@ generate_immutable_records = true
 "BackendError.TrieAccept.message" = "reason"
 "BackendError.Speculator.message" = "reason"
 "BackendError.Other.message" = "reason"
-"PcmBatchError.UnableToSaveAsWav.message" = "reason"

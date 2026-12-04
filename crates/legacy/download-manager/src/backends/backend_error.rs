@@ -7,11 +7,13 @@ pub enum BackendError {
         expected: u64,
         actual: u64,
     },
+    #[error("insufficient disk space: {available_bytes} bytes available, {required_bytes} bytes required")]
+    InsufficientDiskSpace {
+        available_bytes: u64,
+        required_bytes: u64,
+    },
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Lock(#[from] LockError),
-    #[cfg(target_vendor = "apple")]
-    #[error(transparent)]
-    Apple(#[from] crate::backends::AppleBackendError),
 }

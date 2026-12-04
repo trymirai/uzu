@@ -1,4 +1,10 @@
-use shoji::types::session::vision::VisionImage;
+/// RGB image already scaled to the vision encoder grid
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisionImage {
+    pub pixels: Box<[u8]>,
+    pub width: u32,
+    pub height: u32,
+}
 use thiserror::Error;
 
 use crate::{backends::common::gpu_types::vision::CHANNELS, encodable_block::cell_grid::CellGrid};

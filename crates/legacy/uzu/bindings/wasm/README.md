@@ -18,7 +18,7 @@ const engine = await Engine.create(EngineConfig.create());
 
 Importing `@trymirai/uzu-wasm` directly works too.
 
-The API is the same as [`@trymirai/uzu`](https://www.npmjs.com/package/@trymirai/uzu), except for what the browser build doesn't include: text-to-speech, classification, `Player`, and the `Native` download manager.
+The API is the same as [`@trymirai/uzu`](https://www.npmjs.com/package/@trymirai/uzu), except for what the browser build doesn't include: classification.
 
 Importing the package loads `uzu_bg.wasm` from next to the bindings, so there is no `init()` to call. To load it from another location, import the bindings directly and pass its URL: `import init from '@trymirai/uzu-wasm/wasm/uzu.js'; await init({ module_or_path: url })`. That entry has no `for await` over streams and no zod tool helpers.
 

@@ -75,8 +75,6 @@ pub mod engine;
 pub mod helpers;
 #[cfg(not(target_family = "wasm"))]
 pub mod logs;
-#[cfg(not(target_family = "wasm"))]
-pub mod player;
 pub mod registry;
 pub mod storage;
 pub mod vision;

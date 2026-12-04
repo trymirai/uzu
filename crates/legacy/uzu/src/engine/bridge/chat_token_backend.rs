@@ -2,7 +2,10 @@ use std::{
     any::Any,
     path::PathBuf,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
 };
 
@@ -30,7 +33,10 @@ use uzu_engine::{
     backends::Backend,
     engine::{
         Engine,
-        language_model::{LanguageModel, stream::LanguageModelInput},
+        language_model::{
+            LanguageModel,
+            stream::{LanguageModelInput, LanguageModelStreamError, TokenStreamMetrics as UzuTokenStreamMetrics},
+        },
     },
 };
 
@@ -56,10 +62,10 @@ pub struct UzuChatTokenBackendInstance<B: Backend> {
 
 impl<B: Backend> UzuChatTokenBackendInstance<B> {
     pub async fn new(
+        engine: Arc<Engine<B>>,
         model_path: String,
         config: ChatConfig,
     ) -> Result<Self, ShojiBackendError> {
-        let engine = Engine::<B>::new().await.map_err(|err| err.to_string())?;
         let model_path = PathBuf::from(model_path);
         let model = engine.load_language_model(&model_path).await.map_err(|err| err.to_string())?;
 
@@ -188,47 +194,64 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
             }
         }
 
-        let stream = match self.model.stream(&model_input, model_state, options) {
-            Ok(stream) => stream,
-            Err(err) => {
-                return Box::pin(NoMetricsStream::new(error_to_stream_output(stream_error_to_backend_error(err))));
-            },
-        };
+        if cancel_token.is_cancelled() {
+            return Box::pin(NoMetricsStream::new(stream::empty()));
+        }
 
-        let metrics = stream.metrics().clone();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let watcher_flag = Arc::clone(&cancel_flag);
+        let watcher_token = cancel_token.clone();
+        kiban::rt::spawn(async move {
+            watcher_token.cancelled().await;
+            watcher_flag.store(true, Ordering::Release);
+        });
+
+        let stream =
+            match self.model.stream_with_cancel(&model_input, model_state, options, Some(Arc::clone(&cancel_flag))) {
+                Ok(stream) => stream,
+                Err(LanguageModelStreamError::Cancelled) => {
+                    return Box::pin(NoMetricsStream::new(stream::empty()));
+                },
+                Err(err) => {
+                    return Box::pin(NoMetricsStream::new(error_to_stream_output(stream_error_to_backend_error(err))));
+                },
+            };
+
+        let metrics = shoji_token_stream_metrics(stream.metrics());
         let inner = stream::unfold(
-            (Some(stream), 0, cancel_token.child_token()),
-            move |(stream, mut tokens_generated, cancel_token)| async move {
+            (Some(stream), 0, cancel_token.child_token(), cancel_flag),
+            move |(stream, mut tokens_generated, cancel_token, cancel_flag)| async move {
                 let mut stream = stream?;
+                if cancel_token.is_cancelled() {
+                    cancel_flag.store(true, Ordering::Release);
+                }
                 let (mut output, finished) = if cancel_token.is_cancelled() {
                     (None, true)
                 } else if token_limit.is_some_and(|token_limit| tokens_generated >= token_limit) {
                     (Some(Ok(TokenStreamOutput::LimitReached)), true)
                 } else {
-                    match stream
-                        .generate()
-                        .await
-                        .map_err(|error| ShojiBackendError::from(stream_error_to_backend_error(error)))
-                    {
+                    match stream.generate().await {
                         Ok(Some(token)) => {
                             tokens_generated += 1;
                             (Some(Ok(TokenStreamOutput::Token(token))), self.stop_token_ids.contains(&(token as i32)))
                         },
-                        Ok(None) => (None, true),
-                        Err(error) => (Some(Err(error)), true),
+                        Ok(None) | Err(LanguageModelStreamError::Cancelled) => (None, true),
+                        Err(error) => (Some(Err(ShojiBackendError::from(stream_error_to_backend_error(error)))), true),
                     }
                 };
                 if finished {
                     cancel_token.cancel();
                     if let Err(error) = stream.close().await
                         && !matches!(&output, Some(Err(_)))
+                        && !matches!(&error, LanguageModelStreamError::Cancelled)
                     {
                         output = Some(Err(stream_error_to_backend_error(error).into()));
                     }
                 }
-                let metrics = stream.metrics().clone();
-                output
-                    .map(|output| ((output, metrics), ((!finished).then_some(stream), tokens_generated, cancel_token)))
+                let metrics = shoji_token_stream_metrics(stream.metrics());
+                output.map(|output| {
+                    ((output, metrics), ((!finished).then_some(stream), tokens_generated, cancel_token, cancel_flag))
+                })
             },
         );
 
@@ -315,5 +338,16 @@ where
 
     fn metrics(&self) -> Self::Metrics {
         Some(self.metrics.clone())
+    }
+}
+
+fn shoji_token_stream_metrics(metrics: &UzuTokenStreamMetrics) -> TokenStreamMetrics {
+    TokenStreamMetrics {
+        num_prefill_forward_passes: metrics.num_prefill_forward_passes,
+        num_decode_forward_passes: metrics.num_decode_forward_passes,
+        num_tokens_prefilled: metrics.num_tokens_prefilled,
+        num_tokens_proposed: metrics.num_tokens_proposed,
+        num_tokens_accepted: metrics.num_tokens_accepted,
+        num_tokens_returned: metrics.num_tokens_returned,
     }
 }

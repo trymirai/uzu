@@ -64,15 +64,11 @@ inventory = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
 wasm-bindgen-futures = { workspace = true, optional = true }
 
-[target.'cfg(target_vendor = "apple")'.dependencies]
-objc2.workspace = true
-objc2-foundation.workspace = true
-block2.workspace = true
-
 [target.'cfg(target_family = "wasm")'.dependencies]
 uuid = { workspace = true, features = ["js"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+sysinfo.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

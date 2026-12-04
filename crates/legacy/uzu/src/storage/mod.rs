@@ -8,4 +8,4 @@ mod storage;
 pub use config::Config;
 pub use download_manager::{BearerToken, DownloadManagerType, DownloadPhase, DownloadState};
 pub use error::StorageError;
-pub use storage::Storage;
+pub use storage::{DownloadIntent, Storage};

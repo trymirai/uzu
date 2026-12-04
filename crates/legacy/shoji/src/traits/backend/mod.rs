@@ -2,7 +2,6 @@ pub mod chat_message;
 pub mod chat_token;
 pub mod classification;
 pub mod decision;
-pub mod text_to_speech;
 
 use std::{
     any::Any,
@@ -33,10 +32,6 @@ pub trait Backend: Send + Sync {
     }
 
     fn as_decision_capable(&self) -> Option<&dyn decision::DecisionBackend> {
-        None
-    }
-
-    fn as_text_to_speech_capable(&self) -> Option<&dyn text_to_speech::Backend> {
         None
     }
 }

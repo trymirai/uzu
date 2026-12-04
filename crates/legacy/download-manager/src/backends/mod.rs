@@ -1,6 +1,4 @@
 mod active_task;
-#[cfg(target_vendor = "apple")]
-mod apple;
 mod backend;
 mod backend_error;
 mod backend_event;
@@ -10,8 +8,6 @@ mod download_generation;
 mod universal;
 
 pub use active_task::ActiveTask;
-#[cfg(target_vendor = "apple")]
-pub use apple::{AppleBackend, AppleBackendError};
 pub use backend::Backend;
 pub use backend_error::BackendError;
 pub use backend_event::BackendEvent;

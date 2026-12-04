@@ -132,8 +132,7 @@ fn sampling_case() -> impl Strategy<Value = SamplingCase> {
                         top_k,
                         top_p,
                         min_p,
-                        repetition_penalty: None,       // TODO
-                        suffix_repetition_length: None, // TODO
+                        repetition_penalty: None, // TODO
                     }
                 },),
             ]

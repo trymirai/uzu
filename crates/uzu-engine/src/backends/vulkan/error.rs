@@ -65,7 +65,7 @@ pub enum VkContextError {
     #[error("cannot create the debug messenger: {0}")]
     DebugMessengerCreate(#[source] vk::Result),
 
-    #[error("no Vulkan 1.4 device has the features the backend needs")]
+    #[error("no Vulkan 1.3 device has the features the backend needs")]
     NoSuitableDevice,
 
     #[error("the Vulkan validation layer is not installed")]

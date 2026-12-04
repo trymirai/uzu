@@ -149,33 +149,6 @@ extension Model {
     }
 }
 
-extension Player {
-    public static func create() async throws -> Player {
-        try await playerCreate()
-    }
-}
-
-extension TextToSpeechSessionStream {
-    public func iterator() -> AsyncThrowingStream<TextToSpeechSessionStreamChunk, Swift.Error> {
-        AsyncThrowingStream<TextToSpeechSessionStreamChunk, Swift.Error> { continuation in
-            let task = Task {
-                while !Task.isCancelled {
-                    let item = await self.next()
-                    guard let item else {
-                        continuation.finish()
-                        break
-                    }
-                    continuation.yield(item)
-                }
-            }
-            continuation.onTermination = { [weak self] _ in
-                task.cancel()
-                self?.cancelToken().cancel()
-            }
-        }
-    }
-}
-
 extension ToolCallArgumentStream {
     public static func create(tools: [ToolNamespace]) -> ToolCallArgumentStream {
         toolCallArgumentStreamCreate(tools: tools)

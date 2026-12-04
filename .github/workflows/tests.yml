@@ -87,7 +87,9 @@ jobs:
             no-default-features: true
             features: ['uzu-engine/vulkan', 'uzu-engine/cpu']
           - host: 'linux'
-            crates: ['cli']
+            tests: true
+            crates: ['uzu-app-core', 'uzu-app-ffi', 'cli']
+            features: ['uzu-app-ffi/bindgen-cli']
           - host: 'linux'
             target: 'wasm32-unknown-unknown'
             crates: ['uzu']
@@ -273,21 +275,11 @@ jobs:
     strategy:
       matrix:
         include:
-          - host: 'macos'
-            runner: 'prefect-github-actions'
-            target: 'aarch64-apple-darwin'
-            bundle: 'dmg/*.dmg'
-            artifact: 'mirai-gui-macos-arm64'
           - host: 'linux'
             runner: 'ubuntu-22.04'
             target: 'x86_64-unknown-linux-gnu'
             bundle: 'deb/*.deb'
             artifact: 'mirai-gui-linux-x86_64'
-          - host: 'windows'
-            runner: 'windows-2025'
-            target: 'x86_64-pc-windows-msvc'
-            bundle: 'nsis/*.exe'
-            artifact: 'mirai-gui-windows-x86_64'
 
     defaults:
       run:
@@ -295,10 +287,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-      - if: ${{ runner.os == 'macOS' }}
-        uses: ./.github/actions/setup-nix
-      - if: ${{ runner.os != 'macOS' }}
-        uses: ./.github/actions/setup-legacy
+      - uses: ./.github/actions/setup-legacy
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -311,6 +300,36 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: target/${{ matrix.target }}/release/bundle/${{ matrix.bundle }}
+          if-no-files-found: error
+
+  build-uzu-windows:
+    name: build (uzu-windows)
+    runs-on: windows-2025
+    timeout-minutes: 120
+
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-legacy
+
+      - name: Lint with clippy
+        run: cargo +nightly clippy --locked -p uzu-windows --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked -p uzu-windows
+
+      - name: Build release binary
+        run: cargo build --locked --release -p uzu-windows --target x86_64-pc-windows-msvc
+
+      - name: Build NSIS installer
+        shell: pwsh
+        run: ./apps/uzu-windows/installer/build-installer.ps1 -Target x86_64-pc-windows-msvc -SkipBuild
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: uzu-windows-x86_64
+          path: target/x86_64-pc-windows-msvc/release/bundle/nsis/Uzu_*_x64-setup.exe
           if-no-files-found: error
 
   build-uzu-pi-extension:
@@ -355,7 +374,7 @@ jobs:
     name: completed
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    needs: [linters, tests, validate-bindings, linters-mirai-gui, tests-mirai-gui, build-mirai-gui, build-uzu-pi-extension]
+    needs: [linters, tests, validate-bindings, linters-mirai-gui, tests-mirai-gui, build-mirai-gui, build-uzu-windows, build-uzu-pi-extension]
     if: ${{ always() }}
 
     steps:
@@ -366,4 +385,5 @@ jobs:
           [ "${{ needs.linters-mirai-gui.result }}" = success ]
           [ "${{ needs.tests-mirai-gui.result }}" = success ]
           [ "${{ needs.build-mirai-gui.result }}" = success ]
+          [ "${{ needs.build-uzu-windows.result }}" = success ]
           [ "${{ needs.build-uzu-pi-extension.result }}" = success ]

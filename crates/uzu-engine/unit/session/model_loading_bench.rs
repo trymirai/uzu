@@ -19,7 +19,7 @@ fn bench_model_loading(c: &mut Criterion) {
             b.iter(|| {
                 // TODO: Should this reuse engine not measure creation?
                 let model_path = get_test_model_path();
-                let engine = block_on(Engine::<B>::new()).unwrap();
+                let engine = block_on(Engine::<B>::new(None)).unwrap();
                 // TODO: This should flush caches (maybe both cold/hot benchmarks?)
                 block_on(engine.load_language_model(&model_path)).unwrap();
             });

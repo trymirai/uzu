@@ -1,5 +1,6 @@
+use std::sync::{Arc, atomic::AtomicBool};
+
 use derive_more::Debug;
-use shoji::types::session::vision::VisionImage;
 use thiserror::Error;
 
 use crate::{
@@ -14,7 +15,11 @@ use crate::{
     utils::{timestamps::TimestampSender, trace},
 };
 pub use crate::{
-    encodable_block::sampling::SamplingMethod, engine::language_model::stream::stream::LanguageModelStream,
+    encodable_block::{
+        sampling::{RepetitionPenalty, SamplingMethod},
+        vision::VisionImage,
+    },
+    engine::language_model::stream::stream::{LanguageModelStream, TokenStreamMetrics},
 };
 
 mod stream;
@@ -51,6 +56,8 @@ pub enum LanguageModelStreamError<B: Backend> {
     ContextOverflow,
     #[error("Vision error: {0}")]
     Vision(#[from] VisionEncodeError<B>),
+    #[error("Cancelled")]
+    Cancelled,
 }
 
 impl<B: Backend> LanguageModel<B> {
@@ -70,5 +77,15 @@ impl<B: Backend> LanguageModel<B> {
         options: LanguageModelStreamOptions,
     ) -> Result<LanguageModelStream<'a, B>, LanguageModelStreamError<B>> {
         LanguageModelStream::new(self, input, state, options)
+    }
+
+    pub fn stream_with_cancel<'a>(
+        &'a self,
+        input: &[LanguageModelInput<'_>],
+        state: &'a mut LanguageModelState<B>,
+        options: LanguageModelStreamOptions,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<LanguageModelStream<'a, B>, LanguageModelStreamError<B>> {
+        LanguageModelStream::new_with_cancel(self, input, state, options, cancel_flag)
     }
 }

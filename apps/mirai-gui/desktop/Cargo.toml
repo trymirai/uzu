@@ -18,10 +18,10 @@ tracing-appender.workspace = true
 tauri.workspace = true
 tauri-plugin-dialog.workspace = true
 tauri-plugin-notification.workspace = true
+tauri-plugin-single-instance.workspace = true
 tauri-plugin-updater.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-plist.workspace = true
 schemars.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
@@ -29,17 +29,13 @@ futures.workspace = true
 jiff.workspace = true
 uuid.workspace = true
 dirs.workspace = true
-uzu = { workspace = true, features = ["metal"] }
-hanashi.workspace = true
+uzu-app-core.workspace = true
 
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2.workspace = true
-objc2-foundation.workspace = true
-block2.workspace = true
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSButton", "NSControl", "NSResponder", "NSView", "NSWindow"] }
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+uzu = { workspace = true, features = ["metal", "cpu"] }
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-tauri-plugin-single-instance.workspace = true
+[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))'.dependencies]
+uzu = { workspace = true, features = ["vulkan", "cpu"] }
 
 [lints]
 workspace = true

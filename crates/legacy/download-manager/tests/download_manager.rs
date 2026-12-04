@@ -37,7 +37,6 @@ fn assert_sequential(
 
 #[rstest]
 #[case::universal(DownloadManagerType::Universal)]
-#[cfg_attr(target_vendor = "apple", case::native(DownloadManagerType::Native))]
 #[tokio::test(flavor = "multi_thread")]
 async fn model_lifecycle(#[case] kind: DownloadManagerType) -> Result<(), Box<dyn std::error::Error>> {
     let registry = MockRegistry::start_with(Behavior::THROTTLED).await?;
@@ -120,7 +119,6 @@ async fn model_lifecycle(#[case] kind: DownloadManagerType) -> Result<(), Box<dy
 
 #[rstest]
 #[case::universal(DownloadManagerType::Universal, "part")]
-#[cfg_attr(target_vendor = "apple", case::native(DownloadManagerType::Native, "resume_data"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn startup_reconciliation(
     #[case] kind: DownloadManagerType,
@@ -177,10 +175,8 @@ async fn startup_reconciliation(
     assert!(destination.exists());
     assert!(artifact.exists());
     let mut progress = group.progress();
-    if kind == DownloadManagerType::Universal {
-        tokio::fs::write(&artifact, b"partial-and-more").await?;
-        wait_for_state(&group, &mut progress, |state| state.downloaded_bytes == b"partial-and-more".len() as i64).await;
-    }
+    tokio::fs::write(&artifact, b"partial-and-more").await?;
+    wait_for_state(&group, &mut progress, |state| state.downloaded_bytes == b"partial-and-more".len() as i64).await;
     drop(lock);
     wait_for_state(&group, &mut progress, |state| matches!(state.phase, DownloadPhase::Paused {})).await;
     assert!(!destination.exists());
@@ -210,7 +206,6 @@ async fn startup_reconciliation(
 
 #[rstest]
 #[case::universal(DownloadManagerType::Universal)]
-#[cfg_attr(target_vendor = "apple", case::native(DownloadManagerType::Native))]
 #[tokio::test(flavor = "multi_thread")]
 async fn failures(#[case] kind: DownloadManagerType) -> Result<(), Box<dyn std::error::Error>> {
     let manager = manager(kind);
@@ -264,7 +259,6 @@ async fn download_error_preserves_resume_artifact(
 
 #[rstest]
 #[case::universal(DownloadManagerType::Universal)]
-#[cfg_attr(target_vendor = "apple", case::native(DownloadManagerType::Native))]
 #[tokio::test(flavor = "multi_thread")]
 async fn declared_size_must_match(#[case] kind: DownloadManagerType) -> Result<(), Box<dyn std::error::Error>> {
     let manager = manager(kind);
@@ -299,7 +293,6 @@ async fn declared_size_must_match(#[case] kind: DownloadManagerType) -> Result<(
 
 #[rstest]
 #[case::universal(DownloadManagerType::Universal, "part")]
-#[cfg_attr(target_vendor = "apple", case::native(DownloadManagerType::Native, "resume_data"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_and_locks(
     #[case] kind: DownloadManagerType,
@@ -415,7 +408,6 @@ async fn universal_resume() -> Result<(), Box<dyn std::error::Error>> {
 
 #[rstest]
 #[case::universal(DownloadManagerType::Universal)]
-#[cfg_attr(target_vendor = "apple", case::native(DownloadManagerType::Native))]
 #[tokio::test(flavor = "multi_thread")]
 async fn locked_takeover(#[case] kind: DownloadManagerType) -> Result<(), Box<dyn std::error::Error>> {
     let registry = MockRegistry::start().await?;
@@ -437,7 +429,6 @@ async fn locked_takeover(#[case] kind: DownloadManagerType) -> Result<(), Box<dy
 
 #[rstest]
 #[case::universal(DownloadManagerType::Universal)]
-#[cfg_attr(target_vendor = "apple", case::native(DownloadManagerType::Native))]
 #[tokio::test(flavor = "multi_thread")]
 async fn ancestor_destination_rejected(#[case] kind: DownloadManagerType) -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
@@ -452,7 +443,6 @@ async fn ancestor_destination_rejected(#[case] kind: DownloadManagerType) -> Res
 
 #[rstest]
 #[case::universal(DownloadManagerType::Universal)]
-#[cfg_attr(target_vendor = "apple", case::native(DownloadManagerType::Native))]
 #[tokio::test(flavor = "multi_thread")]
 async fn bearer_token(#[case] kind: DownloadManagerType) -> Result<(), Box<dyn std::error::Error>> {
     let manager = manager(kind);

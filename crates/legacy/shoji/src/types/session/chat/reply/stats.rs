@@ -129,9 +129,9 @@ impl Display for ChatReplyJoulesPerToken {
             Self::Components {
                 cpu,
                 gpu,
+                ane,
                 dram,
-                ..
-            } => write!(formatter, "{:.2} J/tok", cpu + gpu + dram),
+            } => write!(formatter, "{:.2} J/tok", cpu + gpu + ane + dram),
         }
     }
 }
@@ -196,5 +196,22 @@ impl ChatReplyStats {
     #[bindings::export(Method(Getter))]
     pub fn output_joules_per_token(&self) -> Option<ChatReplyJoulesPerToken> {
         self.output_energy.as_ref()?.per_token(self.tokens_count_output?.checked_sub(1)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::types::session::chat::reply::stats::ChatReplyJoulesPerToken;
+
+    #[test]
+    fn joules_per_token_display_includes_ane() {
+        let energy = ChatReplyJoulesPerToken::Components {
+            cpu: 0.10,
+            gpu: 0.20,
+            ane: 0.30,
+            dram: 0.40,
+        };
+        assert!((energy.total() - 1.0).abs() < 1e-12);
+        assert_eq!(energy.to_string(), "1.00 J/tok");
     }
 }

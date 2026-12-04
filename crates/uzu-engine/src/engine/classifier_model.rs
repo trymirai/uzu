@@ -2,7 +2,6 @@ use std::{cmp::min, collections::HashMap, io, path::Path, sync::Arc};
 
 use derive_more::Debug;
 use half::bf16;
-use shoji::{traits::backend::classification::ClassifierOutput, types::session::classification::TokenCodecConfig};
 use thiserror::Error;
 use tokenizers::Tokenizer;
 
@@ -11,10 +10,16 @@ use crate::{
     config::{model::classifier_model::ClassifierModelConfig, token_codec::AnyTokenCodecConfig},
     data_type::DataType,
     encodable_block::classifier::{Classifier as ClassifierEncodable, ClassifierError as ClassifierEncodableError},
-    engine::Engine,
+    engine::{Engine, token_codec::TokenCodecConfig},
     safetensors::{ParameterLoader, ParameterLoaderError},
     utils::file,
 };
+
+#[derive(Clone, Debug)]
+pub struct ClassifierOutput {
+    pub logits: Vec<f32>,
+    pub probabilities: HashMap<String, f32>,
+}
 
 pub struct ClassifierModel<B: Backend> {
     context: Arc<B::Context>,

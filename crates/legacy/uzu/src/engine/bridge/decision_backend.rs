@@ -13,13 +13,17 @@ use uzu_engine::{
     engine::{Engine, decision_model::DecisionModel},
 };
 
+use crate::engine::bridge::helpers::shoji_token_codec_config;
+
 pub struct UzuDecisionBackendInstance<B: Backend> {
     model: Arc<DecisionModel<B>>,
 }
 
 impl<B: Backend> UzuDecisionBackendInstance<B> {
-    pub async fn new(model_path: String) -> Result<Self, BackendError> {
-        let engine = Engine::<B>::new().await.map_err(|err| err.to_string())?;
+    pub async fn new(
+        engine: Arc<Engine<B>>,
+        model_path: String,
+    ) -> Result<Self, BackendError> {
         let model_path = PathBuf::from(model_path);
         let model = engine.load_decision_model(&model_path).await.map_err(|err| err.to_string())?;
         Ok(Self {
@@ -34,7 +38,7 @@ impl<B: Backend> DecisionInstance for UzuDecisionBackendInstance<B> {
     }
 
     fn token_codec_config(&self) -> TokenCodecConfig {
-        self.model.token_codec_config()
+        shoji_token_codec_config(self.model.token_codec_config())
     }
 
     fn codes(&self) -> Vec<String> {
@@ -47,7 +51,16 @@ impl<B: Backend> DecisionInstance for UzuDecisionBackendInstance<B> {
         option_count: usize,
     ) -> Pin<Box<dyn Future<Output = Result<DecisionSessionOutput, BackendError>> + Send + 'a>> {
         Box::pin(async move {
-            self.model.probabilities(input, option_count).await.map_err(|err| BackendError::from(err.to_string()))
+            let output = self
+                .model
+                .probabilities(input, option_count)
+                .await
+                .map_err(|err| BackendError::from(err.to_string()))?;
+            Ok(DecisionSessionOutput {
+                probabilities: output.probabilities,
+                prefill_duration: output.prefill_duration,
+                memory_used_bytes: output.memory_used_bytes,
+            })
         })
     }
 }

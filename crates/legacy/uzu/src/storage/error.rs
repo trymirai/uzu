@@ -42,9 +42,27 @@ impl From<DownloadError> for StorageError {
             | DownloadError::FileDownload(FileDownloadError::Backend(BackendError::Lock(LockError::LockedByOther {
                 ..
             }))) => Self::Locked {},
+            DownloadError::Backend(BackendError::InsufficientDiskSpace {
+                available_bytes,
+                required_bytes,
+            })
+            | DownloadError::FileDownload(FileDownloadError::Backend(BackendError::InsufficientDiskSpace {
+                available_bytes,
+                required_bytes,
+            })) => Self::DownloadManager {
+                message: format!(
+                    "Insufficient disk space: {available_bytes} bytes available, {required_bytes} bytes required"
+                ),
+            },
             error => Self::DownloadManager {
                 message: error.to_string(),
             },
         }
+    }
+}
+
+impl StorageError {
+    pub fn is_insufficient_disk_space(&self) -> bool {
+        matches!(self, Self::DownloadManager { message } if message.starts_with("Insufficient disk space:"))
     }
 }

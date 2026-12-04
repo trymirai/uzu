@@ -5,7 +5,7 @@ use bitflags::bitflags;
 
 use crate::backends::vulkan::{VkContextError, VkCooperativeMatrix2Features, VkKernelError, VkShaderBfloat16Features};
 
-pub const API_VERSION_1_4: u32 = vk::make_api_version(0, 1, 4, 0);
+pub const API_VERSION_1_3: u32 = vk::make_api_version(0, 1, 3, 0);
 
 pub struct VkPhysicalDevice {
     pub handle: vk::PhysicalDevice,
@@ -15,6 +15,7 @@ pub struct VkPhysicalDevice {
     pub limits: VkDeviceLimits,
     pub capabilities: VkDeviceCapabilities,
     pub gpu_core_count: Option<u32>,
+    pub memory_budget: bool,
 }
 
 impl VkPhysicalDevice {
@@ -65,7 +66,7 @@ impl VkPhysicalDevice {
             .push_next(&mut float_controls);
         unsafe { instance.get_physical_device_properties2(physical_device, &mut properties2) }
         let properties = properties2.properties;
-        if properties.api_version < API_VERSION_1_4 {
+        if properties.api_version < API_VERSION_1_3 {
             return Ok(None);
         }
         let queue_families = unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
@@ -77,11 +78,14 @@ impl VkPhysicalDevice {
 
         let mut vk11features = vk::PhysicalDeviceVulkan11Features::default();
         let mut vk12features = vk::PhysicalDeviceVulkan12Features::default();
+        let mut vk13features = vk::PhysicalDeviceVulkan13Features::default();
         let mut matrix_features = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
         let mut bfloat16_features = VkShaderBfloat16Features::default();
         let mut matrix2_features = VkCooperativeMatrix2Features::default();
-        let mut features2 =
-            vk::PhysicalDeviceFeatures2::default().push_next(&mut vk11features).push_next(&mut vk12features);
+        let mut features2 = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut vk11features)
+            .push_next(&mut vk12features)
+            .push_next(&mut vk13features);
         let matrix_extension = has_extension(khr::cooperative_matrix::NAME);
         if matrix_extension {
             features2 = features2.push_next(&mut matrix_features);
@@ -95,11 +99,24 @@ impl VkPhysicalDevice {
             features2 = features2.push_next(&mut bfloat16_features);
         }
         unsafe { instance.get_physical_device_features2(physical_device, &mut features2) }
-        // Vulkan 1.4 mandates every other feature that `create_device` enables.
+        // Verify every core feature that `create_device` turns on, since Vulkan 1.3 leaves several optional.
         let meets_requirements = [
-            vk12features.storage_push_constant8,
+            features2.features.shader_int16,
+            vk11features.storage_buffer16_bit_access,
             vk11features.storage_push_constant16,
+            vk12features.shader_int8,
+            vk12features.storage_buffer8_bit_access,
+            vk12features.storage_push_constant8,
             vk12features.shader_float16,
+            vk12features.shader_subgroup_extended_types,
+            vk12features.buffer_device_address,
+            vk12features.vulkan_memory_model,
+            vk12features.vulkan_memory_model_device_scope,
+            vk13features.maintenance4,
+            vk13features.synchronization2,
+            vk13features.subgroup_size_control,
+            vk13features.compute_full_subgroups,
+            vk13features.shader_integer_dot_product,
             float_controls.shader_rounding_mode_rte_float16,
             float_controls.shader_rounding_mode_rte_float32,
             float_controls.shader_signed_zero_inf_nan_preserve_float16,
@@ -170,6 +187,7 @@ impl VkPhysicalDevice {
         .into_iter()
         .filter_map(|(capability, supported)| supported.then_some(capability))
         .collect();
+        let memory_budget = has_extension(ash::ext::memory_budget::NAME);
         Ok(Some(Self {
             handle: physical_device,
             name: properties.device_name_as_c_str().unwrap_or_default().to_string_lossy().into(),
@@ -178,6 +196,7 @@ impl VkPhysicalDevice {
             limits,
             capabilities,
             gpu_core_count: gpu_core_count(instance, physical_device, has_extension),
+            memory_budget,
         }))
     }
 
@@ -196,6 +215,9 @@ impl VkPhysicalDevice {
             .intersects(VkDeviceCapabilities::BF16_TENSOR_CORES | VkDeviceCapabilities::INT8_TENSOR_CORES);
         let element_fold = self.capabilities.contains(VkDeviceCapabilities::INT8_ELEMENT_FOLD);
         let mut device_extensions = Vec::new();
+        if self.memory_budget {
+            device_extensions.push(ash::ext::memory_budget::NAME.as_ptr());
+        }
         if matrices {
             device_extensions.push(khr::cooperative_matrix::NAME.as_ptr());
         }

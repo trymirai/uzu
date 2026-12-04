@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[bindings::export(Enumeration)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -7,10 +7,16 @@ pub enum ModelSpecialization {
     Chat {},
     Classification {},
     Decision {},
-    TextToSpeech {},
     Translation {},
     Speculation {},
     Vision {},
+}
+
+pub fn deserialize_known_specializations<'de, D: Deserializer<'de>>(
+    deserializer: D
+) -> Result<Vec<ModelSpecialization>, D::Error> {
+    let raw = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw.into_iter().filter_map(|value| serde_json::from_value(value).ok()).collect())
 }
 
 impl ModelSpecialization {
@@ -19,7 +25,6 @@ impl ModelSpecialization {
             ModelSpecialization::Chat {} => "Chat".to_string(),
             ModelSpecialization::Classification {} => "Classification".to_string(),
             ModelSpecialization::Decision {} => "Decision".to_string(),
-            ModelSpecialization::TextToSpeech {} => "Text to Speech".to_string(),
             ModelSpecialization::Translation {} => "Translation".to_string(),
             ModelSpecialization::Speculation {} => "Speculation".to_string(),
             ModelSpecialization::Vision {} => "Vision".to_string(),

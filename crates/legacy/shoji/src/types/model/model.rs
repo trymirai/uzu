@@ -19,6 +19,7 @@ pub struct Model {
     pub family: Option<ModelFamily>,
     pub properties: Option<ModelProperties>,
     pub quantization: Option<ModelQuantization>,
+    #[serde(deserialize_with = "crate::types::model::specialization::deserialize_known_specializations")]
     pub specializations: Vec<ModelSpecialization>,
     pub accessibility: ModelAccessibility,
     #[serde(default)]
@@ -176,11 +177,6 @@ impl Model {
     #[bindings::export(Method(Getter))]
     pub fn is_classification_capable(&self) -> bool {
         self.specializations.contains(&ModelSpecialization::Classification {})
-    }
-
-    #[bindings::export(Method(Getter))]
-    pub fn is_text_to_speech_capable(&self) -> bool {
-        self.specializations.contains(&ModelSpecialization::TextToSpeech {})
     }
 
     #[bindings::export(Method(Getter))]

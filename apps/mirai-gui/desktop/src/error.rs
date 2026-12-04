@@ -4,9 +4,8 @@ pub enum AppError {
     Engine(#[from] uzu::engine::EngineError),
     #[error(transparent)]
     ChatSession(#[from] uzu::session::chat::ChatSessionError),
-    #[cfg(target_os = "macos")]
     #[error(transparent)]
-    Authorization(#[from] crate::cli_installer::AuthError),
+    Core(#[from] uzu_app_core::AppCoreError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]

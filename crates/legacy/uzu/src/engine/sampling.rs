@@ -35,14 +35,13 @@ fn sampling_method(method: UzuSamplingMethod) -> SamplingMethod {
             top_p,
             min_p,
             repetition_penalty,
-            suffix_repetition_length,
         } => SamplingMethod::Stochastic {
             temperature: temperature.map(sampling_float),
             top_k: top_k.map(i64::from),
             top_p: top_p.map(sampling_float),
             min_p: min_p.map(sampling_float),
-            repetition_penalty: repetition_penalty.map(sampling_float),
-            suffix_repetition_length: suffix_repetition_length.map(i64::from),
+            repetition_penalty: repetition_penalty.map(|penalty| sampling_float(penalty.factor)),
+            suffix_repetition_length: repetition_penalty.map(|penalty| i64::from(penalty.window.get())),
         },
     }
 }
@@ -55,7 +54,12 @@ fn sampling_float(value: f32) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::num::NonZeroU32;
+
+    use shoji::types::basic::SamplingMethod;
+    use uzu_engine::engine::language_model::stream::{RepetitionPenalty, SamplingMethod as UzuSamplingMethod};
+
+    use crate::engine::sampling::{sampling_float, sampling_method};
 
     #[test]
     fn sampling_method_maps_all_fields() {
@@ -66,8 +70,10 @@ mod tests {
                 top_k: Some(20),
                 top_p: Some(0.95),
                 min_p: Some(0.05),
-                repetition_penalty: Some(1.1),
-                suffix_repetition_length: Some(64),
+                repetition_penalty: Some(RepetitionPenalty {
+                    factor: 1.1,
+                    window: NonZeroU32::new(64).unwrap(),
+                }),
             }),
             SamplingMethod::Stochastic {
                 temperature: Some(0.6),
@@ -85,7 +91,6 @@ mod tests {
                 top_p: None,
                 min_p: None,
                 repetition_penalty: None,
-                suffix_repetition_length: None,
             }),
             SamplingMethod::Stochastic {
                 temperature: None,

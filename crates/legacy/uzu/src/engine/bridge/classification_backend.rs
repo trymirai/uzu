@@ -7,9 +7,9 @@ use shoji::{
         backend::{
             Error as BackendError, Instance as BackendInstance, InstanceStream, NoMetricsStream,
             classification::{
-                Instance as ClassificationInstance, StreamConfig as ClassificationStreamConfig,
-                StreamInput as ClassificationStreamInput, StreamMetrics as ClassificationStreamMetrics,
-                StreamOutput as ClassificationStreamOutput,
+                ClassifierOutput as ShojiClassifierOutput, Instance as ClassificationInstance,
+                StreamConfig as ClassificationStreamConfig, StreamInput as ClassificationStreamInput,
+                StreamMetrics as ClassificationStreamMetrics, StreamOutput as ClassificationStreamOutput,
             },
         },
     },
@@ -22,16 +22,22 @@ use uzu_engine::{
     engine::{Engine, classifier_model::ClassifierModel},
 };
 
+use crate::engine::bridge::helpers::shoji_token_codec_config;
+
 pub struct UzuClassificationBackendInstance<B: Backend> {
+    engine: Arc<Engine<B>>,
     model: Arc<ClassifierModel<B>>,
 }
 
 impl<B: Backend> UzuClassificationBackendInstance<B> {
-    pub async fn new(model_path: String) -> Result<Self, BackendError> {
-        let engine = Engine::<B>::new().await.map_err(|err| err.to_string())?;
+    pub async fn new(
+        engine: Arc<Engine<B>>,
+        model_path: String,
+    ) -> Result<Self, BackendError> {
         let model_path = PathBuf::from(model_path);
         let model = engine.load_classifier_model(&model_path).await.map_err(|err| err.to_string())?;
         Ok(Self {
+            engine,
             model: Arc::new(model),
         })
     }
@@ -61,15 +67,19 @@ impl<B: Backend> BackendInstance for UzuClassificationBackendInstance<B> {
         >,
     > {
         Box::pin(NoMetricsStream::new(
-            stream::once(
-                async move { self.model.classify(input).await.map_err(|err| BackendError::from(err.to_string())) },
-            )
+            stream::once(async move {
+                let output = self.model.classify(input).await.map_err(|err| BackendError::from(err.to_string()))?;
+                Ok(ShojiClassifierOutput {
+                    logits: output.logits,
+                    probabilities: output.probabilities,
+                })
+            })
             .take_until(cancel_token.cancelled_owned()),
         ))
     }
 
     fn peak_memory_usage(&self) -> Option<usize> {
-        None
+        self.engine.peak_memory_usage()
     }
 }
 
@@ -79,7 +89,7 @@ impl<B: Backend> ClassificationInstance for UzuClassificationBackendInstance<B> 
     }
 
     fn token_codec_config(&self) -> TokenCodecConfig {
-        self.model.token_codec_config()
+        shoji_token_codec_config(self.model.token_codec_config())
     }
 }
 

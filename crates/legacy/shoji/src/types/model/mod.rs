@@ -19,5 +19,5 @@ pub use model_source::ModelSource;
 pub use properties::ModelProperties;
 pub use quantization::ModelQuantization;
 pub use registry::ModelRegistry;
-pub use specialization::ModelSpecialization;
+pub use specialization::{ModelSpecialization, deserialize_known_specializations};
 pub use vendor::ModelVendor;

@@ -31,19 +31,9 @@ impl DownloadManager {
         runtime_handle: RuntimeHandle,
     ) -> Self {
         let backend: Arc<dyn Backend> = match kind {
-            #[cfg(target_vendor = "apple")]
-            DownloadManagerType::Native => Arc::new(crate::backends::AppleBackend::new(runtime_handle)),
             DownloadManagerType::Universal => Arc::new(UniversalBackend::new(runtime_handle)),
         };
-        #[cfg(target_vendor = "apple")]
-        let bundle_id = crate::backends::AppleBackend::background_bundle_identifier();
-        #[cfg(not(target_vendor = "apple"))]
-        let bundle_id = String::new();
-        let manager_id = if bundle_id.is_empty() {
-            format!("mirai.{}", backend.name())
-        } else {
-            format!("{bundle_id}.mirai.{}", backend.name())
-        };
+        let manager_id = format!("mirai.{}", backend.name());
         tracing::debug!(%manager_id, "download manager created");
         Self {
             owner: LockOwner {

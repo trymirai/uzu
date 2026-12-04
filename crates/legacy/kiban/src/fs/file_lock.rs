@@ -63,7 +63,70 @@ impl FileLock {
             }))
         }
 
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+
+            const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+            const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+            const ERROR_LOCK_VIOLATION: i32 = 33;
+            const SENTINEL_OFFSET: u64 = 0x7FFF_FFFF_FFFF_FFFE;
+
+            #[repr(C)]
+            struct Overlapped {
+                internal: usize,
+                internal_high: usize,
+                offset: u32,
+                offset_high: u32,
+                h_event: *mut std::ffi::c_void,
+            }
+
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn LockFileEx(
+                    h_file: *mut std::ffi::c_void,
+                    dw_flags: u32,
+                    dw_reserved: u32,
+                    n_number_of_bytes_to_lock_low: u32,
+                    n_number_of_bytes_to_lock_high: u32,
+                    lp_overlapped: *mut Overlapped,
+                ) -> i32;
+            }
+
+            let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+            let mut overlapped = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: SENTINEL_OFFSET as u32,
+                offset_high: (SENTINEL_OFFSET >> 32) as u32,
+                h_event: std::ptr::null_mut(),
+            };
+            // Lock only a sentinel byte past EOF so owner metadata at offset 0 stays readable under Windows mandatory locks.
+            let ok = unsafe {
+                LockFileEx(
+                    file.as_raw_handle(),
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    1,
+                    0,
+                    &mut overlapped,
+                )
+            };
+            if ok != 0 {
+                Ok(Some(Self {
+                    file,
+                }))
+            } else {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION) {
+                    Ok(None)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+
+        #[cfg(all(not(target_family = "wasm"), not(windows)))]
         {
             let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
             match file.try_lock() {

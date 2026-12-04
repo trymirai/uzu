@@ -15,6 +15,7 @@ use crate::{
 pub mod classifier_model;
 pub mod decision_model;
 pub mod language_model;
+pub mod token_codec;
 
 pub struct Engine<B: Backend> {
     _capture_span: Option<CaptureMatcherSpan>,
@@ -30,8 +31,10 @@ pub enum EngineNewError<B: Backend> {
 }
 
 impl<B: Backend> Engine<B> {
-    pub async fn new() -> Result<Arc<Self>, EngineNewError<B>> {
-        let context = <B::Context as Context>::new().await.map_err(EngineNewError::Backend)?;
+    pub async fn new(pipeline_cache_dir: Option<&Path>) -> Result<Arc<Self>, EngineNewError<B>> {
+        let context = <B::Context as Context>::new_with_pipeline_cache(pipeline_cache_dir)
+            .await
+            .map_err(EngineNewError::Backend)?;
         let capture_span = CAPTURE_MATCHER.capture::<B>(&context, "")?;
 
         Ok(Arc::new(Self {

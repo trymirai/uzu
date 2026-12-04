@@ -1,6 +1,10 @@
-use std::{io, path::Path, sync::Arc, time::Instant};
+use std::{
+    io,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use shoji::{traits::backend::decision::DecisionSessionOutput, types::session::classification::TokenCodecConfig};
 use thiserror::Error;
 use tokenizers::Tokenizer;
 
@@ -12,10 +16,17 @@ use crate::{
     },
     data_type::DataType,
     encodable_block::decision::{Decision, DecisionError},
-    engine::Engine,
+    engine::{Engine, token_codec::TokenCodecConfig},
     safetensors::{ParameterLoader, ParameterLoaderError},
     utils::file,
 };
+
+#[derive(Clone, Debug)]
+pub struct DecisionSessionOutput {
+    pub probabilities: Vec<f32>,
+    pub prefill_duration: Duration,
+    pub memory_used_bytes: Option<usize>,
+}
 
 #[derive(Debug, Error)]
 pub enum DecisionModelError<B: Backend> {

@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -29,24 +32,29 @@ impl ModelTask {
         total_bytes: i64,
         manager: Arc<DownloadManager>,
         events: broadcast::Sender<(ModelIdentifier, DownloadState)>,
+        seq: Arc<AtomicU64>,
         previous: Option<Arc<ModelTask>>,
     ) -> Self {
         let (result, _) = watch::channel(None);
         let sender = result.clone();
+        let emit = move |id: ModelIdentifier, state: DownloadState| {
+            seq.fetch_add(1, Ordering::SeqCst);
+            let _ = events.send((id, state));
+        };
         let worker = kiban::rt::spawn({
             let request = request.clone();
             async move {
                 if let Some(previous) = previous {
                     previous.stop().await;
                 }
-                let _ = events.send((
+                emit(
                     identifier.clone(),
                     DownloadState {
                         total_bytes,
                         downloaded_bytes: 0,
                         phase: DownloadPhase::Initializing {},
                     },
-                ));
+                );
                 let initialized = match request {
                     Ok(request) => tokio::select! {
                         result = manager.download_task(request) => result.map_err(StorageError::from),
@@ -62,14 +70,14 @@ impl ModelTask {
                         let mut progress = task.progress();
                         // `progress` only reports changes, and an already downloaded model has none:
                         // announce the state that replaces `Initializing`.
-                        let _ = events.send((identifier.clone(), task.state()));
+                        emit(identifier.clone(), task.state());
                         while let Some(state) = progress.next().await {
-                            let _ = events.send((identifier.clone(), state));
+                            emit(identifier.clone(), state);
                         }
                     },
                     Err(error) => {
                         tracing::warn!(%identifier, %error, "unable to initialize model download");
-                        let _ = events.send((identifier, Self::error_state(total_bytes, &error)));
+                        emit(identifier, Self::error_state(total_bytes, &error));
                     },
                 }
             }

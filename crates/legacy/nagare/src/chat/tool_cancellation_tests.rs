@@ -167,6 +167,8 @@ async fn session() -> (ChatSession, Arc<FunctionGemma>) {
         state: Arc::new(Mutex::new(ChatSessionState::Idle)),
         messages: Arc::new(Mutex::new(Vec::new())),
         tool_registry: Some(Arc::new(Mutex::new(ToolRegistry::new()))),
+        active_cancel: Arc::new(Mutex::new(None)),
+        idle_notify: Arc::new(tokio::sync::Notify::new()),
     };
     session
         .add_tool(ToolDescriptor::new(

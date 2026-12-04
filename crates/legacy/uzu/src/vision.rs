@@ -1,7 +1,7 @@
 use std::io::Cursor;
 
 use image::{DynamicImage, ImageDecoder, ImageError, ImageReader, RgbImage, imageops, imageops::FilterType};
-use shoji::types::session::vision::VisionImage;
+use uzu_engine::engine::language_model::stream::VisionImage;
 
 #[cfg(target_vendor = "apple")]
 use self::heic::get_heic_rgb_image;

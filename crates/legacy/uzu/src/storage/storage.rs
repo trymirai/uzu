@@ -1,10 +1,15 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-use download_manager::{DestinationLock, DownloadManager, DownloadState, DownloadTask, DownloadTaskRequest};
+use download_manager::{
+    DestinationLock, DownloadManager, DownloadPhase, DownloadState, DownloadTask, DownloadTaskRequest,
+};
 use kiban::{fs, rt::RuntimeHandle};
 use shoji::types::{
     basic::File,
@@ -24,10 +29,19 @@ use crate::{
     },
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadIntent {
+    Active,
+    Paused,
+}
+
 pub struct Storage {
     config: Config,
     download_manager: Option<Arc<DownloadManager>>,
     tasks: TokioMutex<ModelTasks>,
+    intents: TokioMutex<HashMap<ModelIdentifier, DownloadIntent>>,
+    os_suspended: TokioMutex<HashSet<ModelIdentifier>>,
+    seq: Arc<AtomicU64>,
     refresh_lock: TokioMutex<()>,
     events: TokioBroadcastSender<(ModelIdentifier, DownloadState)>,
 }
@@ -50,9 +64,31 @@ impl Storage {
             download_manager,
             config,
             tasks: TokioMutex::new(ModelTasks::new()),
+            intents: TokioMutex::new(HashMap::new()),
+            os_suspended: TokioMutex::new(HashSet::new()),
+            seq: Arc::new(AtomicU64::new(0)),
             refresh_lock: TokioMutex::new(()),
             events,
         })
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        self.seq.load(Ordering::SeqCst)
+    }
+
+    pub async fn intent(
+        &self,
+        identifier: &ModelIdentifier,
+    ) -> DownloadIntent {
+        if let Some(intent) = self.intents.lock().await.get(identifier).copied() {
+            return intent;
+        }
+        if let Some(task) = self.tasks.lock().await.get(identifier)
+            && matches!(task.state().phase, DownloadPhase::Downloading {})
+        {
+            return DownloadIntent::Active;
+        }
+        DownloadIntent::Paused
     }
 
     pub fn cache_model_path(
@@ -123,6 +159,7 @@ impl Storage {
                     total_bytes,
                     Arc::clone(manager),
                     self.events.clone(),
+                    Arc::clone(&self.seq),
                     previous,
                 )),
             );
@@ -207,6 +244,7 @@ impl Storage {
                     task.state().total_bytes,
                     Arc::clone(self.manager()?),
                     self.events.clone(),
+                    Arc::clone(&self.seq),
                     Some(Arc::clone(task)),
                 ));
                 tasks.insert(identifier.clone(), replacement);
@@ -223,6 +261,9 @@ impl Storage {
         &self,
         identifier: &ModelIdentifier,
     ) -> Result<(), StorageError> {
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        self.intents.lock().await.insert(identifier.clone(), DownloadIntent::Active);
+        self.os_suspended.lock().await.remove(identifier);
         {
             let mut tasks = self.tasks.lock().await;
             if let Some(task) = tasks.get(identifier)
@@ -237,6 +278,7 @@ impl Storage {
                     task.state().total_bytes,
                     Arc::clone(self.manager()?),
                     self.events.clone(),
+                    Arc::clone(&self.seq),
                     Some(Arc::clone(task)),
                 ));
                 tasks.insert(identifier.clone(), replacement);
@@ -251,13 +293,55 @@ impl Storage {
         &self,
         identifier: &ModelIdentifier,
     ) -> Result<(), StorageError> {
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        self.intents.lock().await.insert(identifier.clone(), DownloadIntent::Paused);
+        self.os_suspended.lock().await.remove(identifier);
         Ok(self.model(identifier).await?.pause().await?)
+    }
+
+    pub async fn suspend_all_for_os(&self) -> Result<Vec<ModelIdentifier>, StorageError> {
+        let entries: Vec<(ModelIdentifier, Arc<ModelTask>)> = {
+            let tasks = self.tasks.lock().await;
+            tasks.iter().map(|(id, task)| (id.clone(), Arc::clone(task))).collect()
+        };
+        let active_intents = self.intents.lock().await.clone();
+        let mut suspended = Vec::new();
+        for (identifier, task) in entries {
+            let in_progress = task.state().is_in_progress();
+            let marked_active = active_intents.get(&identifier) == Some(&DownloadIntent::Active);
+            if !in_progress && !marked_active {
+                continue;
+            }
+            self.intents.lock().await.entry(identifier.clone()).or_insert(DownloadIntent::Active);
+            if let Ok(ready) = task.ready().await {
+                ready.pause().await?;
+            }
+            self.os_suspended.lock().await.insert(identifier.clone());
+            self.seq.fetch_add(1, Ordering::SeqCst);
+            suspended.push(identifier);
+        }
+        Ok(suspended)
+    }
+
+    pub async fn resume_os_suspended(&self) -> Result<(), StorageError> {
+        let suspended: Vec<ModelIdentifier> = self.os_suspended.lock().await.drain().collect();
+        for identifier in suspended {
+            let still_active = self.intents.lock().await.get(&identifier) == Some(&DownloadIntent::Active);
+            let exists = self.tasks.lock().await.contains_key(&identifier);
+            if still_active && exists {
+                self.download(&identifier).await?;
+            }
+        }
+        Ok(())
     }
 
     pub async fn delete(
         &self,
         identifier: &ModelIdentifier,
     ) -> Result<(), StorageError> {
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        self.intents.lock().await.remove(identifier);
+        self.os_suspended.lock().await.remove(identifier);
         let task = self.model(identifier).await?;
         self.prepare_checkpoint(&task.request().destination, false).await?;
         Ok(task.delete().await?)

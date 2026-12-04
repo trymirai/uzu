@@ -42,6 +42,12 @@ impl<B: Backend> Sampling<B> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct RepetitionPenalty {
+    pub factor: f32,
+    pub window: std::num::NonZeroU32,
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum SamplingMethod {
     Greedy,
@@ -50,8 +56,7 @@ pub enum SamplingMethod {
         top_k: Option<u32>,
         top_p: Option<f32>,
         min_p: Option<f32>,
-        repetition_penalty: Option<f32>,
-        suffix_repetition_length: Option<u32>,
+        repetition_penalty: Option<RepetitionPenalty>,
     },
 }
 
@@ -60,9 +65,9 @@ impl SamplingMethod {
         match self {
             SamplingMethod::Greedy => None,
             SamplingMethod::Stochastic {
-                suffix_repetition_length,
+                repetition_penalty,
                 ..
-            } => *suffix_repetition_length,
+            } => repetition_penalty.map(|penalty| penalty.window.get()),
         }
     }
 }
@@ -96,18 +101,16 @@ impl<B: Backend> Sampling<B> {
 
         let sampling_length = sampling_range.end - sampling_range.start;
 
-        let (is_stochastic, temperature, top_k, top_p, min_p, repetition_penalty, suffix_repetition_length) =
-            match sampling_method {
-                SamplingMethod::Greedy => (false, None, None, None, None, None, None),
-                SamplingMethod::Stochastic {
-                    temperature,
-                    top_k,
-                    top_p,
-                    min_p,
-                    repetition_penalty,
-                    suffix_repetition_length,
-                } => (true, *temperature, *top_k, *top_p, *min_p, *repetition_penalty, *suffix_repetition_length),
-            };
+        let (is_stochastic, temperature, top_k, top_p, min_p, repetition_penalty) = match sampling_method {
+            SamplingMethod::Greedy => (false, None, None, None, None, None),
+            SamplingMethod::Stochastic {
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                repetition_penalty,
+            } => (true, *temperature, *top_k, *top_p, *min_p, *repetition_penalty),
+        };
 
         assert_eq!(is_stochastic, seeds.is_some(), "mismatch between sampling method type and seeds presence");
 
@@ -120,9 +123,11 @@ impl<B: Backend> Sampling<B> {
             has_min_p: min_p.is_some(),
         };
 
-        let penalized_logits = if let Some(repetition_penalty) = repetition_penalty {
-            let suffix_repetition_length =
-                suffix_repetition_length.expect("suffix_repetition_length is required for repetition_penalty");
+        let penalized_logits = if let Some(RepetitionPenalty {
+            factor,
+            window,
+        }) = repetition_penalty
+        {
             let trie = if batch_dim.is_flat() {
                 None
             } else {
@@ -144,8 +149,8 @@ impl<B: Backend> Sampling<B> {
                 context_ring.expect("context_ring is required for repetition_penalty"),
                 token_ids.expect("token_ids is required for repetition_penalty"),
                 trie,
-                repetition_penalty,
-                suffix_repetition_length,
+                factor,
+                window.get(),
                 self.vocab_size,
                 sampling_range.start,
                 sampling_length,

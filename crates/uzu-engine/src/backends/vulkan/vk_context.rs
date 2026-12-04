@@ -24,6 +24,7 @@ pub struct VkContext {
     device: Arc<VkDevice>,
     command_queue: VkCommandQueue,
     pipelines: VkPipelines,
+    peak_memory_bytes: std::sync::atomic::AtomicUsize,
 }
 
 impl VkContext {
@@ -53,17 +54,42 @@ impl VkContext {
     pub fn wait<T: Send>(future: impl Future<Output = T> + Send) -> T {
         thread::scope(|scope| scope.spawn(|| block_on(future)).join().expect("a Vulkan wait panicked"))
     }
+
+    fn record_memory_usage(&self) -> usize {
+        let Ok(budgets) = self.device.memory_allocator.get_heap_budgets() else {
+            return self.peak_memory_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        };
+        // Safety: `memory_allocator` is owned by `self.device` and lives for `&self`.
+        let memory_properties = unsafe { self.device.memory_allocator.get_memory_properties() };
+        let heap_count = (memory_properties.memory_heap_count as usize).min(budgets.len());
+        let has_device_local = memory_properties.memory_heaps[..heap_count]
+            .iter()
+            .any(|heap| heap.flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL));
+        let current_bytes: u64 = budgets[..heap_count]
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| {
+                !has_device_local
+                    || memory_properties.memory_heaps[*idx].flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL)
+            })
+            .map(|(_, budget)| budget.usage)
+            .sum();
+        let current = usize::try_from(current_bytes).unwrap_or(usize::MAX);
+        self.peak_memory_bytes.fetch_max(current, std::sync::atomic::Ordering::Relaxed).max(current)
+    }
 }
 
 impl Context for VkContext {
     type Backend = Vulkan;
 
     async fn new() -> Result<Arc<Self>, Error> {
+        Self::new_with_pipeline_cache(None).await
+    }
+
+    async fn new_with_pipeline_cache(pipeline_cache_dir: Option<&Path>) -> Result<Arc<Self>, Error> {
         let device = Arc::new(VkDevice::new(cfg!(test) && !cfg!(target_os = "android"))?);
-        // Tests compile their pipelines without the user's cache file.
-        let pipeline_cache_path = (!cfg!(test)).then(dirs::home_dir).flatten().map(|home| {
-            home.join(".cache").join("uzu").join(format!("vulkan-pipeline-cache-{}.bin", env!("UZU_VULKAN_SPIRV_HASH")))
-        });
+        let pipeline_cache_path = pipeline_cache_dir
+            .map(|dir| dir.join(format!("vulkan-pipeline-cache-{}.bin", env!("UZU_VULKAN_SPIRV_HASH"))));
         let pipelines = VkPipelines::new(device.clone(), pipeline_cache_path)?;
         let command_queue = VkCommandQueue::new(device.clone())?;
         Ok(Arc::new_cyclic(|weak_self| Self {
@@ -71,6 +97,7 @@ impl Context for VkContext {
             device,
             command_queue,
             pipelines,
+            peak_memory_bytes: std::sync::atomic::AtomicUsize::new(0),
         }))
     }
 
@@ -91,14 +118,18 @@ impl Context for VkContext {
         &self,
         size: usize,
     ) -> Result<Arc<VkBuffer>, Error> {
-        VkBuffer::new(self, size)
+        let buffer = VkBuffer::new(self, size)?;
+        self.record_memory_usage();
+        Ok(buffer)
     }
 
     fn create_buffer_cpu_gpu(
         &self,
         size: usize,
     ) -> Result<VkBufferCpuGpu, Error> {
-        VkBufferCpuGpu::staging(self.arc(), size)
+        let buffer = VkBufferCpuGpu::staging(self.arc(), size)?;
+        self.record_memory_usage();
+        Ok(buffer)
     }
 
     fn create_sparse_buffer(
@@ -116,6 +147,7 @@ impl Context for VkContext {
             return Ok(Vec::new());
         }
         let mut readback = VkBufferCpuGpu::readback(self.arc(), buffer.size())?;
+        self.record_memory_usage();
         let mut encoding = self.create_command_buffer(None, None)?;
         encoding.encode_copy(buffer, &mut readback);
         encoding.end_encoding().try_submit()?.wait_until_completed().await?;
@@ -127,7 +159,7 @@ impl Context for VkContext {
     }
 
     fn peak_memory_usage(&self) -> Option<usize> {
-        None
+        Some(self.record_memory_usage())
     }
 
     fn start_capture(

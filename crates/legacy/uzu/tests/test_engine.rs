@@ -187,21 +187,3 @@ async fn test_engine_classification() {
     let result = session.classify(messages).await.unwrap();
     println!("Output: {result:?}");
 }
-
-#[ignore]
-#[tokio::test]
-async fn test_engine_text_to_speech() {
-    dotenvy::dotenv().ok();
-
-    let config = EngineConfig::default();
-    let engine = Engine::new(config).await.unwrap();
-    let model = engine.model("s1-mini".to_string()).await.unwrap().unwrap();
-    while let Some(update) = engine.download(&model).await.unwrap().next().await {
-        println!("Downloading: {}", update.progress());
-    }
-
-    let session = engine.text_to_speech(model).await.unwrap();
-    let result = session.synthesize("London is the capital of United Kingdom and one of the world’s most influential cities, known for its rich history, cultural diversity, and global significance in finance, politics, and the arts. Situated along the River Thames, the city blends historic landmarks like Tower of London and Buckingham Palace with modern architecture such as The Shard. London is also home to renowned institutions including the British Museum and vibrant areas like Covent Garden, offering a mix of history, entertainment, and innovation that attracts millions of visitors each year.".to_string()).await.unwrap();
-    let path = dirs::home_dir().unwrap().join("Desktop").join("output.wav").to_string_lossy().to_string();
-    result.pcm_batch.save_as_wav(path).unwrap();
-}

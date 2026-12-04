@@ -2,27 +2,25 @@ use std::path::Path;
 
 mod docs;
 mod license;
-mod mirai_gui;
 mod package_json;
-mod playground;
 mod pyproject;
 mod readme;
 mod replace;
 mod swift_package;
 mod toolchains;
 mod typescript_version;
+mod uzu_apple;
 mod wasm_tool;
 
 use anyhow::{Context, Ok, Result, anyhow};
 pub use license::LicenseSyncTask;
-pub use mirai_gui::MiraiGuiSyncTask;
 pub use package_json::PackageJsonSyncTask;
-pub use playground::PlaygroundSyncTask;
 pub use pyproject::PyprojectSyncTask;
 pub use readme::ReadmeSyncTask;
 pub use swift_package::SwiftPackageSyncTask;
 pub use toolchains::ToolchainsSyncTask;
 pub use typescript_version::TypeScriptVersionSyncTask;
+pub use uzu_apple::UzuAppleSyncTask;
 pub use wasm_tool::WasmToolSyncTask;
 
 use crate::configs::{Paths, PlatformsConfig, WorkspaceManifest};
@@ -139,7 +137,7 @@ pub fn run_sync(check: bool) -> Result<()> {
         check,
     )?;
 
-    PlaygroundSyncTask.run(&platforms, &workspace, &root_path.join("apps/playground/Project.swift"), check)?;
+    UzuAppleSyncTask.run(&platforms, &workspace, &root_path.join("apps/uzu-apple/Project.swift"), check)?;
 
     PackageJsonSyncTask::App.run(
         &platforms,
@@ -150,7 +148,6 @@ pub fn run_sync(check: bool) -> Result<()> {
 
     let mirai_gui_path = root_path.join("apps/mirai-gui");
     PackageJsonSyncTask::App.run(&platforms, &workspace, &mirai_gui_path.join("package.json"), check)?;
-    MiraiGuiSyncTask.run(&platforms, &workspace, &mirai_gui_path.join("desktop/tauri.macos.conf.json"), check)?;
 
     docs::sync_docs(&platforms, root_path, check)?;
 

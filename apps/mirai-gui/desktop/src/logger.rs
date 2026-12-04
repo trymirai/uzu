@@ -31,7 +31,7 @@ static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 static ENGINE_LOG: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
 
-pub(crate) fn start_engine_log() -> Option<tracing_appender::non_blocking::WorkerGuard> {
+pub fn start_engine_log() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     if !file_logging_enabled() {
         return None;
     }
@@ -40,7 +40,7 @@ pub(crate) fn start_engine_log() -> Option<tracing_appender::non_blocking::Worke
     Some(guard)
 }
 
-pub(crate) async fn with_engine_log<F: Future>(future: F) -> F::Output {
+pub async fn with_engine_log<F: Future>(future: F) -> F::Output {
     use tracing::instrument::WithSubscriber;
     match ENGINE_LOG.get() {
         Some(dispatch) => future.with_subscriber(dispatch.clone()).await,
@@ -52,7 +52,7 @@ fn file_logging_enabled() -> bool {
     std::env::var("MIRAI_FILE_LOG").as_deref() != Ok("0")
 }
 
-pub(crate) fn write_line(
+pub fn write_line(
     level: &str,
     message: &str,
     data: Option<serde_json::Value>,

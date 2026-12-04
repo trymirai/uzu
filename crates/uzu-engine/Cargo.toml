@@ -34,7 +34,6 @@ vulkan = [
     "bytemuck/min_const_generics",
     "dep:ash",
     "dep:vk-mem",
-    "dep:dirs",
     "dep:shader-slang",
     "dep:blake3",
     "dep:serde_json",
@@ -87,7 +86,6 @@ xxhash-rust = { workspace = true, features = ["xxh3"], optional = true }
 uzu-engine-macros.workspace = true
 bitflags.workspace = true
 derive_more = { workspace = true, features = ["debug"] }
-shoji.workspace = true
 half.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -114,7 +112,6 @@ metal = { workspace = true, optional = true }
 [target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))'.dependencies]
 ash = { workspace = true, optional = true }
 vk-mem = { workspace = true, optional = true }
-dirs = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 tokenizers = { workspace = true, features = ["unstable_wasm"] }

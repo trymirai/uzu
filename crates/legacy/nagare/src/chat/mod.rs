@@ -36,7 +36,7 @@ use shoji::{
         },
     },
 };
-use tokio::sync::{Mutex, mpsc, mpsc::UnboundedSender};
+use tokio::sync::{Mutex, Notify, mpsc, mpsc::UnboundedSender};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use uuid::Uuid;
@@ -130,6 +130,8 @@ pub struct ChatSession {
     state: Arc<Mutex<ChatSessionState>>,
     messages: Arc<Mutex<Vec<ChatMessage>>>,
     tool_registry: Option<Arc<Mutex<ToolRegistry>>>,
+    active_cancel: Arc<Mutex<Option<CancelToken>>>,
+    idle_notify: Arc<Notify>,
 }
 
 impl ChatSession {
@@ -180,6 +182,8 @@ impl ChatSession {
             state: Arc::new(Mutex::new(ChatSessionState::Idle)),
             messages: Arc::new(Mutex::new(Vec::new())),
             tool_registry: supports_tool_calls.then(|| Arc::new(Mutex::new(ToolRegistry::new()))),
+            active_cancel: Arc::new(Mutex::new(None)),
+            idle_notify: Arc::new(Notify::new()),
         })
     }
 
@@ -354,14 +358,6 @@ impl ChatSession {
         config: ChatReplyConfig,
         cancel_token: CancellationToken,
     ) {
-        // check state
-        if !self.try_transition(ChatSessionState::Idle, ChatSessionState::Generation).await {
-            let _ = sender.send(ChatSessionStreamChunk::Error {
-                error: ChatSessionError::UnableToPerformOperationInCurrentState {},
-            });
-            return;
-        }
-
         let mut tool_turns: u32 = 0;
         let mut next_input = input;
         let mut completed_stats = Vec::new();
@@ -448,10 +444,10 @@ impl ChatSession {
                             break;
                         }
                     } else {
-                        return;
+                        break;
                     }
                 } else {
-                    return;
+                    break;
                 }
             } else {
                 break;
@@ -473,7 +469,7 @@ impl ChatSession {
             }
         }
 
-        *self.state.lock().await = ChatSessionState::Idle;
+        self.set_idle().await;
     }
 
     async fn has_registered_tool_functions(
@@ -546,6 +542,150 @@ impl ChatSession {
             false
         }
     }
+
+    async fn start_generation_turn(&self) -> Option<CancelToken> {
+        let mut state_guard = self.state.lock().await;
+        if *state_guard != ChatSessionState::Idle {
+            return None;
+        }
+        let token = CancelToken::new();
+        *state_guard = ChatSessionState::Generation;
+        *self.active_cancel.lock().await = Some(token.clone());
+        Some(token)
+    }
+
+    async fn finish_reset_into_generation(&self) -> CancelToken {
+        let mut state_guard = self.state.lock().await;
+        let token = CancelToken::new();
+        *state_guard = ChatSessionState::Generation;
+        *self.active_cancel.lock().await = Some(token.clone());
+        token
+    }
+
+    async fn set_idle(&self) {
+        let mut state_guard = self.state.lock().await;
+        *state_guard = ChatSessionState::Idle;
+        *self.active_cancel.lock().await = None;
+        self.idle_notify.notify_waiters();
+    }
+
+    fn spawn_turn(
+        &self,
+        input: Vec<ChatMessage>,
+        config: ChatReplyConfig,
+        cancel_token_to_return: CancelToken,
+    ) -> ChatSessionStream {
+        let cancel_token = cancel_token_to_return.inner().clone();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let session = self.clone();
+        let turn = async move { session.execute_turn(sender, input, config, cancel_token).await }.in_current_span();
+        #[cfg(feature = "bindings-pyo3")]
+        bindings_pyo3::spawn_with_current_task_locals(turn);
+        #[cfg(not(feature = "bindings-pyo3"))]
+        kiban::rt::spawn(turn);
+        ChatSessionStream {
+            receiver: Arc::new(Mutex::new(receiver)),
+            cancel_token: cancel_token_to_return,
+        }
+    }
+
+    async fn collect_stream(stream: ChatSessionStream) -> Result<Vec<ChatReply>, ChatSessionError> {
+        let mut outputs: Option<Vec<ChatReply>> = None;
+        while let Some(progress) = stream.next().await {
+            match progress {
+                ChatSessionStreamChunk::Replies {
+                    replies,
+                } => outputs = Some(replies),
+                ChatSessionStreamChunk::Error {
+                    error,
+                } => return Err(error),
+                ChatSessionStreamChunk::ToolResults {
+                    ..
+                } => {},
+            }
+        }
+        outputs.ok_or(ChatSessionError::NoResponse {})
+    }
+
+    /// Cancels any active turn or waits for any ongoing transition until the session becomes idle.
+    pub async fn cancel_and_drain(&self) {
+        loop {
+            let notified = self.idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let active = {
+                let state_guard = self.state.lock().await;
+                if *state_guard == ChatSessionState::Idle {
+                    break;
+                }
+                self.active_cancel.lock().await.clone()
+            };
+            if let Some(token) = active {
+                token.cancel();
+            }
+            notified.await;
+        }
+    }
+
+    /// Reconciles committed session history to `prefix`, cancelling any active turn first,
+    /// and starts streaming a reply for `input`.
+    pub async fn sync_and_reply_with_stream(
+        &self,
+        prefix: Vec<ChatMessage>,
+        input: Vec<ChatMessage>,
+        config: ChatReplyConfig,
+    ) -> Result<ChatSessionStream, ChatSessionError> {
+        loop {
+            self.cancel_and_drain().await;
+            if self.try_transition(ChatSessionState::Idle, ChatSessionState::Resetting).await {
+                break;
+            }
+        }
+
+        let mut normalized_prefix = prefix.clone();
+        if !normalized_prefix.is_empty()
+            && let Some(ref registry) = self.tool_registry
+        {
+            let namespaces = registry.lock().await.get_namespaces();
+            if !namespaces.is_empty() {
+                merge_registered_tools(&mut normalized_prefix, namespaces);
+            }
+        }
+
+        let diverged = {
+            let mut messages_guard = self.messages.lock().await;
+            if *messages_guard == normalized_prefix {
+                false
+            } else {
+                *messages_guard = prefix;
+                true
+            }
+        };
+
+        if diverged {
+            let mut instance_guard = self.instance.lock().await;
+            if let Instance::Message(session) = &mut *instance_guard
+                && let Err(error) = session.reset().await
+            {
+                self.set_idle().await;
+                return Err(error);
+            }
+        }
+
+        let cancel_token_to_return = self.finish_reset_into_generation().await;
+        Ok(self.spawn_turn(input, config, cancel_token_to_return))
+    }
+
+    /// Reconciles committed session history to `prefix` and returns the completed turn replies.
+    pub async fn sync_and_reply(
+        &self,
+        prefix: Vec<ChatMessage>,
+        input: Vec<ChatMessage>,
+        config: ChatReplyConfig,
+    ) -> Result<Vec<ChatReply>, ChatSessionError> {
+        let stream = self.sync_and_reply_with_stream(prefix, input, config).await?;
+        Self::collect_stream(stream).await
+    }
 }
 
 #[cfg(feature = "bindings-uniffi")]
@@ -614,7 +754,7 @@ impl ChatSession {
         };
 
         self.messages.lock().await.clear();
-        *self.state.lock().await = ChatSessionState::Idle;
+        self.set_idle().await;
 
         result
     }
@@ -626,21 +766,7 @@ impl ChatSession {
         config: ChatReplyConfig,
     ) -> Result<Vec<ChatReply>, ChatSessionError> {
         let stream = self.reply_with_stream(input, config).await;
-        let mut outputs: Option<Vec<ChatReply>> = None;
-        while let Some(progress) = stream.next().await {
-            match progress {
-                ChatSessionStreamChunk::Replies {
-                    replies,
-                } => outputs = Some(replies.clone()),
-                ChatSessionStreamChunk::Error {
-                    error,
-                } => return Err(error),
-                ChatSessionStreamChunk::ToolResults {
-                    ..
-                } => {},
-            }
-        }
-        outputs.ok_or(ChatSessionError::NoResponse {})
+        Self::collect_stream(stream).await
     }
 
     #[bindings::export(Method)]
@@ -649,19 +775,18 @@ impl ChatSession {
         input: Vec<ChatMessage>,
         config: ChatReplyConfig,
     ) -> ChatSessionStream {
-        let cancel_token_to_return = CancelToken::new();
-        let cancel_token = cancel_token_to_return.inner().clone();
-        let (sender, receiver) = mpsc::unbounded_channel();
-        let session = self.clone();
-        let turn = async move { session.execute_turn(sender, input, config, cancel_token).await }.in_current_span();
-        #[cfg(feature = "bindings-pyo3")]
-        bindings_pyo3::spawn_with_current_task_locals(turn);
-        #[cfg(not(feature = "bindings-pyo3"))]
-        kiban::rt::spawn(turn);
-        ChatSessionStream {
-            receiver: Arc::new(Mutex::new(receiver)),
-            cancel_token: cancel_token_to_return,
-        }
+        let Some(cancel_token_to_return) = self.start_generation_turn().await else {
+            let cancel_token_to_return = CancelToken::new();
+            let (sender, receiver) = mpsc::unbounded_channel();
+            let _ = sender.send(ChatSessionStreamChunk::Error {
+                error: ChatSessionError::UnableToPerformOperationInCurrentState {},
+            });
+            return ChatSessionStream {
+                receiver: Arc::new(Mutex::new(receiver)),
+                cancel_token: cancel_token_to_return,
+            };
+        };
+        self.spawn_turn(input, config, cancel_token_to_return)
     }
 }
 
@@ -1026,6 +1151,8 @@ mod tests {
             state: Arc::new(Mutex::new(ChatSessionState::Idle)),
             messages: Arc::new(Mutex::new(Vec::new())),
             tool_registry: Some(Arc::new(Mutex::new(ToolRegistry::new()))),
+            active_cancel: Arc::new(Mutex::new(None)),
+            idle_notify: Arc::new(Notify::new()),
         };
         session
             .add_tool(ToolDescriptor::new(
@@ -1208,5 +1335,154 @@ mod tests {
             json: "\"{ \\\"content\\\": \\\"a\nb\\\" }\"".to_string(),
         });
         assert_eq!(raw_outer_string_encoded.json, r#"{"content":"a\nb"}"#);
+    }
+
+    struct CancellableCountingBackend {
+        state_resets: Arc<AtomicUsize>,
+        stream_started: Option<Arc<Notify>>,
+        gate_on_text: Option<&'static str>,
+    }
+
+    impl BackendInstance for CancellableCountingBackend {
+        type StreamConfig = ChatReplyConfig;
+        type StreamInput = Vec<ChatMessage>;
+        type StreamOutput = BackendOutput;
+        type StreamMetrics = Option<Infallible>;
+
+        fn state(&self) -> Pin<Box<dyn Future<Output = Result<Box<dyn State>, Error>> + Send + '_>> {
+            let state_resets = self.state_resets.clone();
+            Box::pin(async move {
+                state_resets.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(EmptyState) as Box<dyn State>)
+            })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            input: &'a Self::StreamInput,
+            _state: &'a mut dyn State,
+            _config: Self::StreamConfig,
+            cancel_token: CancellationToken,
+        ) -> Pin<Box<dyn InstanceStream<Item = Result<BackendOutput, Error>, Metrics = Self::StreamMetrics> + Send + 'a>>
+        {
+            let should_block = self
+                .gate_on_text
+                .is_some_and(|needle| input.last().and_then(|msg| msg.text()).as_deref() == Some(needle));
+            let stream_started = self.stream_started.clone();
+            let last_text = input.last().and_then(|msg| msg.text()).unwrap_or_default();
+            Box::pin(NoMetricsStream::new(futures::stream::once(async move {
+                if should_block {
+                    if let Some(started) = stream_started {
+                        started.notify_one();
+                    }
+                    cancel_token.cancelled().await;
+                    return Ok(BackendOutput {
+                        text: Some("Interrupted".to_string()),
+                        finish_reason: Some(ChatReplyFinishReason::Cancelled),
+                        ..Default::default()
+                    });
+                }
+                Ok(BackendOutput {
+                    text: Some(format!("Echo:{last_text}")),
+                    finish_reason: Some(ChatReplyFinishReason::Stop),
+                    ..Default::default()
+                })
+            })))
+        }
+
+        fn peak_memory_usage(&self) -> Option<usize> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_and_drain_interrupts_active_turn_and_waits_for_idle() {
+        let started = Arc::new(Notify::new());
+        let state_resets = Arc::new(AtomicUsize::new(0));
+        let instance = message::Session::with_instance(Arc::new(CancellableCountingBackend {
+            state_resets,
+            stream_started: Some(started.clone()),
+            gate_on_text: Some("Hold"),
+        }))
+        .await
+        .unwrap();
+        let session = ChatSession {
+            instance: Arc::new(Mutex::new(Instance::Message(instance))),
+            state: Arc::new(Mutex::new(ChatSessionState::Idle)),
+            messages: Arc::new(Mutex::new(Vec::new())),
+            tool_registry: None,
+            active_cancel: Arc::new(Mutex::new(None)),
+            idle_notify: Arc::new(Notify::new()),
+        };
+
+        let _stream = session
+            .reply_with_stream(vec![ChatMessage::user().with_text("Hold".to_string())], ChatReplyConfig::default())
+            .await;
+        tokio::time::timeout(Duration::from_secs(1), started.notified()).await.unwrap();
+        assert_eq!(session.state().await, ChatSessionState::Generation);
+
+        tokio::time::timeout(Duration::from_secs(1), session.cancel_and_drain()).await.unwrap();
+        assert_eq!(session.state().await, ChatSessionState::Idle);
+    }
+
+    #[tokio::test]
+    async fn sync_and_reply_preserves_state_on_matching_prefix_and_resets_on_divergence() {
+        let state_resets = Arc::new(AtomicUsize::new(0));
+        let instance = message::Session::with_instance(Arc::new(CancellableCountingBackend {
+            state_resets: state_resets.clone(),
+            stream_started: None,
+            gate_on_text: None,
+        }))
+        .await
+        .unwrap();
+        let mut session = ChatSession {
+            instance: Arc::new(Mutex::new(Instance::Message(instance))),
+            state: Arc::new(Mutex::new(ChatSessionState::Idle)),
+            messages: Arc::new(Mutex::new(Vec::new())),
+            tool_registry: Some(Arc::new(Mutex::new(ToolRegistry::new()))),
+            active_cancel: Arc::new(Mutex::new(None)),
+            idle_notify: Arc::new(Notify::new()),
+        };
+        session
+            .add_tool(ToolDescriptor::new(
+                "clock".to_string(),
+                "Return the time".to_string(),
+                None,
+                None,
+                Box::new(|_| Box::new(async { Ok(serde_json::json!("noon").into()) })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(state_resets.load(Ordering::SeqCst), 1);
+
+        let user_one = ChatMessage::user().with_text("One".to_string());
+        let first_replies =
+            session.sync_and_reply(vec![], vec![user_one.clone()], ChatReplyConfig::default()).await.unwrap();
+        assert_eq!(state_resets.load(Ordering::SeqCst), 1);
+        assert_eq!(first_replies[0].message.text().as_deref(), Some("Echo:One"));
+
+        let assistant_one = first_replies[0].message.clone();
+        let user_two = ChatMessage::user().with_text("Two".to_string());
+        let second_replies = session
+            .sync_and_reply(vec![user_one.clone(), assistant_one], vec![user_two], ChatReplyConfig::default())
+            .await
+            .unwrap();
+        // Matching logical prefix (despite injected Developer tools block) must not reset message state.
+        assert_eq!(state_resets.load(Ordering::SeqCst), 1);
+        assert_eq!(second_replies[0].message.text().as_deref(), Some("Echo:Two"));
+
+        let edited_user = ChatMessage::user().with_text("Edited".to_string());
+        let third_replies = session
+            .sync_and_reply(vec![user_one.clone()], vec![edited_user.clone()], ChatReplyConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(state_resets.load(Ordering::SeqCst), 2);
+        assert_eq!(third_replies[0].message.text().as_deref(), Some("Echo:Edited"));
+
+        let history = session.messages().await;
+        assert_eq!(history.len(), 4); // developer(tools), user_one, edited_user, assistant_edited
+        assert_eq!(history[1], user_one);
+        assert_eq!(history[2], edited_user);
+        assert_eq!(history[3].text().as_deref(), Some("Echo:Edited"));
     }
 }

@@ -1,4 +1,3 @@
-use shoji::types::session::vision::VisionImage;
 use thiserror::Error;
 
 use crate::{
@@ -18,6 +17,7 @@ use crate::{
         mlp::{MlpEncodeError, UngatedMlp, UngatedMlpNewError},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         vision::{
+            VisionImage,
             head_padding::linear_rows_count,
             layer::{VisionLayer, VisionLayerEncodeError, VisionLayerNewError},
             patch_grid::{VisionImageError, patch_grid},

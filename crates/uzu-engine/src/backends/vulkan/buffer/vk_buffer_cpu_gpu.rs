@@ -23,7 +23,18 @@ impl VkBufferCpuGpu {
         context: Arc<VkContext>,
         size: usize,
     ) -> Result<Self, Error> {
-        Self::new(context, size, vk_mem::AllocationCreateFlags::HOST_ACCESS_SEQUENTIAL_WRITE)
+        let mut allocation_info = vk_mem::AllocationCreateInfo {
+            usage: vk_mem::MemoryUsage::AutoPreferHost,
+            flags: vk_mem::AllocationCreateFlags::MAPPED | vk_mem::AllocationCreateFlags::HOST_ACCESS_SEQUENTIAL_WRITE,
+            required_flags: vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ..Default::default()
+        };
+        if context.device().physical_device.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU {
+            allocation_info.usage = vk_mem::MemoryUsage::AutoPreferDevice;
+            allocation_info.preferred_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+            allocation_info.flags |= vk_mem::AllocationCreateFlags::WITHIN_BUDGET;
+        }
+        Self::new(context, size, allocation_info)
     }
 
     // Written by the GPU, read by the CPU.
@@ -31,20 +42,20 @@ impl VkBufferCpuGpu {
         context: Arc<VkContext>,
         size: usize,
     ) -> Result<Self, Error> {
-        Self::new(context, size, vk_mem::AllocationCreateFlags::HOST_ACCESS_RANDOM)
+        let allocation_info = vk_mem::AllocationCreateInfo {
+            usage: vk_mem::MemoryUsage::AutoPreferHost,
+            flags: vk_mem::AllocationCreateFlags::MAPPED | vk_mem::AllocationCreateFlags::HOST_ACCESS_RANDOM,
+            required_flags: vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ..Default::default()
+        };
+        Self::new(context, size, allocation_info)
     }
 
     fn new(
         context: Arc<VkContext>,
         size: usize,
-        host_access: vk_mem::AllocationCreateFlags,
+        allocation_info: vk_mem::AllocationCreateInfo,
     ) -> Result<Self, Error> {
-        let allocation_info = vk_mem::AllocationCreateInfo {
-            usage: vk_mem::MemoryUsage::AutoPreferHost,
-            flags: vk_mem::AllocationCreateFlags::MAPPED | host_access,
-            required_flags: vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            ..Default::default()
-        };
         let (buffer, mapped) = VkBuffer::allocate(&context, size, &allocation_info)?;
         Ok(Self {
             context,

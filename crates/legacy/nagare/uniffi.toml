@@ -12,4 +12,3 @@ generate_immutable_records = true
 "DecisionSessionError.Encoding.message" = "reason"
 "DecisionSessionError.InvalidQuestion.message" = "reason"
 "ForeignToolError.Invocation.message" = "reason"
-"TextToSpeechSessionError.Backend.message" = "reason"

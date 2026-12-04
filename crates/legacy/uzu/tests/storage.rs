@@ -32,7 +32,6 @@ const REVISION: &str = "f5dec40ceb1d8c4b15f049bf5e185dd7be2cc150";
 
 #[rstest]
 #[case::universal(DownloadManagerType::Universal)]
-#[cfg_attr(target_vendor = "apple", case::native(DownloadManagerType::Native))]
 #[tokio::test(flavor = "multi_thread")]
 async fn model_lifecycle(#[case] kind: DownloadManagerType) -> Result<(), Box<dyn std::error::Error>> {
     let registry = MockRegistry::start_with(Behavior::THROTTLED).await?;
@@ -114,7 +113,6 @@ async fn model_lifecycle(#[case] kind: DownloadManagerType) -> Result<(), Box<dy
 
 #[rstest]
 #[case::universal(DownloadManagerType::Universal)]
-#[cfg_attr(target_vendor = "apple", case::native(DownloadManagerType::Native))]
 #[tokio::test(flavor = "multi_thread")]
 async fn downloader_streams(#[case] kind: DownloadManagerType) -> Result<(), Box<dyn std::error::Error>> {
     let registry = MockRegistry::start_with(Behavior::THROTTLED).await?;
@@ -153,7 +151,6 @@ async fn downloader_streams(#[case] kind: DownloadManagerType) -> Result<(), Box
 
 #[rstest]
 #[case::universal(DownloadManagerType::Universal)]
-#[cfg_attr(target_vendor = "apple", case::native(DownloadManagerType::Native))]
 #[tokio::test(flavor = "multi_thread")]
 async fn hugging_face_model(#[case] kind: DownloadManagerType) -> Result<(), Box<dyn std::error::Error>> {
     let hugging_face = MockServer::start().await;
@@ -465,5 +462,57 @@ async fn recovery_refuses_a_checkpoint_linked_to_a_caller_directory() -> Result<
     assert!(storage.storage.ready_state(&model.identifier).await.is_err());
     assert_eq!(std::fs::read(caller_file)?, HELLO);
     assert_eq!(std::fs::read_dir(caller.path())?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn os_suspend_preserves_active_intent_unless_user_pauses() -> Result<(), Box<dyn std::error::Error>> {
+    use uzu::storage::DownloadIntent;
+
+    let registry = MockRegistry::start_with(Behavior::THROTTLED).await?;
+    let model = registry.models.first().ok_or("mock registry must include a model")?.clone();
+    let mut second = model.clone();
+    second.identifier = format!("{}-second", model.identifier);
+    if let ModelAccessibility::OnDevice {
+        source: ModelSource::Registry {
+            repository: Some(repo),
+            ..
+        },
+    } = &mut second.accessibility
+    {
+        repo.identifier = format!("{}-second", repo.identifier);
+    }
+
+    let test_storage = TestStorage::new(
+        RuntimeHandle::current(),
+        vec![model.clone(), second.clone()],
+        DownloadManagerType::Universal,
+        HUGGING_FACE_URL,
+        None,
+    )
+    .await?;
+    let storage = &test_storage.storage;
+    let mut events = storage.subscribe();
+
+    storage.download(&model.identifier).await?;
+    storage.download(&second.identifier).await?;
+    wait_for(storage, &model.identifier, &mut events, |s| matches!(s.phase, DownloadPhase::Downloading {})).await;
+    wait_for(storage, &second.identifier, &mut events, |s| matches!(s.phase, DownloadPhase::Downloading {})).await;
+
+    let suspended = storage.suspend_all_for_os().await?;
+    assert!(suspended.contains(&model.identifier));
+    assert!(suspended.contains(&second.identifier));
+    assert_eq!(storage.intent(&model.identifier).await, DownloadIntent::Active);
+    assert_eq!(storage.intent(&second.identifier).await, DownloadIntent::Active);
+
+    // User pauses `second` while OS-suspended -> `resume_os_suspended` must only resume `model`.
+    storage.pause(&second.identifier).await?;
+    assert_eq!(storage.intent(&second.identifier).await, DownloadIntent::Paused);
+
+    storage.resume_os_suspended().await?;
+    assert_eq!(storage.intent(&model.identifier).await, DownloadIntent::Active);
+    assert_eq!(storage.intent(&second.identifier).await, DownloadIntent::Paused);
+    wait_for(storage, &model.identifier, &mut events, |s| matches!(s.phase, DownloadPhase::Downloaded {})).await;
+    assert_ne!(storage.state(&second.identifier).await?.phase, DownloadPhase::Downloading {});
     Ok(())
 }
