@@ -457,7 +457,7 @@ fn test_normalization_gated_add_bf16() {
         .map(|i| bf16::from_f32(((i * 7) % 31) as f32 * 0.002 - 0.03))
         .collect();
     // The down projection's input signs over the 4 * model_dim prepared row.
-    let signs: Vec<i32> = (0..stream_count * model_dim).map(|i| 1 - 2 * ((i * 7) % 5 / 3) as i32).collect();
+    let signs: Vec<i32> = (0..stream_count * model_dim).map(|i| 1 - 2 * ((i * 7) % 5 / 3)).collect();
 
     for (logits, weights) in [(&logits, None), (&partial_dots, Some(&injection_weights[..]))] {
         let expected = gated_add_outputs::<Cpu>(&streams, &update, logits, &scales, weights, None);
