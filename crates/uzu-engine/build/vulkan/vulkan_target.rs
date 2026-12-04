@@ -419,7 +419,7 @@ fn entry_point<'a>(
 }
 
 fn artifact_path(file: &Path) -> anyhow::Result<String> {
-    Ok(file.to_str().context("Slang artifact path is not UTF-8")?.to_owned())
+    Ok(file.file_name().and_then(|name| name.to_str()).context("Slang artifact path is not UTF-8")?.to_owned())
 }
 
 fn check_bindable(kernel: &SlangKernel) -> anyhow::Result<()> {

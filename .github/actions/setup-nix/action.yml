@@ -1,6 +1,16 @@
 name: setup-nix
 description: Load the Nix development environment
 
+inputs:
+  shader-cache:
+    description: "Shader backend cache namespace (metal, vulkan, webgpu, metal-webgpu); empty disables caching"
+    required: false
+    default: ''
+  rust-cache-key:
+    description: "Shared key for Swatinem/rust-cache"
+    required: false
+    default: ''
+
 runs:
   using: composite
   steps:
@@ -20,3 +30,10 @@ runs:
     - uses: nicknovitski/nix-develop@9be7cfb4b10451d3390a75dc18ad0465bed4932a # v1.2.1
       with:
         arguments: ${{ runner.os == 'macOS' && '.#host-xcode' || '.#default' }}
+
+    - if: inputs.shader-cache != ''
+      uses: ./.github/actions/setup-cache
+      with:
+        toolchain: nix
+        shader-cache: ${{ inputs.shader-cache }}
+        rust-cache-key: ${{ inputs.rust-cache-key }}

@@ -121,9 +121,10 @@ impl SlangTarget for WebGPU {
     }
 
     fn bindgen_global(
-        _fields: &SlangCompilerFields<Self>,
+        fields: &SlangCompilerFields<Self>,
         modules: &[(PathBuf, &[Kernel], &[KernelName])],
     ) -> anyhow::Result<TokenStream> {
+        println!("cargo::rustc-env=UZU_WEBGPU_SHADER_DIR={}", fields.output_directory.display());
         let kernels = modules
             .iter()
             .filter(|(_, public, _)| !public.is_empty())

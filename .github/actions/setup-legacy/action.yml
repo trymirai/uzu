@@ -6,6 +6,14 @@ inputs:
     description: "Install uv for Python builds and scripts"
     required: false
     default: 'false'
+  shader-cache:
+    description: "Shader backend cache namespace (metal, vulkan, webgpu, metal-webgpu); empty disables caching"
+    required: false
+    default: ''
+  rust-cache-key:
+    description: "Shared key for Swatinem/rust-cache"
+    required: false
+    default: ''
 
 runs:
   using: composite
@@ -53,3 +61,10 @@ runs:
     - uses: pnpm/action-setup@v6
       with:
         version: 12.9.0
+
+    - if: inputs.shader-cache != ''
+      uses: ./.github/actions/setup-cache
+      with:
+        toolchain: legacy
+        shader-cache: ${{ inputs.shader-cache }}
+        rust-cache-key: ${{ inputs.rust-cache-key }}

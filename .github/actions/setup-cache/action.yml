@@ -1,0 +1,35 @@
+name: setup-cache
+description: Restore the compiled shader cache and Cargo build cache
+
+inputs:
+  toolchain:
+    description: "Toolchain setup that built the cache (nix, legacy)"
+    required: true
+  shader-cache:
+    description: "Shader backend cache namespace (metal, vulkan, webgpu, metal-webgpu)"
+    required: true
+  rust-cache-key:
+    description: "Shared key for Swatinem/rust-cache"
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Enable shader cache
+      shell: bash
+      run: echo "BUILD_CACHE_DIR=${GITHUB_WORKSPACE}/.shader-cache" >> "$GITHUB_ENV"
+
+    - name: Cache compiled shaders
+      uses: actions/cache@v6
+      with:
+        path: .shader-cache
+        key: shaders-v1-${{ inputs.toolchain }}-${{ runner.os }}-${{ inputs.shader-cache }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'flake.nix', 'flake.lock', '.github/actions/setup-*/action.yml', 'crates/uzu-engine/Cargo.toml', 'crates/uzu-engine/build/**') }}-${{ hashFiles('crates/uzu-engine/src/backends/common/gpu_types/**', 'crates/uzu-engine/src/backends/metal/gpu_types/**', 'crates/uzu-engine/src/backends/metal/kernel/**', 'crates/uzu-engine/src/backends/vulkan/gpu_types/**', 'crates/uzu-engine/src/backends/vulkan/kernel/**', 'crates/uzu-engine/src/backends/slang/**') }}
+        restore-keys: |
+          shaders-v1-${{ inputs.toolchain }}-${{ runner.os }}-${{ inputs.shader-cache }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'flake.nix', 'flake.lock', '.github/actions/setup-*/action.yml', 'crates/uzu-engine/Cargo.toml', 'crates/uzu-engine/build/**') }}-
+
+    - name: Cache Cargo dependencies
+      uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: ${{ inputs.rust-cache-key }}
+        cache-targets: ${{ runner.os != 'macOS' }}
+        cache-on-failure: true

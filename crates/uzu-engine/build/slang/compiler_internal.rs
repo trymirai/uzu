@@ -6,6 +6,7 @@ use std::{
     iter::once,
     marker::PhantomData,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::Context;
@@ -69,8 +70,10 @@ pub trait SlangTarget: Send + Sync + Clone + 'static {
 pub struct SlangCompilerFields<T: SlangTarget> {
     pub source_directory: PathBuf,
     pub output_directory: PathBuf,
+    pub bindgen_file: PathBuf,
     pub optimization_level: OptimizationLevel,
     pub buildsystem_hash: [u8; blake3::OUT_LEN],
+    _lock: Option<Arc<fs::File>>,
     _phantom: PhantomData<T>,
 }
 
@@ -81,7 +84,8 @@ impl<T: SlangTarget> SlangCompilerFields<T> {
 
         println!("cargo::rerun-if-changed={}", source_directory.display());
 
-        let output_directory = PathBuf::from(env::var("OUT_DIR").context("missing OUT_DIR")?).join(T::TARGET_NAME);
+        let out_dir = PathBuf::from(env::var("OUT_DIR").context("missing OUT_DIR")?);
+        let bindgen_file = out_dir.join(T::TARGET_NAME).with_extension("rs");
 
         let opt_level = env::var("OPT_LEVEL").context("missing OPT_LEVEL")?;
         let optimization_level = match opt_level.as_str() {
@@ -91,15 +95,19 @@ impl<T: SlangTarget> SlangCompilerFields<T> {
 
         let buildsystem_hash = *blake3::Hasher::new()
             .update(caching::build_system_hash().context("cannot get build system hash")?.as_bytes())
-            .update(opt_level.as_bytes())
+            .update(&[optimization_level as u8])
             .finalize()
             .as_bytes();
+
+        let (output_directory, lock) = caching::shader_output_directory(&out_dir, T::TARGET_NAME, &buildsystem_hash)?;
 
         Ok(Self {
             source_directory,
             output_directory,
+            bindgen_file,
             optimization_level,
             buildsystem_hash,
+            _lock: lock,
             _phantom: PhantomData,
         })
     }
@@ -178,14 +186,14 @@ impl<T: SlangTarget> BlockingSlangCompiler<T> {
         composite_component.link().context("cannot link wrapper module")
     }
 
-    fn rerun_if_changed<'a>(
+    fn rerun_if_changed(
         &self,
-        dependencies: impl IntoIterator<Item = &'a String>,
+        dependencies: impl IntoIterator<Item = impl AsRef<Path>>,
     ) {
         for dependency in dependencies {
-            let path = Path::new(dependency);
+            let path = dependency.as_ref();
             if !path.starts_with(&self.fields.source_directory) && !path.starts_with(&self.fields.output_directory) {
-                println!("cargo::rerun-if-changed={dependency}");
+                println!("cargo::rerun-if-changed={}", path.display());
             }
         }
     }
@@ -219,14 +227,19 @@ impl<T: SlangTarget> BlockingSlangCompiler<T> {
             && let Ok(cached) = serde_json::from_slice::<Cached>(&cached_contents)
             && &cached.buildsystem_hash == buildsystem_hash
             && cached.compiler_version == self.global_session.build_tag_string()
-            && cached.dependency_hashes.iter().all(|(path, hash)| {
-                fs::read(path)
-                    .map(|dependency_contents| blake3::hash(&dependency_contents).as_bytes() == hash)
-                    .unwrap_or(false)
-            })
+            && let Ok(resolved_paths) = cached
+                .dependency_hashes
+                .iter()
+                .map(|(stored, hash)| {
+                    let resolved = caching::resolve_path(stored)?;
+                    let contents = fs::read(&resolved)?;
+                    anyhow::ensure!(blake3::hash(&contents).as_bytes() == hash);
+                    Ok(resolved)
+                })
+                .collect::<anyhow::Result<Vec<_>>>()
         {
             debug_log!("compile cached: {source_path_relative_str}");
-            self.rerun_if_changed(cached.dependency_hashes.keys());
+            self.rerun_if_changed(&resolved_paths);
             return Ok((source_path_relative_segments, cached.public_kernels, cached.private_kernels));
         }
 
@@ -239,12 +252,17 @@ impl<T: SlangTarget> BlockingSlangCompiler<T> {
             }
         }
 
-        let dependency_hashes = source_module
-            .dependency_file_paths()
-            .map(|d| Ok((d.into(), blake3::hash(&fs::read(d).with_context(|| format!("cannot read {d}"))?).into())))
+        let dependency_paths: Vec<&str> = source_module.dependency_file_paths().collect();
+        self.rerun_if_changed(dependency_paths.iter().map(Path::new));
+        let dependency_hashes = dependency_paths
+            .into_iter()
+            .map(|dependency| {
+                let path = Path::new(dependency);
+                let contents = fs::read(path).with_context(|| format!("cannot read {dependency}"))?;
+                Ok((caching::relativize_path(path)?, blake3::hash(&contents).into()))
+            })
             .collect::<anyhow::Result<HashMap<String, [u8; blake3::OUT_LEN]>>>()
             .context("cannot hash dependencies")?;
-        self.rerun_if_changed(dependency_hashes.keys());
 
         let common_gpu_type_map =
             gpu_types.paths.entries().map(|(name, _)| (name.to_owned(), name.to_owned())).collect();

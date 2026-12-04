@@ -30,6 +30,7 @@ pub fn bindgen_file(
     object_file: &Path,
 ) -> anyhow::Result<TokenStream> {
     let shader = linked_component.layout(0).context("cannot get layout")?;
+    let object_name = object_file.file_name().and_then(|name| name.to_str()).context("WGSL path is not UTF-8")?;
     let object_file = object_file.to_str().unwrap();
     let object_constant = format_ident!("WGSL_{}", blake3::hash(object_file.as_bytes()).to_hex().to_uppercase());
 
@@ -42,7 +43,7 @@ pub fn bindgen_file(
 
     Ok(quote! {
         #[allow(dead_code)]
-        const #object_constant: &str = include_str!(#object_file);
+        const #object_constant: &str = include_str!(#object_name);
 
         #(#generated_kernels)*
     })

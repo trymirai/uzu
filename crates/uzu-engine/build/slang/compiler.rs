@@ -105,8 +105,7 @@ impl<T: SlangTarget> Compiler for SlangCompiler<T> {
         kernels_bindgen.sort_by(|(a_path, ..), (b_path, ..)| a_path.cmp(b_path));
 
         let bindgen_tokens = T::bindgen_global(&self.fields, &kernels_bindgen).context("cannot bindgen global")?;
-        write_tokens(bindgen_tokens, self.fields.output_directory.with_extension("rs"))
-            .context("cannot write global bindgen file")?;
+        write_tokens(bindgen_tokens, &self.fields.bindgen_file).context("cannot write global bindgen file")?;
 
         Ok(kernels
             .into_iter()
