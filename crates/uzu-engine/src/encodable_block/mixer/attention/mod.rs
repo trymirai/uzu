@@ -369,6 +369,7 @@ impl<B: Backend> Attention<B> {
                 .map_err(AttentionEncodeError::Backend)?;
             self.prepare(
                 &qkvg,
+                self.projection_dim,
                 Some((&mut queries, &mut query_scales)),
                 &mut kv,
                 cache,
@@ -407,9 +408,11 @@ impl<B: Backend> Attention<B> {
         Ok(self.out_projection.encode(attention_output, batch_dim.size(), command_buffer)?)
     }
 
+    /// Appends `batch_dim` rows of projected keys and values, `row_stride` elements apart.
     pub fn append_projected_kv(
         &self,
         key_value: impl BufferRef<Backend = B>,
+        row_stride: u32,
         batch_dim: u32,
         state: &mut AttentionState<B>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
@@ -417,7 +420,7 @@ impl<B: Backend> Attention<B> {
         let cache = state.cache();
         let batch_dim = BatchTopology::flat(batch_dim);
         let kv = &mut MaybeMut::Mut(&mut state.kv);
-        self.prepare(key_value, None, kv, cache, batch_dim.kind(), batch_dim.size(), None, command_buffer);
+        self.prepare(key_value, row_stride, None, kv, cache, batch_dim.kind(), batch_dim.size(), None, command_buffer);
         state.encode_accept(&batch_dim, &(0..batch_dim.size()).collect::<Box<[u32]>>(), command_buffer)?;
         Ok(())
     }
@@ -425,6 +428,7 @@ impl<B: Backend> Attention<B> {
     fn prepare(
         &self,
         qkvg: impl BufferRef<Backend = B>,
+        input_row_stride: u32,
         queries: Option<(&mut B::ScratchBuffer, &mut B::ScratchBuffer)>,
         kv: &mut MaybeMut<'_, KVCache<B>>,
         cache: KVCacheState,
@@ -446,15 +450,15 @@ impl<B: Backend> Attention<B> {
         };
         let (query_codes, query_scales) = queries.unzip();
         let has_queries = query_codes.is_some();
-        let (prepare, num_q_heads, input_row_stride) = if has_queries {
+        let (prepare, num_q_heads) = if has_queries {
             let prepare = if trie.is_some() {
                 &self.prepare_trie
             } else {
                 &self.prepare
             };
-            (prepare, self.num_q_heads, self.projection_dim)
+            (prepare, self.num_q_heads)
         } else {
-            (&self.prepare_kv_only, 0, 2 * self.num_groups * self.head_dim)
+            (&self.prepare_kv_only, 0)
         };
 
         prepare.encode(

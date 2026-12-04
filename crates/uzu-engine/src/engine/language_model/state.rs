@@ -32,14 +32,34 @@ impl<B: Backend> LanguageModelState<B> {
 pub enum LanguageModelCreateEmptyStateError<B: Backend> {
     #[error("Backend error: {0}")]
     Backend(#[source] B::Error),
+    #[error("Requested context length {requested} exceeds the model limit of {limit}")]
+    ContextLengthExceeded {
+        requested: u32,
+        limit: u32,
+    },
 }
 
 impl<B: Backend> LanguageModel<B> {
     pub fn create_empty_state(
         &self,
-        max_context_length: Option<u32>,
+        requested_context_length: Option<u32>,
         sampling_seed: u64,
     ) -> Result<LanguageModelState<B>, LanguageModelCreateEmptyStateError<B>> {
+        let model_limit = self.max_context_length();
+        if let (Some(requested), Some(limit)) = (requested_context_length, model_limit)
+            && requested > limit
+        {
+            return Err(LanguageModelCreateEmptyStateError::ContextLengthExceeded {
+                requested,
+                limit,
+            });
+        }
+
+        let max_context_length = if self.speculator.is_some() {
+            requested_context_length.or(model_limit)
+        } else {
+            requested_context_length
+        };
         let tokens = Vec::new();
 
         let prng = PRng::new(sampling_seed);
@@ -52,9 +72,8 @@ impl<B: Backend> LanguageModel<B> {
         let speculator_state = self
             .speculator
             .as_ref()
-            .map(|speculator| {
-                speculator.empty_state(max_context_length.expect("speculator doesn't support unlimited state capacity"))
-            })
+            .zip(max_context_length)
+            .map(|(speculator, capacity)| speculator.empty_state(capacity))
             .transpose()
             .map_err(LanguageModelCreateEmptyStateError::Backend)?;
 

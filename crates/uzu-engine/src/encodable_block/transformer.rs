@@ -358,8 +358,8 @@ pub enum TransformerNewError<B: Backend> {
     Residual(#[from] ResidualNewError<B>),
     #[error("Readout expects RHT-rotated input but there is no output norm to apply it")]
     UnappliedReadoutRht,
-    #[error("Hidden features require an additive residual")]
-    HiddenFeaturesRequireAdditiveResidual,
+    #[error("Hidden features are not supported with block attention residuals")]
+    HiddenFeaturesUnsupportedByBlockAttention,
     #[error("Layer schedule error: {0}")]
     Schedule(#[from] ScheduleError),
     #[error("Block attention residuals support only one loop")]
@@ -458,8 +458,8 @@ impl<B: Backend> Transformer<B> {
         )
         .await?;
 
-        if hidden_feature_layer_indices.is_some() && !matches!(residual_head, ResidualHead::Additive) {
-            return Err(TransformerNewError::HiddenFeaturesRequireAdditiveResidual);
+        if hidden_feature_layer_indices.is_some() && !residual_head.supports_hidden_features() {
+            return Err(TransformerNewError::HiddenFeaturesUnsupportedByBlockAttention);
         }
 
         Ok(Self {
@@ -469,21 +469,6 @@ impl<B: Backend> Transformer<B> {
             model_dim: transformer_config.model_dim,
             residual_head,
         })
-    }
-
-    fn capture_hidden_feature(
-        &self,
-        stream: &ResidualStream<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<B::ScratchBuffer, B::Error> {
-        match stream {
-            ResidualStream::Single(stream) => {
-                let mut copy = command_buffer.allocate_scratch(stream.size())?;
-                command_buffer.encode_copy(stream, &mut copy);
-                Ok(copy)
-            },
-            _ => unreachable!(),
-        }
     }
 
     pub fn model_dim(&self) -> u32 {
@@ -498,8 +483,7 @@ impl<B: Backend> Transformer<B> {
     }
 
     pub fn speculation_supported(&self) -> bool {
-        matches!(self.residual_head, ResidualHead::Additive)
-            && self.layers.iter().all(|layer| layer.speculation_supported())
+        self.residual_head.supports_hidden_features() && self.layers.iter().all(|layer| layer.speculation_supported())
     }
 
     pub fn max_context_length(&self) -> Option<u32> {
@@ -644,8 +628,10 @@ impl<B: Backend> Transformer<B> {
             stream = layer.encode(stream, per_layer_inputs, batch_dim, layer_state, command_buffer)?;
 
             if step.captures_hidden {
-                let feature =
-                    self.capture_hidden_feature(&stream, command_buffer).map_err(TransformerEncodeError::Backend)?;
+                let feature = self
+                    .residual_head
+                    .capture_hidden_feature(&stream, batch_dim.size(), command_buffer)
+                    .map_err(TransformerEncodeError::Backend)?;
                 hidden_features.push(feature);
             }
         }
@@ -665,8 +651,10 @@ impl<B: Backend> Transformer<B> {
             stream = layer.encode(stream, per_layer_inputs, batch_dim, layer_state, command_buffer)?;
 
             if step.captures_hidden {
-                let feature =
-                    self.capture_hidden_feature(&stream, command_buffer).map_err(TransformerEncodeError::Backend)?;
+                let feature = self
+                    .residual_head
+                    .capture_hidden_feature(&stream, batch_dim.size(), command_buffer)
+                    .map_err(TransformerEncodeError::Backend)?;
                 hidden_features.push(feature);
             }
         }

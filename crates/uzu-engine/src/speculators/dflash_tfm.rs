@@ -254,6 +254,10 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         })
     }
 
+    pub fn max_context_length(&self) -> u32 {
+        self.dflash.max_context_length()
+    }
+
     pub fn empty_state(
         &self,
         context_capacity: u32,
@@ -264,37 +268,36 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
     pub fn encode_accept(
         &self,
         state: &mut DFlashState<B>,
-        target_features: impl ExactSizeIterator<Item = impl BufferRef<Backend = B>>,
+        target_features: &[B::ScratchBuffer],
         accepted_indices: &[u32],
+        prefill_end: Option<u32>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), DFlashTreeError<B>> {
         self.dflash
-            .encode_accept(target_features, accepted_indices, state, command_buffer)
+            .encode_accept(target_features, accepted_indices, prefill_end, state, command_buffer)
             .map_err(DFlashTreeError::DFlash)
     }
 
     pub fn make_shape(
         &self,
-        max_depth: Option<u32>,
+        remaining_context: Option<u32>,
     ) -> Option<DFlashTfmTreeShape> {
-        if max_depth.is_some_and(|max_depth| max_depth < 2) {
+        let draft_depth = self.shape.dflash_depth_override.unwrap_or(self.dflash.block_size());
+        if remaining_context.is_some_and(|remaining| remaining < draft_depth.max(2)) {
             return None;
         }
 
         let mut shape = self.shape.clone();
-
-        if let Some(max_depth) = max_depth {
-            shape.max_tree_depth = u32::min(shape.max_tree_depth, max_depth);
-
+        if let Some(remaining) = remaining_context {
+            shape.max_tree_depth = shape.max_tree_depth.min(remaining);
             if let DFlashTfmTreeConstructionMethod::Weaver {
                 rounds,
                 ..
             } = &mut shape.construction_method
             {
-                *rounds = u32::min(*rounds, max_depth);
+                *rounds = (*rounds).min(remaining);
             }
         }
-
         Some(shape)
     }
 

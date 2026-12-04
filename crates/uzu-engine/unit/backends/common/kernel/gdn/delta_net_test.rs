@@ -533,21 +533,6 @@ fn test_prefill_norm_gate_impl<T: DataTypeRepr>(
 }
 
 #[uzu_test]
-fn test_delta_net_prefill_qwen35_shapes() {
-    test_prefill_norm_gate_impl::<f32>(
-        ActivationType::SILU,
-        48,
-        16,
-        128,
-        128,
-        32,
-        1e-3,
-        1e-2,
-        "Prefill+NormGate Qwen3.5",
-    );
-}
-
-#[uzu_test]
 fn test_delta_net_prefill_qwen35_shapes_bf16() {
     test_prefill_norm_gate_impl::<bf16>(
         ActivationType::SILU,
@@ -564,16 +549,31 @@ fn test_delta_net_prefill_qwen35_shapes_bf16() {
 
 #[uzu_test]
 fn test_delta_net_prefill_sigmoid_gate() {
-    test_prefill_norm_gate_impl::<f32>(
+    test_prefill_norm_gate_impl::<bf16>(
         ActivationType::SIGMOID,
         48,
         16,
         128,
         128,
         32,
-        1e-3,
-        1e-2,
+        2e-2,
+        5e-2,
         "Prefill+NormGate Sigmoid",
+    );
+}
+
+#[uzu_test]
+fn test_delta_net_prefill_partial_head_group() {
+    test_prefill_norm_gate_impl::<bf16>(
+        ActivationType::SIGMOID,
+        6,
+        2,
+        128,
+        128,
+        8,
+        2e-2,
+        5e-2,
+        "Prefill+NormGate partial head group",
     );
 }
 
@@ -704,19 +704,20 @@ fn bench_delta_net_prefill() {
     let total_proj_dim = conv_dim + value_dim + num_v_heads + num_v_heads;
     let state_size = num_v_heads * head_k_dim * head_v_dim;
 
-    let in_proj: Vec<f32> = (0..suffix_len * total_proj_dim).map(|i| ((i % 37) as f32) * 0.02 - 0.3).collect();
+    let in_proj: Vec<bf16> =
+        (0..suffix_len * total_proj_dim).map(|i| bf16::from_f32(((i % 37) as f32) * 0.02 - 0.3)).collect();
     let a_log: Vec<f32> = (0..num_v_heads).map(|i| -1.5 + (i as f32) * 0.05).collect();
     let dt_bias: Vec<f32> = (0..num_v_heads).map(|i| 0.3 + (i as f32) * 0.02).collect();
     let norm_weight: Vec<f32> = (0..head_v_dim).map(|i| 0.9 + (i as f32) * 0.001).collect();
 
     let context = block_on(<Metal as Backend>::Context::new()).expect("context");
-    let in_proj_array = create_buffer_with_data::<Metal, f32>(&context, &in_proj);
+    let in_proj_array = create_buffer_with_data::<Metal, bf16>(&context, &in_proj);
     let a_log_array = create_buffer_with_data::<Metal, f32>(&context, &a_log);
     let dt_bias_array = create_buffer_with_data::<Metal, f32>(&context, &dt_bias);
     let norm_weight_array = create_buffer_with_data::<Metal, f32>(&context, &norm_weight);
-    let mut out_array = create_buffer::<Metal, f32>(&context, suffix_len * value_dim);
-    let mut q_norm_array = create_buffer::<Metal, f32>(&context, suffix_len * key_dim);
-    let mut k_norm_array = create_buffer::<Metal, f32>(&context, suffix_len * key_dim);
+    let mut out_array = create_buffer::<Metal, bf16>(&context, suffix_len * value_dim);
+    let mut q_norm_array = create_buffer::<Metal, bf16>(&context, suffix_len * key_dim);
+    let mut k_norm_array = create_buffer::<Metal, bf16>(&context, suffix_len * key_dim);
 
     let mut beta_array = create_buffer::<Metal, f32>(&context, suffix_len * num_v_heads);
     let mut decay_array = create_buffer::<Metal, f32>(&context, suffix_len * num_v_heads);
@@ -725,7 +726,7 @@ fn bench_delta_net_prefill() {
 
     let prep_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetPrefillPrepKernel::new(
         &context,
-        DataType::F32,
+        DataType::BF16,
         DataType::F32,
         head_k_dim as u32,
         false,
@@ -733,13 +734,13 @@ fn bench_delta_net_prefill() {
     .unwrap();
     let prefill_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetPrefillKernel::new(
         &context,
-        DataType::F32,
+        DataType::BF16,
         head_k_dim as u32,
     )
     .unwrap();
     let norm_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetNormGateKernel::new(
         &context,
-        DataType::F32,
+        DataType::BF16,
         ActivationType::SILU,
     )
     .unwrap();

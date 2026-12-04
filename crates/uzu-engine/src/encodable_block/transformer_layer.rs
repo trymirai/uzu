@@ -59,7 +59,7 @@ pub enum TransformerLayerError<B: Backend> {
     StreamOp(#[from] StreamOpNewError<B>),
     #[error("Stream op encoding error: {0}")]
     StreamOpEncode(#[from] StreamOpEncodeError<B>),
-    #[error("{sublayer} body expects RHT-rotated input but has no pre_norm or conv to apply it")]
+    #[error("{sublayer} body expects RHT-rotated input and requires pre_norm, conv, or a gated residual connection")]
     UnappliedInputRht {
         sublayer: &'static str,
     },
@@ -270,7 +270,7 @@ impl<B: Backend> Sublayer<B> {
             None
         };
 
-        if input_hadamard_factors.is_some() {
+        if input_hadamard_factors.is_some() && !matches!(residual_config, AnyResidualConfig::GatedResidualConfig(_)) {
             return Err(TransformerLayerError::UnappliedInputRht {
                 sublayer: name,
             });
@@ -299,6 +299,7 @@ impl<B: Backend> Sublayer<B> {
             config.connection_config.as_ref(),
             model_dim,
             data_type,
+            input_hadamard_factors,
             &parameter_tree.subtree("connection"),
             context,
         )
