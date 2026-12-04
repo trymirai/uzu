@@ -41,10 +41,20 @@ pub fn uzu_test(
 }
 
 pub fn uzu_bench(
-    _args: TokenStream,
+    args: TokenStream,
     input: TokenStream,
 ) -> TokenStream {
     let func = parse_macro_input!(input as ItemFn);
+    let measurement = if args.is_empty() {
+        None
+    } else {
+        let arg = parse_macro_input!(args as syn::MetaNameValue);
+        if !arg.path.is_ident("measurement") {
+            return syn::Error::new_spanned(arg.path, "expected `measurement = ...`").to_compile_error().into();
+        }
+        let value = arg.value;
+        Some(quote! { .with_measurement(#value) })
+    };
 
     let name = &func.sig.ident;
     let const_name = format_ident!("__UZU_BENCH_CASE_{}", name);
@@ -55,7 +65,7 @@ pub fn uzu_bench(
         #[test_case]
         #[allow(non_upper_case_globals)]
         const #const_name: crate::tests::harness::UzuTest = crate::tests::harness::UzuTest::Bench(&|| {
-            let mut criterion = ::criterion::Criterion::default().configure_from_args();
+            let mut criterion = ::criterion::Criterion::default() #measurement .configure_from_args();
             #name(&mut criterion);
         });
     }

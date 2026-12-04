@@ -1,4 +1,4 @@
-#[cfg(any(backend = "webgpu", backend = "cpu"))]
+#[cfg(any(backend = "webgpu", backend = "cpu", backend = "vulkan"))]
 use std::{convert::Infallible, marker::PhantomData};
 
 use crate::backends::common::Backend;
@@ -11,6 +11,7 @@ pub mod gated_act_mul;
 pub mod indexer;
 pub mod kv_layout;
 pub mod matmul;
+pub mod moe;
 pub mod radix_top_k_small;
 #[cfg(any(backend = "metal", backend = "vulkan"))]
 pub mod tree_verify_blocks;
@@ -34,6 +35,7 @@ pub trait Kernels: Sized {
     type DeltaNetChunkedPrefill: delta_net_chunked_prefill::DeltaNetChunkedPrefill<Backend = Self::Backend>;
     type DeltaNetTreeVerify: delta_net_tree_verify::DeltaNetTreeVerify<Backend = Self::Backend>;
     type MatmulKernel: matmul::MatmulKernel<Backend = Self::Backend>;
+    type MoeKernel: moe::MoeKernel<Backend = Self::Backend>;
     type RadixTopKSmall: radix_top_k_small::RadixTopKSmall<Backend = Self::Backend>;
 }
 

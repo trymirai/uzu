@@ -6,6 +6,8 @@ use uzu_engine_macros::uzu_config;
 #[derive(Eq, PartialOrd, Ord, Copy, Hash)]
 #[uzu_config]
 pub enum DataType {
+    #[serde(rename = "F8_E4M3")]
+    F8E4M3,
     BF16,
     F16,
     F32,
@@ -28,7 +30,7 @@ impl DataType {
         match self {
             DataType::U2 => 2,
             DataType::I4 | DataType::U4 => 4,
-            DataType::I8 | DataType::U8 => 8,
+            DataType::F8E4M3 | DataType::I8 | DataType::U8 => 8,
             DataType::I16 | DataType::U16 => 16,
             DataType::BF16 | DataType::F16 => 16,
             DataType::F32 | DataType::I32 | DataType::U32 => 32,

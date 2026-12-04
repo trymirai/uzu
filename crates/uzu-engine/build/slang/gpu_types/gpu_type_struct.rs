@@ -26,6 +26,11 @@ pub fn gpu_type_gen_struct(gpu_type_struct: &GpuTypeStruct) -> anyhow::Result<St
                     field.name,
                     *length
                 )),
+            GpuTypeStructFieldType::Buffer {
+                ..
+            } => {
+                anyhow::bail!("Buffer pointer fields in gpu_types structs are not supported in Slang")
+            },
         }))
         .chain(once(Ok("};".to_string())))
         .process_results(|mut it| it.join("\n"))

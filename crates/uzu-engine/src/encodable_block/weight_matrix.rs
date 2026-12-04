@@ -51,6 +51,7 @@ enum WeightEncoding<B: Backend> {
 
 impl<B: Backend> WeightMatrix<B> {
     pub async fn load(
+        mixture_dim: Option<u32>,
         output_dim: u32,
         input_dim: u32,
         data_type: DataType,
@@ -87,9 +88,10 @@ impl<B: Backend> WeightMatrix<B> {
                     transition_bits: spec.transition_bits,
                     restart_columns: (spec.restart_columns != 0).then_some(spec.restart_columns),
                 };
-                let code_shape = [output_dim, format.code_row_bytes(input_dim)];
+                let code_shape = [mixture_dim.as_slice(), &[output_dim, format.code_row_bytes(input_dim)]].concat();
                 let values = tree.read_buffer("codes", &code_shape, DataType::U8).await?;
-                let row_scales = tree.read_buffer("scales", &[output_dim], DataType::F32).await?;
+                let scale_shape = [mixture_dim.as_slice(), &[output_dim]].concat();
+                let row_scales = tree.read_buffer("scales", &scale_shape, DataType::F32).await?;
                 return Ok(Self {
                     values,
                     encoding: WeightEncoding::Trellis {
@@ -112,7 +114,8 @@ impl<B: Backend> WeightMatrix<B> {
         };
 
         let Some((bits, group_size, method)) = quantized else {
-            let values = tree.read_buffer("weights", &[rows, columns], data_type).await?;
+            let weights_shape = [mixture_dim.as_slice(), &[rows, columns]].concat();
+            let values = tree.read_buffer("weights", &weights_shape, data_type).await?;
             return Ok(Self {
                 values,
                 encoding: WeightEncoding::Dense {
@@ -135,16 +138,21 @@ impl<B: Backend> WeightMatrix<B> {
                 "stored columns {columns} are not divisible by packing divisor {packing_divisor}"
             )));
         }
-        let values = tree.read_buffer("weights", &[rows, columns / packing_divisor], mode.storage_type()).await?;
+        let weights_shape = [mixture_dim.as_slice(), &[rows, columns / packing_divisor]].concat();
+        let values = tree.read_buffer("weights", &weights_shape, mode.storage_type()).await?;
         let params = QuantParams::new(params_layout, rows, columns.div_ceil(group_size));
-        let scales = tree.read_buffer("scales", &params.scale_shape(), data_type).await?;
+        let scale_shape = [mixture_dim.as_slice(), &params.scale_shape()].concat();
+        let scales = tree.read_buffer("scales", &scale_shape, data_type).await?;
         let correction = match method {
             QuantizationMethod::ScaleBias => {
-                QuantizedCorrection::Biases(tree.read_buffer("biases", &params.scale_shape(), data_type).await?)
+                QuantizedCorrection::Biases(tree.read_buffer("biases", &scale_shape, data_type).await?)
             },
-            QuantizationMethod::ScaleZeroPoint => QuantizedCorrection::ZeroPoints(
-                tree.read_buffer("zero_points", &params.zero_point_shape(mode), mode.storage_type()).await?,
-            ),
+            QuantizationMethod::ScaleZeroPoint => {
+                let zero_point_shape = [mixture_dim.as_slice(), &params.zero_point_shape(mode)].concat();
+                QuantizedCorrection::ZeroPoints(
+                    tree.read_buffer("zero_points", &zero_point_shape, mode.storage_type()).await?,
+                )
+            },
             QuantizationMethod::ScaleSymmetric => QuantizedCorrection::Symmetric,
         };
 

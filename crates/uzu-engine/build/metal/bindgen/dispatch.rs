@@ -13,22 +13,31 @@ use super::{
 pub struct DispatchEmission {
     pub dispatch_code: TokenStream,
     pub empty_dispatch_guards: TokenStream,
+    pub persistent_validation: TokenStream,
 }
 
 pub fn parse(
     kernel: &MetalKernelInfo,
     host_expression_rewriter: &mut HostExpressionRewriter,
 ) -> Result<DispatchEmission> {
-    let (dispatch_code, dispatch_size_expressions) = if kernel.has_axis() {
+    let (dispatch_code, dispatch_size_expressions, persistent_validation) = if kernel.has_axis() {
         if kernel.has_groups() || kernel.has_threads() {
             bail!("mixing groups/threads and axis is not supported");
         }
-        build_axis_dispatch(kernel, host_expression_rewriter)?
+        if kernel.persistent {
+            bail!("PERSISTENT requires direct GROUPS/THREADS dispatch");
+        }
+        let (code, exprs) = build_axis_dispatch(kernel, host_expression_rewriter)?;
+        (code, exprs, quote! {})
     } else if kernel.has_groups_indirect() {
         if kernel.has_groups_direct() {
             bail!("cannot mix indirect and direct groups");
         }
-        build_indirect_dispatch(kernel, host_expression_rewriter)?
+        if kernel.persistent {
+            bail!("PERSISTENT requires direct GROUPS/THREADS dispatch");
+        }
+        let (code, exprs) = build_indirect_dispatch(kernel, host_expression_rewriter)?;
+        (code, exprs, quote! {})
     } else {
         build_direct_dispatch(kernel, host_expression_rewriter)?
     };
@@ -38,6 +47,7 @@ pub fn parse(
     Ok(DispatchEmission {
         dispatch_code,
         empty_dispatch_guards,
+        persistent_validation,
     })
 }
 
@@ -96,7 +106,7 @@ fn build_indirect_dispatch(
 fn build_direct_dispatch(
     kernel: &MetalKernelInfo,
     host_expression_rewriter: &mut HostExpressionRewriter,
-) -> Result<(TokenStream, Vec<TokenStream>)> {
+) -> Result<(TokenStream, Vec<TokenStream>, TokenStream)> {
     let mut threads = collect_thread_expressions(kernel, host_expression_rewriter)?;
     threads.extend(repeat_n(quote! { 1 }, 3 - threads.len()));
 
@@ -112,6 +122,50 @@ fn build_direct_dispatch(
         .collect::<Result<_>>()?;
     groups.extend(repeat_n(quote! { 1 }, 3 - groups.len()));
 
+    let persistent_validation = if kernel.persistent {
+        let mut static_threads: Vec<TokenStream> = kernel
+            .arguments
+            .iter()
+            .filter_map(|argument| match &argument.argument_type {
+                MetalArgumentType::Threads(threads_text) => Some(host_expression_rewriter.rewrite_static(threads_text)),
+                _ => None,
+            })
+            .collect::<Result<_>>()?;
+        static_threads.extend(repeat_n(quote! { 1 }, 3 - static_threads.len()));
+
+        let mut static_groups: Vec<TokenStream> = kernel
+            .arguments
+            .iter()
+            .filter_map(|argument| match &argument.argument_type {
+                MetalArgumentType::Groups(MetalGroupsType::Direct(groups_text)) => {
+                    Some(host_expression_rewriter.rewrite_static(groups_text))
+                },
+                _ => None,
+            })
+            .collect::<Result<_>>()?;
+        static_groups.extend(repeat_n(quote! { 1 }, 3 - static_groups.len()));
+
+        let kernel_name = kernel.name.as_ref();
+        quote! {
+            if context.supports_simdgroup_parallel_forward_progress {
+                let __dsl_threadgroups = MTLSize::new(#((#static_groups) as usize, )*);
+                let __dsl_threads_per_group = MTLSize::new(#((#static_threads) as usize, )*);
+                let __dsl_recommended = pipeline.recommended_persistent_threadgroups_per_grid(__dsl_threads_per_group);
+                let __dsl_total_threadgroups =
+                    __dsl_threadgroups.width * __dsl_threadgroups.height * __dsl_threadgroups.depth;
+                assert!(
+                    __dsl_total_threadgroups <= __dsl_recommended,
+                    "persistent kernel `{}` launches {} threadgroups, exceeding recommendedPersistentThreadgroupsPerGrid ({})",
+                    #kernel_name,
+                    __dsl_total_threadgroups,
+                    __dsl_recommended,
+                );
+            }
+        }
+    } else {
+        quote! {}
+    };
+
     let dispatch_code = quote! {
         command_buffer.compute_encoder.dispatch_threadgroups_threads_per_threadgroup(
             MTLSize::new(#((#groups) as usize, )*),
@@ -121,7 +175,7 @@ fn build_direct_dispatch(
 
     let mut dispatch_size_expressions = groups;
     dispatch_size_expressions.extend(threads);
-    Ok((dispatch_code, dispatch_size_expressions))
+    Ok((dispatch_code, dispatch_size_expressions, persistent_validation))
 }
 
 fn collect_thread_expressions(

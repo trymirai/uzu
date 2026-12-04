@@ -1,6 +1,6 @@
 #include <metal_stdlib>
 #include "../common/dsl.h"
-#include "../common/sigmoid_gate.h"
+#include "../common/sigmoid.h"
 #include "../hadamard_transform/hadamard_transform.h"
 
 using namespace metal;
@@ -29,7 +29,7 @@ PUBLIC KERNEL(GatedResidualLowRankActivation)(
     const uint position AXIS(length, 256)
 ) {
   const float x = float(values[position]) / float(stream_count);
-  values[position] = T(uzu::apply_sigmoid_gate(x, x));
+  values[position] = T(sigmoid_gate(x, x));
 }
 
 template <typename Sum, typename T>
@@ -39,12 +39,12 @@ mix_gated_streams(const device T* streams, const device T* logits, uint row_offs
   for (uint stream = 0; stream < stream_count; ++stream) {
     const uint index = row_offset + stream * model_dim;
     if constexpr (metal::is_same_v<Sum, float>) {
-      sum += uzu::apply_sigmoid_gate(float(streams[index]), float(logits[index]));
+      sum += sigmoid_gate(float(streams[index]), float(logits[index]));
     } else {
       const float4 value = float4(load_vec4(streams + index));
       const float4 logit = float4(load_vec4(logits + index));
       for (uint lane = 0; lane < hadamard::VECTOR_SIZE; ++lane) {
-        sum[lane] += uzu::apply_sigmoid_gate(value[lane], logit[lane]);
+        sum[lane] += sigmoid_gate(value[lane], logit[lane]);
       }
     }
   }

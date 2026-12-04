@@ -224,7 +224,8 @@ impl<B: Backend> EmbeddingTable<B> {
                     Storage::D4S4(load_d4s4(part_tree, rows, embedding_dim, data_type, spec.layout).await?)
                 },
                 spec => Storage::Matrix(Arc::new(
-                    WeightMatrix::load(embedding_dim, rows, data_type, spec, Layout::InputOutput, part_tree).await?,
+                    WeightMatrix::load(None, embedding_dim, rows, data_type, spec, Layout::InputOutput, part_tree)
+                        .await?,
                 )),
             };
             let (table_kind, quantization) = match &storage {
