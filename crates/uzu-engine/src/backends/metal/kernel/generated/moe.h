@@ -35,6 +35,7 @@ typedef struct {
   const device int32_t* _Nonnull up_output_signs;
   const device int32_t* _Nonnull down_input_signs;
   const device int32_t* _Nonnull down_output_signs;
+  const device int32_t* _Nullable gate_input_signs;
 } MoeWeights;
 
 enum class MoeMatmul : uint32_t {

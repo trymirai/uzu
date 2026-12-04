@@ -95,6 +95,7 @@ struct MoeTestData {
     router_bias: Option<Vec<bf16>>,
     expert_bias: Option<Vec<f32>>,
     gate: Option<GateData>,
+    bf16_gate: Option<(Vec<bf16>, Vec<i32>)>,
     routed: ExpertData,
     shared: Option<ExpertData>,
     up_output_signs: Vec<i32>,
@@ -183,6 +184,7 @@ fn generate_data(case: &MoeCase) -> MoeTestData {
         router_bias,
         expert_bias,
         gate,
+        bf16_gate: None,
         routed: generate_experts(&mut rng, num_routed, model_dim, hidden_dim),
         shared: (num_shared > 0).then(|| generate_experts(&mut rng, num_shared, model_dim, hidden_dim)),
         up_output_signs: rand_signs(&mut rng, 2 * hidden_dim),
@@ -220,6 +222,9 @@ fn run_moe_backend<B: Backend>(
             create_buffer_with_data::<B, _>(context, &g.scales),
             create_buffer_with_data::<B, _>(context, &g.zero_points),
         )
+    });
+    let bf16_gate = data.bf16_gate.as_ref().map(|(w, signs)| {
+        (create_buffer_with_data::<B, _>(context, w), create_buffer_with_data::<B, _>(context, signs))
     });
 
     let mut routed_up_weights = create_buffer_with_data::<B, _>(context, &data.routed.up_weights);
@@ -273,7 +278,7 @@ fn run_moe_backend<B: Backend>(
         router_weights: &router_weights,
         router_bias: router_bias.as_ref(),
         expert_bias: expert_bias.as_ref(),
-        gate_weights: gate.as_ref().map(|g| &g.0),
+        gate_weights: gate.as_ref().map(|g| &g.0).or(bf16_gate.as_ref().map(|g| &g.0)),
         gate_scales: gate.as_ref().map(|g| &g.1),
         gate_zero_points: gate.as_ref().map(|g| &g.2),
         routed_up_weights: &routed_up_weights,
@@ -291,6 +296,7 @@ fn run_moe_backend<B: Backend>(
         up_output_signs: &up_output_signs,
         down_input_signs: &down_input_signs,
         down_output_signs: &down_output_signs,
+        gate_input_signs: bf16_gate.as_ref().map(|g| &g.1),
     };
     // The kernel must not depend on what an earlier dispatch left in the scratch memory it gets back from the pool.
     for input in [&scratch_decoy, &scratch_in] {
@@ -368,6 +374,73 @@ fn test_moe_shapes(
             seed: 1000 + idx as u64,
         };
         check_case(&contextes, &case).unwrap();
+    }
+}
+
+#[uzu_test]
+fn test_moe_bf16_shared_gate() {
+    let contextes = TestContextes::new();
+    for batch_dim in [1, 3, 64] {
+        let ungated = MoeCase {
+            model_dim: 2048,
+            hidden_dim: 512,
+            num_shared_experts: 1,
+            num_routed_total_experts: 256,
+            num_routed_active_experts: 8,
+            has_shared_gate: false,
+            has_router_bias: false,
+            routing_mode: MoeRoutingMode::Softmax,
+            weight_scale: 1.0,
+            activation: MoeExpertActivation::SWIGLU,
+            batch_dim,
+            seed: 2000,
+        };
+        let model_dim = ungated.model_dim as usize;
+        let mut rng = SmallRng::seed_from_u64(7);
+        let x = rand_bf16(&mut rng, batch_dim as usize * model_dim, 1.0 / 32.0);
+        let w = rand_bf16(&mut rng, model_dim, 4.0);
+        let signs = rand_signs(&mut rng, model_dim);
+        let mut data = generate_data(&ungated);
+        // The pre-norm hands the MoE H32(signs * x) per 32-block, H32 being the normalized Sylvester Hadamard.
+        data.input = (0..x.len())
+            .map(|i| {
+                let block = i / 32 * 32;
+                let sum: f32 = (0..32)
+                    .map(|k| {
+                        let v = x[block + k].to_f32() * signs[(block + k) % model_dim] as f32;
+                        if (i & k).count_ones() % 2 == 0 {
+                            v
+                        } else {
+                            -v
+                        }
+                    })
+                    .sum();
+                bf16::from_f32(sum / 32f32.sqrt())
+            })
+            .collect();
+        // With the routed experts zeroed, the gated output is the shared expert's output times the gate score.
+        data.routed.down_scales.fill(bf16::ZERO);
+        let shared = run_moe_backend::<Cpu>(contextes.cpu.as_ref(), &ungated, &data).unwrap();
+        data.bf16_gate = Some((w.clone(), signs));
+        let gated = MoeCase {
+            has_shared_gate: true,
+            ..ungated
+        };
+        let check = |out: MoeTestResults| {
+            for (t, (got, base)) in out.0.chunks_exact(model_dim).zip(shared.0.chunks_exact(model_dim)).enumerate() {
+                let logit: f32 =
+                    x[t * model_dim..][..model_dim].iter().zip(&w).map(|(a, b)| a.to_f32() * b.to_f32()).sum();
+                let score = 1.0 / (1.0 + (-logit).exp());
+                let limit = 2e-2 * score * base.iter().map(|v| v.to_f32().abs()).fold(0.0, f32::max);
+                for (g, b) in got.iter().zip(base) {
+                    let expected = score * b.to_f32();
+                    assert!((g.to_f32() - expected).abs() <= limit, "batch {batch_dim} row {t}: {g} vs {expected}");
+                }
+            }
+        };
+        check(run_moe_backend::<Cpu>(contextes.cpu.as_ref(), &gated, &data).unwrap());
+        #[cfg(backend = "metal")]
+        check(run_moe_backend::<Metal>(contextes.metal.as_ref(), &gated, &data).unwrap());
     }
 }
 

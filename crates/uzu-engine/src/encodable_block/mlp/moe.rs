@@ -105,8 +105,9 @@ fn check_common_rows<B: Backend>(
 
 struct GateBuffers<B: Backend> {
     weights: B::GlobalGpuBuffer,
-    scales: B::GlobalGpuBuffer,
-    zero_points: B::GlobalGpuBuffer,
+    scales: Option<B::GlobalGpuBuffer>,
+    zero_points: Option<B::GlobalGpuBuffer>,
+    input_signs: Option<Arc<B::GlobalGpuBuffer>>,
 }
 
 struct ExpertBuffers<B: Backend> {
@@ -307,12 +308,21 @@ impl<B: Backend> MoeMlp<B> {
 
         let router_input_signs =
             router_weights_tree.read_slice::<i32>("incoherence_signs.input_signs", &[model_dimension]).await?;
-        let input_hadamard_factors = upload_i32_slice::<B>(context, &router_input_signs)?;
+        let input_hadamard_factors = Arc::new(upload_i32_slice::<B>(context, &router_input_signs)?);
 
-        // Optional shared-expert gate: M-quant rotated (IntSpec 4-bit asymmetric group_size=64 + Hadamard-32 input).
-        let gate = if has_shared_gate {
-            let gate_weights_tree = parameter_tree.subtree("gate").subtree("weights");
-            let gate_spec = gate_weights_tree.metadata::<AnyWeightMatrixSpec>("spec")?;
+        // Optional shared-expert gate: unrotated BF16, or M-quant rotated (IntSpec 4-bit asymmetric group_size=64 +
+        // Hadamard-32 input).
+        let gate_weights_tree = parameter_tree.subtree("gate").subtree("weights");
+        let gate_spec =
+            has_shared_gate.then(|| gate_weights_tree.metadata::<AnyWeightMatrixSpec>("spec")).transpose()?;
+        let gate = if let Some(AnyWeightMatrixSpec::FullPrecisionSpec(_)) = gate_spec {
+            Some(GateBuffers {
+                weights: gate_weights_tree.read_buffer("weights", &[1, model_dimension], DataType::BF16).await?,
+                scales: None,
+                zero_points: None,
+                input_signs: Some(input_hadamard_factors.clone()),
+            })
+        } else if let Some(gate_spec) = gate_spec {
             if !is_u4_h32_spec(&gate_spec, IncoherenceProcessingMode::Input) {
                 return Err(WeightMatrixError::UnsupportedConfiguration(format!("gate: {gate_spec:?}")).into());
             }
@@ -328,8 +338,9 @@ impl<B: Backend> MoeMlp<B> {
             let gate_q = gate_weights_tree.subtree("quantized");
             Some(GateBuffers {
                 weights: gate_q.read_buffer("weights", &[1, model_dimension / 2], DataType::U8).await?,
-                scales: gate_q.read_buffer("scales", &[gate_groups, 4], DataType::BF16).await?,
-                zero_points: gate_q.read_buffer("zero_points", &[gate_groups, 2], DataType::U8).await?,
+                scales: Some(gate_q.read_buffer("scales", &[gate_groups, 4], DataType::BF16).await?),
+                zero_points: Some(gate_q.read_buffer("zero_points", &[gate_groups, 2], DataType::U8).await?),
+                input_signs: None,
             })
         } else {
             None
@@ -414,7 +425,7 @@ impl<B: Backend> MoeMlp<B> {
                 down_input_signs,
                 down_output_signs,
             },
-            Some(InputRhtParameters::h32(Arc::new(input_hadamard_factors))),
+            Some(InputRhtParameters::h32(input_hadamard_factors)),
         ))
     }
 }
@@ -438,8 +449,8 @@ impl<B: Backend> Mlp<B> for MoeMlp<B> {
                     router_bias: self.router_bias.as_ref(),
                     expert_bias: self.expert_bias.as_ref(),
                     gate_weights: self.gate.as_ref().map(|g| &g.weights),
-                    gate_scales: self.gate.as_ref().map(|g| &g.scales),
-                    gate_zero_points: self.gate.as_ref().map(|g| &g.zero_points),
+                    gate_scales: self.gate.as_ref().and_then(|g| g.scales.as_ref()),
+                    gate_zero_points: self.gate.as_ref().and_then(|g| g.zero_points.as_ref()),
                     routed_up_weights: &self.routed.up_weights,
                     routed_up_scales: &self.routed.up_scales,
                     routed_up_zero_points: &self.routed.up_zero_points,
@@ -455,6 +466,7 @@ impl<B: Backend> Mlp<B> for MoeMlp<B> {
                     up_output_signs: &self.up_output_signs,
                     down_input_signs: &self.down_input_signs,
                     down_output_signs: &self.down_output_signs,
+                    gate_input_signs: self.gate.as_ref().and_then(|g| g.input_signs.as_deref()),
                 },
                 &mut output,
                 batch_dim,

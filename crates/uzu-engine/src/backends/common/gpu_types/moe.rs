@@ -56,4 +56,6 @@ pub struct MoeWeights<'a, B: Backend> {
     pub down_input_signs: &'a B::GlobalGpuBuffer,
     #[buffer(type = i32)]
     pub down_output_signs: &'a B::GlobalGpuBuffer,
+    #[buffer(type = i32)]
+    pub gate_input_signs: Option<&'a B::GlobalGpuBuffer>,
 }

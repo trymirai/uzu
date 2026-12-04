@@ -265,13 +265,16 @@ impl MoeKernel for CpuMoeKernel {
         let router_w_ptr = buffer_ptr::<bf16>(weights.router_weights);
         let router_bias_ptr = self.has_router_bias.then(|| buffer_ptr::<bf16>(weights.router_bias.unwrap()));
         let expert_bias_ptr = weights.expert_bias.map(buffer_ptr::<f32>);
-        let gate_ptrs = has_shared_gate.then(|| {
+        let gate_ptrs = (has_shared_gate && weights.gate_input_signs.is_none()).then(|| {
             (
                 buffer_ptr::<u8>(weights.gate_weights.unwrap()),
                 buffer_ptr::<bf16>(weights.gate_scales.unwrap()),
                 buffer_ptr::<u8>(weights.gate_zero_points.unwrap()),
             )
         });
+        let bf16_gate_ptrs = weights
+            .gate_input_signs
+            .map(|signs| (buffer_ptr::<bf16>(weights.gate_weights.unwrap()), buffer_ptr::<i32>(signs)));
         let routed_up_w_ptr = buffer_ptr::<u8>(weights.routed_up_weights);
         let routed_up_s_ptr = buffer_ptr::<bf16>(weights.routed_up_scales);
         let routed_up_zp_ptr = buffer_ptr::<u8>(weights.routed_up_zero_points);
@@ -309,6 +312,12 @@ impl MoeKernel for CpuMoeKernel {
                     std::slice::from_raw_parts(w.as_ptr(), model_dim / 2),
                     std::slice::from_raw_parts(s.as_ptr(), up_groups * 4),
                     std::slice::from_raw_parts(zp.as_ptr(), up_groups * 2),
+                )
+            });
+            let bf16_gate = bf16_gate_ptrs.map(|(w, signs)| unsafe {
+                (
+                    std::slice::from_raw_parts(w.as_ptr(), model_dim),
+                    std::slice::from_raw_parts(signs.as_ptr(), model_dim),
                 )
             });
 
@@ -351,9 +360,14 @@ impl MoeKernel for CpuMoeKernel {
                 let x: Vec<f32> =
                     input[token * model_dim..(token + 1) * model_dim].iter().map(|v| v.to_f32()).collect();
                 let logits = router_logits(&x, router_w, router_bias);
-                let shared_score = match gate {
-                    Some((gw, gs, gzp)) => sigmoid(u4_matvec(&x, gw, gs, gzp, 0, model_dim, 1)[0]),
-                    None => 1.0,
+                let shared_score = match (gate, bf16_gate) {
+                    (Some((gw, gs, gzp)), _) => sigmoid(u4_matvec(&x, gw, gs, gzp, 0, model_dim, 1)[0]),
+                    (None, Some((gw, signs))) => {
+                        let mut v = x.clone();
+                        hadamard32_in_place(&mut v);
+                        sigmoid(v.iter().zip(signs).zip(gw).map(|((v, &s), w)| v * s as f32 * w.to_f32()).sum())
+                    },
+                    (None, None) => 1.0,
                 };
                 let active = route_token(
                     &logits,

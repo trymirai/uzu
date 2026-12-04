@@ -284,6 +284,7 @@ fn bench_moe_shape(
         up_output_signs: &gpu_up_signs,
         down_input_signs: &gpu_down_in_signs,
         down_output_signs: &gpu_down_out_signs,
+        gate_input_signs: None,
     };
 
     let shared = shape.shared as usize;

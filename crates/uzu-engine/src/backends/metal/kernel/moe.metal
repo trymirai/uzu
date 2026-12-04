@@ -108,7 +108,7 @@ struct ExpertActivation {
 
 struct MoeShape {
   uint batch, model_dim, hidden_dim, num_shared, num_routed, num_routed_active;
-  bool has_shared_gate, has_bias, group_routes, tiled_weights;
+  bool has_shared_gate, bf16_shared_gate, has_bias, group_routes, tiled_weights;
   uzu::moe::MoeRoutingMode routing_mode;
   float weight_scale;
   ExpertActivation activation;
@@ -981,6 +981,18 @@ METAL_FUNC void write_router_logit(MoeCtx ctx, uint expert, uint token, float va
 
 METAL_FUNC float shared_gate_logit(MoeCtx ctx, uint token, uint lane) {
   auto x_pkts = ctx.input_pkts + size_t(token) * (ctx.sh.model_dim / 8u);
+  if (ctx.sh.bf16_shared_gate) {
+    // A BF16 gate is not rotated: undo the input Hadamard-32 (normalized WHT-32, then sign flip).
+    auto x = reinterpret_cast<const device bfloat*>(x_pkts);
+    auto w = reinterpret_cast<const device bfloat*>(ctx.w->gate_weights);
+    float sum = 0.0f;
+    for (uint k = lane; k < ctx.sh.model_dim; k += 32u) {
+      float v = float(x[k]);
+      hadamard::simdgroup_transform<1, 32>(ushort(lane), &v);
+      sum += v * float(ctx.w->gate_input_signs[k]) * float(w[k]);
+    }
+    return simd_sum(sum);
+  }
   auto w_pkts = reinterpret_cast<const device uint4*>(ctx.w->gate_weights);
   // Each uint4 holds 32 4-bit weights (half of one 64-element quantization group).
   // 32 lanes process 1024 weights per iteration (2 iterations for model_dim=2048).
@@ -1872,6 +1884,7 @@ KERNEL(Moe)(
     const uint num_routed_total_experts SPECIALIZE,
     const uint num_routed_active_experts SPECIALIZE,
     const bool has_shared_gate SPECIALIZE,
+    const bool bf16_shared_gate SPECIALIZE,
     const bool has_router_bias SPECIALIZE,
     const uzu::moe::MoeRoutingMode routing_mode SPECIALIZE,
     const float weight_scale SPECIALIZE,
@@ -1930,6 +1943,7 @@ KERNEL(Moe)(
           num_routed_total_experts,
           num_routed_active_experts,
           has_shared_gate,
+          bf16_shared_gate,
           has_router_bias,
           group_routes,
           tiled_weights,

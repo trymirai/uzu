@@ -242,6 +242,7 @@ impl MoeKernel for MetalMoeKernel {
                 self.num_routed_total_experts,
                 self.num_routed_active_experts,
                 self.has_shared_gate,
+                weights.gate_input_signs.is_some(),
                 self.has_router_bias,
                 self.routing_mode,
                 self.weight_scale,
