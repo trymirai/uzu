@@ -117,17 +117,6 @@ uint4 or_component(uint4 word, uint index, uint bits) {
   return word | uint4(index == 0 ? bits : 0u, index == 1 ? bits : 0u, index == 2 ? bits : 0u, index == 3 ? bits : 0u);
 }
 
-public uint4 bf16_word_to_f16(uint4 word) {
-  uint4 out_word;
-  [unroll]
-  for (uint p = 0u; p < 4u; p++) {
-    let lo = half(asfloat(word[p] << 16u)).storageBits();
-    let hi = half(asfloat(word[p] & 0xffff0000u)).storageBits();
-    out_word[p] = (lo & 0xffffu) | (hi << 16u);
-  }
-  return out_word;
-}
-
 struct TensorStager<
   B : IStorageFloat,
   M : ICoopElement,

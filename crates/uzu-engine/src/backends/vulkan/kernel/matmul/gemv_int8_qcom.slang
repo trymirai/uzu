@@ -2,7 +2,6 @@ import definitions;
 import common.activation_quantization;
 import common.hadamard;
 import generated.gemm;
-import generated.gemm_b_layout;
 import generated.hadamard_order;
 import generated.quantization;
 import generated.trellis;
@@ -127,51 +126,28 @@ public func GemvInt8Qcom<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool>(
       let scale_group = k_group / ACTIVATION_QUANTIZATION_TILE;
       let wg_meta = int8.metadata(weight_row, g);
       int dots[2] = { 0, 0 };
-      if (int8.quantized.bits == 2u) {
-        let p0 = load_aligned<uint4, 16>(int8.quantized.codes, int8.quantized.code_byte(weight_row, k_group));
-        let p1 = load_aligned<uint4, 16>(int8.quantized.codes, int8.quantized.code_byte(weight_row, k_group + 64u));
-        [unroll]
-        for (uint sub = 0u; sub < 4u; sub++) {
-          let k_col = k_group + sub * 32u;
-          Array<uint, 8> w_u32;
-          let r2 = sub == 0u ? p0.xy : sub == 1u ? p0.zw : sub == 2u ? p1.xy : p1.zw;
-          unpack_w_raw(uint4(0u), uint4(0u), r2, 2u, false, 0u, w_u32);
-          [ForceUnroll]
-          for (uint I = 0u; I < 2u; I++) {
-            let row = row_base + I;
-            if (I < INPUT_ROWS && (I == 0u || row < m)) {
-              let a0 = load_aligned<uint4, 16>(a_bytes, row * k + k_col);
-              let a1 = load_aligned<uint4, 16>(a_bytes, row * k + k_col + 16u);
-              var dot = 0;
-              [unroll]
-              for (uint c = 0u; c < 4u; c++) {
-                dot += dot_i8x4(a0[c], w_u32[c]) + dot_i8x4(a1[c], w_u32[4u + c]);
-              }
-              dots[I] += dot;
-            }
-          }
-        }
-      } else {
-        for (uint sub = 0u; sub < sub_steps; sub++) {
-          let k_col = k_group + sub * 32u;
-          uint4 r0, r1;
-          uint2 r2;
+      let p0 = int8.quantized.bits == 2u
+        ? load_aligned<uint4, 16>(int8.quantized.codes, int8.quantized.code_byte(weight_row, k_group))
+        : uint4(0u);
+      let p1 = int8.quantized.bits == 2u
+        ? load_aligned<uint4, 16>(int8.quantized.codes, int8.quantized.code_byte(weight_row, k_group + 64u))
+        : uint4(0u);
+      for (uint sub = 0u; sub < sub_steps; sub++) {
+        let k_col = k_group + sub * 32u;
+        uint4 r0 = uint4(0u), r1 = uint4(0u);
+        uint2 r2 = uint2(0u);
+        if (int8.quantized.bits == 2u) {
+          r2 = sub == 0u ? p0.xy : sub == 1u ? p0.zw : sub == 2u ? p1.xy : p1.zw;
+        } else {
           load_w_raw(int8.quantized, weight_row, k_col, r0, r1, r2);
-          Array<uint, 8> w_u32;
-          unpack_w_raw(r0, r1, r2, int8.quantized.bits, int8.quantized.signed_codes, wg_meta.zero_point, w_u32);
-          [ForceUnroll]
-          for (uint I = 0u; I < 2u; I++) {
-            let row = row_base + I;
-            if (I < INPUT_ROWS && (I == 0u || row < m)) {
-              let a0 = load_aligned<uint4, 16>(a_bytes, row * k + k_col);
-              let a1 = load_aligned<uint4, 16>(a_bytes, row * k + k_col + 16u);
-              var dot = 0;
-              [unroll]
-              for (uint c = 0u; c < 4u; c++) {
-                dot += dot_i8x4(a0[c], w_u32[c]) + dot_i8x4(a1[c], w_u32[4u + c]);
-              }
-              dots[I] += dot;
-            }
+        }
+        Array<uint, 8> w_u32;
+        unpack_w_raw(r0, r1, r2, int8.quantized.bits, int8.quantized.signed_codes, wg_meta.zero_point, w_u32);
+        [ForceUnroll]
+        for (uint I = 0u; I < 2u; I++) {
+          let row = row_base + I;
+          if (I < INPUT_ROWS && (I == 0u || row < m)) {
+            dots[I] += dot_int8_32(a_bytes, row * k + k_col, w_u32);
           }
         }
       }
@@ -204,23 +180,9 @@ public func GemvInt8Qcom<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool>(
       if (I < INPUT_ROWS && (I == 0u || row < m)) {
         let total = qcom_gemv_partials[I][0][lane] + qcom_gemv_partials[I][1][lane]
           + qcom_gemv_partials[I][2][lane] + qcom_gemv_partials[I][3][lane];
-        var val = 0.0;
-        if (active_col) {
-          let projected = int8.output(total, row, weight_row);
-          val = D.fromFloat(gemm_output(projected, has_rht ? 0.0 : col_bias, params)).toFloat();
-        }
-        if (has_rht) {
-          var transformed = hadamard_butterflies(val, HADAMARD_TRANSFORM_BLOCK_SIZE)
-            / sqrt(float(HADAMARD_TRANSFORM_BLOCK_SIZE)) * rht_factor;
-          if (has_bias) {
-            transformed = D.fromFloat(transformed).toFloat() + col_bias;
-          }
-          if (valid_col) {
-            d[row * d_row_stride + col] = D.fromFloat(transformed);
-          }
-        } else if (active_col) {
-          d[row * d_row_stride + col] = D.fromFloat(val);
-        }
+        store_int8_wave_rht(
+          int8, d, params, total, col_bias, rht_factor, row, col, weight_row, active_col, valid_col, has_bias, has_rht
+        );
       }
     }
   }

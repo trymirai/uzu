@@ -1,7 +1,7 @@
 import definitions;
 import attention.mask;
 import common.workgroup_reduction;
-import generated.attention_gemm;
+import generated.constants;
 import generated.kv_layout;
 import generated.ring;
 import generated.trie;
@@ -81,7 +81,7 @@ func AttentionGemm(
   uint num_heads,
   uint suffix_length,
   uint blocks,
-  [[Groups("(gqa_factor * suffix_length).div_ceil(crate::backends::vulkan::gpu_types::attention_gemm::ATTENTION_GEMM_QUERIES)")]] uint tile,
+  [[Groups("(gqa_factor * suffix_length).div_ceil(crate::backends::vulkan::gpu_types::constants::ATTENTION_GEMM_QUERIES)")]] uint tile,
   [[Groups("num_kv_heads")]] uint kv_head,
   [[Groups("blocks")]] uint split,
   [[Threads("256")]] uint tid,

@@ -4,8 +4,6 @@ import matmul.common.loader;
 import generated.trellis;
 import matmul.common.int8_operands;
 import generated.gemm;
-import generated.gemm_tiling;
-import generated.gemm_b_layout;
 import generated.quantization;
 import matmul.common.tensor_tile;
 import matmul.gemm.common.gemm_tiling;
@@ -140,6 +138,67 @@ public struct GemmTensorFp16Shared : ITensorShared<half> {
   }
 }
 
+void gemm_tensor_dispatch<
+  B : IStorageFloat,
+  D : IStorageFloat,
+  M : ICoopElement,
+  MStorage : IStorageFloat,
+  S : ITensorShared<M>,
+  let PACK_F16 : bool
+>(
+  Ptr<uint, Access.Read> b,
+  Ptr<B, Access.Read> scales,
+  Ptr<B, Access.Read> biases,
+  Ptr<uint8_t, Access.Read> zero_points,
+  Ptr<B, Access.Read> a,
+  Ptr<D, Access.ReadWrite> d,
+  Ptr<B, Access.Read> bias,
+  uint k,
+  uint n,
+  uint m,
+  uint d_row_stride,
+  uint scale_output_stride,
+  uint scale_group_stride,
+  uint zero_point_output_stride,
+  uint zero_point_group_stride,
+  float ab_scale,
+  float soft_cap,
+  uint2 tile,
+  uint tid,
+  bool has_scale,
+  bool has_bias,
+  bool has_soft_cap,
+  GemmBPrologueKind b_prologue,
+  QuantizationMode quantization_mode,
+  bool signed_codes,
+  uint group_size,
+  GemmTiling tiling,
+) {
+  GemmParams params = { m, n, k, ab_scale, soft_cap, has_scale, has_bias, has_soft_cap, false, 0, d_row_stride, 0, 0 };
+  let dense = Ptr<B, Access.Read>(b);
+  let weights = gemm_weights<B>(b, scales, biases, zero_points, group_size, scale_output_stride, scale_group_stride,
+    zero_point_output_stride, zero_point_group_stride, quantization_mode, signed_codes, b_prologue, k,
+    GemmBLayout.RowMajor);
+  let quantized = b_prologue != GemmBPrologueKind.FullPrecision;
+  if (tiling == GemmTiling.Tile16x64x64Simdgroups1x4x2) {
+    gemm_tensor_run<B, D, M, MStorage, S, PACK_F16, 16, 64, 64, 1, 4, 2>(
+      a, dense, weights, quantized, d, bias, params, tile, tid
+    );
+  } else if (tiling == GemmTiling.Tile32x64x64Simdgroups1x4x2) {
+    gemm_tensor_run<B, D, M, MStorage, S, PACK_F16, 32, 64, 64, 1, 4, 2>(
+      a, dense, weights, quantized, d, bias, params, tile, tid
+    );
+  } else if (tiling == GemmTiling.Tile64x128x32Simdgroups2x4x1) {
+    gemm_tensor_run<B, D, M, MStorage, S, PACK_F16, 64, 128, 32, 2, 4, 1>(
+      a, dense, weights, quantized, d, bias, params, tile, tid
+    );
+  } else if (tiling == GemmTiling.Tile128x128x32Simdgroups2x4x1) {
+    gemm_tensor_run<B, D, M, MStorage, S, PACK_F16, 128, 128, 32, 2, 4, 1>(
+      a, dense, weights, quantized, d, bias, params, tile, tid
+    );
+  }
+}
+
 [[Variants("B", "bf16")]]
 [[Variants("D", "float, bf16")]]
 [[Kernel]]
@@ -182,31 +241,12 @@ public func GemmTensor<B: IStorageFloat, D: IStorageFloat>(
   [[Specialize]] uint NUM_SIMDGROUPS,
   [[Specialize]] uint shared_words,
 ) {
-  GemmParams params = { m, n, k, ab_scale, soft_cap, has_scale, has_bias, has_soft_cap, false, 0, d_row_stride, 0, 0 };
-  let dense = Ptr<B, Access.Read>(b);
-  let weights = gemm_weights<B>(b, scales, biases, zero_points, group_size, scale_output_stride, scale_group_stride,
-    zero_point_output_stride, zero_point_group_stride, quantization_mode, signed_codes, b_prologue, k,
-    GemmBLayout.RowMajor);
-  let tile = uint2(column_tile, row_tile);
-  let tid = simd_group * 32 + simd_lane;
-  let quantized = b_prologue != GemmBPrologueKind.FullPrecision;
-  if (tiling == GemmTiling.Tile16x64x64_Simdgroups1x4x2) {
-    gemm_tensor_run<B, D, BFloat16, B, GemmTensorShared, false, 16, 64, 64, 1, 4, 2>(
-      a, dense, weights, quantized, d, bias, params, tile, tid
-    );
-  } else if (tiling == GemmTiling.Tile32x64x64_Simdgroups1x4x2) {
-    gemm_tensor_run<B, D, BFloat16, B, GemmTensorShared, false, 32, 64, 64, 1, 4, 2>(
-      a, dense, weights, quantized, d, bias, params, tile, tid
-    );
-  } else if (tiling == GemmTiling.Tile64x128x32_Simdgroups2x4x1) {
-    gemm_tensor_run<B, D, BFloat16, B, GemmTensorShared, false, 64, 128, 32, 2, 4, 1>(
-      a, dense, weights, quantized, d, bias, params, tile, tid
-    );
-  } else if (tiling == GemmTiling.Tile128x128x32_Simdgroups2x4x1) {
-    gemm_tensor_run<B, D, BFloat16, B, GemmTensorShared, false, 128, 128, 32, 2, 4, 1>(
-      a, dense, weights, quantized, d, bias, params, tile, tid
-    );
-  }
+  gemm_tensor_dispatch<B, D, BFloat16, B, GemmTensorShared, false>(
+    b, scales, biases, zero_points, a, d, bias, k, n, m, d_row_stride, scale_output_stride, scale_group_stride,
+    zero_point_output_stride, zero_point_group_stride, ab_scale, soft_cap, uint2(column_tile, row_tile),
+    simd_group * 32 + simd_lane, has_scale, has_bias, has_soft_cap, b_prologue, quantization_mode, signed_codes,
+    group_size, tiling
+  );
 }
 
 [[Variants("B", "bf16")]]
@@ -251,31 +291,12 @@ public func GemmTensorFp16<B: IStorageFloat, D: IStorageFloat>(
   [[Specialize]] uint NUM_SIMDGROUPS,
   [[Specialize]] uint shared_words,
 ) {
-  GemmParams params = { m, n, k, ab_scale, soft_cap, has_scale, has_bias, has_soft_cap, false, 0, d_row_stride, 0, 0 };
-  let dense = Ptr<B, Access.Read>(b);
-  let weights = gemm_weights<B>(b, scales, biases, zero_points, group_size, scale_output_stride, scale_group_stride,
-    zero_point_output_stride, zero_point_group_stride, quantization_mode, signed_codes, b_prologue, k,
-    GemmBLayout.RowMajor);
-  let tile = uint2(column_tile, row_tile);
-  let tid = simd_group * 32 + simd_lane;
-  let quantized = b_prologue != GemmBPrologueKind.FullPrecision;
-  if (tiling == GemmTiling.Tile16x64x64_Simdgroups1x4x2) {
-    gemm_tensor_run<B, D, half, half, GemmTensorFp16Shared, true, 16, 64, 64, 1, 4, 2>(
-      a, dense, weights, quantized, d, bias, params, tile, tid
-    );
-  } else if (tiling == GemmTiling.Tile32x64x64_Simdgroups1x4x2) {
-    gemm_tensor_run<B, D, half, half, GemmTensorFp16Shared, true, 32, 64, 64, 1, 4, 2>(
-      a, dense, weights, quantized, d, bias, params, tile, tid
-    );
-  } else if (tiling == GemmTiling.Tile64x128x32_Simdgroups2x4x1) {
-    gemm_tensor_run<B, D, half, half, GemmTensorFp16Shared, true, 64, 128, 32, 2, 4, 1>(
-      a, dense, weights, quantized, d, bias, params, tile, tid
-    );
-  } else if (tiling == GemmTiling.Tile128x128x32_Simdgroups2x4x1) {
-    gemm_tensor_run<B, D, half, half, GemmTensorFp16Shared, true, 128, 128, 32, 2, 4, 1>(
-      a, dense, weights, quantized, d, bias, params, tile, tid
-    );
-  }
+  gemm_tensor_dispatch<B, D, half, half, GemmTensorFp16Shared, true>(
+    b, scales, biases, zero_points, a, d, bias, k, n, m, d_row_stride, scale_output_stride, scale_group_stride,
+    zero_point_output_stride, zero_point_group_stride, ab_scale, soft_cap, uint2(column_tile, row_tile),
+    simd_group * 32 + simd_lane, has_scale, has_bias, has_soft_cap, b_prologue, quantization_mode, signed_codes,
+    group_size, tiling
+  );
 }
 
 [[SpecializationConstant]] public const uint GemmInt8_specialize_shared_words = 1;
@@ -286,11 +307,37 @@ public func GemmTensorFp16<B: IStorageFloat, D: IStorageFloat>(
 [[SpecializationConstant]] public const uint GemmInt8Nv_specialize_stage_depth = 64;
 [[SpecializationConstant]] public const uint GemmInt8Nv_specialize_k_slices = 1;
 
-public struct GemmInt8Shared<let ROLE : int> : IInt8Shared<32> {
-  static const uint FOLD_SLOTS = ROLE == 1 && GemmInt8Nv_specialize_k_slices > 1
+public struct GemmInt8Shared : IInt8Shared<32> {
+  static groupshared uint4 data[GemmInt8_specialize_shared_words];
+  public static uint4 read(uint word) { return data[word]; }
+  public static void write(uint word, uint4 value) { data[word] = value; }
+  public static float fold(bool columns, uint index) { return 0.0; }
+  public static void stage_fold(bool columns, uint index, float value) {}
+  public static CoopMat<int8_t, MemoryScope.Subgroup, 16, 32, CoopMatMatrixUse.MatrixA> load_a(uint word, uint stride) {
+    return CoopMat<int8_t, MemoryScope.Subgroup, 16, 32, CoopMatMatrixUse.MatrixA>.Load<CoopMatMatrixLayout.RowMajor, uint4>(
+      data, word, stride
+    );
+  }
+  public static CoopMat<int8_t, MemoryScope.Subgroup, 32, 16, CoopMatMatrixUse.MatrixB> load_b(uint word, uint stride) {
+    return CoopMat<int8_t, MemoryScope.Subgroup, 32, 16, CoopMatMatrixUse.MatrixB>.Load<
+      CoopMatMatrixLayout.ColumnMajor,
+      uint4
+    >(data, word, stride);
+  }
+  public static void store<T : ICoopElement>(
+    CoopMat<T, MemoryScope.Subgroup, 16, 16, CoopMatMatrixUse.MatrixAccumulator> value,
+    uint word,
+    uint stride
+  ) {
+    value.Store<CoopMatMatrixLayout.RowMajor, uint4>(data, word, stride);
+  }
+}
+
+public struct GemmInt8NvShared : IInt8Shared<32> {
+  static const uint FOLD_SLOTS = GemmInt8Nv_specialize_k_slices > 1
     ? GemmInt8Nv_specialize_k_slices * (GemmInt8Nv_specialize_group_size == 32 ? 4 : 2)
-    : ROLE == 1 && GemmInt8Nv_specialize_stage_depth == 128 && GemmInt8Nv_specialize_group_size == 32 ? 8 : 4;
-  static groupshared uint4 data[ROLE == 0 ? GemmInt8_specialize_shared_words : GemmInt8Nv_specialize_shared_words];
+    : GemmInt8Nv_specialize_stage_depth == 128 && GemmInt8Nv_specialize_group_size == 32 ? 8 : 4;
+  static groupshared uint4 data[GemmInt8Nv_specialize_shared_words];
   static groupshared float fold_rows[FOLD_SLOTS * INT8_FOLD_ENTRIES];
   static groupshared float fold_cols[FOLD_SLOTS * INT8_FOLD_ENTRIES];
   public static uint4 read(uint word) { return data[word]; }
@@ -323,8 +370,6 @@ public struct GemmInt8K16Shared : IInt8Shared<16> {
   static const uint STAGES = 2 * (GemmInt8K16_specialize_ROW_BLOCK + 64) * (64 / 16 + 1);
   static groupshared int8_t data[16 * STAGES];
   static groupshared int scratch[4 * (GemmInt8K16_specialize_shared_words - STAGES)];
-  static groupshared float fold_rows[4 * INT8_FOLD_ENTRIES];
-  static groupshared float fold_cols[4 * INT8_FOLD_ENTRIES];
   public static uint4 read(uint word) {
     if (word < STAGES) {
       uint4 value = 0;
@@ -341,10 +386,8 @@ public struct GemmInt8K16Shared : IInt8Shared<16> {
     [unroll]
     for (uint i = 0; i < 16; i++) { data[16 * word + i] = int8_t(value[i / 4] >> (8 * (i % 4))); }
   }
-  public static float fold(bool columns, uint index) { return columns ? fold_cols[index] : fold_rows[index]; }
-  public static void stage_fold(bool columns, uint index, float value) {
-    if (columns) { fold_cols[index] = value; } else { fold_rows[index] = value; }
-  }
+  public static float fold(bool columns, uint index) { return 0.0; }
+  public static void stage_fold(bool columns, uint index, float value) {}
   public static CoopMat<int8_t, MemoryScope.Subgroup, 16, 16, CoopMatMatrixUse.MatrixA> load_a(uint word, uint stride) {
     return CoopMat<int8_t, MemoryScope.Subgroup, 16, 16, CoopMatMatrixUse.MatrixA>.Load<CoopMatMatrixLayout.RowMajor, int8_t>(data, 16 * word, 16 * stride);
   }
@@ -528,7 +571,7 @@ public func GemmInt8<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool>(
   [[Specialize]] uint transition_bits,
   [[Specialize]] uint restart_columns,
 ) {
-  gemm_int8<32, GemmInt8Shared<0>, B, D, false, 64, TRELLIS>(
+  gemm_int8<32, GemmInt8Shared, B, D, false, 64, TRELLIS>(
     b, scales, biases, zero_points, a, a_scales, a_group_sums, d, bias, partials, k, n, m, d_row_stride, scale_output_stride,
     scale_group_stride, zero_point_output_stride, zero_point_group_stride, ab_scale, soft_cap, uint2(column_tile, row_tile),
     simd_group * 32 + simd_lane, has_scale, has_bias, has_soft_cap, b_prologue, quantization_mode, signed_codes, group_size,
@@ -683,7 +726,7 @@ public func GemmInt8Nv<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool>(
   let linear_tile = column_tile + row_tile * column_tiles;
   let tile = uint2(linear_tile / row_tiles, linear_tile % row_tiles);
   if ((stage_depth == 128 || k_slices > 1) && group_size == 32) {
-    gemm_int8<32, GemmInt8Shared<1>, B, D, true, 32, TRELLIS>(
+    gemm_int8<32, GemmInt8NvShared, B, D, true, 32, TRELLIS>(
       b, scales, biases, zero_points, a, a_scales, a_group_sums, d, bias, partials, k, n, m, d_row_stride, scale_output_stride,
       scale_group_stride, zero_point_output_stride, zero_point_group_stride, ab_scale, soft_cap, tile,
       simd_group * 32 + simd_lane, has_scale, has_bias, has_soft_cap, b_prologue, quantization_mode, signed_codes,
@@ -692,7 +735,7 @@ public func GemmInt8Nv<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool>(
       transition_bits, restart_columns
     );
   } else {
-    gemm_int8<32, GemmInt8Shared<1>, B, D, true, 64, TRELLIS>(
+    gemm_int8<32, GemmInt8NvShared, B, D, true, 64, TRELLIS>(
       b, scales, biases, zero_points, a, a_scales, a_group_sums, d, bias, partials, k, n, m, d_row_stride, scale_output_stride,
       scale_group_stride, zero_point_output_stride, zero_point_group_stride, ab_scale, soft_cap, tile,
       simd_group * 32 + simd_lane, has_scale, has_bias, has_soft_cap, b_prologue, quantization_mode, signed_codes,
@@ -711,6 +754,7 @@ public func GemmPrepareBLayout(
   uint k,
   uint n,
   uint run_words,
+  uint xor_mask,
   [[Groups("k / 64")]] uint tile,
   [[Groups("n / 8")]] uint block,
   [[Threads("32")]] uint thread,
@@ -721,8 +765,7 @@ public func GemmPrepareBLayout(
   let row_words = k / 64 * run_words;
   let source = (block * 8 + thread / run_words) * row_words + tile * run_words + thread % run_words;
   let destination = block * (k / 64) * 8 * run_words + tile * 8 * run_words + thread;
-  let words = load_aligned<uint4, 16>(rows, 4 * source);
-  store_aligned<16>(tiles, 4 * destination, words);
+  store_aligned<16>(tiles, 4 * destination, load_aligned<uint4, 16>(rows, 4 * source) ^ uint4(xor_mask));
 }
 
 [[Kernel]]
@@ -733,6 +776,7 @@ public func GemmPrepareBLayout64(
   uint k,
   uint n,
   uint bits,
+  uint xor_mask,
   [[Groups("k / (if bits == 2 { 64 } else { 32 })")]] uint tile,
   [[Groups("n / 64")]] uint block,
   [[Threads("64")]] uint lane,
@@ -742,10 +786,21 @@ public func GemmPrepareBLayout64(
   let row_words = k_tiles * lane_words;
   let src = (block * 64u + lane) * row_words + tile * lane_words;
   let dst = (block * k_tiles + tile) * 64u * lane_words + lane * lane_words;
-  store_aligned<16>(tiles, dst, load_aligned<uint4, 16>(rows, src));
+  let mask = uint4(xor_mask);
+  store_aligned<16>(tiles, dst, load_aligned<uint4, 16>(rows, src) ^ mask);
   if (bits == 8u) {
-    store_aligned<16>(tiles, dst + 4u, load_aligned<uint4, 16>(rows, src + 4u));
+    store_aligned<16>(tiles, dst + 4u, load_aligned<uint4, 16>(rows, src + 4u) ^ mask);
   }
+}
+
+[[Kernel]]
+[[Precondition("encode", "quads > 0")]]
+public func GemmFlipSignInPlace(
+  Ptr<uint, Access.ReadWrite> data,
+  uint quads,
+  [[Axis("quads", "256")]] uint quad,
+) {
+  store_aligned<16>(data, 4 * quad, load_aligned<uint4, 16>(data, 4 * quad) ^ uint4(0x80808080u));
 }
 
 [[Kernel]]

@@ -9,7 +9,8 @@ use crate::backends::{
         },
     },
     vulkan::{
-        Error, VkBuffer, VkBufferCpuGpu, VkCommandBuffer, VkContext, VkDebugGroupSpan, VkSparseBuffer, VulkanKernels,
+        Error, VkBuffer, VkBufferCpuGpu, VkCommandBuffer, VkContext, VkDebugGroupSpan, VkHostBuffer, VkSparseBuffer,
+        VulkanKernels,
     },
 };
 
@@ -22,7 +23,7 @@ impl Backend for Vulkan {
     type DebugGroupSpan<'a> = VkDebugGroupSpan<'a>;
     type GlobalGpuBuffer = Arc<VkBuffer>;
     type GlobalBufferCpuGpu = VkBufferCpuGpu;
-    type ConstantBuffer = BumpAllocation<VkBufferCpuGpu>;
+    type ConstantBuffer = BumpAllocation<PoolAllocation<VkHostBuffer>>;
     type ScratchBuffer = PoolAllocation<Self::GlobalGpuBuffer>;
     type SparseBuffer = VkSparseBuffer;
     type AllocationPool = PoolAllocator<Self::GlobalGpuBuffer>;

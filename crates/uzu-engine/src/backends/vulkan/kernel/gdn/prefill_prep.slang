@@ -2,7 +2,7 @@ import definitions;
 import common.activation;
 import common.workgroup_reduction;
 import generated.activation_type;
-import generated.delta_net;
+import generated.constants;
 
 static const uint DELTA_NET_PREP_THREADS = 128;
 
@@ -23,9 +23,9 @@ float delta_net_inverse<T: IStorageFloat>(Ptr<T, Access.Read> source, uint offse
 [[Variants("T", "float, bf16")]]
 [[Variants("QKT", "float, bf16")]]
 [[Kernel]] [[Public]]
-[[Precondition("new", "HEAD_K_DIM == crate::backends::vulkan::gpu_types::delta_net::DELTA_NET_HEAD_K_DIM")]]
+[[Precondition("new", "HEAD_K_DIM == crate::backends::vulkan::gpu_types::constants::DELTA_NET_HEAD_K_DIM")]]
 [[Precondition("encode", "num_k_heads > 0")]]
-[[Precondition("encode", "num_k_heads <= key_dim / crate::backends::vulkan::gpu_types::delta_net::DELTA_NET_HEAD_K_DIM")]]
+[[Precondition("encode", "num_k_heads <= key_dim / crate::backends::vulkan::gpu_types::constants::DELTA_NET_HEAD_K_DIM")]]
 public func DeltaNetPrefillPrep<T: IStorageFloat, QKT: IStorageFloat>(
   Ptr<T, Access.Read> in_proj,
   Ptr<float, Access.Read> a_log,

@@ -3,7 +3,7 @@ import common.activation;
 import attention.attention;
 import attention.mask;
 import common.workgroup_reduction;
-import generated.attention_two_pass;
+import generated.constants;
 import generated.kv_layout;
 import generated.ring;
 import generated.trie;
@@ -53,7 +53,7 @@ func AttentionTwoPass1(
   uint num_heads,
   uint suffix_length,
   uint blocks,
-  [[Groups("num_heads.div_ceil(crate::backends::vulkan::gpu_types::attention_two_pass::ATTENTION_TWO_PASS_SIMDGROUPS)")]] uint head_group,
+  [[Groups("num_heads.div_ceil(crate::backends::vulkan::gpu_types::constants::ATTENTION_TWO_PASS_SIMDGROUPS)")]] uint head_group,
   [[Groups("suffix_length")]] uint query,
   [[Groups("blocks")]] uint block,
   [[Threads("256")]] uint tid,

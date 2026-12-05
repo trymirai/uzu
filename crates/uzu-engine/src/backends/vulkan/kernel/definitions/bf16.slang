@@ -38,3 +38,18 @@ public struct bf16 : IStorageFloat {
         return result;
     }
 }
+
+public uint bf16_word_to_f16(uint word) {
+    let lo = half(asfloat(word << 16u)).storageBits();
+    let hi = half(asfloat(word & 0xffff0000u)).storageBits();
+    return (lo & 0xffffu) | (hi << 16u);
+}
+
+public uint4 bf16_word_to_f16(uint4 word) {
+    return uint4(
+        bf16_word_to_f16(word.x),
+        bf16_word_to_f16(word.y),
+        bf16_word_to_f16(word.z),
+        bf16_word_to_f16(word.w),
+    );
+}

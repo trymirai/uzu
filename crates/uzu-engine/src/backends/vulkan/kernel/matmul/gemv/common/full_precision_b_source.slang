@@ -21,7 +21,6 @@ float4 gemv_load4<T : IStorageFloat>(Ptr<T, Access.Read> source, uint offset, bo
 }
 
 public struct FullPrecisionBSource {
-  // One activation row: the kernel plans full-precision weights with an input tile of 1.
   public static void accumulate<
     A : IStorageFloat,
     B : IStorageFloat,
@@ -45,7 +44,7 @@ public struct FullPrecisionBSource {
     uint inputs[INPUT_ROWS];
     [unroll]
     for (uint I = 0; I < INPUT_ROWS; I++) {
-      let row = FULL_TILE ? tile.input_row + I : min(tile.input_row + I, params.M - 1);
+      let row = min(tile.input_row + I, params.M - 1);
       inputs[I] = row * params.K + thread_k;
     }
     uint weight_rows[ROWS_PER_LANE];

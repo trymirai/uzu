@@ -12,20 +12,9 @@ uint2 linearize_add64(uint2 a, uint2 b) {
   return uint2(low, a.y + b.y + (low < a.x ? 1u : 0u));
 }
 
-uint linearize_mul_high32(uint a, uint b) {
-  let a_low = a & 0xffffu;
-  let a_high = a >> 16;
-  let b_low = b & 0xffffu;
-  let b_high = b >> 16;
-  let low = a_low * b_low;
-  let cross_a = a_high * b_low;
-  let cross_b = a_low * b_high;
-  let carry = ((low >> 16) + (cross_a & 0xffffu) + (cross_b & 0xffffu)) >> 16;
-  return a_high * b_high + (cross_a >> 16) + (cross_b >> 16) + carry;
-}
-
 uint2 linearize_mul64(uint2 a, uint2 b) {
-  return uint2(a.x * b.x, linearize_mul_high32(a.x, b.x) + a.x * b.y + a.y * b.x);
+  let prod = multiply_extended(a.x, b.x);
+  return uint2(prod.x, prod.y + a.x * b.y + a.y * b.x);
 }
 
 uint2 linearize_shift_xor33(uint2 hash) {
@@ -130,6 +119,7 @@ groupshared uint16_t linearize_slots[LINEARIZE_MAX_SLOTS];
 // (score order key, best slot, first open slot, first open slot with a NaN score)
 struct LinearizeWinner : IReduction {
   typealias Value = uint4;
+  static uint4 identity() { return uint4(0, FRONTIER_NO_WINNER, FRONTIER_NO_WINNER, FRONTIER_NO_WINNER); }
   static uint4 combine(uint4 a, uint4 b) {
     let best = b.x > a.x || (b.x == a.x && b.y < a.y) ? b.xy : a.xy;
     return uint4(best, min(a.z, b.z), min(a.w, b.w));

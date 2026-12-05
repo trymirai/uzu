@@ -1,12 +1,4 @@
-uint2 multiply_extended(uint a, uint b) {
-  return spirv_asm {
-    %pair_type = OpTypeStruct $$uint $$uint;
-    %pair:%pair_type = OpUMulExtended $a $b;
-    %low:$$uint = OpCompositeExtract %pair 0;
-    %high:$$uint = OpCompositeExtract %pair 1;
-    result:$$uint2 = OpCompositeConstruct %low %high;
-  };
-}
+import definitions;
 
 public uint4 sampling_words(uint2 key, uint offset) {
   var counter = uint4(offset, 0, 0, 0);

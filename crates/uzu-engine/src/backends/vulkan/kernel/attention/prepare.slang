@@ -8,21 +8,21 @@ import generated.trie;
 
 groupshared float prepare_pooled_key[ATTENTION_DIMS * SIMD_SIZE];
 
-// A head's input channel: the block mean when the kernel pools blocks of keys, the projected row otherwise.
-ElementT prepare_input<ElementT : IStorageFloat>(
+// A head's input channel as float: the ElementT-rounded block mean when pooling keys, the projected row otherwise.
+float prepare_input<ElementT : IStorageFloat>(
     Ptr<ElementT, Access.Read> qkvg,
     uint row,
     uint channel,
     bool is_pooled_key
 ) {
   if (is_pooled_key) {
-    return ElementT.fromFloat(prepare_pooled_key[channel]);
+    return prepare_pooled_key[channel];
   }
-  return qkvg[row + channel];
+  return qkvg[row + channel].toFloat();
 }
 
 float prepare_norm<ElementT : IStorageFloat>(
-    ElementT value,
+    float value,
     uint channel,
     float row_scale,
     Ptr<float, Access.Read> scales,
@@ -32,9 +32,9 @@ float prepare_norm<ElementT : IStorageFloat>(
     float scale_offset
 ) {
   if (!enabled) {
-    return value.toFloat();
+    return value;
   }
-  let normalized = value.toFloat() * row_scale;
+  let normalized = value * row_scale;
   if (!has_scales) {
     return ElementT.fromFloat(normalized).toFloat();
   }
@@ -125,27 +125,28 @@ func AttentionPrepare<ElementT : IStorageFloat>(
       }
     }
     let block_start = prefix_tokens - prefix_tokens % compression_ratio;
+    let raw_base = (compression_ratio - 1 + token) * HEAD_DIM + first;
     let completes_block = (prefix_tokens + token_height + 1) % compression_ratio == 0;
-    for (uint a = 0; a < dims; a++) {
-      let channel = first + a;
-      raw_keys[(compression_ratio - 1 + token) * HEAD_DIM + channel] = qkvg[row + channel];
-      if (!completes_block) {
-        k_codes[((kv_token_offset + token) * num_kv_heads + head - num_q_heads) * HEAD_DIM + channel] = int8_t(0);
-      }
-    }
     if (!completes_block) {
+      let kv_row = (kv_token_offset + token) * num_kv_heads + head - num_q_heads;
+      for (uint a = 0; a < dims; a++) {
+        raw_keys[raw_base + a] = qkvg[row + first + a];
+        k_codes[kv_row * HEAD_DIM + first + a] = int8_t(0);
+      }
       if (lane == 0) {
-        k_scales[(kv_token_offset + token) * num_kv_heads + head - num_q_heads] = bf16.fromFloat(1.0);
+        k_scales[kv_row] = bf16.fromFloat(1.0);
       }
       return;
     }
+    let head_offset = head * HEAD_DIM;
     for (uint a = 0; a < dims; a++) {
       let channel = first + a;
+      raw_keys[raw_base + a] = qkvg[row + channel];
       var sum = 0.0;
       for (uint i = 0; i < compression_ratio; i++) {
         let slot = uint(block_token_rows[token * compression_ratio + i]);
         if (slot >= prefix_tokens) {
-          sum += qkvg[(slot - prefix_tokens) * input_row_stride + head * HEAD_DIM + channel].toFloat();
+          sum += qkvg[(slot - prefix_tokens) * input_row_stride + head_offset + channel].toFloat();
         } else {
           sum += raw_keys[(slot - block_start) * HEAD_DIM + channel].toFloat();
         }
@@ -161,7 +162,7 @@ func AttentionPrepare<ElementT : IStorageFloat>(
     for (uint base = 4 * lane; base < HEAD_DIM; base += 4 * SIMD_SIZE) {
       [unroll]
       for (uint i = 0; i < 4; i++) {
-        let value = prepare_input(qkvg, row, base + i, is_pooled_key).toFloat();
+        let value = prepare_input(qkvg, row, base + i, is_pooled_key);
         squares += value * value;
       }
     }
@@ -192,13 +193,14 @@ func AttentionPrepare<ElementT : IStorageFloat>(
   for (uint a = 0; a < dims; a++) {
     let channel = first + a;
     let input = prepare_input(qkvg, row, channel, is_pooled_key);
-    var element = prepare_norm(input, channel, row_scale, scales, has_scales, enabled, full_layer, scale_offset);
+    var element = prepare_norm<ElementT>(input, channel, row_scale, scales, has_scales, enabled, full_layer, scale_offset);
     if (has_rope && (is_query || is_key) && channel < rope_dim) {
       let half = rope_dim / 2;
       let paired_channel = channel < half ? channel + half : channel - half;
       let paired_input = prepare_input(qkvg, row, paired_channel, is_pooled_key);
-      let paired =
-          prepare_norm(paired_input, paired_channel, row_scale, scales, has_scales, enabled, full_layer, scale_offset);
+      let paired = prepare_norm<ElementT>(
+          paired_input, paired_channel, row_scale, scales, has_scales, enabled, full_layer, scale_offset
+      );
       var position = rope_position;
       if (has_mrope) {
         position += mrope_axis_offset(
@@ -232,16 +234,19 @@ func AttentionPrepare<ElementT : IStorageFloat>(
     return;
   }
   let kv_row = (kv_token_offset + token) * num_kv_heads + head - num_q_heads - (is_key ? 0 : num_kv_heads);
-  for (uint a = 0; a < dims; a++) {
-    if (is_key) {
+  if (is_key) {
+    for (uint a = 0; a < dims; a++) {
       k_codes[kv_row * HEAD_DIM + first + a] = int8_t(codes[a]);
-    } else {
+    }
+    if (lane == 0) {
+      k_scales[kv_row] = scale;
+    }
+  } else {
+    for (uint a = 0; a < dims; a++) {
       v_codes[kv_row * HEAD_DIM + first + a] = uint8_t(codes[a] + int(V_CODE_BIAS));
     }
-  }
-  if (lane == 0 && is_key) {
-    k_scales[kv_row] = scale;
-  } else if (lane == 0) {
-    v_scales[kv_row] = scale;
+    if (lane == 0) {
+      v_scales[kv_row] = scale;
+    }
   }
 }

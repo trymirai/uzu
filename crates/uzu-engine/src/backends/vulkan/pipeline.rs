@@ -12,19 +12,19 @@ use std::{
 use ash::vk;
 use parking_lot::Mutex;
 
-use crate::backends::vulkan::{Error, VkDevice, VkPipelineError};
+use crate::backends::vulkan::{Error, VkDevice};
 
 pub struct VkPipelines {
     device: Arc<VkDevice>,
     // Kept for the context's lifetime: kernels are created per step, and pipelines must not be compiled again.
     pipelines: Mutex<HashMap<VkComputePipelineKey, Arc<VkComputePipeline>>>,
     cache: vk::PipelineCache,
-    cache_file: Option<VkPipelineCacheFile>,
+    cache_file: Option<CacheFile>,
     compiled_since_save: AtomicBool,
 }
 
 // A cache file that cannot be read or written only costs compiling the pipelines again, so its errors are ignored.
-struct VkPipelineCacheFile {
+struct CacheFile {
     path: PathBuf,
     saved_size: Mutex<usize>,
 }
@@ -33,7 +33,7 @@ impl VkPipelines {
     pub fn new(
         device: Arc<VkDevice>,
         cache_path: Option<PathBuf>,
-    ) -> Result<Self, VkPipelineError> {
+    ) -> Result<Self, vk::Result> {
         let data = cache_path.as_ref().and_then(|path| std::fs::read(path).ok()).unwrap_or_default();
         let info = vk::PipelineCacheCreateInfo::default().initial_data(&data);
         let cache = unsafe { device.create_pipeline_cache(&info, None) }?;
@@ -41,7 +41,7 @@ impl VkPipelines {
             device,
             pipelines: Mutex::new(HashMap::new()),
             cache,
-            cache_file: cache_path.map(|path| VkPipelineCacheFile {
+            cache_file: cache_path.map(|path| CacheFile {
                 path,
                 saved_size: Mutex::new(data.len()),
             }),
@@ -58,18 +58,17 @@ impl VkPipelines {
         }
         // Compiled outside the lock; when two threads compile the same key, the first insert wins.
         let pipeline = Arc::new(VkComputePipeline::new(self.device.clone(), &key, self.cache)?);
-        self.compiled_since_save.store(true, Ordering::Relaxed);
+        self.compiled_since_save.store(true, Ordering::Release);
         Ok(self.pipelines.lock().entry(key).or_insert(pipeline).clone())
     }
 
-    // Writes the cache file when pipelines were compiled since the last save, so a process that is killed later
-    // still finds them next run. Pipelines found in the loaded cache do not grow it, so an unchanged size means there
-    // is nothing new, and only the size is read from the driver.
+    // Writes the cache file when pipelines were compiled since the last save, so a process killed later still finds
+    // them next run. Only queries the cache size first to skip copying unchanged caches.
     pub fn save(&self) {
         let Some(file) = &self.cache_file else {
             return;
         };
-        if !self.compiled_since_save.swap(false, Ordering::Relaxed) {
+        if !self.compiled_since_save.swap(false, Ordering::AcqRel) {
             return;
         }
         let mut saved_size = file.saved_size.lock();
@@ -82,8 +81,7 @@ impl VkPipelines {
         let Ok(data) = (unsafe { self.device.get_pipeline_cache_data(self.cache) }) else {
             return;
         };
-        // Written beside the file and renamed over it, so no reader sees a partial cache; the temporary name is
-        // unique per process and context, so concurrent saves never write the same file.
+        // Written beside the file and renamed over it, so no reader sees a partial cache.
         let temporary = file.path.with_extension(format!("{}.{:p}.tmp", std::process::id(), self));
         let directory = file.path.parent().expect("pipeline cache paths have a parent directory");
         let saved = std::fs::create_dir_all(directory)
@@ -123,12 +121,7 @@ impl VkComputePipeline {
         device: Arc<VkDevice>,
         key: &VkComputePipelineKey,
         cache: vk::PipelineCache,
-    ) -> Result<Self, VkPipelineError> {
-        if let Some(size) = key.required_subgroup_size
-            && !device.physical_device.limits.subgroup_size_requirable(size)
-        {
-            return Err(VkPipelineError::SubgroupSize(size));
-        }
+    ) -> Result<Self, vk::Result> {
         let entry_point = CString::new(key.entry_point).expect("entry points have no NUL");
         let words = ash::util::read_spv(&mut Cursor::new(key.spirv)).expect("the build script emits valid SPIR-V");
         let range = (key.push_constant_size != 0).then(|| {

@@ -1,26 +1,28 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     iter::once,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, bail, ensure};
 use itertools::Itertools;
-use proc_macro2::{TokenStream, TokenTree};
+use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::{ToTokens, format_ident, quote};
-use shader_slang::ScalarType;
-use syn::{Expr, GenericArgument, Ident, PathArguments, Type, parse_quote};
+use syn::{Expr, Ident, LitCStr, Type, parse_quote};
 
 use crate::{
     common::{
         expr_rewrite::{qualify_enum_path, rewrite_paths_with},
         gpu_type_paths::{GpuTypeKind, GpuTypePaths},
-        gpu_types::{GpuType, GpuTypeEnum, GpuTypeStructFieldType, GpuTypes},
+        gpu_types::{GpuType, GpuTypes},
         identifiers::KernelName,
-        kernel::{Kernel, KernelArgumentType, KernelBufferAccess, KernelParameter, KernelParameterType},
+        kernel::{Kernel, KernelArgumentType, KernelBufferAccess, KernelParameterType},
     },
-    slang::{SlangArgumentType, SlangKernel, slang2rust, specialization_name},
-    vulkan::{SlangEntryPointAbi, SlangEntryPointVariant, SlangFieldAbi, vulkan_target::AXIS_FOLD_GROUPS},
+    slang::{SlangArgumentType, SlangKernel, SlangParameterType, slang2rust, specialization_name},
+    vulkan::{
+        slang_entry_point_abi::{SlangEntryPointAbi, SlangEntryPointVariant, SlangFieldAbi},
+        vulkan_target::AXIS_FOLD_GROUPS,
+    },
 };
 
 pub fn binding_file(
@@ -47,7 +49,7 @@ pub fn bindgen_umbrella(modules: &[(PathBuf, &[Kernel], &[KernelName])]) -> anyh
             });
             if is_public {
                 let kernel_trait = format_ident!("{kernel_name}Kernel");
-                kernel_types.push(quote! { type #kernel_trait = crate::backends::vulkan::#ty; });
+                kernel_types.push(quote! { type #kernel_trait = #ty; });
             }
         }
     }
@@ -66,6 +68,7 @@ pub fn bindgen(
     info: &SlangKernel,
     kernel: &Kernel,
     variants: &[SlangEntryPointVariant],
+    spec_ids: &BTreeMap<String, u32>,
     gpu_type_paths: &GpuTypePaths,
     gpu_types: &[&GpuTypes],
 ) -> anyhow::Result<TokenStream> {
@@ -73,23 +76,23 @@ pub fn bindgen(
     let struct_name = format_ident!("{kernel_name}VulkanKernel");
     let first = variants.first().context("kernel has no entry points")?;
     let abi = &first.abi;
-    let layout = |abi: &SlangEntryPointAbi| {
-        let fields = abi.fields.iter().map(|field| (field.name.clone(), field.offset, field.size)).collect::<Vec<_>>();
-        (abi.block_size, abi.group_size, abi.specialization_ids.clone(), fields)
-    };
     ensure!(
-        variant_abis(variants).all(|other| layout(other) == layout(abi)),
+        variants.iter().all(|variant| {
+            let other = &variant.abi;
+            other.block_size == abi.block_size
+                && other.group_size == abi.group_size
+                && other
+                    .fields
+                    .iter()
+                    .map(|field| (&field.name, field.offset, field.size))
+                    .eq(abi.fields.iter().map(|field| (&field.name, field.offset, field.size)))
+        }),
         "{kernel_name}: variants differ in layout"
     );
     ensure!(abi.block_size <= 256, "{kernel_name}: push-constant block of {} bytes exceeds 256", abi.block_size);
 
-    // Generics select a compiled entry point; the remaining parameters are specialization constants.
-    let (generics, specialized): (Vec<_>, Vec<_>) = kernel
-        .parameters
-        .iter()
-        .partition(|parameter| info.parameters.iter().any(|generic| *generic.name == *parameter.name));
-    let specializations = specialization_constants(kernel_name, &specialized, abi, gpu_type_paths)?;
-    let pipeline_variants = pipeline_variant_argument(kernel_name, info, kernel, abi, gpu_types, gpu_type_paths)?;
+    let specializations = specialization_constants(info, spec_ids, gpu_type_paths)?;
+    let pipeline_variants = pipeline_variant_argument(info, spec_ids, gpu_types, gpu_type_paths)?;
     let mut layout_checks = stride_checks(kernel, variants, gpu_type_paths)?;
     ensure!(
         kernel.arguments.len() == abi.fields.len() + usize::from(pipeline_variants.is_some()),
@@ -106,10 +109,8 @@ pub fn bindgen(
         variants,
         abi,
         pipeline_variants.as_ref(),
-        gpu_types,
         gpu_type_paths,
         &mut layout_checks,
-        info.public,
     )?;
     let (conditions, specialization_conditions) = presence_checks(kernel_name, info, gpu_type_paths)?;
     let (new_preconditions, encode_preconditions) = preconditions(kernel_name, info, gpu_type_paths)?;
@@ -120,16 +121,17 @@ pub fn bindgen(
     } = dispatch_plan(kernel_name, info, abi, gpu_type_paths)?;
     let grid_count = grid.len();
 
-    let host_expressions = quote! { #(#conditions)* #(#encode_preconditions)* #(#grid)* #dimensions };
-    let references = |name: &Ident| find_ident(host_expressions.clone(), &|ident| ident == name).is_some();
+    let mut used_idents = HashSet::new();
+    collect_idents(quote! { #(#conditions)* #(#encode_preconditions)* #(#grid)* #dimensions }, &mut used_idents);
     let (referenced, referenced_types): (Vec<_>, Vec<_>) = kernel
         .parameters
         .iter()
         .filter_map(|parameter| match &parameter.ty {
-            KernelParameterType::Value(text) => Some((format_ident!("{}", parameter.name.as_ref()), text)),
-            KernelParameterType::Type => None,
+            KernelParameterType::Value(text) if used_idents.contains(parameter.name.as_ref()) => {
+                Some((format_ident!("{}", parameter.name.as_ref()), text))
+            },
+            _ => None,
         })
-        .filter(|(name, _)| references(name))
         .map(|(name, text)| Ok((name, gpu_type_paths.resolve_type(text)?)))
         .collect::<anyhow::Result<Vec<_>>>()?
         .into_iter()
@@ -144,22 +146,17 @@ pub fn bindgen(
         Some(size) => quote! { Some(#size) },
         None => quote! { None },
     };
-    let PipelineCode {
-        field: pipeline_field,
-        construction,
-        lookup: pipeline,
-    } = pipeline_code(
-        pipeline_variants.as_ref(),
-        &specializations,
-        &referenced,
-        abi.block_size,
-        &required_subgroup_size,
-    )?;
+    let kernel_cstr =
+        LitCStr::new(&std::ffi::CString::new(kernel_name).context("kernel name contains NUL")?, Span::call_site());
+    let subgroup_size = quote! { __dsl_subgroup_size };
+    let (pipeline_keys, pipeline) =
+        pipeline_code(pipeline_variants.as_ref(), &specializations, abi.block_size, &subgroup_size)?;
+    let pipeline_count = pipeline_keys.len();
     let block_size = abi.block_size;
     let read_count = reads.len();
     let write_count = writes.len();
 
-    let entry_selection = select_entry(kernel_name, &generics, first, variants)?;
+    let entry_selection = select_entry(info, variants)?;
     let new_parameters = kernel
         .parameters
         .iter()
@@ -184,12 +181,11 @@ pub fn bindgen(
             Error, VkBuffer, VkCommandBufferEncoding, VkComputePipeline, VkComputePipelineKey, VkContext,
         };
 
-
         #(#layout_checks)*
 
         #[allow(non_snake_case)]
         pub struct #struct_name {
-            #pipeline_field,
+            pipelines: [std::sync::Arc<VkComputePipeline>; #pipeline_count],
             #(#referenced: #referenced_types,)*
         }
 
@@ -201,12 +197,19 @@ pub fn bindgen(
                 let (entry_point, spirv) = #entry_selection;
                 #(#specialization_conditions)*
                 #(#new_preconditions)*
+                let __dsl_group_size = [#(#group_sizes),*];
+                let __dsl_subgroup_size =
+                    context.device().physical_device.preferred_subgroup_size(__dsl_group_size, #required_subgroup_size);
                 context.device().physical_device.limits.check_work_group(
                     #kernel_name,
-                    [#(#group_sizes),*],
-                    #required_subgroup_size,
+                    __dsl_group_size,
+                    __dsl_subgroup_size,
                 )?;
-                #construction
+                let pipelines = [#(context.pipelines().get(#pipeline_keys)?),*];
+                Ok(Self {
+                    pipelines,
+                    #(#referenced,)*
+                })
             }
 
             #visibility fn encode(
@@ -221,28 +224,21 @@ pub fn bindgen(
                 if __dsl_grid.contains(&0) {
                     return;
                 }
-                let command_buffer =
-                    &mut *crate::backends::common::CommandBufferEncoding::debug_group(command_buffer, #kernel_name);
                 let mut __dsl_block = [0u8; #block_size];
                 #(#packing)*
                 let __dsl_reads: [Option<(&std::sync::Arc<VkBuffer>, std::ops::Range<u64>)>; #read_count] = [#(#reads),*];
                 let __dsl_writes: [Option<(&std::sync::Arc<VkBuffer>, std::ops::Range<u64>)>; #write_count] = [#(#writes),*];
                 command_buffer.encode_dispatch(
-                    #kernel_name,
+                    #kernel_cstr,
                     #pipeline,
                     &__dsl_block,
                     #dimensions,
-                    __dsl_reads.into_iter().flatten(),
-                    __dsl_writes.into_iter().flatten(),
+                    &__dsl_reads,
+                    &__dsl_writes,
                 )
             }
         }
     })
-}
-
-struct Specialization {
-    value: TokenStream,
-    id: u32,
 }
 
 struct PipelineVariants {
@@ -264,82 +260,76 @@ struct Dispatch {
     dimensions: TokenStream,
 }
 
-struct PipelineCode {
-    field: TokenStream,
-    construction: TokenStream,
-    lookup: TokenStream,
-}
-
 fn specialization_constants(
-    kernel_name: &str,
-    parameters: &[&KernelParameter],
-    abi: &SlangEntryPointAbi,
+    info: &SlangKernel,
+    spec_ids: &BTreeMap<String, u32>,
     gpu_type_paths: &GpuTypePaths,
-) -> anyhow::Result<Vec<Specialization>> {
-    let mut specializations = Vec::new();
-    for parameter in parameters {
-        let KernelParameterType::Value(text) = &parameter.ty else {
-            bail!("{kernel_name}: specialization '{}' is not a value", parameter.name);
-        };
-        let name = format_ident!("{}", parameter.name.as_ref());
-        let ty: Type = gpu_type_paths.resolve_type(text)?;
-        let value = match option_inner(&ty) {
-            Some(inner) => match syn::parse2(word(kernel_name, gpu_type_paths, &name, inner, &["u32"])?)? {
-                Expr::Paren(inner) => {
-                    let inner = inner.expr;
-                    quote! { #name.map_or(0, |#name| #inner) }
+) -> anyhow::Result<Vec<(u32, TokenStream)>> {
+    info.arguments
+        .iter()
+        .filter_map(|arg| match &arg.argument_type {
+            SlangArgumentType::Specialize {
+                condition,
+            } => Some((arg, condition.is_some())),
+            _ => None,
+        })
+        .map(|(arg, optional)| {
+            let name = format_ident!("{}", arg.name);
+            let id = specialization_id(&info.name, spec_ids, &arg.name)?;
+            let value = match (arg.slang_type.as_str(), optional) {
+                ("uint", false) => quote! { #name },
+                ("uint", true) => quote! { #name.unwrap_or(0) },
+                ("bool", false) => quote! { u32::from(#name) },
+                (ty, false) if gpu_type_paths.kind_for(ty) == Some(GpuTypeKind::Enum) => quote! { (#name as u32) },
+                (ty, true) if gpu_type_paths.kind_for(ty) == Some(GpuTypeKind::Enum) => {
+                    quote! { #name.map_or(0, |value| value as u32) }
                 },
-                _ => quote! { #name.unwrap_or(0) },
-            },
-            None => word(kernel_name, gpu_type_paths, &name, &ty, &["u32", "bool"])?,
-        };
-        let id = specialization_id(kernel_name, abi, &parameter.name)?;
-        specializations.push(Specialization {
-            value,
-            id,
-        });
-    }
-    Ok(specializations)
+                (other, _) => bail!("{}: unsupported specialization type '{other}' for '{}'", info.name, arg.name),
+            };
+            Ok((id, value))
+        })
+        .collect()
 }
 
 fn pipeline_variant_argument(
-    kernel_name: &str,
     info: &SlangKernel,
-    kernel: &Kernel,
-    abi: &SlangEntryPointAbi,
+    spec_ids: &BTreeMap<String, u32>,
     gpu_types: &[&GpuTypes],
     gpu_type_paths: &GpuTypePaths,
 ) -> anyhow::Result<Option<PipelineVariants>> {
-    let mut pipeline_variants = None;
-    for argument in info.arguments.iter().filter(|argument| argument.pipeline_variants) {
-        let name = argument.name.as_str();
-        let Some(KernelArgumentType::Value(text)) =
-            kernel.arguments.iter().find(|candidate| candidate.name.as_ref() == name).map(|argument| &argument.ty)
-        else {
-            bail!("{kernel_name}: PipelineVariants argument '{name}' is not a uniform");
-        };
-        let ty = gpu_type_paths.resolve_type(text)?;
-        let short =
-            (gpu_type_paths.kind_for(text) == Some(GpuTypeKind::Enum)).then_some(&**text).with_context(|| {
-                format!("{kernel_name}: PipelineVariants argument '{name}' has type '{text}', not a canonical GPU enum")
-            })?;
-        let canonical =
-            canonical_enum(gpu_types, short).with_context(|| format!("{kernel_name}: no canonical enum '{short}'"))?;
-        let paths = canonical
-            .variants
-            .iter()
-            .map(|variant| {
-                let variant = format_ident!("{}", variant.name.as_ref());
-                quote! { #ty::#variant }
-            })
-            .collect::<Vec<_>>();
-        pipeline_variants = Some(PipelineVariants {
-            selector: format_ident!("{name}"),
-            paths,
-            id: specialization_id(kernel_name, abi, name)?,
-        });
-    }
-    Ok(pipeline_variants)
+    let Some(argument) = info.arguments.iter().find(|arg| arg.pipeline_variants) else {
+        return Ok(None);
+    };
+    let short = argument.slang_type.as_str();
+    ensure!(
+        gpu_type_paths.kind_for(short) == Some(GpuTypeKind::Enum),
+        "{}: PipelineVariants argument '{}' has type '{short}', not a canonical GPU enum",
+        info.name,
+        argument.name
+    );
+    let ty = gpu_type_paths.resolve_type(short)?;
+    let canonical = gpu_types
+        .iter()
+        .flat_map(|types| types.files.iter())
+        .flat_map(|file| &file.types)
+        .find_map(|candidate| match candidate {
+            GpuType::Enum(candidate) if candidate.name.as_ref() == short => Some(candidate),
+            _ => None,
+        })
+        .with_context(|| format!("{}: no canonical enum '{short}'", info.name))?;
+    let paths = canonical
+        .variants
+        .iter()
+        .map(|variant| {
+            let variant = format_ident!("{}", variant.name.as_ref());
+            quote! { #ty::#variant }
+        })
+        .collect();
+    Ok(Some(PipelineVariants {
+        selector: format_ident!("{}", argument.name),
+        paths,
+        id: specialization_id(&info.name, spec_ids, &argument.name)?,
+    }))
 }
 
 fn stride_checks(
@@ -348,8 +338,8 @@ fn stride_checks(
     gpu_type_paths: &GpuTypePaths,
 ) -> anyhow::Result<Vec<TokenStream>> {
     let mut strides = BTreeSet::new();
-    for abi in variant_abis(variants) {
-        for field in &abi.fields {
+    for variant in variants {
+        for field in &variant.abi.fields {
             let buffer = kernel.arguments.iter().any(|argument| {
                 argument.name.as_ref() == field.name && matches!(argument.ty, KernelArgumentType::Buffer(_))
             });
@@ -373,9 +363,9 @@ fn stride_checks(
 fn canonical_pointee<'a>(
     kernel_name: &str,
     variants: &[SlangEntryPointVariant],
-    gpu_types: &[&GpuTypes],
     gpu_type_paths: &'a GpuTypePaths,
     field: &SlangFieldAbi,
+    checked: &mut HashSet<&'a str>,
     layout_checks: &mut Vec<TokenStream>,
 ) -> anyhow::Result<Option<(&'a str, Type, usize, usize)>> {
     let Some(layout) = &field.layout else {
@@ -384,7 +374,7 @@ fn canonical_pointee<'a>(
     let pointee = &layout.name;
     if pointee == "uint" {
         ensure!(
-            layout.stride == 4 && layout.alignment == 4 && layout.fields.is_empty(),
+            layout.stride == 4 && layout.alignment == 4,
             "{kernel_name}: '{}' does not have the layout of u32",
             field.name
         );
@@ -395,79 +385,21 @@ fn canonical_pointee<'a>(
     else {
         return Ok(None);
     };
-    let name = &field.name;
     ensure!(
-        variant_abis(variants).all(|other| other.fields.iter().any(|other| other == field)),
-        "{kernel_name}: variants differ in the layout of '{name}'"
+        variants.iter().all(|variant| variant.abi.fields.iter().any(|other| other == field)),
+        "{kernel_name}: variants differ in the layout of '{}'",
+        field.name
     );
-    let canonical = canonical_types(gpu_types)
-        .find_map(|candidate| match candidate {
-            GpuType::Struct(candidate) if candidate.name.as_ref() == pointee => Some(candidate),
-            _ => None,
-        })
-        .with_context(|| format!("{kernel_name}: no canonical struct '{pointee}'"))?;
-    let fields = &layout.fields;
-    ensure!(
-        canonical.fields.iter().map(|canonical| canonical.name.as_ref()).eq(fields.iter().map(|field| &field.name)),
-        "{kernel_name}: '{pointee}' fields differ from the canonical struct"
-    );
-    let scalar = |text: &str| match text {
-        "u32" => Some(ScalarType::Uint32),
-        "i32" => Some(ScalarType::Int32),
-        "f32" => Some(ScalarType::Float32),
-        _ => None,
-    };
-    for (canonical, reflected) in canonical.fields.iter().zip(fields) {
-        let (element, length) = match &canonical.ty {
-            GpuTypeStructFieldType::Scalar(element) => (element, None),
-            GpuTypeStructFieldType::Array {
-                element,
-                length,
-            } => (element, Some((*length, 4))),
-            GpuTypeStructFieldType::Buffer {
-                ..
-            } => {
-                bail!("{kernel_name}: buffer pointer fields in {pointee} are not supported in Vulkan")
-            },
-        };
-        ensure!(
-            scalar(element) == Some(reflected.scalar) && reflected.array == length,
-            "{kernel_name}: field {pointee}.{} is {element} {length:?} in Rust but {:?} {:?} in Slang",
-            reflected.name,
-            reflected.scalar,
-            reflected.array
-        );
-    }
     let ty: Type = syn::parse_str(path)?;
+    if !checked.insert(path) {
+        return Ok(Some((path, ty, layout.stride, layout.alignment)));
+    }
     let message = format!("{kernel_name}: {path} does not have the layout Slang reflects");
     let stride = layout.stride;
     let alignment = layout.alignment;
     layout_checks.push(quote! {
         const _: () = assert!(size_of::<#ty>() == #stride && align_of::<#ty>() == #alignment, #message);
     });
-    for (canonical, reflected) in canonical.fields.iter().zip(fields) {
-        let field_type: Type = match &canonical.ty {
-            GpuTypeStructFieldType::Scalar(element) => syn::parse_str(element)?,
-            GpuTypeStructFieldType::Array {
-                element,
-                length,
-            } => syn::parse_str(&format!("[{element}; {length}]"))?,
-            GpuTypeStructFieldType::Buffer {
-                ..
-            } => {
-                bail!("{kernel_name}: buffer pointer fields in {pointee} are not supported in Vulkan")
-            },
-        };
-        let field_name = format_ident!("{}", reflected.name);
-        let offset = reflected.offset;
-        let size = reflected.size;
-        layout_checks.push(quote! {
-            const _: () = assert!(
-                std::mem::offset_of!(#ty, #field_name) == #offset && size_of::<#field_type>() == #size,
-                #message
-            );
-        });
-    }
     Ok(Some((path, ty, stride, alignment)))
 }
 
@@ -477,15 +409,14 @@ fn encode_arguments(
     variants: &[SlangEntryPointVariant],
     abi: &SlangEntryPointAbi,
     pipeline_variants: Option<&PipelineVariants>,
-    gpu_types: &[&GpuTypes],
     gpu_type_paths: &GpuTypePaths,
     layout_checks: &mut Vec<TokenStream>,
-    public: bool,
 ) -> anyhow::Result<ArgumentEncoding> {
     let mut parameters = Vec::new();
     let mut packing = Vec::new();
     let mut reads = Vec::new();
     let mut writes = Vec::new();
+    let mut checked = HashSet::new();
     for argument in &kernel.arguments {
         let name = format_ident!("{}", argument.name.as_ref());
         if let Some(PipelineVariants {
@@ -506,45 +437,37 @@ fn encode_arguments(
             .with_context(|| format!("{kernel_name}: no reflected field for '{name}'"))?;
         let start = field.offset;
         let end = start + field.size;
-        let canonical = canonical_pointee(kernel_name, variants, gpu_types, gpu_type_paths, field, layout_checks)?;
+        let canonical = canonical_pointee(kernel_name, variants, gpu_type_paths, field, &mut checked, layout_checks)?;
         let (argument_type, bytes) = match (&argument.ty, canonical) {
             (KernelArgumentType::Buffer(access), _) => {
                 ensure!(field.size == 8 && field.layout.is_some(), "{kernel_name}: '{name}' is not a device address");
-                let declared = if argument.conditional {
-                    quote! { #name.clone() }
+                let (reference, list) = match access {
+                    KernelBufferAccess::Read => (quote! { crate::backends::common::BufferRef }, &mut reads),
+                    KernelBufferAccess::ReadWrite => (quote! { crate::backends::common::BufferMut }, &mut writes),
+                };
+                let resolve = quote! {{
+                    let (buffer, range) = #reference::parts(#name);
+                    VkBuffer::resolve(buffer, range)
+                }};
+                let (pack, declared, address) = if argument.conditional {
+                    (
+                        quote! { let #name = #name.map(|#name| #resolve); },
+                        quote! { #name.as_ref().map(|(buffer, range)| (*buffer, range.clone())) },
+                        quote! { #name.as_ref().map_or(0, |(buffer, range)| buffer.device_address() + range.start) },
+                    )
                 } else {
-                    quote! { Some(#name.clone()) }
+                    (
+                        quote! { let #name = #resolve; },
+                        quote! { Some((#name.0, #name.1.clone())) },
+                        quote! { (#name.0.device_address() + #name.1.start) },
+                    )
                 };
-                let reference = match access {
-                    KernelBufferAccess::Read => {
-                        reads.push(declared);
-                        quote! { crate::backends::common::BufferRef }
-                    },
-                    KernelBufferAccess::ReadWrite => {
-                        writes.push(declared);
-                        quote! { crate::backends::common::BufferMut }
-                    },
-                };
-                let argument_type = if public {
-                    let resolve = quote! {{
-                        let (buffer, range) = #reference::parts(#name);
-                        VkBuffer::resolve(buffer, range)
-                    }};
-                    packing.push(if argument.conditional {
-                        quote! { let #name = #name.map(|#name| #resolve); }
-                    } else {
-                        quote! { let #name = #resolve; }
-                    });
-                    quote! { impl #reference<Backend = crate::backends::vulkan::Vulkan> }
-                } else {
-                    quote! { (&std::sync::Arc<VkBuffer>, std::ops::Range<u64>) }
-                };
-                let address = if argument.conditional {
-                    quote! { #name.as_ref().map_or(0, |(buffer, range)| buffer.device_address() + range.start) }
-                } else {
-                    quote! { (#name.0.device_address() + #name.1.start) }
-                };
-                (argument_type, quote! { #address.to_ne_bytes() })
+                packing.push(pack);
+                list.push(declared);
+                (
+                    quote! { impl #reference<Backend = crate::backends::vulkan::Vulkan> },
+                    quote! { #address.to_ne_bytes() },
+                )
             },
             (KernelArgumentType::Value(text), Some((path, ty, stride, _)))
                 if gpu_type_paths.full_path_for(text) == Some(path) =>
@@ -575,7 +498,12 @@ fn encode_arguments(
             (KernelArgumentType::Value(text), _) => {
                 ensure!(field.size == 4 && field.layout.is_none(), "{kernel_name}: '{name}' is not a 4-byte {text}");
                 let ty: Type = gpu_type_paths.resolve_type(text)?;
-                let value = word(kernel_name, gpu_type_paths, &name, &ty, &["u32", "i32", "f32", "bool"])?;
+                let value = match text.as_ref() {
+                    "u32" | "i32" | "f32" => quote! { #name },
+                    "bool" => quote! { u32::from(#name) },
+                    short if gpu_type_paths.kind_for(short) == Some(GpuTypeKind::Enum) => quote! { (#name as u32) },
+                    other => bail!("{kernel_name}: unsupported type '{other}' for '{name}'"),
+                };
                 let bytes = if argument.conditional {
                     quote! { #name.map_or([0; 4], |#name| #value.to_ne_bytes()) }
                 } else {
@@ -646,10 +574,7 @@ fn preconditions(
     let mut new_preconditions = Vec::new();
     let mut encode_preconditions = Vec::new();
     for (phase, text) in &info.preconditions {
-        let mut condition = host_expression(kernel_name, gpu_type_paths, text)?;
-        rewrite_paths_with(&mut condition, |path| {
-            device_capability(path).then(|| parse_quote! { crate::backends::vulkan::#path })
-        });
+        let condition = host_expression(kernel_name, gpu_type_paths, text)?;
         match phase.as_str() {
             "new" => new_preconditions.push(quote! {
                 if !(#condition) {
@@ -713,7 +638,6 @@ fn dispatch_plan(
     while group_sizes.len() < 3 {
         group_sizes.push(parse_quote! { 1u32 });
     }
-    ensure!(group_sizes.len() == 3, "{kernel_name}: workgroup has more than three dimensions");
     let counts = (0..3)
         .map(|index| match (index < grid.len(), abi.group_size[index]) {
             (true, _) if axis => {
@@ -742,22 +666,15 @@ fn dispatch_plan(
     })
 }
 
+// Pipeline keys, one per pipeline variant, and the expression selecting the encoded pipeline.
 fn pipeline_code(
     pipeline_variants: Option<&PipelineVariants>,
-    specializations: &[Specialization],
-    referenced: &[Ident],
+    specializations: &[(u32, TokenStream)],
     block_size: usize,
     required_subgroup_size: &TokenStream,
-) -> anyhow::Result<PipelineCode> {
+) -> anyhow::Result<(Vec<TokenStream>, TokenStream)> {
     let block_size = u32::try_from(block_size)?;
-    let specialization = specializations
-        .iter()
-        .map(|specialization| {
-            let id = specialization.id;
-            let value = &specialization.value;
-            quote! { (#id, #value) }
-        })
-        .collect::<Vec<_>>();
+    let specialization = specializations.iter().map(|(id, value)| quote! { (#id, #value) }).collect::<Vec<_>>();
     let key = |variant: Option<TokenStream>| {
         quote! {
             VkComputePipelineKey {
@@ -770,116 +687,94 @@ fn pipeline_code(
         }
     };
     Ok(match pipeline_variants {
-        None => {
-            let key = key(None);
-            PipelineCode {
-                field: quote! { pipeline: std::sync::Arc<VkComputePipeline> },
-                construction: quote! {
-                    let pipeline = context.pipelines().get(#key)?;
-                    Ok(Self {
-                        pipeline,
-                        #(#referenced,)*
-                    })
-                },
-                lookup: quote! { &self.pipeline },
-            }
-        },
+        None => (vec![key(None)], quote! { &self.pipelines[0] }),
         Some(PipelineVariants {
             selector,
             paths,
             id,
         }) => {
-            let count = paths.len();
-            let indices = 0..count;
-            let keys = paths.iter().map(|path| key(Some(quote! { (#id, #path as u32) })));
-            PipelineCode {
-                field: quote! { pipelines: [std::sync::Arc<VkComputePipeline>; #count] },
-                construction: quote! {
-                    let pipelines = [#(context.pipelines().get(#keys)?),*];
-                    Ok(Self {
-                        pipelines,
-                        #(#referenced,)*
-                    })
-                },
-                lookup: quote! { match #selector { #(#paths => &self.pipelines[#indices],)* } },
-            }
+            let indices = 0..paths.len();
+            (
+                paths.iter().map(|path| key(Some(quote! { (#id, #path as u32) }))).collect(),
+                quote! { match #selector { #(#paths => &self.pipelines[#indices],)* } },
+            )
         },
     })
 }
 
-// Each variant's portable ABI and, where it stores BF16, the ABI of its native-BF16 module.
-fn variant_abis(variants: &[SlangEntryPointVariant]) -> impl Iterator<Item = &SlangEntryPointAbi> {
-    variants.iter().flat_map(|variant| once(&variant.abi).chain(variant.native_bf16.iter().map(|(abi, _)| abi)))
-}
-
-// Devices with the BF16 type run the module that converts BF16 natively.
-fn entry_spirv(
-    object: &str,
-    native: &Option<(SlangEntryPointAbi, String)>,
-) -> TokenStream {
-    match native {
-        Some((_, native)) => quote! {
-            if context.device().physical_device.capabilities.contains(crate::backends::vulkan::VkDeviceCapabilities::BF16_TYPE) {
-                include_bytes!(#native) as &[u8]
-            } else {
-                include_bytes!(#object) as &[u8]
-            }
-        },
-        None => quote! { include_bytes!(#object) as &[u8] },
-    }
-}
-
 fn select_entry(
-    kernel_name: &str,
-    generics: &[&KernelParameter],
-    first: &SlangEntryPointVariant,
+    info: &SlangKernel,
     variants: &[SlangEntryPointVariant],
 ) -> anyhow::Result<TokenStream> {
     let entry = |variant: &SlangEntryPointVariant| {
         let entry_point = &variant.abi.name;
-        let spirv = entry_spirv(&variant.spirv, &variant.native_bf16);
+        let object = &variant.spirv;
+        let spirv = match &variant.native_bf16 {
+            Some(native) => quote! {
+                if context.device().physical_device.capabilities.contains(crate::backends::vulkan::VkDeviceCapabilities::BF16_TYPE) {
+                    include_bytes!(#native) as &[u8]
+                } else {
+                    include_bytes!(#object) as &[u8]
+                }
+            },
+            None => quote! { include_bytes!(#object) as &[u8] },
+        };
         quote! { (#entry_point, #spirv) }
     };
-    if generics.is_empty() {
-        return Ok(entry(first));
+    if info.parameters.is_empty() {
+        return Ok(entry(&variants[0]));
     }
-    let name = |parameter: &&KernelParameter| format_ident!("{}", parameter.name.as_ref());
-    let names = generics.iter().map(name).collect::<Vec<_>>();
-    let (types, values): (Vec<_>, Vec<_>) =
-        generics.iter().partition(|parameter| matches!(parameter.ty, KernelParameterType::Type));
-    let types = types.into_iter().map(name);
-    let values = values.into_iter().map(|parameter| {
-        let value = name(parameter);
+    let kernel_name = info.name.as_str();
+    let names: Vec<_> = info.parameters.iter().map(|p| format_ident!("{}", p.name)).collect();
+    let mut types = Vec::new();
+    let mut values = Vec::new();
+    for (parameter, name) in info.parameters.iter().zip(&names) {
         match &parameter.ty {
-            KernelParameterType::Value(text) if &**text == "bool" => quote! { u32::from(#value) },
-            _ => quote! { #value },
+            SlangParameterType::Type {
+                ..
+            } => types.push(quote! { #name }),
+            SlangParameterType::Value {
+                value_type,
+                ..
+            } if value_type == "bool" => {
+                values.push(quote! { u32::from(#name) });
+            },
+            SlangParameterType::Value {
+                ..
+            } => values.push(quote! { #name }),
+            SlangParameterType::GroupShared {
+                ..
+            } => unreachable!(),
         }
-    });
-    let entry_arms = variants
-        .iter()
-        .map(|variant| {
-            let patterns = generics
+    }
+    let entry_arms =
+        variants
+            .iter()
+            .map(|variant| {
+                let patterns = info
+                .parameters
                 .iter()
                 .zip_eq(&variant.types)
-                .map(|(parameter, variant_value)| match &parameter.ty {
-                    KernelParameterType::Type => {
-                        let data_type = data_type(variant_value)?;
-                        Ok(quote! { crate::data_type::DataType::#data_type })
+                .map(|(parameter, value)| match &parameter.ty {
+                    SlangParameterType::Type { .. } => {
+                        let dt = data_type(value)?;
+                        Ok(quote! { crate::data_type::DataType::#dt })
                     },
-                    KernelParameterType::Value(text) => match &**text {
-                        "u32" => Ok(syn::parse_str::<syn::LitInt>(variant_value)?.into_token_stream()),
-                        "bool" => Ok(syn::parse_str::<syn::LitBool>(variant_value)?.into_token_stream()),
-                        _ => bail!(
-                            "{kernel_name}: value generic '{}' is {text}; entry points are selected by u32 and bool values",
+                    SlangParameterType::Value { value_type, .. } => match value_type.as_str() {
+                        "uint" => Ok(syn::parse_str::<syn::LitInt>(value)?.into_token_stream()),
+                        "bool" => Ok(syn::parse_str::<syn::LitBool>(value)?.into_token_stream()),
+                        other => bail!(
+                            "{kernel_name}: value generic '{}' is {other}; entry points are selected by uint and bool",
                             parameter.name
                         ),
                     },
+                    SlangParameterType::GroupShared { .. } => unreachable!(),
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            let entry = entry(variant);
-            Ok(quote! { (#(#patterns,)*) => #entry })
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+                let entry = entry(variant);
+                Ok(quote! { (#(#patterns,)*) => #entry })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
     Ok(quote! {
         match (#(#names,)*) {
             #(#entry_arms,)*
@@ -892,30 +787,13 @@ fn select_entry(
     })
 }
 
-fn canonical_types<'a>(gpu_types: &[&'a GpuTypes]) -> impl Iterator<Item = &'a GpuType> {
-    gpu_types.iter().flat_map(|types| types.files.iter()).flat_map(|file| &file.types)
-}
-
-fn canonical_enum<'a>(
-    gpu_types: &[&'a GpuTypes],
-    short: &str,
-) -> Option<&'a GpuTypeEnum> {
-    canonical_types(gpu_types).find_map(|candidate| match candidate {
-        GpuType::Enum(candidate) if candidate.name.as_ref() == short => Some(candidate),
-        _ => None,
-    })
-}
-
 fn specialization_id(
     kernel_name: &str,
-    abi: &SlangEntryPointAbi,
+    spec_ids: &BTreeMap<String, u32>,
     argument: &str,
 ) -> anyhow::Result<u32> {
     let constant = specialization_name(kernel_name, argument);
-    abi.specialization_ids
-        .iter()
-        .find_map(|(name, id)| (*name == constant).then_some(*id))
-        .with_context(|| format!("{kernel_name}: no specialization constant '{constant}'"))
+    spec_ids.get(&constant).copied().with_context(|| format!("{kernel_name}: no specialization constant '{constant}'"))
 }
 
 pub fn device_capability(path: &syn::Path) -> bool {
@@ -927,26 +805,13 @@ fn host_expression(
     gpu_type_paths: &GpuTypePaths,
     text: &str,
 ) -> anyhow::Result<Expr> {
-    let mut expression =
+    let mut expr =
         syn::parse_str::<Expr>(text).with_context(|| format!("{kernel_name}: malformed host expression '{text}'"))?;
-    rewrite_paths_with(&mut expression, |path| qualify_enum_path(path, gpu_type_paths));
-    Ok(expression)
-}
-
-fn word(
-    kernel_name: &str,
-    gpu_type_paths: &GpuTypePaths,
-    name: &Ident,
-    ty: &Type,
-    scalars: &[&str],
-) -> anyhow::Result<TokenStream> {
-    let text = ty.to_token_stream().to_string().replace(" :: ", "::");
-    match text.as_str() {
-        _ if canonical_enum_name(gpu_type_paths, &text).is_some() => Ok(quote! { (#name as u32) }),
-        "bool" if scalars.contains(&"bool") => Ok(quote! { u32::from(#name) }),
-        scalar if scalars.contains(&scalar) => Ok(quote! { #name }),
-        other => bail!("{kernel_name}: unsupported type '{other}' for '{name}'"),
-    }
+    rewrite_paths_with(&mut expr, |path| {
+        qualify_enum_path(path, gpu_type_paths)
+            .or_else(|| device_capability(path).then(|| parse_quote! { crate::backends::vulkan::#path }))
+    });
+    Ok(expr)
 }
 
 fn data_type(slang_type: &str) -> anyhow::Result<Ident> {
@@ -956,46 +821,27 @@ fn data_type(slang_type: &str) -> anyhow::Result<Ident> {
 }
 
 fn binding_module(kernel_name: &str) -> Ident {
-    let mut module = String::new();
-    for (index, character) in kernel_name.chars().enumerate() {
-        if character.is_ascii_uppercase() && index > 0 {
-            module.push('_');
-        }
-        module.push(character.to_ascii_lowercase());
-    }
-    format_ident!("{module}_vulkan_kernel")
+    let snake: String = kernel_name
+        .chars()
+        .enumerate()
+        .flat_map(|(i, c)| {
+            (i > 0 && c.is_ascii_uppercase()).then_some('_').into_iter().chain(once(c.to_ascii_lowercase()))
+        })
+        .collect();
+    format_ident!("{snake}_vulkan_kernel")
 }
 
-fn option_inner(ty: &Type) -> Option<&Type> {
-    let Type::Path(path) = ty else {
-        return None;
-    };
-    let segment = path.path.segments.iter().exactly_one().ok().filter(|segment| segment.ident == "Option")?;
-    let PathArguments::AngleBracketed(arguments) = &segment.arguments else {
-        return None;
-    };
-    match arguments.args.iter().exactly_one().ok()? {
-        GenericArgument::Type(inner) => Some(inner),
-        _ => None,
-    }
-}
-
-fn canonical_enum_name<'a>(
-    gpu_type_paths: &GpuTypePaths,
-    path: &'a str,
-) -> Option<&'a str> {
-    let (_, short) = path.rsplit_once("::")?;
-    (gpu_type_paths.full_path_for(short) == Some(path) && gpu_type_paths.kind_for(short) == Some(GpuTypeKind::Enum))
-        .then_some(short)
-}
-
-fn find_ident(
+fn collect_idents(
     tokens: TokenStream,
-    predicate: &impl Fn(&Ident) -> bool,
-) -> Option<Ident> {
-    tokens.into_iter().find_map(|token| match token {
-        TokenTree::Ident(ident) => Some(ident).filter(predicate),
-        TokenTree::Group(group) => find_ident(group.stream(), predicate),
-        _ => None,
-    })
+    out: &mut HashSet<String>,
+) {
+    for token in tokens {
+        match token {
+            TokenTree::Ident(ident) => {
+                out.insert(ident.to_string());
+            },
+            TokenTree::Group(group) => collect_idents(group.stream(), out),
+            _ => {},
+        }
+    }
 }

@@ -5,9 +5,11 @@ use crate::{
             kernel::radix_top_k_small::{MAX_K, RadixTopKSmall},
         },
         vulkan::{
-            Error, RadixTopKSmallCollectVulkanKernel, RadixTopKSmallPassVulkanKernel, RadixTopKSmallSortVulkanKernel,
-            VkBuffer, VkCommandBufferEncoding, VkContext, Vulkan,
-            gpu_types::radix_top_k::{RADIX_TOP_K_BUCKETS, RADIX_TOP_K_MAX_K, RADIX_TOP_K_PASSES},
+            Error, VkCommandBufferEncoding, VkContext, Vulkan,
+            gpu_types::constants::{RADIX_TOP_K_BUCKETS, RADIX_TOP_K_MAX_K, RADIX_TOP_K_PASSES},
+            kernel::{
+                RadixTopKSmallCollectVulkanKernel, RadixTopKSmallPassVulkanKernel, RadixTopKSmallSortVulkanKernel,
+            },
         },
     },
     data_type::DataType,
@@ -53,42 +55,14 @@ impl RadixTopKSmall for VkRadixTopKSmall {
         let mut histograms = command_buffer
             .allocate_scratch_for_shape(&[rows, RADIX_TOP_K_PASSES, RADIX_TOP_K_BUCKETS], DataType::U32)?;
         let mut counts = command_buffer.allocate_scratch_for_shape(&[rows], DataType::U32)?;
-        let keys = command_buffer.allocate_scratch_for_shape(&[rows, k, 2], DataType::U32)?;
+        let mut keys = command_buffer.allocate_scratch_for_shape(&[rows, k, 2], DataType::U32)?;
         command_buffer.encode_fill(&mut histograms, 0);
         command_buffer.encode_fill(&mut counts, 0);
-        let (output_ids, output_ids_range) = output_ids.parts();
-        let (output_scores, output_scores_range) = output_scores.parts();
         for pass in 0..RADIX_TOP_K_PASSES {
-            self.pass.encode(
-                VkBuffer::resolve_ref(input),
-                VkBuffer::resolve_ref(&histograms),
-                rows,
-                k,
-                pass,
-                columns,
-                partitions,
-                command_buffer,
-            );
+            self.pass.encode(input, &mut histograms, rows, k, pass, columns, partitions, command_buffer);
         }
-        self.collect.encode(
-            VkBuffer::resolve_ref(input),
-            VkBuffer::resolve_ref(&histograms),
-            VkBuffer::resolve_ref(&counts),
-            VkBuffer::resolve_ref(&keys),
-            rows,
-            k,
-            columns,
-            partitions,
-            command_buffer,
-        );
-        self.sort[usize::from(sorted)].encode(
-            VkBuffer::resolve_ref(&keys),
-            VkBuffer::resolve(output_ids, output_ids_range),
-            VkBuffer::resolve(output_scores, output_scores_range),
-            rows,
-            k,
-            command_buffer,
-        );
+        self.collect.encode(input, &histograms, &mut counts, &mut keys, rows, k, columns, partitions, command_buffer);
+        self.sort[usize::from(sorted)].encode(&keys, output_ids, output_scores, rows, k, command_buffer);
         Ok(())
     }
 }

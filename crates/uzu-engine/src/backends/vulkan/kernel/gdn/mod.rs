@@ -1,5 +1,5 @@
-mod vk_delta_net_chunked_prefill;
-mod vk_delta_net_update_kernel;
+mod chunked_prefill;
+mod update;
 
-pub use vk_delta_net_chunked_prefill::VkDeltaNetChunkedPrefill;
-pub use vk_delta_net_update_kernel::VkDeltaNetUpdateKernel;
+pub use chunked_prefill::VkDeltaNetChunkedPrefill;
+pub use update::VkDeltaNetUpdateKernel;

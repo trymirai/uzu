@@ -4,21 +4,12 @@ import definitions;
 
 using namespace linalg;
 
-public Array<int8_t, 32> qcom_bitcast_u32x8_to_i8x32(Array<uint, 8> words) {
+public Array<T, N> qcom_bitcast_array<T : ICoopElement, let N : int>(Array<uint, 8> words) {
   return spirv_asm {
     OpExtension "SPV_QCOM_cooperative_matrix_conversion";
     OpCapability CooperativeMatrixKHR;
     OpCapability CooperativeMatrixConversionQCOM;
-    result:$$Array<int8_t, 32> = OpBitCastArrayQCOM $words;
-  };
-}
-
-public Array<half, 16> qcom_bitcast_u32x8_to_f16x16(Array<uint, 8> words) {
-  return spirv_asm {
-    OpExtension "SPV_QCOM_cooperative_matrix_conversion";
-    OpCapability CooperativeMatrixKHR;
-    OpCapability CooperativeMatrixConversionQCOM;
-    result:$$Array<half, 16> = OpBitCastArrayQCOM $words;
+    result:$$Array<T, N> = OpBitCastArrayQCOM $words;
   };
 }
 

@@ -5,8 +5,9 @@ use crate::{
             kernel::{AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, kv_layout::KVLayout},
         },
         vulkan::{
-            AttentionGemmVulkanKernel, AttentionTwoPass1VulkanKernel, AttentionTwoPass2VulkanKernel, Error, VkBuffer,
-            VkCommandBufferEncoding, VkContext, Vulkan, gpu_types::attention_gemm::ATTENTION_GEMM_BLOCK_KEYS,
+            Error, VkCommandBufferEncoding, VkContext, Vulkan,
+            gpu_types::constants::ATTENTION_GEMM_BLOCK_KEYS,
+            kernel::{AttentionGemmVulkanKernel, AttentionTwoPass1VulkanKernel, AttentionTwoPass2VulkanKernel},
         },
     },
     data_type::DataType,
@@ -46,18 +47,13 @@ impl AttentionKernel for VkAttentionKernel {
                         config.sliding_window_size.is_some(),
                     )
                 };
-                [new(false)?, new(true)?]
+                Ok::<_, Error>([new(false)?, new(true)?])
             }};
         }
-        let has_gemm = [64, 128, 256].contains(&config.head_dim);
         Ok(Self {
             config,
-            gemm: if has_gemm {
-                Some(by_trie!(AttentionGemmVulkanKernel))
-            } else {
-                None
-            },
-            two_pass: by_trie!(AttentionTwoPass1VulkanKernel),
+            gemm: [64, 128, 256].contains(&config.head_dim).then(|| by_trie!(AttentionGemmVulkanKernel)).transpose()?,
+            two_pass: by_trie!(AttentionTwoPass1VulkanKernel)?,
             merge: AttentionTwoPass2VulkanKernel::new(
                 context,
                 config.data_type,
@@ -98,7 +94,7 @@ impl AttentionKernel for VkAttentionKernel {
                 * u64::from(config.head_dim),
         );
         let gqa_factor = config.num_q_heads / config.num_groups;
-        let output = command_buffer
+        let mut output = command_buffer
             .allocate_scratch_for_shape(&[suffix_length, config.num_q_heads, config.head_dim], config.data_type)?;
         let blocks = if suffix_length <= TWO_PASS_MAX_SUFFIX {
             MAX_BLOCKS
@@ -108,42 +104,31 @@ impl AttentionKernel for VkAttentionKernel {
             1
         };
         let rows = config.num_q_heads * suffix_length * blocks;
-        let partials = command_buffer.allocate_scratch_for_shape(&[rows, config.head_dim], DataType::F32)?;
-        let sums = command_buffer.allocate_scratch_for_shape(&[rows], DataType::F32)?;
-        let maxs = command_buffer.allocate_scratch_for_shape(&[rows], DataType::F32)?;
-        let q_codes = VkBuffer::resolve_ref(input.query_codes);
-        let q_scales = VkBuffer::resolve_ref(input.query_scales);
-        let k_codes = VkBuffer::resolve_ref(input.k_codes);
-        let k_scales = VkBuffer::resolve_ref(input.k_scales);
-        let v_codes = VkBuffer::resolve_ref(input.v_codes);
-        let v_scales = VkBuffer::resolve_ref(input.v_scales);
-        let partials_ref = VkBuffer::resolve_ref(&partials);
-        let sums_ref = VkBuffer::resolve_ref(&sums);
-        let maxs_ref = VkBuffer::resolve_ref(&maxs);
-        let trie = arguments.trie;
-        let is_trie = usize::from(trie.is_some());
-        let trie = trie.map(VkBuffer::resolve_ref);
+        let mut partials = command_buffer.allocate_scratch_for_shape(&[rows, config.head_dim], DataType::F32)?;
+        let mut sums = command_buffer.allocate_scratch_for_shape(&[rows], DataType::F32)?;
+        let mut maxs = command_buffer.allocate_scratch_for_shape(&[rows], DataType::F32)?;
+        let is_trie = usize::from(arguments.trie.is_some());
         let ring_params = arguments.cache.ring_params();
         let scale = config.scale.unwrap_or(1.0 / (config.head_dim as f32).sqrt());
         let command_buffer = &mut *command_buffer.debug_group("attention core");
         macro_rules! partials {
             ($kernel:expr) => {
                 $kernel.encode(
-                    q_codes,
-                    q_scales,
-                    k_codes,
-                    k_scales,
-                    v_codes,
-                    v_scales,
-                    partials_ref.clone(),
-                    sums_ref.clone(),
-                    maxs_ref.clone(),
+                    input.query_codes,
+                    input.query_scales,
+                    input.k_codes,
+                    input.k_scales,
+                    input.v_codes,
+                    input.v_scales,
+                    &mut partials,
+                    &mut sums,
+                    &mut maxs,
                     gqa_factor,
                     config.num_groups,
                     sequence_length,
                     ring_params,
                     scale,
-                    trie,
+                    arguments.trie,
                     config.sliding_window_size,
                     config.num_q_heads,
                     suffix_length,
@@ -157,12 +142,12 @@ impl AttentionKernel for VkAttentionKernel {
             _ => partials!(self.two_pass[is_trie]),
         }
         self.merge.encode(
-            partials_ref,
-            sums_ref,
-            maxs_ref,
-            VkBuffer::resolve_ref(&output),
-            arguments.sinks.map(VkBuffer::resolve_ref),
-            arguments.gate.map(VkBuffer::resolve_ref),
+            &partials,
+            &sums,
+            &maxs,
+            &mut output,
+            arguments.sinks,
+            arguments.gate,
             config.num_q_heads,
             suffix_length,
             config.gate_row_stride,
