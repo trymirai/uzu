@@ -250,15 +250,7 @@ impl Registry {
     }
 }
 
-const FAMILY_ORDER: &[&str] = &[
-    "qwen4",
-    "qwen3.8",
-    "muse-glimmer",
-    "qwen3.6",
-    "qwen3.5",
-    "lfm2.5",
-    "d3-flash",
-];
+const FAMILY_ORDER: &[&str] = &["qwen4", "qwen3.8", "muse-glimmer", "qwen3.6", "qwen3.5", "lfm2.5", "d3-flash"];
 
 fn prioritize_featured_families(models: &mut [Model]) {
     models.sort_by_key(|model| {
