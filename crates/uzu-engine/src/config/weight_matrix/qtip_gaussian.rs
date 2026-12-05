@@ -12,3 +12,15 @@ pub struct QtipGaussianSpec {
     pub layout: Layout,
     pub tape: monostate::MustBe!(2u64),
 }
+
+/// The experts of one MoE projection, each a trellis matrix with its own transition width. `codes` holds each expert's
+/// `[rows, row bytes]` codes after the previous expert's, `scales` is `[experts, rows]`.
+#[uzu_config(super::WeightMatrixSpec)]
+pub struct QtipGaussianExpertsSpec {
+    pub vector_width: u32,
+    pub transition_bits: Box<[u32]>,
+    pub restart_columns: u32,
+    pub codebook: TrellisCodebook,
+    pub layout: Layout,
+    pub tape: monostate::MustBe!(2u64),
+}

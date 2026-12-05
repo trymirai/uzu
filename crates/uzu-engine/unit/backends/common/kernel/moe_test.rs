@@ -22,7 +22,7 @@ use crate::{
     data_type::DataType,
     tests::{
         helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, submit_command_buffer},
-        moe::ProjectionParameters,
+        moe::{ProjectionParameters, trellis_codebooks},
         proptest::{ComparableTestResults, TestContextes},
     },
 };
@@ -94,6 +94,7 @@ struct MoeTestData {
     up_output_signs: Vec<i32>,
     down_input_signs: Vec<i32>,
     down_output_signs: Vec<i32>,
+    input_signs: Option<Vec<i32>>,
 }
 
 fn rand_bf16(
@@ -132,8 +133,31 @@ fn generate_experts(
     format: MoeExpertFormat,
     model_dim: usize,
     hidden_dim: usize,
+    shared: bool,
 ) -> ExpertData {
     let up_n = 2 * hidden_dim;
+    if format == MoeExpertFormat::Trellis {
+        // Routed experts take every width 3..10, the shared ones 10.
+        let bits = |offset: usize| {
+            move |expert: usize| {
+                if shared {
+                    10
+                } else {
+                    3 + ((expert + offset) % 8) as u32
+                }
+            }
+        };
+        let (up_weights, up_params) =
+            ProjectionParameters::trellis_projection(rng, num_experts, up_n, model_dim, 0.02, bits(0));
+        let (down_weights, down_params) =
+            ProjectionParameters::trellis_projection(rng, num_experts, model_dim, hidden_dim, 0.1, bits(3));
+        return ExpertData {
+            up_weights,
+            up_params,
+            down_weights,
+            down_params,
+        };
+    }
     ExpertData {
         up_weights: rand_u8(rng, num_experts * up_n * (model_dim / 2)),
         up_params: ProjectionParameters::random(rng, format, num_experts, up_n, model_dim),
@@ -165,12 +189,13 @@ fn generate_data(case: &MoeCase) -> MoeTestData {
         router_bias,
         expert_bias,
         gate,
-        routed: generate_experts(&mut rng, num_routed, case.expert_format, model_dim, hidden_dim),
+        routed: generate_experts(&mut rng, num_routed, case.expert_format, model_dim, hidden_dim, false),
         shared: (num_shared > 0)
-            .then(|| generate_experts(&mut rng, num_shared, case.expert_format, model_dim, hidden_dim)),
+            .then(|| generate_experts(&mut rng, num_shared, case.expert_format, model_dim, hidden_dim, true)),
         up_output_signs: rand_signs(&mut rng, 2 * hidden_dim),
         down_input_signs: rand_signs(&mut rng, hidden_dim),
         down_output_signs: rand_signs(&mut rng, model_dim),
+        input_signs: (case.expert_format == MoeExpertFormat::Trellis).then(|| rand_signs(&mut rng, model_dim)),
     }
 }
 
@@ -217,6 +242,9 @@ fn run_moe_backend<B: Backend>(
     let up_output_signs = create_buffer_with_data::<B, _>(context, &data.up_output_signs);
     let down_input_signs = create_buffer_with_data::<B, _>(context, &data.down_input_signs);
     let down_output_signs = create_buffer_with_data::<B, _>(context, &data.down_output_signs);
+    let mirai_m = case.expert_format == MoeExpertFormat::MiraiM;
+    let input_signs = data.input_signs.as_ref().map(|signs| create_buffer_with_data::<B, _>(context, signs));
+    let codebooks = input_signs.is_some().then(|| create_buffer_with_data::<B, _>(context, &trellis_codebooks()));
 
     let (shared_up_mut, shared_down_mut) = match shared.as_mut() {
         Some(s) => (Some(&mut s.0), Some(&mut s.2)),
@@ -265,9 +293,11 @@ fn run_moe_backend<B: Backend>(
         shared_down_scales: shared.as_ref().map(|s| &s.3.scales),
         shared_down_zero_points: shared.as_ref().and_then(|s| s.3.zero_points.as_ref()),
         shared_down_global_scales: shared.as_ref().and_then(|s| s.3.global_scales.as_ref()),
-        up_output_signs: (!nvfp4).then_some(&up_output_signs),
+        up_output_signs: mirai_m.then_some(&up_output_signs),
         down_input_signs: (!nvfp4).then_some(&down_input_signs),
-        down_output_signs: (!nvfp4).then_some(&down_output_signs),
+        down_output_signs: mirai_m.then_some(&down_output_signs),
+        input_signs: input_signs.as_ref(),
+        codebooks: codebooks.as_ref(),
     };
     // The kernel must not depend on what an earlier dispatch left in the scratch memory it gets back from the pool.
     for input in [&scratch_decoy, &scratch_in] {
@@ -623,4 +653,40 @@ fn test_moe_prop() {
     proptest!(ProptestConfig::with_cases(cases), |(case in moe_case())| {
         check_case(&contextes, &case)?;
     });
+}
+
+/// Checked against the CPU reference within 2 % of each token's largest output.
+#[cfg(backend = "metal")]
+#[uzu_test]
+fn test_moe_trellis() {
+    let contextes = TestContextes::new();
+    for (idx, batch_dim) in [1, 2, 4, 5, 8, 16, 512, 1024].into_iter().enumerate() {
+        let case = MoeCase {
+            model_dim: 2048,
+            hidden_dim: 512,
+            num_shared_experts: 1,
+            num_routed_total_experts: 256,
+            num_routed_active_experts: 8,
+            has_shared_gate: true,
+            has_router_bias: false,
+            routing_mode: MoeRoutingMode::Softmax,
+            weight_scale: 1.0,
+            activation: MoeExpertActivation::SWIGLU,
+            expert_format: MoeExpertFormat::Trellis,
+            batch_dim,
+            seed: 3000 + idx as u64,
+        };
+        let data = generate_data(&case);
+        let cpu = run_moe_backend::<Cpu>(contextes.cpu.as_ref(), &case, &data).unwrap();
+        let metal = run_moe_backend::<Metal>(contextes.metal.as_ref(), &case, &data).unwrap();
+        for (token, (got, expected)) in metal.0.chunks_exact(2048).zip(cpu.0.chunks_exact(2048)).enumerate() {
+            let limit = 2e-2 * expected.iter().map(|v| v.to_f32().abs()).fold(0.0, f32::max);
+            for (column, (g, e)) in got.iter().zip(expected).enumerate() {
+                assert!(
+                    (g.to_f32() - e.to_f32()).abs() <= limit,
+                    "batch {batch_dim} token {token} column {column}: {g} vs {e}, limit {limit}"
+                );
+            }
+        }
+    }
 }

@@ -2,7 +2,7 @@ use half::bf16;
 use rand::{RngExt, rngs::SmallRng};
 
 use crate::{
-    backends::common::{Backend, gpu_types::moe::MoeExpertFormat},
+    backends::common::{Backend, gpu_types::moe::MoeExpertFormat, kernel::matmul::TrellisFormat},
     tests::helpers::create_buffer_with_data,
 };
 
@@ -43,7 +43,40 @@ impl ProjectionParameters {
                 zero_points: None,
                 global_scales: Some((0..experts).map(|_| rng.random_range(0.0002..0.0008)).collect()),
             },
+            MoeExpertFormat::Trellis => unreachable!("trellis experts come from trellis_projection"),
         }
+    }
+
+    /// Random trellis experts (random bytes are valid tapes) of `bits(expert)` transition bits: the codes, then the
+    /// row scales and the (byte offset, transition bits) pairs in the scale and zero-point slots.
+    pub fn trellis_projection(
+        rng: &mut SmallRng,
+        experts: usize,
+        rows: usize,
+        cols: usize,
+        row_scale: f32,
+        bits: impl Fn(usize) -> u32,
+    ) -> (Vec<u8>, Self) {
+        let mut table = Vec::with_capacity(2 * experts);
+        let mut bytes = 0u32;
+        for expert in 0..experts {
+            let format = TrellisFormat {
+                vector_width: 2,
+                transition_bits: bits(expert),
+                restart_columns: None,
+            };
+            table.extend([bytes, format.transition_bits]);
+            bytes += rows as u32 * format.code_row_bytes(cols as u32);
+        }
+        let row_scales: Vec<f32> = (0..experts * rows).map(|_| rng.random_range(0.5f32..1.5) * row_scale).collect();
+        (
+            (0..bytes).map(|_| rng.random()).collect(),
+            Self {
+                scales: bytemuck::cast_slice(&row_scales).to_vec(),
+                zero_points: Some(bytemuck::cast_slice(&table).to_vec()),
+                global_scales: None,
+            },
+        )
     }
 
     pub fn upload<B: Backend>(
@@ -62,4 +95,9 @@ impl ProjectionParameters {
             + self.zero_points.as_ref().map_or(0, Vec::len)
             + self.global_scales.as_ref().map_or(0, |s| s.len() * size_of::<f32>())
     }
+}
+
+/// The [up, down] codebooks of every trellis expert.
+pub fn trellis_codebooks() -> [f32; 10] {
+    std::array::from_fn(|i| [1.0, -1.5769348, -1.4910126, -1.5769348, -1.4910126][i % 5] / 19.183672)
 }

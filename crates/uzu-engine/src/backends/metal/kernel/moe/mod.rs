@@ -91,6 +91,16 @@ impl MoeKernel for MetalMoeKernel {
         assert!(hidden_dim.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE));
         assert!(num_shared_experts + num_routed_active_experts <= 256);
         assert!(!has_shared_gate || num_shared_experts > 0);
+        // The trellis tiles decode 64-column groups; the Kronecker rotations are H_(K/32) x H_32 (K <= 2048) and
+        // H_(H/32) x H_32 (H <= 512).
+        let trellis = expert_format == MoeExpertFormat::Trellis;
+        assert!(
+            !trellis
+                || (model_dim.is_power_of_two()
+                    && hidden_dim.is_power_of_two()
+                    && (64..=2048).contains(&model_dim)
+                    && (64..=512).contains(&hidden_dim))
+        );
         let shape = MoeShape {
             model_dim,
             hidden_dim,
@@ -109,7 +119,7 @@ impl MoeKernel for MetalMoeKernel {
             Some(mode) if mode == "mega" => true,
             Some(mode) if mode == "staged" => false,
             Some(mode) => return Err(MetalError::InvalidMoeImplementation(mode)),
-        };
+        } || trellis; // Only the mega kernel decodes trellis experts.
         let pipelines = if use_mega {
             MoePipelines::Mega(MoeMega::default())
         } else {

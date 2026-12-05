@@ -11,8 +11,12 @@ use crate::{
                 activation_type::ActivationType,
                 hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
                 moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
+                trellis::TrellisCodebook,
             },
-            kernel::moe::{MoeExpertActivation, MoeKernel},
+            kernel::{
+                matmul::TrellisFormat,
+                moe::{MoeExpertActivation, MoeKernel},
+            },
         },
     },
     config::{
@@ -24,9 +28,12 @@ use crate::{
         weight_matrix::{
             AnyWeightMatrixSpec, Layout,
             full_precision_spec::FullPrecisionSpec,
-            hybrid_spec::{AnyIncoherenceProcessorSpec, HadamardSpec, HybridSpec, IncoherenceProcessingMode},
+            hybrid_spec::{
+                AnyIncoherenceProcessorSpec, HadamardSpec, HybridSpec, IncoherenceProcessingMode, KroneckerSpec,
+            },
             int_spec::IntSpec,
             microfloat_spec::{MicrofloatScaleMode, MicrofloatSpec},
+            qtip_gaussian::QtipGaussianExpertsSpec,
         },
     },
     data_type::DataType,
@@ -123,6 +130,24 @@ fn is_u4_spec(spec: &AnyWeightMatrixSpec) -> bool {
     )
 }
 
+fn trellis_experts_spec(spec: &AnyWeightMatrixSpec) -> Option<&QtipGaussianExpertsSpec> {
+    match spec {
+        AnyWeightMatrixSpec::HybridSpec(HybridSpec {
+            quantization_spec,
+            incoherence_spec:
+                Some(AnyIncoherenceProcessorSpec::KroneckerSpec(KroneckerSpec {
+                    processing_mode: IncoherenceProcessingMode::Input,
+                    ..
+                })),
+            ..
+        }) => match &**quantization_spec {
+            AnyWeightMatrixSpec::QtipGaussianExpertsSpec(experts) => Some(experts),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn upload_i32_slice<B: Backend>(
     context: &B::Context,
     values: &[i32],
@@ -174,6 +199,7 @@ impl<B: Backend> ExpertProjection<B> {
                     None,
                 )
             },
+            MoeExpertFormat::Trellis => unreachable!("trellis experts load through load_trellis_projection"),
             MoeExpertFormat::Nvfp4 => (
                 tree.read_buffer("weights", &[experts, rows, cols / 2], DataType::U8).await?,
                 tree.read_buffer("scales", &[experts, rows, cols / 16], DataType::F8E4M3).await?,
@@ -190,6 +216,69 @@ impl<B: Backend> ExpertProjection<B> {
     }
 }
 
+/// Trellis experts fill the weights with codes, the scales with f32 row scales [E, rows] and the zero points with each
+/// expert's (byte offset, transition bits).
+async fn load_trellis_projection<B: Backend>(
+    tree: &ParameterTree<'_, B>,
+    num_experts: u32,
+    rows: u32,
+    cols: u32,
+    common_signs: &mut Option<Box<[i32]>>,
+    common_codebook: &mut Option<TrellisCodebook>,
+    context: &B::Context,
+    name: &str,
+) -> Result<ExpertProjection<B>, MoeMlpNewError<B>> {
+    let unsupported = |what: String| -> MoeMlpNewError<B> { WeightMatrixError::UnsupportedConfiguration(what).into() };
+    let spec = tree.metadata::<AnyWeightMatrixSpec>("spec")?;
+    let Some(QtipGaussianExpertsSpec {
+        vector_width: 2,
+        transition_bits,
+        restart_columns: 0,
+        codebook,
+        layout: Layout::OutputInput,
+        ..
+    }) = trellis_experts_spec(&spec)
+    else {
+        return Err(unsupported(format!("{name}: {spec:?}")));
+    };
+    if transition_bits.len() != num_experts as usize || transition_bits.iter().any(|t| !(3..=10).contains(t)) {
+        return Err(unsupported(format!("{name}: transition bits {transition_bits:?}")));
+    }
+    if *tree.read_slice::<f32>("incoherence_signs.orthogonal_factor", &[1, 1]).await? != [1.0] {
+        return Err(unsupported(format!("{name}: orthogonal factor")));
+    }
+    let signs = tree.read_slice::<i32>("incoherence_signs.signs", &[cols]).await?;
+    check_common_rows::<B>(&signs, cols as usize, common_signs, &format!("{name} Kronecker signs"))?;
+    if common_codebook.get_or_insert_with(|| codebook.clone()) != codebook {
+        return Err(unsupported(format!("{name}: codebook must be identical across experts")));
+    }
+
+    let mut experts = Vec::with_capacity(2 * transition_bits.len());
+    let mut offset = 0u32;
+    for &transition_bits in transition_bits {
+        experts.extend([offset, transition_bits]);
+        let format = TrellisFormat {
+            vector_width: 2,
+            transition_bits,
+            restart_columns: None,
+        };
+        offset = rows
+            .checked_mul(format.code_row_bytes(cols))
+            .and_then(|bytes| offset.checked_add(bytes))
+            .ok_or_else(|| unsupported(format!("{name}: codes exceed 4 GiB")))?;
+    }
+    let mut staging =
+        context.create_buffer_cpu_gpu(size_of_val(experts.as_slice())).map_err(MoeMlpNewError::Backend)?;
+    staging.copyin(experts.as_slice());
+    let quantized = tree.subtree("quantized");
+    Ok(ExpertProjection {
+        weights: quantized.read_buffer("codes", &[offset], DataType::U8).await?,
+        scales: quantized.read_buffer("scales", &[num_experts, rows], DataType::F32).await?,
+        zero_points: Some(staging.handoff().map_err(MoeMlpNewError::Backend)?),
+        global_scales: None,
+    })
+}
+
 struct ExpertBuffers<B: Backend> {
     format: MoeExpertFormat,
     up: ExpertProjection<B>,
@@ -201,6 +290,8 @@ struct CommonExpertSigns {
     up_output: Option<Box<[i32]>>,
     down_input: Option<Box<[i32]>>,
     down_output: Option<Box<[i32]>>,
+    trellis_input: Option<Box<[i32]>>,
+    codebooks: [Option<TrellisCodebook>; 2],
 }
 
 async fn load_experts<B: Backend>(
@@ -209,10 +300,39 @@ async fn load_experts<B: Backend>(
     model_dimension: u32,
     hidden_dimension: u32,
     common_signs: &mut CommonExpertSigns,
+    context: &B::Context,
     name: &str,
 ) -> Result<ExpertBuffers<B>, MoeMlpNewError<B>> {
     let up = tree.subtree("up_projection").subtree("weights");
     let down = tree.subtree("down_projection").subtree("weights");
+    if trellis_experts_spec(&up.metadata::<AnyWeightMatrixSpec>("spec")?).is_some() {
+        let [up_codebook, down_codebook] = &mut common_signs.codebooks;
+        return Ok(ExpertBuffers {
+            format: MoeExpertFormat::Trellis,
+            up: load_trellis_projection(
+                &up,
+                num_experts,
+                2 * hidden_dimension,
+                model_dimension,
+                &mut common_signs.trellis_input,
+                up_codebook,
+                context,
+                &format!("{name}.up_projection"),
+            )
+            .await?,
+            down: load_trellis_projection(
+                &down,
+                num_experts,
+                model_dimension,
+                hidden_dimension,
+                &mut common_signs.down_input,
+                down_codebook,
+                context,
+                &format!("{name}.down_projection"),
+            )
+            .await?,
+        });
+    }
     let format = |weights: &ParameterTree<'_, B>, projection| -> Result<_, MoeMlpNewError<B>> {
         let spec = weights.metadata::<AnyWeightMatrixSpec>("spec")?;
         if h32_quantization(&spec, IncoherenceProcessingMode::InputOutput).is_some_and(is_u4_spec) {
@@ -272,6 +392,8 @@ pub struct MoeMlp<B: Backend> {
     up_output_signs: Option<B::GlobalGpuBuffer>,
     down_input_signs: Option<B::GlobalGpuBuffer>,
     down_output_signs: Option<B::GlobalGpuBuffer>,
+    input_signs: Option<B::GlobalGpuBuffer>,
+    codebooks: Option<B::GlobalGpuBuffer>,
 }
 
 impl<B: Backend> MoeMlp<B> {
@@ -324,6 +446,8 @@ impl<B: Backend> MoeMlp<B> {
             up_output: None,
             down_input: None,
             down_output: None,
+            trellis_input: None,
+            codebooks: [None, None],
         };
         let mut routed = load_experts(
             &parameter_tree.subtree("routed_experts"),
@@ -331,6 +455,7 @@ impl<B: Backend> MoeMlp<B> {
             model_dimension,
             hidden_dimension,
             &mut common_signs,
+            context,
             "routed_experts",
         )
         .await?;
@@ -342,6 +467,7 @@ impl<B: Backend> MoeMlp<B> {
                     model_dimension,
                     hidden_dimension,
                     &mut common_signs,
+                    context,
                     "shared_experts",
                 )
                 .await?,
@@ -372,17 +498,22 @@ impl<B: Backend> MoeMlp<B> {
         };
 
         let gate_weights = if has_shared_gate {
-            let signs = input_signs.ok_or_else(|| {
-                WeightMatrixError::UnsupportedConfiguration(
-                    "shared expert gate requires hybrid router and expert up projections".into(),
-                )
-            })?;
+            // With trellis experts the router and the gate read the unrotated input.
+            let signs = if routed.format == MoeExpertFormat::Trellis {
+                None
+            } else {
+                Some(input_signs.ok_or_else(|| {
+                    WeightMatrixError::UnsupportedConfiguration(
+                        "shared expert gate requires hybrid router and expert up projections".into(),
+                    )
+                })?)
+            };
             Some(
                 load_bf16_projection(
                     "shared expert gate",
                     parameter_tree.subtree("gate").subtree("weights"),
                     [1, model_dimension],
-                    Some(signs),
+                    signs,
                 )
                 .await?,
             )
@@ -398,6 +529,17 @@ impl<B: Backend> MoeMlp<B> {
             common_signs.down_input.as_deref().map(|s| upload_i32_slice::<B>(context, s)).transpose()?;
         let down_output_signs =
             common_signs.down_output.as_deref().map(|s| upload_i32_slice::<B>(context, s)).transpose()?;
+        let trellis_input_signs =
+            common_signs.trellis_input.as_deref().map(|s| upload_i32_slice::<B>(context, s)).transpose()?;
+        let codebooks = match common_signs.codebooks {
+            [Some(up), Some(down)] => {
+                let mut staging =
+                    context.create_buffer_cpu_gpu(2 * size_of::<TrellisCodebook>()).map_err(MoeMlpNewError::Backend)?;
+                staging.copyin(bytemuck::cast_slice::<_, f32>(&[up, down]));
+                Some(staging.handoff().map_err(MoeMlpNewError::Backend)?)
+            },
+            _ => None,
+        };
 
         let kernel = <B::Kernels as Kernels>::MoeKernel::new(
             context,
@@ -444,6 +586,8 @@ impl<B: Backend> MoeMlp<B> {
                 up_output_signs,
                 down_input_signs,
                 down_output_signs,
+                input_signs: trellis_input_signs,
+                codebooks,
             },
             fused_input_rht,
         ))
@@ -488,6 +632,8 @@ impl<B: Backend> Mlp<B> for MoeMlp<B> {
                     up_output_signs: self.up_output_signs.as_ref(),
                     down_input_signs: self.down_input_signs.as_ref(),
                     down_output_signs: self.down_output_signs.as_ref(),
+                    input_signs: self.input_signs.as_ref(),
+                    codebooks: self.codebooks.as_ref(),
                 },
                 &mut output,
                 batch_dim,
