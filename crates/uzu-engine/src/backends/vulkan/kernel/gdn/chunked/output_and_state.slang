@@ -53,8 +53,7 @@ func DeltaNetChunkedOutputAndState<T: IStorageFloat>(
   let k_head = hv / (num_v_heads / num_k_heads) * DELTA_NET_HEAD_K_DIM;
   let g_head = hv * suffix_len;
   let value_base = value_tile_group * CHUNKED_OUTPUT_VT;
-  let side = thread_idx / 128;
-  let row0 = (thread_idx % 128) / 4 * CHUNKED_OUTPUT_TM;
+  let row = thread_idx / 4;
   let value_group = thread_idx % 4;
   let key = thread_idx % DELTA_NET_HEAD_K_DIM;
   let half_groups = thread_idx / DELTA_NET_HEAD_K_DIM * 2;
@@ -73,7 +72,7 @@ func DeltaNetChunkedOutputAndState<T: IStorageFloat>(
     let valid_tokens = min(DELTA_NET_CHUNKED_CHUNK, suffix_len - token_base);
     let chunk_head = (chunk * num_v_heads + hv) * DELTA_NET_CHUNKED_CHUNK * DELTA_NET_CHUNKED_CHUNK;
     let g_last = g[g_head + token_base + valid_tokens - 1];
-    let block_end = row0 / DELTA_NET_CHUNKED_BLOCK * DELTA_NET_CHUNKED_BLOCK + DELTA_NET_CHUNKED_BLOCK;
+    let block_end = row / DELTA_NET_CHUNKED_BLOCK * DELTA_NET_CHUNKED_BLOCK + DELTA_NET_CHUNKED_BLOCK;
 
     if (thread_idx < DELTA_NET_CHUNKED_CHUNK) {
       var row_beta = 0.0;
@@ -91,8 +90,8 @@ func DeltaNetChunkedOutputAndState<T: IStorageFloat>(
       chunked_row_decay[thread_idx] = row_decay;
     }
 
-    float4 projection[CHUNKED_OUTPUT_TM] = { float4(0.0), float4(0.0) };
-    let operand = side * DELTA_NET_CHUNKED_CHUNK * CHUNKED_OUTPUT_SLICE_STRIDE;
+    var k_proj = float4(0.0);
+    var q_proj = float4(0.0);
     for (uint depth_base = 0; depth_base < DELTA_NET_HEAD_K_DIM; depth_base += CHUNKED_OUTPUT_DEPTH) {
       GroupMemoryBarrierWithGroupSync();
       for (uint entry = thread_idx; entry < DELTA_NET_CHUNKED_CHUNK * (CHUNKED_OUTPUT_DEPTH / 4); entry += CHUNKED_OUTPUT_THREADS) {
@@ -110,30 +109,24 @@ func DeltaNetChunkedOutputAndState<T: IStorageFloat>(
       }
       GroupMemoryBarrierWithGroupSync();
       for (uint q = 0; q < CHUNKED_OUTPUT_DEPTH / 4; q++) {
-        let rows0 = chunked_stage[operand + row0 * CHUNKED_OUTPUT_SLICE_STRIDE + q];
-        let rows1 = chunked_stage[operand + (row0 + 1) * CHUNKED_OUTPUT_SLICE_STRIDE + q];
+        let k_row = chunked_stage[row * CHUNKED_OUTPUT_SLICE_STRIDE + q];
+        let q_row = chunked_stage[DELTA_NET_CHUNKED_CHUNK * CHUNKED_OUTPUT_SLICE_STRIDE + row * CHUNKED_OUTPUT_SLICE_STRIDE + q];
         [unroll]
         for (uint k = 0; k < 4; k++) {
           let values = chunked_state_tile[(depth_base + q * 4 + k) * 4 + value_group];
-          projection[0] = fma(float4(rows0[k]), values, projection[0]);
-          projection[1] = fma(float4(rows1[k]), values, projection[1]);
+          k_proj = fma(float4(k_row[k]), values, k_proj);
+          q_proj = fma(float4(q_row[k]), values, q_proj);
         }
       }
     }
 
-    if (side == 0) {
-      [unroll]
-      for (uint i = 0; i < CHUNKED_OUTPUT_TM; i++) {
-        let t = row0 + i;
-        var residual = float4(0.0);
-        if (t < valid_tokens) {
-          let source = (token_base + t) * total_proj_dim + 2 * key_dim + hv * head_v_dim + value_base + value_group * 4;
-          let value_input = load_float4(in_proj, source);
-          residual = chunked_row_beta[t] * (value_input - chunked_row_exp_g[t] * projection[i]);
-        }
-        chunked_new_value[t * 4 + value_group] = residual;
-      }
+    var residual = float4(0.0);
+    if (row < valid_tokens) {
+      let source = (token_base + row) * total_proj_dim + 2 * key_dim + hv * head_v_dim + value_base + value_group * 4;
+      let value_input = load_float4(in_proj, source);
+      residual = chunked_row_beta[row] * (value_input - chunked_row_exp_g[row] * k_proj);
     }
+    chunked_new_value[row * 4 + value_group] = residual;
     GroupMemoryBarrierWithGroupSync();
 
     for (uint entry = thread_idx; entry < DELTA_NET_CHUNKED_CHUNK * (DELTA_NET_CHUNKED_CHUNK / 4); entry += CHUNKED_OUTPUT_THREADS) {
@@ -146,24 +139,17 @@ func DeltaNetChunkedOutputAndState<T: IStorageFloat>(
       chunked_stage[t * CHUNKED_OUTPUT_MATRIX_STRIDE + q] = causal;
     }
     GroupMemoryBarrierWithGroupSync();
-    float4 new_value[CHUNKED_OUTPUT_TM] = { float4(0.0), float4(0.0) };
-    if (side == 0) {
-      for (uint q = 0; q < block_end / 4; q++) {
-        let causal0 = chunked_stage[row0 * CHUNKED_OUTPUT_MATRIX_STRIDE + q];
-        let causal1 = chunked_stage[(row0 + 1) * CHUNKED_OUTPUT_MATRIX_STRIDE + q];
-        [unroll]
-        for (uint k = 0; k < 4; k++) {
-          let residual = chunked_new_value[(q * 4 + k) * 4 + value_group];
-          new_value[0] = fma(float4(causal0[k]), residual, new_value[0]);
-          new_value[1] = fma(float4(causal1[k]), residual, new_value[1]);
-        }
+    var new_value = float4(0.0);
+    for (uint q = 0; q < block_end / 4; q++) {
+      let causal = chunked_stage[row * CHUNKED_OUTPUT_MATRIX_STRIDE + q];
+      [unroll]
+      for (uint k = 0; k < 4; k++) {
+        new_value = fma(float4(causal[k]), chunked_new_value[(q * 4 + k) * 4 + value_group], new_value);
       }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (side == 0) {
-      chunked_new_value[row0 * 4 + value_group] = new_value[0];
-      chunked_new_value[(row0 + 1) * 4 + value_group] = new_value[1];
-    }
+    chunked_new_value[row * 4 + value_group] = new_value;
+
     for (uint entry = thread_idx; entry < DELTA_NET_CHUNKED_CHUNK * (DELTA_NET_CHUNKED_CHUNK / 4); entry += CHUNKED_OUTPUT_THREADS) {
       let t = entry / (DELTA_NET_CHUNKED_CHUNK / 4);
       let q = entry % (DELTA_NET_CHUNKED_CHUNK / 4);
@@ -175,32 +161,19 @@ func DeltaNetChunkedOutputAndState<T: IStorageFloat>(
     }
     GroupMemoryBarrierWithGroupSync();
 
-    if (side == 1) {
-      float4 output[CHUNKED_OUTPUT_TM];
+    var output = q_proj * chunked_row_exp_g[row];
+    for (uint q = 0; q < block_end / 4; q++) {
+      let scores = chunked_stage[row * CHUNKED_OUTPUT_MATRIX_STRIDE + q];
       [unroll]
-      for (uint i = 0; i < CHUNKED_OUTPUT_TM; i++) {
-        output[i] = projection[i] * chunked_row_exp_g[row0 + i];
+      for (uint k = 0; k < 4; k++) {
+        output = fma(float4(scores[k]), chunked_new_value[(q * 4 + k) * 4 + value_group], output);
       }
-      for (uint q = 0; q < block_end / 4; q++) {
-        let scores0 = chunked_stage[row0 * CHUNKED_OUTPUT_MATRIX_STRIDE + q];
-        let scores1 = chunked_stage[(row0 + 1) * CHUNKED_OUTPUT_MATRIX_STRIDE + q];
-        [unroll]
-        for (uint k = 0; k < 4; k++) {
-          let vnew = chunked_new_value[(q * 4 + k) * 4 + value_group];
-          output[0] = fma(float4(scores0[k]), vnew, output[0]);
-          output[1] = fma(float4(scores1[k]), vnew, output[1]);
-        }
-      }
+    }
+    if (row < valid_tokens) {
+      let destination = (token_base + row) * value_dim + hv * head_v_dim + value_base + value_group * 4;
       [unroll]
-      for (uint i = 0; i < CHUNKED_OUTPUT_TM; i++) {
-        let t = row0 + i;
-        if (t < valid_tokens) {
-          let destination = (token_base + t) * value_dim + hv * head_v_dim + value_base + value_group * 4;
-          [unroll]
-          for (uint j = 0; j < 4; j++) {
-            out[destination + j] = T.fromFloat(output[i][j]);
-          }
-        }
+      for (uint j = 0; j < 4; j++) {
+        out[destination + j] = T.fromFloat(output[j]);
       }
     }
 

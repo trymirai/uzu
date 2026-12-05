@@ -8,7 +8,7 @@ import definitions;
   uint num_cols,
   uint length,
   float scale,
-  [[Axis("length", "32")]] uint position,
+  [[Axis("length", "256")]] uint position,
   [[Specialize]] bool in_place,
   [[Specialize]] bool has_bias,
 ) {

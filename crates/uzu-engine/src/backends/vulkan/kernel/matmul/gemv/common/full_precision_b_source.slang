@@ -3,21 +3,8 @@ import matmul.common.matmul;
 import matmul.gemv.common.arguments;
 import matmul.gemv.common.tile;
 
-float4 unpack4<T : IStorageFloat>(uint2 words) {
-  return float4(
-    T.fromStorageBits(words.x).toFloat(), T.fromStorageBits(words.x >> 16).toFloat(),
-    T.fromStorageBits(words.y).toFloat(), T.fromStorageBits(words.y >> 16).toFloat()
-  );
-}
-
 float4 gemv_load4<T : IStorageFloat>(Ptr<T, Access.Read> source, uint offset, bool vector) {
-  if (vector) {
-    if (__naturalStrideOf<T>() == 4) {
-      return load_aligned<float4, 16>(source, offset);
-    }
-    return unpack4<T>(load_aligned<uint2, 8>(source, offset));
-  }
-  return load_float4(source, offset);
+  return vector ? load_float4_aligned(source, offset) : load_float4(source, offset);
 }
 
 public struct FullPrecisionBSource {

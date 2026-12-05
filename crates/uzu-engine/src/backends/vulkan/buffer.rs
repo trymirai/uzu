@@ -6,8 +6,8 @@ use vk_mem::Alloc;
 use crate::{
     backends::{
         common::{
-            Buffer, CommandBufferEncoding, CommandBufferExecutable, Context, CpuBuffer, GlobalBufferCpuGpu,
-            GlobalGpuBuffer, GpuBuffer, SparseBuffer,
+            Buffer, BufferRef, CommandBufferEncoding, CommandBufferExecutable, Context, CpuBuffer, GlobalBufferCpuGpu,
+            GlobalGpuBuffer, GpuBuffer, SparseBuffer, Subbuffer,
             allocator::{bump::BumpAllocation, pool::PoolAllocation},
         },
         vulkan::{Error, VkBufferError, VkContext, VkDevice, Vulkan},
@@ -138,6 +138,18 @@ impl VkBuffer {
 
     pub fn device_address(&self) -> vk::DeviceAddress {
         self.device_address
+    }
+
+    pub fn subbuffer<'a>(buffer: impl BufferRef<Backend = Vulkan> + 'a) -> Subbuffer<'a, Arc<VkBuffer>, false> {
+        let (buffer, range) = buffer.parts();
+        let (vk, range) = Self::resolve(buffer, range);
+        vk.subrange(range.start as usize..range.end as usize)
+    }
+
+    pub fn is_aligned_16(buffer: impl BufferRef<Backend = Vulkan>) -> bool {
+        let (buffer, range) = buffer.parts();
+        let (vk, range) = Self::resolve(buffer, range);
+        (vk.device_address() + range.start).is_multiple_of(16)
     }
 
     pub fn resolve(

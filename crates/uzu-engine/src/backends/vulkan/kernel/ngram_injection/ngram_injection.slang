@@ -86,7 +86,7 @@ T ngram_conv_sample<T: IStorageFloat>(
   uint num_tokens,
   uint channels,
   uint kernel_size,
-  [[Axis("channels", "256")]] uint channel,
+  [[Axis("channels", "64")]] uint channel,
   [[Axis("num_tokens + kernel_size - 1", "1")]] uint row,
 ) {
   let state_rows = kernel_size - 1;
@@ -138,7 +138,7 @@ T ngram_parent_state<T: IStorageFloat>(
   uint num_tokens,
   uint channels,
   uint kernel_size,
-  [[Axis("channels", "256")]] uint channel,
+  [[Axis("channels", "64")]] uint channel,
 ) {
   let state_rows = kernel_size - 1;
   let weight_row = channel * kernel_size;

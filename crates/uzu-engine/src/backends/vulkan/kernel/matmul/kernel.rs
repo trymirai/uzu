@@ -1,14 +1,13 @@
 use std::{
     collections::{HashMap, hash_map::Entry},
     hash::Hash,
-    range::Range,
     sync::Arc,
 };
 
 use crate::{
     backends::{
         common::{
-            Backend, BufferMut, BufferRef, CommandBufferEncoding, CommandBufferExecutable, Context,
+            Backend, BufferMut, BufferRef, CommandBufferEncoding, CommandBufferExecutable, Context, Subbuffer,
             gpu_types::{
                 gemm::{GemmBPrologueKind, GemmDTransform},
                 hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
@@ -26,13 +25,13 @@ use crate::{
         },
         vulkan::{
             Error, VkBuffer, VkCommandBufferEncoding, VkContext, VkDeviceCapabilities, VkKernelError, Vulkan,
-            gpu_types::gemm::GemmBLayout,
+            gpu_types::gemm::{GemmArgs, GemmBLayout},
             kernel::{
                 ActivationQuantizeVulkanKernel, GemmFlipSignInPlaceVulkanKernel, GemmFp16QcomVulkanKernel,
-                GemmInt8K16VulkanKernel, GemmInt8NvVulkanKernel, GemmInt8QcomVulkanKernel, GemmInt8VulkanKernel,
-                GemmPrepareBLayout64VulkanKernel, GemmPrepareBLayoutVulkanKernel, GemmPrepareFp16BLayout64VulkanKernel,
-                GemmTensorFp16VulkanKernel, GemmTensorVulkanKernel, GemmVulkanKernel, GemvFp16QcomVulkanKernel,
-                GemvInt8QcomVulkanKernel, GemvInt8VulkanKernel, GemvVulkanKernel, matmul::VkMatmulPlan,
+                GemmInt8QcomVulkanKernel, GemmInt8VulkanKernel, GemmPrepareBLayout64VulkanKernel,
+                GemmPrepareBLayoutVulkanKernel, GemmPrepareFp16BLayout64VulkanKernel, GemmTensorVulkanKernel,
+                GemmVulkanKernel, GemvFp16QcomVulkanKernel, GemvInt8QcomVulkanKernel, GemvInt8VulkanKernel,
+                GemvVulkanKernel, matmul::VkMatmulPlan,
             },
         },
     },
@@ -56,40 +55,9 @@ struct Specialization {
     trellis: Option<TrellisFormat>,
 }
 
-#[derive(Clone, Copy)]
-struct VkSlice<'a>(&'a Arc<VkBuffer>, Range<usize>);
-
-impl<'a> VkSlice<'a> {
-    fn new(buffer: impl BufferRef<Backend = Vulkan> + 'a) -> Self {
-        let (buffer, range) = buffer.parts();
-        let (vk, range) = VkBuffer::resolve(buffer, range);
-        Self(vk, (range.start as usize..range.end as usize).into())
-    }
-
-    fn is_aligned_16(self) -> bool {
-        (self.0.device_address() + self.1.start as u64).is_multiple_of(16)
-    }
-}
-
-impl<'b> BufferRef for VkSlice<'b> {
-    type Backend = Vulkan;
-    type Buffer = Arc<VkBuffer>;
-
-    fn size(&self) -> usize {
-        self.1.iter().len()
-    }
-
-    fn parts<'a>(self) -> (&'a Arc<VkBuffer>, Range<usize>)
-    where
-        Self: 'a,
-    {
-        (self.0, self.1)
-    }
-}
-
 struct VkTrellis<'a> {
-    row_scales: VkSlice<'a>,
-    column_group_sums: VkSlice<'a>,
+    row_scales: Subbuffer<'a, Arc<VkBuffer>, false>,
+    column_group_sums: Subbuffer<'a, Arc<VkBuffer>, false>,
     codebook: TrellisCodebook,
     format: TrellisFormat,
 }
@@ -98,13 +66,10 @@ enum CachedKernel {
     Gemv(GemvVulkanKernel),
     Gemm(GemmVulkanKernel),
     GemmTensor(GemmTensorVulkanKernel),
-    GemmTensorFp16(GemmTensorFp16VulkanKernel),
     GemvInt8(GemvInt8VulkanKernel),
     GemvInt8Qcom(GemvInt8QcomVulkanKernel),
     GemvFp16Qcom(GemvFp16QcomVulkanKernel),
     GemmInt8(GemmInt8VulkanKernel),
-    GemmInt8Nv(GemmInt8NvVulkanKernel),
-    GemmInt8K16(GemmInt8K16VulkanKernel),
     GemmInt8Qcom(GemmInt8QcomVulkanKernel),
     GemmFp16Qcom(GemmFp16QcomVulkanKernel),
 }
@@ -141,27 +106,11 @@ impl CachedKernel {
                 tile.full_tile,
                 key.b_layout,
             )?),
-            VkMatmulPlan::GemmTensor(tiling) if capabilities.contains(VkDeviceCapabilities::BF16_TENSOR_CORES) => {
-                Self::GemmTensor(GemmTensorVulkanKernel::new(
-                    context,
-                    weights_type,
-                    output_type,
-                    key.has_scale,
-                    key.has_bias,
-                    key.has_soft_cap,
-                    key.b_prologue,
-                    key.quantization_mode,
-                    key.signed_codes,
-                    key.group_size,
-                    tiling,
-                    tiling.simdgroups(),
-                    tiling.tensor_staging(),
-                )?)
-            },
-            VkMatmulPlan::GemmTensor(tiling) => Self::GemmTensorFp16(GemmTensorFp16VulkanKernel::new(
+            VkMatmulPlan::GemmTensor(tiling) => Self::GemmTensor(GemmTensorVulkanKernel::new(
                 context,
                 weights_type,
                 output_type,
+                !capabilities.contains(VkDeviceCapabilities::BF16_TENSOR_CORES),
                 key.has_scale,
                 key.has_bias,
                 key.has_soft_cap,
@@ -258,83 +207,40 @@ impl CachedKernel {
                 splits,
                 k_slices,
             } => {
-                let shared_words = key.plan.int8_shared_words();
-                if element_fold {
-                    Self::GemmInt8Nv(GemmInt8NvVulkanKernel::new(
-                        context,
-                        weights_type,
-                        output_type,
-                        key.trellis.is_some(),
-                        key.has_scale,
-                        key.has_bias,
-                        key.has_soft_cap,
-                        key.b_prologue,
-                        key.quantization_mode,
-                        key.signed_codes,
-                        key.group_size,
-                        row_block,
-                        shared_words,
-                        key.variant,
-                        splits,
-                        key.b_layout,
-                        simdgroups,
-                        key.has_rht,
-                        stage_depth,
-                        prefetch,
-                        k_slices,
-                        vw,
-                        tb,
-                        rc,
-                    )?)
+                let mode = if element_fold {
+                    2
                 } else if capabilities.contains(VkDeviceCapabilities::INT8_TENSOR_CORES_K32) {
-                    Self::GemmInt8(GemmInt8VulkanKernel::new(
-                        context,
-                        weights_type,
-                        output_type,
-                        key.trellis.is_some(),
-                        key.has_scale,
-                        key.has_bias,
-                        key.has_soft_cap,
-                        key.b_prologue,
-                        key.quantization_mode,
-                        key.signed_codes,
-                        key.group_size,
-                        row_block,
-                        shared_words,
-                        key.variant,
-                        splits,
-                        key.b_layout,
-                        simdgroups,
-                        key.has_rht,
-                        vw,
-                        tb,
-                        rc,
-                    )?)
+                    0
                 } else {
-                    Self::GemmInt8K16(GemmInt8K16VulkanKernel::new(
-                        context,
-                        weights_type,
-                        output_type,
-                        key.trellis.is_some(),
-                        key.has_scale,
-                        key.has_bias,
-                        key.has_soft_cap,
-                        key.b_prologue,
-                        key.quantization_mode,
-                        key.signed_codes,
-                        key.group_size,
-                        row_block,
-                        shared_words,
-                        key.variant,
-                        splits,
-                        key.b_layout,
-                        simdgroups,
-                        key.has_rht,
-                        vw,
-                        tb,
-                        rc,
-                    )?)
-                }
+                    1
+                };
+                Self::GemmInt8(GemmInt8VulkanKernel::new(
+                    context,
+                    weights_type,
+                    output_type,
+                    key.trellis.is_some(),
+                    mode,
+                    key.has_scale,
+                    key.has_bias,
+                    key.has_soft_cap,
+                    key.b_prologue,
+                    key.quantization_mode,
+                    key.signed_codes,
+                    key.group_size,
+                    row_block,
+                    key.plan.int8_shared_words(),
+                    key.variant,
+                    splits,
+                    key.b_layout,
+                    simdgroups,
+                    key.has_rht,
+                    stage_depth,
+                    prefetch,
+                    k_slices,
+                    vw,
+                    tb,
+                    rc,
+                )?)
             },
             VkMatmulPlan::GemmInt8Qcom {
                 row_block,
@@ -560,20 +466,26 @@ impl MatmulKernel for VkMatmulKernel {
             MatmulA::FullPrecision {
                 values,
                 offset,
-            } => (Some(VkSlice::new(values.subrange(offset..))), None, None),
+            } => (Some(VkBuffer::subbuffer(values.subrange(offset..))), None, None),
             MatmulA::Int8Symmetric {
                 values,
                 scales,
                 group_sums,
                 ..
-            } => (None, Some((VkSlice::new(values), VkSlice::new(scales), group_sums.map(VkSlice::new))), None),
+            } => (
+                None,
+                Some((VkBuffer::subbuffer(values), VkBuffer::subbuffer(scales), group_sums.map(VkBuffer::subbuffer))),
+                None,
+            ),
             MatmulA::Trellis {
                 values,
                 column_group_sums,
                 scales,
-            } => {
-                (None, Some((VkSlice::new(values), VkSlice::new(scales), None)), Some(VkSlice::new(column_group_sums)))
-            },
+            } => (
+                None,
+                Some((VkBuffer::subbuffer(values), VkBuffer::subbuffer(scales), None)),
+                Some(VkBuffer::subbuffer(column_group_sums)),
+            ),
             MatmulA::PackedHalf {
                 ..
             } => return Err(precondition("full-precision, A8 or trellis A")),
@@ -600,7 +512,7 @@ impl MatmulKernel for VkMatmulKernel {
                 codes,
                 None,
                 Some(VkTrellis {
-                    row_scales: VkSlice::new(row_scales),
+                    row_scales: VkBuffer::subbuffer(row_scales),
                     column_group_sums,
                     codebook,
                     format,
@@ -614,10 +526,10 @@ impl MatmulKernel for VkMatmulKernel {
             QuantizationMode::U2 if shape.signed_codes => return Err(precondition("U2 codes are unsigned")),
             mode => mode,
         };
-        let b_sub = VkSlice::new(b_values);
-        if !b_sub.is_aligned_16()
-            || !a_values.is_none_or(VkSlice::is_aligned_16)
-            || !a8_in.is_none_or(|(codes, ..)| codes.is_aligned_16())
+        let b_sub = VkBuffer::subbuffer(b_values);
+        if !VkBuffer::is_aligned_16(b_sub)
+            || !a_values.is_none_or(VkBuffer::is_aligned_16)
+            || !a8_in.is_none_or(|(codes, ..)| VkBuffer::is_aligned_16(codes))
         {
             return Err(precondition("A, A8 codes and B ranges starting 16-byte aligned"));
         }
@@ -639,9 +551,9 @@ impl MatmulKernel for VkMatmulKernel {
         let plan = VkMatmulPlan::baseline(&shape, b_layout, self.data_types, physical_device);
         plan.check(&shape, b_layout, self.data_types, physical_device).map_err(precondition)?;
 
-        let scales = quantized.as_ref().map(|q| VkSlice::new(q.scales));
-        let biases = quantized.as_ref().and_then(QuantizedB::biases).map(VkSlice::new);
-        let zero_points = quantized.as_ref().and_then(QuantizedB::zero_points).map(VkSlice::new);
+        let scales = quantized.as_ref().map(|q| VkBuffer::subbuffer(q.scales));
+        let biases = quantized.as_ref().and_then(QuantizedB::biases).map(VkBuffer::subbuffer);
+        let zero_points = quantized.as_ref().and_then(QuantizedB::zero_points).map(VkBuffer::subbuffer);
         let (scale_output, scale_group) =
             quantized.as_ref().map(|q| q.params.scale_strides()).map(|s| (s.output_stride, s.group_stride)).unzip();
         let (zero_point_output, zero_point_group) = quantized
@@ -675,11 +587,11 @@ impl MatmulKernel for VkMatmulKernel {
             trellis: trellis.as_ref().map(|t| t.format),
         };
         let mut d = output.values;
-        let bias_sub = bias.map(VkSlice::new);
-        let rht_sub = rht.map(VkSlice::new);
+        let bias_sub = bias.map(VkBuffer::subbuffer);
+        let rht_sub = rht.map(VkBuffer::subbuffer);
         let gather_first_row = gather.as_ref().map(|g| g.first_row);
         let gather_row_count = gather.as_ref().map(|g| g.row_count);
-        let gather_sub = gather.map(|g| VkSlice::new(g.indices));
+        let gather_sub = gather.map(|g| VkBuffer::subbuffer(g.indices));
 
         let a8_scratch = if plan.is_a8() && a8_in.is_none() {
             let quantization = VkMatmulPlan::a8_quantization(&shape, self.data_types, capabilities)
@@ -710,9 +622,9 @@ impl MatmulKernel for VkMatmulKernel {
         };
         let a8 = match a8_in {
             Some(operands) => Some(operands),
-            None => {
-                a8_scratch.as_ref().map(|(c, s, g)| (VkSlice::new(c), VkSlice::new(s), g.as_ref().map(VkSlice::new)))
-            },
+            None => a8_scratch
+                .as_ref()
+                .map(|(c, s, g)| (VkBuffer::subbuffer(c), VkBuffer::subbuffer(s), g.as_ref().map(VkBuffer::subbuffer))),
         };
 
         let splits = plan.splits();
@@ -728,6 +640,21 @@ impl MatmulKernel for VkMatmulKernel {
         let trellis_col_sums = trellis.as_ref().map(|t| t.column_group_sums);
         let trellis_codebook = trellis.as_ref().map(|t| t.codebook);
         let trellis_row_bytes = trellis.as_ref().map(|t| t.format.code_row_bytes(k));
+        let args = GemmArgs {
+            m,
+            n,
+            k,
+            d_row_stride,
+            scale_output_stride: scale_output.unwrap_or(0),
+            scale_group_stride: scale_group.unwrap_or(0),
+            zero_point_output_stride: zero_point_output.unwrap_or(0),
+            zero_point_group_stride: zero_point_group.unwrap_or(0),
+            ab_scale: ab_scale.unwrap_or(0.0),
+            soft_cap: soft_cap.unwrap_or(0.0),
+            gather_first_row: gather_first_row.unwrap_or(0),
+            gather_row_count: gather_row_count.unwrap_or(0),
+            flags: u32::from(VkBuffer::is_aligned_16(d.as_ref()) && d_row_stride.is_multiple_of(8)),
+        };
 
         macro_rules! encode_fp_gemm {
             ($kernel:expr) => {
@@ -739,16 +666,7 @@ impl MatmulKernel for VkMatmulKernel {
                     a_values.expect("full-precision GEMM requires full-precision A"),
                     d.reborrow(),
                     bias_sub,
-                    k,
-                    n,
-                    m,
-                    d_row_stride,
-                    scale_output,
-                    scale_group,
-                    zero_point_output,
-                    zero_point_group,
-                    ab_scale,
-                    soft_cap,
+                    args,
                     command_buffer,
                 )
             };
@@ -772,18 +690,7 @@ impl MatmulKernel for VkMatmulKernel {
                     trellis_col_sums,
                     trellis_codebook,
                     trellis_row_bytes,
-                    k,
-                    n,
-                    m,
-                    d_row_stride,
-                    scale_output,
-                    scale_group,
-                    zero_point_output,
-                    zero_point_group,
-                    ab_scale,
-                    soft_cap,
-                    gather_first_row,
-                    gather_row_count,
+                    args,
                     command_buffer,
                 )
             }};
@@ -807,16 +714,7 @@ impl MatmulKernel for VkMatmulKernel {
                     trellis_col_sums,
                     trellis_codebook,
                     trellis_row_bytes,
-                    k,
-                    n,
-                    m,
-                    d_row_stride,
-                    scale_output,
-                    scale_group,
-                    zero_point_output,
-                    zero_point_group,
-                    ab_scale,
-                    soft_cap,
+                    args,
                     command_buffer,
                 )
             }};
@@ -847,23 +745,11 @@ impl MatmulKernel for VkMatmulKernel {
                     d.reborrow(),
                     bias_sub,
                     gather_sub,
-                    k,
-                    n,
-                    m,
-                    d_row_stride,
-                    scale_output,
-                    scale_group,
-                    zero_point_output,
-                    zero_point_group,
-                    ab_scale,
-                    soft_cap,
-                    gather_first_row,
-                    gather_row_count,
+                    args,
                     command_buffer,
                 ),
                 CachedKernel::Gemm(kernel) => encode_fp_gemm!(kernel),
                 CachedKernel::GemmTensor(kernel) => encode_fp_gemm!(kernel),
-                CachedKernel::GemmTensorFp16(kernel) => encode_fp_gemm!(kernel),
                 CachedKernel::GemvInt8(kernel) => encode_int8_gemv!(kernel),
                 CachedKernel::GemvInt8Qcom(kernel) => encode_int8_gemv!(kernel),
                 CachedKernel::GemvFp16Qcom(kernel) => kernel.encode(
@@ -872,19 +758,10 @@ impl MatmulKernel for VkMatmulKernel {
                     d.reborrow(),
                     bias_sub,
                     gather_sub,
-                    k,
-                    n,
-                    m,
-                    d_row_stride,
-                    ab_scale,
-                    soft_cap,
-                    gather_first_row,
-                    gather_row_count,
+                    args,
                     command_buffer,
                 ),
                 CachedKernel::GemmInt8(kernel) => encode_int8_gemm!(kernel),
-                CachedKernel::GemmInt8Nv(kernel) => encode_int8_gemm!(kernel),
-                CachedKernel::GemmInt8K16(kernel) => encode_int8_gemm!(kernel),
                 CachedKernel::GemmInt8Qcom(kernel) => encode_int8_gemm!(kernel),
                 CachedKernel::GemmFp16Qcom(kernel) => kernel.encode(
                     b_sub,
@@ -892,12 +769,7 @@ impl MatmulKernel for VkMatmulKernel {
                     d.reborrow(),
                     bias_sub,
                     partials.as_mut(),
-                    k,
-                    n,
-                    m,
-                    d_row_stride,
-                    ab_scale,
-                    soft_cap,
+                    args,
                     command_buffer,
                 ),
             }

@@ -19,7 +19,7 @@ use crate::{
     data_type::DataType,
 };
 
-const MIN_SUFFIX_LEN: u32 = 256;
+const MIN_SUFFIX_LEN: u32 = 64;
 const INNER_DATA_TYPE: DataType = DataType::F32;
 
 pub struct VkDeltaNetChunkedPrefill {
