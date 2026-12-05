@@ -45,7 +45,7 @@ brew install --cask mirai
 Run `mirai` to browse, download, and chat with models. Preselect a model with `--model`, passing its identifier or repository id:
 
 ```bash
-mirai --model trymirai/Qwen3.8-27B-M
+mirai --model trymirai/Qwen4-35B-A3B-M
 ```
 
 If the model is not downloaded yet, `mirai` starts downloading it automatically.
