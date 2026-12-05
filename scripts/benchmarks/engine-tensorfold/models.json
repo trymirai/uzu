@@ -90,27 +90,5 @@
       "high": "xhigh",
       "xhigh": "xhigh"
     }
-  },
-  "trymirai/Qwen4-35B-A3B-M": {
-    "model": "TensorFold/Qwen4-35B-A3B-TFQ-Pro-4.00bpw",
-    "revision": "99f12739d577ac9166bbcf561efcfced893e08e8",
-    "model_size": 65296974722,
-    "specdec": false,
-    "sampling": {
-      "temp": 1.0,
-      "top_k": 20,
-      "top_p": 0.95,
-      "min_p": null,
-      "repetition_penalty": null,
-      "suffix_repetition_length": null
-    },
-    "reasoning_efforts": {
-      "disabled": "disabled",
-      "default": "high",
-      "low": "low",
-      "medium": "high",
-      "high": "high",
-      "xhigh": "xhigh"
-    }
   }
 }
