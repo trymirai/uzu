@@ -1257,12 +1257,13 @@ METAL_FUNC void decode_token(MoeCtx ctx, uint workers, uint simdgroups, uint wor
       if (lane == 0)
         grid_publish(ctx.arrivals + (2 + slot) * 16);
     }
+    // Keep SIMDgroups 1-3 from overwriting ctx.tgm before SIMDgroup 0 finishes GateUpBlock::activate.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   };
   if (worker >= route_cap) {
     uint b = worker - route_cap;
     uint slot = b / hidden_blocks;
     project_up(slot, slot, (b % hidden_blocks) * 32u);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   } else {
     uint readers = route_cap - route_workers;
     if (worker >= route_workers)
@@ -1287,8 +1288,6 @@ METAL_FUNC void decode_token(MoeCtx ctx, uint workers, uint simdgroups, uint wor
     uint idx = early_shared + b;
     uint slot = idx / hidden_blocks;
     project_up(slot, ctx.expert_ids[slot], (idx % hidden_blocks) * 32u);
-    if (b + workers < routed_up)
-      threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   // The threadgroups that run out of up blocks first take the first slots, whose up blocks finish first.
