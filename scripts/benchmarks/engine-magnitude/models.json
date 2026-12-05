@@ -179,7 +179,7 @@
     "model": "unsloth/Qwen3.8-27B-GGUF:UD-Q8_K_XL",
     "revision": "4af51b3542f775b0a8e4b310bfb3f17e01c306c9",
     "model_size": 31457991680,
-    "specdec": false,
+    "specdec": true,
     "sampling": {
       "temp": 1.0,
       "top_k": 20,
@@ -201,7 +201,7 @@
     "model": "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL",
     "revision": "4af51b3542f775b0a8e4b310bfb3f17e01c306c9",
     "model_size": 17659407264,
-    "specdec": false,
+    "specdec": true,
     "sampling": {
       "temp": 1.0,
       "top_k": 20,
@@ -216,6 +216,28 @@
       "low": "low",
       "medium": "medium",
       "high": "xhigh",
+      "xhigh": "xhigh"
+    }
+  },
+  "trymirai/Qwen4-35B-A3B-M": {
+    "model": "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL",
+    "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+    "model_size": 36239364384,
+    "specdec": true,
+    "sampling": {
+      "temp": 1.0,
+      "top_k": 20,
+      "top_p": 0.95,
+      "min_p": null,
+      "repetition_penalty": null,
+      "suffix_repetition_length": null
+    },
+    "reasoning_efforts": {
+      "disabled": "disabled",
+      "default": "high",
+      "low": "low",
+      "medium": "high",
+      "high": "high",
       "xhigh": "xhigh"
     }
   }

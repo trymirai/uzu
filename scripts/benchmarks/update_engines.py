@@ -52,30 +52,24 @@ def source_hash(source):
     return json.loads(result)["hash"]
 
 
-def update_sources(*names, branch=None, dry_run=False):
+def update_sources(*names, dry_run=False):
     sources_file = ROOT / "sources.json"
     sources = json.loads(sources_file.read_text())
     changed = []
     for name in names:
         source = sources[name]
         repository = f"{source['owner']}/{source['repo']}"
-        revision = (
-            fetch_json(f"https://api.github.com/repos/{repository}/commits/{branch}")["sha"]
-            if branch is not None
-            else latest_release(repository)
-        )
+        revision = latest_release(repository)
         print(f"{name}: {source['rev']} -> {revision}", flush=True)
         if revision != source["rev"]:
             source["rev"] = revision
             changed.append(name)
 
-    if dry_run:
-        return
-
-    for name in changed:
-        sources[name]["hash"] = source_hash(sources[name])
-    if changed:
+    if changed and not dry_run:
+        for name in changed:
+            sources[name]["hash"] = source_hash(sources[name])
         sources_file.write_text(json.dumps(sources, indent=2) + "\n")
+    return sources
 
 
 def update_lockfile(directory, *, dry_run=False):
@@ -86,7 +80,12 @@ def update_lockfile(directory, *, dry_run=False):
 def update_pypi(directory, *packages, dry_run=False):
     pins = []
     for package in packages:
-        version = fetch_json(f"https://pypi.org/pypi/{package}/json")["info"]["version"]
+        releases = fetch_json(f"https://pypi.org/pypi/{package}/json")["releases"]
+        version = max(
+            v
+            for tag, files in releases.items()
+            if not (v := Version(tag)).is_prerelease and any(not file["yanked"] for file in files)
+        )
         pins.append(f"{package}=={version}")
     print(f"{directory.name.removeprefix('engine-')}: {', '.join(pins)}", flush=True)
     if not dry_run:

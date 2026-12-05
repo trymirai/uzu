@@ -8,5 +8,6 @@
   "trymirai/Qwen3.8-27B-M": {
     "model": "mlx-community/Qwen3.8-27B-4bit",
     "draft_model": "incoai/Qwen3.8-27B-DFlash2"
-  }
+  },
+  "trymirai/Qwen4-35B-A3B-M": "TensorFold/Qwen4-35B-A3B-TFQ-Pro-4.00bpw"
 }

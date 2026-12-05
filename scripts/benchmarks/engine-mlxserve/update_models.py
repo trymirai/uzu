@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from update_models import catalog, fetch, upstream, write_catalog
+from update_models import catalog, fetch, mlx_qwen4_has_mtp, mlx_qwen4_models, upstream, write_catalog
 
 SAMPLING = ("temp", "top_k", "top_p")
 
@@ -24,11 +24,17 @@ def update():
             info = json.load(response)
         if info.get("pipeline_tag") in (None, "text-generation", "image-text-to-text"):
             models[match[1]] = any(file["rfilename"] in sidecars for file in info["siblings"])
-    # mlx-serve decodes with a model's MTP head; the repository listing shows only a head kept in a sidecar file.
+
+    # The Qwen4 plugin also loads MLX-community packs directly, with their head embedded in the target.
+    def speculation(config):
+        model = config["model"]
+        head = mlx_qwen4_has_mtp(model) if model in mlx_qwen4_models() else models[model]
+        return {"specdec": head or "draft_model" in config}
+
     write_catalog(
         Path(__file__).resolve().parent,
-        catalog(models),
-        speculation=lambda config: {"specdec": models[config["model"]] or "draft_model" in config},
+        catalog(models) | mlx_qwen4_models(),
+        speculation=speculation,
         pin_revisions=True,
     )
 

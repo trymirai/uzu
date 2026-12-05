@@ -1,5 +1,6 @@
 {
   pkgs,
+  benchmarkZig,
   craneLib,
   metal-toolchain,
   macosMinVersionHook,
@@ -33,7 +34,7 @@
         buildInputs = [pkgs.apple-sdk_26] ++ (args.buildInputs or []);
         meta.platforms = ["aarch64-darwin"];
       });
-  callPackage = lib.callPackageWith (pkgs // {inherit craneLib metal-toolchain sources python benchmarksPython server native;});
+  callPackage = lib.callPackageWith (pkgs // {inherit craneLib benchmarkZig metal-toolchain sources python benchmarksPython server native;});
 in {
   engine-uzu = callPackage ./engine-uzu {inherit macosMinVersionHook;};
   engine-splash = callPackage ./engine-splash {};

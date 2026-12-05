@@ -86,5 +86,27 @@
       "high": "default",
       "xhigh": "default"
     }
+  },
+  "trymirai/Qwen4-35B-A3B-M": {
+    "model": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+    "revision": "1818a053e7a73515b84be7661dd628c4db7e375f",
+    "model_size": 35221034290,
+    "specdec": true,
+    "sampling": {
+      "temp": 1.0,
+      "top_k": 20,
+      "top_p": 0.95,
+      "min_p": null,
+      "repetition_penalty": null,
+      "suffix_repetition_length": null
+    },
+    "reasoning_efforts": {
+      "disabled": "disabled",
+      "default": "high",
+      "low": "low",
+      "medium": "high",
+      "high": "high",
+      "xhigh": "xhigh"
+    }
   }
 }

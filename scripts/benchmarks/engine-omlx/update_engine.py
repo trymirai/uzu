@@ -20,8 +20,9 @@ def update(*, dry_run=False):
     tag = latest_release(repository)
     print(f"omlx: {source['tag']} -> {tag}", flush=True)
     if not dry_run:
+        dependency = f"omlx[grammar] @ git+{source['git']}"
         subprocess.run(
-            ["uv", "add", "--project", str(directory), "--frozen", "--tag", tag, f"omlx @ git+{source['git']}"],
+            ["uv", "add", "--project", str(directory), "--frozen", "--tag", tag, dependency],
             check=True,
         )
     update_lockfile(directory, dry_run=dry_run)
