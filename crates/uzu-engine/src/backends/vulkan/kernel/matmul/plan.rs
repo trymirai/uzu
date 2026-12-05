@@ -590,16 +590,13 @@ impl VkMatmulPlan {
         } else {
             m.min(8)
         };
+        // Each lane streams ROWS weight rows at once; batches keep 4 in flight to hide DRAM latency within the
+        // non-split reduction's INPUT_ROWS * ROWS <= 32 lanes.
         Self::GemvInt8 {
-            rows: if subgroup_size > 64 {
+            rows: if subgroup_size > 64 || input_rows == 1 {
                 8
             } else {
-                match input_rows {
-                    0..=1 => 8,
-                    2 => 4,
-                    3..=4 => 2,
-                    _ => 1,
-                }
+                4
             },
             input_rows,
         }
