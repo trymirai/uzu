@@ -2,9 +2,13 @@ use crate::{
     backends::{
         common::{
             Backend, BufferMut, BufferRef, CommandBufferEncoding, Kernels,
-            gpu_types::moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
+            gpu_types::{
+                gated_residual::GatedResidualReadWeights,
+                moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
+            },
             kernel::{
                 AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, Unsupported,
+                gated_residual::GatedResidualReadKernel,
                 kv_layout::KVLayout,
                 matmul::{MatmulArguments, MatmulKernel},
                 moe::{MoeExpertActivation, MoeKernel},
@@ -30,6 +34,7 @@ impl Kernels for WebGPUKernels {
     type DeltaNetChunkedPrefill = Unsupported<WebGPU>;
     type DeltaNetTreeVerify = Unsupported<WebGPU>;
     type MatmulKernel = Unsupported<WebGPU>;
+    type GatedResidualReadKernel = Unsupported<WebGPU>;
     type MoeKernel = Unsupported<WebGPU>;
     type RadixTopKSmall = Unsupported<WebGPU>;
 }
@@ -96,6 +101,45 @@ impl MatmulKernel for Unsupported<WebGPU> {
         _command_buffer: &mut WebGPUCommandBufferEncoding,
     ) -> Result<(), WebGPUError> {
         Err(WebGPUError::NotSupported)
+    }
+}
+
+impl GatedResidualReadKernel for Unsupported<WebGPU> {
+    type Backend = WebGPU;
+
+    fn supported(
+        _context: &WebGPUContext,
+        _model_dim: u32,
+        _stream_count: u32,
+        _low_rank_dim: u32,
+    ) -> Result<bool, WebGPUError> {
+        Ok(false)
+    }
+
+    fn new(
+        _context: &WebGPUContext,
+        _model_dim: u32,
+        _stream_count: u32,
+        _low_rank_dim: u32,
+        _has_injection: bool,
+        _has_mix_rht: bool,
+        _epsilon: f32,
+        _scale_offset: f32,
+    ) -> Result<Self, WebGPUError> {
+        Err(WebGPUError::NotSupported)
+    }
+
+    fn encode(
+        &self,
+        _stream: impl BufferRef<Backend = WebGPU>,
+        _weights: GatedResidualReadWeights<'_, WebGPU>,
+        _mixed_output: impl BufferMut<Backend = WebGPU>,
+        _injection_output: Option<impl BufferMut<Backend = WebGPU>>,
+        _row_offset: u32,
+        _row_count: u32,
+        _command_buffer: &mut WebGPUCommandBufferEncoding,
+    ) -> Result<(), WebGPUError> {
+        unreachable!()
     }
 }
 

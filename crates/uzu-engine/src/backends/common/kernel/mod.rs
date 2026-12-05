@@ -8,6 +8,7 @@ pub mod attention;
 pub mod delta_net_chunked_prefill;
 pub mod delta_net_tree_verify;
 pub mod gated_act_mul;
+pub mod gated_residual;
 pub mod indexer;
 pub mod kv_layout;
 pub mod matmul;
@@ -35,6 +36,7 @@ pub trait Kernels: Sized {
     type DeltaNetChunkedPrefill: delta_net_chunked_prefill::DeltaNetChunkedPrefill<Backend = Self::Backend>;
     type DeltaNetTreeVerify: delta_net_tree_verify::DeltaNetTreeVerify<Backend = Self::Backend>;
     type MatmulKernel: matmul::MatmulKernel<Backend = Self::Backend>;
+    type GatedResidualReadKernel: gated_residual::GatedResidualReadKernel<Backend = Self::Backend>;
     type MoeKernel: moe::MoeKernel<Backend = Self::Backend>;
     type RadixTopKSmall: radix_top_k_small::RadixTopKSmall<Backend = Self::Backend>;
 }

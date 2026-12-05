@@ -1,6 +1,10 @@
 use crate::backends::{
-    common::{Kernels, kernel::Unsupported},
-    cpu::Cpu,
+    common::{
+        Backend, BufferMut, BufferRef, CommandBuffer, Kernels,
+        gpu_types::gated_residual::GatedResidualReadWeights,
+        kernel::{Unsupported, gated_residual::GatedResidualReadKernel},
+    },
+    cpu::{Cpu, context::CpuContext, error::CpuError},
 };
 
 mod activation;
@@ -41,6 +45,46 @@ impl Kernels for CpuKernels {
     type DeltaNetChunkedPrefill = Unsupported<Cpu>;
     type DeltaNetTreeVerify = Unsupported<Cpu>;
     type MatmulKernel = matmul::MatmulCpuKernel;
+    type GatedResidualReadKernel = Unsupported<Cpu>;
     type MoeKernel = moe::CpuMoeKernel;
     type RadixTopKSmall = radix_top_k_small::CpuRadixTopKSmall;
+}
+
+impl GatedResidualReadKernel for Unsupported<Cpu> {
+    type Backend = Cpu;
+
+    fn supported(
+        _context: &CpuContext,
+        _model_dim: u32,
+        _stream_count: u32,
+        _low_rank_dim: u32,
+    ) -> Result<bool, CpuError> {
+        Ok(false)
+    }
+
+    fn new(
+        _context: &CpuContext,
+        _model_dim: u32,
+        _stream_count: u32,
+        _low_rank_dim: u32,
+        _has_injection: bool,
+        _has_mix_rht: bool,
+        _epsilon: f32,
+        _scale_offset: f32,
+    ) -> Result<Self, CpuError> {
+        Err(CpuError::NotSupported)
+    }
+
+    fn encode(
+        &self,
+        _stream: impl BufferRef<Backend = Cpu>,
+        _weights: GatedResidualReadWeights<'_, Cpu>,
+        _mixed_output: impl BufferMut<Backend = Cpu>,
+        _injection_output: Option<impl BufferMut<Backend = Cpu>>,
+        _row_offset: u32,
+        _row_count: u32,
+        _command_buffer: &mut <<Cpu as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), CpuError> {
+        unreachable!()
+    }
 }
