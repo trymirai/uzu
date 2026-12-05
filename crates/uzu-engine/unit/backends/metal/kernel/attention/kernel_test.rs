@@ -549,7 +549,7 @@ fn radix_top_k_small_half() {
         &[f16::NEG_INFINITY, f16::MAX, f16::ONE, f16::NEG_ONE, f16::INFINITY, f16::from_f32(2.0)],
     );
     for (sorted, write_scores) in [(false, false), (false, true), (true, false), (true, true)] {
-        let kernel = RadixTopKSmallMetalKernel::new(&metal, DataType::F16, sorted, write_scores).unwrap();
+        let kernel = RadixTopKSmallMetalKernel::new(&metal, DataType::F16, sorted, write_scores, false, false).unwrap();
         let mut packed = create_buffer_with_data::<Metal, i32>(&metal, &[-123; 7]);
         let mut scores = create_buffer::<Metal, f32>(&metal, 3);
         let mut command_buffer = metal.create_command_buffer(None, None).unwrap();
@@ -560,6 +560,9 @@ fn radix_top_k_small_half() {
             1,
             6,
             3,
+            None::<&mut <Metal as Backend>::ScratchBuffer>,
+            None::<&<Metal as Backend>::ScratchBuffer>,
+            1,
             &mut command_buffer,
         );
         submit_command_buffer(command_buffer);
