@@ -514,8 +514,8 @@
     }
   },
   "trymirai/Qwen4-35B-A3B-M": {
-    "model": "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_S",
-    "model_size": 34175766816,
+    "model": "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_NL",
+    "model_size": 33102024992,
     "speculative_depth": 2,
     "specdec": true,
     "sampling": {
