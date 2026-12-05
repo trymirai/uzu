@@ -1,13 +1,32 @@
 {
   "trymirai/LFM2.5-2.6B-L": "LiquidAI/LFM2.5-2.6B-GGUF:Q8_0",
   "trymirai/LFM2.5-2.6B-M": "LiquidAI/LFM2.5-2.6B-GGUF:Q4_K_M",
-  "trymirai/Muse-Glimmer-30B-L": "unsloth/Muse-Glimmer-30B-GGUF:UD-Q8_K_XL",
-  "trymirai/Muse-Glimmer-30B-M": "unsloth/Muse-Glimmer-30B-GGUF:UD-Q4_K_XL",
+  "trymirai/Muse-Glimmer-30B-L": {
+    "model": "unsloth/Muse-Glimmer-30B-GGUF:UD-Q8_K_XL",
+    "draft_model": "magnitudedev/Muse-Glimmer-30B-DFlash-GGUF:dflash-kquant.gguf"
+  },
+  "trymirai/Muse-Glimmer-30B-M": {
+    "model": "unsloth/Muse-Glimmer-30B-GGUF:UD-Q4_K_XL",
+    "draft_model": "magnitudedev/Muse-Glimmer-30B-DFlash-GGUF:dflash-kquant.gguf"
+  },
   "trymirai/Qwen3.5-4B-L": "unsloth/Qwen3.5-4B-MTP-GGUF:UD-Q8_K_XL",
   "trymirai/Qwen3.5-4B-M": "unsloth/Qwen3.5-4B-MTP-GGUF:UD-Q4_K_XL",
   "trymirai/Qwen3.5-9B-L": "unsloth/Qwen3.5-9B-MTP-GGUF:UD-Q8_K_XL",
   "trymirai/Qwen3.5-9B-M": "unsloth/Qwen3.5-9B-MTP-GGUF:UD-Q4_K_XL",
-  "trymirai/Qwen3.8-27B-L": "unsloth/Qwen3.8-27B-GGUF:UD-Q8_K_XL",
-  "trymirai/Qwen3.8-27B-M": "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL",
-  "trymirai/Qwen4-35B-A3B-M": "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_NL"
+  "trymirai/Qwen3.8-27B-L": {
+    "model": "unsloth/Qwen3.8-27B-GGUF:UD-Q8_K_XL",
+    "draft_model": "magnitudedev/Qwen3.8-27B-DFlash2-GGUF:Qwen3.8-27B-DFlash2-Q8_0.gguf"
+  },
+  "trymirai/Qwen3.8-27B-M": {
+    "model": "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL",
+    "draft_model": "magnitudedev/Qwen3.8-27B-DFlash2-GGUF:Qwen3.8-27B-DFlash2-Q8_0.gguf"
+  },
+  "trymirai/Qwen4-35B-A3B-M": {
+    "model": "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_NL",
+    "draft_model": "magnitudedev/Qwen4-35B-A3B-GGUF:Qwen4-35B-A3B-DFlash2-BF16.gguf"
+  },
+  "trymirai/Qwen4-35B-A3B-S": {
+    "model": "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_M",
+    "draft_model": "magnitudedev/Qwen4-35B-A3B-GGUF:Qwen4-35B-A3B-DFlash2-BF16.gguf"
+  }
 }

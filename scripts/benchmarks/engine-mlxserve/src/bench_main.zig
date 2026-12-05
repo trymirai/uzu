@@ -280,7 +280,7 @@ const Engine = struct {
         const ttft = request_utils.seconds(first_ns orelse finished_ns);
         const decode_seconds = if (first_ns) |first| request_utils.seconds(last_ns.? - first) else 0;
         return .{
-            .text = try self.tok.decode(a, ids.items, self.tok.tok_type == .sentencepiece_bpe),
+            .text = try sanitizeUtf8(a, try self.tok.decode(a, ids.items, self.tok.tok_type == .sentencepiece_bpe)),
             .finish_reason = std.meta.stringToEnum(bench.FinishReason, gen.finish_reason) orelse return error.UnexpectedFinishReason,
             .input_tokens_count = prompt.len,
             .output_tokens_count = ids.items.len,
@@ -304,6 +304,27 @@ const Engine = struct {
         };
     }
 };
+
+fn sanitizeUtf8(a: std.mem.Allocator, bytes: []const u8) ![]const u8 {
+    if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(a, bytes.len + 3);
+    var i: usize = 0;
+    while (i < bytes.len) {
+        if (std.unicode.utf8ByteSequenceLength(bytes[i])) |seq_len| {
+            if (i + seq_len <= bytes.len) {
+                if (std.unicode.utf8Decode(bytes[i .. i + seq_len])) |_| {
+                    try out.appendSlice(a, bytes[i .. i + seq_len]);
+                    i += seq_len;
+                    continue;
+                } else |_| {}
+            }
+        } else |_| {}
+        try out.appendSlice(a, "\u{FFFD}");
+        i += 1;
+    }
+    return out.items;
+}
 
 fn gpuEnergy() !f64 {
     var joules: f64 = undefined;

@@ -2,7 +2,6 @@ import asyncio
 import json
 import os
 import re
-import shutil
 import signal
 import string
 import subprocess
@@ -127,7 +126,7 @@ def named(values: list[str], match: Callable[[str], list[str]]) -> list[str]:
     return [item for value in values if not value.startswith("!") and not GLOB.search(value) for item in match(value)]
 
 
-LOCAL = ("local-nix", "local-direct")
+LOCAL = ("local", "local-nix")
 GLOB = re.compile(r"[*?\[]")
 GIB = 2**30
 # A stupid proxy for the state an engine holds besides the weights: a share of the model's size.
@@ -165,11 +164,9 @@ def hardware(host: str) -> Hardware:
 
 def match_hosts(host: str) -> list[str]:
     """The host, or the queues with an online worker that a `POOL/PATTERN` matches."""
-    if host == "local":
-        return ["local-nix" if shutil.which("nix") else "local-direct"]
     work_pool, _, queue = host.partition("/")
     if host not in LOCAL and not (work_pool and queue):
-        raise typer.BadParameter("Expected local, local-nix, local-direct or POOL/QUEUE", param_hint="--host")
+        raise typer.BadParameter("Expected local, local-nix or POOL/QUEUE", param_hint="--host")
     if not GLOB.search(queue):
         return [host]
     return [f"{work_pool}/{name}" for name in sorted(queues(work_pool)) if fnmatchcase(name, queue)]
@@ -417,7 +414,7 @@ def complete_pools(text: str, names: Callable[[str], Iterable[str]]) -> Iterator
 
 
 def complete_hosts(_: typer.Context, text: str) -> Iterator[str]:
-    yield from ("local", *LOCAL)
+    yield from LOCAL
     yield from complete_pools(text, lambda work_pool: sorted(queues(work_pool)))
 
 
@@ -680,8 +677,8 @@ def benchman(
             "--hosts",
             "-h",
             metavar="HOST...",
-            help="This Mac: local (local-nix if Nix is installed, else local-direct), local-nix (built with Nix, as on"
-            " the fleet) or local-direct (built in the checkout). Or POOL/QUEUE on the fleet. !HOST leaves hosts out.",
+            help="Use local to build in this checkout, local-nix to build with Nix as on the fleet,"
+            " or POOL/QUEUE to run on the fleet. !HOST leaves hosts out.",
             autocompletion=completes(complete_hosts),
         ),
     ] = ["local"],  # noqa: B006

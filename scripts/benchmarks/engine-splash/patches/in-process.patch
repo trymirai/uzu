@@ -124,7 +124,7 @@ index 09c5ab8..a840555 100644
          )
      except OSError as error:
 diff --git a/install/paths.py b/install/paths.py
-index 65271af..f410937 100644
+index 66f4f79..5b728b3 100644
 --- a/install/paths.py
 +++ b/install/paths.py
 @@ -1,9 +1,11 @@
@@ -139,7 +139,7 @@ index 65271af..f410937 100644
  PACKAGED = (ROOT / "release.json").is_file()
  
  
-@@ -24,14 +26,15 @@ def data_directory(value):
+@@ -24,19 +26,20 @@ def data_directory(value):
  
  _NAMED = data_directory(os.environ.get("SPLASH_DATA_DIR"))
  _SUPPORT = Path.home() / "Library/Application Support/Splash"
@@ -154,6 +154,11 @@ index 65271af..f410937 100644
  # all of them, whatever data directory each runs with.
 -RUNTIME = _SUPPORT / "runtime" if PACKAGED else ROOT / "build/runtime"
 +RUNTIME = _SUPPORT / "runtime"
+ # Whose each Hub cache pin is: the selection link its folder is named for
+ # (hub.pin_owner), recorded under that name by every models root of the user, a
+ # source checkout's too, so that one can tell another's that went
+ # (hub.release). SPLASH_DATA_DIR never moves it.
+ PIN_OWNERS = _SUPPORT / "pin-owners"
  PYTHON = ROOT / ("python/bin/python3" if PACKAGED else ".venv/bin/python")
 -BINARY = ROOT / ("engine/splash" if PACKAGED else "build/splash")
 +BINARY = (
@@ -279,15 +284,14 @@ index 85b236a..9f2d381 100644
  
  } // namespace splash::engine
 diff --git a/runtime/main.mm b/runtime/main.mm
-index dac0183..3be778c 100644
+index f84e25e..f865e11 100644
 --- a/runtime/main.mm
 +++ b/runtime/main.mm
-@@ -8,9 +8,14 @@
+@@ -10,9 +10,13 @@
  #include "engine/NativeArguments.hpp"
  #include "model/ModelDescriptor.hpp"
  
 +#include "benchmarks.h"
-+#include <cstdio>
 +#include <TargetConditionals.h>
 +#if TARGET_OS_OSX
  #include <IOKit/pwr_mgt/IOPMLib.h>
@@ -298,23 +302,7 @@ index dac0183..3be778c 100644
  #include <mach/mach_error.h>
  #include <sysexits.h>
  #include <unistd.h>
-@@ -22,7 +27,6 @@
- #include <cstdint>
- #include <cstdlib>
- #include <filesystem>
--#include <limits.h>
- #include <memory>
- #include <optional>
- #include <stdexcept>
-@@ -31,7 +35,6 @@
- #include <system_error>
- #include <thread>
- #include <utility>
--#include <vector>
- 
- #ifndef SPLASH_BUILD_ID
- #error "production build requires the generated BuildIdentity.hpp"
-@@ -108,6 +111,7 @@ private:
+@@ -113,6 +117,7 @@ private:
  // does: the display may still sleep, and the lid, the Sleep command or a low
  // battery still sleep the Mac; requests continue when it wakes. Without the
  // assertion the engine serves on and says so once.
@@ -322,7 +310,7 @@ index dac0183..3be778c 100644
  class IdleSleepAssertion final {
  public:
    IdleSleepAssertion() = default;
-@@ -140,6 +144,7 @@ private:
+@@ -145,6 +150,7 @@ private:
    IOPMAssertionID assertion_ = kIOPMNullAssertionID;
    bool reported_ = false;
  };
@@ -330,7 +318,7 @@ index dac0183..3be778c 100644
  
  void printUsage(std::string_view executable) {
    const std::string command(executable);
-@@ -187,16 +192,11 @@ int reportFailure(std::string_view executable) {
+@@ -194,16 +200,11 @@ int reportFailure(std::string_view executable) {
  }
  
  std::filesystem::path executablePath() {
@@ -351,7 +339,7 @@ index dac0183..3be778c 100644
    if (error) {
      throw std::runtime_error("could not canonicalize executable path: " +
                               error.message());
-@@ -309,13 +309,15 @@ int refuseStart(engine::FdTransport &transport, std::string_view executable) {
+@@ -320,13 +321,15 @@ int refuseStart(engine::FdTransport &transport, std::string_view executable) {
  // line is read, so that every start that fails before Ready tells the server
  // why (refuseStart), and a start whose server has gone stops: the input's end
  // before run() requests a shutdown (FdTransport).
@@ -369,7 +357,7 @@ index dac0183..3be778c 100644
  
    std::unique_ptr<engine::ServingRuntime> runtime;
    try {
-@@ -329,8 +331,10 @@ int serveNative(int argc, char **argv) {
+@@ -340,8 +343,10 @@ int serveNative(int argc, char **argv) {
        engine::RuntimeBootstrapConfig config = bootstrapConfig(arguments);
        config.resources.memoryPressure = [&] { return pressureMonitor->pressure(); };
        config.resources.cancelled = [&] { return transport.shutdownRequested(); };
@@ -380,7 +368,7 @@ index dac0183..3be778c 100644
        try {
          runtime = engine::ServingRuntime::start(std::move(config), transport.outputSink(),
                                                  [&transport] { return transport.maxTickMilliseconds(); });
-@@ -488,7 +492,7 @@ int printFamilies(int argc) {
+@@ -586,7 +591,7 @@ int videoFrames(int argc, char **argv) {
  } // namespace
  } // namespace splash
  
@@ -389,16 +377,16 @@ index dac0183..3be778c 100644
    @autoreleasepool {
      try {
        const std::string_view command = argc > 1 ? argv[1] : "";
-@@ -501,7 +505,7 @@ int main(int argc, char **argv) {
+@@ -599,7 +604,7 @@ int main(int argc, char **argv) {
        if (command == "families")
          return splash::printFamilies(argc);
        if (command == "serve-native")
 -        return splash::serveNative(argc, argv);
 +        return splash::serveNative(argc, argv, input, output);
+       if (command == "video-frames")
+         return splash::videoFrames(argc, argv);
        throw splash::engine::UsageError(command.empty() ? std::string("expected a command")
-                                                        : "unknown command " + std::string(command));
-     } catch (const std::exception &) {
-@@ -509,3 +513,13 @@ int main(int argc, char **argv) {
+@@ -609,3 +614,13 @@ int main(int argc, char **argv) {
      }
    }
  }
