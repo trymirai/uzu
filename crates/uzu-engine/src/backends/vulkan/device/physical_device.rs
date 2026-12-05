@@ -338,11 +338,14 @@ impl VkPhysicalDevice {
             })
         };
         let int8_k32 = supports(16, 16, 32, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32);
-        // This driver's shader compiler rejects or miscompiles SPV_KHR_bfloat16 code, so its devices use the
+        // These drivers' shader compilers reject or miscompile SPV_KHR_bfloat16 code, so their devices use the
         // emulated bf16 modules.
         let bf16_type = bfloat16_extension
             && bfloat16_features.shader_bfloat16_type == vk::TRUE
-            && vk12properties.driver_id != vk::DriverId::QUALCOMM_PROPRIETARY;
+            && !matches!(
+                vk12properties.driver_id,
+                vk::DriverId::QUALCOMM_PROPRIETARY | vk::DriverId::IMAGINATION_PROPRIETARY
+            );
         let signed_dot_product = vk13properties.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE;
         let subgroup_64 = limits.subgroup_size_requirable(64);
         let qcom_conversion = qcom_coopmat_conversion_extension
