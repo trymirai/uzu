@@ -45,4 +45,10 @@ pub struct MoeScratch<'a, S: GpuBuffer<Backend = Metal>, ExpertIds: BufferMut<Ba
     pub expert_scores: &'a mut S,
     #[buffer(coherent, type = bf16)]
     pub hidden_output: &'a mut S,
+    #[buffer(coherent, type = bf16)]
+    pub rotated_input: Option<&'a mut S>,
+    #[buffer(coherent, type = f32)]
+    pub rotated_input_sums: Option<&'a mut S>,
+    #[buffer(coherent, type = f32)]
+    pub hidden_sums: Option<&'a mut S>,
 }

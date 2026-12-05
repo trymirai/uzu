@@ -7,6 +7,7 @@ use crate::backends::common::Backend;
 pub enum MoeExpertFormat {
     MiraiM,
     Nvfp4,
+    Trellis,
 }
 
 #[repr(C)]
@@ -67,6 +68,10 @@ pub struct MoeWeights<'a, B: Backend> {
     pub down_input_signs: Option<&'a B::GlobalGpuBuffer>,
     #[buffer(type = i32)]
     pub down_output_signs: Option<&'a B::GlobalGpuBuffer>,
+    #[buffer(type = i32)]
+    pub input_signs: Option<&'a B::GlobalGpuBuffer>,
+    #[buffer(type = f32)]
+    pub codebooks: Option<&'a B::GlobalGpuBuffer>,
 }
 
 impl<B: Backend> Copy for MoeWeights<'_, B> {}

@@ -58,7 +58,7 @@ pub const V4_T8_NO_RESTART: TrellisFormat = TrellisFormat {
     restart_columns: None,
 };
 
-const CODEBOOK: TrellisCodebook = TrellisCodebook {
+pub const CODEBOOK: TrellisCodebook = TrellisCodebook {
     scale: 0.0123,
     offsets: [0.3, -0.25, 0.125, -0.0625],
 };

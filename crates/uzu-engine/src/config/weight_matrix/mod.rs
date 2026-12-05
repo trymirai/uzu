@@ -25,6 +25,7 @@ pub enum Layout {
     d4s4_spec::D4S4Spec,
     d4s4_spec::LatticeSpec,
     qtip_gaussian::QtipGaussianSpec,
+    qtip_gaussian::QtipGaussianExpertsSpec,
     output_stack::OutputStackSpec
 )]
 pub struct WeightMatrixSpec;
