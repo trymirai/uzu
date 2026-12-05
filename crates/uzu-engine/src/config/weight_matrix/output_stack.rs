@@ -5,15 +5,16 @@ use uzu_engine_macros::uzu_config;
 
 use crate::config::weight_matrix::AnyWeightMatrixSpec;
 
-#[uzu_config(super::WeightMatrixSpec)]
-pub struct OutputStackSpec {
-    pub parts: Box<[OutputStackPart]>,
-}
-
 #[uzu_config]
 pub struct OutputStackPart {
     pub rows: u32,
     pub spec: AnyWeightMatrixSpec,
+}
+
+#[uzu_config(super::WeightMatrixSpec)]
+pub struct OutputStackSpec {
+    pub parts: Box<[OutputStackPart]>,
+    pub has_row_positions: bool,
 }
 
 #[derive(Debug, Error)]

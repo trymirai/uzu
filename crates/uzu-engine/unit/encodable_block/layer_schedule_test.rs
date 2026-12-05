@@ -12,7 +12,6 @@ use crate::config::{
     transformer_layer::{MixerSublayerConfig, MlpSublayerConfig, SublayerConfigCommon, TransformerLayerConfig},
 };
 
-/// Builds a config that carries a private `type` tag, which only serde can fill in.
 fn tagged<T: DeserializeOwned>(value: serde_json::Value) -> T {
     serde_json::from_value(value).unwrap()
 }

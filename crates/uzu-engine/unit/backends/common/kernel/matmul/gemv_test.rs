@@ -23,6 +23,11 @@ use crate::{
         },
         cpu::Cpu,
     },
+    config::weight_matrix::{
+        AnyWeightMatrixSpec, Layout,
+        full_precision_spec::FullPrecisionSpec,
+        output_stack::{OutputStackPart, OutputStackSpec},
+    },
     data_type::DataTypeRepr,
     encodable_block::linear::{InputAccess, InputPreparationMode, OutputBasis, OutputRows, OutputStack},
     safetensors::ParameterLoader,
@@ -259,10 +264,18 @@ fn fp_gather_case<T: DataTypeRepr + Float + Debug + Display>(
             std::fs::write(&path, [(header.len() as u64).to_le_bytes().as_slice(), &header, bytes].concat()).unwrap();
             let context = block_on(<B as Backend>::Context::new()).unwrap();
             let loader = block_on(ParameterLoader::<B>::new(&path, &context)).unwrap();
-            let part =
-                serde_json::json!({"rows": vocab / 2, "spec": {"type": "FullPrecisionSpec", "layout": "output_input"}});
-            let spec =
-                serde_json::from_value(serde_json::json!({"type": "OutputStackSpec", "parts": [part, part]})).unwrap();
+            let part = OutputStackPart {
+                rows: (vocab / 2) as u32,
+                spec: AnyWeightMatrixSpec::FullPrecisionSpec(FullPrecisionSpec {
+                    ty: Default::default(),
+                    layout: Layout::OutputInput,
+                }),
+            };
+            let spec = AnyWeightMatrixSpec::OutputStackSpec(OutputStackSpec {
+                ty: Default::default(),
+                parts: Box::new([part.clone(), part]),
+                has_row_positions: false,
+            });
             let (stack, _) = block_on(OutputStack::load(
                 k as u32,
                 vocab as u32,

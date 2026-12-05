@@ -154,7 +154,6 @@ impl Block {
             has_scale: true,
             has_biases: false,
         };
-        // Both configs carry a private `type` tag, so they can only be built through serde.
         let config = serde_json::from_value::<NGramInjectionConfig>(serde_json::json!({
             "type": "NGramInjectionConfig",
             "hash_config": hasher(),

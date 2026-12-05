@@ -2,10 +2,10 @@ use std::{ops::Range, sync::Arc};
 
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBuffer, CommandBufferEncoding,
+        Backend, BufferRef, CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
         gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
         kernel::{
-            ActivationTransform,
+            ActivationTransform, GatherVocabularyLogitsKernel, MapTokenIdsKernel,
             matmul::{ActivationFormat, MatmulA, MatmulGather},
         },
     },
@@ -19,7 +19,7 @@ use crate::{
         LinearInput, LinearInputPreparation, LinearMatmul, OutputBasis,
         input_preparation::{InputPreparation, ScalarPreparation, TrellisPreparation},
     },
-    safetensors::ParameterTree,
+    safetensors::{ParameterLoaderError, ParameterTree},
 };
 
 struct Part<B: Backend> {
@@ -39,6 +39,7 @@ pub enum OutputRows<I> {
 
 pub struct OutputStack<B: Backend> {
     parts: Box<[Part<B>]>,
+    row_positions: Option<RowPositions<B>>,
     data_type: DataType,
     output_dim: u32,
     output_rotation: Option<(ActivationTransform<B>, B::GlobalGpuBuffer)>,
@@ -126,6 +127,13 @@ impl<B: Backend> OutputStack<B> {
             },
             spec => spec,
         };
+        let tree = quantized_tree.as_ref().unwrap_or(tree);
+        let row_positions = if matches!(&spec, AnyWeightMatrixSpec::OutputStackSpec(stack) if stack.has_row_positions) {
+            let rows = RowPositions::<B>::read(tree, output_dim).await?;
+            Some(RowPositions::new(&rows, output_data_type, context)?)
+        } else {
+            None
+        };
         let (specs, stacked) = match spec {
             AnyWeightMatrixSpec::OutputStackSpec(stack) => (stack.into_parts(output_dim)?, true),
             spec => (vec![(0..output_dim, spec)], false),
@@ -151,7 +159,6 @@ impl<B: Backend> OutputStack<B> {
         } else {
             None
         };
-        let tree = quantized_tree.as_ref().unwrap_or(tree);
         let mode = if stacked {
             InputPreparationMode::InLinear
         } else {
@@ -244,6 +251,7 @@ impl<B: Backend> OutputStack<B> {
         Ok((
             Self {
                 parts: parts.into_boxed_slice(),
+                row_positions,
                 data_type: output_data_type,
                 output_dim,
                 output_rotation,
@@ -265,6 +273,51 @@ impl<B: Backend> OutputStack<B> {
             return Err(LinearEncodeError::UnsupportedInput("output rotation requires full, ordered output"));
         }
         let command_buffer = &mut *command_buffer.debug_group("linear projection");
+        let mut output = match (&self.row_positions, rows) {
+            (Some(positions), OutputRows::Prefix(count)) => {
+                let packed = self.project(
+                    input,
+                    batch_dim,
+                    OutputRows::<&B::ScratchBuffer>::Prefix(self.output_dim),
+                    command_buffer,
+                )?;
+                positions
+                    .gather_logits(&packed, batch_dim, count, self.data_type, command_buffer)
+                    .map_err(LinearEncodeError::Backend)?
+            },
+            (
+                Some(positions),
+                OutputRows::Gather {
+                    indices,
+                    count,
+                },
+            ) => {
+                let ids = positions
+                    .map_ids(indices, batch_dim * count, command_buffer)
+                    .map_err(LinearEncodeError::Backend)?;
+                self.project(
+                    input,
+                    batch_dim,
+                    OutputRows::Gather {
+                        indices: &ids,
+                        count,
+                    },
+                    command_buffer,
+                )?
+            },
+            (None, rows) => self.project(input, batch_dim, rows, command_buffer)?,
+        };
+        self.rotate_output(&mut output, batch_dim, command_buffer);
+        Ok(output)
+    }
+
+    fn project(
+        &self,
+        input: MatmulA<impl BufferRef<Backend = B>>,
+        batch_dim: u32,
+        rows: OutputRows<impl BufferRef<Backend = B>>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, LinearEncodeError<B>> {
         let output_dim = match rows {
             OutputRows::Prefix(count)
             | OutputRows::Gather {
@@ -353,7 +406,6 @@ impl<B: Backend> OutputStack<B> {
                 )?;
             }
         }
-        self.rotate_output(&mut output, batch_dim, command_buffer);
         Ok(output)
     }
 
@@ -377,6 +429,7 @@ impl<B: Backend> Linear<B> for OutputStack<B> {
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, LinearEncodeError<B>> {
         if let [part] = &*self.parts
+            && self.row_positions.is_none()
             && part.preparation.supports_owned_input()
         {
             let command_buffer = &mut *command_buffer.debug_group("linear projection");
@@ -420,5 +473,82 @@ impl<B: Backend> Linear<B> for OutputStack<B> {
             }),
             _ => ActivationFormat::Bf16,
         }
+    }
+}
+
+#[derive(derive_more::Debug, thiserror::Error)]
+pub enum RowPositionsError<B: Backend> {
+    #[error("row_positions must be a permutation of the stack rows")]
+    InvalidPermutation,
+    #[error(transparent)]
+    Parameter(#[from] ParameterLoaderError<B>),
+    #[error("Backend error: {0}")]
+    Backend(#[source] B::Error),
+}
+
+pub struct RowPositions<B: Backend> {
+    row_positions: B::GlobalGpuBuffer,
+    size: u32,
+    map: <B::Kernels as Kernels>::MapTokenIdsKernel,
+    gather: <B::Kernels as Kernels>::GatherVocabularyLogitsKernel,
+}
+
+impl<B: Backend> RowPositions<B> {
+    pub async fn read(
+        tree: &ParameterTree<'_, B>,
+        size: u32,
+    ) -> Result<Box<[u32]>, RowPositionsError<B>> {
+        let rows = tree.read_slice::<u32>("row_positions", &[size]).await?;
+        let mut seen = vec![false; rows.len()];
+        for &row in &rows {
+            let Some(used) = seen.get_mut(row as usize) else {
+                return Err(RowPositionsError::InvalidPermutation);
+            };
+            if std::mem::replace(used, true) {
+                return Err(RowPositionsError::InvalidPermutation);
+            }
+        }
+        Ok(rows)
+    }
+
+    pub fn new(
+        rows: &[u32],
+        data_type: DataType,
+        context: &B::Context,
+    ) -> Result<Self, RowPositionsError<B>> {
+        let mut positions = context.create_buffer_cpu_gpu(size_of_val(rows)).map_err(RowPositionsError::Backend)?;
+        positions.copyin(rows);
+        Ok(Self {
+            row_positions: positions.handoff().map_err(RowPositionsError::Backend)?,
+            size: rows.len() as u32,
+            map: <B::Kernels as Kernels>::MapTokenIdsKernel::new(context).map_err(RowPositionsError::Backend)?,
+            gather: <B::Kernels as Kernels>::GatherVocabularyLogitsKernel::new(context, data_type)
+                .map_err(RowPositionsError::Backend)?,
+        })
+    }
+
+    pub fn map_ids(
+        &self,
+        ids: impl BufferRef<Backend = B>,
+        count: u32,
+        cb: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, B::Error> {
+        assert!(ids.size() >= count as usize * size_of::<u32>());
+        let mut mapped = cb.allocate_scratch_for_shape(&[count], DataType::U32)?;
+        self.map.encode(ids, &self.row_positions, &mut mapped, count, self.size, cb);
+        Ok(mapped)
+    }
+
+    pub fn gather_logits(
+        &self,
+        packed: &B::ScratchBuffer,
+        batch: u32,
+        columns: u32,
+        data_type: DataType,
+        cb: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, B::Error> {
+        let mut logits = cb.allocate_scratch_for_shape(&[batch, columns], data_type)?;
+        self.gather.encode(packed, &self.row_positions, &mut logits, self.size, columns, batch, cb);
+        Ok(logits)
     }
 }

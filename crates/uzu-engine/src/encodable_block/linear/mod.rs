@@ -7,7 +7,7 @@ mod output_stack;
 
 pub use input_preparation::InputRhtParameters;
 pub use matmul::{LinearMatmul, LinearMatmulError};
-pub use output_stack::{OutputRows, OutputStack};
+pub use output_stack::{OutputRows, OutputStack, RowPositions, RowPositionsError};
 
 use crate::{
     backends::common::{
@@ -87,6 +87,8 @@ pub struct LinearInputPreparation<B: Backend> {
 pub enum LinearBlockError<B: Backend> {
     #[error(transparent)]
     OutputStack(#[from] OutputStackError),
+    #[error(transparent)]
+    RowPositions(#[from] RowPositionsError<B>),
     #[error("LinearMatmul error: {0}")]
     LinearMatmulError(#[from] LinearMatmulError<B>),
     #[error("Backend error: {0}")]
