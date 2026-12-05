@@ -62,6 +62,7 @@ impl Registry {
         // another toolchain's descriptors, even while the catalog is offline.
         let snapshot = Self::load_registry(&cache_path).await.ok().map(|mut models| {
             models.retain(|model| backends.iter().any(|backend| backend.supports_model(model)));
+            prioritize_featured_families(&mut models);
             (models, false)
         });
 
@@ -114,6 +115,7 @@ impl RegistryTrait for Registry {
                 message: error.to_string(),
             })?;
             models.retain(|model| self.backends.iter().any(|backend| backend.supports_model(model)));
+            prioritize_featured_families(&mut models);
             let listing = self.resolve(models, cached, &on_update).await;
             if let Err(error) = self.save_registry(&listing.0).await {
                 tracing::warn!(?error, "failed to save Mirai registry");
@@ -246,4 +248,26 @@ impl Registry {
             message: format!("Unable to parse registry: {}", error),
         })
     }
+}
+
+const FAMILY_ORDER: &[&str] = &[
+    "qwen4",
+    "qwen3.8",
+    "muse-glimmer",
+    "qwen3.6",
+    "qwen3.5",
+    "lfm2.5",
+    "d3-flash",
+];
+
+fn prioritize_featured_families(models: &mut [Model]) {
+    models.sort_by_key(|model| {
+        let family_name = model
+            .family
+            .as_ref()
+            .map(|family| family.identifier.rsplit(':').next().unwrap_or(family.identifier.as_str()));
+        family_name
+            .and_then(|name| FAMILY_ORDER.iter().position(|&expected| expected.eq_ignore_ascii_case(name)))
+            .unwrap_or(FAMILY_ORDER.len())
+    });
 }
