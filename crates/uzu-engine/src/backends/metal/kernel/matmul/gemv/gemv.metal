@@ -15,7 +15,7 @@ using namespace uzu::gemm;
 #define GEMV_BATCHED_INPUT (INPUT_ALIGNED && GROUP_LANES == 1)
 #define GEMV_FULL_PRECISION_TILE                                                                                       \
   (BITS == 0 && NUM_SIMDGROUPS == 8 && REDUCTION_LANES == 32 && GROUP_LANES == 1 && (INPUT_ALIGNED || K_SPLIT == 1) && \
-   (OUTPUT_ROW_TILE == 8 / K_SPLIT || OUTPUT_ROW_TILE == 32 / K_SPLIT) && INPUT_ROW_TILE == 1)
+   (OUTPUT_ROW_TILE == 32 / K_SPLIT || (OUTPUT_ROW_TILE == 8 / K_SPLIT && INPUT_ROW_TILE == 1)))
 #define GEMV_QUANTIZED_ROW_TILE                                                                                        \
   (K_SPLIT == 1 && REDUCTION_LANES == 32 && NUM_SIMDGROUPS == 8 && OUTPUT_ROW_TILE == 32 && INPUT_ROW_TILE == 1 &&     \
    ((BITS == 2 && BLOCK_K == 32 * GROUP_LANES) || (BITS == 4 && BLOCK_K == 16 * GROUP_LANES) ||                        \
