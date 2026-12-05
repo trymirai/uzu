@@ -103,23 +103,46 @@ public QuantizedWeights<B> gemm_weights<B : IStorageFloat>(
   Ptr<B, Access.Read> biases,
   Ptr<uint8_t, Access.Read> zero_points,
   uint group_size,
-  uint scale_output_stride,
-  uint scale_group_stride,
-  uint zero_point_output_stride,
-  uint zero_point_group_stride,
+  GemmArgs args,
   QuantizationMode quantization_mode,
   bool signed_codes,
   GemmBPrologueKind b_prologue,
-  uint k,
   GemmBLayout b_layout,
 ) {
   QuantizedWeights<B> weights = {
-    Ptr<uint8_t, Access.Read>(b), scales, biases, zero_points, group_size, scale_output_stride, scale_group_stride,
-    zero_point_output_stride, zero_point_group_stride,
+    Ptr<uint8_t, Access.Read>(b), scales, biases, zero_points, group_size, args.scale_output_stride,
+    args.scale_group_stride, args.zero_point_output_stride, args.zero_point_group_stride,
     quantization_mode == QuantizationMode.U4 ? 4u : quantization_mode == QuantizationMode.U2 ? 2u : 8u, signed_codes,
-    gemm_quantization_method(b_prologue), k, b_layout
+    gemm_quantization_method(b_prologue), args.k, b_layout
   };
   return weights;
+}
+
+public GemmParams gemm_params(
+  GemmArgs args,
+  bool has_scale,
+  bool has_bias,
+  bool has_soft_cap,
+  bool gathered = false,
+  uint alignment = 0,
+) {
+  return {
+    args.m, args.n, args.k, args.ab_scale, args.soft_cap, has_scale, has_bias, has_soft_cap, gathered, alignment,
+    args.d_row_stride, args.gather_first_row, args.gather_row_count, (args.flags & 1u) != 0u
+  };
+}
+
+public uint2 swizzle_tile(uint column_tile, uint row_tile, uint n, uint m, uint bn, uint bm) {
+  let group_n = (n + bn - 1u) / bn;
+  let group_m = (m + bm - 1u) / bm;
+  let linear = row_tile * group_n + column_tile;
+  let group_width = min(8u, group_m);
+  let slab_tiles = group_width * group_n;
+  let slab = linear / slab_tiles;
+  let first_row = slab * 8u;
+  let rows_in_slab = min(group_m - first_row, 8u);
+  let in_slab = linear % slab_tiles;
+  return uint2(in_slab / rows_in_slab, first_row + in_slab % rows_in_slab);
 }
 
 public struct GemmParams {
@@ -136,6 +159,7 @@ public struct GemmParams {
   public uint d_row_stride;
   public uint gather_first_row;
   public uint gather_row_count;
+  public bool d_aligned;
 
   // A gathered output reads weight row index - gather_first_row; indices outside the window are not written.
   public bool gathers(uint index) {

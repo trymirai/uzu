@@ -281,6 +281,41 @@ struct TensorStager<
   }
 }
 
+void store_gemm_8<D : IStorageFloat>(
+  Ptr<D, Access.ReadWrite> d,
+  uint row,
+  uint col0,
+  GemmParams params,
+  D outputs[8],
+) {
+  let offset = row * params.d_row_stride + col0;
+  if (params.d_aligned && col0 + 8u <= params.N) {
+    if (__naturalStrideOf<D>() == 2) {
+      let w0 = outputs[0].storageBits() | (outputs[1].storageBits() << 16);
+      let w1 = outputs[2].storageBits() | (outputs[3].storageBits() << 16);
+      let w2 = outputs[4].storageBits() | (outputs[5].storageBits() << 16);
+      let w3 = outputs[6].storageBits() | (outputs[7].storageBits() << 16);
+      store_aligned<16>(d, offset, uint4(w0, w1, w2, w3));
+      return;
+    }
+    if (__naturalStrideOf<D>() == 4) {
+      store_aligned<16>(d, offset, uint4(
+        outputs[0].storageBits(), outputs[1].storageBits(), outputs[2].storageBits(), outputs[3].storageBits()
+      ));
+      store_aligned<16>(d, offset + 4u, uint4(
+        outputs[4].storageBits(), outputs[5].storageBits(), outputs[6].storageBits(), outputs[7].storageBits()
+      ));
+      return;
+    }
+  }
+  [unroll]
+  for (uint value = 0; value < 8; value++) {
+    if (col0 + value < params.N) {
+      d[offset + value] = outputs[value];
+    }
+  }
+}
+
 public void gemm_tensor_run<
   B : IStorageFloat,
   D : IStorageFloat,
@@ -315,8 +350,9 @@ public void gemm_tensor_run<
   stager.m = params.M;
   stager.n = params.N;
   stager.k = params.K;
-  stager.block_row = tile.y * uint(BM);
-  stager.block_col = tile.x * uint(BN);
+  let swizzled = swizzle_tile(tile.x, tile.y, params.N, params.M, uint(BN), uint(BM));
+  stager.block_row = swizzled.y * uint(BM);
+  stager.block_col = swizzled.x * uint(BN);
   stager.tid = tid;
   stager.a_vector = params.K % 8 == 0;
   stager.b_vector = quantized ? params.K % 16 == 0 : params.K % 8 == 0;
@@ -356,15 +392,15 @@ public void gemm_tensor_run<
       if (subgroup % uint(SG_K) == 0 && row < params.M) {
         float values[8];
         add_k_slices<S, SG_K>(subgroup * 64, lane, values);
+        let col0 = first_col + uint(16 * j);
+        D outputs[8];
         [unroll]
         for (uint value = 0; value < 8; value++) {
-          let col = first_col + uint(16 * j) + value;
-          if (col < params.N) {
-            let bias = params.has_bias ? output_bias[col].toFloat() : 0.0;
-            let output = gemm_output(values[value], bias, params);
-            d[row * params.d_row_stride + col] = D.fromFloat(output);
-          }
+          let col = col0 + value;
+          let bias = params.has_bias && col < params.N ? output_bias[col].toFloat() : 0.0;
+          outputs[value] = D.fromFloat(gemm_output(values[value], bias, params));
         }
+        store_gemm_8(d, row, col0, params, outputs);
       }
     }
   }
@@ -751,11 +787,14 @@ public struct Int8Gemm<
       for (int j = 0; j < TN; j++) {
         let col_local = (subgroup % uint(SG_N)) * uint(TN * 16) + uint(16 * j) + lane % 2 * 8;
         let owned = uint((i * TN + j) % SG_K) == slice;
+        let col0 = block_col + col_local;
         uint staged[8];
+        D outputs[8];
         [unroll]
         for (uint value = 0; value < 8; value++) {
-          let col = block_col + col_local + value;
+          let col = col0 + value;
           staged[value] = 0;
+          outputs[value] = D.fromFloat(0.0);
           if (owned && row < m && col < n && split_phase == 1) {
             partials[(split_index * m + row) * n + col] = asuint(sums[i][j][value]);
           } else if (owned && row < m && col < n) {
@@ -769,11 +808,12 @@ public struct Int8Gemm<
             sum = int8.output(sum, row, col);
             let bias = params.has_bias ? output_bias[col].toFloat() : 0.0;
             let output = D.fromFloat(gemm_output(sum, bias, params));
+            outputs[value] = output;
             staged[value] = asuint(output.toFloat());
-            if (!transform) {
-              d[row * params.d_row_stride + col] = output;
-            }
           }
+        }
+        if (owned && row < m && split_phase != 1 && !transform) {
+          store_gemm_8(d, row, col0, params, outputs);
         }
         if (transform && owned) {
           let word = row_local * uint(BN / 4) + col_local / 4;

@@ -13,7 +13,7 @@ use shader_slang::{
     reflection::Shader,
 };
 use spirv::{Capability, Op};
-use syn::{BinOp, Expr};
+use syn::{BinOp, Expr, Lit, Pat, Stmt, UnOp};
 use walkdir::WalkDir;
 
 use crate::{
@@ -178,21 +178,25 @@ impl SlangTarget for VulkanTarget {
         let mut native: Option<ComponentType> = None;
 
         for (kernel, descriptor) in kernels.iter().zip(descriptors) {
-            let required = kernel
+            let new_conditions: Vec<Expr> = kernel
                 .preconditions
                 .iter()
                 .filter(|(phase, _)| phase == "new")
                 .map(|(_, condition)| {
-                    let condition = syn::parse_str(condition)
-                        .with_context(|| format!("{}: malformed Precondition '{condition}'", kernel.name))?;
-                    anyhow::Ok(required_capabilities(&condition, false))
+                    syn::parse_str(condition)
+                        .with_context(|| format!("{}: malformed Precondition '{condition}'", kernel.name))
                 })
-                .flatten_ok()
-                .collect::<anyhow::Result<HashSet<_>>>()?;
+                .collect::<anyhow::Result<_>>()?;
             let variants = kernel
                 .variants()
                 .map(|variant| {
                     let types = variant.iter().map(|(_, ty)| ty.to_string()).collect::<Vec<_>>();
+                    let variant_values: HashMap<&str, &str> =
+                        variant.iter().map(|(name, value)| (&**name, &**value)).collect();
+                    let required: HashSet<String> = new_conditions
+                        .iter()
+                        .flat_map(|condition| required_capabilities(condition, false, &variant_values))
+                        .collect();
                     let name = static_mangle(&kernel.name, &types);
                     let (abi, spirv) = entry_point(linked, program, &name)?;
                     let spirv = declared_before_use(spirv()?.as_slice())
@@ -421,17 +425,108 @@ fn check_capabilities(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VariantValue {
+    Bool(bool),
+    Uint(u32),
+}
+
+fn eval_variant_value(
+    expr: &Expr,
+    variants: &HashMap<&str, &str>,
+) -> Option<VariantValue> {
+    match expr {
+        Expr::Paren(paren) => eval_variant_value(&paren.expr, variants),
+        Expr::Lit(lit) => match &lit.lit {
+            Lit::Bool(value) => Some(VariantValue::Bool(value.value)),
+            Lit::Int(value) => value.base10_parse::<u32>().ok().map(VariantValue::Uint),
+            _ => None,
+        },
+        Expr::Path(path) => {
+            let raw = path.path.get_ident().and_then(|ident| variants.get(ident.to_string().as_str()))?;
+            match *raw {
+                "true" => Some(VariantValue::Bool(true)),
+                "false" => Some(VariantValue::Bool(false)),
+                other => other.parse::<u32>().ok().map(VariantValue::Uint),
+            }
+        },
+        Expr::Unary(unary) if matches!(unary.op, UnOp::Not(_)) => match eval_variant_value(&unary.expr, variants)? {
+            VariantValue::Bool(value) => Some(VariantValue::Bool(!value)),
+            VariantValue::Uint(_) => None,
+        },
+        Expr::Binary(binary) => match (&binary.op, eval_variant_value(&binary.left, variants)) {
+            (BinOp::And(_), Some(VariantValue::Bool(false))) => Some(VariantValue::Bool(false)),
+            (BinOp::Or(_), Some(VariantValue::Bool(true))) => Some(VariantValue::Bool(true)),
+            (BinOp::And(_), Some(VariantValue::Bool(true))) | (BinOp::Or(_), Some(VariantValue::Bool(false))) => {
+                eval_variant_value(&binary.right, variants)
+            },
+            (BinOp::Eq(_), Some(left)) => {
+                Some(VariantValue::Bool(left == eval_variant_value(&binary.right, variants)?))
+            },
+            (BinOp::Ne(_), Some(left)) => {
+                Some(VariantValue::Bool(left != eval_variant_value(&binary.right, variants)?))
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn pat_matches(
+    pat: &Pat,
+    target: VariantValue,
+) -> bool {
+    match pat {
+        Pat::Wild(_) => true,
+        Pat::Paren(paren) => pat_matches(&paren.pat, target),
+        Pat::Or(or) => or.cases.iter().any(|case| pat_matches(case, target)),
+        Pat::Lit(lit) => match (&lit.lit, target) {
+            (Lit::Bool(value), VariantValue::Bool(target)) => value.value == target,
+            (Lit::Int(value), VariantValue::Uint(target)) => value.base10_parse::<u32>().ok() == Some(target),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn required_capabilities(
     condition: &Expr,
     flags: bool,
+    variants: &HashMap<&str, &str>,
 ) -> Vec<String> {
     match condition {
         Expr::Binary(binary) if matches!((&binary.op, flags), (BinOp::And(_), false) | (BinOp::BitOr(_), true)) => {
-            [&binary.left, &binary.right].into_iter().flat_map(|term| required_capabilities(term, flags)).collect()
+            [&binary.left, &binary.right]
+                .into_iter()
+                .flat_map(|term| required_capabilities(term, flags, variants))
+                .collect()
         },
-        Expr::Paren(paren) => required_capabilities(&paren.expr, flags),
+        Expr::Paren(paren) => required_capabilities(&paren.expr, flags, variants),
+        Expr::Block(block) if block.block.stmts.len() == 1 => match &block.block.stmts[0] {
+            Stmt::Expr(expr, None) => required_capabilities(expr, flags, variants),
+            _ => Vec::new(),
+        },
+        Expr::If(if_expr) => match eval_variant_value(&if_expr.cond, variants) {
+            Some(VariantValue::Bool(true)) => match if_expr.then_branch.stmts.last() {
+                Some(Stmt::Expr(expr, None)) => required_capabilities(expr, flags, variants),
+                _ => Vec::new(),
+            },
+            Some(VariantValue::Bool(false)) => if_expr
+                .else_branch
+                .as_ref()
+                .map_or_else(Vec::new, |(_, branch)| required_capabilities(branch, flags, variants)),
+            _ => Vec::new(),
+        },
+        Expr::Match(match_expr) => match eval_variant_value(&match_expr.expr, variants) {
+            Some(target) => match_expr
+                .arms
+                .iter()
+                .find(|arm| pat_matches(&arm.pat, target))
+                .map_or_else(Vec::new, |arm| required_capabilities(&arm.body, flags, variants)),
+            None => Vec::new(),
+        },
         Expr::MethodCall(call) if !flags && call.method == "contains" => {
-            call.args.iter().flat_map(|flag| required_capabilities(flag, true)).collect()
+            call.args.iter().flat_map(|flag| required_capabilities(flag, true, variants)).collect()
         },
         Expr::Path(path) if flags && bindgen::device_capability(&path.path) => {
             vec![path.path.segments[1].ident.to_string()]

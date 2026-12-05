@@ -79,7 +79,6 @@ func AttentionTwoPass1(
   let query_position = mask.query_position(query);
   let first = lane * elements;
 
-  float q[ATTENTION_DIMS];
   float o[ATTENTION_DIMS];
   var query_scale = 0.0;
   var query_words = uint4(0);
@@ -88,7 +87,6 @@ func AttentionTwoPass1(
     query_scale = scale * q_scales[q_offset].toFloat();
   }
   for (uint i = 0; i < elements; i++) {
-    q[i] = attention_key_code(query_words, i);
     o[i] = 0.0;
   }
   var max_score = NEGATIVE_INFINITY;
@@ -98,12 +96,16 @@ func AttentionTwoPass1(
     if (mask.admits(key, query, query_position)) {
       let row = key * num_kv_heads + kv_head;
       let key_words = attention_code_words(k_codes, row * HEAD_DIM + first, elements);
-      var dot = 0.0;
-      for (uint j = 0; j < elements; j++) {
-        dot += q[j] * attention_key_code(key_words, j);
+      var dot = 0;
+      if (elements == 2u) {
+        dot = dot_i8x4(query_words.x & 0xffffu, key_words.x & 0xffffu);
+      } else {
+        for (uint w = 0; w < elements / 4u; w++) {
+          dot += dot_i8x4(query_words[w], key_words[w]);
+        }
       }
-      dot = segment_reduce<Sum<float>, ATTENTION_TWO_PASS_SIMDGROUPS * SIMD_SIZE>(dot, SIMD_SIZE);
-      let score = dot * query_scale * k_scales[row].toFloat();
+      dot = segment_reduce<Sum<int>, ATTENTION_TWO_PASS_SIMDGROUPS * SIMD_SIZE>(dot, SIMD_SIZE);
+      let score = float(dot) * query_scale * k_scales[row].toFloat();
 
       let new_max = max(max_score, score);
       let factor = exp(max_score - new_max);
@@ -146,50 +148,58 @@ func AttentionTwoPass2<T: IStorageFloat>(
   uint suffix_length,
   [[Optional("has_gate")]] uint gate_row_stride,
   uint blocks,
-  [[Groups("num_heads")]] uint head,
+  [[Groups("num_heads.div_ceil(2)")]] uint head_pair,
   [[Groups("suffix_length")]] uint query,
-  [[Threads("32")]] uint tid,
+  [[Threads("64")]] uint tid,
   [[Specialize]] uint HEAD_DIM,
   [[Specialize]] bool has_sinks,
   [[Specialize]] bool has_gate,
 ) {
-  let lane = subgroup_invocation();
+  let invocation = subgroup_invocation();
+  let local_head = invocation / SIMD_SIZE;
+  let lane = invocation % SIMD_SIZE;
+  let head = head_pair * 2u + local_head;
+  let active = head < num_heads;
   let dims = HEAD_DIM / SIMD_SIZE;
   let first = lane * dims;
   let base = (head * suffix_length + query) * blocks;
-  var sink = NEGATIVE_INFINITY;
-  if (has_sinks) {
-    sink = sinks[head].toFloat();
-  }
-  var new_max = sink;
-  for (uint block = 0; block < blocks; block++) {
-    new_max = max(new_max, maxs[base + block]);
-  }
-  var sum_exp_score = has_sinks ? exp(sink - new_max) : 0.0;
   float values[ATTENTION_DIMS];
   for (uint a = 0; a < dims; a++) {
     values[a] = 0.0;
   }
-  for (uint block = 0; block < blocks; block++) {
-    let block_max = maxs[base + block];
-    let factor = block_max == NEGATIVE_INFINITY ? 0.0 : exp(block_max - new_max);
-    sum_exp_score = fma(sums[base + block], factor, sum_exp_score);
+  if (active) {
+    var sink = NEGATIVE_INFINITY;
+    if (has_sinks) {
+      sink = sinks[head].toFloat();
+    }
+    var new_max = sink;
+    for (uint block = 0; block < blocks; block++) {
+      new_max = max(new_max, maxs[base + block]);
+    }
+    var sum_exp_score = has_sinks ? exp(sink - new_max) : 0.0;
+    for (uint block = 0; block < blocks; block++) {
+      let block_max = maxs[base + block];
+      let factor = block_max == NEGATIVE_INFINITY ? 0.0 : exp(block_max - new_max);
+      sum_exp_score = fma(sums[base + block], factor, sum_exp_score);
+      for (uint a = 0; a < dims; a++) {
+        values[a] = fma(partials[(base + block) * HEAD_DIM + first + a], factor, values[a]);
+      }
+    }
     for (uint a = 0; a < dims; a++) {
-      values[a] = fma(partials[(base + block) * HEAD_DIM + first + a], factor, values[a]);
+      values[a] = sum_exp_score > 0.0 ? values[a] / sum_exp_score : 0.0;
     }
   }
-  for (uint a = 0; a < dims; a++) {
-    values[a] = sum_exp_score > 0.0 ? values[a] / sum_exp_score : 0.0;
-  }
-  attention_unrotate<32>(values, dims, lane);
+  attention_unrotate<64>(values, dims, lane);
 
-  for (uint a = 0; a < dims; a++) {
-    let channel = first + a;
-    var result = T.fromFloat(values[a]);
-    if (has_gate) {
-      let gate_value = gate[query * gate_row_stride + head * HEAD_DIM + channel].toFloat();
-      result = T.fromFloat(result.toFloat() * sigmoid(gate_value));
+  if (active) {
+    for (uint a = 0; a < dims; a++) {
+      let channel = first + a;
+      var result = T.fromFloat(values[a]);
+      if (has_gate) {
+        let gate_value = gate[query * gate_row_stride + head * HEAD_DIM + channel].toFloat();
+        result = T.fromFloat(result.toFloat() * sigmoid(gate_value));
+      }
+      out[(query * num_heads + head) * HEAD_DIM + channel] = result;
     }
-    out[(query * num_heads + head) * HEAD_DIM + channel] = result;
   }
 }

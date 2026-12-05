@@ -37,13 +37,13 @@ float vision_linspace(uint index, uint count, uint side) {
   let channel = first_element % model_dim;
   // Accumulated in float, rounded to T once when added to the stream
   float4 embedding = float4(0.0f);
+  let vector = (model_dim & 3u) == 0u;
   [unroll]
   for (uint i = 0; i < 4; ++i) {
-    embedding += load_float4(table, corners[i] * model_dim + channel) * weights[i];
+    let offset = corners[i] * model_dim + channel;
+    let sample = vector ? load_float4_aligned(table, offset) : load_float4(table, offset);
+    embedding += sample * weights[i];
   }
-  let output = load_float4(stream, first_element) + embedding;
-  [unroll]
-  for (uint i = 0; i < 4; ++i) {
-    stream[first_element + i] = T.fromFloat(output[i]);
-  }
+  let current = load_float4_aligned(stream, first_element);
+  store_float4_aligned(stream, first_element, current + embedding);
 }

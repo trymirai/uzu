@@ -229,13 +229,11 @@ impl VkMatmulPlan {
                 && capabilities
                     .intersects(VkDeviceCapabilities::BF16_TENSOR_CORES | VkDeviceCapabilities::FP16_TENSOR_CORES)
                 && [input, weights] == [DataType::BF16; 2]
-                && let Some(tiling) = [tensor_tiling(m), tensor_tiling(m.min(64))]
-                    .into_iter()
-                    .find(|tiling| 16 * tiling.tensor_staging() <= max_shared)
+                && let Some(tiling) = tensor_tiling(m, n, units, max_shared)
             {
                 Self::GemmTensor(tiling)
             } else {
-                Self::Gemm(scalar_tiling(m, n, k, shape.b_group_size))
+                Self::Gemm(scalar_tiling(m, n, k, shape.b_group_size, units))
             };
         }
         if capabilities.contains(VkDeviceCapabilities::QCOM_COOPMAT_INT8)
@@ -258,11 +256,7 @@ impl VkMatmulPlan {
             } else {
                 32
             };
-            let subgroups = if n >= 128 {
-                2
-            } else {
-                1
-            };
+            let subgroups = qcom_subgroups(n);
             let tiles = n.div_ceil(64 * subgroups) * m.div_ceil(row_block);
             let step = if shape.b_is_trellis {
                 32
@@ -528,9 +522,12 @@ impl VkMatmulPlan {
             && Self::a8_shape(shape)
             && match shape.params_layout {
                 Some(QuantParamsLayout::GroupOutput) => true,
-                Some(QuantParamsLayout::OutputGroup) => {
-                    capabilities.contains(VkDeviceCapabilities::UNSIGNED_DOT_PRODUCT)
-                },
+                Some(QuantParamsLayout::OutputGroup) => capabilities.intersects(
+                    VkDeviceCapabilities::UNSIGNED_DOT_PRODUCT
+                        | VkDeviceCapabilities::SIGNED_DOT_PRODUCT
+                        | VkDeviceCapabilities::INT8_TENSOR_CORES
+                        | VkDeviceCapabilities::QCOM_COOPMAT_INT8,
+                ),
                 None => false,
             }
             && shape.b_transpose
@@ -551,9 +548,11 @@ impl VkMatmulPlan {
             ),
             2..=8 => true,
             _ => {
-                capabilities
-                    .intersects(VkDeviceCapabilities::UNSIGNED_DOT_PRODUCT | VkDeviceCapabilities::QCOM_COOPMAT_INT8)
-                    || int8_gemm(capabilities)
+                capabilities.intersects(
+                    VkDeviceCapabilities::UNSIGNED_DOT_PRODUCT
+                        | VkDeviceCapabilities::SIGNED_DOT_PRODUCT
+                        | VkDeviceCapabilities::QCOM_COOPMAT_INT8,
+                ) || int8_gemm(capabilities)
             },
         }
     }
@@ -624,13 +623,35 @@ fn int8_block_n(k_slices: u32) -> u32 {
     }
 }
 
-fn tensor_tiling(m: u32) -> GemmTiling {
-    match m {
-        0..=16 => GemmTiling::Tile16x64x64Simdgroups1x4x2,
-        17..=32 => GemmTiling::Tile32x64x64Simdgroups1x4x2,
-        33..=64 => GemmTiling::Tile64x128x32Simdgroups2x4x1,
-        _ => GemmTiling::Tile128x128x32Simdgroups2x4x1,
-    }
+fn tensor_tiling(
+    m: u32,
+    n: u32,
+    units: Option<u32>,
+    max_shared: u32,
+) -> Option<GemmTiling> {
+    let candidates: &[GemmTiling] = match m {
+        0..=16 => &[GemmTiling::Tile16x64x64Simdgroups1x4x2],
+        17..=32 => &[GemmTiling::Tile32x64x64Simdgroups1x4x2, GemmTiling::Tile16x64x64Simdgroups1x4x2],
+        33..=64 => &[
+            GemmTiling::Tile64x128x32Simdgroups2x4x1,
+            GemmTiling::Tile32x64x64Simdgroups1x4x2,
+            GemmTiling::Tile16x64x64Simdgroups1x4x2,
+        ],
+        _ => &[
+            GemmTiling::Tile128x128x32Simdgroups2x4x1,
+            GemmTiling::Tile64x128x32Simdgroups2x4x1,
+            GemmTiling::Tile32x64x64Simdgroups1x4x2,
+            GemmTiling::Tile16x64x64Simdgroups1x4x2,
+        ],
+    };
+    let fits = |tiling: &&GemmTiling| 16 * tiling.tensor_staging() <= max_shared;
+    let target = units.unwrap_or(0);
+    candidates
+        .iter()
+        .copied()
+        .filter(|t| fits(&t))
+        .find(|t| m.div_ceil(t.block_m()) * n.div_ceil(t.block_n()) >= target)
+        .or_else(|| candidates.iter().copied().rev().find(|t| fits(&t)))
 }
 
 fn scalar_tiling(
@@ -638,14 +659,29 @@ fn scalar_tiling(
     n: u32,
     k: u32,
     group: Option<u32>,
+    units: Option<u32>,
 ) -> GemmTiling {
     const SIMDGROUP_QUANT_SMALL_M_MAX: u32 = 32;
     const SIMDGROUP_QUANT_NARROW_BLOCK_M: u32 = 8;
     const SIMDGROUP_QUANT_LARGE_M_MIN: u32 = 64;
     const SIMDGROUP_QUANT_WIDE_N_MIN: u32 = 6144;
+    let fills =
+        |tiling: GemmTiling| units.is_none_or(|u| m.div_ceil(tiling.block_m()) * n.div_ceil(tiling.block_n()) >= u);
     let tiling = match group {
-        None if 2 * m.max(n) > k => GemmTiling::Tile64x64x16Simdgroups2x2,
-        None => GemmTiling::Tile64x32x32Simdgroups2x2,
+        None if 2 * m.max(n) > k => {
+            if fills(GemmTiling::Tile64x64x16Simdgroups2x2) {
+                GemmTiling::Tile64x64x16Simdgroups2x2
+            } else {
+                GemmTiling::Tile32x32x32Simdgroups2x2
+            }
+        },
+        None => {
+            if fills(GemmTiling::Tile64x32x32Simdgroups2x2) {
+                GemmTiling::Tile64x32x32Simdgroups2x2
+            } else {
+                GemmTiling::Tile32x32x32Simdgroups2x2
+            }
+        },
         Some(_) if m < SIMDGROUP_QUANT_SMALL_M_MAX => {
             if m.is_multiple_of(SIMDGROUP_QUANT_NARROW_BLOCK_M) {
                 GemmTiling::Tile8x32x32Simdgroups1x1
@@ -653,7 +689,12 @@ fn scalar_tiling(
                 GemmTiling::Tile32x32x32Simdgroups2x2
             }
         },
-        Some(_) if m >= SIMDGROUP_QUANT_LARGE_M_MIN && n >= SIMDGROUP_QUANT_WIDE_N_MIN && n.is_multiple_of(64) => {
+        Some(_)
+            if m >= SIMDGROUP_QUANT_LARGE_M_MIN
+                && n >= SIMDGROUP_QUANT_WIDE_N_MIN
+                && n.is_multiple_of(64)
+                && fills(GemmTiling::Tile64x64x32Simdgroups2x2) =>
+        {
             GemmTiling::Tile64x64x32Simdgroups2x2
         },
         Some(_) => GemmTiling::Tile32x32x32Simdgroups2x2,

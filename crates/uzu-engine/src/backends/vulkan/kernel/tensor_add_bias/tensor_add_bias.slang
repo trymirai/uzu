@@ -8,7 +8,7 @@ import definitions;
   Ptr<T, Access.ReadWrite> output,
   uint num_cols,
   uint length,
-  [[Axis("length", "32")]] uint position,
+  [[Axis("length", "256")]] uint position,
   [[Specialize]] bool in_place,
 ) {
   let value = in_place_load(input, output, position, in_place);

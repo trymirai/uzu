@@ -6,7 +6,7 @@ use crate::{
         },
         vulkan::{
             Error, VkCommandBufferEncoding, VkContext, Vulkan,
-            gpu_types::constants::ATTENTION_GEMM_BLOCK_KEYS,
+            gpu_types::constants::{ATTENTION_GEMM_BLOCK_KEYS, ATTENTION_GEMM_QUERIES, ATTENTION_TWO_PASS_SIMDGROUPS},
             kernel::{AttentionGemmVulkanKernel, AttentionTwoPass1VulkanKernel, AttentionTwoPass2VulkanKernel},
         },
     },
@@ -15,10 +15,10 @@ use crate::{
 
 const TWO_PASS_MAX_SUFFIX: u32 = 8;
 const SPLIT_MAX_SUFFIX: u32 = 64;
-const MAX_BLOCKS: u32 = 32;
 
 pub struct VkAttentionKernel {
     config: AttentionKernelConfig,
+    compute_units: u32,
     gemm: Option<[AttentionGemmVulkanKernel; 2]>,
     two_pass: [AttentionTwoPass1VulkanKernel; 2],
     merge: AttentionTwoPass2VulkanKernel,
@@ -52,6 +52,7 @@ impl AttentionKernel for VkAttentionKernel {
         }
         Ok(Self {
             config,
+            compute_units: context.device().physical_device.gpu_core_count.unwrap_or(16),
             gemm: [64, 128, 256].contains(&config.head_dim).then(|| by_trie!(AttentionGemmVulkanKernel)).transpose()?,
             two_pass: by_trie!(AttentionTwoPass1VulkanKernel)?,
             merge: AttentionTwoPass2VulkanKernel::new(
@@ -96,10 +97,19 @@ impl AttentionKernel for VkAttentionKernel {
         let gqa_factor = config.num_q_heads / config.num_groups;
         let mut output = command_buffer
             .allocate_scratch_for_shape(&[suffix_length, config.num_q_heads, config.head_dim], config.data_type)?;
+        let use_gemm = self.gemm.is_some() && suffix_length > TWO_PASS_MAX_SUFFIX;
         let blocks = if suffix_length <= TWO_PASS_MAX_SUFFIX {
-            MAX_BLOCKS
+            let base = config.num_q_heads.div_ceil(ATTENTION_TWO_PASS_SIMDGROUPS) * suffix_length;
+            let target = (2 * self.compute_units).div_ceil(base.max(1)).clamp(8, 64);
+            sequence_length.div_ceil(16).min(target).max(1)
         } else if suffix_length <= SPLIT_MAX_SUFFIX {
-            sequence_length.div_ceil(ATTENTION_GEMM_BLOCK_KEYS).min(MAX_BLOCKS)
+            let base = if use_gemm {
+                (gqa_factor * suffix_length).div_ceil(ATTENTION_GEMM_QUERIES) * config.num_groups
+            } else {
+                config.num_q_heads.div_ceil(ATTENTION_TWO_PASS_SIMDGROUPS) * suffix_length
+            };
+            let target = (2 * self.compute_units).div_ceil(base.max(1)).clamp(1, 32);
+            sequence_length.div_ceil(ATTENTION_GEMM_BLOCK_KEYS).min(target).max(1)
         } else {
             1
         };
@@ -138,7 +148,7 @@ impl AttentionKernel for VkAttentionKernel {
             };
         }
         match &self.gemm {
-            Some(gemm) if suffix_length > TWO_PASS_MAX_SUFFIX => partials!(gemm[is_trie]),
+            Some(gemm) if use_gemm => partials!(gemm[is_trie]),
             _ => partials!(self.two_pass[is_trie]),
         }
         self.merge.encode(
