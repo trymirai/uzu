@@ -1,6 +1,10 @@
+use std::{mem::size_of_val, sync::Arc};
+
+use bytemuck::{AnyBitPattern, NoUninit};
+
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
+        Backend, BufferRef, CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
         gpu_types::trellis::{COLUMN_GROUP_COUNT, MAX_DIMENSION, MAX_HADAMARD_SIZE, MIN_HADAMARD_SIZE},
         kernel::{TrellisTransformKernel, matmul::MatmulA, mixing_dimension},
     },
@@ -26,8 +30,9 @@ impl<B: Backend> TrellisPreparation<B> {
         has_biases: bool,
         spec: &AnyWeightMatrixSpec,
         weights_tree: &ParameterTree<'_, B>,
+        loaded: &mut Vec<(Arc<Self>, Box<[i32]>, Box<[f32]>)>,
         context: &B::Context,
-    ) -> Result<Self, LinearBlockError<B>> {
+    ) -> Result<Arc<Self>, LinearBlockError<B>> {
         if has_biases {
             return Err(LinearBlockError::UnsupportedConfiguration("Kronecker linear biases".into()));
         }
@@ -43,13 +48,6 @@ impl<B: Backend> TrellisPreparation<B> {
                 "Kronecker rotation over {input_dimension} columns"
             )));
         }
-        let kernel = <B::Kernels as Kernels>::TrellisTransformKernel::new(context, input_dimension)
-            .map_err(LinearBlockError::Backend)?;
-        let signs = weights_tree.read_buffer("incoherence_signs.signs", &[input_dimension], DataType::I32).await?;
-        let mixing_dimension = mixing_dimension(input_dimension);
-        let orthogonal_factor = weights_tree
-            .read_buffer("incoherence_signs.orthogonal_factor", &[mixing_dimension, mixing_dimension], DataType::F32)
-            .await?;
         let trellis_weights = match spec {
             AnyWeightMatrixSpec::OutputStackSpec(stack) => {
                 stack.parts.iter().all(|part| matches!(part.spec, AnyWeightMatrixSpec::QtipGaussianSpec(_)))
@@ -59,12 +57,26 @@ impl<B: Backend> TrellisPreparation<B> {
         if !trellis_weights {
             return Err(LinearBlockError::UnsupportedConfiguration("expected Trellis weights".into()));
         }
-        Ok(Self {
-            kernel,
-            signs,
-            orthogonal_factor,
+        let signs = weights_tree.read_slice::<i32>("incoherence_signs.signs", &[input_dimension]).await?;
+        let mixing_dimension = mixing_dimension(input_dimension);
+        let orthogonal_factor = weights_tree
+            .read_slice::<f32>("incoherence_signs.orthogonal_factor", &[mixing_dimension, mixing_dimension])
+            .await?;
+        if let Some((preparation, ..)) = loaded
+            .iter()
+            .find(|(_, other_signs, other_factor)| *other_signs == signs && *other_factor == orthogonal_factor)
+        {
+            return Ok(Arc::clone(preparation));
+        }
+        let preparation = Arc::new(Self {
+            kernel: <B::Kernels as Kernels>::TrellisTransformKernel::new(context, input_dimension)
+                .map_err(LinearBlockError::Backend)?,
+            signs: upload::<B>(&signs, context).map_err(LinearBlockError::Backend)?,
+            orthogonal_factor: upload::<B>(&orthogonal_factor, context).map_err(LinearBlockError::Backend)?,
             input_dimension,
-        })
+        });
+        loaded.push((Arc::clone(&preparation), signs, orthogonal_factor));
+        Ok(preparation)
     }
 
     pub fn prepare(
@@ -93,4 +105,13 @@ impl<B: Backend> TrellisPreparation<B> {
             scales,
         })
     }
+}
+
+fn upload<B: Backend>(
+    values: &[impl NoUninit + AnyBitPattern],
+    context: &B::Context,
+) -> Result<B::GlobalGpuBuffer, B::Error> {
+    let mut buffer = context.create_buffer_cpu_gpu(size_of_val(values))?;
+    buffer.copyin(values);
+    buffer.handoff()
 }

@@ -1,6 +1,45 @@
-#include "moe_common.h"
+#include "moe_trellis.h"
 
 // Fallback for pre-m3 chips
+
+KERNEL(MoeTrellisRotate)(
+    const device bfloat* input,
+    const device int* signs,
+    device bfloat* output,
+    device float* sums,
+    const uint dim SPECIALIZE,
+    const constant uint& row_count,
+    threadgroup float* tgm THREADGROUP((dim / 32).min(32) * 32),
+    uint lane THREADS(METAL_SIMD_SIZE),
+    uint sg THREADS(4),
+    uint row GROUPS(row_count)
+) {
+  trellis_rotate_row_4sg(
+      input + size_t(row) * dim,
+      signs,
+      output + size_t(row) * dim,
+      sums + size_t(row) * 4u,
+      tgm,
+      dim,
+      sg,
+      lane
+  );
+}
+
+KERNEL(MoeTrellisRotateInPlace)(
+    device bfloat* data,
+    const device int* signs,
+    device float* sums,
+    const uint dim SPECIALIZE,
+    const constant uint& row_count,
+    threadgroup float* tgm THREADGROUP((dim / 32).min(32) * 32),
+    uint lane THREADS(METAL_SIMD_SIZE),
+    uint sg THREADS(4),
+    uint row GROUPS(row_count)
+) {
+  device bfloat* ptr = data + size_t(row) * dim;
+  trellis_rotate_row_4sg(ptr, signs, ptr, sums + size_t(row) * 4u, tgm, dim, sg, lane);
+}
 
 KERNEL(MoeRouterLogits)(
     const device uint4* input,
@@ -188,10 +227,37 @@ METAL_FUNC void project_panel(
   }
 }
 
+template <typename InputRow, typename Store>
+METAL_FUNC void project_trellis_panel(
+    WorkChunk w,
+    const device uint* routes,
+    TrellisSlice mat,
+    const device uint4* input,
+    uint row,
+    uint first,
+    uint count,
+    uint lane,
+    InputRow input_row,
+    Store store
+) {
+  if (count == 1) {
+    uint2 pairs[1] = {w.token_slot(routes, first)};
+    project_trellis_simd<1>(mat, input, pairs, row, lane, input_row, [&](uint, uint r, float v) {
+      store(0u, r - row, v);
+    });
+  } else {
+    project_trellis_simd8(routes, w, mat, input, row, first, count, lane, input_row, [&](uint t, uint col, float2 v) {
+      store(t, col, v.x);
+      store(t, col + 1, v.y);
+    });
+  }
+}
+
 KERNEL(MoeGateUp)(
     const device uint4* input,
     const constant uzu::moe::MoeWeights& weights,
     const device uint* routes,
+    const device float* column_sums OPTIONAL(format == MoeExpertFormat::MiraiS),
     device bfloat* hidden,
     const uint model_dim SPECIALIZE,
     const uint hidden_dim SPECIALIZE,
@@ -220,7 +286,6 @@ KERNEL(MoeGateUp)(
   WorkChunk w = expert_work(routes, work, block, num_shared, num_active, batch_dim, panel_tokens);
   if (w.chunk_m == 0)
     return;
-  auto mat = expert_projection<true>(weights, w.expert, num_shared, model_dim, 2 * hidden_dim, format);
   uint row = (sg / 2) * hidden_dim + block * 32 + (sg % 2) * 16;
   ExpertActivation activation{
       act_type,
@@ -236,18 +301,14 @@ KERNEL(MoeGateUp)(
   };
   for (uint first = 0; first < w.chunk_m; first += 16) {
     uint count = min(16u, w.chunk_m - first);
-    project_panel(
-        w,
-        routes,
-        mat,
-        input,
-        row,
-        first,
-        count,
-        lane,
-        [](uint2 p) { return p.x; },
-        [&](uint t, uint col, float v) { projection[t * 64 + sg * 16 + col] = v; }
-    );
+    auto store = [&](uint t, uint col, float v) { projection[t * 64 + sg * 16 + col] = v; };
+    if (format == MoeExpertFormat::MiraiS) {
+      auto mat = trellis_projection(weights, w.expert, num_shared, model_dim, 2 * hidden_dim, false, column_sums);
+      project_trellis_panel(w, routes, mat, input, row, first, count, lane, [](uint2 p) { return p.x; }, store);
+    } else {
+      auto mat = expert_projection<true>(weights, w.expert, num_shared, model_dim, 2 * hidden_dim, format);
+      project_panel(w, routes, mat, input, row, first, count, lane, [](uint2 p) { return p.x; }, store);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint t = sg; t < count; t += 4) {
       uint2 pair = w.token_slot(routes, first + t);
@@ -266,6 +327,7 @@ KERNEL(MoeDown)(
     const constant uzu::moe::MoeWeights& weights,
     const device uint* routes,
     const device float* expert_scores,
+    const device float* column_sums OPTIONAL(format == MoeExpertFormat::MiraiS),
     device atomic_float* accum,
     const uint model_dim SPECIALIZE,
     const uint hidden_dim SPECIALIZE,
@@ -286,11 +348,10 @@ KERNEL(MoeDown)(
   WorkChunk w = expert_work(routes, work, block, num_shared, num_active, batch_dim, panel_tokens);
   if (w.chunk_m == 0)
     return;
-  auto mat = expert_projection<false>(weights, w.expert, num_shared, hidden_dim, model_dim, format);
   auto hidden_row = [&](uint2 p) { return p.x * num_active + p.y; };
   for (uint first = 0; first < w.chunk_m; first += 16) {
     uint count = min(16u, w.chunk_m - first);
-    project_panel(w, routes, mat, hidden, row, first, count, lane, hidden_row, [&](uint t, uint col, float v) {
+    auto store = [&](uint t, uint col, float v) {
       uint2 p = w.token_slot(routes, first + t);
       float contribution = v * expert_scores[hidden_row(p)];
       if (panel_tokens == 0) {
@@ -302,7 +363,14 @@ KERNEL(MoeDown)(
       } else {
         atomic_fetch_add_explicit(accum + size_t(p.x) * model_dim + row + col, contribution, memory_order_relaxed);
       }
-    });
+    };
+    if (format == MoeExpertFormat::MiraiS) {
+      auto mat = trellis_projection(weights, w.expert, num_shared, hidden_dim, model_dim, true, column_sums);
+      project_trellis_panel(w, routes, mat, hidden, row, first, count, lane, hidden_row, store);
+    } else {
+      auto mat = expert_projection<false>(weights, w.expert, num_shared, hidden_dim, model_dim, format);
+      project_panel(w, routes, mat, hidden, row, first, count, lane, hidden_row, store);
+    }
   }
 }
 

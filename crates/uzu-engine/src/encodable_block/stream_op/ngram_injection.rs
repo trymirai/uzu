@@ -92,8 +92,8 @@ impl<B: Backend> NGramInjectionState<B> {
 
 pub struct NGramInjection<B: Backend> {
     ngram_embedding: EmbeddingTableDisk,
-    /// Decodes a quantized [`Self::ngram_embedding`], with its output Hadamard signs.
-    ngram_lookup: Option<(<B::Kernels as Kernels>::InputEmbeddingLookupKernel, B::GlobalGpuBuffer)>,
+    /// Decodes a quantized [`Self::ngram_embedding`], with its output Hadamard signs if it has a Hadamard.
+    ngram_lookup: Option<(<B::Kernels as Kernels>::InputEmbeddingLookupKernel, Option<B::GlobalGpuBuffer>)>,
     /// `embedding_dim -> stream_count * model_dim`
     key_projection: Box<dyn Linear<B>>,
     /// `embedding_dim -> model_dim`
@@ -188,7 +188,11 @@ impl<B: Backend> NGramInjection<B> {
                     quantized.hadamard_size,
                 )
                 .map_err(StreamOpNewError::Backend)?,
-                ngram_tree.read_buffer("incoherence_signs.output_signs", &[row_dim], DataType::I32).await?,
+                if quantized.hadamard_size != 0 {
+                    Some(ngram_tree.read_buffer("incoherence_signs.output_signs", &[row_dim], DataType::I32).await?)
+                } else {
+                    None
+                },
             )),
             None => None,
         };
@@ -375,7 +379,7 @@ impl<B: Backend> NGramInjection<B> {
                 Some(&scales),
                 zero_points,
                 biases,
-                Some(output_signs),
+                output_signs.as_ref(),
                 None::<&B::GlobalGpuBuffer>,
                 None::<&B::GlobalGpuBuffer>,
                 None::<&B::GlobalGpuBuffer>,

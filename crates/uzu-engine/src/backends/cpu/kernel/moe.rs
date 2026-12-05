@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use half::bf16;
 
 use crate::{
@@ -7,11 +9,20 @@ use crate::{
             gpu_types::{
                 hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
                 moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
+                trellis::TrellisCodebook,
             },
-            kernel::moe::{MoeExpertActivation, MoeKernel},
+            kernel::{
+                matmul::TrellisFormat,
+                moe::{MoeExpertActivation, MoeKernel},
+            },
         },
         cpu::{
-            Cpu, buffer::CpuBufferExt, command_buffer::CpuCommandBufferEncoding, context::CpuContext, error::CpuError,
+            Cpu,
+            buffer::CpuBufferExt,
+            command_buffer::CpuCommandBufferEncoding,
+            context::CpuContext,
+            error::CpuError,
+            kernel::{activation_transform::hadamard_transform, matmul::reference::WeightData},
         },
     },
     utils::pointers::{SendPtr, SendPtrMut},
@@ -46,6 +57,22 @@ fn hadamard32_in_place(values: &mut [f32]) {
     for block in values.as_chunks_mut::<32>().0 {
         super::activation_transform::hadamard_transform(block);
     }
+}
+
+fn kronecker_rotate(
+    values: &[f32],
+    signs: &[i32],
+) -> Vec<f32> {
+    let mut rotated: Vec<f32> = values.iter().zip(signs).map(|(&v, &s)| v * s as f32).collect();
+    hadamard_transform(&mut rotated);
+    rotated.iter().map(|&v| bf16::from_f32(v).to_f32()).collect()
+}
+
+fn matvec(
+    weights: &[f32],
+    input: &[f32],
+) -> Vec<f32> {
+    weights.chunks_exact(input.len()).map(|row| row.iter().zip(input).map(|(w, x)| w * x).sum()).collect()
 }
 
 fn u4_matvec(
@@ -104,6 +131,28 @@ struct ExpertProjection {
 }
 
 impl ExpertProjection {
+    fn decode_trellis(
+        &self,
+        expert: usize,
+        rows: usize,
+        cols: usize,
+        codebook: TrellisCodebook,
+    ) -> Vec<f32> {
+        let [offset, transition_bits] = unsafe { *self.zero_points.unwrap().as_ptr().cast::<[u32; 2]>().add(expert) };
+        WeightData::Trellis {
+            codes: SendPtr(self.weights.as_ptr().wrapping_add(offset as usize)),
+            row_scales: SendPtr(self.scales.as_ptr().cast::<f32>().wrapping_add(expert * rows)),
+            rows,
+            format: TrellisFormat {
+                vector_width: 2,
+                transition_bits,
+                restart_columns: None,
+            },
+            codebook,
+        }
+        .decode_trellis(cols)
+    }
+
     fn matvec(
         &self,
         x: &[f32],
@@ -323,7 +372,7 @@ impl MoeKernel for CpuMoeKernel {
         let router_bias_ptr = self.has_router_bias.then(|| buffer_ptr::<bf16>(weights.router_bias.unwrap()));
         let expert_bias_ptr = weights.expert_bias.map(buffer_ptr::<f32>);
         let gate_ptr = has_shared_gate.then(|| buffer_ptr::<bf16>(weights.gate_weights.unwrap()));
-        let nvfp4 = self.expert_format == MoeExpertFormat::Nvfp4;
+        let mirai_m = self.expert_format == MoeExpertFormat::MiraiM;
         let routed = (
             ExpertProjection {
                 weights: buffer_ptr(weights.routed_up_weights),
@@ -357,6 +406,8 @@ impl MoeKernel for CpuMoeKernel {
         let up_output_signs = weights.up_output_signs.map(buffer_ptr::<i32>);
         let down_input_signs = weights.down_input_signs.map(buffer_ptr::<i32>);
         let down_output_signs = weights.down_output_signs.map(buffer_ptr::<i32>);
+        let input_signs = weights.input_signs.map(buffer_ptr::<i32>);
+        let codebooks = weights.codebooks.map(buffer_ptr::<[TrellisCodebook; 2]>);
         command_buffer.push_command(move || {
             let up_out_dim = 2 * hidden_dim;
 
@@ -371,6 +422,8 @@ impl MoeKernel for CpuMoeKernel {
             let up_signs = signs(up_output_signs, up_out_dim);
             let down_in_signs = signs(down_input_signs, hidden_dim);
             let down_out_signs = signs(down_output_signs, model_dim);
+            let input_signs = signs(input_signs, model_dim);
+            let mut trellis_experts = HashMap::new();
             for token in 0..batch_dim {
                 let x: Vec<f32> =
                     input[token * model_dim..(token + 1) * model_dim].iter().map(|v| v.to_f32()).collect();
@@ -387,6 +440,7 @@ impl MoeKernel for CpuMoeKernel {
                     weight_scale,
                 );
 
+                let rotated = input_signs.map(|signs| kronecker_rotate(&x, signs));
                 let mut accum = vec![0.0f32; model_dim];
                 for (expert, score) in active {
                     let (local_expert, (up, down)) = if expert < num_shared {
@@ -394,8 +448,20 @@ impl MoeKernel for CpuMoeKernel {
                     } else {
                         (expert - num_shared, &routed)
                     };
-                    let mut up_gate = up.matvec(&x, local_expert, up_out_dim);
-                    if !nvfp4 {
+                    let trellis = codebooks.map(|codebooks| {
+                        let [up_codebook, down_codebook] = unsafe { *codebooks.as_ptr() };
+                        &*trellis_experts.entry(expert).or_insert_with(|| {
+                            (
+                                up.decode_trellis(local_expert, up_out_dim, model_dim, up_codebook),
+                                down.decode_trellis(local_expert, model_dim, hidden_dim, down_codebook),
+                            )
+                        })
+                    });
+                    let mut up_gate = match (trellis, &rotated) {
+                        (Some((up_weights, _)), Some(rotated)) => matvec(up_weights, rotated),
+                        _ => up.matvec(&x, local_expert, up_out_dim),
+                    };
+                    if mirai_m {
                         hadamard32_in_place(&mut up_gate);
                         for (v, &sign) in up_gate.iter_mut().zip(up_signs.unwrap()) {
                             *v *= sign as f32;
@@ -404,7 +470,7 @@ impl MoeKernel for CpuMoeKernel {
                     let mut hidden: Vec<f32> = (0..hidden_dim)
                         .map(|h| expert_activation(up_gate[h], up_gate[hidden_dim + h], activation))
                         .collect();
-                    if !nvfp4 {
+                    if mirai_m {
                         for (v, &sign) in hidden.iter_mut().zip(down_in_signs.unwrap()) {
                             *v *= sign as f32;
                         }
@@ -414,13 +480,18 @@ impl MoeKernel for CpuMoeKernel {
                             *v = bf16::from_f32(*v).to_f32();
                         }
                     }
-                    let down = down.matvec(&hidden, local_expert, model_dim);
+                    let down = match trellis {
+                        Some((_, down_weights)) => {
+                            matvec(down_weights, &kronecker_rotate(&hidden, down_in_signs.unwrap()))
+                        },
+                        None => down.matvec(&hidden, local_expert, model_dim),
+                    };
                     for (dst, &val) in accum.iter_mut().zip(down.iter()) {
                         *dst += score * val;
                     }
                 }
 
-                if !nvfp4 {
+                if mirai_m {
                     hadamard32_in_place(&mut accum);
                     for (v, &sign) in accum.iter_mut().zip(down_out_signs.unwrap()) {
                         *v *= sign as f32;

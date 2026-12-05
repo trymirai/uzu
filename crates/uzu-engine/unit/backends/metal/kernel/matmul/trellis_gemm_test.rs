@@ -103,6 +103,8 @@ fn run_forced_plans(format: TrellisFormat) {
 #[case::v4_t6_r40(V4_T6_R40)]
 #[case::v4_t8_no_restart(V4_T8_NO_RESTART)]
 #[case::v2_t1(TrellisFormat { transition_bits: 1, ..V2_T4 })]
+#[case::v2_t9(TrellisFormat { transition_bits: 9, ..V2_T4 })]
+#[case::v2_t10(TrellisFormat { transition_bits: 10, ..V2_T4 })]
 #[case::v4_t1(TrellisFormat { transition_bits: 1, ..V4_T8_NO_RESTART })]
 #[case::v4_t2(TrellisFormat { transition_bits: 2, ..V4_T8_NO_RESTART })]
 fn trellis_forced_plans_match_cpu_reference(#[case] format: TrellisFormat) {

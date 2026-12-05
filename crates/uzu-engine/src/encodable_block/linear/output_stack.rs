@@ -1,4 +1,4 @@
-use std::{ops::Range, sync::Arc};
+use std::ops::Range;
 
 use crate::{
     backends::common::{
@@ -70,6 +70,7 @@ impl<B: Backend> OutputStack<B> {
             return Err(LinearBlockError::UnsupportedConfiguration("expected input-output Hadamard transform".into()));
         }
         let mut loaded_rotations = Vec::new();
+        let mut loaded_kronecker = Vec::new();
         let mut shared_rotation = None;
         let mut kronecker = None;
         let mut output_factors = None;
@@ -80,7 +81,7 @@ impl<B: Backend> OutputStack<B> {
                 incoherence_spec: Some(AnyIncoherenceProcessorSpec::KroneckerSpec(processor)),
                 ..
             }) if processor.processing_mode == IncoherenceProcessingMode::Input => {
-                kronecker = Some(Arc::new(
+                kronecker = Some(
                     TrellisPreparation::load(
                         input_dim,
                         weights_data_type,
@@ -89,10 +90,11 @@ impl<B: Backend> OutputStack<B> {
                         bias_tree.is_some(),
                         &quantization_spec,
                         tree,
+                        &mut loaded_kronecker,
                         context,
                     )
                     .await?,
-                ));
+                );
                 quantized_tree = Some(tree.subtree("quantized"));
                 *quantization_spec
             },
@@ -169,16 +171,42 @@ impl<B: Backend> OutputStack<B> {
         for (index, (rows, spec)) in specs.into_iter().enumerate() {
             let part_tree = stacked.then(|| tree.subtree(&format!("parts.{index}")));
             let tree = part_tree.as_ref().unwrap_or(tree);
-            let (spec, hadamard_size) = match spec {
+            let (spec, hadamard_size, part_kronecker) = match spec {
                 AnyWeightMatrixSpec::HybridSpec(HybridSpec {
                     quantization_spec,
                     incoherence_spec: Some(AnyIncoherenceProcessorSpec::HadamardSpec(hadamard)),
                     ..
                 }) if hadamard.processing_mode == IncoherenceProcessingMode::Input => {
-                    (*quantization_spec, Some(hadamard.block_size))
+                    (*quantization_spec, Some(hadamard.block_size), None)
                 },
-                spec => (spec, None),
+                AnyWeightMatrixSpec::HybridSpec(HybridSpec {
+                    quantization_spec,
+                    incoherence_spec: Some(AnyIncoherenceProcessorSpec::KroneckerSpec(processor)),
+                    ..
+                }) if processor.processing_mode == IncoherenceProcessingMode::Input => {
+                    if shared_rotation.is_some() {
+                        return Err(LinearBlockError::UnsupportedConfiguration(
+                            "part Kronecker rotation cannot be combined with shared rotation".into(),
+                        ));
+                    }
+                    let preparation = TrellisPreparation::load(
+                        input_dim,
+                        weights_data_type,
+                        input_data_type,
+                        output_data_type,
+                        bias_tree.is_some(),
+                        &quantization_spec,
+                        tree,
+                        &mut loaded_kronecker,
+                        context,
+                    )
+                    .await?;
+                    (*quantization_spec, None, Some(preparation))
+                },
+                spec => (spec, None, None),
             };
+            let has_quantized_tree = hadamard_size.is_some() || part_kronecker.is_some();
+            let kronecker = part_kronecker.or_else(|| kronecker.clone());
             if matches!(spec, AnyWeightMatrixSpec::QtipGaussianSpec(_)) && kronecker.is_none() {
                 return Err(LinearBlockError::UnsupportedConfiguration(
                     "Trellis weights require Kronecker input preparation".into(),
@@ -195,7 +223,7 @@ impl<B: Backend> OutputStack<B> {
                 shared_rotation
             };
             let rht = rotation.map(|index| &loaded_rotations[index].0);
-            let quantized_tree = hadamard_size.map(|_| tree.subtree("quantized"));
+            let quantized_tree = has_quantized_tree.then(|| tree.subtree("quantized"));
             let tree = quantized_tree.as_ref().unwrap_or(tree);
             let mut matrix = LinearMatmul::load(
                 input_dim,
@@ -227,8 +255,8 @@ impl<B: Backend> OutputStack<B> {
             } else {
                 (rht, format)
             };
-            let preparation = if let Some(trellis) = &kronecker {
-                InputPreparation::Trellis(Arc::clone(trellis))
+            let preparation = if let Some(trellis) = kronecker {
+                InputPreparation::Trellis(trellis)
             } else {
                 ScalarPreparation::new(
                     input_dim,
@@ -328,7 +356,7 @@ impl<B: Backend> OutputStack<B> {
         let mut output = command_buffer
             .allocate_scratch_for_shape(&[batch_dim, output_dim], self.data_type)
             .map_err(LinearEncodeError::Backend)?;
-        let mut prepared: Vec<(Option<usize>, ActivationFormat, LinearInput<B>)> = Vec::new();
+        let mut prepared: Vec<(&InputPreparation<B>, Option<usize>, ActivationFormat, LinearInput<B>)> = Vec::new();
         for part in &self.parts {
             let (column, column_count, gather) = match rows {
                 OutputRows::Gather {
@@ -361,16 +389,16 @@ impl<B: Backend> OutputStack<B> {
                 offset,
             } = input
             {
-                if let Some(index) =
-                    prepared.iter().position(|(rotation, f, _)| *rotation == part.rotation && *f == format)
-                {
+                if let Some(index) = prepared.iter().position(|(preparation, rotation, f, _)| {
+                    preparation.shares_input(&part.preparation) && *rotation == part.rotation && *f == format
+                }) {
                     Some(index)
                 } else if let Some(values) = part
                     .preparation
                     .prepare(values.subrange(offset..), batch_dim, format, command_buffer)
                     .map_err(LinearEncodeError::Backend)?
                 {
-                    prepared.push((part.rotation, format, values));
+                    prepared.push((&part.preparation, part.rotation, format, values));
                     Some(prepared.len() - 1)
                 } else {
                     None
@@ -384,7 +412,7 @@ impl<B: Backend> OutputStack<B> {
             };
             if let Some(index) = index {
                 part.matrix.encode_columns(
-                    prepared[index].2.as_ref(),
+                    prepared[index].3.as_ref(),
                     batch_dim,
                     &mut output,
                     column,

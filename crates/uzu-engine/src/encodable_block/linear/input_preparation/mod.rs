@@ -26,6 +26,18 @@ impl<B: Backend> InputPreparation<B> {
         }
     }
 
+    /// Whether parts with these preparations, the same rotation and format can share one prepared input.
+    pub fn shares_input(
+        &self,
+        other: &Self,
+    ) -> bool {
+        match (self, other) {
+            (Self::Trellis(preparation), Self::Trellis(other)) => Arc::ptr_eq(preparation, other),
+            (Self::Scalar(_), Self::Scalar(_)) => true,
+            _ => false,
+        }
+    }
+
     pub fn is_identity(&self) -> bool {
         matches!(self, Self::Scalar(preparation) if preparation.is_identity())
     }

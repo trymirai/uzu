@@ -136,18 +136,23 @@ impl EmbeddingTableDisk {
         subtree: &ParameterTree<'_, B>,
         files: &mut SharedFiles,
     ) -> Result<Self, EmbeddingTableDiskError<B>> {
-        if let Ok(AnyWeightMatrixSpec::HybridSpec(HybridSpec {
-            quantization_spec,
-            incoherence_spec:
-                Some(AnyIncoherenceProcessorSpec::HadamardSpec(HadamardSpec {
-                    block_size,
-                    processing_mode: IncoherenceProcessingMode::Output,
-                    ..
-                })),
-            ..
-        })) = subtree.metadata::<AnyWeightMatrixSpec>("spec")
-        {
-            let (bits, group_size, method) = match &*quantization_spec {
+        let hybrid_tree = subtree.subtree("quantized");
+        let quantized_spec = match subtree.metadata::<AnyWeightMatrixSpec>("spec") {
+            Ok(AnyWeightMatrixSpec::HybridSpec(HybridSpec {
+                quantization_spec,
+                incoherence_spec:
+                    Some(AnyIncoherenceProcessorSpec::HadamardSpec(HadamardSpec {
+                        block_size,
+                        processing_mode: IncoherenceProcessingMode::Output,
+                        ..
+                    })),
+                ..
+            })) => Some((*quantization_spec, block_size, &hybrid_tree)),
+            Ok(spec @ (AnyWeightMatrixSpec::IntSpec(_) | AnyWeightMatrixSpec::MLXSpec(_))) => Some((spec, 0, subtree)),
+            _ => None,
+        };
+        if let Some((quantization_spec, block_size, quantized)) = quantized_spec {
+            let (bits, group_size, method) = match &quantization_spec {
                 AnyWeightMatrixSpec::IntSpec(spec) if spec.is_symmetric => {
                     (spec.bits, spec.group_size, QuantizationMethod::ScaleSymmetric)
                 },
@@ -157,7 +162,6 @@ impl EmbeddingTableDisk {
             };
             let mode = QuantizationMode::from_unsigned_bits(bits)
                 .ok_or_else(|| EmbeddingTableDiskError::UnsupportedConfiguration(format!("{bits} bits")))?;
-            let quantized = subtree.subtree("quantized");
             let codes = [num_rows, row_dim / mode.packing_divisor()];
             let region = quantized.claim("weights", &codes, mode.storage_type())?;
             let file = files.open(&region.path).map_err(EmbeddingTableDiskError::Open)?;
