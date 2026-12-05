@@ -103,10 +103,6 @@ impl<B: Backend> Embedding<B> {
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<(Self, Option<Arc<B::GlobalGpuBuffer>>), EmbeddingError<B>> {
-        if *embedding_config.permute_indices() {
-            parameter_tree.ignore("index_permutation", &[vocab_size], DataType::I32)?;
-        }
-
         let tying = match embedding_config {
             AnyEmbeddingConfig::TiedEmbeddingConfig(_) => {
                 let embedding_tree = parameter_tree.subtree("embedding");
@@ -210,7 +206,9 @@ impl<B: Backend> Embedding<B> {
                 ..
             } => input_table,
         };
-        table.encode_lookup(token_ids, &mut output, batch_dim, self.input_scale, command_buffer);
+        table
+            .encode_lookup(token_ids, &mut output, batch_dim, self.input_scale, command_buffer)
+            .map_err(EmbeddingError::BackendError)?;
 
         Ok(output)
     }
@@ -230,7 +228,59 @@ impl<B: Backend> Embedding<B> {
             batch_dim > 0 && output_dim > 0 && (gather_indices.is_some() || output_dim <= self.vocab_size),
             "invalid embedding readout dimensions"
         );
-        let mut output_buffer = match &self.tying {
+        let tied_positions = match &self.tying {
+            EmbeddingTying::Tied {
+                table,
+                ..
+            } => table.row_positions.as_ref(),
+            EmbeddingTying::Untied {
+                ..
+            } => None,
+        };
+        let mut output_buffer = match (tied_positions, gather_indices) {
+            (Some(positions), Some(ids)) => {
+                let rows = positions
+                    .map_ids(ids, batch_dim * output_dim, command_buffer)
+                    .map_err(EmbeddingError::BackendError)?;
+                self.project_rows(input_buffer, batch_dim, output_dim, Some(&rows), command_buffer)?
+            },
+            (Some(positions), None) => {
+                let packed = self.project_rows(
+                    input_buffer,
+                    batch_dim,
+                    self.vocab_size,
+                    None::<&B::ScratchBuffer>,
+                    command_buffer,
+                )?;
+                positions
+                    .gather_logits(&packed, batch_dim, output_dim, self.data_type, command_buffer)
+                    .map_err(EmbeddingError::BackendError)?
+            },
+            (None, rows) => self.project_rows(input_buffer, batch_dim, output_dim, rows, command_buffer)?,
+        };
+        if apply_logit_transform && let Some(logit_transform) = &self.logit_transform {
+            let length = batch_dim * output_dim;
+            logit_transform.kernel.encode(
+                &mut output_buffer,
+                length,
+                logit_transform.scale,
+                logit_transform.soft_cap.unwrap_or(0.0),
+                command_buffer,
+            );
+        }
+
+        Ok(output_buffer)
+    }
+
+    fn project_rows(
+        &self,
+        input_buffer: impl BufferRef<Backend = B>,
+        batch_dim: u32,
+        output_dim: u32,
+        gather_indices: Option<impl BufferRef<Backend = B>>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, EmbeddingError<B>> {
+        match &self.tying {
             EmbeddingTying::Untied {
                 output,
                 ..
@@ -242,7 +292,7 @@ impl<B: Backend> Embedding<B> {
                     },
                     None => OutputRows::Prefix(output_dim),
                 };
-                output.encode_input(MatmulA::full_precision(input_buffer), batch_dim, rows, command_buffer)?
+                Ok(output.encode_input(MatmulA::full_precision(input_buffer), batch_dim, rows, command_buffer)?)
             },
             EmbeddingTying::Tied {
                 matrix,
@@ -271,21 +321,12 @@ impl<B: Backend> Embedding<B> {
                     k: self.model_dim,
                 };
                 readout.lock().encode(arguments, command_buffer).map_err(EmbeddingError::Matmul)?;
-                output
+                Ok(output)
             },
-        };
-
-        if apply_logit_transform && let Some(logit_transform) = &self.logit_transform {
-            let length = batch_dim * output_dim;
-            logit_transform.kernel.encode(
-                &mut output_buffer,
-                length,
-                logit_transform.scale,
-                logit_transform.soft_cap.unwrap_or(0.0),
-                command_buffer,
-            );
         }
-
-        Ok(output_buffer)
     }
 }
+
+#[cfg(test)]
+#[path = "../../unit/encodable_block/embedding_vocabulary_test.rs"]
+mod tests;

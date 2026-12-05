@@ -123,7 +123,9 @@ impl<B: Backend> PerLayerEmbedding<B> {
         let mut token_ple = command_buffer
             .allocate_scratch_for_shape(&[batch_dim, total_ple_dim], self.data_type)
             .map_err(PerLayerEmbeddingError::BackendError)?;
-        self.token_embedding.encode_lookup(token_ids, &mut token_ple, batch_dim, self.token_scale, command_buffer);
+        self.token_embedding
+            .encode_lookup(token_ids, &mut token_ple, batch_dim, self.token_scale, command_buffer)
+            .map_err(PerLayerEmbeddingError::BackendError)?;
 
         let mut model_projection_input = command_buffer
             .allocate_scratch_for_shape(&[batch_dim, self.model_dim], self.data_type)
