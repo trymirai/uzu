@@ -4,7 +4,10 @@ use derive_more::Debug;
 use thiserror::Error;
 
 use crate::{
-    backends::common::{Backend, BufferRef, CommandBuffer, CommandBufferEncoding, kernel::ActivationTransform},
+    backends::common::{
+        Backend, BufferRef, CommandBuffer,
+        kernel::{ActivationTransform, matmul::MatmulA},
+    },
     config::{
         residual::{AnyConnectionConfig, AnyResidualConfig, block_attention::QKVReadMode},
         token_mixer::AnyTokenMixerConfig,
@@ -15,7 +18,10 @@ use crate::{
         batch_topology::BatchTopology,
         convolution::{ConvolutionNewError, SeparableCausalConv},
         embedding_table_disk::SharedFiles,
-        linear::{InputRhtParameters, Linear, LinearBlockError, LinearEncodeError},
+        linear::{
+            InputAccess, InputPreparationMode, InputRhtParameters, LinearBlockError, LinearEncodeError, OutputBasis,
+            OutputRows, OutputStack,
+        },
         mixer::{Mixer, MixerEncodeError, MixerNewError, MixerState},
         mlp::{Mlp, MlpBlockNewError, MlpEncodeError},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
@@ -74,7 +80,7 @@ pub enum TransformerLayerError<B: Backend> {
 struct TransformerLayerConv<B: Backend> {
     model_dim: u32,
     pre_conv: SeparableCausalConv<B>,
-    kernel_projection: Box<dyn Linear<B>>,
+    kernel_projection: OutputStack<B>,
     post_conv: SeparableCausalConv<B>,
     input_rht: Option<(ActivationTransform<B>, Arc<B::GlobalGpuBuffer>)>,
     coefficient_count: u32,
@@ -146,12 +152,19 @@ impl<B: Backend> TransformerLayerConv<B> {
 
         let coefficient_count = config.conv_kernel_size * (model_dim / config.conv_group_size);
         let projection_dim = coefficient_count * 2;
-        let kernel_projection = <dyn Linear<B>>::new(
+        let kernel_projection_tree = parameter_tree.subtree("kernel_projection").subtree("weights");
+        let (kernel_projection, _) = OutputStack::load(
             model_dim,
             projection_dim,
             data_type,
-            false,
-            &parameter_tree.subtree("kernel_projection"),
+            data_type,
+            data_type,
+            kernel_projection_tree.metadata("spec").map_err(LinearBlockError::from)?,
+            &kernel_projection_tree,
+            None,
+            InputPreparationMode::InLinear,
+            InputAccess::Preserve,
+            OutputBasis::Original,
             context,
         )
         .await?;
@@ -180,10 +193,12 @@ impl<B: Backend> TransformerLayerConv<B> {
         sequence_length: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(B::ScratchBuffer, B::ScratchBuffer), TransformerLayerError<B>> {
-        let mut projection_input =
-            command_buffer.allocate_scratch(input.size()).map_err(TransformerLayerError::Backend)?;
-        command_buffer.encode_copy(input, &mut projection_input);
-        let coefficients = self.kernel_projection.encode(projection_input, sequence_length, command_buffer)?;
+        let coefficients = self.kernel_projection.encode_input(
+            MatmulA::full_precision(input.subrange(..)),
+            sequence_length,
+            OutputRows::<&B::ScratchBuffer>::Prefix(2 * self.coefficient_count),
+            command_buffer,
+        )?;
         let mut output = self
             .pre_conv
             .encode(input, &coefficients, 2 * self.coefficient_count, 0, sequence_length, command_buffer)
