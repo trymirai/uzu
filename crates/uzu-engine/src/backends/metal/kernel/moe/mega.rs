@@ -50,7 +50,7 @@ fn arrival_words(
         0
     };
     let batched = (batch_dim + 8) * 16 + chunk_counters;
-    let single = (2 + num_active_experts) * 16 + model_dim / 32;
+    let single = (3 + num_active_experts) * 16 + model_dim / 32;
     batched.max(single)
 }
 
@@ -67,13 +67,7 @@ impl MoeShape {
         } else {
             MoeMatmul::SimdMat8x8x8
         };
-        // Narrow tiles pay off when multiple tokens can reuse an expert's weights.
-        let decode_mxu = match matrix {
-            MoeMatmul::Mxu8x16x16 => batch_dim > 1,
-            MoeMatmul::Mxu16x16x16 => true,
-            _ => false,
-        };
-        if batch_dim > 4 || (self.expert_format == MoeExpertFormat::MiraiM && decode_mxu) {
+        if batch_dim > 4 || (self.expert_format == MoeExpertFormat::MiraiM && context.supports_mxu) {
             matrix
         } else {
             MoeMatmul::Simd
@@ -87,7 +81,7 @@ impl MoeShape {
         batch_dim: u32,
         matmul: MoeMatmul,
     ) -> u32 {
-        if self.num_routed_total_experts == 0 || (batch_dim <= 4 && matmul != MoeMatmul::Mxu8x16x16) {
+        if batch_dim == 1 || (batch_dim <= 4 && matmul != MoeMatmul::Mxu8x16x16) {
             return 1;
         }
         let side = if context.supports_mxu {
