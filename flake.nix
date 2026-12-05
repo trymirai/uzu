@@ -145,13 +145,33 @@
           install -Dm644 ${./scripts/benchmarks/benchman/src/completion.fish} $out/share/fish/vendor_completions.d/benchman.fish
         '';
 
+        exportPerf = pkgs.writeShellApplication {
+          name = "export_perf";
+          runtimeInputs = [pkgs.uv];
+          text = ''
+            if [[ -v _EXPORT_PERF_COMPLETE ]]; then
+              installed="$(dirname "''${DIRENV_FILE:-}")/scripts/benchmarks/export_perf/.venv/bin/export_perf"
+              [[ -x "$installed" ]] || exit 0
+              PYTHONDONTWRITEBYTECODE=1 exec "$installed" "$@"
+            fi
+            root="$(dirname "''${DIRENV_FILE:?export_perf runs in the uzu direnv}")"
+            [[ "$PWD/" == "$root/"* ]] || { echo "export_perf: $PWD is outside $root" >&2; exit 1; }
+            exec uv run --project "$root/scripts/benchmarks/export_perf" -- export_perf "$@"
+          '';
+        };
+
+        exportPerfCompletions = pkgs.runCommand "export-perf-completions" {} ''
+          install -Dm644 ${./scripts/benchmarks/export_perf/src/completion.zsh} $out/share/zsh/site-functions/_export_perf
+          install -Dm644 ${./scripts/benchmarks/export_perf/src/completion.fish} $out/share/fish/vendor_completions.d/export_perf.fish
+        '';
+
         # TensorFold checks its exact .zig-version when building the native engine.
         benchmarkZig = pkgs.zig_0_17.override {
           version = "0.17.0";
           hash = "sha256-dXy3DrGQHDpXCnr+Wi/1tPEktPm9bBDJQiQ/0VyiMaM=";
         };
         benchmarkDevshellPackages = with pkgs;
-          [bash git curl gnumake ninja huggingface-cli prefect benchman benchmanCompletions]
+          [bash git curl gnumake ninja huggingface-cli prefect benchman benchmanCompletions exportPerf exportPerfCompletions]
           ++ lib.optionals stdenv.hostPlatform.isDarwin [benchmarkZig pkg-config libwebp];
         benchmarkDevshellEnvironment = {
           dontAddPythonPath = true;

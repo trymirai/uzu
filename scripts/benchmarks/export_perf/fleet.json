@@ -1,0 +1,98 @@
+{
+  "bench-m5max": {
+    "key": "macos-m5-max",
+    "name": "Apple M5 Max 128GB",
+    "description": "Mac Studio (2026)",
+    "chip": "Apple M5 Max, 18-core CPU, 40-core GPU",
+    "os": "macOS 27.0",
+    "model_identifier": "Mac17,14"
+  },
+  "bench-m5pro": {
+    "key": "macos-m5-pro",
+    "name": "Apple M5 Pro 64GB",
+    "description": "Mac mini (2026)",
+    "chip": "Apple M5 Pro, 18-core CPU, 20-core GPU",
+    "os": "macOS 27.0",
+    "model_identifier": "Mac17,16"
+  },
+  "bench-m6": {
+    "key": "macos-m6",
+    "name": "Apple M6 32GB",
+    "description": "Mac mini (2026)",
+    "chip": "Apple M6, 12-core CPU, 12-core GPU",
+    "os": "macOS 27.0",
+    "model_identifier": "Mac18,5"
+  },
+  "bench-m5": {
+    "key": "macos-m5",
+    "name": "Apple M5 32GB",
+    "description": "MacBook Air (2026)",
+    "chip": "Apple M5, 10-core CPU, 10-core GPU",
+    "os": "macOS 27.0",
+    "model_identifier": "Mac17,4"
+  },
+  "bench-m4max": {
+    "key": "macos-m4-max",
+    "name": "Apple M4 Max 128GB",
+    "description": "Mac Studio (2025)",
+    "chip": "Apple M4 Max, 16-core CPU, 40-core GPU",
+    "os": "macOS 26.5",
+    "model_identifier": "Mac16,9"
+  },
+  "bench-m4pro": {
+    "key": "macos-m4-pro",
+    "name": "Apple M4 Pro 64GB",
+    "description": "Mac mini (2024)",
+    "chip": "Apple M4 Pro, 14-core CPU, 20-core GPU",
+    "os": "macOS 26.5",
+    "model_identifier": "Mac16,11"
+  },
+  "bench-m3max": {
+    "key": "macos-m3-max",
+    "name": "Apple M3 Max 48GB",
+    "description": "MacBook Pro (2023)",
+    "chip": "Apple M3 Max, 16-core CPU, 40-core GPU",
+    "os": "macOS 27.2",
+    "model_identifier": "Mac15,9"
+  },
+  "bench-m4": {
+    "key": "macos-m4",
+    "name": "Apple M4 32GB",
+    "description": "Mac mini (2024)",
+    "chip": "Apple M4, 10-core CPU, 10-core GPU",
+    "os": "macOS 26.5",
+    "model_identifier": "Mac16,10"
+  },
+  "bench-m2pro": {
+    "key": "macos-m2-pro",
+    "name": "Apple M2 Pro",
+    "description": "Mac mini (2023)",
+    "chip": "Apple M2 Pro, 12-core CPU, 19-core GPU",
+    "os": null,
+    "model_identifier": null
+  },
+  "bench-m2": {
+    "key": "macos-m2",
+    "name": "Apple M2 24GB",
+    "description": "Mac mini (2023)",
+    "chip": "Apple M2, 8-core CPU, 10-core GPU",
+    "os": "macOS 26.5",
+    "model_identifier": "Mac14,3"
+  },
+  "bench-m1": {
+    "key": "macos-m1",
+    "name": "Apple M1 16GB",
+    "description": "Mac mini (2020)",
+    "chip": "Apple M1, 8-core CPU, 8-core GPU",
+    "os": "macOS 27.0.1",
+    "model_identifier": "Macmini9,1"
+  },
+  "bench-a18pro": {
+    "key": "macos-a18-pro",
+    "name": "Apple A18 Pro 8GB",
+    "description": "MacBook Neo (2026)",
+    "chip": "Apple A18 Pro, 6-core CPU, 5-core GPU",
+    "os": "macOS 26.5",
+    "model_identifier": "Mac17,5"
+  }
+}

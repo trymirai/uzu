@@ -1,0 +1,1761 @@
+{
+  "trymirai/LFM2.5-1.2B-Instruct-L": {
+    "uzu": {
+      "trymirai/LFM2.5-1.2B-Instruct-L": {
+        "size": 1.21,
+        "kl": 0.001085,
+        "publisher": "mirai"
+      }
+    },
+    "mlx": {
+      "LiquidAI/LFM2.5-1.2B-Instruct-MLX-8bit": {
+        "size": 1.244,
+        "kl": 0.001524,
+        "publisher": "liquidai"
+      }
+    },
+    "llamacpp": {
+      "unsloth/LFM2.5-1.2B-Instruct-GGUF:UD-Q6_K_XL": {
+        "size": 0.995,
+        "kl": 0.004181,
+        "publisher": "unsloth"
+      },
+      "unsloth/LFM2.5-1.2B-Instruct-GGUF:Q8_0": {
+        "size": 1.246,
+        "kl": 0.001163,
+        "publisher": "unsloth"
+      },
+      "unsloth/LFM2.5-1.2B-Instruct-GGUF:UD-Q8_K_XL": {
+        "size": 1.372,
+        "kl": 0.001283,
+        "publisher": "unsloth"
+      }
+    }
+  },
+  "trymirai/LFM2.5-1.2B-Instruct-M": {
+    "uzu": {
+      "trymirai/LFM2.5-1.2B-Instruct-M": {
+        "size": 0.634,
+        "kl": 0.063475,
+        "publisher": "mirai"
+      }
+    },
+    "mlx": {
+      "LiquidAI/LFM2.5-1.2B-Instruct-MLX-4bit": {
+        "size": 0.659,
+        "kl": 0.095179,
+        "publisher": "liquidai"
+      }
+    },
+    "llamacpp": {
+      "unsloth/LFM2.5-1.2B-Instruct-GGUF:UD-Q3_K_XL": {
+        "size": 0.6,
+        "kl": 0.144418,
+        "publisher": "unsloth"
+      },
+      "unsloth/LFM2.5-1.2B-Instruct-GGUF:Q4_0": {
+        "size": 0.696,
+        "kl": 0.076575,
+        "publisher": "unsloth"
+      },
+      "unsloth/LFM2.5-1.2B-Instruct-GGUF:Q4_K_S": {
+        "size": 0.7,
+        "kl": 0.047558,
+        "publisher": "unsloth"
+      }
+    }
+  },
+  "trymirai/LFM2.5-1.2B-Thinking-L": {
+    "uzu": {
+      "trymirai/LFM2.5-1.2B-Thinking-L": {
+        "size": 1.21,
+        "kl": 0.000964,
+        "publisher": "mirai"
+      }
+    },
+    "mlx": {
+      "LiquidAI/LFM2.5-1.2B-Thinking-MLX-8bit": {
+        "size": 1.244,
+        "kl": 0.001454,
+        "publisher": "liquidai"
+      }
+    },
+    "llamacpp": {
+      "unsloth/LFM2.5-1.2B-Thinking-GGUF:UD-Q6_K_XL": {
+        "size": 0.995,
+        "kl": 0.003827,
+        "publisher": "unsloth"
+      },
+      "unsloth/LFM2.5-1.2B-Thinking-GGUF:Q8_0": {
+        "size": 1.246,
+        "kl": 0.001101,
+        "publisher": "unsloth"
+      },
+      "unsloth/LFM2.5-1.2B-Thinking-GGUF:UD-Q8_K_XL": {
+        "size": 1.372,
+        "kl": 0.001176,
+        "publisher": "unsloth"
+      }
+    }
+  },
+  "trymirai/LFM2.5-1.2B-Thinking-M": {
+    "uzu": {
+      "trymirai/LFM2.5-1.2B-Thinking-M": {
+        "size": 0.634,
+        "kl": 0.02944,
+        "publisher": "mirai"
+      }
+    },
+    "mlx": {
+      "LiquidAI/LFM2.5-1.2B-Thinking-MLX-4bit": {
+        "size": 0.659,
+        "kl": 0.087461,
+        "publisher": "liquidai"
+      }
+    },
+    "llamacpp": {
+      "unsloth/LFM2.5-1.2B-Thinking-GGUF:UD-Q3_K_XL": {
+        "size": 0.6,
+        "kl": 0.128158,
+        "publisher": "unsloth"
+      },
+      "unsloth/LFM2.5-1.2B-Thinking-GGUF:Q4_0": {
+        "size": 0.696,
+        "kl": 0.068221,
+        "publisher": "unsloth"
+      },
+      "unsloth/LFM2.5-1.2B-Thinking-GGUF:Q4_K_S": {
+        "size": 0.7,
+        "kl": 0.04207,
+        "publisher": "unsloth"
+      }
+    }
+  },
+  "trymirai/LFM2.5-2.6B-L": {
+    "uzu": {
+      "trymirai/LFM2.5-2.6B-L": {
+        "size": 2.788,
+        "kl": 0.000935,
+        "publisher": "mirai"
+      }
+    },
+    "mlx": {
+      "LiquidAI/LFM2.5-2.6B-MLX-8bit": {
+        "size": 2.866,
+        "kl": 0.001478,
+        "publisher": "liquidai"
+      }
+    },
+    "llamacpp": {
+      "LiquidAI/LFM2.5-2.6B-GGUF:Q6_K": {
+        "size": 2.222,
+        "kl": 0.004391,
+        "publisher": "liquidai"
+      },
+      "LiquidAI/LFM2.5-2.6B-GGUF:Q8_0": {
+        "size": 2.875,
+        "kl": 0.0011,
+        "publisher": "liquidai"
+      }
+    }
+  },
+  "trymirai/LFM2.5-2.6B-M": {
+    "uzu": {
+      "trymirai/LFM2.5-2.6B-M": {
+        "size": 1.461,
+        "kl": 0.037741,
+        "publisher": "mirai"
+      }
+    },
+    "mlx": {
+      "LiquidAI/LFM2.5-2.6B-MLX-4bit": {
+        "size": 1.583,
+        "kl": 0.08543,
+        "publisher": "liquidai"
+      }
+    },
+    "llamacpp": {
+      "LiquidAI/LFM2.5-2.6B-GGUF:Q4_0": {
+        "size": 1.594,
+        "kl": 0.073312,
+        "publisher": "liquidai"
+      },
+      "LiquidAI/LFM2.5-2.6B-GGUF:QAD-Q4_0": {
+        "size": 1.594,
+        "kl": 0.036187,
+        "publisher": "liquidai"
+      },
+      "LiquidAI/LFM2.5-2.6B-GGUF:Q4_K_M": {
+        "size": 1.674,
+        "kl": 0.04853,
+        "publisher": "liquidai"
+      }
+    }
+  },
+  "trymirai/LFM2.5-230M-L": {
+    "uzu": {
+      "trymirai/LFM2.5-230M-L": {
+        "size": 0.238,
+        "kl": 0.001219,
+        "publisher": "mirai"
+      }
+    },
+    "mlx": {
+      "LiquidAI/LFM2.5-230M-MLX-8bit": {
+        "size": 0.244,
+        "kl": 0.001881,
+        "publisher": "liquidai"
+      }
+    },
+    "llamacpp": {
+      "unsloth/LFM2.5-230M-GGUF:UD-Q6_K_XL": {
+        "size": 0.223,
+        "kl": 0.003023,
+        "publisher": "unsloth"
+      },
+      "unsloth/LFM2.5-230M-GGUF:Q8_0": {
+        "size": 0.247,
+        "kl": 0.001409,
+        "publisher": "unsloth"
+      },
+      "unsloth/LFM2.5-230M-GGUF:UD-Q8_K_XL": {
+        "size": 0.351,
+        "kl": 0.001164,
+        "publisher": "unsloth"
+      }
+    }
+  },
+  "trymirai/LFM2.5-230M-M": {
+    "uzu": {
+      "trymirai/LFM2.5-230M-M": {
+        "size": 0.125,
+        "kl": 0.072121,
+        "publisher": "mirai"
+      }
+    },
+    "mlx": {
+      "LiquidAI/LFM2.5-230M-MLX-4bit": {
+        "size": 0.146,
+        "kl": 0.11938,
+        "publisher": "liquidai"
+      }
+    },
+    "llamacpp": {
+      "unsloth/LFM2.5-230M-GGUF:UD-IQ3_XXS": {
+        "size": 0.113,
+        "kl": 0.306824,
+        "publisher": "unsloth"
+      },
+      "unsloth/LFM2.5-230M-GGUF:UD-Q2_K_XL": {
+        "size": 0.12,
+        "kl": 0.491352,
+        "publisher": "unsloth"
+      },
+      "unsloth/LFM2.5-230M-GGUF:Q3_K_S": {
+        "size": 0.127,
+        "kl": 0.265276,
+        "publisher": "unsloth"
+      },
+      "unsloth/LFM2.5-230M-GGUF:Q3_K_M": {
+        "size": 0.134,
+        "kl": 0.162644,
+        "publisher": "unsloth"
+      },
+      "unsloth/LFM2.5-230M-GGUF:UD-Q3_K_XL": {
+        "size": 0.14,
+        "kl": 0.125015,
+        "publisher": "unsloth"
+      },
+      "unsloth/LFM2.5-230M-GGUF:Q4_K_S": {
+        "size": 0.15,
+        "kl": 0.049594,
+        "publisher": "unsloth"
+      },
+      "unsloth/LFM2.5-230M-GGUF:Q4_K_M": {
+        "size": 0.153,
+        "kl": 0.045438,
+        "publisher": "unsloth"
+      }
+    }
+  },
+  "trymirai/LFM2.5-350M-L": {
+    "uzu": {
+      "trymirai/LFM2.5-350M-L": {
+        "size": 0.367,
+        "kl": 0.001729,
+        "publisher": "mirai"
+      }
+    },
+    "mlx": {
+      "LiquidAI/LFM2.5-350M-MLX-8bit": {
+        "size": 0.399,
+        "kl": 0.003166,
+        "publisher": "liquidai"
+      }
+    },
+    "llamacpp": {
+      "LiquidAI/LFM2.5-350M-GGUF:Q6_K": {
+        "size": 0.293,
+        "kl": 0.008847,
+        "publisher": "liquidai"
+      },
+      "LiquidAI/LFM2.5-350M-GGUF:Q8_0": {
+        "size": 0.379,
+        "kl": 0.0021,
+        "publisher": "liquidai"
+      }
+    }
+  },
+  "trymirai/LFM2.5-350M-M": {
+    "uzu": {
+      "trymirai/LFM2.5-350M-M": {
+        "size": 0.193,
+        "kl": 0.110907,
+        "publisher": "mirai"
+      }
+    },
+    "mlx": {
+      "LiquidAI/LFM2.5-350M-MLX-4bit": {
+        "size": 0.222,
+        "kl": 0.20129,
+        "publisher": "liquidai"
+      }
+    },
+    "llamacpp": {
+      "LiquidAI/LFM2.5-350M-GGUF:Q4_0": {
+        "size": 0.219,
+        "kl": 0.161883,
+        "publisher": "liquidai"
+      },
+      "LiquidAI/LFM2.5-350M-GGUF:QAD-Q4_0": {
+        "size": 0.219,
+        "kl": 0.061824,
+        "publisher": "liquidai"
+      }
+    }
+  },
+  "trymirai/Muse-Glimmer-30B-L": {
+    "uzu": {
+      "trymirai/Muse-Glimmer-30B-L": {
+        "size": 28.751,
+        "kl": 0.000786,
+        "publisher": "mirai"
+      }
+    },
+    "mlx": {
+      "mlx-community/Muse-Glimmer-30B-8bit": {
+        "size": 29.597,
+        "kl": 0.001342,
+        "publisher": "mlx"
+      }
+    },
+    "llamacpp": {
+      "unsloth/Muse-Glimmer-30B-GGUF:UD-Q6_K_XL": {
+        "size": 26.252,
+        "kl": 0.002015,
+        "publisher": "unsloth"
+      },
+      "unsloth/Muse-Glimmer-30B-GGUF:UD-Q8_K_XL": {
+        "size": 32.288,
+        "kl": 0.001133,
+        "publisher": "unsloth"
+      }
+    }
+  },
+  "trymirai/Muse-Glimmer-30B-M": {
+    "uzu": {
+      "trymirai/Muse-Glimmer-30B-M": {
+        "size": 15.042,
+        "kl": 0.027267,
+        "publisher": "mirai"
+      }
+    },
+    "mlx": {
+      "mlx-community/Muse-Glimmer-30B-4bit": {
+        "size": 15.67,
+        "kl": 0.084627,
+        "publisher": "mlx"
+      }
+    },
+    "llamacpp": {
+      "unsloth/Muse-Glimmer-30B-GGUF:UD-Q3_K_XL": {
+        "size": 13.348,
+        "kl": 0.120669,
+        "publisher": "unsloth"
+      },
+      "unsloth/Muse-Glimmer-30B-GGUF:UD-IQ3_M": {
+        "size": 14.11,
+        "kl": 0.0671,
+        "publisher": "unsloth"
+      },
+      "unsloth/Muse-Glimmer-30B-GGUF:UD-Q4_K_XL": {
+        "size": 15.865,
+        "kl": 0.030487,
+        "publisher": "unsloth"
+      },
+      "unsloth/Muse-Glimmer-30B-GGUF:UD-Q5_K_M": {
+        "size": 19.181,
+        "kl": 0.010845,
+        "publisher": "unsloth"
+      }
+    }
+  },
+  "trymirai/Qwen3.5-0.8B-L": {
+    "uzu": {
+      "trymirai/Qwen3.5-0.8B-L": {
+        "size": 0.803,
+        "kl": 0.001644,
+        "publisher": "mirai"
+      }
+    },
+    "mlx": {
+      "mlx-community/Qwen3.5-0.8B-8bit": {
+        "size": 0.8,
+        "kl": 0.002248,
+        "publisher": "mlx"
+      }
+    },
+    "llamacpp": {
+      "unsloth/Qwen3.5-0.8B-GGUF:Q8_0": {
+        "size": 0.801,
+        "kl": 0.001748,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-0.8B-GGUF:UD-Q8_K_XL": {
+        "size": 1.175,
+        "kl": 0.00121,
+        "publisher": "unsloth"
+      }
+    }
+  },
+  "trymirai/Qwen3.5-0.8B-M": {
+    "uzu": {
+      "trymirai/Qwen3.5-0.8B-M": {
+        "size": 0.439,
+        "kl": 0.056235,
+        "publisher": "mirai"
+      }
+    },
+    "mlx": {
+      "mlx-community/Qwen3.5-0.8B-4bit": {
+        "size": 0.424,
+        "kl": 0.148417,
+        "publisher": "mlx"
+      }
+    },
+    "llamacpp": {
+      "unsloth/Qwen3.5-0.8B-GGUF:UD-IQ3_XXS": {
+        "size": 0.387,
+        "kl": 0.281508,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-0.8B-GGUF:UD-Q2_K_XL": {
+        "size": 0.407,
+        "kl": 0.419918,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-0.8B-GGUF:Q3_K_S": {
+        "size": 0.43,
+        "kl": 0.232981,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-0.8B-GGUF:Q3_K_M": {
+        "size": 0.459,
+        "kl": 0.138013,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-0.8B-GGUF:UD-Q3_K_XL": {
+        "size": 0.481,
+        "kl": 0.09012,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-0.8B-GGUF:IQ4_XS": {
+        "size": 0.482,
+        "kl": 0.056472,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-0.8B-GGUF:IQ4_NL": {
+        "size": 0.496,
+        "kl": 0.055184,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-0.8B-GGUF:Q4_K_S": {
+        "size": 0.497,
+        "kl": 0.048909,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-0.8B-GGUF:Q5_K_S": {
+        "size": 0.558,
+        "kl": 0.015929,
+        "publisher": "unsloth"
+      }
+    }
+  },
+  "trymirai/Qwen3.5-2B-L": {
+    "mlx": {
+      "mlx-community/Qwen3.5-2B-4bit": {
+        "size": 1.059,
+        "kl": 0.142775,
+        "publisher": "mlx"
+      },
+      "mlx-community/Qwen3.5-2B-8bit": {
+        "size": 2.0,
+        "kl": 0.002153,
+        "publisher": "mlx"
+      }
+    },
+    "llamacpp": {
+      "unsloth/Qwen3.5-2B-GGUF:Q6_K": {
+        "size": 1.564,
+        "kl": 0.004091,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-2B-GGUF:Q6_K": {
+        "size": 1.625,
+        "kl": 0.00365,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen_Qwen3.5-2B-GGUF:Q6_K_L": {
+        "size": 1.749,
+        "kl": 0.003217,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-2B-GGUF:UD-Q6_K_XL": {
+        "size": 1.854,
+        "kl": 0.002622,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-2B-GGUF:Q8_0": {
+        "size": 2.001,
+        "kl": 0.001205,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-2B-GGUF:Q8_0": {
+        "size": 2.005,
+        "kl": 0.001206,
+        "publisher": "bartowski"
+      }
+    },
+    "uzu": {
+      "trymirai/Qwen3.5-2B-L": {
+        "size": 2.005,
+        "kl": 0.001503,
+        "publisher": "mirai"
+      }
+    }
+  },
+  "trymirai/Qwen3.5-2B-M": {
+    "mlx": {
+      "mlx-community/Qwen3.5-2B-4bit": {
+        "size": 1.059,
+        "kl": 0.142775,
+        "publisher": "mlx"
+      },
+      "mlx-community/Qwen3.5-2B-8bit": {
+        "size": 2.0,
+        "kl": 0.002153,
+        "publisher": "mlx"
+      }
+    },
+    "llamacpp": {
+      "bartowski/Qwen_Qwen3.5-2B-GGUF:IQ3_XS": {
+        "size": 1.082,
+        "kl": 0.147667,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-2B-GGUF:Q3_K_M": {
+        "size": 1.096,
+        "kl": 0.112507,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-2B-GGUF:Q3_K_S": {
+        "size": 1.102,
+        "kl": 0.181617,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen_Qwen3.5-2B-GGUF:IQ3_M": {
+        "size": 1.112,
+        "kl": 0.120415,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-2B-GGUF:UD-Q3_K_XL": {
+        "size": 1.148,
+        "kl": 0.076122,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-2B-GGUF:Q3_K_M": {
+        "size": 1.148,
+        "kl": 0.115496,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-2B-GGUF:IQ4_XS": {
+        "size": 1.162,
+        "kl": 0.047837,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-2B-GGUF:IQ4_XS": {
+        "size": 1.179,
+        "kl": 0.0487,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen_Qwen3.5-2B-GGUF:Q3_K_L": {
+        "size": 1.185,
+        "kl": 0.111224,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-2B-GGUF:IQ4_NL": {
+        "size": 1.202,
+        "kl": 0.045762,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-2B-GGUF:Q4_0": {
+        "size": 1.204,
+        "kl": 0.067654,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-2B-GGUF:Q4_K_S": {
+        "size": 1.207,
+        "kl": 0.035667,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-2B-GGUF:IQ4_NL": {
+        "size": 1.22,
+        "kl": 0.046422,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen_Qwen3.5-2B-GGUF:Q4_0": {
+        "size": 1.221,
+        "kl": 0.070235,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen_Qwen3.5-2B-GGUF:Q4_K_S": {
+        "size": 1.252,
+        "kl": 0.032197,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-2B-GGUF:Q4_K_M": {
+        "size": 1.27,
+        "kl": 0.029008,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-2B-GGUF:Q4_1": {
+        "size": 1.283,
+        "kl": 0.036984,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-2B-GGUF:Q4_1": {
+        "size": 1.301,
+        "kl": 0.036924,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen_Qwen3.5-2B-GGUF:Q3_K_XL": {
+        "size": 1.308,
+        "kl": 0.110956,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen_Qwen3.5-2B-GGUF:Q4_K_M": {
+        "size": 1.321,
+        "kl": 0.026103,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-2B-GGUF:UD-Q4_K_XL": {
+        "size": 1.329,
+        "kl": 0.022101,
+        "publisher": "unsloth"
+      }
+    },
+    "uzu": {
+      "trymirai/Qwen3.5-2B-M": {
+        "size": 1.093,
+        "kl": 0.045696,
+        "publisher": "mirai"
+      }
+    }
+  },
+  "trymirai/Qwen3.5-2B-S": {
+    "llamacpp": {
+      "prism-ml/Ternary-Bonsai-2-2B-gguf:PTQ1_0": {
+        "size": 0.418,
+        "kl": 0.469344,
+        "publisher": "bonsai"
+      },
+      "prism-ml/Ternary-Bonsai-2-2B-gguf:PQ2_0": {
+        "size": 0.506,
+        "kl": 0.469191,
+        "publisher": "bonsai"
+      },
+      "prism-ml/Ternary-Bonsai-2-2B-gguf:Q2_0": {
+        "size": 0.536,
+        "kl": 0.469191,
+        "publisher": "bonsai"
+      },
+      "unsloth/Qwen3.5-2B-GGUF:UD-IQ2_XXS": {
+        "size": 0.757,
+        "kl": 0.925942,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-2B-GGUF:UD-IQ2_M": {
+        "size": 0.849,
+        "kl": 0.389158,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-2B-GGUF:IQ2_M": {
+        "size": 0.859,
+        "kl": 0.425871,
+        "publisher": "bartowski"
+      }
+    },
+    "uzu": {
+      "trymirai/Qwen3.5-2B-S": {
+        "size": 0.585,
+        "kl": 0.240604,
+        "publisher": "mirai"
+      }
+    }
+  },
+  "trymirai/Qwen3.5-4B-L": {
+    "mlx": {
+      "mlx-community/Qwen3.5-4B-4bit": {
+        "size": 2.367,
+        "kl": 0.063005,
+        "publisher": "mlx"
+      },
+      "mlx-community/Qwen3.5-4B-8bit": {
+        "size": 4.47,
+        "kl": 0.001229,
+        "publisher": "mlx"
+      }
+    },
+    "llamacpp": {
+      "unsloth/Qwen3.5-4B-GGUF:Q6_K": {
+        "size": 3.515,
+        "kl": 0.002319,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-4B-GGUF:Q6_K": {
+        "size": 3.666,
+        "kl": 0.002058,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen_Qwen3.5-4B-GGUF:Q6_K_L": {
+        "size": 3.82,
+        "kl": 0.001835,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-4B-GGUF:UD-Q6_K_XL": {
+        "size": 4.135,
+        "kl": 0.001602,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-4B-GGUF:Q8_0": {
+        "size": 4.471,
+        "kl": 0.000898,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-4B-GGUF:Q8_0": {
+        "size": 4.483,
+        "kl": 0.000915,
+        "publisher": "bartowski"
+      }
+    },
+    "uzu": {
+      "trymirai/Qwen3.5-4B-L": {
+        "size": 4.478,
+        "kl": 0.000952,
+        "publisher": "mirai"
+      }
+    }
+  },
+  "trymirai/Qwen3.5-4B-M": {
+    "llamacpp": {
+      "unsloth/Qwen3.5-4B-GGUF:Q3_K_S": {
+        "size": 2.095,
+        "kl": 0.096978,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-4B-GGUF:IQ3_XXS": {
+        "size": 2.105,
+        "kl": 0.104745,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen_Qwen3.5-4B-GGUF:IQ3_XS": {
+        "size": 2.265,
+        "kl": 0.08058,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-4B-GGUF:Q3_K_M": {
+        "size": 2.282,
+        "kl": 0.058291,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-4B-GGUF:Q3_K_S": {
+        "size": 2.315,
+        "kl": 0.087604,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen_Qwen3.5-4B-GGUF:IQ3_M": {
+        "size": 2.344,
+        "kl": 0.068057,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-4B-GGUF:UD-Q3_K_XL": {
+        "size": 2.425,
+        "kl": 0.043518,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-4B-GGUF:Q3_K_M": {
+        "size": 2.437,
+        "kl": 0.058055,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-4B-GGUF:IQ4_XS": {
+        "size": 2.466,
+        "kl": 0.023706,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-4B-GGUF:Q3_K_L": {
+        "size": 2.526,
+        "kl": 0.054776,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen_Qwen3.5-4B-GGUF:IQ4_XS": {
+        "size": 2.532,
+        "kl": 0.02429,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-4B-GGUF:IQ4_NL": {
+        "size": 2.569,
+        "kl": 0.023125,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-4B-GGUF:Q4_0": {
+        "size": 2.572,
+        "kl": 0.034584,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-4B-GGUF:Q4_K_S": {
+        "size": 2.579,
+        "kl": 0.019628,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-4B-GGUF:IQ4_NL": {
+        "size": 2.636,
+        "kl": 0.023849,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen_Qwen3.5-4B-GGUF:Q4_0": {
+        "size": 2.637,
+        "kl": 0.034626,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen_Qwen3.5-4B-GGUF:Q3_K_XL": {
+        "size": 2.68,
+        "kl": 0.054523,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen_Qwen3.5-4B-GGUF:Q4_K_S": {
+        "size": 2.707,
+        "kl": 0.018426,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-4B-GGUF:Q4_K_M": {
+        "size": 2.73,
+        "kl": 0.016868,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-4B-GGUF:Q4_1": {
+        "size": 2.773,
+        "kl": 0.019704,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-4B-GGUF:Q4_1": {
+        "size": 2.841,
+        "kl": 0.019758,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen_Qwen3.5-4B-GGUF:Q4_K_M": {
+        "size": 2.874,
+        "kl": 0.014503,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-4B-GGUF:UD-Q4_K_XL": {
+        "size": 2.901,
+        "kl": 0.012955,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-4B-GGUF:Q4_K_L": {
+        "size": 3.028,
+        "kl": 0.014342,
+        "publisher": "bartowski"
+      }
+    },
+    "mlx": {
+      "mlx-community/Qwen3.5-4B-4bit": {
+        "size": 2.367,
+        "kl": 0.063005,
+        "publisher": "mlx"
+      },
+      "mlx-community/Qwen3.5-4B-8bit": {
+        "size": 4.47,
+        "kl": 0.001229,
+        "publisher": "mlx"
+      }
+    },
+    "uzu": {
+      "trymirai/Qwen3.5-4B-M": {
+        "size": 2.442,
+        "kl": 0.028913,
+        "publisher": "mirai"
+      }
+    }
+  },
+  "trymirai/Qwen3.5-4B-S": {
+    "llamacpp": {
+      "prism-ml/Ternary-Bonsai-2-4B-gguf:PTQ1_0": {
+        "size": 0.939,
+        "kl": 0.179457,
+        "publisher": "bonsai"
+      },
+      "prism-ml/Ternary-Bonsai-2-4B-gguf:PQ2_0": {
+        "size": 1.135,
+        "kl": 0.179457,
+        "publisher": "bonsai"
+      },
+      "prism-ml/Ternary-Bonsai-2-4B-gguf:Q2_0": {
+        "size": 1.201,
+        "kl": 0.179457,
+        "publisher": "bonsai"
+      },
+      "unsloth/Qwen3.5-4B-GGUF:UD-IQ2_XXS": {
+        "size": 1.509,
+        "kl": 0.506081,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-4B-GGUF:UD-IQ2_M": {
+        "size": 1.749,
+        "kl": 0.201026,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-4B-GGUF:IQ2_M": {
+        "size": 1.815,
+        "kl": 0.208605,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-4B-GGUF:UD-Q2_K_XL": {
+        "size": 1.93,
+        "kl": 0.17732,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-4B-GGUF:UD-IQ3_XXS": {
+        "size": 1.938,
+        "kl": 0.125853,
+        "publisher": "unsloth"
+      }
+    },
+    "uzu": {
+      "trymirai/Qwen3.5-4B-S": {
+        "size": 1.312,
+        "kl": 0.122146,
+        "publisher": "mirai"
+      }
+    }
+  },
+  "trymirai/Qwen3.5-9B-Dash": {
+    "llamacpp": {
+      "prism-ml/Ternary-Bonsai-2-9B-gguf:PTQ1_0": {
+        "size": 1.986,
+        "kl": 0.13483,
+        "publisher": "bonsai"
+      },
+      "prism-ml/Ternary-Bonsai-2-9B-gguf:PQ2_0": {
+        "size": 2.406,
+        "kl": 0.134772,
+        "publisher": "bonsai"
+      },
+      "prism-ml/Ternary-Bonsai-2-9B-gguf:Q2_0": {
+        "size": 2.546,
+        "kl": 0.134772,
+        "publisher": "bonsai"
+      },
+      "unsloth/Qwen3.5-9B-GGUF:UD-IQ2_XXS": {
+        "size": 3.18,
+        "kl": 0.314847,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-9B-GGUF:IQ2_S": {
+        "size": 3.47,
+        "kl": 0.224554,
+        "publisher": "bartowski"
+      }
+    },
+    "uzu": {
+      "trymirai/Qwen3.5-9B-Dash": {
+        "size": 2.384,
+        "kl": 0.125653,
+        "publisher": "mirai"
+      }
+    }
+  },
+  "trymirai/Qwen3.5-9B-L": {
+    "mlx": {
+      "mlx-community/Qwen3.5-9B-4bit": {
+        "size": 5.038,
+        "kl": 0.076916,
+        "publisher": "mlx"
+      },
+      "mlx-community/Qwen3.5-9B-8bit": {
+        "size": 9.514,
+        "kl": 0.001132,
+        "publisher": "mlx"
+      }
+    },
+    "llamacpp": {
+      "unsloth/Qwen3.5-9B-GGUF:Q6_K": {
+        "size": 7.447,
+        "kl": 0.002184,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-9B-GGUF:Q6_K": {
+        "size": 7.689,
+        "kl": 0.001754,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen_Qwen3.5-9B-GGUF:Q6_K_L": {
+        "size": 8.182,
+        "kl": 0.001639,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-9B-GGUF:UD-Q6_K_XL": {
+        "size": 8.746,
+        "kl": 0.001476,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-9B-GGUF:Q8_0": {
+        "size": 9.517,
+        "kl": 0.000841,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-9B-GGUF:Q8_0": {
+        "size": 9.535,
+        "kl": 0.000833,
+        "publisher": "bartowski"
+      }
+    },
+    "uzu": {
+      "trymirai/Qwen3.5-9B-L": {
+        "size": 9.246,
+        "kl": 0.000734,
+        "publisher": "mirai"
+      }
+    }
+  },
+  "trymirai/Qwen3.5-9B-M": {
+    "mlx": {
+      "mlx-community/Qwen3.5-9B-4bit": {
+        "size": 5.038,
+        "kl": 0.076916,
+        "publisher": "mlx"
+      },
+      "mlx-community/Qwen3.5-9B-8bit": {
+        "size": 9.514,
+        "kl": 0.001132,
+        "publisher": "mlx"
+      }
+    },
+    "llamacpp": {
+      "unsloth/Qwen3.5-9B-GGUF:IQ4_XS": {
+        "size": 5.158,
+        "kl": 0.016142,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-9B-GGUF:IQ4_XS": {
+        "size": 5.232,
+        "kl": 0.016899,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-9B-GGUF:IQ4_NL": {
+        "size": 5.36,
+        "kl": 0.015771,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-9B-GGUF:Q4_K_S": {
+        "size": 5.383,
+        "kl": 0.013869,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-9B-GGUF:IQ4_NL": {
+        "size": 5.468,
+        "kl": 0.016349,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen_Qwen3.5-9B-GGUF:Q4_K_S": {
+        "size": 5.587,
+        "kl": 0.012356,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-9B-GGUF:Q4_K_M": {
+        "size": 5.67,
+        "kl": 0.011184,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-9B-GGUF:Q4_1": {
+        "size": 5.826,
+        "kl": 0.013146,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-9B-GGUF:Q4_K_M": {
+        "size": 5.9,
+        "kl": 0.010388,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen_Qwen3.5-9B-GGUF:Q4_1": {
+        "size": 5.934,
+        "kl": 0.013372,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-9B-GGUF:UD-Q4_K_XL": {
+        "size": 5.955,
+        "kl": 0.009705,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.5-9B-GGUF:Q5_K_S": {
+        "size": 6.35,
+        "kl": 0.00424,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-9B-GGUF:Q5_K_S": {
+        "size": 6.515,
+        "kl": 0.003827,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-9B-GGUF:Q5_K_M": {
+        "size": 6.567,
+        "kl": 0.004098,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-9B-GGUF:Q4_K_L": {
+        "size": 6.655,
+        "kl": 0.009957,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-9B-GGUF:UD-Q5_K_XL": {
+        "size": 6.733,
+        "kl": 0.004086,
+        "publisher": "unsloth"
+      }
+    },
+    "uzu": {
+      "trymirai/Qwen3.5-9B-M": {
+        "size": 5.23,
+        "kl": 0.00691,
+        "publisher": "mirai"
+      }
+    }
+  },
+  "trymirai/Qwen3.5-9B-S": {
+    "llamacpp": {
+      "prism-ml/Ternary-Bonsai-2-9B-gguf:PTQ1_0": {
+        "size": 1.986,
+        "kl": 0.13483,
+        "publisher": "bonsai"
+      },
+      "prism-ml/Ternary-Bonsai-2-9B-gguf:PQ2_0": {
+        "size": 2.406,
+        "kl": 0.134772,
+        "publisher": "bonsai"
+      },
+      "prism-ml/Ternary-Bonsai-2-9B-gguf:Q2_0": {
+        "size": 2.546,
+        "kl": 0.134772,
+        "publisher": "bonsai"
+      },
+      "unsloth/Qwen3.5-9B-GGUF:UD-IQ2_XXS": {
+        "size": 3.18,
+        "kl": 0.314847,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-9B-GGUF:IQ2_S": {
+        "size": 3.47,
+        "kl": 0.224554,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-9B-GGUF:UD-IQ2_M": {
+        "size": 3.638,
+        "kl": 0.133056,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-9B-GGUF:IQ2_M": {
+        "size": 3.758,
+        "kl": 0.133124,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-9B-GGUF:UD-IQ3_XXS": {
+        "size": 4.005,
+        "kl": 0.088969,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen_Qwen3.5-9B-GGUF:Q2_K": {
+        "size": 4.053,
+        "kl": 0.120039,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.5-9B-GGUF:UD-Q2_K_XL": {
+        "size": 4.111,
+        "kl": 0.122719,
+        "publisher": "unsloth"
+      }
+    },
+    "uzu": {
+      "trymirai/Qwen3.5-9B-S": {
+        "size": 2.796,
+        "kl": 0.081882,
+        "publisher": "mirai"
+      }
+    }
+  },
+  "trymirai/Qwen3.6-27B-L": {
+    "uzu": {
+      "trymirai/Qwen3.6-27B-L": {
+        "size": 27.769,
+        "kl": 0.000428,
+        "publisher": "mirai"
+      }
+    },
+    "mlx": {
+      "mlx-community/Qwen3.6-27B-8bit": {
+        "size": 28.579,
+        "kl": 0.000665,
+        "publisher": "mlx"
+      }
+    },
+    "mtplx": {
+      "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Quality": {
+        "size": 28.585,
+        "kl": 0.000672,
+        "publisher": "mtplx"
+      }
+    },
+    "llamacpp": {
+      "unsloth/Qwen3.6-27B-GGUF:UD-Q6_K_XL": {
+        "size": 25.625,
+        "kl": 0.000984,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.6-27B-GGUF:UD-Q8_K_XL": {
+        "size": 35.314,
+        "kl": 0.000593,
+        "publisher": "unsloth"
+      }
+    }
+  },
+  "trymirai/Qwen3.6-27B-M": {
+    "uzu": {
+      "trymirai/Qwen3.6-27B-M": {
+        "size": 14.532,
+        "kl": 0.012133,
+        "publisher": "mirai"
+      }
+    },
+    "mlx": {
+      "mlx-community/Qwen3.6-27B-4bit": {
+        "size": 15.133,
+        "kl": 0.034405,
+        "publisher": "mlx"
+      }
+    },
+    "mtplx": {
+      "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed-V2": {
+        "size": 19.528,
+        "kl": 0.0091,
+        "publisher": "mtplx"
+      }
+    },
+    "llamacpp": {
+      "unsloth/Qwen3.6-27B-GGUF:Q3_K_S": {
+        "size": 12.348,
+        "kl": 0.062328,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.6-27B-GGUF:Q3_K_M": {
+        "size": 13.575,
+        "kl": 0.036864,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.6-27B-GGUF:UD-Q3_K_XL": {
+        "size": 14.462,
+        "kl": 0.028321,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.6-27B-GGUF:IQ4_XS": {
+        "size": 15.429,
+        "kl": 0.010832,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.6-27B-GGUF:Q4_0": {
+        "size": 15.78,
+        "kl": 0.020974,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.6-27B-GGUF:Q4_K_S": {
+        "size": 15.845,
+        "kl": 0.011155,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.6-27B-GGUF:IQ4_NL": {
+        "size": 16.061,
+        "kl": 0.01074,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.6-27B-MTP-GGUF:Q4_0": {
+        "size": 15.78,
+        "kl": 0.021014,
+        "publisher": "unsloth"
+      }
+    }
+  },
+  "trymirai/Qwen3.8-27B-L": {
+    "llamacpp": {
+      "unsloth/Qwen3.8-27B-GGUF:UD-Q5_K_M": {
+        "size": 19.509,
+        "kl": 0.002514,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-Q5_K_XL": {
+        "size": 20.615,
+        "kl": 0.002095,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-Q6_K": {
+        "size": 21.618,
+        "kl": 0.001714,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:Q6_K_S": {
+        "size": 22.607,
+        "kl": 0.001688,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-Q6_K_M": {
+        "size": 22.725,
+        "kl": 0.001468,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:Q6_K": {
+        "size": 23.611,
+        "kl": 0.001648,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-Q6_K_L": {
+        "size": 23.82,
+        "kl": 0.001185,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:Q6_K_L": {
+        "size": 24.709,
+        "kl": 0.001406,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-Q6_K_XL": {
+        "size": 24.937,
+        "kl": 0.001041,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-Q8_K_L": {
+        "size": 27.684,
+        "kl": 0.000843,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:Q8_0": {
+        "size": 28.585,
+        "kl": 0.00078,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:Q8_0": {
+        "size": 28.654,
+        "kl": 0.000786,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-Q8_K_XL": {
+        "size": 30.878,
+        "kl": 0.000477,
+        "publisher": "unsloth"
+      }
+    },
+    "uzu": {
+      "trymirai/Qwen3.8-27B-L": {
+        "size": 27.769,
+        "kl": 0.000629,
+        "publisher": "mirai"
+      }
+    }
+  },
+  "trymirai/Qwen3.8-27B-M": {
+    "llamacpp": {
+      "unsloth/Qwen3.8-27B-GGUF:UD-IQ3_S": {
+        "size": 11.679,
+        "kl": 0.038254,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:IQ3_XS": {
+        "size": 12.55,
+        "kl": 0.038538,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-Q3_K_XL": {
+        "size": 12.784,
+        "kl": 0.022468,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:Q3_K_L": {
+        "size": 13.873,
+        "kl": 0.033925,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-IQ4_XS": {
+        "size": 13.991,
+        "kl": 0.013558,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:IQ3_M": {
+        "size": 14.611,
+        "kl": 0.028101,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_S": {
+        "size": 14.996,
+        "kl": 0.010387,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:IQ4_XS": {
+        "size": 15.226,
+        "kl": 0.012047,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:Q4_0": {
+        "size": 15.78,
+        "kl": 0.021919,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:Q4_0": {
+        "size": 16.099,
+        "kl": 0.022299,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:Q4_K_S": {
+        "size": 16.114,
+        "kl": 0.009644,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:Q3_K_XL": {
+        "size": 16.142,
+        "kl": 0.034583,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M": {
+        "size": 16.202,
+        "kl": 0.006624,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:IQ4_NL": {
+        "size": 17.192,
+        "kl": 0.010287,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:Q4_K_M": {
+        "size": 17.192,
+        "kl": 0.008438,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:Q4_1": {
+        "size": 17.241,
+        "kl": 0.011808,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL": {
+        "size": 17.297,
+        "kl": 0.004567,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:Q4_1": {
+        "size": 17.575,
+        "kl": 0.010727,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-Q5_K_S": {
+        "size": 18.403,
+        "kl": 0.003144,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:Q4_K_L": {
+        "size": 18.571,
+        "kl": 0.006984,
+        "publisher": "bartowski"
+      }
+    },
+    "uzu": {
+      "trymirai/Qwen3.8-27B-M": {
+        "size": 14.532,
+        "kl": 0.011627,
+        "publisher": "mirai"
+      }
+    }
+  },
+  "trymirai/Qwen3.8-27B-S": {
+    "llamacpp": {
+      "prism-ml/Ternary-Bonsai-2-27B-gguf:PTQ1_0": {
+        "size": 5.936,
+        "kl": 0.142851,
+        "publisher": "bonsai"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-IQ1_S": {
+        "size": 6.181,
+        "kl": 0.499225,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-IQ1_M": {
+        "size": 6.718,
+        "kl": 0.334105,
+        "publisher": "unsloth"
+      },
+      "prism-ml/Ternary-Bonsai-2-27B-gguf:PQ2_0": {
+        "size": 7.195,
+        "kl": 0.142777,
+        "publisher": "bonsai"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-IQ2_XXS": {
+        "size": 7.195,
+        "kl": 0.151535,
+        "publisher": "unsloth"
+      },
+      "prism-ml/Ternary-Bonsai-2-27B-gguf:Q2_0": {
+        "size": 7.615,
+        "kl": 0.142777,
+        "publisher": "bonsai"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-IQ2_XS": {
+        "size": 7.615,
+        "kl": 0.126649,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-IQ2_S": {
+        "size": 8.412,
+        "kl": 0.096446,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:IQ2_XXS": {
+        "size": 8.631,
+        "kl": 0.198219,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:IQ2_XS": {
+        "size": 8.839,
+        "kl": 0.166433,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:IQ2_S": {
+        "size": 9.434,
+        "kl": 0.146023,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-Q2_K_XL": {
+        "size": 9.587,
+        "kl": 0.061829,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:IQ2_M": {
+        "size": 10.272,
+        "kl": 0.104703,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:Q2_K": {
+        "size": 10.572,
+        "kl": 0.107094,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-IQ3_XXS": {
+        "size": 10.573,
+        "kl": 0.054788,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-IQ3_S": {
+        "size": 11.679,
+        "kl": 0.038254,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:IQ3_XXS": {
+        "size": 12.07,
+        "kl": 0.050688,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:Q3_K_S": {
+        "size": 12.49,
+        "kl": 0.054992,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:IQ3_XS": {
+        "size": 12.55,
+        "kl": 0.038538,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-Q3_K_XL": {
+        "size": 12.784,
+        "kl": 0.022468,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:Q2_K_L": {
+        "size": 12.831,
+        "kl": 0.09741,
+        "publisher": "bartowski"
+      }
+    },
+    "uzu": {
+      "trymirai/Qwen3.8-27B-S": {
+        "size": 8.729,
+        "kl": 0.080115,
+        "publisher": "mirai"
+      }
+    }
+  },
+  "trymirai/Qwen3.8-27B-S-6GiB": {
+    "llamacpp": {
+      "prism-ml/Ternary-Bonsai-2-27B-gguf:PTQ1_0": {
+        "size": 5.936,
+        "kl": 0.142851,
+        "publisher": "bonsai"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-IQ1_S": {
+        "size": 6.181,
+        "kl": 0.499225,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-IQ1_M": {
+        "size": 6.718,
+        "kl": 0.334105,
+        "publisher": "unsloth"
+      },
+      "prism-ml/Ternary-Bonsai-2-27B-gguf:PQ2_0": {
+        "size": 7.195,
+        "kl": 0.142777,
+        "publisher": "bonsai"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-IQ2_XXS": {
+        "size": 7.195,
+        "kl": 0.151535,
+        "publisher": "unsloth"
+      },
+      "prism-ml/Ternary-Bonsai-2-27B-gguf:Q2_0": {
+        "size": 7.615,
+        "kl": 0.142777,
+        "publisher": "bonsai"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-IQ2_XS": {
+        "size": 7.615,
+        "kl": 0.126649,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-IQ2_S": {
+        "size": 8.412,
+        "kl": 0.096446,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:IQ2_XXS": {
+        "size": 8.631,
+        "kl": 0.198219,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:IQ2_XS": {
+        "size": 8.839,
+        "kl": 0.166433,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:IQ2_S": {
+        "size": 9.434,
+        "kl": 0.146023,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-Q2_K_XL": {
+        "size": 9.587,
+        "kl": 0.061829,
+        "publisher": "unsloth"
+      }
+    },
+    "uzu": {
+      "trymirai/Qwen3.8-27B-S-6GiB": {
+        "size": 6.392,
+        "kl": 0.203521,
+        "publisher": "mirai"
+      }
+    }
+  },
+  "trymirai/Qwen3.8-27B-XS": {
+    "llamacpp": {
+      "prism-ml/Ternary-Bonsai-2-27B-gguf:PTQ1_0": {
+        "size": 5.936,
+        "kl": 0.142851,
+        "publisher": "bonsai"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-IQ1_S": {
+        "size": 6.181,
+        "kl": 0.499225,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-IQ1_M": {
+        "size": 6.718,
+        "kl": 0.334105,
+        "publisher": "unsloth"
+      },
+      "prism-ml/Ternary-Bonsai-2-27B-gguf:PQ2_0": {
+        "size": 7.195,
+        "kl": 0.142777,
+        "publisher": "bonsai"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-IQ2_XXS": {
+        "size": 7.195,
+        "kl": 0.151535,
+        "publisher": "unsloth"
+      },
+      "prism-ml/Ternary-Bonsai-2-27B-gguf:Q2_0": {
+        "size": 7.615,
+        "kl": 0.142777,
+        "publisher": "bonsai"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-IQ2_XS": {
+        "size": 7.615,
+        "kl": 0.126649,
+        "publisher": "unsloth"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-IQ2_S": {
+        "size": 8.412,
+        "kl": 0.096446,
+        "publisher": "unsloth"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:IQ2_XXS": {
+        "size": 8.631,
+        "kl": 0.198219,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:IQ2_XS": {
+        "size": 8.839,
+        "kl": 0.166433,
+        "publisher": "bartowski"
+      },
+      "bartowski/Qwen3.8-27B-GGUF:IQ2_S": {
+        "size": 9.434,
+        "kl": 0.146023,
+        "publisher": "bartowski"
+      },
+      "unsloth/Qwen3.8-27B-GGUF:UD-Q2_K_XL": {
+        "size": 9.587,
+        "kl": 0.061829,
+        "publisher": "unsloth"
+      }
+    },
+    "uzu": {
+      "trymirai/Qwen3.8-27B-XS": {
+        "size": 6.579,
+        "kl": 0.161074,
+        "publisher": "mirai"
+      }
+    }
+  }
+}
