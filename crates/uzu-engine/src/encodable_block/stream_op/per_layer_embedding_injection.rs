@@ -3,7 +3,7 @@ use crate::{
         Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding,
         kernel::{GatedActMul, GatedActMulSettings, Kernels, TensorAddScaleKernel},
     },
-    config::{activation::AnyActivation, stream_op::per_layer_embedding_injection::PerLayerEmbeddingInjectionConfig},
+    config::stream_op::per_layer_embedding_injection::PerLayerEmbeddingInjectionConfig,
     data_type::DataType,
     encodable_block::{
         linear::Linear,
@@ -19,7 +19,6 @@ pub struct PerLayerEmbeddingInjection<B: Backend> {
     norm: Normalization<B>,
     gate_act_mul: GatedActMul<B>,
     residual_add: <B::Kernels as Kernels>::TensorAddScaleKernel,
-    activation: AnyActivation,
     model_dim: u32,
     ple_dim: u32,
     layer_index: u32,
@@ -66,8 +65,9 @@ impl<B: Backend> PerLayerEmbeddingInjection<B> {
             activation_alpha: (activation_alpha != 1.0).then_some(activation_alpha),
             ..Default::default()
         };
-        let gate_act_mul = GatedActMul::full_precision(context, data_type, false, None, settings)
-            .map_err(StreamOpNewError::Backend)?;
+        let gate_act_mul =
+            GatedActMul::full_precision(context, data_type, false, None, config.activation.act_type(), settings)
+                .map_err(StreamOpNewError::Backend)?;
         let residual_add = <B::Kernels as Kernels>::TensorAddScaleKernel::new(context, data_type, true, true)
             .map_err(StreamOpNewError::Backend)?;
 
@@ -77,7 +77,6 @@ impl<B: Backend> PerLayerEmbeddingInjection<B> {
             norm,
             gate_act_mul,
             residual_add,
-            activation: config.activation.clone(),
             model_dim,
             ple_dim: config.ple_dim,
             layer_index,
@@ -111,7 +110,6 @@ impl<B: Backend> PerLayerEmbeddingInjection<B> {
             row_count,
             self.layer_index * self.ple_dim,
             self.num_layers * self.ple_dim,
-            self.activation.act_type(),
             command_buffer,
         );
 
