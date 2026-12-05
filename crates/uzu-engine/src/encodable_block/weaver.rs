@@ -54,6 +54,19 @@ impl WeaverTreeShape {
     }
 }
 
+/// The top tokens of each lookahead row of the draft, best first: the pool node expansions draw from.
+pub struct WeaverCandidates<B: Backend> {
+    ids: B::GlobalGpuBuffer,
+    logits: B::ScratchBuffer,
+}
+
+impl<B: Backend> WeaverCandidates<B> {
+    /// Row-major token ids, one row per lookahead row.
+    pub fn ids(&self) -> &B::GlobalGpuBuffer {
+        &self.ids
+    }
+}
+
 pub struct EncodedWeaverTree<B: Backend> {
     packed_tree: B::GlobalGpuBuffer,
     frontier: B::GlobalGpuBuffer,
@@ -583,12 +596,48 @@ impl<B: Backend> Weaver<B> {
         Ok(())
     }
 
+    /// Ranks the first `rows` lookahead rows of the draft `logits`.
+    pub fn encode_candidates(
+        &self,
+        logits: impl BufferRef<Backend = B>,
+        rows: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<WeaverCandidates<B>, WeaverEncodeError<B>> {
+        assert!(
+            logits.size() >= size_for_shape(&[rows, self.vocab_size], DATA_TYPE),
+            "draft logits do not cover the lookahead rows"
+        );
+        let shape = [rows, self.candidate_pool_size];
+        let mut ids = command_buffer
+            .context()
+            .create_buffer_gpu(size_for_shape(&shape, DataType::U32))
+            .map_err(WeaverEncodeError::Backend)?;
+        let mut candidate_logits =
+            command_buffer.allocate_scratch_for_shape(&shape, DataType::F32).map_err(WeaverEncodeError::Backend)?;
+        self.top_k
+            .encode(
+                logits,
+                &mut ids,
+                &mut candidate_logits,
+                rows,
+                self.vocab_size,
+                self.candidate_pool_size,
+                true,
+                command_buffer,
+            )
+            .map_err(WeaverEncodeError::Backend)?;
+        Ok(WeaverCandidates {
+            ids,
+            logits: candidate_logits,
+        })
+    }
+
     pub fn encode_tree(
         &self,
         target_hidden: impl BufferRef<Backend = B>,
         draft_hidden: impl BufferRef<Backend = B>,
         target_embedding: &Embedding<B>,
-        logits: impl BufferRef<Backend = B>,
+        candidates: &WeaverCandidates<B>,
         depth_seeds: &[u64],
         root_token: impl BufferRef<Backend = B>,
         shape: WeaverTreeShape,
@@ -619,32 +668,11 @@ impl<B: Backend> Weaver<B> {
             }
             let frontier_capacity = tree_slot_count * shape.expand_width;
             let pool_depth_count = shape.dflash_depth - 1;
-
-            // Rank the draft logits: the top `candidate_pool_size` tokens per
-            // lookahead row form the candidate pool node expansions draw from.
             let vocab_size = self.vocab_size;
-            assert!(
-                logits.size() >= size_for_shape(&[pool_depth_count, vocab_size], DATA_TYPE),
-                "draft logits do not cover the lookahead rows"
-            );
-            let mut candidate_ids = command_buffer
-                .allocate_scratch_for_shape(&[pool_depth_count, self.candidate_pool_size], DataType::U32)
-                .map_err(WeaverEncodeError::Backend)?;
-            let mut candidate_logits = command_buffer
-                .allocate_scratch_for_shape(&[pool_depth_count, self.candidate_pool_size], DataType::F32)
-                .map_err(WeaverEncodeError::Backend)?;
-            self.top_k
-                .encode(
-                    logits,
-                    &mut candidate_ids,
-                    &mut candidate_logits,
-                    pool_depth_count,
-                    vocab_size,
-                    self.candidate_pool_size,
-                    true,
-                    command_buffer,
-                )
-                .map_err(WeaverEncodeError::Backend)?;
+            let WeaverCandidates {
+                ids: candidate_ids,
+                logits: candidate_logits,
+            } = candidates;
 
             let prefix_kv_layers =
                 self.encode_prefix(target_hidden, draft_hidden, &self.rope, shape.dflash_depth, command_buffer)?;
@@ -707,7 +735,8 @@ impl<B: Backend> Weaver<B> {
             command_buffer.encode_copy(root.subrange(word_bytes..), node_valid.subrange_mut(..word_bytes));
 
             let mut node_candidate_ids = command_buffer
-                .allocate_scratch_for_shape(&[shape.expand_per_round, self.candidate_pool_size], DataType::U32)
+                .context()
+                .create_buffer_gpu(size_for_shape(&[shape.expand_per_round, self.candidate_pool_size], DataType::U32))
                 .map_err(WeaverEncodeError::Backend)?;
             let mut node_candidate_logits = command_buffer
                 .allocate_scratch_for_shape(&[shape.expand_per_round, self.candidate_pool_size], DataType::F32)
@@ -718,8 +747,8 @@ impl<B: Backend> Weaver<B> {
                 .map(|head| {
                     head.encode_step(
                         draft_hidden,
-                        &candidate_logits,
-                        &candidate_ids,
+                        candidate_logits,
+                        candidate_ids,
                         &depth_seeds_buffer,
                         pool_depth_count,
                         self.candidate_pool_size,
@@ -756,8 +785,8 @@ impl<B: Backend> Weaver<B> {
                     &mut node_candidate_ids,
                     &mut node_candidate_logits,
                     &depth_seeds_buffer,
-                    &candidate_ids,
-                    &candidate_logits,
+                    candidate_ids,
+                    candidate_logits,
                     &shape,
                     batch_node_count,
                     batch_start_slot,

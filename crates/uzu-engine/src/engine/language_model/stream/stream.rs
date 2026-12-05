@@ -504,6 +504,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             self.model_state.transformer_state.context_length() + target_accept_len.unwrap_or(0) as u32;
         let mut cpu_token = None;
         let mut trie_cpu = None;
+        let mut tree_draft = None;
         let (batch_dim, token_ids, trie_seeds, mut speculator_pendings) = if self.propose_trie
             && let Some(speculator) = &self.model.speculator
             && let Some(shape) = speculator.make_shape(
@@ -531,6 +532,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 let token_buffer = &resolved.output_tokens_buffer;
 
                 let (accepted_indices, _) = resolved.accepted_indices_and_input_tokens.as_ref().unwrap();
+                cpu_token = Some(resolved.last_output_token().1);
 
                 let row = (*accepted_indices.last().unwrap()) as usize;
                 let norm_row_bytes = norm_buffer.size() / batch_dim.size() as usize;
@@ -553,7 +555,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             command_buffer = self.start_recording(&format!("decode {round} (tree)"))?;
 
             let proposal = speculator.propose_tree(
-                draft,
+                &draft,
                 target_output_norm,
                 target_output_token,
                 self.model.decoder.embedding(),
@@ -563,6 +565,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 &mut command_buffer,
             )?;
 
+            tree_draft = Some(draft);
             let trie_pending = command_buffer.end_encoding().submit();
             command_buffer = self.start_recording(&format!("decode {round} (forward pass)"))?;
 
@@ -645,13 +648,27 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         )?;
         drop(encode_span);
 
+        let mut ngram_ahead = None;
         if self.model.decoder.has_ngram_embeddings()
-            && let Some(speculator_pendings) = speculator_pendings.take()
+            && let Some([draft_pending, trie_pending]) = speculator_pendings.take()
         {
             let wait_span = CpuSpan::start(self.options.timestamps.as_ref(), "wait for speculator");
-            for pending in speculator_pendings {
-                wait(pending, self.options.timestamps.as_ref()).await.map_err(LanguageModelStreamError::Backend)?;
+            wait(draft_pending, self.options.timestamps.as_ref()).await.map_err(LanguageModelStreamError::Backend)?;
+            // Read the rows of the tree's likeliest nodes while the tree is built.
+            if let (Some(root), Some(draft)) = (cpu_token, &tree_draft)
+                && let Some((tokens, parents)) = draft
+                    .guess(&self.model.engine.context, root, batch_dim.size() as usize)
+                    .await
+                    .map_err(LanguageModelStreamError::Backend)?
+            {
+                ngram_ahead = Some(self.model.decoder.start_ngram_read(
+                    &mut self.model_state.transformer_state,
+                    &tokens,
+                    Some(&parents),
+                    None,
+                ));
             }
+            wait(trie_pending, self.options.timestamps.as_ref()).await.map_err(LanguageModelStreamError::Backend)?;
             drop(wait_span);
 
             let _copyout_span = CpuSpan::start(self.options.timestamps.as_ref(), "copyout trie");
@@ -669,6 +686,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                     &mut self.model_state.transformer_state,
                     &tokens[..real],
                     Some(&parents),
+                    ngram_ahead,
                 ));
             } else {
                 let token = match cpu_token {
@@ -686,8 +704,12 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                     },
                 };
                 let _read_span = CpuSpan::start(self.options.timestamps.as_ref(), "start n-gram read");
-                ngram_read =
-                    Some(self.model.decoder.start_ngram_read(&mut self.model_state.transformer_state, &[token], None));
+                ngram_read = Some(self.model.decoder.start_ngram_read(
+                    &mut self.model_state.transformer_state,
+                    &[token],
+                    None,
+                    None,
+                ));
             }
         }
 
@@ -942,7 +964,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
 
         let ngram_read = model.decoder.has_ngram_embeddings().then(|| {
             let _read_span = CpuSpan::start(options.timestamps.as_ref(), "start n-gram read");
-            model.decoder.start_ngram_read(&mut model_state.transformer_state, &tokens_u32, None)
+            model.decoder.start_ngram_read(&mut model_state.transformer_state, &tokens_u32, None, None)
         });
 
         let encode_span = CpuSpan::start(options.timestamps.as_ref(), "encode layers");

@@ -79,7 +79,7 @@ fn load_shares_file_handles() {
 }
 
 fn lookup(query: &[(&EmbeddingTableDisk, impl AsRef<[u32]>)]) -> std::io::Result<Vec<Vec<u8>>> {
-    start_lookup(query).finish()
+    start_lookup(query, None).finish()
 }
 
 #[uzu_test]
@@ -106,6 +106,17 @@ fn lookup_keeps_lookups_in_order() {
     for ((_, ids), rows) in lookups.iter().zip(&rows) {
         assert_eq!(*rows, ids.iter().flat_map(|&id| row(id)).collect::<Vec<_>>());
     }
+}
+
+#[uzu_test]
+fn lookup_reuses_rows_read_ahead() {
+    let (table, path) = load_table("ngram-table-ahead");
+    std::fs::remove_file(&path).expect("remove safetensors");
+
+    let lookups = [(&table, vec![9, 2, 9]), (&table, vec![2, 30])];
+    let ahead = start_lookup(&[(&table, [30, 4, 9])], None);
+    let rows = start_lookup(&lookups, Some(ahead)).finish().expect("lookup");
+    assert_eq!(rows, lookup(&lookups).expect("lookup"));
 }
 
 #[uzu_test]

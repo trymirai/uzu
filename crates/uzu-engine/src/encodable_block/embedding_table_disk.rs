@@ -113,7 +113,10 @@ impl EmbeddingTableDisk {
 pub struct PendingLookup<'a>(std::marker::PhantomData<&'a EmbeddingTableDisk>);
 
 #[cfg(target_arch = "wasm32")]
-pub fn start_lookup<'a>(lookups: &[(&'a EmbeddingTableDisk, impl AsRef<[u32]>)]) -> PendingLookup<'a> {
+pub fn start_lookup<'a>(
+    lookups: &[(&'a EmbeddingTableDisk, impl AsRef<[u32]>)],
+    _: Option<PendingLookup<'a>>,
+) -> PendingLookup<'a> {
     match lookups.first() {
         None => PendingLookup(std::marker::PhantomData),
         Some((table, _)) => match **table {},
@@ -227,21 +230,29 @@ impl EmbeddingTableDisk {
     }
 }
 
+/// Reads only the rows that `ahead`, an earlier lookup, doesn't read.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn start_lookup<'a>(query: &[(&'a EmbeddingTableDisk, impl AsRef<[u32]>)]) -> PendingLookup<'a> {
-    let mut reads = Vec::new();
+pub fn start_lookup<'a>(
+    query: &[(&'a EmbeddingTableDisk, impl AsRef<[u32]>)],
+    ahead: Option<PendingLookup<'a>>,
+) -> PendingLookup<'a> {
+    let PendingLookup {
+        mut unique_index,
+        mut reads,
+        ..
+    } = ahead.unwrap_or_default();
+    let mut new_reads = Vec::new();
     let tables = query
         .iter()
         .map(|(table, ids)| {
-            let first_read = reads.len();
-            let mut unique_index = HashMap::new();
             let unique_indices = ids
                 .as_ref()
                 .iter()
                 .map(|&id| {
-                    *unique_index.entry(id).or_insert_with(|| {
-                        reads.push((table.file.clone(), table.offset(id), vec![0u8; table.row_size]));
-                        reads.len() - 1 - first_read
+                    let next = unique_index.len();
+                    *unique_index.entry((std::ptr::from_ref(*table).addr(), id)).or_insert_with(|| {
+                        new_reads.push((table.file.clone(), table.offset(id), vec![0u8; table.row_size]));
+                        next
                     })
                 })
                 .collect();
@@ -249,42 +260,47 @@ pub fn start_lookup<'a>(query: &[(&'a EmbeddingTableDisk, impl AsRef<[u32]>)]) -
                 table,
                 ids: ids.as_ref().to_vec(),
                 unique_indices,
-                unique_count: reads.len() - first_read,
             }
         })
         .collect();
+    reads.push(file::start_read_exact_at(new_reads));
     PendingLookup {
         tables,
-        read: file::start_read_exact_at(reads),
+        unique_index,
+        reads,
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
 pub struct PendingLookup<'a> {
     tables: Vec<TableLookup<'a>>,
-    read: file::PendingRead,
+    /// Each distinct (table address, id)'s index among the rows `reads` fill, in order.
+    unique_index: HashMap<(usize, u32), usize>,
+    reads: Vec<file::PendingRead>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 struct TableLookup<'a> {
     table: &'a EmbeddingTableDisk,
     ids: Vec<u32>,
-    /// Each id's index among the table's distinct ids, whose rows are read in that order.
+    /// Each id's row among the rows `PendingLookup::reads` fill.
     unique_indices: Vec<usize>,
-    unique_count: usize,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl PendingLookup<'_> {
     /// Returns each table's rows in id order, followed by the ids' scales and corrections for quantized tables.
     pub fn finish(self) -> io::Result<Vec<Vec<u8>>> {
-        let mut unique_rows = self.read.wait()?.into_iter();
+        let mut unique_rows = Vec::new();
+        for read in self.reads {
+            unique_rows.extend(read.wait()?);
+        }
         let outputs = self
             .tables
             .into_iter()
             .map(|lookup| {
                 let table = lookup.table;
-                let unique_rows = unique_rows.by_ref().take(lookup.unique_count).collect::<Vec<_>>();
                 let mut rows = Vec::with_capacity(lookup.ids.len() * table.row_size);
                 for &index in &lookup.unique_indices {
                     rows.extend_from_slice(&unique_rows[index]);

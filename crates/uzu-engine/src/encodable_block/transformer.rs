@@ -720,12 +720,14 @@ impl<B: Backend> Transformer<B> {
         })
     }
 
-    pub fn start_ngram_read(
-        &self,
+    /// Reuses the rows `ahead` reads.
+    pub fn start_ngram_read<'a>(
+        &'a self,
         state: &mut TransformerState<B>,
         token_ids: &[u32],
         parents: Option<&[i32]>,
-    ) -> NGramRead<'_> {
+        ahead: Option<NGramRead<'a>>,
+    ) -> NGramRead<'a> {
         let mut lookups = Vec::new();
         for (layer, stream_ops) in self.layers.iter().zip(&mut state.stream_ops) {
             for (op, op_state) in layer.ngram_injections(stream_ops) {
@@ -733,7 +735,7 @@ impl<B: Backend> Transformer<B> {
             }
         }
         NGramRead {
-            lookup: embedding_table_disk::start_lookup(&lookups),
+            lookup: embedding_table_disk::start_lookup(&lookups, ahead.map(|ahead| ahead.lookup)),
             token_ids: token_ids.into(),
         }
     }
@@ -761,7 +763,7 @@ impl<B: Backend> Transformer<B> {
         token_ids: &[u32],
         parents: Option<&[i32]>,
     ) -> std::io::Result<()> {
-        let read = self.start_ngram_read(state, token_ids, parents);
+        let read = self.start_ngram_read(state, token_ids, parents, None);
         self.finish_ngram_read(state, read)
     }
 }
