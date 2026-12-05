@@ -274,8 +274,9 @@ METAL_FUNC void project_nax(
   }
 }
 
-// Narrow Apple11+ NAX projection: multiplies 16 output rows by up to 8 tokens at 2x rate (16 cyc/op) via fgemm8x16x16.
-template <typename XPtr, typename InputRow, typename Store>
+// Narrow Apple11+ NAX projection: multiplies R*16 output rows by up to 8 tokens at 2x rate (16 cyc/op) via
+// fgemm8x16x16.
+template <uint R = 1, typename XPtr, typename InputRow, typename Store>
 METAL_FUNC void project_nax_narrow(
     MoeCtx ctx,
     WorkChunk w,
@@ -287,63 +288,123 @@ METAL_FUNC void project_nax_narrow(
     Store store
 ) {
   ushort2 cell = lane_cell(lane);
-  uint weight_rows[2] = {row0 + cell.x, row0 + cell.x + 8};
   auto pair = w.token_slot(ctx.grouped_pairs, min(uint(cell.x), w.chunk_m - 1));
   uint input_base = input_row(pair) * mat.row_u32_stride;
 
-  F32x4 sum = {};
+  F32x4 sum[R] = {};
 
-  auto accumulate_group = [&](uint g, uint slices) {
-    const device uint* tile = mat.w + size_t(g) * 8 * mat.out_dim + row0 * (slices * 4);
-    uint4 words;
-    if (slices == 2)
-      words = load_cache_control<CachePolicy::BypassL1L2>(reinterpret_cast<const device uint4*>(tile) + lane);
-    else
-      words = uint4(
-          load_cache_control<CachePolicy::BypassL1L2>(reinterpret_cast<const device uint2*>(tile) + lane),
-          0u,
-          0u
-      );
-    half origin[2];
-    UZU_UNROLL(full)
-    for (uint h = 0; h < 2; ++h) {
-      uint row = weight_rows[h];
-      origin[h] = mat.origin(g, row);
-    }
-    F16x8 b0[2], b1[2];
-    UZU_UNROLL(full)
-    for (uint k = 0; k < slices; ++k) {
-      b0[k] = mat.unpack<true>(words[k * 2], origin[0], weight_rows[0], g * 8 + k * 4 + cell.y);
-      b1[k] = mat.unpack<true>(words[k * 2 + 1], origin[1], weight_rows[1], g * 8 + k * 4 + cell.y);
-    }
-    float4 scale =
-        mat.expert_format == MoeExpertFormat::Nvfp4
-            ? float4(mat.global_scale)
-            : float4(
-                  *reinterpret_cast<const device bfloat4*>(mat.affine_scales() + g * mat.out_dim + row0 + cell.y * 4)
-              );
+  auto load_group =
+      [&](uint g, uint slices, thread uint4(&words)[R], thread uchar(&zp_raw)[R][2], thread bfloat4(&sc_raw)[R]) {
+        UZU_UNROLL(full)
+        for (uint r = 0; r < R; ++r) {
+          uint base_row = row0 + r * 16;
+          const device uint* tile = mat.w + size_t(g) * 8 * mat.out_dim + base_row * (slices * 4);
+          if (slices == 2)
+            words[r] = load_cache_control<CachePolicy::BypassL1L2>(reinterpret_cast<const device uint4*>(tile) + lane);
+          else
+            words[r] = uint4(
+                load_cache_control<CachePolicy::BypassL1L2>(reinterpret_cast<const device uint2*>(tile) + lane),
+                0u,
+                0u
+            );
+          if (mat.expert_format != MoeExpertFormat::Nvfp4) {
+            UZU_UNROLL(full)
+            for (uint h = 0; h < 2; ++h)
+              zp_raw[r][h] = mat.zp[g * (mat.out_dim / 2) + (base_row + cell.x + h * 8) / 2];
+            sc_raw[r] =
+                *reinterpret_cast<const device bfloat4*>(mat.affine_scales() + g * mat.out_dim + base_row + cell.y * 4);
+          }
+        }
+      };
+
+  auto consume_group = [&](uint g,
+                           uint slices,
+                           const thread uint4(&words)[R],
+                           const thread uchar(&zp_raw)[R][2],
+                           const thread bfloat4(&sc_raw)[R]) {
     BF16x8 a0[2];
     UZU_UNROLL(full)
-    for (uint k = 0; k < slices; ++k) {
-      uint pkt = g * 8 + k * 4 + cell.y;
-      a0[k] = as_type<BF16x8>(input[input_base + pkt]);
-    }
-    F32x4 product = {};
+    for (uint k = 0; k < slices; ++k)
+      a0[k] = as_type<BF16x8>(input[input_base + g * 8 + k * 4 + cell.y]);
     UZU_UNROLL(full)
-    for (uint k = 0; k < slices; ++k) {
-      product = fgemm8x16x16(a0[k].lo, F16x8(b0[k].lo, b1[k].lo), product);
-      product = fgemm8x16x16(a0[k].hi, F16x8(b0[k].hi, b1[k].hi), product);
+    for (uint r = 0; r < R; ++r) {
+      uint base_row = row0 + r * 16;
+      half origin[2];
+      float4 scale;
+      if (mat.expert_format == MoeExpertFormat::Nvfp4) {
+        origin[0] = 0;
+        origin[1] = 0;
+        scale = float4(mat.global_scale);
+      } else {
+        UZU_UNROLL(full)
+        for (uint h = 0; h < 2; ++h) {
+          uint row = base_row + cell.x + h * 8;
+          origin[h] = as_type<half>(ushort(0x6400u | ((uint(zp_raw[r][h]) >> ((row % 2) * 4)) & 15u)));
+        }
+        scale = float4(sc_raw[r]);
+      }
+      F16x8 b0[2], b1[2];
+      UZU_UNROLL(full)
+      for (uint k = 0; k < slices; ++k) {
+        uint pkt = g * 8 + k * 4 + cell.y;
+        b0[k] = mat.unpack<true>(words[r][k * 2], origin[0], base_row + cell.x, pkt);
+        b1[k] = mat.unpack<true>(words[r][k * 2 + 1], origin[1], base_row + cell.x + 8, pkt);
+      }
+      F32x4 product = {};
+      UZU_UNROLL(full)
+      for (uint k = 0; k < slices; ++k) {
+        product = fgemm8x16x16(a0[k].lo, F16x8(b0[k].lo, b1[k].lo), product);
+        product = fgemm8x16x16(a0[k].hi, F16x8(b0[k].hi, b1[k].hi), product);
+      }
+      sum[r] = fma(scale, product, sum[r]);
     }
-    sum = fma(scale, product, sum);
   };
-  UZU_UNROLL(2)
-  for (uint g = 0; g < mat.in_dim / 64; ++g)
-    accumulate_group(g, 2);
-  if (mat.in_dim % 64)
-    accumulate_group(mat.in_dim / 64, 1);
 
-  if (cell.x < w.chunk_m)
-    store(cell.x, cell.y * 4, sum);
+  auto accumulate_group = [&](uint g, uint slices) {
+    uint4 words[R];
+    uchar zp_raw[R][2];
+    bfloat4 sc_raw[R];
+    load_group(g, slices, words, zp_raw, sc_raw);
+    consume_group(g, slices, words, zp_raw, sc_raw);
+  };
+
+  uint full_groups = mat.in_dim / 64;
+  if (ctx.sh.batch <= 4) {
+    // Hoist 4 uint4 weight tiles (b=1) or 2 (b=2..4) + raw zp/scales back-to-back to saturate DRAM MLP.
+    auto run_hoisted = [&](auto batch_tag) {
+      constexpr uint B = decltype(batch_tag)::value;
+      uint g = 0;
+      for (; g + B <= full_groups; g += B) {
+        uint4 words[B][R];
+        uchar zp_raw[B][R][2];
+        bfloat4 sc_raw[B][R];
+        UZU_UNROLL(full)
+        for (uint u = 0; u < B; ++u)
+          load_group(g + u, 2, words[u], zp_raw[u], sc_raw[u]);
+        UZU_UNROLL(full)
+        for (uint u = 0; u < B; ++u)
+          consume_group(g + u, 2, words[u], zp_raw[u], sc_raw[u]);
+      }
+      for (; g < full_groups; ++g)
+        accumulate_group(g, 2);
+    };
+    if (ctx.sh.batch == 1)
+      run_hoisted(integral_constant<uint, R == 1 ? 4u : 2u>{});
+    else
+      run_hoisted(integral_constant<uint, 2u>{});
+  } else {
+    UZU_UNROLL(2)
+    for (uint g = 0; g < full_groups; ++g)
+      accumulate_group(g, 2);
+  }
+  if (mat.in_dim % 64)
+    accumulate_group(full_groups, 1);
+
+  if (cell.x < w.chunk_m) {
+    UZU_UNROLL(full)
+    for (uint r = 0; r < R; ++r)
+      store(cell.x, r * 16 + cell.y * 4, sum[r]);
+  }
 }
 
 // Scalar SIMD dot product directly over MoePrepareExperts 16-row tiles (4 K-lanes per output row).
@@ -664,7 +725,8 @@ METAL_FUNC void read_ahead(
     uint readers,
     uint simdgroups,
     uint sg,
-    uint lane
+    uint lane,
+    bool read_shared_up = true
 ) {
   const MoeShape sh = ctx.sh;
   const bool biased = sh.routing_mode != MoeRoutingMode::Softmax && sh.routing_mode != MoeRoutingMode::Sigmoid;
@@ -684,7 +746,7 @@ METAL_FUNC void read_ahead(
     }
     threadgroup_barrier(mem_flags::mem_none);
     constexpr uint BURST = 8;
-    uint up_blocks = sh.num_shared * (2 * sh.hidden_dim) * (sh.model_dim / 2) / 512;
+    uint up_blocks = read_shared_up ? sh.num_shared * (2 * sh.hidden_dim) * (sh.model_dim / 2) / 512 : 0u;
     uint down_blocks = sh.num_shared * sh.model_dim * (sh.hidden_dim / 2) / 512;
     auto up = reinterpret_cast<const device uint4*>(ctx.w->shared_up_weights);
     auto down = reinterpret_cast<const device uint4*>(ctx.w->shared_down_weights);
@@ -727,9 +789,9 @@ METAL_FUNC void route_small_batch(
     auto step_k = [&](uint k) {
       uint packets = min(256u, sh.model_dim - k) / 8;
       if (sh.model_dim % 256 == 0 || lane < packets) {
-        uint4 w = load_cache_control<CachePolicy::Cached>(
-            ctx.router_weight_pkts() + (k / 8) * rows + expert * packets + lane
-        );
+        auto ptr = ctx.router_weight_pkts() + (k / 8) * rows + expert * packets + lane;
+        uint4 w = sh.batch == 1 ? load_cache_control<CachePolicy::BypassL1L2>(ptr)
+                                : load_cache_control<CachePolicy::Cached>(ptr);
         UZU_UNROLL(full)
         for (uint t = 0; t < sh.batch; ++t) {
           auto x = ctx.input_pkts + t * (sh.model_dim / 8) + k / 8 + lane;
@@ -740,8 +802,20 @@ METAL_FUNC void route_small_batch(
     // Use shorter router load bursts when at least half the grid can prefetch shared expert weights.
     bool prefetch_shared = sh.tiled_weights && sh.num_shared > 0 && workers - row_groups >= row_groups;
     if (sh.batch == 1 && !prefetch_shared) {
-      UZU_UNROLL(16)
-      for (uint k = 0; k < sh.model_dim; k += 256)
+      uint k = 0;
+      for (; k + 2048 <= sh.model_dim; k += 2048) {
+        uint4 w[8];
+        UZU_UNROLL(full)
+        for (uint u = 0; u < 8; ++u)
+          w[u] = load_cache_control<CachePolicy::BypassL1L2>(
+              ctx.router_weight_pkts() + ((k + u * 256) / 8) * rows + expert * 32 + lane
+          );
+        UZU_UNROLL(full)
+        for (uint u = 0; u < 8; ++u)
+          sum[0] += dot_packet(ctx.input_pkts[(k + u * 256) / 8 + lane], w[u]);
+      }
+      UZU_UNROLL(8)
+      for (; k < sh.model_dim; k += 256)
         step_k(k);
     } else {
       UZU_UNROLL(4)
@@ -1045,17 +1119,16 @@ METAL_FUNC void down_resident_block(MoeCtx ctx, uint expert, uint slot, uint blo
   float score = ctx.expert_scores[slot];
   if constexpr (MATMUL == MoeMatmul::Mxu8x16x16) {
     WorkChunk single{slot, block, slot, 1, false};
-    for (uint r = 0; r < 32; r += 16)
-      project_nax_narrow(
-          ctx,
-          single,
-          mat,
-          ctx.hidden_pkts(),
-          base + r,
-          lane,
-          [&](uint2 pair) { return pair.y; },
-          [&](uint, uint col, float4 v) { *reinterpret_cast<threadgroup float4*>(out + r + col) = v * score; }
-      );
+    project_nax_narrow<2>(
+        ctx,
+        single,
+        mat,
+        ctx.hidden_pkts(),
+        base,
+        lane,
+        [&](uint2 pair) { return pair.y; },
+        [&](uint, uint col, float4 v) { *reinterpret_cast<threadgroup float4*>(out + col) = v * score; }
+    );
   } else if constexpr (MATMUL == MoeMatmul::Mxu16x16x16) {
     WorkChunk single{slot, block, slot, 1, false};
     for (uint r = 0; r < 32; r += 16)
@@ -1084,7 +1157,7 @@ METAL_FUNC void down_resident_block(MoeCtx ctx, uint expert, uint slot, uint blo
   // zeroed and the sum does not depend on the order of arrival.
   atomic_store_explicit(ctx.down_accum + slot * mat.out_dim + base + lane, out[lane], memory_order_relaxed);
   simdgroup_barrier(mem_flags::mem_device);
-  if (last_producer(ctx.arrivals + (2 + ctx.sh.num_active()) * 16 + block, ctx.sh.num_active(), lane)) {
+  if (last_producer(ctx.arrivals + (3 + ctx.sh.num_active()) * 16 + block, ctx.sh.num_active(), lane)) {
     float sum = 0;
     UZU_UNROLL(16)
     for (uint s = 0; s < ctx.sh.num_active(); ++s)
@@ -1170,51 +1243,79 @@ METAL_FUNC void decode_token(MoeCtx ctx, uint workers, uint simdgroups, uint wor
   const MoeShape sh = ctx.sh;
   uint active = sh.num_active();
   uint hidden_blocks = sh.hidden_blocks();
-  uint route_workers = min(workers, div_ceil(sh.num_routed, 4u) + (sh.has_shared_gate ? 1u : 0u));
-  uint readers = workers - route_workers;
-  if (worker >= route_workers)
-    read_ahead<MATMUL != MoeMatmul::SimdMat8x8x8>(
-        ctx,
-        ctx.arrivals,
-        route_workers,
-        worker - route_workers,
-        readers,
-        simdgroups,
-        simdgroup,
-        lane
+  uint shared_up = sh.num_shared * hidden_blocks;
+  uint early_shared = (sh.num_shared > 0 && workers >= 2u * shared_up) ? shared_up : 0u;
+  uint route_cap = workers - early_shared;
+  uint route_workers = min(route_cap, div_ceil(sh.num_routed, 4u) + (sh.has_shared_gate ? 1u : 0u));
+  auto project_up = [&](uint slot, uint expert, uint h_block) {
+    project_expert_block<MATMUL>(
+        WorkChunk{slot, 0, slot, 1, false},
+        GateUpBlock{ctx, expert, h_block, simdgroup, lane}
     );
-  route_small_batch(ctx, ctx.arrivals + 16, workers, worker, simdgroup, lane);
+    if (simdgroup == 0) {
+      simdgroup_barrier(mem_flags::mem_device);
+      if (lane == 0)
+        grid_publish(ctx.arrivals + (2 + slot) * 16);
+    }
+  };
+  if (worker >= route_cap) {
+    uint b = worker - route_cap;
+    uint slot = b / hidden_blocks;
+    project_up(slot, slot, (b % hidden_blocks) * 32u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  } else {
+    uint readers = route_cap - route_workers;
+    if (worker >= route_workers)
+      read_ahead<MATMUL != MoeMatmul::SimdMat8x8x8>(
+          ctx,
+          ctx.arrivals,
+          route_workers,
+          worker - route_workers,
+          readers,
+          simdgroups,
+          simdgroup,
+          lane,
+          early_shared == 0u
+      );
+    route_small_batch(ctx, ctx.arrivals + 16, route_cap, worker, simdgroup, lane);
+  }
   grid_wait(ctx.arrivals + 16, 1, simdgroup, lane);
 
   uint total_up = active * hidden_blocks;
-  for (uint b = worker; b < total_up; b += workers) {
-    uint slot = b / hidden_blocks;
-    project_expert_block<MATMUL>(
-        WorkChunk{slot, 0, slot, 1, false},
-        GateUpBlock{ctx, ctx.expert_ids[slot], (b % hidden_blocks) * 32u, simdgroup, lane}
-    );
-    threadgroup_barrier(mem_flags::mem_device);
-    if (simdgroup == 0 && lane == 0)
-      grid_publish(ctx.arrivals + (2 + slot) * 16);
-    if (b + workers < total_up)
+  uint routed_up = total_up - early_shared;
+  for (uint b = worker; b < routed_up; b += workers) {
+    uint idx = early_shared + b;
+    uint slot = idx / hidden_blocks;
+    project_up(slot, ctx.expert_ids[slot], (idx % hidden_blocks) * 32u);
+    if (b + workers < routed_up)
       threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   // The threadgroups that run out of up blocks first take the first slots, whose up blocks finish first.
-  uint down_worker = (worker + workers - total_up % workers) % workers;
+  uint down_worker = (worker + workers - routed_up % workers) % workers;
   uint total_sgs = workers * simdgroups;
   uint model_blocks = sh.model_dim / 32u;
   uint total_down = active * model_blocks;
+  uint down_step = total_down > total_sgs * 2u ? 2u : 1u;
+  device atomic_uint* down_queue = ctx.arrivals + (2 + active) * 16;
   uint ready_slot = ~0u;
-  for (uint d = down_worker * simdgroups + simdgroup; d < total_down; d += total_sgs) {
-    uint slot = d / model_blocks;
-    if (slot != ready_slot) {
-      simd_wait(ctx.arrivals + (2 + slot) * 16, hidden_blocks, lane);
-      ready_slot = slot;
-    }
-    uint block = (d % model_blocks + slot * 7u) % model_blocks;
-    down_resident_block<MATMUL>(ctx, ctx.expert_ids[slot], slot, block, simdgroup, lane);
-  }
+  for_each_work(
+      0,
+      total_down,
+      total_sgs,
+      down_worker * simdgroups + simdgroup,
+      down_step,
+      [&] { return steal_simd_work(down_queue, down_step, lane); },
+      [&](uint d, bool) {
+        uint slot = d / model_blocks;
+        if (slot != ready_slot) {
+          simd_wait(ctx.arrivals + (2 + slot) * 16, hidden_blocks, lane);
+          ready_slot = slot;
+        }
+        uint block = (d % model_blocks + slot * 7u) % model_blocks;
+        down_resident_block<MATMUL>(ctx, ctx.expert_ids[slot], slot, block, simdgroup, lane);
+      }
+  );
 }
 
 #define MOE_SIMDGROUPS 4
@@ -1258,15 +1359,7 @@ KERNEL(MoeMega)(
     const float gate_soft_cap SPECIALIZE,
     const bool has_up_soft_cap SPECIALIZE,
     const float up_soft_cap SPECIALIZE,
-    const uint workers AUTOSPECIALIZE(
-        if batch_dim == 1 && context.supports_simdgroup_parallel_forward_progress && context.gpu_core_count <= 16 {
-          8 * context.gpu_core_count
-        } else if context.supports_dynamic_caching {
-          4 * context.gpu_core_count
-        } else {
-          3 * context.gpu_core_count
-        }
-    ),
+    const uint workers AUTOSPECIALIZE(4 * context.gpu_core_count),
     const bool group_routes SPECIALIZE,
     const uint router_parts SPECIALIZE,
     const bool tiled_weights AUTOSPECIALIZE(context.supports_mxu),

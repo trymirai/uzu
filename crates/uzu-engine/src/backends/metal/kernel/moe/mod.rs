@@ -86,6 +86,7 @@ impl MoeKernel for MetalMoeKernel {
         expert_format: MoeExpertFormat,
     ) -> Result<Self, MetalError> {
         assert!(model_dim > 256);
+        assert!(num_routed_total_experts > 0);
         assert!(num_shared_experts + num_routed_total_experts > 1);
         assert!(model_dim.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE));
         assert!(hidden_dim.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE));
