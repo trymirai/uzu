@@ -185,7 +185,11 @@ fn gemv_fp_output_transforms_bf16() {
     .expect("MatmulKernel");
     // Small m routes to GEMV; n % 32 == 0 keeps RHT in the GEMV path.
     let shape = Shape::new(2, 256, 64);
-    let cases = [Case::new(shape).with_bias(true).with_rht(true), Case::new(shape).with_ab_scale(2.0).with_rht(true)];
+    let cases = [
+        Case::new(shape).with_bias(true).with_rht(true),
+        Case::new(shape).with_ab_scale(2.0).with_rht(true),
+        Case::new(Shape::new(4, 128, 64)).with_bias(true).with_rht(true),
+    ];
     for case in cases {
         check_case::<bf16>(&context, &mut kernel, None, case, 1.0);
     }

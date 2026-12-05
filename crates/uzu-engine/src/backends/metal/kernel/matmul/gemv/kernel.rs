@@ -71,7 +71,7 @@ impl GemvSpecialization {
             policy::quantized_tile(bits, block_k, shape.m, shape.n, bf16_io)
         } else {
             let input_aligned = shape.k.is_multiple_of(FP_K_BLOCK);
-            Some(policy::fp_tile(shape.m, shape.n, shape.k, input_aligned))
+            Some(policy::fp_tile(shape.m, shape.n, shape.k, input_aligned, shape.gathered))
         };
         let mut specialization = Self::select_tile(shape, gemm_b_layout, tile?)?;
         specialization.use_w8_fast_path = gemm_b_layout == GemmBLayout::MxuTiled

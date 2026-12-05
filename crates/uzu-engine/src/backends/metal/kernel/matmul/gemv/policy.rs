@@ -138,6 +138,7 @@ pub(super) fn fp_tile(
     n: u32,
     k: u32,
     input_aligned: bool,
+    gathered: bool,
 ) -> GemvTile {
     // SG8 is the portable full-precision geometry; one output row per SIMD group for a single vector.
     let k_split = if input_aligned {
@@ -151,7 +152,15 @@ pub(super) fn fp_tile(
         DEFAULT_RESULTS_PER_SIMDGROUP
     };
 
-    tile(DEFAULT_NUM_SIMDGROUPS, k_split, results_per_simdgroup)
+    let input_row_tile = if input_aligned && !gathered {
+        [4, 3, 2].into_iter().find(|&rows| m.is_multiple_of(rows)).unwrap_or(1)
+    } else {
+        1
+    };
+    GemvTile {
+        input_row_tile,
+        ..tile(DEFAULT_NUM_SIMDGROUPS, k_split, results_per_simdgroup)
+    }
 }
 
 #[cfg(test)]
