@@ -19,13 +19,20 @@ impl MoeMatmul {
     pub fn tgm_floats(
         self,
         batch_dim: u32,
+        model_dim: u32,
+        trellis: bool,
     ) -> u32 {
         let max_rows = match self {
             Self::Mxu16x16x16 | Self::Mxu8x16x16 => 32,
             Self::SimdMat8x8x8 => 16,
             Self::Simd => 4,
         };
-        batch_dim.clamp(4, max_rows) * 64
+        let proj = batch_dim.clamp(4, max_rows) * 64;
+        if trellis {
+            proj.max((model_dim / 32).min(32) * 32)
+        } else {
+            proj
+        }
     }
 }
 
@@ -45,4 +52,10 @@ pub struct MoeScratch<'a, S: GpuBuffer<Backend = Metal>, ExpertIds: BufferMut<Ba
     pub expert_scores: &'a mut S,
     #[buffer(coherent, type = bf16)]
     pub hidden_output: &'a mut S,
+    #[buffer(coherent, type = bf16)]
+    pub rotated_input: Option<&'a mut S>,
+    #[buffer(coherent, type = f32)]
+    pub rotated_input_sums: Option<&'a mut S>,
+    #[buffer(coherent, type = f32)]
+    pub hidden_sums: Option<&'a mut S>,
 }

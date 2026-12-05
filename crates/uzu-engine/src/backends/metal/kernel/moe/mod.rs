@@ -92,6 +92,15 @@ impl MoeKernel for MetalMoeKernel {
         assert!(hidden_dim.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE));
         assert!(num_shared_experts + num_routed_active_experts <= 256);
         assert!(!has_shared_gate || num_shared_experts > 0);
+        // Trellis experts decode 64-column groups behind power-of-two Kronecker rotations H_(K/32) x H_32 (<= 2048).
+        let trellis = expert_format == MoeExpertFormat::MiraiS;
+        assert!(
+            !trellis
+                || (model_dim.is_power_of_two()
+                    && hidden_dim.is_power_of_two()
+                    && (64..=2048).contains(&model_dim)
+                    && (64..=1024).contains(&hidden_dim))
+        );
         let shape = MoeShape {
             model_dim,
             hidden_dim,

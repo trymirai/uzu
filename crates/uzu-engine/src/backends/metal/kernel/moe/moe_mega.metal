@@ -1,5 +1,5 @@
 #include "../common/mega.h"
-#include "moe_common.h"
+#include "moe_trellis.h"
 
 using uzu::moe::MoeMatmul;
 
@@ -55,6 +55,9 @@ struct MoeCtx {
   device bfloat* output;
   threadgroup float* tgm;
   MoeShape sh;
+  coherent(device) device bfloat* rotated_input;
+  coherent(device) device float* rotated_input_sums;
+  coherent(device) device float* hidden_sums;
 
   METAL_FUNC const device uint4* router_weight_pkts() const {
     return reinterpret_cast<const device uint4*>(w->router_weights);
@@ -66,6 +69,22 @@ struct MoeCtx {
 
   METAL_FUNC ExpertSlice down_expert(uint e) const {
     return expert_projection<false>(*w, e, sh.num_shared, sh.hidden_dim, sh.model_dim, sh.expert_format);
+  }
+
+  METAL_FUNC TrellisSlice trellis_expert(uint e, bool down) const {
+    return trellis_projection(
+        *w,
+        e,
+        sh.num_shared,
+        down ? sh.hidden_dim : sh.model_dim,
+        down ? sh.model_dim : 2 * sh.hidden_dim,
+        down,
+        down ? hidden_sums : rotated_input_sums
+    );
+  }
+
+  METAL_FUNC const coherent(device) device uint4* rotated_input_pkts() const {
+    return reinterpret_cast<const coherent(device) device uint4*>(rotated_input);
   }
 
   METAL_FUNC coherent(device) device uint* offsets() const { return routed_work; }
@@ -166,14 +185,77 @@ struct BatchSync {
   alignas(64) atomic_uint gate_up_queue;
   alignas(64) atomic_uint down_queue;
   alignas(64) atomic_uint accum_cleared;
+  alignas(64) atomic_uint input_rotated;
+  alignas(64) atomic_uint hidden_rotated;
 };
-static_assert(sizeof(BatchSync) == 8 * 64);
+static_assert(sizeof(BatchSync) == 10 * 64);
 
 METAL_FUNC device atomic_uint* hidden_blocks_done(MoeCtx ctx, WorkChunk w) {
   // The first token and slot identify the chunk even when several tokens selected the same expert.
   uint2 pair = w.token_slot(ctx.grouped_pairs, 0);
   return ctx.arrivals + ctx.sh.batch * 16 + sizeof(BatchSync) / sizeof(atomic_uint) + pair.x * ctx.sh.num_active() +
          pair.y;
+}
+
+// Cooperatively rotate the batch's input tokens (1 TG per token, 2 value registers/lane via TGM).
+// Returns how many TGs publish to `done`.
+METAL_FUNC uint
+rotate_trellis_input(MoeCtx ctx, device atomic_uint* done, uint workers, uint worker, uint sg, uint lane) {
+  uint rotators = min(workers, ctx.sh.batch);
+  uint rank = workers - 1u - worker;
+  if (rank >= rotators)
+    return rotators;
+  for (uint token = rank; token < ctx.sh.batch; token += rotators) {
+    trellis_rotate_row_4sg(
+        reinterpret_cast<const device bfloat*>(ctx.input_pkts) + size_t(token) * ctx.sh.model_dim,
+        ctx.w->input_signs,
+        ctx.rotated_input + size_t(token) * ctx.sh.model_dim,
+        ctx.rotated_input_sums + size_t(token) * 4u,
+        ctx.tgm,
+        ctx.sh.model_dim,
+        sg,
+        lane
+    );
+    if (token + rotators < ctx.sh.batch)
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  if (sg == 0 && lane == 0)
+    grid_publish(done);
+  return rotators;
+}
+
+// Counts finished gate-up blocks of a trellis chunk (batch <= 8); the last arriving block rotates all rows of the
+// chunk in place via TGM, then publishes one final increment so Down can start immediately.
+METAL_FUNC void rotate_trellis_hidden_chunk(MoeCtx ctx, WorkChunk w, device atomic_uint* done, uint sg, uint lane) {
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  if (sg == 0 && lane == 0)
+    ctx.tgm[0] = as_type<float>(atomic_fetch_add_explicit(done, 1u, memory_order_acq_rel, mem_flags::mem_device));
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  bool last = as_type<uint>(ctx.tgm[0]) + 1u == ctx.sh.hidden_blocks();
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!last)
+    return;
+  for (uint i = 0; i < w.chunk_m; ++i) {
+    uint2 pair = w.token_slot(ctx.grouped_pairs, i);
+    size_t row = size_t(pair.x) * ctx.sh.num_active() + pair.y;
+    auto h = ctx.hidden_output + row * ctx.sh.hidden_dim;
+    trellis_rotate_row_4sg(
+        h,
+        ctx.w->down_input_signs,
+        h,
+        ctx.hidden_sums + row * 4u,
+        ctx.tgm,
+        ctx.sh.hidden_dim,
+        sg,
+        lane
+    );
+    if (i + 1u < w.chunk_m)
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  if (sg == 0 && lane == 0)
+    grid_publish(done);
 }
 
 // Each SIMDgroup multiplies 16 output rows by 16 or 32 tokens, accumulating up to 64 input columns at a time.
@@ -270,6 +352,169 @@ METAL_FUNC void project_nax(
       uint i = token_row(p, h);
       if (i < w.chunk_m)
         store(i, cell.y * 4, h ? sums[p].hi : sums[p].lo);
+    }
+  }
+}
+
+// NAX 16x16x16 projection for Trellis experts (M5 / M6 prefill):
+// Hoists T == 4 outside the K loop with cursor stepping and interleaves k=0/k=1 decode with fgemm16x16x16.
+template <uint PANELS, typename XPtr, typename InputRow, typename Store>
+METAL_FUNC void project_nax(
+    MoeCtx ctx,
+    WorkChunk w,
+    TrellisSlice mat,
+    XPtr input,
+    uint row0,
+    uint lane,
+    InputRow input_row,
+    Store store
+) {
+  ushort2 cell = lane_cell(lane);
+  auto token_row = [&](uint p, uint h) { return p * 16 + cell.x + h * 8; };
+  uint input_bases[PANELS][2];
+  UZU_UNROLL(full)
+  for (uint h = 0; h < 2; ++h) {
+    UZU_UNROLL(full)
+    for (uint p = 0; p < PANELS; ++p) {
+      auto pair = w.token_slot(ctx.grouped_pairs, min(token_row(p, h), w.chunk_m - 1));
+      input_bases[p][h] = input_row(pair) * mat.row_u32_stride;
+    }
+  }
+
+  auto mac_half = [&](uint g, uint k, uint2 w0, uint2 w1, thread Tile<16>(&sums)[PANELS]) {
+    BF16x8 b0 = mat.levels(w0.x, w0.y);
+    BF16x8 b1 = mat.levels(w1.x, w1.y);
+    UZU_UNROLL(full)
+    for (uint p = 0; p < PANELS; ++p) {
+      uint pkt = g * 8u + cell.y * 2u + k;
+      BF16x8 a0 = as_type<BF16x8>(input[input_bases[p][0] + pkt]);
+      BF16x8 a1 = as_type<BF16x8>(input[input_bases[p][1] + pkt]);
+      sums[p] = fgemm16x16x16(BF16x8(a0.lo, a1.lo), BF16x8(b0.lo, b1.lo), sums[p]);
+      sums[p] = fgemm16x16x16(BF16x8(a0.hi, a1.hi), BF16x8(b0.hi, b1.hi), sums[p]);
+    }
+  };
+
+  Tile<16> sums[PANELS] = {};
+  auto cur = mat.group_cursor(row0, lane);
+  uint groups = mat.in_dim / 64u;
+  if (mat.transition_bits == 4u) {
+    for (uint g = 0; g < groups; ++g, cur.word0 -= 4u, cur.word1 -= 4u) {
+      uint2 raw0 = mat.load_t4(cur.word0, cur.bit_off);
+      uint2 raw1 = mat.load_t4(cur.word1, cur.bit_off);
+      mac_half(g, 0u, TrellisSlice::decode_t4_half(raw0, 0u), TrellisSlice::decode_t4_half(raw1, 0u), sums);
+      mac_half(g, 1u, TrellisSlice::decode_t4_half(raw0, 1u), TrellisSlice::decode_t4_half(raw1, 1u), sums);
+    }
+  } else if (mat.transition_bits == 10u) {
+    for (uint g = 0; g < groups; ++g, cur.word0 -= 10u, cur.word1 -= 10u) {
+      uint3 raw0 = mat.load_general(cur.word0, cur.bit_off);
+      uint3 raw1 = mat.load_general(cur.word1, cur.bit_off);
+      mac_half(g, 0u, TrellisSlice::decode_t10_half(raw0, 0u), TrellisSlice::decode_t10_half(raw1, 0u), sums);
+      mac_half(g, 1u, TrellisSlice::decode_t10_half(raw0, 1u), TrellisSlice::decode_t10_half(raw1, 1u), sums);
+    }
+  } else {
+    uint step = mat.transition_bits;
+    for (uint g = 0; g < groups; ++g, cur.word0 -= step, cur.word1 -= step) {
+      uint3 raw0 = mat.load_general(cur.word0, cur.bit_off);
+      uint3 raw1 = mat.load_general(cur.word1, cur.bit_off);
+      mac_half(g, 0u, mat.decode_general_half(raw0, 0u), mat.decode_general_half(raw1, 0u), sums);
+      mac_half(g, 1u, mat.decode_general_half(raw0, 1u), mat.decode_general_half(raw1, 1u), sums);
+    }
+  }
+
+  float4 scale = mat.scales(row0 + cell.y * 4u);
+  UZU_UNROLL(full)
+  for (uint p = 0; p < PANELS; ++p) {
+    UZU_UNROLL(full)
+    for (uint h = 0; h < 2; ++h) {
+      uint i = token_row(p, h);
+      float4 v = scale * ((h ? sums[p].hi : sums[p].lo) +
+                          mat.correction(input_bases[p][h] / mat.row_u32_stride, TRELLIS_MXU_LEVEL_OFFSET));
+      if (i < w.chunk_m)
+        store(i, cell.y * 4u, v);
+    }
+  }
+}
+
+// Narrow Apple11+ NAX 8x16x16 projection for Trellis experts (M6 2x rate for chunk_m <= 8).
+template <uint R = 1, typename XPtr, typename InputRow, typename Store>
+METAL_FUNC void project_nax_narrow(
+    MoeCtx ctx,
+    WorkChunk w,
+    TrellisSlice mat,
+    XPtr input,
+    uint row0,
+    uint lane,
+    InputRow input_row,
+    Store store
+) {
+  ushort2 cell = lane_cell(lane);
+  auto pair = w.token_slot(ctx.grouped_pairs, min(uint(cell.x), w.chunk_m - 1));
+  uint input_base = input_row(pair) * mat.row_u32_stride;
+  F32x4 sum[R] = {};
+
+  TrellisSlice::Cursor cur[R];
+  UZU_UNROLL(full)
+  for (uint r = 0; r < R; ++r)
+    cur[r] = mat.group_cursor(row0 + r * 16u, lane);
+
+  auto mac_r = [&](uint g, uint r, uint k, BF16x8 a0, uint2 w0, uint2 w1) {
+    BF16x8 b0 = mat.levels(w0.x, w0.y);
+    BF16x8 b1 = mat.levels(w1.x, w1.y);
+    sum[r] = fgemm8x16x16(a0.lo, BF16x8(b0.lo, b1.lo), sum[r]);
+    sum[r] = fgemm8x16x16(a0.hi, BF16x8(b0.hi, b1.hi), sum[r]);
+  };
+
+  uint groups = mat.in_dim / 64u;
+  if (mat.transition_bits == 4u) {
+    for (uint g = 0; g < groups; ++g) {
+      BF16x8 a0 = as_type<BF16x8>(input[input_base + g * 8u + cell.y * 2u]);
+      BF16x8 a1 = as_type<BF16x8>(input[input_base + g * 8u + cell.y * 2u + 1u]);
+      UZU_UNROLL(full)
+      for (uint r = 0; r < R; ++r) {
+        uint2 raw0 = mat.load_t4(cur[r].word0, cur[r].bit_off);
+        uint2 raw1 = mat.load_t4(cur[r].word1, cur[r].bit_off);
+        cur[r].word0 -= 4u;
+        cur[r].word1 -= 4u;
+        mac_r(g, r, 0u, a0, TrellisSlice::decode_t4_half(raw0, 0u), TrellisSlice::decode_t4_half(raw1, 0u));
+        mac_r(g, r, 1u, a1, TrellisSlice::decode_t4_half(raw0, 1u), TrellisSlice::decode_t4_half(raw1, 1u));
+      }
+    }
+  } else if (mat.transition_bits == 10u) {
+    for (uint g = 0; g < groups; ++g) {
+      BF16x8 a0 = as_type<BF16x8>(input[input_base + g * 8u + cell.y * 2u]);
+      BF16x8 a1 = as_type<BF16x8>(input[input_base + g * 8u + cell.y * 2u + 1u]);
+      UZU_UNROLL(full)
+      for (uint r = 0; r < R; ++r) {
+        uint3 raw0 = mat.load_general(cur[r].word0, cur[r].bit_off);
+        uint3 raw1 = mat.load_general(cur[r].word1, cur[r].bit_off);
+        cur[r].word0 -= 10u;
+        cur[r].word1 -= 10u;
+        mac_r(g, r, 0u, a0, TrellisSlice::decode_t10_half(raw0, 0u), TrellisSlice::decode_t10_half(raw1, 0u));
+        mac_r(g, r, 1u, a1, TrellisSlice::decode_t10_half(raw0, 1u), TrellisSlice::decode_t10_half(raw1, 1u));
+      }
+    }
+  } else {
+    uint step = mat.transition_bits;
+    for (uint g = 0; g < groups; ++g) {
+      BF16x8 a0 = as_type<BF16x8>(input[input_base + g * 8u + cell.y * 2u]);
+      BF16x8 a1 = as_type<BF16x8>(input[input_base + g * 8u + cell.y * 2u + 1u]);
+      UZU_UNROLL(full)
+      for (uint r = 0; r < R; ++r) {
+        uint3 raw0 = mat.load_general(cur[r].word0, cur[r].bit_off);
+        uint3 raw1 = mat.load_general(cur[r].word1, cur[r].bit_off);
+        cur[r].word0 -= step;
+        cur[r].word1 -= step;
+        mac_r(g, r, 0u, a0, mat.decode_general_half(raw0, 0u), mat.decode_general_half(raw1, 0u));
+        mac_r(g, r, 1u, a1, mat.decode_general_half(raw0, 1u), mat.decode_general_half(raw1, 1u));
+      }
+    }
+  }
+  if (cell.x < w.chunk_m) {
+    float corr = mat.correction(input_base / mat.row_u32_stride, TRELLIS_MXU_LEVEL_OFFSET);
+    UZU_UNROLL(full)
+    for (uint r = 0; r < R; ++r) {
+      float4 scale = mat.scales(row0 + r * 16u + cell.y * 4u);
+      store(uint(cell.x), r * 16u + cell.y * 4u, scale * (sum[r] + corr));
     }
   }
 }
@@ -605,9 +850,11 @@ METAL_FUNC void route_token(MoeCtx ctx, uint token, uint lane) {
   });
 }
 
+template <bool TRELLIS>
 struct GateUpBlock {
   MoeCtx ctx;
   uint expert, h_block, sg, lane;
+  static constant constexpr bool trellis = TRELLIS;
   static constant constexpr bool uses_shared_output = true;
 
   METAL_FUNC uint first_row() const { return (sg / 2) * ctx.sh.hidden_dim + h_block + (sg % 2) * 16; }
@@ -625,11 +872,22 @@ struct GateUpBlock {
     uint row_start = first_row();
     threadgroup float* tgm_dst = ctx.tgm + sg * 16;
 
-    ExpertSlice mat = ctx.up_expert(expert);
     auto emit = [&](uint t, uint row, float v) { tgm_dst[t * 64 + row - row_start] = v; };
-    if (ctx.sh.tiled_weights) {
+    if constexpr (TRELLIS) {
+      project_trellis_simd<M>(
+          ctx.trellis_expert(expert, false),
+          ctx.rotated_input_pkts(),
+          pairs,
+          row_start,
+          lane,
+          [](uint2 p) { return p.x; },
+          emit
+      );
+    } else if (ctx.sh.tiled_weights) {
+      ExpertSlice mat = ctx.up_expert(expert);
       project_tiled_simd<M>(mat, ctx.input_pkts, pairs, row_start, lane, [](uint2 p) { return p.x; }, emit);
     } else {
+      ExpertSlice mat = ctx.up_expert(expert);
       auto x_base = [&](uint t) { return pairs[t].x * (ctx.sh.model_dim / 8u); };
       project_dot_rows<M, 4>(mat, ctx.input_pkts, x_base, row_start, 16, lane, emit);
     }
@@ -641,19 +899,32 @@ struct GateUpBlock {
 
   template <uint PANELS>
   METAL_FUNC void matrix(WorkChunk w) const {
-    project_nax<PANELS>(
-        ctx,
-        w,
-        ctx.up_expert(expert),
-        ctx.input_pkts,
-        first_row(),
-        lane,
-        [](uint2 pair) { return pair.x; },
-        [&](uint i, uint col, float4 vals) {
-          auto dst = ctx.tgm + i * 64 + sg * 16 + col;
-          *reinterpret_cast<threadgroup float4*>(dst) = vals;
-        }
-    );
+    auto store = [&](uint i, uint col, float4 vals) {
+      *reinterpret_cast<threadgroup float4*>(ctx.tgm + i * 64 + sg * 16 + col) = vals;
+    };
+    if constexpr (TRELLIS) {
+      project_nax<PANELS>(
+          ctx,
+          w,
+          ctx.trellis_expert(expert, false),
+          ctx.rotated_input_pkts(),
+          first_row(),
+          lane,
+          [](uint2 pair) { return pair.x; },
+          store
+      );
+    } else {
+      project_nax<PANELS>(
+          ctx,
+          w,
+          ctx.up_expert(expert),
+          ctx.input_pkts,
+          first_row(),
+          lane,
+          [](uint2 pair) { return pair.x; },
+          store
+      );
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint tok_rel = sg; tok_rel < w.chunk_m; tok_rel += 4) {
@@ -663,19 +934,32 @@ struct GateUpBlock {
   }
 
   METAL_FUNC void matrix_narrow(WorkChunk w) const {
-    project_nax_narrow(
-        ctx,
-        w,
-        ctx.up_expert(expert),
-        ctx.input_pkts,
-        first_row(),
-        lane,
-        [](uint2 pair) { return pair.x; },
-        [&](uint i, uint col, float4 vals) {
-          auto dst = ctx.tgm + i * 64 + sg * 16 + col;
-          *reinterpret_cast<threadgroup float4*>(dst) = vals;
-        }
-    );
+    auto store = [&](uint i, uint col, float4 vals) {
+      *reinterpret_cast<threadgroup float4*>(ctx.tgm + i * 64 + sg * 16 + col) = vals;
+    };
+    if constexpr (TRELLIS) {
+      project_nax_narrow(
+          ctx,
+          w,
+          ctx.trellis_expert(expert, false),
+          ctx.rotated_input_pkts(),
+          first_row(),
+          lane,
+          [](uint2 pair) { return pair.x; },
+          store
+      );
+    } else {
+      project_nax_narrow(
+          ctx,
+          w,
+          ctx.up_expert(expert),
+          ctx.input_pkts,
+          first_row(),
+          lane,
+          [](uint2 pair) { return pair.x; },
+          store
+      );
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint tok_rel = sg; tok_rel < w.chunk_m; tok_rel += 4) {
@@ -687,21 +971,36 @@ struct GateUpBlock {
   METAL_FUNC void matrix_simd8(WorkChunk w) const {
     for (uint tok0 = 0; tok0 < w.chunk_m; tok0 += 16) {
       uint tok_count = min(16u, w.chunk_m - tok0);
-      project_simd8(
-          ctx.grouped_pairs,
-          w,
-          ctx.up_expert(expert),
-          ctx.input_pkts,
-          first_row(),
-          tok0,
-          tok_count,
-          lane,
-          [](uint2 pair) { return pair.x; },
-          [&](uint t_rel, uint col, float2 vals) {
-            auto dst = ctx.tgm + t_rel * 64 + sg * 16 + col;
-            *reinterpret_cast<threadgroup float2*>(dst) = vals;
-          }
-      );
+      auto store = [&](uint t_rel, uint col, float2 vals) {
+        *reinterpret_cast<threadgroup float2*>(ctx.tgm + t_rel * 64 + sg * 16 + col) = vals;
+      };
+      if constexpr (TRELLIS) {
+        project_trellis_simd8(
+            ctx.grouped_pairs,
+            w,
+            ctx.trellis_expert(expert, false),
+            ctx.rotated_input_pkts(),
+            first_row(),
+            tok0,
+            tok_count,
+            lane,
+            [](uint2 pair) { return pair.x; },
+            store
+        );
+      } else {
+        project_simd8(
+            ctx.grouped_pairs,
+            w,
+            ctx.up_expert(expert),
+            ctx.input_pkts,
+            first_row(),
+            tok0,
+            tok_count,
+            lane,
+            [](uint2 pair) { return pair.x; },
+            store
+        );
+      }
       threadgroup_barrier(mem_flags::mem_threadgroup);
       for (uint t_rel = sg; t_rel < tok_count; t_rel += 4) {
         uint2 pair = w.token_slot(ctx.grouped_pairs, tok0 + t_rel);
@@ -746,8 +1045,19 @@ METAL_FUNC void read_ahead(
     }
     threadgroup_barrier(mem_flags::mem_none);
     constexpr uint BURST = 8;
-    uint up_blocks = read_shared_up ? sh.num_shared * (2 * sh.hidden_dim) * (sh.model_dim / 2) / 512 : 0u;
-    uint down_blocks = sh.num_shared * sh.model_dim * (sh.hidden_dim / 2) / 512;
+    uint up_blocks = 0u;
+    uint down_blocks = 0u;
+    if (sh.expert_format == MoeExpertFormat::MiraiS) {
+      if (read_shared_up) {
+        auto m = ctx.trellis_expert(0u, false);
+        up_blocks = (2u * sh.hidden_dim) * m.row_bytes / 512u;
+      }
+      auto d = ctx.trellis_expert(0u, true);
+      down_blocks = sh.model_dim * d.row_bytes / 512u;
+    } else {
+      up_blocks = read_shared_up ? sh.num_shared * (2 * sh.hidden_dim) * (sh.model_dim / 2) / 512 : 0u;
+      down_blocks = sh.num_shared * sh.model_dim * (sh.hidden_dim / 2) / 512;
+    }
     auto up = reinterpret_cast<const device uint4*>(ctx.w->shared_up_weights);
     auto down = reinterpret_cast<const device uint4*>(ctx.w->shared_down_weights);
     uint4 block = uint4(0);
@@ -1006,28 +1316,34 @@ METAL_FUNC void finish_down_output_block(MoeCtx ctx, float v, size_t idx, uint c
   ctx.output[idx] = down_output(v, ctx.sh.expert_format, ctx.w->down_output_signs, col, lane);
 }
 
+template <bool TRELLIS>
 struct DownBlock {
   MoeCtx ctx;
   uint expert, row_start, row_count, lane;
+  static constant constexpr bool trellis = TRELLIS;
   static constant constexpr bool uses_shared_output = false;
 
   template <uint M>
   METAL_FUNC void dot(const thread uint2 (&pairs)[M]) const {
     if (row_start >= ctx.sh.model_dim)
       return;
-    ExpertSlice mat = ctx.down_expert(expert);
     float scores[M];
     UZU_UNROLL(full)
     for (uint t = 0; t < M; ++t)
       scores[t] = ctx.expert_scores[size_t(pairs[t].x) * ctx.sh.num_active() + pairs[t].y];
     auto emit = [&](uint t, uint row, float v) {
-      auto out = ctx.down_accum + size_t(pairs[t].x) * mat.out_dim + row;
+      auto out = ctx.down_accum + size_t(pairs[t].x) * ctx.sh.model_dim + row;
       atomic_fetch_add_explicit(out, v * scores[t], memory_order_relaxed);
     };
-    if (ctx.sh.tiled_weights) {
-      auto hidden_row = [&](uint2 pair) { return pair.x * ctx.sh.num_active() + pair.y; };
+    auto hidden_row = [&](uint2 pair) { return pair.x * ctx.sh.num_active() + pair.y; };
+    if constexpr (TRELLIS) {
+      project_trellis_simd<
+          M>(ctx.trellis_expert(expert, true), ctx.hidden_pkts(), pairs, row_start, lane, hidden_row, emit);
+    } else if (ctx.sh.tiled_weights) {
+      ExpertSlice mat = ctx.down_expert(expert);
       project_tiled_simd<M>(mat, ctx.hidden_pkts(), pairs, row_start, lane, hidden_row, emit);
     } else {
+      ExpertSlice mat = ctx.down_expert(expert);
       uint input_stride = ctx.sh.hidden_dim / 8u;
       auto x_base = [&](uint t) { return (pairs[t].x * ctx.sh.num_active() + pairs[t].y) * input_stride; };
       project_dot_rows<M, 4>(mat, ctx.hidden_pkts(), x_base, row_start, row_count, lane, emit);
@@ -1039,48 +1355,48 @@ struct DownBlock {
     if (row_start >= ctx.sh.model_dim)
       return;
     auto hidden_row = [&](uint2 pair) { return pair.x * ctx.sh.num_active() + pair.y; };
-    project_nax<PANELS>(
-        ctx,
-        w,
-        ctx.down_expert(expert),
-        ctx.hidden_pkts(),
-        row_start,
-        lane,
-        hidden_row,
-        [&](uint i, uint col, float4 vals) {
-          uint2 pair = w.token_slot(ctx.grouped_pairs, i);
-          vals *= ctx.expert_scores[hidden_row(pair)];
-          auto dst = ctx.down_accum + size_t(pair.x) * ctx.sh.model_dim + row_start + col;
-          UZU_UNROLL(full)
-          for (uint j = 0; j < 4; ++j) {
-            atomic_fetch_add_explicit(dst + j, vals[j], memory_order_relaxed);
-          }
-        }
-    );
+    auto store = [&](uint i, uint col, float4 vals) {
+      uint2 pair = w.token_slot(ctx.grouped_pairs, i);
+      vals *= ctx.expert_scores[hidden_row(pair)];
+      auto dst = ctx.down_accum + size_t(pair.x) * ctx.sh.model_dim + row_start + col;
+      UZU_UNROLL(full)
+      for (uint j = 0; j < 4; ++j)
+        atomic_fetch_add_explicit(dst + j, vals[j], memory_order_relaxed);
+    };
+    if constexpr (TRELLIS) {
+      project_nax<
+          PANELS>(ctx, w, ctx.trellis_expert(expert, true), ctx.hidden_pkts(), row_start, lane, hidden_row, store);
+    } else {
+      project_nax<PANELS>(ctx, w, ctx.down_expert(expert), ctx.hidden_pkts(), row_start, lane, hidden_row, store);
+    }
   }
 
   METAL_FUNC void matrix_narrow(WorkChunk w) const {
     if (row_start >= ctx.sh.model_dim)
       return;
     auto hidden_row = [&](uint2 pair) { return pair.x * ctx.sh.num_active() + pair.y; };
-    project_nax_narrow(
-        ctx,
-        w,
-        ctx.down_expert(expert),
-        ctx.hidden_pkts(),
-        row_start,
-        lane,
-        hidden_row,
-        [&](uint i, uint col, float4 vals) {
-          uint2 pair = w.token_slot(ctx.grouped_pairs, i);
-          vals *= ctx.expert_scores[hidden_row(pair)];
-          auto dst = ctx.down_accum + size_t(pair.x) * ctx.sh.model_dim + row_start + col;
-          UZU_UNROLL(full)
-          for (uint j = 0; j < 4; ++j) {
-            atomic_fetch_add_explicit(dst + j, vals[j], memory_order_relaxed);
-          }
-        }
-    );
+    auto store = [&](uint i, uint col, float4 vals) {
+      uint2 pair = w.token_slot(ctx.grouped_pairs, i);
+      vals *= ctx.expert_scores[hidden_row(pair)];
+      auto dst = ctx.down_accum + size_t(pair.x) * ctx.sh.model_dim + row_start + col;
+      UZU_UNROLL(full)
+      for (uint j = 0; j < 4; ++j)
+        atomic_fetch_add_explicit(dst + j, vals[j], memory_order_relaxed);
+    };
+    if constexpr (TRELLIS) {
+      project_nax_narrow(
+          ctx,
+          w,
+          ctx.trellis_expert(expert, true),
+          ctx.hidden_pkts(),
+          row_start,
+          lane,
+          hidden_row,
+          store
+      );
+    } else {
+      project_nax_narrow(ctx, w, ctx.down_expert(expert), ctx.hidden_pkts(), row_start, lane, hidden_row, store);
+    }
   }
 
   METAL_FUNC void matrix_simd8(WorkChunk w) const {
@@ -1089,35 +1405,83 @@ struct DownBlock {
     auto hidden_row = [&](uint2 pair) { return pair.x * ctx.sh.num_active() + pair.y; };
     for (uint tok0 = 0; tok0 < w.chunk_m; tok0 += 16) {
       uint tok_count = min(16u, w.chunk_m - tok0);
-      project_simd8(
-          ctx.grouped_pairs,
-          w,
-          ctx.down_expert(expert),
-          ctx.hidden_pkts(),
-          row_start,
-          tok0,
-          tok_count,
-          lane,
-          hidden_row,
-          [&](uint t_rel, uint col, float2 vals) {
-            uint2 pair = w.token_slot(ctx.grouped_pairs, tok0 + t_rel);
-            vals *= ctx.expert_scores[hidden_row(pair)];
-            auto dst = ctx.down_accum + size_t(pair.x) * ctx.sh.model_dim + row_start + col;
-            atomic_fetch_add_explicit(dst, vals[0], memory_order_relaxed);
-            atomic_fetch_add_explicit(dst + 1, vals[1], memory_order_relaxed);
-          }
-      );
+      auto store = [&](uint t_rel, uint col, float2 vals) {
+        uint2 pair = w.token_slot(ctx.grouped_pairs, tok0 + t_rel);
+        vals *= ctx.expert_scores[hidden_row(pair)];
+        auto dst = ctx.down_accum + size_t(pair.x) * ctx.sh.model_dim + row_start + col;
+        atomic_fetch_add_explicit(dst, vals[0], memory_order_relaxed);
+        atomic_fetch_add_explicit(dst + 1, vals[1], memory_order_relaxed);
+      };
+      if constexpr (TRELLIS) {
+        project_trellis_simd8(
+            ctx.grouped_pairs,
+            w,
+            ctx.trellis_expert(expert, true),
+            ctx.hidden_pkts(),
+            row_start,
+            tok0,
+            tok_count,
+            lane,
+            hidden_row,
+            store
+        );
+      } else {
+        project_simd8(
+            ctx.grouped_pairs,
+            w,
+            ctx.down_expert(expert),
+            ctx.hidden_pkts(),
+            row_start,
+            tok0,
+            tok_count,
+            lane,
+            hidden_row,
+            store
+        );
+      }
     }
   }
 };
 
-template <MoeMatmul MATMUL>
+template <MoeMatmul MATMUL, bool TRELLIS>
 METAL_FUNC void down_resident_block(MoeCtx ctx, uint expert, uint slot, uint block, uint sg, uint lane) {
-  ExpertSlice mat = ctx.down_expert(expert);
   uint base = block * 32;
   auto out = ctx.tgm + sg * 32;
   float score = ctx.expert_scores[slot];
-  if constexpr (MATMUL == MoeMatmul::Mxu8x16x16) {
+  if constexpr (TRELLIS) {
+    TrellisSlice trellis = ctx.trellis_expert(expert, true);
+    WorkChunk single{slot, block, slot, 1, false};
+    if constexpr (MATMUL == MoeMatmul::Mxu8x16x16) {
+      project_nax_narrow<2>(
+          ctx,
+          single,
+          trellis,
+          ctx.hidden_pkts(),
+          base,
+          lane,
+          [&](uint2 pair) { return pair.y; },
+          [&](uint, uint col, float4 v) { *reinterpret_cast<threadgroup float4*>(out + col) = v * score; }
+      );
+    } else if constexpr (MATMUL == MoeMatmul::Mxu16x16x16) {
+      for (uint r = 0; r < 32; r += 16)
+        project_nax<1>(
+            ctx,
+            single,
+            trellis,
+            ctx.hidden_pkts(),
+            base + r,
+            lane,
+            [&](uint2 pair) { return pair.y; },
+            [&](uint, uint col, float4 v) { *reinterpret_cast<threadgroup float4*>(out + r + col) = v * score; }
+        );
+    } else {
+      uint2 pairs[1] = {uint2(0, slot)};
+      auto emit = [&](uint, uint row, float value) { out[row - base] = value * score; };
+      for (uint r = 0; r < 32; r += 16)
+        project_trellis_simd<1>(trellis, ctx.hidden_pkts(), pairs, base + r, lane, [](uint2 p) { return p.y; }, emit);
+    }
+  } else if constexpr (MATMUL == MoeMatmul::Mxu8x16x16) {
+    ExpertSlice mat = ctx.down_expert(expert);
     WorkChunk single{slot, block, slot, 1, false};
     project_nax_narrow<2>(
         ctx,
@@ -1130,6 +1494,7 @@ METAL_FUNC void down_resident_block(MoeCtx ctx, uint expert, uint slot, uint blo
         [&](uint, uint col, float4 v) { *reinterpret_cast<threadgroup float4*>(out + col) = v * score; }
     );
   } else if constexpr (MATMUL == MoeMatmul::Mxu16x16x16) {
+    ExpertSlice mat = ctx.down_expert(expert);
     WorkChunk single{slot, block, slot, 1, false};
     for (uint r = 0; r < 32; r += 16)
       project_nax<1>(
@@ -1143,11 +1508,13 @@ METAL_FUNC void down_resident_block(MoeCtx ctx, uint expert, uint slot, uint blo
           [&](uint, uint col, float4 v) { *reinterpret_cast<threadgroup float4*>(out + r + col) = v * score; }
       );
   } else if (ctx.sh.tiled_weights) {
+    ExpertSlice mat = ctx.down_expert(expert);
     uint2 pairs[1] = {uint2(0, slot)};
     auto emit = [&](uint, uint row, float value) { out[row - base] = value * score; };
     for (uint r = 0; r < 32; r += 16)
       project_tiled_simd<1>(mat, ctx.hidden_pkts(), pairs, base + r, lane, [](uint2 p) { return p.y; }, emit);
   } else {
+    ExpertSlice mat = ctx.down_expert(expert);
     auto x_base = [&](uint) { return slot * mat.row_u32_stride; };
     auto emit = [&](uint, uint row, float value) { out[row - base] = value * score; };
     project_dot_rows<1, 4>(mat, ctx.hidden_pkts(), x_base, base, 32, lane, emit);
@@ -1155,13 +1522,13 @@ METAL_FUNC void down_resident_block(MoeCtx ctx, uint expert, uint slot, uint blo
   simdgroup_barrier(mem_flags::mem_threadgroup);
   // Every slot stores a row of its own and the last to arrive adds them in slot order: nothing has to start
   // zeroed and the sum does not depend on the order of arrival.
-  atomic_store_explicit(ctx.down_accum + slot * mat.out_dim + base + lane, out[lane], memory_order_relaxed);
+  atomic_store_explicit(ctx.down_accum + slot * ctx.sh.model_dim + base + lane, out[lane], memory_order_relaxed);
   simdgroup_barrier(mem_flags::mem_device);
   if (last_producer(ctx.arrivals + (3 + ctx.sh.num_active()) * 16 + block, ctx.sh.num_active(), lane)) {
     float sum = 0;
     UZU_UNROLL(16)
     for (uint s = 0; s < ctx.sh.num_active(); ++s)
-      sum += atomic_load_explicit(ctx.down_accum + s * mat.out_dim + base + lane, memory_order_relaxed);
+      sum += atomic_load_explicit(ctx.down_accum + s * ctx.sh.model_dim + base + lane, memory_order_relaxed);
     finish_down_output_block(ctx, sum, base + lane, base + lane, lane);
   }
 }
@@ -1185,7 +1552,7 @@ METAL_FUNC void clear_down_accum(
     grid_publish(&sync.accum_cleared);
 }
 
-template <MoeMatmul MATMUL>
+template <MoeMatmul MATMUL, bool TRELLIS>
 METAL_FUNC void run_down_projection(
     MoeCtx ctx,
     device BatchSync& sync,
@@ -1218,11 +1585,11 @@ METAL_FUNC void run_down_projection(
         if (sh.batch <= 8) {
           auto count = hidden_blocks_done(ctx, w);
           if (count != ready) {
-            simd_wait(count, sh.hidden_blocks(), lane);
+            simd_wait(count, sh.hidden_blocks() + (TRELLIS ? 1u : 0u), lane);
             ready = count;
           }
         }
-        project_expert_block<MATMUL>(w, DownBlock{ctx, w.expert, w.block_idx * 16u, 16, lane});
+        project_expert_block<MATMUL>(w, DownBlock<TRELLIS>{ctx, w.expert, w.block_idx * 16u, 16, lane});
       }
   );
 
@@ -1238,29 +1605,38 @@ METAL_FUNC void run_down_projection(
   }
 }
 
-template <MoeMatmul MATMUL>
+template <MoeMatmul MATMUL, bool TRELLIS>
 METAL_FUNC void decode_token(MoeCtx ctx, uint workers, uint simdgroups, uint worker, uint simdgroup, uint lane) {
   const MoeShape sh = ctx.sh;
   uint active = sh.num_active();
   uint hidden_blocks = sh.hidden_blocks();
+  device atomic_uint* input_rotated = ctx.arrivals + (3 + active) * 16 + sh.model_dim / 32u;
+  uint rotators = 0u;
+  if constexpr (TRELLIS)
+    rotators = rotate_trellis_input(ctx, input_rotated, workers, worker, simdgroup, lane);
+
   uint shared_up = sh.num_shared * hidden_blocks;
   uint early_shared = (sh.num_shared > 0 && workers >= 2u * shared_up) ? shared_up : 0u;
   uint route_cap = workers - early_shared;
   uint route_workers = min(route_cap, div_ceil(sh.num_routed, 4u) + (sh.has_shared_gate ? 1u : 0u));
   auto project_up = [&](uint slot, uint expert, uint h_block) {
-    project_expert_block<MATMUL>(
-        WorkChunk{slot, 0, slot, 1, false},
-        GateUpBlock{ctx, expert, h_block, simdgroup, lane}
-    );
-    if (simdgroup == 0) {
-      simdgroup_barrier(mem_flags::mem_device);
-      if (lane == 0)
-        grid_publish(ctx.arrivals + (2 + slot) * 16);
+    WorkChunk single{slot, 0, slot, 1, false};
+    project_expert_block<MATMUL>(single, GateUpBlock<TRELLIS>{ctx, expert, h_block, simdgroup, lane});
+    if constexpr (TRELLIS) {
+      rotate_trellis_hidden_chunk(ctx, single, ctx.arrivals + (2 + slot) * 16, simdgroup, lane);
+    } else {
+      if (simdgroup == 0) {
+        simdgroup_barrier(mem_flags::mem_device);
+        if (lane == 0)
+          grid_publish(ctx.arrivals + (2 + slot) * 16);
+      }
+      // Keep SIMDgroups 1-3 from overwriting ctx.tgm before SIMDgroup 0 finishes GateUpBlock::activate.
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    // Keep SIMDgroups 1-3 from overwriting ctx.tgm before SIMDgroup 0 finishes GateUpBlock::activate.
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   };
   if (worker >= route_cap) {
+    if constexpr (TRELLIS)
+      grid_wait(input_rotated, rotators, simdgroup, lane);
     uint b = worker - route_cap;
     uint slot = b / hidden_blocks;
     project_up(slot, slot, (b % hidden_blocks) * 32u);
@@ -1281,6 +1657,8 @@ METAL_FUNC void decode_token(MoeCtx ctx, uint workers, uint simdgroups, uint wor
     route_small_batch(ctx, ctx.arrivals + 16, route_cap, worker, simdgroup, lane);
   }
   grid_wait(ctx.arrivals + 16, 1, simdgroup, lane);
+  if constexpr (TRELLIS)
+    grid_wait(input_rotated, rotators, simdgroup, lane);
 
   uint total_up = active * hidden_blocks;
   uint routed_up = total_up - early_shared;
@@ -1308,21 +1686,21 @@ METAL_FUNC void decode_token(MoeCtx ctx, uint workers, uint simdgroups, uint wor
       [&](uint d, bool) {
         uint slot = d / model_blocks;
         if (slot != ready_slot) {
-          simd_wait(ctx.arrivals + (2 + slot) * 16, hidden_blocks, lane);
+          simd_wait(ctx.arrivals + (2 + slot) * 16, hidden_blocks + (TRELLIS ? 1u : 0u), lane);
           ready_slot = slot;
         }
         uint block = (d % model_blocks + slot * 7u) % model_blocks;
-        down_resident_block<MATMUL>(ctx, ctx.expert_ids[slot], slot, block, simdgroup, lane);
+        down_resident_block<MATMUL, TRELLIS>(ctx, ctx.expert_ids[slot], slot, block, simdgroup, lane);
       }
   );
 }
 
 #define MOE_SIMDGROUPS 4
 
-// `router_weights` are packed in 256-column stripes. `up_weights` [E, 2*H, K/2] and `down_weights`
-// Expert projections use either affine U4 with H32 rotations or plain NVFP4 with 16-weight scale groups.
-// MXU devices read the 16-row weight tiles produced by MoePrepareExperts.
-template <uzu::moe::MoeMatmul MATMUL>
+// `router_weights` are packed in 256-column stripes.
+// Expert projections use MiraiM (affine U4 + H32), Nvfp4 (16-weight scale groups), or MiraiS (Trellis + Kronecker).
+// MXU devices read the 16-row weight tiles produced by MoePrepareExperts (for MiraiM/Nvfp4).
+template <uzu::moe::MoeMatmul MATMUL, bool TRELLIS>
 VARIANTS(
     MATMUL,
     MoeMatmul::Simd,
@@ -1330,6 +1708,7 @@ VARIANTS(
     MoeMatmul::Mxu16x16x16,
     MoeMatmul::Mxu8x16x16
 )
+VARIANTS(TRELLIS, false, true)
 PERSISTENT
 KERNEL(MoeMega)(
     const device bfloat* input,
@@ -1362,7 +1741,7 @@ KERNEL(MoeMega)(
     const bool group_routes SPECIALIZE,
     const uint router_parts SPECIALIZE,
     const bool tiled_weights AUTOSPECIALIZE(context.supports_mxu),
-    threadgroup float* tgm THREADGROUP(MATMUL.tgm_floats(batch_dim)),
+    threadgroup float* tgm THREADGROUP(MATMUL.tgm_floats(batch_dim, model_dim, TRELLIS)),
     uint worker GROUPS(workers),
     uint lane THREADS(METAL_SIMD_SIZE),
     uint simdgroup THREADS(MOE_SIMDGROUPS)
@@ -1411,10 +1790,13 @@ KERNEL(MoeMega)(
            gate_soft_cap,
            has_up_soft_cap,
            up_soft_cap}
-      }
+      },
+      scratch.rotated_input,
+      scratch.rotated_input_sums,
+      scratch.hidden_sums
   };
   if (batch_dim == 1) {
-    decode_token<MATMUL>(ctx, workers, MOE_SIMDGROUPS, worker, simdgroup, lane);
+    decode_token<MATMUL, TRELLIS>(ctx, workers, MOE_SIMDGROUPS, worker, simdgroup, lane);
     return;
   }
 
@@ -1427,6 +1809,9 @@ KERNEL(MoeMega)(
   RouterSchedule rs{workers, row_tiles, token_tiles, tiles, router_parts};
   auto& sync = *reinterpret_cast<device BatchSync*>(arrivals + (router_side == 1 ? batch_dim : token_tiles) * 16);
   clear_down_accum(ctx, sync, workers, MOE_SIMDGROUPS, worker, simdgroup, lane);
+  uint rotators = 0u;
+  if constexpr (TRELLIS)
+    rotators = rotate_trellis_input(ctx, &sync.input_rotated, workers, worker, simdgroup, lane);
   uint free_begin = tiles * router_parts;
   uint activators = router_side == 1 ? 0u : min(workers, div_ceil(batch_dim, MOE_SIMDGROUPS));
   uint free_end = workers - activators;
@@ -1437,15 +1822,21 @@ KERNEL(MoeMega)(
   uint shared_done = project_shared ? min(idle, shared_blocks) : 0u;
   uint participants = workers - shared_done;
   auto gate_up = [&](WorkChunk w) {
-    project_expert_block<MATMUL>(w, GateUpBlock{ctx, w.expert, w.block_idx * 32, simdgroup, lane});
+    project_expert_block<MATMUL>(w, GateUpBlock<TRELLIS>{ctx, w.expert, w.block_idx * 32, simdgroup, lane});
     if (batch_dim <= 8) {
-      threadgroup_barrier(mem_flags::mem_device);
-      if (simdgroup == 0 && lane == 0)
-        grid_publish(hidden_blocks_done(ctx, w));
+      if constexpr (TRELLIS) {
+        rotate_trellis_hidden_chunk(ctx, w, hidden_blocks_done(ctx, w), simdgroup, lane);
+      } else {
+        threadgroup_barrier(mem_flags::mem_device);
+        if (simdgroup == 0 && lane == 0)
+          grid_publish(hidden_blocks_done(ctx, w));
+      }
     }
   };
   if (worker >= free_begin && worker < free_begin + shared_done) {
     WorkChunk w = decode_shared_work(worker - free_begin, ctx.sh.hidden_blocks(), div_ceil(batch_dim, 32u), batch_dim);
+    if constexpr (TRELLIS)
+      grid_wait(&sync.input_rotated, rotators, simdgroup, lane);
     gate_up(w);
   } else {
     if (router_side == 1) {
@@ -1471,6 +1862,8 @@ KERNEL(MoeMega)(
     }
   }
   grid_wait(&sync.pairs_ready, batch_dim <= 8 ? batch_dim : participants, simdgroup, lane);
+  if constexpr (TRELLIS)
+    grid_wait(&sync.input_rotated, rotators, simdgroup, lane);
 
   for_each_expert_block(
       ctx,
@@ -1484,8 +1877,29 @@ KERNEL(MoeMega)(
       gate_up
   );
 
-  if (batch_dim > 8)
+  if (batch_dim > 8) {
     grid_barrier(&sync.hidden_ready, workers, simdgroup, lane);
+    if constexpr (TRELLIS) {
+      // Cooperatively rotate all batch * active hidden rows evenly across all workers!
+      uint total_hidden_rows = batch_dim * ctx.sh.num_active();
+      for (uint r = worker; r < total_hidden_rows; r += workers) {
+        auto h = ctx.hidden_output + size_t(r) * hidden_dim;
+        trellis_rotate_row_4sg(
+            h,
+            ctx.w->down_input_signs,
+            h,
+            ctx.hidden_sums + size_t(r) * 4u,
+            ctx.tgm,
+            hidden_dim,
+            simdgroup,
+            lane
+        );
+        if (r + workers < total_hidden_rows)
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+      grid_barrier(&sync.hidden_rotated, workers, simdgroup, lane);
+    }
+  }
 
-  run_down_projection<MATMUL>(ctx, sync, workers, MOE_SIMDGROUPS, worker, simdgroup, lane);
+  run_down_projection<MATMUL, TRELLIS>(ctx, sync, workers, MOE_SIMDGROUPS, worker, simdgroup, lane);
 }
