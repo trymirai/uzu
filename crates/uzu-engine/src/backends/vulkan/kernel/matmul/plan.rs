@@ -269,10 +269,20 @@ impl VkMatmulPlan {
                 splits: qcom_splits(tiles * subgroups, k, step),
             };
         }
-        if m <= 8 || shape.gathered || !int8_gemm(capabilities) || !k.is_multiple_of(ACTIVATION_SCALE_GROUP_SIZE) {
+        let element_fold = capabilities.contains(VkDeviceCapabilities::INT8_ELEMENT_FOLD);
+        // The GEMV's int8 dot products, not DRAM, bound it from 2 rows; only the element-fold GEMM is faster there.
+        let gemv_rows = if element_fold {
+            1
+        } else {
+            8
+        };
+        if m <= gemv_rows
+            || shape.gathered
+            || !int8_gemm(capabilities)
+            || !k.is_multiple_of(ACTIVATION_SCALE_GROUP_SIZE)
+        {
             return Self::gemv_int8(m, shape.gathered, device.limits.subgroup_size);
         }
-        let element_fold = capabilities.contains(VkDeviceCapabilities::INT8_ELEMENT_FOLD);
         let core = |row_block: u32, stage_depth: u32, prefetch: u32, splits: u32, k_slices: u32| Self::GemmInt8 {
             element_fold,
             row_block,
