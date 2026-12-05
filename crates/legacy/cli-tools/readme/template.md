@@ -3,14 +3,12 @@
 {{ intro }}
 
 {% if has_multiple_languages %}{% set charts = "docs/images/benchmarks" %}{% else %}{% set charts = "https://raw.githubusercontent.com/trymirai/uzu/main/docs/images/benchmarks" %}{% endif -%}
-[![Qwen3.8 27B output speed, input speed and memory on Apple M5 Max]({{ charts }}/qwen3.8-27b-m5-max.png)](https://trymirai.com/models/alibaba-qwen3-8-27b-mirai-mirai-m-4?device=macos-m5-max-pool)
+[![Qwen4 35B A3B output speed, input speed and memory on Apple M5 Max]({{ charts }}/qwen4-35b-a3b-m5-max.png)](https://trymirai.com/models/trymirai-qwen4-35b-a3b-m?device=macos-m5-max)
 
 <details>
-<summary>Apple M5 Pro and M5</summary>
+<summary>Apple M4 Max</summary>
 
-[![Qwen3.8 27B output speed, input speed and memory on Apple M5 Pro]({{ charts }}/qwen3.8-27b-m5-pro.png)](https://trymirai.com/models/alibaba-qwen3-8-27b-mirai-mirai-m-4?device=macos-m5-pro-pool)
-
-[![Qwen3.8 27B output speed, input speed and memory on Apple M5]({{ charts }}/qwen3.8-27b-m5.png)](https://trymirai.com/models/alibaba-qwen3-8-27b-mirai-mirai-m-4?device=macos-m5-pool)
+[![Qwen4 35B A3B output speed, input speed and memory on Apple M4 Max]({{ charts }}/qwen4-35b-a3b-m4-max.png)](https://trymirai.com/models/trymirai-qwen4-35b-a3b-m?device=macos-m4-max)
 
 </details>
 
