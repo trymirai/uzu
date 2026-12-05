@@ -76,7 +76,8 @@ fn verify<B: Backend>(
     nodes: &[TrieNode],
     has_bias: bool,
     act: ActivationType,
-) -> [Vec<f32>; 5] {
+    quantized_grouped_by_nibble: Option<bool>,
+) -> [Vec<f32>; 6] {
     let n = nodes.len();
     let context = create_context::<B>();
     let kernel = <B::Kernels as Kernels>::TreeVerifyKernel::new(
@@ -89,6 +90,12 @@ fn verify<B: Backend>(
         },
         has_bias,
         act,
+        if quantized_grouped_by_nibble.is_some() {
+            32
+        } else {
+            0
+        },
+        quantized_grouped_by_nibble == Some(true),
     )
     .unwrap();
     let buffer = |values: Vec<f32>| create_buffer_with_data::<B, f32>(&context, &values);
@@ -104,6 +111,13 @@ fn verify<B: Backend>(
     let [mut o, mut k, mut v] =
         [VALUE_DIM, KEY_DIM, VALUE_DIM].map(|width| create_buffer::<B, bf16>(&context, n * width));
     let [mut beta, mut decay] = [(); 2].map(|()| create_buffer::<B, f32>(&context, n * V_HEADS));
+    let quantized = quantized_grouped_by_nibble.is_some();
+    let mut codes = create_buffer::<B, i8>(&context, n * VALUE_DIM);
+    let mut scales = create_buffer::<B, f32>(&context, n * VALUE_DIM / 128);
+    let signs = create_buffer_with_data::<B, i32>(
+        &context,
+        &(0..VALUE_DIM as i32).map(|i| 1 - 2 * (i % 3 % 2)).collect::<Vec<_>>(),
+    );
 
     let mut cmd = context.create_command_buffer(None, None).unwrap();
     kernel.encode(
@@ -121,6 +135,9 @@ fn verify<B: Backend>(
         &mut v,
         &mut beta,
         &mut decay,
+        quantized.then_some(&mut codes),
+        quantized.then_some(&mut scales),
+        quantized.then_some(&signs),
         1e-6,
         1.0,
         n as u32,
@@ -178,25 +195,37 @@ fn verify<B: Backend>(
         assert_parity(&format!("{} chain n={n} vs. sequential decode", B::NAME), &flat, &o, 1.5e-2, 1.6e-2);
     }
 
-    [o, k, v, buffer_to_vec::<B, f32>(&context, &beta), buffer_to_vec::<B, f32>(&context, &decay)]
+    // The out projection's prepared input, dequantized in its stored order.
+    let scales = buffer_to_vec::<B, f32>(&context, &scales);
+    let dequantized = match quantized {
+        true => buffer_to_vec::<B, i8>(&context, &codes)
+            .iter()
+            .enumerate()
+            .map(|(index, &code)| f32::from(code) * scales[index / 128])
+            .collect(),
+        false => Vec::new(),
+    };
+    [o, k, v, buffer_to_vec::<B, f32>(&context, &beta), buffer_to_vec::<B, f32>(&context, &decay), dequantized]
 }
 
 #[uzu_test]
 fn test_tree_verify() {
     use ActivationType::{SIGMOID, SILU};
     let cases = [
-        (1, false, SILU, false),
-        (5, false, SIGMOID, true),
-        (8, true, SILU, true),
-        (9, true, SIGMOID, false),
-        (16, false, SILU, true),
+        (1, false, SILU, false, None),
+        (5, false, SIGMOID, true, None),
+        (8, true, SILU, true, Some(true)),
+        (9, true, SIGMOID, false, None),
+        (16, false, SILU, true, Some(false)),
     ];
-    for (n, branching, act, has_bias) in cases {
+    for (n, branching, act, has_bias, quantized) in cases {
         let nodes = trie_nodes(n, branching);
-        let cpu = verify::<Cpu>(&nodes, has_bias, act);
+        let cpu = verify::<Cpu>(&nodes, has_bias, act, quantized);
         for_each_non_cpu_backend!(|B| {
-            let gpu = verify::<B>(&nodes, has_bias, act);
-            for (name, (cpu, gpu)) in ["o", "k", "v", "beta", "decay"].into_iter().zip(cpu.iter().zip(&gpu)) {
+            let gpu = verify::<B>(&nodes, has_bias, act, quantized);
+            for (name, (cpu, gpu)) in
+                ["o", "k", "v", "beta", "decay", "quantized"].into_iter().zip(cpu.iter().zip(&gpu))
+            {
                 let message = format!("{} {name} n={n} branching={branching} {act:?}", B::NAME);
                 assert_eq_float(cpu, gpu, 1.6e-2, &message);
             }

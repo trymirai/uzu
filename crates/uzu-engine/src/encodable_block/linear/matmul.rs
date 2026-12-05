@@ -179,6 +179,38 @@ impl<B: Backend> LinearMatmul<B> {
             .map_err(LinearEncodeError::Matmul)
     }
 
+    /// `Linear::encode_input` through `MatmulKernel::encode_unreduced`: the output, or the partial sums of a K split
+    /// with the output left unwritten.
+    pub(super) fn encode_unreduced(
+        &self,
+        a: MatmulA<impl BufferRef<Backend = B>>,
+        batch_dim: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(B::ScratchBuffer, Option<(B::ScratchBuffer, u32)>), LinearEncodeError<B>> {
+        let mut output = command_buffer
+            .allocate_scratch_for_shape(&[batch_dim, self.output_dim], self.output_data_type)
+            .map_err(LinearEncodeError::Backend)?;
+        let partials = self
+            .kernel
+            .lock()
+            .encode_unreduced(
+                MatmulArguments {
+                    a,
+                    b: self.matmul_b(),
+                    b_leading_dimension: None,
+                    b_transpose: true,
+                    output: MatmulOutput::new(&mut output, self.d_ops()),
+                    gather: None::<MatmulGather<&B::ScratchBuffer>>,
+                    m: batch_dim,
+                    n: self.output_dim,
+                    k: self.input_dim,
+                },
+                command_buffer,
+            )
+            .map_err(LinearEncodeError::Matmul)?;
+        Ok((output, partials))
+    }
+
     fn matmul_shape(
         &self,
         batch_dim: u32,

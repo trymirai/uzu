@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include "../common/activation_quantization.h"
 #include "../common/defines.h"
 #include "../common/dsl.h"
 #include "../common/thread_context.h"
@@ -11,6 +12,11 @@ using namespace metal;
 
 UZU_CONST uint VALUES_PER_THREAD = 4;
 static_assert(VALUES_PER_THREAD == hadamard::VECTOR_SIZE, "rotation needs 4 values per lane");
+
+static uint injection_dot_simdgroups(uint element_count) {
+  return (min(element_count, uint(BLOCK_SIZE * VALUES_PER_THREAD)) + METAL_SIMD_SIZE * VALUES_PER_THREAD - 1) /
+         (METAL_SIMD_SIZE * VALUES_PER_THREAD);
+}
 
 // TODO: Are numerics of subtract_mean fine?
 
@@ -25,6 +31,13 @@ PUBLIC KERNEL(Normalization)(
     const device AffineT* biases OPTIONAL(has_biases),
     device OutputT* output,
     device InputT* shortcut OPTIONAL(copy_to_shortcut),
+    const device InputT* injection_logits OPTIONAL(gated_add && !gate_from_dots),
+    const device float* update_logits OPTIONAL(gated_add && gate_from_dots),
+    const device InputT* injection_weights OPTIONAL(injection_dot),
+    device float* injection_dots OPTIONAL(injection_dot),
+    device int8_t* prepared_codes OPTIONAL(prepare_input),
+    device float* prepared_scales OPTIONAL(prepare_input),
+    device int32_t* prepared_group_sums OPTIONAL(prepare_input && sum_group_size != 0),
     const device int32_t* hadamard_factors OPTIONAL(use_hadamard),
     constant uint& batch_size,
     constant uint& element_count,
@@ -36,10 +49,19 @@ PUBLIC KERNEL(Normalization)(
     const bool full_layer SPECIALIZE,
     const bool copy_to_shortcut SPECIALIZE,
     const bool residual_add SPECIALIZE,
+    const bool gated_add SPECIALIZE,
+    const bool injection_dot SPECIALIZE,
+    const bool gate_from_dots SPECIALIZE,
     const bool use_hadamard SPECIALIZE,
     const uint hadamard_size SPECIALIZE,
     const bool has_biases SPECIALIZE,
     const bool has_scales SPECIALIZE,
+    // Also quantizes the rounded output into the next linear's int8 input (group sums unless `sum_group_size` is 0),
+    // rotated with `hadamard_factors` (requires `use_hadamard`; `output` then stays unrotated), one row of
+    // `mixture_size * element_count` per mixture.
+    const bool prepare_input SPECIALIZE,
+    const bool grouped_by_weight_nibble SPECIALIZE,
+    const uint sum_group_size SPECIALIZE,
     threadgroup AccumT shared_sum[METAL_SIMD_SIZE],
     const ThreadContext thread_context,
     const uint batch_idx GROUPS(batch_size),
@@ -51,10 +73,24 @@ PUBLIC KERNEL(Normalization)(
 
   const uint batch_offset = batch_idx * element_count;
   const uint affine_offset = (batch_idx % mixture_size) * element_count;
-  input += batch_offset;
+  input += gated_add ? batch_idx / mixture_size * element_count : batch_offset;
   output += batch_offset;
   if (copy_to_shortcut) {
     shortcut += batch_offset;
+  }
+  // update_logits: the previous norm's injection_dots of this row; a stream's logit sums its partials
+  float gate = gated_add && !gate_from_dots
+                   ? 2.0f / (1.0f + exp(-(float(injection_logits[batch_idx]) / float(mixture_size))))
+                   : 0.0f;
+  if (gated_add && gate_from_dots) {
+    const uint partials = mixture_size * injection_dot_simdgroups(element_count);
+    const device float* row_dots = update_logits + batch_idx / mixture_size * partials * 4 + batch_idx % mixture_size;
+    float logit = 0.0f;
+    for (uint partial = thread_context.simd_lane_id; partial < partials; partial += METAL_SIMD_SIZE) {
+      logit += row_dots[partial * 4];
+    }
+    logit = simd_sum(logit);
+    gate = 2.0f / (1.0f + exp(-(float(InputT(logit)) / float(mixture_size))));
   }
 
   // Step 1 - threads read from global and accumulate sum / sum of squares
@@ -66,9 +102,12 @@ PUBLIC KERNEL(Normalization)(
     // We can also fuse:
     // - TensorCopy (copy_to_shortcut)
     // - TensorAddSwap (copy_to_shortcut + residual_add)
+    // - GatedResidualUpdate (+ gated_add): input is the update, one row per mixture
     // Normalization in TensorAddSwap fusion mode operates on input + shortcut
     if (copy_to_shortcut) {
-      if (residual_add) {
+      if (gated_add) {
+        vals = vec<InputT, VALUES_PER_THREAD>(float4(load_vec4(shortcut + first)) + gate * float4(vals));
+      } else if (residual_add) {
         vals += load_vec4(shortcut + first);
       }
       store_vec4(shortcut + first, vals);
@@ -106,6 +145,7 @@ PUBLIC KERNEL(Normalization)(
   AccumT rms_inv = rsqrt(var + static_cast<AccumT>(epsilon));
 
   // Step 3 - elementwise normalization
+  float4 dots = 0.0f;
   for (uint base = 0; base < element_count; base += BLOCK_SIZE * VALUES_PER_THREAD) {
     const uint first = base + thread_in_row * VALUES_PER_THREAD;
     const bool in_bounds = first < element_count;
@@ -126,7 +166,7 @@ PUBLIC KERNEL(Normalization)(
           normalized = full_layer ? normalized * scale
                                   : static_cast<AccumT>(static_cast<OutputT>(normalized) * static_cast<OutputT>(scale));
         }
-        if (!use_hadamard) {
+        if (!use_hadamard || prepare_input) {
           normalized = static_cast<AccumT>(static_cast<OutputT>(normalized));
         }
         if (has_biases) {
@@ -135,17 +175,56 @@ PUBLIC KERNEL(Normalization)(
         values[k] = normalized;
         outs[k] = static_cast<OutputT>(normalized);
       }
-      if (use_hadamard) {
+      if (use_hadamard && !prepare_input) {
         values *= float4(load_vec4(hadamard_factors + first));
       }
     }
-    if (use_hadamard) {
+    if (use_hadamard && !prepare_input) {
       outs = vec<OutputT, VALUES_PER_THREAD>(
           hadamard::simdgroup_transform_vector(thread_context.simd_lane_id, values, hadamard_size)
       );
     }
     if (in_bounds) {
       store_vec4(output + first, outs);
+      if (injection_dot) {
+        const device InputT* weights = injection_weights + affine_offset + first;
+        for (uint output_index = 0; output_index < 4; ++output_index) {
+          dots[output_index] +=
+              dot(float4(outs), float4(load_vec4(weights + output_index * mixture_size * element_count)));
+        }
+      }
+    }
+    // A simdgroup covers 128 prepared columns that are all in bounds or all out.
+    if (prepare_input && in_bounds) {
+      const uint prepared_column = affine_offset + first;
+      const float4 prepared_values = hadamard::simdgroup_transform_vector(
+          thread_context.simd_lane_id,
+          float4(outs) * float4(load_vec4(hadamard_factors + prepared_column)),
+          hadamard_size
+      );
+      store_quantized_activation_vector(
+          prepared_values,
+          thread_context.simd_lane_id,
+          true,
+          prepared_column,
+          mixture_size * element_count,
+          batch_idx / mixture_size,
+          METAL_SIMD_SIZE * VALUES_PER_THREAD,
+          grouped_by_weight_nibble,
+          sum_group_size != 0,
+          sum_group_size,
+          prepared_codes,
+          prepared_scales,
+          prepared_group_sums
+      );
+    }
+  }
+  // One float4 of partial dots per simdgroup that has columns: [batch, simdgroup, output]
+  if (injection_dot) {
+    const uint simdgroups = injection_dot_simdgroups(element_count);
+    dots = simd_sum(dots);
+    if (thread_context.simd_lane_id == 0 && thread_context.simdgroup_index < simdgroups) {
+      store_vec4(injection_dots + (batch_idx * simdgroups + thread_context.simdgroup_index) * 4, dots);
     }
   }
 }

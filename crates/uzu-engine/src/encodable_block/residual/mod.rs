@@ -42,13 +42,15 @@ impl<B: Backend> ResidualStream<B> {
             _ => None,
         }
     }
+}
 
-    pub fn as_single(&self) -> Option<&B::ScratchBuffer> {
-        match self {
-            Self::Single(buf) => Some(buf),
-            _ => None,
-        }
-    }
+/// A gated residual update not yet added into its streams. The next connection's reader norm adds it; any other
+/// consumer of the stream first calls [`ResidualConnection::materialize`].
+pub struct PendingUpdate<B: Backend> {
+    update: B::ScratchBuffer,
+    /// The injection logits, or with `from_dots` the reader norm's partial injection dots that sum to them.
+    injection_logits: B::ScratchBuffer,
+    from_dots: bool,
 }
 
 #[derive(Debug, Error)]
@@ -113,9 +115,11 @@ impl<B: Backend> ResidualConnection<B> {
         })
     }
 
+    /// A gated connection adds `pending` into `stream` and leaves its own update in `pending`.
     pub fn encode<E: From<ResidualEncodeError<B>>>(
         &self,
         stream: ResidualStream<B>,
+        pending: &mut Option<PendingUpdate<B>>,
         row_count: u32,
         pre_norm: Option<&Normalization<B>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
@@ -134,12 +138,32 @@ impl<B: Backend> ResidualConnection<B> {
             )?),
             Self::Gated(connection) => ResidualStream::Single(connection.encode(
                 stream.into_single().unwrap(),
+                pending,
                 row_count,
                 pre_norm,
                 command_buffer,
                 body,
             )?),
             Self::BlockAttention(connection) => connection.encode(stream, row_count, pre_norm, command_buffer, body)?,
+        })
+    }
+
+    pub fn materialize(
+        &self,
+        stream: ResidualStream<B>,
+        pending: &mut Option<PendingUpdate<B>>,
+        row_count: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<ResidualStream<B>, B::Error> {
+        Ok(match (self, pending.take()) {
+            (_, None) => stream,
+            (Self::Gated(connection), Some(pending)) => ResidualStream::Single(connection.materialize(
+                stream.into_single().unwrap(),
+                pending,
+                row_count,
+                command_buffer,
+            )?),
+            _ => unreachable!("only gated connections leave pending updates"),
         })
     }
 }
@@ -264,14 +288,15 @@ impl<B: Backend> ResidualHead<B> {
 
     pub fn readout(
         &self,
-        stream: &ResidualStream<B>,
+        stream: &mut ResidualStream<B>,
+        pending: Option<PendingUpdate<B>>,
         row_offset: u32,
         row_count: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<Option<B::ScratchBuffer>, ResidualEncodeError<B>> {
         match self {
             Self::Additive => Ok(None),
-            Self::Gated(head) => head.readout(stream, row_offset, row_count, command_buffer).map(Some),
+            Self::Gated(head) => head.readout(stream, pending, row_offset, row_count, command_buffer).map(Some),
             Self::BlockAttention(head) => head.readout(stream, row_offset, row_count, command_buffer).map(Some),
         }
     }

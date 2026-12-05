@@ -873,7 +873,7 @@ fn run_packed_half_pipeline(
         },
         split_k,
     };
-    gemm.encode_plan(arguments, plan, &output_work, &mut command_buffer).expect("prepared W4 GEMM");
+    gemm.encode_plan(arguments, plan, false, &output_work, &mut command_buffer).expect("prepared W4 GEMM");
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
     input.x = buffer_to_vec::<Metal, bf16>(&context, &reference_a);
     let reference = run_quant_cpu::<bf16>(&input);

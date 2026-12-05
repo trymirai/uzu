@@ -19,7 +19,9 @@ use crate::{
         mixer::{Mixer, MixerEncodeError, MixerNewError, MixerState},
         mlp::{Mlp, MlpBlockNewError, MlpEncodeError},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
-        residual::{ResidualConnection, ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput},
+        residual::{
+            PendingUpdate, ResidualConnection, ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput,
+        },
         stream_op::{
             StreamOp, StreamOpEncodeError, StreamOpNewError, StreamOpState,
             ngram_injection::{NGramInjection, NGramInjectionState},
@@ -316,6 +318,7 @@ impl<B: Backend> Sublayer<B> {
     fn encode(
         &self,
         stream: ResidualStream<B>,
+        pending: &mut Option<PendingUpdate<B>>,
         row_count: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
         body: impl FnOnce(
@@ -323,7 +326,8 @@ impl<B: Backend> Sublayer<B> {
             &mut <B::CommandBuffer as CommandBuffer>::Encoding,
         ) -> Result<B::ScratchBuffer, TransformerLayerError<B>>,
     ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
-        self.connection.encode(stream, row_count, self.pre_norm.as_ref(), command_buffer, |input, command_buffer| {
+        let pre_norm = self.pre_norm.as_ref();
+        self.connection.encode(stream, pending, row_count, pre_norm, command_buffer, |input, command_buffer| {
             let mut hidden = if let Some(conv) = &self.conv {
                 let SublayerInput::Single(hidden) = input else {
                     // Rejected in `TransformerLayer::new`.
@@ -499,9 +503,11 @@ impl<B: Backend> TransformerLayer<B> {
             && self.prologue.iter().chain(self.epilogue.iter()).all(StreamOp::speculation_supported)
     }
 
+    /// Adds `pending` into the stream and leaves the layer's last gated update in it, see [`PendingUpdate`].
     pub fn encode(
         &self,
         mut stream: ResidualStream<B>,
+        pending: &mut Option<PendingUpdate<B>>,
         per_layer_inputs: Option<impl BufferRef<Backend = B>>,
         batch_dim: &BatchTopology<B>,
         state: Option<(MaybeMut<dyn MixerState<B>>, Option<&mut StreamOpStates<B>>)>,
@@ -514,16 +520,19 @@ impl<B: Backend> TransformerLayer<B> {
             None => (None, None),
         };
 
+        if !self.prologue.is_empty() {
+            stream = self.materialize(stream, pending, row_count, command_buffer)?;
+        }
         for (index, op) in self.prologue.iter().enumerate() {
             let op_state = stream_op_states.as_deref_mut().and_then(|states| states.prologue[index].as_mut());
             stream = op.encode(stream, batch_dim, per_layer_inputs, op_state, command_buffer)?;
         }
 
-        stream = self.mixer_sublayer.encode(stream, row_count, command_buffer, |hidden, command_buffer| {
+        stream = self.mixer_sublayer.encode(stream, pending, row_count, command_buffer, |hidden, command_buffer| {
             Ok(self.mixer.encode(hidden, batch_dim, state, command_buffer)?)
         })?;
 
-        stream = self.mlp_sublayer.encode(stream, row_count, command_buffer, |hidden, command_buffer| {
+        stream = self.mlp_sublayer.encode(stream, pending, row_count, command_buffer, |hidden, command_buffer| {
             let SublayerInput::Single(hidden) = hidden else {
                 // Rejected in `TransformerLayer::new`.
                 unreachable!()
@@ -532,11 +541,27 @@ impl<B: Backend> TransformerLayer<B> {
             Ok(self.mlp.encode(hidden, row_count, command_buffer)?)
         })?;
 
+        if !self.epilogue.is_empty() {
+            stream = self.materialize(stream, pending, row_count, command_buffer)?;
+        }
         for (index, op) in self.epilogue.iter().enumerate() {
             let op_state = stream_op_states.as_deref_mut().and_then(|states| states.epilogue[index].as_mut());
             stream = op.encode(stream, batch_dim, per_layer_inputs, op_state, command_buffer)?;
         }
 
         Ok(stream)
+    }
+
+    pub fn materialize(
+        &self,
+        stream: ResidualStream<B>,
+        pending: &mut Option<PendingUpdate<B>>,
+        row_count: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
+        self.mlp_sublayer
+            .connection
+            .materialize(stream, pending, row_count, command_buffer)
+            .map_err(TransformerLayerError::Backend)
     }
 }

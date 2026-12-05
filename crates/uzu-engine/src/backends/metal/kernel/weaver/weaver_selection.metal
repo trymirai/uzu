@@ -14,6 +14,19 @@ METAL_FUNC bool weaver_better(uint score, uint token, uint index, uint best_scor
          (score == best_score && (token < best_token || (token == best_token && index < best_index)));
 }
 
+static_assert(FRONTIER_MAX_WIDTH == METAL_SIMD_SIZE, "one lane per child in the merges");
+static_assert(TOP_CHILDREN_SIMDGROUPS * FRONTIER_MAX_WIDTH == TOP_CHILDREN_THREADS, "a block's lists fill its threads");
+
+// The best of one candidate per lane: x maximal, then y, z and w minimal.
+METAL_FUNC uint4 simd_best(uint4 local) {
+  uint4 best;
+  best.x = simd_max(local.x);
+  best.y = simd_min(local.x == best.x ? local.y : FRONTIER_NO_WINNER);
+  best.z = simd_min(all(local.xy == best.xy) ? local.z : FRONTIER_NO_WINNER);
+  best.w = simd_min(all(local.xyz == best.xyz) ? local.w : FRONTIER_NO_WINNER);
+  return best;
+}
+
 template <uint BLOCK_THREADS>
 VARIANTS(BLOCK_THREADS, 256, 1024)
 PUBLIC KERNEL(WeaverSelect)(
@@ -46,10 +59,9 @@ PUBLIC KERNEL(WeaverSelect)(
     constant float& prune_noise_scale OPTIONAL(has_prune_noise),
     const WeaverSelectionMode mode SPECIALIZE,
     const bool has_prune_noise SPECIALIZE,
-    threadgroup float shared_float[TOP_CHILDREN_SIMDGROUPS * (BLOCK_THREADS / TOP_CHILDREN_THREADS)],
-    threadgroup uint4 reduce_storage[FRONTIER_SELECT_SIMDGROUPS * (BLOCK_THREADS / TOP_CHILDREN_THREADS)],
-    threadgroup float statistics[2 * (BLOCK_THREADS / TOP_CHILDREN_THREADS)],
-    threadgroup uint top_winners[2 * (BLOCK_THREADS / TOP_CHILDREN_THREADS)],
+    threadgroup float shared_float[2 * TOP_CHILDREN_SIMDGROUPS * (BLOCK_THREADS / TOP_CHILDREN_THREADS)],
+    threadgroup uint4 simdgroup_winners[BLOCK_THREADS],
+    threadgroup uint winner_indices[FRONTIER_MAX_WIDTH * (BLOCK_THREADS / TOP_CHILDREN_THREADS)],
     threadgroup uint winner_slot[FRONTIER_MAX_WIDTH],
     threadgroup uint node_candidate_depth[FRONTIER_MAX_WIDTH],
     const ThreadContext global_context,
@@ -57,22 +69,19 @@ PUBLIC KERNEL(WeaverSelect)(
     const uint global_lid THREADS(BLOCK_THREADS)
 ) {
   if (mode != WeaverSelectionMode::Frontier && candidates != 0 && candidates <= CANDIDATES_MAX && expand_width != 0 &&
-      expand_width <= candidates && frontier_capacity != 0 && tree_slot_count != 0) {
+      expand_width <= candidates && expand_width <= FRONTIER_MAX_WIDTH && frontier_capacity != 0 &&
+      tree_slot_count != 0) {
     const uint rows = children_rows;
     const uint block = global_lid / TOP_CHILDREN_THREADS;
     const uint row = mode == WeaverSelectionMode::Fused ? block : group_index;
     const uint lid = global_lid % TOP_CHILDREN_THREADS;
     ThreadContext thread_context = global_context;
     thread_context.simdgroup_index %= TOP_CHILDREN_SIMDGROUPS;
-    threadgroup float* reduce_float = shared_float + block * TOP_CHILDREN_SIMDGROUPS;
-    threadgroup uint* reduce_score =
-        reinterpret_cast<threadgroup uint*>(reduce_storage) + block * TOP_CHILDREN_SIMDGROUPS * 3;
-    threadgroup uint* reduce_token = reduce_score + TOP_CHILDREN_SIMDGROUPS;
-    threadgroup uint* reduce_index = reduce_token + TOP_CHILDREN_SIMDGROUPS;
-    threadgroup float& logit_max = statistics[block * 2];
-    threadgroup float& log_sum = statistics[block * 2 + 1];
-    threadgroup uint& winner_token = top_winners[block * 2];
-    threadgroup uint& winner_index = top_winners[block * 2 + 1];
+    const uint simdgroup = thread_context.simdgroup_index;
+    const uint lane = thread_context.simd_lane_id;
+    threadgroup float* reduce_float = shared_float + block * 2 * TOP_CHILDREN_SIMDGROUPS;
+    threadgroup float* reduce_sum = reduce_float + TOP_CHILDREN_SIMDGROUPS;
+    threadgroup uint4* block_winners = simdgroup_winners + block * TOP_CHILDREN_THREADS;
     const device float* candidate_logits = children_from_pool != 0u ? candidate_pool_logits : node_candidate_logits;
     const device uint* candidate_ids = children_from_pool != 0u ? candidate_pool_ids : node_candidate_ids;
     const bool row_active = row < rows && node_valid[row] != 0u &&
@@ -105,36 +114,45 @@ PUBLIC KERNEL(WeaverSelect)(
     bool first_active = first_valid;
     bool second_active = second_valid;
 
-    const float local_max = fmax(first_logit, second_logit);
-    const float simd_maximum = simd_max(local_max);
-    if (thread_context.simd_lane_id == 0) {
-      reduce_float[thread_context.simdgroup_index] = simd_maximum;
+    const float simd_maximum = simd_max(fmax(first_logit, second_logit));
+    if (lane == 0) {
+      reduce_float[simdgroup] = simd_maximum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (thread_context.simdgroup_index == 0) {
-      const float group_value =
-          thread_context.simd_lane_id < TOP_CHILDREN_SIMDGROUPS ? reduce_float[thread_context.simd_lane_id] : -INFINITY;
-      const float maximum = simd_max(group_value);
-      if (thread_context.simd_lane_id == 0) {
-        logit_max = maximum;
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float logit_max = simd_max(lane < TOP_CHILDREN_SIMDGROUPS ? reduce_float[lane] : -INFINITY);
 
     const float local_sum =
         (first_valid ? exp(first_logit - logit_max) : 0.0f) + (second_valid ? exp(second_logit - logit_max) : 0.0f);
     const float simd_total = simd_sum(local_sum);
-    if (thread_context.simd_lane_id == 0) {
-      reduce_float[thread_context.simdgroup_index] = simd_total;
+    if (lane == 0) {
+      reduce_sum[simdgroup] = simd_total;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (thread_context.simdgroup_index == 0) {
-      const float group_value =
-          thread_context.simd_lane_id < TOP_CHILDREN_SIMDGROUPS ? reduce_float[thread_context.simd_lane_id] : 0.0f;
-      const float total = simd_sum(group_value);
-      if (thread_context.simd_lane_id == 0) {
-        log_sum = log(total) + logit_max;
+
+    // Each simdgroup ranks its own top `expand_width`; the block's top `expand_width` is a merge of these lists.
+    for (uint child = 0; child < expand_width; ++child) {
+      uint local_score = 0u;
+      uint local_token = 0xffffffffu;
+      uint local_index = 0xffffffffu;
+      float local_logit = -INFINITY;
+      if (first_active) {
+        local_score = first_score;
+        local_token = first_token;
+        local_index = first_index;
+        local_logit = first_logit;
       }
+      if (second_active &&
+          weaver_better(second_score, second_token, second_index, local_score, local_token, local_index)) {
+        local_score = second_score;
+        local_token = second_token;
+        local_index = second_index;
+        local_logit = second_logit;
+      }
+      const uint4 best = simd_best(uint4(local_score, local_token, local_index, 0u));
+      if (local_index == best.z) {
+        block_winners[simdgroup * FRONTIER_MAX_WIDTH + child] = uint4(best.xyz, as_type<uint>(local_logit));
+      }
+      first_active = first_active && first_index != best.z;
+      second_active = second_active && second_index != best.z;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -163,92 +181,65 @@ PUBLIC KERNEL(WeaverSelect)(
       prune_log_sum = log(prune_total) + prune_max;
     }
 
-    for (uint child = 0; child < expand_width; ++child) {
-      uint local_score = 0u;
-      uint local_token = 0xffffffffu;
-      uint local_index = 0xffffffffu;
-      if (first_active) {
-        local_score = first_score;
-        local_token = first_token;
-        local_index = first_index;
-      }
-      if (second_active &&
-          weaver_better(second_score, second_token, second_index, local_score, local_token, local_index)) {
-        local_score = second_score;
-        local_token = second_token;
-        local_index = second_index;
-      }
-
-      const uint simd_score = simd_max(local_score);
-      const uint simd_token = simd_min(local_score == simd_score ? local_token : 0xffffffffu);
-      const uint simd_index =
-          simd_min(local_score == simd_score && local_token == simd_token ? local_index : 0xffffffffu);
-      if (thread_context.simd_lane_id == 0) {
-        reduce_score[thread_context.simdgroup_index] = simd_score;
-        reduce_token[thread_context.simdgroup_index] = simd_token;
-        reduce_index[thread_context.simdgroup_index] = simd_index;
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      if (thread_context.simdgroup_index == 0) {
-        const bool lane_valid = thread_context.simd_lane_id < TOP_CHILDREN_SIMDGROUPS;
-        const uint group_score = lane_valid ? reduce_score[thread_context.simd_lane_id] : 0u;
-        const uint selected_score = simd_max(group_score);
-        const uint group_token =
-            lane_valid && group_score == selected_score ? reduce_token[thread_context.simd_lane_id] : 0xffffffffu;
-        const uint selected_token = simd_min(group_token);
-        const uint group_index = lane_valid && group_score == selected_score && group_token == selected_token
-                                     ? reduce_index[thread_context.simd_lane_id]
-                                     : 0xffffffffu;
-        const uint selected_index = simd_min(group_index);
-        if (thread_context.simd_lane_id == 0) {
-          winner_token = selected_token;
-          winner_index = selected_index;
+    if (simdgroup == 0) {
+      const float total = simd_sum(lane < TOP_CHILDREN_SIMDGROUPS ? reduce_sum[lane] : 0.0f);
+      const float log_sum = log(total) + logit_max;
+      const bool has_head = lane < TOP_CHILDREN_SIMDGROUPS;
+      uint position = 0u;
+      uint child_token = 0u;
+      float child_logit = 0.0f;
+      for (uint child = 0; child < expand_width; ++child) {
+        const uint4 head = has_head ? block_winners[lane * FRONTIER_MAX_WIDTH + position]
+                                    : uint4(0u, 0xffffffffu, 0xffffffffu, as_type<uint>(-INFINITY));
+        const uint4 winner = simd_best(head);
+        position += has_head && head.z == winner.z ? 1u : 0u;
+        if (lane == child) {
+          child_token = winner.y;
+          child_logit = as_type<float>(winner.w);
+        }
+        if (has_prune_noise && lane == 0) {
+          winner_indices[block * FRONTIER_MAX_WIDTH + child] = winner.z;
         }
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      if (row_active && lid == 0) {
-        const uint slot = frontier_base + child;
-        if (slot < frontier_capacity) {
-          const float winner_logit =
-              candidate_logits[base + winner_index] + float(residual_logits[base + winner_index]);
-          const float model_logprob = winner_logit - log_sum;
-          const float path_logprob =
-              as_type<float>(packed_tree[uint(TreeIdx::PathLogprobBits) * tree_slot_count + tree_slot]);
-          const float cumulative_logprob = path_logprob + model_logprob;
-          const uint depth = packed_tree[uint(TreeIdx::Depth) * tree_slot_count + tree_slot] + 1u;
-          frontier[uint(FrontierIdx::TokenId) * frontier_capacity + slot] = winner_token;
-          frontier[uint(FrontierIdx::ParentSlot) * frontier_capacity + slot] = tree_slot;
-          frontier[uint(FrontierIdx::Depth) * frontier_capacity + slot] = depth;
-          frontier[uint(FrontierIdx::PathLogprobBits) * frontier_capacity + slot] = as_type<uint>(cumulative_logprob);
-          if (!has_prune_noise) {
-            frontier[uint(FrontierIdx::EdgeLogprobBits) * frontier_capacity + slot] = as_type<uint>(model_logprob);
-          }
-          frontier[uint(FrontierIdx::PathScoreKey) * frontier_capacity + slot] = top_k_score_key(cumulative_logprob);
-          frontier[uint(FrontierIdx::Active) * frontier_capacity + slot] = 1u;
+      const uint slot = frontier_base + lane;
+      if (row_active && lane < expand_width && slot < frontier_capacity) {
+        const float model_logprob = child_logit - log_sum;
+        const float path_logprob =
+            as_type<float>(packed_tree[uint(TreeIdx::PathLogprobBits) * tree_slot_count + tree_slot]);
+        const float cumulative_logprob = path_logprob + model_logprob;
+        const uint depth = packed_tree[uint(TreeIdx::Depth) * tree_slot_count + tree_slot] + 1u;
+        frontier[uint(FrontierIdx::TokenId) * frontier_capacity + slot] = child_token;
+        frontier[uint(FrontierIdx::ParentSlot) * frontier_capacity + slot] = tree_slot;
+        frontier[uint(FrontierIdx::Depth) * frontier_capacity + slot] = depth;
+        frontier[uint(FrontierIdx::PathLogprobBits) * frontier_capacity + slot] = as_type<uint>(cumulative_logprob);
+        if (!has_prune_noise) {
+          frontier[uint(FrontierIdx::EdgeLogprobBits) * frontier_capacity + slot] = as_type<uint>(model_logprob);
         }
+        frontier[uint(FrontierIdx::PathScoreKey) * frontier_capacity + slot] = top_k_score_key(cumulative_logprob);
+        frontier[uint(FrontierIdx::Active) * frontier_capacity + slot] = 1u;
       }
-      if (has_prune_noise && (first_index == winner_index || second_index == winner_index)) {
+    }
+    if (has_prune_noise) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint child = 0; child < expand_width; ++child) {
+        const uint winner_index = winner_indices[block * FRONTIER_MAX_WIDTH + child];
         const uint slot = frontier_base + child;
-        if (slot < frontier_capacity) {
+        if ((first_index == winner_index || second_index == winner_index) && slot < frontier_capacity) {
           const float edge_logprob =
               (first_index == winner_index ? first_prune_logit : second_prune_logit) - prune_log_sum;
           frontier[uint(FrontierIdx::EdgeLogprobBits) * frontier_capacity + slot] = as_type<uint>(edge_logprob);
         }
       }
-      first_active = first_active && first_index != winner_index;
-      second_active = second_active && second_index != winner_index;
     }
   }
   if (mode != WeaverSelectionMode::Children) {
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     const ThreadContext thread_context = global_context;
     const uint lid = global_lid;
+    const uint lane = thread_context.simd_lane_id;
     const uint threads = BLOCK_THREADS;
     const uint groups = BLOCK_THREADS / METAL_SIMD_SIZE;
     const uint entries = FRONTIER_MAX_SLOTS / threads;
-    threadgroup uint4* reduce = reduce_storage;
 
     if (frontier_capacity == 0 || frontier_capacity > FRONTIER_MAX_SLOTS || node_count == 0 ||
         node_count > FRONTIER_MAX_WIDTH || ancestor_stride == 0 || tree_slot_count == 0 ||
@@ -256,60 +247,54 @@ PUBLIC KERNEL(WeaverSelect)(
       return;
     }
 
-    bool entry_active[FRONTIER_MAX_SLOTS / BLOCK_THREADS];
+    const uint4 no_winner = uint4(0u, FRONTIER_NO_WINNER, FRONTIER_NO_WINNER, FRONTIER_NO_WINNER);
+    uint4 entry_keys[FRONTIER_MAX_SLOTS / BLOCK_THREADS];
     for (uint entry = 0; entry < entries; ++entry) {
       const uint slot = lid + entry * threads;
-      entry_active[entry] =
-          slot < frontier_capacity && frontier[uint(FrontierIdx::Active) * frontier_capacity + slot] != 0u;
+      entry_keys[entry] = no_winner;
+      if (slot < frontier_capacity && frontier[uint(FrontierIdx::Active) * frontier_capacity + slot] != 0u) {
+        const uint depth = frontier[uint(FrontierIdx::Depth) * frontier_capacity + slot];
+        const uint key = frontier[uint(FrontierIdx::PathScoreKey) * frontier_capacity + slot];
+        const uint parent = frontier[uint(FrontierIdx::ParentSlot) * frontier_capacity + slot];
+        const uint token = frontier[uint(FrontierIdx::TokenId) * frontier_capacity + slot];
+        entry_keys[entry] = uint4(((depth < lookahead_count ? 1u : 0u) << 31) | (key >> 1), parent, token, slot);
+      }
     }
 
+    // Each simdgroup ranks its own top `node_count` slots; simdgroup 0 merges the lists.
     for (uint child = 0; child < node_count; ++child) {
-      uint4 local = uint4(0u, FRONTIER_NO_WINNER, FRONTIER_NO_WINNER, FRONTIER_NO_WINNER);
+      uint4 local = no_winner;
       for (uint entry = 0; entry < entries; ++entry) {
-        const uint slot = lid + entry * threads;
-        if (entry_active[entry]) {
-          const uint depth = frontier[uint(FrontierIdx::Depth) * frontier_capacity + slot];
-          const uint key = frontier[uint(FrontierIdx::PathScoreKey) * frontier_capacity + slot];
-          const uint parent = frontier[uint(FrontierIdx::ParentSlot) * frontier_capacity + slot];
-          const uint token = frontier[uint(FrontierIdx::TokenId) * frontier_capacity + slot];
-          const uint packed_key = ((depth < lookahead_count ? 1u : 0u) << 31) | (key >> 1);
-          if (packed_key > local.x ||
-              (packed_key == local.x && (parent < local.y || (parent == local.y && token < local.z)))) {
-            local = uint4(packed_key, parent, token, slot);
-          }
+        const uint4 key = entry_keys[entry];
+        if (key.x > local.x || (key.x == local.x && (key.y < local.y || (key.y == local.y && key.z < local.z)))) {
+          local = key;
         }
       }
-
-      uint4 simd;
-      simd.x = simd_max(local.x);
-      simd.y = simd_min(local.x == simd.x ? local.y : FRONTIER_NO_WINNER);
-      simd.z = simd_min(all(local.xy == simd.xy) ? local.z : FRONTIER_NO_WINNER);
-      simd.w = simd_min(all(local.xyz == simd.xyz) ? local.w : FRONTIER_NO_WINNER);
-      if (thread_context.simd_lane_id == 0) {
-        reduce[thread_context.simdgroup_index] = simd;
+      const uint4 best = simd_best(local);
+      if (lane == 0) {
+        simdgroup_winners[thread_context.simdgroup_index * FRONTIER_MAX_WIDTH + child] = best;
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      if (thread_context.simdgroup_index == 0) {
-        const uint4 partial = thread_context.simd_lane_id < groups
-                                  ? reduce[thread_context.simd_lane_id]
-                                  : uint4(0u, FRONTIER_NO_WINNER, FRONTIER_NO_WINNER, FRONTIER_NO_WINNER);
-        uint4 selected;
-        selected.x = simd_max(partial.x);
-        selected.y = simd_min(partial.x == selected.x ? partial.y : FRONTIER_NO_WINNER);
-        selected.z = simd_min(all(partial.xy == selected.xy) ? partial.z : FRONTIER_NO_WINNER);
-        selected.w = simd_min(all(partial.xyz == selected.xyz) ? partial.w : FRONTIER_NO_WINNER);
-        if (thread_context.simd_lane_id == 0) {
-          winner_slot[child] = selected.w;
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      const uint selected = winner_slot[child];
       for (uint entry = 0; entry < entries; ++entry) {
-        entry_active[entry] = entry_active[entry] && (lid + entry * threads) != selected;
+        if (entry_keys[entry].w == best.w) {
+          entry_keys[entry] = no_winner;
+        }
       }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (thread_context.simdgroup_index == 0) {
+      const bool has_head = lane < groups;
+      uint position = 0u;
+      for (uint child = 0; child < node_count; ++child) {
+        const uint4 head = has_head ? simdgroup_winners[lane * FRONTIER_MAX_WIDTH + position] : no_winner;
+        const uint4 winner = simd_best(head);
+        position += has_head && head.w == winner.w ? 1u : 0u;
+        if (lane == 0) {
+          winner_slot[child] = winner.w;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (lid < node_count) {
       const uint node = lid;

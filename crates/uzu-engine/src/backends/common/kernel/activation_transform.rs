@@ -55,6 +55,24 @@ impl ActivationQuantization {
     pub const fn code_layout(self) -> Int8CodeLayout {
         self.code_layout
     }
+
+    /// Scratch for `rows` quantized rows of `columns` activations.
+    pub fn allocate<B: Backend>(
+        self,
+        rows: u32,
+        columns: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<MatmulA<B::ScratchBuffer>, B::Error> {
+        let mut allocate = |group_size: u32, data_type| {
+            command_buffer.allocate_scratch_for_shape(&[rows, columns.div_ceil(group_size)], data_type)
+        };
+        Ok(MatmulA::Int8Symmetric {
+            values: allocate(1, DataType::I8)?,
+            scales: allocate(self.scale_group_size, DataType::F32)?,
+            group_sums: self.sum_group_size.map(|size| allocate(size, DataType::I32)).transpose()?,
+            quantization: self,
+        })
+    }
 }
 
 pub struct ActivationTransform<B: Backend> {
@@ -187,31 +205,27 @@ impl<B: Backend> ActivationTransform<B> {
         let ActivationFormat::Int8(quantization) = self.format else {
             panic!("quantized activation transform required")
         };
-        let groups_per_row = input_dim.div_ceil(quantization.scale_group_size());
-        let mut values = command_buffer.allocate_scratch_for_shape(&[batch_dim, input_dim], DataType::I8)?;
-        let mut scales = command_buffer.allocate_scratch_for_shape(&[batch_dim, groups_per_row], DataType::F32)?;
-        let mut group_sums = quantization
-            .sum_group_size()
-            .map(|group_size| {
-                command_buffer.allocate_scratch_for_shape(&[batch_dim, input_dim.div_ceil(group_size)], DataType::I32)
-            })
-            .transpose()?;
+        let mut prepared = quantization.allocate::<B>(batch_dim, input_dim, command_buffer)?;
+        let MatmulA::Int8Symmetric {
+            values,
+            scales,
+            group_sums,
+            ..
+        } = &mut prepared
+        else {
+            unreachable!()
+        };
         self.encode_quantize(
             input,
-            &mut values,
-            &mut scales,
+            values,
+            scales,
             group_sums.as_mut(),
             rht_factors,
             batch_dim,
             input_dim,
             command_buffer,
         );
-        Ok(MatmulA::Int8Symmetric {
-            values,
-            scales,
-            group_sums,
-            quantization,
-        })
+        Ok(prepared)
     }
 
     pub fn is_in_place(&self) -> bool {

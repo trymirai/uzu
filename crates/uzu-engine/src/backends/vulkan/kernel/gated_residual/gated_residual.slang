@@ -1,6 +1,7 @@
 import definitions;
 import common.activation;
 import common.hadamard;
+import generated.activation_transform;
 
 [[Variants("T", "bf16")]]
 [[Kernel]] [[Public]] func GatedResidualExpand<T: IStorageFloat>(
@@ -16,11 +17,27 @@ import common.hadamard;
 }
 
 [[Variants("T", "bf16")]]
-[[Kernel]] [[Public]] func GatedResidualLowRankActivation<T: IStorageFloat>(
+[[Kernel]] [[Public]]
+[[Precondition("new", "ops == ActivationTransformOp::InputRht && hadamard_size == 0 && !sums_partials")]]
+func GatedResidualLowRankActivation<T: IStorageFloat>(
   Ptr<T, Access.ReadWrite> values,
+  [[Optional("sums_partials")]] Ptr<float, Access.Read> partial_sums,
+  [[Optional("sums_partials")]] uint partition_count,
+  [[Optional("ops == ActivationTransformOp::Quantize || ops == ActivationTransformOp::QuantizeWithGroupSums")]]
+  Ptr<int8_t, Access.ReadWrite> codes,
+  [[Optional("ops == ActivationTransformOp::Quantize || ops == ActivationTransformOp::QuantizeWithGroupSums")]]
+  Ptr<float, Access.ReadWrite> scales,
+  [[Optional("ops == ActivationTransformOp::QuantizeWithGroupSums")]] Ptr<int, Access.ReadWrite> group_sums,
+  [[Optional("hadamard_size != 0")]] Ptr<int, Access.Read> hadamard_factors,
   uint stream_count,
+  uint element_count,
   uint length,
   [[Axis("length", "256")]] uint position,
+  [[Specialize]] ActivationTransformOp ops,
+  [[Specialize]] uint hadamard_size,
+  [[Specialize]] bool grouped_by_weight_nibble,
+  [[Specialize]] uint sum_group_size,
+  [[Specialize]] bool sums_partials,
 ) {
   let x = values[position].toFloat() / float(stream_count);
   values[position] = T.fromFloat(x * sigmoid(x));

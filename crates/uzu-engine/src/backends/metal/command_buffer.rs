@@ -53,6 +53,7 @@ pub struct MetalCommandBufferEncoding {
     pub(super) argument_table: Retained<ProtocolObject<dyn MTL4ArgumentTable>>,
     reads: RangeSet<u64>,
     writes: RangeSet<u64>,
+    disjoint_writes: Option<RangeSet<u64>>,
     constant_allocator: Option<BumpAllocator<<Metal as Backend>::GlobalGpuBuffer>>,
     allocation_pool: Arc<<Metal as Backend>::AllocationPool>,
     pub(super) context: Arc<MetalContext>,
@@ -108,6 +109,7 @@ impl MetalCommandBufferEncoding {
             argument_table,
             reads: RangeSet::new(),
             writes: RangeSet::new(),
+            disjoint_writes: None,
             constant_allocator: Some(constant_allocator),
             allocation_pool,
             context,
@@ -122,7 +124,10 @@ impl MetalCommandBufferEncoding {
     ) {
         // TODO: more fine grained barriers
         if accesses.iter().any(|access| {
-            self.writes.overlaps(&access.range.into()) || (access.write && self.reads.overlaps(&access.range.into()))
+            let range = access.range.into();
+            self.writes.overlaps(&range)
+                || (access.write && self.reads.overlaps(&range))
+                || (!access.write && self.disjoint_writes.as_ref().is_some_and(|writes| writes.overlaps(&range)))
         }) {
             self.compute_encoder.barrier_after_encoder_stages_before_encoder_stages_visibility_options(
                 MTLStages::Dispatch,
@@ -131,13 +136,16 @@ impl MetalCommandBufferEncoding {
             );
             self.reads.clear();
             self.writes.clear();
+            if let Some(writes) = &mut self.disjoint_writes {
+                writes.clear();
+            }
         }
 
         for access in accesses {
-            if access.write {
-                self.writes.insert(access.range.into());
-            } else {
-                self.reads.insert(access.range.into());
+            match (access.write, &mut self.disjoint_writes) {
+                (true, Some(writes)) => writes.insert(access.range.into()),
+                (true, None) => self.writes.insert(access.range.into()),
+                (false, _) => self.reads.insert(access.range.into()),
             }
         }
     }
@@ -204,6 +212,16 @@ impl CommandBufferEncoding for MetalCommandBufferEncoding {
         let kernel = context.blit_fill[usize::from(aligned)]
             .get_or_init(|| BlitFillMetalKernel::new(&context, aligned).expect("Failed to create blit fill kernel"));
         kernel.encode(dst, (range.end - range.start) as u64, u32::from(value) * 0x0101_0101, self);
+    }
+
+    fn encode_disjoint_writes<R>(
+        &mut self,
+        encode: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        assert!(self.disjoint_writes.replace(RangeSet::new()).is_none(), "nested disjoint writes scope");
+        let result = encode(self);
+        self.writes.extend(self.disjoint_writes.take().expect("disjoint writes scope"));
+        result
     }
 
     fn debug_group(

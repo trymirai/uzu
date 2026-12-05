@@ -4,7 +4,10 @@ use uzu_engine_macros::kernel;
 
 use crate::{
     backends::{
-        common::kernel::activation_transform::MAX_HADAMARD_BLOCK_SIZE,
+        common::{
+            gpu_types::activation_transform::ActivationTransformOp,
+            kernel::activation_transform::MAX_HADAMARD_BLOCK_SIZE,
+        },
         cpu::kernel::activation_transform::hadamard_transform,
     },
     data_type::DataTypeRepr,
@@ -36,9 +39,39 @@ pub fn gated_residual_expand<T: DataTypeRepr + Float>(
 #[variants(T, bf16)]
 pub fn gated_residual_low_rank_activation<T: DataTypeRepr + Float>(
     values: *mut T,
+    #[allow(unused)]
+    #[optional(sums_partials)]
+    partial_sums: Option<*const f32>,
+    #[allow(unused)]
+    #[optional(sums_partials)]
+    partition_count: Option<u32>,
+    #[optional(ops == ActivationTransformOp::Quantize || ops == ActivationTransformOp::QuantizeWithGroupSums)]
+    #[allow(unused)]
+    codes: Option<*mut i8>,
+    #[optional(ops == ActivationTransformOp::Quantize || ops == ActivationTransformOp::QuantizeWithGroupSums)]
+    #[allow(unused)]
+    scales: Option<*mut f32>,
+    #[allow(unused)]
+    #[optional(ops == ActivationTransformOp::QuantizeWithGroupSums)]
+    group_sums: Option<*mut i32>,
+    #[allow(unused)]
+    #[optional(hadamard_size != 0)]
+    hadamard_factors: Option<*const i32>,
     stream_count: u32,
+    #[allow(unused)] element_count: u32,
     length: u32,
+    #[specialize] ops: ActivationTransformOp,
+    #[specialize] hadamard_size: u32,
+    #[allow(unused)]
+    #[specialize]
+    grouped_by_weight_nibble: bool,
+    #[allow(unused)]
+    #[specialize]
+    sum_group_size: u32,
+    #[specialize] sums_partials: bool,
 ) {
+    // Fused input preparation runs only where `MatmulKernel::prefers_fused_input_preparation`.
+    assert!(ops == ActivationTransformOp::InputRht && hadamard_size == 0 && !sums_partials);
     for position in 0..length as usize {
         unsafe {
             let x = (*values.add(position)).to_f32().unwrap() / stream_count as f32;

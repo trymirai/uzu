@@ -4,6 +4,7 @@ use uzu_engine_macros::uzu_test;
 use crate::{
     backends::common::{
         Backend, CommandBuffer, Context, Kernels,
+        gpu_types::activation_transform::ActivationTransformOp,
         kernel::{
             GatedResidualExpandKernel, GatedResidualLowRankActivationKernel, GatedResidualMixKernel,
             GatedResidualUpdateKernel,
@@ -86,16 +87,123 @@ fn test_gated_residual_low_rank_activation_bf16() {
 
     for_each_backend!(|B| {
         let context = create_context::<B>();
-        let kernel =
-            <<B as Backend>::Kernels as Kernels>::GatedResidualLowRankActivationKernel::new(&context, DataType::BF16)
-                .expect("Failed to create GatedResidualLowRankActivationKernel");
+        let kernel = <<B as Backend>::Kernels as Kernels>::GatedResidualLowRankActivationKernel::new(
+            &context,
+            DataType::BF16,
+            ActivationTransformOp::InputRht,
+            0,
+            false,
+            0,
+            false,
+        )
+        .expect("Failed to create GatedResidualLowRankActivationKernel");
         let mut values_buffer = create_buffer_with_data::<B, bf16>(&context, &input);
         run::<B>(&context, |command_buffer| {
-            kernel.encode(&mut values_buffer, STREAM_COUNT as u32, input.len() as u32, command_buffer)
+            kernel.encode(
+                &mut values_buffer,
+                None::<&<B as Backend>::GlobalGpuBuffer>,
+                None,
+                None::<&mut <B as Backend>::GlobalGpuBuffer>,
+                None::<&mut <B as Backend>::GlobalGpuBuffer>,
+                None::<&mut <B as Backend>::GlobalGpuBuffer>,
+                None::<&<B as Backend>::GlobalGpuBuffer>,
+                STREAM_COUNT as u32,
+                LOW_RANK_DIM as u32,
+                input.len() as u32,
+                command_buffer,
+            )
         });
         let actual = buffer_to_vec::<B, bf16>(&context, &values_buffer);
         assert_eq_float(&expected, &actual, EPSILON, std::any::type_name::<B>());
     });
+}
+
+/// The fused activation (summing three split-K partials, then writing the up projection's H32-rotated int8 input)
+/// equals the plain activation followed by the up projection's ActivationTransform, bit for bit.
+#[cfg(backend = "metal")]
+#[uzu_test]
+fn test_gated_residual_low_rank_activation_fused() {
+    use crate::backends::{
+        common::kernel::{ActivationFormat, ActivationQuantization, ActivationTransform, matmul::Int8CodeLayout},
+        metal::Metal as B,
+    };
+    type Buffer = <B as Backend>::GlobalGpuBuffer;
+    let context = create_context::<B>();
+    let (dim, partitions) = (256, 3);
+    let length = ROWS * dim;
+    let partials: Vec<f32> = values(partitions * length, 5).iter().map(|value| value.to_f32()).collect();
+    let down: Vec<bf16> =
+        (0..length).map(|i| bf16::from_f32((0..partitions).map(|p| partials[p * length + i]).sum())).collect();
+    let signs: Vec<i32> = (0..dim).map(|index| 1 - 2 * ((index * 7) % 5 / 3) as i32).collect();
+    let (partials, signs) =
+        (create_buffer_with_data::<B, f32>(&context, &partials), create_buffer_with_data::<B, i32>(&context, &signs));
+    let int8_buffers = || {
+        (
+            create_buffer::<B, i8>(&context, length),
+            create_buffer::<B, f32>(&context, length / 128),
+            create_buffer::<B, i32>(&context, length / 64),
+        )
+    };
+    let (mut activated, mut unread) =
+        (create_buffer_with_data::<B, bf16>(&context, &down), create_buffer::<B, bf16>(&context, length));
+    let ((mut codes, mut scales, mut sums), (mut fused_codes, mut fused_scales, mut fused_sums)) =
+        (int8_buffers(), int8_buffers());
+    let kernel = |ops, hadamard_size, sums_partials| {
+        <<B as Backend>::Kernels as Kernels>::GatedResidualLowRankActivationKernel::new(
+            &context,
+            DataType::BF16,
+            ops,
+            hadamard_size,
+            true,
+            64,
+            sums_partials,
+        )
+        .unwrap()
+    };
+    run::<B>(&context, |command_buffer| {
+        kernel(ActivationTransformOp::QuantizeWithGroupSums, 32, true).encode(
+            &mut unread,
+            Some(&partials),
+            Some(partitions as u32),
+            Some(&mut fused_codes),
+            Some(&mut fused_scales),
+            Some(&mut fused_sums),
+            Some(&signs),
+            STREAM_COUNT as u32,
+            dim as u32,
+            length as u32,
+            command_buffer,
+        );
+        kernel(ActivationTransformOp::InputRht, 0, false).encode(
+            &mut activated,
+            None::<&Buffer>,
+            None,
+            None::<&mut Buffer>,
+            None::<&mut Buffer>,
+            None::<&mut Buffer>,
+            None::<&Buffer>,
+            STREAM_COUNT as u32,
+            dim as u32,
+            length as u32,
+            command_buffer,
+        );
+        let int8 = ActivationFormat::Int8(
+            ActivationQuantization::new(128, 64, true, Int8CodeLayout::GroupedByNibble).unwrap(),
+        );
+        ActivationTransform::<B>::quantize(&context, DataType::BF16, 32, int8).unwrap().encode_quantize(
+            &activated,
+            &mut codes,
+            &mut scales,
+            Some(&mut sums),
+            Some(&signs),
+            ROWS as u32,
+            dim as u32,
+            command_buffer,
+        );
+    });
+    assert_eq!(buffer_to_vec::<B, i8>(&context, &fused_codes), buffer_to_vec::<B, i8>(&context, &codes));
+    assert_eq!(buffer_to_vec::<B, f32>(&context, &fused_scales), buffer_to_vec::<B, f32>(&context, &scales));
+    assert_eq!(buffer_to_vec::<B, i32>(&context, &fused_sums), buffer_to_vec::<B, i32>(&context, &sums));
 }
 
 fn test_mix(

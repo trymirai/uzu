@@ -329,6 +329,7 @@ impl<B: Backend> OutputStack<B> {
             .allocate_scratch_for_shape(&[batch_dim, output_dim], self.data_type)
             .map_err(LinearEncodeError::Backend)?;
         let mut prepared: Vec<(Option<usize>, ActivationFormat, LinearInput<B>)> = Vec::new();
+        let mut columns = Vec::with_capacity(self.parts.len());
         for part in &self.parts {
             let (column, column_count, gather) = match rows {
                 OutputRows::Gather {
@@ -382,31 +383,75 @@ impl<B: Backend> OutputStack<B> {
             } else {
                 None
             };
-            if let Some(index) = index {
-                part.matrix.encode_columns(
-                    prepared[index].2.as_ref(),
-                    batch_dim,
-                    &mut output,
-                    column,
-                    column_count,
-                    output_dim,
-                    gather,
-                    command_buffer,
-                )?;
-            } else {
-                part.matrix.encode_columns(
-                    input,
-                    batch_dim,
-                    &mut output,
-                    column,
-                    column_count,
-                    output_dim,
-                    gather,
-                    command_buffer,
-                )?;
+            columns.push((part, column, column_count, gather, index));
+        }
+        let encode = |command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding| {
+            for (part, column, column_count, gather, index) in columns {
+                if let Some(index) = index {
+                    part.matrix.encode_columns(
+                        prepared[index].2.as_ref(),
+                        batch_dim,
+                        &mut output,
+                        column,
+                        column_count,
+                        output_dim,
+                        gather,
+                        command_buffer,
+                    )?;
+                } else {
+                    part.matrix.encode_columns(
+                        input,
+                        batch_dim,
+                        &mut output,
+                        column,
+                        column_count,
+                        output_dim,
+                        gather,
+                        command_buffer,
+                    )?;
+                }
             }
+            Ok::<_, LinearEncodeError<B>>(())
+        };
+        // A gathered part is one Gemv that writes only the columns whose index falls in its rows.
+        if matches!(rows, OutputRows::Gather { .. }) {
+            command_buffer.encode_disjoint_writes(encode)?;
+        } else {
+            encode(command_buffer)?;
         }
         Ok(output)
+    }
+
+    /// `encode_input` of all rows, through `LinearMatmul::encode_unreduced` for a one-part stack.
+    pub fn encode_unreduced(
+        &self,
+        input: MatmulA<&B::ScratchBuffer>,
+        batch_dim: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(B::ScratchBuffer, Option<(B::ScratchBuffer, u32)>), LinearEncodeError<B>> {
+        let ([part], None) = (&*self.parts, &self.output_rotation) else {
+            let rows = OutputRows::<&B::ScratchBuffer>::Prefix(self.output_dim);
+            return Ok((self.encode_input(input, batch_dim, rows, command_buffer)?, None));
+        };
+        let command_buffer = &mut *command_buffer.debug_group("linear projection");
+        let MatmulA::FullPrecision {
+            values,
+            offset,
+        } = input
+        else {
+            return part.matrix.encode_unreduced(input, batch_dim, command_buffer);
+        };
+        let format = part.preparation.select_format(ActivationFormat::Trellis, || {
+            part.matrix.select_activation_format(batch_dim, None, command_buffer.context())
+        });
+        match part
+            .preparation
+            .prepare(values.subrange(offset..), batch_dim, format, command_buffer)
+            .map_err(LinearEncodeError::Backend)?
+        {
+            Some(prepared) => part.matrix.encode_unreduced(prepared.as_ref(), batch_dim, command_buffer),
+            None => part.matrix.encode_unreduced(input, batch_dim, command_buffer),
+        }
     }
 
     fn rotate_output(

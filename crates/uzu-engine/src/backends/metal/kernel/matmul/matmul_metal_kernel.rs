@@ -193,6 +193,10 @@ impl MatmulKernel for MatmulMetalKernel {
         })
     }
 
+    fn prefers_fused_input_preparation(context: &MetalContext) -> bool {
+        context.supports_mxu
+    }
+
     fn select_activation_quantization(
         &self,
         shape: &MatmulShape,
@@ -320,7 +324,30 @@ impl MatmulKernel for MatmulMetalKernel {
             MatmulDispatch::Gemm(plan) => plan,
         };
 
-        self.gemm.encode_plan(arguments, plan, &self.output_work, command_buffer)
+        self.gemm.encode_plan(arguments, plan, false, &self.output_work, command_buffer).map(drop)
+    }
+
+    fn encode_unreduced(
+        &mut self,
+        arguments: MatmulArguments<
+            '_,
+            Metal,
+            impl BufferRef<Backend = Metal>,
+            impl BufferRef<Backend = Metal>,
+            impl BufferMut<Backend = Metal>,
+            impl BufferRef<Backend = Metal>,
+        >,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<Option<(<Metal as Backend>::ScratchBuffer, u32)>, Self::Error> {
+        let shape = MatmulShape::from_arguments(&arguments);
+        match self.select_dispatch(&shape, arguments.b.weights_layout(), command_buffer.context()) {
+            MatmulDispatch::Gemv(gemv) => {
+                self.gemv.encode(arguments, gemv, &self.output_work, command_buffer).map(|()| None)
+            },
+            MatmulDispatch::Gemm(plan) => {
+                self.gemm.encode_plan(arguments, plan, true, &self.output_work, command_buffer)
+            },
+        }
     }
 }
 
@@ -341,6 +368,6 @@ impl MatmulMetalKernel {
     ) -> Result<(), MatmulMetalError> {
         let shape = MatmulShape::from_arguments(&arguments);
         let plan = self.gemm.select_plan_for_engine(&shape, engine, command_buffer.context())?;
-        self.gemm.encode_plan(arguments, plan, &self.output_work, command_buffer)
+        self.gemm.encode_plan(arguments, plan, false, &self.output_work, command_buffer).map(drop)
     }
 }

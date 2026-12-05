@@ -4,10 +4,16 @@ use uzu_engine_macros::kernel;
 
 use crate::{
     backends::{
-        common::gpu_types::{activation_type::ActivationType, gdn_conv::CONV_KERNEL_SIZE, trie::TrieNode},
-        cpu::kernel::gdn::{
-            norm_gate::delta_net_norm_gate, prefill_prep::delta_net_prefill_prep,
-            tree_verify::conv_scan::conv_tree_scan,
+        common::gpu_types::{
+            activation_transform::ActivationTransformOp, activation_type::ActivationType, gdn_conv::CONV_KERNEL_SIZE,
+            trie::TrieNode,
+        },
+        cpu::kernel::{
+            activation_transform::activation_transform::activation_transform,
+            gdn::{
+                norm_gate::delta_net_norm_gate, prefill_prep::delta_net_prefill_prep,
+                tree_verify::conv_scan::conv_tree_scan,
+            },
         },
     },
     data_type::DataTypeRepr,
@@ -33,6 +39,9 @@ pub fn tree_verify<T: DataTypeRepr + Float, const TOKENS: u32>(
     v_out: *mut T,
     beta_out: *mut f32,
     log_decay_out: *mut f32,
+    #[optional(hadamard_size != 0)] q_out: Option<*mut i8>,
+    #[optional(hadamard_size != 0)] scales_out: Option<*mut f32>,
+    #[optional(hadamard_size != 0)] rht_factors: Option<*const i32>,
     norm_epsilon: f32,
     activation_alpha: f32,
     tree_size: u32,
@@ -41,6 +50,8 @@ pub fn tree_verify<T: DataTypeRepr + Float, const TOKENS: u32>(
     head_v_dim: u32,
     #[specialize] has_bias: bool,
     #[specialize] act_type: ActivationType,
+    #[specialize] hadamard_size: u32,
+    #[specialize] grouped_by_weight_nibble: bool,
 ) {
     assert!(tree_size <= TOKENS);
     assert!(!has_bias || bias.is_some());
@@ -159,4 +170,26 @@ pub fn tree_verify<T: DataTypeRepr + Float, const TOKENS: u32>(
         tree_size as u32,
         act_type,
     );
+    if hadamard_size != 0 {
+        activation_transform::<T, T>(
+            Some(o as *const T),
+            None,
+            None,
+            q_out,
+            scales_out,
+            None,
+            rht_factors,
+            tree_size as u32,
+            (num_v_heads * head_v_dim) as u32,
+            None,
+            ActivationTransformOp::Quantize,
+            hadamard_size,
+            grouped_by_weight_nibble,
+            false,
+            head_v_dim as u32,
+            head_v_dim as u32,
+            0,
+            false,
+        );
+    }
 }

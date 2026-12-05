@@ -39,6 +39,28 @@ pub trait MatmulKernel: Sized + Send + Sync {
         command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), Self::Error>;
 
+    /// `encode`, except that a K split may leave `output` unwritten and return its unreduced `[split, m, n]` f32
+    /// partial sums and `split` instead.
+    fn encode_unreduced(
+        &mut self,
+        arguments: MatmulArguments<
+            '_,
+            Self::Backend,
+            impl BufferRef<Backend = Self::Backend>,
+            impl BufferRef<Backend = Self::Backend>,
+            impl BufferMut<Backend = Self::Backend>,
+            impl BufferRef<Backend = Self::Backend>,
+        >,
+        command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<Option<(<Self::Backend as Backend>::ScratchBuffer, u32)>, Self::Error> {
+        self.encode(arguments, command_buffer).map(|()| None)
+    }
+
+    /// Whether producers should write this kernel's prepared input (int8 or rotated BF16, never packed-half).
+    fn prefers_fused_input_preparation(_context: &<Self::Backend as Backend>::Context) -> bool {
+        false
+    }
+
     fn select_activation_quantization(
         &self,
         _candidate: &MatmulShape,

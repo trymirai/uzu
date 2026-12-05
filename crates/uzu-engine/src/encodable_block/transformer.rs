@@ -13,7 +13,7 @@ use crate::{
         linear::InputRhtParameters,
         mixer::MixerState,
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
-        residual::{ResidualEncodeError, ResidualHead, ResidualNewError, ResidualStream},
+        residual::{PendingUpdate, ResidualEncodeError, ResidualHead, ResidualNewError, ResidualStream},
         transformer_layer::{StreamOpStates, TransformerLayer, TransformerLayerError},
     },
     safetensors::ParameterTree,
@@ -289,6 +289,7 @@ pub struct TransformerEncodeOutput<B: Backend> {
 /// See [`Transformer::begin`].
 pub struct TransformerPass<B: Backend> {
     stream: ResidualStream<B>,
+    pending: Option<PendingUpdate<B>>,
     hidden_features: Vec<B::ScratchBuffer>,
     output_range: Option<Range<u32>>,
     next_step: usize,
@@ -551,6 +552,7 @@ impl<B: Backend> Transformer<B> {
 
         Ok(TransformerPass {
             stream,
+            pending: None,
             hidden_features: Vec::with_capacity(self.schedule.hidden_capture_count as usize),
             output_range,
             next_step: 0,
@@ -589,6 +591,7 @@ impl<B: Backend> Transformer<B> {
     ) -> Result<TransformerPass<B>, TransformerEncodeError<B>> {
         let TransformerPass {
             mut stream,
+            mut pending,
             mut hidden_features,
             output_range,
             next_step,
@@ -625,9 +628,10 @@ impl<B: Backend> Transformer<B> {
             });
 
             let layer = &self.layers[step.layer.0 as usize];
-            stream = layer.encode(stream, per_layer_inputs, batch_dim, layer_state, command_buffer)?;
+            stream = layer.encode(stream, &mut pending, per_layer_inputs, batch_dim, layer_state, command_buffer)?;
 
             if step.captures_hidden {
+                stream = layer.materialize(stream, &mut pending, batch_dim.size(), command_buffer)?;
                 let feature = self
                     .residual_head
                     .capture_hidden_feature(&stream, batch_dim.size(), command_buffer)
@@ -648,9 +652,10 @@ impl<B: Backend> Transformer<B> {
             });
 
             let layer = &self.layers[step.layer.0 as usize];
-            stream = layer.encode(stream, per_layer_inputs, batch_dim, layer_state, command_buffer)?;
+            stream = layer.encode(stream, &mut pending, per_layer_inputs, batch_dim, layer_state, command_buffer)?;
 
             if step.captures_hidden {
+                stream = layer.materialize(stream, &mut pending, batch_dim.size(), command_buffer)?;
                 let feature = self
                     .residual_head
                     .capture_hidden_feature(&stream, batch_dim.size(), command_buffer)
@@ -661,6 +666,7 @@ impl<B: Backend> Transformer<B> {
 
         Ok(TransformerPass {
             stream,
+            pending,
             hidden_features,
             output_range,
             next_step: until,
@@ -677,7 +683,8 @@ impl<B: Backend> Transformer<B> {
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<TransformerEncodeOutput<B>, TransformerEncodeError<B>> {
         let TransformerPass {
-            stream,
+            mut stream,
+            pending,
             hidden_features,
             output_range,
             ..
@@ -694,11 +701,16 @@ impl<B: Backend> Transformer<B> {
         };
 
         let output_row_count = output_range.end - output_range.start;
-        let (hidden, row_offset) =
-            match self.residual_head.readout(&stream, output_range.start, output_row_count, command_buffer)? {
-                Some(hidden) => (hidden, 0),
-                None => (stream.into_single().unwrap(), output_range.start),
-            };
+        let (hidden, row_offset) = match self.residual_head.readout(
+            &mut stream,
+            pending,
+            output_range.start,
+            output_row_count,
+            command_buffer,
+        )? {
+            Some(hidden) => (hidden, 0),
+            None => (stream.into_single().unwrap(), output_range.start),
+        };
         let output = match &self.output_norm {
             Some(output_norm) => output_norm
                 .encode(&hidden, row_offset, output_row_count, None::<&mut B::ScratchBuffer>, command_buffer)

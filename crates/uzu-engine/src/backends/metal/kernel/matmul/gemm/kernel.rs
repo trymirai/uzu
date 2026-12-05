@@ -155,9 +155,10 @@ impl GemmKernel {
             impl BufferRef<Backend = Metal>,
         >,
         plan: GemmPlan,
+        unreduced: bool,
         output_work: &MatmulOutputWork,
         command_buffer: &mut MetalCommandBufferEncoding,
-    ) -> Result<(), MatmulMetalError> {
+    ) -> Result<Option<(<Metal as Backend>::ScratchBuffer, u32)>, MatmulMetalError> {
         let shape = MatmulShape::from_arguments(&arguments);
         // TODO: remove after GatherGEMM is supported
         if arguments.gather.is_some() && !arguments.b.is_trellis() {
@@ -179,6 +180,7 @@ impl GemmKernel {
                 arguments.output,
                 shape,
                 plan,
+                unreduced,
                 output_work,
                 command_buffer,
             ),
@@ -189,6 +191,7 @@ impl GemmKernel {
                 arguments.output,
                 shape,
                 plan,
+                unreduced,
                 output_work,
                 command_buffer,
             ),
@@ -198,7 +201,7 @@ impl GemmKernel {
                 if self.output_data_type != DataType::BF16 {
                     return Err(MatmulMetalError::UnsupportedDataType(self.output_data_type));
                 }
-                self.trellis.encode_plan(arguments, plan, command_buffer)
+                self.trellis.encode_plan(arguments, plan, command_buffer).map(|()| None)
             },
         }
     }
@@ -211,9 +214,10 @@ impl GemmKernel {
         output: MatmulOutput<'_, Metal, impl BufferMut<Backend = Metal>>,
         shape: MatmulShape,
         plan: GemmPlan,
+        unreduced: bool,
         output_work: &MatmulOutputWork,
         command_buffer: &mut MetalCommandBufferEncoding,
-    ) -> Result<(), MatmulMetalError> {
+    ) -> Result<Option<(<Metal as Backend>::ScratchBuffer, u32)>, MatmulMetalError> {
         let (m, n, k) = (shape.m, shape.n, shape.k);
         let output_row_stride = output.checked_row_stride(n)?;
         let MatmulOutput {
@@ -317,7 +321,7 @@ impl GemmKernel {
         let a_group_sums = a_group_sums.filter(|_| Self::requires_activation_group_sums(&shape));
 
         if plan.split_k > 1 {
-            self.encode_split_k(
+            let partials = self.encode_split_k(
                 a,
                 weights,
                 scales,
@@ -335,12 +339,13 @@ impl GemmKernel {
                 output_transform,
                 output_bias,
                 soft_cap,
+                unreduced && rht_factors.is_none(),
                 command_buffer,
             )?;
             if let Some(factors) = rht_factors {
                 output_work.apply(d.reborrow(), factors, bias_after_rht, m, n, command_buffer);
             }
-            return Ok(());
+            return Ok(partials);
         }
 
         let tiling = plan.tiling;
@@ -410,7 +415,7 @@ impl GemmKernel {
             command_buffer,
         );
 
-        Ok(())
+        Ok(None)
     }
 
     fn encode_split_k(
@@ -432,8 +437,9 @@ impl GemmKernel {
         output_transform: GemmDTransform,
         output_bias: Option<impl BufferRef<Backend = Metal>>,
         soft_cap: Option<f32>,
+        unreduced: bool,
         command_buffer: &mut MetalCommandBufferEncoding,
-    ) -> Result<(), MatmulMetalError> {
+    ) -> Result<Option<(<Metal as Backend>::ScratchBuffer, u32)>, MatmulMetalError> {
         let (m, n, k) = (shape.m, shape.n, shape.k);
         let (output_buffer, output_range) = d.reborrow().parts();
         if output_row_stride != n
@@ -531,6 +537,9 @@ impl GemmKernel {
             split_k,
             command_buffer,
         );
+        if unreduced && output_transform.is_empty() && partial_data_type == DataType::F32 {
+            return Ok(Some((temp, split_k)));
+        }
 
         debug_assert_eq!(elem % 4, 0, "split-K reduce requires M*N divisible by 4");
         let group_count = ((elem as u32) / 4).div_ceil(256);
@@ -562,7 +571,7 @@ impl GemmKernel {
             command_buffer,
         );
 
-        Ok(())
+        Ok(None)
     }
 }
 
