@@ -197,6 +197,70 @@ impl<B: Backend> ResolvedJob<B> {
     }
 }
 
+/// Plans chunk sizes for a text segment when on-disk n-gram embeddings are present.
+/// GPU prefill (~125 us/tok) is ~2.2x slower than NVMe n-gram reads (~55 us/tok at QD=64), so a
+/// geometric ramp hides each subsequent chunk's SSD fetch behind the preceding chunk's GPU pass
+/// while exposing only the small first chunk's read latency.
+fn plan_ngram_prefill_chunks(
+    total: usize,
+    max_batch: usize,
+) -> Vec<usize> {
+    const MIN_SPLIT: usize = 512;
+    const TWO_CHUNK_MAX: usize = 1600;
+    const FIRST_CHUNK: usize = 256;
+
+    if total <= MIN_SPLIT.min(max_batch) {
+        return vec![total];
+    }
+    if total <= TWO_CHUNK_MAX.min(max_batch + max_batch * 2 / 5) {
+        let second = (total * 5 / 7).min(max_batch);
+        return vec![total - second, second];
+    }
+
+    let mut chunks = Vec::new();
+    let mut remaining = total;
+    let mut target = FIRST_CHUNK.min(max_batch);
+    while remaining > 0 {
+        let next_cap = (target * 11 / 5).min(max_batch);
+        let take = if remaining <= target {
+            remaining
+        } else if remaining <= target + next_cap {
+            let second = (remaining * 11 / 16).min(max_batch);
+            remaining - second
+        } else if remaining <= max_batch * 2 && next_cap >= max_batch {
+            remaining / 2
+        } else {
+            target
+        };
+        chunks.push(take);
+        remaining -= take;
+        target = (take * 11 / 5).min(max_batch);
+    }
+    chunks
+}
+
+fn prefill_token_chunks(
+    tokens: &[u64],
+    max_batch: usize,
+    use_ngram_ramp: bool,
+) -> Vec<&[u64]> {
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    if !use_ngram_ramp {
+        return tokens.rchunks(max_batch).rev().collect();
+    }
+    let mut offset = 0;
+    plan_ngram_prefill_chunks(tokens.len(), max_batch)
+        .into_iter()
+        .map(|size| {
+            let chunk = &tokens[offset..offset + size];
+            offset += size;
+            chunk
+        })
+        .collect()
+}
+
 impl<'a, B: Backend> StreamEnqueuer<'a, B> {
     fn new(
         model: &'a LanguageModel<B>,
@@ -277,27 +341,34 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let _span = CpuSpan::start(self.options.timestamps.as_ref(), "prefill");
 
         // NOTE: this is required for attention correctness (hardcoded suffix
-        // 1024). This is really bad design, attention should be rewritten to
+        // capacity). This is really bad design, attention should be rewritten to
         // allow on-demand suffix length
         let batch_size = ATTENTION_SUFFIX_CAPACITY as usize;
+        let use_ngram_ramp = self.model.decoder.has_ngram_embeddings();
 
         let mut total_input_length = 0;
         let mut max_batch_length = 0;
         let mut number_of_batches = 0;
         for &part in input {
-            let part_length = match part {
-                LanguageModelInput::Tokens(tokens) => tokens.len(),
+            match part {
+                LanguageModelInput::Tokens(tokens) => {
+                    total_input_length += tokens.len();
+                    for chunk in prefill_token_chunks(tokens, batch_size, use_ngram_ramp) {
+                        max_batch_length = max_batch_length.max(chunk.len());
+                        number_of_batches += 1;
+                    }
+                },
                 LanguageModelInput::Image {
                     image,
                     ..
                 } => {
                     let vision = self.model.vision_model.as_ref().ok_or(VisionEncodeError::<B>::NoVisionEncoder)?;
-                    vision.image_token_count(image).map_err(VisionEncodeError::<B>::from)?
+                    let part_length = vision.image_token_count(image).map_err(VisionEncodeError::<B>::from)?;
+                    total_input_length += part_length;
+                    max_batch_length = max_batch_length.max(part_length.min(batch_size));
+                    number_of_batches += part_length.div_ceil(batch_size);
                 },
-            };
-            total_input_length += part_length;
-            max_batch_length = max_batch_length.max(part_length.min(batch_size));
-            number_of_batches += part_length.div_ceil(batch_size);
+            }
         }
 
         if total_input_length == 0 {
@@ -316,8 +387,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         };
 
         // Only the last nonempty text chunk supplies logits for sampling.
-        let final_start = last_tokens.len().saturating_sub(batch_size);
-        let (prefix_tokens, mut final_chunk) = last_tokens.split_at(final_start);
+        let mut last_chunks = prefill_token_chunks(last_tokens, batch_size, use_ngram_ramp);
+        let mut final_chunk = last_chunks.pop().expect("last_tokens is non-empty");
         let prefill_end = self.model_state.transformer_state.context_length() + total_input_length as u32;
         let new_context_length = prefill_end - final_chunk.len() as u32;
         self.model_state
@@ -335,27 +406,33 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             number_of_batches
         ));
 
-        for part in prefill_parts.chain(once(LanguageModelInput::Tokens(prefix_tokens))) {
-            match part {
-                LanguageModelInput::Tokens(tokens) => {
-                    // We start with reminder chunk, which can be smaller, to
-                    // decrease ngram fetch delay.
-                    for chunk in tokens.rchunks(batch_size).rev() {
-                        Self::prefill_tokens(
-                            self.model,
-                            self.model_state,
-                            &self.options,
-                            self.context_ring.as_mut(),
-                            &self.allocation_pool,
-                            chunk,
-                            false,
-                            prefill_end,
-                            &mut command_buffer,
-                            &mut pendings,
-                        )?;
-                        pendings.push(command_buffer.end_encoding().submit());
-                        command_buffer = self.start_recording("prefill")?;
-                    }
+        let prefix_steps = prefill_parts
+            .flat_map(|part| match part {
+                LanguageModelInput::Tokens(tokens) => prefill_token_chunks(tokens, batch_size, use_ngram_ramp)
+                    .into_iter()
+                    .map(LanguageModelInput::Tokens)
+                    .collect::<Vec<_>>(),
+                image => vec![image],
+            })
+            .chain(last_chunks.into_iter().map(LanguageModelInput::Tokens));
+
+        for step in prefix_steps {
+            match step {
+                LanguageModelInput::Tokens(chunk) => {
+                    Self::prefill_tokens(
+                        self.model,
+                        self.model_state,
+                        &self.options,
+                        self.context_ring.as_mut(),
+                        &self.allocation_pool,
+                        chunk,
+                        false,
+                        prefill_end,
+                        &mut command_buffer,
+                        &mut pendings,
+                    )?;
+                    pendings.push(command_buffer.end_encoding().submit());
+                    command_buffer = self.start_recording("prefill")?;
                 },
                 LanguageModelInput::Image {
                     image,

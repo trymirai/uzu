@@ -17,6 +17,7 @@ KERNEL(MoePrepareRouter)(
 KERNEL(MoePrepareExperts)(
     const device uint* source,
     device uint* packed,
+    const bool pack_int8 SPECIALIZE,
     const constant uint& input_dim,
     const constant uint& output_dim,
     const constant uint& experts,
@@ -33,15 +34,26 @@ KERNEL(MoePrepareExperts)(
   size_t expert_base = size_t(expert) * output_dim * stride;
   size_t source_tile = expert_base + size_t(tile) * 16 * stride;
   size_t packed_tile = expert_base + size_t(k) * output_dim + tile * 16 * (slices * 4);
-  // Put even and odd nibbles in separate halfwords so a single mask extracts an FP16 pair.
-  auto pack_nibbles = [](uint word) {
-    uint packed = 0;
-    UZU_UNROLL(full)
-    for (uint i = 0; i < 4; ++i) {
-      packed |= ((word >> (8 * i)) & 15u) << (4 * i);
-      packed |= ((word >> (8 * i + 4)) & 15u) << (16 + 4 * i);
+  // FP16 path (Nvfp4): put even and odd nibbles in separate halfwords so one mask extracts an FP16 pair.
+  // INT8 path (MiraiM): pack (w0,w4), (w1,w5), (w2,w6), (w3,w7) per byte so & 0x0F0F0F0F yields (w0..w3) and
+  // (>> 4) & 0x0F0F0F0F yields (w4..w7) in natural contiguous activation order for igemm.
+  auto pack_nibbles = [&](uint word) {
+    uint out = 0;
+    if (pack_int8) {
+      UZU_UNROLL(full)
+      for (uint i = 0; i < 4; ++i) {
+        uint lo = (word >> (4 * i)) & 15u;
+        uint hi = (word >> (16 + 4 * i)) & 15u;
+        out |= (lo | (hi << 4)) << (8 * i);
+      }
+    } else {
+      UZU_UNROLL(full)
+      for (uint i = 0; i < 4; ++i) {
+        out |= ((word >> (8 * i)) & 15u) << (4 * i);
+        out |= ((word >> (8 * i + 4)) & 15u) << (16 + 4 * i);
+      }
     }
-    return packed;
+    return out;
   };
   for (uint slice = 0; slice < slices; ++slice) {
     uint index = (row * stride) + k + slice * 4 + column;

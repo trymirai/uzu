@@ -1,6 +1,8 @@
 #include "../common/mega.h"
 #include "moe_trellis.h"
 
+#define MOE_SIMDGROUPS 4
+
 using uzu::moe::MoeMatmul;
 
 constexpr bool is_mxu(MoeMatmul matmul) {
@@ -16,10 +18,6 @@ constexpr bool is_mxu(MoeMatmul matmul) {
 
 constexpr uint matrix_side(MoeMatmul matmul) { return is_mxu(matmul) ? 16u : 8u; }
 
-METAL_FUNC uint stripe_columns(uint model_dim, uint stripe) {
-  return model_dim % 256 ? min(256u, model_dim - stripe * 256) : 256u;
-}
-
 struct MoeShape {
   uint batch, model_dim, hidden_dim, num_shared, num_routed, num_routed_active;
   bool has_shared_gate, has_bias, group_routes, tiled_weights;
@@ -34,10 +32,6 @@ struct MoeShape {
 
 struct RouterSchedule {
   uint workers, row_tiles, token_tiles, tiles, k_splits;
-};
-
-struct RoutedChunk {
-  uint expert, pair_start, count;
 };
 
 struct MoeCtx {
@@ -87,11 +81,6 @@ struct MoeCtx {
     return reinterpret_cast<const coherent(device) device uint4*>(rotated_input);
   }
 
-  METAL_FUNC coherent(device) device uint* offsets() const { return routed_work; }
-  METAL_FUNC coherent(device) device RoutedChunk* chunks() const {
-    return reinterpret_cast<coherent(device) device RoutedChunk*>(offsets() + sh.num_routed + 1);
-  }
-
   METAL_FUNC device atomic_uint* active_expert_count() const { return expert_counts + sh.num_routed; }
 
   METAL_FUNC coherent(device) device uint* active_experts() const { return routed_work; }
@@ -99,26 +88,36 @@ struct MoeCtx {
   METAL_FUNC uint routed_chunks() const {
     if (!sh.group_routes)
       return sh.batch * sh.num_routed_active;
-    if (sh.batch <= 8)
-      return atomic_load_explicit(active_expert_count(), memory_order_relaxed);
-    return offsets()[sh.num_routed];
+    return atomic_load_explicit(active_expert_count(), memory_order_relaxed);
   }
+
   METAL_FUNC const coherent(device) device uint4* hidden_pkts() const {
     return reinterpret_cast<const coherent(device) device uint4*>(hidden_output);
   }
 };
 
-METAL_FUNC WorkChunk decode_shared_work(uint idx, uint blocks_per_chunk, uint chunks_per_expert, uint batch) {
-  uint ec = idx / blocks_per_chunk;
-  uint pair_start = (ec % chunks_per_expert) * 32u;
-  uint expert = ec / chunks_per_expert;
-  return WorkChunk{expert, idx % blocks_per_chunk, (pair_start << 8) | expert, min(32u, batch - pair_start), false};
+struct BatchSync {
+  alignas(64) atomic_uint pairs_ready;
+  alignas(64) atomic_uint hidden_ready;
+  alignas(64) atomic_uint output_ready;
+  alignas(64) atomic_uint gate_up_queue;
+  alignas(64) atomic_uint down_queue;
+  alignas(64) atomic_uint accum_cleared;
+  alignas(64) atomic_uint input_rotated;
+  alignas(64) atomic_uint hidden_rotated;
+};
+static_assert(sizeof(BatchSync) == 8 * 64);
+
+// MoeMega only runs for batch <= 32, so each shared or routed expert fits in a single <= 32-token chunk.
+METAL_FUNC WorkChunk decode_shared_work(uint idx, uint blocks_per_chunk, uint batch) {
+  uint expert = idx / blocks_per_chunk;
+  return WorkChunk{expert, idx % blocks_per_chunk, expert, batch, false};
 }
 
-METAL_FUNC WorkChunk decode_work_chunk(uint b, uint blocks_per_chunk, uint shared_chunks_per_expert, MoeCtx ctx) {
-  uint shared_blocks = ctx.sh.num_shared * shared_chunks_per_expert * blocks_per_chunk;
+METAL_FUNC WorkChunk decode_work_chunk(uint b, uint blocks_per_chunk, MoeCtx ctx) {
+  uint shared_blocks = ctx.sh.num_shared * blocks_per_chunk;
   if (b < shared_blocks)
-    return decode_shared_work(b, blocks_per_chunk, shared_chunks_per_expert, ctx.sh.batch);
+    return decode_shared_work(b, blocks_per_chunk, ctx.sh.batch);
 
   uint index = (b - shared_blocks) / blocks_per_chunk;
   if (!ctx.sh.group_routes) {
@@ -132,14 +131,9 @@ METAL_FUNC WorkChunk decode_work_chunk(uint b, uint blocks_per_chunk, uint share
     };
   }
 
-  if (ctx.sh.batch <= 8) {
-    uint e = ctx.active_experts()[index];
-    uint count = atomic_load_explicit(ctx.expert_counts + e, memory_order_relaxed);
-    return WorkChunk{ctx.sh.num_shared + e, b % blocks_per_chunk, e * ctx.sh.batch, count, true};
-  }
-
-  auto& chunk = ctx.chunks()[index];
-  return WorkChunk{chunk.expert, b % blocks_per_chunk, chunk.pair_start, chunk.count, true};
+  uint e = ctx.active_experts()[index];
+  uint count = atomic_load_explicit(ctx.expert_counts + e, memory_order_relaxed);
+  return WorkChunk{ctx.sh.num_shared + e, b % blocks_per_chunk, e * ctx.sh.batch, count, true};
 }
 
 template <typename F>
@@ -154,8 +148,7 @@ METAL_FUNC void for_each_expert_block(
     uint lane,
     F f
 ) {
-  uint shared_chunks = div_ceil(ctx.sh.batch, 32u);
-  uint chunks = ctx.sh.num_shared * shared_chunks + ctx.routed_chunks();
+  uint chunks = ctx.sh.num_shared + ctx.routed_chunks();
   uint end = chunks * blocks;
   if (begin >= end)
     return;
@@ -171,24 +164,151 @@ METAL_FUNC void for_each_expert_block(
       [&](uint b, bool first) {
         if (!first)
           threadgroup_barrier(mem_flags::mem_threadgroup);
-        f(decode_work_chunk(b, blocks, shared_chunks, ctx));
+        f(decode_work_chunk(b, blocks, ctx));
       }
   );
 }
 
-struct BatchSync {
-  alignas(64) atomic_uint routing_done;
-  alignas(64) atomic_uint offsets_ready;
-  alignas(64) atomic_uint pairs_ready;
-  alignas(64) atomic_uint hidden_ready;
-  alignas(64) atomic_uint output_ready;
-  alignas(64) atomic_uint gate_up_queue;
-  alignas(64) atomic_uint down_queue;
-  alignas(64) atomic_uint accum_cleared;
-  alignas(64) atomic_uint input_rotated;
-  alignas(64) atomic_uint hidden_rotated;
-};
-static_assert(sizeof(BatchSync) == 10 * 64);
+METAL_FUNC void write_router_logit(MoeCtx ctx, uint expert, uint token, float value, bool accumulate) {
+  uint index = token * ctx.sh.num_routed + expert;
+  if (accumulate)
+    atomic_fetch_add_explicit(ctx.logits + index, value, memory_order_relaxed);
+  else
+    atomic_store_explicit(ctx.logits + index, value, memory_order_relaxed);
+}
+
+METAL_FUNC float shared_gate_logit(MoeCtx ctx, uint token, uint lane) {
+  return shared_gate_logit(ctx.input_pkts + size_t(token) * (ctx.sh.model_dim / 8), *ctx.w, ctx.sh.model_dim, lane);
+}
+
+METAL_FUNC void record_routed_pair(MoeCtx ctx, uint token, uint slot, uint expert) {
+  if (!ctx.sh.group_routes)
+    return;
+  uint pos = atomic_fetch_add_explicit(ctx.expert_counts + expert, 1u, memory_order_relaxed);
+  ctx.grouped_pairs[expert * ctx.sh.batch + pos] = (token << 8) | slot;
+  if (pos == 0) {
+    uint index = atomic_fetch_add_explicit(ctx.active_expert_count(), 1u, memory_order_relaxed);
+    ctx.active_experts()[index] = expert;
+  }
+}
+
+METAL_FUNC void route_token(MoeCtx ctx, uint token, uint lane) {
+  auto ids = ctx.expert_ids + token * ctx.sh.num_active();
+  auto scores = ctx.expert_scores + token * ctx.sh.num_active();
+  if (ctx.sh.num_shared > 0 && !ctx.sh.has_shared_gate) {
+    SPECIALIZED_STRIDED_FOR(uint, s, lane, 32u, ctx.sh.num_shared) {
+      ids[s] = s;
+      scores[s] = 1.0f;
+    }
+  }
+
+  MoeRouter router{
+      ctx.sh.num_shared,
+      ctx.sh.num_routed,
+      ctx.sh.num_routed_active,
+      ctx.sh.routing_mode,
+      ctx.sh.weight_scale,
+      ctx.w->expert_bias
+  };
+  router.select(ctx.logits + token * ctx.sh.num_routed, ids, scores, lane, [&](uint slot, uint expert) {
+    record_routed_pair(ctx, token, slot, expert);
+  });
+}
+
+template <uint SIDE>
+METAL_FUNC void route_matrix_batch(
+    MoeCtx ctx,
+    device BatchSync& sync,
+    RouterSchedule rs,
+    uint worker,
+    uint sg,
+    uint lane
+) {
+  MoeShape sh = ctx.sh;
+  uint panels = sh.batch > SIDE ? 2u : 1u;
+  uint row_groups = div_ceil(rs.row_tiles, 4u);
+  uint expected = rs.row_tiles * rs.k_splits;
+  ushort2 cell = lane_cell(lane);
+
+  for (uint job = worker; job < rs.tiles * rs.k_splits; job += rs.workers) {
+    uint tile = job % rs.tiles, part = job / rs.tiles;
+    uint rt = (tile % row_groups) * 4 + sg;
+    if (rt >= rs.row_tiles)
+      continue;
+    uint tok_tile = tile / row_groups, token = tok_tile * panels * SIDE;
+    uint live = min(panels * SIDE, sh.batch - token);
+    uint row = rt * SIDE;
+    uint end_row = sh.num_routed;
+
+    constexpr uint block_cols = SIDE == 16 ? 64u : 32u;
+    uint blocks = div_ceil(sh.model_dim, block_cols);
+    Tile<SIDE> sums[2] = {};
+    for (uint block = part * blocks / rs.k_splits; block < (part + 1) * blocks / rs.k_splits; ++block) {
+      uint k = block * block_cols, stripe = k / 256;
+      uint packets = stripe_columns(sh.model_dim, stripe) / 8;
+      auto w = [&](uint r, uint pkt) {
+        uint expert = min(row + r, end_row - 1);
+        return sh.model_dim % 256 == 0 || pkt < packets
+                   ? load_cache_control<CachePolicy::BypassL1L2>(
+                         ctx.router_weight_pkts() + stripe * 32 * sh.num_routed + expert * packets + pkt
+                     )
+                   : uint4(0);
+      };
+      auto x = [&](uint t, uint pkt) {
+        uint tok = token + min(t, live - 1);
+        return sh.model_dim % 256 == 0 || pkt < packets ? ctx.input_pkts[tok * (sh.model_dim / 8) + stripe * 32 + pkt]
+                                                        : uint4(0);
+      };
+      router_mma(x, w, (k % 256) / 8 + cell.y, panels, lane, sums);
+    }
+
+    constexpr uint span = SIDE / 4;
+    UZU_UNROLL(full)
+    for (uint p = 0; p < 2; ++p) {
+      if (p >= panels)
+        break;
+      UZU_UNROLL(full)
+      for (uint i = 0; i < SIDE * SIDE / 32; ++i) {
+        uint t = p * SIDE + cell.x + (i / span) * 8, expert = row + cell.y * span + i % span;
+        if (t < live && expert < end_row) {
+          float bias = sh.has_bias && part == 0 ? float(ctx.w->router_bias[expert]) : 0.0f;
+          write_router_logit(ctx, expert, token + t, sums[p][i] + bias, rs.k_splits > 1);
+        }
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_device);
+    if (lane == 0)
+      grid_publish(ctx.arrivals + tok_tile * 16);
+  }
+
+  uint groups = div_ceil(sh.batch, 4u), groups_per_tile = panels * SIDE / 4;
+  for (uint group = rs.workers - 1 - worker; group < groups; group += rs.workers) {
+    uint token = group * 4 + sg;
+    if (sh.has_shared_gate && token < sh.batch) {
+      float shared_score = sigmoid(shared_gate_logit(ctx, token, lane));
+      auto ids = ctx.expert_ids + token * sh.num_active();
+      auto scores = ctx.expert_scores + token * sh.num_active();
+      SPECIALIZED_STRIDED_FOR(uint, s, lane, 32u, sh.num_shared) {
+        ids[s] = s;
+        scores[s] = shared_score;
+      }
+    }
+    uint tile = group / groups_per_tile;
+    auto arrived = ctx.arrivals + tile * 16;
+    if (sg == 0 && lane == 0) {
+      while (atomic_load_explicit(arrived, memory_order_relaxed) != expected) {
+      }
+      atomic_thread_fence(mem_flags::mem_device, memory_order_acquire, thread_scope_device);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    if (token < sh.batch) {
+      route_token(ctx, token, lane);
+      simdgroup_barrier(mem_flags::mem_device);
+      if (lane == 0)
+        grid_publish(&sync.pairs_ready);
+    }
+  }
+}
 
 METAL_FUNC device atomic_uint* hidden_blocks_done(MoeCtx ctx, WorkChunk w) {
   // The first token and slot identify the chunk even when several tokens selected the same expert.
@@ -256,183 +376,6 @@ METAL_FUNC void rotate_trellis_hidden_chunk(MoeCtx ctx, WorkChunk w, device atom
   threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
   if (sg == 0 && lane == 0)
     grid_publish(done);
-}
-
-// Each SIMDgroup multiplies 16 output rows by 16 or 32 tokens, accumulating up to 64 input columns at a time.
-template <uint PANELS, typename XPtr, typename InputRow, typename Store>
-METAL_FUNC void project_nax(
-    MoeCtx ctx,
-    WorkChunk w,
-    ExpertSlice mat,
-    XPtr input,
-    uint row0,
-    uint lane,
-    InputRow input_row,
-    Store store
-) {
-  ushort2 cell = lane_cell(lane);
-  auto token_row = [&](uint p, uint h) { return p * 16 + cell.x + h * 8; };
-  uint input_bases[PANELS][2], weight_rows[2];
-  UZU_UNROLL(full)
-  for (uint h = 0; h < 2; ++h) {
-    weight_rows[h] = row0 + cell.x + h * 8;
-    UZU_UNROLL(full)
-    for (uint p = 0; p < PANELS; ++p) {
-      auto pair = w.token_slot(ctx.grouped_pairs, min(token_row(p, h), w.chunk_m - 1));
-      input_bases[p][h] = input_row(pair) * mat.row_u32_stride;
-    }
-  }
-
-  Tile<16> sums[PANELS] = {};
-
-  auto accumulate_group = [&](uint g, uint slices) {
-    const device uint* tile = mat.w + size_t(g) * 8 * mat.out_dim + row0 * (slices * 4);
-    uint4 words;
-    if (slices == 2)
-      words = load_cache_control<CachePolicy::BypassL1L2>(reinterpret_cast<const device uint4*>(tile) + lane);
-    else
-      words = uint4(
-          load_cache_control<CachePolicy::BypassL1L2>(reinterpret_cast<const device uint2*>(tile) + lane),
-          0u,
-          0u
-      );
-    half origin[2];
-    UZU_UNROLL(full)
-    for (uint h = 0; h < 2; ++h) {
-      uint row = weight_rows[h];
-      origin[h] = mat.origin(g, row);
-    }
-    F16x8 b0[2], b1[2];
-    UZU_UNROLL(full)
-    for (uint k = 0; k < slices; ++k) {
-      b0[k] = mat.unpack<true>(words[k * 2], origin[0], weight_rows[0], g * 8 + k * 4 + cell.y);
-      b1[k] = mat.unpack<true>(words[k * 2 + 1], origin[1], weight_rows[1], g * 8 + k * 4 + cell.y);
-    }
-    float4 scale =
-        mat.expert_format == MoeExpertFormat::Nvfp4
-            ? float4(mat.global_scale)
-            : float4(
-                  *reinterpret_cast<const device bfloat4*>(mat.affine_scales() + g * mat.out_dim + row0 + cell.y * 4)
-              );
-    UZU_UNROLL(full)
-    for (uint p = 0; p < PANELS; ++p) {
-      BF16x8 a0[2], a1[2];
-      UZU_UNROLL(full)
-      for (uint k = 0; k < slices; ++k) {
-        uint pkt = g * 8 + k * 4 + cell.y;
-        a0[k] = as_type<BF16x8>(input[input_bases[p][0] + pkt]);
-        a1[k] = as_type<BF16x8>(input[input_bases[p][1] + pkt]);
-      }
-      Tile<16> product = {};
-      UZU_UNROLL(full)
-      for (uint k = 0; k < slices; ++k) {
-        product = fgemm16x16x16(BF16x8(a0[k].lo, a1[k].lo), F16x8(b0[k].lo, b1[k].lo), product);
-        product = fgemm16x16x16(BF16x8(a0[k].hi, a1[k].hi), F16x8(b0[k].hi, b1[k].hi), product);
-      }
-      sums[p].lo = fma(scale, product.lo, sums[p].lo);
-      sums[p].hi = fma(scale, product.hi, sums[p].hi);
-    }
-  };
-  if constexpr (PANELS == 1) {
-    UZU_UNROLL(2)
-    for (uint g = 0; g < mat.in_dim / 64; ++g)
-      accumulate_group(g, 2);
-  } else {
-    UZU_UNROLL(1)
-    for (uint g = 0; g < mat.in_dim / 64; ++g)
-      accumulate_group(g, 2);
-  }
-  if (mat.in_dim % 64)
-    accumulate_group(mat.in_dim / 64, 1);
-
-  UZU_UNROLL(full)
-  for (uint p = 0; p < PANELS; ++p) {
-    UZU_UNROLL(full)
-    for (uint h = 0; h < 2; ++h) {
-      uint i = token_row(p, h);
-      if (i < w.chunk_m)
-        store(i, cell.y * 4, h ? sums[p].hi : sums[p].lo);
-    }
-  }
-}
-
-// NAX 16x16x16 projection for Trellis experts (M5 / M6 prefill):
-// Hoists T == 4 outside the K loop with cursor stepping and interleaves k=0/k=1 decode with fgemm16x16x16.
-template <uint PANELS, typename XPtr, typename InputRow, typename Store>
-METAL_FUNC void project_nax(
-    MoeCtx ctx,
-    WorkChunk w,
-    TrellisSlice mat,
-    XPtr input,
-    uint row0,
-    uint lane,
-    InputRow input_row,
-    Store store
-) {
-  ushort2 cell = lane_cell(lane);
-  auto token_row = [&](uint p, uint h) { return p * 16 + cell.x + h * 8; };
-  uint input_bases[PANELS][2];
-  UZU_UNROLL(full)
-  for (uint h = 0; h < 2; ++h) {
-    UZU_UNROLL(full)
-    for (uint p = 0; p < PANELS; ++p) {
-      auto pair = w.token_slot(ctx.grouped_pairs, min(token_row(p, h), w.chunk_m - 1));
-      input_bases[p][h] = input_row(pair) * mat.row_u32_stride;
-    }
-  }
-
-  auto mac_half = [&](uint g, uint k, uint2 w0, uint2 w1, thread Tile<16>(&sums)[PANELS]) {
-    BF16x8 b0 = mat.levels(w0.x, w0.y);
-    BF16x8 b1 = mat.levels(w1.x, w1.y);
-    UZU_UNROLL(full)
-    for (uint p = 0; p < PANELS; ++p) {
-      uint pkt = g * 8u + cell.y * 2u + k;
-      BF16x8 a0 = as_type<BF16x8>(input[input_bases[p][0] + pkt]);
-      BF16x8 a1 = as_type<BF16x8>(input[input_bases[p][1] + pkt]);
-      sums[p] = fgemm16x16x16(BF16x8(a0.lo, a1.lo), BF16x8(b0.lo, b1.lo), sums[p]);
-      sums[p] = fgemm16x16x16(BF16x8(a0.hi, a1.hi), BF16x8(b0.hi, b1.hi), sums[p]);
-    }
-  };
-
-  Tile<16> sums[PANELS] = {};
-  auto cur = mat.group_cursor(row0, lane);
-  uint groups = mat.in_dim / 64u;
-  if (mat.transition_bits == 4u) {
-    for (uint g = 0; g < groups; ++g, cur.word0 -= 4u, cur.word1 -= 4u) {
-      uint2 raw0 = mat.load_t4(cur.word0, cur.bit_off);
-      uint2 raw1 = mat.load_t4(cur.word1, cur.bit_off);
-      mac_half(g, 0u, TrellisSlice::decode_t4_half(raw0, 0u), TrellisSlice::decode_t4_half(raw1, 0u), sums);
-      mac_half(g, 1u, TrellisSlice::decode_t4_half(raw0, 1u), TrellisSlice::decode_t4_half(raw1, 1u), sums);
-    }
-  } else if (mat.transition_bits == 10u) {
-    for (uint g = 0; g < groups; ++g, cur.word0 -= 10u, cur.word1 -= 10u) {
-      uint3 raw0 = mat.load_general(cur.word0, cur.bit_off);
-      uint3 raw1 = mat.load_general(cur.word1, cur.bit_off);
-      mac_half(g, 0u, TrellisSlice::decode_t10_half(raw0, 0u), TrellisSlice::decode_t10_half(raw1, 0u), sums);
-      mac_half(g, 1u, TrellisSlice::decode_t10_half(raw0, 1u), TrellisSlice::decode_t10_half(raw1, 1u), sums);
-    }
-  } else {
-    uint step = mat.transition_bits;
-    for (uint g = 0; g < groups; ++g, cur.word0 -= step, cur.word1 -= step) {
-      uint3 raw0 = mat.load_general(cur.word0, cur.bit_off);
-      uint3 raw1 = mat.load_general(cur.word1, cur.bit_off);
-      mac_half(g, 0u, mat.decode_general_half(raw0, 0u), mat.decode_general_half(raw1, 0u), sums);
-      mac_half(g, 1u, mat.decode_general_half(raw0, 1u), mat.decode_general_half(raw1, 1u), sums);
-    }
-  }
-
-  float4 scale = mat.scales(row0 + cell.y * 4u);
-  UZU_UNROLL(full)
-  for (uint p = 0; p < PANELS; ++p) {
-    UZU_UNROLL(full)
-    for (uint h = 0; h < 2; ++h) {
-      uint i = token_row(p, h);
-      float4 v = scale * ((h ? sums[p].hi : sums[p].lo) +
-                          mat.correction(input_bases[p][h] / mat.row_u32_stride, TRELLIS_MXU_LEVEL_OFFSET));
-      if (i < w.chunk_m)
-        store(i, cell.y * 4u, v);
-    }
-  }
 }
 
 // Narrow Apple11+ NAX 8x16x16 projection for Trellis experts (M6 2x rate for chunk_m <= 8).
@@ -769,88 +712,7 @@ METAL_FUNC void project_expert_block(WorkChunk w, Projection projection) {
 }
 
 // Hoist all loads for the slice window ahead of unbroken fgemm16x16x16s (2-fgemm bursts run ~1.8x slower on M5).
-template <typename X, typename W>
-METAL_FUNC void router_mma(X x, W w, uint pkt0, uint panels, uint lane, thread Tile<16> sums[2]) {
-  ushort2 cell = lane_cell(lane);
-  BF16x8 b[2][2], a[2][2][2];
-  UZU_UNROLL(full)
-  for (uint s = 0; s < 2; ++s) {
-    uint pkt = pkt0 + s * 4u;
-    UZU_UNROLL(full)
-    for (uint h = 0; h < 2; ++h)
-      b[s][h] = as_type<BF16x8>(w(cell.x + h * 8, pkt));
-    UZU_UNROLL(full)
-    for (uint tp = 0; tp < 2; ++tp) {
-      if (tp >= panels)
-        break;
-      UZU_UNROLL(full)
-      for (uint h = 0; h < 2; ++h)
-        a[tp][s][h] = as_type<BF16x8>(x(tp * 16 + cell.x + h * 8, pkt));
-    }
-  }
-  UZU_UNROLL(full)
-  for (uint s = 0; s < 2; ++s) {
-    UZU_UNROLL(full)
-    for (uint tp = 0; tp < 2; ++tp) {
-      if (tp >= panels)
-        break;
-      sums[tp] = fgemm16x16x16(BF16x8(a[tp][s][0].lo, a[tp][s][1].lo), BF16x8(b[s][0].lo, b[s][1].lo), sums[tp]);
-      sums[tp] = fgemm16x16x16(BF16x8(a[tp][s][0].hi, a[tp][s][1].hi), BF16x8(b[s][0].hi, b[s][1].hi), sums[tp]);
-    }
-  }
-}
-
-// Logits that the K parts of a split router add up start zeroed. A router in one part stores its logits.
-METAL_FUNC void write_router_logit(MoeCtx ctx, uint expert, uint token, float value, bool accumulate) {
-  uint index = token * ctx.sh.num_routed + expert;
-  if (accumulate)
-    atomic_fetch_add_explicit(ctx.logits + index, value, memory_order_relaxed);
-  else
-    atomic_store_explicit(ctx.logits + index, value, memory_order_relaxed);
-}
-
-METAL_FUNC float shared_gate_logit(MoeCtx ctx, uint token, uint lane) {
-  return shared_gate_logit(ctx.input_pkts + size_t(token) * (ctx.sh.model_dim / 8), *ctx.w, ctx.sh.model_dim, lane);
-}
-
-METAL_FUNC void record_routed_pair(MoeCtx ctx, uint token, uint slot, uint expert) {
-  if (!ctx.sh.group_routes)
-    return;
-  uint pos = atomic_fetch_add_explicit(ctx.expert_counts + expert, 1u, memory_order_relaxed);
-  if (ctx.sh.batch <= 8) {
-    // An expert can occur once per token, so its entire decode chunk fits in a batch-sized row.
-    ctx.grouped_pairs[expert * ctx.sh.batch + pos] = (token << 8) | slot;
-    if (pos == 0) {
-      uint index = atomic_fetch_add_explicit(ctx.active_expert_count(), 1u, memory_order_relaxed);
-      ctx.active_experts()[index] = expert;
-    }
-  }
-}
-
-METAL_FUNC void route_token(MoeCtx ctx, uint token, uint lane) {
-  auto ids = ctx.expert_ids + token * ctx.sh.num_active();
-  auto scores = ctx.expert_scores + token * ctx.sh.num_active();
-  if (ctx.sh.num_shared > 0 && !ctx.sh.has_shared_gate) {
-    SPECIALIZED_STRIDED_FOR(uint, s, lane, 32u, ctx.sh.num_shared) {
-      ids[s] = s;
-      scores[s] = 1.0f;
-    }
-  }
-
-  MoeRouter router{
-      ctx.sh.num_shared,
-      ctx.sh.num_routed,
-      ctx.sh.num_routed_active,
-      ctx.sh.routing_mode,
-      ctx.sh.weight_scale,
-      ctx.w->expert_bias
-  };
-  router.select(ctx.logits + token * ctx.sh.num_routed, ids, scores, lane, [&](uint slot, uint expert) {
-    record_routed_pair(ctx, token, slot, expert);
-  });
-}
-
-template <bool TRELLIS>
+template <MoeMatmul MATMUL, bool TRELLIS>
 struct GateUpBlock {
   MoeCtx ctx;
   uint expert, h_block, sg, lane;
@@ -861,10 +723,17 @@ struct GateUpBlock {
 
   METAL_FUNC void activate(uint i, uint2 pair) const {
     auto up = ctx.tgm + i * 64 + lane;
-    float u = up[0];
-    float g = up[32];
-    ctx.hidden_output[(size_t(pair.x) * ctx.sh.num_active() + pair.y) * ctx.sh.hidden_dim + h_block + lane] =
-        activate_hidden(u, g, ctx.sh.activation, ctx.sh.expert_format, *ctx.w, ctx.sh.hidden_dim, h_block + lane, lane);
+    size_t row = size_t(pair.x) * ctx.sh.num_active() + pair.y;
+    ctx.hidden_output[row * ctx.sh.hidden_dim + h_block + lane] = activate_hidden(
+        up[0],
+        up[32],
+        ctx.sh.activation,
+        ctx.sh.expert_format,
+        *ctx.w,
+        ctx.sh.hidden_dim,
+        h_block + lane,
+        lane
+    );
   }
 
   template <uint M>
@@ -904,7 +773,7 @@ struct GateUpBlock {
     };
     if constexpr (TRELLIS) {
       project_nax<PANELS>(
-          ctx,
+          ctx.grouped_pairs,
           w,
           ctx.trellis_expert(expert, false),
           ctx.rotated_input_pkts(),
@@ -915,7 +784,7 @@ struct GateUpBlock {
       );
     } else {
       project_nax<PANELS>(
-          ctx,
+          ctx.grouped_pairs,
           w,
           ctx.up_expert(expert),
           ctx.input_pkts,
@@ -1158,165 +1027,11 @@ METAL_FUNC void route_small_batch(
   }
 }
 
-template <uint SIDE>
-METAL_FUNC void route_matrix_batch(
-    MoeCtx ctx,
-    device BatchSync& sync,
-    RouterSchedule rs,
-    uint worker,
-    uint sg,
-    uint lane
-) {
-  MoeShape sh = ctx.sh;
-  uint panels = sh.batch > SIDE ? 2u : 1u;
-  uint row_groups = div_ceil(rs.row_tiles, 4u);
-  uint expected = rs.row_tiles * rs.k_splits;
-  ushort2 cell = lane_cell(lane);
-
-  // Each SIMDgroup owns a matrix tile. Split its K axis only to fill idle cores.
-  for (uint job = worker; job < rs.tiles * rs.k_splits; job += rs.workers) {
-    uint tile = job % rs.tiles, part = job / rs.tiles;
-    uint rt = (tile % row_groups) * 4 + sg;
-    if (rt >= rs.row_tiles)
-      continue;
-    uint tok_tile = tile / row_groups, token = tok_tile * panels * SIDE;
-    uint live = min(panels * SIDE, sh.batch - token);
-    uint row = rt * SIDE;
-    uint end_row = sh.num_routed;
-
-    constexpr uint block_cols = SIDE == 16 ? 64u : 32u;
-    uint blocks = div_ceil(sh.model_dim, block_cols);
-    Tile<SIDE> sums[2] = {};
-    for (uint block = part * blocks / rs.k_splits; block < (part + 1) * blocks / rs.k_splits; ++block) {
-      uint k = block * block_cols, stripe = k / 256;
-      uint packets = stripe_columns(sh.model_dim, stripe) / 8;
-      auto w = [&](uint r, uint pkt) {
-        uint expert = min(row + r, end_row - 1);
-        return sh.model_dim % 256 == 0 || pkt < packets
-                   ? load_cache_control<CachePolicy::BypassL1L2>(
-                         ctx.router_weight_pkts() + stripe * 32 * sh.num_routed + expert * packets + pkt
-                     )
-                   : uint4(0);
-      };
-      auto x = [&](uint t, uint pkt) {
-        uint tok = token + min(t, live - 1);
-        return sh.model_dim % 256 == 0 || pkt < packets ? ctx.input_pkts[tok * (sh.model_dim / 8) + stripe * 32 + pkt]
-                                                        : uint4(0);
-      };
-      router_mma(x, w, (k % 256) / 8 + cell.y, panels, lane, sums);
-    }
-
-    constexpr uint span = SIDE / 4;
-    UZU_UNROLL(full)
-    for (uint p = 0; p < 2; ++p) {
-      if (p >= panels)
-        break;
-      UZU_UNROLL(full)
-      for (uint i = 0; i < SIDE * SIDE / 32; ++i) {
-        uint t = p * SIDE + cell.x + (i / span) * 8, expert = row + cell.y * span + i % span;
-        if (t < live && expert < end_row) {
-          float bias = sh.has_bias && part == 0 ? float(ctx.w->router_bias[expert]) : 0.0f;
-          write_router_logit(ctx, expert, token + t, sums[p][i] + bias, rs.k_splits > 1);
-        }
-      }
-    }
-    simdgroup_barrier(mem_flags::mem_device);
-    if (lane == 0)
-      grid_publish(ctx.arrivals + tok_tile * 16);
-  }
-
-  uint groups = div_ceil(sh.batch, 4u), groups_per_tile = panels * SIDE / 4;
-  for (uint group = rs.workers - 1 - worker; group < groups; group += rs.workers) {
-    uint token = group * 4 + sg;
-    if (sh.has_shared_gate && token < sh.batch) {
-      float shared_score = sigmoid(shared_gate_logit(ctx, token, lane));
-      auto ids = ctx.expert_ids + token * sh.num_active();
-      auto scores = ctx.expert_scores + token * sh.num_active();
-      SPECIALIZED_STRIDED_FOR(uint, s, lane, 32u, sh.num_shared) {
-        ids[s] = s;
-        scores[s] = shared_score;
-      }
-    }
-    uint tile = group / groups_per_tile;
-    auto arrived = ctx.arrivals + tile * 16;
-    if (sg == 0 && lane == 0) {
-      while (atomic_load_explicit(arrived, memory_order_relaxed) != expected) {
-      }
-      atomic_thread_fence(mem_flags::mem_device, memory_order_acquire, thread_scope_device);
-    }
-    threadgroup_barrier(mem_flags::mem_device);
-    if (token < sh.batch) {
-      route_token(ctx, token, lane);
-      if (sh.batch <= 8) {
-        simdgroup_barrier(mem_flags::mem_device);
-        if (lane == 0)
-          grid_publish(&sync.pairs_ready);
-      }
-    }
-  }
-}
-
-// routed_work holds one CSR base per expert, the total chunk count, then the chunk list.
-METAL_FUNC void group_routed_experts(
-    MoeCtx ctx,
-    device BatchSync& sync,
-    uint participants,
-    uint simdgroups,
-    uint rank,
-    uint sg,
-    uint lane
-) {
-  const MoeShape sh = ctx.sh;
-  auto counts = ctx.expert_counts;
-  auto offsets = ctx.offsets();
-  auto chunks = ctx.chunks();
-
-  uint total_routed_pairs = sh.batch * sh.num_routed_active;
-  uint tid = (rank * simdgroups + sg) * 32 + lane;
-  uint stride = participants * simdgroups * 32;
-
-  threadgroup_barrier(mem_flags::mem_device);
-  if (sg == 0 && last_producer(&sync.routing_done, participants, lane)) {
-    uint running_toks = 0, running_chunks = 0;
-    for (uint base = 0; base < sh.num_routed; base += 32) {
-      uint e = base + lane;
-      uint c = e < sh.num_routed ? atomic_load_explicit(counts + e, memory_order_relaxed) : 0u;
-      uint ch = div_ceil(c, 32u);
-      uint pref_toks = running_toks + simd_prefix_exclusive_sum(c);
-      uint pref_chunks = running_chunks + simd_prefix_exclusive_sum(ch);
-      if (e < sh.num_routed)
-        offsets[e] = pref_toks;
-      for (uint i = 0; i < ch; ++i) {
-        chunks[pref_chunks + i] = RoutedChunk{sh.num_shared + e, pref_toks + i * 32u, min(32u, c - i * 32u)};
-      }
-      running_toks += simd_sum(c);
-      running_chunks += simd_sum(ch);
-    }
-    if (lane == 0)
-      offsets[sh.num_routed] = running_chunks;
-    simdgroup_barrier(mem_flags::mem_device);
-    if (lane == 0)
-      grid_publish(&sync.offsets_ready);
-  }
-  grid_wait(&sync.offsets_ready, 1, sg, lane);
-
-  for (uint idx = tid; idx < total_routed_pairs; idx += stride) {
-    uint token = idx / sh.num_routed_active;
-    uint slot = sh.num_shared + idx % sh.num_routed_active;
-    uint e = ctx.expert_ids[token * sh.num_active() + slot] - sh.num_shared;
-    uint pos = offsets[e] + atomic_fetch_sub_explicit(counts + e, 1u, memory_order_relaxed) - 1u;
-    ctx.grouped_pairs[pos] = (token << 8) | slot;
-  }
-  threadgroup_barrier(mem_flags::mem_device);
-  if (sg == 0 && lane == 0)
-    grid_publish(&sync.pairs_ready);
-}
-
 METAL_FUNC void finish_down_output_block(MoeCtx ctx, float v, size_t idx, uint col, uint lane) {
   ctx.output[idx] = down_output(v, ctx.sh.expert_format, ctx.w->down_output_signs, col, lane);
 }
 
-template <bool TRELLIS>
+template <MoeMatmul MATMUL, bool TRELLIS>
 struct DownBlock {
   MoeCtx ctx;
   uint expert, row_start, row_count, lane;
@@ -1364,10 +1079,19 @@ struct DownBlock {
         atomic_fetch_add_explicit(dst + j, vals[j], memory_order_relaxed);
     };
     if constexpr (TRELLIS) {
-      project_nax<
-          PANELS>(ctx, w, ctx.trellis_expert(expert, true), ctx.hidden_pkts(), row_start, lane, hidden_row, store);
+      project_nax<PANELS>(
+          ctx.grouped_pairs,
+          w,
+          ctx.trellis_expert(expert, true),
+          ctx.hidden_pkts(),
+          row_start,
+          lane,
+          hidden_row,
+          store
+      );
     } else {
-      project_nax<PANELS>(ctx, w, ctx.down_expert(expert), ctx.hidden_pkts(), row_start, lane, hidden_row, store);
+      project_nax<
+          PANELS>(ctx.grouped_pairs, w, ctx.down_expert(expert), ctx.hidden_pkts(), row_start, lane, hidden_row, store);
     }
   }
 
@@ -1465,7 +1189,7 @@ METAL_FUNC void down_resident_block(MoeCtx ctx, uint expert, uint slot, uint blo
     } else if constexpr (MATMUL == MoeMatmul::Mxu16x16x16) {
       for (uint r = 0; r < 32; r += 16)
         project_nax<1>(
-            ctx,
+            ctx.grouped_pairs,
             single,
             trellis,
             ctx.hidden_pkts(),
@@ -1498,7 +1222,7 @@ METAL_FUNC void down_resident_block(MoeCtx ctx, uint expert, uint slot, uint blo
     WorkChunk single{slot, block, slot, 1, false};
     for (uint r = 0; r < 32; r += 16)
       project_nax<1>(
-          ctx,
+          ctx.grouped_pairs,
           single,
           mat,
           ctx.hidden_pkts(),
@@ -1566,8 +1290,7 @@ METAL_FUNC void run_down_projection(
   grid_wait(&sync.accum_cleared, workers, sg, lane);
   // DownBlock does not use threadgroup memory, so SIMDgroups steal 16-row tiles independently without TG barriers.
   uint n_tiles = div_ceil(sh.model_dim, 16u);
-  uint shared_chunks = div_ceil(sh.batch, 32u);
-  uint chunks = sh.num_shared * shared_chunks + ctx.routed_chunks();
+  uint chunks = sh.num_shared + ctx.routed_chunks();
   uint end = chunks * n_tiles;
   uint total_sgs = workers * simdgroups;
   uint sg_id = worker * simdgroups + sg;
@@ -1581,7 +1304,7 @@ METAL_FUNC void run_down_projection(
       step,
       [&] { return steal_simd_work(&sync.down_queue, step, lane); },
       [&](uint b, bool) {
-        WorkChunk w = decode_work_chunk(b, n_tiles, shared_chunks, ctx);
+        WorkChunk w = decode_work_chunk(b, n_tiles, ctx);
         if (sh.batch <= 8) {
           auto count = hidden_blocks_done(ctx, w);
           if (count != ready) {
@@ -1589,7 +1312,7 @@ METAL_FUNC void run_down_projection(
             ready = count;
           }
         }
-        project_expert_block<MATMUL>(w, DownBlock<TRELLIS>{ctx, w.expert, w.block_idx * 16u, 16, lane});
+        project_expert_block<MATMUL>(w, DownBlock<MATMUL, TRELLIS>{ctx, w.expert, w.block_idx * 16u, 16, lane});
       }
   );
 
@@ -1621,7 +1344,7 @@ METAL_FUNC void decode_token(MoeCtx ctx, uint workers, uint simdgroups, uint wor
   uint route_workers = min(route_cap, div_ceil(sh.num_routed, 4u) + (sh.has_shared_gate ? 1u : 0u));
   auto project_up = [&](uint slot, uint expert, uint h_block) {
     WorkChunk single{slot, 0, slot, 1, false};
-    project_expert_block<MATMUL>(single, GateUpBlock<TRELLIS>{ctx, expert, h_block, simdgroup, lane});
+    project_expert_block<MATMUL>(single, GateUpBlock<MATMUL, TRELLIS>{ctx, expert, h_block, simdgroup, lane});
     if constexpr (TRELLIS) {
       rotate_trellis_hidden_chunk(ctx, single, ctx.arrivals + (2 + slot) * 16, simdgroup, lane);
     } else {
@@ -1635,7 +1358,7 @@ METAL_FUNC void decode_token(MoeCtx ctx, uint workers, uint simdgroups, uint wor
     }
   };
   if (worker >= route_cap) {
-    if constexpr (TRELLIS)
+    if (rotators > 0u)
       grid_wait(input_rotated, rotators, simdgroup, lane);
     uint b = worker - route_cap;
     uint slot = b / hidden_blocks;
@@ -1657,7 +1380,7 @@ METAL_FUNC void decode_token(MoeCtx ctx, uint workers, uint simdgroups, uint wor
     route_small_batch(ctx, ctx.arrivals + 16, route_cap, worker, simdgroup, lane);
   }
   grid_wait(ctx.arrivals + 16, 1, simdgroup, lane);
-  if constexpr (TRELLIS)
+  if (rotators > 0u)
     grid_wait(input_rotated, rotators, simdgroup, lane);
 
   uint total_up = active * hidden_blocks;
@@ -1694,8 +1417,6 @@ METAL_FUNC void decode_token(MoeCtx ctx, uint workers, uint simdgroups, uint wor
       }
   );
 }
-
-#define MOE_SIMDGROUPS 4
 
 // `router_weights` are packed in 256-column stripes.
 // Expert projections use MiraiM (affine U4 + H32), Nvfp4 (16-weight scale groups), or MiraiS (Trellis + Kronecker).
@@ -1741,7 +1462,7 @@ KERNEL(MoeMega)(
     const bool group_routes SPECIALIZE,
     const uint router_parts SPECIALIZE,
     const bool tiled_weights AUTOSPECIALIZE(context.supports_mxu),
-    threadgroup float* tgm THREADGROUP(MATMUL.tgm_floats(batch_dim, model_dim, TRELLIS)),
+    threadgroup float* tgm THREADGROUP(MATMUL.tgm_floats(batch_dim, model_dim, hidden_dim, TRELLIS)),
     uint worker GROUPS(workers),
     uint lane THREADS(METAL_SIMD_SIZE),
     uint simdgroup THREADS(MOE_SIMDGROUPS)
@@ -1817,12 +1538,11 @@ KERNEL(MoeMega)(
   uint free_end = workers - activators;
   // The scalar router can overlap the entire shared gate/up projection when enough MXU threadgroups are idle.
   uint idle = free_end - min(free_begin, free_end);
-  uint shared_blocks = num_shared_experts * div_ceil(batch_dim, 32u) * ctx.sh.hidden_blocks();
+  uint shared_blocks = num_shared_experts * ctx.sh.hidden_blocks();
   bool project_shared = router_side > 1 || (MATMUL == MoeMatmul::Mxu16x16x16 && idle >= shared_blocks);
   uint shared_done = project_shared ? min(idle, shared_blocks) : 0u;
-  uint participants = workers - shared_done;
   auto gate_up = [&](WorkChunk w) {
-    project_expert_block<MATMUL>(w, GateUpBlock<TRELLIS>{ctx, w.expert, w.block_idx * 32, simdgroup, lane});
+    project_expert_block<MATMUL>(w, GateUpBlock<MATMUL, TRELLIS>{ctx, w.expert, w.block_idx * 32, simdgroup, lane});
     if (batch_dim <= 8) {
       if constexpr (TRELLIS) {
         rotate_trellis_hidden_chunk(ctx, w, hidden_blocks_done(ctx, w), simdgroup, lane);
@@ -1834,8 +1554,8 @@ KERNEL(MoeMega)(
     }
   };
   if (worker >= free_begin && worker < free_begin + shared_done) {
-    WorkChunk w = decode_shared_work(worker - free_begin, ctx.sh.hidden_blocks(), div_ceil(batch_dim, 32u), batch_dim);
-    if constexpr (TRELLIS)
+    WorkChunk w = decode_shared_work(worker - free_begin, ctx.sh.hidden_blocks(), batch_dim);
+    if (rotators > 0u)
       grid_wait(&sync.input_rotated, rotators, simdgroup, lane);
     gate_up(w);
   } else {
@@ -1856,13 +1576,9 @@ KERNEL(MoeMega)(
     } else {
       route_matrix_batch<MATRIX_SIDE>(ctx, sync, rs, worker, simdgroup, lane);
     }
-    if (batch_dim > 8) {
-      uint rank = worker < free_begin ? worker : worker - shared_done;
-      group_routed_experts(ctx, sync, participants, MOE_SIMDGROUPS, rank, simdgroup, lane);
-    }
   }
-  grid_wait(&sync.pairs_ready, batch_dim <= 8 ? batch_dim : participants, simdgroup, lane);
-  if constexpr (TRELLIS)
+  grid_wait(&sync.pairs_ready, batch_dim, simdgroup, lane);
+  if (rotators > 0u)
     grid_wait(&sync.input_rotated, rotators, simdgroup, lane);
 
   for_each_expert_block(

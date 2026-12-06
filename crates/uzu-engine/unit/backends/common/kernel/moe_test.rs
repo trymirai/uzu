@@ -343,6 +343,7 @@ fn check_case(
 #[case::many_active_large_routed(288, 32, 2, 300, 40, false, true, MoeRoutingMode::Softmax, 1.0, &[1, 5])]
 #[case::max_active_experts(288, 32, 40, 256, 216, true, false, MoeRoutingMode::Sigmoid, 1.0, &[1, 5])]
 #[case::max_batch_1024(288, 32, 1, 16, 2, true, false, MoeRoutingMode::Softmax, 1.0, &[1024])]
+#[case::max_batch_4096(320, 64, 1, 16, 2, true, false, MoeRoutingMode::Softmax, 1.0, &[4096])]
 #[case::ragged_nax_panels(2016, 128, 1, 62, 2, true, true, MoeRoutingMode::SigmoidBiasGating, 8.0, &[21])]
 #[case::large_routed_count(1152, 64, 3, 1004, 8, false, true, MoeRoutingMode::SigmoidBiasBoth, 1.0, &[1, 3])]
 fn test_moe_shapes(

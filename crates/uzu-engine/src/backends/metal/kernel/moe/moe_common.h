@@ -122,6 +122,15 @@ struct ExpertSlice {
 
   template <bool TILED>
   METAL_FUNC F16x8 unpack(uint word, half zero, uint row, uint packet) const {
+    if constexpr (TILED) {
+      if (expert_format == MoeExpertFormat::MiraiM) {
+        // MoePrepareExperts packs MiraiM as (w0,w4),(w1,w5),(w2,w6),(w3,w7) per byte for staged W4A8 igemm.
+        uint4 p = ((uint4(word) >> uint4(0, 8, 4, 12)) & 0x000f000fu) | 0x64006400u;
+        half2 h02 = as_type<half2>(p.x), h13 = as_type<half2>(p.y);
+        half2 h46 = as_type<half2>(p.z), h57 = as_type<half2>(p.w);
+        return F16x8(half4(h02.x, h13.x, h02.y, h13.y), half4(h46.x, h57.x, h46.y, h57.y)) - zero;
+      }
+    }
     uint4 pairs;
     if constexpr (TILED) {
       pairs = (uint4(word) >> uint4(0, 4, 8, 12)) & 0x000f000fu;
@@ -202,7 +211,7 @@ METAL_FUNC ExpertSlice expert_projection(
       .expert(shared ? expert : expert - num_shared);
 }
 
-METAL_FUNC bfloat activate_hidden(
+METAL_FUNC float activate_hidden_f32(
     float u,
     float g,
     ExpertActivation activation,
@@ -223,7 +232,20 @@ METAL_FUNC bfloat activate_hidden(
     h *= float(w.down_input_signs[col]);
     hadamard::simdgroup_transform<1, 32>(ushort(lane), &h);
   }
-  return bfloat(h);
+  return h;
+}
+
+METAL_FUNC bfloat activate_hidden(
+    float u,
+    float g,
+    ExpertActivation activation,
+    MoeExpertFormat format,
+    const constant uzu::moe::MoeWeights& w,
+    uint hidden_dim,
+    uint col,
+    uint lane
+) {
+  return bfloat(activate_hidden_f32(u, g, activation, format, w, hidden_dim, col, lane));
 }
 
 METAL_FUNC bfloat down_output(float v, MoeExpertFormat format, const device int* signs, uint col, uint lane) {
@@ -490,16 +512,17 @@ struct WorkChunk {
   uint expert, block_idx, pair_start, chunk_m;
   bool grouped;
 
-  METAL_FUNC uint2 token_slot(const coherent(device) device uint* pairs, uint i) const {
+  template <typename PairsPtr>
+  METAL_FUNC uint2 token_slot(PairsPtr pairs, uint i) const {
     uint pair = grouped ? pairs[pair_start + i] : pair_start + (i << 8);
     return uint2(pair >> 8, pair & 0xffu);
   }
 };
 
 // Non-MXU batched projection: multiplies 16 output rows by up to 16 tokens using mixed-precision simdgroup 8x8 MMA.
-template <typename XPtr, typename InputRow, typename Store>
+template <typename PairsPtr, typename XPtr, typename InputRow, typename Store>
 METAL_FUNC void project_simd8(
-    const coherent(device) device uint* grouped_pairs,
+    PairsPtr grouped_pairs,
     WorkChunk w,
     ExpertSlice mat,
     XPtr input,
@@ -614,5 +637,136 @@ METAL_FUNC void router_mma(X x, W w, uint pkt0, uint panels, uint lane, thread T
       simdgroup_multiply_accumulate(out, tokens, experts, out);
     }
     sums[tp] = elements(out);
+  }
+}
+
+METAL_FUNC uint stripe_columns(uint model_dim, uint stripe) {
+  return model_dim % 256 ? min(256u, model_dim - stripe * 256) : 256u;
+}
+
+template <typename X, typename W>
+METAL_FUNC void router_mma(X x, W w, uint pkt0, uint panels, uint lane, thread Tile<16> sums[2]) {
+  ushort2 cell = lane_cell(lane);
+  BF16x8 b[2][2], a[2][2][2];
+  UZU_UNROLL(full)
+  for (uint s = 0; s < 2; ++s) {
+    uint pkt = pkt0 + s * 4u;
+    UZU_UNROLL(full)
+    for (uint h = 0; h < 2; ++h)
+      b[s][h] = as_type<BF16x8>(w(cell.x + h * 8, pkt));
+    UZU_UNROLL(full)
+    for (uint tp = 0; tp < 2; ++tp) {
+      if (tp >= panels)
+        break;
+      UZU_UNROLL(full)
+      for (uint h = 0; h < 2; ++h)
+        a[tp][s][h] = as_type<BF16x8>(x(tp * 16 + cell.x + h * 8, pkt));
+    }
+  }
+  UZU_UNROLL(full)
+  for (uint s = 0; s < 2; ++s) {
+    UZU_UNROLL(full)
+    for (uint tp = 0; tp < 2; ++tp) {
+      if (tp >= panels)
+        break;
+      sums[tp] = fgemm16x16x16(BF16x8(a[tp][s][0].lo, a[tp][s][1].lo), BF16x8(b[s][0].lo, b[s][1].lo), sums[tp]);
+      sums[tp] = fgemm16x16x16(BF16x8(a[tp][s][0].hi, a[tp][s][1].hi), BF16x8(b[s][0].hi, b[s][1].hi), sums[tp]);
+    }
+  }
+}
+
+// Each SIMDgroup multiplies 16 output rows by 16 or 32 tokens using NAX fgemm16x16x16.
+template <uint PANELS, typename PairsPtr, typename XPtr, typename InputRow, typename Store>
+METAL_FUNC void project_nax(
+    PairsPtr grouped_pairs,
+    WorkChunk w,
+    ExpertSlice mat,
+    XPtr input,
+    uint row0,
+    uint lane,
+    InputRow input_row,
+    Store store
+) {
+  ushort2 cell = lane_cell(lane);
+  auto token_row = [&](uint p, uint h) { return p * 16 + cell.x + h * 8; };
+  uint input_bases[PANELS][2], weight_rows[2];
+  UZU_UNROLL(full)
+  for (uint h = 0; h < 2; ++h) {
+    weight_rows[h] = row0 + cell.x + h * 8;
+    UZU_UNROLL(full)
+    for (uint p = 0; p < PANELS; ++p) {
+      auto pair = w.token_slot(grouped_pairs, min(token_row(p, h), w.chunk_m - 1));
+      input_bases[p][h] = input_row(pair) * mat.row_u32_stride;
+    }
+  }
+
+  Tile<16> sums[PANELS] = {};
+
+  auto accumulate_group = [&](uint g, uint slices) {
+    const device uint* tile = mat.w + size_t(g) * 8 * mat.out_dim + row0 * (slices * 4);
+    uint4 words;
+    if (slices == 2)
+      words = load_cache_control<CachePolicy::BypassL1L2>(reinterpret_cast<const device uint4*>(tile) + lane);
+    else
+      words = uint4(
+          load_cache_control<CachePolicy::BypassL1L2>(reinterpret_cast<const device uint2*>(tile) + lane),
+          0u,
+          0u
+      );
+    half origin[2];
+    UZU_UNROLL(full)
+    for (uint h = 0; h < 2; ++h)
+      origin[h] = mat.origin(g, weight_rows[h]);
+    F16x8 b0[2], b1[2];
+    UZU_UNROLL(full)
+    for (uint k = 0; k < slices; ++k) {
+      b0[k] = mat.unpack<true>(words[k * 2], origin[0], weight_rows[0], g * 8 + k * 4 + cell.y);
+      b1[k] = mat.unpack<true>(words[k * 2 + 1], origin[1], weight_rows[1], g * 8 + k * 4 + cell.y);
+    }
+    float4 scale =
+        mat.expert_format == MoeExpertFormat::Nvfp4
+            ? float4(mat.global_scale)
+            : float4(
+                  *reinterpret_cast<const device bfloat4*>(mat.affine_scales() + g * mat.out_dim + row0 + cell.y * 4)
+              );
+    UZU_UNROLL(full)
+    for (uint p = 0; p < PANELS; ++p) {
+      BF16x8 a0[2], a1[2];
+      UZU_UNROLL(full)
+      for (uint k = 0; k < slices; ++k) {
+        uint pkt = g * 8 + k * 4 + cell.y;
+        a0[k] = as_type<BF16x8>(input[input_bases[p][0] + pkt]);
+        a1[k] = as_type<BF16x8>(input[input_bases[p][1] + pkt]);
+      }
+      Tile<16> product = {};
+      UZU_UNROLL(full)
+      for (uint k = 0; k < slices; ++k) {
+        product = fgemm16x16x16(BF16x8(a0[k].lo, a1[k].lo), F16x8(b0[k].lo, b1[k].lo), product);
+        product = fgemm16x16x16(BF16x8(a0[k].hi, a1[k].hi), F16x8(b0[k].hi, b1[k].hi), product);
+      }
+      sums[p].lo = fma(scale, product.lo, sums[p].lo);
+      sums[p].hi = fma(scale, product.hi, sums[p].hi);
+    }
+  };
+  if constexpr (PANELS == 1) {
+    UZU_UNROLL(2)
+    for (uint g = 0; g < mat.in_dim / 64; ++g)
+      accumulate_group(g, 2);
+  } else {
+    UZU_UNROLL(1)
+    for (uint g = 0; g < mat.in_dim / 64; ++g)
+      accumulate_group(g, 2);
+  }
+  if (mat.in_dim % 64)
+    accumulate_group(mat.in_dim / 64, 1);
+
+  UZU_UNROLL(full)
+  for (uint p = 0; p < PANELS; ++p) {
+    UZU_UNROLL(full)
+    for (uint h = 0; h < 2; ++h) {
+      uint i = token_row(p, h);
+      if (i < w.chunk_m)
+        store(i, cell.y * 4, h ? sums[p].hi : sums[p].lo);
+    }
   }
 }

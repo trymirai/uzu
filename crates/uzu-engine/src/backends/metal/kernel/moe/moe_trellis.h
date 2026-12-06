@@ -317,9 +317,9 @@ METAL_FUNC void project_trellis_simd(
 
 // Non-MXU batched Trellis projection (M1-M4): multiplies 16 output rows by up to 16 tokens via simdgroup 8x8 MMA.
 // Pairs of lanes (xor 2) each decode 1 of the 2 rows and exchange via simd_shuffle_xor, halving trellis decodes!
-template <typename XPtr, typename InputRow, typename Store>
+template <typename PairsPtr, typename XPtr, typename InputRow, typename Store>
 METAL_FUNC void project_trellis_simd8(
-    const coherent(device) device uint* grouped_pairs,
+    PairsPtr grouped_pairs,
     WorkChunk w,
     TrellisSlice mat,
     XPtr input,
@@ -396,6 +396,85 @@ METAL_FUNC void project_trellis_simd8(
         float2 sc = float2(mat.scale(rb + cell.y * 2u), mat.scale(rb + cell.y * 2u + 1u));
         store(t_rel, r * 8u + cell.y * 2u, sc * (sums[r][tp] + corr));
       }
+    }
+  }
+}
+
+// NAX 16x16x16 projection for Trellis experts (M5 / M6):
+// Hoists T == 4 outside the K loop with cursor stepping and interleaves k=0/k=1 decode with fgemm16x16x16.
+template <uint PANELS, typename PairsPtr, typename XPtr, typename InputRow, typename Store>
+METAL_FUNC void project_nax(
+    PairsPtr grouped_pairs,
+    WorkChunk w,
+    TrellisSlice mat,
+    XPtr input,
+    uint row0,
+    uint lane,
+    InputRow input_row,
+    Store store
+) {
+  ushort2 cell = lane_cell(lane);
+  auto token_row = [&](uint p, uint h) { return p * 16 + cell.x + h * 8; };
+  uint input_bases[PANELS][2];
+  UZU_UNROLL(full)
+  for (uint h = 0; h < 2; ++h) {
+    UZU_UNROLL(full)
+    for (uint p = 0; p < PANELS; ++p) {
+      auto pair = w.token_slot(grouped_pairs, min(token_row(p, h), w.chunk_m - 1));
+      input_bases[p][h] = input_row(pair) * mat.row_u32_stride;
+    }
+  }
+
+  auto mac_half = [&](uint g, uint k, uint2 w0, uint2 w1, thread Tile<16>(&sums)[PANELS]) {
+    BF16x8 b0 = mat.levels(w0.x, w0.y);
+    BF16x8 b1 = mat.levels(w1.x, w1.y);
+    UZU_UNROLL(full)
+    for (uint p = 0; p < PANELS; ++p) {
+      uint pkt = g * 8u + cell.y * 2u + k;
+      BF16x8 a0 = as_type<BF16x8>(input[input_bases[p][0] + pkt]);
+      BF16x8 a1 = as_type<BF16x8>(input[input_bases[p][1] + pkt]);
+      sums[p] = fgemm16x16x16(BF16x8(a0.lo, a1.lo), BF16x8(b0.lo, b1.lo), sums[p]);
+      sums[p] = fgemm16x16x16(BF16x8(a0.hi, a1.hi), BF16x8(b0.hi, b1.hi), sums[p]);
+    }
+  };
+
+  Tile<16> sums[PANELS] = {};
+  auto cur = mat.group_cursor(row0, lane);
+  uint groups = mat.in_dim / 64u;
+  if (mat.transition_bits == 4u) {
+    for (uint g = 0; g < groups; ++g, cur.word0 -= 4u, cur.word1 -= 4u) {
+      uint2 raw0 = mat.load_t4(cur.word0, cur.bit_off);
+      uint2 raw1 = mat.load_t4(cur.word1, cur.bit_off);
+      mac_half(g, 0u, TrellisSlice::decode_t4_half(raw0, 0u), TrellisSlice::decode_t4_half(raw1, 0u), sums);
+      mac_half(g, 1u, TrellisSlice::decode_t4_half(raw0, 1u), TrellisSlice::decode_t4_half(raw1, 1u), sums);
+    }
+  } else if (mat.transition_bits == 10u) {
+    for (uint g = 0; g < groups; ++g, cur.word0 -= 10u, cur.word1 -= 10u) {
+      uint3 raw0 = mat.load_general(cur.word0, cur.bit_off);
+      uint3 raw1 = mat.load_general(cur.word1, cur.bit_off);
+      mac_half(g, 0u, TrellisSlice::decode_t10_half(raw0, 0u), TrellisSlice::decode_t10_half(raw1, 0u), sums);
+      mac_half(g, 1u, TrellisSlice::decode_t10_half(raw0, 1u), TrellisSlice::decode_t10_half(raw1, 1u), sums);
+    }
+  } else {
+    uint step = mat.transition_bits;
+    for (uint g = 0; g < groups; ++g, cur.word0 -= step, cur.word1 -= step) {
+      uint3 raw0 = mat.load_general(cur.word0, cur.bit_off);
+      uint3 raw1 = mat.load_general(cur.word1, cur.bit_off);
+      mac_half(g, 0u, mat.decode_general_half(raw0, 0u), mat.decode_general_half(raw1, 0u), sums);
+      mac_half(g, 1u, mat.decode_general_half(raw0, 1u), mat.decode_general_half(raw1, 1u), sums);
+    }
+  }
+
+  float4 scale = mat.scales(row0 + cell.y * 4u);
+  UZU_UNROLL(full)
+  for (uint p = 0; p < PANELS; ++p) {
+    UZU_UNROLL(full)
+    for (uint h = 0; h < 2; ++h) {
+      uint i = token_row(p, h);
+      float4 v = scale * ((h ? sums[p].hi : sums[p].lo) +
+                          mat.correction(input_bases[p][h] / mat.row_u32_stride, TRELLIS_MXU_LEVEL_OFFSET));
+      if (i < w.chunk_m)
+        store(i, cell.y * 4u, v);
     }
   }
 }

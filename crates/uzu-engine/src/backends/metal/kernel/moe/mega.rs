@@ -5,7 +5,7 @@ use parking_lot::Mutex;
 use crate::{
     backends::{
         common::{
-            Backend, Buffer, BufferMut, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
+            Buffer, BufferMut, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
             CpuBuffer,
             gpu_types::moe::{MoeExpertFormat, MoeWeights},
         },
@@ -17,7 +17,7 @@ use crate::{
             gpu_types::moe::{MoeMatmul, MoeScratch},
             kernel::{
                 MoeMegaMetalKernel, MoePrepareExpertsMetalKernel, MoePrepareRouterMetalKernel,
-                moe::{MoeIntermediates, MoeShape, ScratchBuffer},
+                moe::{GlobalGpuBuffer, MoeIntermediates, MoeShape, ScratchBuffer},
             },
         },
     },
@@ -29,28 +29,24 @@ pub(super) struct MoeMega {
     kernels: Mutex<HashMap<u32, MoeMegaMetalKernel>>,
 }
 
-fn routed_chunks(
-    num_routed_total_experts: usize,
-    pairs: usize,
-) -> usize {
-    // Each nonempty expert gets one chunk. Each additional chunk needs 32 more pairs.
-    let nonempty = num_routed_total_experts.min(pairs);
-    nonempty + (pairs - nonempty) / 32
-}
-
 fn arrival_words(
     batch_dim: usize,
     model_dim: usize,
     num_active_experts: usize,
     trellis: bool,
 ) -> usize {
-    // BatchSync occupies ten 64-byte slots after the router counters.
+    // BatchSync occupies eight 64-byte slots after the router counters.
     let chunk_counters = if (2..=8).contains(&batch_dim) {
         batch_dim * num_active_experts
     } else {
         0
     };
-    let batched = (batch_dim + 10) * 16 + chunk_counters;
+    let router_lines = if batch_dim <= 8 {
+        batch_dim
+    } else {
+        batch_dim.div_ceil(16)
+    };
+    let batched = (router_lines + 8) * 16 + chunk_counters;
     let single = (3 + num_active_experts) * 16 + model_dim / 32 + usize::from(trellis);
     batched.max(single)
 }
@@ -68,10 +64,7 @@ impl MoeShape {
         } else {
             MoeMatmul::SimdMat8x8x8
         };
-        if batch_dim > 4
-            || (self.expert_format == MoeExpertFormat::MiraiM && context.supports_mxu)
-            || (self.expert_format == MoeExpertFormat::MiraiS && context.supports_mxu && batch_dim > 2)
-        {
+        if batch_dim > 4 || (context.supports_mxu && batch_dim > 2) {
             matrix
         } else {
             MoeMatmul::Simd
@@ -110,11 +103,11 @@ impl MoeShape {
 impl MoeMega {
     pub(super) async fn prepare_weights(
         shape: &MoeShape,
-        router: &mut <Metal as Backend>::GlobalGpuBuffer,
-        routed_up: &mut <Metal as Backend>::GlobalGpuBuffer,
-        routed_down: &mut <Metal as Backend>::GlobalGpuBuffer,
-        shared_up: Option<&mut <Metal as Backend>::GlobalGpuBuffer>,
-        shared_down: Option<&mut <Metal as Backend>::GlobalGpuBuffer>,
+        router: &mut GlobalGpuBuffer,
+        routed_up: &mut GlobalGpuBuffer,
+        routed_down: &mut GlobalGpuBuffer,
+        shared_up: Option<&mut GlobalGpuBuffer>,
+        shared_down: Option<&mut GlobalGpuBuffer>,
         context: &MetalContext,
     ) -> Result<(), MetalError> {
         let mut cb = context.create_command_buffer(Some("prepare MoE weights"), None)?;
@@ -127,7 +120,7 @@ impl MoeMega {
             &mut cb,
         );
         let (packed_routed, packed_shared) = if context.supports_mxu && shape.expert_format != MoeExpertFormat::MiraiS {
-            let prepare = MoePrepareExpertsMetalKernel::new(context)?;
+            let prepare = MoePrepareExpertsMetalKernel::new(context, shape.expert_format == MoeExpertFormat::MiraiM)?;
             let mut packed_routed_up = context.create_buffer_gpu(routed_up.size())?;
             let mut packed_routed_down = context.create_buffer_gpu(routed_down.size())?;
             prepare.encode(
@@ -204,13 +197,55 @@ impl MoeMega {
         let num_active_experts = shape.num_active_experts();
         let routed = shape.num_routed_total_experts as usize;
         let pairs = batch_dim as usize * shape.num_routed_active_experts as usize;
-        let context = command_buffer.context();
-        let matmul = shape.expert_matmul(context, batch_dim);
+        let (matmul, router_parts) = {
+            let context = command_buffer.context();
+            let matmul = shape.expert_matmul(context, batch_dim);
+            let router_parts = shape.router_parts(context, batch_dim, matmul);
+            (matmul, router_parts)
+        };
         let trellis = shape.expert_format == MoeExpertFormat::MiraiS;
         // Even a sparse verifier batch can select the same expert for several rows.
         let mxu = matches!(matmul, MoeMatmul::Mxu16x16x16 | MoeMatmul::Mxu8x16x16);
         let group_routes = batch_dim > 4 || (batch_dim > 1 && (mxu || trellis || pairs > routed / 8));
-        let router_parts = shape.router_parts(context, batch_dim, matmul);
+
+        // The kernel counts and waits from its first instruction, so what it counts in is zeroed here: the expert
+        // counts, the logits that the parts of a split router add up, and the arrival counters.
+        let logit_words = batch_dim as usize * routed;
+        let count_words = (routed + 1).next_multiple_of(16);
+        let split_logit_words = if router_parts > 1 {
+            logit_words.next_multiple_of(16)
+        } else {
+            0
+        };
+        let arrival_words =
+            arrival_words(batch_dim as usize, shape.model_dim as usize, num_active_experts as usize, trellis);
+        let mut counters =
+            command_buffer.allocate_constant((count_words + split_logit_words + arrival_words) * size_of::<u32>())?;
+        counters.as_slice_mut::<u32>().fill(0);
+
+        let mut routed_work =
+            group_routes.then(|| command_buffer.allocate_scratch(routed.min(pairs) * size_of::<u32>())).transpose()?;
+        let mut logits =
+            (router_parts == 1).then(|| command_buffer.allocate_scratch(logit_words * size_of::<f32>())).transpose()?;
+        // A single token keeps one row per active expert, a batch one accumulator row per token.
+        let down_rows = if batch_dim == 1 {
+            num_active_experts
+        } else {
+            batch_dim
+        };
+        let mut down_accum = command_buffer.allocate_scratch_for_shape(&[down_rows, shape.model_dim], DataType::F32)?;
+        let mut grouped_pairs = group_routes
+            .then(|| {
+                command_buffer.allocate_scratch_for_shape(&[shape.num_routed_total_experts, batch_dim], DataType::U32)
+            })
+            .transpose()?;
+        let mut trellis_scratch = |shape: &[u32], data_type| {
+            trellis.then(|| command_buffer.allocate_scratch_for_shape(shape, data_type)).transpose()
+        };
+        let mut rotated_input = trellis_scratch(&[batch_dim, shape.model_dim], DataType::BF16)?;
+        let mut rotated_input_sums = trellis_scratch(&[batch_dim, 4], DataType::F32)?;
+        let mut hidden_sums = trellis_scratch(&[batch_dim, num_active_experts, 4], DataType::F32)?;
+
         let activation = shape.activation;
         let (gate_min, gate_max) = activation.gate_clipping.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
         let (up_min, up_max) = activation.up_clipping.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
@@ -218,7 +253,7 @@ impl MoeMega {
         let kernel = match kernels.entry(batch_dim) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(MoeMegaMetalKernel::new(
-                context,
+                command_buffer.context(),
                 matmul,
                 trellis,
                 batch_dim,
@@ -246,48 +281,6 @@ impl MoeMega {
                 router_parts,
             )?),
         };
-
-        // The kernel counts and waits from its first instruction, so what it counts in is zeroed here: the expert
-        // counts, the logits that the parts of a split router add up, and the arrival counters.
-        let logit_words = batch_dim as usize * routed;
-        let count_words = (routed + 1).next_multiple_of(16);
-        let split_logit_words = if router_parts > 1 {
-            logit_words.next_multiple_of(16)
-        } else {
-            0
-        };
-        let arrival_words =
-            arrival_words(batch_dim as usize, shape.model_dim as usize, num_active_experts as usize, trellis);
-        let mut counters =
-            command_buffer.allocate_constant((count_words + split_logit_words + arrival_words) * size_of::<u32>())?;
-        counters.as_slice_mut::<u32>().fill(0);
-
-        let (routed_work_words, pair_shape) = if !group_routes {
-            (None, None)
-        } else if batch_dim <= 8 {
-            (Some(routed.min(pairs)), Some([shape.num_routed_total_experts, batch_dim]))
-        } else {
-            (Some(routed + 1 + 3 * routed_chunks(routed, pairs)), Some([batch_dim, shape.num_routed_active_experts]))
-        };
-        let mut routed_work =
-            routed_work_words.map(|words| command_buffer.allocate_scratch(words * size_of::<u32>())).transpose()?;
-        let mut logits =
-            (router_parts == 1).then(|| command_buffer.allocate_scratch(logit_words * size_of::<f32>())).transpose()?;
-        // A single token keeps one row per active expert, a batch one accumulator row per token.
-        let down_rows = if batch_dim == 1 {
-            num_active_experts
-        } else {
-            batch_dim
-        };
-        let mut down_accum = command_buffer.allocate_scratch_for_shape(&[down_rows, shape.model_dim], DataType::F32)?;
-        let mut grouped_pairs =
-            pair_shape.map(|shape| command_buffer.allocate_scratch_for_shape(&shape, DataType::U32)).transpose()?;
-        let mut trellis_scratch = |shape: &[u32], data_type| {
-            trellis.then(|| command_buffer.allocate_scratch_for_shape(shape, data_type)).transpose()
-        };
-        let mut rotated_input = trellis_scratch(&[batch_dim, shape.model_dim], DataType::BF16)?;
-        let mut rotated_input_sums = trellis_scratch(&[batch_dim, 4], DataType::F32)?;
-        let mut hidden_sums = trellis_scratch(&[batch_dim, num_active_experts, 4], DataType::F32)?;
         let scratch = MoeScratch {
             logits: logits.as_mut(),
             down_accum: &mut down_accum,

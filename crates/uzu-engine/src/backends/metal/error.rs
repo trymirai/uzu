@@ -2,8 +2,6 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum MetalError {
-    #[error("Invalid UZU_MOE value {0:?}, expected mega or staged")]
-    InvalidMoeImplementation(std::ffi::OsString),
     #[error("Cannot open device")]
     CannotOpenDevice,
     #[error("Cannot create residency set: {0}")]

@@ -1,7 +1,7 @@
 use crate::{
     backends::{
         common::{
-            BufferMut, BufferRef, CommandBufferEncoding,
+            BufferMut, BufferRef, CommandBufferEncoding, CpuBuffer,
             gpu_types::moe::{MoeExpertFormat, MoeWeights},
         },
         metal::{
@@ -9,10 +9,11 @@ use crate::{
             command_buffer::MetalCommandBufferEncoding,
             context::MetalContext,
             error::MetalError,
+            gpu_types::moe::MoeMatmul,
             kernel::{
                 MoeDownMetalKernel, MoeGateUpMetalKernel, MoeGroupExpertsMetalKernel, MoeOutputMetalKernel,
-                MoeRouterLogitsMetalKernel, MoeSelectExpertsMetalKernel, MoeTrellisRotateInPlaceMetalKernel,
-                MoeTrellisRotateMetalKernel,
+                MoeQuantizeInputMetalKernel, MoeRouterLogitsMetalKernel, MoeSelectExpertsMetalKernel,
+                MoeTrellisRotateInPlaceMetalKernel, MoeTrellisRotateMetalKernel,
                 moe::{MoeIntermediates, MoeShape, ScratchBuffer},
             },
         },
@@ -29,19 +30,34 @@ impl Projections {
     fn encode(
         &self,
         input: &ScratchBuffer,
+        input_scales: Option<&ScratchBuffer>,
         input_sums: Option<&ScratchBuffer>,
         weights: MoeWeights<'_, Metal>,
         routes: impl BufferRef<Backend = Metal>,
+        chunks: Option<&ScratchBuffer>,
+        mut sync: impl BufferMut<Backend = Metal>,
         hidden_output: &mut ScratchBuffer,
+        mut hidden_scales: Option<&mut ScratchBuffer>,
         hidden_rotate: Option<&MoeTrellisRotateInPlaceMetalKernel>,
         hidden_rows: u32,
         expert_scores: &ScratchBuffer,
         accum: &mut ScratchBuffer,
         batch: u32,
-        work: u32,
         cb: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
-        self.gate_up.encode(input, weights, routes, input_sums, &mut *hidden_output, batch, work, cb);
+        self.gate_up.encode(
+            input,
+            weights,
+            routes,
+            chunks,
+            sync.reborrow(),
+            input_scales,
+            input_sums,
+            &mut *hidden_output,
+            hidden_scales.as_deref_mut(),
+            batch,
+            cb,
+        );
         let hidden_sums = if let Some(rotate) = hidden_rotate {
             let mut sums = cb.allocate_scratch_for_shape(&[hidden_rows, 4], DataType::F32)?;
             rotate.encode(
@@ -55,20 +71,34 @@ impl Projections {
         } else {
             None
         };
-        self.down.encode(&*hidden_output, weights, routes, expert_scores, hidden_sums.as_ref(), accum, batch, work, cb);
+        self.down.encode(
+            &*hidden_output,
+            weights,
+            routes,
+            chunks,
+            sync.reborrow(),
+            expert_scores,
+            hidden_scales.as_deref(),
+            hidden_sums.as_ref(),
+            accum,
+            batch,
+            cb,
+        );
         Ok(())
     }
 }
 
 pub(super) struct MoeStaged {
+    chunk_size: u32,
     logits: MoeRouterLogitsMetalKernel,
-    select: MoeSelectExpertsMetalKernel,
+    select_direct: Option<MoeSelectExpertsMetalKernel>,
+    select_grouped: MoeSelectExpertsMetalKernel,
     group: MoeGroupExpertsMetalKernel,
+    quantize_in: Option<MoeQuantizeInputMetalKernel>,
     trellis_rotate_in: Option<MoeTrellisRotateMetalKernel>,
     trellis_rotate_hidden: Option<MoeTrellisRotateInPlaceMetalKernel>,
-    direct: Projections,
+    direct: Option<Projections>,
     grouped: Projections,
-    panel_tokens: u32,
     finish: MoeOutputMetalKernel,
 }
 
@@ -76,6 +106,7 @@ impl MoeStaged {
     pub(super) fn new(
         context: &MetalContext,
         shape: &MoeShape,
+        needs_direct: bool,
     ) -> Result<Self, MetalError> {
         let model = shape.model_dim;
         let hidden = shape.hidden_dim;
@@ -87,15 +118,34 @@ impl MoeStaged {
         let activation = shape.activation;
         let (gate_min, gate_max) = activation.gate_clipping.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
         let (up_min, up_max) = activation.up_clipping.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
-        let projections = |panel_tokens| -> Result<Projections, MetalError> {
+        let matmul = if context.supports_mxu_narrow_tile_sizes {
+            MoeMatmul::Mxu8x16x16
+        } else if context.supports_mxu {
+            MoeMatmul::Mxu16x16x16
+        } else {
+            MoeMatmul::SimdMat8x8x8
+        };
+        let int8_mxu = matmul.is_mxu()
+            && format == MoeExpertFormat::MiraiM
+            && model.is_multiple_of(64)
+            && hidden.is_multiple_of(64);
+        let chunk_size = if matmul.is_mxu() {
+            32
+        } else {
+            16
+        };
+        let projections = |grouped| -> Result<Projections, MetalError> {
             Ok(Projections {
                 gate_up: MoeGateUpMetalKernel::new(
                     context,
+                    matmul,
                     model,
                     hidden,
                     shared,
                     active,
                     format,
+                    int8_mxu,
+                    grouped,
                     activation.act_type,
                     activation.alpha,
                     gate_min,
@@ -106,20 +156,19 @@ impl MoeStaged {
                     activation.gate_soft_cap.unwrap_or_default(),
                     activation.up_soft_cap.is_some(),
                     activation.up_soft_cap.unwrap_or_default(),
-                    panel_tokens,
                 )?,
-                down: MoeDownMetalKernel::new(context, model, hidden, shared, active, format, panel_tokens)?,
+                down: MoeDownMetalKernel::new(
+                    context, matmul, model, hidden, shared, active, format, int8_mxu, grouped,
+                )?,
             })
         };
+        let quantize_in = int8_mxu.then(|| MoeQuantizeInputMetalKernel::new(context, model)).transpose()?;
         let trellis = format == MoeExpertFormat::MiraiS;
         let trellis_rotate_in = trellis.then(|| MoeTrellisRotateMetalKernel::new(context, model)).transpose()?;
         let trellis_rotate_hidden =
             trellis.then(|| MoeTrellisRotateInPlaceMetalKernel::new(context, hidden)).transpose()?;
-        // Each panel contains sixteen routed tokens per expert on average, enough for two SIMD matrix tiles.
-        let panel_tokens = (16 * routed).div_ceil(top_k.max(1));
-        Ok(Self {
-            logits: MoeRouterLogitsMetalKernel::new(context, model, routed, shape.has_router_bias)?,
-            select: MoeSelectExpertsMetalKernel::new(
+        let select = |record_routes| {
+            MoeSelectExpertsMetalKernel::new(
                 context,
                 model,
                 shared,
@@ -128,13 +177,20 @@ impl MoeStaged {
                 shape.has_shared_gate,
                 shape.routing_mode,
                 shape.weight_scale,
-            )?,
-            group: MoeGroupExpertsMetalKernel::new(context, shared, active, routed)?,
+                record_routes,
+            )
+        };
+        Ok(Self {
+            chunk_size,
+            logits: MoeRouterLogitsMetalKernel::new(context, matmul, model, routed, shape.has_router_bias)?,
+            select_direct: needs_direct.then(|| select(false)).transpose()?,
+            select_grouped: select(true)?,
+            group: MoeGroupExpertsMetalKernel::new(context, shared, routed, chunk_size)?,
+            quantize_in,
             trellis_rotate_in,
             trellis_rotate_hidden,
-            direct: projections(0)?,
-            grouped: projections(panel_tokens)?,
-            panel_tokens,
+            direct: needs_direct.then(|| projections(false)).transpose()?,
+            grouped: projections(true)?,
             finish: MoeOutputMetalKernel::new(context, model, format)?,
         })
     }
@@ -150,18 +206,67 @@ impl MoeStaged {
         cb: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
         let routed = shape.num_routed_total_experts;
+        let active = shape.num_active_experts();
+        let hidden_rows = batch * active;
+        let grouped = self.direct.is_none() || (batch > 1 && batch * active >= 2 * (routed + shape.num_shared_experts));
+        let rows_per_token = if grouped {
+            1
+        } else {
+            active
+        };
+
         let mut logits = cb.allocate_scratch_for_shape(&[batch, routed], DataType::F32)?;
         self.logits.encode(input, weights.router_weights, weights.router_bias, &mut logits, batch, cb);
-        self.select.encode(
-            input,
-            weights,
-            &mut logits,
-            intermediates.expert_ids.reborrow(),
-            &mut intermediates.expert_scores,
-            batch,
-            cb,
-        );
 
+        // StagedSync (three 64-byte cache lines: chunk_count, gate_up_queue, down_queue) + per-expert counts.
+        let sync_words = 3 * 16
+            + if grouped {
+                routed as usize
+            } else {
+                0
+            };
+        let mut sync = cb.allocate_constant(sync_words * size_of::<u32>())?;
+        sync.as_slice_mut::<u32>().fill(0);
+
+        let mut routes = grouped.then(|| cb.allocate_scratch_for_shape(&[routed, batch], DataType::U32)).transpose()?;
+        if grouped {
+            self.select_grouped.encode(
+                input,
+                weights,
+                &mut logits,
+                intermediates.expert_ids.reborrow(),
+                &mut intermediates.expert_scores,
+                routes.as_mut(),
+                Some(&mut sync),
+                batch,
+                cb,
+            );
+        } else {
+            self.select_direct.as_ref().unwrap().encode(
+                input,
+                weights,
+                &mut logits,
+                intermediates.expert_ids.reborrow(),
+                &mut intermediates.expert_scores,
+                None::<&mut ScratchBuffer>,
+                None::<&mut ScratchBuffer>,
+                batch,
+                cb,
+            );
+        }
+
+        let mut accum = cb.allocate_scratch_for_shape(&[batch, rows_per_token, shape.model_dim], DataType::F32)?;
+
+        let quantized = if let Some(quantize) = &self.quantize_in {
+            let mut q_in = cb.allocate_scratch_for_shape(&[batch, shape.model_dim], DataType::I8)?;
+            let mut q_sc = cb.allocate_scratch_for_shape(&[batch, (shape.model_dim / 64) * 2], DataType::F32)?;
+            // (hidden_dim / 64) float2 (scale, -a_sum) pairs per active expert row.
+            let h_sc = cb.allocate_scratch_for_shape(&[batch, active, shape.hidden_dim / 32], DataType::F32)?;
+            quantize.encode(input, &mut q_in, &mut q_sc, &mut accum, batch, cb);
+            Some((q_in, q_sc, h_sc))
+        } else {
+            None
+        };
         let rotated = if let Some(rotate) = &self.trellis_rotate_in {
             let mut rotated_input = cb.allocate_scratch_for_shape(&[batch, shape.model_dim], DataType::BF16)?;
             let mut rotated_sums = cb.allocate_scratch_for_shape(&[batch, 4], DataType::F32)?;
@@ -177,53 +282,61 @@ impl MoeStaged {
         } else {
             None
         };
-        let (expert_input, input_sums) = match &rotated {
-            Some((rotated_input, rotated_sums)) => (rotated_input, Some(rotated_sums)),
-            None => (input, None),
+
+        let (mut quantized_in, quantized_scales, mut hidden_scales) = match quantized {
+            Some((q_in, q_sc, h_sc)) => (Some(q_in), Some(q_sc), Some(h_sc)),
+            None => (None, None, None),
+        };
+        let (expert_input, input_sums) = if let Some(q_in) = quantized_in.as_mut() {
+            (&*q_in, None)
+        } else if let Some((rotated_input, rotated_sums)) = &rotated {
+            (rotated_input, Some(rotated_sums))
+        } else {
+            (input, None)
         };
 
-        let active = shape.num_active_experts();
-        let hidden_rows = batch * active;
-        let grouped = batch > 1 && batch * active >= 2 * (routed + shape.num_shared_experts);
-        let rows_per_token = if grouped {
-            1
-        } else {
-            active
-        };
-        let mut accum = cb.allocate_scratch_for_shape(&[batch, rows_per_token, shape.model_dim], DataType::F32)?;
         if grouped {
-            let panels = batch.div_ceil(self.panel_tokens);
-            let mut lists = cb.allocate_scratch_for_shape(&[routed, batch + panels], DataType::U32)?;
-            self.group.encode(intermediates.expert_ids.as_ref(), &mut lists, batch, self.panel_tokens, cb);
-            cb.encode_fill(&mut accum, 0);
-            let work = shape.num_shared_experts * batch.div_ceil(16) + routed * panels;
+            let pairs = batch as usize * shape.num_routed_active_experts as usize;
+            let nonempty = (routed as usize).min(pairs);
+            let max_chunks = nonempty + (pairs - nonempty) / self.chunk_size as usize;
+            let mut chunks = cb.allocate_scratch(max_chunks.max(1) * 3 * size_of::<u32>())?;
+            self.group.encode(&mut chunks, &mut sync, batch, cb);
+            if self.quantize_in.is_none() {
+                cb.encode_fill(&mut accum, 0);
+            }
             self.grouped.encode(
                 expert_input,
+                quantized_scales.as_ref(),
                 input_sums,
                 weights,
-                &lists,
+                routes.as_ref().unwrap(),
+                Some(&chunks),
+                &mut sync,
                 &mut intermediates.hidden_output,
+                hidden_scales.as_mut(),
                 self.trellis_rotate_hidden.as_ref(),
                 hidden_rows,
                 &intermediates.expert_scores,
                 &mut accum,
                 batch,
-                work,
                 cb,
             )?;
         } else {
-            self.direct.encode(
+            self.direct.as_ref().unwrap().encode(
                 expert_input,
+                quantized_scales.as_ref(),
                 input_sums,
                 weights,
                 intermediates.expert_ids.as_ref(),
+                None,
+                &mut sync,
                 &mut intermediates.hidden_output,
+                hidden_scales.as_mut(),
                 self.trellis_rotate_hidden.as_ref(),
                 hidden_rows,
                 &intermediates.expert_scores,
                 &mut accum,
                 batch,
-                hidden_rows,
                 cb,
             )?;
         }
