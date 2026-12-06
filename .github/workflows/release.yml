@@ -7,6 +7,11 @@ on:
         description: "Release version"
         required: true
         type: string
+      run_benches:
+        description: "Run benches"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -500,3 +505,12 @@ jobs:
             --connect-timeout 10 --max-time 30 \
             --request DELETE \
             "${DISCORD_WEBHOOK_URL%/}/messages/$DISCORD_MESSAGE_ID"
+
+  release-bench:
+    needs: release
+    if: ${{ inputs.run_benches }}
+    uses: ./.github/workflows/release-bench.yml
+    with:
+      ref: ${{ inputs.version }}
+      tag: ${{ inputs.version }}
+    secrets: inherit
