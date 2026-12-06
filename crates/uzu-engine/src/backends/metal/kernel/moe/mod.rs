@@ -22,16 +22,15 @@ use crate::{
     data_type::DataType,
 };
 
-enum MoePipelines {
-    Mega(MoeMega),
-    Staged(MoeStaged),
-}
+const MEGA_MAX_BATCH: u32 = 32;
 
 pub struct MetalMoeKernel {
     shape: MoeShape,
-    pipelines: MoePipelines,
+    mega: Option<MoeMega>,
+    staged: MoeStaged,
 }
 
+type GlobalGpuBuffer = <Metal as Backend>::GlobalGpuBuffer;
 type ScratchBuffer = <Metal as Backend>::ScratchBuffer;
 
 struct MoeIntermediates<ExpertIds> {
@@ -59,7 +58,7 @@ impl MoeShape {
         &self,
         batch: u32,
     ) -> [u32; 2] {
-        assert!(batch <= 1024);
+        assert!(batch <= 4096);
         [batch, self.num_active_experts()]
     }
 
@@ -114,39 +113,25 @@ impl MoeKernel for MetalMoeKernel {
             activation,
             expert_format,
         };
-        let use_mega = match std::env::var_os("UZU_MOE") {
-            None => context.supports_dynamic_caching, // Apple9 and later
-            Some(mode) if mode == "mega" => true,
-            Some(mode) if mode == "staged" => false,
-            Some(mode) => return Err(MetalError::InvalidMoeImplementation(mode)),
-        };
-        let pipelines = if use_mega {
-            MoePipelines::Mega(MoeMega::default())
-        } else {
-            MoePipelines::Staged(MoeStaged::new(context, &shape)?)
-        };
+        let mega = context.supports_dynamic_caching.then(MoeMega::default);
+        let staged = MoeStaged::new(context, &shape, mega.is_none())?;
         Ok(Self {
             shape,
-            pipelines,
+            mega,
+            staged,
         })
     }
 
     async fn prepare_weights(
         &self,
-        router: &mut <Metal as Backend>::GlobalGpuBuffer,
-        routed_up: &mut <Metal as Backend>::GlobalGpuBuffer,
-        routed_down: &mut <Metal as Backend>::GlobalGpuBuffer,
-        shared_up: Option<&mut <Metal as Backend>::GlobalGpuBuffer>,
-        shared_down: Option<&mut <Metal as Backend>::GlobalGpuBuffer>,
+        router: &mut GlobalGpuBuffer,
+        routed_up: &mut GlobalGpuBuffer,
+        routed_down: &mut GlobalGpuBuffer,
+        shared_up: Option<&mut GlobalGpuBuffer>,
+        shared_down: Option<&mut GlobalGpuBuffer>,
         context: &MetalContext,
     ) -> Result<(), MetalError> {
-        match &self.pipelines {
-            MoePipelines::Mega(_) => {
-                MoeMega::prepare_weights(&self.shape, router, routed_up, routed_down, shared_up, shared_down, context)
-                    .await
-            },
-            MoePipelines::Staged(_) => Ok(()),
-        }
+        MoeMega::prepare_weights(&self.shape, router, routed_up, routed_down, shared_up, shared_down, context).await
     }
 
     fn encode(
@@ -182,13 +167,12 @@ impl MetalMoeKernel {
                 .allocate_scratch_for_shape(&[batch_dim, num_active_experts, self.shape.hidden_dim], DataType::BF16)?,
         };
 
-        match &self.pipelines {
-            MoePipelines::Mega(mega) => {
-                mega.encode(&self.shape, input, weights, output, batch_dim, intermediates, command_buffer)
-            },
-            MoePipelines::Staged(staged) => {
-                staged.encode(&self.shape, input, weights, output, batch_dim, intermediates, command_buffer)
-            },
+        if let Some(mega) = &self.mega
+            && batch_dim <= MEGA_MAX_BATCH
+        {
+            mega.encode(&self.shape, input, weights, output, batch_dim, intermediates, command_buffer)
+        } else {
+            self.staged.encode(&self.shape, input, weights, output, batch_dim, intermediates, command_buffer)
         }
     }
 }

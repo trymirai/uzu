@@ -69,13 +69,13 @@ impl ValueFormatter for FlopsAndBytes {
         throughput: &Throughput,
         values: &mut [f64],
     ) -> &'static str {
-        // Criterion passes durations in nanoseconds. Bytes/ns is GB/s and kiloFLOPs/ns is TFLOP/s.
+        // Criterion passes durations in nanoseconds. Bytes/ns is GB/s and kilo-ops/ns is TOPS.
         let (quantity, unit) = match *throughput {
             Throughput::Elements(flops)
             | Throughput::ElementsAndBytes {
                 elements: flops,
                 ..
-            } => (flops as f64 / 1_000.0, "TFLOP/s"),
+            } => (flops as f64 / 1_000.0, "TOPS"),
             Throughput::Bytes(bytes) | Throughput::BytesDecimal(bytes) => (bytes as f64, "GB/s"),
             _ => return WallTime.formatter().scale_throughputs(typical, throughput, values),
         };

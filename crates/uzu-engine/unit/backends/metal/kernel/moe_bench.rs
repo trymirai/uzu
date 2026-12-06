@@ -44,10 +44,10 @@ struct MoeShape {
     weight_scale: f32,
     activation: MoeExpertActivation,
     expert_format: MoeExpertFormat,
-    trellis_bits: &'static [u32],
+    trellis_bits: Option<u32>,
 }
 
-const QWEN4_SHAPE: MoeShape = MoeShape {
+const QWEN4_M_SHAPE: MoeShape = MoeShape {
     name: "Qwen4-35B-A3B-M",
     routing_workload: RoutingWorkload::Qwen4,
     model_dim: 2048,
@@ -60,7 +60,21 @@ const QWEN4_SHAPE: MoeShape = MoeShape {
     weight_scale: 1.0,
     activation: MoeExpertActivation::SWIGLU,
     expert_format: MoeExpertFormat::MiraiM,
-    trellis_bits: &[4, 7],
+    trellis_bits: None,
+};
+
+const QWEN4_S_T4_SHAPE: MoeShape = MoeShape {
+    name: "Qwen4-35B-A3B-S-T4",
+    expert_format: MoeExpertFormat::MiraiS,
+    trellis_bits: Some(4),
+    ..QWEN4_M_SHAPE
+};
+
+const QWEN4_S_T7_SHAPE: MoeShape = MoeShape {
+    name: "Qwen4-35B-A3B-S-T7",
+    expert_format: MoeExpertFormat::MiraiS,
+    trellis_bits: Some(7),
+    ..QWEN4_M_SHAPE
 };
 
 const INKLING_SHAPE: MoeShape = MoeShape {
@@ -75,7 +89,7 @@ const INKLING_SHAPE: MoeShape = MoeShape {
     routing_mode: MoeRoutingMode::SigmoidBiasGating,
     weight_scale: 8.0,
     expert_format: MoeExpertFormat::Nvfp4,
-    trellis_bits: &[],
+    trellis_bits: None,
     activation: MoeExpertActivation {
         gate_soft_cap: Some(4.0),
         up_soft_cap: Some(25.0),
@@ -96,7 +110,7 @@ const QWEN38_FLASH_NEXT_SHAPE: MoeShape = MoeShape {
     weight_scale: 1.0,
     activation: MoeExpertActivation::SWIGLU,
     expert_format: MoeExpertFormat::MiraiM,
-    trellis_bits: &[],
+    trellis_bits: None,
 };
 
 #[derive(Clone, Copy)]
@@ -202,19 +216,16 @@ fn rand_signs(
 
 #[uzu_bench(measurement = FlopsAndBytes)]
 fn bench_moe(c: &mut Criterion<FlopsAndBytes>) {
-    for shape in [&QWEN4_SHAPE, &INKLING_SHAPE, &QWEN38_FLASH_NEXT_SHAPE] {
-        bench_moe_shape(c, shape, None);
-        for &bits in shape.trellis_bits {
-            bench_moe_shape(c, shape, Some(bits));
-        }
+    for shape in [&QWEN4_M_SHAPE, &QWEN4_S_T4_SHAPE, &QWEN4_S_T7_SHAPE, &INKLING_SHAPE, &QWEN38_FLASH_NEXT_SHAPE] {
+        bench_moe_shape(c, shape);
     }
 }
 
 fn bench_moe_shape(
     c: &mut Criterion<FlopsAndBytes>,
     shape: &MoeShape,
-    trellis_bits: Option<u32>,
 ) {
+    let trellis_bits = shape.trellis_bits;
     let context = shared_metal_context();
     let model_dim = shape.model_dim as usize;
     let hidden_dim = shape.hidden_dim as usize;
@@ -232,11 +243,7 @@ fn bench_moe_shape(
     let expert_bias =
         has_expert_bias.then(|| (0..num_routed).map(|_| rng.random_range(-1e-3f32..1e-3f32)).collect::<Vec<_>>());
     let gate_w = has_shared_gate.then(|| rand_bf16(&mut rng, model_dim, 1.0 / 64.0));
-    let expert_format = if trellis_bits.is_some() {
-        MoeExpertFormat::MiraiS
-    } else {
-        shape.expert_format
-    };
+    let expert_format = shape.expert_format;
     let shared_trellis_bits = trellis_bits.map(|_| 10);
     let mut projection = |experts, rows, cols, trellis_bits: Option<u32>| match trellis_bits {
         Some(bits) => ProjectionParameters::trellis_projection(&mut rng, experts, rows, cols, 1.0 / 64.0, |_| bits),
@@ -372,12 +379,9 @@ fn bench_moe_shape(
         codebooks: gpu_codebooks.as_ref(),
     };
 
-    let group_name = match trellis_bits {
-        Some(bits) => format!("Metal/Kernel/Moe/{}/mirai-s-T{bits}", shape.name),
-        None => format!("Metal/Kernel/Moe/{}", shape.name),
-    };
+    let group_name = format!("Metal/Kernel/Moe/{}", shape.name);
     let mut group = c.benchmark_group(&group_name);
-    let batches = [1usize, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128, 256, 512, 1024];
+    let batches = [1usize, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
     for batch in batches {
         let input_count = match shape.routing_workload {
             RoutingWorkload::Qwen4 => 64,

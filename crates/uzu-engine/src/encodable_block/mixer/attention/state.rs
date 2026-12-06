@@ -15,7 +15,7 @@ use crate::{
     },
 };
 
-pub const ATTENTION_SUFFIX_CAPACITY: u32 = 1024; // TODO: remove hardcoded suffix capacity
+pub const ATTENTION_SUFFIX_CAPACITY: u32 = 4096; // TODO: remove hardcoded suffix capacity
 
 #[derive(Clone, Copy)]
 pub struct KVCacheState {

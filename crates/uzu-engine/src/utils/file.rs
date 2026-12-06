@@ -115,8 +115,8 @@ impl Drop for PendingRead {
 
 // TODO(perf): The best count depends on the storage device and on how many reads a call has (fewer
 // threads are cheaper for single-token decode, more are faster for prefill), so it should probably
-// be tuned per machine and batch size. 32 is just a (reasonable) default.
-const IO_THREADS: usize = 32;
+// be tuned per machine and batch size.
+const IO_THREADS: usize = 64;
 
 // Not rayon, because rayon spins before sleeping.
 struct IoPool {
