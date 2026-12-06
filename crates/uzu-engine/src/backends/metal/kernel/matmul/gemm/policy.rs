@@ -126,7 +126,7 @@ pub(super) fn split_k_target_tiles(
         (true, GemmTiling::Tile32x64x256_Simdgroups2x2, Some(8)) if m <= tiling.block_m() => 1,
         (true, GemmTiling::Tile32x64x256_Simdgroups2x2, _) => SPLIT_K_TARGET_TILES_A8_TILE32_W8,
         (true, GemmTiling::Tile16x32x256_Simdgroups1x1, Some(2)) => SPLIT_K_TARGET_TILES_A8_TILE16X32,
-        // W2 K slices are short: the split-K reduce costs more than it saves.
+        // W2 K slices are short; split-K's reduce costs more than it saves.
         (true, GemmTiling::Tile16x32x256_Simdgroups1x1x4, Some(2)) => 1,
         (true, GemmTiling::Tile16x32x256_Simdgroups1x1x4, Some(4)) => SPLIT_K_TARGET_TILES_A8,
         (true, GemmTiling::Tile16x32x256_Simdgroups1x1x4, _) => SPLIT_K_TARGET_TILES_A8_TILE16X32_K_SPLIT,

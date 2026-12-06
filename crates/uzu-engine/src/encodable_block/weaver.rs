@@ -54,16 +54,33 @@ impl WeaverTreeShape {
     }
 }
 
-/// The top tokens of each lookahead row of the draft, best first: the pool node expansions draw from.
+/// The draft's top tokens per lookahead row, best first.
 pub struct WeaverCandidates<B: Backend> {
     ids: B::GlobalGpuBuffer,
     logits: B::ScratchBuffer,
+    pool_size: usize,
 }
 
 impl<B: Backend> WeaverCandidates<B> {
-    /// Row-major token ids, one row per lookahead row.
-    pub fn ids(&self) -> &B::GlobalGpuBuffer {
-        &self.ids
+    /// Top-1 chain under `root` plus runner-ups at the first depths; call once the draft completed.
+    pub async fn guess(
+        &self,
+        context: &B::Context,
+        root: u32,
+        budget: usize,
+    ) -> Result<(Vec<u32>, Vec<i32>), B::Error> {
+        let ids = context.copyout::<u32>(&self.ids).await?;
+        let (mut tokens, mut parents) = (vec![root], vec![-1]);
+        let mut parent = 0;
+        for (row, width) in ids.chunks(self.pool_size).zip([3, 2, 1, 1]) {
+            let start = tokens.len();
+            tokens.extend(row.iter().take(width));
+            parents.resize(tokens.len(), parent);
+            parent = start as i32;
+        }
+        tokens.truncate(budget);
+        parents.truncate(budget);
+        Ok((tokens, parents))
     }
 }
 
@@ -596,7 +613,6 @@ impl<B: Backend> Weaver<B> {
         Ok(())
     }
 
-    /// Ranks the first `rows` lookahead rows of the draft `logits`.
     pub fn encode_candidates(
         &self,
         logits: impl BufferRef<Backend = B>,
@@ -629,6 +645,7 @@ impl<B: Backend> Weaver<B> {
         Ok(WeaverCandidates {
             ids,
             logits: candidate_logits,
+            pool_size: self.candidate_pool_size as usize,
         })
     }
 
@@ -672,6 +689,7 @@ impl<B: Backend> Weaver<B> {
             let WeaverCandidates {
                 ids: candidate_ids,
                 logits: candidate_logits,
+                ..
             } = candidates;
 
             let prefix_kv_layers =

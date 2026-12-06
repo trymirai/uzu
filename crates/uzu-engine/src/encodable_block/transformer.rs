@@ -720,7 +720,6 @@ impl<B: Backend> Transformer<B> {
         })
     }
 
-    /// Reuses the rows `ahead` reads.
     pub fn start_ngram_read<'a>(
         &'a self,
         state: &mut TransformerState<B>,

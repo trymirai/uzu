@@ -65,7 +65,7 @@ threadgroup_prefix_sum(uint value, threadgroup uint* simdgroup_totals, const Thr
   return uint2(simd_prefix + previous_simdgroups_total, total);
 }
 
-// A split row's slice winners keep column order, so the merge pass (`map_ids`) resolves ties as one pass does.
+// Slice winners keep column order, so the merge breaks ties like a single pass.
 template <typename T>
 VARIANTS(T, bfloat, half)
 KERNEL(RadixTopKSmall)(

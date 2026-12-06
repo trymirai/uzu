@@ -45,8 +45,7 @@ impl RadixTopKSmall for MetalRadixTopKSmall {
     ) -> Result<(), MetalError> {
         assert!(rows > 0 && columns > 0 && k > 0 && k <= MAX_K && k <= columns);
         let context = command_buffer.context.clone();
-        // About one threadgroup per core: rows are split into slices of at least 2 * k columns, whose winners a
-        // second pass merges.
+        // ~One threadgroup per core; slices of >= 2 * k columns, merged by a second pass.
         let slices = context.gpu_core_count.div_ceil(rows).min(columns / (2 * k)).max(1);
         let kernel = |map_ids: bool| {
             self.kernels[usize::from(map_ids)][usize::from(sorted)].get_or_init(|| {

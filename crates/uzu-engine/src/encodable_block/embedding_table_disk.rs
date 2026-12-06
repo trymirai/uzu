@@ -230,7 +230,7 @@ impl EmbeddingTableDisk {
     }
 }
 
-/// Reads only the rows that `ahead`, an earlier lookup, doesn't read.
+/// Reads only the rows `ahead` doesn't.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn start_lookup<'a>(
     query: &[(&'a EmbeddingTableDisk, impl AsRef<[u32]>)],
@@ -250,8 +250,9 @@ pub fn start_lookup<'a>(
                 .iter()
                 .map(|&id| {
                     let next = unique_index.len();
-                    *unique_index.entry((std::ptr::from_ref(*table).addr(), id)).or_insert_with(|| {
-                        new_reads.push((table.file.clone(), table.offset(id), vec![0u8; table.row_size]));
+                    let offset = table.offset(id);
+                    *unique_index.entry((Arc::as_ptr(&table.file).addr(), offset)).or_insert_with(|| {
+                        new_reads.push((table.file.clone(), offset, vec![0u8; table.row_size]));
                         next
                     })
                 })
@@ -275,8 +276,8 @@ pub fn start_lookup<'a>(
 #[derive(Default)]
 pub struct PendingLookup<'a> {
     tables: Vec<TableLookup<'a>>,
-    /// Each distinct (table address, id)'s index among the rows `reads` fill, in order.
-    unique_index: HashMap<(usize, u32), usize>,
+    /// (file address, offset) to row index in `reads`.
+    unique_index: HashMap<(usize, u64), usize>,
     reads: Vec<file::PendingRead>,
 }
 
@@ -284,7 +285,7 @@ pub struct PendingLookup<'a> {
 struct TableLookup<'a> {
     table: &'a EmbeddingTableDisk,
     ids: Vec<u32>,
-    /// Each id's row among the rows `PendingLookup::reads` fill.
+    /// Each id's row index in `PendingLookup::reads`.
     unique_indices: Vec<usize>,
 }
 

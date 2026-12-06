@@ -485,7 +485,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         })
     }
 
-    /// `target_accept_len`: `last_job`'s target state accept, encoded here behind the draft (which doesn't read it).
+    /// `target_accept_len`: `last_job`'s target accept, encoded behind the draft.
     pub async fn get_and_queue_pass(
         &mut self,
         mut last_job: GenerationJob<B>,
@@ -654,7 +654,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         {
             let wait_span = CpuSpan::start(self.options.timestamps.as_ref(), "wait for speculator");
             wait(draft_pending, self.options.timestamps.as_ref()).await.map_err(LanguageModelStreamError::Backend)?;
-            // Read the rows of the tree's likeliest nodes while the tree is built.
+            // Read the guessed nodes' rows while the tree is built.
             if let (Some(root), Some(draft)) = (cpu_token, &tree_draft)
                 && let Some((tokens, parents)) = draft
                     .guess(&self.model.engine.context, root, batch_dim.size() as usize)
@@ -1145,7 +1145,7 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
                     >= max_context_length
             });
 
-            // Without a next pass the target state is accepted here, otherwise behind the next draft.
+            // Accepted behind the next draft, unless there is none.
             let accept_pending = self.submitter.encode_accept(&mut queued, emitted_len, context_full)?;
 
             let queued_pass = if !context_full {
