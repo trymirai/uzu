@@ -20,7 +20,7 @@ use crate::{
     data_type::DataType,
 };
 
-const MXU_MIN_T: u32 = 256;
+const MXU_MIN_T: u32 = 96;
 const CHUNK_SIZE: u32 = 64;
 const VT: u32 = 32;
 const INNER_DATA_TYPE: DataType = DataType::F32;
