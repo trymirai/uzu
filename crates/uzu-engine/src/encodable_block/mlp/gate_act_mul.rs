@@ -42,10 +42,11 @@ impl<B: Backend> MlpGateActMulEncodable<B> {
             value_clipping,
         };
         let hadamard_size = rht.as_ref().map(|rht| rht.hadamard_size);
-        let fp_kernel = GatedActMul::full_precision(context, data_type, true, hadamard_size, settings)?;
+        let act_type = activation.act_type();
+        let fp_kernel = GatedActMul::full_precision(context, data_type, true, hadamard_size, act_type, settings)?;
         let quantized_kernel = hadamard_size
             .filter(|_| format != ActivationFormat::Bf16)
-            .map(|hadamard_size| GatedActMul::quantized(context, data_type, hadamard_size, format, settings))
+            .map(|hadamard_size| GatedActMul::quantized(context, data_type, hadamard_size, format, act_type, settings))
             .transpose()?;
         Ok(Self {
             fp_kernel,
@@ -82,7 +83,6 @@ impl<B: Backend> MlpGateActMulEncodable<B> {
                     hadamard_factors,
                     self.hidden_dim,
                     batch_dim,
-                    self.activation.act_type(),
                     command_buffer,
                 );
                 return Ok(MatmulA::PackedHalf {
@@ -114,7 +114,6 @@ impl<B: Backend> MlpGateActMulEncodable<B> {
                 hadamard_factors,
                 self.hidden_dim,
                 batch_dim,
-                self.activation.act_type(),
                 command_buffer,
             );
             return Ok(MatmulA::Int8Symmetric {
@@ -135,7 +134,6 @@ impl<B: Backend> MlpGateActMulEncodable<B> {
             batch_dim,
             0,
             0,
-            self.activation.act_type(),
             command_buffer,
         );
         Ok(MatmulA::full_precision(hidden))

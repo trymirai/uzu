@@ -28,7 +28,7 @@ use crate::{
         dflash::{DFlash, DFlashEncodeError, DFlashNewError, DFlashOutput},
         embedding::Embedding,
         sampling::{PRng, Sampling, SamplingMethod},
-        weaver::{EncodedWeaverTree, Weaver, WeaverEncodeError, WeaverNewError, WeaverTreeShape},
+        weaver::{EncodedWeaverTree, Weaver, WeaverCandidates, WeaverEncodeError, WeaverNewError, WeaverTreeShape},
     },
     safetensors::{ParameterLoader, ParameterLoaderError},
     utils::file,
@@ -103,6 +103,21 @@ pub struct TreeDraft<B: Backend> {
     dflash_output: DFlashOutput<B>,
     dflash_depth: u32,
     root_position: u32,
+    candidates: Option<WeaverCandidates<B>>,
+}
+
+impl<B: Backend> TreeDraft<B> {
+    pub async fn guess(
+        &self,
+        context: &B::Context,
+        root: u32,
+        budget: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<i32>)>, B::Error> {
+        let Some(candidates) = &self.candidates else {
+            return Ok(None);
+        };
+        candidates.guess(context, root, budget).await.map(Some)
+    }
 }
 
 enum ProposalSource<B: Backend> {
@@ -370,11 +385,18 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         let root_position = state.context_length();
         let dflash_output =
             self.dflash.encode_draft(target_embedding, target_output_token, dflash_depth, state, command_buffer)?;
+        let candidates = self
+            .weaver
+            .as_ref()
+            .filter(|_| matches!(shape.construction_method, DFlashTfmTreeConstructionMethod::Weaver { .. }))
+            .map(|weaver| weaver.encode_candidates(&dflash_output.logits, dflash_depth - 1, command_buffer))
+            .transpose()?;
 
         Ok(TreeDraft {
             dflash_output,
             dflash_depth,
             root_position,
+            candidates,
         })
     }
 
@@ -393,6 +415,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             dflash_output,
             dflash_depth,
             root_position,
+            candidates,
         } = draft;
 
         let source = match &shape.construction_method {
@@ -462,7 +485,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                     target_output_norm,
                     &dflash_output.draft_hidden,
                     target_embedding,
-                    &dflash_output.logits,
+                    candidates.as_ref().expect("weaver drafts are ranked"),
                     &depth_seeds,
                     target_output_token,
                     weaver_shape,
@@ -483,7 +506,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
     /// Encodes the tree of `shape` over `draft`, which [`Self::encode_draft`] encoded for the same shape.
     pub fn propose_tree(
         &self,
-        draft: TreeDraft<B>,
+        draft: &TreeDraft<B>,
         target_output_norm: impl BufferRef<Backend = B>,
         target_output_token: impl BufferRef<Backend = B, Buffer = B::GlobalGpuBuffer>,
         target_embedding: &Embedding<B>,
@@ -493,7 +516,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<TreeProposal<B>, DFlashTreeError<B>> {
         let source = self.encode_proposal(
-            &draft,
+            draft,
             target_output_norm,
             target_output_token,
             target_embedding,

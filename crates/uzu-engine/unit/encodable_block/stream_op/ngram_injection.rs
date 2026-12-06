@@ -211,7 +211,7 @@ impl Block {
     ) -> Vec<f32> {
         let num_tokens = tokens.len() as u32;
         let ngram_ids = self.block.ngram_ids(state, tokens, parents);
-        let rows = embedding_table_disk::start_lookup(&[(self.block.ngram_embedding(), ngram_ids)])
+        let rows = embedding_table_disk::start_lookup(&[(self.block.ngram_embedding(), ngram_ids)], None)
             .finish()
             .expect("lookup")
             .pop()

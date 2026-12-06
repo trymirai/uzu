@@ -43,7 +43,7 @@ impl IndexerMetalKernel {
                 PrepareDraftBlocksMetalKernel::new(context, true)?,
             ],
             scorers: [scorer(false)?, scorer(true)?],
-            top_k: RadixTopKSmallMetalKernel::new(context, DataType::F16, false, false)?,
+            top_k: RadixTopKSmallMetalKernel::new(context, DataType::F16, false, false, false, false)?,
         })
     }
 }
@@ -127,6 +127,9 @@ impl IndexerKernel for IndexerMetalKernel {
             rows,
             candidates,
             blocks,
+            None::<&mut <Metal as Backend>::ScratchBuffer>,
+            None::<&<Metal as Backend>::ScratchBuffer>,
+            1,
             command_buffer,
         );
         Ok(())

@@ -821,6 +821,7 @@ fn run_packed_half_pipeline(
             DataType::BF16,
             true,
             Some(BLOCK_SIZE),
+            ActivationType::SILU,
             GatedActMulSettings::default(),
         )
         .expect("gate reference")
@@ -833,20 +834,18 @@ fn run_packed_half_pipeline(
             batch,
             0,
             0,
-            ActivationType::SILU,
             &mut command_buffer,
         );
-        GatedActMul::<Metal>::quantized(&context, DataType::BF16, BLOCK_SIZE, format, GatedActMulSettings::default())
-            .expect("Metal PackedHalf gated activation")
-            .encode_pack_half(
-                &source_buffer,
-                &mut packed,
-                &factors_buffer,
-                k,
-                batch,
-                ActivationType::SILU,
-                &mut command_buffer,
-            );
+        GatedActMul::<Metal>::quantized(
+            &context,
+            DataType::BF16,
+            BLOCK_SIZE,
+            format,
+            ActivationType::SILU,
+            GatedActMulSettings::default(),
+        )
+        .expect("Metal PackedHalf gated activation")
+        .encode_pack_half(&source_buffer, &mut packed, &factors_buffer, k, batch, &mut command_buffer);
     }
     let arguments = quant_arguments(&mut buffers, &input);
     let arguments = MatmulArguments {

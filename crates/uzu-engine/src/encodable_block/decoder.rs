@@ -279,13 +279,14 @@ impl<B: Backend> Decoder<B> {
         self.transformer.has_pre_ngram_steps()
     }
 
-    pub fn start_ngram_read(
-        &self,
+    pub fn start_ngram_read<'a>(
+        &'a self,
         state: &mut TransformerState<B>,
         token_ids: &[u32],
         parents: Option<&[i32]>,
-    ) -> NGramRead<'_> {
-        self.transformer.start_ngram_read(state, token_ids, parents)
+        ahead: Option<NGramRead<'a>>,
+    ) -> NGramRead<'a> {
+        self.transformer.start_ngram_read(state, token_ids, parents, ahead)
     }
 
     pub fn finish_ngram_read(

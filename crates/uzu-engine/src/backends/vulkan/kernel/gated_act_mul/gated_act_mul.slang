@@ -27,7 +27,6 @@ func GatedActMul<T: IStorageFloat>(
   uint batch_dim,
   uint value_offset,
   uint value_row_stride,
-  [[PipelineVariants]] ActivationType act_type,
   [[Optional("custom_activation_alpha")]] float activation_alpha,
   [[Optional("clip_gate")]] float gate_clip_min,
   [[Optional("clip_gate")]] float gate_clip_max,
@@ -48,6 +47,7 @@ func GatedActMul<T: IStorageFloat>(
   [[Specialize]] bool custom_activation_alpha,
   [[Specialize]] bool clip_gate,
   [[Specialize]] bool clip_value,
+  [[Specialize]] ActivationType act_type,
 ) {
   static_assert(ACTIVATION_QUANTIZATION_TILE == 128, "one tile per workgroup");
   let column = tile * ACTIVATION_QUANTIZATION_TILE + subgroup_invocation();
