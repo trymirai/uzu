@@ -6,7 +6,7 @@ use crate::{
         kernel::{
             ActivationQuantization,
             matmul::{
-                arguments::MatmulArguments,
+                arguments::{MatmulArguments, MhcReaderUpMixArguments},
                 routing::{ActivationFormat, MatmulShape},
             },
         },
@@ -38,6 +38,22 @@ pub trait MatmulKernel: Sized + Send + Sync {
         >,
         command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), Self::Error>;
+
+    /// Returns the fused output when supported, or declines without allocating it.
+    fn encode_mhc_reader_up_mix(
+        &mut self,
+        _arguments: MhcReaderUpMixArguments<
+            '_,
+            Self::Backend,
+            impl BufferRef<Backend = Self::Backend>,
+            impl BufferRef<Backend = Self::Backend>,
+            impl BufferRef<Backend = Self::Backend>,
+            impl BufferRef<Backend = Self::Backend>,
+        >,
+        _command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<Option<<Self::Backend as Backend>::ScratchBuffer>, Self::Error> {
+        Ok(None)
+    }
 
     fn select_activation_quantization(
         &self,

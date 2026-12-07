@@ -2,11 +2,13 @@ use crate::{
     backends::{
         common::{
             Backend, BufferMut, BufferRef, CommandBufferEncoding,
+            gpu_types::gemm::GemmDTransform,
             kernel::{
                 ActivationQuantization,
                 activation_transform::ACTIVATION_SCALE_GROUP_SIZE,
                 matmul::{
-                    ActivationFormat, Int8CodeLayout, MatmulArguments, MatmulKernel, MatmulShape, QuantParamsLayout,
+                    ActivationFormat, Int8CodeLayout, MatmulA, MatmulArguments, MatmulB, MatmulKernel, MatmulShape,
+                    MhcReaderUpMixArguments, QuantParamsLayout, QuantizedCorrection, supports_mhc_reader_up_mix_rows,
                 },
             },
         },
@@ -15,15 +17,21 @@ use crate::{
             command_buffer::MetalCommandBufferEncoding,
             context::MetalContext,
             error::MetalError,
-            gpu_types::gemm::{GemmBLayout, GemmTiling},
-            kernel::matmul::{
-                GemmKernel, MatmulMetalError,
-                gemm::{self, GemmPlan, GemmProblem, small_batch_format, small_m_weights},
-                gemv::{GemvKernel, GemvSpecialization, GemvTile},
-                layout,
-                matmul_dispatch::MatmulDispatch,
-                matmul_output_work::MatmulOutputWork,
-                weight_block_k,
+            gpu_types::{
+                gemm::{GemmBLayout, GemmTiling},
+                matmul::GemmParams,
+            },
+            kernel::{
+                MhcReaderUpMixMetalKernel,
+                matmul::{
+                    GemmKernel, MatmulMetalError,
+                    gemm::{self, GemmPlan, GemmProblem, small_batch_format, small_m_weights},
+                    gemv::{GemvKernel, GemvSpecialization, GemvTile},
+                    layout,
+                    matmul_dispatch::MatmulDispatch,
+                    matmul_output_work::MatmulOutputWork,
+                    weight_block_k,
+                },
             },
         },
     },
@@ -37,7 +45,10 @@ pub struct MatmulMetalKernel {
     weights_data_type: DataType,
     input_data_type: DataType,
     output_data_type: DataType,
+    mhc_reader_up_mix: Option<MhcReaderUpMixMetalKernel>,
 }
+
+const MHC_READER_UP_MIX_MODEL_DIM: u32 = 2048;
 
 pub fn supports_integer_right_operand(shape: &MatmulShape) -> bool {
     matches!((shape.b_bits, shape.signed_codes), (Some(2), false) | (Some(4), _) | (Some(8), true))
@@ -190,6 +201,7 @@ impl MatmulKernel for MatmulMetalKernel {
             weights_data_type,
             input_data_type,
             output_data_type,
+            mhc_reader_up_mix: None,
         })
     }
 
@@ -321,6 +333,109 @@ impl MatmulKernel for MatmulMetalKernel {
         };
 
         self.gemm.encode_plan(arguments, plan, &self.output_work, command_buffer)
+    }
+
+    fn encode_mhc_reader_up_mix(
+        &mut self,
+        arguments: MhcReaderUpMixArguments<
+            '_,
+            Metal,
+            impl BufferRef<Backend = Metal>,
+            impl BufferRef<Backend = Metal>,
+            impl BufferRef<Backend = Metal>,
+            impl BufferRef<Backend = Metal>,
+        >,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<Option<<Metal as Backend>::ScratchBuffer>, Self::Error> {
+        let MhcReaderUpMixArguments {
+            a,
+            b,
+            d_ops,
+            normalized_streams,
+            mix_rht_factors,
+            m,
+            n,
+            k,
+        } = arguments;
+        if (self.weights_data_type, self.input_data_type, self.output_data_type)
+            != (DataType::BF16, DataType::BF16, DataType::BF16)
+            || !command_buffer.context().supports_mxu
+            || !supports_mhc_reader_up_mix_rows(m)
+            || n != 8192
+            || k != 256
+            || d_ops.mask() != GemmDTransform::RHT
+        {
+            return Ok(None);
+        }
+        let Some(up_rht_factors) = d_ops.rht_factors else {
+            return Ok(None);
+        };
+        let MatmulB::Quantized(quantized) = b else {
+            return Ok(None);
+        };
+        if quantized.bits() != 8
+            || quantized.group_size != 64
+            || !quantized.signed_codes
+            || !matches!(&quantized.correction, QuantizedCorrection::Symmetric)
+            || quantized.params.layout() != QuantParamsLayout::GroupOutput
+            || quantized.weights_layout != GemmBLayout::MxuTiled
+        {
+            return Ok(None);
+        }
+        let MatmulA::Int8Symmetric {
+            values: a_int8,
+            scales: a_scales,
+            group_sums: None,
+            quantization: a_quantization,
+        } = a
+        else {
+            return Ok(None);
+        };
+        if a_quantization.scale_group_size() != 128
+            || a_quantization.sum_group_size().is_some()
+            || a_quantization.code_layout() != Int8CodeLayout::Sequential
+        {
+            return Ok(None);
+        }
+
+        let params = [GemmParams {
+            M: m,
+            N: n,
+            K: k,
+            leading_dimension_a: k,
+            leading_dimension_b: k,
+            scale_output_stride: 1,
+            scale_group_stride: n,
+            zero_point_output_stride: 0,
+            zero_point_group_stride: 0,
+            leading_dimension_d: n,
+            threadgroups_per_column: m / 64,
+            threadgroups_per_row: n / 64,
+            aligned_inner_iterations: k / 64,
+            use_morton: false,
+            ab_scale: 1.0,
+        }];
+        if self.mhc_reader_up_mix.is_none() {
+            self.mhc_reader_up_mix = Some(MhcReaderUpMixMetalKernel::new(command_buffer.context())?);
+        }
+        let mut output =
+            command_buffer.allocate_scratch_for_shape(&[m, MHC_READER_UP_MIX_MODEL_DIM], self.output_data_type)?;
+        self.mhc_reader_up_mix.as_ref().unwrap().encode(
+            quantized.codes,
+            quantized.scales,
+            quantized.signed_codes,
+            a_int8,
+            a_scales,
+            up_rht_factors,
+            normalized_streams,
+            mix_rht_factors,
+            &mut output,
+            &params,
+            MHC_READER_UP_MIX_MODEL_DIM / 32,
+            m / 32,
+            command_buffer,
+        );
+        Ok(Some(output))
     }
 }
 

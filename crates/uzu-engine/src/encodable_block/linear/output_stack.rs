@@ -6,7 +6,7 @@ use crate::{
         gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
         kernel::{
             ActivationTransform, GatherVocabularyLogitsKernel, MapTokenIdsKernel,
-            matmul::{ActivationFormat, MatmulA, MatmulGather},
+            matmul::{ActivationFormat, MatmulA, MatmulGather, supports_mhc_reader_up_mix_rows},
         },
     },
     config::weight_matrix::{
@@ -16,7 +16,7 @@ use crate::{
     data_type::DataType,
     encodable_block::linear::{
         InputAccess, InputPreparationMode, InputRhtParameters, Linear, LinearBlockError, LinearEncodeError,
-        LinearInput, LinearInputPreparation, LinearMatmul, OutputBasis,
+        LinearInput, LinearInputPreparation, LinearMatmul, MhcReaderUpMixOutput, OutputBasis,
         input_preparation::{InputPreparation, ScalarPreparation, TrellisPreparation},
     },
     safetensors::{ParameterLoaderError, ParameterTree},
@@ -46,6 +46,50 @@ pub struct OutputStack<B: Backend> {
 }
 
 impl<B: Backend> OutputStack<B> {
+    pub(crate) async fn load_from_tree(
+        input_dim: u32,
+        output_dim: u32,
+        weights_data_type: DataType,
+        input_data_type: DataType,
+        output_data_type: DataType,
+        has_biases: bool,
+        mode: InputPreparationMode,
+        input_access: InputAccess,
+        output_basis: OutputBasis,
+        parameter_tree: &ParameterTree<'_, B>,
+        context: &B::Context,
+    ) -> Result<(Self, Option<LinearInputPreparation<B>>), LinearBlockError<B>> {
+        let weights_tree = parameter_tree.subtree("weights");
+        let spec = weights_tree.metadata::<AnyWeightMatrixSpec>("spec")?;
+        if matches!(output_basis, OutputBasis::Rotated) && !matches!(spec, AnyWeightMatrixSpec::HybridSpec(_)) {
+            return Err(LinearBlockError::UnsupportedConfiguration("expected input-output Hadamard transform".into()));
+        }
+        match spec {
+            spec @ (AnyWeightMatrixSpec::FullPrecisionSpec(_)
+            | AnyWeightMatrixSpec::MLXSpec(_)
+            | AnyWeightMatrixSpec::IntSpec(_)
+            | AnyWeightMatrixSpec::OutputStackSpec(_)
+            | AnyWeightMatrixSpec::HybridSpec(_)) => {
+                Self::load(
+                    input_dim,
+                    output_dim,
+                    weights_data_type,
+                    input_data_type,
+                    output_data_type,
+                    spec,
+                    &weights_tree,
+                    has_biases.then_some(parameter_tree),
+                    mode,
+                    input_access,
+                    output_basis,
+                    context,
+                )
+                .await
+            },
+            spec => Err(LinearBlockError::UnsupportedConfiguration(format!("{spec:?}"))),
+        }
+    }
+
     pub async fn load(
         input_dim: u32,
         output_dim: u32,
@@ -290,6 +334,61 @@ impl<B: Backend> OutputStack<B> {
 }
 
 impl<B: Backend> OutputStack<B> {
+    pub(crate) fn encode_mhc_reader_up_mix(
+        &self,
+        low_rank: &B::ScratchBuffer,
+        normalized: impl BufferRef<Backend = B>,
+        mix_rht: &InputRhtParameters<B>,
+        row_count: u32,
+        model_dim: u32,
+        stream_count: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<Option<MhcReaderUpMixOutput<B::ScratchBuffer>>, LinearEncodeError<B>> {
+        let [part] = &*self.parts else {
+            return Ok(None);
+        };
+        if !supports_mhc_reader_up_mix_rows(row_count)
+            || model_dim != 2048
+            || stream_count != 4
+            || mix_rht.hadamard_size != HADAMARD_TRANSFORM_BLOCK_SIZE
+            || self.data_type != DataType::BF16
+            || self.output_dim != stream_count * model_dim
+            || self.row_positions.is_some()
+            || self.output_rotation.is_some()
+            || part.rows != (0..self.output_dim)
+            || !matches!(&part.preparation, InputPreparation::Scalar(_))
+        {
+            return Ok(None);
+        }
+
+        let format = part.preparation.select_format(ActivationFormat::Trellis, || {
+            part.matrix.select_activation_format(row_count, None, command_buffer.context())
+        });
+        if !matches!(format, ActivationFormat::Int8(_)) {
+            return Ok(None);
+        }
+
+        let Some(prepared) = part
+            .preparation
+            .prepare(low_rank, row_count, format, command_buffer)
+            .map_err(LinearEncodeError::Backend)?
+        else {
+            return Ok(None);
+        };
+        if let Some(mixed) = part.matrix.encode_mhc_reader_up_mix(
+            prepared.as_ref(),
+            normalized,
+            &*mix_rht.signs,
+            row_count,
+            command_buffer,
+        )? {
+            Ok(Some(MhcReaderUpMixOutput::Fused(mixed)))
+        } else {
+            let logits = part.matrix.encode_input(prepared, row_count, command_buffer)?;
+            Ok(Some(MhcReaderUpMixOutput::Projected(logits)))
+        }
+    }
+
     pub fn encode_input(
         &self,
         input: MatmulA<impl BufferRef<Backend = B>>,

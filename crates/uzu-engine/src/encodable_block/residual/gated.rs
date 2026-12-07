@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use super::{PendingUpdate, ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput, encode_pre_norm};
 use crate::{
     backends::common::{
@@ -13,8 +11,8 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         linear::{
-            InputAccess, InputPreparationMode, InputRhtParameters, Linear, LinearBlockError, OutputBasis, OutputRows,
-            OutputStack,
+            InputAccess, InputPreparationMode, InputRhtParameters, Linear, LinearBlockError, MhcReaderUpMixOutput,
+            OutputBasis, OutputRows, OutputStack,
         },
         normalization::{Normalization, ShortcutMode},
     },
@@ -28,10 +26,10 @@ struct GatedStreamReader<B: Backend> {
     low_rank_dim: u32,
     norm: Normalization<B>,
     down_projection: OutputStack<B>,
-    up_projection: Box<dyn Linear<B>>,
+    up_projection: OutputStack<B>,
     low_rank_activation: <B::Kernels as Kernels>::GatedResidualLowRankActivationKernel,
     mix: <B::Kernels as Kernels>::GatedResidualMixKernel,
-    rht_signs: Option<Arc<B::GlobalGpuBuffer>>,
+    mix_rht: Option<InputRhtParameters<B>>,
 }
 
 impl<B: Backend> GatedStreamReader<B> {
@@ -80,17 +78,22 @@ impl<B: Backend> GatedStreamReader<B> {
             context,
         )
         .await?;
-        let up_projection = <dyn Linear<B>>::new(
+        let (up_projection, _) = OutputStack::load_from_tree(
             config.low_rank_dim,
             stream_dim,
             data_type,
+            data_type,
+            data_type,
             false,
+            InputPreparationMode::InLinear,
+            InputAccess::MayOverwrite,
+            OutputBasis::Original,
             &parameter_tree.subtree("up_projection"),
             context,
         )
         .await?;
 
-        let (hadamard_size, rht_signs) = input_rht.map(|rht| (rht.hadamard_size, rht.signs)).unzip();
+        let hadamard_size = input_rht.as_ref().map_or(0, |rht| rht.hadamard_size);
         Ok(Self {
             model_dim,
             stream_count: config.stream_count,
@@ -100,9 +103,9 @@ impl<B: Backend> GatedStreamReader<B> {
             up_projection,
             low_rank_activation: <B::Kernels as Kernels>::GatedResidualLowRankActivationKernel::new(context, data_type)
                 .map_err(ResidualNewError::Backend)?,
-            mix: <B::Kernels as Kernels>::GatedResidualMixKernel::new(context, data_type, hadamard_size.unwrap_or(0))
+            mix: <B::Kernels as Kernels>::GatedResidualMixKernel::new(context, data_type, hadamard_size)
                 .map_err(ResidualNewError::Backend)?,
-            rht_signs,
+            mix_rht: input_rht,
         })
     }
 
@@ -125,7 +128,7 @@ impl<B: Backend> GatedStreamReader<B> {
             )
             .map_err(ResidualEncodeError::Backend)?;
 
-        self.encode_normalized(normalized, row_count, command_buffer)
+        self.encode_normalized(normalized, row_count, false, command_buffer)
     }
 
     fn encode_pending(
@@ -146,13 +149,15 @@ impl<B: Backend> GatedStreamReader<B> {
             )
             .map_err(ResidualEncodeError::Backend)?;
 
-        self.encode_normalized(normalized, row_count, command_buffer)
+        // Pending updates are created only by the prefill-only defer path.
+        self.encode_normalized(normalized, row_count, true, command_buffer)
     }
 
     fn encode_normalized(
         &self,
         normalized: B::ScratchBuffer,
         row_count: u32,
+        allow_mhc_up_mix: bool,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(B::ScratchBuffer, B::ScratchBuffer), ResidualEncodeError<B>> {
         let mut low_rank = self.down_projection.encode_input(
@@ -168,7 +173,30 @@ impl<B: Backend> GatedStreamReader<B> {
             row_count * self.low_rank_dim,
             command_buffer,
         );
-        let mix_logits = self.up_projection.encode(low_rank, row_count, command_buffer)?;
+        let optimized = if allow_mhc_up_mix {
+            self.mix_rht
+                .as_ref()
+                .map(|mix_rht| {
+                    self.up_projection.encode_mhc_reader_up_mix(
+                        &low_rank,
+                        &normalized,
+                        mix_rht,
+                        row_count,
+                        self.model_dim,
+                        self.stream_count,
+                        command_buffer,
+                    )
+                })
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        let mix_logits = match optimized {
+            Some(MhcReaderUpMixOutput::Fused(mixed)) => return Ok((normalized, mixed)),
+            Some(MhcReaderUpMixOutput::Projected(logits)) => logits,
+            None => self.up_projection.encode(low_rank, row_count, command_buffer)?,
+        };
 
         let mut mixed = command_buffer
             .allocate_scratch(normalized.size() / self.stream_count as usize)
@@ -176,7 +204,7 @@ impl<B: Backend> GatedStreamReader<B> {
         self.mix.encode(
             &normalized,
             &mix_logits,
-            self.rht_signs.as_deref(),
+            self.mix_rht.as_ref().map(|rht| &*rht.signs),
             &mut mixed,
             self.model_dim,
             self.stream_count,

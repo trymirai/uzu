@@ -1,4 +1,4 @@
-use super::{MatmulOutput, matmul_a::MatmulA, matmul_b::MatmulB};
+use super::{MatmulOutput, d_ops::MatmulDOps, matmul_a::MatmulA, matmul_b::MatmulB};
 use crate::backends::common::{Backend, BufferMut, BufferRef};
 
 pub struct MatmulArguments<
@@ -15,6 +15,25 @@ pub struct MatmulArguments<
     pub b_transpose: bool,
     pub output: MatmulOutput<'d, B, TD>,
     pub gather: Option<MatmulGather<TI>>,
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+}
+
+/// Fused reader projection and stream mix. `n` describes the up projection; the result is the mixed output.
+pub struct MhcReaderUpMixArguments<
+    'd,
+    B: Backend,
+    TA: BufferRef<Backend = B>,
+    TB: BufferRef<Backend = B>,
+    TS: BufferRef<Backend = B>,
+    TR: BufferRef<Backend = B>,
+> {
+    pub a: MatmulA<TA>,
+    pub b: MatmulB<TB>,
+    pub d_ops: MatmulDOps<'d, B>,
+    pub normalized_streams: TS,
+    pub mix_rht_factors: TR,
     pub m: u32,
     pub n: u32,
     pub k: u32,

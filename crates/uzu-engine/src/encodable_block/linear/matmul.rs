@@ -9,7 +9,7 @@ use crate::{
             Kernels,
             matmul::{
                 ActivationFormat, MatmulA, MatmulArguments, MatmulB, MatmulDOps, MatmulGather, MatmulKernel,
-                MatmulOutput, MatmulShape,
+                MatmulOutput, MatmulShape, MhcReaderUpMixArguments,
             },
         },
     },
@@ -124,6 +124,32 @@ impl<B: Backend> LinearMatmul<B> {
         self.prepared_activation_format =
             self.kernel.lock().activation_preparation(&shape, self.matmul_b().weights_layout(), context);
         Ok(self.prepared_activation_format)
+    }
+
+    pub(super) fn encode_mhc_reader_up_mix(
+        &self,
+        a: MatmulA<impl BufferRef<Backend = B>>,
+        normalized: impl BufferRef<Backend = B>,
+        mix_rht_factors: impl BufferRef<Backend = B>,
+        batch_dim: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<Option<B::ScratchBuffer>, LinearEncodeError<B>> {
+        self.kernel
+            .lock()
+            .encode_mhc_reader_up_mix(
+                MhcReaderUpMixArguments {
+                    a,
+                    b: self.matmul_b(),
+                    d_ops: self.d_ops(),
+                    normalized_streams: normalized,
+                    mix_rht_factors,
+                    m: batch_dim,
+                    n: self.output_dim,
+                    k: self.input_dim,
+                },
+                command_buffer,
+            )
+            .map_err(LinearEncodeError::Matmul)
     }
 
     pub(super) fn encode_columns(

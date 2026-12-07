@@ -17,7 +17,7 @@ use crate::{
             matmul::{MatmulA, MatmulKernel},
         },
     },
-    config::weight_matrix::{AnyWeightMatrixSpec, output_stack::OutputStackError},
+    config::weight_matrix::output_stack::OutputStackError,
     data_type::DataType,
     safetensors::{ParameterLoaderError, ParameterTree},
 };
@@ -81,6 +81,11 @@ pub enum OutputBasis {
 pub struct LinearInputPreparation<B: Backend> {
     pub rht: InputRhtParameters<B>,
     pub activation_format: ActivationFormat,
+}
+
+pub(crate) enum MhcReaderUpMixOutput<T> {
+    Fused(T),
+    Projected(T),
 }
 
 #[derive(Debug, Error)]
@@ -235,35 +240,20 @@ impl<B: Backend> dyn Linear<B> {
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<(Box<dyn Linear<B>>, Option<LinearInputPreparation<B>>), LinearBlockError<B>> {
-        let weights_tree = parameter_tree.subtree("weights");
-        let spec = weights_tree.metadata::<AnyWeightMatrixSpec>("spec")?;
-        if matches!(output_basis, OutputBasis::Rotated) && !matches!(spec, AnyWeightMatrixSpec::HybridSpec(_)) {
-            return Err(LinearBlockError::UnsupportedConfiguration("expected input-output Hadamard transform".into()));
-        }
-        match spec {
-            spec @ (AnyWeightMatrixSpec::FullPrecisionSpec(_)
-            | AnyWeightMatrixSpec::MLXSpec(_)
-            | AnyWeightMatrixSpec::IntSpec(_)
-            | AnyWeightMatrixSpec::OutputStackSpec(_)
-            | AnyWeightMatrixSpec::HybridSpec(_)) => {
-                let (linear, preparation) = OutputStack::load(
-                    input_dimension,
-                    output_dimension,
-                    weights_data_type,
-                    input_data_type,
-                    output_data_type,
-                    spec,
-                    &weights_tree,
-                    has_biases.then_some(parameter_tree),
-                    input_preparation_mode,
-                    InputAccess::MayOverwrite,
-                    output_basis,
-                    context,
-                )
-                .await?;
-                Ok((Box::new(linear), preparation))
-            },
-            spec => Err(LinearBlockError::UnsupportedConfiguration(format!("{spec:?}"))),
-        }
+        let (linear, preparation) = OutputStack::load_from_tree(
+            input_dimension,
+            output_dimension,
+            weights_data_type,
+            input_data_type,
+            output_data_type,
+            has_biases,
+            input_preparation_mode,
+            InputAccess::MayOverwrite,
+            output_basis,
+            parameter_tree,
+            context,
+        )
+        .await?;
+        Ok((Box::new(linear), preparation))
     }
 }
