@@ -214,3 +214,242 @@ fn test_gated_residual_mix_bf16() {
     test_mix(96, 32);
     test_mix(384, 128);
 }
+
+#[uzu_test]
+fn test_gated_residual_read_fused() {
+    use crate::backends::common::{
+        gpu_types::gated_residual::GatedResidualReadWeights, kernel::gated_residual::GatedResidualReadKernel,
+    };
+
+    fn h32_inplace(slice: &mut [f32]) {
+        assert_eq!(slice.len() % 32, 0);
+        let inv_sqrt = 1.0f32 / 32.0f32.sqrt();
+        for blk in slice.as_chunks_mut::<32>().0 {
+            let mut stride = 1;
+            while stride < 32 {
+                for base in (0..32).step_by(stride * 2) {
+                    for i in 0..stride {
+                        let a = blk[base + i];
+                        let b = blk[base + i + stride];
+                        blk[base + i] = a + b;
+                        blk[base + i + stride] = a - b;
+                    }
+                }
+                stride *= 2;
+            }
+            for x in blk.iter_mut() {
+                *x *= inv_sqrt;
+            }
+        }
+    }
+
+    fn verify_case(
+        model_dim: usize,
+        stream_count: usize,
+        low_rank_dim: usize,
+        has_injection: bool,
+        has_mix_rht: bool,
+        row_offset: usize,
+        row_count: usize,
+    ) {
+        let stream_dim = stream_count * model_dim;
+        let total_rows = row_offset + row_count;
+        let epsilon = 1e-6f32;
+        let scale_offset = 1.0f32;
+
+        let stream: Vec<bf16> =
+            (0..total_rows * stream_dim).map(|i| bf16::from_f32((((i * 19 + 7) % 97) as f32 - 48.0) / 31.0)).collect();
+        let norm_scales: Vec<f32> = (0..stream_dim).map(|i| (((i * 13 + 3) % 41) as f32 - 20.0) / 40.0).collect();
+        let mix_rht_signs: Vec<i32> = (0..model_dim)
+            .map(|i| {
+                if (i * 37 + 31) % 2 == 0 {
+                    1
+                } else {
+                    -1
+                }
+            })
+            .collect();
+
+        let down_w: Vec<bf16> = (0..low_rank_dim * stream_dim)
+            .map(|i| bf16::from_f32((((i * 7 + 5) % 53) as f32 - 26.0) / 512.0))
+            .collect();
+        let up_w: Vec<bf16> = (0..stream_dim * low_rank_dim)
+            .map(|i| bf16::from_f32((((i * 11 + 3) % 47) as f32 - 23.0) / 128.0))
+            .collect();
+        let inj_w: Vec<bf16> = (0..stream_count * stream_dim)
+            .map(|i| bf16::from_f32((((i * 17 + 9) % 43) as f32 - 21.0) / 256.0))
+            .collect();
+
+        // CPU reference
+        let mut expected_mixed = vec![bf16::ZERO; row_count * model_dim];
+        let mut expected_inj = vec![bf16::ZERO; row_count * stream_count];
+        for t in 0..row_count {
+            let mut norm = vec![0.0f32; stream_dim];
+            for s in 0..stream_count {
+                let base = ((row_offset + t) * stream_count + s) * model_dim;
+                let sum_sq: f32 = (0..model_dim)
+                    .map(|c| {
+                        let v = stream[base + c].to_f32();
+                        v * v
+                    })
+                    .sum();
+                let rms_inv = 1.0f32 / (sum_sq / model_dim as f32 + epsilon).sqrt();
+                for c in 0..model_dim {
+                    let v = stream[base + c].to_f32() * rms_inv * (norm_scales[s * model_dim + c] + scale_offset);
+                    norm[s * model_dim + c] = bf16::from_f32(v).to_f32();
+                }
+            }
+            if has_injection {
+                for s in 0..stream_count {
+                    let dot: f32 = (0..stream_dim).map(|k| norm[k] * inj_w[s * stream_dim + k].to_f32()).sum();
+                    expected_inj[t * stream_count + s] = bf16::from_f32(dot);
+                }
+            }
+            let mut lr = vec![0.0f32; low_rank_dim];
+            for r in 0..low_rank_dim {
+                let dot: f32 = (0..stream_dim).map(|k| norm[k] * down_w[r * stream_dim + k].to_f32()).sum();
+                let x = bf16::from_f32(dot).to_f32() / stream_count as f32;
+                lr[r] = bf16::from_f32(x * sigmoid(x)).to_f32();
+            }
+            let mut mix_logits = vec![0.0f32; stream_dim];
+            for r in 0..stream_dim {
+                mix_logits[r] = (0..low_rank_dim).map(|k| lr[k] * up_w[r * low_rank_dim + k].to_f32()).sum();
+            }
+            let mut mixed = vec![0.0f32; model_dim];
+            for c in 0..model_dim {
+                let mut sum = 0.0f32;
+                for s in 0..stream_count {
+                    let g = bf16::from_f32(mix_logits[s * model_dim + c]).to_f32();
+                    sum += norm[s * model_dim + c] * sigmoid(g);
+                }
+                mixed[c] = sum / stream_count as f32;
+            }
+            if has_mix_rht {
+                for c in 0..model_dim {
+                    mixed[c] *= mix_rht_signs[c] as f32;
+                }
+                h32_inplace(&mut mixed);
+            }
+            for c in 0..model_dim {
+                expected_mixed[t * model_dim + c] = bf16::from_f32(mixed[c]);
+            }
+        }
+
+        fn run_on_backend<B: Backend>(
+            model_dim: usize,
+            stream_count: usize,
+            low_rank_dim: usize,
+            has_injection: bool,
+            has_mix_rht: bool,
+            row_offset: usize,
+            row_count: usize,
+            epsilon: f32,
+            scale_offset: f32,
+            stream: &[bf16],
+            norm_scales: &[f32],
+            down_w: &[bf16],
+            up_w: &[bf16],
+            inj_w: &[bf16],
+            mix_rht_signs: &[i32],
+            expected_mixed: &[bf16],
+            expected_inj: &[bf16],
+        ) {
+            let context = create_context::<B>();
+            if !<<B as Backend>::Kernels as Kernels>::GatedResidualReadKernel::supported(
+                &context,
+                model_dim as u32,
+                stream_count as u32,
+                low_rank_dim as u32,
+            )
+            .expect("supported failed")
+            {
+                return;
+            }
+            let kernel = <<B as Backend>::Kernels as Kernels>::GatedResidualReadKernel::new(
+                &context,
+                model_dim as u32,
+                stream_count as u32,
+                low_rank_dim as u32,
+                has_injection,
+                has_mix_rht,
+                epsilon,
+                scale_offset,
+            )
+            .expect("new failed");
+
+            let stream_buf = create_buffer_with_data::<B, bf16>(&context, stream);
+            let norm_scales_buf = create_buffer_with_data::<B, f32>(&context, norm_scales);
+            let mut down_w_buf = create_buffer_with_data::<B, bf16>(&context, down_w);
+            let mut up_w_buf = create_buffer_with_data::<B, bf16>(&context, up_w);
+            futures::executor::block_on(kernel.prepare_weights(&mut down_w_buf, &mut up_w_buf, &context))
+                .expect("prepare_weights failed");
+            let inj_w_buf = has_injection.then(|| create_buffer_with_data::<B, bf16>(&context, inj_w));
+            let mix_rht_buf = has_mix_rht.then(|| create_buffer_with_data::<B, i32>(&context, mix_rht_signs));
+
+            let mut mixed_out = create_buffer::<B, bf16>(&context, row_count * model_dim);
+            let mut inj_out = has_injection.then(|| create_buffer::<B, bf16>(&context, row_count * stream_count));
+
+            let weights = GatedResidualReadWeights {
+                norm_scales: &norm_scales_buf,
+                down_weights: &down_w_buf,
+                up_weights: &up_w_buf,
+                injection_weights: inj_w_buf.as_ref(),
+                mix_rht_signs: mix_rht_buf.as_ref(),
+            };
+            run::<B>(&context, |cb| {
+                kernel
+                    .encode(
+                        &stream_buf,
+                        weights,
+                        &mut mixed_out,
+                        inj_out.as_mut(),
+                        row_offset as u32,
+                        row_count as u32,
+                        cb,
+                    )
+                    .expect("encode failed");
+            });
+
+            let actual_mixed = buffer_to_vec::<B, bf16>(&context, &mixed_out);
+            let label = format!(
+                "GatedResidualRead D={model_dim} S={stream_count} R={low_rank_dim} inj={has_injection} rht={has_mix_rht} off={row_offset} b={row_count}"
+            );
+            assert_eq_float(expected_mixed, &actual_mixed, 2e-2, &label);
+            if let Some(inj_buf) = inj_out {
+                let actual_inj = buffer_to_vec::<B, bf16>(&context, &inj_buf);
+                assert_eq_float(expected_inj, &actual_inj, 2e-2, &format!("{label} injection"));
+            }
+        }
+
+        for_each_backend!(|B| {
+            run_on_backend::<B>(
+                model_dim,
+                stream_count,
+                low_rank_dim,
+                has_injection,
+                has_mix_rht,
+                row_offset,
+                row_count,
+                epsilon,
+                scale_offset,
+                &stream,
+                &norm_scales,
+                &down_w,
+                &up_w,
+                &inj_w,
+                &mix_rht_signs,
+                &expected_mixed,
+                &expected_inj,
+            );
+        });
+    }
+
+    for b in [1, 2, 4, 8, 16, 21] {
+        verify_case(128, 4, 64, true, true, 0, b);
+    }
+    verify_case(128, 4, 64, false, false, 3, 5);
+    verify_case(128, 2, 64, true, false, 0, 4);
+    for b in [1, 2, 4, 8, 9, 16, 35] {
+        verify_case(2048, 4, 256, true, true, 0, b);
+    }
+}

@@ -19,6 +19,7 @@ const _: () = {
 };
 
 mod attention;
+mod gated_residual;
 pub mod gdn;
 mod indexer;
 pub mod matmul;
@@ -38,9 +39,14 @@ impl Kernels for MetalKernels {
     type DeltaNetChunkedPrefill = gdn::chunked::MetalDeltaNetChunkedPrefill;
     type DeltaNetTreeVerify = TreeVerifyBlocks<Metal>;
     type MatmulKernel = matmul::MatmulMetalKernel;
+    type GatedResidualReadKernel = gated_residual::MetalGatedResidualReadKernel;
     type MoeKernel = moe::MetalMoeKernel;
     type RadixTopKSmall = radix_top_k_small::MetalRadixTopKSmall;
 }
+
+#[cfg(test)]
+#[path = "../../../../unit/backends/metal/kernel/gated_residual_bench.rs"]
+mod gated_residual_bench;
 
 #[cfg(test)]
 #[path = "../../../../unit/backends/metal/kernel/moe_bench.rs"]
