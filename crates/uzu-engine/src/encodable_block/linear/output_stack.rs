@@ -243,7 +243,7 @@ impl<B: Backend> OutputStack<B> {
                 && matches!(mode,
                     InputPreparationMode::AllowExternal { allow_quantized_activations }
                         if allow_quantized_activations || format == ActivationFormat::Bf16);
-            let (rht, format) = if use_external {
+            if use_external || matches!(mode, InputPreparationMode::InLinear) {
                 external = rht.map(|rht| LinearInputPreparation {
                     rht: InputRhtParameters {
                         hadamard_size: rht.hadamard_size,
@@ -251,6 +251,8 @@ impl<B: Backend> OutputStack<B> {
                     },
                     activation_format: format,
                 });
+            }
+            let (rht, format) = if use_external {
                 (None, ActivationFormat::Bf16)
             } else {
                 (rht, format)

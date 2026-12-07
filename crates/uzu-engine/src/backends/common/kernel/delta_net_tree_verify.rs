@@ -12,6 +12,9 @@ pub trait DeltaNetTreeVerify: Sized + Send + Sync {
 
     fn is_supported(context: &<Self::Backend as Backend>::Context) -> bool;
 
+    /// Whether `encode` writes the quantized out projection input given through its arguments.
+    fn writes_out_input() -> bool;
+
     fn new(
         context: &<Self::Backend as Backend>::Context,
         arguments: &TreeVerifyNewArguments,
@@ -30,6 +33,10 @@ impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = Unsupported<B>>>> DeltaNet
     type Backend = B;
 
     fn is_supported(_context: &B::Context) -> bool {
+        false
+    }
+
+    fn writes_out_input() -> bool {
         false
     }
 

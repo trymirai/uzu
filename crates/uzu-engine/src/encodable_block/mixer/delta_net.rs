@@ -11,13 +11,14 @@ use crate::{
             StateAdvanceKernel,
             delta_net_chunked_prefill::{DeltaNetChunkedPrefill, DeltaNetChunkedPrefillArgs},
             delta_net_tree_verify::DeltaNetTreeVerify as DeltaNetTreeVerifyTrait,
+            matmul::{ActivationFormat, MatmulA},
         },
     },
     config::token_mixer::delta_net::DeltaNetConfig,
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
-        linear::{InputRhtParameters, Linear, LinearBlockError},
+        linear::{InputPreparationMode, InputRhtParameters, Linear, LinearBlockError, OutputBasis},
         mixer::{
             Mixer, MixerEncodeError, MixerState,
             delta_net::tree_verify::{TreeVerifyEncodeArguments, TreeVerifyNewArguments},
@@ -145,6 +146,7 @@ pub struct DeltaNet<B: Backend> {
     tree_verify: Option<<B::Kernels as Kernels>::DeltaNetTreeVerify>,
     chunked: Option<<B::Kernels as Kernels>::DeltaNetChunkedPrefill>,
     out_projection: Box<dyn Linear<B>>,
+    out_input_rht: Option<InputRhtParameters<B>>,
 }
 
 #[derive(Debug, Error)]
@@ -261,6 +263,30 @@ impl<B: Backend> DeltaNet<B> {
             config.output_gate.act_type(),
         )
         .map_err(DeltaNetNewError::Backend)?;
+        let (out_projection, out_input) = <dyn Linear<B>>::new_with_input_preparation(
+            value_dim,
+            hidden_dim,
+            outer_data_type,
+            outer_data_type,
+            outer_data_type,
+            false,
+            InputPreparationMode::InLinear,
+            OutputBasis::Original,
+            &parameter_tree.subtree("out_proj"),
+            context,
+        )
+        .await?;
+        let out_input_rht = out_input.and_then(|input| {
+            if let ActivationFormat::Int8(quantization) = input.activation_format
+                && <<B::Kernels as Kernels>::DeltaNetTreeVerify as DeltaNetTreeVerifyTrait>::writes_out_input()
+                && quantization.sum_group_size().is_none()
+                && !quantization.code_layout().is_grouped_by_nibble()
+            {
+                Some(input.rht)
+            } else {
+                None
+            }
+        });
         // Tree verification loads four channels at a time (even head count) and keeps q / k tiles of up to 32 nodes in
         // threadgroup memory, which f32 does not fit.
         let tree_verify = if outer_data_type == DataType::BF16
@@ -277,6 +303,7 @@ impl<B: Backend> DeltaNet<B> {
                         head_v_dim: config.value_head_dim,
                         has_conv_bias: conv_config.has_biases,
                         act_type: config.output_gate.act_type(),
+                        output_hadamard_size: out_input_rht.as_ref().map_or(0, |rht| rht.hadamard_size),
                     },
                 )
                 .map_err(DeltaNetNewError::Backend)?,
@@ -292,16 +319,6 @@ impl<B: Backend> DeltaNet<B> {
             config.num_heads / config.num_groups,
         )
         .map_err(DeltaNetNewError::Backend)?;
-
-        let out_projection = <dyn Linear<B>>::new(
-            value_dim,
-            hidden_dim,
-            outer_data_type,
-            false,
-            &parameter_tree.subtree("out_proj"),
-            context,
-        )
-        .await?;
 
         Ok((
             Self {
@@ -333,6 +350,7 @@ impl<B: Backend> DeltaNet<B> {
                 tree_verify,
                 chunked,
                 out_projection,
+                out_input_rht,
             },
             in_projection_input_hadamard_factors,
         ))
@@ -362,6 +380,20 @@ impl<B: Backend> DeltaNet<B> {
             .allocate_scratch_for_shape(&[tree_size, self.num_heads], INNER_DATA_TYPE)
             .map_err(MixerEncodeError::Backend)?;
 
+        let (mut out_codes, mut out_scales) = (None, None);
+        if self.out_input_rht.is_some() {
+            out_codes = Some(
+                command_buffer
+                    .allocate_scratch_for_shape(&[tree_size, self.value_dim], DataType::I8)
+                    .map_err(MixerEncodeError::Backend)?,
+            );
+            out_scales = Some(
+                command_buffer
+                    .allocate_scratch_for_shape(&[tree_size, self.num_heads], INNER_DATA_TYPE)
+                    .map_err(MixerEncodeError::Backend)?,
+            );
+        }
+
         let delta_output = tree_verify
             .encode(
                 TreeVerifyEncodeArguments {
@@ -381,12 +413,28 @@ impl<B: Backend> DeltaNet<B> {
                     norm_epsilon: self.norm_epsilon,
                     activation_alpha: self.output_gate_alpha,
                     tree_size,
+                    output_codes: out_codes.as_mut(),
+                    output_scales: out_scales.as_mut(),
+                    output_signs: self.out_input_rht.as_ref().map(|rht| &*rht.signs),
                 },
                 command_buffer,
             )
             .map_err(MixerEncodeError::Backend)?;
 
-        let output = self.out_projection.encode(delta_output, tree_size, command_buffer)?;
+        let delta_output = match (
+            out_codes,
+            out_scales,
+            self.out_projection.select_activation_format(tree_size, None, command_buffer.context()),
+        ) {
+            (Some(values), Some(scales), ActivationFormat::Int8(quantization)) => MatmulA::Int8Symmetric {
+                values,
+                scales,
+                group_sums: None,
+                quantization,
+            },
+            _ => MatmulA::full_precision(delta_output),
+        };
+        let output = self.out_projection.encode_input(delta_output, tree_size, command_buffer)?;
         state.suffix_status = Some(DeltaNetSuffixStatus::Tree {
             in_proj: in_projected,
             k,
