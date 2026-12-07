@@ -292,11 +292,16 @@ pub struct TransformerPass<B: Backend> {
     hidden_features: Vec<B::ScratchBuffer>,
     output_range: Option<Range<u32>>,
     next_step: usize,
+    skip_dflash_features: bool,
 }
 
 impl<B: Backend> TransformerPass<B> {
     pub fn output_range(&self) -> Option<Range<u32>> {
         self.output_range
+    }
+
+    pub(super) fn skip_dflash_features(&mut self) {
+        self.skip_dflash_features = true;
     }
 }
 
@@ -554,6 +559,7 @@ impl<B: Backend> Transformer<B> {
             hidden_features: Vec::with_capacity(self.schedule.hidden_capture_count as usize),
             output_range,
             next_step: 0,
+            skip_dflash_features: false,
         })
     }
 
@@ -592,6 +598,7 @@ impl<B: Backend> Transformer<B> {
             mut hidden_features,
             output_range,
             next_step,
+            skip_dflash_features,
         } = pass;
         let readout_step_count = if self.schedule.has_readout_hiddens || output_range.is_some() {
             self.schedule.readout_steps.len()
@@ -603,6 +610,8 @@ impl<B: Backend> Transformer<B> {
 
         let cache_step_count = self.schedule.cache_steps.len();
         let cache_until = usize::min(until, cache_step_count);
+        let has_cache_loop =
+            skip_dflash_features && self.schedule.cache_steps.iter().any(|step| step.loop_action.is_some());
         let mut pending_update = None;
         for step_index in next_step..cache_until {
             let step = &self.schedule.cache_steps[step_index];
@@ -627,6 +636,16 @@ impl<B: Backend> Transformer<B> {
             });
 
             let layer = &self.layers[step.layer.0 as usize];
+            let skip_last_mlp = skip_dflash_features
+                && batch_dim.is_prefill()
+                && output_range.is_none()
+                && layer_state.is_some()
+                && cache_until == cache_step_count
+                && self.schedule.readout_steps.is_empty()
+                && !has_cache_loop
+                && step_index + 1 == cache_step_count
+                && matches!(step.state, StepState::Owned(_))
+                && layer.can_skip_last_mlp();
             let defer_update = batch_dim.is_prefill()
                 && step_index + 1 < cache_until
                 && !step.captures_hidden
@@ -639,10 +658,11 @@ impl<B: Backend> Transformer<B> {
                 layer_state,
                 &mut pending_update,
                 defer_update,
+                skip_last_mlp,
                 command_buffer,
             )?;
 
-            if step.captures_hidden {
+            if step.captures_hidden && !skip_dflash_features {
                 let feature = self
                     .residual_head
                     .capture_hidden_feature(&stream, batch_dim.size(), command_buffer)
@@ -666,7 +686,7 @@ impl<B: Backend> Transformer<B> {
             let layer = &self.layers[step.layer.0 as usize];
             stream = layer.encode(stream, per_layer_inputs, batch_dim, layer_state, command_buffer)?;
 
-            if step.captures_hidden {
+            if step.captures_hidden && !skip_dflash_features {
                 let feature = self
                     .residual_head
                     .capture_hidden_feature(&stream, batch_dim.size(), command_buffer)
@@ -680,6 +700,7 @@ impl<B: Backend> Transformer<B> {
             hidden_features,
             output_range,
             next_step: until,
+            skip_dflash_features,
         })
     }
 
@@ -696,10 +717,18 @@ impl<B: Backend> Transformer<B> {
             stream,
             hidden_features,
             output_range,
+            skip_dflash_features,
             ..
         } = self.encode_steps(pass, usize::MAX, per_layer_inputs, batch_dim, state, command_buffer)?;
 
-        debug_assert_eq!(hidden_features.len(), self.schedule.hidden_capture_count as usize);
+        debug_assert_eq!(
+            hidden_features.len(),
+            if skip_dflash_features {
+                0
+            } else {
+                self.schedule.hidden_capture_count as usize
+            }
+        );
         let hidden_features = hidden_features.into_boxed_slice();
 
         let Some(output_range) = output_range else {

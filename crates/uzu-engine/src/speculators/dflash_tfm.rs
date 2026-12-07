@@ -276,6 +276,15 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         self.dflash.max_context_length()
     }
 
+    pub fn skips_prefill_target_features(
+        &self,
+        state: &DFlashState<B>,
+        row_count: u32,
+        prefill_end: u32,
+    ) -> bool {
+        self.dflash.skips_prefill_features(state.context_length(), row_count, Some(prefill_end))
+    }
+
     pub fn empty_state(
         &self,
         context_capacity: u32,

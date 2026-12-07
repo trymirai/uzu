@@ -56,6 +56,12 @@ pub struct DecoderPass<B: Backend> {
     per_layer_inputs: Option<B::ScratchBuffer>,
 }
 
+impl<B: Backend> DecoderPass<B> {
+    pub(crate) fn skip_dflash_features(&mut self) {
+        self.transformer.skip_dflash_features();
+    }
+}
+
 impl<B: Backend> Decoder<B> {
     pub(crate) fn embedding(&self) -> &Embedding<B> {
         &self.embedding

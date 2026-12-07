@@ -1020,7 +1020,14 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             command_buffer.allocate_constant_from_slice(&tokens_u32).map_err(LanguageModelStreamError::Backend)?;
         let batch_dim = BatchTopology::prefill(row_count);
         let output_range = sample.then(|| (row_count - 1..row_count).into());
+        let skip_dflash_features = !sample
+            && model.speculator.as_ref().zip(model_state.speculator_state.as_ref()).is_some_and(
+                |(speculator, state)| speculator.skips_prefill_target_features(state, row_count, prefill_end),
+            );
         let mut pass = model.decoder.begin(&token_ids, &batch_dim, output_range, command_buffer)?;
+        if skip_dflash_features {
+            pass.skip_dflash_features();
+        }
 
         // Overlap first layer (this is mostly for chunk 0, later chunks are overllaped with entire earlier chunks)
         if model.decoder.has_pre_ngram_steps() {

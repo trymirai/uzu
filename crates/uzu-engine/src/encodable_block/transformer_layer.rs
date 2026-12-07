@@ -540,7 +540,7 @@ impl<B: Backend> TransformerLayer<B> {
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
         let mut pending = None;
-        self.encode_with_pending(stream, per_layer_inputs, batch_dim, state, &mut pending, false, command_buffer)
+        self.encode_with_pending(stream, per_layer_inputs, batch_dim, state, &mut pending, false, false, command_buffer)
     }
 
     pub(super) fn encode_with_pending(
@@ -551,10 +551,12 @@ impl<B: Backend> TransformerLayer<B> {
         state: Option<(MaybeMut<dyn MixerState<B>>, Option<&mut StreamOpStates<B>>)>,
         pending: &mut Option<PendingUpdate<B>>,
         defer_update: bool,
+        skip_mlp: bool,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
         let row_count = batch_dim.size();
-        let defer_mixer_update = batch_dim.is_prefill()
+        let defer_mixer_update = !skip_mlp
+            && batch_dim.is_prefill()
             && self.mixer_sublayer.connection.is_gated()
             && self.mlp_sublayer.connection.is_gated();
 
@@ -576,6 +578,12 @@ impl<B: Backend> TransformerLayer<B> {
             command_buffer,
             |hidden, command_buffer| Ok(self.mixer.encode(hidden, batch_dim, state, command_buffer)?),
         )?;
+
+        if skip_mlp {
+            debug_assert!(!defer_update);
+            debug_assert!(pending.is_none());
+            return Ok(stream);
+        }
 
         stream = self.mlp_sublayer.encode(
             stream,
@@ -610,5 +618,9 @@ impl<B: Backend> TransformerLayer<B> {
             && next.prologue.is_empty()
             && self.mlp_sublayer.connection.is_gated()
             && next.mixer_sublayer.connection.is_gated()
+    }
+
+    pub(super) fn can_skip_last_mlp(&self) -> bool {
+        self.epilogue.is_empty()
     }
 }

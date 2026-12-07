@@ -244,6 +244,20 @@ impl<B: Backend> DFlash<B> {
         self.block_size
     }
 
+    pub fn skips_prefill_features(
+        &self,
+        context_length: u32,
+        row_count: u32,
+        prefill_end: Option<u32>,
+    ) -> bool {
+        prefill_end.zip(self.attention_window).is_some_and(|(end, window)| {
+            context_length
+                .checked_add(row_count)
+                .and_then(|context_length| context_length.checked_add(window))
+                .is_some_and(|context_length| context_length <= end)
+        })
+    }
+
     pub fn max_context_length(&self) -> u32 {
         self.max_context_length
     }
@@ -287,7 +301,7 @@ impl<B: Backend> DFlash<B> {
         assert!(context_length <= self.max_context_length, "DFlash context exceeds configured RoPE capacity");
 
         // Prefill rows that end before the draft attention window of the prefill's end are never read.
-        if prefill_end.zip(self.attention_window).is_some_and(|(end, window)| context_length + window <= end) {
+        if self.skips_prefill_features(state.context_length, num_tokens, prefill_end) {
             for mixer_state in state.layer_states.iter_mut() {
                 (mixer_state.as_mut() as &mut dyn Any)
                     .downcast_mut::<AttentionState<B>>()
