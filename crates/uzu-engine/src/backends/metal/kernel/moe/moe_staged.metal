@@ -980,6 +980,7 @@ KERNEL(MoeGateUpDirect)(
     const device float2* input_scales,
     device bfloat* hidden,
     device float2* hidden_scales,
+    const constant uint& batch_size OPTIONAL(batch_dim == 0),
     const uint model_dim SPECIALIZE,
     const uint hidden_dim SPECIALIZE,
     const uint num_shared SPECIALIZE,
@@ -1002,17 +1003,17 @@ KERNEL(MoeGateUpDirect)(
     uint sg THREADS(4)
 ) {
   constexpr uint CHUNK = 32u;
+  const uint batch = batch_dim == 0u ? batch_size : batch_dim;
   const uint blocks = hidden_dim / 64u;
   auto& sync = *reinterpret_cast<device StagedSync*>(sync_raw);
   const device StagedChunk* chunks = reinterpret_cast<const device StagedChunk*>(chunks_raw);
   const uint total_chunks =
-      num_shared * div_ceil(batch_dim, CHUNK) + atomic_load_explicit(&sync.chunk_count, memory_order_relaxed);
+      num_shared * div_ceil(batch, CHUNK) + atomic_load_explicit(&sync.chunk_count, memory_order_relaxed);
   const uint end = total_chunks * blocks;
   if (worker >= end)
     return;
 
-  const WorkChunk w =
-      decode_staged_chunk(worker, blocks, routes, chunks, num_shared, num_active, batch_dim, CHUNK, true);
+  const WorkChunk w = decode_staged_chunk(worker, blocks, routes, chunks, num_shared, num_active, batch, CHUNK, true);
   const uint h_block = w.block_idx * 64u;
   const uint sg_row0 = (sg & 1u) * hidden_dim + h_block + (sg >> 1u) * 32u;
   const ExpertSlice mat =

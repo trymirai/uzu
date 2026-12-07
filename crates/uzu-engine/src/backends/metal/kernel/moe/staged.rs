@@ -23,13 +23,17 @@ use crate::{
 
 const DIRECT_GATE_UP_1024_BATCH: u32 = 1024;
 const DIRECT_GATE_UP_1536_BATCH: u32 = 1536;
+const DIRECT_GATE_UP_MEDIUM_MIN_BATCH: u32 = 768;
+const DIRECT_GATE_UP_MEDIUM_MAX_BATCH: u32 = 832;
 // floor((8 * batch + 31 * 256) / 32) routed chunks plus ceil(batch / 32) shared chunks, times 8 stripes.
 const DIRECT_GATE_UP_1024_WORKERS: u32 = 4288;
 const DIRECT_GATE_UP_1536_WORKERS: u32 = 5440;
+const DIRECT_GATE_UP_MEDIUM_WORKERS: u32 = 3856;
 const DIRECT_GATE_UP_CORES: u32 = 40;
 
 struct Projections {
     gate_up: MoeGateUpMetalKernel,
+    gate_up_direct_medium: Option<MoeGateUpDirectMetalKernel>,
     gate_up_direct_1024: Option<MoeGateUpDirectMetalKernel>,
     gate_up_direct_1536: Option<MoeGateUpDirectMetalKernel>,
     down: MoeDownMetalKernel,
@@ -57,14 +61,17 @@ impl Projections {
     ) -> Result<(), MetalError> {
         let direct_gate_up = if prefill {
             match batch {
-                DIRECT_GATE_UP_1024_BATCH => self.gate_up_direct_1024.as_ref(),
-                DIRECT_GATE_UP_1536_BATCH => self.gate_up_direct_1536.as_ref(),
+                DIRECT_GATE_UP_MEDIUM_MIN_BATCH..=DIRECT_GATE_UP_MEDIUM_MAX_BATCH => {
+                    self.gate_up_direct_medium.as_ref().map(|kernel| (kernel, Some(batch)))
+                },
+                DIRECT_GATE_UP_1024_BATCH => self.gate_up_direct_1024.as_ref().map(|kernel| (kernel, None)),
+                DIRECT_GATE_UP_1536_BATCH => self.gate_up_direct_1536.as_ref().map(|kernel| (kernel, None)),
                 _ => None,
             }
         } else {
             None
         };
-        if let Some(gate_up) = direct_gate_up {
+        if let Some((gate_up, batch_size)) = direct_gate_up {
             gate_up.encode(
                 input,
                 weights,
@@ -74,6 +81,7 @@ impl Projections {
                 input_scales.expect("grouped A8 input scales"),
                 &mut *hidden_output,
                 hidden_scales.as_deref_mut().expect("grouped A8 output scales"),
+                batch_size,
                 cb,
             );
         } else {
@@ -227,6 +235,7 @@ impl MoeStaged {
                     activation.up_soft_cap.is_some(),
                     activation.up_soft_cap.unwrap_or_default(),
                 )?,
+                gate_up_direct_medium: make_direct_gate_up(0, DIRECT_GATE_UP_MEDIUM_WORKERS)?,
                 gate_up_direct_1024: make_direct_gate_up(DIRECT_GATE_UP_1024_BATCH, DIRECT_GATE_UP_1024_WORKERS)?,
                 gate_up_direct_1536: make_direct_gate_up(DIRECT_GATE_UP_1536_BATCH, DIRECT_GATE_UP_1536_WORKERS)?,
                 down: MoeDownMetalKernel::new(
