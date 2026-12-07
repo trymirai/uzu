@@ -239,26 +239,99 @@ fn plan_ngram_prefill_chunks(
     chunks
 }
 
-fn prefill_token_chunks(
-    tokens: &[u64],
-    max_batch: usize,
-    use_ngram_ramp: bool,
-) -> Vec<&[u64]> {
-    if tokens.is_empty() {
-        return Vec::new();
+const HISTORICAL_CHUNK_SIZE: usize = 1024;
+const INTERIOR_REBLOCK_SIZE: usize = 1536;
+
+#[derive(Clone, Copy)]
+struct InteriorReblockPlan {
+    opening: usize,
+    triplets: usize,
+    remaining_chunks: usize,
+}
+
+impl InteriorReblockPlan {
+    fn new(prefix_len: usize) -> Option<Self> {
+        let remainder = prefix_len % HISTORICAL_CHUNK_SIZE;
+        let opening = if remainder == 0 {
+            HISTORICAL_CHUNK_SIZE
+        } else {
+            remainder
+        };
+        let interior_len = prefix_len.checked_sub(opening + 2 * HISTORICAL_CHUNK_SIZE)?;
+        let triplets = interior_len / (3 * HISTORICAL_CHUNK_SIZE);
+        (triplets > 0).then_some(Self {
+            opening,
+            triplets,
+            remaining_chunks: interior_len % (3 * HISTORICAL_CHUNK_SIZE) / HISTORICAL_CHUNK_SIZE,
+        })
     }
-    if !use_ngram_ramp {
-        return tokens.rchunks(max_batch).rev().collect();
+
+    fn last_widened_end(self) -> usize {
+        self.opening + HISTORICAL_CHUNK_SIZE + self.triplets * 3 * HISTORICAL_CHUNK_SIZE
     }
+
+    fn chunk_sizes(self) -> Vec<usize> {
+        once(self.opening)
+            .chain(once(HISTORICAL_CHUNK_SIZE))
+            .chain(repeat_n(INTERIOR_REBLOCK_SIZE, self.triplets * 2))
+            .chain(repeat_n(HISTORICAL_CHUNK_SIZE, self.remaining_chunks + 1))
+            .collect()
+    }
+}
+
+fn historical_chunk_sizes(
+    total: usize,
+    prefix_size: usize,
+    reblock: Option<InteriorReblockPlan>,
+) -> Vec<usize> {
+    let mut sizes = if let Some(plan) = reblock {
+        plan.chunk_sizes()
+    } else {
+        let full_chunks = prefix_size / HISTORICAL_CHUNK_SIZE;
+        let first_chunk = prefix_size % HISTORICAL_CHUNK_SIZE;
+        (first_chunk > 0)
+            .then_some(first_chunk)
+            .into_iter()
+            .chain(repeat_n(HISTORICAL_CHUNK_SIZE, full_chunks))
+            .collect()
+    };
+    debug_assert_eq!(sizes.iter().sum::<usize>(), prefix_size);
+    sizes.push(total - prefix_size);
+    sizes
+}
+
+fn split_tokens<'a>(
+    tokens: &'a [u64],
+    sizes: &[usize],
+) -> Vec<&'a [u64]> {
+    assert_eq!(sizes.iter().sum::<usize>(), tokens.len());
     let mut offset = 0;
-    plan_ngram_prefill_chunks(tokens.len(), max_batch)
-        .into_iter()
-        .map(|size| {
+    sizes
+        .iter()
+        .map(|&size| {
             let chunk = &tokens[offset..offset + size];
             offset += size;
             chunk
         })
         .collect()
+}
+
+fn prefill_token_chunks<'a>(
+    tokens: &'a [u64],
+    max_batch: usize,
+    use_ngram_ramp: bool,
+    historical_plan: Option<&[usize]>,
+) -> Vec<&'a [u64]> {
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    if let Some(sizes) = historical_plan {
+        return split_tokens(tokens, sizes);
+    }
+    if !use_ngram_ramp {
+        return tokens.rchunks(max_batch).rev().collect();
+    }
+    split_tokens(tokens, &plan_ngram_prefill_chunks(tokens.len(), max_batch))
 }
 
 impl<'a, B: Backend> StreamEnqueuer<'a, B> {
@@ -343,8 +416,31 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         // NOTE: this is required for attention correctness (hardcoded suffix
         // capacity). This is really bad design, attention should be rewritten to
         // allow on-demand suffix length
-        let batch_size = ATTENTION_SUFFIX_CAPACITY as usize;
         let use_ngram_ramp = self.model.decoder.has_ngram_embeddings();
+        let historical_sizes = if use_ngram_ramp
+            && self.model_state.transformer_state.context_length() == 0
+            && let [LanguageModelInput::Tokens(tokens)] = input
+            && tokens.len() > HISTORICAL_CHUNK_SIZE
+            && let Some((speculator, state)) =
+                self.model.speculator.as_ref().zip(self.model_state.speculator_state.as_ref())
+            && state.context_length() == 0
+        {
+            let minimum_prefix = tokens.len().saturating_sub(HISTORICAL_CHUNK_SIZE);
+            let overlap_ngram_read = !self.model.decoder.prefill_cache_skips_trailing_layers()
+                && (1..HISTORICAL_CHUNK_SIZE / 4).contains(&minimum_prefix);
+            let prefix_size = if overlap_ngram_read {
+                HISTORICAL_CHUNK_SIZE / 4
+            } else {
+                minimum_prefix
+            };
+            let reblock = InteriorReblockPlan::new(prefix_size).filter(|plan| {
+                speculator.skips_prefill_target_features(state, plan.last_widened_end() as u32, tokens.len() as u32)
+            });
+            Some(historical_chunk_sizes(tokens.len(), prefix_size, reblock))
+        } else {
+            None
+        };
+        let batch_size = ATTENTION_SUFFIX_CAPACITY as usize;
 
         let mut total_input_length = 0;
         let mut max_batch_length = 0;
@@ -353,7 +449,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             match part {
                 LanguageModelInput::Tokens(tokens) => {
                     total_input_length += tokens.len();
-                    for chunk in prefill_token_chunks(tokens, batch_size, use_ngram_ramp) {
+                    for chunk in prefill_token_chunks(tokens, batch_size, use_ngram_ramp, historical_sizes.as_deref()) {
                         max_batch_length = max_batch_length.max(chunk.len());
                         number_of_batches += 1;
                     }
@@ -387,7 +483,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         };
 
         // Only the last nonempty text chunk supplies logits for sampling.
-        let mut last_chunks = prefill_token_chunks(last_tokens, batch_size, use_ngram_ramp);
+        let mut last_chunks =
+            prefill_token_chunks(last_tokens, batch_size, use_ngram_ramp, historical_sizes.as_deref());
         let mut final_chunk = last_chunks.pop().expect("last_tokens is non-empty");
         let prefill_end = self.model_state.transformer_state.context_length() + total_input_length as u32;
         let new_context_length = prefill_end - final_chunk.len() as u32;
@@ -408,10 +505,12 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
 
         let prefix_steps = prefill_parts
             .flat_map(|part| match part {
-                LanguageModelInput::Tokens(tokens) => prefill_token_chunks(tokens, batch_size, use_ngram_ramp)
-                    .into_iter()
-                    .map(LanguageModelInput::Tokens)
-                    .collect::<Vec<_>>(),
+                LanguageModelInput::Tokens(tokens) => {
+                    prefill_token_chunks(tokens, batch_size, use_ngram_ramp, historical_sizes.as_deref())
+                        .into_iter()
+                        .map(LanguageModelInput::Tokens)
+                        .collect::<Vec<_>>()
+                },
                 image => vec![image],
             })
             .chain(last_chunks.into_iter().map(LanguageModelInput::Tokens));
