@@ -1,4 +1,5 @@
 #include "../../common/dsl.h"
+#include "../../common/unpack.h"
 #include "../common/quant_unpack.h"
 #include "common/trellis.h"
 
@@ -89,7 +90,7 @@ KERNEL(GemmTrellisDecode)(
         if constexpr (TAIL_BITING) {
           x = float4(reinterpret_cast<const device packed_vec<bfloat, 4>*>(activations)[offset / 4]);
         } else {
-          x = int8_to_float(*reinterpret_cast<const device uint*>(activations + offset));
+          x = float4(unpack_word_i8_to_f16(*reinterpret_cast<const device uint*>(activations + offset)));
         }
         METAL_PRAGMA_UNROLL
         for (uint r = 0; r < ROWS; ++r) {

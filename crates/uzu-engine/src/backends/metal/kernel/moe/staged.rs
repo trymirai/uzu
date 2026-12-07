@@ -9,7 +9,7 @@ use crate::{
             command_buffer::MetalCommandBufferEncoding,
             context::MetalContext,
             error::MetalError,
-            gpu_types::moe::MoeMatmul,
+            gpu_types::matmul::MetalMatmul,
             kernel::{
                 MoeDownMetalKernel, MoeGateUpMetalKernel, MoeGroupExpertsMetalKernel, MoeOutputMetalKernel,
                 MoePrepareInputMetalKernel, MoeRouterLogitsMetalKernel, MoeSelectExpertsMetalKernel,
@@ -101,13 +101,7 @@ impl MoeStaged {
         let activation = shape.activation;
         let (gate_min, gate_max) = activation.gate_clipping.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
         let (up_min, up_max) = activation.up_clipping.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
-        let matmul = if context.supports_mxu_narrow_tile_sizes {
-            MoeMatmul::Mxu8x16x16
-        } else if context.supports_mxu {
-            MoeMatmul::Mxu16x16x16
-        } else {
-            MoeMatmul::SimdMat8x8x8
-        };
+        let matmul = MetalMatmul::best_for(context);
         let int8_mxu = matmul.is_mxu()
             && match format {
                 MoeExpertFormat::MiraiM => model.is_multiple_of(64) && hidden.is_multiple_of(64),

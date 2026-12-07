@@ -27,7 +27,6 @@ func Normalization<
   uint element_count,
   float epsilon,
   float scale_offset,
-  uint mixture_size,
   [[Groups("batch_size")]] uint batch_idx,
   [[Threads("1024")]] uint tid,
   [[Specialize]] bool in_place,
@@ -42,7 +41,6 @@ func Normalization<
 ) {
   static_assert(NORMALIZATION_THREADS == 1024, "Threads(1024)");
   let row = batch_idx * element_count;
-  let affine_row = (batch_idx % mixture_size) * element_count;
   let invocation = subgroup_invocation();
 
   float sum = 0.0;
@@ -82,7 +80,7 @@ func Normalization<
       let x = residual_add ? shortcut[row + i].toFloat() : in_place_load(input, output, row + i, in_place);
       value = (x - mean) * rms_inv;
       if (has_scales) {
-        let scale = scales[affine_row + i].toFloat() + scale_offset;
+        let scale = scales[i].toFloat() + scale_offset;
         value = full_layer ? value * scale : round_to<OutputT>(round_to<OutputT>(value) * round_to<OutputT>(scale));
       }
       // The input Hadamard transform rotates the unrounded values.
@@ -90,7 +88,7 @@ func Normalization<
         value = round_to<OutputT>(value);
       }
       if (has_biases) {
-        value += biases[affine_row + i].toFloat();
+        value += biases[i].toFloat();
       }
     }
     if (use_hadamard) {

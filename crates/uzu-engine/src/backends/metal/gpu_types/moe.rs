@@ -1,25 +1,11 @@
-use derive_more::Display;
 use uzu_engine_macros::gpu_type;
 
 use crate::backends::{
     common::{BufferMut, GpuBuffer, gpu_types::moe::MoeExpertFormat},
-    metal::Metal,
+    metal::{Metal, gpu_types::matmul::MetalMatmul},
 };
 
-#[repr(C)]
-#[derive(Debug, Display, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MoeMatmul {
-    Simd,
-    SimdMat8x8x8,
-    Mxu16x16x16,
-    Mxu8x16x16,
-}
-
-impl MoeMatmul {
-    pub fn is_mxu(self) -> bool {
-        matches!(self, Self::Mxu16x16x16 | Self::Mxu8x16x16)
-    }
-
+impl MetalMatmul {
     pub fn tgm_floats(
         self,
         batch_dim: u32,

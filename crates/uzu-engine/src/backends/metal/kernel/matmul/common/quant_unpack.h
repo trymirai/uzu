@@ -160,7 +160,5 @@ METAL_FUNC half4 biased_bytes(uint word) {
   return as_type<half4>(pairs | 0x64006400u).xzyw;
 }
 
-METAL_FUNC float4 int8_to_float(uint word) { return float4(biased_bytes(word ^ 0x80808080u) - half(1024 + 128)); }
-
 } // namespace gemm
 } // namespace uzu

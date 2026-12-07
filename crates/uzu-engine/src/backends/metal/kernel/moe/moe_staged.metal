@@ -1,13 +1,14 @@
 #include "../common/mega.h"
+#include "../generated/matmul.h"
 #include "moe_common.h"
 
 // Unified non-persistent staged MoE kernels: pre-M3 (all batches) and M3+ prefill (b > 32).
 // Zero grid barriers or grid waits: stages communicate strictly across Metal dispatch boundaries.
 
-using uzu::moe::MoeMatmul;
+using uzu::matmul::MetalMatmul;
 
-constexpr bool staged_is_mxu(MoeMatmul matmul) {
-  return matmul == MoeMatmul::Mxu16x16x16 || matmul == MoeMatmul::Mxu8x16x16;
+constexpr bool staged_is_mxu(MetalMatmul matmul) {
+  return matmul == MetalMatmul::Mxu16x16x16 || matmul == MetalMatmul::Mxu8x16x16;
 }
 
 struct StagedChunk {
@@ -145,8 +146,8 @@ KERNEL(MoePrepareInput)(
   }
 }
 
-template <uzu::moe::MoeMatmul MATMUL>
-VARIANTS(MATMUL, MoeMatmul::SimdMat8x8x8, MoeMatmul::Mxu16x16x16, MoeMatmul::Mxu8x16x16)
+template <uzu::matmul::MetalMatmul MATMUL>
+VARIANTS(MATMUL, MetalMatmul::SimdMat8x8x8, MetalMatmul::Mxu16x16x16, MetalMatmul::Mxu8x16x16)
 KERNEL(MoeRouterLogits)(
     const device uint4* input,
     const device uint4* router_weights,
@@ -528,8 +529,8 @@ METAL_FUNC void project_mirai_s_to_tgm(
 
 // Non-persistent dynamic work-stealing GateUp: fixed `workers` TGs keep stack/TLB footprint tiny
 // and balance skewed routed chunks (<= 32 tokens each) across all cores with zero grid barriers.
-template <uzu::moe::MoeMatmul MATMUL>
-VARIANTS(MATMUL, MoeMatmul::SimdMat8x8x8, MoeMatmul::Mxu16x16x16, MoeMatmul::Mxu8x16x16)
+template <uzu::matmul::MetalMatmul MATMUL>
+VARIANTS(MATMUL, MetalMatmul::SimdMat8x8x8, MetalMatmul::Mxu16x16x16, MetalMatmul::Mxu8x16x16)
 KERNEL(MoeGateUp)(
     const device uint4* input,
     const constant uzu::moe::MoeWeights& weights,
@@ -640,7 +641,7 @@ KERNEL(MoeGateUp)(
           if constexpr (MXU) {
             if (int8_mxu) {
               uint sg_row0 = (sg & 1u) * hidden_dim + block * 64u + (sg >> 1u) * 32u;
-              constexpr bool FUSED_FP = MATMUL == MoeMatmul::Mxu8x16x16;
+              constexpr bool FUSED_FP = MATMUL == MetalMatmul::Mxu8x16x16;
               auto store = [&](uint i, uint col, float4 v0, float4 v1) {
                 *reinterpret_cast<threadgroup float4*>(projection + i * 128u + sg * 32u + col) = v0;
                 *reinterpret_cast<threadgroup float4*>(projection + i * 128u + sg * 32u + 16u + col) = v1;
@@ -751,8 +752,8 @@ KERNEL(MoeGateUp)(
 
 // Non-persistent dynamic work-stealing Down: SIMDgroup-stealing (0 TGM) for MiraiM/Nvfp4,
 // threadgroup-stealing (128-col H128 + per-expert signs in TGM) for MiraiS.
-template <uzu::moe::MoeMatmul MATMUL>
-VARIANTS(MATMUL, MoeMatmul::SimdMat8x8x8, MoeMatmul::Mxu16x16x16, MoeMatmul::Mxu8x16x16)
+template <uzu::matmul::MetalMatmul MATMUL>
+VARIANTS(MATMUL, MetalMatmul::SimdMat8x8x8, MetalMatmul::Mxu16x16x16, MetalMatmul::Mxu8x16x16)
 KERNEL(MoeDown)(
     const device uint4* hidden,
     const constant uzu::moe::MoeWeights& weights,
@@ -852,7 +853,7 @@ KERNEL(MoeDown)(
           ExpertSlice mat = expert_projection<false>(weights, w.expert, num_shared, hidden_dim, model_dim, format);
           if constexpr (MXU) {
             if (int8_mxu) {
-              constexpr bool FUSED_FP = MATMUL == MoeMatmul::Mxu8x16x16;
+              constexpr bool FUSED_FP = MATMUL == MetalMatmul::Mxu8x16x16;
               auto store = [&](uint i, uint col, float4 v0, float4 v1) {
                 uint2 p = w.token_slot(routes, i);
                 uint h_row = hidden_row(p);

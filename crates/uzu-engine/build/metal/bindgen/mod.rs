@@ -61,7 +61,11 @@ pub fn bindgen(
         argument_emissions.iter().filter_map(|argument| argument.encode_deconstruct()).collect();
     let encode_set_calls: Vec<TokenStream> =
         argument_emissions.iter().filter_map(|argument| argument.encode_set()).collect();
-    let encode_accesses_call = arguments::encode_accesses_call(&argument_emissions);
+    let (encode_before_dispatch, encode_after_dispatch) = if kernel.persistent {
+        (quote! { command_buffer.barrier(); }, quote! { command_buffer.barrier(); })
+    } else {
+        (arguments::encode_accesses_call(&argument_emissions), quote! {})
+    };
 
     let variant_struct_fields: Vec<TokenStream> =
         variant_binds.iter().filter_map(|variant| variant.struct_field(&referenced_parameter_names)).collect();
@@ -138,10 +142,11 @@ pub fn bindgen(
                 #empty_dispatch_guards
                 let command_buffer = &mut *command_buffer.debug_group(#kernel_name);
                 #(#encode_deconstructs)*
-                #encode_accesses_call
+                #encode_before_dispatch
                 command_buffer.compute_encoder.set_compute_pipeline_state(&self.pipeline);
                 #(#encode_set_calls)*
                 #dispatch_code
+                #encode_after_dispatch
             }
         }
     };

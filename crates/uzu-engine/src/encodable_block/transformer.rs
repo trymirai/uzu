@@ -630,7 +630,7 @@ impl<B: Backend> Transformer<B> {
             if step.captures_hidden {
                 let feature = self
                     .residual_head
-                    .capture_hidden_feature(&stream, batch_dim.size(), command_buffer)
+                    .capture_hidden_feature(&mut stream, batch_dim.size(), command_buffer)
                     .map_err(TransformerEncodeError::Backend)?;
                 hidden_features.push(feature);
             }
@@ -653,7 +653,7 @@ impl<B: Backend> Transformer<B> {
             if step.captures_hidden {
                 let feature = self
                     .residual_head
-                    .capture_hidden_feature(&stream, batch_dim.size(), command_buffer)
+                    .capture_hidden_feature(&mut stream, batch_dim.size(), command_buffer)
                     .map_err(TransformerEncodeError::Backend)?;
                 hidden_features.push(feature);
             }
@@ -695,10 +695,7 @@ impl<B: Backend> Transformer<B> {
 
         let output_row_count = output_range.end - output_range.start;
         let (hidden, row_offset) =
-            match self.residual_head.readout(&stream, output_range.start, output_row_count, command_buffer)? {
-                Some(hidden) => (hidden, 0),
-                None => (stream.into_single().unwrap(), output_range.start),
-            };
+            self.residual_head.readout(stream, output_range.start, output_row_count, command_buffer)?;
         let output = match &self.output_norm {
             Some(output_norm) => output_norm
                 .encode(&hidden, row_offset, output_row_count, None::<&mut B::ScratchBuffer>, command_buffer)
