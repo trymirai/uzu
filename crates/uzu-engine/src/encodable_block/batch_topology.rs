@@ -18,6 +18,7 @@ pub enum BatchKind<B: Backend> {
 pub struct BatchTopology<B: Backend> {
     kind: BatchKind<B>,
     size: u32,
+    prefill: bool,
 }
 
 impl<B: Backend> BatchTopology<B> {
@@ -25,6 +26,14 @@ impl<B: Backend> BatchTopology<B> {
         Self {
             kind: BatchKind::Flat,
             size,
+            prefill: false,
+        }
+    }
+
+    pub fn prefill(size: u32) -> Self {
+        Self {
+            prefill: true,
+            ..Self::flat(size)
         }
     }
 
@@ -38,6 +47,7 @@ impl<B: Backend> BatchTopology<B> {
                 first_cell: cells.start,
             },
             size: cells.end - cells.start,
+            prefill: false,
         }
     }
 
@@ -52,6 +62,7 @@ impl<B: Backend> BatchTopology<B> {
                 is_flat,
             },
             size,
+            prefill: false,
         }
     }
 
@@ -61,6 +72,10 @@ impl<B: Backend> BatchTopology<B> {
 
     pub fn size(&self) -> u32 {
         self.size
+    }
+
+    pub fn is_prefill(&self) -> bool {
+        self.prefill
     }
 
     /// How far the RoPE position moves when `accepted` rows of this batch are accepted

@@ -51,6 +51,11 @@ impl<B: Backend> ResidualStream<B> {
     }
 }
 
+pub(super) struct PendingUpdate<B: Backend> {
+    update: B::ScratchBuffer,
+    injection_logits: B::ScratchBuffer,
+}
+
 #[derive(Debug, Error)]
 pub enum ResidualNewError<B: Backend> {
     #[error("Backend error: {0}")]
@@ -89,11 +94,16 @@ pub enum ResidualConnection<B: Backend> {
 }
 
 impl<B: Backend> ResidualConnection<B> {
+    pub(super) fn is_gated(&self) -> bool {
+        matches!(self, Self::Gated(_))
+    }
+
     pub async fn new(
         config: &AnyResidualConfig,
         connection_config: Option<&AnyConnectionConfig>,
         model_dim: u32,
         data_type: DataType,
+        allow_gated_add: bool,
         input_rht: Option<InputRhtParameters<B>>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
@@ -103,7 +113,16 @@ impl<B: Backend> ResidualConnection<B> {
                 AdditiveResidualConnection::new(model_dim, context, data_type).map_err(ResidualNewError::Backend)?,
             ),
             (AnyResidualConfig::GatedResidualConfig(config), None, input_rht) => Self::Gated(
-                GatedResidualConnection::new(model_dim, data_type, config, input_rht, parameter_tree, context).await?,
+                GatedResidualConnection::new(
+                    model_dim,
+                    data_type,
+                    config,
+                    input_rht,
+                    allow_gated_add,
+                    parameter_tree,
+                    context,
+                )
+                .await?,
             ),
             (AnyResidualConfig::BlockAttnResConfig(config), Some(connection_config), None) => Self::BlockAttention(
                 BlockAttnResConnection::new(model_dim, data_type, config, connection_config, parameter_tree, context)
@@ -113,9 +132,11 @@ impl<B: Backend> ResidualConnection<B> {
         })
     }
 
-    pub fn encode<E: From<ResidualEncodeError<B>>>(
+    pub(super) fn encode<E: From<ResidualEncodeError<B>>>(
         &self,
         stream: ResidualStream<B>,
+        pending: &mut Option<PendingUpdate<B>>,
+        defer_update: bool,
         row_count: u32,
         pre_norm: Option<&Normalization<B>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
@@ -125,21 +146,29 @@ impl<B: Backend> ResidualConnection<B> {
         ) -> Result<B::ScratchBuffer, E>,
     ) -> Result<ResidualStream<B>, E> {
         Ok(match self {
-            Self::Additive(connection) => ResidualStream::Single(connection.encode(
-                stream.into_single().unwrap(),
-                row_count,
-                pre_norm,
-                command_buffer,
-                body,
-            )?),
+            Self::Additive(connection) => {
+                debug_assert!(pending.is_none() && !defer_update);
+                ResidualStream::Single(connection.encode(
+                    stream.into_single().unwrap(),
+                    row_count,
+                    pre_norm,
+                    command_buffer,
+                    body,
+                )?)
+            },
             Self::Gated(connection) => ResidualStream::Single(connection.encode(
                 stream.into_single().unwrap(),
+                pending,
+                defer_update,
                 row_count,
                 pre_norm,
                 command_buffer,
                 body,
             )?),
-            Self::BlockAttention(connection) => connection.encode(stream, row_count, pre_norm, command_buffer, body)?,
+            Self::BlockAttention(connection) => {
+                debug_assert!(pending.is_none() && !defer_update);
+                connection.encode(stream, row_count, pre_norm, command_buffer, body)?
+            },
         })
     }
 }

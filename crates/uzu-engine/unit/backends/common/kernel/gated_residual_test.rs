@@ -6,7 +6,7 @@ use crate::{
         Backend, CommandBuffer, Context, Kernels,
         kernel::{
             GatedResidualExpandKernel, GatedResidualLowRankActivationKernel, GatedResidualMixKernel,
-            GatedResidualUpdateKernel,
+            GatedResidualUpdateKernel, NormalizationKernel,
         },
     },
     data_type::DataType,
@@ -205,6 +205,114 @@ fn test_gated_residual_update_bf16() {
         });
         let actual = buffer_to_vec::<B, bf16>(&context, &output_buffer);
         assert_eq_float(&expected, &actual, EPSILON, std::any::type_name::<B>());
+    });
+}
+
+#[uzu_test]
+fn test_gated_add_normalization_matches_update_then_norm() {
+    let (rows, stream_count, model_dim) = (3, 4, 2048);
+    let streams = values(rows * stream_count * model_dim, 8);
+    let injection_logits = values(rows * stream_count, 9);
+    let update = values(rows * model_dim, 10);
+    let scales: Vec<f32> = (0..stream_count * model_dim).map(|i| 0.75 + (i % 17) as f32 * 0.015).collect();
+    let length = (rows * stream_count * model_dim) as u32;
+    let flat_rows = (rows * stream_count) as u32;
+
+    for_each_backend!(|B| {
+        let context = create_context::<B>();
+        let streams_buffer = create_buffer_with_data::<B, bf16>(&context, &streams);
+        let logits_buffer = create_buffer_with_data::<B, bf16>(&context, &injection_logits);
+        let update_buffer = create_buffer_with_data::<B, bf16>(&context, &update);
+        let scales_buffer = create_buffer_with_data::<B, f32>(&context, &scales);
+
+        let update_kernel =
+            <<B as Backend>::Kernels as Kernels>::GatedResidualUpdateKernel::new(&context, DataType::BF16)
+                .expect("Failed to create GatedResidualUpdateKernel");
+        let mut updated_streams = create_buffer::<B, bf16>(&context, streams.len());
+        run::<B>(&context, |command_buffer| {
+            update_kernel.encode(
+                &streams_buffer,
+                &logits_buffer,
+                &update_buffer,
+                &mut updated_streams,
+                model_dim as u32,
+                stream_count as u32,
+                length,
+                command_buffer,
+            )
+        });
+
+        let normalizer = |gated_add| {
+            <<B as Backend>::Kernels as Kernels>::NormalizationKernel::new(
+                &context,
+                DataType::BF16,
+                DataType::F32,
+                DataType::BF16,
+                DataType::F32,
+                false,
+                false,
+                true,
+                gated_add,
+                gated_add,
+                gated_add,
+                false,
+                32,
+                false,
+                true,
+            )
+            .expect("Failed to create NormalizationKernel")
+        };
+        let standalone_norm = normalizer(false);
+        let gated_norm = normalizer(true);
+        let mut standalone_output = create_buffer::<B, bf16>(&context, streams.len());
+        run::<B>(&context, |command_buffer| {
+            standalone_norm.encode(
+                Some(&updated_streams),
+                Some(&scales_buffer),
+                None::<&<B as Backend>::GlobalGpuBuffer>,
+                &mut standalone_output,
+                None::<&mut <B as Backend>::GlobalGpuBuffer>,
+                None::<&<B as Backend>::GlobalGpuBuffer>,
+                None::<&<B as Backend>::GlobalGpuBuffer>,
+                flat_rows,
+                model_dim as u32,
+                1e-6,
+                1.0,
+                stream_count as u32,
+                command_buffer,
+            )
+        });
+
+        let mut gated_streams = create_buffer_with_data::<B, bf16>(&context, &streams);
+        let mut gated_output = create_buffer::<B, bf16>(&context, streams.len());
+        run::<B>(&context, |command_buffer| {
+            gated_norm.encode(
+                Some(&update_buffer),
+                Some(&scales_buffer),
+                None::<&<B as Backend>::GlobalGpuBuffer>,
+                &mut gated_output,
+                Some(&mut gated_streams),
+                Some(&logits_buffer),
+                None::<&<B as Backend>::GlobalGpuBuffer>,
+                flat_rows,
+                model_dim as u32,
+                1e-6,
+                1.0,
+                stream_count as u32,
+                command_buffer,
+            )
+        });
+
+        let updated_stream_bits =
+            buffer_to_vec::<B, bf16>(&context, &updated_streams).into_iter().map(bf16::to_bits).collect::<Vec<_>>();
+        let gated_stream_bits =
+            buffer_to_vec::<B, bf16>(&context, &gated_streams).into_iter().map(bf16::to_bits).collect::<Vec<_>>();
+        assert_eq!(updated_stream_bits, gated_stream_bits, "updated streams on {}", std::any::type_name::<B>());
+        let standalone_output_bits =
+            buffer_to_vec::<B, bf16>(&context, &standalone_output).into_iter().map(bf16::to_bits).collect::<Vec<_>>();
+        let gated_output_bits =
+            buffer_to_vec::<B, bf16>(&context, &gated_output).into_iter().map(bf16::to_bits).collect::<Vec<_>>();
+        assert_eq!(standalone_output_bits, gated_output_bits, "normalized streams on {}", std::any::type_name::<B>());
     });
 }
 

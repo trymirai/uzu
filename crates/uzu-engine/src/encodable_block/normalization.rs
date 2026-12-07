@@ -43,6 +43,7 @@ pub struct Normalization<B: Backend> {
     input_data_type: DataType,
     output_data_type: DataType,
     kernel: <B::Kernels as Kernels>::NormalizationKernel,
+    gated_add_kernel: Option<<B::Kernels as Kernels>::NormalizationKernel>,
 }
 
 impl<B: Backend> Normalization<B> {
@@ -58,6 +59,7 @@ impl<B: Backend> Normalization<B> {
     ) -> Result<Self, NormalizationNewError<B>> {
         Self::new_mixture(
             None,
+            false,
             element_count,
             input_data_type,
             output_data_type,
@@ -72,6 +74,7 @@ impl<B: Backend> Normalization<B> {
 
     pub async fn new_mixture(
         mixture_size: Option<u32>,
+        allow_gated_add: bool,
         element_count: u32,
         input_data_type: DataType,
         output_data_type: DataType,
@@ -105,23 +108,33 @@ impl<B: Backend> Normalization<B> {
             None
         };
 
-        let kernel = <B::Kernels as Kernels>::NormalizationKernel::new(
-            context,
-            input_data_type,
-            DataType::F32,
-            output_data_type,
-            DataType::F32,
-            false,
-            config.subtract_mean,
-            config.upcast_mode == UpcastMode::FullLayer,
-            copy_to_shortcut,
-            residual_add,
-            hadamard_factors.is_some(),
-            hadamard_size.unwrap_or(HADAMARD_TRANSFORM_BLOCK_SIZE),
-            biases.is_some(),
-            scales.is_some(),
-        )
-        .map_err(NormalizationNewError::Backend)?;
+        let new_kernel = |copy_to_shortcut, residual_add, gated_add| {
+            <B::Kernels as Kernels>::NormalizationKernel::new(
+                context,
+                input_data_type,
+                DataType::F32,
+                output_data_type,
+                DataType::F32,
+                false,
+                config.subtract_mean,
+                config.upcast_mode == UpcastMode::FullLayer,
+                copy_to_shortcut,
+                residual_add,
+                gated_add,
+                hadamard_factors.is_some(),
+                hadamard_size.unwrap_or(HADAMARD_TRANSFORM_BLOCK_SIZE),
+                biases.is_some(),
+                scales.is_some(),
+            )
+            .map_err(NormalizationNewError::Backend)
+        };
+        let kernel = new_kernel(copy_to_shortcut, residual_add, false)?;
+        let gated_add_kernel = if allow_gated_add {
+            assert!(mixture_size.is_some());
+            Some(new_kernel(true, true, true)?)
+        } else {
+            None
+        };
 
         Ok(Self {
             epsilon: config.epsilon,
@@ -134,6 +147,7 @@ impl<B: Backend> Normalization<B> {
             input_data_type,
             output_data_type,
             kernel,
+            gated_add_kernel,
         })
     }
 
@@ -157,6 +171,37 @@ impl<B: Backend> Normalization<B> {
             self.biases.as_ref(),
             &mut output,
             shortcut,
+            None::<&B::GlobalGpuBuffer>,
+            self.hadamard_factors.as_deref(),
+            row_count,
+            self.element_count,
+            self.epsilon,
+            self.scale_offset.unwrap_or(0.0),
+            self.mixture_size,
+            command_buffer,
+        );
+
+        Ok(output)
+    }
+
+    /// Adds a pending gated residual update into the mixture rows before normalizing them.
+    pub fn encode_gated_add(
+        &self,
+        update: impl BufferRef<Backend = B>,
+        injection_logits: impl BufferRef<Backend = B>,
+        streams: impl BufferMut<Backend = B>,
+        row_count: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, B::Error> {
+        let mut output =
+            command_buffer.allocate_scratch_for_shape(&[row_count, self.element_count], self.output_data_type)?;
+        self.gated_add_kernel.as_ref().expect("gated add requires a mixture normalization").encode(
+            Some(update),
+            self.scales.as_ref(),
+            self.biases.as_ref(),
+            &mut output,
+            Some(streams),
+            Some(injection_logits),
             self.hadamard_factors.as_deref(),
             row_count,
             self.element_count,

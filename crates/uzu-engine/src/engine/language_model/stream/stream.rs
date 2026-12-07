@@ -1018,7 +1018,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let encode_span = CpuSpan::start(options.timestamps.as_ref(), "encode layers");
         let mut token_ids =
             command_buffer.allocate_constant_from_slice(&tokens_u32).map_err(LanguageModelStreamError::Backend)?;
-        let batch_dim = BatchTopology::flat(row_count);
+        let batch_dim = BatchTopology::prefill(row_count);
         let output_range = sample.then(|| (row_count - 1..row_count).into());
         let mut pass = model.decoder.begin(&token_ids, &batch_dim, output_range, command_buffer)?;
 

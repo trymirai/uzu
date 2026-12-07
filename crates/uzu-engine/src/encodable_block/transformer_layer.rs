@@ -25,7 +25,9 @@ use crate::{
         mixer::{Mixer, MixerEncodeError, MixerNewError, MixerState},
         mlp::{Mlp, MlpBlockNewError, MlpEncodeError},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
-        residual::{ResidualConnection, ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput},
+        residual::{
+            PendingUpdate, ResidualConnection, ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput,
+        },
         stream_op::{
             StreamOp, StreamOpEncodeError, StreamOpNewError, StreamOpState,
             ngram_injection::{NGramInjection, NGramInjectionState},
@@ -239,6 +241,7 @@ impl<B: Backend> Sublayer<B> {
         model_dim: u32,
         data_type: DataType,
         name: &'static str,
+        allow_gated_add: bool,
         config: &SublayerConfigCommon,
         mut input_hadamard_factors: Option<InputRhtParameters<B>>,
         residual_config: &AnyResidualConfig,
@@ -314,6 +317,7 @@ impl<B: Backend> Sublayer<B> {
             config.connection_config.as_ref(),
             model_dim,
             data_type,
+            allow_gated_add,
             input_hadamard_factors,
             &parameter_tree.subtree("connection"),
             context,
@@ -331,6 +335,8 @@ impl<B: Backend> Sublayer<B> {
     fn encode(
         &self,
         stream: ResidualStream<B>,
+        pending: &mut Option<PendingUpdate<B>>,
+        defer_update: bool,
         row_count: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
         body: impl FnOnce(
@@ -338,29 +344,38 @@ impl<B: Backend> Sublayer<B> {
             &mut <B::CommandBuffer as CommandBuffer>::Encoding,
         ) -> Result<B::ScratchBuffer, TransformerLayerError<B>>,
     ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
-        self.connection.encode(stream, row_count, self.pre_norm.as_ref(), command_buffer, |input, command_buffer| {
-            let mut hidden = if let Some(conv) = &self.conv {
-                let SublayerInput::Single(hidden) = input else {
-                    // Rejected in `TransformerLayer::new`.
-                    unreachable!()
+        self.connection.encode(
+            stream,
+            pending,
+            defer_update,
+            row_count,
+            self.pre_norm.as_ref(),
+            command_buffer,
+            |input, command_buffer| {
+                let mut hidden = if let Some(conv) = &self.conv {
+                    let SublayerInput::Single(hidden) = input else {
+                        // Rejected in `TransformerLayer::new`.
+                        unreachable!()
+                    };
+
+                    let (conv_output, coefficients) =
+                        conv.encode_pre_convolution(&hidden, row_count, command_buffer)?;
+                    let body_output = body(SublayerInput::Single(conv_output), command_buffer)?;
+                    conv.encode_post_convolution(&body_output, &coefficients, row_count, command_buffer)
+                        .map_err(TransformerLayerError::Backend)?
+                } else {
+                    body(input, command_buffer)?
                 };
 
-                let (conv_output, coefficients) = conv.encode_pre_convolution(&hidden, row_count, command_buffer)?;
-                let body_output = body(SublayerInput::Single(conv_output), command_buffer)?;
-                conv.encode_post_convolution(&body_output, &coefficients, row_count, command_buffer)
-                    .map_err(TransformerLayerError::Backend)?
-            } else {
-                body(input, command_buffer)?
-            };
+                if let Some(post_norm) = &self.post_norm {
+                    hidden = post_norm
+                        .encode(&hidden, 0, row_count, None::<&mut B::ScratchBuffer>, command_buffer)
+                        .map_err(TransformerLayerError::Backend)?;
+                }
 
-            if let Some(post_norm) = &self.post_norm {
-                hidden = post_norm
-                    .encode(&hidden, 0, row_count, None::<&mut B::ScratchBuffer>, command_buffer)
-                    .map_err(TransformerLayerError::Backend)?;
-            }
-
-            Ok(hidden)
-        })
+                Ok(hidden)
+            },
+        )
     }
 }
 
@@ -445,6 +460,7 @@ impl<B: Backend> TransformerLayer<B> {
             model_dim,
             data_type,
             "mixer",
+            false,
             &layer_config.mixer.common,
             mixer_hadamard_factors,
             residual_config,
@@ -466,6 +482,7 @@ impl<B: Backend> TransformerLayer<B> {
             model_dim,
             data_type,
             "mlp",
+            true,
             &layer_config.mlp.common,
             mlp_hadamard_factors,
             residual_config,
@@ -523,6 +540,10 @@ impl<B: Backend> TransformerLayer<B> {
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
         let row_count = batch_dim.size();
+        let mut pending = None;
+        let defer_mixer_update = batch_dim.is_prefill()
+            && self.mixer_sublayer.connection.is_gated()
+            && self.mlp_sublayer.connection.is_gated();
 
         let (state, mut stream_op_states) = match state {
             Some((mixer_state, stream_op_states)) => (Some(mixer_state), stream_op_states),
@@ -534,18 +555,31 @@ impl<B: Backend> TransformerLayer<B> {
             stream = op.encode(stream, batch_dim, per_layer_inputs, op_state, command_buffer)?;
         }
 
-        stream = self.mixer_sublayer.encode(stream, row_count, command_buffer, |hidden, command_buffer| {
-            Ok(self.mixer.encode(hidden, batch_dim, state, command_buffer)?)
-        })?;
+        stream = self.mixer_sublayer.encode(
+            stream,
+            &mut pending,
+            defer_mixer_update,
+            row_count,
+            command_buffer,
+            |hidden, command_buffer| Ok(self.mixer.encode(hidden, batch_dim, state, command_buffer)?),
+        )?;
 
-        stream = self.mlp_sublayer.encode(stream, row_count, command_buffer, |hidden, command_buffer| {
-            let SublayerInput::Single(hidden) = hidden else {
-                // Rejected in `TransformerLayer::new`.
-                unreachable!()
-            };
+        stream = self.mlp_sublayer.encode(
+            stream,
+            &mut pending,
+            false,
+            row_count,
+            command_buffer,
+            |hidden, command_buffer| {
+                let SublayerInput::Single(hidden) = hidden else {
+                    // Rejected in `TransformerLayer::new`.
+                    unreachable!()
+                };
 
-            Ok(self.mlp.encode(hidden, row_count, command_buffer)?)
-        })?;
+                Ok(self.mlp.encode(hidden, row_count, command_buffer)?)
+            },
+        )?;
+        debug_assert!(pending.is_none());
 
         for (index, op) in self.epilogue.iter().enumerate() {
             let op_state = stream_op_states.as_deref_mut().and_then(|states| states.epilogue[index].as_mut());
