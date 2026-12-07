@@ -230,7 +230,15 @@ fn run_with_inputs<B: Backend, T: DataTypeRepr>(
     // MXU also quantizes attention probabilities to u8.
     #[cfg(backend = "metal")]
     let tolerance = if kernel.kv_layout().backend_opaque_layout == KVLayout::MxuTiled as u32 {
-        1.5e-2
+        if config.token_logit_bias.is_some() {
+            // Relative logits make tiles peaky, so the u8 probabilities lose more precision. Rounding the
+            // same way on the CPU brings the error down to one bf16 step, so it's not a bug. 2.4e-2 is just
+            // above the worst case we've seen on an M5 Pro (0.0234375).
+            // TODO: Derive this from an end-to-end comparison against the f32 probability path.
+            2.4e-2
+        } else {
+            1.5e-2
+        }
     } else {
         tolerance
     };
@@ -446,7 +454,6 @@ fn attention_vector_partial_rows() {
     }
 }
 
-
 fn flat_nodes(suffix: u32) -> Vec<TrieNode> {
     bytemuck::cast_slice::<[u32; 4], TrieNode>(&(0..suffix).map(|i| [i, i, i, u32::MAX]).collect::<Vec<_>>()).to_vec()
 }
@@ -551,7 +558,6 @@ fn attention_uniform_token_sinks_match_head_sinks() {
     let (head_sinks, _) = run::<Cpu, bf16>(head_sinks_config, cache, &nodes, false, None);
     assert_eq_float(&head_sinks, &token_sinks, tolerance, "uniform token sinks versus head sinks of 1.5");
 }
-
 
 fn path_tokens_reference(
     nodes: &[TrieNode],
@@ -873,8 +879,16 @@ fn check_qsa_sparse_attention<B: Backend>(
         tolerance.max(1.5e-2),
         &format!("QSA key_blocks=None D{} S{suffix} L{prefix} trie={is_trie}", config.head_dim),
     );
-    let (actual_sparse, _) =
-        run_with_inputs::<B, bf16>(config, cache, nodes, is_trie, None, None, Some((block_list, blocks_per_query)), None);
+    let (actual_sparse, _) = run_with_inputs::<B, bf16>(
+        config,
+        cache,
+        nodes,
+        is_trie,
+        None,
+        None,
+        Some((block_list, blocks_per_query)),
+        None,
+    );
     assert_eq_float(
         expected_sparse,
         &actual_sparse,
