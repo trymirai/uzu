@@ -16,10 +16,10 @@ pub use output::MatmulOutput;
 pub use output::MatmulOutputError;
 pub use routing::{ActivationFormat, MatmulShape};
 
-pub(crate) const MHC_READER_UP_MIX_BATCH_SIZES: [u32; 3] = [1024, 1536, 4096];
+pub(crate) const MHC_READER_UP_MIX_BATCH_SIZES: [u32; 5] = [256, 928, 1024, 1536, 4096];
 
 pub(crate) fn supports_mhc_reader_up_mix_rows(rows: u32) -> bool {
-    rows % 64 == 0 && MHC_READER_UP_MIX_BATCH_SIZES.contains(&rows)
+    MHC_READER_UP_MIX_BATCH_SIZES.contains(&rows)
 }
 
 use crate::backends::common::{
