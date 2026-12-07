@@ -77,7 +77,7 @@ impl<B: Backend> OutputStack<B> {
             &mut <B::CommandBuffer as CommandBuffer>::Encoding,
         ) -> Result<Option<(B::ScratchBuffer, B::ScratchBuffer, B::ScratchBuffer)>, B::Error>,
     ) -> Result<Option<(B::ScratchBuffer, B::ScratchBuffer)>, LinearEncodeError<B>> {
-        if !(1..=1024).contains(&batch_dim) {
+        if !(1..=1024).contains(&batch_dim) && batch_dim != 1536 {
             return Ok(None);
         }
         let Some((part, signs, quantization)) = self.gated_reader_prepare() else {
