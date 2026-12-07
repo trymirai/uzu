@@ -437,6 +437,20 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 speculator.skips_prefill_target_features(state, plan.last_widened_end() as u32, tokens.len() as u32)
             });
             let mut sizes = historical_chunk_sizes(tokens.len(), prefix_size, reblock);
+            if let Some(plan) = reblock
+                && !skips_trailing_layers
+                && plan.remaining_chunks == 2
+                && plan.opening >= HISTORICAL_CHUNK_SIZE / 4
+                && speculator.skips_prefill_target_features(
+                    state,
+                    (plan.last_widened_end() + 2 * HISTORICAL_CHUNK_SIZE) as u32,
+                    tokens.len() as u32,
+                )
+            {
+                // Preserve the opener and final two chunks; widen discarded interior rows.
+                sizes.remove(1);
+                sizes[1 + plan.triplets * 2..][..2].fill(INTERIOR_REBLOCK_SIZE);
+            }
             if !skips_trailing_layers
                 && sizes.len() == 3
                 && (1..HISTORICAL_CHUNK_SIZE / 4).contains(&sizes[0])
