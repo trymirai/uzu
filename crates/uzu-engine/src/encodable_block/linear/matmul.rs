@@ -126,6 +126,10 @@ impl<B: Backend> LinearMatmul<B> {
         Ok(self.prepared_activation_format)
     }
 
+    pub(super) fn input_dim(&self) -> u32 {
+        self.input_dim
+    }
+
     pub(super) fn encode_mhc_reader_up_mix(
         &self,
         a: MatmulA<impl BufferRef<Backend = B>>,

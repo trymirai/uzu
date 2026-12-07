@@ -40,6 +40,52 @@ impl Kernels for MetalKernels {
     type MatmulKernel = matmul::MatmulMetalKernel;
     type MoeKernel = moe::MetalMoeKernel;
     type RadixTopKSmall = radix_top_k_small::MetalRadixTopKSmall;
+
+    fn new_gated_normalization_prepare(
+        context: &<Self::Backend as crate::backends::common::Backend>::Context
+    ) -> Result<
+        Option<Box<dyn crate::backends::common::kernel::GatedNormalizationPrepare<Backend = Self::Backend>>>,
+        <Self::Backend as crate::backends::common::Backend>::Error,
+    > {
+        GatedNormalizationPrepareMetalKernel::new(context).map(|kernel| Some(Box::new(kernel) as _))
+    }
+}
+
+impl crate::backends::common::kernel::GatedNormalizationPrepare for GatedNormalizationPrepareMetalKernel {
+    type Backend = Metal;
+
+    fn encode(
+        &self,
+        update: &<Metal as crate::backends::common::Backend>::ScratchBuffer,
+        gains: &<Metal as crate::backends::common::Backend>::GlobalGpuBuffer,
+        signs: &<Metal as crate::backends::common::Backend>::GlobalGpuBuffer,
+        normalized: &mut <Metal as crate::backends::common::Backend>::ScratchBuffer,
+        codes: &mut <Metal as crate::backends::common::Backend>::ScratchBuffer,
+        scales: &mut <Metal as crate::backends::common::Backend>::ScratchBuffer,
+        shortcut: &mut <Metal as crate::backends::common::Backend>::ScratchBuffer,
+        injection_logits: &<Metal as crate::backends::common::Backend>::ScratchBuffer,
+        epsilon: f32,
+        scale_offset: f32,
+        stream_rows: u32,
+        command_buffer: &mut <<Metal as crate::backends::common::Backend>::CommandBuffer as
+            crate::backends::common::CommandBuffer>::Encoding,
+    ) {
+        GatedNormalizationPrepareMetalKernel::encode(
+            self,
+            update,
+            gains,
+            signs,
+            normalized,
+            codes,
+            scales,
+            shortcut,
+            injection_logits,
+            epsilon,
+            scale_offset,
+            stream_rows,
+            command_buffer,
+        );
+    }
 }
 
 #[cfg(test)]

@@ -55,6 +55,12 @@ impl ActivationQuantization {
     pub const fn code_layout(self) -> Int8CodeLayout {
         self.code_layout
     }
+
+    pub fn is_sequential_g128_without_sums(self) -> bool {
+        self.scale_group_size == ACTIVATION_SCALE_GROUP_SIZE
+            && self.sum_group_size.is_none()
+            && self.code_layout == Int8CodeLayout::Sequential
+    }
 }
 
 pub struct ActivationTransform<B: Backend> {

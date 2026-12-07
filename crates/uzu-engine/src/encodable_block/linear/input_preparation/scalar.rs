@@ -5,7 +5,7 @@ use crate::{
         Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu,
         gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
         kernel::{
-            ActivationTransform,
+            ActivationQuantization, ActivationTransform,
             activation_transform::SUPPORTED_HADAMARD_BLOCK_SIZES,
             matmul::{ActivationFormat, MatmulA},
         },
@@ -59,7 +59,7 @@ impl<B: Backend> InputRhtParameters<B> {
 }
 
 pub struct ScalarPreparation<B: Backend> {
-    rotation: Option<(Arc<B::GlobalGpuBuffer>, ActivationTransform<B>)>,
+    rotation: Option<(Arc<B::GlobalGpuBuffer>, ActivationTransform<B>, u32)>,
     quantizer: Option<ActivationTransform<B>>,
     input_dim: u32,
 }
@@ -69,10 +69,24 @@ impl<B: Backend> ScalarPreparation<B> {
         self.rotation.is_some()
     }
     pub fn supports_owned_input(&self) -> bool {
-        self.rotation.as_ref().is_none_or(|(_, rht)| rht.is_in_place())
+        self.rotation.as_ref().is_none_or(|(_, rht, _)| rht.is_in_place())
     }
     pub fn is_identity(&self) -> bool {
         self.rotation.is_none() && self.quantizer.is_none()
+    }
+
+    pub(in crate::encodable_block::linear) fn gated_prepare(
+        &self
+    ) -> Option<(&B::GlobalGpuBuffer, ActivationQuantization)> {
+        let (signs, _, size) = self.rotation.as_ref()?;
+        if *size != HADAMARD_TRANSFORM_BLOCK_SIZE {
+            return None;
+        }
+        let Some(ActivationFormat::Int8(quantization)) = self.quantizer.as_ref().map(ActivationTransform::format)
+        else {
+            return None;
+        };
+        quantization.is_sequential_g128_without_sums().then_some((signs, quantization))
     }
 
     pub fn new(
@@ -87,7 +101,7 @@ impl<B: Backend> ScalarPreparation<B> {
         let rotation = rht
             .map(|rht| {
                 ActivationTransform::input_rht(context, data_type, rht.hadamard_size, in_place)
-                    .map(|kernel| (rht.signs.clone(), kernel))
+                    .map(|kernel| (rht.signs.clone(), kernel, rht.hadamard_size))
             })
             .transpose()?;
         let quantizer = matches!(format, ActivationFormat::Int8(_) | ActivationFormat::PackedHalf { .. })
@@ -111,14 +125,14 @@ impl<B: Backend> ScalarPreparation<B> {
             return quantizer
                 .prepare_quantized(
                     input,
-                    self.rotation.as_ref().map(|(signs, _)| &**signs),
+                    self.rotation.as_ref().map(|(signs, _, _)| &**signs),
                     batch_dim,
                     self.input_dim,
                     command_buffer,
                 )
                 .map(Some);
         }
-        let Some((signs, rht)) = &self.rotation else {
+        let Some((signs, rht, _)) = &self.rotation else {
             return Ok(None);
         };
         let mut transformed = command_buffer.allocate_scratch(input.size())?;
@@ -139,7 +153,7 @@ impl<B: Backend> ScalarPreparation<B> {
         {
             return Ok(prepared);
         }
-        if let Some((signs, rht)) = &self.rotation {
+        if let Some((signs, rht, _)) = &self.rotation {
             rht.encode_fp_in_place(
                 (&mut input).subrange_mut(offset..),
                 Some(&**signs),

@@ -1,7 +1,7 @@
 #[cfg(any(backend = "webgpu", backend = "cpu", backend = "vulkan"))]
 use std::{convert::Infallible, marker::PhantomData};
 
-use crate::backends::common::Backend;
+use crate::backends::common::{Backend, CommandBuffer};
 
 pub mod activation_transform;
 pub mod attention;
@@ -24,6 +24,26 @@ pub use matmul::ActivationFormat;
 
 pub use crate::backends::common::kernel::trellis::mixing_dimension;
 
+pub trait GatedNormalizationPrepare: Send + Sync {
+    type Backend: Backend;
+
+    fn encode(
+        &self,
+        update: &<Self::Backend as Backend>::ScratchBuffer,
+        gains: &<Self::Backend as Backend>::GlobalGpuBuffer,
+        signs: &<Self::Backend as Backend>::GlobalGpuBuffer,
+        normalized: &mut <Self::Backend as Backend>::ScratchBuffer,
+        codes: &mut <Self::Backend as Backend>::ScratchBuffer,
+        scales: &mut <Self::Backend as Backend>::ScratchBuffer,
+        shortcut: &mut <Self::Backend as Backend>::ScratchBuffer,
+        injection_logits: &<Self::Backend as Backend>::ScratchBuffer,
+        epsilon: f32,
+        scale_offset: f32,
+        stream_rows: u32,
+        command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+    );
+}
+
 include!(concat!(env!("OUT_DIR"), "/traits.rs"));
 
 pub trait Kernels: Sized {
@@ -37,6 +57,13 @@ pub trait Kernels: Sized {
     type MatmulKernel: matmul::MatmulKernel<Backend = Self::Backend>;
     type MoeKernel: moe::MoeKernel<Backend = Self::Backend>;
     type RadixTopKSmall: radix_top_k_small::RadixTopKSmall<Backend = Self::Backend>;
+
+    fn new_gated_normalization_prepare(
+        _context: &<Self::Backend as Backend>::Context
+    ) -> Result<Option<Box<dyn GatedNormalizationPrepare<Backend = Self::Backend>>>, <Self::Backend as Backend>::Error>
+    {
+        Ok(None)
+    }
 }
 
 #[cfg(any(backend = "webgpu", backend = "cpu", backend = "vulkan"))]

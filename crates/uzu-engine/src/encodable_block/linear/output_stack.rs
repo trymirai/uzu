@@ -5,7 +5,7 @@ use crate::{
         Backend, BufferRef, CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
         gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
         kernel::{
-            ActivationTransform, GatherVocabularyLogitsKernel, MapTokenIdsKernel,
+            ActivationQuantization, ActivationTransform, GatherVocabularyLogitsKernel, MapTokenIdsKernel,
             matmul::{ActivationFormat, MatmulA, MatmulGather, supports_mhc_reader_up_mix_rows},
         },
     },
@@ -46,6 +46,75 @@ pub struct OutputStack<B: Backend> {
 }
 
 impl<B: Backend> OutputStack<B> {
+    fn gated_reader_prepare(&self) -> Option<(&Part<B>, &B::GlobalGpuBuffer, ActivationQuantization)> {
+        let [part] = &*self.parts else {
+            return None;
+        };
+        if self.row_positions.is_some()
+            || self.output_rotation.is_some()
+            || part.rows != (0..self.output_dim)
+            || part.matrix.input_dim() != 8192
+        {
+            return None;
+        }
+        let InputPreparation::Scalar(preparation) = &part.preparation else {
+            return None;
+        };
+        let (signs, quantization) = preparation.gated_prepare()?;
+        Some((part, signs, quantization))
+    }
+
+    pub(in crate::encodable_block) fn supports_gated_reader_prepare(&self) -> bool {
+        self.gated_reader_prepare().is_some()
+    }
+
+    pub(in crate::encodable_block) fn try_encode_gated_reader_prepare(
+        &self,
+        batch_dim: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        prepare: impl FnOnce(
+            &B::GlobalGpuBuffer,
+            &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        ) -> Result<Option<(B::ScratchBuffer, B::ScratchBuffer, B::ScratchBuffer)>, B::Error>,
+    ) -> Result<Option<(B::ScratchBuffer, B::ScratchBuffer)>, LinearEncodeError<B>> {
+        if !(1..=1024).contains(&batch_dim) {
+            return Ok(None);
+        }
+        let Some((part, signs, quantization)) = self.gated_reader_prepare() else {
+            return Ok(None);
+        };
+        if part.matrix.select_activation_format(batch_dim, Some(self.output_dim), command_buffer.context())
+            != ActivationFormat::Int8(quantization)
+        {
+            return Ok(None);
+        }
+        let Some((normalized, codes, scales)) = prepare(signs, command_buffer).map_err(LinearEncodeError::Backend)?
+        else {
+            return Ok(None);
+        };
+
+        let command_buffer = &mut *command_buffer.debug_group("linear projection");
+        let mut output = command_buffer
+            .allocate_scratch_for_shape(&[batch_dim, self.output_dim], self.data_type)
+            .map_err(LinearEncodeError::Backend)?;
+        part.matrix.encode_columns(
+            MatmulA::Int8Symmetric {
+                values: &codes,
+                scales: &scales,
+                group_sums: None,
+                quantization,
+            },
+            batch_dim,
+            &mut output,
+            0,
+            self.output_dim,
+            self.output_dim,
+            None::<MatmulGather<&B::ScratchBuffer>>,
+            command_buffer,
+        )?;
+        Ok(Some((normalized, output)))
+    }
+
     pub(crate) async fn load_from_tree(
         input_dim: u32,
         output_dim: u32,

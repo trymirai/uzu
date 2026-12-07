@@ -49,7 +49,7 @@ impl<B: Backend> GatedStreamReader<B> {
             });
         }
         let stream_dim = config.stream_count * model_dim;
-        let norm = Normalization::new_mixture(
+        let mut norm = Normalization::new_mixture(
             Some(config.stream_count),
             allow_gated_add,
             model_dim,
@@ -78,6 +78,9 @@ impl<B: Backend> GatedStreamReader<B> {
             context,
         )
         .await?;
+        if down_projection.supports_gated_reader_prepare() {
+            norm.enable_gated_reader_prepare(context).map_err(ResidualNewError::Backend)?;
+        }
         let (up_projection, _) = OutputStack::load_from_tree(
             config.low_rank_dim,
             stream_dim,
@@ -138,19 +141,37 @@ impl<B: Backend> GatedStreamReader<B> {
         row_count: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(B::ScratchBuffer, B::ScratchBuffer), ResidualEncodeError<B>> {
-        let normalized = self
-            .norm
-            .encode_gated_add(
-                &pending.update,
-                &pending.injection_logits,
-                stream,
-                row_count * self.stream_count,
-                command_buffer,
-            )
-            .map_err(ResidualEncodeError::Backend)?;
+        let normalized_and_low_rank = self.down_projection.try_encode_gated_reader_prepare(
+            row_count,
+            command_buffer,
+            |signs, command_buffer| {
+                self.norm.encode_gated_add_prepare(
+                    &pending.update,
+                    &pending.injection_logits,
+                    stream,
+                    signs,
+                    row_count * self.stream_count,
+                    command_buffer,
+                )
+            },
+        )?;
+        let Some((normalized, low_rank)) = normalized_and_low_rank else {
+            let normalized = self
+                .norm
+                .encode_gated_add(
+                    &pending.update,
+                    &pending.injection_logits,
+                    stream,
+                    row_count * self.stream_count,
+                    command_buffer,
+                )
+                .map_err(ResidualEncodeError::Backend)?;
 
-        // Pending updates are created only by the prefill-only defer path.
-        self.encode_normalized(normalized, row_count, true, command_buffer)
+            // Pending updates are created only by the prefill-only defer path.
+            return self.encode_normalized(normalized, row_count, true, command_buffer);
+        };
+
+        self.encode_normalized_and_projected(normalized, low_rank, row_count, true, command_buffer)
     }
 
     fn encode_normalized(
@@ -160,13 +181,24 @@ impl<B: Backend> GatedStreamReader<B> {
         allow_mhc_up_mix: bool,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(B::ScratchBuffer, B::ScratchBuffer), ResidualEncodeError<B>> {
-        let mut low_rank = self.down_projection.encode_input(
+        let low_rank = self.down_projection.encode_input(
             MatmulA::full_precision(&normalized),
             row_count,
             OutputRows::<&B::ScratchBuffer>::Prefix(self.low_rank_dim),
             command_buffer,
         )?;
 
+        self.encode_normalized_and_projected(normalized, low_rank, row_count, allow_mhc_up_mix, command_buffer)
+    }
+
+    fn encode_normalized_and_projected(
+        &self,
+        normalized: B::ScratchBuffer,
+        mut low_rank: B::ScratchBuffer,
+        row_count: u32,
+        allow_mhc_up_mix: bool,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(B::ScratchBuffer, B::ScratchBuffer), ResidualEncodeError<B>> {
         self.low_rank_activation.encode(
             &mut low_rank,
             self.stream_count,
