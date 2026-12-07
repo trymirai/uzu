@@ -602,7 +602,9 @@ impl<B: Backend> Transformer<B> {
         assert!(until >= next_step, "transformer steps {until}..{next_step} were already encoded");
 
         let cache_step_count = self.schedule.cache_steps.len();
-        for step_index in next_step..usize::min(until, cache_step_count) {
+        let cache_until = usize::min(until, cache_step_count);
+        let mut pending_update = None;
+        for step_index in next_step..cache_until {
             let step = &self.schedule.cache_steps[step_index];
             let command_buffer =
                 &mut *command_buffer.debug_group(&format!("step {step_index} (layer {})", step.layer.0));
@@ -625,7 +627,20 @@ impl<B: Backend> Transformer<B> {
             });
 
             let layer = &self.layers[step.layer.0 as usize];
-            stream = layer.encode(stream, per_layer_inputs, batch_dim, layer_state, command_buffer)?;
+            let defer_update = batch_dim.is_prefill()
+                && step_index + 1 < cache_until
+                && !step.captures_hidden
+                && self.schedule.cache_steps[step_index + 1].loop_action.is_none()
+                && layer.can_defer_update_to(&self.layers[self.schedule.cache_steps[step_index + 1].layer.0 as usize]);
+            stream = layer.encode_with_pending(
+                stream,
+                per_layer_inputs,
+                batch_dim,
+                layer_state,
+                &mut pending_update,
+                defer_update,
+                command_buffer,
+            )?;
 
             if step.captures_hidden {
                 let feature = self
@@ -635,6 +650,7 @@ impl<B: Backend> Transformer<B> {
                 hidden_features.push(feature);
             }
         }
+        debug_assert!(pending_update.is_none());
 
         for readout_step_index in next_step.saturating_sub(cache_step_count)..until.saturating_sub(cache_step_count) {
             let step = &self.schedule.readout_steps[readout_step_index];
