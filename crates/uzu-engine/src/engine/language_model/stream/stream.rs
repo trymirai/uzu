@@ -426,8 +426,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             && state.context_length() == 0
         {
             let minimum_prefix = tokens.len().saturating_sub(HISTORICAL_CHUNK_SIZE);
-            let overlap_ngram_read = !self.model.decoder.prefill_cache_skips_trailing_layers()
-                && (1..HISTORICAL_CHUNK_SIZE / 4).contains(&minimum_prefix);
+            let skips_trailing_layers = self.model.decoder.prefill_cache_skips_trailing_layers();
+            let overlap_ngram_read = !skips_trailing_layers && (1..HISTORICAL_CHUNK_SIZE / 4).contains(&minimum_prefix);
             let prefix_size = if overlap_ngram_read {
                 HISTORICAL_CHUNK_SIZE / 4
             } else {
@@ -436,7 +436,17 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             let reblock = InteriorReblockPlan::new(prefix_size).filter(|plan| {
                 speculator.skips_prefill_target_features(state, plan.last_widened_end() as u32, tokens.len() as u32)
             });
-            Some(historical_chunk_sizes(tokens.len(), prefix_size, reblock))
+            let mut sizes = historical_chunk_sizes(tokens.len(), prefix_size, reblock);
+            if !skips_trailing_layers
+                && sizes.len() == 3
+                && (1..HISTORICAL_CHUNK_SIZE / 4).contains(&sizes[0])
+                && sizes[1] == HISTORICAL_CHUNK_SIZE
+            {
+                let moved = HISTORICAL_CHUNK_SIZE / 4 - sizes[0];
+                sizes[0] += moved;
+                sizes[1] -= moved;
+            }
+            Some(sizes)
         } else {
             None
         };
