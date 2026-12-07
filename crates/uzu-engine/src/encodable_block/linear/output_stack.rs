@@ -338,7 +338,7 @@ impl<B: Backend> OutputStack<B> {
         &self,
         low_rank: &B::ScratchBuffer,
         normalized: impl BufferRef<Backend = B>,
-        mix_rht: &InputRhtParameters<B>,
+        mix_rht: Option<&InputRhtParameters<B>>,
         row_count: u32,
         model_dim: u32,
         stream_count: u32,
@@ -350,12 +350,13 @@ impl<B: Backend> OutputStack<B> {
         if !supports_mhc_reader_up_mix_rows(row_count)
             || model_dim != 2048
             || stream_count != 4
-            || mix_rht.hadamard_size != HADAMARD_TRANSFORM_BLOCK_SIZE
+            || mix_rht.is_some_and(|rht| rht.hadamard_size != HADAMARD_TRANSFORM_BLOCK_SIZE)
             || self.data_type != DataType::BF16
             || self.output_dim != stream_count * model_dim
             || self.row_positions.is_some()
             || self.output_rotation.is_some()
             || part.rows != (0..self.output_dim)
+            || (mix_rht.is_none() && part.preparation.is_identity())
             || !matches!(&part.preparation, InputPreparation::Scalar(_))
         {
             return Ok(None);
@@ -378,7 +379,7 @@ impl<B: Backend> OutputStack<B> {
         if let Some(mixed) = part.matrix.encode_mhc_reader_up_mix(
             prepared.as_ref(),
             normalized,
-            &*mix_rht.signs,
+            mix_rht.map(|rht| &*rht.signs),
             row_count,
             command_buffer,
         )? {

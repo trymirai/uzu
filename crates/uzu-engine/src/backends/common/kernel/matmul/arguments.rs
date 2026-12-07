@@ -33,7 +33,7 @@ pub struct MhcReaderUpMixArguments<
     pub b: MatmulB<TB>,
     pub d_ops: MatmulDOps<'d, B>,
     pub normalized_streams: TS,
-    pub mix_rht_factors: TR,
+    pub mix_rht_factors: Option<TR>,
     pub m: u32,
     pub n: u32,
     pub k: u32,

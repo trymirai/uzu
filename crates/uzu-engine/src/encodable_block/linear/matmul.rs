@@ -130,7 +130,7 @@ impl<B: Backend> LinearMatmul<B> {
         &self,
         a: MatmulA<impl BufferRef<Backend = B>>,
         normalized: impl BufferRef<Backend = B>,
-        mix_rht_factors: impl BufferRef<Backend = B>,
+        mix_rht_factors: Option<impl BufferRef<Backend = B>>,
         batch_dim: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<Option<B::ScratchBuffer>, LinearEncodeError<B>> {

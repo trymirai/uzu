@@ -174,21 +174,15 @@ impl<B: Backend> GatedStreamReader<B> {
             command_buffer,
         );
         let optimized = if allow_mhc_up_mix {
-            self.mix_rht
-                .as_ref()
-                .map(|mix_rht| {
-                    self.up_projection.encode_mhc_reader_up_mix(
-                        &low_rank,
-                        &normalized,
-                        mix_rht,
-                        row_count,
-                        self.model_dim,
-                        self.stream_count,
-                        command_buffer,
-                    )
-                })
-                .transpose()?
-                .flatten()
+            self.up_projection.encode_mhc_reader_up_mix(
+                &low_rank,
+                &normalized,
+                self.mix_rht.as_ref(),
+                row_count,
+                self.model_dim,
+                self.stream_count,
+                command_buffer,
+            )?
         } else {
             None
         };
