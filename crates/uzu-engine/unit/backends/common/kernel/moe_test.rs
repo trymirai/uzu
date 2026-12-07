@@ -5,8 +5,6 @@ use rand::{RngExt, SeedableRng, rngs::SmallRng};
 use rstest::rstest;
 use uzu_engine_macros::uzu_test;
 
-#[cfg(backend = "metal")]
-use crate::backends::metal::Metal;
 use crate::{
     backends::{
         common::{
@@ -21,9 +19,12 @@ use crate::{
     },
     data_type::DataType,
     tests::{
-        helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, submit_command_buffer},
+        helpers::{
+            buffer_to_vec, create_buffer, create_buffer_with_data, create_context, for_each_non_cpu_backend,
+            submit_command_buffer,
+        },
         moe::{ProjectionParameters, trellis_codebooks},
-        proptest::{ComparableTestResults, TestContextes},
+        proptest::{ComparableTestResults, TestContextes, for_each_context},
     },
 };
 
@@ -315,15 +316,8 @@ fn check_case(
     case: &MoeCase,
 ) -> Result<(), TestCaseError> {
     let data = generate_data(case);
-    let cpu = run_moe_backend::<Cpu>(contextes.cpu.as_ref(), case, &data)?;
-    #[cfg(backend = "metal")]
-    {
-        let metal = run_moe_backend::<Metal>(contextes.metal.as_ref(), case, &data)?;
-        MoeTestResults::compare("metal", &metal, &cpu)?;
-    }
-    #[cfg(not(backend = "metal"))]
-    let _ = cpu;
-    Ok(())
+    for_each_context!(contextes, |context: C| run_moe_backend::<<C as Context>::Backend>(context, case, &data))
+        .compare_results()
 }
 
 #[rstest]
@@ -475,8 +469,7 @@ fn test_nvfp4_weight_encoding() {
         assert!(result.0[2..].iter().all(|&v| v == bf16::ZERO));
     };
     check(run_moe_backend::<Cpu>(&contexts.cpu, &case, &data).unwrap());
-    #[cfg(backend = "metal")]
-    check(run_moe_backend::<Metal>(&contexts.metal, &case, &data).unwrap());
+    for_each_non_cpu_backend!(|B| check(run_moe_backend::<B>(&create_context::<B>(), &case, &data).unwrap()));
 }
 
 #[rstest]
@@ -562,8 +555,7 @@ fn test_moe_expert_activation(
         }
     };
     check(run_moe_backend::<Cpu>(&contexts.cpu, &case, &data).unwrap());
-    #[cfg(backend = "metal")]
-    check(run_moe_backend::<Metal>(&contexts.metal, &case, &data).unwrap());
+    for_each_non_cpu_backend!(|B| check(run_moe_backend::<B>(&create_context::<B>(), &case, &data).unwrap()));
 }
 
 fn moe_case() -> impl Strategy<Value = MoeCase> {
@@ -656,10 +648,14 @@ fn test_moe_prop() {
 }
 
 /// Checked against the CPU reference within 2% of each token's largest output.
-#[cfg(backend = "metal")]
 #[uzu_test]
 fn test_moe_mirai_s() {
+    for_each_non_cpu_backend!(|B| check_mirai_s::<B>());
+}
+
+fn check_mirai_s<B: Backend>() {
     let contextes = TestContextes::new();
+    let context = create_context::<B>();
     for (idx, batch_dim) in [1, 2, 4, 5, 8, 16, 64, 512].into_iter().enumerate() {
         let case = MoeCase {
             model_dim: 2048,
@@ -678,9 +674,9 @@ fn test_moe_mirai_s() {
         };
         let data = generate_data(&case);
         let cpu = run_moe_backend::<Cpu>(contextes.cpu.as_ref(), &case, &data).unwrap();
-        let metal = run_moe_backend::<Metal>(contextes.metal.as_ref(), &case, &data).unwrap();
+        let actual = run_moe_backend::<B>(&context, &case, &data).unwrap();
         for (token, (got, expected)) in
-            metal.0.as_chunks::<2048>().0.iter().zip(cpu.0.as_chunks::<2048>().0).enumerate()
+            actual.0.as_chunks::<2048>().0.iter().zip(cpu.0.as_chunks::<2048>().0).enumerate()
         {
             let limit = 2e-2 * expected.iter().map(|v| v.to_f32().abs()).fold(0.0, f32::max);
             for (column, (g, e)) in got.iter().zip(expected).enumerate() {
