@@ -9,6 +9,7 @@ use crate::{
                 matmul::{
                     ActivationFormat, Int8CodeLayout, MatmulA, MatmulArguments, MatmulB, MatmulKernel, MatmulShape,
                     MhcReaderUpMixArguments, QuantParamsLayout, QuantizedCorrection, supports_mhc_reader_up_mix_rows,
+                    supports_mhc_reader_up_mix_tail_rows,
                 },
             },
         },
@@ -22,7 +23,8 @@ use crate::{
                 matmul::GemmParams,
             },
             kernel::{
-                MhcReaderUpMixH0MetalKernel, MhcReaderUpMixMetalKernel,
+                MhcReaderUpMixH0MetalKernel, MhcReaderUpMixH0TailMetalKernel, MhcReaderUpMixMetalKernel,
+                MhcReaderUpMixTailMetalKernel,
                 matmul::{
                     GemmKernel, MatmulMetalError,
                     gemm::{self, GemmPlan, GemmProblem, small_batch_format, small_m_weights},
@@ -47,6 +49,8 @@ pub struct MatmulMetalKernel {
     output_data_type: DataType,
     mhc_reader_up_mix: Option<MhcReaderUpMixMetalKernel>,
     mhc_reader_up_mix_h0: Option<MhcReaderUpMixH0MetalKernel>,
+    mhc_reader_up_mix_tail: Option<MhcReaderUpMixTailMetalKernel>,
+    mhc_reader_up_mix_h0_tail: Option<MhcReaderUpMixH0TailMetalKernel>,
 }
 
 const MHC_READER_UP_MIX_MODEL_DIM: u32 = 2048;
@@ -204,6 +208,8 @@ impl MatmulKernel for MatmulMetalKernel {
             output_data_type,
             mhc_reader_up_mix: None,
             mhc_reader_up_mix_h0: None,
+            mhc_reader_up_mix_tail: None,
+            mhc_reader_up_mix_h0_tail: None,
         })
     }
 
@@ -359,6 +365,7 @@ impl MatmulKernel for MatmulMetalKernel {
             n,
             k,
         } = arguments;
+        let bounded_tail = supports_mhc_reader_up_mix_tail_rows(m);
         if (self.weights_data_type, self.input_data_type, self.output_data_type)
             != (DataType::BF16, DataType::BF16, DataType::BF16)
             || !command_buffer.context().supports_mxu
@@ -417,45 +424,88 @@ impl MatmulKernel for MatmulMetalKernel {
             use_morton: false,
             ab_scale: 1.0,
         }];
+        let row_tiles = m.div_ceil(32);
         let mut output =
             command_buffer.allocate_scratch_for_shape(&[m, MHC_READER_UP_MIX_MODEL_DIM], self.output_data_type)?;
         if let Some(mix_rht_factors) = mix_rht_factors {
-            if self.mhc_reader_up_mix.is_none() {
-                self.mhc_reader_up_mix = Some(MhcReaderUpMixMetalKernel::new(command_buffer.context())?);
+            if bounded_tail {
+                if self.mhc_reader_up_mix_tail.is_none() {
+                    self.mhc_reader_up_mix_tail = Some(MhcReaderUpMixTailMetalKernel::new(command_buffer.context())?);
+                }
+                self.mhc_reader_up_mix_tail.as_ref().unwrap().encode(
+                    quantized.codes,
+                    quantized.scales,
+                    quantized.signed_codes,
+                    a_int8,
+                    a_scales,
+                    up_rht_factors,
+                    normalized_streams,
+                    mix_rht_factors,
+                    &mut output,
+                    &params,
+                    MHC_READER_UP_MIX_MODEL_DIM / 32,
+                    row_tiles,
+                    command_buffer,
+                );
+            } else {
+                if self.mhc_reader_up_mix.is_none() {
+                    self.mhc_reader_up_mix = Some(MhcReaderUpMixMetalKernel::new(command_buffer.context())?);
+                }
+                self.mhc_reader_up_mix.as_ref().unwrap().encode(
+                    quantized.codes,
+                    quantized.scales,
+                    quantized.signed_codes,
+                    a_int8,
+                    a_scales,
+                    up_rht_factors,
+                    normalized_streams,
+                    mix_rht_factors,
+                    &mut output,
+                    &params,
+                    MHC_READER_UP_MIX_MODEL_DIM / 32,
+                    row_tiles,
+                    command_buffer,
+                );
             }
-            self.mhc_reader_up_mix.as_ref().unwrap().encode(
-                quantized.codes,
-                quantized.scales,
-                quantized.signed_codes,
-                a_int8,
-                a_scales,
-                up_rht_factors,
-                normalized_streams,
-                mix_rht_factors,
-                &mut output,
-                &params,
-                MHC_READER_UP_MIX_MODEL_DIM / 32,
-                m / 32,
-                command_buffer,
-            );
         } else {
-            if self.mhc_reader_up_mix_h0.is_none() {
-                self.mhc_reader_up_mix_h0 = Some(MhcReaderUpMixH0MetalKernel::new(command_buffer.context())?);
+            if bounded_tail {
+                if self.mhc_reader_up_mix_h0_tail.is_none() {
+                    self.mhc_reader_up_mix_h0_tail =
+                        Some(MhcReaderUpMixH0TailMetalKernel::new(command_buffer.context())?);
+                }
+                self.mhc_reader_up_mix_h0_tail.as_ref().unwrap().encode(
+                    quantized.codes,
+                    quantized.scales,
+                    quantized.signed_codes,
+                    a_int8,
+                    a_scales,
+                    up_rht_factors,
+                    normalized_streams,
+                    &mut output,
+                    &params,
+                    MHC_READER_UP_MIX_MODEL_DIM / 32,
+                    row_tiles,
+                    command_buffer,
+                );
+            } else {
+                if self.mhc_reader_up_mix_h0.is_none() {
+                    self.mhc_reader_up_mix_h0 = Some(MhcReaderUpMixH0MetalKernel::new(command_buffer.context())?);
+                }
+                self.mhc_reader_up_mix_h0.as_ref().unwrap().encode(
+                    quantized.codes,
+                    quantized.scales,
+                    quantized.signed_codes,
+                    a_int8,
+                    a_scales,
+                    up_rht_factors,
+                    normalized_streams,
+                    &mut output,
+                    &params,
+                    MHC_READER_UP_MIX_MODEL_DIM / 32,
+                    row_tiles,
+                    command_buffer,
+                );
             }
-            self.mhc_reader_up_mix_h0.as_ref().unwrap().encode(
-                quantized.codes,
-                quantized.scales,
-                quantized.signed_codes,
-                a_int8,
-                a_scales,
-                up_rht_factors,
-                normalized_streams,
-                &mut output,
-                &params,
-                MHC_READER_UP_MIX_MODEL_DIM / 32,
-                m / 32,
-                command_buffer,
-            );
         }
         Ok(Some(output))
     }

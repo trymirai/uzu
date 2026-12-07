@@ -19,7 +19,11 @@ pub use routing::{ActivationFormat, MatmulShape};
 pub(crate) const MHC_READER_UP_MIX_BATCH_SIZES: [u32; 5] = [256, 928, 1024, 1536, 4096];
 
 pub(crate) fn supports_mhc_reader_up_mix_rows(rows: u32) -> bool {
-    MHC_READER_UP_MIX_BATCH_SIZES.contains(&rows)
+    MHC_READER_UP_MIX_BATCH_SIZES.contains(&rows) || supports_mhc_reader_up_mix_tail_rows(rows)
+}
+
+pub(crate) fn supports_mhc_reader_up_mix_tail_rows(rows: u32) -> bool {
+    rows == 801
 }
 
 use crate::backends::common::{

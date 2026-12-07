@@ -40,7 +40,7 @@ static METAL_FUNC void rotate_logit_tile(
   }
 }
 
-template <bool APPLY_OUTPUT_H32>
+template <bool APPLY_OUTPUT_H32, bool BOUNDED_TAIL = false>
 static METAL_FUNC void reader_up_mix(
     const device bfloat* b,
     const device bfloat* b_scales,
@@ -66,7 +66,8 @@ static METAL_FUNC void reader_up_mix(
 
   const uint stream = thread_context.simdgroup_index;
   const uint channel_start = group_x * TILE_COLS;
-  const uint row_start = group_y * TILE_ROWS;
+  const uint nominal_row_start = group_y * TILE_ROWS;
+  const uint row_start = BOUNDED_TAIL ? min(nominal_row_start, params->M - TILE_ROWS) : nominal_row_start;
   const size_t absolute_column = size_t(stream) * MODEL_DIM + channel_start;
   const schedules::TileContext tile_context{
       .simdgroup_limit_m = short(TILE_ROWS),
@@ -140,9 +141,13 @@ static METAL_FUNC void reader_up_mix(
       const float4 signed_mixed = mixed * float4(load_vec4(mix_rht_factors + channel));
       const float4 rotated =
           hadamard::simdgroup_transform_vector(ushort(thread_context.simd_lane_id), signed_mixed, TILE_COLS);
-      store_vec4(output + row * MODEL_DIM + channel, rotated);
+      if (!BOUNDED_TAIL || row >= nominal_row_start) {
+        store_vec4(output + row * MODEL_DIM + channel, rotated);
+      }
     } else {
-      store_vec4(output + row * MODEL_DIM + channel, mixed);
+      if (!BOUNDED_TAIL || row >= nominal_row_start) {
+        store_vec4(output + row * MODEL_DIM + channel, mixed);
+      }
     }
   }
 }
