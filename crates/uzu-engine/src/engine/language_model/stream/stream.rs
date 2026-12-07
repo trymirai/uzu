@@ -445,6 +445,17 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 let moved = HISTORICAL_CHUNK_SIZE / 4 - sizes[0];
                 sizes[0] += moved;
                 sizes[1] -= moved;
+            } else if !skips_trailing_layers
+                && reblock.is_none()
+                && sizes.len() >= 4
+                && (HISTORICAL_CHUNK_SIZE * 15 / 16..HISTORICAL_CHUNK_SIZE).contains(&sizes[0])
+                && sizes[1] == HISTORICAL_CHUNK_SIZE
+                && speculator.skips_prefill_target_features(state, (sizes[0] + sizes[1]) as u32, tokens.len() as u32)
+            {
+                // Shrink the exposed first read and widen the next discarded prefix chunk.
+                let moved = INTERIOR_REBLOCK_SIZE - HISTORICAL_CHUNK_SIZE;
+                sizes[0] -= moved;
+                sizes[1] += moved;
             }
             Some(sizes)
         } else {
