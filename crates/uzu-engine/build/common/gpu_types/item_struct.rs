@@ -7,7 +7,10 @@ use syn::{
     TypeArray, TypeParam, TypeParamBound, TypePath, WherePredicate,
 };
 
-use crate::common::{gpu_types::ensure_repr_c, kernel::KernelBufferAccess};
+use crate::common::{
+    gpu_types::{ensure_repr_c, parse_doc_comments},
+    kernel::KernelBufferAccess,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub enum GpuTypeStructParam {
@@ -178,6 +181,7 @@ impl GpuTypeStructFieldType {
 pub struct GpuTypeStructField {
     pub name: Box<str>,
     pub ty: GpuTypeStructFieldType,
+    pub docs: Box<[Box<str>]>,
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +189,7 @@ pub struct GpuTypeStruct {
     pub name: Box<str>,
     pub fields: Box<[GpuTypeStructField]>,
     pub params: Box<[GpuTypeStructParam]>,
+    pub docs: Box<[Box<str>]>,
 }
 
 impl GpuTypeStruct {
@@ -220,6 +225,7 @@ impl GpuTypeStruct {
             .map(|field| {
                 Ok(GpuTypeStructField {
                     name: field.ident.context("Field doesn't have ident")?.to_string().into(),
+                    docs: parse_doc_comments(&field.attrs),
                     ty: GpuTypeStructFieldType::parse(field.ty, &field.attrs, &views)
                         .context("Cannot parse field type")?,
                 })
@@ -230,6 +236,7 @@ impl GpuTypeStruct {
             name,
             fields,
             params: params.into_boxed_slice(),
+            docs: parse_doc_comments(&item.attrs),
         };
         if !parsed.has_buffers() {
             ensure_repr_c(&item.attrs)?;
