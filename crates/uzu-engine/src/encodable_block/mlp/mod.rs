@@ -36,6 +36,15 @@ pub trait Mlp<B: Backend>: Send + Sync {
         batch_dim: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, MlpEncodeError<B>>;
+
+    fn encode_prefill(
+        &self,
+        input: B::ScratchBuffer,
+        batch_dim: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, MlpEncodeError<B>> {
+        self.encode(input, batch_dim, command_buffer)
+    }
 }
 
 #[derive(Debug, Error)]

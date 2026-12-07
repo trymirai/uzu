@@ -406,7 +406,7 @@ fn bench_moe_shape(
         let id_bytes = ids_per_input * size_of::<u32>();
         let id_range = |i: usize| i * id_bytes..(i + 1) * id_bytes;
         let mut expert_ids = context.create_buffer_gpu(input_count * id_bytes).unwrap();
-        let mut encode = |step: usize, expert_ids: &mut Buffer, cb: &mut _| {
+        let mut encode = |step: usize, prefill: bool, expert_ids: &mut Buffer, cb: &mut _| {
             let i = step % gpu_inputs.len();
             kernel
                 .encode_inner(
@@ -414,6 +414,7 @@ fn bench_moe_shape(
                     weights(step % weight_sets.len()),
                     &mut output,
                     batch as u32,
+                    prefill,
                     expert_ids.subrange_mut(id_range(i)),
                     cb,
                 )
@@ -425,7 +426,7 @@ fn bench_moe_shape(
         for start in (0..input_count).step_by(DISPATCHES_PER_COMMAND_BUFFER) {
             let mut cb = context.create_command_buffer(Some(&group_name), None).unwrap();
             for i in start..(start + DISPATCHES_PER_COMMAND_BUFFER).min(input_count) {
-                encode(i, &mut expert_ids, &mut cb);
+                encode(i, false, &mut expert_ids, &mut cb);
             }
             block_on(cb.end_encoding().submit().wait_until_completed()).unwrap();
         }
@@ -457,7 +458,7 @@ fn bench_moe_shape(
                     let _capture = CAPTURE_MATCHER.capture::<Metal>(&context, &bench_name).unwrap();
                     let mut cb = context.create_command_buffer(Some(&bench_name), None).unwrap();
                     for _ in 0..count {
-                        encode(step, &mut expert_ids, &mut cb);
+                        encode(step, false, &mut expert_ids, &mut cb);
                         step += 1;
                     }
                     let completed = block_on(cb.end_encoding().submit().wait_until_completed()).unwrap();
@@ -467,6 +468,29 @@ fn bench_moe_shape(
                 total
             });
         });
+
+        if batch == 1024 && shape.name == QWEN4_M_SHAPE.name {
+            let prefill_name = format!("{group_name}/{batch}-prefill");
+            let mut prefill_step = 0usize;
+            group.bench_function(BenchmarkId::from_parameter(format!("{batch}-prefill")), |b| {
+                b.iter_custom(|mut iters| {
+                    let mut total = Duration::ZERO;
+                    while iters > 0 {
+                        let count = iters.min(DISPATCHES_PER_COMMAND_BUFFER as u64);
+                        let _capture = CAPTURE_MATCHER.capture::<Metal>(&context, &prefill_name).unwrap();
+                        let mut cb = context.create_command_buffer(Some(&prefill_name), None).unwrap();
+                        for _ in 0..count {
+                            encode(prefill_step, true, &mut expert_ids, &mut cb);
+                            prefill_step += 1;
+                        }
+                        let completed = block_on(cb.end_encoding().submit().wait_until_completed()).unwrap();
+                        total += completed.gpu_execution_time().unwrap();
+                        iters -= count;
+                    }
+                    total
+                });
+            });
+        }
     }
     group.finish();
 }

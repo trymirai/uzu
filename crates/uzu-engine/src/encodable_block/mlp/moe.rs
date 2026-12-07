@@ -592,6 +592,55 @@ impl<B: Backend> MoeMlp<B> {
             fused_input_rht,
         ))
     }
+
+    fn encode_with_prefill(
+        &self,
+        input: B::ScratchBuffer,
+        batch_dim: u32,
+        prefill: bool,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, MlpEncodeError<B>> {
+        let mut output = command_buffer
+            .allocate_scratch_for_shape(&[batch_dim, self.model_dim], DataType::BF16)
+            .map_err(MlpEncodeError::Backend)?;
+
+        let weights = MoeWeights {
+            router_weights: &self.router_weights,
+            router_bias: self.router_bias.as_ref(),
+            expert_bias: self.expert_bias.as_ref(),
+            gate_weights: self.gate_weights.as_ref(),
+            routed_up_weights: &self.routed.up.weights,
+            routed_up_scales: &self.routed.up.scales,
+            routed_up_zero_points: self.routed.up.zero_points.as_ref(),
+            routed_up_global_scales: self.routed.up.global_scales.as_ref(),
+            routed_down_weights: &self.routed.down.weights,
+            routed_down_scales: &self.routed.down.scales,
+            routed_down_zero_points: self.routed.down.zero_points.as_ref(),
+            routed_down_global_scales: self.routed.down.global_scales.as_ref(),
+            shared_up_weights: self.shared.as_ref().map(|s| &s.up.weights),
+            shared_up_scales: self.shared.as_ref().map(|s| &s.up.scales),
+            shared_up_zero_points: self.shared.as_ref().and_then(|s| s.up.zero_points.as_ref()),
+            shared_up_global_scales: self.shared.as_ref().and_then(|s| s.up.global_scales.as_ref()),
+            shared_down_weights: self.shared.as_ref().map(|s| &s.down.weights),
+            shared_down_scales: self.shared.as_ref().map(|s| &s.down.scales),
+            shared_down_zero_points: self.shared.as_ref().and_then(|s| s.down.zero_points.as_ref()),
+            shared_down_global_scales: self.shared.as_ref().and_then(|s| s.down.global_scales.as_ref()),
+            up_output_signs: self.up_output_signs.as_ref(),
+            down_input_signs: self.down_input_signs.as_ref(),
+            down_output_signs: self.down_output_signs.as_ref(),
+            input_signs: self.input_signs.as_ref(),
+            codebooks: self.codebooks.as_ref(),
+        };
+
+        let result = if prefill {
+            self.kernel.encode_prefill(&input, weights, &mut output, batch_dim, command_buffer)
+        } else {
+            self.kernel.encode(&input, weights, &mut output, batch_dim, command_buffer)
+        };
+        result.map_err(MlpEncodeError::Backend)?;
+
+        Ok(output)
+    }
 }
 
 impl<B: Backend> Mlp<B> for MoeMlp<B> {
@@ -601,46 +650,15 @@ impl<B: Backend> Mlp<B> for MoeMlp<B> {
         batch_dim: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, MlpEncodeError<B>> {
-        let mut output = command_buffer
-            .allocate_scratch_for_shape(&[batch_dim, self.model_dim], DataType::BF16)
-            .map_err(MlpEncodeError::Backend)?;
+        self.encode_with_prefill(input, batch_dim, false, command_buffer)
+    }
 
-        self.kernel
-            .encode(
-                &input,
-                MoeWeights {
-                    router_weights: &self.router_weights,
-                    router_bias: self.router_bias.as_ref(),
-                    expert_bias: self.expert_bias.as_ref(),
-                    gate_weights: self.gate_weights.as_ref(),
-                    routed_up_weights: &self.routed.up.weights,
-                    routed_up_scales: &self.routed.up.scales,
-                    routed_up_zero_points: self.routed.up.zero_points.as_ref(),
-                    routed_up_global_scales: self.routed.up.global_scales.as_ref(),
-                    routed_down_weights: &self.routed.down.weights,
-                    routed_down_scales: &self.routed.down.scales,
-                    routed_down_zero_points: self.routed.down.zero_points.as_ref(),
-                    routed_down_global_scales: self.routed.down.global_scales.as_ref(),
-                    shared_up_weights: self.shared.as_ref().map(|s| &s.up.weights),
-                    shared_up_scales: self.shared.as_ref().map(|s| &s.up.scales),
-                    shared_up_zero_points: self.shared.as_ref().and_then(|s| s.up.zero_points.as_ref()),
-                    shared_up_global_scales: self.shared.as_ref().and_then(|s| s.up.global_scales.as_ref()),
-                    shared_down_weights: self.shared.as_ref().map(|s| &s.down.weights),
-                    shared_down_scales: self.shared.as_ref().map(|s| &s.down.scales),
-                    shared_down_zero_points: self.shared.as_ref().and_then(|s| s.down.zero_points.as_ref()),
-                    shared_down_global_scales: self.shared.as_ref().and_then(|s| s.down.global_scales.as_ref()),
-                    up_output_signs: self.up_output_signs.as_ref(),
-                    down_input_signs: self.down_input_signs.as_ref(),
-                    down_output_signs: self.down_output_signs.as_ref(),
-                    input_signs: self.input_signs.as_ref(),
-                    codebooks: self.codebooks.as_ref(),
-                },
-                &mut output,
-                batch_dim,
-                command_buffer,
-            )
-            .map_err(MlpEncodeError::Backend)?;
-
-        Ok(output)
+    fn encode_prefill(
+        &self,
+        input: B::ScratchBuffer,
+        batch_dim: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, MlpEncodeError<B>> {
+        self.encode_with_prefill(input, batch_dim, true, command_buffer)
     }
 }

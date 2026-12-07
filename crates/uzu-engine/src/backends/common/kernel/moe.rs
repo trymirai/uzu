@@ -65,4 +65,15 @@ pub trait MoeKernel: Sized + Send + Sync {
         batch_dim: u32,
         command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), <Self::Backend as Backend>::Error>;
+
+    fn encode_prefill(
+        &self,
+        input: &<Self::Backend as Backend>::ScratchBuffer,
+        weights: MoeWeights<'_, Self::Backend>,
+        output: &mut <Self::Backend as Backend>::ScratchBuffer,
+        batch_dim: u32,
+        command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), <Self::Backend as Backend>::Error> {
+        self.encode(input, weights, output, batch_dim, command_buffer)
+    }
 }

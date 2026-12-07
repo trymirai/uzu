@@ -869,3 +869,208 @@ KERNEL(MoeOutput)(
     sum += accum[(size_t(token) * rows_per_token + r) * model_dim + col];
   output[i] = down_output(sum, format, weights.down_output_signs, col, col % 32);
 }
+
+// Private grouped MiraiM W4A8 path: apply each panel's K64 contribution before loading the next panel.
+template <uint PANELS>
+METAL_FUNC void project_nax_int8_32x32_l1_panel_immediate(
+    WorkChunk w,
+    const device uint* routes,
+    ExpertSlice mat,
+    const device uint4* q_input_u4,
+    const device float2* q_scales,
+    uint row0,
+    uint lane,
+    threadgroup float* projection,
+    uint sg
+) {
+  ushort2 cell = lane_cell(lane);
+  auto token_row = [&](uint p, uint h) { return p * 16u + cell.x + h * 8u; };
+  const uint groups = mat.in_dim / 64u;
+  uint group_base[PANELS][2];
+  UZU_UNROLL(full)
+  for (uint h = 0; h < 2; ++h) {
+    UZU_UNROLL(full)
+    for (uint p = 0; p < PANELS; ++p) {
+      auto pair = w.token_slot(routes, min(token_row(p, h), w.chunk_m - 1u));
+      group_base[p][h] = pair.x * groups;
+    }
+  }
+
+  const device uint* tile_ptr = mat.w + size_t(row0) * 8u;
+  const size_t tile_step = size_t(8) * mat.out_dim;
+  const device uchar* zp_ptr = mat.zp + (row0 + cell.y * 4u) / 2u;
+  const uint zp_step = mat.out_dim / 2u;
+  const device bfloat* sc_ptr = mat.affine_scales() + row0 + cell.y * 4u;
+  const uint sc_step = mat.out_dim;
+
+  Tile<16> sums0[PANELS] = {};
+  Tile<16> sums1[PANELS] = {};
+
+  UZU_UNROLL(1)
+  for (uint g = 0; g < groups; ++g, tile_ptr += tile_step, zp_ptr += zp_step, sc_ptr += sc_step) {
+    uint4 a0[PANELS], a1[PANELS];
+    const uint g4 = g * 4u + cell.y;
+    UZU_UNROLL(full)
+    for (uint p = 0; p < PANELS; ++p) {
+      a0[p] = q_input_u4[group_base[p][0] * 4u + g4];
+      a1[p] = q_input_u4[group_base[p][1] * 4u + g4];
+    }
+
+    auto run_row_tile = [&](uint r, thread Tile<16>(&acc)[PANELS]) {
+      const device uint* r_tile = tile_ptr + r * 128u;
+      uint4 words =
+          w.grouped ? load_cache_control<CachePolicy::BypassL1L2>(reinterpret_cast<const device uint4*>(r_tile) + lane)
+                    : load_cache_control<CachePolicy::BypassL1>(reinterpret_cast<const device uint4*>(r_tile) + lane);
+      const float4 w_scale = float4(*reinterpret_cast<const device bfloat4*>(sc_ptr + r * 16u));
+      const float4 zp4 = unpack_zp4(*reinterpret_cast<const device ushort*>(zp_ptr + r * 8u));
+
+      UZU_UNROLL(full)
+      for (uint p = 0; p < PANELS; ++p) {
+        I32x8 prod = igemm16x16x16<true, false>(
+            uint2(a0[p].x, a1[p].x),
+            uint2(words.x & 0x0F0F0F0Fu, words.y & 0x0F0F0F0Fu),
+            I32x8(0)
+        );
+        prod = igemm16x16x16<true, false>(
+            uint2(a0[p].y, a1[p].y),
+            uint2((words.x >> 4u) & 0x0F0F0F0Fu, (words.y >> 4u) & 0x0F0F0F0Fu),
+            prod
+        );
+        prod = igemm16x16x16<true, false>(
+            uint2(a0[p].z, a1[p].z),
+            uint2(words.z & 0x0F0F0F0Fu, words.w & 0x0F0F0F0Fu),
+            prod
+        );
+        prod = igemm16x16x16<true, false>(
+            uint2(a0[p].w, a1[p].w),
+            uint2((words.z >> 4u) & 0x0F0F0F0Fu, (words.w >> 4u) & 0x0F0F0F0Fu),
+            prod
+        );
+        const float2 sa0 = q_scales[group_base[p][0] + g];
+        const float2 sa1 = q_scales[group_base[p][1] + g];
+        acc[p].lo = fma(w_scale * sa0.x, fma(zp4, sa0.y, float4(prod.lo)), acc[p].lo);
+        acc[p].hi = fma(w_scale * sa1.x, fma(zp4, sa1.y, float4(prod.hi)), acc[p].hi);
+      }
+    };
+
+    run_row_tile(0u, sums0);
+    run_row_tile(1u, sums1);
+  }
+
+  UZU_UNROLL(full)
+  for (uint p = 0; p < PANELS; ++p) {
+    UZU_UNROLL(full)
+    for (uint h = 0; h < 2; ++h) {
+      const uint i = token_row(p, h);
+      if (i < w.chunk_m) {
+        threadgroup float* dst = projection + i * 128u + sg * 32u + cell.y * 4u;
+        *reinterpret_cast<threadgroup float4*>(dst) = h ? sums0[p].hi : sums0[p].lo;
+        *reinterpret_cast<threadgroup float4*>(dst + 16u) = h ? sums1[p].hi : sums1[p].lo;
+      }
+    }
+  }
+}
+
+KERNEL(MoeGateUpDirect)(
+    const device uint4* input,
+    const constant uzu::moe::MoeWeights& weights,
+    const device uint* routes,
+    const device uint* chunks_raw,
+    device atomic_uint* sync_raw,
+    const device float2* input_scales,
+    device bfloat* hidden,
+    device float2* hidden_scales,
+    const uint model_dim SPECIALIZE,
+    const uint hidden_dim SPECIALIZE,
+    const uint num_shared SPECIALIZE,
+    const uint num_active SPECIALIZE,
+    const ActivationType act_type SPECIALIZE,
+    const float alpha SPECIALIZE,
+    const float gate_min SPECIALIZE,
+    const float gate_max SPECIALIZE,
+    const float up_min SPECIALIZE,
+    const float up_max SPECIALIZE,
+    const bool has_gate_soft_cap SPECIALIZE,
+    const float gate_soft_cap SPECIALIZE,
+    const bool has_up_soft_cap SPECIALIZE,
+    const float up_soft_cap SPECIALIZE,
+    const uint workers SPECIALIZE,
+    const uint batch_dim SPECIALIZE,
+    threadgroup float* projection THREADGROUP(32 * 128),
+    uint worker GROUPS(workers),
+    uint lane THREADS(METAL_SIMD_SIZE),
+    uint sg THREADS(4)
+) {
+  constexpr uint CHUNK = 32u;
+  const uint blocks = hidden_dim / 64u;
+  auto& sync = *reinterpret_cast<device StagedSync*>(sync_raw);
+  const device StagedChunk* chunks = reinterpret_cast<const device StagedChunk*>(chunks_raw);
+  const uint total_chunks =
+      num_shared * div_ceil(batch_dim, CHUNK) + atomic_load_explicit(&sync.chunk_count, memory_order_relaxed);
+  const uint end = total_chunks * blocks;
+  if (worker >= end)
+    return;
+
+  const WorkChunk w =
+      decode_staged_chunk(worker, blocks, routes, chunks, num_shared, num_active, batch_dim, CHUNK, true);
+  const uint h_block = w.block_idx * 64u;
+  const uint sg_row0 = (sg & 1u) * hidden_dim + h_block + (sg >> 1u) * 32u;
+  const ExpertSlice mat =
+      expert_projection<true>(weights, w.expert, num_shared, model_dim, 2u * hidden_dim, MoeExpertFormat::MiraiM);
+  if (w.chunk_m > 16u) {
+    project_nax_int8_32x32_l1_panel_immediate<2>(w, routes, mat, input, input_scales, sg_row0, lane, projection, sg);
+  } else {
+    project_nax_int8_32x32_l1_panel_immediate<1>(w, routes, mat, input, input_scales, sg_row0, lane, projection, sg);
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint hidden_groups = hidden_dim / 64u;
+  const uint dst_cy = (lane >> 3u) * 16u + (lane & 7u);
+  device int8_t* hidden_base = reinterpret_cast<device int8_t*>(hidden);
+  const ExpertActivation activation{
+      act_type,
+      alpha,
+      gate_min,
+      gate_max,
+      up_min,
+      up_max,
+      has_gate_soft_cap,
+      gate_soft_cap,
+      has_up_soft_cap,
+      up_soft_cap
+  };
+  for (uint t = sg; t < w.chunk_m; t += 4u) {
+    const uint2 pair = w.token_slot(routes, t);
+    threadgroup float* row_tgm = projection + t * 128u + lane;
+    const float h0 = activate_hidden_f32(
+        row_tgm[0],
+        row_tgm[32],
+        activation,
+        MoeExpertFormat::MiraiM,
+        weights,
+        hidden_dim,
+        h_block + lane,
+        lane
+    );
+    const float h1 = activate_hidden_f32(
+        row_tgm[64],
+        row_tgm[96],
+        activation,
+        MoeExpertFormat::MiraiM,
+        weights,
+        hidden_dim,
+        h_block + 32u + lane,
+        lane
+    );
+    const float scale = sym_int8_scale(simd_max(max(fabs(h0), fabs(h1))));
+    const int8_t q0 = quantize_sym_int8(h0, scale);
+    const int8_t q1 = quantize_sym_int8(h1, scale);
+    const int h_sum = simd_sum(int(q0) + int(q1));
+    const size_t row = size_t(pair.x) * num_active + pair.y;
+    device int8_t* dst = hidden_base + row * hidden_dim + h_block;
+    dst[dst_cy] = q0;
+    dst[dst_cy + 8u] = q1;
+    if (lane == 0u)
+      hidden_scales[row * hidden_groups + w.block_idx] = float2(scale, -float(h_sum));
+  }
+}

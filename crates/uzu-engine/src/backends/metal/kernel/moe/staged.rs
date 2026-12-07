@@ -11,9 +11,9 @@ use crate::{
             error::MetalError,
             gpu_types::moe::MoeMatmul,
             kernel::{
-                MoeDownMetalKernel, MoeGateUpMetalKernel, MoeGroupExpertsMetalKernel, MoeOutputMetalKernel,
-                MoeQuantizeInputMetalKernel, MoeRouterLogitsMetalKernel, MoeSelectExpertsMetalKernel,
-                MoeTrellisRotateInPlaceMetalKernel, MoeTrellisRotateMetalKernel,
+                MoeDownMetalKernel, MoeGateUpDirectMetalKernel, MoeGateUpMetalKernel, MoeGroupExpertsMetalKernel,
+                MoeOutputMetalKernel, MoeQuantizeInputMetalKernel, MoeRouterLogitsMetalKernel,
+                MoeSelectExpertsMetalKernel, MoeTrellisRotateInPlaceMetalKernel, MoeTrellisRotateMetalKernel,
                 moe::{MoeIntermediates, MoeShape, ScratchBuffer},
             },
         },
@@ -21,8 +21,17 @@ use crate::{
     data_type::DataType,
 };
 
+const DIRECT_GATE_UP_1024_BATCH: u32 = 1024;
+const DIRECT_GATE_UP_1536_BATCH: u32 = 1536;
+// floor((8 * batch + 31 * 256) / 32) routed chunks plus ceil(batch / 32) shared chunks, times 8 stripes.
+const DIRECT_GATE_UP_1024_WORKERS: u32 = 4288;
+const DIRECT_GATE_UP_1536_WORKERS: u32 = 5440;
+const DIRECT_GATE_UP_CORES: u32 = 40;
+
 struct Projections {
     gate_up: MoeGateUpMetalKernel,
+    gate_up_direct_1024: Option<MoeGateUpDirectMetalKernel>,
+    gate_up_direct_1536: Option<MoeGateUpDirectMetalKernel>,
     down: MoeDownMetalKernel,
 }
 
@@ -43,21 +52,45 @@ impl Projections {
         expert_scores: &ScratchBuffer,
         accum: &mut ScratchBuffer,
         batch: u32,
+        prefill: bool,
         cb: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
-        self.gate_up.encode(
-            input,
-            weights,
-            routes,
-            chunks,
-            sync.reborrow(),
-            input_scales,
-            input_sums,
-            &mut *hidden_output,
-            hidden_scales.as_deref_mut(),
-            batch,
-            cb,
-        );
+        let direct_gate_up = if prefill {
+            match batch {
+                DIRECT_GATE_UP_1024_BATCH => self.gate_up_direct_1024.as_ref(),
+                DIRECT_GATE_UP_1536_BATCH => self.gate_up_direct_1536.as_ref(),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(gate_up) = direct_gate_up {
+            gate_up.encode(
+                input,
+                weights,
+                routes,
+                chunks.expect("grouped route chunks"),
+                sync.reborrow(),
+                input_scales.expect("grouped A8 input scales"),
+                &mut *hidden_output,
+                hidden_scales.as_deref_mut().expect("grouped A8 output scales"),
+                cb,
+            );
+        } else {
+            self.gate_up.encode(
+                input,
+                weights,
+                routes,
+                chunks,
+                sync.reborrow(),
+                input_scales,
+                input_sums,
+                &mut *hidden_output,
+                hidden_scales.as_deref_mut(),
+                batch,
+                cb,
+            );
+        }
         let hidden_sums = if let Some(rotate) = hidden_rotate {
             let mut sums = cb.allocate_scratch_for_shape(&[hidden_rows, 4], DataType::F32)?;
             rotate.encode(
@@ -135,6 +168,43 @@ impl MoeStaged {
             16
         };
         let projections = |grouped| -> Result<Projections, MetalError> {
+            let direct_gate_up = grouped
+                && context.gpu_core_count == DIRECT_GATE_UP_CORES
+                && context.device_name.contains("M5")
+                && !context.supports_mxu_narrow_tile_sizes
+                && model == 2048
+                && hidden == 512
+                && shared == 1
+                && shape.num_routed_active_experts == 8
+                && routed == 256
+                && format == MoeExpertFormat::MiraiM
+                && int8_mxu
+                && matmul == MoeMatmul::Mxu16x16x16;
+            let make_direct_gate_up = |batch, workers| {
+                direct_gate_up
+                    .then(|| {
+                        MoeGateUpDirectMetalKernel::new(
+                            context,
+                            model,
+                            hidden,
+                            shared,
+                            active,
+                            activation.act_type,
+                            activation.alpha,
+                            gate_min,
+                            gate_max,
+                            up_min,
+                            up_max,
+                            activation.gate_soft_cap.is_some(),
+                            activation.gate_soft_cap.unwrap_or_default(),
+                            activation.up_soft_cap.is_some(),
+                            activation.up_soft_cap.unwrap_or_default(),
+                            workers,
+                            batch,
+                        )
+                    })
+                    .transpose()
+            };
             Ok(Projections {
                 gate_up: MoeGateUpMetalKernel::new(
                     context,
@@ -157,6 +227,8 @@ impl MoeStaged {
                     activation.up_soft_cap.is_some(),
                     activation.up_soft_cap.unwrap_or_default(),
                 )?,
+                gate_up_direct_1024: make_direct_gate_up(DIRECT_GATE_UP_1024_BATCH, DIRECT_GATE_UP_1024_WORKERS)?,
+                gate_up_direct_1536: make_direct_gate_up(DIRECT_GATE_UP_1536_BATCH, DIRECT_GATE_UP_1536_WORKERS)?,
                 down: MoeDownMetalKernel::new(
                     context, matmul, model, hidden, shared, active, format, int8_mxu, grouped,
                 )?,
@@ -202,6 +274,7 @@ impl MoeStaged {
         weights: MoeWeights<'_, Metal>,
         output: &mut ScratchBuffer,
         batch: u32,
+        prefill: bool,
         mut intermediates: MoeIntermediates<impl BufferMut<Backend = Metal>>,
         cb: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
@@ -319,6 +392,7 @@ impl MoeStaged {
                 &intermediates.expert_scores,
                 &mut accum,
                 batch,
+                prefill,
                 cb,
             )?;
         } else {
@@ -337,6 +411,7 @@ impl MoeStaged {
                 &intermediates.expert_scores,
                 &mut accum,
                 batch,
+                prefill,
                 cb,
             )?;
         }

@@ -142,19 +142,43 @@ impl MoeKernel for MetalMoeKernel {
         batch_dim: u32,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
-        let mut expert_ids =
-            command_buffer.allocate_scratch_for_shape(&self.shape.routing_shape(batch_dim), DataType::U32)?;
-        self.encode_inner(input, weights, output, batch_dim, &mut expert_ids, command_buffer)
+        self.encode_with_prefill(input, weights, output, batch_dim, false, command_buffer)
+    }
+
+    fn encode_prefill(
+        &self,
+        input: &ScratchBuffer,
+        weights: MoeWeights<'_, Metal>,
+        output: &mut ScratchBuffer,
+        batch_dim: u32,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<(), MetalError> {
+        self.encode_with_prefill(input, weights, output, batch_dim, true, command_buffer)
     }
 }
 
 impl MetalMoeKernel {
+    fn encode_with_prefill(
+        &self,
+        input: &ScratchBuffer,
+        weights: MoeWeights<'_, Metal>,
+        output: &mut ScratchBuffer,
+        batch_dim: u32,
+        prefill: bool,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<(), MetalError> {
+        let mut expert_ids =
+            command_buffer.allocate_scratch_for_shape(&self.shape.routing_shape(batch_dim), DataType::U32)?;
+        self.encode_inner(input, weights, output, batch_dim, prefill, &mut expert_ids, command_buffer)
+    }
+
     pub(crate) fn encode_inner(
         &self,
         input: &ScratchBuffer,
         weights: MoeWeights<'_, Metal>,
         output: &mut ScratchBuffer,
         batch_dim: u32,
+        prefill: bool,
         expert_ids: impl BufferMut<Backend = Metal>,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
@@ -172,7 +196,7 @@ impl MetalMoeKernel {
         {
             mega.encode(&self.shape, input, weights, output, batch_dim, intermediates, command_buffer)
         } else {
-            self.staged.encode(&self.shape, input, weights, output, batch_dim, intermediates, command_buffer)
+            self.staged.encode(&self.shape, input, weights, output, batch_dim, prefill, intermediates, command_buffer)
         }
     }
 }

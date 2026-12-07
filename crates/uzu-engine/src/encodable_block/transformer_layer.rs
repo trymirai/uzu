@@ -628,7 +628,12 @@ impl<B: Backend> TransformerLayer<B> {
                     unreachable!()
                 };
 
-                Ok(self.mlp.encode(hidden, row_count, command_buffer)?)
+                let output = if batch_dim.is_prefill() {
+                    self.mlp.encode_prefill(hidden, row_count, command_buffer)?
+                } else {
+                    self.mlp.encode(hidden, row_count, command_buffer)?
+                };
+                Ok(output)
             },
         )?;
         debug_assert!(pending.is_none() || defer_update);
