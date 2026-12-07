@@ -12,7 +12,10 @@ use crate::{
             context::MetalContext,
             error::MetalError,
             gpu_types::{attention::AttnParams, kv_layout},
-            kernel::{AttentionMatrixCombineMetalKernel, AttentionMatrixMetalKernel, AttentionVectorMetalKernel},
+            kernel::{
+                AttentionMatrixCombineMetalKernel, AttentionMatrixMetalKernel, AttentionSparseOutputMetalKernel,
+                AttentionVectorMetalKernel,
+            },
         },
     },
     data_type::DataType,
@@ -57,6 +60,7 @@ struct SparseKernels {
     rows: u32,
     compression_ratio: u32,
     cores: [AttentionMatrixMetalKernel; 2],
+    output: Option<AttentionSparseOutputMetalKernel>,
 }
 
 impl AttentionMetalKernel {
@@ -207,6 +211,19 @@ impl AttentionMetalKernel {
                         rows,
                         compression_ratio,
                         cores: [kernel(false)?, kernel(true)?],
+                        output: (use_mxu
+                            && config.head_dim == 256
+                            && config.data_type == DataType::BF16
+                            && !config.has_sinks)
+                            .then(|| {
+                                AttentionSparseOutputMetalKernel::new(
+                                    context,
+                                    config.gate_row_stride.is_some(),
+                                    config.num_groups,
+                                    compression_ratio,
+                                )
+                            })
+                            .transpose()?,
                     })
                 })
                 .transpose()?,
@@ -339,6 +356,33 @@ impl AttentionKernel for AttentionMetalKernel {
                 config.sliding_window_size,
             )
         };
+
+        if suffix_length >= 512
+            && num_splits == 1
+            && trie.is_none()
+            && let Some((key_blocks, ..)) = &sparse
+            && let Some(kernel) = self.sparse.as_ref().and_then(|sparse| sparse.output.as_ref())
+        {
+            let mut output =
+                command_buffer.allocate_scratch_for_shape(&[suffix_length, num_q_heads, head_dim], config.data_type)?;
+            kernel.encode(
+                input.query_codes,
+                input.query_scales,
+                input.k_codes,
+                input.k_scales,
+                input.v_codes,
+                input.v_scales,
+                &mut output,
+                gate,
+                config.gate_row_stride,
+                params,
+                suffix_length,
+                key_blocks.query_blocks,
+                key_blocks.blocks_per_query,
+                command_buffer,
+            );
+            return Ok(output);
+        }
 
         let output_kernel = tile.and_then(|tile| tile.kernels(trie.is_some()).output.as_ref());
         let is_split = !direct && (sparse.is_some() || num_splits > 1 || output_kernel.is_none());

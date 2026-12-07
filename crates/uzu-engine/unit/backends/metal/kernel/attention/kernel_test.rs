@@ -82,6 +82,9 @@ fn attention_matches_cpu() {
             (24, 3, 16, true, true, NAN),
             (24, 8, 32, false, false, DENORMAL),
             (16, 3, 37, true, false, DENORMAL),
+            (16, 513, 37, false, false, NAN),
+            (16, 4096, 4780, false, false, NAN),
+            (16, 3913, 14751, false, false, NAN),
             (32, 1, 1024, false, false, NAN),
             (32, 1024, 24, false, false, bf16::MAX.to_bits()),
             (32, 3, 1024, true, false, bf16::INFINITY.to_bits()),
@@ -93,7 +96,12 @@ fn attention_matches_cpu() {
             (24, 64, 0, true, false, NAN),
             (8, 80, 16384, false, false, NAN),
         ] {
+            let check_direct = matches!(suffix, 513 | 3913 | 4096);
+            if check_direct && (!use_mxu || !sparse) {
+                continue;
+            }
             let (head_dim, kv_heads) = match q_heads {
+                16 if check_direct => (256, 2),
                 24 | 32 if sparse => (256, 2),
                 8 => (64, 2),
                 32 => (128, 2),
@@ -129,7 +137,12 @@ fn attention_matches_cpu() {
             let (shape, nodes) =
                 ((head_dim, q_heads, kv_heads, suffix, prefix, true), use_trie.then_some(trie.as_slice()));
             let gate_stride = q_heads * head_dim + 17;
-            let gates = matches!(prefix, 37 | 4096).then(|| fill_attention(suffix * gate_stride, 3.0));
+            let has_gate = if check_direct {
+                suffix != 513
+            } else {
+                matches!(prefix, 37 | 4096)
+            };
+            let gates = has_gate.then(|| fill_attention(suffix * gate_stride, 3.0));
             let config = AttentionKernelConfig {
                 head_dim: head_dim as u32,
                 num_groups: kv_heads as u32,
@@ -145,6 +158,12 @@ fn attention_matches_cpu() {
             };
             let gate = gates.as_ref().map(|data| create_buffer_with_data::<Metal, bf16>(&metal, data));
             let kernel = AttentionMetalKernel::new_with_mxu(&metal, &config, use_mxu).unwrap();
+            let ordinary = check_direct.then(|| {
+                assert!(kernel.sparse.as_ref().unwrap().output.is_some());
+                let mut kernel = AttentionMetalKernel::new_with_mxu(&metal, &config, use_mxu).unwrap();
+                kernel.sparse.as_mut().unwrap().output = None;
+                kernel
+            });
             let indexer =
                 sparse.then(|| IndexerMetalKernel::new(&metal, 4, 128, COMPRESSION_RATIO as u32, use_mxu).unwrap());
             if sparse && !use_mxu && q_heads == 24 && suffix == 1 && prefix == 1024 {
@@ -202,12 +221,37 @@ fn attention_matches_cpu() {
                 (prefix + trie[a].height as usize + 1).is_multiple_of(COMPRESSION_RATIO)
                     && (trie[a].trie_start as usize..=trie[a].trie_end as usize).contains(&node)
             };
-            let blocks_per_query = (prefix + suffix).div_ceil(COMPRESSION_RATIO);
+            let blocks_per_query = (prefix + suffix).div_ceil(COMPRESSION_RATIO).min(if check_direct {
+                512
+            } else {
+                usize::MAX
+            });
+            if check_direct {
+                assert_eq!(
+                    super::super::policy::sparse_splits(
+                        metal.gpu_core_count.max(1),
+                        (suffix * kv_heads) as u32,
+                        blocks_per_query as u32,
+                        COMPRESSION_RATIO as u32,
+                    ),
+                    1
+                );
+            }
             let block_list: Vec<i32> = (0..suffix * usize::from(sparse))
                 .flat_map(|node| {
                     let complete = tail_start(node) / COMPRESSION_RATIO;
+                    // With no partial tail, invalid selections leave the entire row masked.
+                    if check_direct && suffix == 513 && node == 2 {
+                        assert!((prefix + node + 1).is_multiple_of(COMPRESSION_RATIO));
+                        return vec![kv_layout::NO_KEY_SLOT; blocks_per_query];
+                    }
+                    let first = if check_direct {
+                        complete.saturating_sub(blocks_per_query)
+                    } else {
+                        0
+                    };
                     let mut row: Vec<i32> =
-                        (0..complete).filter(|&block| !dropped(node, block)).map(|block| block as i32).collect();
+                        (first..complete).filter(|&block| !dropped(node, block)).map(|block| block as i32).collect();
                     row.extend((0..suffix).filter(|&a| use_trie && completes(node, a)).map(|a| (complete + a) as i32));
                     let invalid_block = complete + (0..suffix).find(|&a| use_trie && !completes(node, a)).unwrap_or(0);
                     row.extend(
@@ -269,8 +313,9 @@ fn attention_matches_cpu() {
                         );
                         query_blocks
                     });
+                    let projected = create_buffer_with_data::<Metal, bf16>(&metal, rows);
                     prepare.encode(
-                        &create_buffer_with_data::<Metal, bf16>(&metal, rows),
+                        &projected,
                         Some(&mut query_codes),
                         Some(&mut query_scales),
                         append_kv.then_some(kv.k_codes.as_mut()),
@@ -302,7 +347,7 @@ fn attention_matches_cpu() {
                         submit_command_buffer(command_buffer);
                         return Vec::new();
                     }
-                    let input = AttentionInput {
+                    let input = || AttentionInput {
                         query_codes: &query_codes,
                         query_scales: &query_scales,
                         k_codes: kv.k_codes.as_ref(),
@@ -310,7 +355,7 @@ fn attention_matches_cpu() {
                         v_codes: kv.v_codes.as_ref(),
                         v_scales: kv.v_scales.as_ref(),
                     };
-                    let arguments = AttentionArguments {
+                    let arguments = || AttentionArguments {
                         sinks: None,
                         suffix_length: suffix as u32,
                         trie: trie.as_ref(),
@@ -321,9 +366,15 @@ fn attention_matches_cpu() {
                             blocks_per_query: blocks_per_query as u32,
                         }),
                     };
-                    let pooled = kernel.encode(input, arguments, &mut command_buffer).unwrap();
+                    let pooled = kernel.encode(input(), arguments(), &mut command_buffer).unwrap();
                     let mut output = create_buffer::<Metal, bf16>(&metal, suffix * q_heads * head_dim);
                     command_buffer.encode_copy(&pooled, &mut output);
+                    let ordinary = ordinary.as_ref().map(|ordinary| {
+                        let pooled = ordinary.encode(input(), arguments(), &mut command_buffer).unwrap();
+                        let mut output = create_buffer::<Metal, bf16>(&metal, suffix * q_heads * head_dim);
+                        command_buffer.encode_copy(&pooled, &mut output);
+                        output
+                    });
                     drop((pooled, trie));
                     submit_command_buffer(command_buffer);
                     if let Some(selected) = key_blocks {
@@ -332,12 +383,22 @@ fn attention_matches_cpu() {
                         assert_eq!(&packed[..members_start], &block_list);
                         assert_eq!(&packed[members_start..], &expected_token_indices);
                     }
-                    buffer_to_vec::<Metal, bf16>(&metal, &output)
+                    let output = buffer_to_vec::<Metal, bf16>(&metal, &output);
+                    if let Some(reference) = ordinary {
+                        let reference = buffer_to_vec::<Metal, bf16>(&metal, &reference);
+                        for (index, (actual, expected)) in output.iter().zip(&reference).enumerate() {
+                            assert_eq!(actual.to_bits(), expected.to_bits(), "S{suffix} L{prefix} at {index}");
+                        }
+                    }
+                    output
                 };
             if prefix > 0 {
                 step(&rows[..prefix * stride], 0, None, true, false);
             }
             let mut actual = step(&rows[prefix * stride..], prefix, nodes, true, true);
+            if check_direct {
+                continue;
+            }
             if reader {
                 // The reader's own K/V rows are junk: appending them would change the output.
                 rows[prefix * stride..].chunks_mut(stride).for_each(|row| row[q_heads * head_dim..].fill(bf16::ONE));

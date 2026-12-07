@@ -89,7 +89,7 @@ struct AttentionMatrixSoftmax {
   }
 };
 
-template <typename ScaleType, uint HEAD_DIM, uint NUM_SIMDGROUPS, bool IS_SPARSE>
+template <typename ScaleType, uint HEAD_DIM, uint NUM_SIMDGROUPS, bool IS_SPARSE, bool SPARSE_OUTPUT = false>
 METAL_FUNC void attention_matrix_mxu(
     const device int8_t* query_codes,
     const device ScaleType* query_scales,
@@ -142,6 +142,7 @@ METAL_FUNC void attention_matrix_mxu(
   using AccumType = float;
 
   constexpr uint DEPTH_SLICES = HEAD_DIM / uzu::kv_layout::SLICE_DIMS;
+  static_assert(!SPARSE_OUTPUT || (IS_SPARSE && NUM_SIMDGROUPS == DEPTH_SLICES), "sparse output uses one query band");
 
   constexpr int KEY_FRAGMENTS = int(uzu::kv_layout::TILE_KEYS) / Ops::FRAGMENT_COLS;
   constexpr int DEPTH_FRAGMENTS = Layout::SLICE_COLS / Ops::FRAGMENT_ROWS;
@@ -586,7 +587,7 @@ METAL_FUNC void attention_matrix_mxu(
   const uint row_base = IS_SPARSE ? query_tile_index : query_tile_index * uint(Layout::BLOCK_ROWS) + query_band_offset;
   const uint output_row =
       ((split_index - split_base) * num_kv_heads + kv_head_index) * query_tiles * uint(Layout::BLOCK_ROWS) + row_base;
-  if (IS_SPARSE || is_split) {
+  if ((IS_SPARSE && !SPARSE_OUTPUT) || is_split) {
     softmax.output
         .store(lane, partial_values + size_t(output_row) * HEAD_DIM + channel_offset, int(query_row_step * HEAD_DIM));
     if (channel_slice == 0 && score_position.x == 0) {
@@ -617,7 +618,7 @@ METAL_FUNC void attention_matrix_mxu(
 
     constexpr ushort VALUES_PER_LANE = HEAD_DIM / METAL_SIMD_SIZE;
     for (uint row = thread_context.simdgroup_index; row < uint(Layout::BLOCK_ROWS); row += NUM_SIMDGROUPS) {
-      const uint grouped_row = row_base - query_band_offset + row;
+      const uint grouped_row = SPARSE_OUTPUT ? row * query_row_step + row_base : row_base - query_band_offset + row;
       if (grouped_row >= num_query_rows) {
         continue;
       }
