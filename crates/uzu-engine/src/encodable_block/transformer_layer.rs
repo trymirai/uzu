@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{any::Any, sync::Arc};
 
 use derive_more::Debug;
 use thiserror::Error;
@@ -22,7 +22,10 @@ use crate::{
             InputAccess, InputPreparationMode, InputRhtParameters, LinearBlockError, LinearEncodeError, OutputBasis,
             OutputRows, OutputStack,
         },
-        mixer::{Mixer, MixerEncodeError, MixerNewError, MixerState},
+        mixer::{
+            Mixer, MixerEncodeError, MixerNewError, MixerState,
+            attention::{Attention, AttentionState},
+        },
         mlp::{Mlp, MlpBlockNewError, MlpEncodeError},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         residual::{
@@ -570,6 +573,34 @@ impl<B: Backend> TransformerLayer<B> {
             stream = op.encode(stream, batch_dim, per_layer_inputs, op_state, command_buffer)?;
         }
 
+        // The scheduler only skips the final MLP in flat prefill with owned state.
+        if skip_mlp
+            && self.mixer_sublayer.conv.is_none()
+            && let ResidualConnection::Gated(connection) = &self.mixer_sublayer.connection
+            && let Some(attention) = (self.mixer.as_ref() as &dyn Any).downcast_ref::<Attention<B>>()
+            && attention.is_sparse_nonring()
+        {
+            debug_assert!(!defer_update);
+            let Some(MaybeMut::Mut(attention_state)) = state.and_then(|state| state.downcast::<AttentionState<B>>())
+            else {
+                unreachable!("cache-only mixer state must be attention")
+            };
+            let ResidualStream::Single(stream_buffer) = &mut stream else {
+                unreachable!("cache-only attention reads one stream")
+            };
+            let hidden = connection
+                .encode_read_input(
+                    stream_buffer,
+                    pending,
+                    row_count,
+                    self.mixer_sublayer.pre_norm.as_ref(),
+                    command_buffer,
+                )
+                .map_err(TransformerLayerError::ResidualEncode)?;
+            attention.encode_cache_only(hidden, batch_dim, attention_state, command_buffer)?;
+            debug_assert!(pending.is_none());
+            return Ok(stream);
+        }
         stream = self.mixer_sublayer.encode(
             stream,
             pending,

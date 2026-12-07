@@ -246,10 +246,8 @@ impl<B: Backend> GatedResidualConnection<B> {
             &mut <B::CommandBuffer as CommandBuffer>::Encoding,
         ) -> Result<B::ScratchBuffer, E>,
     ) -> Result<B::ScratchBuffer, E> {
-        let (normalized, mixed) = match pending.take() {
-            Some(pending) => self.reader.encode_pending(&mut stream, &pending, row_count, command_buffer)?,
-            None => self.reader.encode(&stream, 0, row_count, command_buffer)?,
-        };
+        let (normalized, mixed) = self.encode_reader(&mut stream, pending, row_count, command_buffer)?;
+
         let injection_logits =
             self.injection.encode(normalized, row_count, command_buffer).map_err(ResidualEncodeError::LinearEncode)?;
 
@@ -278,6 +276,31 @@ impl<B: Backend> GatedResidualConnection<B> {
             command_buffer,
         );
         Ok(output)
+    }
+
+    fn encode_reader(
+        &self,
+        stream: &mut B::ScratchBuffer,
+        pending: &mut Option<PendingUpdate<B>>,
+        row_count: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(B::ScratchBuffer, B::ScratchBuffer), ResidualEncodeError<B>> {
+        match pending.take() {
+            Some(pending) => self.reader.encode_pending(stream, &pending, row_count, command_buffer),
+            None => self.reader.encode(&*stream, 0, row_count, command_buffer),
+        }
+    }
+
+    pub(in crate::encodable_block) fn encode_read_input(
+        &self,
+        stream: &mut B::ScratchBuffer,
+        pending: &mut Option<PendingUpdate<B>>,
+        row_count: u32,
+        pre_norm: Option<&Normalization<B>>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, ResidualEncodeError<B>> {
+        let mixed = self.encode_reader(stream, pending, row_count, command_buffer)?.1;
+        encode_pre_norm(pre_norm, MaybeOwned::Owned(mixed), row_count, command_buffer)
     }
 }
 

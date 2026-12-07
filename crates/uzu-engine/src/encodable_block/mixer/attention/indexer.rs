@@ -109,6 +109,7 @@ impl<B: Backend> Indexer<B> {
         rope: &RoPE<B>,
         topology: &BatchTopology<B>,
         cache: KVCacheState,
+        cache_only: bool,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<Option<KeyBlocks<B::ScratchBuffer>>, B::Error> {
         let prefix = cache.prefix_len();
@@ -116,7 +117,7 @@ impl<B: Backend> Indexer<B> {
         let block_budget = self.config.token_budget / self.config.compression_ratio;
         let suffix = topology.size();
         assert!(suffix <= ATTENTION_SUFFIX_CAPACITY);
-        let requires_block_ranking = (prefix + suffix) / self.config.compression_ratio > block_budget;
+        let requires_block_ranking = !cache_only && (prefix + suffix) / self.config.compression_ratio > block_budget;
         let query_heads = if requires_block_ranking {
             self.config.num_heads
         } else {

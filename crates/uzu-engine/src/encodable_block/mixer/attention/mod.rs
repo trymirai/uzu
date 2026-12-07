@@ -87,6 +87,10 @@ pub enum AttentionEncodeError<B: Backend> {
 }
 
 impl<B: Backend> Attention<B> {
+    pub(in crate::encodable_block) fn is_sparse_nonring(&self) -> bool {
+        self.ring_capacity.is_none() && self.indexer.is_some()
+    }
+
     pub async fn new(
         hidden_dim: u32,
         data_type: DataType,
@@ -299,6 +303,10 @@ impl<B: Backend> Attention<B> {
         })
     }
 
+    fn indexer_offset_bytes(&self) -> usize {
+        ((self.num_q_heads + 2 * self.num_groups) * self.head_dim) as usize * self.data_type.size_in_bytes()
+    }
+
     fn attend(
         &self,
         hidden: SublayerInput<B>,
@@ -328,15 +336,15 @@ impl<B: Backend> Attention<B> {
                     panic!("sparse attention requires mutable state");
                 };
                 let cache = state.cache();
-                let indexer_offset = ((self.num_q_heads + 2 * self.num_groups) * self.head_dim) as usize;
                 indexer
                     .encode(
                         state.indexer.as_mut().expect("missing indexer state"),
-                        qkvg.subrange(indexer_offset * self.data_type.size_in_bytes()..),
+                        qkvg.subrange(self.indexer_offset_bytes()..),
                         self.projection_dim,
                         self.rope.as_ref().unwrap(),
                         batch_dim,
                         cache,
+                        false,
                         command_buffer,
                     )
                     .map_err(AttentionEncodeError::Backend)?
@@ -406,6 +414,46 @@ impl<B: Backend> Attention<B> {
         };
 
         Ok(self.out_projection.encode(attention_output, batch_dim.size(), command_buffer)?)
+    }
+
+    pub(in crate::encodable_block) fn encode_cache_only(
+        &self,
+        hidden: B::ScratchBuffer,
+        batch_dim: &BatchTopology<B>,
+        state: &mut AttentionState<B>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), MixerEncodeError<B>> {
+        let command_buffer = &mut *command_buffer.debug_group("attention cache only");
+        debug_assert!(self.is_sparse_nonring());
+        debug_assert!(batch_dim.is_flat() && batch_dim.is_prefill());
+        let qkvg = self.projection.encode(hidden, batch_dim.size(), command_buffer)?;
+        let cache = state.cache();
+        let indexer = self.indexer.as_ref().expect("cache-only attention requires an indexer");
+        indexer
+            .encode(
+                state.indexer.as_mut().expect("missing indexer state"),
+                qkvg.subrange(self.indexer_offset_bytes()..),
+                self.projection_dim,
+                self.rope.as_ref().expect("sparse attention requires RoPE"),
+                batch_dim,
+                cache,
+                true,
+                command_buffer,
+            )
+            .map_err(AttentionEncodeError::Backend)?;
+        let mut kv = MaybeMut::Mut(&mut state.kv);
+        self.prepare(
+            qkvg.subrange((self.num_q_heads * self.head_dim) as usize * self.data_type.size_in_bytes()..),
+            self.projection_dim,
+            None,
+            &mut kv,
+            cache,
+            batch_dim.kind(),
+            batch_dim.size(),
+            None,
+            command_buffer,
+        );
+        Ok(())
     }
 
     /// Appends `batch_dim` rows of projected keys and values, `row_stride` elements apart.
