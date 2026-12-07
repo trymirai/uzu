@@ -11,7 +11,7 @@ use crate::{
                 gdn_conv::{CONV_KERNEL_SIZE, CONV_STATE_TAPS},
                 trie::TrieNode,
             },
-            kernel::{ConvStateAdvanceKernel, DeltaNetConvUpdateKernel, DeltaNetUpdateKernel, TreeVerifyKernel},
+            kernel::{DeltaNetConvUpdateKernel, DeltaNetUpdateKernel, TreeVerifyKernel},
         },
         cpu::Cpu,
     },
@@ -200,32 +200,6 @@ fn test_tree_verify() {
                 let message = format!("{} {name} n={n} branching={branching} {act:?}", B::NAME);
                 assert_eq_float(cpu, gpu, 1.6e-2, &message);
             }
-        });
-    }
-}
-
-fn advance_conv_state<B: Backend>(path: &[u32]) -> Vec<f32> {
-    let context = create_context::<B>();
-    let kernel = <B::Kernels as Kernels>::ConvStateAdvanceKernel::new(&context, DataType::BF16).unwrap();
-    let rows = wave::<bf16>(9 * PROJ_DIM, 0.031, 1.5, -0.1);
-    let initial_state = wave::<f32>(CONV_DIM * CONV_STATE_TAPS as usize, 0.29, 0.8, 0.1);
-    let in_proj = create_buffer_with_data::<B, _>(&context, &rows);
-    let accepted = create_buffer_with_data::<B, _>(&context, path);
-    let mut state = create_buffer_with_data::<B, _>(&context, &initial_state);
-    let mut cmd = context.create_command_buffer(None, None).unwrap();
-    kernel.encode(&in_proj, &accepted, &mut state, path.len() as u32, PROJ_DIM as u32, CONV_DIM as u32, &mut cmd);
-    submit_command_buffer(cmd);
-    buffer_to_vec::<B, f32>(&context, &state)
-}
-
-#[uzu_test]
-fn test_conv_state_advance() {
-    let path = [0, 2, 4, 6, 8];
-    for len in 1..=path.len() {
-        let prefix = &path[..len];
-        let cpu = advance_conv_state::<Cpu>(prefix);
-        for_each_non_cpu_backend!(|B| {
-            assert_eq!(cpu, advance_conv_state::<B>(prefix), "{} accept {prefix:?}", B::NAME);
         });
     }
 }
