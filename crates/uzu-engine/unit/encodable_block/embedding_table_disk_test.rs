@@ -5,7 +5,6 @@ use uzu_engine_macros::uzu_test;
 
 use crate::{
     backends::cpu::Cpu,
-    data_type::DataType,
     encodable_block::embedding_table_disk::{EmbeddingTableDisk, EmbeddingTableDiskError, SharedFiles, start_lookup},
     safetensors::{ParameterLoader, ParameterLoaderError},
     tests::helpers::create_context,

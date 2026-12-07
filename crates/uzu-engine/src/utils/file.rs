@@ -62,23 +62,10 @@ pub fn open_random_access(path: impl AsRef<Path>) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
-pub fn read_exact_at(reads: Vec<(&std::fs::File, u64, &mut [u8])>) -> io::Result<()> {
+pub fn start_read_exact_at(mut reads: Vec<(Arc<std::fs::File>, u64, Vec<u8>)>) -> PendingRead {
     // TODO(perf): This is bound by SSD latency, not CPU, so threads are *mostly* fine. However,
     // using io_uring on Linux or IoRing on Windows might be the more proper way to do this. On
     // macOS, Metal IO (`MTLIOCommandQueue`) seems to be slower (~2-5x) for small random reads.
-    let job = Arc::new(ReadJob::new(reads.into_iter().map(|(file, offset, buffer)| Read {
-        file,
-        offset,
-        buffer: buffer.as_mut_ptr(),
-        len: buffer.len(),
-    })));
-    io_pool().submit(job.clone());
-    // Wait to make sure that borrowed buffers to the pool are sound
-    job.wait()
-}
-
-/// Starts filling each buffer from its offset, see [`PendingRead`].
-pub fn start_read_exact_at(mut reads: Vec<(Arc<std::fs::File>, u64, Vec<u8>)>) -> PendingRead {
     let job = Arc::new(ReadJob::new(reads.iter_mut().map(|(file, offset, buffer)| Read {
         file: Arc::as_ptr(file),
         offset: *offset,
@@ -182,7 +169,7 @@ struct Read {
     len: usize,
 }
 
-/// One [`read_exact_at`] call, with erased borrows (so that pool threads can hold it).
+/// One [`start_read_exact_at`] call, with erased borrows (so that pool threads can hold it).
 struct ReadJob {
     reads: Box<[Read]>,
     next: AtomicUsize,
@@ -193,9 +180,8 @@ struct ReadJob {
     done_signal: Condvar,
 }
 
-// SAFETY: the files and buffers outlive the reads (`read_exact_at` borrows them until it returns,
-// `PendingRead` owns them and waits when dropped), each read touches a different buffer, and
-// `std::fs::File` is `Sync`.
+// SAFETY: the files and buffers outlive the reads (`PendingRead` owns them and waits when dropped),
+// each read touches a different buffer, and `std::fs::File` is `Sync`.
 unsafe impl Send for ReadJob {}
 unsafe impl Sync for ReadJob {}
 
