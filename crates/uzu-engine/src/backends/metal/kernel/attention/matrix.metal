@@ -55,6 +55,7 @@ KERNEL(AttentionMatrix)(
     const bool has_sinks SPECIALIZE,
     const uint32_t num_kv_heads SPECIALIZE,
     const uint compression_ratio SPECIALIZE_IF(IS_SPARSE),
+    const bool skip_padding SPECIALIZE_IF(IS_SPARSE),
     threadgroup float probability_exchange[AttentionMatrixScratch<HEAD_DIM, USE_MXU, NUM_SIMDGROUPS, IS_SPARSE>::EXCHANGE_FLOATS],
     // Staged queries; output tile after the loop.
     threadgroup uint4 tile_scratch[AttentionMatrixScratch<HEAD_DIM, USE_MXU, NUM_SIMDGROUPS, IS_SPARSE>::TILE_SCRATCH_VECTORS],
@@ -99,6 +100,7 @@ KERNEL(AttentionMatrix)(
         selected_blocks,
         blocks_per_query,
         compression_ratio,
+        skip_padding,
         num_kv_heads,
         probability_exchange,
         row_windows,

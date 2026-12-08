@@ -105,6 +105,7 @@ impl AttentionMetalKernel {
                     !is_split && config.has_sinks,
                     config.num_groups,
                     None,
+                    None,
                 )
             };
             // Simd output: bf16 only, no head slicing (costs M2 occupancy).
@@ -201,6 +202,8 @@ impl AttentionMetalKernel {
                             false,
                             config.num_groups,
                             Some(compression_ratio),
+                            // GQA rows fit in half the tile.
+                            Some(use_mxu && config.num_q_heads / config.num_groups <= rows / 2),
                         )
                     };
                     Ok(SparseKernels {
