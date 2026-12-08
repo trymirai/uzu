@@ -17,8 +17,17 @@
 //! # }
 //! ```
 //!
-//! [`Engine::model`](engine::Engine::model) accepts a repository ID such as `trymirai/Qwen3.5-9B-M`
-//! or an internal catalog identifier. Use `resolve_model` for paths and shorthand as well.
+//! Creating an engine does not wait for the network. The catalog is requested once, in the
+//! background, and whatever needs it waits for it; when the server gives none, the catalog an
+//! earlier run saved is used and [`Engine::registry_mode`](engine::Engine::registry_mode)
+//! tells why. An engine keeps the catalog it loaded for its whole lifetime; while it has none,
+//! because there was neither a server nor a saved copy, it tries again whenever asked.
+//!
+//! [`Engine::model`](engine::Engine::model) accepts the repository ID of a model, such as
+//! `trymirai/Qwen3.5-9B-M`. `resolve_model` accepts the path of a model directory as well.
+//! A downloadable model is fetched with [`Engine::download`](engine::Engine::download) into
+//! `models/` of the managed cache, see [`storage`]. Sessions keep the files they read in place:
+//! deleting a model, or replacing it with the build another engine version wants, waits for them.
 //! File logging is an application choice. The CLI and GUI enable it by default and
 //! accept `MIRAI_FILE_LOG=0` to disable their default log files.
 //!

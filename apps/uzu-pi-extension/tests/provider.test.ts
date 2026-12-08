@@ -41,7 +41,6 @@ import {
   ModelSourceRegistry,
   ModelSpecializationChat,
   ReasoningEffort,
-  Repository,
   ToolCall,
   ToolDescriptionFunction,
   Value,
@@ -977,21 +976,14 @@ test("model metadata keeps the model's full context and lists models before down
   assert.deepEqual(definition.input, ["text"]);
   assert.equal(definition.id, model.identifier);
   const downloadable = Model.external(
-    "alibaba:qwen3.5:9b:mirai:mirai-m:4",
+    "trymirai/Qwen3.5-9B-M",
     "test",
     "Test",
     "uzu",
     "Uzu",
     "1",
     [new ModelSpecializationChat(false)],
-    new ModelAccessibilityOnDevice(
-      new ModelSourceRegistry(
-        "1",
-        new Repository("trymirai/Qwen3.5-9B-M"),
-        new Repository("Qwen/Qwen3.5-9B"),
-        [],
-      ),
-    ),
+    new ModelAccessibilityOnDevice(new ModelSourceRegistry("0".repeat(40))),
   );
   const pendingInfo = new ChatModelInfo(
     undefined,
@@ -1058,6 +1050,15 @@ test("model metadata keeps the model's full context and lists models before down
     },
   });
   assert.match(invalid.errors[0]!, /bad config/);
+  const unavailable = await discoverModels({
+    modelsOnDevice: Promise.reject(new Error("registry unreachable")),
+    downloadStates: Promise.resolve({}),
+    async chatModelInfo() {
+      return info;
+    },
+  });
+  assert.equal(unavailable.entries.size, 0);
+  assert.match(unavailable.errors[0]!, /catalog is unavailable: registry unreachable/);
 });
 
 test("model discovery filters tool support and size for downloaded and missing models", async () => {
@@ -1072,18 +1073,14 @@ test("model discovery filters tool support and size for downloaded and missing m
   for (const downloaded of [false, true]) {
     const models = candidates.map(({ id, size }) => {
       const candidate = Model.external(
-        id,
+        `test/${id}`,
         "test",
         "Test",
         "uzu",
         "Uzu",
         "1",
         [new ModelSpecializationChat(false)],
-        new ModelAccessibilityOnDevice(
-          new ModelSourceRegistry(
-            "1", new Repository(`test/${id}`), undefined, [],
-          ),
-        ),
+        new ModelAccessibilityOnDevice(new ModelSourceRegistry("0".repeat(40))),
       );
       if (size !== undefined)
         candidate.properties = new ModelProperties(
@@ -1113,7 +1110,7 @@ test("model discovery filters tool support and size for downloaded and missing m
       async chatModelInfo(model) {
         const capabilities = info.capabilities;
         capabilities.supportsTools = candidates.find(
-          ({ id }) => id === model.identifier,
+          ({ id }) => `test/${id}` === model.identifier,
         )!.supportsTools;
         return new ChatModelInfo(65536, capabilities, info.defaultReasoningEffort);
       },

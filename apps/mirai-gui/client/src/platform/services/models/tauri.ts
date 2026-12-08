@@ -1,23 +1,23 @@
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "../shared/invoke";
-import type { ModelCatalog } from "@/types/model-manager";
-import type { DownloadEvent, ModelsService } from ".";
+import type { EngineModel } from "@/types/model-manager";
+import type { DownloadStateUpdate, ModelsService } from ".";
 
 // One backend subscription for the app's lifetime, fanned out to listeners.
-const listeners = new Set<(event: DownloadEvent) => void>();
+const listeners = new Set<(update: DownloadStateUpdate) => void>();
 const catalogListeners = new Set<() => void>();
 let listening: Promise<void> | null = null;
 
 const ensureListening = (): Promise<void> => {
   if (listening) return listening;
   listening = (async () => {
-    const stopDownloads = await listen<DownloadEvent>("download-state", ({ payload: event }) => {
+    const stopDownloads = await listen<DownloadStateUpdate>("download-state", ({ payload: update }) => {
       listeners.forEach((listener) => {
         try {
-          listener(event);
+          listener(update);
         } catch (e) {
           // State wiring and toasts are independent; one failing must not starve the other.
-          console.error("[downloads] listener failed", { kind: event.kind, identifier: event.identifier }, e);
+          console.error("[downloads] listener failed", { identifier: update.identifier }, e);
         }
       });
     });
@@ -36,18 +36,16 @@ const ensureListening = (): Promise<void> => {
 
 export const tauriModels: ModelsService = {
   getModels: async () => {
-    // Subscribe before taking a snapshot so readiness updates cannot fall in between.
+    // Subscribe before taking a snapshot so state updates cannot fall in between.
     await ensureListening();
-    return invoke<ModelCatalog>("chat_models_get");
+    return invoke<EngineModel[]>("chat_models_get");
   },
-  refreshModels: () => invoke("chat_models_refresh"),
 
-  startDownload: (repoId) => invoke("download_resume", { repoId }),
-  pauseDownload: (repoId) => invoke("download_pause", { repoId }),
-  resumeDownload: (repoId) => invoke("download_resume", { repoId }),
-  deleteModel: (repoId) => invoke("download_delete", { repoId }),
+  startDownload: (identifier) => invoke("download_start", { identifier }),
+  stopDownload: (identifier) => invoke("download_stop", { identifier }),
+  deleteModel: (identifier) => invoke("download_delete", { identifier }),
 
-  onDownloadEvent: (listener) => {
+  onDownloadState: (listener) => {
     listeners.add(listener);
     void ensureListening().catch((error) => console.error("[downloads] subscription failed", error));
     return () => listeners.delete(listener);

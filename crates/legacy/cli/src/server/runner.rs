@@ -6,6 +6,7 @@ use rocket::{Config, config::LogLevel, routes};
 use tokio::sync::Mutex;
 use uzu::{
     engine::{Engine, EngineConfig},
+    storage::DownloadPhase,
     types::{basic::SamplingSeed, model::ModelSpecialization, session::chat::ChatConfig},
 };
 
@@ -52,6 +53,12 @@ pub async fn run_server(
     let downloader = engine.download(&resolved).await.context("Failed to start model download")?;
     while let Some(update) = downloader.next().await {
         spinner.set_message(format!("Downloading {}: {:.0}%", resolved.identifier, update.progress() * 100.0));
+        if let DownloadPhase::Error {
+            message,
+        } = update.phase
+        {
+            bail!("Failed to download {}: {message}", resolved.identifier);
+        }
     }
     spinner.finish_with_message(format!("Loaded: {}", resolved.identifier));
 

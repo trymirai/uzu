@@ -5,7 +5,7 @@ public func runDecision() async throws {
     let engineConfig = EngineConfig.create()
     let engine = try await Engine.create(config: engineConfig)
 
-    guard let model = try await engine.modelByRepoId(repoId: "trymirai/d3-flash-M") else {
+    guard let model = try await engine.model(identifier: "trymirai/d3-flash-M") else {
         return
     }
     for try await update in try await engine.download(model: model).iterator() {

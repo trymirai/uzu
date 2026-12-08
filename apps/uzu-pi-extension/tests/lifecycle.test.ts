@@ -60,9 +60,6 @@ function fixture() {
     async chatModelInfo() {
       return info;
     },
-    async modelPath() {
-      return "/test/model";
-    },
     async chatInstance() {
       loads++;
       return {};
@@ -70,8 +67,6 @@ function fixture() {
     async chatWithInstance() {
       throw new Error("Stop before inference");
     },
-    // A registry that never responds must not delay cached-model registration.
-    refreshModels: () => new Promise<Model[]>(() => {}),
   } as unknown as Engine;
   return {
     pi,
@@ -92,30 +87,27 @@ function fixture() {
   };
 }
 
-test("cached models register without waiting for registry refresh", {
-  timeout: 2000,
-}, async (t) => {
+test("the engine's models register, and Pi's refresh reads them again with or without a network", async (t) => {
   const f = fixture();
-  const refresh = t.mock.method(f.engine, "refreshModels");
   await registerUzuProvider(f.pi, f.engine);
   t.after(() => f.emit({ type: "session_shutdown", reason: "quit" }));
-  assert.equal(refresh.mock.callCount(), 0);
   assert.equal(f.provider.getModels().length, 1);
   assert.equal(f.provider.getModels()[0]?.name, model.name);
 
-  // Pi's offline refresh also remains usable while networking is unavailable.
-  let publications = 0;
-  await f.provider.refreshModels!({
-    allowNetwork: false,
-    signal: new AbortController().signal,
-    publish: async ({ update }) => {
-      update?.();
-      publications++;
-      return true;
-    },
-  });
-  assert.equal(publications, 1);
-  assert.equal(refresh.mock.callCount(), 0);
+  for (const allowNetwork of [false, true]) {
+    let publications = 0;
+    await f.provider.refreshModels!({
+      allowNetwork,
+      signal: new AbortController().signal,
+      publish: async ({ update }) => {
+        update?.();
+        publications++;
+        return true;
+      },
+    });
+    assert.equal(publications, 1);
+    assert.equal(f.provider.getModels().length, 1);
+  }
 });
 
 test("provider cleanup uses the Pi session even before session_start", async (t) => {

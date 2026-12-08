@@ -20,7 +20,7 @@ use shoji::{
     },
     types::{
         basic::{SamplingParameters, Token, TokenId},
-        model::Model,
+        model::{Checkpoint, Model},
         session::chat::{
             ChatConfig, ChatContentBlock, ChatMessage, ChatReplyConfig, ChatReplyFinishReason,
             ChatReplySpeculatorStats, ChatReplyStats, ReplyEnergy,
@@ -50,6 +50,8 @@ pub struct Session {
     prefix_valid: bool,
     cached_image_ids: Vec<ImageHash>,
     image_extra_tokens: usize,
+    // Declared last: the model files stay in place until everything reading them is gone.
+    _checkpoint: Option<Checkpoint>,
 }
 
 impl Session {
@@ -65,6 +67,7 @@ impl Session {
     pub async fn with_instance(
         instance: Arc<dyn ChatTokenBackendInstance>,
         _reference: String,
+        checkpoint: Option<Checkpoint>,
         model: &Model,
         _measure_energy: bool,
     ) -> Result<Self, ChatSessionError> {
@@ -123,6 +126,7 @@ impl Session {
             prefix_valid: true,
             cached_image_ids: Vec::new(),
             image_extra_tokens: 0,
+            _checkpoint: checkpoint,
         })
     }
 

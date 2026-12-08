@@ -7,13 +7,10 @@ use shoji::types::{
     basic::ReasoningEffort,
     session::chat::{ChatMessage, ChatReplyConfig},
 };
-use uzu::{
-    engine::{Engine, EngineConfig},
-    storage::DownloadPhase,
-};
+use uzu::engine::{Engine, EngineConfig};
 
 use crate::{
-    common::thinking::ThinkingSupport,
+    common::{registry_status::registry_status, thinking::ThinkingSupport},
     interactive::{
         components::{ApplicationState, TranscriptItem, chat_transcript_component},
         sessions::chat::{build_transcript, create_session},
@@ -29,27 +26,20 @@ pub async fn run_non_interactive(
     let preferences = ApplicationState::load_preferences().unwrap_or_default();
     let config = EngineConfig::from_env();
     let engine = Engine::new(config).await?;
+    if let Some(status) = registry_status(&engine).await {
+        eprintln!("{status}");
+    }
     let model = engine.resolve_model(model.clone()).await?.with_context(|| format!("Model not found: {model}"))?;
     if !model.is_chat_capable() {
         bail!("--message requires a chat model");
     }
 
     if model.is_downloadable() {
-        let download = engine.download(&model).await?;
-        let mut announced = false;
-        while let Some(update) = download.next().await {
-            if !announced && update.is_in_progress() {
-                eprintln!("Downloading {}", model.identifier);
-                announced = true;
-            }
+        let downloader = engine.downloader(&model)?;
+        if !downloader.state().await?.is_downloaded() {
+            eprintln!("Downloading {}", model.identifier);
         }
-        match engine.download_state(&model).await.map(|state| state.phase) {
-            Some(DownloadPhase::Downloaded {}) => {},
-            Some(DownloadPhase::Error {
-                message,
-            }) => bail!("Model download failed: {}: {message}", model.identifier),
-            _ => bail!("Model download did not complete: {}", model.identifier),
-        }
+        downloader.download().await.with_context(|| format!("Model download failed: {}", model.identifier))?;
     }
 
     let support = ThinkingSupport::for_model(&model);

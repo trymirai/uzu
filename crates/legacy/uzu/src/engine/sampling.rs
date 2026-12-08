@@ -11,10 +11,10 @@ impl Engine {
         &self,
         model: &Model,
     ) -> Result<Option<SamplingMethod>, EngineError> {
-        let Some(path) = self.model_path(model).await else {
+        let Some(checkpoint) = self.checkpoint_if_available(model).await else {
             return Ok(None);
         };
-        read_sampling_defaults(Path::new(&path)).await
+        read_sampling_defaults(checkpoint.path()).await
     }
 }
 

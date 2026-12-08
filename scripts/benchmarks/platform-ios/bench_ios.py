@@ -261,26 +261,28 @@ def start(engine: str, model: Path, udid: str | None, host: str | None) -> socke
     return session(command, udid, host, fresh=True)
 
 
-def resolve(model: str, staging: Path) -> tuple[Path, str]:
+def resolve(model: str, staging: Path) -> list[tuple[Path, str]]:
+    """What to copy to the device for the model: each source on this Mac and where it goes."""
     path = Path(model).expanduser()
     if path.is_dir():
-        return shutil.copytree(path, staging / path.name), f"Documents/models/{path.name}"
+        return [(shutil.copytree(path, staging / path.name), f"Documents/models/{path.name}")]
 
-    mirai = MAC_CACHE / "mirai"
-    registry = mirai / "registry.json"
-    if registry.is_file():
-        for entry in json.loads(registry.read_text()):
-            repository = entry["accessibility"]["reference"]["repository"]
-            if repository["identifier"] != model:
-                continue
-            for directory in (mirai / "models").glob(f"*/*/{repository['commit_hash']}"):
-                return directory, f"{PHONE_CACHE}/mirai/{directory.relative_to(mirai)}"
+    # uzu keeps a repository as a directory of its files and, next to it, the record of which
+    # commit they are and which of them have arrived. The engine only uses the two together.
+    name = model.replace("/", "--")
+    checkout = MAC_CACHE / "mirai" / "models" / name
+    record = checkout.with_name(f"{name}.json")
+    if record.is_file() and checkout.is_dir():
+        contents = json.loads(record.read_text())
+        if set(contents["downloaded"]) == {file["path"] for file in contents["files"]}:
+            models = f"{PHONE_CACHE}/mirai/models"
+            return [(checkout, f"{models}/{name}"), (record, f"{models}/{record.name}")]
 
-    hub = Path(HF_HUB_CACHE) / f"models--{model.replace('/', '--')}"
+    hub = Path(HF_HUB_CACHE) / f"models--{name}"
     if hub.is_dir():
         staged = staging / hub.name
         shutil.copytree(hub, staged, ignore=shutil.ignore_patterns("blobs", ".locks"))
-        return staged, f"{PHONE_CACHE}/huggingface/hub/{hub.name}"
+        return [(staged, f"{PHONE_CACHE}/huggingface/hub/{hub.name}")]
 
     raise SystemExit(f"{model} is neither a directory nor cached in {MAC_CACHE}")
 
@@ -325,18 +327,18 @@ def delete(path: str, device: Device = None, host: Host = None) -> None:
 
 @app.command()
 def push(model: str, device: Device = None) -> None:
-    """Copy a model from this Mac: a uzu registry identifier, a Hugging Face repository or a directory."""
+    """Copy a model from this Mac: a repository in uzu's or Hugging Face's cache, or a directory."""
     udid = paired_device(device)["SerialNumber"]
     with tempfile.TemporaryDirectory() as staging:
-        source, destination = resolve(model, Path(staging))
-        subprocess.run(
-            [
-                *("xcrun", "devicectl", "device", "copy", "to", "--device", udid),
-                *("--domain-type", "appDataContainer", "--domain-identifier", BUNDLE_ID),
-                *("--source", str(source), "--destination", destination),
-            ],
-            check=True,
-        )
+        for source, destination in resolve(model, Path(staging)):
+            subprocess.run(
+                [
+                    *("xcrun", "devicectl", "device", "copy", "to", "--device", udid),
+                    *("--domain-type", "appDataContainer", "--domain-identifier", BUNDLE_ID),
+                    *("--source", str(source), "--destination", destination),
+                ],
+                check=True,
+            )
 
 
 def main() -> None:

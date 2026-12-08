@@ -1,15 +1,13 @@
 use http::{
     Response, StatusCode,
-    header::{
-        ACCEPT_RANGES, CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderValue,
-        LAST_MODIFIED as LAST_MODIFIED_HEADER,
-    },
+    header::{ACCEPT_RANGES, CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LAST_MODIFIED},
 };
 use tokio::{io::AsyncWriteExt, net::TcpStream};
 
 use crate::Result;
 
-const LAST_MODIFIED: &str = "Sun, 26 Apr 2026 12:00:00 GMT";
+// Clients such as NSURLSession only resume a download whose response carried a validator.
+const FILES_LAST_MODIFIED: &str = "Sun, 26 Apr 2026 12:00:00 GMT";
 
 pub(crate) fn file_response(
     status: StatusCode,
@@ -21,7 +19,7 @@ pub(crate) fn file_response(
     let mut response = Response::builder()
         .status(status)
         .header(ACCEPT_RANGES, "bytes")
-        .header(LAST_MODIFIED_HEADER, LAST_MODIFIED)
+        .header(LAST_MODIFIED, FILES_LAST_MODIFIED)
         .header(CONTENT_LENGTH, content_length.to_string())
         .header(CONTENT_TYPE, "application/octet-stream")
         .header(CONNECTION, "close");
@@ -38,8 +36,16 @@ pub(crate) fn file_response(
     Ok(response.body(())?)
 }
 
-pub(crate) fn empty_response(status: StatusCode) -> Result<Response<()>> {
-    Ok(Response::builder().status(status).header(CONTENT_LENGTH, "0").header(CONNECTION, "close").body(())?)
+pub(crate) fn document_response(
+    status: StatusCode,
+    content_length: usize,
+) -> Result<Response<()>> {
+    Ok(Response::builder()
+        .status(status)
+        .header(CONTENT_LENGTH, content_length.to_string())
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONNECTION, "close")
+        .body(())?)
 }
 
 pub(crate) async fn write_response_headers(
@@ -51,14 +57,10 @@ pub(crate) async fn write_response_headers(
     for (name, value) in response.headers() {
         response_head.push_str(name.as_str());
         response_head.push_str(": ");
-        response_head.push_str(header_value(value)?);
+        response_head.push_str(value.to_str()?);
         response_head.push_str("\r\n");
     }
     response_head.push_str("\r\n");
     stream.write_all(response_head.as_bytes()).await?;
     Ok(())
-}
-
-fn header_value(value: &HeaderValue) -> Result<&str> {
-    Ok(value.to_str()?)
 }
