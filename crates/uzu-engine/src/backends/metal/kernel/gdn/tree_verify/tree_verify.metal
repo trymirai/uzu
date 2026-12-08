@@ -19,7 +19,7 @@ using uzu::gdn_conv::CONV_STATE_TAPS;
 
 #define HEAD_V_DIM 128u
 #define HEAD_K_DIM 128u
-#define VALUE_SIMDGROUPS 8u
+#define VALUE_SIMDGROUPS 16u
 #define SIMDGROUPS (1u + VALUE_SIMDGROUPS)
 #define VALUE_COLS (HEAD_V_DIM / VALUE_SIMDGROUPS)
 #define OUT_STRIDE (HEAD_V_DIM + 1u)
@@ -177,20 +177,6 @@ PUBLIC KERNEL(TreeVerify)(
   const TrieNode node = lane_valid ? trie[lane] : TrieNode{.trie_start = 1, .trie_end = 0, .parent = -1};
   const ConvAncestors ancestors(node.parent);
 
-  ValueFragment v_frag;
-  if (is_value_simdgroup) {
-    v_frag.map_coords(lane, [&](short value_col, short token, float) UZU_ALWAYS_INLINE {
-      const ConvRows rows = ancestors.input_rows(token);
-      if (token >= valid_tokens) {
-        return 0.0f;
-      }
-      const uint dv = dv_base + value_col;
-      const T value = conv.value(2 * key_dim + value_base + dv, rows);
-      v_out[value_base + token * value_dim + dv] = value;
-      return float(value);
-    });
-  }
-
   const uint key_col = lane * KEY_CHANNELS_PER_LANE;
   const uint key_channel = hk_idx * HEAD_K_DIM + key_col;
   const bool writes_key = hv_idx % groups_per_head == 0;
@@ -243,6 +229,20 @@ PUBLIC KERNEL(TreeVerify)(
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  ValueFragment v_frag;
+  if (is_value_simdgroup) {
+    v_frag.map_coords(lane, [&](short value_col, short token, float) UZU_ALWAYS_INLINE {
+      const ConvRows rows = ancestors.input_rows(token);
+      if (token >= valid_tokens) {
+        return 0.0f;
+      }
+      const uint dv = dv_base + value_col;
+      const T value = conv.value(2 * key_dim + value_base + dv, rows);
+      v_out[value_base + token * value_dim + dv] = value;
+      return float(value);
+    });
+  }
 
   ValueFragment kh0;
   ValueFragment qh0;
