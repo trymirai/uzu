@@ -55,10 +55,10 @@ use crate::{
         CachedRegistry, MergedRegistry, RegistryError,
         local::{Config as LocalRegistryConfig, Registry as LocalRegistry},
         matches_model_id,
-        mirai::{Backend as MiraiBackend, HUGGING_FACE_URL, Registry as MiraiRegistry},
+        mirai::{Backend as MiraiBackend, HUGGING_FACE_URL, REGISTRY_URL, Registry as MiraiRegistry},
         unique_model,
     },
-    storage::{BearerToken, Config as StorageConfig, DownloadPhase, DownloadState, Storage},
+    storage::{BearerToken, Config as StorageConfig, DownloadState, Storage},
 };
 
 #[bindings::export(Class)]
@@ -77,6 +77,14 @@ pub struct Engine {
 
 impl Engine {
     pub async fn new(config: EngineConfig) -> Result<Self, EngineError> {
+        Self::new_with_endpoints(config, REGISTRY_URL, HUGGING_FACE_URL).await
+    }
+
+    async fn new_with_endpoints(
+        config: EngineConfig,
+        registry_url: &str,
+        hugging_face_url: &str,
+    ) -> Result<Self, EngineError> {
         let runtime_handle = RuntimeHandle::try_current().map_err(|error| EngineError::TokioError {
             message: error.to_string(),
         })?;
@@ -89,7 +97,7 @@ impl Engine {
         let storage_config = StorageConfig::new(
             mirai_cache.clone(),
             config.download_manager_type,
-            HUGGING_FACE_URL.to_string(),
+            hugging_face_url.to_string(),
             huggingface_api_key.clone(),
         );
         let storage = Arc::new(Storage::new(runtime_handle, storage_config).await?);
@@ -108,7 +116,7 @@ impl Engine {
         if mirai_cache.is_some() {
             engine.spawn_storage_listener();
         }
-        let mut initializations = FuturesUnordered::new();
+        let mut initial_registries: Vec<Arc<dyn Registry<Error = RegistryError>>> = Vec::new();
 
         {
             let uzu_backend = UzuLlmBackend::new();
@@ -126,13 +134,15 @@ impl Engine {
                             version: uzu_backend_version.clone(),
                         }])
                         .cache_path(cache_path)
+                        .registry_url(registry_url)
+                        .hugging_face_url(hugging_face_url)
                         .build()
                         .await?,
                 );
 
                 let managed: Arc<dyn Registry<Error = RegistryError>> = Arc::new(CachedRegistry::new(mirai_registry));
                 engine.registry.lock().await.add_managed(managed.clone())?;
-                initializations.push(engine.start_registry_refresh(managed).await?);
+                initial_registries.push(managed);
             }
 
             if let Some(local_path) = config.local_path.filter(|_| discover_catalogs) {
@@ -142,7 +152,10 @@ impl Engine {
                     local_path,
                 ))
                 .await?;
-                initializations.push(engine.start_registry(Box::new(local_registry)).await?);
+                let local: Arc<dyn Registry<Error = RegistryError>> =
+                    Arc::new(CachedRegistry::new(Box::new(local_registry)));
+                engine.registry.lock().await.add(local.clone())?;
+                initial_registries.push(local);
             }
         }
 
@@ -176,29 +189,38 @@ impl Engine {
             for config in openai_configs {
                 if discover_catalogs {
                     let registry = OpenAIRegistry::new(config.clone())?;
-                    initializations.push(engine.start_registry(Box::new(registry)).await?);
+                    let cached: Arc<dyn Registry<Error = RegistryError>> =
+                        Arc::new(CachedRegistry::new(Box::new(registry)));
+                    engine.registry.lock().await.add(cached.clone())?;
+                    initial_registries.push(cached);
                 }
                 let backend = OpenAIBackend::new(config.into()).map_err(|_| EngineError::UnableToCreateBackend {})?;
                 engine.add_backend(Arc::new(backend) as Arc<dyn Backend>).await;
             }
         }
 
-        let mut last_error = None;
-        while engine.catalog_snapshot().await?.0.is_empty() {
-            let Some(result) = initializations.next().await else {
-                if let Some(error) = last_error {
-                    return Err(error);
+        let mut initializations: FuturesUnordered<_> = initial_registries
+            .iter()
+            .map(|registry| async move {
+                let result = registry.refresh_listing(Arc::new(|| {})).await;
+                if let Err(error) = &result {
+                    tracing::warn!(%error, registry = %registry.identifier(), "catalog refresh failed");
                 }
-                break;
-            };
-            if let Err(error) = result
-                .map_err(|error| EngineError::TokioError {
-                    message: error.to_string(),
-                })
-                .and_then(|result| result)
-            {
+                result.map(|_| ()).map_err(EngineError::from)
+            })
+            .collect();
+
+        let mut last_error = None;
+        while let Some(result) = initializations.next().await {
+            if let Err(error) = result {
                 last_error = Some(error);
             }
+        }
+        engine.handle_registry_refresh(false).await?;
+        if engine.catalog_snapshot().await?.0.is_empty()
+            && let Some(error) = last_error
+        {
+            return Err(error);
         }
         Ok(engine)
     }
@@ -581,11 +603,7 @@ impl Engine {
             return Some(filesystem_path);
         }
         self.model_backend(model).await.ok()?;
-        let state = self.storage.ready_state(&model.identifier).await.ok()?;
-        if !matches!(state.phase, DownloadPhase::Downloaded {}) {
-            return None;
-        }
-        self.storage.cache_model_path(model).map(|path| path.to_string_lossy().to_string())
+        self.storage.ready_model_path(model).await.map(|path| path.to_string_lossy().to_string())
     }
 
     #[bindings::export(Method)]

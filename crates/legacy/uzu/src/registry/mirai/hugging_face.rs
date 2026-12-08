@@ -45,6 +45,13 @@ impl HuggingFace {
         &self,
         repository: &Repository,
     ) -> Result<Vec<File>, RegistryError> {
+        self.resolve(repository).await.map(|(_, files)| files)
+    }
+
+    pub(crate) async fn resolve(
+        &self,
+        repository: &Repository,
+    ) -> Result<(String, Vec<File>), RegistryError> {
         let revision = repository.commit_hash.as_deref().ok_or_else(|| RegistryError::UnableToGetModels {
             message: format!("{} has no revision", repository.identifier),
         })?;
@@ -118,7 +125,7 @@ impl HuggingFace {
                 message: format!("{} has no files at {revision}", repository.identifier),
             });
         }
-        Ok(files)
+        Ok((commit.to_string(), files))
     }
 
     fn url<'a>(

@@ -27,6 +27,7 @@ const DEFAULT_MODEL_IDENTIFIER: &str = "mock/MockModel-1B";
 pub struct MockRegistry {
     server: MockServer,
     _file_server_task: FileServerTask,
+    pub file_server_url: String,
     pub models: Box<[Model]>,
     pub files: Box<[ServedFile]>,
 }
@@ -39,12 +40,14 @@ impl MockRegistry {
     pub async fn start_with(behavior: Behavior) -> Result<Self> {
         let server = MockServer::start().await;
         let file_server = FileServer::bind().await?;
-        let files = build_files(&file_server.base_url)?;
+        let file_server_url = file_server.base_url.clone();
+        let files = build_files(&file_server_url)?;
         let models = [model::mock_model(DEFAULT_MODEL_IDENTIFIER, &files)].into();
         let file_server_task = file_server.serve(files.clone(), behavior);
         let registry = Self {
             server,
             _file_server_task: file_server_task,
+            file_server_url,
             models,
             files,
         };

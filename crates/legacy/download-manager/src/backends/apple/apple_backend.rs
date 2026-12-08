@@ -190,7 +190,13 @@ impl Backend for AppleBackend {
         generation: DownloadGeneration,
         events: BackendEventSender,
     ) -> Result<Box<dyn ActiveTask>, BackendError> {
-        let resume_data = fs::asyn::read(&config.resume_artifact_path).await.unwrap_or_default();
+        let mut resume_data = fs::asyn::read(&config.resume_artifact_path).await.unwrap_or_default();
+        if !resume_data.is_empty()
+            && ResumeData::new(resume_data.clone()).url().is_some_and(|url| url != config.source_url)
+        {
+            let _ = fs::asyn::remove_file(&config.resume_artifact_path).await;
+            resume_data.clear();
+        }
         let task = if resume_data.is_empty() {
             let url = NSURL::URLWithString(&NSString::from_str(&config.source_url))
                 .ok_or_else(|| AppleBackendError::InvalidUrl(config.source_url.clone()))?;

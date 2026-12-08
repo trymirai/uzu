@@ -1,5 +1,5 @@
 use shoji::types::{
-    basic::Metadata,
+    basic::{Metadata, Repository},
     model::{Model, ModelAccessibility, ModelBackend, ModelRegistry, ModelSource},
 };
 
@@ -39,7 +39,11 @@ pub fn mock_model(
         accessibility: ModelAccessibility::OnDevice {
             source: ModelSource::Registry {
                 toolchain_version: "1.0".to_string(),
-                repository: None,
+                repository: Some(Repository {
+                    identifier: identifier.to_string(),
+                    commit_hash: Some("0".repeat(40)),
+                    paths: None,
+                }),
                 source_repository: None,
                 files: files.iter().map(|served_file| served_file.file.clone()).collect(),
             },
