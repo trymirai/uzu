@@ -63,6 +63,8 @@ pub type LinearInput<B> = MatmulA<<B as Backend>::ScratchBuffer>;
 
 pub enum InputPreparationMode {
     InLinear,
+    /// Return Hadamard factors and activation format. Keep preparation internal.
+    InLinearWithMetadata,
     AllowExternal {
         allow_quantized_activations: bool,
     },

@@ -270,7 +270,7 @@ impl<B: Backend> DeltaNet<B> {
             outer_data_type,
             outer_data_type,
             false,
-            InputPreparationMode::InLinear,
+            InputPreparationMode::InLinearWithMetadata,
             OutputBasis::Original,
             &parameter_tree.subtree("out_proj"),
             context,
