@@ -66,7 +66,6 @@ impl Registry {
                 backends.iter().any(|backend| backend.supports_model(model))
                     && is_supported_cached_model(&hugging_face, model)
             });
-            prioritize_featured_families(&mut models);
             (models, false)
         });
 
@@ -121,7 +120,6 @@ impl RegistryTrait for Registry {
             models.retain(|model| {
                 self.backends.iter().any(|backend| backend.supports_model(model)) && is_supported_registry_model(model)
             });
-            prioritize_featured_families(&mut models);
             let listing = self.resolve(models, cached, &on_update).await;
             if let Err(error) = self.save_registry(&listing.0).await {
                 tracing::warn!(?error, "failed to save Mirai registry");
@@ -300,18 +298,4 @@ fn is_supported_cached_model(
         },
         _ => true,
     }
-}
-
-const FAMILY_ORDER: &[&str] = &["qwen4", "qwen3.8", "muse-glimmer", "qwen3.6", "qwen3.5", "lfm2.5", "d3-flash"];
-
-fn prioritize_featured_families(models: &mut [Model]) {
-    models.sort_by_key(|model| {
-        let family_name = model
-            .family
-            .as_ref()
-            .map(|family| family.identifier.rsplit(':').next().unwrap_or(family.identifier.as_str()));
-        family_name
-            .and_then(|name| FAMILY_ORDER.iter().position(|&expected| expected.eq_ignore_ascii_case(name)))
-            .unwrap_or(FAMILY_ORDER.len())
-    });
 }
