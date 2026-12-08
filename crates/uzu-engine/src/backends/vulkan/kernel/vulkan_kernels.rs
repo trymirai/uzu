@@ -11,8 +11,8 @@ use crate::backends::{
     vulkan::{
         Error, VkContext, Vulkan,
         kernel::{
-            VkAttentionKernel, VkDeltaNetChunkedPrefill, VkDeltaNetUpdateKernel, VkLinearizeChain, VkLinearizeTree,
-            VkMatmulKernel, VkRadixTopKSmall,
+            VkAttentionKernel, VkDeltaNetChunkedPrefill, VkDeltaNetUpdateKernel, VkIndexerKernel, VkLinearizeChain,
+            VkLinearizeTree, VkMatmulKernel, VkRadixTopKSmall,
         },
     },
 };
@@ -26,7 +26,7 @@ impl Kernels for VulkanKernels {
 
     autogen_kernels!();
     type AttentionKernel = VkAttentionKernel;
-    type IndexerKernel = Unsupported<Vulkan>;
+    type IndexerKernel = VkIndexerKernel;
     type DeltaNetChunkedPrefill = VkDeltaNetChunkedPrefill;
     type DeltaNetTreeVerify = TreeVerifyBlocks<Vulkan>;
     type DeltaNetUpdateKernel = VkDeltaNetUpdateKernel;

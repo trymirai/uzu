@@ -21,7 +21,14 @@ pub struct VkAttentionKernel {
     compute_units: u32,
     gemm: Option<[AttentionGemmVulkanKernel; 2]>,
     two_pass: [AttentionTwoPass1VulkanKernel; 2],
+    sparse: Option<SparseAttentionKernels>,
     merge: AttentionTwoPass2VulkanKernel,
+}
+
+struct SparseAttentionKernels {
+    compression_ratio: u32,
+    gemm: Option<[AttentionGemmVulkanKernel; 2]>,
+    two_pass: [AttentionTwoPass1VulkanKernel; 2],
 }
 
 impl AttentionKernel for VkAttentionKernel {
@@ -32,11 +39,9 @@ impl AttentionKernel for VkAttentionKernel {
         context: &VkContext,
         config: AttentionKernelConfig,
     ) -> Result<Self, Error> {
-        if config.sparse_compression_ratio.is_some() {
-            return Err(Error::NotSupported);
-        }
+        let gqa_factor = config.num_q_heads / config.num_groups;
         macro_rules! by_trie {
-            ($kernel:ident) => {{
+            ($kernel:ident, $is_sparse:expr, $compression_ratio:expr) => {{
                 let new = |is_trie| {
                     $kernel::new(
                         context,
@@ -45,16 +50,42 @@ impl AttentionKernel for VkAttentionKernel {
                         config.is_causal,
                         is_trie,
                         config.sliding_window_size.is_some(),
+                        $is_sparse,
+                        $compression_ratio,
                     )
                 };
                 Ok::<_, Error>([new(false)?, new(true)?])
             }};
         }
+        let sparse = config
+            .sparse_compression_ratio
+            .map(|compression_ratio| {
+                if config.is_kv_cache_ring
+                    || config.sliding_window_size.is_some()
+                    || !config.is_causal
+                    || compression_ratio == 0
+                {
+                    return Err(Error::NotSupported);
+                }
+                let gemm = ([64, 128, 256].contains(&config.head_dim) && gqa_factor <= ATTENTION_GEMM_QUERIES)
+                    .then(|| by_trie!(AttentionGemmVulkanKernel, true, compression_ratio))
+                    .transpose()?;
+                Ok(SparseAttentionKernels {
+                    compression_ratio,
+                    gemm,
+                    two_pass: by_trie!(AttentionTwoPass1VulkanKernel, true, compression_ratio)?,
+                })
+            })
+            .transpose()?;
         Ok(Self {
             config,
             compute_units: context.device().physical_device.gpu_core_count.unwrap_or(16),
-            gemm: [64, 128, 256].contains(&config.head_dim).then(|| by_trie!(AttentionGemmVulkanKernel)).transpose()?,
-            two_pass: by_trie!(AttentionTwoPass1VulkanKernel)?,
+            gemm: [64, 128, 256]
+                .contains(&config.head_dim)
+                .then(|| by_trie!(AttentionGemmVulkanKernel, false, 0))
+                .transpose()?,
+            two_pass: by_trie!(AttentionTwoPass1VulkanKernel, false, 0)?,
+            sparse,
             merge: AttentionTwoPass2VulkanKernel::new(
                 context,
                 config.data_type,
@@ -88,28 +119,44 @@ impl AttentionKernel for VkAttentionKernel {
         let config = self.config;
         let suffix_length = arguments.suffix_length;
         let sequence_length = arguments.cache.prefix_len() + suffix_length;
+        let sparse = match (arguments.key_blocks, &self.sparse) {
+            (None, _) => None,
+            (Some(key_blocks), Some(sparse)) => Some((key_blocks, sparse)),
+            (Some(_), None) => panic!("key_blocks must match AttentionKernelConfig::sparse_compression_ratio"),
+        };
+        let key_budget = sparse.as_ref().map_or(sequence_length, |(key_blocks, sparse)| {
+            (key_blocks.blocks_per_query + 1) * sparse.compression_ratio
+        });
         command_buffer.declare_work(
             4 * u64::from(config.num_q_heads)
                 * u64::from(suffix_length)
-                * u64::from(sequence_length)
+                * u64::from(key_budget)
                 * u64::from(config.head_dim),
         );
         let gqa_factor = config.num_q_heads / config.num_groups;
         let mut output = command_buffer
             .allocate_scratch_for_shape(&[suffix_length, config.num_q_heads, config.head_dim], config.data_type)?;
-        let use_gemm = self.gemm.is_some() && suffix_length > TWO_PASS_MAX_SUFFIX;
+        let use_gemm = suffix_length > TWO_PASS_MAX_SUFFIX
+            && match &sparse {
+                Some((_, sparse)) => sparse.gemm.is_some(),
+                None => self.gemm.is_some(),
+            };
         let blocks = if suffix_length <= TWO_PASS_MAX_SUFFIX {
             let base = config.num_q_heads.div_ceil(ATTENTION_TWO_PASS_SIMDGROUPS) * suffix_length;
             let target = (2 * self.compute_units).div_ceil(base.max(1)).clamp(8, 64);
-            sequence_length.div_ceil(16).min(target).max(1)
+            key_budget.div_ceil(16).min(target).max(1)
         } else if suffix_length <= SPLIT_MAX_SUFFIX {
             let base = if use_gemm {
-                (gqa_factor * suffix_length).div_ceil(ATTENTION_GEMM_QUERIES) * config.num_groups
+                if sparse.is_some() {
+                    suffix_length * config.num_groups
+                } else {
+                    (gqa_factor * suffix_length).div_ceil(ATTENTION_GEMM_QUERIES) * config.num_groups
+                }
             } else {
                 config.num_q_heads.div_ceil(ATTENTION_TWO_PASS_SIMDGROUPS) * suffix_length
             };
             let target = (2 * self.compute_units).div_ceil(base.max(1)).clamp(1, 32);
-            sequence_length.div_ceil(ATTENTION_GEMM_BLOCK_KEYS).min(target).max(1)
+            key_budget.div_ceil(ATTENTION_GEMM_BLOCK_KEYS).min(target).max(1)
         } else {
             1
         };
@@ -120,6 +167,7 @@ impl AttentionKernel for VkAttentionKernel {
         let is_trie = usize::from(arguments.trie.is_some());
         let ring_params = arguments.cache.ring_params();
         let scale = config.scale.unwrap_or(1.0 / (config.head_dim as f32).sqrt());
+        let blocks_per_query = sparse.as_ref().map(|(key_blocks, _)| key_blocks.blocks_per_query);
         let command_buffer = &mut *command_buffer.debug_group("attention core");
         macro_rules! partials {
             ($kernel:expr) => {
@@ -140,6 +188,8 @@ impl AttentionKernel for VkAttentionKernel {
                     scale,
                     arguments.trie,
                     config.sliding_window_size,
+                    sparse.as_ref().map(|(key_blocks, _)| key_blocks.query_blocks),
+                    blocks_per_query,
                     config.num_q_heads,
                     suffix_length,
                     blocks,
@@ -147,9 +197,13 @@ impl AttentionKernel for VkAttentionKernel {
                 )
             };
         }
-        match &self.gemm {
-            Some(gemm) if use_gemm => partials!(gemm[is_trie]),
-            _ => partials!(self.two_pass[is_trie]),
+        match (&sparse, &self.gemm) {
+            (Some((_, sparse)), _) => match &sparse.gemm {
+                Some(gemm) if use_gemm => partials!(gemm[is_trie]),
+                _ => partials!(sparse.two_pass[is_trie]),
+            },
+            (None, Some(gemm)) if use_gemm => partials!(gemm[is_trie]),
+            (None, _) => partials!(self.two_pass[is_trie]),
         }
         self.merge.encode(
             &partials,

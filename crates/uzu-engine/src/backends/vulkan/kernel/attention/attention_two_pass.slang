@@ -31,6 +31,7 @@ float attention_value_code(uint4 words, uint index) {
 
 [[Kernel]]
 [[Precondition("new", "HEAD_DIM == 64 || HEAD_DIM == 128 || HEAD_DIM == 256 || HEAD_DIM == 512")]]
+[[Precondition("new", "!is_sparse || compression_ratio > 0")]]
 [[Precondition("encode", "gqa_factor > 0")]]
 [[Precondition("encode", "suffix_length <= sequence_length")]]
 func AttentionTwoPass1(
@@ -50,6 +51,8 @@ func AttentionTwoPass1(
   float scale,
   [[Optional("is_trie")]] Ptr<TrieNode, Access.Read> trie,
   [[Optional("is_sliding_window")]] uint sliding_window_size,
+  [[Optional("is_sparse")]] Ptr<int, Access.Read> selected_blocks,
+  [[Optional("is_sparse")]] uint blocks_per_query,
   uint num_heads,
   uint suffix_length,
   uint blocks,
@@ -62,6 +65,8 @@ func AttentionTwoPass1(
   [[Specialize]] bool is_causal,
   [[Specialize]] bool is_trie,
   [[Specialize]] bool is_sliding_window,
+  [[Specialize]] bool is_sparse,
+  [[Specialize]] uint compression_ratio,
 ) {
   static_assert(ATTENTION_TWO_PASS_SIMDGROUPS * SIMD_SIZE == 256, "a simdgroup per head in Threads(256)");
   let invocation = subgroup_invocation();
@@ -75,6 +80,10 @@ func AttentionTwoPass1(
   let mask = AttentionMask(
     sequence_length, suffix_length, ring_params, trie, sliding_window_size, is_kv_cache_ring, is_causal, is_trie,
     is_sliding_window
+  );
+  let sparse = SparseKeys(
+    selected_blocks, is_sparse ? blocks_per_query : 0u, is_sparse ? compression_ratio : 1u, trie, suffix_length,
+    mask.prefix_length, query, is_trie, is_sparse
   );
   let query_position = mask.query_position(query);
   let first = lane * elements;
@@ -92,9 +101,18 @@ func AttentionTwoPass1(
   var max_score = NEGATIVE_INFINITY;
   var sum_exp_score = 0.0;
 
-  for (uint key = block; key < sequence_length; key += blocks) {
-    if (mask.admits(key, query, query_position)) {
-      let row = key * num_kv_heads + kv_head;
+  let key_limit = is_sparse ? sparse.key_count() : sequence_length;
+  for (uint key = block; key < key_limit; key += blocks) {
+    var slot = key;
+    var attends = false;
+    if (is_sparse) {
+      slot = sparse.slot(key);
+      attends = slot != uint(NO_KEY_SLOT);
+    } else {
+      attends = mask.admits(key, query, query_position);
+    }
+    if (attends) {
+      let row = slot * num_kv_heads + kv_head;
       let key_words = attention_code_words(k_codes, row * HEAD_DIM + first, elements);
       var dot = 0;
       if (elements == 2u) {

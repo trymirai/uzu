@@ -253,42 +253,34 @@ fn waiter_loop(
     shared: Arc<QueueShared>,
     receiver: mpsc::Receiver<InFlightBatch>,
 ) {
-    let mut ready = Vec::new();
-    for first in receiver.iter() {
-        ready.push(first);
-        while let Ok(next) = receiver.try_recv() {
-            ready.push(next);
-        }
-        let target = ready.last().expect("ready holds at least one batch").timeline_value;
+    // Waits for each batch in submission order, so a batch completes as soon as the GPU finishes it.
+    for batch in receiver.iter() {
+        let target = batch.timeline_value;
         let wait_info = vk::SemaphoreWaitInfo::default()
             .semaphores(std::slice::from_ref(&shared.semaphore))
             .values(std::slice::from_ref(&target));
         match unsafe { shared.device.wait_semaphores(&wait_info, u64::MAX) } {
             Ok(()) => {
                 let completed_at = Instant::now();
-                let mut freed_staging = 0usize;
-                for batch in ready.drain(..) {
-                    freed_staging += batch.staging_bytes;
-                    // Batches whose receiver was dropped skip reading their timestamps.
-                    let outcome = (!batch.sender.is_canceled()).then(|| {
-                        VkCommandBufferCompleted::new(
-                            &batch.pools,
-                            batch.timestamps,
-                            &shared.device,
-                            batch.submitted_at,
-                            completed_at,
-                        )
-                    });
-                    shared.idle_pools.lock().extend(batch.pools);
-                    // Drop retained buffers and upload pages outside locks so VMA frees memory before waking waiters.
-                    drop((batch.buffers, batch.uploads));
-                    if let Some(result) = outcome {
-                        let _ = batch.sender.send(result);
-                    }
+                // Batches whose receiver was dropped skip reading their timestamps.
+                let outcome = (!batch.sender.is_canceled()).then(|| {
+                    VkCommandBufferCompleted::new(
+                        &batch.pools,
+                        batch.timestamps,
+                        &shared.device,
+                        batch.submitted_at,
+                        completed_at,
+                    )
+                });
+                shared.idle_pools.lock().extend(batch.pools);
+                // Drop retained buffers and upload pages outside locks so VMA frees memory before waking waiters.
+                drop((batch.buffers, batch.uploads));
+                if let Some(result) = outcome {
+                    let _ = batch.sender.send(result);
                 }
                 let idle = {
                     let mut reap = shared.reap.lock();
-                    reap.staging_bytes -= freed_staging;
+                    reap.staging_bytes -= batch.staging_bytes;
                     reap.reaped_timeline = target;
                     shared.reaped_cv.notify_all();
                     reap.reaped_timeline == reap.submitted_timeline
@@ -307,7 +299,7 @@ fn waiter_loop(
                 }
                 let idled = unsafe { shared.device.queue_wait_idle(*queue) };
                 let safe_to_destroy = idled.is_ok() || error == vk::Result::ERROR_DEVICE_LOST;
-                for batch in ready.drain(..).chain(receiver.try_iter()) {
+                for batch in std::iter::once(batch).chain(receiver.try_iter()) {
                     let _ = batch.sender.send(Err(error.into()));
                     if safe_to_destroy {
                         for pool in batch.pools {

@@ -32,16 +32,25 @@ void attention_gemm_stage<T, let HEAD_DIM : uint>(
   uint rows,
   uint valid_rows,
   uint invocation,
-  bool values
+  bool values,
+  bool is_sparse,
+  SparseKeys sparse
 ) {
   typealias Shared = AttentionGemmShared<HEAD_DIM>;
   let quads = HEAD_DIM / 16;
   for (uint chunk = invocation; chunk < rows * quads; chunk += GEMM_THREADS) {
     let row = chunk / quads;
     let column = chunk % quads;
+    let key = first_row + row;
+    var slot = key;
+    var valid = key < valid_rows;
+    if (is_sparse) {
+      slot = sparse.slot(key);
+      valid = slot != uint(NO_KEY_SLOT);
+    }
     var words = uint4(0);
-    if (first_row + row < valid_rows) {
-      words = load_aligned<uint4, 16>(codes, ((first_row + row) * num_kv_heads + head) * HEAD_DIM + 16 * column);
+    if (valid) {
+      words = load_aligned<uint4, 16>(codes, (slot * num_kv_heads + head) * HEAD_DIM + 16 * column);
     }
     if (values) {
       [unroll]
@@ -54,9 +63,16 @@ void attention_gemm_stage<T, let HEAD_DIM : uint>(
     }
   }
   if (invocation < rows) {
+    let key = first_row + invocation;
+    var slot = key;
+    var valid = key < valid_rows;
+    if (is_sparse) {
+      slot = sparse.slot(key);
+      valid = slot != uint(NO_KEY_SLOT);
+    }
     var scale = 0.0;
-    if (first_row + invocation < valid_rows) {
-      scale = scales[(first_row + invocation) * num_kv_heads + head].toFloat();
+    if (valid) {
+      scale = scales[slot * num_kv_heads + head].toFloat();
     }
     Shared.scales[invocation] = scale;
   }
@@ -64,8 +80,10 @@ void attention_gemm_stage<T, let HEAD_DIM : uint>(
 
 [[Variants("HEAD_DIM", "64, 128, 256")]]
 [[Kernel]]
+[[Precondition("new", "!is_sparse || compression_ratio > 0")]]
 [[Precondition("encode", "gqa_factor > 0 && num_heads == gqa_factor * num_kv_heads")]]
 [[Precondition("encode", "suffix_length <= sequence_length")]]
+[[Precondition("encode", "!is_sparse || gqa_factor <= crate::backends::vulkan::gpu_types::constants::ATTENTION_GEMM_QUERIES")]]
 func AttentionGemm<let HEAD_DIM : uint>(
   Ptr<int8_t, Access.Read> q_codes,
   Ptr<bf16, Access.Read> q_scales,
@@ -83,10 +101,12 @@ func AttentionGemm<let HEAD_DIM : uint>(
   float scale,
   [[Optional("is_trie")]] Ptr<TrieNode, Access.Read> trie,
   [[Optional("is_sliding_window")]] uint sliding_window_size,
+  [[Optional("is_sparse")]] Ptr<int, Access.Read> selected_blocks,
+  [[Optional("is_sparse")]] uint blocks_per_query,
   uint num_heads,
   uint suffix_length,
   uint blocks,
-  [[Groups("(gqa_factor * suffix_length).div_ceil(crate::backends::vulkan::gpu_types::constants::ATTENTION_GEMM_QUERIES)")]] uint tile,
+  [[Groups("if is_sparse { suffix_length } else { (gqa_factor * suffix_length).div_ceil(crate::backends::vulkan::gpu_types::constants::ATTENTION_GEMM_QUERIES) }")]] uint tile,
   [[Groups("num_kv_heads")]] uint kv_head,
   [[Groups("blocks")]] uint split,
   [[Threads("256")]] uint tid,
@@ -94,6 +114,8 @@ func AttentionGemm<let HEAD_DIM : uint>(
   [[Specialize]] bool is_causal,
   [[Specialize]] bool is_trie,
   [[Specialize]] bool is_sliding_window,
+  [[Specialize]] bool is_sparse,
+  [[Specialize]] uint compression_ratio,
 ) {
   typealias Shared = AttentionGemmShared<HEAD_DIM>;
   static_assert(GEMM_THREADS == ATTENTION_GEMM_QUERIES * GEMM_ROW_LANES, "GEMM_ROW_LANES invocations a query row");
@@ -112,12 +134,17 @@ func AttentionGemm<let HEAD_DIM : uint>(
   let row_quads = quads + 1;
   let grouped_rows = gqa_factor * suffix_length;
   let first_row = tile * ATTENTION_GEMM_QUERIES;
-  let group_row = first_row + row;
-  let valid_query = group_row < grouped_rows;
-  let query = min(group_row, grouped_rows - 1) % suffix_length;
+  let dense_group_row = first_row + row;
+  let valid_query = is_sparse ? (row < gqa_factor) : (dense_group_row < grouped_rows);
+  let query = is_sparse ? tile : (min(dense_group_row, grouped_rows - 1) % suffix_length);
+  let group_row = is_sparse ? (min(row, gqa_factor - 1u) * suffix_length + query) : dense_group_row;
   let mask = AttentionMask(
     sequence_length, suffix_length, ring_params, trie, sliding_window_size, is_kv_cache_ring, is_causal, is_trie,
     is_sliding_window
+  );
+  let sparse = SparseKeys(
+    selected_blocks, is_sparse ? blocks_per_query : 0u, is_sparse ? compression_ratio : 1u, trie, suffix_length,
+    mask.prefix_length, query, is_trie, is_sparse
   );
   let query_position = mask.query_position(query);
   let query_rows = kv_head * grouped_rows;
@@ -126,8 +153,10 @@ func AttentionGemm<let HEAD_DIM : uint>(
     let chunk_row = chunk / quads;
     let column = chunk % quads;
     var words = uint4(0);
-    if (first_row + chunk_row < grouped_rows) {
-      words = load_aligned<uint4, 16>(q_codes, (query_rows + first_row + chunk_row) * HEAD_DIM + 16 * column);
+    let has_row = is_sparse ? (chunk_row < gqa_factor) : (first_row + chunk_row < grouped_rows);
+    if (has_row) {
+      let local_row = is_sparse ? (chunk_row * suffix_length + query) : (first_row + chunk_row);
+      words = load_aligned<uint4, 16>(q_codes, (query_rows + local_row) * HEAD_DIM + 16 * column);
     }
     Shared.queries[chunk_row * row_quads + column] = words;
   }
@@ -144,8 +173,9 @@ func AttentionGemm<let HEAD_DIM : uint>(
     output[i] = 0.0;
   }
 
-  var key_blocks = (sequence_length + ATTENTION_GEMM_BLOCK_KEYS - 1) / ATTENTION_GEMM_BLOCK_KEYS;
-  if (is_causal) {
+  let total_keys = is_sparse ? sparse.key_count() : sequence_length;
+  var key_blocks = (total_keys + ATTENTION_GEMM_BLOCK_KEYS - 1) / ATTENTION_GEMM_BLOCK_KEYS;
+  if (!is_sparse && is_causal) {
     let last_row = min(first_row + ATTENTION_GEMM_QUERIES, grouped_rows) - 1;
     let last_query =
       first_row / suffix_length == last_row / suffix_length ? last_row % suffix_length : suffix_length - 1;
@@ -156,7 +186,7 @@ func AttentionGemm<let HEAD_DIM : uint>(
     GroupMemoryBarrierWithGroupSync();
     attention_gemm_stage<int8_t, HEAD_DIM>(
       k_codes, k_scales, kv_head, num_kv_heads, first_key, ATTENTION_GEMM_BLOCK_KEYS, sequence_length, invocation,
-      false
+      false, is_sparse, sparse
     );
     GroupMemoryBarrierWithGroupSync();
 
@@ -181,9 +211,13 @@ func AttentionGemm<let HEAD_DIM : uint>(
     for (uint j = 0; j < ATTENTION_GEMM_BLOCK_KEYS / GEMM_ROW_LANES; j++) {
       let column = lane + GEMM_ROW_LANES * j;
       let key = first_key + column;
-      used[j] = valid_query && key < sequence_length;
-      if (used[j]) {
-        used[j] = mask.admits(key, query, query_position);
+      if (is_sparse) {
+        used[j] = valid_query && sparse.slot(key) != uint(NO_KEY_SLOT);
+      } else {
+        used[j] = valid_query && key < sequence_length;
+        if (used[j]) {
+          used[j] = mask.admits(key, query, query_position);
+        }
       }
       scores[j] = used[j] ? float(dots[j]) * query_scale * Shared.scales[column] : NEGATIVE_INFINITY;
       block_max = max(block_max, scores[j]);
@@ -209,7 +243,7 @@ func AttentionGemm<let HEAD_DIM : uint>(
       GroupMemoryBarrierWithGroupSync();
       attention_gemm_stage<uint8_t, HEAD_DIM>(
         v_codes, v_scales, kv_head, num_kv_heads, first_key + first_value, GEMM_VALUE_KEYS, sequence_length,
-        invocation, true
+        invocation, true, is_sparse, sparse
       );
       GroupMemoryBarrierWithGroupSync();
 

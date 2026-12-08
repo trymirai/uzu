@@ -22,28 +22,15 @@ const COLUMNS_PER_PARTITION: u32 = 8192;
 pub struct VkRadixTopKSmall {
     pass: RadixTopKSmallPassVulkanKernel,
     collect: RadixTopKSmallCollectVulkanKernel,
-    sort: [RadixTopKSmallSortVulkanKernel; 2],
+    sort: [[RadixTopKSmallSortVulkanKernel; 2]; 2],
 }
 
-impl RadixTopKSmall for VkRadixTopKSmall {
-    type Backend = Vulkan;
-
-    fn new(context: &VkContext) -> Result<Self, Error> {
-        Ok(Self {
-            pass: RadixTopKSmallPassVulkanKernel::new(context)?,
-            collect: RadixTopKSmallCollectVulkanKernel::new(context)?,
-            sort: [
-                RadixTopKSmallSortVulkanKernel::new(context, false)?,
-                RadixTopKSmallSortVulkanKernel::new(context, true)?,
-            ],
-        })
-    }
-
-    fn encode(
+impl VkRadixTopKSmall {
+    pub fn encode_optional(
         &self,
         input: impl BufferRef<Backend = Vulkan>,
         output_ids: impl BufferMut<Backend = Vulkan>,
-        output_scores: impl BufferMut<Backend = Vulkan>,
+        output_scores: Option<impl BufferMut<Backend = Vulkan>>,
         rows: u32,
         columns: u32,
         k: u32,
@@ -62,7 +49,49 @@ impl RadixTopKSmall for VkRadixTopKSmall {
             self.pass.encode(input, &mut histograms, rows, k, pass, columns, partitions, command_buffer);
         }
         self.collect.encode(input, &histograms, &mut counts, &mut keys, rows, k, columns, partitions, command_buffer);
-        self.sort[usize::from(sorted)].encode(&keys, output_ids, output_scores, rows, k, command_buffer);
+        self.sort[usize::from(sorted)][usize::from(output_scores.is_some())].encode(
+            &keys,
+            output_ids,
+            output_scores,
+            rows,
+            k,
+            command_buffer,
+        );
         Ok(())
+    }
+}
+
+impl RadixTopKSmall for VkRadixTopKSmall {
+    type Backend = Vulkan;
+
+    fn new(context: &VkContext) -> Result<Self, Error> {
+        Ok(Self {
+            pass: RadixTopKSmallPassVulkanKernel::new(context)?,
+            collect: RadixTopKSmallCollectVulkanKernel::new(context)?,
+            sort: [
+                [
+                    RadixTopKSmallSortVulkanKernel::new(context, false, false)?,
+                    RadixTopKSmallSortVulkanKernel::new(context, false, true)?,
+                ],
+                [
+                    RadixTopKSmallSortVulkanKernel::new(context, true, false)?,
+                    RadixTopKSmallSortVulkanKernel::new(context, true, true)?,
+                ],
+            ],
+        })
+    }
+
+    fn encode(
+        &self,
+        input: impl BufferRef<Backend = Vulkan>,
+        output_ids: impl BufferMut<Backend = Vulkan>,
+        output_scores: impl BufferMut<Backend = Vulkan>,
+        rows: u32,
+        columns: u32,
+        k: u32,
+        sorted: bool,
+        command_buffer: &mut VkCommandBufferEncoding,
+    ) -> Result<(), Error> {
+        self.encode_optional(input, output_ids, Some(output_scores), rows, columns, k, sorted, command_buffer)
     }
 }
