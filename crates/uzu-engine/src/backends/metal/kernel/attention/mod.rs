@@ -184,6 +184,13 @@ impl AttentionMetalKernel {
                             "sparse attention covers at most {rows} GQA rows"
                         )));
                     }
+                    // Non-MXU: a band of 8 rows per 8 GQA rows, a 64-channel head slice per simdgroup.
+                    let (simdgroups, rows) = if use_mxu {
+                        (simdgroups, rows)
+                    } else {
+                        let bands = (config.num_q_heads / config.num_groups).div_ceil(8);
+                        (simdgroups * bands, 8 * bands)
+                    };
                     let kernel = |is_trie| {
                         AttentionMatrixMetalKernel::new(
                             context,
