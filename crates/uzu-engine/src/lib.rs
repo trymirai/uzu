@@ -13,6 +13,9 @@ pub mod backends;
 
 pub mod engine;
 
+pub mod models;
+pub mod nn;
+
 pub use utils::version::{TOOLCHAIN_VERSION, VERSION};
 
 #[cfg(test)]
