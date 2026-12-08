@@ -25,6 +25,11 @@ pub enum DataType {
     U64,
 }
 
+pub enum QuantDataType {
+    Int4,
+    Int8,
+}
+
 impl DataType {
     pub const fn size_in_bits(&self) -> usize {
         match self {
