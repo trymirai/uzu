@@ -24,7 +24,8 @@ pub mod grammar;
 pub mod state;
 pub mod stream;
 
-pub struct LanguageModel<B: Backend> {
+// TODO: Remove this. This is for legacy generic implementation until all models are converted to use proper types.
+pub struct LanguageModelLegacy<B: Backend> {
     engine: Arc<Engine<B>>,
     decoder: Decoder<B>,
     speculator: Option<DFlashTfmSpeculator<B>>,
@@ -64,7 +65,7 @@ impl<B: Backend> Engine<B> {
     pub async fn load_language_model(
         self: &Arc<Self>,
         model_path: &Path,
-    ) -> Result<LanguageModel<B>, EngineLoadLanguageModelError<B>> {
+    ) -> Result<LanguageModelLegacy<B>, EngineLoadLanguageModelError<B>> {
         let config: LanguageModelConfig = serde_json::from_slice(&file::read(model_path.join("config.json")).await?)?;
         if config.vision_config.is_some() && config.decoder_config.ple_model_config.is_some() {
             return Err(EngineLoadLanguageModelError::UnsupportedVisionPerLayerEmbedding);
@@ -138,7 +139,7 @@ impl<B: Backend> Engine<B> {
         let generation_config = config.generation_config;
         let vocab_size = config.decoder_config.vocab_size as usize;
 
-        Ok(LanguageModel {
+        Ok(LanguageModelLegacy {
             engine: self.clone(),
             decoder,
             speculator,
@@ -152,7 +153,7 @@ impl<B: Backend> Engine<B> {
     }
 }
 
-impl<B: Backend> LanguageModel<B> {
+impl<B: Backend> LanguageModelLegacy<B> {
     pub fn max_context_length(&self) -> Option<u32> {
         let decoder_limit = self.decoder.max_context_length();
         let speculator_limit = self.speculator.as_ref().map(DFlashTfmSpeculator::max_context_length);

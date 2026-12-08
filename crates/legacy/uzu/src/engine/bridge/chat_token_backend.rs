@@ -30,7 +30,7 @@ use uzu_engine::{
     backends::Backend,
     engine::{
         Engine,
-        language_model::{LanguageModel, stream::LanguageModelInput},
+        language_model::{LanguageModelLegacy, stream::LanguageModelInput},
     },
 };
 
@@ -45,7 +45,7 @@ use crate::engine::bridge::{
 #[derive(Clone)]
 pub struct UzuChatTokenBackendInstance<B: Backend> {
     engine: Arc<Engine<B>>,
-    model: Arc<LanguageModel<B>>,
+    model: Arc<LanguageModelLegacy<B>>,
     config: ChatConfig,
     stop_token_ids: Vec<i32>,
     image_pad_token_id: Option<u64>,

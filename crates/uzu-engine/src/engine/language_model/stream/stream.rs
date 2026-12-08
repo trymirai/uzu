@@ -25,7 +25,7 @@ use crate::{
         vision::model::VisionEncodeError,
     },
     engine::language_model::{
-        LanguageModel,
+        LanguageModelLegacy,
         grammar::Grammar,
         state::LanguageModelState,
         stream::{LanguageModelInput, LanguageModelStreamError, LanguageModelStreamOptions},
@@ -45,7 +45,7 @@ pub struct LanguageModelStream<'a, B: Backend> {
 }
 
 struct StreamEnqueuer<'a, B: Backend> {
-    model: &'a LanguageModel<B>,
+    model: &'a LanguageModelLegacy<B>,
     model_state: &'a mut LanguageModelState<B>,
     options: LanguageModelStreamOptions,
     allocation_pool: Arc<B::AllocationPool>,
@@ -270,7 +270,7 @@ fn prefill_token_chunks(
 
 impl<'a, B: Backend> StreamEnqueuer<'a, B> {
     fn new(
-        model: &'a LanguageModel<B>,
+        model: &'a LanguageModelLegacy<B>,
         model_state: &'a mut LanguageModelState<B>,
         options: LanguageModelStreamOptions,
     ) -> Result<Self, LanguageModelStreamError<B>> {
@@ -1012,7 +1012,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
     }
 
     fn prefill_tokens(
-        model: &LanguageModel<B>,
+        model: &LanguageModelLegacy<B>,
         model_state: &mut LanguageModelState<B>,
         options: &LanguageModelStreamOptions,
         context_ring: Option<&mut B::GlobalGpuBuffer>,
@@ -1078,7 +1078,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
     }
 
     fn prefill_image(
-        model: &LanguageModel<B>,
+        model: &LanguageModelLegacy<B>,
         model_state: &mut LanguageModelState<B>,
         options: &LanguageModelStreamOptions,
         image: &VisionImage,
@@ -1134,7 +1134,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
     }
 
     fn accept_prefill(
-        model: &LanguageModel<B>,
+        model: &LanguageModelLegacy<B>,
         model_state: &mut LanguageModelState<B>,
         batch_dim: &BatchTopology<B>,
         hidden_features: &[B::ScratchBuffer],
@@ -1174,7 +1174,7 @@ async fn copyout_trie<B: Backend>(
 
 impl<'a, B: Backend> LanguageModelStream<'a, B> {
     pub fn new(
-        model: &'a LanguageModel<B>,
+        model: &'a LanguageModelLegacy<B>,
         input: &[LanguageModelInput<'_>],
         model_state: &'a mut LanguageModelState<B>,
         options: LanguageModelStreamOptions,
