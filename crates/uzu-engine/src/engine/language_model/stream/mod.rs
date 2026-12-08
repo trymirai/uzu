@@ -6,7 +6,7 @@ use crate::{
     backends::common::{Backend, capture_matcher::CaptureError},
     encodable_block::{decoder::DecoderError, vision::model::VisionEncodeError},
     engine::language_model::{
-        LanguageModel,
+        LanguageModelLegacy,
         grammar::{Grammar, GrammarError},
         state::LanguageModelState,
     },
@@ -58,7 +58,7 @@ pub enum LanguageModelStreamError<B: Backend> {
     Vision(#[from] VisionEncodeError<B>),
 }
 
-impl<B: Backend> LanguageModel<B> {
+impl<B: Backend> LanguageModelLegacy<B> {
     /// Records a trace when `UZU_TRACE` is set, see [`trace::sender_from_env`].
     pub fn default_stream_options(&self) -> LanguageModelStreamOptions {
         LanguageModelStreamOptions {

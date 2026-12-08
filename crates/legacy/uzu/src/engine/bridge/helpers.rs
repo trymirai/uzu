@@ -18,7 +18,7 @@ use tokenizers::Tokenizer;
 use uzu_engine::{
     backends::Backend,
     engine::language_model::{
-        LanguageModel,
+        LanguageModelLegacy,
         grammar::{Grammar as UzuGrammar, GrammarConfig, GrammarError},
         stream::{LanguageModelStreamError, SamplingMethod as UzuSamplingMethod},
     },
@@ -33,7 +33,7 @@ pub fn error_to_stream_output<'a>(
 }
 
 pub fn scale_images<B: Backend>(
-    model: &LanguageModel<B>,
+    model: &LanguageModelLegacy<B>,
     images: &[StreamImage],
 ) -> Result<Vec<VisionImage>, BackendError> {
     if images.is_empty() {
@@ -154,7 +154,7 @@ pub fn grammar_trigger_token_sequence_for_prompt(
 }
 
 pub fn get_max_context_length<B: Backend>(
-    model: &LanguageModel<B>,
+    model: &LanguageModelLegacy<B>,
     context_length: ContextLength,
 ) -> Option<u32> {
     match context_length {
@@ -171,7 +171,7 @@ pub fn get_max_context_length<B: Backend>(
 }
 
 pub fn get_sampling_method<B: Backend>(
-    model: &LanguageModel<B>,
+    model: &LanguageModelLegacy<B>,
     sampling_method: &ShojiSamplingPolicy,
 ) -> Result<UzuSamplingMethod, String> {
     match sampling_method {

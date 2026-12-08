@@ -4,7 +4,7 @@ use thiserror::Error;
 use crate::{
     backends::common::Backend,
     encodable_block::{dflash::DFlashState, sampling::PRng, transformer::TransformerState},
-    engine::language_model::LanguageModel,
+    engine::language_model::LanguageModelLegacy,
 };
 
 pub struct LanguageModelState<B: Backend> {
@@ -39,7 +39,7 @@ pub enum LanguageModelCreateEmptyStateError<B: Backend> {
     },
 }
 
-impl<B: Backend> LanguageModel<B> {
+impl<B: Backend> LanguageModelLegacy<B> {
     pub fn create_empty_state(
         &self,
         requested_context_length: Option<u32>,
