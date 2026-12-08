@@ -9,7 +9,10 @@ use uzu_engine_macros::uzu_bench;
 use crate::{
     backends::common::{
         Backend, Context, Kernels,
-        kernel::{AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, attention::KeyBlocks},
+        kernel::{
+            AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig,
+            attention::{KeyBlocks, TokenLogitBias},
+        },
     },
     data_type::DataType,
     encodable_block::mixer::attention::KVCacheState,
@@ -44,6 +47,7 @@ fn bench_backend<B: Backend>(c: &mut Criterion) {
             scale: None,
             data_type: DataType::BF16,
             sparse_compression_ratio: None,
+            token_logit_bias: None,
         },
     )
     .expect("kernel");
@@ -94,6 +98,7 @@ fn bench_backend<B: Backend>(c: &mut Criterion) {
                                     sinks: None,
                                     cache: KVCacheState::new(prefix_length, None),
                                     gate: Some(&gate),
+                                    token_logit_bias: None::<TokenLogitBias<&<B as Backend>::ConstantBuffer>>,
                                 },
                                 command_buffer,
                             )

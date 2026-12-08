@@ -1,5 +1,27 @@
 use crate::backends::common::gpu_types::{ring::RingParams, trie::TrieNode};
 
+/// The position of cache row `i`, in the frame where suffix row `j` sits at `suffix_position + j` (or at its trie
+/// height past `suffix_position`).
+pub fn key_position(
+    ring_params: Option<RingParams>,
+    trie: Option<*const TrieNode>,
+    prefix_length: u32,
+    suffix_position: u32,
+    i: u32,
+) -> u32 {
+    if i >= prefix_length {
+        let key_position_in_suffix = i - prefix_length;
+        match trie {
+            Some(trie) => suffix_position + unsafe { (*trie.add(key_position_in_suffix as usize)).height },
+            None => suffix_position + key_position_in_suffix,
+        }
+    } else if let Some(ring_params) = ring_params {
+        (prefix_length + i - ring_params.ring_offset) % prefix_length
+    } else {
+        i
+    }
+}
+
 pub fn should_use_key(
     ring_params: Option<RingParams>,
     trie: Option<*const TrieNode>,
@@ -12,40 +34,23 @@ pub fn should_use_key(
     is_causal: bool,
 ) -> bool {
     let mut use_key = true;
-    let key_position;
+    let key_position = key_position(ring_params, trie, prefix_length, suffix_position, i);
 
     if i >= prefix_length {
         // We're in the suffix
         let key_position_in_suffix = i - prefix_length;
 
         if let Some(trie) = trie {
-            // Trie, get position from the flat trie buffer
             let trie_node = unsafe { &*trie.add(key_position_in_suffix as usize) };
-
-            key_position = suffix_position + trie_node.height;
-
             if is_causal {
                 use_key &= q_seq_idx >= trie_node.trie_start && q_seq_idx <= trie_node.trie_end;
             }
-        } else {
-            // Non-trie, position equals index in the suffix
-            key_position = suffix_position + key_position_in_suffix;
-
-            if is_causal {
-                use_key &= key_position_in_suffix <= q_seq_idx;
-            }
+        } else if is_causal {
+            use_key &= key_position_in_suffix <= q_seq_idx;
         }
-    } else {
-        // We're in the prefix
-        if let Some(ring_params) = ring_params {
-            // Ring, calculate position in the ring
-            key_position = (prefix_length + i - ring_params.ring_offset) % prefix_length;
-            // Ring also skips entries that aren't filled yet
-            use_key &= key_position < ring_params.ring_length;
-        } else {
-            // Non-ring, position equals to the index in the kvcache buffer
-            key_position = i;
-        }
+    } else if let Some(ring_params) = ring_params {
+        // Ring also skips entries that aren't filled yet
+        use_key &= key_position < ring_params.ring_length;
     }
 
     if let Some(sliding_window_size) = sliding_window_size {

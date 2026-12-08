@@ -30,6 +30,7 @@ pub trait AttentionKernel: Sized + Send + Sync {
             impl BufferRef<Backend = Self::Backend>,
             impl BufferRef<Backend = Self::Backend>,
             impl BufferRef<Backend = Self::Backend>,
+            impl BufferRef<Backend = Self::Backend>,
         >,
         command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<<Self::Backend as Backend>::ScratchBuffer, Self::Error>;
@@ -48,6 +49,14 @@ pub struct AttentionKernelConfig {
     pub scale: Option<f32>,
     pub data_type: DataType,
     pub sparse_compression_ratio: Option<u32>,
+    pub token_logit_bias: Option<TokenLogitBiasConfig>,
+}
+
+#[derive(Clone, Copy)]
+pub struct TokenLogitBiasConfig {
+    /// Distance in elements between consecutive tokens' rows of `TokenLogitBias::sinks`.
+    pub sink_row_stride: u32,
+    pub relative_extent: u32,
 }
 
 pub struct AttentionArguments<
@@ -56,6 +65,7 @@ pub struct AttentionArguments<
     TT: BufferRef<Backend = B>,
     GT: BufferRef<Backend = B>,
     ST: BufferRef<Backend = B>,
+    BT: BufferRef<Backend = B>,
 > {
     pub suffix_length: u32,
     pub trie: Option<TT>,
@@ -63,6 +73,12 @@ pub struct AttentionArguments<
     pub sinks: Option<&'a B::GlobalGpuBuffer>,
     pub cache: KVCacheState,
     pub gate: Option<GT>,
+    pub token_logit_bias: Option<TokenLogitBias<BT>>,
+}
+
+pub struct TokenLogitBias<BT: BufferRef> {
+    pub sinks: BT,
+    pub relative_logits: BT,
 }
 
 pub struct KeyBlocks<ST> {

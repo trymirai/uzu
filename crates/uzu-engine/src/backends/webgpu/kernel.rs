@@ -62,6 +62,7 @@ impl AttentionKernel for Unsupported<WebGPU> {
             impl BufferRef<Backend = WebGPU>,
             impl BufferRef<Backend = WebGPU>,
             impl BufferRef<Backend = WebGPU>,
+            impl BufferRef<Backend = WebGPU>,
         >,
         _command_buffer: &mut WebGPUCommandBufferEncoding,
     ) -> Result<<WebGPU as Backend>::ScratchBuffer, WebGPUError> {

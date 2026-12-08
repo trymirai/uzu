@@ -10,7 +10,7 @@ use crate::{
         batch_topology::BatchTopology,
         mixer::{
             Mixer, MixerState,
-            attention::{Attention, indexer::IndexerCache},
+            attention::{Attention, indexer::IndexerCache, stacked::KeyValueConvState},
         },
     },
 };
@@ -123,6 +123,7 @@ pub struct AttentionState<B: Backend> {
     pub indexer: Option<IndexerCache<B>>,
     cache: KVCacheState,
     pub kv: KVCache<B>,
+    pub(super) conv: Option<KeyValueConvState<B>>,
     kv_cache_update: <B::Kernels as Kernels>::KVCacheUpdateKernel,
 }
 
@@ -189,6 +190,8 @@ impl<B: Backend> AttentionState<B> {
             false,
         )?;
 
+        let conv = attention.stacked.as_ref().map(|stacked| KeyValueConvState::new(stacked, context)).transpose()?;
+
         Ok(Self {
             indexer: if let Some(indexer) = &attention.indexer {
                 Some(IndexerCache::new(
@@ -202,6 +205,7 @@ impl<B: Backend> AttentionState<B> {
             },
             cache,
             kv,
+            conv,
             kv_cache_update,
         })
     }
@@ -258,6 +262,14 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
                 &copies,
                 copies.len() as u32,
                 command_buffer,
+            );
+        }
+
+        // The tails already advanced past the whole suffix during encode.
+        if self.conv.is_some() {
+            assert!(
+                batch_dim.is_flat() && accepted_indices.iter().copied().eq(0..batch_dim.size()),
+                "key/value convolutions only accept a whole flat suffix"
             );
         }
 

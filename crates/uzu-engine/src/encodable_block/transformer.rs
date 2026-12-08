@@ -11,10 +11,9 @@ use crate::{
         batch_topology::BatchTopology,
         embedding_table_disk::{self, SharedFiles},
         linear::InputRhtParameters,
-        mixer::MixerState,
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         residual::{ResidualEncodeError, ResidualHead, ResidualNewError, ResidualStream},
-        transformer_layer::{StreamOpStates, TransformerLayer, TransformerLayerError},
+        transformer_layer::{LayerState, StreamOpStates, TransformerLayer, TransformerLayerError},
     },
     safetensors::ParameterTree,
     utils::maybe_mut::MaybeMut,
@@ -275,7 +274,7 @@ impl LayerSchedule {
 
 pub struct TransformerState<B: Backend> {
     /// referenced by [`StateId`]s.
-    states: Box<[Box<dyn MixerState<B>>]>,
+    states: Box<[LayerState<B>]>,
     /// referenced by [`LayerId`]s.
     stream_ops: Box<[StreamOpStates<B>]>,
     context_length: u32,
@@ -483,7 +482,9 @@ impl<B: Backend> Transformer<B> {
     }
 
     pub fn speculation_supported(&self) -> bool {
-        self.residual_head.supports_hidden_features() && self.layers.iter().all(|layer| layer.speculation_supported())
+        self.residual_head.supports_hidden_features()
+            && self.layers.iter().all(|layer| layer.speculation_supported())
+            && self.layers.iter().all(|layer| !layer.has_output_convs())
     }
 
     pub fn max_context_length(&self) -> Option<u32> {
@@ -509,7 +510,8 @@ impl<B: Backend> Transformer<B> {
             };
 
             assert_eq!(id.0 as usize, states.len());
-            states.push(self.layer(step.layer).mixer.create_empty_state(max_context_length, context)?);
+            let layer = self.layer(step.layer);
+            states.push(layer.create_empty_state(max_context_length, context)?);
         }
 
         let stream_ops =
@@ -617,11 +619,11 @@ impl<B: Backend> Transformer<B> {
             }
 
             let layer_state = state.as_deref_mut().map(|state| {
-                let mixer_state = match step.state {
-                    StepState::Owned(state_id) => MaybeMut::Mut(state.states[state_id.0 as usize].as_mut()),
-                    StepState::Shared(state_id) => MaybeMut::Const(state.states[state_id.0 as usize].as_ref()),
+                let step_state = match step.state {
+                    StepState::Owned(state_id) => MaybeMut::Mut(&mut state.states[state_id.0 as usize]),
+                    StepState::Shared(state_id) => MaybeMut::Const(&state.states[state_id.0 as usize]),
                 };
-                (mixer_state, Some(&mut state.stream_ops[step.layer.0 as usize]))
+                (step_state, Some(&mut state.stream_ops[step.layer.0 as usize]))
             });
 
             let layer = &self.layers[step.layer.0 as usize];
@@ -642,7 +644,7 @@ impl<B: Backend> Transformer<B> {
                 .debug_group(&format!("readout step {readout_step_index} (layer {})", step.layer.0));
             let layer_state = state.as_deref_mut().map(|state| {
                 (
-                    MaybeMut::Const(state.states[step.state.0 as usize].as_ref()),
+                    MaybeMut::Const(&state.states[step.state.0 as usize]),
                     Some(&mut state.stream_ops[step.layer.0 as usize]),
                 )
             });

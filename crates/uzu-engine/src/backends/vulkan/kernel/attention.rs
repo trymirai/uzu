@@ -40,6 +40,9 @@ impl AttentionKernel for VkAttentionKernel {
         config: AttentionKernelConfig,
     ) -> Result<Self, Error> {
         let gqa_factor = config.num_q_heads / config.num_groups;
+        if config.token_logit_bias.is_some() && config.has_sinks {
+            return Err(Error::NotSupported);
+        }
         macro_rules! by_trie {
             ($kernel:ident, $is_sparse:expr, $compression_ratio:expr) => {{
                 let new = |is_trie| {
@@ -50,6 +53,7 @@ impl AttentionKernel for VkAttentionKernel {
                         config.is_causal,
                         is_trie,
                         config.sliding_window_size.is_some(),
+                        config.token_logit_bias.is_some(),
                         $is_sparse,
                         $compression_ratio,
                     )
@@ -90,7 +94,7 @@ impl AttentionKernel for VkAttentionKernel {
                 context,
                 config.data_type,
                 config.head_dim,
-                config.has_sinks,
+                config.has_sinks || config.token_logit_bias.is_some(),
                 config.gate_row_stride.is_some(),
             )?,
         })
@@ -110,6 +114,7 @@ impl AttentionKernel for VkAttentionKernel {
         arguments: AttentionArguments<
             '_,
             Vulkan,
+            impl BufferRef<Backend = Vulkan>,
             impl BufferRef<Backend = Vulkan>,
             impl BufferRef<Backend = Vulkan>,
             impl BufferRef<Backend = Vulkan>,
@@ -166,6 +171,13 @@ impl AttentionKernel for VkAttentionKernel {
         let mut maxs = command_buffer.allocate_scratch_for_shape(&[rows], DataType::F32)?;
         let is_trie = usize::from(arguments.trie.is_some());
         let ring_params = arguments.cache.ring_params();
+        assert_eq!(
+            arguments.token_logit_bias.is_some(),
+            config.token_logit_bias.is_some(),
+            "token_logit_bias must match AttentionKernelConfig::token_logit_bias"
+        );
+        let relative_logits = arguments.token_logit_bias.as_ref().map(|bias| bias.relative_logits);
+        let relative_extent = config.token_logit_bias.map(|bias| bias.relative_extent);
         let scale = config.scale.unwrap_or(1.0 / (config.head_dim as f32).sqrt());
         let blocks_per_query = sparse.as_ref().map(|(key_blocks, _)| key_blocks.blocks_per_query);
         let command_buffer = &mut *command_buffer.debug_group("attention core");
@@ -188,6 +200,8 @@ impl AttentionKernel for VkAttentionKernel {
                     scale,
                     arguments.trie,
                     config.sliding_window_size,
+                    relative_logits,
+                    relative_extent,
                     sparse.as_ref().map(|(key_blocks, _)| key_blocks.query_blocks),
                     blocks_per_query,
                     config.num_q_heads,
@@ -205,19 +219,29 @@ impl AttentionKernel for VkAttentionKernel {
             (None, Some(gemm)) if use_gemm => partials!(gemm[is_trie]),
             (None, _) => partials!(self.two_pass[is_trie]),
         }
-        self.merge.encode(
-            &partials,
-            &sums,
-            &maxs,
-            &mut output,
-            arguments.sinks,
-            arguments.gate,
-            config.num_q_heads,
-            suffix_length,
-            config.gate_row_stride,
-            blocks,
-            command_buffer,
-        );
+        macro_rules! merge {
+            ($sinks:expr, $sink_row_stride:expr) => {
+                self.merge.encode(
+                    &partials,
+                    &sums,
+                    &maxs,
+                    &mut output,
+                    $sinks,
+                    arguments.gate,
+                    config.num_q_heads,
+                    suffix_length,
+                    config.gate_row_stride,
+                    $sink_row_stride,
+                    blocks,
+                    command_buffer,
+                )
+            };
+        }
+        // Per-head sinks repeat for every query.
+        match (&arguments.token_logit_bias, config.token_logit_bias) {
+            (Some(bias), Some(bias_config)) => merge!(Some(bias.sinks), bias_config.sink_row_stride),
+            _ => merge!(arguments.sinks, 0),
+        }
         Ok(output)
     }
 }
