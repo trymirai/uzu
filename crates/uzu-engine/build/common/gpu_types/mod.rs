@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::Context;
 use derive_more::{AsRef, Deref, Display, From};
-use syn::{Attribute, Ident, Item};
+use syn::{Attribute, Expr, ExprLit, Ident, Item, Lit, Meta};
 
 use crate::common::sources::source_files;
 
@@ -48,6 +48,46 @@ fn ensure_repr_c(attrs: &[Attribute]) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn parse_doc_comments(attrs: &[Attribute]) -> Box<[Box<str>]> {
+    attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("doc"))
+        .filter_map(|attr| match &attr.meta {
+            Meta::NameValue(nv) => match &nv.value {
+                Expr::Lit(ExprLit {
+                    attrs: _,
+                    lit: Lit::Str(lit),
+                }) => Some(lit.value()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .flat_map(|doc| {
+            if doc.is_empty() {
+                vec![Box::<str>::from("")]
+            } else {
+                doc.lines()
+                    .map(|line| line.strip_prefix(' ').unwrap_or(line).trim_end().to_string().into_boxed_str())
+                    .collect()
+            }
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+}
+
+pub fn format_doc_comments<'a>(
+    docs: &'a [Box<str>],
+    indent: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    docs.iter().map(move |doc| {
+        if doc.is_empty() {
+            format!("{indent}//")
+        } else {
+            format!("{indent}// {doc}")
+        }
+    })
+}
+
 #[derive(Debug)]
 pub enum GpuType {
     Constant(GpuTypeConstant),
@@ -59,6 +99,7 @@ pub enum GpuType {
 #[derive(Debug)]
 pub struct GpuTypeFile {
     pub name: Box<str>,
+    pub docs: Box<[Box<str>]>,
     pub types: Box<[GpuType]>,
 }
 
@@ -68,6 +109,7 @@ impl GpuTypeFile {
 
         let source = fs::read_to_string(path).context("Cannot read source")?;
         let ast = syn::parse_file(&source).context("Cannot parse ast")?;
+        let docs = parse_doc_comments(&ast.attrs);
 
         let tys = ast
             .items
@@ -85,6 +127,7 @@ impl GpuTypeFile {
 
         Ok(Self {
             name,
+            docs,
             types: tys,
         })
     }

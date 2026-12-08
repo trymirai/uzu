@@ -105,6 +105,7 @@ impl AttentionMetalKernel {
                     !is_split && config.has_sinks,
                     config.num_groups,
                     None,
+                    None,
                 )
             };
             // Simd output: bf16 only, no head slicing (costs M2 occupancy).
@@ -183,6 +184,13 @@ impl AttentionMetalKernel {
                             "sparse attention covers at most {rows} GQA rows"
                         )));
                     }
+                    // Non-MXU: a band of 8 rows per 8 GQA rows, a 64-channel head slice per simdgroup.
+                    let (simdgroups, rows) = if use_mxu {
+                        (simdgroups, rows)
+                    } else {
+                        let bands = (config.num_q_heads / config.num_groups).div_ceil(8);
+                        (simdgroups * bands, 8 * bands)
+                    };
                     let kernel = |is_trie| {
                         AttentionMatrixMetalKernel::new(
                             context,
@@ -201,6 +209,8 @@ impl AttentionMetalKernel {
                             false,
                             config.num_groups,
                             Some(compression_ratio),
+                            // GQA rows fit in half the tile.
+                            Some(use_mxu && config.num_q_heads / config.num_groups <= rows / 2),
                         )
                     };
                     Ok(SparseKernels {

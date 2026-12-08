@@ -12,14 +12,23 @@ impl ResumeData {
     }
 
     pub fn bytes_received(&self) -> Option<u64> {
+        let dictionary = self.dictionary()?;
+        let value = dictionary.objectForKey(&NSString::from_str("NSURLSessionResumeBytesReceived"))?;
+        Some(value.downcast::<NSNumber>().ok()?.unsignedLongLongValue())
+    }
+
+    pub fn url(&self) -> Option<String> {
+        let dictionary = self.dictionary()?;
+        let value = dictionary.objectForKey(&NSString::from_str("NSURLSessionDownloadURL"))?;
+        Some(value.downcast::<NSString>().ok()?.to_string())
+    }
+
+    fn dictionary(&self) -> Option<Retained<NSDictionary>> {
         if self.0.is_empty() {
             return None;
         }
         let data = NSData::with_bytes(&self.0);
-        let dictionary =
-            Self::keyed_archive(&data).or_else(|| Self::property_list(&data))?.downcast::<NSDictionary>().ok()?;
-        let value = dictionary.objectForKey(&NSString::from_str("NSURLSessionResumeBytesReceived"))?;
-        Some(value.downcast::<NSNumber>().ok()?.unsignedLongLongValue())
+        Self::keyed_archive(&data).or_else(|| Self::property_list(&data))?.downcast::<NSDictionary>().ok()
     }
 
     fn keyed_archive(data: &NSData) -> Option<Retained<AnyObject>> {

@@ -533,11 +533,8 @@ async fn mirai_registry_resolves_pinned_models_once() -> Result<(), Box<dyn std:
             .await?;
         let (models, complete) = registry.refresh_listing(Arc::new(|| {})).await?;
         assert!(!complete);
-        assert_eq!(
-            models.iter().map(|model| model.identifier.as_str()).collect::<Vec<_>>(),
-            ["pinned", "tagged", "unpinned"]
-        );
-        for model in &models[..2] {
+        assert_eq!(models.iter().map(|model| model.identifier.as_str()).collect::<Vec<_>>(), ["pinned", "tagged"]);
+        for model in &models {
             let ModelAccessibility::OnDevice {
                 source:
                     ModelSource::Registry {
@@ -552,8 +549,55 @@ async fn mirai_registry_resolves_pinned_models_once() -> Result<(), Box<dyn std:
             assert_eq!(files.len(), 2);
             assert_eq!(files[1].hashes[0].method, HashMethod::Sha256);
             assert!(files.iter().all(|file| file.url.contains(REVISION)));
-            assert_eq!(model.checkpoint_version(), repository.commit_hash);
+            assert_eq!(repository.commit_hash.as_deref(), Some(REVISION));
+            assert_eq!(model.checkpoint_version().as_deref(), Some(REVISION));
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mirai_registry_pins_mutable_refs_to_resolved_commit_sha() -> Result<(), Box<dyn std::error::Error>> {
+    let revision_1 = "a".repeat(40);
+    let revision_2 = "b".repeat(40);
+    let hugging_face = MockServer::start().await;
+    let mirai = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/fetch/models"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(registry_response(vec![listed_model("tagged", pinned("trymirai/model", "main"))])),
+        )
+        .mount(&mirai)
+        .await;
+    let directory = tempfile::tempdir()?;
+
+    for expected in [&revision_1, &revision_2] {
+        let _hf = Mock::given(method("GET"))
+            .and(path("/api/models/trymirai/model/revision/main"))
+            .and(query_param("blobs", "true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sha": expected,
+                "siblings": siblings(),
+            })))
+            .expect(1)
+            .mount_as_scoped(&hugging_face)
+            .await;
+
+        let registry = Registry::builder()
+            .backends(vec![Backend {
+                identifier: "uzu".to_string(),
+                version: "1".to_string(),
+            }])
+            .cache_path(directory.path().to_path_buf())
+            .registry_url(mirai.uri())
+            .hugging_face_url(hugging_face.uri())
+            .build()
+            .await?;
+        let (models, complete) = registry.refresh_listing(Arc::new(|| {})).await?;
+        assert!(complete);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].checkpoint_version().as_deref(), Some(expected.as_str()));
     }
     Ok(())
 }

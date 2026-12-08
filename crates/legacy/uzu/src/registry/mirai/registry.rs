@@ -59,9 +59,13 @@ impl Registry {
         let hugging_face =
             HuggingFace::builder().endpoint(hugging_face_url).maybe_token(huggingface_api_key).build()?;
         // The disk cache is shared by different engine versions. Never publish
-        // another toolchain's descriptors, even while the catalog is offline.
+        // another toolchain's descriptors or non-Hugging Face entries, even while
+        // the catalog is offline.
         let snapshot = Self::load_registry(&cache_path).await.ok().map(|mut models| {
-            models.retain(|model| backends.iter().any(|backend| backend.supports_model(model)));
+            models.retain(|model| {
+                backends.iter().any(|backend| backend.supports_model(model))
+                    && is_supported_cached_model(&hugging_face, model)
+            });
             prioritize_featured_families(&mut models);
             (models, false)
         });
@@ -114,7 +118,9 @@ impl RegistryTrait for Registry {
             let mut models = self.fetch_models().await.map_err(|error| RegistryError::UnableToGetModels {
                 message: error.to_string(),
             })?;
-            models.retain(|model| self.backends.iter().any(|backend| backend.supports_model(model)));
+            models.retain(|model| {
+                self.backends.iter().any(|backend| backend.supports_model(model)) && is_supported_registry_model(model)
+            });
             prioritize_featured_families(&mut models);
             let listing = self.resolve(models, cached, &on_update).await;
             if let Err(error) = self.save_registry(&listing.0).await {
@@ -185,7 +191,7 @@ impl Registry {
         let ModelAccessibility::OnDevice {
             source:
                 ModelSource::Registry {
-                    repository: Some(repository),
+                    repository,
                     files,
                     ..
                 },
@@ -193,8 +199,13 @@ impl Registry {
         else {
             return Some(model);
         };
-        if repository.commit_hash.is_none() {
-            return Some(model);
+        let Some(repository) = repository.as_mut() else {
+            tracing::warn!(model = %model.identifier, "skipping registry model without Hugging Face repository");
+            return None;
+        };
+        if repository.commit_hash.as_deref().is_none_or(str::is_empty) {
+            tracing::warn!(model = %model.identifier, "skipping unpinned Hugging Face model");
+            return None;
         }
         let pinned_to_commit = repository.commit_hash.as_deref().is_some_and(|revision| is_lower_hex(revision, 40));
         let previous = cached.iter().filter(|_| pinned_to_commit).find_map(|previous| match &previous.accessibility {
@@ -208,16 +219,19 @@ impl Registry {
             } if previous_repository == repository && self.hugging_face.serves(files) => Some(files.clone()),
             _ => None,
         });
-        *files = match previous {
-            Some(files) => files,
-            None => match self.hugging_face.files(repository).await {
-                Ok(files) => files,
+        match previous {
+            Some(cached_files) => *files = cached_files,
+            None => match self.hugging_face.resolve(repository).await {
+                Ok((commit, resolved_files)) => {
+                    repository.commit_hash = Some(commit);
+                    *files = resolved_files;
+                },
                 Err(error) => {
                     tracing::warn!(?error, model = %model.identifier, "skipping model with unresolved Hugging Face files");
                     return None;
                 },
             },
-        };
+        }
         Some(model)
     }
 
@@ -247,6 +261,44 @@ impl Registry {
         serde_json::from_str(&contents).map_err(|error| RegistryError::UnableToGetModels {
             message: format!("Unable to parse registry: {}", error),
         })
+    }
+}
+
+fn is_supported_registry_model(model: &Model) -> bool {
+    match &model.accessibility {
+        ModelAccessibility::OnDevice {
+            source: ModelSource::Registry {
+                repository,
+                ..
+            },
+        } => repository
+            .as_ref()
+            .and_then(|repository| repository.commit_hash.as_deref())
+            .is_some_and(|rev| !rev.is_empty()),
+        _ => true,
+    }
+}
+
+fn is_supported_cached_model(
+    hugging_face: &HuggingFace,
+    model: &Model,
+) -> bool {
+    match &model.accessibility {
+        ModelAccessibility::OnDevice {
+            source:
+                ModelSource::Registry {
+                    repository,
+                    files,
+                    ..
+                },
+        } => {
+            repository
+                .as_ref()
+                .and_then(|repository| repository.commit_hash.as_deref())
+                .is_some_and(|revision| is_lower_hex(revision, 40))
+                && hugging_face.serves(files)
+        },
+        _ => true,
     }
 }
 

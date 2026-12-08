@@ -22,7 +22,7 @@ use uzu::{
 };
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{header, header_exists, method, path},
+    matchers::{header, method, path},
 };
 
 use crate::common::TestStorage;
@@ -38,7 +38,7 @@ async fn model_lifecycle(#[case] kind: DownloadManagerType) -> Result<(), Box<dy
     let registry = MockRegistry::start_with(Behavior::THROTTLED).await?;
     let model = registry.models.first().ok_or("mock registry must include a model")?;
     let test_storage =
-        TestStorage::new(RuntimeHandle::current(), vec![model.clone()], kind, HUGGING_FACE_URL, None).await?;
+        TestStorage::new(RuntimeHandle::current(), vec![model.clone()], kind, &registry.file_server_url, None).await?;
     let storage = &test_storage.storage;
     let identifier = model.identifier.clone();
     let cache_path = storage.cache_model_path(model).ok_or("model must have a cache path")?;
@@ -120,7 +120,7 @@ async fn downloader_streams(#[case] kind: DownloadManagerType) -> Result<(), Box
     let registry = MockRegistry::start_with(Behavior::THROTTLED).await?;
     let model = registry.models.first().ok_or("mock registry must include a model")?;
     let test_storage =
-        TestStorage::new(RuntimeHandle::current(), vec![model.clone()], kind, HUGGING_FACE_URL, None).await?;
+        TestStorage::new(RuntimeHandle::current(), vec![model.clone()], kind, &registry.file_server_url, None).await?;
     let storage = Arc::clone(&test_storage.storage);
     let identifier = model.identifier.clone();
     let downloader = Downloader::new(identifier.clone(), Arc::clone(&storage));
@@ -157,41 +157,23 @@ async fn downloader_streams(#[case] kind: DownloadManagerType) -> Result<(), Box
 #[tokio::test(flavor = "multi_thread")]
 async fn hugging_face_model(#[case] kind: DownloadManagerType) -> Result<(), Box<dyn std::error::Error>> {
     let hugging_face = MockServer::start().await;
-    let route = format!("/trymirai/model/resolve/{REVISION}/model.safetensors");
-    Mock::given(method("GET"))
-        .and(path(route.clone()))
-        .and(header("authorization", "Bearer hf_test"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(HELLO))
-        .mount(&hugging_face)
-        .await;
-    // Like the Mirai CDN, this origin rejects any bearer token, so its file must download anonymously.
-    let cdn = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/config.json"))
-        .and(header_exists("authorization"))
-        .respond_with(ResponseTemplate::new(401))
-        .with_priority(1)
-        .mount(&cdn)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/config.json"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(HELLO))
-        .mount(&cdn)
-        .await;
-    let files = vec![
-        File {
-            url: format!("{}/config.json", cdn.uri()),
-            name: "config.json".to_string(),
+    for name in ["config.json", "model.safetensors"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/trymirai/model/resolve/{REVISION}/{name}")))
+            .and(header("authorization", "Bearer hf_test"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(HELLO))
+            .mount(&hugging_face)
+            .await;
+    }
+    let files = ["config.json", "model.safetensors"]
+        .into_iter()
+        .map(|name| File {
+            url: format!("{}/trymirai/model/resolve/{REVISION}/{name}", hugging_face.uri()),
+            name: name.to_string(),
             size: HELLO.len() as i64,
             hashes: vec![],
-        },
-        File {
-            url: format!("{}{route}", hugging_face.uri()),
-            name: "model.safetensors".to_string(),
-            size: HELLO.len() as i64,
-            hashes: vec![],
-        },
-    ];
+        })
+        .collect();
     let model = Model::external(
         "pinned".to_string(),
         "mirai".to_string(),
@@ -232,6 +214,50 @@ async fn hugging_face_model(#[case] kind: DownloadManagerType) -> Result<(), Box
         let destination = cache_path.join(name);
         assert_eq!(tokio::fs::read(&destination).await?, HELLO);
         assert!(!artifact_path(&destination, "checksum").exists());
+    }
+
+    // Non-Hugging Face CDN URLs and unpinned models must be rejected.
+    let cdn = MockServer::start().await;
+    let mut foreign_origin = model.clone();
+    foreign_origin.identifier = "cdn-origin".to_string();
+    if let ModelAccessibility::OnDevice {
+        source: ModelSource::Registry {
+            files,
+            ..
+        },
+    } = &mut foreign_origin.accessibility
+    {
+        files[0].url = format!("{}/config.json", cdn.uri());
+    }
+    let mut unpinned = model.clone();
+    unpinned.identifier = "unpinned".to_string();
+    if let ModelAccessibility::OnDevice {
+        source: ModelSource::Registry {
+            repository,
+            ..
+        },
+    } = &mut unpinned.accessibility
+    {
+        *repository = None;
+    }
+    let mut mutable_ref = model.clone();
+    mutable_ref.identifier = "mutable-ref".to_string();
+    if let ModelAccessibility::OnDevice {
+        source: ModelSource::Registry {
+            repository: Some(repository),
+            ..
+        },
+    } = &mut mutable_ref.accessibility
+    {
+        repository.commit_hash = Some("main".to_string());
+    }
+    storage.refresh(&[foreign_origin.clone(), unpinned.clone(), mutable_ref.clone()], false).await?;
+    for rejected in [&foreign_origin, &unpinned, &mutable_ref] {
+        assert!(
+            matches!(storage.ready_state(&rejected.identifier).await, Err(StorageError::UnsupportedModel { .. })),
+            "expected {} to be rejected",
+            rejected.identifier
+        );
     }
     Ok(())
 }
@@ -346,12 +372,12 @@ async fn checkpoint_cleanup_waits_for_complete_catalog_and_skips_locked_download
     let mut current = old.clone();
     if let ModelAccessibility::OnDevice {
         source: ModelSource::Registry {
-            toolchain_version,
+            repository: Some(repository),
             ..
         },
     } = &mut current.accessibility
     {
-        *toolchain_version = "2".into();
+        repository.commit_hash = Some("b".repeat(40));
     }
     let current_path = storage.cache_model_path(&current).unwrap();
     tokio::fs::create_dir_all(&current_path).await?;
@@ -431,12 +457,16 @@ fn catalog_model(
         ModelAccessibility::OnDevice {
             source: ModelSource::Registry {
                 toolchain_version: "1".to_string(),
-                repository: None,
+                repository: Some(Repository {
+                    identifier: format!("trymirai/{identifier}"),
+                    commit_hash: Some(REVISION.to_string()),
+                    paths: None,
+                }),
                 source_repository: None,
                 files: files
                     .iter()
                     .map(|(name, size)| File {
-                        url: format!("https://example.invalid/{identifier}/{name}"),
+                        url: format!("{HUGGING_FACE_URL}/trymirai/{identifier}/resolve/{REVISION}/{name}"),
                         name: (*name).to_string(),
                         size: *size,
                         hashes: vec![],
