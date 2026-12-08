@@ -45,7 +45,7 @@ struct AttentionMatrixScratch {
 
   UZU_CONST int QUERY_VECTORS_PER_BAND = int(HEAD_DIM) / (2 * uzu::kv_layout::TILE_DIMS) * METAL_SIMD_SIZE;
   UZU_CONST int QUERY_VECTORS = Layout::BANDS * QUERY_VECTORS_PER_BAND;
-  UZU_CONST int SIMD_SLICES = HEAD_DIM < 128 ? 1 : HEAD_DIM / 128;
+  UZU_CONST int SIMD_SLICES = IS_SPARSE ? HEAD_DIM / uzu::kv_layout::SLICE_DIMS : HEAD_DIM < 128 ? 1 : HEAD_DIM / 128;
   using SimdLayout = AttentionMatrixLayout<SIMD_KEYS, HEAD_DIM, SIMD_SLICES, false, NUM_SIMDGROUPS>;
   // Head slices sum their partial scores.
   UZU_CONST int SIMD_PARTIAL_SCORE_FLOATS = SimdLayout::SIMDGROUPS * SimdLayout::SCORE_TILE_ELEMENTS;
