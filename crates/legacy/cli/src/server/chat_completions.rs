@@ -775,7 +775,7 @@ fn messages_have_prefix(
 /// returns the full list. Retaining the session history also retains assistant
 /// reasoning omitted by the client. Token-level reuse itself is decided inside
 /// the session, which falls back to a full prefill for incompatible boundaries
-/// (including truncated replies) or divergent rendered tokens.
+/// (such as unfinished reasoning or tool calls) or divergent rendered tokens.
 async fn prepare_input(
     session: &ChatSession,
     mut messages: Vec<ChatMessage>,

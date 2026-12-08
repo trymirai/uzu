@@ -2,7 +2,11 @@ use shoji::types::{
     basic::TokenId,
     session::chat::{ChatContentBlock, ChatMessage, ChatRole},
 };
-use token_stream_parser::{Parser as _, reduction::ReductionParserSection, token_stream::TokenStreamParser};
+use token_stream_parser::{
+    Parser as _,
+    reduction::{ReductionParserGroup, ReductionParserSection},
+    token_stream::TokenStreamParser,
+};
 
 use super::{Error, HanashiEncodingImpl, config::HanashiConfig};
 
@@ -25,10 +29,26 @@ impl HanashiEncodingImpl {
         }
 
         let has_preamble = self.config.rendering.jinja.preamble_control_key.is_some();
-        let Some(last) = self.state.tokens.last().filter(|token| token.is_special) else {
+        let Some(last) = self.state.tokens.last().cloned() else {
             return Ok(None);
         };
-        let boundary = if has_preamble {
+        let append_close = !last.is_special;
+        let boundary = if has_preamble && append_close {
+            // Only a new user turn may close a truncated plain-text reply. Tool
+            // continuations and histories with multiple new messages keep the
+            // conservative fallback path. The sampled reply must also be unchanged,
+            // including edits that merely extend its text.
+            if messages.len() != previous_len + 1
+                || !matches!(messages.last().unwrap().role, ChatRole::User {})
+                || messages[previous_len - 1] != self.state.messages[previous_len - 1]
+            {
+                return Ok(None);
+            }
+            let Some(boundary) = self.truncated_plain_text_boundary()? else {
+                return Ok(None);
+            };
+            Some(boundary)
+        } else if has_preamble && last.is_special {
             let Some((group, close)) = Self::completed_boundary(&self.parser) else {
                 return Ok(None);
             };
@@ -36,7 +56,7 @@ impl HanashiEncodingImpl {
                 return Ok(None);
             }
             Some((group.to_string(), close.value.clone()))
-        } else if Some(last.id) == self.config.tokens.eos_token_id {
+        } else if last.is_special && Some(last.id) == self.config.tokens.eos_token_id {
             None
         } else {
             return Ok(None);
@@ -47,6 +67,13 @@ impl HanashiEncodingImpl {
         if let Some(boundary) = boundary {
             let Some(prefix_end) = self.rendered_boundary(&previous_text, &boundary)? else {
                 return Ok(None);
+            };
+            // A completed reply already contains its closing marker; a
+            // truncated reply must prefill that marker along with the suffix.
+            let prefix_end = if append_close {
+                prefix_end - boundary.1.len()
+            } else {
+                prefix_end
             };
             previous_text.truncate(prefix_end);
         } else if !previous_text.ends_with(&close) {
@@ -101,6 +128,67 @@ impl HanashiEncodingImpl {
         *self = candidate;
 
         Ok(Some(suffix_ids))
+    }
+
+    /// Recognize an unclosed plain-text message without completing an open
+    /// reasoning/tool section or consuming pending tokenizer/parser input.
+    fn truncated_plain_text_boundary(&mut self) -> Result<Option<(String, String)>, Error> {
+        if !self.pending_framing_tokens.is_empty()
+            || self.state.tokens.last().is_none_or(|token| token.value.is_empty())
+            || !self.state.messages.last().is_some_and(|message| {
+                !message.content.is_empty()
+                    && message.content.iter().all(|block| matches!(block, ChatContentBlock::Text { .. }))
+            })
+        {
+            return Ok(None);
+        }
+        let Some(ReductionParserSection::Group {
+            name,
+            open: Some(open),
+            close: None,
+            finished: false,
+            sections,
+        }) = self.parser.reduction().state().sections.last()
+        else {
+            return Ok(None);
+        };
+        if Self::has_unfinished_nested_group(sections) {
+            return Ok(None);
+        }
+        let Some(close) = self.config.parsing.reduction.groups.iter().find_map(|group| match group {
+            ReductionParserGroup::Bounded {
+                name: configured_name,
+                open_token,
+                close_tokens,
+                ..
+            } if configured_name == name && open_token == &open.value && close_tokens.len() == 1 => {
+                close_tokens.first().cloned()
+            },
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        let group = name.clone();
+        let Some(id) = self.tokenizer.token_to_id(&close) else {
+            return Ok(None);
+        };
+        let token = self.resolve_token(id, false)?;
+        if !token.is_special || token.value != close {
+            return Ok(None);
+        }
+        Ok(Some((group, close)))
+    }
+
+    fn has_unfinished_nested_group(sections: &[ReductionParserSection]) -> bool {
+        sections.iter().any(|section| match section {
+            ReductionParserSection::Group {
+                open,
+                finished,
+                sections,
+                ..
+            } => (open.is_some() && !finished) || Self::has_unfinished_nested_group(sections),
+            ReductionParserSection::Frame(_) => false,
+        })
     }
 
     fn empty_copy(&self) -> Result<Self, Error> {

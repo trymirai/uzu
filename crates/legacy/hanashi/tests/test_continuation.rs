@@ -499,3 +499,119 @@ fn inkling_renders_and_streams_tool_turns() {
     );
     assert!(encoding.state().text().ends_with(&format!("{calls}{result}")));
 }
+
+#[test]
+fn truncated_plain_text_keeps_sampled_prefix_across_turns() {
+    for config in [HanashiConfig::Qwen4, HanashiConfig::Qwen38, HanashiConfig::Gemma3] {
+        for tail in ["OK", "OK\n", "OK\n\n", "OK   ", "inspect", "Проверка 🦀\n\n"] {
+            let mut live = encoding(config.clone());
+            let mut history = vec![ChatMessage::user().with_text("Say hello.".to_string())];
+            if !matches!(config, HanashiConfig::Gemma3) {
+                history.insert(0, ChatMessage::system().with_reasoning_effort(ReasoningEffort::Disabled));
+            }
+            live.encode(history.clone()).unwrap();
+            for _ in 0..3 {
+                decode(&mut live, tail);
+                live.flush().unwrap();
+                let sampled = live.state().tokens.clone();
+                let sampled_text = live.state().text();
+                history.push(live.state().messages.last().unwrap().clone());
+                history.push(ChatMessage::user().with_text("Continue.".to_string()));
+                let suffix = live.try_append(&history).unwrap().expect("plain-text truncation must retain its prefix");
+                assert!(!suffix.is_empty());
+                assert_eq!(&live.state().tokens[..sampled.len()], sampled);
+                assert!(live.state().text().starts_with(&sampled_text));
+                let close = if matches!(config, HanashiConfig::Gemma3) {
+                    "<end_of_turn>"
+                } else {
+                    "<|im_end|>"
+                };
+                assert_eq!(suffix[0], live.tokenize(close).unwrap()[0]);
+                assert_eq!(&live.state().messages[..history.len()], history);
+                assert_eq!(live.state().messages.len(), history.len() + 1);
+                assert!(matches!(live.state().messages.last().unwrap().role, ChatRole::Assistant {}));
+            }
+        }
+    }
+}
+
+#[test]
+fn truncated_text_does_not_reuse_edited_history_or_render_context() {
+    let mut live = encoding(HanashiConfig::Qwen4);
+    let mut history = history();
+    live.encode(history.clone()).unwrap();
+    decode(&mut live, "inspect\n\n");
+    live.flush().unwrap();
+    history.push(live.state().messages.last().unwrap().clone());
+    history.push(ChatMessage::user().with_text("Continue.".to_string()));
+    let before = live.state().clone();
+    for index in [0, 2, 3] {
+        let mut edited = history.clone();
+        if index == 0 {
+            edited[0] = ChatMessage::system().with_reasoning_effort(ReasoningEffort::High);
+        } else if index == 2 {
+            edited[2] = ChatMessage::user().with_text("Different question.".to_string());
+        } else {
+            edited[3] = ChatMessage::assistant().with_text("Different answer.".to_string());
+        }
+        assert!(live.try_append(&edited).unwrap().is_none());
+        assert_eq!(*live.state(), before);
+    }
+    for replacement in ["inspect\n\n extra", "inspect\n\n<|im_end|>extra"] {
+        let mut edited = history.clone();
+        edited[3] = ChatMessage::assistant().with_text(replacement.to_string());
+        assert!(live.try_append(&edited).unwrap().is_none(), "edited reply: {replacement:?}");
+        assert_eq!(*live.state(), before);
+    }
+    let mut edited = history.clone();
+    let ChatContentBlock::Tools {
+        namespaces,
+    } = &mut edited[1].content[0]
+    else {
+        unreachable!()
+    };
+    let ToolDescription::Function {
+        tool_function,
+    } = &mut namespaces[0].tools[0];
+    tool_function.description = "Changed tool description.".to_string();
+    assert!(live.try_append(&edited).unwrap().is_none());
+    assert_eq!(*live.state(), before);
+    assert!(live.try_append(&history).unwrap().is_some());
+}
+
+#[test]
+fn unfinished_reasoning_tools_and_utf8_remain_rejected() {
+    for tail in [
+        "Visible text.<think>unfinished reasoning".to_string(),
+        "Visible text.<think>".to_string(),
+        "<tool_call>\n<function=inspect>\n<parameter=options>unfinished".to_string(),
+        tool_call(r#"{"a":1}"#),
+        "<tool_call>broken</tool_call>".to_string(),
+    ] {
+        let mut live = encoding(HanashiConfig::Qwen4);
+        let mut history = history();
+        live.encode(history.clone()).unwrap();
+        decode(&mut live, &tail);
+        live.flush().unwrap();
+        history.push(live.state().messages.last().unwrap().clone());
+        history.push(ChatMessage::user().with_text("Continue.".to_string()));
+        let before = live.state().clone();
+        assert!(live.try_append(&history).unwrap().is_none(), "unsafe tail: {tail:?}");
+        assert_eq!(*live.state(), before);
+    }
+
+    let mut live = encoding(HanashiConfig::Qwen4);
+    let mut history = history();
+    live.encode(history.clone()).unwrap();
+    decode(&mut live, "OK");
+    let utf8 = live.tokenize("🦀").unwrap();
+    assert!(utf8.len() > 1);
+    live.decode(utf8[..utf8.len() - 1].to_vec()).unwrap();
+    live.flush().unwrap();
+    assert!(live.state().tokens.last().unwrap().value.is_empty());
+    history.push(live.state().messages.last().unwrap().clone());
+    history.push(ChatMessage::user().with_text("Continue.".to_string()));
+    let before = live.state().clone();
+    assert!(live.try_append(&history).unwrap().is_none());
+    assert_eq!(*live.state(), before);
+}
