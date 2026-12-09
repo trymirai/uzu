@@ -29,3 +29,5 @@ static const uint TOP_CHILDREN_THREADS = 256;
 static const uint FRONTIER_SELECT_THREADS = 256;
 
 static const uint FRONTIER_ENTRIES_PER_THREAD = 8;
+
+static const uint MOE_GROUP_TOKENS = 16;
