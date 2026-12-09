@@ -7,9 +7,9 @@ use std::{
 
 use futures::channel::mpsc;
 use metal::{
-    MTL4ArgumentTable, MTL4ArgumentTableDescriptor, MTL4CommandAllocator, MTL4CommandBuffer, MTL4CommandBufferExt,
-    MTL4CommandEncoder, MTL4CommandEncoderExt, MTL4CommandQueue, MTL4CommandQueueExt, MTL4CommitFeedback,
-    MTL4CommitFeedbackExt, MTL4CommitFeedbackHandler, MTL4CommitOptions, MTL4ComputeCommandEncoder,
+    MTL4ArgumentTable, MTL4ArgumentTableDescriptor, MTL4CommandAllocator, MTL4CommandAllocatorExt, MTL4CommandBuffer,
+    MTL4CommandBufferExt, MTL4CommandEncoder, MTL4CommandEncoderExt, MTL4CommandQueue, MTL4CommandQueueExt,
+    MTL4CommitFeedback, MTL4CommitFeedbackExt, MTL4CommitFeedbackHandler, MTL4CommitOptions, MTL4ComputeCommandEncoder,
     MTL4VisibilityOptions, MTLDeviceExt, MTLStages,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
@@ -76,13 +76,13 @@ impl MetalCommandBufferEncoding {
         };
 
         let command_buffer = context.device.new_mtl4_command_buffer().ok_or(MetalError::CannotCreateCommandBuffer)?;
-        command_buffer.begin_command_buffer_with_allocator(&command_allocator);
+        command_buffer.begin_command_buffer(&command_allocator);
         command_buffer.set_label(name);
 
         let compute_encoder = command_buffer.compute_command_encoder().unwrap();
-        ProtocolObject::<dyn MTL4CommandEncoder>::set_label(compute_encoder.as_ref(), name);
+        compute_encoder.set_label(name);
 
-        compute_encoder.barrier_after_queue_stages_before_stages_visibility_options(
+        compute_encoder.barrier_after_queue_stages_before_stages(
             MTLStages::Dispatch | MTLStages::ResourceState,
             MTLStages::Dispatch,
             MTL4VisibilityOptions::Device,
@@ -124,7 +124,7 @@ impl MetalCommandBufferEncoding {
         if accesses.iter().any(|access| {
             self.writes.overlaps(&access.range.into()) || (access.write && self.reads.overlaps(&access.range.into()))
         }) {
-            self.compute_encoder.barrier_after_encoder_stages_before_encoder_stages_visibility_options(
+            self.compute_encoder.barrier_after_encoder_stages_before_encoder_stages(
                 MTLStages::Dispatch,
                 MTLStages::Dispatch,
                 MTL4VisibilityOptions::Device,
@@ -210,7 +210,7 @@ impl CommandBufferEncoding for MetalCommandBufferEncoding {
         &mut self,
         name: &str,
     ) -> MetalDebugGroupSpan<'_> {
-        ProtocolObject::<dyn MTL4CommandEncoder>::push_debug_group(self.compute_encoder.as_ref(), name);
+        self.compute_encoder.push_debug_group(name);
         if let Some(timestamps) = &mut self.timestamps {
             timestamps.start(name, &self.context.device, &self.compute_encoder);
         }
@@ -223,7 +223,7 @@ impl CommandBufferEncoding for MetalCommandBufferEncoding {
         &mut self,
         name: &str,
     ) {
-        ProtocolObject::<dyn MTL4CommandEncoder>::insert_debug_signpost(self.compute_encoder.as_ref(), name);
+        self.compute_encoder.insert_debug_signpost(name);
     }
 
     fn with_timestamps(mut self) -> Self {
@@ -258,7 +258,7 @@ impl CommandBufferEncoding for MetalCommandBufferEncoding {
 
 impl Drop for MetalCommandBufferEncoding {
     fn drop(&mut self) {
-        self.compute_encoder.barrier_after_stages_before_queue_stages_visibility_options(
+        self.compute_encoder.barrier_after_stages_before_queue_stages(
             MTLStages::Dispatch,
             MTLStages::Dispatch | MTLStages::ResourceState,
             MTL4VisibilityOptions::Device,
@@ -314,8 +314,8 @@ impl CommandBufferExecutable for MetalCommandBufferExecutable {
             sparse_state_locked.did_ops = false;
             sparse_state_locked.event_value += 1;
             let value = sparse_state_locked.event_value;
-            self.context.sparse_queue.signal_event_value(&self.context.sparse_event, value);
-            self.context.command_queue.wait_for_event_value(&self.context.sparse_event, value);
+            self.context.sparse_queue.signal_event(&self.context.sparse_event, value);
+            self.context.command_queue.wait_for_event(&self.context.sparse_event, value);
         }
         drop(sparse_state_locked);
 

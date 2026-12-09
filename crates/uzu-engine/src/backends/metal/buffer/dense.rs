@@ -1,12 +1,7 @@
-use std::{
-    os::raw::c_void,
-    ptr::NonNull,
-    sync::{Arc, atomic::Ordering},
-};
+use std::{os::raw::c_void, ptr::NonNull, sync::atomic::Ordering};
 
-use metal::{MTLBuffer, MTLDevice, MTLDeviceExt, MTLResidencySet, MTLResourceOptions};
+use metal::{MTLBuffer, MTLDevice, MTLDeviceExt, MTLResidencySet, MTLResidencySetExt, MTLResourceOptions};
 use objc2::{rc::Retained, runtime::ProtocolObject};
-use parking_lot::Mutex;
 
 use crate::backends::{
     common::{Buffer, CpuBuffer, GlobalBufferCpuGpu, GlobalGpuBuffer, GpuBuffer, allocator::block::BlockAllocation},
@@ -15,7 +10,7 @@ use crate::backends::{
 
 pub struct MetalDenseBuffer {
     buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
-    residency_set: Arc<Mutex<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
+    residency_set: Retained<ProtocolObject<dyn MTLResidencySet>>,
 }
 
 impl MetalDenseBuffer {
@@ -28,11 +23,9 @@ impl MetalDenseBuffer {
             .new_buffer(size, MTLResourceOptions::STORAGE_MODE_SHARED)
             .ok_or(MetalError::CannotCreateBuffer)?;
 
-        let residency_set_locked = context.residency_set.lock();
-        residency_set_locked.add_allocation(buffer.as_ref());
-        residency_set_locked.commit();
-        residency_set_locked.request_residency();
-        drop(residency_set_locked);
+        context.residency_set.add_allocation(buffer.as_ref());
+        context.residency_set.commit();
+        context.residency_set.request_residency();
 
         context.peak_memory_usage.fetch_max(context.device.current_allocated_size(), Ordering::Relaxed);
 
@@ -49,9 +42,8 @@ impl MetalDenseBuffer {
 
 impl Drop for MetalDenseBuffer {
     fn drop(&mut self) {
-        let residency_set_locked = self.residency_set.lock();
-        residency_set_locked.remove_allocation(self.buffer.as_ref());
-        residency_set_locked.commit();
+        self.residency_set.remove_allocation(self.buffer.as_ref());
+        self.residency_set.commit();
     }
 }
 
@@ -67,7 +59,7 @@ impl GpuBuffer for MetalDenseBuffer {}
 
 impl CpuBuffer for MetalDenseBuffer {
     fn cpu_ptr(&self) -> NonNull<c_void> {
-        self.buffer.contents()
+        NonNull::new(self.buffer.contents()).expect("shared buffer has CPU contents")
     }
 }
 

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use metal::{
     MTL4CommandQueue, MTL4CommandQueueExt, MTL4UpdateSparseBufferMappingOperation, MTLBuffer, MTLDeviceExt,
-    MTLEventExt, MTLResidencySet, MTLResourceOptions, MTLSharedEventExt, MTLSharedEventListener,
+    MTLEventExt, MTLResidencySetExt, MTLResourceOptions, MTLSharedEventExt, MTLSharedEventListener,
     MTLSharedEventNotificationBlock, MTLSparseTextureMappingMode,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
@@ -31,18 +31,16 @@ impl MetalSparseBuffer {
 
         let buffer = context
             .device
-            .new_buffer_with_length_options_placement_sparse_page_size(
+            .new_buffer_with_placement_sparse_page_size(
                 capacity.next_multiple_of(page_size.in_bytes()),
                 MTLResourceOptions::STORAGE_MODE_PRIVATE,
                 page_size,
             )
             .ok_or(MetalError::CannotCreateBuffer)?;
 
-        let residency_set_locked = context.residency_set.lock();
-        residency_set_locked.add_allocation(buffer.as_ref());
-        residency_set_locked.commit();
-        residency_set_locked.request_residency();
-        drop(residency_set_locked);
+        context.residency_set.add_allocation(buffer.as_ref());
+        context.residency_set.commit();
+        context.residency_set.request_residency();
 
         Ok(Self {
             buffer,
@@ -124,18 +122,17 @@ impl Drop for MetalSparseBuffer {
             let event = self.context.sparse_queue.device().new_shared_event().unwrap();
             event.set_label(Some("sparse unmap event"));
             let retain = (self.buffer.clone(), std::mem::take(&mut self.pages), event.clone());
-            event.notify_listener_at_value(
-                &MTLSharedEventListener::shared_listener(),
+            event.notify_listener(
+                &MTLSharedEventListener::shared(),
                 1,
                 &MTLSharedEventNotificationBlock::new(move |_, _| {
                     let _ = &retain;
                 }),
             );
-            self.context.sparse_queue.signal_event_value(event.as_ref(), 1);
+            self.context.sparse_queue.signal_event(event.as_ref(), 1);
         }
 
-        let residency_set_locked = self.context.residency_set.lock();
-        residency_set_locked.remove_allocation(self.buffer.as_ref());
-        residency_set_locked.commit();
+        self.context.residency_set.remove_allocation(self.buffer.as_ref());
+        self.context.residency_set.commit();
     }
 }

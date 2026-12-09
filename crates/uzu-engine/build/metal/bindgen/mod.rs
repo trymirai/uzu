@@ -174,7 +174,7 @@ pub fn bindgen_global(kernels: &[(impl AsRef<std::path::Path>, &[Kernel])]) -> R
 
     let tokens = quote! {
         use metal::{
-            MTL4ArgumentTable, MTL4ComputeCommandEncoder, MTLComputePipelineState, MTLFunctionConstantValues,
+            MTL4ArgumentTableExt, MTL4ComputeCommandEncoder, MTLComputePipelineState, MTLFunctionConstantValues,
             MTLSize,
         };
         use objc2::{rc::Retained, runtime::ProtocolObject};
@@ -184,7 +184,7 @@ pub fn bindgen_global(kernels: &[(impl AsRef<std::path::Path>, &[Kernel])]) -> R
             metal::{
                 context::MetalContext,
                 error::MetalError,
-                metal_extensions::{ComputePipelineStateExt, FunctionConstantValuesSetValue, MetalDataTypeExt},
+                metal_extensions::MetalDataTypeExt,
             },
         };
 
