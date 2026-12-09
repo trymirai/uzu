@@ -1,77 +1,17 @@
-import type { DownloadEvent } from "@/platform/services/models";
-import { modelDownloadPhases, type ModelDownloadState } from "@/types/model-manager";
-import { toDownloadProgressKbytes } from "@/utils/download-progress";
+import type { ModelDownloadState } from "@/types/model-manager";
 
-const progressPatch = (
+/**
+ * The state to hold for a model after `incoming` arrived, whether in a catalog snapshot or as an
+ * update. States carry the backend's sequence number, and one that is not newer than the state
+ * held is dropped: a snapshot taken before an update can arrive after it.
+ */
+export const latestDownloadState = (
   current: ModelDownloadState | undefined,
-  completedBytes: number,
-  totalBytes: number | null,
-): Partial<ModelDownloadState> => {
-  const { downloadedKbytes, totalKbytes } = toDownloadProgressKbytes(completedBytes, totalBytes);
-  const phase = current?.phase;
-  // Progress ticks keep arriving briefly after pause, completion and a failure.
-  // Only bytes that actually grew may pull an errored download back to active.
-  const grew = downloadedKbytes > (current?.downloadedKbytes ?? 0);
-  const becomesActive =
-    phase !== modelDownloadPhases.downloaded &&
-    phase !== modelDownloadPhases.paused &&
-    (phase !== modelDownloadPhases.error || grew);
-  const clearsError = phase === modelDownloadPhases.locked || phase === modelDownloadPhases.error;
-
-  return {
-    downloadedKbytes,
-    ...(totalKbytes ? { totalKbytes } : {}),
-    ...(becomesActive ? { phase: modelDownloadPhases.downloading } : {}),
-    ...(becomesActive && clearsError ? { error: "" } : {}),
-  };
-};
-
-export const downloadStatePatch = (
-  current: ModelDownloadState | undefined,
-  event: DownloadEvent,
-): Partial<ModelDownloadState> | null => {
-  switch (event.kind) {
-    case "state":
-      return {
-        ...toDownloadProgressKbytes(event.completedBytes, event.totalBytes),
-        phase: event.phase,
-        error: event.error ?? "",
-      };
-    case "progress":
-      return progressPatch(current, event.completedBytes, event.totalBytes);
-    case "done":
-      return { phase: modelDownloadPhases.downloaded, error: "" };
-    case "error":
-      return { phase: modelDownloadPhases.error, error: event.error };
-    case "locked":
-      return { phase: modelDownloadPhases.locked, error: "" };
-    case "paused":
-      return { phase: modelDownloadPhases.paused };
-    case "resumed":
-      // A terminal error stays visible until progress proves the download recovered.
-      return current?.phase === modelDownloadPhases.error
-        ? null
-        : { phase: modelDownloadPhases.downloading, error: "" };
-    case "deleted":
-      return { phase: modelDownloadPhases.notDownloaded, downloadedKbytes: 0, totalKbytes: 0, error: "" };
-  }
-};
-
-type WithTotalKbytes = {
-  totalKbytes: number;
-};
-
-// A catalog snapshot may not know the size yet; keep the one already seen.
-export const preserveTotalKbytes = <TState extends WithTotalKbytes>(
-  incomingState: TState,
-  previousState?: TState,
-): TState => {
-  const fallbackTotalKbytes =
-    previousState?.totalKbytes && previousState.totalKbytes > 0 ? previousState.totalKbytes : undefined;
-  const effectiveTotalKbytes =
-    incomingState.totalKbytes && incomingState.totalKbytes > 0 ? incomingState.totalKbytes : fallbackTotalKbytes;
-
-  return typeof effectiveTotalKbytes === "number"
-    ? { ...incomingState, totalKbytes: effectiveTotalKbytes }
-    : incomingState;
+  incoming: ModelDownloadState,
+): ModelDownloadState => {
+  if (current && incoming.seq <= current.seq) return current;
+  // The engine learns a model's size from the network; a state read without one keeps the size already seen.
+  return incoming.totalBytes === null && current?.totalBytes
+    ? { ...incoming, totalBytes: current.totalBytes }
+    : incoming;
 };

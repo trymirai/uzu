@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use futures_util::StreamExt;
@@ -19,17 +22,25 @@ pub struct ModelWithState {
     pub state: DownloadState,
 }
 
+impl ModelWithState {
+    /// Whether a download of the model was started and not finished.
+    pub fn is_started(&self) -> bool {
+        self.state.is_paused()
+            || !matches!(self.state.phase, DownloadPhase::NotDownloaded {} | DownloadPhase::Downloaded {})
+    }
+
+    pub fn can_delete(&self) -> bool {
+        self.state.downloaded_bytes > 0
+    }
+}
+
 async fn catalog_models(engine: &Engine) -> Result<HashMap<ModelIdentifier, ModelWithState>, EngineError> {
-    let models = engine.models().await?;
-    let states = engine.download_states().await;
+    let models = engine.models_downloadable().await?;
+    let mut states = engine.download_states().await?;
     Ok(models
         .into_iter()
-        .filter(|model| model.is_downloadable())
         .map(|model| {
-            let state = states.get(&model.identifier).cloned().unwrap_or(DownloadState {
-                phase: DownloadPhase::Initializing {},
-                ..DownloadState::default()
-            });
+            let state = states.remove(&model.identifier).unwrap_or_default();
             (
                 model.identifier.clone(),
                 ModelWithState {
@@ -48,17 +59,16 @@ pub struct App {
     pub list_states: HashMap<Section, ListState>,
     pub should_quit: bool,
     pending_delete: Option<ModelIdentifier>,
+    registry_status: Arc<Mutex<Option<String>>>,
     state_listener_handle: Arc<TokioMutex<Option<JoinHandle<()>>>>,
     tokio_handle: tokio::runtime::Handle,
 }
 
 impl App {
-    pub async fn new(
+    pub fn new(
         engine: Arc<Engine>,
         tokio_handle: tokio::runtime::Handle,
     ) -> Self {
-        let models_with_state = catalog_models(&engine).await.unwrap_or_default();
-
         let mut list_states = HashMap::new();
         for section in Section::all() {
             list_states.insert(section, ListState::default());
@@ -66,48 +76,48 @@ impl App {
 
         Self {
             engine,
-            models: Arc::new(TokioMutex::new(models_with_state)),
+            models: Arc::default(),
             active_section: Section::Available,
             list_states,
             should_quit: false,
             pending_delete: None,
+            registry_status: Arc::default(),
             state_listener_handle: Arc::new(TokioMutex::new(None)),
             tokio_handle,
         }
     }
 
-    /// Spawn a background task that listens to model state updates
+    /// What to say about the model catalog, when it is not the registry server's current one.
+    pub fn registry_status(&self) -> Option<String> {
+        self.registry_status.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Spawn a background task that loads the models and listens to model state updates
     pub async fn spawn_state_listener(&mut self) {
         let models = Arc::clone(&self.models);
         let engine = Arc::clone(&self.engine);
+        let registry_status = Arc::clone(&self.registry_status);
         let mut updates = self.engine.storage_subscribe();
-        let mut catalog_updates = self.engine.catalog_subscribe();
 
         let handle = self.tokio_handle.spawn(async move {
-            // Subscribe before refreshing to include changes since App::new.
-            if let Ok(snapshot) = catalog_models(&engine).await {
-                *models.lock().await = snapshot;
-            }
+            let status = crate::common::registry_status::registry_status(&engine).await;
+            *registry_status.lock().unwrap_or_else(PoisonError::into_inner) = status;
             loop {
-                tokio::select! {
-                    event = catalog_updates.next() => {
-                        if event.is_none() { break; }
-                    },
-                    event = updates.next() => {
-                        match event {
-                            Some(Ok((model_id, state))) => {
-                                if let Some(model) = models.lock().await.get_mut(&model_id) {
-                                    model.state = state;
-                                    continue;
-                                }
-                            },
-                            Some(Err(_)) => {},
-                            None => break,
-                        }
-                    }
-                }
+                // Subscribed before reading, so that no change falls between the two.
                 if let Ok(snapshot) = catalog_models(&engine).await {
                     *models.lock().await = snapshot;
+                }
+                loop {
+                    match updates.next().await {
+                        Some(Ok((model_id, state))) => {
+                            if let Some(model) = models.lock().await.get_mut(&model_id) {
+                                model.state = state;
+                            }
+                        },
+                        // Updates were missed: read every state again.
+                        Some(Err(_)) => break,
+                        None => return,
+                    }
                 }
             }
         });
@@ -224,9 +234,9 @@ impl App {
         if let Some(id) = model_id {
             let models_guard = self.models.lock().await;
             if let Some(model_with_state) = models_guard.get(&id)
-                && !matches!(model_with_state.state.phase, DownloadPhase::Initializing {})
+                && let Ok(downloader) = self.engine.downloader(&model_with_state.model)
             {
-                let _ = self.engine.downloader(&model_with_state.model).resume().await;
+                let _ = downloader.start().await;
             }
         }
     }
@@ -240,29 +250,39 @@ impl App {
         if let Some(id) = model_id {
             let models_guard = self.models.lock().await;
             if let Some(model_with_state) = models_guard.get(&id)
-                && model_with_state.state.can_pause()
+                && model_with_state.state.is_in_progress()
+                && let Ok(downloader) = self.engine.downloader(&model_with_state.model)
             {
-                let _ = self.engine.downloader(&model_with_state.model).pause().await;
+                let _ = downloader.stop().await;
             }
         }
     }
 
     async fn request_delete(&mut self) {
         let models = self.models.lock().await;
-        self.pending_delete = self.get_selected_model_id(&models).filter(|identifier| {
-            models.get(identifier).is_some_and(|model_with_state| model_with_state.state.can_delete())
-        });
+        self.pending_delete = self
+            .get_selected_model_id(&models)
+            .filter(|identifier| models.get(identifier).is_some_and(|model_with_state| model_with_state.can_delete()));
     }
 
     async fn delete(
         &self,
         identifier: &ModelIdentifier,
     ) {
-        let models_guard = self.models.lock().await;
-        if let Some(model_with_state) = models_guard.get(identifier)
-            && model_with_state.state.can_delete()
+        let model = self
+            .models
+            .lock()
+            .await
+            .get(identifier)
+            .filter(|model| model.can_delete())
+            .map(|model| model.model.clone());
+        // Deletion waits for whoever is using the model, so it must not hold up the interface.
+        if let Some(model) = model
+            && let Ok(downloader) = self.engine.downloader(&model)
         {
-            let _ = self.engine.downloader(&model_with_state.model).delete().await;
+            self.tokio_handle.spawn(async move {
+                let _ = downloader.delete().await;
+            });
         }
     }
 
@@ -277,23 +297,26 @@ impl App {
         if let Some(model_with_state) = self.get_selected_model_id(models).and_then(|id| models.get(&id)) {
             helpers.insert(0, "↑↓: Navigate".to_string());
             match &model_with_state.state.phase {
-                DownloadPhase::Initializing {} => helpers.push("Checking model…".to_string()),
-                DownloadPhase::NotDownloaded {} => helpers.push("d/Enter: Download".to_string()),
-                DownloadPhase::Paused {}
+                DownloadPhase::NotDownloaded {}
                 | DownloadPhase::Error {
                     ..
-                } => {
-                    helpers.push("d/Enter: Resume".to_string());
-                    helpers.push("x: Delete".to_string());
+                } => helpers.push(
+                    if model_with_state.state.is_paused() {
+                        "d/Enter: Resume"
+                    } else {
+                        "d/Enter: Download"
+                    }
+                    .to_string(),
+                ),
+                DownloadPhase::Downloading {} => helpers.push("p: Pause".to_string()),
+                DownloadPhase::Waiting {} => {
+                    helpers.push("Waiting for another engine to release the model".to_string());
+                    helpers.push("p: Stop waiting".to_string());
                 },
-                DownloadPhase::Downloading {} => {
-                    helpers.push("p: Pause".to_string());
-                    helpers.push("x: Delete".to_string());
-                },
-                DownloadPhase::Downloaded {} => helpers.push("x: Delete".to_string()),
-                DownloadPhase::Locked {
-                    manager_id,
-                } => helpers.push(format!("Locked by {manager_id}, waiting")),
+                DownloadPhase::Downloaded {} => {},
+            }
+            if model_with_state.can_delete() {
+                helpers.push("x: Delete".to_string());
             }
         }
         helpers.push("q/Esc: Quit".to_string());

@@ -108,11 +108,8 @@ async fn run_tool_calls_test(
     cases: &[TestCase],
 ) {
     let engine = Engine::new(EngineConfig::default()).await.unwrap();
-    let model = engine
-        .model_by_repo_id(model_id.to_string())
-        .await
-        .unwrap()
-        .unwrap_or_else(|| panic!("Model {model_id} not found"));
+    let model =
+        engine.model(model_id.to_string()).await.unwrap().unwrap_or_else(|| panic!("Model {model_id} not found"));
     println!("Loading {model_id}...");
     let download = engine.download(&model).await.unwrap();
     while download.next().await.is_some() {}

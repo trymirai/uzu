@@ -23,7 +23,7 @@ const model = (phase: EngineModel["state"]["phase"]): EngineModel => ({
   vendor: "Vendor",
   reasoning: { kind: "unsupported" },
   supportsTools: false,
-  state: { phase, totalKbytes: 100, downloadedKbytes: 0, seq: 0 },
+  state: { phase, totalBytes: 100, downloadedBytes: 0, seq: 0 },
 });
 const destination = () => JSON.parse(screen.getByTestId("destination").textContent!);
 
@@ -44,33 +44,12 @@ it("opens the welcome first on a new install", () => {
   expect(destination()).toEqual({ to: "/welcome", replace: true });
 });
 
-it("waits for discovery and opens a new chat when a shared-cache download is found", async () => {
+it("waits for the models and opens a new chat when one is downloaded", async () => {
+  getModels.mockResolvedValueOnce([model(modelDownloadPhases.downloaded)]);
   render(<HomePage />);
   expect(screen.queryByTestId("destination")).toBeNull();
 
-  getModels.mockResolvedValueOnce({ models: [], complete: false, refreshing: true });
   await act(() => useModelsStore.getState().fetchModels());
-  expect(screen.queryByTestId("destination")).toBeNull();
-
-  getModels.mockResolvedValueOnce({
-    models: [model(modelDownloadPhases.initializing)],
-    complete: true,
-    refreshing: false,
-  });
-  await act(() => useModelsStore.getState().fetchModels());
-  expect(screen.queryByTestId("destination")).toBeNull();
-
-  act(() =>
-    useModelsStore.getState().applyDownloadEvent({
-      kind: "state",
-      identifier: "vendor/model",
-      phase: modelDownloadPhases.downloaded,
-      completedBytes: 102400,
-      totalBytes: 102400,
-      error: null,
-      seq: 1,
-    }),
-  );
   expect(destination()).toEqual({
     to: "/chat/$chatId",
     params: { chatId: expect.any(String) },
@@ -79,48 +58,29 @@ it("waits for discovery and opens a new chat when a shared-cache download is fou
   });
 });
 
-it("opens a new chat from an installed model in the first snapshot without waiting for catalog refresh", async () => {
-  getModels.mockResolvedValueOnce({
-    models: [model(modelDownloadPhases.downloaded)],
-    complete: false,
-    refreshing: true,
-  });
+it("opens Models when nothing is downloaded, and a new chat once a download finishes", async () => {
+  getModels.mockResolvedValueOnce([model(modelDownloadPhases.notDownloaded)]);
   render(<HomePage />);
   await act(() => useModelsStore.getState().fetchModels());
+  expect(destination()).toEqual({ to: "/local-models", replace: true });
+
+  act(() =>
+    useModelsStore.getState().applyDownloadState({
+      identifier: "vendor/model",
+      state: { phase: modelDownloadPhases.downloaded, totalBytes: 100, downloadedBytes: 100, seq: 1 },
+    }),
+  );
   expect(destination().to).toBe("/chat/$chatId");
 });
 
-it("opens Models only after pending downloads are confirmed absent", async () => {
-  getModels.mockResolvedValueOnce({
-    models: [model(modelDownloadPhases.initializing)],
-    complete: true,
-    refreshing: false,
-  });
-  render(<HomePage />);
-  await act(() => useModelsStore.getState().fetchModels());
-  expect(screen.queryByTestId("destination")).toBeNull();
-  act(() =>
-    useModelsStore.getState().applyDownloadEvent({
-      kind: "state",
-      identifier: "vendor/model",
-      phase: modelDownloadPhases.notDownloaded,
-      completedBytes: 0,
-      totalBytes: 102400,
-      error: null,
-      seq: 1,
-    }),
-  );
-  expect(destination()).toEqual({ to: "/local-models", replace: true });
-});
-
-it.each([true, false])("opens Models for an empty settled catalog (complete: %s)", async (complete) => {
-  getModels.mockResolvedValueOnce({ models: [], complete, refreshing: false });
+it("opens Models for an empty catalog", async () => {
+  getModels.mockResolvedValueOnce([]);
   render(<HomePage />);
   await act(() => useModelsStore.getState().fetchModels());
   expect(destination()).toEqual({ to: "/local-models", replace: true });
 });
 
-it("opens Models after discovery fails instead of waiting indefinitely", async () => {
+it("opens Models after the catalog fails to load instead of waiting indefinitely", async () => {
   getModels.mockRejectedValueOnce(new Error("Catalog unavailable"));
   render(<HomePage />);
   await act(() => useModelsStore.getState().fetchModels());

@@ -160,9 +160,9 @@ struct ModelListView: View {
     private var chooseBottomBar: some View {
         if let state = selectedModelState {
             switch state.phase {
-            case .notDownloaded, .paused:
+            case .notDownloaded:
                 downloadButton
-            case .downloading, .locked, .initializing:
+            case .downloading, .waiting:
                 waitingText
             case .error:
                 retryButton
@@ -197,14 +197,17 @@ struct ModelListView: View {
     private var manageBottomBar: some View {
         if let state = selectedModelState {
             switch state.phase {
-            case .notDownloaded, .error:
+            case .notDownloaded:
+                if state.isPaused() {
+                    resumeButton
+                } else {
+                    downloadButton
+                }
+            case .error:
                 downloadButton
-            case .downloading:
+            // A download that waits for another app goes on by itself, and can be stopped like one that runs.
+            case .downloading, .waiting:
                 pauseButton
-            case .locked, .initializing:
-                waitingText
-            case .paused:
-                resumeButton
             case .downloaded:
                 deleteButton
             }
@@ -378,7 +381,7 @@ struct ModelListView: View {
             print("[ModelListView] Current state phase: \(state.phase)")
         }
         Task {
-            try? await engineWrapper.engine?.downloader(model: model).resume()
+            try? await engineWrapper.engine?.downloader(model: model).start()
         }
     }
 
@@ -415,7 +418,7 @@ struct ModelListView: View {
             return
         }
         Task {
-            try? await engineWrapper.engine?.downloader(model: model).pause()
+            try? await engineWrapper.engine?.downloader(model: model).stop()
         }
     }
 
@@ -426,7 +429,7 @@ struct ModelListView: View {
             return
         }
         Task {
-            try? await engineWrapper.engine?.downloader(model: model).resume()
+            try? await engineWrapper.engine?.downloader(model: model).start()
         }
     }
 
@@ -506,11 +509,9 @@ struct ModelListView: View {
     private func section(for state: DownloadState) -> ModelSection {
         switch state.phase {
         case .downloaded: return .installed
-        case .downloading: return .installing
-        case .paused: return .paused
-        case .notDownloaded: return .notInstalled
+        case .downloading, .waiting: return .installing
+        case .notDownloaded: return state.isPaused() ? .paused : .notInstalled
         case .error: return .notInstalled
-        case .locked, .initializing: return .installing
         }
     }
 

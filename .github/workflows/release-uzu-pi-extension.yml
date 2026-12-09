@@ -98,7 +98,7 @@ jobs:
         working-directory: apps/uzu-pi-extension/dist
         run: |
           npm install --ignore-scripts --omit=dev
-          node --input-type=module -e 'import { Engine, ChatModelInfo, ToolCallArgumentStream } from "@trymirai/uzu"; if (!Engine.prototype.chatModelInfo || !Engine.prototype.refreshModels || !ChatModelInfo || !ToolCallArgumentStream) throw new Error("Released Uzu lacks the required API"); await import("./index.js");'
+          node --input-type=module -e 'import { Downloader, Engine, ChatModelInfo, ToolCallArgumentStream } from "@trymirai/uzu"; if (!Engine.prototype.chatModelInfo || !Downloader.prototype.stop || !ChatModelInfo || !ToolCallArgumentStream) throw new Error("Released Uzu lacks the required API"); await import("./index.js");'
 
       - uses: actions/upload-artifact@v7
         id: artifacts

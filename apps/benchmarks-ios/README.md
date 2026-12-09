@@ -57,4 +57,4 @@ EOF
 uv run pytest --engine ios --ios-engine uzu
 ```
 
-`push` copies a model that is already on this Mac, so the device does not download it: a uzu registry identifier from `~/.cache/mirai`, after the model has run on this Mac; a Hugging Face repository from the Hugging Face cache, after `hf download` or a run on this Mac; or a directory, which lands in the app's Documents folder and is referenced as `models/<name>`. `delete` takes a path that `models` reports.
+`push` copies a model that is already on this Mac, so the device does not download it: a repository that uzu has downloaded in full to `~/.cache/mirai`, which goes to uzu's cache on the device; a Hugging Face repository from the Hugging Face cache, after `hf download` or a run on this Mac; or a directory, which lands in the app's Documents folder and is referenced as `models/<name>`. `delete` takes a path that `models` reports.

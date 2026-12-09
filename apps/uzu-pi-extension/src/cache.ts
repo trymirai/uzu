@@ -59,7 +59,7 @@ export class SessionCache {
     input: Input,
     retain: boolean,
   ) {
-    const key = model.cacheIdentifier;
+    const key = model.identifier;
     if (key !== this.modelKey) {
       this.clear();
       this.instance = await this.engine.chatInstance(

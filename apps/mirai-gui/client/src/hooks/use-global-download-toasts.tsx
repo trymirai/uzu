@@ -3,6 +3,7 @@ import { useToast } from "@/components/ui/toast/use-toast";
 import { getPlatform } from "@/platform/platform-singleton";
 import { navigationRequestTypes } from "@/platform/platform-client";
 import { useModelsStore } from "@/stores/use-models-store";
+import { modelDownloadPhases, type ModelDownloadPhase } from "@/types/model-manager";
 import { useEffect } from "react";
 
 const isAppFocused = (): boolean => document.visibilityState === "visible" && document.hasFocus();
@@ -17,39 +18,42 @@ const openChatForModel = (identifier: string): void => {
 export const useGlobalDownloadToasts = (): void => {
   const toast = useToast();
 
-  useEffect(
-    () =>
-      getPlatform().models.onDownloadEvent((event) => {
-        // The backend raises a system notification when the window is out of sight.
-        if (!isAppFocused()) return;
-        const name = modelName(event.identifier);
-        switch (event.kind) {
-          case "done":
-            toast.success(
-              <>
-                <InlineModelName name={name} /> is ready
-              </>,
-              { onClick: () => openChatForModel(event.identifier) },
-            );
-            return;
-          case "error":
-            toast.error(
-              <>
-                Couldn't download <InlineModelName name={name} />
-              </>,
-              { description: event.error },
-            );
-            return;
-          case "locked":
-            toast.info(
-              <>
-                <InlineModelName name={name} /> is downloading in another app
-              </>,
-              { description: `Held by ${event.lockedBy}` },
-            );
-            return;
-        }
-      }),
-    [toast],
-  );
+  useEffect(() => {
+    // A toast marks a model entering a phase. The first state seen for a model only says where it stood.
+    const phases = new Map<string, ModelDownloadPhase>();
+    return getPlatform().models.onDownloadState(({ identifier, state }) => {
+      const previous = phases.get(identifier);
+      phases.set(identifier, state.phase);
+      if (previous === undefined || previous === state.phase) return;
+      // The backend raises a system notification when the window is out of sight.
+      if (!isAppFocused()) return;
+      const name = modelName(identifier);
+      switch (state.phase) {
+        case modelDownloadPhases.downloaded:
+          toast.success(
+            <>
+              <InlineModelName name={name} /> is ready
+            </>,
+            { onClick: () => openChatForModel(identifier) },
+          );
+          return;
+        case modelDownloadPhases.error:
+          toast.error(
+            <>
+              Couldn't download <InlineModelName name={name} />
+            </>,
+            { description: state.error },
+          );
+          return;
+        case modelDownloadPhases.waiting:
+          toast.info(
+            <>
+              <InlineModelName name={name} /> is in use by another app
+            </>,
+            { description: "This continues once the other app lets go of the model." },
+          );
+          return;
+      }
+    });
+  }, [toast]);
 };

@@ -9,18 +9,16 @@ repository.workspace = true
 license.workspace = true
 
 [dependencies]
-base64.workspace = true
 bitflags.workspace = true
 bytesize.workspace = true
-crc32c.workspace = true
 http.workspace = true
 httparse.workspace = true
 serde_json.workspace = true
-shoji.workspace = true
+sha1.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tracing.workspace = true
-wiremock.workspace = true
 
 [lints]
 workspace = true

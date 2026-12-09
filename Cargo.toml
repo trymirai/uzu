@@ -134,6 +134,8 @@ tokio = "1.53.3"
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 tokio-util = { version = "0.7.20", default-features = false, features = ["rt"] }
 blake3 = "1.8.7"
+sha1 = "0.10.7"
+sha2 = "0.10.9"
 quote = "1.0.47"
 proc-macro2 = "1.0.107"
 proc-macro-crate = "3.5.0"
@@ -169,7 +171,6 @@ reqwest = { version = "0.13.5", features = [
     "blocking",
     "query",
 ] }
-crc32c = "0.6.8"
 base64 = "0.23.1"
 bitflags = "2.13.2"
 bon = "3.10.2"

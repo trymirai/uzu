@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     net::IpAddr,
+    path::Path,
     sync::{Arc, Mutex, PoisonError, Weak},
 };
 
@@ -62,6 +63,15 @@ impl DownloadManager {
         request: DownloadTaskRequest,
     ) -> Result<Arc<DownloadTask>, DownloadError> {
         self.task(request, &[]).await
+    }
+
+    /// Bytes a paused or interrupted download of `destination` has already fetched.
+    /// Reads the resume artifact without creating a task or taking any lock.
+    pub async fn resume_progress(
+        &self,
+        destination: &Path,
+    ) -> u64 {
+        self.backend.read_resume_progress(&self.backend.resume_artifact_path(destination)).await
     }
 
     async fn task(

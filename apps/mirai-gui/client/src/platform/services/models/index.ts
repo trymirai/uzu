@@ -1,20 +1,17 @@
-import type { ModelCatalog, ModelDownloadPhase } from "@/types/model-manager";
+import type { EngineModel, ModelDownloadState } from "@/types/model-manager";
 
-export type DownloadEvent = { identifier: string; seq: number } & (
-  | { kind: "state"; phase: ModelDownloadPhase; completedBytes: number; totalBytes: number; error: string | null }
-  | { kind: "progress"; completedBytes: number; totalBytes: number | null }
-  | { kind: "error"; error: string }
-  | { kind: "locked"; lockedBy: string }
-  | { kind: "done" | "paused" | "resumed" | "deleted" }
-);
+export type DownloadStateUpdate = { identifier: string; state: ModelDownloadState };
 
 export type ModelsService = {
-  getModels(): Promise<ModelCatalog>;
-  refreshModels(): Promise<void>;
+  /** Fails while the engine has no catalog; every call makes it try for one again. */
+  getModels(): Promise<EngineModel[]>;
+  /** Starts a download, or continues one that was stopped. */
   startDownload(identifier: string): Promise<void>;
-  pauseDownload(identifier: string): Promise<void>;
-  resumeDownload(identifier: string): Promise<void>;
+  /** Stops a download, keeping what it fetched. */
+  stopDownload(identifier: string): Promise<void>;
+  /** Resolves once the model's files are gone, which waits for whoever is using them. */
   deleteModel(identifier: string): Promise<void>;
-  onDownloadEvent(listener: (event: DownloadEvent) => void): () => void;
+  onDownloadState(listener: (update: DownloadStateUpdate) => void): () => void;
+  /** The states held may have missed updates; a fresh `getModels` has them all. */
   onModelsChanged(listener: () => void): () => void;
 };

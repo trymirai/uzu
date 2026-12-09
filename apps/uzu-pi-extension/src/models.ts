@@ -51,7 +51,7 @@ export function modelDefinition(
           : null;
   }
   return {
-    id: model.repoIds[0] ?? model.identifier,
+    id: model.identifier,
     name: downloaded ? model.name : `${model.name} (not downloaded)`,
     api,
     provider: providerId,
@@ -71,8 +71,20 @@ export async function discoverModels(
 ) {
   const entries = new Map<string, ModelEntry>();
   const errors: string[] = [];
-  const states = await engine.downloadStates;
-  for (const model of await engine.modelsOnDevice) {
+  let models: UzuModel[];
+  let states: Awaited<Engine["downloadStates"]>;
+  try {
+    models = await engine.modelsOnDevice;
+    states = await engine.downloadStates;
+  } catch (error) {
+    // The engine has no catalog: no registry and no saved copy. It tries again when next asked,
+    // which Pi does through the provider's refresh.
+    errors.push(
+      `The model catalog is unavailable: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return { entries, errors };
+  }
+  for (const model of models) {
     signal?.throwIfAborted();
     if (!model.isChatCapable) continue;
     const size = model.properties?.size;

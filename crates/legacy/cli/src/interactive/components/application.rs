@@ -11,7 +11,10 @@ use uzu::{
 };
 
 use crate::{
-    common::thinking::{ThinkingPreference, ThinkingSupport},
+    common::{
+        registry_status::registry_status,
+        thinking::{ThinkingPreference, ThinkingSupport},
+    },
     interactive::{
         APP_IDENTIFIER,
         components::{CommandInput, HistoryCell, HistoryCellType, Logo, Preferences, SelectedModel, Theme},
@@ -56,6 +59,8 @@ pub struct ApplicationState {
     pub history: Vec<HistoryCellType>,
     pub registry: FlowRegistry,
     pub model_state: Option<ModelState>,
+    /// Shown while the model catalog is not the registry server's current one.
+    pub registry_status: Option<String>,
 }
 
 impl ApplicationState {
@@ -89,7 +94,7 @@ impl ApplicationState {
             .filter(|model_state| {
                 model_state.model.is_downloadable()
                     && model_state.session_state.is_none()
-                    && model_state.download_state.can_delete()
+                    && model_state.download_state.downloaded_bytes > 0
             })
             .map(|model_state| &model_state.model)
     }
@@ -148,8 +153,18 @@ pub fn Application(
             .register("exit", "Exit the CLI", false, || Box::new(ExitFlow))
             .register("quit", "Exit the CLI", false, || Box::new(ExitFlow)),
         model_state: None,
+        registry_status: None,
     });
     let (width, _) = hooks.use_terminal_size();
+
+    hooks.use_future({
+        let engine = state.read().engine.clone();
+        let mut state = state;
+        async move {
+            let registry_status = registry_status(&engine).await;
+            state.write().registry_status = registry_status;
+        }
+    });
     let requested_model = props.model.clone().or_else(|| state.read().preferences().selected_model_id.clone());
 
     hooks.use_future({
@@ -162,12 +177,7 @@ pub fn Application(
             };
             match engine.resolve_model(identifier.clone()).await {
                 Ok(Some(model)) => {
-                    let model_exists = model.is_downloadable()
-                        || !model.is_on_device()
-                        || matches!(
-                            engine.model_path(&model).await,
-                            Some(path) if std::path::Path::new(&path).exists()
-                        );
+                    let model_exists = model.filesystem_path().is_none_or(|path| std::path::Path::new(&path).exists());
                     if !model_exists {
                         state.write().flow = Some(Box::new(ModelRegistriesFlow));
                         return;
@@ -246,8 +256,9 @@ pub fn Application(
                 result: "Model is not downloaded".to_string(),
             });
             let engine = state.read().engine.clone();
-            let downloader = engine.downloader(&model);
-            let _ = downloader.resume().await;
+            if let Ok(downloader) = engine.downloader(&model) {
+                let _ = downloader.start().await;
+            }
             return;
         }
 

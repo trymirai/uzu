@@ -9,7 +9,6 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { Engine, EngineConfig } from "@trymirai/uzu";
 import { SessionCache } from "./cache.js";
-import { abortable } from "./abort.js";
 import { prepareModel } from "./download.js";
 import { api, discoverModels, modelDefinition, providerId } from "./models.js";
 import { createStream } from "./stream.js";
@@ -32,7 +31,7 @@ export default async function uzuExtension(pi: ExtensionAPI) {
 export async function registerUzuProvider(pi: ExtensionAPI, engine: Engine) {
   let ownerSessionId: string | undefined;
   const cache = new SessionCache(engine, () => ownerSessionId);
-  // Engine creation exposes the cached catalog while its refresh continues.
+  // The engine loads its catalog once: from the registry, or from the copy it saved when offline.
   let catalog = await discoverModels(engine);
   let ui: ExtensionUIContext | undefined;
   const stream = createStream(cache, async (id, signal) => {
@@ -62,9 +61,9 @@ export async function registerUzuProvider(pi: ExtensionAPI, engine: Engine) {
     },
     getModels: () =>
       [...catalog.entries.values()].map((entry) => entry.definition),
+    // Once the engine has a catalog it keeps it. What changes is which models are downloaded,
+    // and, while the engine has no catalog, whether it can get one now.
     async refreshModels(context) {
-      if (context.allowNetwork)
-        await abortable(engine.refreshModels(), context.signal);
       const next = await discoverModels(engine, context.signal);
       await context.publish({
         update: () => {

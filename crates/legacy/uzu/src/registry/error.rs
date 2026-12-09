@@ -15,3 +15,11 @@ pub enum RegistryError {
         identifier: String,
     },
 }
+
+impl RegistryError {
+    pub(crate) fn stopped() -> Self {
+        Self::UnableToGetModels {
+            message: "the runtime shut down before the listing loaded".to_string(),
+        }
+    }
+}

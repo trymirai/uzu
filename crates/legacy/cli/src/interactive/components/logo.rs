@@ -40,6 +40,10 @@ fn about_text() -> String {
 pub fn Logo(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let state = hooks.use_context::<State<ApplicationState>>();
     let about = hooks.use_const(about_text);
+    let about = match &state.read().registry_status {
+        Some(status) => format!("{about}\n{status}"),
+        None => about,
+    };
     let (width, _) = hooks.use_terminal_size();
     let theme = state.read().theme().clone();
     // The art keeps its shape and the about text wraps beside it, down to where the version line no longer fits.
