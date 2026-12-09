@@ -99,7 +99,7 @@ CONSTRAINT(B_PROLOGUE != GemmBPrologueKind::ScaleZeroPointDequant || BITS == 4)
 CONSTRAINT(
     B_PROLOGUE != GemmBPrologueKind::ScaleSymmetricDequant || BITS == 8 ||
     (BITS == 4 && BLOCK_K == 64 && (DT == "bfloat" || A_PROLOGUE == GemmAPrologueKind::PackedHalf)))
-CONSTRAINT(B_PROLOGUE != GemmBPrologueKind::ScaleBiasDequant || BITS == 2 || BITS == 4)
+CONSTRAINT(B_PROLOGUE != GemmBPrologueKind::ScaleBiasDequant || BITS == 2 || BITS == 4 || BITS == 8)
 CONSTRAINT(
     (BITS != 2 || A_IS_INT8 ||
      (DT == "bfloat" &&
@@ -133,7 +133,7 @@ CONSTRAINT(
 CONSTRAINT(
     !GEMM_SMALL_BATCH_W8 ||
     (!USE_MXU && TRANSPOSE_B && A_PROLOGUE == GemmAPrologueKind::FullPrecision &&
-     BITS == 8))
+     B_PROLOGUE == GemmBPrologueKind::ScaleSymmetricDequant && BITS == 8))
 CONSTRAINT(
     A_PROLOGUE == GemmAPrologueKind::FullPrecision ||
     (TRANSPOSE_B && B_PROLOGUE != GemmBPrologueKind::FullPrecision))

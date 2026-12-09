@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import { useChatStore } from "@/stores/use-chat-store";
 import { useModelsStore } from "@/stores/use-models-store";
 import { useRuntimeSessionStore } from "@/stores/use-runtime-session-store";
-import { modelDownloadPhases } from "@/types/model-manager";
+import { modelDownloadPhases, type ModelDownloadPhase } from "@/types/model-manager";
 import { ModelKind, type PlatformModel } from "@/types/models";
 import { useChatModelSelector } from "./use-chat-model-selector";
 
@@ -21,49 +21,41 @@ const model: PlatformModel = {
 
 beforeEach(() => {
   useChatStore.setState({ ...chatDefaults, lastUsedModel: { modelId: model.repoId, modelName: model.name } }, true);
-  useModelsStore.setState({ ...modelsDefaults, initialized: true, hasLoadedModels: true }, true);
+  useModelsStore.setState(modelsDefaults, true);
   useRuntimeSessionStore.setState(runtimeDefaults, true);
 });
 afterEach(cleanup);
 
-it("preserves the last used model through partial catalog and storage initialization", () => {
+const loaded = (phase: ModelDownloadPhase | null) =>
+  useModelsStore.setState({
+    initialized: true,
+    hasLoadedModels: true,
+    models: phase ? [model] : [],
+    modelPhasesById: phase ? { [model.repoId]: phase } : {},
+  });
+
+it("keeps the last used model while the models are loading and once it turns out to be downloaded", () => {
   const { result } = renderHook(() => useChatModelSelector({ chatId: "chat" }));
   expect(result.current.currentModelId).toBe(model.repoId);
   expect(result.current.hasAvailableModels).toBe(false);
 
-  act(() =>
-    useModelsStore.setState({
-      models: [model],
-      catalogComplete: true,
-      modelPhasesById: { [model.repoId]: modelDownloadPhases.initializing },
-    }),
-  );
-  expect(result.current.currentModelId).toBe(model.repoId);
-  expect(result.current.hasAvailableModels).toBe(false);
-
-  act(() => useModelsStore.setState({ modelPhasesById: { [model.repoId]: modelDownloadPhases.downloaded } }));
+  act(() => loaded(modelDownloadPhases.downloaded));
   expect(result.current.currentModelId).toBe(model.repoId);
   expect(result.current.hasAvailableModels).toBe(true);
 });
 
-it("clears a missing model only once the catalog is complete", () => {
+it("clears a model the loaded catalog does not list", () => {
   const { result } = renderHook(() => useChatModelSelector({ chatId: "chat" }));
   expect(result.current.currentModelId).toBe(model.repoId);
 
-  act(() => useModelsStore.setState({ catalogComplete: true }));
+  act(() => loaded(null));
   expect(result.current.currentModelId).toBeUndefined();
 });
 
-it("clears a selected model after initialization confirms it is not downloaded", () => {
-  useModelsStore.setState({ models: [model], modelPhasesById: { [model.repoId]: modelDownloadPhases.initializing } });
+it("clears a selected model that turns out not to be downloaded", () => {
   const { result } = renderHook(() => useChatModelSelector({ chatId: "chat" }));
   expect(result.current.currentModelId).toBe(model.repoId);
 
-  act(() =>
-    useModelsStore.setState({
-      catalogComplete: true,
-      modelPhasesById: { [model.repoId]: modelDownloadPhases.notDownloaded },
-    }),
-  );
+  act(() => loaded(modelDownloadPhases.notDownloaded));
   expect(result.current.currentModelId).toBeUndefined();
 });

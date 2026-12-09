@@ -31,7 +31,7 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 rust-version = "1.98"
-version = "0.7.11"
+version = "0.7.12"
 authors = ["Mirai Tech Inc. <contact@getmirai.co>"]
 description = "A high-performance inference engine for AI models"
 readme = "README.md"
@@ -134,6 +134,8 @@ tokio = "1.53.3"
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 tokio-util = { version = "0.7.20", default-features = false, features = ["rt"] }
 blake3 = "1.8.7"
+sha1 = "0.10.7"
+sha2 = "0.10.9"
 quote = "1.0.47"
 proc-macro2 = "1.0.107"
 proc-macro-crate = "3.5.0"
@@ -169,7 +171,6 @@ reqwest = { version = "0.13.5", features = [
     "blocking",
     "query",
 ] }
-crc32c = "0.6.8"
 base64 = "0.23.1"
 bitflags = "2.13.2"
 bon = "3.10.2"
@@ -250,7 +251,7 @@ needless_range_loop = "allow" # TODO: remove
 missing_safety_doc = "allow" # TODO: maybe remove?
 
 [workspace.metadata.published]
-version = "0.7.11"
+version = "0.7.12"
 
 [workspace.metadata.dinghy]
 forward-cfgs = ["backend"]

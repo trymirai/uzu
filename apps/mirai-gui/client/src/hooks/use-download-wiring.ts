@@ -6,7 +6,7 @@ export const useDownloadWiring = (enabled: boolean = true) => {
   useEffect(() => {
     if (!enabled) return;
     const models = getPlatform().models;
-    const stopDownloads = models.onDownloadEvent((event) => useModelsStore.getState().applyDownloadEvent(event));
+    const stopDownloads = models.onDownloadState((update) => useModelsStore.getState().applyDownloadState(update));
     const stopCatalog = models.onModelsChanged(() => void useModelsStore.getState().fetchModels());
     return () => {
       stopDownloads();

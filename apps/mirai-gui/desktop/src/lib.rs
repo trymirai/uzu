@@ -169,7 +169,6 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             cli_installer::cli_status,
             models::chat_models_get,
-            models::chat_models_refresh,
             chat::run_stream,
             chat::title_gen,
             chat::cancel_run,
@@ -177,8 +176,8 @@ pub fn run() {
             chat::eject_session,
             chat::set_auto_eject_config,
             chat::chat_sampling_defaults,
-            downloads::download_resume,
-            downloads::download_pause,
+            downloads::download_start,
+            downloads::download_stop,
             downloads::download_delete,
             storage::chat_list_files,
             storage::chat_load_file,

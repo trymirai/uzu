@@ -9,11 +9,13 @@ use shoji::{
     traits::{Backend, State as StateTrait, backend::text_to_speech::Instance},
     types::{
         basic::{CancelToken, PcmBatch},
-        model::{Model, ModelSpecialization},
+        model::{Checkpoint, Model, ModelSpecialization},
         session::text_to_speech::{TextToSpeechOutput, TextToSpeechStats},
     },
 };
 use tokio::sync::{Mutex, mpsc};
+
+use crate::util::helpers::model_reference;
 
 #[bindings::export(Enumeration)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -64,6 +66,8 @@ pub enum TextToSpeechSessionState {
 struct InstanceHolder {
     instance: Box<dyn Instance>,
     state: Box<dyn StateTrait>,
+    // Declared last: the model files stay in place until everything reading them is gone.
+    _checkpoint: Option<Checkpoint>,
 }
 
 #[bindings::export(Class)]
@@ -77,12 +81,12 @@ impl TextToSpeechSession {
     pub async fn new(
         backend: Arc<dyn Backend>,
         model: Model,
-        path: Option<String>,
+        checkpoint: Option<Checkpoint>,
     ) -> Result<Self, TextToSpeechSessionError> {
         if !model.specializations.contains(&ModelSpecialization::TextToSpeech {}) {
             return Err(TextToSpeechSessionError::UnsupportedModel {});
         }
-        let reference = path.unwrap_or_else(|| model.identifier.clone());
+        let reference = model_reference(&model, checkpoint.as_ref());
 
         let holder = tokio::spawn(async move {
             let text_to_speech_backend =
@@ -98,6 +102,7 @@ impl TextToSpeechSession {
             Ok(InstanceHolder {
                 instance,
                 state: instance_state,
+                _checkpoint: checkpoint,
             })
         })
         .await
@@ -180,6 +185,7 @@ impl TextToSpeechSession {
                 let InstanceHolder {
                     instance,
                     state: backend_state,
+                    ..
                 } = &mut *holder;
 
                 let text_length = input.len() as u32;

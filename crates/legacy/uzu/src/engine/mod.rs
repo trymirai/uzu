@@ -1,23 +1,15 @@
 pub mod bridge;
 mod callback;
-#[cfg(test)]
-mod catalog_tests;
 pub mod config;
 mod downloader;
 mod downloader_stream;
 mod error;
 mod model_info;
 mod sampling;
-mod shorthand;
+#[cfg(test)]
+mod tests;
 
-use std::{
-    collections::HashMap,
-    path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 #[cfg(not(target_family = "wasm"))]
 use backend_remote::openai::Backend as OpenAIBackend;
@@ -26,7 +18,7 @@ pub use config::EngineConfig;
 pub use downloader::Downloader;
 pub use downloader_stream::DownloaderStream;
 pub use error::EngineError;
-use futures_util::stream::FuturesUnordered;
+use futures::future::join_all;
 use indexmap::IndexSet;
 use kiban::rt::RuntimeHandle;
 pub use model_info::ChatModelInfo;
@@ -39,11 +31,10 @@ use nagare::{classification::ClassificationSession, text_to_speech::TextToSpeech
 use shoji::{
     traits::{Backend, Registry},
     types::{
-        model::{Model, ModelFamily, ModelIdentifier, ModelRegistry, ModelVendor},
+        model::{Checkpoint, Model, ModelFamily, ModelIdentifier, ModelRegistry, ModelVendor},
         session::chat::ChatConfig,
     },
 };
-use tokio::sync::{broadcast, oneshot, watch};
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 
 #[cfg(not(target_family = "wasm"))]
@@ -52,98 +43,89 @@ use crate::{
     engine::bridge::UzuLlmBackend,
     helpers::SharedAccess,
     registry::{
-        CachedRegistry, MergedRegistry, RegistryError,
+        RegistryError, Snapshot,
         local::{Config as LocalRegistryConfig, Registry as LocalRegistry},
-        matches_model_id,
-        mirai::{Backend as MiraiBackend, HUGGING_FACE_URL, Registry as MiraiRegistry},
-        unique_model,
+        mirai::{Backend as MiraiBackend, REGISTRY_URL, Registry as MiraiRegistry, RegistryMode},
     },
-    storage::{BearerToken, Config as StorageConfig, DownloadPhase, DownloadState, Storage},
+    storage::{BearerToken, Config as StorageConfig, DownloadState, HUGGING_FACE_URL, Storage, StorageError},
 };
+
+type SharedRegistry = Arc<dyn Registry<Error = RegistryError>>;
 
 #[bindings::export(Class)]
 #[derive(Clone)]
 pub struct Engine {
-    registry: SharedAccess<MergedRegistry>,
-    storage: Arc<Storage>,
+    /// Each starts listing its models when it is added, and answers from the listing it got.
+    registries: SharedAccess<Vec<SharedRegistry>>,
+    mirai: Option<Arc<MiraiRegistry>>,
+    storage: Option<Arc<Storage>>,
     measure_energy: bool,
     backends: SharedAccess<HashMap<String, Arc<dyn Backend>>>,
     callback: SharedAccess<Option<Arc<EngineCallback>>>,
-    catalog_events: broadcast::Sender<()>,
-    catalog_refreshes: Arc<AtomicUsize>,
-    catalog_publish: Arc<tokio::sync::Mutex<()>>,
-    published_catalog: Arc<tokio::sync::Mutex<(Vec<Model>, bool)>>,
 }
 
 impl Engine {
+    /// Creates the engine without waiting for any model catalog: registries start listing their
+    /// models here, and whatever needs a listing waits for it. A registry keeps the listing it
+    /// got for as long as the engine lives; one that got none tries again when next asked.
     pub async fn new(config: EngineConfig) -> Result<Self, EngineError> {
+        Self::new_with_endpoints(config, REGISTRY_URL, HUGGING_FACE_URL).await
+    }
+
+    async fn new_with_endpoints(
+        config: EngineConfig,
+        registry_url: &str,
+        hugging_face_url: &str,
+    ) -> Result<Self, EngineError> {
         let runtime_handle = RuntimeHandle::try_current().map_err(|error| EngineError::TokioError {
             message: error.to_string(),
         })?;
 
         let discover_catalogs = config.base_path.is_some();
-        let mirai_cache = config.base_path.filter(|_| config.use_mirai_registry).map(std::path::PathBuf::from);
+        let managed_path = config.base_path.filter(|_| config.use_mirai_registry).map(PathBuf::from);
 
-        let registry = SharedAccess::new(MergedRegistry::new(vec![]));
-        let huggingface_api_key = config.huggingface_api_key.map(BearerToken::from);
-        let storage_config = StorageConfig::new(
-            mirai_cache.clone(),
-            config.download_manager_type,
-            HUGGING_FACE_URL.to_string(),
-            huggingface_api_key.clone(),
-        );
-        let storage = Arc::new(Storage::new(runtime_handle, storage_config).await?);
+        let uzu_backend = UzuLlmBackend::new();
+        let uzu_backend_identifier = uzu_backend.identifier();
+        let uzu_backend_version = uzu_backend.version();
+        let mut backends: HashMap<String, Arc<dyn Backend>> = HashMap::new();
+        backends.insert(uzu_backend_identifier.clone(), Arc::new(uzu_backend));
+        let mut registries: Vec<SharedRegistry> = Vec::new();
 
-        let engine = Self {
-            storage,
-            measure_energy: config.measure_energy,
-            registry,
-            backends: SharedAccess::new(HashMap::new()),
-            callback: SharedAccess::new(None),
-            catalog_events: broadcast::channel(64).0,
-            catalog_refreshes: Arc::new(AtomicUsize::new(0)),
-            catalog_publish: Arc::new(tokio::sync::Mutex::new(())),
-            published_catalog: Arc::new(tokio::sync::Mutex::new((Vec::new(), true))),
-        };
-        if mirai_cache.is_some() {
-            engine.spawn_storage_listener();
+        let mut mirai = None;
+        let mut storage = None;
+        if let Some(managed_path) = managed_path {
+            let registry = Arc::new(
+                MiraiRegistry::builder()
+                    .maybe_api_key(config.mirai_api_key)
+                    .backend(MiraiBackend {
+                        identifier: uzu_backend_identifier.clone(),
+                        version: uzu_backend_version.clone(),
+                    })
+                    .cache_path(managed_path.clone())
+                    .registry_url(registry_url)
+                    .build()?,
+            );
+            registries.push(registry.clone());
+            mirai = Some(registry);
+            storage = Some(Arc::new(Storage::new(
+                runtime_handle,
+                StorageConfig {
+                    base_path: managed_path,
+                    download_manager_type: config.download_manager_type,
+                    huggingface_url: hugging_face_url.to_string(),
+                    huggingface_api_key: config.huggingface_api_key.map(BearerToken::from),
+                },
+            )?));
         }
-        let mut initializations = FuturesUnordered::new();
 
-        {
-            let uzu_backend = UzuLlmBackend::new();
-            let uzu_backend_identifier = uzu_backend.identifier();
-            let uzu_backend_version = uzu_backend.version();
-
-            engine.add_backend(Arc::new(uzu_backend) as Arc<dyn Backend>).await;
-            if let Some(cache_path) = mirai_cache {
-                let mirai_registry = Box::new(
-                    MiraiRegistry::builder()
-                        .maybe_api_key(config.mirai_api_key)
-                        .maybe_huggingface_api_key(huggingface_api_key)
-                        .backends(vec![MiraiBackend {
-                            identifier: uzu_backend_identifier.clone(),
-                            version: uzu_backend_version.clone(),
-                        }])
-                        .cache_path(cache_path)
-                        .build()
-                        .await?,
-                );
-
-                let managed: Arc<dyn Registry<Error = RegistryError>> = Arc::new(CachedRegistry::new(mirai_registry));
-                engine.registry.lock().await.add_managed(managed.clone())?;
-                initializations.push(engine.start_registry_refresh(managed).await?);
-            }
-
-            if let Some(local_path) = config.local_path.filter(|_| discover_catalogs) {
-                let local_registry = LocalRegistry::new(LocalRegistryConfig::new(
-                    uzu_backend_identifier.clone(),
-                    uzu_backend_version.clone(),
-                    local_path,
-                ))
-                .await?;
-                initializations.push(engine.start_registry(Box::new(local_registry)).await?);
-            }
+        if let Some(local_path) = config.local_path.filter(|_| discover_catalogs) {
+            let local_registry = LocalRegistry::new(LocalRegistryConfig::new(
+                uzu_backend_identifier.clone(),
+                uzu_backend_version.clone(),
+                local_path,
+            ))
+            .await?;
+            registries.push(Arc::new(Snapshot::new(Box::new(local_registry))));
         }
 
         #[cfg(not(target_family = "wasm"))]
@@ -175,31 +157,22 @@ impl Engine {
             }
             for config in openai_configs {
                 if discover_catalogs {
-                    let registry = OpenAIRegistry::new(config.clone())?;
-                    initializations.push(engine.start_registry(Box::new(registry)).await?);
+                    registries.push(Arc::new(Snapshot::new(Box::new(OpenAIRegistry::new(config.clone())?))));
                 }
                 let backend = OpenAIBackend::new(config.into()).map_err(|_| EngineError::UnableToCreateBackend {})?;
-                engine.add_backend(Arc::new(backend) as Arc<dyn Backend>).await;
+                backends.insert(backend.identifier(), Arc::new(backend));
             }
         }
 
-        let mut last_error = None;
-        while engine.catalog_snapshot().await?.0.is_empty() {
-            let Some(result) = initializations.next().await else {
-                if let Some(error) = last_error {
-                    return Err(error);
-                }
-                break;
-            };
-            if let Err(error) = result
-                .map_err(|error| EngineError::TokioError {
-                    message: error.to_string(),
-                })
-                .and_then(|result| result)
-            {
-                last_error = Some(error);
-            }
-        }
+        let engine = Self {
+            registries: SharedAccess::new(registries),
+            mirai,
+            storage,
+            measure_energy: config.measure_energy,
+            backends: SharedAccess::new(backends),
+            callback: SharedAccess::new(None),
+        };
+        engine.spawn_storage_listener();
         Ok(engine)
     }
 
@@ -222,6 +195,7 @@ impl Engine {
 
 #[bindings::export(Implementation)]
 impl Engine {
+    /// Registers a callback that runs whenever the download state of a model changes.
     #[bindings::export(Method)]
     pub async fn register_callback(
         &self,
@@ -233,70 +207,21 @@ impl Engine {
 }
 
 impl Engine {
+    /// Adds a registry. It is asked for its models now, and the listing it gives is kept.
     pub async fn add_registry(
         &self,
         registry: Box<dyn Registry<Error = RegistryError>>,
     ) -> Result<(), EngineError> {
-        let first_update = self.start_registry(registry).await?;
-        if self.catalog_snapshot().await?.0.is_empty() {
-            first_update.await.map_err(|error| EngineError::TokioError {
-                message: error.to_string(),
-            })??;
-        }
-        Ok(())
-    }
-
-    async fn start_registry(
-        &self,
-        registry: Box<dyn Registry<Error = RegistryError>>,
-    ) -> Result<oneshot::Receiver<Result<(), EngineError>>, EngineError> {
-        let registry: Arc<dyn Registry<Error = RegistryError>> = Arc::new(CachedRegistry::new(registry));
-        self.registry.lock().await.add(Arc::clone(&registry))?;
-        self.start_registry_refresh(registry).await
-    }
-
-    async fn start_registry_refresh(
-        &self,
-        registry: Arc<dyn Registry<Error = RegistryError>>,
-    ) -> Result<oneshot::Receiver<Result<(), EngineError>>, EngineError> {
-        self.catalog_refreshes.fetch_add(1, Ordering::SeqCst);
-        self.handle_registry_refresh(false).await?;
-        let (ready, first_update) = oneshot::channel();
-        let engine = self.clone();
-        kiban::rt::spawn(async move {
-            let (updates, mut updated) = watch::channel(());
-            let publisher = updates.clone();
-            let on_update: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                publisher.send_replace(());
-            });
-            let refresh = registry.refresh_listing(on_update);
-            tokio::pin!(refresh);
-            let mut ready = Some(ready);
-            loop {
-                tokio::select! {
-                    result = &mut refresh => {
-                        let published = engine.handle_registry_refresh(true).await;
-                        if let Err(error) = &result {
-                            tracing::warn!(%error, registry = %registry.identifier(), "catalog refresh failed");
-                        }
-                        if let Some(ready) = ready.take() {
-                            let _ = ready.send(result.map(|_| ()).map_err(EngineError::from).and(published));
-                        }
-                        break;
-                    },
-                    update = updated.changed() => {
-                        if update.is_err() { break; }
-                        if let Err(error) = engine.handle_registry_refresh(false).await {
-                            tracing::warn!(%error, "unable to publish catalog update");
-                        }
-                        if ready.is_some() && engine.catalog_snapshot().await.is_ok_and(|(models, _)| !models.is_empty()) {
-                            let _ = ready.take().unwrap().send(Ok(()));
-                        }
-                    },
-                }
+        let mut registries = self.registries.lock().await;
+        let identifier = registry.identifier();
+        if registries.iter().any(|registered| registered.identifier() == identifier) {
+            return Err(RegistryError::UnableToAddRegistry {
+                identifier,
             }
-        });
-        Ok(first_update)
+            .into());
+        }
+        registries.push(Arc::new(Snapshot::new(registry)));
+        Ok(())
     }
 
     pub async fn add_backend(
@@ -314,8 +239,7 @@ impl Engine {
         &self,
         registry_identifier: String,
     ) -> Result<(), EngineError> {
-        self.registry.lock().await.remove(&registry_identifier)?;
-        self.handle_registry_refresh(false).await?;
+        self.registries.lock().await.retain(|registry| registry.identifier() != registry_identifier);
         Ok(())
     }
 
@@ -330,23 +254,35 @@ impl Engine {
 
 #[bindings::export(Implementation)]
 impl Engine {
+    /// Whether the Mirai catalog came from the registry server or from the copy saved by an
+    /// earlier run, and why. `None` when the engine does not use the Mirai registry.
+    /// Fails when the server gave no catalog and there is no saved copy to use instead; asking
+    /// again then tries again.
     #[bindings::export(Method(Getter))]
-    pub async fn models(&self) -> Result<Vec<Model>, EngineError> {
-        Ok(self.catalog_snapshot().await?.0)
+    pub async fn registry_mode(&self) -> Result<Option<RegistryMode>, EngineError> {
+        match &self.mirai {
+            Some(registry) => Ok(Some(registry.mode().await?)),
+            None => Ok(None),
+        }
     }
 
-    /// Refresh registries and wait until the catalog has been published to storage.
-    /// Registries that fail to refresh retain their last known entries.
-    #[bindings::export(Method)]
-    pub async fn refresh_models(&self) -> Result<Vec<Model>, EngineError> {
-        let mut updates = self.catalog_subscribe();
-        self.refresh_catalog().await?;
-        while self.catalog_is_refreshing() {
-            if updates.next().await.is_none() {
-                break;
+    /// The models of every registry. A registry that failed to list its models contributes none;
+    /// when every registry failed, so does this. Calling this again asks the registries that
+    /// failed once more, and only those.
+    #[bindings::export(Method(Getter))]
+    pub async fn models(&self) -> Result<Vec<Model>, EngineError> {
+        let registries = self.registries.lock().await.clone();
+        let listings = join_all(registries.iter().map(|registry| registry.models())).await;
+        let failed = !listings.is_empty() && listings.iter().all(Result::is_err);
+        let mut models = Vec::new();
+        for listing in listings {
+            match listing {
+                Ok(listing) => models.extend(listing),
+                Err(error) if failed => return Err(error.into()),
+                Err(_) => {},
             }
         }
-        self.models().await
+        Ok(models)
     }
 
     #[bindings::export(Method(Getter))]
@@ -457,170 +393,116 @@ impl Engine {
     }
 }
 
-impl Engine {
-    async fn find_catalog_model(
-        &self,
-        reference: &str,
-        matches: impl Fn(&Model) -> bool,
-    ) -> Result<Option<Model>, EngineError> {
-        let mut updates = self.catalog_subscribe();
-        loop {
-            // Observe completion before taking the snapshot so a refresh that
-            // finishes during the read cannot make a partial snapshot final.
-            let refreshing = self.catalog_is_refreshing();
-            let model = unique_model(reference, self.models().await?.into_iter().filter(&matches))?;
-            if model.is_some() || !refreshing {
-                return Ok(model);
-            }
-            if updates.next().await.is_none() {
-                return Ok(None);
-            }
-        }
-    }
-}
-
 #[bindings::export(Implementation)]
 impl Engine {
+    /// The model a registry lists under this identifier, such as `trymirai/Qwen3.5-0.8B-M`.
     #[bindings::export(Method)]
     pub async fn model(
         &self,
         identifier: String,
     ) -> Result<Option<Model>, EngineError> {
-        self.find_catalog_model(&identifier, |model| matches_model_id(model, &identifier)).await
+        unique_model(&identifier, self.models().await?.into_iter().filter(|model| model.identifier == identifier))
     }
 
-    /// Resolves an interactive reference as an identifier, repository ID, directory, or shorthand.
+    /// Resolves what a person typed: a model identifier or a model directory.
     #[bindings::export(Method)]
     pub async fn resolve_model(
         &self,
-        identifier: String,
+        reference: String,
     ) -> Result<Option<Model>, EngineError> {
-        let is_directory = kiban::fs::asyn::is_dir(&identifier).await;
-        let matches = |model: &Model| matches_model_id(model, &identifier);
-        let registered = if is_directory {
-            unique_model(&identifier, self.models().await?.into_iter().filter(matches))?
-        } else {
-            self.find_catalog_model(&identifier, matches).await?
+        let by_path = self.model_by_path(reference.clone()).await?;
+        let models = match (self.models().await, &by_path) {
+            (Ok(models), _) => models,
+            // A directory can be opened without any catalog.
+            (Err(_), Some(_)) => Vec::new(),
+            (Err(error), None) => return Err(error),
         };
-        if registered.is_some() && is_directory {
-            return Err(RegistryError::UnableToGetModels {
-                message: format!(
-                    "Ambiguous model reference `{identifier}`: matches both a registered model and a directory"
-                ),
-            }
-            .into());
-        }
-        let by_path = self.model_by_path(identifier.clone()).await?;
-        if let Some(model) = unique_model(&identifier, registered.into_iter().chain(by_path))? {
-            return Ok(Some(model));
-        }
-
-        let models = self.models().await?;
-        let memory_total = crate::registry::mirai::memory_total();
-        Ok(shorthand::resolve_model_shorthand(&models, &identifier, memory_total)?.cloned())
+        // A directory that a registry also lists under its name is one model, not two.
+        let listed = models
+            .iter()
+            .filter(|model| model.identifier == reference && by_path.as_ref() != Some(model))
+            .cloned()
+            .collect::<Vec<_>>();
+        unique_model(&reference, listed.into_iter().chain(by_path))
     }
 
-    #[bindings::export(Method)]
-    pub async fn model_by_identifier(
-        &self,
-        identifier: ModelIdentifier,
-    ) -> Result<Option<Model>, EngineError> {
-        self.find_catalog_model(&identifier, |model| model.identifier == identifier).await
-    }
-
-    #[bindings::export(Method)]
-    pub async fn model_by_repo_id(
-        &self,
-        repo_id: String,
-    ) -> Result<Option<Model>, EngineError> {
-        self.find_catalog_model(&repo_id, |model| model.repo_ids().contains(&repo_id)).await
-    }
-
+    /// The model in the directory at `path`, which the caller keeps in place while using it.
     #[bindings::export(Method)]
     pub async fn model_by_path(
         &self,
         path: String,
     ) -> Result<Option<Model>, EngineError> {
-        let models = self.models().await?;
-        let mut matches = Vec::new();
-        for model in models {
-            let candidate =
-                model.filesystem_path().map(std::path::PathBuf::from).or_else(|| self.storage.cache_model_path(&model));
-            if candidate.as_deref() != Some(Path::new(&path)) {
-                continue;
-            }
-            if self.model_path(&model).await.is_some_and(|model_path| model_path == path) {
-                matches.push(model);
-            }
+        if !kiban::fs::asyn::is_dir(&path).await {
+            return Ok(None);
         }
-        if let Some(model) = unique_model(&path, matches.into_iter())? {
-            return Ok(Some(model));
-        }
-        if kiban::fs::asyn::is_dir(&path).await {
-            let backend = UzuLlmBackend::new();
-            return LocalRegistry::model_at_path(Path::new(&path), backend.identifier(), backend.version())
-                .await
-                .map(Some)
-                .map_err(EngineError::from);
-        }
-        Ok(None)
+        let backend = UzuLlmBackend::new();
+        let model =
+            LocalRegistry::model_at_path(std::path::Path::new(&path), backend.identifier(), backend.version()).await?;
+        Ok(Some(model))
     }
 }
 
 #[bindings::export(Implementation)]
 impl Engine {
-    #[bindings::export(Method)]
-    pub async fn model_path(
-        &self,
-        model: &Model,
-    ) -> Option<String> {
-        if !model.is_on_device() {
-            return None;
-        }
-        if let Some(filesystem_path) = model.filesystem_path() {
-            return Some(filesystem_path);
-        }
-        self.model_backend(model).await.ok()?;
-        let state = self.storage.ready_state(&model.identifier).await.ok()?;
-        if !matches!(state.phase, DownloadPhase::Downloaded {}) {
-            return None;
-        }
-        self.storage.cache_model_path(model).map(|path| path.to_string_lossy().to_string())
-    }
-
+    /// Controls the copy of a downloadable model on this device.
     #[bindings::export(Method)]
     pub fn downloader(
         &self,
         model: &Model,
-    ) -> Downloader {
-        Downloader::new(model.identifier.clone(), Arc::clone(&self.storage))
+    ) -> Result<Downloader, EngineError> {
+        if !model.is_downloadable() {
+            return Err(StorageError::UnsupportedModel {
+                identifier: model.identifier.clone(),
+            }
+            .into());
+        }
+        Ok(Downloader::new(model.clone(), self.storage()?.clone()))
     }
 
+    /// Makes sure the model is being downloaded and follows it until it is ready or the download
+    /// stops. Models that need no download yield nothing.
     #[bindings::export(Method)]
     pub async fn download(
         &self,
         model: &Model,
     ) -> Result<DownloaderStream, EngineError> {
         if !model.is_downloadable() {
-            return Ok(DownloaderStream::empty(model.identifier.clone()));
+            return Ok(DownloaderStream::empty());
         }
-
-        let downloader = self.downloader(model);
-        downloader.resume().await?;
-        downloader.progress().await
+        let downloader = self.downloader(model)?;
+        let progress = downloader.progress().await?;
+        downloader.start().await?;
+        Ok(progress)
     }
 
     #[bindings::export(Method)]
     pub async fn download_state(
         &self,
         model: &Model,
-    ) -> Option<DownloadState> {
-        self.downloader(model).state().await
+    ) -> Result<DownloadState, EngineError> {
+        self.downloader(model)?.state().await
     }
 
+    /// Stops every download and deletion in progress, and returns once each download has saved
+    /// what it fetched. A process that exits while a download runs should wait for this first:
+    /// a download that is cut off continues from the last point it happened to save, which on
+    /// [`DownloadManagerType::Native`](crate::storage::DownloadManagerType) is its beginning.
+    #[bindings::export(Method)]
+    pub async fn stop_downloads(&self) {
+        if let Some(storage) = &self.storage {
+            storage.stop_all().await;
+        }
+    }
+
+    /// The download state of every downloadable model the registries list.
     #[bindings::export(Method(Getter))]
-    pub async fn download_states(&self) -> HashMap<ModelIdentifier, DownloadState> {
-        self.storage.states().await
+    pub async fn download_states(&self) -> Result<HashMap<ModelIdentifier, DownloadState>, EngineError> {
+        let Some(storage) = &self.storage else {
+            return Ok(HashMap::new());
+        };
+        let models = self.models_downloadable().await?;
+        let states = join_all(models.iter().map(|model| storage.state(model))).await;
+        Ok(models.into_iter().zip(states).filter_map(|(model, state)| Some((model.identifier, state.ok()?))).collect())
     }
 }
 
@@ -643,8 +525,8 @@ impl Engine {
         config: ChatConfig,
     ) -> Result<ChatInstance, EngineError> {
         let backend = self.model_backend(&model).await?;
-        let path = self.session_model_path(&model).await?;
-        Ok(ChatInstance::new(backend, config, model, path).await?)
+        let checkpoint = self.session_checkpoint(&model).await?;
+        Ok(ChatInstance::new(backend, config, model, checkpoint).await?)
     }
 
     #[bindings::export(Method)]
@@ -663,8 +545,8 @@ impl Engine {
         model: Model,
     ) -> Result<ClassificationSession, EngineError> {
         let backend = self.model_backend(&model).await?;
-        let path = self.session_model_path(&model).await?;
-        Ok(ClassificationSession::new(backend, model, path).await?)
+        let checkpoint = self.session_checkpoint(&model).await?;
+        Ok(ClassificationSession::new(backend, model, checkpoint).await?)
     }
 
     #[bindings::export(Method)]
@@ -673,8 +555,8 @@ impl Engine {
         model: Model,
     ) -> Result<DecisionSession, EngineError> {
         let backend = self.model_backend(&model).await?;
-        let path = self.session_model_path(&model).await?;
-        Ok(DecisionSession::with_energy(backend, model, path, self.measure_energy).await?)
+        let checkpoint = self.session_checkpoint(&model).await?;
+        Ok(DecisionSession::with_energy(backend, model, checkpoint, self.measure_energy).await?)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -684,23 +566,65 @@ impl Engine {
         model: Model,
     ) -> Result<TextToSpeechSession, EngineError> {
         let backend = self.model_backend(&model).await?;
-        let path = self.session_model_path(&model).await?;
-        Ok(TextToSpeechSession::new(backend, model, path).await?)
+        let checkpoint = self.session_checkpoint(&model).await?;
+        Ok(TextToSpeechSession::new(backend, model, checkpoint).await?)
     }
 }
 
 impl Engine {
-    async fn session_model_path(
+    /// Download state changes of every model, keyed by model identifier.
+    /// The stream ends at once when the engine has no managed storage.
+    pub fn storage_subscribe(&self) -> BroadcastStream<(ModelIdentifier, DownloadState)> {
+        match &self.storage {
+            Some(storage) => storage.subscribe(),
+            None => BroadcastStream::new(tokio::sync::broadcast::channel(1).1),
+        }
+    }
+
+    /// The files of an on-device model. A downloaded model stays in place for as long as the
+    /// checkpoint is alive: deleting it, or replacing it with another build, waits for that.
+    /// A downloadable model must be downloaded first.
+    pub async fn checkpoint(
         &self,
         model: &Model,
-    ) -> Result<Option<String>, EngineError> {
-        let path = self.model_path(model).await;
-        if path.is_none() && model.is_on_device() {
-            return Err(EngineError::ModelConfig {
-                message: format!("No local checkpoint available for {}", model.identifier),
-            });
+    ) -> Result<Checkpoint, EngineError> {
+        match model.filesystem_path() {
+            Some(path) => Ok(Checkpoint::unmanaged(path)),
+            None if model.is_downloadable() => Ok(self.storage()?.checkout(model).await?),
+            None => Err(EngineError::ModelConfig {
+                message: format!("{} is not an on-device model", model.identifier),
+            }),
         }
-        Ok(path)
+    }
+
+    /// What a session on the model reads its files from. Remote models have no files.
+    async fn session_checkpoint(
+        &self,
+        model: &Model,
+    ) -> Result<Option<Checkpoint>, EngineError> {
+        match model.is_on_device() {
+            true => Ok(Some(self.checkpoint(model).await?)),
+            false => Ok(None),
+        }
+    }
+
+    /// [`checkpoint`](Self::checkpoint) for reading model metadata: absent, rather than waited
+    /// for or failed on, when the model's files are not there to read right now.
+    async fn checkpoint_if_available(
+        &self,
+        model: &Model,
+    ) -> Option<Checkpoint> {
+        if !model.is_on_device() {
+            return None;
+        }
+        match model.filesystem_path() {
+            Some(path) => Some(Checkpoint::unmanaged(path)),
+            None => self.storage.as_ref()?.try_checkout(model).await,
+        }
+    }
+
+    fn storage(&self) -> Result<&Arc<Storage>, EngineError> {
+        Ok(self.storage.as_ref().ok_or(StorageError::Disabled {})?)
     }
 
     async fn model_backend(
@@ -708,106 +632,33 @@ impl Engine {
         model: &Model,
     ) -> Result<Arc<dyn Backend>, EngineError> {
         let descriptor = model.backends.first().ok_or(EngineError::BackendNotFound {})?;
-        let backend =
-            self.backends.lock().await.get(&descriptor.identifier).cloned().ok_or(EngineError::BackendNotFound {})?;
-        if model.is_downloadable() {
-            let supported = MiraiBackend {
-                identifier: backend.identifier(),
-                version: backend.version(),
-            };
-            if !supported.supports_model(model) {
-                return Err(EngineError::ModelConfig {
-                    message: format!(
-                        "Model {} is incompatible with {} toolchain {}",
-                        model.identifier, supported.identifier, supported.version,
-                    ),
-                });
-            }
-        }
-        Ok(backend)
-    }
-
-    pub fn storage_subscribe(&self) -> BroadcastStream<(ModelIdentifier, DownloadState)> {
-        self.storage.subscribe()
-    }
-
-    pub async fn ready_download_state(
-        &self,
-        model: &Model,
-    ) -> Result<DownloadState, EngineError> {
-        Ok(self.storage.ready_state(&model.identifier).await?)
-    }
-
-    pub async fn refresh_download_state(
-        &self,
-        model: &Model,
-    ) -> Result<DownloadState, EngineError> {
-        Ok(self.storage.refresh_state(&model.identifier).await?)
-    }
-
-    pub fn catalog_is_refreshing(&self) -> bool {
-        self.catalog_refreshes.load(Ordering::SeqCst) != 0
-    }
-
-    pub async fn refresh_catalog(&self) -> Result<(), EngineError> {
-        if !self.catalog_is_refreshing() {
-            let registry = self.registry.lock().await.clone();
-            let _ready = self.start_registry_refresh(Arc::new(registry)).await?;
-        }
-        Ok(())
-    }
-
-    pub fn catalog_subscribe(&self) -> BroadcastStream<()> {
-        BroadcastStream::new(self.catalog_events.subscribe())
-    }
-
-    pub async fn catalog_snapshot(&self) -> Result<(Vec<Model>, bool), EngineError> {
-        let (models, complete) = self.published_catalog.lock().await.clone();
-        Ok((models, complete && self.catalog_refreshes.load(Ordering::SeqCst) == 0))
-    }
-
-    async fn handle_registry_refresh(
-        &self,
-        finished_refresh: bool,
-    ) -> Result<(), EngineError> {
-        let _publish = self.catalog_publish.lock().await;
-        let registry = self.registry.lock().await.clone();
-        let (models, complete) = registry.cached_listing().unwrap_or_default();
-        let complete = complete && self.catalog_refreshes.load(Ordering::SeqCst) == usize::from(finished_refresh);
-        // Register storage entries before exposing their descriptors. Individual
-        // download verification continues asynchronously after registration.
-        let (managed, managed_complete) = registry.managed_listing().unwrap_or_else(|| (Vec::new(), true));
-        let result = self.storage.refresh(&managed, managed_complete).await;
-        let mut published = self.published_catalog.lock().await;
-        if result.is_ok() {
-            *published = (models, complete);
-        }
-        // Completion and its snapshot become visible together: a lookup that
-        // sees no active refresh must also read the final published snapshot.
-        if finished_refresh {
-            self.catalog_refreshes.fetch_sub(1, Ordering::SeqCst);
-        }
-        drop(published);
-        let _ = self.catalog_events.send(());
-        result?;
-        if let Some(callback) = self.callback.lock().await.as_ref().cloned() {
-            callback.on_event();
-        };
-        Ok(())
+        self.backends.lock().await.get(&descriptor.identifier).cloned().ok_or(EngineError::BackendNotFound {})
     }
 
     fn spawn_storage_listener(&self) {
-        let mut stream = self.storage_subscribe();
+        let mut updates = self.storage_subscribe();
         let callback = self.callback.clone();
         kiban::rt::spawn(async move {
-            while let Some(update) = stream.next().await {
-                let Ok(_) = update else {
-                    continue;
-                };
+            // A lagged subscriber missed updates; the callback carries none, so it is simply told again.
+            while updates.next().await.is_some() {
                 if let Some(callback) = callback.lock().await.as_ref().cloned() {
                     callback.on_event();
                 };
             }
         });
     }
+}
+
+fn unique_model(
+    reference: &str,
+    mut models: impl Iterator<Item = Model>,
+) -> Result<Option<Model>, EngineError> {
+    let model = models.next();
+    if models.next().is_some() {
+        return Err(EngineError::AmbiguousModel {
+            reference: reference.to_string(),
+            message: "it matches several models".to_string(),
+        });
+    }
+    Ok(model)
 }

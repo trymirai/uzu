@@ -1,4 +1,3 @@
-use download_manager::{BackendError, DownloadError, FileDownloadError, LockError};
 use shoji::types::model::ModelIdentifier;
 
 #[bindings::export(Error)]
@@ -7,44 +6,43 @@ use shoji::types::model::ModelIdentifier;
 pub enum StorageError {
     #[error("Managed model storage is disabled")]
     Disabled {},
-    #[error("Unable to create directory: {path}")]
-    UnableToCreateDirectory {
-        path: String,
-    },
-    #[error("Download manager error: {message}")]
-    DownloadManager {
-        message: String,
-    },
-    #[error("Model is locked by another manager")]
-    Locked {},
-    #[error("Model not found: {identifier}")]
-    ModelNotFound {
-        identifier: ModelIdentifier,
-    },
-    #[error("Unsupported model: {identifier}")]
+    #[error("Model is not downloadable: {identifier}")]
     UnsupportedModel {
         identifier: ModelIdentifier,
     },
+    #[error("Model is not downloaded: {identifier}")]
+    NotDownloaded {
+        identifier: ModelIdentifier,
+    },
+    #[error("Unable to list the files of {identifier}: {message}")]
+    UnableToListFiles {
+        identifier: ModelIdentifier,
+        message: String,
+    },
+    #[error("Download failed: {message}")]
+    DownloadFailed {
+        message: String,
+    },
+    #[error("Storage error: {message}")]
+    Io {
+        message: String,
+    },
+    #[error("Stopped before finishing")]
+    Stopped {},
 }
 
-impl From<DownloadError> for StorageError {
-    fn from(error: DownloadError) -> Self {
-        match error {
-            DownloadError::Lock(LockError::LockedByOther {
-                ..
-            })
-            | DownloadError::Backend(BackendError::Lock(LockError::LockedByOther {
-                ..
-            }))
-            | DownloadError::FileDownload(FileDownloadError::Lock(LockError::LockedByOther {
-                ..
-            }))
-            | DownloadError::FileDownload(FileDownloadError::Backend(BackendError::Lock(LockError::LockedByOther {
-                ..
-            }))) => Self::Locked {},
-            error => Self::DownloadManager {
-                message: error.to_string(),
-            },
+impl From<std::io::Error> for StorageError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io {
+            message: error.to_string(),
+        }
+    }
+}
+
+impl From<download_manager::DownloadError> for StorageError {
+    fn from(error: download_manager::DownloadError) -> Self {
+        Self::DownloadFailed {
+            message: error.to_string(),
         }
     }
 }

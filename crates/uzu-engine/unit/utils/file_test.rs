@@ -1,8 +1,8 @@
-use std::{io, path::PathBuf};
+use std::{fs::File, io, path::PathBuf, sync::Arc};
 
 use uzu_engine_macros::uzu_test;
 
-use super::read_exact_at;
+use super::start_read_exact_at;
 
 /// Byte `index` of the file written with `seed`. A hash of both, so a read from
 /// the wrong offset or the wrong file shows up whatever the distance.
@@ -38,18 +38,17 @@ fn read_plan(
         .collect()
 }
 
+fn open(path: &PathBuf) -> Arc<File> {
+    Arc::new(File::open(path).expect("open"))
+}
+
 fn check_reads(
-    files: &[std::fs::File; 2],
+    files: &[Arc<File>; 2],
     seeds: [u8; 2],
     plan: &[(usize, u64, usize)],
 ) {
-    let mut buffers = plan.iter().map(|&(_, _, len)| vec![0u8; len]).collect::<Vec<_>>();
-    let reads = plan
-        .iter()
-        .zip(&mut buffers)
-        .map(|(&(file, offset, _), buffer)| (&files[file], offset, buffer.as_mut_slice()))
-        .collect();
-    read_exact_at(reads).expect("read");
+    let reads = plan.iter().map(|&(file, offset, len)| (files[file].clone(), offset, vec![0u8; len])).collect();
+    let buffers = start_read_exact_at(reads).wait().expect("read");
     for (&(file, offset, len), buffer) in plan.iter().zip(&buffers) {
         let expected =
             (offset as usize..offset as usize + len).map(|index| byte(seeds[file], index)).collect::<Vec<_>>();
@@ -61,7 +60,7 @@ fn check_reads(
 fn reads_every_buffer() {
     const LEN: usize = 1 << 20;
     let paths = [write_file("read-exact-at-a", 1, LEN), write_file("read-exact-at-b", 2, LEN)];
-    let files = paths.each_ref().map(|path| std::fs::File::open(path).expect("open"));
+    let files = paths.each_ref().map(open);
 
     check_reads(&files, [1, 2], &read_plan(5000, LEN));
     check_reads(&files, [1, 2], &read_plan(1, LEN));
@@ -75,7 +74,7 @@ fn reads_every_buffer() {
 fn concurrent_calls_get_their_own_rows() {
     const LEN: usize = 1 << 20;
     let paths = [write_file("read-exact-at-concurrent-a", 3, LEN), write_file("read-exact-at-concurrent-b", 4, LEN)];
-    let files = paths.each_ref().map(|path| std::fs::File::open(path).expect("open"));
+    let files = paths.each_ref().map(open);
 
     std::thread::scope(|scope| {
         for caller in 0..8 {
@@ -96,31 +95,26 @@ fn concurrent_calls_get_their_own_rows() {
 
 #[uzu_test]
 fn empty_reads_succeed() {
-    read_exact_at(Vec::new()).expect("no reads");
+    start_read_exact_at(Vec::new()).wait().expect("no reads");
 }
 
 #[uzu_test]
 fn short_file_fails_and_pool_keeps_working() {
     const LEN: usize = 1 << 20;
     let path = write_file("read-exact-at-short", 5, LEN);
-    let file = std::fs::File::open(&path).expect("open");
+    let file = open(&path);
 
-    // The failing read goes first, so the many after it are skipped or still in
-    // flight when it fails, and all buffers are dropped as soon as the call returns.
+    // The failing read goes first, so the many after it are skipped or still in flight when it fails.
     for _ in 0..10 {
-        let mut past_end = vec![0u8; 100];
-        let mut buffers =
-            read_plan(3000, LEN).iter().map(|&(_, offset, len)| (offset, vec![0u8; len])).collect::<Vec<_>>();
-        let reads = std::iter::once((&file, LEN as u64 - 50, past_end.as_mut_slice()))
-            .chain(buffers.iter_mut().map(|(offset, buffer)| (&file, *offset, buffer.as_mut_slice())))
+        let reads = std::iter::once((file.clone(), LEN as u64 - 50, vec![0u8; 100]))
+            .chain(read_plan(3000, LEN).iter().map(|&(_, offset, len)| (file.clone(), offset, vec![0u8; len])))
             .collect();
-        let error = read_exact_at(reads).expect_err("reading past the end must fail");
+        let error = start_read_exact_at(reads).wait().expect_err("reading past the end must fail");
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 
-    let mut after = vec![0u8; 10];
-    read_exact_at(vec![(&file, 10, after.as_mut_slice())]).expect("read after a failed call");
-    assert_eq!(after, (10..20).map(|index| byte(5, index)).collect::<Vec<_>>());
+    let after = start_read_exact_at(vec![(file, 10, vec![0u8; 10])]).wait().expect("read after a failed call");
+    assert_eq!(after, [(10..20).map(|index| byte(5, index)).collect::<Vec<_>>()]);
 
     std::fs::remove_file(path).expect("remove file");
 }

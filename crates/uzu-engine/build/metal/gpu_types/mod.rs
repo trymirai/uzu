@@ -5,7 +5,7 @@ use itertools::Itertools;
 
 use crate::common::{
     gpu_type_paths::GpuTypePaths,
-    gpu_types::{GpuType, GpuTypes},
+    gpu_types::{GpuType, GpuTypes, format_doc_comments},
 };
 
 mod gpu_type_constant;
@@ -61,14 +61,16 @@ pub fn gpu_type_gen(
     gpu_types: &[&GpuTypes],
 ) -> anyhow::Result<()> {
     fs::create_dir_all(gpu_types_dir).context("cannot create gpu types directory")?;
-    let mut files: BTreeMap<&str, Vec<&GpuType>> = BTreeMap::new();
+    let mut files: BTreeMap<&str, (Vec<Box<str>>, Vec<&GpuType>)> = BTreeMap::new();
     for gpu_types in gpu_types {
         for file in &gpu_types.files {
-            files.entry(&file.name).or_default().extend(file.types.iter());
+            let (docs, types) = files.entry(&file.name).or_default();
+            docs.extend(file.docs.iter().cloned());
+            types.extend(file.types.iter());
         }
     }
-    for (module_name, types) in files {
-        gpu_type_gen_file(&gpu_types_dir.join(module_name).with_extension("h"), module_name, &types)
+    for (module_name, (docs, types)) in files {
+        gpu_type_gen_file(&gpu_types_dir.join(module_name).with_extension("h"), module_name, &docs, &types)
             .with_context(|| format!("Cannot generate gpu types for {module_name}"))?;
     }
 
@@ -78,6 +80,7 @@ pub fn gpu_type_gen(
 fn gpu_type_gen_file(
     file_path: &Path,
     module_name: &str,
+    file_docs: &[Box<str>],
     types: &[&GpuType],
 ) -> anyhow::Result<()> {
     let generated = types
@@ -94,7 +97,14 @@ fn gpu_type_gen_file(
         })
         .process_results(|mut it| it.join("\n\n"))?;
 
-    let new_contents = format!(include_str!("template.ht"), module_name = module_name, generated = generated);
+    let file_docs = if file_docs.is_empty() {
+        String::new()
+    } else {
+        format!("//\n{}\n", format_doc_comments(file_docs, "").join("\n"))
+    };
+
+    let new_contents =
+        format!(include_str!("template.ht"), module_name = module_name, file_docs = file_docs, generated = generated);
 
     // Avoid advancing mtime if the contents are the same
     if !fs::read(file_path).is_ok_and(|old_contents| old_contents == new_contents.as_bytes()) {

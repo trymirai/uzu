@@ -1,10 +1,12 @@
 #include <metal_stdlib>
 #include "../../activation/activations.h"
+#include "../../common/activation_quantization.h"
 #include "../../common/defines.h"
 #include "../../common/dsl.h"
 #include "../../common/thread_context.h"
 #include "../../generated/gdn_conv.h"
 #include "../../generated/trie.h"
+#include "../../hadamard_transform/hadamard_transform.h"
 #include "../../matmul/common/fragment.h"
 #include "../../matmul/common/simdgroup_fragment_ops.h"
 #include "../common/conv.h"
@@ -125,6 +127,9 @@ PUBLIC KERNEL(TreeVerify)(
     device T* v_out,
     device float* beta_out,
     device float* log_decay_out,
+    device int8_t* q_out OPTIONAL(hadamard_size != 0),
+    device float* scales_out OPTIONAL(hadamard_size != 0),
+    const device int32_t* rht_factors OPTIONAL(hadamard_size != 0),
     constant const float& norm_epsilon,
     constant const float& activation_alpha,
     constant const uint& tree_size,
@@ -133,6 +138,7 @@ PUBLIC KERNEL(TreeVerify)(
     constant const uint& head_v_dim,
     const bool has_bias SPECIALIZE,
     const ActivationType act_type SPECIALIZE,
+    const uint hadamard_size SPECIALIZE,
     threadgroup T q_tile[TOKENS * QK_STRIDE],
     threadgroup T k_tile[TOKENS * QK_STRIDE],
     threadgroup float a_tile[TOKENS * TOKENS],
@@ -345,5 +351,24 @@ PUBLIC KERNEL(TreeVerify)(
       result[j] = static_cast<T>(values[j] * inv_rms * norm_weight[dv + j] * z_gate);
     }
     *reinterpret_cast<device ValueChannels*>(o + value_base + token * value_dim + dv) = result;
+    // ActivationTransform of the out projection input.
+    if (hadamard_size != 0) {
+      const float4 signed_values = float4(result) * float4(load_vec4(rht_factors + value_base + dv));
+      store_quantized_activation_vector(
+          hadamard::simdgroup_transform_vector(lane, signed_values, hadamard_size),
+          lane,
+          true,
+          value_base + dv,
+          value_dim,
+          token,
+          HEAD_V_DIM,
+          false,
+          false,
+          HEAD_V_DIM,
+          q_out,
+          scales_out,
+          nullptr
+      );
+    }
   }
 }

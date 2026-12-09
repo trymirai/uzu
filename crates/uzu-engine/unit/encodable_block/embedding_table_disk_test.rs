@@ -5,7 +5,6 @@ use uzu_engine_macros::uzu_test;
 
 use crate::{
     backends::cpu::Cpu,
-    data_type::DataType,
     encodable_block::embedding_table_disk::{EmbeddingTableDisk, EmbeddingTableDiskError, SharedFiles, start_lookup},
     safetensors::{ParameterLoader, ParameterLoaderError},
     tests::helpers::create_context,
@@ -24,7 +23,7 @@ fn write_table(name: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("uzu-{name}-{}.safetensors", std::process::id()));
     let bytes = (0..NUM_ROWS).flat_map(row).collect::<Vec<u8>>();
     let header = serde_json::to_vec(&serde_json::json!({
-        "ngram_embedding.weights": {"dtype": "BF16", "shape": [NUM_ROWS, ROW_DIM], "data_offsets": [0, bytes.len()]}
+        "ngram_embedding.records": {"dtype": "U8", "shape": [NUM_ROWS, ROW_SIZE], "data_offsets": [0, bytes.len()]}
     }))
     .expect("safetensors header");
     std::fs::write(&path, [(header.len() as u64).to_le_bytes().as_slice(), &header, &bytes].concat())
@@ -42,8 +41,7 @@ fn load_table(name: &str) -> (EmbeddingTableDisk, PathBuf) {
         let loader = ParameterLoader::<Cpu>::new(&path, &context).await.expect("parameter loader");
         let table = EmbeddingTableDisk::load(
             NUM_ROWS,
-            ROW_DIM,
-            DataType::BF16,
+            ROW_SIZE,
             &loader.tree().subtree("ngram_embedding"),
             &mut SharedFiles::default(),
         )
@@ -64,7 +62,7 @@ fn load_shares_file_handles() {
         let loader = ParameterLoader::<Cpu>::new(&path, &context).await.expect("parameter loader");
         let tree = loader.tree().subtree("ngram_embedding");
         let load = async |files: &mut SharedFiles| {
-            EmbeddingTableDisk::load(NUM_ROWS, ROW_DIM, DataType::BF16, &tree, files).await.expect("load table")
+            EmbeddingTableDisk::load(NUM_ROWS, ROW_SIZE, &tree, files).await.expect("load table")
         };
         let mut files = SharedFiles::default();
         let first = load(&mut files).await;
@@ -136,8 +134,7 @@ fn load_rejects_wrong_shape_without_claiming() {
     runtime.block_on(async {
         let loader = ParameterLoader::<Cpu>::new(&path, &context).await.expect("parameter loader");
         let tree = loader.tree().subtree("ngram_embedding");
-        let result =
-            EmbeddingTableDisk::load(NUM_ROWS, ROW_DIM + 1, DataType::BF16, &tree, &mut SharedFiles::default()).await;
+        let result = EmbeddingTableDisk::load(NUM_ROWS, ROW_SIZE + 1, &tree, &mut SharedFiles::default()).await;
         assert!(matches!(
             result,
             Err(EmbeddingTableDiskError::ParameterLoaderError(ParameterLoaderError::InvalidTensor { .. }))
@@ -148,39 +145,4 @@ fn load_rejects_wrong_shape_without_claiming() {
         );
     });
     std::fs::remove_file(&path).expect("remove safetensors");
-}
-
-#[uzu_test]
-fn quantized_lookup_appends_scales_and_zero_points() {
-    let codes = (0..NUM_ROWS * 64).map(|index| index as u8).collect::<Vec<u8>>();
-    let scales = (0..NUM_ROWS * 4).map(|index| (index * 7) as u8).collect::<Vec<u8>>();
-    let zero_points = (0..NUM_ROWS).map(|index| (index * 3) as u8).collect::<Vec<u8>>();
-    let spec = r#"{"type": "HybridSpec", "quantization_spec": {"type": "IntSpec", "bits": 4, "group_size": 64, "is_symmetric": false, "layout": "input_output"}, "adapter_spec": null, "incoherence_spec": {"type": "HadamardSpec", "block_size": 32, "processing_mode": "output"}}"#;
-    let mut header = serde_json::json!({"__metadata__": {"ngram_embedding.spec": spec}});
-    let mut data = Vec::new();
-    for (name, dtype, columns, bytes) in
-        [("weights", "U8", 64, &codes), ("scales", "BF16", 2, &scales), ("zero_points", "U8", 1, &zero_points)]
-    {
-        header[format!("ngram_embedding.quantized.{name}")] = serde_json::json!({"dtype": dtype, "shape": [NUM_ROWS, columns], "data_offsets": [data.len(), data.len() + bytes.len()]});
-        data.extend_from_slice(bytes);
-    }
-    let header = serde_json::to_vec(&header).expect("safetensors header");
-    let path = std::env::temp_dir().join(format!("uzu-ngram-table-quantized-{}.safetensors", std::process::id()));
-    std::fs::write(&path, [(header.len() as u64).to_le_bytes().as_slice(), &header, &data].concat()).expect("write");
-    let context = create_context::<Cpu>();
-    let table = tokio::runtime::Runtime::new().expect("tokio runtime").block_on(async {
-        let loader = ParameterLoader::<Cpu>::new(&path, &context).await.expect("parameter loader");
-        let tree = loader.tree().subtree("ngram_embedding");
-        EmbeddingTableDisk::load(NUM_ROWS, 128, DataType::BF16, &tree, &mut SharedFiles::default())
-            .await
-            .expect("load table")
-    });
-    std::fs::remove_file(&path).expect("remove safetensors");
-
-    let ids = [5, NUM_ROWS - 1, 5];
-    let rows = lookup(&[(&table, ids)]).expect("lookup").pop().unwrap();
-    let block = |data: &[u8], bytes: usize| {
-        ids.iter().flat_map(|&id| data[id as usize * bytes..][..bytes].to_vec()).collect::<Vec<u8>>()
-    };
-    assert_eq!(rows, [block(&codes, 64), block(&scales, 4), block(&zero_points, 1)].concat());
 }

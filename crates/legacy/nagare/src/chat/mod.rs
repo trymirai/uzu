@@ -29,7 +29,7 @@ use shoji::{
     },
     types::{
         basic::{CancelToken, SamplingParameters, ToolCall, ToolDescription, ToolNamespace, Value, parse_lenient_json},
-        model::Model,
+        model::{Checkpoint, Model},
         session::chat::{
             ChatConfig, ChatContentBlock, ChatMessage, ChatReply, ChatReplyConfig, ChatReplyFinishReason,
             ChatReplySpeculatorStats, ChatReplyStats, ChatRole, ReplyEnergy,
@@ -137,9 +137,9 @@ impl ChatSession {
         backend: Arc<dyn Backend>,
         config: ChatConfig,
         model: Model,
-        path: Option<String>,
+        checkpoint: Option<Checkpoint>,
     ) -> Result<Self, ChatSessionError> {
-        let instance = ChatInstance::new(backend, config, model, path).await?;
+        let instance = ChatInstance::new(backend, config, model, checkpoint).await?;
         Self::with_instance(&instance).await
     }
 
@@ -157,11 +157,15 @@ impl ChatSession {
             let instance = instance.clone();
             async move {
                 match instance.kind() {
-                    ChatInstanceKind::Token(shared) => {
-                        token::Session::with_instance(shared, instance.reference(), &model, measure_energy)
-                            .await
-                            .map(Instance::Token)
-                    },
+                    ChatInstanceKind::Token(shared) => token::Session::with_instance(
+                        shared,
+                        instance.reference(),
+                        instance.checkpoint(),
+                        &model,
+                        measure_energy,
+                    )
+                    .await
+                    .map(Instance::Token),
                     ChatInstanceKind::Message(shared) => {
                         message::Session::with_instance(shared).await.map(Instance::Message)
                     },

@@ -1,7 +1,6 @@
 import type { MouseEvent, ReactNode } from "react";
 
 export type ModelCardState =
-  | { status: "initializing" }
   | { status: "available" }
   | { status: "downloading"; progress: number }
   | { status: "paused"; progress: number }

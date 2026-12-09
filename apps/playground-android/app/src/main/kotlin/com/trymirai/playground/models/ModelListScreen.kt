@@ -38,8 +38,8 @@ import com.trymirai.playground.ui.components.ActionButton
 import com.trymirai.playground.ui.components.PlaygroundTopBar
 import com.trymirai.playground.ui.components.ScreenHeader
 import com.trymirai.playground.ui.components.formatBytes
-import com.trymirai.uzu.downloadmanager.DownloadPhase
-import com.trymirai.uzu.downloadmanager.DownloadState
+import com.trymirai.uzu.DownloadPhase
+import com.trymirai.uzu.DownloadState
 import com.trymirai.uzu.shoji.Model
 import com.trymirai.uzu.shoji.ModelSpecialization
 
@@ -52,10 +52,13 @@ private enum class Section(val title: String) {
 
 private fun DownloadState.section() = when (phase) {
     DownloadPhase.Downloaded -> Section.Installed
-    DownloadPhase.Downloading, DownloadPhase.Initializing, is DownloadPhase.Locked -> Section.Installing
-    DownloadPhase.Paused -> Section.Paused
-    DownloadPhase.NotDownloaded, is DownloadPhase.Error -> Section.NotInstalled
+    DownloadPhase.Downloading, DownloadPhase.Waiting -> Section.Installing
+    DownloadPhase.NotDownloaded -> if (isPaused()) Section.Paused else Section.NotInstalled
+    is DownloadPhase.Error -> Section.NotInstalled
 }
+
+/** Whether a download is under way: running, or waiting for another app to let go of the model. */
+private fun DownloadPhase?.isActive() = this == DownloadPhase.Downloading || this == DownloadPhase.Waiting
 
 /** Picks a model for [feature], or manages downloads when [feature] is null. */
 @Composable
@@ -142,9 +145,9 @@ private fun BottomAction(
         } else {
             ActionButton("CHOOSE", enabled = true, onClick = { onChoose(model.identifier) })
         }
-        phase == DownloadPhase.Downloading && feature == null ->
+        phase.isActive() && feature == null ->
             ActionButton("PAUSE", enabled = true, onClick = { engine.pause(model) })
-        phase == DownloadPhase.Downloading || phase == DownloadPhase.Initializing || phase is DownloadPhase.Locked ->
+        phase.isActive() ->
             Text(
                 "Wait for the models to be installed…",
                 style = MaterialTheme.typography.bodyMedium,
@@ -152,7 +155,7 @@ private fun BottomAction(
                 textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp),
             )
-        phase == DownloadPhase.Paused ->
+        state?.isPaused() == true ->
             ActionButton(if (feature == null) "RESUME" else "DOWNLOAD", enabled = true, onClick = { engine.download(model) })
         phase is DownloadPhase.Error && feature != null ->
             ActionButton("RETRY DOWNLOAD", enabled = true, onClick = { engine.download(model) })
@@ -197,27 +200,29 @@ private fun ModelRow(model: Model, state: DownloadState, selected: Boolean, modi
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     when (phase) {
-                        DownloadPhase.NotDownloaded -> "not installed"
-                        DownloadPhase.Initializing, DownloadPhase.Downloading -> "installing…"
+                        DownloadPhase.NotDownloaded -> if (state.isPaused()) "paused" else "not installed"
+                        DownloadPhase.Downloading -> "installing…"
                         DownloadPhase.Downloaded -> "installed"
-                        DownloadPhase.Paused -> "paused"
+                        DownloadPhase.Waiting -> "in use by another app…"
                         is DownloadPhase.Error -> "error"
-                        is DownloadPhase.Locked -> "installing elsewhere…"
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = if (phase is DownloadPhase.Error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                when (phase) {
-                    DownloadPhase.Downloading, DownloadPhase.Paused, is DownloadPhase.Locked ->
-                        "${formatBytes(state.downloadedBytes)} / ${formatBytes(state.totalBytes)}"
-                    DownloadPhase.NotDownloaded -> formatBytes(state.totalBytes)
-                    else -> null
+                // The size is unknown until the engine has listed the model's files.
+                state.totalBytes?.let { totalBytes ->
+                    val fetched = "${formatBytes(state.downloadedBytes)} / ${formatBytes(totalBytes)}"
+                    when (phase) {
+                        DownloadPhase.Downloading, DownloadPhase.Waiting -> fetched
+                        DownloadPhase.NotDownloaded -> if (state.isPaused()) fetched else formatBytes(totalBytes)
+                        DownloadPhase.Downloaded, is DownloadPhase.Error -> null
+                    }
                 }?.let {
                     Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }
-        if (state.isInProgress() || phase == DownloadPhase.Paused) {
+        if (state.isInProgress() || state.isPaused()) {
             LinearProgressIndicator(
                 progress = { state.progress().coerceIn(0f, 1f) },
                 modifier = Modifier.fillMaxWidth().height(4.dp),

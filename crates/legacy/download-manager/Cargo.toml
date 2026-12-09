@@ -68,6 +68,7 @@ wasm-bindgen-futures = { workspace = true, optional = true }
 objc2.workspace = true
 objc2-foundation.workspace = true
 block2.workspace = true
+libc.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 uuid = { workspace = true, features = ["js"] }

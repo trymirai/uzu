@@ -7,7 +7,7 @@ use std::{
 use anyhow::Context;
 use itertools::Itertools;
 
-use crate::common::gpu_types::{GpuType, GpuTypes};
+use crate::common::gpu_types::{GpuType, GpuTypes, format_doc_comments};
 
 mod gpu_type_constant;
 mod gpu_type_enum;
@@ -23,20 +23,23 @@ pub fn gpu_type_gen(
     gpu_types_dir: &Path,
     gpu_types: &[&GpuTypes],
 ) -> anyhow::Result<()> {
-    let mut files: BTreeMap<&str, Vec<&GpuType>> = BTreeMap::new();
+    let mut files: BTreeMap<&str, (Vec<Box<str>>, Vec<&GpuType>)> = BTreeMap::new();
     for gpu_type_file in gpu_types.iter().flat_map(|gpu_types| &gpu_types.files) {
-        let non_buffer_types =
-            gpu_type_file.types.iter().filter(|ty| !matches!(ty, GpuType::Struct(s) if s.has_buffers()));
-        let entry = files.entry(&gpu_type_file.name).or_default();
-        entry.extend(non_buffer_types);
+        let non_buffer_types: Vec<&GpuType> =
+            gpu_type_file.types.iter().filter(|ty| !matches!(ty, GpuType::Struct(s) if s.has_buffers())).collect();
+        if !non_buffer_types.is_empty() {
+            let (docs, types) = files.entry(&gpu_type_file.name).or_default();
+            docs.extend(gpu_type_file.docs.iter().cloned());
+            types.extend(non_buffer_types);
+        }
     }
-    files.retain(|_, types| !types.is_empty());
 
     fs::create_dir_all(gpu_types_dir).context("cannot create output directory")?;
     let mut written = HashSet::new();
-    for (name, types) in files {
+    for (name, (docs, types)) in files {
         let file_path = gpu_types_dir.join(name).with_extension("slang");
-        gpu_type_gen_file(&file_path, &types).with_context(|| format!("Cannot generate gpu types for {name}"))?;
+        gpu_type_gen_file(&file_path, &docs, &types)
+            .with_context(|| format!("Cannot generate gpu types for {name}"))?;
         written.insert(file_path);
     }
 
@@ -52,9 +55,10 @@ pub fn gpu_type_gen(
 
 fn gpu_type_gen_file(
     file_path: &Path,
+    file_docs: &[Box<str>],
     types: &[&GpuType],
 ) -> anyhow::Result<()> {
-    let new_contents = types
+    let body = types
         .iter()
         .map(|gpu_type| match gpu_type {
             GpuType::Constant(gpu_type_constant) => gpu_type_gen_constant(gpu_type_constant)
@@ -67,6 +71,12 @@ fn gpu_type_gen_file(
                 .with_context(|| format!("Failed to generate bindings for {gpu_type_option_set:?}")),
         })
         .process_results(|mut it| it.join("\n\n"))?;
+
+    let new_contents = if file_docs.is_empty() {
+        body
+    } else {
+        format!("{}\n\n{body}", format_doc_comments(file_docs, "").join("\n"))
+    };
 
     // Avoid advancing mtime if the contents are the same
     if !fs::read(file_path).is_ok_and(|old_contents| old_contents == new_contents.as_bytes()) {

@@ -1,8 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use futures::StreamExt;
 use tauri::{AppHandle, Manager};
-use uzu::{storage::DownloadPhase, types::model::Model};
+use uzu::types::model::Model;
 
 use super::{DownloadsState, engine, ensure_watcher};
 
@@ -58,76 +57,41 @@ pub(super) fn readiness_set(
 }
 
 pub(crate) fn forget_download_intent(model: &Model) {
-    for repo_id in model.repo_ids() {
-        readiness_set(&repo_id, false);
-    }
+    readiness_set(&model.identifier, false);
 }
 
 pub fn auto_resume_on_startup(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let Ok(engine) = engine().await else {
-            return;
-        };
-        let mut wanted: HashSet<String> =
+        let wanted: Vec<String> =
             with_readiness(|map| map.iter().filter_map(|(k, v)| v.then_some(k.clone())).collect());
         if wanted.is_empty() {
             return;
         }
-        let mut catalog_updates = engine.catalog_subscribe();
-        let mut storage_updates = engine.storage_subscribe();
-        loop {
-            let Ok((models, complete)) = engine.catalog_snapshot().await else {
-                return;
+        let Ok(engine) = engine().await else {
+            return;
+        };
+        let Ok(models) = engine.models_downloadable().await else {
+            return;
+        };
+        for model in models.iter().filter(|model| wanted.contains(&model.identifier)) {
+            let Ok(downloader) = engine.downloader(model) else {
+                continue;
             };
-            let mut waiting_for_storage = false;
-            for key in wanted.clone() {
-                if !with_readiness(|map| map.get(&key).copied().unwrap_or(false)) {
-                    wanted.remove(&key);
-                    continue;
-                }
-                let found = models.iter().filter(|m| m.is_on_device()).find(|m| m.repo_ids().contains(&key));
-                let Some(model) = found.cloned() else {
-                    if complete {
-                        wanted.remove(&key);
-                    }
-                    continue;
-                };
-                let Some(state) = engine.download_state(&model).await else {
-                    continue;
-                };
-                if matches!(state.phase, DownloadPhase::Initializing {}) {
-                    waiting_for_storage = true;
-                    continue;
-                }
-                wanted.remove(&key);
-                // NotDownloaded with intent set = the cache moved to a new
-                // checkpoint_version dir (engine update); re-fetch automatically.
-                if !matches!(
-                    state.phase,
-                    DownloadPhase::Paused {} | DownloadPhase::Downloading {} | DownloadPhase::NotDownloaded {}
-                ) {
-                    continue;
-                }
-                let downloads = app.state::<DownloadsState>();
-                downloads.remember_one(&model.identifier, &key).await;
-                ensure_watcher(app.clone(), &downloads);
-                match engine.downloader(&model).resume().await {
-                    Ok(()) => crate::logger::info(
-                        "download:auto-resume",
-                        Some(serde_json::json!({ "identifier": model.identifier })),
-                    ),
-                    Err(error) => crate::logger::warn(
-                        "download:auto-resume-failed",
-                        Some(serde_json::json!({ "identifier": model.identifier, "error": error.to_string() })),
-                    ),
-                }
+            // Not downloaded with the intent set is a download that was left running, or a model
+            // an engine update moved to another commit; either way it is fetched again.
+            if !matches!(downloader.state().await, Ok(state) if !state.is_downloaded()) {
+                continue;
             }
-            if wanted.is_empty() || (!engine.catalog_is_refreshing() && !waiting_for_storage) {
-                break;
-            }
-            tokio::select! {
-                event = catalog_updates.next() => if event.is_none() { break; },
-                event = storage_updates.next() => if event.is_none() { break; },
+            ensure_watcher(app.clone(), &app.state::<DownloadsState>());
+            match downloader.start().await {
+                Ok(()) => crate::logger::info(
+                    "download:auto-resume",
+                    Some(serde_json::json!({ "identifier": model.identifier })),
+                ),
+                Err(error) => crate::logger::warn(
+                    "download:auto-resume-failed",
+                    Some(serde_json::json!({ "identifier": model.identifier, "error": error.to_string() })),
+                ),
             }
         }
     });

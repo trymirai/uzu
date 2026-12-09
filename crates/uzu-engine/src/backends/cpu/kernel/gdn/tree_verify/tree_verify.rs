@@ -18,6 +18,7 @@ const HEAD_K_DIM: u32 = 128;
 #[kernel(TreeVerify)]
 #[variants(T, bf16)]
 #[variants(TOKENS, 8, 16)]
+#[allow(unused_variables)]
 pub fn tree_verify<T: DataTypeRepr + Float, const TOKENS: u32>(
     in_proj: *const T,
     conv_weight: *const f32,
@@ -33,6 +34,9 @@ pub fn tree_verify<T: DataTypeRepr + Float, const TOKENS: u32>(
     v_out: *mut T,
     beta_out: *mut f32,
     log_decay_out: *mut f32,
+    #[optional(hadamard_size != 0)] q_out: Option<*mut i8>,
+    #[optional(hadamard_size != 0)] scales_out: Option<*mut f32>,
+    #[optional(hadamard_size != 0)] rht_factors: Option<*const i32>,
     norm_epsilon: f32,
     activation_alpha: f32,
     tree_size: u32,
@@ -41,6 +45,7 @@ pub fn tree_verify<T: DataTypeRepr + Float, const TOKENS: u32>(
     head_v_dim: u32,
     #[specialize] has_bias: bool,
     #[specialize] act_type: ActivationType,
+    #[specialize] hadamard_size: u32,
 ) {
     assert!(tree_size <= TOKENS);
     assert!(!has_bias || bias.is_some());

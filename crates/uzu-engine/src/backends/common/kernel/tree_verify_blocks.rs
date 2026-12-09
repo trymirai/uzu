@@ -24,6 +24,10 @@ impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = TreeVerifyBlocks<B>>>> Del
         true
     }
 
+    fn writes_out_input() -> bool {
+        B::NAME == "metal"
+    }
+
     fn new(
         context: &B::Context,
         arguments: &TreeVerifyNewArguments,
@@ -35,6 +39,7 @@ impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = TreeVerifyBlocks<B>>>> Del
                 capacity,
                 arguments.has_conv_bias,
                 arguments.act_type,
+                arguments.output_hadamard_size,
             )
         };
         Ok(Self {
@@ -73,6 +78,9 @@ impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = TreeVerifyBlocks<B>>>> Del
             arguments.v,
             arguments.beta,
             arguments.log_decay,
+            arguments.output_codes,
+            arguments.output_scales,
+            arguments.output_signs,
             arguments.norm_epsilon,
             arguments.activation_alpha,
             arguments.tree_size,

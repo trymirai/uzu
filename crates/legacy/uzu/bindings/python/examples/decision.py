@@ -14,7 +14,7 @@ async def main() -> None:
     engine_config = EngineConfig.create()
     engine = await Engine.create(engine_config)
 
-    model = await engine.model_by_repo_id("trymirai/d3-flash-M")
+    model = await engine.model("trymirai/d3-flash-M")
     if model is None:
         raise RuntimeError("Model not found")
     async for update in (await engine.download(model)).iterator():

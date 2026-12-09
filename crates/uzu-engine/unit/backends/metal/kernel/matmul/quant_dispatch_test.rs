@@ -135,6 +135,9 @@ fn run_parity<T: DataTypeRepr + Float + Debug + Display>(
 #[case::gs32_narrow_n_tail_zp(64, 256, 72, 32, 4, QuantizationMethod::ScaleZeroPoint)]
 #[case::gs32_narrow_n_tail_mlx(64, 256, 72, 32, 4, QuantizationMethod::ScaleBias)]
 #[case::gs32_narrow_n_tail_sym(64, 256, 40, 32, 8, QuantizationMethod::ScaleSymmetric)]
+#[case::gs32_8bit_bias_prefill(64, 256, 64, 32, 8, QuantizationMethod::ScaleBias)]
+#[case::gs64_8bit_bias_prefill(64, 256, 64, 64, 8, QuantizationMethod::ScaleBias)]
+#[case::gs64_8bit_bias_narrow_n4(24, 256, 4, 64, 8, QuantizationMethod::ScaleBias)]
 #[case::w2_tile8(16, 4096, 160, 128, 2, QuantizationMethod::ScaleBias)]
 #[case::w2_tile32_m_tail(65, 1024, 200, 128, 2, QuantizationMethod::ScaleBias)]
 #[case::w2_prefill(512, 4096, 256, 128, 2, QuantizationMethod::ScaleBias)]
@@ -170,6 +173,10 @@ fn parity_bf16_8bit_splitk(
 #[case::m1_gs64_4bit_mlx(1, 256, 64, 64, 4, QuantizationMethod::ScaleBias)]
 #[case::m1_gs32_4bit_zp(1, 256, 64, 32, 4, QuantizationMethod::ScaleZeroPoint)]
 #[case::m1_gs64_8bit_sym(1, 256, 64, 64, 8, QuantizationMethod::ScaleSymmetric)]
+#[case::m1_gs32_8bit_bias(1, 256, 64, 32, 8, QuantizationMethod::ScaleBias)]
+#[case::m1_gs64_8bit_bias(1, 256, 64, 64, 8, QuantizationMethod::ScaleBias)]
+#[case::m1_gs64_8bit_bias_n4(1, 256, 4, 64, 8, QuantizationMethod::ScaleBias)]
+#[case::m3_gs64_8bit_bias(3, 256, 64, 64, 8, QuantizationMethod::ScaleBias)]
 #[case::w4_symmetric_g64(1, 256, 64, 64, 4, QuantizationMethod::ScaleSymmetric)]
 #[case::m2_gs32_4bit_mlx(2, 256, 64, 32, 4, QuantizationMethod::ScaleBias)]
 #[case::m4_gs32_4bit_zp(4, 256, 64, 32, 4, QuantizationMethod::ScaleZeroPoint)]
@@ -373,6 +380,9 @@ fn quant_gemm_parameter_layout_prefix_matches_cpu(
 #[case::small_m_4bit_mlx(24, 256, 512, 64, 4, QuantizationMethod::ScaleBias)]
 #[case::gs32_4bit_zp(128, 256, 64, 32, 4, QuantizationMethod::ScaleZeroPoint)]
 #[case::gs64_4bit_zp_g1(128, 64, 64, 64, 4, QuantizationMethod::ScaleZeroPoint)]
+#[case::gs32_8bit_bias(64, 256, 64, 32, 8, QuantizationMethod::ScaleBias)]
+#[case::gs64_8bit_bias(64, 256, 64, 64, 8, QuantizationMethod::ScaleBias)]
+#[case::gs64_8bit_bias_n4(24, 256, 4, 64, 8, QuantizationMethod::ScaleBias)]
 fn mxu_quant_parity_bf16(
     #[case] m: u32,
     #[case] k: u32,
@@ -418,6 +428,11 @@ fn mxu_quant_parity_bf16(
 #[case::w4_m128_bias(128u32, 512u32, 256u32, 64u32, 4u32, QuantizationMethod::ScaleBias)]
 #[case::w4_m16_k17408(16u32, 17408u32, 64u32, 64u32, 4u32, QuantizationMethod::ScaleZeroPoint)]
 #[case::w8_m16_k17408(16u32, 17408u32, 64u32, 64u32, 8u32, QuantizationMethod::ScaleSymmetric)]
+#[case::bias_w8_gs32(16u32, 256u32, 128u32, 32u32, 8u32, QuantizationMethod::ScaleBias)]
+#[case::bias_w8_gs64_m24(24u32, 256u32, 128u32, 64u32, 8u32, QuantizationMethod::ScaleBias)]
+#[case::bias_w8_m1(1u32, 256u32, 96u32, 64u32, 8u32, QuantizationMethod::ScaleBias)]
+#[case::bias_w8_m16_split_k(16u32, 4096u32, 1024u32, 64u32, 8u32, QuantizationMethod::ScaleBias)]
+#[case::bias_w8_m64(64u32, 512u32, 256u32, 64u32, 8u32, QuantizationMethod::ScaleBias)]
 #[case::w2_m1(1u32, 4096u32, 1024u32, 128u32, 2u32, QuantizationMethod::ScaleBias)]
 #[case::w2_m16(16u32, 4096u32, 1024u32, 128u32, 2u32, QuantizationMethod::ScaleBias)]
 #[case::w2_m65(65u32, 4096u32, 160u32, 128u32, 2u32, QuantizationMethod::ScaleBias)]
@@ -533,6 +548,7 @@ fn a8w4_zero_point_tail_parity(#[case] m: u32) {
 #[case::w4_zp(4, QuantizationMethod::ScaleZeroPoint, 256, 2, 32)]
 #[case::w4_sym_gs64(4, QuantizationMethod::ScaleSymmetric, 256, 8, 64)]
 #[case::w8_sym(8, QuantizationMethod::ScaleSymmetric, 256, 2, 32)]
+#[case::w8_bias(8, QuantizationMethod::ScaleBias, 256, 2, 64)]
 #[case::direct_w8_m5(8, QuantizationMethod::ScaleSymmetric, 1024, 5, 64)]
 fn signed_weights_full_precision_activations_parity_bf16(
     #[case] bits: u32,
@@ -662,6 +678,8 @@ fn gemv_mxu_tiled_prefix_preserves_output_bounds() {
 #[case::w8_sym_gs64(1024u32, 2048u32, 64u32, 8u32, QuantizationMethod::ScaleSymmetric)]
 #[case::w8_sym_gs64_blocks(2048u32, 4096u32, 64u32, 8u32, QuantizationMethod::ScaleSymmetric)]
 #[case::w8_sym_gs32_blocks(2048u32, 4096u32, 32u32, 8u32, QuantizationMethod::ScaleSymmetric)]
+#[case::w8_bias_gs64(1024u32, 2048u32, 64u32, 8u32, QuantizationMethod::ScaleBias)]
+#[case::w8_bias_gs32(1024u32, 2048u32, 32u32, 8u32, QuantizationMethod::ScaleBias)]
 fn gemv_reads_mxu_tiled_layout_bf16(
     #[case] k: u32,
     #[case] n: u32,
