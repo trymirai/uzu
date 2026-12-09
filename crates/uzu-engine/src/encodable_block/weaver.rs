@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Context, Kernels,
+        Backend, Buffer, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Context, GpuBuffer, Kernels,
         gpu_types::{
             hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
             weaver::{
@@ -417,7 +417,7 @@ impl<B: Backend> Weaver<B> {
         Ok(prefix_kv_layers)
     }
 
-    fn encode_step<'a, Ids: BufferRef<Backend = B>, Logits: BufferRef<Backend = B>>(
+    fn encode_step<'a, Logits: BufferRef<Backend = B>>(
         &self,
         target_embedding: &Embedding<B>,
         mut prefix_kv_layers: impl Iterator<Item = &'a KVCache<B>>,
@@ -430,10 +430,10 @@ impl<B: Backend> Weaver<B> {
         mut node_metadata: impl BufferMut<Backend = B>,
         mut node_ancestor_indices: impl BufferMut<Backend = B>,
         mut node_valid: impl BufferMut<Backend = B>,
-        mut node_candidate_ids: impl BufferMut<Backend = B, Buffer = Ids::Buffer>,
+        mut node_candidate_ids: &mut B::ScratchBuffer,
         mut node_candidate_logits: impl BufferMut<Backend = B, Buffer = Logits::Buffer>,
         depth_seeds_buffer: impl BufferRef<Backend = B>,
-        candidate_ids: Ids,
+        candidate_ids: &B::GlobalGpuBuffer,
         candidate_logits: Logits,
         shape: &WeaverTreeShape,
         batch_node_count: u32,
@@ -481,10 +481,10 @@ impl<B: Backend> Weaver<B> {
         if let Some((head, step)) = head.as_mut() {
             head.encode_rows(step, node_metadata.as_ref(), node_valid.as_ref(), command_buffer);
         }
-        let batch_candidate_ids = if batch_start_slot == 0 {
-            candidate_ids.subrange(..)
+        let batch_candidate_ids: &dyn GpuBuffer<Backend = B> = if batch_start_slot == 0 {
+            candidate_ids
         } else {
-            node_candidate_ids.as_ref().subrange(..)
+            node_candidate_ids
         };
 
         // Node expansion: embed the batch's tokens, run every layer against
@@ -753,8 +753,7 @@ impl<B: Backend> Weaver<B> {
             command_buffer.encode_copy(root.subrange(word_bytes..), node_valid.subrange_mut(..word_bytes));
 
             let mut node_candidate_ids = command_buffer
-                .context()
-                .create_buffer_gpu(size_for_shape(&[shape.expand_per_round, self.candidate_pool_size], DataType::U32))
+                .allocate_scratch_for_shape(&[shape.expand_per_round, self.candidate_pool_size], DataType::U32)
                 .map_err(WeaverEncodeError::Backend)?;
             let mut node_candidate_logits = command_buffer
                 .allocate_scratch_for_shape(&[shape.expand_per_round, self.candidate_pool_size], DataType::F32)
