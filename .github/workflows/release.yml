@@ -27,7 +27,7 @@ defaults:
 
 jobs:
   release:
-    runs-on: xcode-27
+    runs-on: prefect-github-actions
     env:
       VERSION: ${{ inputs.version }}
 
@@ -239,7 +239,8 @@ jobs:
           fi
           git commit -m "Bump version to ${VERSION}"
           git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/trymirai/uzu.git"
-          git push origin HEAD:main
+          # The signing keychain can prompt for credentials even with an App token in the URL.
+          git -c credential.helper= push origin HEAD:main
 
       - name: "Release: Install tools"
         run: |
@@ -431,11 +432,11 @@ jobs:
         run: |
           set -euo pipefail
           git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/trymirai/uzu.git"
-          git push origin "${VERSION}"
+          git -c credential.helper= push origin "${VERSION}"
           # The tag stays on what was built; main gets the commit replayed on whatever was merged meanwhile.
-          until git push origin HEAD:main; do
+          until git -c credential.helper= push origin HEAD:main; do
             rejected_at="$(git rev-parse origin/main)"
-            git fetch origin main
+            git -c credential.helper= fetch origin main
             if [ "$(git rev-parse origin/main)" = "$rejected_at" ]; then
               echo "main rejected the push without having moved" >&2
               exit 1
