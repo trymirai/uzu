@@ -1,6 +1,8 @@
 use crate::backends::{
     common::{
-        Kernels, gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE, kernel::tree_verify_blocks::TreeVerifyBlocks,
+        Kernels,
+        gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
+        kernel::{Unsupported, tree_verify_blocks::TreeVerifyBlocks},
     },
     metal::{
         Metal,
@@ -38,6 +40,7 @@ impl Kernels for MetalKernels {
     type DeltaNetChunkedPrefill = gdn::chunked::MetalDeltaNetChunkedPrefill;
     type DeltaNetTreeVerify = TreeVerifyBlocks<Metal>;
     type MatmulKernel = matmul::MatmulMetalKernel;
+    type TailBitingTrellisKernel = Unsupported<Metal>;
     type MoeKernel = moe::MetalMoeKernel;
     type RadixTopKSmall = radix_top_k_small::MetalRadixTopKSmall;
 }

@@ -9,7 +9,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::utils::strict_serde::DeserializeStrict;
+use crate::{
+    backends::common::{Backend, BufferMut, BufferRef, CommandBuffer, Kernels},
+    utils::strict_serde::DeserializeStrict,
+};
 
 /// The seven codes, keyed by bits per weight (a JSON number in the spec), in the order the kernels index them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -113,6 +116,9 @@ impl TailBitingTrellisCode {
     }
 }
 
+/// Above this many activation rows a linear decodes its weights to bf16 and runs the dense GEMM instead of the GEMV.
+pub const GEMV_MAX_ROWS: u32 = 8;
+
 /// The output Hadamard block: min(128, the largest power of two dividing the rows), and rows are a multiple of 128.
 pub const OUTPUT_BLOCK: u32 = 128;
 
@@ -123,5 +129,126 @@ pub const fn input_block(columns: u32) -> u32 {
         block
     } else {
         4096
+    }
+}
+
+/// One tail-biting trellis matrix on the device: `rows x columns` stored-basis weights.
+pub struct TailBitingTrellisMatrix<T> {
+    pub codes: T,
+    /// f16, one per row.
+    pub row_scales: T,
+    pub code: TailBitingTrellisCode,
+    pub code_scale: f32,
+    pub rows: u32,
+    pub columns: u32,
+}
+
+/// The four steps of a tail-biting trellis linear: `W x = s_out * H_out(W~ H_in(s_in * x))`.
+/// Rows of activations are bf16; signs are bit-packed u32 words (a set bit is -1).
+pub trait TailBitingTrellisKernel: Sized + Send + Sync {
+    type Backend: Backend<Kernels: Kernels<TailBitingTrellisKernel = Self>>;
+
+    fn new(context: &<Self::Backend as Backend>::Context) -> Result<Self, <Self::Backend as Backend>::Error>;
+
+    /// `rotated[r] = H_block(s_in * input[r])` with `block = input_block(columns)`. `sums` (f32 `[rows, columns / 32]`)
+    /// is the GEMV's scratch: a backend may store partial sums of `rotated` there for `encode_gemv` to read.
+    fn encode_rotate_input(
+        &self,
+        input: impl BufferRef<Backend = Self::Backend>,
+        signs: impl BufferRef<Backend = Self::Backend>,
+        rotated: impl BufferMut<Backend = Self::Backend>,
+        sums: impl BufferMut<Backend = Self::Backend>,
+        rows: u32,
+        columns: u32,
+        command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), <Self::Backend as Backend>::Error>;
+
+    /// `output[r][n] = sum_k W~[n][k] rotated[r][k]` for `rows <= GEMV_MAX_ROWS`, output rows `row_stride` apart.
+    fn encode_gemv(
+        &self,
+        matrix: TailBitingTrellisMatrix<impl BufferRef<Backend = Self::Backend>>,
+        rotated: impl BufferRef<Backend = Self::Backend>,
+        sums: impl BufferRef<Backend = Self::Backend>,
+        output: impl BufferMut<Backend = Self::Backend>,
+        rows: u32,
+        row_stride: u32,
+        command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), <Self::Backend as Backend>::Error>;
+
+    /// `weights[n][k] = W~[n][k]` in bf16, for a dense GEMM on the rotated input.
+    fn encode_decode(
+        &self,
+        matrix: TailBitingTrellisMatrix<impl BufferRef<Backend = Self::Backend>>,
+        weights: impl BufferMut<Backend = Self::Backend>,
+        command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), <Self::Backend as Backend>::Error>;
+
+    /// `values[r][n] = s_out[n] * H_128(values[r])[n]` in place for `n < columns`, rows `row_stride` apart.
+    fn encode_rotate_output(
+        &self,
+        values: impl BufferMut<Backend = Self::Backend>,
+        signs: impl BufferRef<Backend = Self::Backend>,
+        rows: u32,
+        columns: u32,
+        row_stride: u32,
+        command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), <Self::Backend as Backend>::Error>;
+}
+
+#[cfg(any(backend = "webgpu", backend = "vulkan", backend = "cpu", backend = "metal"))]
+impl<B: Backend<Kernels: Kernels<TailBitingTrellisKernel = super::super::Unsupported<B>>>> TailBitingTrellisKernel
+    for super::super::Unsupported<B>
+{
+    type Backend = B;
+
+    fn new(_context: &B::Context) -> Result<Self, B::Error> {
+        panic!("tail-biting trellis matrices run on the Metal and CPU backends only")
+    }
+
+    fn encode_rotate_input(
+        &self,
+        _input: impl BufferRef<Backend = B>,
+        _signs: impl BufferRef<Backend = B>,
+        _rotated: impl BufferMut<Backend = B>,
+        _sums: impl BufferMut<Backend = B>,
+        _rows: u32,
+        _columns: u32,
+        _command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), B::Error> {
+        match self.never {}
+    }
+
+    fn encode_gemv(
+        &self,
+        _matrix: TailBitingTrellisMatrix<impl BufferRef<Backend = B>>,
+        _rotated: impl BufferRef<Backend = B>,
+        _sums: impl BufferRef<Backend = B>,
+        _output: impl BufferMut<Backend = B>,
+        _rows: u32,
+        _row_stride: u32,
+        _command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), B::Error> {
+        match self.never {}
+    }
+
+    fn encode_decode(
+        &self,
+        _matrix: TailBitingTrellisMatrix<impl BufferRef<Backend = B>>,
+        _weights: impl BufferMut<Backend = B>,
+        _command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), B::Error> {
+        match self.never {}
+    }
+
+    fn encode_rotate_output(
+        &self,
+        _values: impl BufferMut<Backend = B>,
+        _signs: impl BufferRef<Backend = B>,
+        _rows: u32,
+        _columns: u32,
+        _row_stride: u32,
+        _command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), B::Error> {
+        match self.never {}
     }
 }

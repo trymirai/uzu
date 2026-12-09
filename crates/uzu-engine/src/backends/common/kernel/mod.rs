@@ -1,4 +1,4 @@
-#[cfg(any(backend = "webgpu", backend = "cpu", backend = "vulkan"))]
+#[cfg(any(backend = "webgpu", backend = "cpu", backend = "vulkan", backend = "metal"))]
 use std::{convert::Infallible, marker::PhantomData};
 
 use crate::backends::common::Backend;
@@ -35,11 +35,12 @@ pub trait Kernels: Sized {
     type DeltaNetChunkedPrefill: delta_net_chunked_prefill::DeltaNetChunkedPrefill<Backend = Self::Backend>;
     type DeltaNetTreeVerify: delta_net_tree_verify::DeltaNetTreeVerify<Backend = Self::Backend>;
     type MatmulKernel: matmul::MatmulKernel<Backend = Self::Backend>;
+    type TailBitingTrellisKernel: matmul::tail_biting_trellis::TailBitingTrellisKernel<Backend = Self::Backend>;
     type MoeKernel: moe::MoeKernel<Backend = Self::Backend>;
     type RadixTopKSmall: radix_top_k_small::RadixTopKSmall<Backend = Self::Backend>;
 }
 
-#[cfg(any(backend = "webgpu", backend = "cpu", backend = "vulkan"))]
+#[cfg(any(backend = "webgpu", backend = "cpu", backend = "vulkan", backend = "metal"))]
 pub struct Unsupported<B: Backend> {
     never: Infallible,
     _marker: PhantomData<fn() -> B>,
