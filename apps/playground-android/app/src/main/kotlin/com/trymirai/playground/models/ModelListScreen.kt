@@ -58,7 +58,7 @@ private fun DownloadState.section() = when (phase) {
 }
 
 /** Whether a download is under way: running, or waiting for another app to let go of the model. */
-private fun DownloadPhase.isActive() = this == DownloadPhase.Downloading || this == DownloadPhase.Waiting
+private fun DownloadPhase?.isActive() = this == DownloadPhase.Downloading || this == DownloadPhase.Waiting
 
 /** Picks a model for [feature], or manages downloads when [feature] is null. */
 @Composable
