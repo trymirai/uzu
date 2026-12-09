@@ -113,6 +113,10 @@ impl MoeKernel for MetalMoeKernel {
             activation,
             expert_format,
         };
+        assert!(
+            expert_format != MoeExpertFormat::TailBitingTrellis,
+            "Metal tail-biting trellis experts land in the next change"
+        );
         let mega = context.supports_dynamic_caching.then(MoeMega::default);
         let staged = MoeStaged::new(context, &shape, mega.is_none())?;
         Ok(Self {

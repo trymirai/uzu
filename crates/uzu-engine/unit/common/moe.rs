@@ -39,6 +39,9 @@ impl ProjectionParameters {
                 }
             },
             MoeExpertFormat::MiraiS => unreachable!("trellis experts come from trellis_projection"),
+            MoeExpertFormat::TailBitingTrellis => {
+                unreachable!("tail-biting trellis experts have no random projection here")
+            },
             MoeExpertFormat::Nvfp4 => Self {
                 scales: (0..experts * rows * (cols / 16)).map(|_| rng.random_range(0u8..=126)).collect(),
                 zero_points: None,
