@@ -5,7 +5,7 @@ use tempfile::TempDir;
 use tokio::sync::Notify;
 
 use super::*;
-use crate::storage::DownloadManagerType;
+use crate::storage::{DownloadManagerType, DownloadPhase};
 
 type RegistryResult = Result<Vec<Model>, RegistryError>;
 
@@ -389,9 +389,18 @@ async fn discovered_downloadable_models_have_storage_entries_when_returned() {
         accessibility: ModelAccessibility::OnDevice {
             source: shoji::types::model::ModelSource::Registry {
                 toolchain_version: "1".into(),
-                repository: None,
+                repository: Some(Repository {
+                    identifier: "test/downloadable".into(),
+                    commit_hash: Some("a".repeat(40)),
+                    paths: None,
+                }),
                 source_repository: None,
-                files: vec![],
+                files: vec![shoji::types::basic::File {
+                    url: "https://example.invalid/model.bin".into(),
+                    name: "model.bin".into(),
+                    size: 6,
+                    hashes: vec![],
+                }],
             },
         },
         ..model("downloadable")
@@ -549,4 +558,176 @@ async fn disabling_mirai_leaves_the_configured_cache_untouched() {
     let engine = Engine::new(config).await.unwrap();
     assert!(engine.refresh_models().await.unwrap().is_empty());
     assert!(!cache.exists());
+}
+
+#[tokio::test]
+async fn model_path_rejects_stale_descriptor_after_revision_update() {
+    use shoji::types::{basic::File, model::ModelSource};
+
+    let (engine, _directory) = engine().await;
+    engine.add_backend(Arc::new(UzuLlmBackend::new())).await;
+    let current = Engine::toolchain_version();
+    let model_for_commit = |commit: String| {
+        let mut entry = model("updated");
+        entry.backends[0].identifier = "uzu".into();
+        entry.backends[0].version = current.clone();
+        entry.accessibility = ModelAccessibility::OnDevice {
+            source: ModelSource::Registry {
+                toolchain_version: current.clone(),
+                repository: Some(Repository {
+                    identifier: "test/updated".into(),
+                    commit_hash: Some(commit),
+                    paths: None,
+                }),
+                source_repository: None,
+                files: vec![File {
+                    url: "https://example.invalid/model.bin".into(),
+                    name: "model.bin".into(),
+                    size: 6,
+                    hashes: vec![],
+                }],
+            },
+        };
+        entry
+    };
+
+    let old = model_for_commit("a".repeat(40));
+    let new = model_for_commit("b".repeat(40));
+    let old_path = engine.storage.cache_model_path(&old).unwrap();
+    let new_path = engine.storage.cache_model_path(&new).unwrap();
+    std::fs::create_dir_all(&old_path).unwrap();
+    std::fs::write(old_path.join("model.bin"), b"hello\n").unwrap();
+    std::fs::create_dir_all(&new_path).unwrap();
+    std::fs::write(new_path.join("model.bin"), b"hello\n").unwrap();
+
+    engine.storage.refresh(std::slice::from_ref(&new), false).await.unwrap();
+    assert_eq!(engine.model_path(&new).await, Some(new_path.to_string_lossy().into_owned()));
+    assert_eq!(engine.model_path(&old).await, None);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn engine_new_prefers_fresh_catalog_over_warm_cache_and_falls_back_when_offline() {
+    use serde_json::json;
+    use shoji::types::{basic::File, model::ModelSource};
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path, query_param},
+    };
+
+    let commit_1 = "1".repeat(40);
+    let commit_2 = "2".repeat(40);
+    let toolchain = Engine::toolchain_version();
+    let cache = tempfile::tempdir().unwrap();
+
+    let hugging_face = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/models/trymirai/model/revision/{commit_2}")))
+        .and(query_param("blobs", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sha": commit_2,
+            "siblings": [{ "rfilename": "model.bin", "size": 6, "blobId": null, "lfs": null }],
+        })))
+        .mount(&hugging_face)
+        .await;
+
+    let cached_model = Model::external(
+        "trymirai:model".into(),
+        "mirai".into(),
+        "Mirai".into(),
+        "uzu".into(),
+        "Uzu".into(),
+        toolchain.clone(),
+        vec![],
+        ModelAccessibility::OnDevice {
+            source: ModelSource::Registry {
+                toolchain_version: toolchain.clone(),
+                repository: Some(Repository {
+                    identifier: "trymirai/model".into(),
+                    commit_hash: Some(commit_1.clone()),
+                    paths: None,
+                }),
+                source_repository: None,
+                files: vec![File {
+                    url: format!("{}/trymirai/model/resolve/{commit_1}/model.bin", hugging_face.uri()),
+                    name: "model.bin".into(),
+                    size: 6,
+                    hashes: vec![],
+                }],
+            },
+        },
+        None,
+    );
+    let old_checkpoint = cache.path().join("models").join("mirai").join("trymirai-model").join(&commit_1);
+    std::fs::create_dir_all(&old_checkpoint).unwrap();
+    std::fs::write(old_checkpoint.join("model.bin"), b"hello\n").unwrap();
+    std::fs::write(old_checkpoint.join(".mirai-managed"), []).unwrap();
+    std::fs::write(cache.path().join("registry.json"), serde_json::to_vec(&vec![cached_model.clone()]).unwrap())
+        .unwrap();
+
+    // 1. Offline with warm cache: Engine::new falls back to the cached commit_1.
+    let offline_mirai = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/fetch/models"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&offline_mirai)
+        .await;
+    let config = EngineConfig::default()
+        .with_base_path(Some(cache.path().to_string_lossy().into_owned()))
+        .with_download_manager_type(DownloadManagerType::Universal);
+    let offline_engine =
+        Engine::new_with_endpoints(config.clone(), &offline_mirai.uri(), &hugging_face.uri()).await.unwrap();
+    assert!(!offline_engine.catalog_is_refreshing());
+    let resolved_offline = offline_engine.model("trymirai/model".into()).await.unwrap().unwrap();
+    assert_eq!(resolved_offline.checkpoint_version().as_deref(), Some(commit_1.as_str()));
+    assert_eq!(offline_engine.model_path(&resolved_offline).await, Some(old_checkpoint.to_string_lossy().into_owned()));
+
+    // 2. Online with warm cache: Engine::new waits for refresh, serves commit_2, and cleans up commit_1.
+    let online_mirai = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/fetch/models"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(50)).set_body_json(json!({
+            "metadatas": [
+                { "id": "registry-meta", "name": "Mirai", "description": null, "icons": [] },
+                { "id": "backend-meta", "name": "Uzu", "description": null, "icons": [] }
+            ],
+            "models": [{
+                "id": "trymirai:model",
+                "registry": { "id": "mirai", "metadata_id": "registry-meta" },
+                "backends": [{ "id": "uzu", "version": toolchain, "metadata_id": "backend-meta" }],
+                "family": null,
+                "properties": null,
+                "quantization": null,
+                "specializations": [],
+                "accessibility": {
+                    "type": "local",
+                    "reference": {
+                        "type": "mirai",
+                        "toolchain_version": toolchain,
+                        "repository": {
+                            "identifier": "trymirai/model",
+                            "commit_hash": commit_2,
+                            "paths": null
+                        },
+                        "source_repository": null,
+                        "files": []
+                    }
+                },
+                "encodings": []
+            }]
+        })))
+        .mount(&online_mirai)
+        .await;
+    let online_engine = Engine::new_with_endpoints(config, &online_mirai.uri(), &hugging_face.uri()).await.unwrap();
+    assert!(!online_engine.catalog_is_refreshing());
+    let resolved_online = online_engine.model("trymirai/model".into()).await.unwrap().unwrap();
+    assert_eq!(resolved_online.checkpoint_version().as_deref(), Some(commit_2.as_str()));
+    assert!(!old_checkpoint.exists(), "obsolete cached checkpoint must be removed once refreshed");
+
+    // 3. Offline with cold cache: Engine::new returns an error.
+    let cold_cache = tempfile::tempdir().unwrap();
+    let cold_config = EngineConfig::default()
+        .with_base_path(Some(cold_cache.path().to_string_lossy().into_owned()))
+        .with_download_manager_type(DownloadManagerType::Universal);
+    assert!(Engine::new_with_endpoints(cold_config, &offline_mirai.uri(), &hugging_face.uri()).await.is_err());
 }

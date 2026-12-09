@@ -1,12 +1,13 @@
 use anyhow::{Context, bail, ensure};
 use syn::{Expr, ExprLit, ItemEnum, Lit, Variant};
 
-use crate::common::gpu_types::ensure_repr_c;
+use crate::common::gpu_types::{ensure_repr_c, parse_doc_comments};
 
 #[derive(Debug)]
 pub struct GpuTypeEnumVariant {
     pub name: Box<str>,
     pub discriminant: u32,
+    pub docs: Box<[Box<str>]>,
 }
 
 impl GpuTypeEnumVariant {
@@ -15,6 +16,7 @@ impl GpuTypeEnumVariant {
         discriminant: &mut u32,
     ) -> anyhow::Result<Self> {
         let name = variant.ident.to_string().into();
+        let docs = parse_doc_comments(&variant.attrs);
 
         if let Some((_, cur_discriminant)) = variant.discriminant {
             let Expr::Lit(ExprLit {
@@ -35,6 +37,7 @@ impl GpuTypeEnumVariant {
         Ok(Self {
             name,
             discriminant: cur_discriminant,
+            docs,
         })
     }
 }
@@ -43,11 +46,13 @@ impl GpuTypeEnumVariant {
 pub struct GpuTypeEnum {
     pub name: Box<str>,
     pub variants: Box<[GpuTypeEnumVariant]>,
+    pub docs: Box<[Box<str>]>,
 }
 
 impl GpuTypeEnum {
     pub fn parse(item: ItemEnum) -> anyhow::Result<Self> {
         ensure_repr_c(&item.attrs)?;
+        let docs = parse_doc_comments(&item.attrs);
 
         Ok(Self {
             name: item.ident.to_string().into(),
@@ -58,6 +63,7 @@ impl GpuTypeEnum {
                     .map(|variant| GpuTypeEnumVariant::parse(variant, &mut discriminant))
                     .collect::<anyhow::Result<Box<[GpuTypeEnumVariant]>>>()?
             },
+            docs,
         })
     }
 }

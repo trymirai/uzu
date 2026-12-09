@@ -1,4 +1,6 @@
 // Auto-generated from gpu_types/d4s4 - do not edit manually
+//
+// Fixed layout of the D4S4 embedding format (lalamo's `LatticeSpec` with kind `d4`).
 #pragma once
 
 #include <metal_stdlib>

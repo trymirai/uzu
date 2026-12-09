@@ -114,16 +114,18 @@ impl Model {
     pub fn checkpoint_version(&self) -> Option<String> {
         match &self.accessibility {
             ModelAccessibility::OnDevice {
-                source:
-                    ModelSource::Registry {
-                        toolchain_version,
-                        repository,
-                        ..
-                    },
+                source: ModelSource::Registry {
+                    repository,
+                    ..
+                },
             } => repository
                 .as_ref()
-                .and_then(|repository| repository.commit_hash.clone())
-                .or_else(|| Some(toolchain_version.clone())),
+                .and_then(|repository| repository.commit_hash.as_deref())
+                .filter(|commit| {
+                    commit.len() == 40
+                        && commit.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+                })
+                .map(str::to_string),
             _ => None,
         }
     }

@@ -323,6 +323,14 @@ impl<B: Backend> Attention<B> {
         });
 
         let attention_output = {
+            // Allocated before the indexer so they can't alias the block scores RadixTopK still reads (a false barrier).
+            let query_count = self.num_q_heads as usize * batch_dim.size() as usize;
+            let mut queries = command_buffer
+                .allocate_scratch(query_count * self.head_dim as usize)
+                .map_err(AttentionEncodeError::Backend)?;
+            let mut query_scales = command_buffer
+                .allocate_scratch(query_count * DataType::BF16.size_in_bytes())
+                .map_err(AttentionEncodeError::Backend)?;
             let key_blocks = if let Some(indexer) = &self.indexer {
                 let Some(MaybeMut::Mut(state)) = state.as_mut() else {
                     panic!("sparse attention requires mutable state");
@@ -360,13 +368,6 @@ impl<B: Backend> Attention<B> {
             };
 
             let trie = batch_dim.nodes();
-            let query_count = self.num_q_heads as usize * batch_dim.size() as usize;
-            let mut queries = command_buffer
-                .allocate_scratch(query_count * self.head_dim as usize)
-                .map_err(AttentionEncodeError::Backend)?;
-            let mut query_scales = command_buffer
-                .allocate_scratch(query_count * DataType::BF16.size_in_bytes())
-                .map_err(AttentionEncodeError::Backend)?;
             self.prepare(
                 &qkvg,
                 self.projection_dim,

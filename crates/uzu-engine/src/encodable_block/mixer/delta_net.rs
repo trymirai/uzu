@@ -6,9 +6,8 @@ use crate::{
         Backend, CommandBuffer, CommandBufferEncoding, Context, GpuBuffer, Kernels,
         gpu_types::gdn_conv::{CONV_KERNEL_SIZE, CONV_STATE_TAPS},
         kernel::{
-            ConvStateAdvanceKernel, DeltaNetConvPackKernel, DeltaNetConvScanKernel, DeltaNetConvUpdateKernel,
-            DeltaNetNormGateKernel, DeltaNetPrefillKernel, DeltaNetPrefillPrepKernel, DeltaNetUpdateKernel,
-            StateAdvanceKernel,
+            DeltaNetConvPackKernel, DeltaNetConvScanKernel, DeltaNetConvUpdateKernel, DeltaNetNormGateKernel,
+            DeltaNetPrefillKernel, DeltaNetPrefillPrepKernel, DeltaNetUpdateKernel, StateAdvanceKernel,
             delta_net_chunked_prefill::{DeltaNetChunkedPrefill, DeltaNetChunkedPrefillArgs},
             delta_net_tree_verify::DeltaNetTreeVerify as DeltaNetTreeVerifyTrait,
             matmul::{ActivationFormat, MatmulA},
@@ -54,7 +53,6 @@ pub struct DeltaNetState<B: Backend> {
     ssm_state: B::GlobalGpuBuffer,
     suffix_status: Option<DeltaNetSuffixStatus<B>>,
     state_advance: <B::Kernels as Kernels>::StateAdvanceKernel,
-    conv_state_advance: Option<<B::Kernels as Kernels>::ConvStateAdvanceKernel>,
     conv_dim: u32,
     total_proj_dim: u32,
     is_empty: bool,
@@ -92,15 +90,6 @@ impl<B: Backend> MixerState<B> for DeltaNetState<B> {
                 beta,
             } => {
                 let accepted_indices_buffer = command_buffer.allocate_constant_from_slice(accepted_indices)?;
-                self.conv_state_advance.as_ref().expect("tree suffix requires convolution state advance").encode(
-                    &in_proj,
-                    &accepted_indices_buffer,
-                    &mut self.conv_state,
-                    accepted_indices.len() as u32,
-                    self.total_proj_dim,
-                    self.conv_dim,
-                    command_buffer,
-                );
                 self.state_advance.encode(
                     &k,
                     &v,
@@ -108,7 +97,11 @@ impl<B: Backend> MixerState<B> for DeltaNetState<B> {
                     &beta,
                     &accepted_indices_buffer,
                     &mut self.ssm_state,
+                    &in_proj,
+                    &mut self.conv_state,
                     accepted_indices.len() as u32,
+                    self.total_proj_dim,
+                    self.conv_dim,
                     command_buffer,
                 );
             },
@@ -650,18 +643,11 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
             self.num_groups,
         )?;
 
-        let conv_state_advance = self
-            .tree_verify
-            .as_ref()
-            .map(|_| <B::Kernels as Kernels>::ConvStateAdvanceKernel::new(context, self.outer_data_type))
-            .transpose()?;
-
         Ok(Box::new(DeltaNetState {
             conv_state,
             ssm_state,
             suffix_status: None,
             state_advance,
-            conv_state_advance,
             conv_dim: self.conv_dim,
             total_proj_dim: self.total_proj_dim,
             is_empty: true,

@@ -184,6 +184,21 @@ impl Storage {
         Ok(self.model(identifier).await?.state())
     }
 
+    pub async fn ready_model_path(
+        &self,
+        model: &Model,
+    ) -> Option<PathBuf> {
+        let cache_path = self.cache_model_path(model)?;
+        let task = self.model(&model.identifier).await.ok()?;
+        if task.request().destination != cache_path {
+            return None;
+        }
+        if !matches!(task.state().phase, download_manager::DownloadPhase::Downloaded {}) {
+            return None;
+        }
+        Some(cache_path)
+    }
+
     pub async fn refresh_state(
         &self,
         identifier: &ModelIdentifier,
@@ -329,10 +344,13 @@ impl Storage {
         let cache_path = self.cache_model_path(model).ok_or_else(|| StorageError::UnsupportedModel {
             identifier: model.identifier.clone(),
         })?;
-        if files.iter().any(|file| {
-            file.name.contains(['\\', ':'])
-                || file.name.split('/').any(|s| !single_component(s) || s == MANAGED_CHECKPOINT)
-        }) {
+        if files.is_empty()
+            || files.iter().any(|file| {
+                !same_origin(&file.url, &self.config.huggingface_url)
+                    || file.name.contains(['\\', ':'])
+                    || file.name.split('/').any(|s| !single_component(s) || s == MANAGED_CHECKPOINT)
+            })
+        {
             return Err(StorageError::UnsupportedModel {
                 identifier: model.identifier.clone(),
             });
@@ -340,16 +358,10 @@ impl Storage {
         let subrequests = files
             .iter()
             .map(|file| {
-                // Other origins reject a foreign bearer token: the Mirai CDN answers 401 to one.
-                let bearer_token = self
-                    .config
-                    .huggingface_api_key
-                    .clone()
-                    .filter(|_| same_origin(&file.url, &self.config.huggingface_url));
                 DownloadTaskRequest::file()
                     .destination(&file.name)
                     .source_url(&file.url)
-                    .maybe_bearer_token(bearer_token)
+                    .maybe_bearer_token(self.config.huggingface_api_key.clone())
                     .maybe_expected_bytes(u64::try_from(file.size).ok())
                     .build()
             })
