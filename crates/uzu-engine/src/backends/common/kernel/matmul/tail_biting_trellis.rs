@@ -195,7 +195,7 @@ pub trait TailBitingTrellisKernel: Sized + Send + Sync {
     ) -> Result<(), <Self::Backend as Backend>::Error>;
 }
 
-#[cfg(any(backend = "webgpu", backend = "vulkan", backend = "cpu", backend = "metal"))]
+#[cfg(any(backend = "webgpu", backend = "vulkan"))]
 impl<B: Backend<Kernels: Kernels<TailBitingTrellisKernel = super::super::Unsupported<B>>>> TailBitingTrellisKernel
     for super::super::Unsupported<B>
 {

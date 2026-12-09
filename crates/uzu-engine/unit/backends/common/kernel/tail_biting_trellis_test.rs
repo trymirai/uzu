@@ -2,6 +2,8 @@ use futures::executor::block_on;
 use half::{bf16, f16};
 use uzu_engine_macros::uzu_test;
 
+#[cfg(backend = "metal")]
+use crate::backends::metal::Metal;
 use crate::{
     backends::{
         common::{
@@ -204,6 +206,22 @@ impl Case {
         block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
         buffer_to_vec::<B, bf16>(context, &output).iter().map(|value| value.to_f32()).collect()
     }
+
+    /// The stored-basis weights decoded on backend `B`.
+    #[cfg(backend = "metal")]
+    fn decode<B: Backend>(
+        &self,
+        context: &B::Context,
+        kernel: &<B::Kernels as Kernels>::TailBitingTrellisKernel,
+    ) -> Vec<bf16> {
+        let codes = create_buffer_with_data::<B, u32>(context, &self.codes);
+        let row_scales = create_buffer_with_data::<B, f16>(context, &self.row_scales);
+        let mut weights = create_buffer::<B, bf16>(context, (self.rows * self.columns) as usize);
+        let mut command_buffer = context.create_command_buffer(None, None).unwrap();
+        kernel.encode_decode(self.matrix(&codes, &row_scales), &mut weights, &mut command_buffer).unwrap();
+        block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
+        buffer_to_vec::<B, bf16>(context, &weights)
+    }
 }
 
 /// bf16 rounds the rotated input, the GEMV output and the rotated output: allow a few bf16 steps of the output scale.
@@ -222,6 +240,10 @@ fn assert_close(
 fn tail_biting_trellis_linear_steps_match_the_format() {
     let cpu = create_context::<Cpu>();
     let cpu_kernel = <<Cpu as Backend>::Kernels as Kernels>::TailBitingTrellisKernel::new(&cpu).unwrap();
+    #[cfg(backend = "metal")]
+    let metal = create_context::<Metal>();
+    #[cfg(backend = "metal")]
+    let metal_kernel = <<Metal as Backend>::Kernels as Kernels>::TailBitingTrellisKernel::new(&metal).unwrap();
     // K = 512 and 2048 reach the 32-lane GEMV, K = 1152 the eight-lane one (with a 128 input block).
     for (index, code) in TailBitingTrellisCode::ALL.into_iter().enumerate() {
         for (rows, columns) in [(256, 512), (128, 2048), (256, 1152)] {
@@ -235,6 +257,12 @@ fn tail_biting_trellis_linear_steps_match_the_format() {
                 let label = format!("{code:?} {rows}x{columns} M={batch}");
                 assert_close(&case.run::<Cpu>(&cpu, &cpu_kernel, &input, batch), &expected, &label);
             }
+            #[cfg(backend = "metal")]
+            assert_eq!(
+                case.decode::<Metal>(&metal, &metal_kernel),
+                case.decode::<Cpu>(&cpu, &cpu_kernel),
+                "{code:?} decode"
+            );
         }
     }
 }

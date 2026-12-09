@@ -1,4 +1,4 @@
-#[cfg(any(backend = "webgpu", backend = "cpu", backend = "vulkan", backend = "metal"))]
+#[cfg(any(backend = "webgpu", backend = "cpu", backend = "vulkan"))]
 use std::{convert::Infallible, marker::PhantomData};
 
 use crate::backends::common::Backend;
@@ -40,7 +40,7 @@ pub trait Kernels: Sized {
     type RadixTopKSmall: radix_top_k_small::RadixTopKSmall<Backend = Self::Backend>;
 }
 
-#[cfg(any(backend = "webgpu", backend = "cpu", backend = "vulkan", backend = "metal"))]
+#[cfg(any(backend = "webgpu", backend = "cpu", backend = "vulkan"))]
 pub struct Unsupported<B: Backend> {
     never: Infallible,
     _marker: PhantomData<fn() -> B>,
