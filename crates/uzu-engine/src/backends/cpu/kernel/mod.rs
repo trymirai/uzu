@@ -15,7 +15,7 @@ mod gated_residual;
 mod gdn;
 mod linearize_tree;
 mod logit_transform;
-mod matmul;
+pub(crate) mod matmul;
 mod moe;
 mod ngram_injection;
 mod normalization;
