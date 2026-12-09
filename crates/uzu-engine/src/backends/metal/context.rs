@@ -48,7 +48,7 @@ pub struct MetalContext {
     pub supports_mxu_narrow_tile_sizes: bool,
     pub supports_simdgroup_parallel_forward_progress: bool,
     pub device_name: String,
-    pub(super) residency_set: Arc<Mutex<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
+    pub(super) residency_set: Retained<ProtocolObject<dyn MTLResidencySet>>,
     pub command_queue: Retained<ProtocolObject<dyn MTL4CommandQueue>>,
     pub(super) sparse_queue: Retained<ProtocolObject<dyn MTL4CommandQueue>>,
     pub(super) sparse_event: Retained<ProtocolObject<dyn MTLEvent>>,
@@ -168,7 +168,7 @@ impl Context for MetalContext {
 
         let block_allocator = BlockAllocator::new(16 * 1024);
 
-        let heaps = MetalHeaps::new(device.clone(), peak_memory_usage.clone(), MTLSparsePageSize::KB256, 256);
+        let heaps = MetalHeaps::new(device.clone(), peak_memory_usage.clone(), MTLSparsePageSize::SIZE_256, 256);
 
         Ok(Arc::new_cyclic(|weak_self: &Weak<Self>| Self {
             device,
@@ -178,7 +178,7 @@ impl Context for MetalContext {
             supports_mxu_narrow_tile_sizes,
             supports_simdgroup_parallel_forward_progress,
             device_name,
-            residency_set: Arc::new(Mutex::new(residency_set)),
+            residency_set,
             command_queue,
             sparse_queue,
             sparse_event,

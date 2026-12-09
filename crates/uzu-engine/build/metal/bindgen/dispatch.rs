@@ -75,7 +75,7 @@ fn build_axis_dispatch(
     let (threads, threads_per_group): (Vec<TokenStream>, Vec<TokenStream>) = axis_pairs.into_iter().unzip();
 
     let dispatch_code = quote! {
-        command_buffer.compute_encoder.dispatch_threads_threads_per_threadgroup(
+        command_buffer.compute_encoder.dispatch_threads(
             MTLSize::new(#((#threads) as usize, )*),
             MTLSize::new(#((#threads_per_group) as usize, )*),
         );
@@ -94,7 +94,7 @@ fn build_indirect_dispatch(
     threads.extend(repeat_n(quote! { 1 }, 3 - threads.len()));
 
     let dispatch_code = quote! {
-        command_buffer.compute_encoder.dispatch_threadgroups_with_indirect_buffer_threads_per_threadgroup(
+        command_buffer.compute_encoder.dispatch_threadgroups_indirect(
             __dsl_indirect_dispatch_buffer.0.gpu_address() + __dsl_indirect_dispatch_buffer.1.start as u64,
             MTLSize::new(#((#threads) as usize, )*),
         );
@@ -150,7 +150,7 @@ fn build_direct_dispatch(
             if context.supports_simdgroup_parallel_forward_progress {
                 let __dsl_threadgroups = MTLSize::new(#((#static_groups) as usize, )*);
                 let __dsl_threads_per_group = MTLSize::new(#((#static_threads) as usize, )*);
-                let __dsl_recommended = pipeline.recommended_persistent_threadgroups_per_grid(__dsl_threads_per_group);
+                let __dsl_recommended = pipeline.recommended_persistent_threadgroups_per_grid_for_threads_per_threadgroup(__dsl_threads_per_group);
                 let __dsl_total_threadgroups =
                     __dsl_threadgroups.width * __dsl_threadgroups.height * __dsl_threadgroups.depth;
                 assert!(
@@ -167,7 +167,7 @@ fn build_direct_dispatch(
     };
 
     let dispatch_code = quote! {
-        command_buffer.compute_encoder.dispatch_threadgroups_threads_per_threadgroup(
+        command_buffer.compute_encoder.dispatch_threadgroups(
             MTLSize::new(#((#groups) as usize, )*),
             MTLSize::new(#((#threads) as usize, )*),
         );

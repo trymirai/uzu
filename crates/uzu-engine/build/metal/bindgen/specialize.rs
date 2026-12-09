@@ -141,13 +141,13 @@ impl SpecializeEmission {
                 let index = argument.function_constant_index;
                 let assignment = match &argument.lowering {
                     SpecializeLowering::Direct => {
-                        quote! { function_constants.set_value(&#name, #index); }
+                        quote! { function_constants.set_constant_value(&#name, #index); }
                     },
                     SpecializeLowering::Enum => {
-                        quote! { function_constants.set_value(&(#name as u32), #index); }
+                        quote! { function_constants.set_constant_value(&(#name as u32), #index); }
                     },
                     SpecializeLowering::OptionSet => {
-                        quote! { function_constants.set_value(&#name.bits(), #index); }
+                        quote! { function_constants.set_constant_value(&#name.bits(), #index); }
                     },
                 };
                 if argument.optional {
