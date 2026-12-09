@@ -162,6 +162,8 @@ fn test<T: DataTypeRepr + Float + Debug + Display>(
 #[case::batched_unaligned_n(2, 128, 11)]
 #[case::batched_split_k(8, 2048, 256)]
 #[case::unaligned_k(1, 33, 64)]
+#[case::max_batch_unaligned_k(8, 33, 64)]
+#[case::max_batch_unaligned_n(8, 128, 11)]
 #[case::unaligned_n(1, 128, 11)]
 #[case::large(1, 4096, 2048)]
 #[case::small_n(1, 128, 3)]
