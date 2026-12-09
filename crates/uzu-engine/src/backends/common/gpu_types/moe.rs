@@ -8,6 +8,7 @@ pub enum MoeExpertFormat {
     MiraiM,
     MiraiS,
     Nvfp4,
+    TailBitingTrellis,
 }
 
 #[repr(C)]

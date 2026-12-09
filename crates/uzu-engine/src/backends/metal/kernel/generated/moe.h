@@ -9,6 +9,7 @@ enum class MoeExpertFormat : uint32_t {
   MiraiM = 0,
   MiraiS = 1,
   Nvfp4 = 2,
+  TailBitingTrellis = 3,
 };
 
 enum class MoeRoutingMode : uint32_t {

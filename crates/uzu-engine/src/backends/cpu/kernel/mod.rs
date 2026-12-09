@@ -15,7 +15,7 @@ mod gated_residual;
 mod gdn;
 mod linearize_tree;
 mod logit_transform;
-mod matmul;
+pub(crate) mod matmul;
 mod moe;
 mod ngram_injection;
 mod normalization;
@@ -41,6 +41,7 @@ impl Kernels for CpuKernels {
     type DeltaNetChunkedPrefill = Unsupported<Cpu>;
     type DeltaNetTreeVerify = Unsupported<Cpu>;
     type MatmulKernel = matmul::MatmulCpuKernel;
+    type TailBitingTrellisKernel = matmul::tail_biting_trellis::CpuTailBitingTrellisKernel;
     type MoeKernel = moe::CpuMoeKernel;
     type RadixTopKSmall = radix_top_k_small::CpuRadixTopKSmall;
 }

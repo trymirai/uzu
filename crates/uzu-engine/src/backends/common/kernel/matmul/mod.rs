@@ -5,6 +5,7 @@ mod matmul_a;
 mod matmul_b;
 mod output;
 pub mod routing;
+pub mod tail_biting_trellis;
 
 pub use arguments::{MatmulArguments, MatmulGather};
 pub use d_ops::MatmulDOps;

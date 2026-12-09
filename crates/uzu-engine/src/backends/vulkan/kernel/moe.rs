@@ -72,6 +72,10 @@ impl MoeKernel for VkMoeKernel {
         assert!((1..=num_routed_total_experts).contains(&num_routed_active_experts));
         assert!(num_shared_experts + num_routed_active_experts <= 256);
         assert!(!has_shared_gate || num_shared_experts > 0);
+        assert!(
+            expert_format != MoeExpertFormat::TailBitingTrellis,
+            "tail-biting trellis experts run on the Metal and CPU backends only"
+        );
         let trellis = expert_format == MoeExpertFormat::MiraiS;
         assert!(!trellis || (model_dim.is_power_of_two() && hidden_dim.is_power_of_two() && model_dim <= 2048));
         let gate_soft_cap = activation.gate_soft_cap.is_some();
