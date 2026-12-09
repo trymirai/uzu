@@ -11,6 +11,8 @@ pub struct TreeVerifyNewArguments {
     pub head_v_dim: u32,
     pub has_conv_bias: bool,
     pub act_type: ActivationType,
+    /// 0 when the kernel does not write the out projection's input.
+    pub output_hadamard_size: u32,
 }
 
 pub struct TreeVerifyEncodeArguments<'a, B: Backend> {
@@ -30,6 +32,10 @@ pub struct TreeVerifyEncodeArguments<'a, B: Backend> {
     pub norm_epsilon: f32,
     pub activation_alpha: f32,
     pub tree_size: u32,
+    /// Given exactly when `output_hadamard_size != 0`.
+    pub output_codes: Option<&'a mut B::ScratchBuffer>,
+    pub output_scales: Option<&'a mut B::ScratchBuffer>,
+    pub output_signs: Option<&'a B::GlobalGpuBuffer>,
 }
 
 #[cfg(test)]

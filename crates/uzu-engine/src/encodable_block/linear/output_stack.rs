@@ -166,7 +166,7 @@ impl<B: Backend> OutputStack<B> {
         } else {
             mode
         };
-        let mut external = None;
+        let mut input_preparation = None;
         let mut parts = Vec::with_capacity(specs.len());
         for (index, (rows, spec)) in specs.into_iter().enumerate() {
             let part_tree = stacked.then(|| tree.subtree(&format!("parts.{index}")));
@@ -243,14 +243,16 @@ impl<B: Backend> OutputStack<B> {
                 && matches!(mode,
                     InputPreparationMode::AllowExternal { allow_quantized_activations }
                         if allow_quantized_activations || format == ActivationFormat::Bf16);
-            let (rht, format) = if use_external {
-                external = rht.map(|rht| LinearInputPreparation {
+            if use_external || matches!(mode, InputPreparationMode::InLinearWithMetadata) {
+                input_preparation = rht.map(|rht| LinearInputPreparation {
                     rht: InputRhtParameters {
                         hadamard_size: rht.hadamard_size,
                         signs: rht.signs.clone(),
                     },
                     activation_format: format,
                 });
+            }
+            let (rht, format) = if use_external {
                 (None, ActivationFormat::Bf16)
             } else {
                 (rht, format)
@@ -284,7 +286,7 @@ impl<B: Backend> OutputStack<B> {
                 output_dim,
                 output_rotation,
             },
-            external,
+            input_preparation,
         ))
     }
 }

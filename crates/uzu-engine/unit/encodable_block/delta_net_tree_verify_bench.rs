@@ -32,6 +32,7 @@ fn bench_delta_net_tree_verify(c: &mut Criterion) {
         head_v_dim: HEAD_DIM as u32,
         has_conv_bias: false,
         act_type: ActivationType::SILU,
+        output_hadamard_size: 0,
     };
     let context = block_on(<Metal as Backend>::Context::new()).unwrap();
     let started = Instant::now();
@@ -84,6 +85,9 @@ fn bench_delta_net_tree_verify(c: &mut Criterion) {
                             norm_epsilon: 1e-6,
                             activation_alpha: 1.0,
                             tree_size: tree_size as u32,
+                            output_codes: None,
+                            output_scales: None,
+                            output_signs: None,
                         },
                         command_buffer,
                     )

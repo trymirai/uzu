@@ -11,7 +11,11 @@ use crate::{
                 gdn_conv::{CONV_KERNEL_SIZE, CONV_STATE_TAPS},
                 trie::TrieNode,
             },
-            kernel::{DeltaNetConvUpdateKernel, DeltaNetUpdateKernel, TreeVerifyKernel},
+            kernel::{
+                ActivationFormat, ActivationQuantization, ActivationTransform, DeltaNetConvUpdateKernel,
+                DeltaNetUpdateKernel, TreeVerifyKernel, delta_net_tree_verify::DeltaNetTreeVerify,
+                matmul::Int8CodeLayout,
+            },
         },
         cpu::Cpu,
     },
@@ -31,6 +35,7 @@ const DIM: usize = 128;
 const KEY_DIM: usize = K_HEADS * DIM;
 const VALUE_DIM: usize = V_HEADS * DIM;
 const CONV_DIM: usize = 2 * KEY_DIM + VALUE_DIM;
+const HADAMARD_SIZE: u32 = 32;
 const PROJ_DIM: usize = CONV_DIM + VALUE_DIM + 2 * V_HEADS;
 
 fn wave<T: Float>(
@@ -89,6 +94,7 @@ fn verify<B: Backend>(
         },
         has_bias,
         act,
+        HADAMARD_SIZE,
     )
     .unwrap();
     let buffer = |values: Vec<f32>| create_buffer_with_data::<B, f32>(&context, &values);
@@ -104,6 +110,12 @@ fn verify<B: Backend>(
     let [mut o, mut k, mut v] =
         [VALUE_DIM, KEY_DIM, VALUE_DIM].map(|width| create_buffer::<B, bf16>(&context, n * width));
     let [mut beta, mut decay] = [(); 2].map(|()| create_buffer::<B, f32>(&context, n * V_HEADS));
+    let [mut codes, mut expected_codes] = [(); 2].map(|()| create_buffer::<B, i8>(&context, n * VALUE_DIM));
+    let [mut scales, mut expected_scales] = [(); 2].map(|()| create_buffer::<B, f32>(&context, n * V_HEADS));
+    let signs = create_buffer_with_data::<B, i32>(
+        &context,
+        &(0..VALUE_DIM as i32).map(|i| 1 - 2 * (i % 3 % 2)).collect::<Vec<_>>(),
+    );
 
     let mut cmd = context.create_command_buffer(None, None).unwrap();
     kernel.encode(
@@ -121,6 +133,9 @@ fn verify<B: Backend>(
         &mut v,
         &mut beta,
         &mut decay,
+        Some(&mut codes),
+        Some(&mut scales),
+        Some(&signs),
         1e-6,
         1.0,
         n as u32,
@@ -129,7 +144,25 @@ fn verify<B: Backend>(
         DIM as u32,
         &mut cmd,
     );
+    let quantization =
+        ActivationQuantization::new(DIM as u32, DIM as u32, false, Int8CodeLayout::for_right_bits(8).unwrap()).unwrap();
+    ActivationTransform::<B>::quantize(&context, DataType::BF16, HADAMARD_SIZE, ActivationFormat::Int8(quantization))
+        .unwrap()
+        .encode_quantize(
+            &o,
+            &mut expected_codes,
+            &mut expected_scales,
+            None::<&mut B::GlobalGpuBuffer>,
+            Some(&signs),
+            n as u32,
+            VALUE_DIM as u32,
+            &mut cmd,
+        );
     submit_command_buffer(cmd);
+    if <<B::Kernels as Kernels>::DeltaNetTreeVerify as DeltaNetTreeVerify>::writes_out_input() {
+        assert_eq!(buffer_to_vec::<B, i8>(&context, &codes), buffer_to_vec::<B, i8>(&context, &expected_codes));
+        assert_eq!(buffer_to_vec::<B, f32>(&context, &scales), buffer_to_vec::<B, f32>(&context, &expected_scales));
+    }
     let [o, k, v] =
         [o, k, v].map(|buf| buffer_to_vec::<B, bf16>(&context, &buf).into_iter().map(f32::from).collect::<Vec<_>>());
 

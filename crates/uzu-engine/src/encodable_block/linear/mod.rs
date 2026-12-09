@@ -63,6 +63,8 @@ pub type LinearInput<B> = MatmulA<<B as Backend>::ScratchBuffer>;
 
 pub enum InputPreparationMode {
     InLinear,
+    /// Return Hadamard factors and activation format. Keep preparation internal.
+    InLinearWithMetadata,
     AllowExternal {
         allow_quantized_activations: bool,
     },
@@ -223,7 +225,7 @@ impl<B: Backend> dyn Linear<B> {
         .await
     }
 
-    async fn new_with_input_preparation(
+    pub async fn new_with_input_preparation(
         input_dimension: u32,
         output_dimension: u32,
         weights_data_type: DataType,
