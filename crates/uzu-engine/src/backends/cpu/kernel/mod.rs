@@ -41,7 +41,7 @@ impl Kernels for CpuKernels {
     type DeltaNetChunkedPrefill = Unsupported<Cpu>;
     type DeltaNetTreeVerify = Unsupported<Cpu>;
     type MatmulKernel = matmul::MatmulCpuKernel;
-    type TailBitingTrellisKernel = Unsupported<Cpu>;
+    type TailBitingTrellisKernel = matmul::tail_biting_trellis::CpuTailBitingTrellisKernel;
     type MoeKernel = moe::CpuMoeKernel;
     type RadixTopKSmall = radix_top_k_small::CpuRadixTopKSmall;
 }

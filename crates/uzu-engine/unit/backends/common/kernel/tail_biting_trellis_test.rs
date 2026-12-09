@@ -1,12 +1,22 @@
-use half::f16;
+use futures::executor::block_on;
+use half::{bf16, f16};
 use uzu_engine_macros::uzu_test;
 
 use crate::{
     backends::{
-        common::kernel::matmul::tail_biting_trellis::TailBitingTrellisCode,
-        cpu::kernel::matmul::tail_biting_trellis::{decode_matrix, decode_tile},
+        common::{
+            Backend, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context, Kernels,
+            kernel::matmul::tail_biting_trellis::{
+                TailBitingTrellisCode, TailBitingTrellisKernel, TailBitingTrellisMatrix, input_block,
+            },
+        },
+        cpu::{
+            Cpu,
+            kernel::matmul::tail_biting_trellis::{decode_matrix, decode_tile},
+        },
     },
     config::weight_matrix::{AnyWeightMatrixSpec, tail_biting_trellis_spec::TailBitingTrellisSpec},
+    tests::helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, create_context},
 };
 
 /// The format's reference vectors: per code, a check of the 256 values of the xorshift32 tile, a typical code scale,
@@ -52,6 +62,180 @@ fn tail_biting_trellis_tiles_match_the_format_vectors() {
         let row_scales = vec![f16::from_bits(0x3555); 32];
         let weights = decode_matrix(code, &codes, &row_scales, f32::from_bits(code_scale_bits), 32, 32);
         assert_eq!(weights[..4].iter().map(|weight| weight.to_bits()).collect::<Vec<_>>(), first_weights, "{code:?}");
+    }
+}
+
+fn hadamard(values: &mut [f64]) {
+    let mut stride = 1;
+    while stride < values.len() {
+        for start in (0..values.len()).step_by(2 * stride) {
+            for index in start..start + stride {
+                let (low, high) = (values[index], values[index + stride]);
+                values[index] = low + high;
+                values[index + stride] = low - high;
+            }
+        }
+        stride *= 2;
+    }
+    let normalization = 1.0 / (values.len() as f64).sqrt();
+    values.iter_mut().for_each(|value| *value *= normalization);
+}
+
+fn sign(
+    signs: &[u32],
+    index: usize,
+) -> f64 {
+    if (signs[index / 32] >> (index % 32)) & 1 == 1 {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
+struct Case {
+    code: TailBitingTrellisCode,
+    rows: u32,
+    columns: u32,
+    codes: Vec<u32>,
+    row_scales: Vec<f16>,
+    input_signs: Vec<u32>,
+    output_signs: Vec<u32>,
+    code_scale: f32,
+}
+
+impl Case {
+    fn new(
+        code: TailBitingTrellisCode,
+        rows: u32,
+        columns: u32,
+        seed: u32,
+    ) -> Self {
+        let words = code.matrix_words(rows, columns) as usize;
+        let noise = xorshift_words(seed, words + rows as usize + (columns + rows) as usize / 32);
+        let (codes, rest) = noise.split_at(words);
+        let (row_scales, signs) = rest.split_at(rows as usize);
+        let (input_signs, output_signs) = signs.split_at(columns as usize / 32);
+        Self {
+            code,
+            rows,
+            columns,
+            codes: codes.to_vec(),
+            row_scales: row_scales.iter().map(|word| f16::from_f32(0.5 + (word % 1024) as f32 / 2048.0)).collect(),
+            input_signs: input_signs.to_vec(),
+            output_signs: output_signs.to_vec(),
+            code_scale: 1.0 / 64.0,
+        }
+    }
+
+    /// `W x` in f64 from the format's definition: `s_out * H_out(W~ H_in(s_in * x))`.
+    fn reference(
+        &self,
+        input: &[bf16],
+    ) -> Vec<f64> {
+        let (rows, columns) = (self.rows as usize, self.columns as usize);
+        let weights = decode_matrix(self.code, &self.codes, &self.row_scales, self.code_scale, self.rows, self.columns);
+        let mut output = Vec::new();
+        for x in input.chunks_exact(columns) {
+            let mut rotated: Vec<f64> = x
+                .iter()
+                .enumerate()
+                .map(|(index, value)| f64::from(value.to_f32()) * sign(&self.input_signs, index))
+                .collect();
+            rotated.chunks_exact_mut(input_block(self.columns) as usize).for_each(hadamard);
+            let mut y: Vec<f64> = weights
+                .chunks_exact(columns)
+                .map(|row| row.iter().zip(&rotated).map(|(weight, value)| f64::from(*weight) * value).sum())
+                .collect();
+            y.as_chunks_mut::<128>().0.iter_mut().for_each(|block| hadamard(block));
+            output.extend(y.iter().enumerate().map(|(index, value)| value * sign(&self.output_signs, index)));
+        }
+        assert_eq!(output.len(), input.len() / columns * rows);
+        output
+    }
+
+    fn matrix<T>(
+        &self,
+        codes: T,
+        row_scales: T,
+    ) -> TailBitingTrellisMatrix<T> {
+        TailBitingTrellisMatrix {
+            codes,
+            row_scales,
+            code: self.code,
+            code_scale: self.code_scale,
+            rows: self.rows,
+            columns: self.columns,
+        }
+    }
+
+    /// Rotate, GEMV and rotate back on backend `B`.
+    fn run<B: Backend>(
+        &self,
+        context: &B::Context,
+        kernel: &<B::Kernels as Kernels>::TailBitingTrellisKernel,
+        input: &[bf16],
+        batch: u32,
+    ) -> Vec<f32> {
+        let codes = create_buffer_with_data::<B, u32>(context, &self.codes);
+        let row_scales = create_buffer_with_data::<B, f16>(context, &self.row_scales);
+        let input_signs = create_buffer_with_data::<B, u32>(context, &self.input_signs);
+        let output_signs = create_buffer_with_data::<B, u32>(context, &self.output_signs);
+        let input = create_buffer_with_data::<B, bf16>(context, input);
+        let mut rotated = create_buffer::<B, bf16>(context, (batch * self.columns) as usize);
+        let mut sums = create_buffer::<B, f32>(context, (batch * self.columns / 32) as usize);
+        let mut output = create_buffer::<B, bf16>(context, (batch * self.rows) as usize);
+        let mut command_buffer = context.create_command_buffer(None, None).unwrap();
+        kernel
+            .encode_rotate_input(
+                &input,
+                &input_signs,
+                &mut rotated,
+                &mut sums,
+                batch,
+                self.columns,
+                &mut command_buffer,
+            )
+            .unwrap();
+        let matrix = self.matrix(&codes, &row_scales);
+        kernel.encode_gemv(matrix, &rotated, &sums, &mut output, batch, self.rows, &mut command_buffer).unwrap();
+        kernel
+            .encode_rotate_output(&mut output, &output_signs, batch, self.rows, self.rows, &mut command_buffer)
+            .unwrap();
+        block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
+        buffer_to_vec::<B, bf16>(context, &output).iter().map(|value| value.to_f32()).collect()
+    }
+}
+
+/// bf16 rounds the rotated input, the GEMV output and the rotated output: allow a few bf16 steps of the output scale.
+fn assert_close(
+    actual: &[f32],
+    expected: &[f64],
+    label: &str,
+) {
+    let scale = expected.iter().map(|value| value.abs()).fold(0.0, f64::max);
+    for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+        assert!((f64::from(actual) - expected).abs() <= 2e-2 * scale, "{label}: [{index}] {actual} vs {expected}");
+    }
+}
+
+#[uzu_test]
+fn tail_biting_trellis_linear_steps_match_the_format() {
+    let cpu = create_context::<Cpu>();
+    let cpu_kernel = <<Cpu as Backend>::Kernels as Kernels>::TailBitingTrellisKernel::new(&cpu).unwrap();
+    // K = 512 and 2048 reach the 32-lane GEMV, K = 1152 the eight-lane one (with a 128 input block).
+    for (index, code) in TailBitingTrellisCode::ALL.into_iter().enumerate() {
+        for (rows, columns) in [(256, 512), (128, 2048), (256, 1152)] {
+            let case = Case::new(code, rows, columns, 0x9E37_79B9 ^ (index as u32 * 7919 + columns));
+            for batch in [1u32, 2, 3, 4, 8] {
+                let input: Vec<bf16> = xorshift_words(columns + batch, (batch * columns) as usize)
+                    .iter()
+                    .map(|word| bf16::from_f32((*word % 2001) as f32 / 1000.0 - 1.0))
+                    .collect();
+                let expected = case.reference(&input);
+                let label = format!("{code:?} {rows}x{columns} M={batch}");
+                assert_close(&case.run::<Cpu>(&cpu, &cpu_kernel, &input, batch), &expected, &label);
+            }
+        }
     }
 }
 
