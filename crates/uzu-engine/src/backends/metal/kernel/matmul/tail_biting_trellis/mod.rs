@@ -3,7 +3,9 @@ use std::sync::OnceLock;
 use crate::backends::{
     common::{
         Backend, BufferMut, BufferRef,
-        kernel::matmul::tail_biting_trellis::{TailBitingTrellisKernel, TailBitingTrellisMatrix, input_block},
+        kernel::matmul::tail_biting_trellis::{
+            GEMV_MAX_ROWS, TailBitingTrellisKernel, TailBitingTrellisMatrix, input_block,
+        },
     },
     metal::{
         Metal,
@@ -11,8 +13,8 @@ use crate::backends::{
         context::MetalContext,
         error::MetalError,
         kernel::{
-            TailBitingTrellisDecodeMetalKernel, TailBitingTrellisRotateInputMetalKernel,
-            TailBitingTrellisRotateOutputMetalKernel,
+            TailBitingTrellisDecodeMetalKernel, TailBitingTrellisGemvMetalKernel,
+            TailBitingTrellisRotateInputMetalKernel, TailBitingTrellisRotateOutputMetalKernel,
         },
     },
 };
@@ -21,10 +23,35 @@ type GlobalGpuBuffer = <Metal as Backend>::GlobalGpuBuffer;
 
 const MIN_BLOCK: u32 = 128;
 
+/// `(input rows, output rows, reduction lanes, simdgroups)` of a GEMV threadgroup. Must agree with
+/// `tail_biting_trellis_gemv.metal`'s CONSTRAINT.
+const GEMV_GEOMETRIES: [(u32, u32, u32, u32); 6] =
+    [(1, 8, 32, 8), (2, 8, 32, 8), (4, 16, 32, 8), (1, 16, 8, 2), (2, 16, 8, 2), (8, 16, 8, 2)];
+
+/// Measured on a whole Qwen4 decode step: M rounds up to 1, 2, 4 or 8; M <= 4 runs on 32 reduction lanes when 512
+/// divides K; everything else on the eight-lane family.
+fn gemv_geometry(
+    rows: u32,
+    columns: u32,
+) -> usize {
+    assert!((1..=GEMV_MAX_ROWS).contains(&rows));
+    let batch = rows.next_power_of_two();
+    match (batch, columns.is_multiple_of(512)) {
+        (1, true) => 0,
+        (2, true) => 1,
+        (4, true) => 2,
+        (1, false) => 3,
+        (2 | 4, false) => 4,
+        (8, _) => 5,
+        _ => unreachable!(),
+    }
+}
+
 pub struct MetalTailBitingTrellisKernel {
     rotate_input: [OnceLock<TailBitingTrellisRotateInputMetalKernel>; 6],
     rotate_output: TailBitingTrellisRotateOutputMetalKernel,
     decode: [OnceLock<TailBitingTrellisDecodeMetalKernel>; 7],
+    gemv: [[OnceLock<TailBitingTrellisGemvMetalKernel>; GEMV_GEOMETRIES.len()]; 7],
 }
 
 impl TailBitingTrellisKernel for MetalTailBitingTrellisKernel {
@@ -35,6 +62,7 @@ impl TailBitingTrellisKernel for MetalTailBitingTrellisKernel {
             rotate_input: Default::default(),
             rotate_output: TailBitingTrellisRotateOutputMetalKernel::new(context, false)?,
             decode: Default::default(),
+            gemv: Default::default(),
         })
     }
 
@@ -62,15 +90,37 @@ impl TailBitingTrellisKernel for MetalTailBitingTrellisKernel {
 
     fn encode_gemv(
         &self,
-        _matrix: TailBitingTrellisMatrix<impl BufferRef<Backend = Metal>>,
-        _rotated: impl BufferRef<Backend = Metal>,
-        _sums: impl BufferRef<Backend = Metal>,
-        _output: impl BufferMut<Backend = Metal>,
-        _rows: u32,
-        _row_stride: u32,
-        _command_buffer: &mut MetalCommandBufferEncoding,
+        matrix: TailBitingTrellisMatrix<impl BufferRef<Backend = Metal>>,
+        rotated: impl BufferRef<Backend = Metal>,
+        sums: impl BufferRef<Backend = Metal>,
+        output: impl BufferMut<Backend = Metal>,
+        rows: u32,
+        row_stride: u32,
+        command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
-        unimplemented!("the Metal tail-biting trellis GEMV lands in the next change")
+        let geometry = gemv_geometry(rows, matrix.columns);
+        let (input_rows, output_rows, lanes, simdgroups) = GEMV_GEOMETRIES[geometry];
+        assert!(matrix.rows.is_multiple_of(output_rows) && matrix.columns.is_multiple_of(16 * lanes));
+        let context = command_buffer.context.clone();
+        let code = matrix.code as u32;
+        let kernel = self.gemv[code as usize][geometry].get_or_init(|| {
+            TailBitingTrellisGemvMetalKernel::new(&context, code, input_rows, output_rows, lanes, simdgroups)
+                .expect("Failed to create tail-biting trellis GEMV")
+        });
+        kernel.encode(
+            matrix.codes,
+            matrix.row_scales,
+            rotated,
+            sums,
+            output,
+            matrix.columns,
+            matrix.rows,
+            row_stride,
+            rows,
+            matrix.code_scale,
+            command_buffer,
+        );
+        Ok(())
     }
 
     fn encode_decode(

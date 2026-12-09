@@ -256,6 +256,8 @@ fn tail_biting_trellis_linear_steps_match_the_format() {
                 let expected = case.reference(&input);
                 let label = format!("{code:?} {rows}x{columns} M={batch}");
                 assert_close(&case.run::<Cpu>(&cpu, &cpu_kernel, &input, batch), &expected, &label);
+                #[cfg(backend = "metal")]
+                assert_close(&case.run::<Metal>(&metal, &metal_kernel, &input, batch), &expected, &label);
             }
             #[cfg(backend = "metal")]
             assert_eq!(
