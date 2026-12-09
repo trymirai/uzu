@@ -484,7 +484,7 @@ fn emit_buffer_set(buffer: &BufferArgument) -> TokenStream {
     let name = &buffer.name;
     let buffer_index = buffer.buffer_index;
     let unconditional_set = quote! {
-        command_buffer.argument_table.set_address_at_index(#name.0.gpu_address() + #name.1.start as u64, #buffer_index);
+        command_buffer.argument_table.set_address(#name.0.gpu_address() + #name.1.start as u64, #buffer_index);
     };
     match &buffer.condition {
         Some(condition) => {
@@ -638,7 +638,7 @@ fn emit_constant_buffer_set(
 ) -> TokenStream {
     let parts_name = format_ident!("__dsl_argument_buffer_parts_{}", name);
     let unconditional_set = quote! {
-        command_buffer.argument_table.set_address_at_index(#parts_name.0.gpu_address() + #parts_name.1.start as u64, #buffer_index);
+        command_buffer.argument_table.set_address(#parts_name.0.gpu_address() + #parts_name.1.start as u64, #buffer_index);
     };
     match condition {
         Some(condition) => {
@@ -665,7 +665,7 @@ fn emit_shared_set(shared: &SharedArgument) -> TokenStream {
         None => length.clone(),
     };
     quote! {
-        command_buffer.compute_encoder.set_threadgroup_memory_length_at_index(#length, #threadgroup_index);
+        command_buffer.compute_encoder.set_threadgroup_memory_length(#length, #threadgroup_index);
     }
 }
 

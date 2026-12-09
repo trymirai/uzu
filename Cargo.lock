@@ -1875,7 +1875,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -4968,15 +4968,14 @@ dependencies = [
 
 [[package]]
 name = "mtl-rs"
-version = "0.3.0"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4aa9291872296e9e734b0caf6e7a933fe6861d25ed86240461d6114355f7dbbf"
+checksum = "432740103cb16b96a6a4615ff757e1e33881c45fad2a8d19fe22643243aa3724"
 dependencies = [
  "bitflags 2.13.2",
  "block2",
  "dispatch2",
  "objc2",
- "objc2-core-foundation",
  "objc2-foundation",
  "objc2-io-surface",
 ]

@@ -93,7 +93,7 @@ objc2-image-io = { version = "0.3.2", default-features = false, features = [
 ] }
 objc2-io-kit = { version = "0.3.2", default-features = false, features = ["libc", "ps"] }
 obfstr = "0.4.6"
-metal = { package = "mtl-rs", version = "0.3.0" }
+metal = { package = "mtl-rs", version = "0.5.4" }
 wgpu = { git = "https://github.com/gfx-rs/wgpu", branch = "v30" } # TODO: switch to published version after upstream releases one with next trait solver overflow fix
 block2 = "0.6.2"
 bytemuck = "1.25.2"
