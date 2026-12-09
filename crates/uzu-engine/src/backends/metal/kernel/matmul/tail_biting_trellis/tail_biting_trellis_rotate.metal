@@ -4,14 +4,6 @@
 
 using namespace metal;
 
-// Tail-biting trellis rotations: `W x = s_out * H_out(W~ H_in(s_in * x))`,
-// with `H` the orthonormal Sylvester Hadamard over contiguous blocks and `s`
-// sign bits (bit `c % 32` of word `c / 32`; a set bit is -1).
-//
-// A thread holds 8 consecutive values of one block: strides 1..4 are in
-// registers, strides 8..128 across simdgroup lanes, longer strides through
-// threadgroup memory.
-
 namespace {
 
 constexpr constant uint VALUES = 8;
@@ -42,10 +34,7 @@ METAL_FUNC void butterflies_in_lanes(thread float (&values)[VALUES], uint lane, 
 
 } // namespace
 
-// `rotated[r] = H_BLOCK(s_in * input[r])`, and with `write_sums`, `sums[r][c]`,
-// the f32 sum of `rotated[r]`'s bf16 values over columns `32 c .. 32 c + 31`,
-// for the GEMV's centre term. With `expert_signs`, row `r` belongs to expert
-// `expert_ids[r]` and takes that expert's row of `signs` (`[experts, columns / 32]`).
+// `rotated[r] = H_BLOCK(s_in * input[r])`; with `write_sums`, writes 32-column bf16 sums for the GEMV centre term.
 template <uint BLOCK>
 VARIANTS(BLOCK, 128, 256, 512, 1024, 2048, 4096)
 KERNEL(TailBitingTrellisRotateInput)(
@@ -64,7 +53,6 @@ KERNEL(TailBitingTrellisRotateInput)(
     const uint thread_index THREADS(BLOCK / 8)
 ) {
   constexpr uint THREADS = BLOCK / VALUES;
-  const uint lane = thread_index % 32u;
   const uint first = block * BLOCK + thread_index * VALUES;
   const device bfloat* source = input + (ulong)row * columns + first;
   const device uint* row_signs = expert_signs ? signs + (ulong)expert_ids[row] * (columns / 32u) : signs;
@@ -73,7 +61,7 @@ KERNEL(TailBitingTrellisRotateInput)(
   for (uint j = 0; j < VALUES; j++) {
     values[j] = float(source[j]) * sign_of(row_signs, first + j);
   }
-  butterflies_in_lanes(values, lane, min(THREADS, 32u));
+  butterflies_in_lanes(values, thread_index % 32u, min(THREADS, 32u));
   for (uint stride = 32; stride < THREADS; stride <<= 1) {
     METAL_PRAGMA_UNROLL
     for (uint j = 0; j < VALUES; j++) {
@@ -98,7 +86,6 @@ KERNEL(TailBitingTrellisRotateInput)(
     target[j] = value;
     sum += float(value);
   }
-  // Four threads hold one 32-column chunk.
   sum += simd_shuffle_xor(sum, ushort(1));
   sum += simd_shuffle_xor(sum, ushort(2));
   if (write_sums && thread_index % 4u == 0u) {
@@ -106,9 +93,7 @@ KERNEL(TailBitingTrellisRotateInput)(
   }
 }
 
-// `values[r][n] = s_out[n] * H_128(values[r])[n]` in place for `n < columns`,
-// rows `row_stride` apart. Each 16-lane half simdgroup takes one 128-block.
-// With `expert_signs`, `s_out` is expert `expert_ids[r]`'s row of `signs`.
+// `values[r][n] = s_out[n] * H_128(values[r])[n]` in place.
 KERNEL(TailBitingTrellisRotateOutput)(
     device bfloat* values,
     const device uint* signs,

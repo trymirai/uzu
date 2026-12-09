@@ -226,7 +226,6 @@ impl ExpertProjection {
     }
 }
 
-/// Expert `expert`'s `dim / 32` sign words in a tail-biting trellis sign table.
 fn sign_row(
     table: &[u32],
     expert: usize,
@@ -470,7 +469,6 @@ impl MoeKernel for CpuMoeKernel {
             let down_out_signs = signs(down_output_signs, model_dim);
             let input_signs = signs(input_signs, model_dim);
             let mut trellis_experts = HashMap::new();
-            let mut tail_biting_trellis_experts = HashMap::new();
             for token in 0..batch_dim {
                 let x: Vec<f32> =
                     input[token * model_dim..(token + 1) * model_dim].iter().map(|v| v.to_f32()).collect();
@@ -496,13 +494,12 @@ impl MoeKernel for CpuMoeKernel {
                         (expert - num_shared, &routed)
                     };
                     if let Some([input_signs, up_signs, down_input_signs, down_output_signs]) = tail_biting_signs {
-                        let (up_weights, down_weights) =
-                            &*tail_biting_trellis_experts.entry(expert).or_insert_with(|| {
-                                (
-                                    up.decode_tail_biting_trellis(local_expert, up_out_dim, model_dim),
-                                    down.decode_tail_biting_trellis(local_expert, model_dim, hidden_dim),
-                                )
-                            });
+                        let (up_weights, down_weights) = &*trellis_experts.entry(expert).or_insert_with(|| {
+                            (
+                                up.decode_tail_biting_trellis(local_expert, up_out_dim, model_dim),
+                                down.decode_tail_biting_trellis(local_expert, model_dim, hidden_dim),
+                            )
+                        });
                         let mut up_gate = matvec(up_weights, &rotate_input(&x, input_signs));
                         rotate_output(&mut up_gate, sign_row(up_signs, expert, up_out_dim));
                         let hidden: Vec<f32> = (0..hidden_dim)

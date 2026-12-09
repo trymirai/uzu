@@ -5,13 +5,7 @@
 using namespace metal;
 using namespace uzu;
 
-// Tail-biting trellis experts (MoeExpertFormat::TailBitingTrellis), one row per (token, active expert) pair
-// `p = token * active + slot`, in the expert ids and scores the staged router writes (shared experts first). Each
-// projection's `experts` table holds `(word offset, code index)` per expert, `code_scales` one scale per expert.
-
-// `d[p] = W~_e a[p / pairs_per_input_row]` for `e = expert_ids[p]`, at the one-row GEMV geometry (32 lanes, eight
-// simdgroups, 8 output rows). The expert picks the code at run time; the branch is uniform over the threadgroup.
-// The up projection reads its token's row (`pairs_per_input_row` = active), the down projection its own pair's.
+// `d[p] = W~_e a[p / pairs_per_input_row]` for `e = expert_ids[p]`.
 KERNEL(TailBitingTrellisExpertGemv)(
     const device uint* routed_codes,
     const device half* routed_scales,
@@ -45,51 +39,30 @@ KERNEL(TailBitingTrellisExpertGemv)(
   const float code_scale = (shared ? shared_code_scales : routed_code_scales)[local];
   const device bfloat* input = a + (ulong)(pair / pairs_per_input_row) * in_vec_size;
   device bfloat* output = d + (ulong)pair * out_vec_size;
-  auto run = [&](auto code) UZU_ALWAYS_INLINE {
-    tail_biting_trellis::gemv<decltype(code)::value, Tile>(
-        codes,
-        scales,
-        input,
-        nullptr,
-        output,
-        in_vec_size,
-        out_vec_size,
-        out_vec_size,
-        1u,
-        code_scale,
-        shared_results,
-        0u,
-        output_tile_idx,
-        simd_lane,
-        simd_group
-    );
-  };
-  switch (entry[1]) {
-  case 0:
-    run(uzu::integral_constant<uint, 0>{});
-    break;
-  case 1:
-    run(uzu::integral_constant<uint, 1>{});
-    break;
-  case 2:
-    run(uzu::integral_constant<uint, 2>{});
-    break;
-  case 3:
-    run(uzu::integral_constant<uint, 3>{});
-    break;
-  case 4:
-    run(uzu::integral_constant<uint, 4>{});
-    break;
-  case 5:
-    run(uzu::integral_constant<uint, 5>{});
-    break;
-  default:
-    run(uzu::integral_constant<uint, 6>{});
-    break;
-  }
+  const uint code_index = entry[1];
+  const_for_loop<0, 7, 1>([&](auto code) UZU_ALWAYS_INLINE {
+    if (code_index == uint(decltype(code)::value)) {
+      tail_biting_trellis::gemv<uint(decltype(code)::value), Tile>(
+          codes,
+          scales,
+          input,
+          nullptr,
+          output,
+          in_vec_size,
+          out_vec_size,
+          out_vec_size,
+          1u,
+          code_scale,
+          shared_results,
+          0u,
+          output_tile_idx,
+          simd_lane,
+          simd_group
+      );
+    }
+  });
 }
 
-// `hidden[p][h] = up[p][h] * silu(gate[p][h])`: the up projection's rows are up then gate (lalamo's order).
 KERNEL(TailBitingTrellisExpertActivation)(
     const device bfloat* up_gate,
     device bfloat* hidden,
@@ -109,7 +82,6 @@ KERNEL(TailBitingTrellisExpertActivation)(
   hidden[(ulong)pair * hidden_dim + h] = bfloat(up * gate / (1.0f + exp(-gate)));
 }
 
-// `output[t][n] = sum_slot scores[t][slot] * down[t * active + slot][n]`, accumulated in f32.
 KERNEL(TailBitingTrellisExpertCombine)(
     const device bfloat* down,
     const device float* scores,

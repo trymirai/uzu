@@ -9,7 +9,6 @@ enum class MoeExpertFormat : uint32_t {
   MiraiM = 0,
   MiraiS = 1,
   Nvfp4 = 2,
-  // Tail-biting trellis experts: `load_tail_biting_projection` in `encodable_block/mlp/moe.rs` has the buffers.
   TailBitingTrellis = 3,
 };
 

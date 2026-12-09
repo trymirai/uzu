@@ -34,7 +34,7 @@ use crate::{
             int_spec::IntSpec,
             microfloat_spec::{MicrofloatScaleMode, MicrofloatSpec},
             qtip_gaussian::QtipGaussianExpertsSpec,
-            tail_biting_trellis_spec::{CODES, INPUT_SIGNS, OUTPUT_SIGNS, ROW_SCALES, TailBitingTrellisSpec},
+            tail_biting_trellis_spec::TailBitingTrellisSpec,
         },
     },
     data_type::DataType,
@@ -283,9 +283,6 @@ async fn load_trellis_projection<B: Backend>(
     })
 }
 
-/// Tail-biting trellis experts fill `weights` with every expert's codes back to back, `scales` with the f16 row scales
-/// `[E, rows]`, `zero_points` with each expert's `(word offset, code index)` and `global_scales` with each expert's
-/// code scale. Also returns the experts' `[E, cols / 32]` input and `[E, rows / 32]` output sign words.
 async fn load_tail_biting_projection<B: Backend>(
     tree: &ParameterTree<'_, B>,
     spec: &TailBitingTrellisSpec,
@@ -294,27 +291,27 @@ async fn load_tail_biting_projection<B: Backend>(
     cols: u32,
     context: &B::Context,
 ) -> Result<(ExpertProjection<B>, Box<[u32]>, Box<[u32]>), MoeMlpNewError<B>> {
-    spec.assert_shape(num_experts as usize, rows, cols);
+    let unsupported = |msg: String| MoeMlpNewError::from(WeightMatrixError::UnsupportedConfiguration(msg));
+    spec.validate(num_experts as usize, rows, cols).map_err(unsupported)?;
     let mut experts = Vec::with_capacity(2 * num_experts as usize);
     let mut words = 0u64;
-    for code in &spec.bits_per_weight {
-        experts.extend([u32::try_from(words).expect("expert codes exceed 2^32 words"), *code as u32]);
+    for &code in &spec.bits_per_weight {
+        experts.extend([words as u32, code as u32]);
         words += code.matrix_words(rows, cols);
     }
-    let words = u32::try_from(words).expect("expert codes exceed 2^32 words");
+    let words = u32::try_from(words).map_err(|_| unsupported("expert codes exceed 2^32 words".into()))?;
     Ok((
         ExpertProjection {
-            weights: tree.read_buffer(CODES, &[words], DataType::U32).await?,
-            scales: tree.read_buffer(ROW_SCALES, &[num_experts, rows], DataType::F16).await?,
+            weights: tree.read_buffer("codes", &[words], DataType::U32).await?,
+            scales: tree.read_buffer("row_scales", &[num_experts, rows], DataType::F16).await?,
             zero_points: Some(upload_slice::<B>(context, &experts)?),
             global_scales: Some(upload_slice::<B>(context, &spec.code_scales)?),
         },
-        tree.read_slice::<u32>(INPUT_SIGNS, &[num_experts, cols / 32]).await?,
-        tree.read_slice::<u32>(OUTPUT_SIGNS, &[num_experts, rows / 32]).await?,
+        tree.read_slice::<u32>("input_signs", &[num_experts, cols / 32]).await?,
+        tree.read_slice::<u32>("output_signs", &[num_experts, rows / 32]).await?,
     ))
 }
 
-/// Each tail-biting trellis expert's own sign words, `[E, dim / 32]`.
 struct TailBitingSigns {
     up_output: Box<[u32]>,
     down_input: Box<[u32]>,

@@ -5,17 +5,7 @@
 using namespace metal;
 using namespace uzu;
 
-// A tail-biting trellis matrix times up to eight bf16 activation rows, in the rotated
-// basis: `d[r][n] = s_n * code_scale * sum_c (q[n, c] - centre) * a[r][c]`. The decode
-// lands in int8 `q - 128`, and `(128 - centre) * sum(a)` restores the centre: from the `a`
-// each lane loads below four input rows, from `activation_sums` (f32, one per 32 columns, as
-// `TailBitingTrellisRotateInput` writes them) from four.
-//
-// Three geometries, chosen by `MetalTailBitingTrellisKernel::gemv_geometry`:
-//   * 32 lanes, eight simdgroups, 8 rows: M <= 2;
-//   * 32 lanes, eight simdgroups, 16 rows: M = 4;
-//   * 8 lanes, two simdgroups, 16 rows: M = 8, and any K that 512 does not divide.
-// Output rows are whole tiles: tail-biting trellis matrices have a multiple of 128 rows.
+// Six geometries matching `GEMV_GEOMETRIES` in `tail_biting_trellis/mod.rs`.
 template <uint CODE, uint INPUT_ROW_TILE, uint OUTPUT_ROW_TILE, uint REDUCTION_LANES, uint NUM_SIMDGROUPS>
 VARIANTS(CODE, 0, 1, 2, 3, 4, 5, 6)
 VARIANTS(INPUT_ROW_TILE, 1, 2, 4, 8)

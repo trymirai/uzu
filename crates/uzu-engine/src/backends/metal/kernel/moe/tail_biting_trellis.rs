@@ -1,6 +1,3 @@
-//! Tail-biting trellis experts (`MoeExpertFormat::TailBitingTrellis`): the staged router, then one GEMV per
-//! (token, active expert) pair for each projection, with the trellis rotations around them.
-
 use crate::{
     backends::{
         common::{
@@ -24,7 +21,6 @@ use crate::{
     data_type::DataType,
 };
 
-/// A GEMV block is 32 lanes of 16 values.
 const GEMV_BLOCK: u32 = 512;
 
 pub(super) struct MoeTailBitingTrellis {
@@ -44,7 +40,7 @@ impl MoeTailBitingTrellis {
         shape: &MoeShape,
     ) -> Result<Self, MetalError> {
         let MoeExpertActivation {
-            act_type,
+            act_type: ActivationType::SILU,
             alpha,
             gate_clipping: None,
             up_clipping: None,
@@ -52,9 +48,9 @@ impl MoeTailBitingTrellis {
             up_soft_cap: None,
         } = shape.activation
         else {
-            panic!("tail-biting trellis experts run plain SwiGLU, got {:?}", shape.activation);
+            panic!("tail-biting trellis experts require plain SwiGLU, got {:?}", shape.activation);
         };
-        assert!(act_type == ActivationType::SILU && alpha == 1.0, "tail-biting trellis experts run plain SwiGLU");
+        assert_eq!(alpha, 1.0, "tail-biting trellis experts require alpha == 1.0");
         let (model, hidden) = (shape.model_dim, shape.hidden_dim);
         assert!(model.is_multiple_of(GEMV_BLOCK) && hidden.is_multiple_of(GEMV_BLOCK));
         Ok(Self {
@@ -112,13 +108,12 @@ impl MoeTailBitingTrellis {
             batch,
             cb,
         );
-        let expert_ids = &intermediates.expert_ids;
+        let expert_ids = intermediates.expert_ids.as_ref();
 
-        // Up: every pair reads its token's rotated input.
         let mut rotated = cb.allocate_scratch_for_shape(&[batch, model], DataType::BF16)?;
         self.rotate_input.encode(
             input,
-            weights.input_signs.expect("tail-biting trellis experts need input_signs"),
+            weights.input_signs.expect("missing input_signs"),
             None::<&ScratchBuffer>,
             &mut rotated,
             None::<&mut ScratchBuffer>,
@@ -130,13 +125,13 @@ impl MoeTailBitingTrellis {
         self.gemv.encode(
             weights.routed_up_weights,
             weights.routed_up_scales,
-            weights.routed_up_zero_points.expect("tail-biting trellis experts need routed up experts"),
-            weights.routed_up_global_scales.expect("tail-biting trellis experts need routed up code_scales"),
+            weights.routed_up_zero_points.expect("missing routed_up_zero_points"),
+            weights.routed_up_global_scales.expect("missing routed_up_global_scales"),
             weights.shared_up_weights,
             weights.shared_up_scales,
             weights.shared_up_zero_points,
             weights.shared_up_global_scales,
-            expert_ids.as_ref(),
+            expert_ids,
             &rotated,
             &mut up_gate,
             model,
@@ -145,11 +140,10 @@ impl MoeTailBitingTrellis {
             active,
             cb,
         );
-        let up_output_signs = weights.up_output_signs.expect("tail-biting trellis experts need up_output_signs");
         self.rotate_output.encode(
             &mut up_gate,
-            up_output_signs,
-            Some(expert_ids.as_ref()),
+            weights.up_output_signs.expect("missing up_output_signs"),
+            Some(expert_ids),
             pairs,
             2 * hidden,
             2 * hidden,
@@ -157,12 +151,11 @@ impl MoeTailBitingTrellis {
         );
         self.activation.encode(&up_gate, &mut intermediates.hidden_output, pairs, hidden, cb);
 
-        // Down: every pair rotates its own hidden row with its expert's signs.
         let mut hidden_rotated = cb.allocate_scratch_for_shape(&[pairs, hidden], DataType::BF16)?;
         self.rotate_hidden.encode(
             &intermediates.hidden_output,
-            weights.down_input_signs.expect("tail-biting trellis experts need down_input_signs"),
-            Some(expert_ids.as_ref()),
+            weights.down_input_signs.expect("missing down_input_signs"),
+            Some(expert_ids),
             &mut hidden_rotated,
             None::<&mut ScratchBuffer>,
             pairs,
@@ -173,13 +166,13 @@ impl MoeTailBitingTrellis {
         self.gemv.encode(
             weights.routed_down_weights,
             weights.routed_down_scales,
-            weights.routed_down_zero_points.expect("tail-biting trellis experts need routed down experts"),
-            weights.routed_down_global_scales.expect("tail-biting trellis experts need routed down code_scales"),
+            weights.routed_down_zero_points.expect("missing routed_down_zero_points"),
+            weights.routed_down_global_scales.expect("missing routed_down_global_scales"),
             weights.shared_down_weights,
             weights.shared_down_scales,
             weights.shared_down_zero_points,
             weights.shared_down_global_scales,
-            expert_ids.as_ref(),
+            expert_ids,
             &hidden_rotated,
             &mut down,
             hidden,
@@ -188,8 +181,15 @@ impl MoeTailBitingTrellis {
             1,
             cb,
         );
-        let down_output_signs = weights.down_output_signs.expect("tail-biting trellis experts need down_output_signs");
-        self.rotate_output.encode(&mut down, down_output_signs, Some(expert_ids.as_ref()), pairs, model, model, cb);
+        self.rotate_output.encode(
+            &mut down,
+            weights.down_output_signs.expect("missing down_output_signs"),
+            Some(expert_ids),
+            pairs,
+            model,
+            model,
+            cb,
+        );
         self.combine.encode(&down, &intermediates.expert_scores, output, batch, active, model, cb);
         Ok(())
     }

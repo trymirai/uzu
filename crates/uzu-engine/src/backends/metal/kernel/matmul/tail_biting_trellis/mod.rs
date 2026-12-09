@@ -19,24 +19,18 @@ use crate::backends::{
     },
 };
 
-type GlobalGpuBuffer = <Metal as Backend>::GlobalGpuBuffer;
-
 const MIN_BLOCK: u32 = 128;
 
-/// `(input rows, output rows, reduction lanes, simdgroups)` of a GEMV threadgroup. Must agree with
-/// `tail_biting_trellis_gemv.metal`'s CONSTRAINT.
+// `(input_rows, output_rows, reduction_lanes, simdgroups)`; must match `tail_biting_trellis_gemv.metal`.
 const GEMV_GEOMETRIES: [(u32, u32, u32, u32); 6] =
     [(1, 8, 32, 8), (2, 8, 32, 8), (4, 16, 32, 8), (1, 16, 8, 2), (2, 16, 8, 2), (8, 16, 8, 2)];
 
-/// Measured on a whole Qwen4 decode step: M rounds up to 1, 2, 4 or 8; M <= 4 runs on 32 reduction lanes when 512
-/// divides K; everything else on the eight-lane family.
 fn gemv_geometry(
     rows: u32,
     columns: u32,
 ) -> usize {
     assert!((1..=GEMV_MAX_ROWS).contains(&rows));
-    let batch = rows.next_power_of_two();
-    match (batch, columns.is_multiple_of(512)) {
+    match (rows.next_power_of_two(), columns.is_multiple_of(512)) {
         (1, true) => 0,
         (2, true) => 1,
         (4, true) => 2,
@@ -45,6 +39,17 @@ fn gemv_geometry(
         (8, _) => 5,
         _ => unreachable!(),
     }
+}
+
+fn get_or_try_init<T, E>(
+    slot: &OnceLock<T>,
+    init: impl FnOnce() -> Result<T, E>,
+) -> Result<&T, E> {
+    if let Some(value) = slot.get() {
+        return Ok(value);
+    }
+    let _ = slot.set(init()?);
+    Ok(slot.get().unwrap())
 }
 
 pub struct MetalTailBitingTrellisKernel {
@@ -78,13 +83,20 @@ impl TailBitingTrellisKernel for MetalTailBitingTrellisKernel {
     ) -> Result<(), MetalError> {
         let block = input_block(columns);
         assert!(block >= MIN_BLOCK);
-        let context = command_buffer.context.clone();
         let index = (block / MIN_BLOCK).trailing_zeros() as usize;
-        let kernel = self.rotate_input[index].get_or_init(|| {
-            TailBitingTrellisRotateInputMetalKernel::new(&context, block, false, true)
-                .expect("Failed to create tail-biting trellis input rotation")
-        });
-        kernel.encode(input, signs, None::<&GlobalGpuBuffer>, rotated, Some(sums), rows, columns, command_buffer);
+        let kernel = get_or_try_init(&self.rotate_input[index], || {
+            TailBitingTrellisRotateInputMetalKernel::new(&command_buffer.context, block, false, true)
+        })?;
+        kernel.encode(
+            input,
+            signs,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            rotated,
+            Some(sums),
+            rows,
+            columns,
+            command_buffer,
+        );
         Ok(())
     }
 
@@ -101,12 +113,17 @@ impl TailBitingTrellisKernel for MetalTailBitingTrellisKernel {
         let geometry = gemv_geometry(rows, matrix.columns);
         let (input_rows, output_rows, lanes, simdgroups) = GEMV_GEOMETRIES[geometry];
         assert!(matrix.rows.is_multiple_of(output_rows) && matrix.columns.is_multiple_of(16 * lanes));
-        let context = command_buffer.context.clone();
         let code = matrix.code as u32;
-        let kernel = self.gemv[code as usize][geometry].get_or_init(|| {
-            TailBitingTrellisGemvMetalKernel::new(&context, code, input_rows, output_rows, lanes, simdgroups)
-                .expect("Failed to create tail-biting trellis GEMV")
-        });
+        let kernel = get_or_try_init(&self.gemv[code as usize][geometry], || {
+            TailBitingTrellisGemvMetalKernel::new(
+                &command_buffer.context,
+                code,
+                input_rows,
+                output_rows,
+                lanes,
+                simdgroups,
+            )
+        })?;
         kernel.encode(
             matrix.codes,
             matrix.row_scales,
@@ -129,12 +146,10 @@ impl TailBitingTrellisKernel for MetalTailBitingTrellisKernel {
         weights: impl BufferMut<Backend = Metal>,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
-        let context = command_buffer.context.clone();
         let code = matrix.code as u32;
-        let kernel = self.decode[code as usize].get_or_init(|| {
-            TailBitingTrellisDecodeMetalKernel::new(&context, code)
-                .expect("Failed to create tail-biting trellis decode")
-        });
+        let kernel = get_or_try_init(&self.decode[code as usize], || {
+            TailBitingTrellisDecodeMetalKernel::new(&command_buffer.context, code)
+        })?;
         let tiles = (matrix.rows / 16) * (matrix.columns / 16);
         kernel.encode(
             matrix.codes,
@@ -158,7 +173,15 @@ impl TailBitingTrellisKernel for MetalTailBitingTrellisKernel {
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
         assert!(columns.is_multiple_of(128));
-        self.rotate_output.encode(values, signs, None::<&GlobalGpuBuffer>, rows, columns, row_stride, command_buffer);
+        self.rotate_output.encode(
+            values,
+            signs,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            rows,
+            columns,
+            row_stride,
+            command_buffer,
+        );
         Ok(())
     }
 }

@@ -8,7 +8,6 @@ pub enum MoeExpertFormat {
     MiraiM,
     MiraiS,
     Nvfp4,
-    /// Tail-biting trellis experts: `load_tail_biting_projection` in `encodable_block/mlp/moe.rs` has the buffers.
     TailBitingTrellis,
 }
 
