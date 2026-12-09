@@ -16,10 +16,11 @@ use crate::{
     },
 };
 
-const SCHEMES: [(u32, QuantizationMethod); 3] = [
+const SCHEMES: [(u32, QuantizationMethod); 4] = [
     (4, QuantizationMethod::ScaleBias),
     (4, QuantizationMethod::ScaleZeroPoint),
     (8, QuantizationMethod::ScaleSymmetric),
+    (8, QuantizationMethod::ScaleBias),
 ];
 
 #[rstest]
