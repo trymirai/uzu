@@ -133,6 +133,12 @@ impl MoeKernel for VkMoeKernel {
         let num_active = num_shared + top_k;
         // Grouped work is faster from about a quarter as many rows as experts (4090, 257 experts with 9 active).
         let grouped = batch_dim > 1 && 4 * batch_dim * num_active >= num_shared + num_routed;
+        // Router logits, then the up, gate and down projections of every active expert row.
+        command_buffer.declare_work(
+            2 * u64::from(batch_dim)
+                * u64::from(model_dim)
+                * (u64::from(num_routed) + 3 * u64::from(num_active) * u64::from(hidden_dim)),
+        );
         let command_buffer = &mut *command_buffer.debug_group("moe");
 
         let mut logits = command_buffer.allocate_scratch_for_shape(&[batch_dim, num_routed], DataType::F32)?;
