@@ -13,6 +13,7 @@ use metal::{
     MTL4VisibilityOptions, MTLDeviceExt, MTLStages,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
+use parking_lot::Mutex;
 use rangemap::RangeSet;
 
 use crate::backends::{
@@ -29,6 +30,8 @@ use crate::backends::{
         timestamp_recorder::MetalTimestampRecorder,
     },
 };
+
+const MAX_CACHED_CONSTANT_ALLOCATORS: usize = 8;
 
 pub struct MetalCommandBuffer;
 
@@ -97,7 +100,8 @@ impl MetalCommandBufferEncoding {
             .map_err(|error| MetalError::CannotCreateArgumentTable(error.to_string()))?;
         compute_encoder.set_argument_table(Some(&argument_table));
 
-        let constant_allocator = BumpAllocator::new(256 * 1024, 1);
+        let constant_allocator =
+            context.constant_allocator_cache.lock().pop().unwrap_or_else(|| BumpAllocator::new(256 * 1024, 1));
 
         let allocation_pool = allocation_pool.unwrap_or_else(|| context.create_allocation_pool());
 
@@ -326,7 +330,7 @@ impl CommandBufferExecutable for MetalCommandBufferExecutable {
         let context_clone = self.context.clone();
         let timestamps = self.timestamps;
 
-        let constant_allocator = self.constant_allocator;
+        let constant_allocator = Mutex::new(Some(self.constant_allocator));
         let allocation_pool = self.allocation_pool.clone();
         let feedback_handler = move |feedback: &ProtocolObject<dyn MTL4CommitFeedback>| {
             let message = if let Some(error) = feedback.error() {
@@ -337,9 +341,16 @@ impl CommandBufferExecutable for MetalCommandBufferExecutable {
                     .map_or_else(|| Ok(Box::default()), |timestamps| timestamps.resolve(context_clone.gpu_clock()))
                     .map(|spans| (Duration::from_secs_f64(feedback.gpu_end_time() - feedback.gpu_start_time()), spans))
             };
-            let _ = sender.unbounded_send(message);
+            if let Some(mut constant_allocator) = constant_allocator.lock().take() {
+                constant_allocator.reset();
+                let mut cache = context_clone.constant_allocator_cache.lock();
+                if cache.len() < MAX_CACHED_CONSTANT_ALLOCATORS {
+                    cache.push(constant_allocator);
+                }
+            }
             context_clone.command_allocator_cache.lock().push(command_allocator.clone());
-            let _keep_alive = (&command_buffer, &constant_allocator, &allocation_pool);
+            let _ = sender.unbounded_send(message);
+            let _keep_alive = (&command_buffer, &allocation_pool);
         };
 
         let options = MTL4CommitOptions::new();
@@ -394,3 +405,7 @@ impl CommandBufferCompleted for MetalCommandBufferCompleted {
         &self.timestamps
     }
 }
+
+#[cfg(test)]
+#[path = "../../../unit/backends/metal/command_buffer_test.rs"]
+mod tests;

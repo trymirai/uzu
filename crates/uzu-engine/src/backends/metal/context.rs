@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use crate::backends::{
     common::{
         Backend, BufferRef, Context, CpuBuffer, DeviceCapabilities,
-        allocator::{block::BlockAllocator, pool::PoolAllocator},
+        allocator::{block::BlockAllocator, bump::BumpAllocator, pool::PoolAllocator},
         capture_matcher::CAPTURE_MATCHER,
     },
     metal::{
@@ -57,6 +57,7 @@ pub struct MetalContext {
     pub(super) heaps: Arc<MetalHeaps>,
     pub(super) peak_memory_usage: Arc<AtomicUsize>,
     pub(super) command_allocator_cache: Mutex<Vec<Retained<ProtocolObject<dyn MTL4CommandAllocator>>>>,
+    pub constant_allocator_cache: Mutex<Vec<BumpAllocator<<Metal as Backend>::GlobalGpuBuffer>>>,
     library_cache: Mutex<HashMap<usize, Retained<ProtocolObject<dyn MTLLibrary>>>>,
     pipeline_cache: Mutex<HashMap<String, Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
     pub(super) blit_copy: [OnceLock<BlitCopyMetalKernel>; 3],
@@ -187,6 +188,7 @@ impl Context for MetalContext {
             heaps,
             peak_memory_usage,
             command_allocator_cache: Mutex::new(Vec::with_capacity(32)),
+            constant_allocator_cache: Mutex::new(Vec::new()),
             library_cache: Mutex::new(HashMap::new()),
             pipeline_cache: Mutex::new(HashMap::new()),
             blit_copy: std::array::from_fn(|_| OnceLock::new()),

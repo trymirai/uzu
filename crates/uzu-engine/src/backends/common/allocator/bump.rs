@@ -63,6 +63,19 @@ impl<T> BumpAllocator<T> {
     pub fn is_done(&self) -> bool {
         self.pages.iter().all(|page| Arc::strong_count(&page.page) == 1)
     }
+
+    #[cfg(any(backend = "metal", test))]
+    pub fn reset(&mut self) {
+        assert!(self.is_done(), "attempted to reset bump allocator while allocations are still alive");
+        let base_page_size = self.min_page_size.next_multiple_of(self.page_size_alignment);
+        if let Some(index) = self.pages.iter().position(|page| page.size == base_page_size) {
+            self.pages.swap(0, index);
+            self.pages.truncate(1);
+            self.pages[0].offset = 0;
+        } else {
+            self.pages.clear();
+        }
+    }
 }
 
 pub struct BumpAllocation<T> {
@@ -95,3 +108,7 @@ impl<T: CpuBuffer> CpuBuffer for BumpAllocation<T> {
         unsafe { self.page().cpu_ptr().byte_add(self.range().start) }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../unit/backends/common/bump_test.rs"]
+mod tests;
