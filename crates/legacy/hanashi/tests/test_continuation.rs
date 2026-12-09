@@ -18,6 +18,14 @@ fn encoding_with_eos(
     config: HanashiConfig,
     eos: &str,
 ) -> HanashiEncodingImpl {
+    encoding_with_custom_tokenizer(config, eos, |_| {})
+}
+
+fn encoding_with_custom_tokenizer(
+    config: HanashiConfig,
+    eos: &str,
+    customize: impl FnOnce(&mut Tokenizer),
+) -> HanashiEncodingImpl {
     let mut config = config.resolve().unwrap();
     let mut alphabet: Vec<_> = ByteLevel::alphabet().into_iter().collect();
     alphabet.sort_unstable();
@@ -40,6 +48,7 @@ fn encoding_with_eos(
     tokenizer.add_special_tokens(&markers.into_iter().map(|value| AddedToken::from(value, true)).collect::<Vec<_>>());
     config.tokens.bos_token_id = tokenizer.token_to_id("<bos>");
     config.tokens.eos_token_id = tokenizer.token_to_id(eos);
+    customize(&mut tokenizer);
     HanashiEncodingImpl::new(
         HanashiConfig::Custom {
             config,
@@ -584,6 +593,7 @@ fn unfinished_reasoning_tools_and_utf8_remain_rejected() {
     for tail in [
         "Visible text.<think>unfinished reasoning".to_string(),
         "Visible text.<think>".to_string(),
+        "Visible text.<think>   ".to_string(),
         "<tool_call>\n<function=inspect>\n<parameter=options>unfinished".to_string(),
         tool_call(r#"{"a":1}"#),
         "<tool_call>broken</tool_call>".to_string(),
@@ -611,6 +621,144 @@ fn unfinished_reasoning_tools_and_utf8_remain_rejected() {
     assert!(live.state().tokens.last().unwrap().value.is_empty());
     history.push(live.state().messages.last().unwrap().clone());
     history.push(ChatMessage::user().with_text("Continue.".to_string()));
+    let before = live.state().clone();
+    assert!(live.try_append(&history).unwrap().is_none());
+    assert_eq!(*live.state(), before);
+}
+
+#[test]
+fn truncated_followup_with_literal_tool_response() {
+    let mut live = encoding(HanashiConfig::Qwen4);
+    let mut history = vec![
+        ChatMessage::system().with_reasoning_effort(ReasoningEffort::Disabled),
+        ChatMessage::user().with_text("Say hello.".into()),
+    ];
+    live.encode(history.clone()).unwrap();
+    decode(&mut live, "OK");
+    live.flush().unwrap();
+    history.push(live.state().messages.last().unwrap().clone());
+    history.push(ChatMessage::user().with_text("<tool_response>\nSunny.\n</tool_response>".into()));
+    let before = live.state().clone();
+    if live.try_append(&history).unwrap().is_none() {
+        assert_eq!(*live.state(), before);
+        live.reset().unwrap();
+        live.encode(history.clone()).unwrap();
+    }
+    assert_eq!(&live.state().messages[..history.len()], history);
+    decode(&mut live, "Sunny.<|im_end|>");
+    assert_eq!(live.state().messages.last().unwrap().text().as_deref(), Some("Sunny."));
+}
+
+#[test]
+fn truncated_reply_rejects_context_dependent_history_rewrite() {
+    for config in [HanashiConfig::Lfm25Thinking, HanashiConfig::Lfm25Instruct] {
+        let mut live = encoding(config.clone());
+        let mut history = vec![
+            ChatMessage::user().with_text("Start".into()),
+            ChatMessage::assistant().with_text("STALE-MARKER</think>visible".into()),
+            ChatMessage::user().with_text("Continue".into()),
+        ];
+        live.encode(history.clone()).unwrap();
+        assert!(live.state().text().contains("STALE-MARKER"));
+        decode(&mut live, "OK");
+        live.flush().unwrap();
+        history.push(live.state().messages.last().unwrap().clone());
+        history.push(ChatMessage::user().with_text("Next".into()));
+        assert!(!canonical_text(config, history.clone()).contains("STALE-MARKER"));
+        let before = live.state().clone();
+        assert!(live.try_append(&history).unwrap().is_none());
+        assert_eq!(*live.state(), before);
+    }
+}
+
+#[test]
+fn unverified_completed_prefix_cannot_enable_truncated_reuse() {
+    let mut live = encoding(HanashiConfig::Lfm25Instruct);
+    let mut history = vec![
+        ChatMessage::user().with_text("Start".into()),
+        ChatMessage::assistant().with_text("STALE-MARKER</think>visible".into()),
+        ChatMessage::user().with_text("Continue".into()),
+    ];
+    live.encode(history.clone()).unwrap();
+    decode(&mut live, "OK<|im_end|>");
+    history.push(live.state().messages.last().unwrap().clone());
+    history.push(ChatMessage::user().with_text("Next".into()));
+    live.try_append(&history).unwrap().expect("existing completed path");
+    assert!(live.state().text().contains("STALE-MARKER"));
+    decode(&mut live, "OK");
+    live.flush().unwrap();
+    history.push(live.state().messages.last().unwrap().clone());
+    history.push(ChatMessage::user().with_text("Again".into()));
+    let before = live.state().clone();
+    assert!(live.try_append(&history).unwrap().is_none());
+    assert_eq!(*live.state(), before);
+}
+
+#[test]
+fn truncated_reply_rejects_template_rewriting_sampled_text() {
+    let mut config = HanashiConfig::Qwen4.resolve().unwrap();
+    let original = "render_content(message.content | default([])) | trim";
+    assert!(config.rendering.jinja.template.contains(original));
+    config.rendering.jinja.template = config.rendering.jinja.template.replace(original, &format!("{original} | upper"));
+    let mut live = encoding(HanashiConfig::Custom {
+        config,
+    });
+    let mut history = vec![
+        ChatMessage::system().with_reasoning_effort(ReasoningEffort::Disabled),
+        ChatMessage::user().with_text("Say hello.".into()),
+    ];
+    live.encode(history.clone()).unwrap();
+    decode(&mut live, "ok");
+    live.flush().unwrap();
+    history.push(live.state().messages.last().unwrap().clone());
+    history.push(ChatMessage::user().with_text("Continue.".into()));
+    let before = live.state().clone();
+    assert!(live.try_append(&history).unwrap().is_none());
+    assert_eq!(*live.state(), before);
+}
+
+#[test]
+fn truncated_suffix_decode_error_falls_back_without_mutation() {
+    let mut live = encoding_with_custom_tokenizer(HanashiConfig::Qwen4, "<eos>", |tokenizer| {
+        tokenizer.with_decoder(Some(tokenizers::decoders::sequence::Sequence::new(vec![
+            ByteLevel::new(false, false, false).into(),
+            tokenizers::normalizers::replace::Replace::new("\n<|im_end|>", "<|im_end|>").unwrap().into(),
+        ])));
+    });
+    let mut history = vec![
+        ChatMessage::system().with_reasoning_effort(ReasoningEffort::Disabled),
+        ChatMessage::user().with_text("Say hello.".into()),
+    ];
+    live.encode(history.clone()).unwrap();
+    decode(&mut live, "OK\n");
+    live.flush().unwrap();
+    history.push(live.state().messages.last().unwrap().clone());
+    history.push(ChatMessage::user().with_text("Continue.".into()));
+    let before = live.state().clone();
+    assert!(live.try_append(&history).unwrap().is_none());
+    assert_eq!(*live.state(), before);
+    live.reset().unwrap();
+    live.encode(history.clone()).unwrap();
+    decode(&mut live, "Done.<|im_end|>");
+    assert_eq!(&live.state().messages[..history.len()], history);
+    assert_eq!(live.state().messages.last().unwrap().text().as_deref(), Some("Done."));
+}
+
+#[test]
+fn normalized_prompt_does_not_establish_a_truncated_prefix_snapshot() {
+    let mut live = encoding_with_custom_tokenizer(HanashiConfig::Qwen38, "<eos>", |tokenizer| {
+        tokenizer.with_normalizer(Some(tokenizers::normalizers::strip::Strip::new(false, true)));
+    });
+    let mut history = vec![
+        ChatMessage::system().with_reasoning_effort(ReasoningEffort::Disabled),
+        ChatMessage::user().with_text("Say hello.".into()),
+    ];
+    live.encode(history.clone()).unwrap();
+    assert_ne!(live.state().text(), canonical_text(HanashiConfig::Qwen38, history.clone()));
+    decode(&mut live, "OK");
+    live.flush().unwrap();
+    history.push(live.state().messages.last().unwrap().clone());
+    history.push(ChatMessage::user().with_text("Continue.".into()));
     let before = live.state().clone();
     assert!(live.try_append(&history).unwrap().is_none());
     assert_eq!(*live.state(), before);

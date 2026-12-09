@@ -40,6 +40,8 @@ pub struct HanashiEncodingImpl {
     validator: Validator,
 
     state: State,
+    // Canonical input and first sampled-token index, only while its history is verified.
+    continuation_prompt: Option<(String, usize)>,
     tokenizer_decode_ids: Vec<u32>,
     tokenizer_decode_prefix: String,
     tokenizer_decode_prefix_index: usize,
@@ -73,6 +75,7 @@ impl HanashiEncodingImpl {
             renderer,
             validator,
             state: State::default(),
+            continuation_prompt: None,
             tokenizer_decode_ids: vec![],
             tokenizer_decode_prefix: "".to_string(),
             tokenizer_decode_prefix_index: 0,
@@ -96,6 +99,7 @@ impl EncodingTrait for HanashiEncodingImpl {
         self.pending_framing_tokens.clear();
         self.validator.reset();
         self.state = State::default();
+        self.continuation_prompt = None;
         self.tokenizer_decode_ids = vec![];
         self.tokenizer_decode_prefix = "".to_string();
         self.tokenizer_decode_prefix_index = 0;
@@ -106,6 +110,8 @@ impl EncodingTrait for HanashiEncodingImpl {
         &mut self,
         messages: Self::Input,
     ) -> Result<(), Self::Error> {
+        let fresh_input = self.state.tokens.is_empty();
+        self.continuation_prompt = None;
         let messages = self.fill_default_content(&messages)?;
         for message in &messages {
             self.validator.validate_next(&message.role)?;
@@ -113,7 +119,7 @@ impl EncodingTrait for HanashiEncodingImpl {
         self.state.messages.extend(messages.clone());
 
         let text = self.render_messages(&messages, true)?;
-        let text_encoding = self.tokenizer.encode(text, false).map_err(|_| Error::UnableToEncodeText)?;
+        let text_encoding = self.tokenizer.encode(text.as_str(), false).map_err(|_| Error::UnableToEncodeText)?;
         tracing::debug!("Encoded tokens: {:?}", text_encoding.get_ids());
         let has_preamble = self.config.rendering.jinja.preamble_control_key.is_some();
         for token_id in text_encoding.get_ids() {
@@ -167,6 +173,8 @@ impl EncodingTrait for HanashiEncodingImpl {
 
         self.parser.flush_extraction();
         self.update_messages_from_parser_state()?;
+        self.continuation_prompt =
+            (fresh_input && self.state.text() == text).then_some((text, self.state.tokens.len()));
 
         Ok(())
     }

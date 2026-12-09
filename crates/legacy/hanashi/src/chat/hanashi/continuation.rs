@@ -9,6 +9,7 @@ use token_stream_parser::{
 };
 
 use super::{Error, HanashiEncodingImpl, config::HanashiConfig};
+use crate::Encoding as _;
 
 impl HanashiEncodingImpl {
     /// Append a rendered continuation without replacing any sampled prefix token IDs.
@@ -64,10 +65,16 @@ impl HanashiEncodingImpl {
         let close = last.value.clone();
         let previous = self.fill_default_content(&self.state.messages)?;
         let mut previous_text = self.render_messages(&previous, false)?;
-        if let Some(boundary) = boundary {
-            let Some(prefix_end) = self.rendered_boundary(&previous_text, &boundary)? else {
+        let mut verified_prefix = false;
+        if let Some(ref boundary) = boundary {
+            let Some(prefix_end) = self.rendered_boundary(&previous_text, boundary)? else {
                 return Ok(None);
             };
+            let rendered_reply_end = prefix_end - boundary.1.len();
+            verified_prefix = self.sampled_reply_matches_rendering(&previous_text[..rendered_reply_end], append_close);
+            if append_close && !verified_prefix {
+                return Ok(None);
+            }
             // A completed reply already contains its closing marker; a
             // truncated reply must prefill that marker along with the suffix.
             let prefix_end = if append_close {
@@ -90,44 +97,90 @@ impl HanashiEncodingImpl {
         if suffix_ids.is_empty() {
             return Ok(None);
         }
+        if append_close {
+            let close = &boundary.as_ref().unwrap().1;
+            if !suffix.starts_with(close) || suffix_ids.first().copied() != self.tokenizer.token_to_id(close) {
+                return Ok(None);
+            }
+        }
 
         // Build the candidate separately: parsing/validation errors must not damage the
         // encoding that still describes the live backend. Replay the exact cached tokens.
         let mut candidate = self.empty_copy()?;
-        for message in &messages {
-            candidate.validator.validate_next(&message.role)?;
-        }
-        if messages
-            .iter()
-            .any(|message| message.content.iter().any(|block| matches!(block, ChatContentBlock::Tools { .. })))
-        {
-            candidate.parser.set_variable("tools", serde_json::Value::Bool(true));
-        }
-        candidate.state.messages = messages;
-        if has_preamble {
-            for token in &self.state.tokens {
-                candidate.push_token_to_parser(token, true)?;
+        if append_close {
+            // The normal encoder isolates the new reply from literal markup in history.
+            candidate.encode(messages)?;
+            if candidate.state.text() != next_text {
+                return Ok(None);
             }
         } else {
-            candidate.validator.validate_next(&ChatRole::Assistant {})?;
-            candidate.state.messages.push(ChatMessage::assistant());
+            for message in &messages {
+                candidate.validator.validate_next(&message.role)?;
+            }
+            if messages
+                .iter()
+                .any(|message| message.content.iter().any(|block| matches!(block, ChatContentBlock::Tools { .. })))
+            {
+                candidate.parser.set_variable("tools", serde_json::Value::Bool(true));
+            }
+            candidate.state.messages = messages;
+            if has_preamble {
+                for token in &self.state.tokens {
+                    candidate.push_token_to_parser(token, true)?;
+                }
+            } else {
+                candidate.validator.validate_next(&ChatRole::Assistant {})?;
+                candidate.state.messages.push(ChatMessage::assistant());
+            }
         }
         candidate.state.tokens = self.state.tokens.clone();
         candidate.tokenizer_decode_ids = self.tokenizer_decode_ids.clone();
         candidate.tokenizer_decode_prefix = self.tokenizer_decode_prefix.clone();
         candidate.tokenizer_decode_prefix_index = self.tokenizer_decode_prefix_index;
+        let mut decoded_suffix = String::new();
         for id in &suffix_ids {
-            let token = candidate.resolve_token(*id, true)?;
-            if has_preamble {
+            let token = match candidate.resolve_token(*id, true) {
+                Ok(token) => token,
+                Err(_) if append_close => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            decoded_suffix.push_str(&token.value);
+            if has_preamble && !append_close {
                 candidate.push_token_to_parser(&token, true)?;
             }
             candidate.state.tokens.push(token);
         }
+        if append_close && decoded_suffix != suffix {
+            return Ok(None);
+        }
         candidate.parser.flush_extraction();
         candidate.update_messages_from_parser_state()?;
+        candidate.continuation_prompt =
+            (verified_prefix && decoded_suffix == suffix).then_some((next_text, candidate.state.tokens.len()));
         *self = candidate;
 
         Ok(Some(suffix_ids))
+    }
+
+    /// Verify the actual sampled span against the canonical input that created its cache.
+    /// A completed fast path that cannot prove this relationship clears the snapshot.
+    fn sampled_reply_matches_rendering(
+        &self,
+        rendered: &str,
+        truncated: bool,
+    ) -> bool {
+        let Some((prompt, sampled_start)) = &self.continuation_prompt else {
+            return false;
+        };
+        let Some(rendered_reply) = rendered.strip_prefix(prompt) else {
+            return false;
+        };
+        let sampled_end = self.state.tokens.len() - usize::from(!truncated);
+        let Some(sampled) = self.state.tokens.get(*sampled_start..sampled_end) else {
+            return false;
+        };
+        let sampled_text: String = sampled.iter().map(|token| token.value.as_str()).collect();
+        rendered_reply.trim() == sampled_text.trim()
     }
 
     /// Recognize an unclosed plain-text message without completing an open

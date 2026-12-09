@@ -773,9 +773,11 @@ fn messages_have_prefix(
 /// Returns only the messages the session has not seen yet when the request
 /// extends the session's current history; otherwise resets the session and
 /// returns the full list. Retaining the session history also retains assistant
-/// reasoning omitted by the client. Token-level reuse itself is decided inside
-/// the session, which falls back to a full prefill for incompatible boundaries
-/// (such as unfinished reasoning or tool calls) or divergent rendered tokens.
+/// reasoning omitted by the client. Token-level reuse is decided inside the
+/// session: compatible continuations retain sampled IDs; otherwise it checks the
+/// rendered IDs and prefills the full prompt if the cached prefix differs.
+/// Truncated text-only replies can retain their sampled prefix. Replies containing
+/// reasoning or tool calls use the rendered-ID check instead.
 async fn prepare_input(
     session: &ChatSession,
     mut messages: Vec<ChatMessage>,
