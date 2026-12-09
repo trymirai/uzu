@@ -5,6 +5,8 @@ mod cli_installer;
 mod downloads;
 mod engine;
 mod error;
+#[cfg(target_os = "macos")]
+mod legacy_bundle;
 mod logger;
 mod models;
 mod storage;
@@ -69,6 +71,9 @@ fn install_panic_logger() {
 pub fn run() {
     use tauri::Manager;
 
+    // Must stay first: it may rename the bundle and exit, skipping every destructor after it.
+    #[cfg(target_os = "macos")]
+    legacy_bundle::leave();
     let _engine_log = logger::start_engine_log();
     install_panic_logger();
     let builder = tauri::Builder::default();

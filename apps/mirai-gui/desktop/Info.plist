@@ -5,7 +5,7 @@
 	<!-- The Liquid Glass icon in Resources/Assets.car, compiled from icons/AppIcon.icon (Icon Composer). -->
 	<key>CFBundleIconName</key>
 	<string>AppIcon</string>
-	<!-- Updated installs keep the Mirai.app folder; Finder shows the en.lproj name only while this matches it. -->
+	<!-- For an install src/legacy_bundle.rs could not move out of Mirai.app: Finder shows the en.lproj name only while this matches the folder name. -->
 	<key>CFBundleDisplayName</key>
 	<string>Mirai</string>
 	<key>LSHasLocalizedDisplayName</key>
