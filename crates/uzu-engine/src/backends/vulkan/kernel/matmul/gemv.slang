@@ -132,6 +132,18 @@ static const uint GEMV_INT8_RUN = 32;
 
 groupshared float gemv_int8_partials[2 * GEMV_THREADS];
 
+// The value of invocation ^ span: a shuffle within a subgroup, through shared memory across narrower subgroups.
+float gemv_int8_exchange(float value, uint span, uint invocation) {
+  if (span < WaveGetLaneCount()) {
+    return shuffle_xor(value, span);
+  }
+  gemv_int8_partials[invocation] = value;
+  GroupMemoryBarrierWithGroupSync();
+  let partner = gemv_int8_partials[invocation ^ span];
+  GroupMemoryBarrierWithGroupSync();
+  return partner;
+}
+
 [[Variants("B", "float, bf16")]]
 [[Variants("D", "float, bf16")]]
 [[Variants("TRELLIS", "false, true")]]
@@ -270,24 +282,31 @@ func GemvInt8<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool>(
     }
   }
   if (!split) {
-    var value = 0.0;
-    // Bounded by the maxima, not the specialized tile: some compilers miscompile subgroup reductions in loops whose
-    // trip count is a specialization constant.
-    [unroll]
-    for (uint I = 0; I < GEMV_MAX_INPUT_ROWS; I++) {
-      [unroll]
-      for (uint R = 0; R < 4; R++) {
-        if (I < INPUT_ROWS && R < ROWS) {
-          let total = segment_reduce<Sum<float>, GEMV_THREADS>(sums[R][I], SIMD_SIZE);
-          if (part == I * ROWS + R) {
-            value = total;
-          }
+    // One butterfly reduces every sum: while a lane holds more values than the step's span it keeps half of them and
+    // adds the partner's copy of that half, otherwise it adds the partner's values, so lane I * 4 + R ends with the
+    // total of sums[R][I]. Bounded by the maxima, not the specialized tile: some compilers miscompile subgroup
+    // operations in loops whose trip count is a specialization constant.
+    float values[4 * GEMV_MAX_INPUT_ROWS];
+    [ForceUnroll]
+    for (uint v = 0; v < 4 * GEMV_MAX_INPUT_ROWS; v++) {
+      values[v] = v / 4 < INPUT_ROWS && v % 4 < ROWS ? sums[v % 4][v / 4] : 0.0;
+    }
+    [ForceUnroll]
+    for (uint span = SIMD_SIZE / 2; span > 0; span /= 2) {
+      let halve = 4 * INPUT_ROWS > span;
+      let upper = halve && (part & span) != 0;
+      [ForceUnroll]
+      for (uint v = 0; v < SIMD_SIZE / 2; v++) {
+        if (v < span && v < 4 * INPUT_ROWS) {
+          let sent = halve && !upper ? values[v + span] : values[v];
+          values[v] = (upper ? values[v + span] : values[v]) + gemv_int8_exchange(sent, span, invocation);
         }
       }
     }
-    let input = first_input + part / ROWS;
-    let row = first_row + part % ROWS;
-    if (part < INPUT_ROWS * ROWS && input < m && row < n) {
+    let value = values[0];
+    let input = first_input + part / 4;
+    let row = first_row + part % 4;
+    if (part / 4 < INPUT_ROWS && part % 4 < ROWS && input < m && row < n) {
       let projected = int8.output(value, input, row);
       let bias_value = has_bias ? bias[row].toFloat() : 0.0;
       d[input * d_row_stride + row] = D.fromFloat(gemm_output(projected, bias_value, params));
