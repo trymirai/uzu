@@ -1,8 +1,11 @@
-use std::{io, path::Path};
+use std::{
+    io::{self, SeekFrom},
+    path::Path,
+};
 
 use tokio::{
     fs::{File, OpenOptions},
-    io::AsyncWriteExt,
+    io::{AsyncSeekExt, AsyncWriteExt},
 };
 
 use super::PartFile;
@@ -16,11 +19,9 @@ impl TokioPartFile {
         path: impl AsRef<Path>,
         resume_from_bytes: u64,
     ) -> io::Result<Self> {
-        let file = if resume_from_bytes > 0 {
-            OpenOptions::new().create(true).append(true).open(path.as_ref()).await?
-        } else {
-            OpenOptions::new().create(true).write(true).truncate(true).open(path.as_ref()).await?
-        };
+        let mut file = OpenOptions::new().create(true).write(true).truncate(false).open(path.as_ref()).await?;
+        file.set_len(resume_from_bytes).await?;
+        file.seek(SeekFrom::End(0)).await?;
         Ok(Self {
             file,
         })
@@ -36,7 +37,8 @@ impl PartFile for TokioPartFile {
         self.file.write_all(buf).await
     }
 
-    async fn flush(&mut self) -> io::Result<()> {
-        self.file.flush().await
+    async fn sync(&mut self) -> io::Result<()> {
+        self.file.flush().await?;
+        self.file.sync_all().await
     }
 }

@@ -59,13 +59,14 @@ pub(crate) async fn run(download_manager: DownloadManagerCliType) -> Result<()> 
     let mut terminal = ratatui::try_init()?;
 
     // Create app and event handler
-    let app = App::new(engine.clone(), runtime).await;
+    let app = App::new(engine.clone(), runtime);
     let event_handler = EventHandler::new();
 
     // Run app
     let res = run_app(&mut terminal, app, event_handler).await;
 
     ratatui::try_restore()?;
+    crate::common::shutdown::stop_downloads(&engine).await;
 
     if let Err(error) = res {
         tracing::error!("Application error: {error:?}");

@@ -1,95 +1,37 @@
 import { describe, expect, it } from "vitest";
 import { modelDownloadPhases as phases, type ModelDownloadState } from "@/types/model-manager";
-import { downloadStatePatch } from "./model-download-state";
-
-const identifier = "vendor/model";
-const MB = 1024 * 1024;
+import { latestDownloadState } from "./model-download-state";
 
 const state = (patch: Partial<ModelDownloadState>): ModelDownloadState => ({
-  totalKbytes: 4096,
-  downloadedKbytes: 1024,
   phase: phases.downloading,
-  seq: 0,
+  totalBytes: 4096,
+  downloadedBytes: 1024,
+  seq: 5,
   ...patch,
 });
 
-const progress = (completedBytes: number, totalBytes: number | null = 4 * MB) =>
-  ({ kind: "progress", identifier, seq: 0, completedBytes, totalBytes }) as const;
-
-describe("downloadStatePatch", () => {
-  it("starts tracking a model it has not seen before", () => {
-    expect(downloadStatePatch(undefined, progress(MB))).toEqual({
-      downloadedKbytes: 1024,
-      totalKbytes: 4096,
-      phase: phases.downloading,
-    });
+describe("latestDownloadState", () => {
+  it("takes the first state it sees for a model", () => {
+    const incoming = state({ seq: 0 });
+    expect(latestDownloadState(undefined, incoming)).toBe(incoming);
   });
 
-  it("keeps the known total when a tick carries none", () => {
-    expect(downloadStatePatch(state({}), progress(2 * MB, null))).toEqual({
-      downloadedKbytes: 2048,
-      phase: phases.downloading,
-    });
-  });
-
-  it("does not reactivate a paused or finished download on a late tick", () => {
-    expect(downloadStatePatch(state({ phase: phases.paused }), progress(2 * MB))).toEqual({
-      downloadedKbytes: 2048,
-      totalKbytes: 4096,
-    });
-    expect(downloadStatePatch(state({ phase: phases.downloaded }), progress(4 * MB))).toEqual({
-      downloadedKbytes: 4096,
-      totalKbytes: 4096,
-    });
-  });
-
-  it("keeps an error until bytes actually grow", () => {
+  it("replaces the state held with a newer one, whatever either says", () => {
     const failed = state({ phase: phases.error, error: "disk full" });
-    expect(downloadStatePatch(failed, progress(MB))).toEqual({ downloadedKbytes: 1024, totalKbytes: 4096 });
-    expect(downloadStatePatch(failed, progress(2 * MB))).toEqual({
-      downloadedKbytes: 2048,
-      totalKbytes: 4096,
-      phase: phases.downloading,
-      error: "",
-    });
+    const retried = state({ seq: 6, downloadedBytes: 1024 });
+    expect(latestDownloadState(failed, retried)).toBe(retried);
+    const stopped = state({ seq: 7, phase: phases.notDownloaded });
+    expect(latestDownloadState(retried, stopped)).toBe(stopped);
   });
 
-  it("leaves a locked download once progress arrives", () => {
-    expect(downloadStatePatch(state({ phase: phases.locked }), progress(2 * MB))).toMatchObject({
-      phase: phases.downloading,
-      error: "",
-    });
+  it("drops a state that is not newer than the one held", () => {
+    const current = state({ phase: phases.downloaded, downloadedBytes: 4096 });
+    expect(latestDownloadState(current, state({ seq: 4 }))).toBe(current);
+    expect(latestDownloadState(current, state({ seq: 5 }))).toBe(current);
   });
 
-  it("ignores resumed while an error is showing", () => {
-    expect(
-      downloadStatePatch(state({ phase: phases.error, error: "x" }), { kind: "resumed", identifier, seq: 0 }),
-    ).toBeNull();
-    expect(downloadStatePatch(state({ phase: phases.paused }), { kind: "resumed", identifier, seq: 0 })).toEqual({
-      phase: phases.downloading,
-      error: "",
-    });
-  });
-
-  it("maps terminal events", () => {
-    expect(downloadStatePatch(state({}), { kind: "done", identifier, seq: 0 })).toEqual({
-      phase: phases.downloaded,
-      error: "",
-    });
-    expect(downloadStatePatch(state({}), { kind: "error", identifier, seq: 0, error: "boom" })).toEqual({
-      phase: phases.error,
-      error: "boom",
-    });
-    expect(downloadStatePatch(state({}), { kind: "locked", identifier, seq: 0, lockedBy: "cli" })).toEqual({
-      phase: phases.locked,
-      error: "",
-    });
-    expect(downloadStatePatch(state({}), { kind: "paused", identifier, seq: 0 })).toEqual({ phase: phases.paused });
-    expect(downloadStatePatch(state({}), { kind: "deleted", identifier, seq: 0 })).toEqual({
-      phase: phases.notDownloaded,
-      downloadedKbytes: 0,
-      totalKbytes: 0,
-      error: "",
-    });
+  it("keeps the known size when a newer state has none", () => {
+    expect(latestDownloadState(state({}), state({ seq: 6, totalBytes: null }))).toEqual(state({ seq: 6 }));
+    expect(latestDownloadState(undefined, state({ totalBytes: null })).totalBytes).toBeNull();
   });
 });

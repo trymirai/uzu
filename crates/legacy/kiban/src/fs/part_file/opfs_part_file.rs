@@ -24,6 +24,9 @@ impl OpfsPartFile {
             .create_writable(resume_from_bytes > 0)
             .await
             .map_err(|err| js_value_to_io_error(&err, ErrorKind::Other))?;
+        if resume_from_bytes > 0 {
+            writer.truncate(resume_from_bytes).await.map_err(|err| js_value_to_io_error(&err, ErrorKind::Other))?;
+        }
         Ok(Self {
             file,
             writer: Some(writer),
@@ -72,7 +75,8 @@ impl PartFile for OpfsPartFile {
         Ok(())
     }
 
-    async fn flush(&mut self) -> Result<(), io::Error> {
+    // Closing the writer is what commits its writes to the file.
+    async fn sync(&mut self) -> Result<(), io::Error> {
         if let Some(writer) = self.writer.take() {
             writer.close().await.map_err(|err| js_value_to_io_error(&err, ErrorKind::Other))?;
         }

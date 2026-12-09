@@ -6,9 +6,8 @@ import {
   DownloadPhaseDownloaded,
   DownloadPhaseDownloading,
   DownloadPhaseError,
-  DownloadPhaseLocked,
   DownloadPhaseNotDownloaded,
-  DownloadPhasePaused,
+  DownloadPhaseWaiting,
   DownloadState,
   Model,
   ModelAccessibilityOnDevice,
@@ -20,16 +19,14 @@ import { abortable } from "../src/abort.js";
 import { prepareModel } from "../src/download.js";
 
 const model = Model.external(
-  "downloadable",
+  "test/downloadable",
   "test",
   "Test",
   "uzu",
   "Uzu",
   "1",
   [new ModelSpecializationChat(false)],
-  new ModelAccessibilityOnDevice(
-    new ModelSourceRegistry("1", undefined, undefined, []),
-  ),
+  new ModelAccessibilityOnDevice(new ModelSourceRegistry("0".repeat(40))),
 );
 const info = new ChatModelInfo(
   65536,
@@ -66,16 +63,22 @@ function fixture() {
     get state() {
       return Promise.resolve(state);
     },
-    async resume() {
+    async start() {
+      events.push("start");
+      await start();
+      events.push("started");
+    },
+    async download() {
       throw new Error("unused");
     },
-    async pause() {
-      events.push("pause");
-      state = new DownloadState(
-        100,
-        state.downloadedBytes,
-        new DownloadPhasePaused(),
-      );
+    async stop() {
+      events.push("stop");
+      if (!(state.phase instanceof DownloadPhaseDownloaded))
+        state = new DownloadState(
+          100,
+          state.downloadedBytes,
+          new DownloadPhaseNotDownloaded(),
+        );
     },
     async delete() {
       throw new Error("unused");
@@ -85,17 +88,8 @@ function fixture() {
     },
   };
   const engine = {
-    async modelPath() {
-      return state.phase instanceof DownloadPhaseDownloaded ? "/model" : null;
-    },
     downloader() {
       return downloader;
-    },
-    async download() {
-      events.push("start");
-      await start();
-      events.push("started");
-      return stream;
     },
     async chatModelInfo() {
       events.push("metadata");
@@ -151,19 +145,16 @@ test("a download that finishes during startup still succeeds with an empty progr
   assert.equal(await f.run(), info);
 });
 
-test("failed and incomplete downloads never proceed to metadata or inference", async () => {
+test("failed and stopped downloads never proceed to metadata or inference", async () => {
   for (const failure of [
     new DownloadPhaseError("network failed"),
-    new DownloadPhasePaused(),
+    // Stopped by someone else: the stream ends on a download that is not there.
     new DownloadPhaseNotDownloaded(),
   ]) {
     const f = fixture();
     f.setUpdates([new DownloadState(100, 25, failure)]);
-    await assert.rejects(
-      f.run(),
-      /network failed|Download paused|Download did not complete/,
-    );
-    assert.deepEqual(f.events, ["start", "started", "pause"]);
+    await assert.rejects(f.run(), /network failed|Download did not complete/);
+    assert.deepEqual(f.events, ["start", "started", "stop"]);
     assert.equal(f.progress.at(-1), undefined);
   }
   const f = fixture();
@@ -175,7 +166,7 @@ test("failed and incomplete downloads never proceed to metadata or inference", a
   await assert.rejects(f.run(), /startup failed/);
 });
 
-test("cancellation pauses a pending download and a later request resumes it", async () => {
+test("cancellation stops a pending download and a later request continues it", async () => {
   const f = fixture();
   const waiting = deferred<void>();
   const pending = deferred<DownloadState | null>();
@@ -188,7 +179,7 @@ test("cancellation pauses a pending download and a later request resumes it", as
   await waiting.promise;
   controller.abort();
   await assert.rejects(request, { name: "AbortError" });
-  assert.deepEqual(f.events, ["start", "started", "pause"]);
+  assert.deepEqual(f.events, ["start", "started", "stop"]);
   assert.equal(f.progress.at(-1), undefined);
   pending.resolve(null);
   let done = false;
@@ -201,14 +192,14 @@ test("cancellation pauses a pending download and a later request resumes it", as
   assert.deepEqual(f.events, [
     "start",
     "started",
-    "pause",
+    "stop",
     "start",
     "started",
     "metadata",
   ]);
 });
 
-test("cancellation waits for startup before pausing, so resume cannot restart a cancelled download", async () => {
+test("cancellation waits for startup before stopping, so a late start cannot revive a cancelled download", async () => {
   const f = fixture();
   const starting = deferred<void>();
   const started = deferred<void>();
@@ -223,20 +214,22 @@ test("cancellation waits for startup before pausing, so resume cannot restart a 
   assert.deepEqual(f.events, ["start"]);
   started.resolve();
   await assert.rejects(request, { name: "AbortError" });
-  assert.deepEqual(f.events, ["start", "started", "pause"]);
+  assert.deepEqual(f.events, ["start", "started", "stop"]);
 });
 
-test("a download owned by another process is never paused", async () => {
-  const locked = new DownloadState(100, 0, new DownloadPhaseLocked("other"));
+test("a model another app is using is waited for, not failed", async () => {
   const f = fixture();
-  f.setState(locked);
-  await assert.rejects(f.run(), /Another process/);
-  assert.deepEqual(f.events, []);
-
-  const racing = fixture();
-  racing.setUpdates([locked]);
-  await assert.rejects(racing.run(), /Another process/);
-  assert.deepEqual(racing.events, ["start", "started"]);
+  f.setUpdates([
+    new DownloadState(100, 0, new DownloadPhaseWaiting()),
+    new DownloadState(100, 50, new DownloadPhaseDownloading()),
+    new DownloadState(100, 100, new DownloadPhaseDownloaded()),
+  ]);
+  assert.equal(await f.run(), info);
+  assert.deepEqual(f.events, ["start", "started", "metadata"]);
+  assert.equal(
+    f.progress[1],
+    `Waiting for another app to release ${model.name}`,
+  );
 });
 
 test("an already cancelled request starts no download and still observes pending rejection", async () => {

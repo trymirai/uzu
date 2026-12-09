@@ -3,13 +3,25 @@ use std::mem;
 use crate::{
     backends::common::{
         Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, Kernels,
-        gpu_types::{embedding::EmbeddingTableKind, quantization_method::QuantizationMethod},
-        kernel::{InputEmbeddingLookupKernel, NGramConvInjectKernel, NGramConvInjectTrieKernel, NGramGateKernel},
+        gpu_types::{
+            embedding::EmbeddingTableKind, quantization::QuantizationMode, quantization_method::QuantizationMethod,
+        },
+        kernel::{
+            InputEmbeddingLookupKernel, NGramConvInjectKernel, NGramConvInjectTrieKernel, NGramGateKernel,
+            matmul::{QuantParams, QuantParamsLayout},
+        },
     },
     config::{
         normalization::NormalizationConfig,
         residual::gated::GatedResidualConfig,
         stream_op::ngram_injection::{NGramHashConfig, NGramInjectionConfig},
+        weight_matrix::{
+            AnyWeightMatrixSpec, Layout,
+            hybrid_spec::{AnyIncoherenceProcessorSpec, HadamardSpec, HybridSpec, IncoherenceProcessingMode},
+            int_spec::IntSpec,
+            interleaved_rows_spec::InterleavedRowsSpec,
+            mlx_spec::MLXSpec,
+        },
     },
     data_type::DataType,
     encodable_block::{
@@ -90,10 +102,22 @@ impl<B: Backend> NGramInjectionState<B> {
     }
 }
 
+struct QuantizedRecords<B: Backend> {
+    /// This is reused from the in-memory embedding table, and here is just to
+    /// dequantize, not really to look up anything per-se.
+    lookup_kernel: <B::Kernels as Kernels>::InputEmbeddingLookupKernel,
+    /// Present if the table has an output Hadamard.
+    output_signs: Option<B::GlobalGpuBuffer>,
+    method: QuantizationMethod,
+    code_bytes: usize,
+    scale_bytes: usize,
+    correction_bytes: usize,
+}
+
 pub struct NGramInjection<B: Backend> {
     ngram_embedding: EmbeddingTableDisk,
-    /// Decodes a quantized [`Self::ngram_embedding`], with its output Hadamard signs if it has a Hadamard.
-    ngram_lookup: Option<(<B::Kernels as Kernels>::InputEmbeddingLookupKernel, Option<B::GlobalGpuBuffer>)>,
+    /// `None` if the records hold the rows' values.
+    quantized_records: Option<QuantizedRecords<B>>,
     /// `embedding_dim -> stream_count * model_dim`
     key_projection: Box<dyn Linear<B>>,
     /// `embedding_dim -> model_dim`
@@ -175,27 +199,116 @@ impl<B: Backend> NGramInjection<B> {
 
         let row_dim = config.embedding_dim / num_heads;
         let ngram_tree = parameter_tree.subtree("ngram_embedding");
-        let ngram_embedding = EmbeddingTableDisk::load(num_rows, row_dim, data_type, &ngram_tree, files).await?;
-        let ngram_lookup = match ngram_embedding.quantized() {
-            Some(quantized) => Some((
-                <B::Kernels as Kernels>::InputEmbeddingLookupKernel::new(
-                    context,
-                    data_type,
-                    EmbeddingTableKind::Quantized,
-                    Some(quantized.group_size),
-                    Some(quantized.mode),
-                    Some(quantized.method),
-                    quantized.hadamard_size,
-                )
-                .map_err(StreamOpNewError::Backend)?,
-                if quantized.hadamard_size != 0 {
-                    Some(ngram_tree.read_buffer("incoherence_signs.output_signs", &[row_dim], DataType::I32).await?)
-                } else {
-                    None
-                },
-            )),
-            None => None,
+        let hybrid_quantized_tree = ngram_tree.subtree("quantized");
+        let (
+            records_tree,
+            InterleavedRowsSpec {
+                quantization_spec,
+                float_dtype,
+                ..
+            },
+            hadamard_size,
+        ) = match ngram_tree.metadata::<AnyWeightMatrixSpec>("spec")? {
+            AnyWeightMatrixSpec::InterleavedRowsSpec(spec) => (&ngram_tree, spec, 0),
+            AnyWeightMatrixSpec::HybridSpec(HybridSpec {
+                quantization_spec,
+                adapter_spec: None,
+                incoherence_spec,
+                ..
+            }) => {
+                let hadamard_size = match incoherence_spec {
+                    None => 0,
+                    Some(AnyIncoherenceProcessorSpec::HadamardSpec(HadamardSpec {
+                        block_size,
+                        processing_mode: IncoherenceProcessingMode::Output,
+                        ..
+                    })) => block_size,
+                    incoherence_spec => return unsupported(format!("n-gram table with {incoherence_spec:?}")),
+                };
+                match *quantization_spec {
+                    AnyWeightMatrixSpec::InterleavedRowsSpec(
+                        spec @ InterleavedRowsSpec {
+                            quantization_spec: Some(_),
+                            ..
+                        },
+                    ) => (&hybrid_quantized_tree, spec, hadamard_size),
+                    spec => return unsupported(format!("hybrid n-gram table with {spec:?}")),
+                }
+            },
+            spec => return unsupported(format!("n-gram table with {spec:?}")),
         };
+
+        // The lookup kernel reads scales and biases as the model's type, and dense rows are copied as is.
+        if DataType::from(float_dtype) != data_type {
+            return unsupported(format!("n-gram table with {float_dtype:?} floats in a {data_type:?} model"));
+        }
+
+        let quantized_records = match quantization_spec.map(|spec| *spec) {
+            None => None,
+            Some(spec) => {
+                let (bits, group_size, method) = match spec {
+                    AnyWeightMatrixSpec::IntSpec(IntSpec {
+                        bits,
+                        group_size,
+                        is_symmetric,
+                        layout: Layout::InputOutput,
+                        ..
+                    }) => (
+                        bits,
+                        group_size,
+                        if is_symmetric {
+                            QuantizationMethod::ScaleSymmetric
+                        } else {
+                            QuantizationMethod::ScaleZeroPoint
+                        },
+                    ),
+                    AnyWeightMatrixSpec::MLXSpec(MLXSpec {
+                        bits,
+                        group_size,
+                        layout: Layout::InputOutput,
+                        ..
+                    }) => (bits, group_size, QuantizationMethod::ScaleBias),
+                    spec => return unsupported(format!("n-gram records quantized with {spec:?}")),
+                };
+                let Some(mode) = QuantizationMode::from_unsigned_bits(bits) else {
+                    return unsupported(format!("{bits}-bit n-gram records"));
+                };
+                let params = QuantParams::new(QuantParamsLayout::OutputGroup, 1, row_dim.div_ceil(group_size));
+                let scale_bytes = size_for_shape(&params.scale_shape(), data_type);
+                Some(QuantizedRecords {
+                    lookup_kernel: <B::Kernels as Kernels>::InputEmbeddingLookupKernel::new(
+                        context,
+                        data_type,
+                        EmbeddingTableKind::Quantized,
+                        Some(group_size),
+                        Some(mode),
+                        Some(method),
+                        hadamard_size,
+                    )
+                    .map_err(StreamOpNewError::Backend)?,
+                    output_signs: if hadamard_size != 0 {
+                        Some(ngram_tree.read_buffer("incoherence_signs.output_signs", &[row_dim], DataType::I32).await?)
+                    } else {
+                        None
+                    },
+                    method,
+                    code_bytes: size_for_shape(&[1, row_dim / mode.packing_divisor()], mode.storage_type()),
+                    scale_bytes,
+                    correction_bytes: match method {
+                        QuantizationMethod::ScaleSymmetric => 0,
+                        QuantizationMethod::ScaleBias => scale_bytes,
+                        QuantizationMethod::ScaleZeroPoint => {
+                            size_for_shape(&params.zero_point_shape(mode), mode.storage_type())
+                        },
+                    },
+                })
+            },
+        };
+        let record_bytes = match &quantized_records {
+            None => size_for_shape(&[1, row_dim], data_type),
+            Some(records) => records.code_bytes + records.scale_bytes + records.correction_bytes,
+        };
+        let ngram_embedding = EmbeddingTableDisk::load(num_rows, record_bytes, records_tree, files).await?;
         let key_projection = <dyn Linear<B>>::new(
             config.embedding_dim,
             stream_count * model_dim,
@@ -235,7 +348,7 @@ impl<B: Backend> NGramInjection<B> {
 
         Ok(Self {
             ngram_embedding,
-            ngram_lookup,
+            quantized_records,
             key_projection,
             value_projection,
             key_scales,
@@ -320,19 +433,27 @@ impl<B: Backend> NGramInjection<B> {
         state: &mut NGramInjectionState<B>,
         rows: Vec<u8>,
     ) {
-        let buffers = mem::take(&mut state.row_buffers);
+        let mut buffers = mem::take(&mut state.row_buffers);
         let row_bytes = buffers.iter().map(|(_, bytes)| bytes).sum::<usize>();
         assert_eq!(rows.len() % row_bytes, 0, "wrong rows size");
         let looked_up = rows.len() / row_bytes;
-        let mut rest = rows.as_slice();
-        for (mut buffer, bytes) in buffers {
-            let (head, tail) = rest.split_at(looked_up * bytes);
-            let slot = buffer.as_slice_mut::<u8>();
-            assert!(head.len() <= slot.len(), "n-gram rows were looked up for more nodes than the trie has");
-            slot[..head.len()].copy_from_slice(head);
+        let mut slots =
+            buffers.iter_mut().map(|(buffer, bytes)| (buffer.as_slice_mut::<u8>(), *bytes)).collect::<Vec<_>>();
+        assert!(
+            slots.iter().all(|(slot, bytes)| looked_up * bytes <= slot.len()),
+            "n-gram rows were looked up for more nodes than the trie has"
+        );
+        for (index, record) in rows.chunks_exact(row_bytes).enumerate() {
+            let mut rest = record;
+            for (slot, bytes) in &mut slots {
+                let (field, tail) = rest.split_at(*bytes);
+                slot[index * *bytes..][..*bytes].copy_from_slice(field);
+                rest = tail;
+            }
+        }
+        for (slot, bytes) in slots {
             // Zero rows decode to zero embeddings, padding the trie.
-            slot[head.len()..].fill(0);
-            rest = tail;
+            slot[looked_up * bytes..].fill(0);
         }
     }
 
@@ -356,10 +477,9 @@ impl<B: Backend> NGramInjection<B> {
         let mut embeddings = command_buffer
             .allocate_scratch_for_shape(&[num_tokens, self.embedding_dim], self.data_type)
             .map_err(StreamOpEncodeError::Backend)?;
-        // The rows come later, through `fill_rows`, which splits them in this order: codes, scales, corrections.
+        // The rows come later, through `fill_rows`, which splits each record into these buffers in order.
         let mut row_buffers = Vec::new();
-        if let (Some((kernel, output_signs)), Some(quantized)) = (&self.ngram_lookup, self.ngram_embedding.quantized())
-        {
+        if let Some(quantized) = &self.quantized_records {
             let (heads, rows) = (self.num_heads(), num_tokens as usize * self.num_heads() as usize);
             let ids = (0..num_tokens * heads).collect::<Vec<_>>();
             let backend = StreamOpEncodeError::Backend;
@@ -373,13 +493,13 @@ impl<B: Backend> NGramInjection<B> {
             let corrections = corrections.filter(|_| quantized.method != QuantizationMethod::ScaleSymmetric);
             let zero_points = corrections.as_ref().filter(|_| quantized.method == QuantizationMethod::ScaleZeroPoint);
             let biases = corrections.as_ref().filter(|_| quantized.method == QuantizationMethod::ScaleBias);
-            kernel.encode(
+            quantized.lookup_kernel.encode(
                 &ids,
                 &codes,
                 Some(&scales),
                 zero_points,
                 biases,
-                output_signs.as_ref(),
+                quantized.output_signs.as_ref(),
                 None::<&B::GlobalGpuBuffer>,
                 None::<&B::GlobalGpuBuffer>,
                 None::<&B::GlobalGpuBuffer>,
@@ -391,10 +511,8 @@ impl<B: Backend> NGramInjection<B> {
                 1.0,
                 command_buffer,
             );
-            row_buffers.extend([codes, scales].into_iter().chain(corrections).map(|buffer| {
-                let bytes = buffer.size() / rows;
-                (buffer, bytes)
-            }));
+            row_buffers.extend([(codes, quantized.code_bytes), (scales, quantized.scale_bytes)]);
+            row_buffers.extend(corrections.map(|corrections| (corrections, quantized.correction_bytes)));
         } else {
             let row_size = size_for_shape(&[1, self.embedding_dim], self.data_type);
             let rows = command_buffer

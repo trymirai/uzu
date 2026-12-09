@@ -2,7 +2,7 @@ use std::{path::Path, time::Duration};
 
 use download_manager::{DestinationLock, DownloadState, DownloadTask, DownloadTaskRequest, LockOwner};
 use kiban::stream::BoxStream;
-use mock_registry::MockRegistry;
+use mock_registry::MockFiles;
 use tokio::time::timeout;
 use tokio_stream::StreamExt;
 use uuid::Uuid;
@@ -20,16 +20,16 @@ pub fn file_request(
 }
 
 pub fn model_request(
-    registry: &MockRegistry,
+    mock: &MockFiles,
     directory: &Path,
 ) -> DownloadTaskRequest {
     let mut files = Vec::new();
-    for served in registry.files.iter() {
+    for served in mock.files.iter() {
         files.push(
             DownloadTaskRequest::file()
-                .destination(&served.file.name)
-                .source_url(&served.file.url)
-                .expected_bytes(served.file.size as u64)
+                .destination(&served.name)
+                .source_url(&served.url)
+                .expected_bytes(served.size)
                 .build(),
         );
     }
@@ -55,6 +55,22 @@ pub async fn wait_for_state(
     })
     .await
     .expect("timed out waiting for download state")
+}
+
+/// Leaves a partial download of `destination` behind, as the universal backend keeps one: the
+/// bytes it wrote, and a record of how many of them it had flushed to disk.
+pub async fn leave_partial(
+    destination: &Path,
+    written: &[u8],
+    flushed: Option<usize>,
+) {
+    let artifact = mock_registry::artifact_path(destination, "part");
+    tokio::fs::write(&artifact, written).await.expect("partial file");
+    if let Some(flushed) = flushed {
+        tokio::fs::write(mock_registry::artifact_path(&artifact, "synced"), flushed.to_string())
+            .await
+            .expect("flush record");
+    }
 }
 
 pub async fn foreign_lock(destination: &Path) -> DestinationLock {

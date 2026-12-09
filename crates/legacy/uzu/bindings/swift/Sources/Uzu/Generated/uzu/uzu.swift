@@ -509,6 +509,38 @@ fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterInt64: FfiConverterPrimitive {
+    typealias FfiType = Int64
+    typealias SwiftType = Int64
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Int64 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: Int64, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterFloat: FfiConverterPrimitive {
+    typealias FfiType = Float
+    typealias SwiftType = Float
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Float {
+        return try lift(readFloat(&buf))
+    }
+
+    public static func write(_ value: Float, into buf: inout [UInt8]) {
+        writeFloat(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterBool : FfiConverter {
     typealias FfiType = Int8
     typealias SwiftType = Bool
@@ -579,19 +611,42 @@ fileprivate struct FfiConverterString: FfiConverter {
 
 
 
+/**
+ * Controls the copy of one downloadable model on this device.
+ */
 public protocol DownloaderProtocol: AnyObject, Sendable {
     
+    /**
+     * Removes the model from this device, waiting for sessions and other engines using it to let go.
+     */
     func delete() async throws 
     
-    func pause() async throws 
+    /**
+     * Downloads the model and returns once it is ready to use.
+     */
+    func download() async throws 
     
+    /**
+     * The states the model goes through until the work in progress on it ends.
+     */
     func progress() async throws  -> DownloaderStream
     
-    func resume() async throws 
+    /**
+     * Starts the download, or continues it from where it stopped, and returns while it runs.
+     */
+    func start() async throws 
     
-    func state() async  -> DownloadState?
+    func state() async throws  -> DownloadState
+    
+    /**
+     * Stops the download or deletion in progress. Downloaded data is kept.
+     */
+    func stop() async throws 
     
 }
+/**
+ * Controls the copy of one downloadable model on this device.
+ */
 open class Downloader: DownloaderProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
 
@@ -645,6 +700,9 @@ open class Downloader: DownloaderProtocol, @unchecked Sendable {
     
 
     
+    /**
+     * Removes the model from this device, waiting for sessions and other engines using it to let go.
+     */
 open func delete()async throws   {
     return
         try  await uniffiRustCallAsync(
@@ -661,11 +719,14 @@ open func delete()async throws   {
         )
 }
     
-open func pause()async throws   {
+    /**
+     * Downloads the model and returns once it is ready to use.
+     */
+open func download()async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
-                uniffi_uzu_fn_method_downloader_pause(
+                uniffi_uzu_fn_method_downloader_download(
                         self.uniffiCloneHandle()
                 )
             },
@@ -677,6 +738,9 @@ open func pause()async throws   {
         )
 }
     
+    /**
+     * The states the model goes through until the work in progress on it ends.
+     */
 open func progress()async throws  -> DownloaderStream  {
     return
         try  await uniffiRustCallAsync(
@@ -693,11 +757,14 @@ open func progress()async throws  -> DownloaderStream  {
         )
 }
     
-open func resume()async throws   {
+    /**
+     * Starts the download, or continues it from where it stopped, and returns while it runs.
+     */
+open func start()async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
-                uniffi_uzu_fn_method_downloader_resume(
+                uniffi_uzu_fn_method_downloader_start(
                         self.uniffiCloneHandle()
                 )
             },
@@ -709,9 +776,9 @@ open func resume()async throws   {
         )
 }
     
-open func state()async  -> DownloadState?  {
+open func state()async throws  -> DownloadState  {
     return
-        try!  await uniffiRustCallAsync(
+        try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_downloader_state(
                         self.uniffiCloneHandle()
@@ -720,9 +787,27 @@ open func state()async  -> DownloadState?  {
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
             completeFunc: ffi_uzu_rust_future_complete_rust_buffer,
             freeFunc: ffi_uzu_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterOptionTypeDownloadState.lift,
-            errorHandler: nil
-            
+            liftFunc: FfiConverterTypeDownloadState_lift,
+            errorHandler: FfiConverterTypeEngineError_lift
+        )
+}
+    
+    /**
+     * Stops the download or deletion in progress. Downloaded data is kept.
+     */
+open func stop()async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_uzu_fn_method_downloader_stop(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_uzu_rust_future_poll_void,
+            completeFunc: ffi_uzu_rust_future_complete_void,
+            freeFunc: ffi_uzu_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeEngineError_lift
         )
 }
     
@@ -776,11 +861,19 @@ public func FfiConverterTypeDownloader_lift(_ handle: UInt64) throws -> Download
 
 
 
+/**
+ * The states of a model while work on it is in progress, ending with the state it settles in.
+ * A model nothing is being done to yields no states.
+ */
 public protocol DownloaderStreamProtocol: AnyObject, Sendable {
     
     func next() async  -> DownloadState?
     
 }
+/**
+ * The states of a model while work on it is in progress, ending with the state it settles in.
+ * A model nothing is being done to yields no states.
+ */
 open class DownloaderStream: DownloaderStreamProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
 
@@ -913,30 +1006,45 @@ public protocol EngineProtocol: AnyObject, Sendable {
     
     func decision(model: Model) async throws  -> DecisionSession
     
+    /**
+     * Makes sure the model is being downloaded and follows it until it is ready or the download
+     * stops. Models that need no download yield nothing.
+     */
     func download(model: Model) async throws  -> DownloaderStream
     
-    func downloadState(model: Model) async  -> DownloadState?
+    func downloadState(model: Model) async throws  -> DownloadState
     
-    func downloadStates() async  -> [String: DownloadState]
+    /**
+     * The download state of every downloadable model the registries list.
+     */
+    func downloadStates() async throws  -> [String: DownloadState]
     
-    func downloader(model: Model)  -> Downloader
+    /**
+     * Controls the copy of a downloadable model on this device.
+     */
+    func downloader(model: Model) throws  -> Downloader
     
+    /**
+     * The model a registry lists under this identifier, such as `trymirai/Qwen3.5-0.8B-M`.
+     */
     func model(identifier: String) async throws  -> Model?
     
-    func modelByIdentifier(identifier: String) async throws  -> Model?
-    
+    /**
+     * The model in the directory at `path`, which the caller keeps in place while using it.
+     */
     func modelByPath(path: String) async throws  -> Model?
     
-    func modelByRepoId(repoId: String) async throws  -> Model?
-    
     func modelFamilies() async throws  -> [ModelFamily]
-    
-    func modelPath(model: Model) async  -> String?
     
     func modelRegistries() async throws  -> [ModelRegistry]
     
     func modelVendors() async throws  -> [ModelVendor]
     
+    /**
+     * The models of every registry. A registry that failed to list its models contributes none;
+     * when every registry failed, so does this. Calling this again asks the registries that
+     * failed once more, and only those.
+     */
     func models() async throws  -> [Model]
     
     func modelsByFamily(familyIdentifier: String) async throws  -> [Model]
@@ -960,21 +1068,34 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func modelsRemote() async throws  -> [Model]
     
     /**
-     * Refresh registries and wait until the catalog has been published to storage.
-     * Registries that fail to refresh retain their last known entries.
+     * Registers a callback that runs whenever the download state of a model changes.
      */
-    func refreshModels() async throws  -> [Model]
-    
     func registerCallback(callback: EngineCallback) async throws 
+    
+    /**
+     * Whether the Mirai catalog came from the registry server or from the copy saved by an
+     * earlier run, and why. `None` when the engine does not use the Mirai registry.
+     * Fails when the server gave no catalog and there is no saved copy to use instead; asking
+     * again then tries again.
+     */
+    func registryMode() async throws  -> RegistryMode?
     
     func removeBackend(identifier: String) async 
     
     func removeRegistry(registryIdentifier: String) async throws 
     
     /**
-     * Resolves an interactive reference as an identifier, repository ID, directory, or shorthand.
+     * Resolves what a person typed: a model identifier or a model directory.
      */
-    func resolveModel(identifier: String) async throws  -> Model?
+    func resolveModel(reference: String) async throws  -> Model?
+    
+    /**
+     * Stops every download and deletion in progress, and returns once each download has saved
+     * what it fetched. A process that exits while a download runs should wait for this first:
+     * a download that is cut off continues from the last point it happened to save, which on
+     * [`DownloadManagerType::Native`](crate::storage::DownloadManagerType) is its beginning.
+     */
+    func stopDownloads() async 
     
     func textToSpeech(model: Model) async throws  -> TextToSpeechSession
     
@@ -1119,6 +1240,10 @@ open func decision(model: Model)async throws  -> DecisionSession  {
         )
 }
     
+    /**
+     * Makes sure the model is being downloaded and follows it until it is ready or the download
+     * stops. Models that need no download yield nothing.
+     */
 open func download(model: Model)async throws  -> DownloaderStream  {
     return
         try  await uniffiRustCallAsync(
@@ -1135,9 +1260,9 @@ open func download(model: Model)async throws  -> DownloaderStream  {
         )
 }
     
-open func downloadState(model: Model)async  -> DownloadState?  {
+open func downloadState(model: Model)async throws  -> DownloadState  {
     return
-        try!  await uniffiRustCallAsync(
+        try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_download_state(
                         self.uniffiCloneHandle(),FfiConverterTypeModel_lower(model)
@@ -1146,15 +1271,17 @@ open func downloadState(model: Model)async  -> DownloadState?  {
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
             completeFunc: ffi_uzu_rust_future_complete_rust_buffer,
             freeFunc: ffi_uzu_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterOptionTypeDownloadState.lift,
-            errorHandler: nil
-            
+            liftFunc: FfiConverterTypeDownloadState_lift,
+            errorHandler: FfiConverterTypeEngineError_lift
         )
 }
     
-open func downloadStates()async  -> [String: DownloadState]  {
+    /**
+     * The download state of every downloadable model the registries list.
+     */
+open func downloadStates()async throws  -> [String: DownloadState]  {
     return
-        try!  await uniffiRustCallAsync(
+        try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_download_states(
                         self.uniffiCloneHandle()
@@ -1164,13 +1291,15 @@ open func downloadStates()async  -> [String: DownloadState]  {
             completeFunc: ffi_uzu_rust_future_complete_rust_buffer,
             freeFunc: ffi_uzu_rust_future_free_rust_buffer,
             liftFunc: FfiConverterDictionaryStringTypeDownloadState.lift,
-            errorHandler: nil
-            
+            errorHandler: FfiConverterTypeEngineError_lift
         )
 }
     
-open func downloader(model: Model) -> Downloader  {
-    return try!  FfiConverterTypeDownloader_lift(try! rustCall() {
+    /**
+     * Controls the copy of a downloadable model on this device.
+     */
+open func downloader(model: Model)throws  -> Downloader  {
+    return try  FfiConverterTypeDownloader_lift(try rustCallWithError(FfiConverterTypeEngineError_lift) {
         uniffiCallStatus in
     uniffi_uzu_fn_method_engine_downloader(
             self.uniffiCloneHandle(),
@@ -1179,6 +1308,9 @@ open func downloader(model: Model) -> Downloader  {
 })
 }
     
+    /**
+     * The model a registry lists under this identifier, such as `trymirai/Qwen3.5-0.8B-M`.
+     */
 open func model(identifier: String)async throws  -> Model?  {
     return
         try  await uniffiRustCallAsync(
@@ -1195,44 +1327,15 @@ open func model(identifier: String)async throws  -> Model?  {
         )
 }
     
-open func modelByIdentifier(identifier: String)async throws  -> Model?  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_uzu_fn_method_engine_model_by_identifier(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(identifier)
-                )
-            },
-            pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
-            completeFunc: ffi_uzu_rust_future_complete_rust_buffer,
-            freeFunc: ffi_uzu_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterOptionTypeModel.lift,
-            errorHandler: FfiConverterTypeEngineError_lift
-        )
-}
-    
+    /**
+     * The model in the directory at `path`, which the caller keeps in place while using it.
+     */
 open func modelByPath(path: String)async throws  -> Model?  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_model_by_path(
                         self.uniffiCloneHandle(),FfiConverterString.lower(path)
-                )
-            },
-            pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
-            completeFunc: ffi_uzu_rust_future_complete_rust_buffer,
-            freeFunc: ffi_uzu_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterOptionTypeModel.lift,
-            errorHandler: FfiConverterTypeEngineError_lift
-        )
-}
-    
-open func modelByRepoId(repoId: String)async throws  -> Model?  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_uzu_fn_method_engine_model_by_repo_id(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(repoId)
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
@@ -1256,23 +1359,6 @@ open func modelFamilies()async throws  -> [ModelFamily]  {
             freeFunc: ffi_uzu_rust_future_free_rust_buffer,
             liftFunc: FfiConverterSequenceTypeModelFamily.lift,
             errorHandler: FfiConverterTypeEngineError_lift
-        )
-}
-    
-open func modelPath(model: Model)async  -> String?  {
-    return
-        try!  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_uzu_fn_method_engine_model_path(
-                        self.uniffiCloneHandle(),FfiConverterTypeModel_lower(model)
-                )
-            },
-            pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
-            completeFunc: ffi_uzu_rust_future_complete_rust_buffer,
-            freeFunc: ffi_uzu_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterOptionString.lift,
-            errorHandler: nil
-            
         )
 }
     
@@ -1308,6 +1394,11 @@ open func modelVendors()async throws  -> [ModelVendor]  {
         )
 }
     
+    /**
+     * The models of every registry. A registry that failed to list its models contributes none;
+     * when every registry failed, so does this. Calling this again asks the registries that
+     * failed once more, and only those.
+     */
 open func models()async throws  -> [Model]  {
     return
         try  await uniffiRustCallAsync(
@@ -1485,25 +1576,8 @@ open func modelsRemote()async throws  -> [Model]  {
 }
     
     /**
-     * Refresh registries and wait until the catalog has been published to storage.
-     * Registries that fail to refresh retain their last known entries.
+     * Registers a callback that runs whenever the download state of a model changes.
      */
-open func refreshModels()async throws  -> [Model]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_uzu_fn_method_engine_refresh_models(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
-            completeFunc: ffi_uzu_rust_future_complete_rust_buffer,
-            freeFunc: ffi_uzu_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeModel.lift,
-            errorHandler: FfiConverterTypeEngineError_lift
-        )
-}
-    
 open func registerCallback(callback: EngineCallback)async throws   {
     return
         try  await uniffiRustCallAsync(
@@ -1516,6 +1590,28 @@ open func registerCallback(callback: EngineCallback)async throws   {
             completeFunc: ffi_uzu_rust_future_complete_void,
             freeFunc: ffi_uzu_rust_future_free_void,
             liftFunc: { $0 },
+            errorHandler: FfiConverterTypeEngineError_lift
+        )
+}
+    
+    /**
+     * Whether the Mirai catalog came from the registry server or from the copy saved by an
+     * earlier run, and why. `None` when the engine does not use the Mirai registry.
+     * Fails when the server gave no catalog and there is no saved copy to use instead; asking
+     * again then tries again.
+     */
+open func registryMode()async throws  -> RegistryMode?  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_uzu_fn_method_engine_registry_mode(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
+            completeFunc: ffi_uzu_rust_future_complete_rust_buffer,
+            freeFunc: ffi_uzu_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterOptionTypeRegistryMode.lift,
             errorHandler: FfiConverterTypeEngineError_lift
         )
 }
@@ -1554,14 +1650,14 @@ open func removeRegistry(registryIdentifier: String)async throws   {
 }
     
     /**
-     * Resolves an interactive reference as an identifier, repository ID, directory, or shorthand.
+     * Resolves what a person typed: a model identifier or a model directory.
      */
-open func resolveModel(identifier: String)async throws  -> Model?  {
+open func resolveModel(reference: String)async throws  -> Model?  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_resolve_model(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(identifier)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(reference)
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
@@ -1569,6 +1665,29 @@ open func resolveModel(identifier: String)async throws  -> Model?  {
             freeFunc: ffi_uzu_rust_future_free_rust_buffer,
             liftFunc: FfiConverterOptionTypeModel.lift,
             errorHandler: FfiConverterTypeEngineError_lift
+        )
+}
+    
+    /**
+     * Stops every download and deletion in progress, and returns once each download has saved
+     * what it fetched. A process that exits while a download runs should wait for this first:
+     * a download that is cut off continues from the last point it happened to save, which on
+     * [`DownloadManagerType::Native`](crate::storage::DownloadManagerType) is its beginning.
+     */
+open func stopDownloads()async   {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_uzu_fn_method_engine_stop_downloads(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_uzu_rust_future_poll_void,
+            completeFunc: ffi_uzu_rust_future_complete_void,
+            freeFunc: ffi_uzu_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
         )
 }
     
@@ -1966,9 +2085,128 @@ public func FfiConverterTypeChatModelInfo_lift(_ buf: RustBuffer) throws -> Chat
 }
 
 
+public struct DownloadState: Equatable, Hashable, Codable {
+    /**
+     * The size of the model's files, once the list of them is known.
+     */
+    public var totalBytes: Int64?
+    /**
+     * How much of the model is on disk, counting what an earlier version left that is still valid.
+     */
+    public var downloadedBytes: Int64
+    public var phase: DownloadPhase
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The size of the model's files, once the list of them is known.
+         */totalBytes: Int64?, 
+        /**
+         * How much of the model is on disk, counting what an earlier version left that is still valid.
+         */downloadedBytes: Int64, phase: DownloadPhase) {
+        self.totalBytes = totalBytes
+        self.downloadedBytes = downloadedBytes
+        self.phase = phase
+    }
+
+    
+public func isDownloaded() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_uzu_fn_method_downloadstate_is_downloaded(
+            FfiConverterTypeDownloadState_lower(self),uniffiCallStatus
+    )
+})
+}
+    
+public func isInProgress() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_uzu_fn_method_downloadstate_is_in_progress(
+            FfiConverterTypeDownloadState_lower(self),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Whether a download of the model was started and is not running: part of the model is on
+     * disk, and starting the download continues from it.
+     */
+public func isPaused() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_uzu_fn_method_downloadstate_is_paused(
+            FfiConverterTypeDownloadState_lower(self),uniffiCallStatus
+    )
+})
+}
+    
+public func name() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_uzu_fn_method_downloadstate_name(
+            FfiConverterTypeDownloadState_lower(self),uniffiCallStatus
+    )
+})
+}
+    
+public func progress() -> Float  {
+    return try!  FfiConverterFloat.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_uzu_fn_method_downloadstate_progress(
+            FfiConverterTypeDownloadState_lower(self),uniffiCallStatus
+    )
+})
+}
+    
+
+    
+}
+
+#if compiler(>=6)
+extension DownloadState: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDownloadState: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DownloadState {
+        return
+            try DownloadState(
+                totalBytes: FfiConverterOptionInt64.read(from: &buf), 
+                downloadedBytes: FfiConverterInt64.read(from: &buf), 
+                phase: FfiConverterTypeDownloadPhase.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: DownloadState, into buf: inout [UInt8]) {
+        FfiConverterOptionInt64.write(value.totalBytes, into: &buf)
+        FfiConverterInt64.write(value.downloadedBytes, into: &buf)
+        FfiConverterTypeDownloadPhase.write(value.phase, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDownloadState_lift(_ buf: RustBuffer) throws -> DownloadState {
+    return try FfiConverterTypeDownloadState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeDownloadState_lower(_ value: DownloadState) -> RustBuffer {
+    return FfiConverterTypeDownloadState.lower(value)
+}
+
+
 public struct EngineConfig: Equatable, Hashable, Codable {
     /**
-     * Directory for managed downloads and registry.json. None disables managed storage and automatic catalog discovery.
+     * Directory for managed downloads and the saved catalog. None disables managed storage and automatic catalog discovery.
      */
     public var basePath: String?
     public var useMiraiRegistry: Bool
@@ -1990,7 +2228,7 @@ public struct EngineConfig: Equatable, Hashable, Codable {
     // declare one manually.
     public init(
         /**
-         * Directory for managed downloads and registry.json. None disables managed storage and automatic catalog discovery.
+         * Directory for managed downloads and the saved catalog. None disables managed storage and automatic catalog discovery.
          */basePath: String?, useMiraiRegistry: Bool, measureEnergy: Bool, miraiApiKey: String?, localPath: String?, huggingfaceApiKey: String?, openaiApiKey: String?, anthropicApiKey: String?, geminiApiKey: String?, xaiApiKey: String?, basetenApiKey: String?, openrouterApiKey: String?, allowOllamaUsage: Bool, allowLmstudioUsage: Bool, downloadManagerType: DownloadManagerType) {
         self.basePath = basePath
         self.useMiraiRegistry = useMiraiRegistry
@@ -2228,6 +2466,102 @@ public func FfiConverterTypeEngineConfig_lift(_ buf: RustBuffer) throws -> Engin
 }
 
 
+
+public enum DownloadPhase: Equatable, Hashable, Codable {
+    
+    case notDownloaded
+    /**
+     * Another engine is using the checkout; the work goes on once it lets go.
+     */
+    case waiting
+    case downloading
+    case downloaded
+    /**
+     * The last attempt failed. What it fetched is kept and the next attempt continues from it.
+     */
+    case error(message: String
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension DownloadPhase: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDownloadPhase: FfiConverterRustBuffer {
+    typealias SwiftType = DownloadPhase
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DownloadPhase {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .notDownloaded
+        
+        case 2: return .waiting
+        
+        case 3: return .downloading
+        
+        case 4: return .downloaded
+        
+        case 5: return .error(message: try FfiConverterString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: DownloadPhase, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .notDownloaded:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .waiting:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .downloading:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .downloaded:
+            writeInt(&buf, Int32(4))
+        
+        
+        case let .error(message):
+            writeInt(&buf, Int32(5))
+            FfiConverterString.write(message, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDownloadPhase_lift(_ buf: RustBuffer) throws -> DownloadPhase {
+    return try FfiConverterTypeDownloadPhase.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeDownloadPhase_lower(_ value: DownloadPhase) -> RustBuffer {
+    return FfiConverterTypeDownloadPhase.lower(value)
+}
+
+
+
 public 
 enum EngineError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
 
@@ -2241,6 +2575,8 @@ enum EngineError: Swift.Error, Equatable, Hashable, Codable, Foundation.Localize
     )
     case UnableToCreateBackend
     case BackendNotFound
+    case AmbiguousModel(reference: String, message: String
+    )
     case ChatSession(ChatSessionError
     )
     case ClassificationSession(ClassificationSessionError
@@ -2291,19 +2627,23 @@ public struct FfiConverterTypeEngineError: FfiConverterRustBuffer {
             )
         case 4: return .UnableToCreateBackend
         case 5: return .BackendNotFound
-        case 6: return .ChatSession(
+        case 6: return .AmbiguousModel(
+            reference: try FfiConverterString.read(from: &buf), 
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 7: return .ChatSession(
             try FfiConverterTypeChatSessionError.read(from: &buf)
             )
-        case 7: return .ClassificationSession(
+        case 8: return .ClassificationSession(
             try FfiConverterTypeClassificationSessionError.read(from: &buf)
             )
-        case 8: return .DecisionSession(
+        case 9: return .DecisionSession(
             try FfiConverterTypeDecisionSessionError.read(from: &buf)
             )
-        case 9: return .TextToSpeechSession(
+        case 10: return .TextToSpeechSession(
             try FfiConverterTypeTextToSpeechSessionError.read(from: &buf)
             )
-        case 10: return .ModelConfig(
+        case 11: return .ModelConfig(
             message: try FfiConverterString.read(from: &buf)
             )
 
@@ -2341,28 +2681,34 @@ public struct FfiConverterTypeEngineError: FfiConverterRustBuffer {
             writeInt(&buf, Int32(5))
         
         
-        case let .ChatSession(v1):
+        case let .AmbiguousModel(reference,message):
             writeInt(&buf, Int32(6))
+            FfiConverterString.write(reference, into: &buf)
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .ChatSession(v1):
+            writeInt(&buf, Int32(7))
             FfiConverterTypeChatSessionError.write(v1, into: &buf)
             
         
         case let .ClassificationSession(v1):
-            writeInt(&buf, Int32(7))
+            writeInt(&buf, Int32(8))
             FfiConverterTypeClassificationSessionError.write(v1, into: &buf)
             
         
         case let .DecisionSession(v1):
-            writeInt(&buf, Int32(8))
+            writeInt(&buf, Int32(9))
             FfiConverterTypeDecisionSessionError.write(v1, into: &buf)
             
         
         case let .TextToSpeechSession(v1):
-            writeInt(&buf, Int32(9))
+            writeInt(&buf, Int32(10))
             FfiConverterTypeTextToSpeechSessionError.write(v1, into: &buf)
             
         
         case let .ModelConfig(message):
-            writeInt(&buf, Int32(10))
+            writeInt(&buf, Int32(11))
             FfiConverterString.write(message, into: &buf)
             
         }
@@ -2383,6 +2729,87 @@ public func FfiConverterTypeEngineError_lift(_ buf: RustBuffer) throws -> Engine
 @Sendable public func FfiConverterTypeEngineError_lower(_ value: EngineError) -> RustBuffer {
     return FfiConverterTypeEngineError.lower(value)
 }
+
+
+/**
+ * Why the catalog did not come from the registry server.
+ */
+
+public enum OfflineReason: Equatable, Hashable, Codable {
+    
+    /**
+     * The server could not be reached, as happens without a network connection.
+     */
+    case unreachable(message: String
+    )
+    /**
+     * The server was reached and did not provide a usable catalog. This is not expected to happen.
+     */
+    case failed(message: String
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension OfflineReason: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOfflineReason: FfiConverterRustBuffer {
+    typealias SwiftType = OfflineReason
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OfflineReason {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .unreachable(message: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .failed(message: try FfiConverterString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OfflineReason, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .unreachable(message):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .failed(message):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(message, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOfflineReason_lift(_ buf: RustBuffer) throws -> OfflineReason {
+    return try FfiConverterTypeOfflineReason.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeOfflineReason_lower(_ value: OfflineReason) -> RustBuffer {
+    return FfiConverterTypeOfflineReason.lower(value)
+}
+
 
 
 public 
@@ -2565,21 +2992,101 @@ public func FfiConverterTypeRegistryError_lift(_ buf: RustBuffer) throws -> Regi
 }
 
 
+/**
+ * Where the catalog of the Mirai registry came from.
+ */
+
+public enum RegistryMode: Equatable, Hashable, Codable {
+    
+    /**
+     * The registry server sent it.
+     */
+    case online
+    /**
+     * It is the copy an earlier run saved.
+     */
+    case offline(reason: OfflineReason
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension RegistryMode: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRegistryMode: FfiConverterRustBuffer {
+    typealias SwiftType = RegistryMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RegistryMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .online
+        
+        case 2: return .offline(reason: try FfiConverterTypeOfflineReason.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: RegistryMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .online:
+            writeInt(&buf, Int32(1))
+        
+        
+        case let .offline(reason):
+            writeInt(&buf, Int32(2))
+            FfiConverterTypeOfflineReason.write(reason, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRegistryMode_lift(_ buf: RustBuffer) throws -> RegistryMode {
+    return try FfiConverterTypeRegistryMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeRegistryMode_lower(_ value: RegistryMode) -> RustBuffer {
+    return FfiConverterTypeRegistryMode.lower(value)
+}
+
+
+
 public 
 enum StorageError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
 
     
     
     case Disabled
-    case UnableToCreateDirectory(path: String
-    )
-    case DownloadManager(message: String
-    )
-    case Locked
-    case ModelNotFound(identifier: String
-    )
     case UnsupportedModel(identifier: String
     )
+    case NotDownloaded(identifier: String
+    )
+    case UnableToListFiles(identifier: String, message: String
+    )
+    case DownloadFailed(message: String
+    )
+    case Io(message: String
+    )
+    case Stopped
 
     
 
@@ -2610,19 +3117,23 @@ public struct FfiConverterTypeStorageError: FfiConverterRustBuffer {
 
         
         case 1: return .Disabled
-        case 2: return .UnableToCreateDirectory(
-            path: try FfiConverterString.read(from: &buf)
+        case 2: return .UnsupportedModel(
+            identifier: try FfiConverterString.read(from: &buf)
             )
-        case 3: return .DownloadManager(
+        case 3: return .NotDownloaded(
+            identifier: try FfiConverterString.read(from: &buf)
+            )
+        case 4: return .UnableToListFiles(
+            identifier: try FfiConverterString.read(from: &buf), 
             message: try FfiConverterString.read(from: &buf)
             )
-        case 4: return .Locked
-        case 5: return .ModelNotFound(
-            identifier: try FfiConverterString.read(from: &buf)
+        case 5: return .DownloadFailed(
+            message: try FfiConverterString.read(from: &buf)
             )
-        case 6: return .UnsupportedModel(
-            identifier: try FfiConverterString.read(from: &buf)
+        case 6: return .Io(
+            message: try FfiConverterString.read(from: &buf)
             )
+        case 7: return .Stopped
 
          default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -2639,29 +3150,35 @@ public struct FfiConverterTypeStorageError: FfiConverterRustBuffer {
             writeInt(&buf, Int32(1))
         
         
-        case let .UnableToCreateDirectory(path):
+        case let .UnsupportedModel(identifier):
             writeInt(&buf, Int32(2))
-            FfiConverterString.write(path, into: &buf)
+            FfiConverterString.write(identifier, into: &buf)
             
         
-        case let .DownloadManager(message):
+        case let .NotDownloaded(identifier):
             writeInt(&buf, Int32(3))
+            FfiConverterString.write(identifier, into: &buf)
+            
+        
+        case let .UnableToListFiles(identifier,message):
+            writeInt(&buf, Int32(4))
+            FfiConverterString.write(identifier, into: &buf)
             FfiConverterString.write(message, into: &buf)
             
         
-        case .Locked:
-            writeInt(&buf, Int32(4))
-        
-        
-        case let .ModelNotFound(identifier):
+        case let .DownloadFailed(message):
             writeInt(&buf, Int32(5))
-            FfiConverterString.write(identifier, into: &buf)
+            FfiConverterString.write(message, into: &buf)
             
         
-        case let .UnsupportedModel(identifier):
+        case let .Io(message):
             writeInt(&buf, Int32(6))
-            FfiConverterString.write(identifier, into: &buf)
+            FfiConverterString.write(message, into: &buf)
             
+        
+        case .Stopped:
+            writeInt(&buf, Int32(7))
+        
         }
     }
 }
@@ -2842,6 +3359,30 @@ fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionInt64: FfiConverterRustBuffer {
+    typealias SwiftType = Int64?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterInt64.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterInt64.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
     typealias SwiftType = String?
 
@@ -2858,30 +3399,6 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterString.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterOptionTypeDownloadState: FfiConverterRustBuffer {
-    typealias SwiftType = DownloadState?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeDownloadState.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeDownloadState.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -2938,6 +3455,30 @@ fileprivate struct FfiConverterOptionTypeChatModelInfo: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeDownloadState: FfiConverterRustBuffer {
+    typealias SwiftType = DownloadState?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeDownloadState.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeDownloadState.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeReasoningEffort: FfiConverterRustBuffer {
     typealias SwiftType = ReasoningEffort?
 
@@ -2954,6 +3495,30 @@ fileprivate struct FfiConverterOptionTypeReasoningEffort: FfiConverterRustBuffer
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeReasoningEffort.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeRegistryMode: FfiConverterRustBuffer {
+    typealias SwiftType = RegistryMode?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeRegistryMode.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeRegistryMode.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -3217,34 +3782,25 @@ private let initializationResult: InitializationResult = {
     if (uniffi_uzu_checksum_method_engine_decision() != 30353) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_download() != 38826) {
+    if (uniffi_uzu_checksum_method_engine_download() != 55631) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_download_state() != 34990) {
+    if (uniffi_uzu_checksum_method_engine_download_state() != 44652) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_download_states() != 56369) {
+    if (uniffi_uzu_checksum_method_engine_download_states() != 36158) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_downloader() != 30166) {
+    if (uniffi_uzu_checksum_method_engine_downloader() != 53295) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_model() != 50453) {
+    if (uniffi_uzu_checksum_method_engine_model() != 31631) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_model_by_identifier() != 5660) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_uzu_checksum_method_engine_model_by_path() != 4712) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_uzu_checksum_method_engine_model_by_repo_id() != 11698) {
+    if (uniffi_uzu_checksum_method_engine_model_by_path() != 3076) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_uzu_checksum_method_engine_model_families() != 17648) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_uzu_checksum_method_engine_model_path() != 12056) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_uzu_checksum_method_engine_model_registries() != 23059) {
@@ -3253,7 +3809,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_uzu_checksum_method_engine_model_vendors() != 54682) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_models() != 53118) {
+    if (uniffi_uzu_checksum_method_engine_models() != 34007) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_uzu_checksum_method_engine_models_by_family() != 21890) {
@@ -3286,10 +3842,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_uzu_checksum_method_engine_models_remote() != 27602) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_refresh_models() != 56247) {
+    if (uniffi_uzu_checksum_method_engine_register_callback() != 55013) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_register_callback() != 1227) {
+    if (uniffi_uzu_checksum_method_engine_registry_mode() != 36185) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_uzu_checksum_method_engine_remove_backend() != 3741) {
@@ -3298,7 +3854,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_uzu_checksum_method_engine_remove_registry() != 6712) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_resolve_model() != 46160) {
+    if (uniffi_uzu_checksum_method_engine_resolve_model() != 10149) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_uzu_checksum_method_engine_stop_downloads() != 34196) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_uzu_checksum_method_engine_text_to_speech() != 23166) {
@@ -3307,22 +3866,25 @@ private let initializationResult: InitializationResult = {
     if (uniffi_uzu_checksum_method_engine_chat_model_info() != 44779) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_downloader_delete() != 16980) {
+    if (uniffi_uzu_checksum_method_downloader_delete() != 8087) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_downloader_pause() != 26752) {
+    if (uniffi_uzu_checksum_method_downloader_download() != 36796) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_downloader_progress() != 14294) {
+    if (uniffi_uzu_checksum_method_downloader_progress() != 63752) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_downloader_resume() != 1301) {
+    if (uniffi_uzu_checksum_method_downloader_start() != 62145) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_downloader_state() != 3210) {
+    if (uniffi_uzu_checksum_method_downloader_state() != 60473) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_downloaderstream_next() != 59331) {
+    if (uniffi_uzu_checksum_method_downloader_stop() != 6241) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_uzu_checksum_method_downloaderstream_next() != 65119) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_uzu_checksum_method_player_append_pcm_batch() != 55082) {

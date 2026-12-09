@@ -1,60 +1,53 @@
 import {
   DownloadPhaseDownloaded,
   DownloadPhaseError,
-  DownloadPhaseLocked,
-  DownloadPhasePaused,
+  DownloadPhaseWaiting,
   type Engine,
   type Model,
 } from "@trymirai/uzu";
 import { abortable } from "./abort.js";
 
 export async function prepareModel(
-  engine: Pick<
-    Engine,
-    "modelPath" | "downloader" | "download" | "chatModelInfo"
-  >,
+  engine: Pick<Engine, "downloader" | "chatModelInfo">,
   model: Model,
   signal?: AbortSignal,
   progress: (message?: string) => void = () => {},
 ) {
   signal?.throwIfAborted();
-  if (!(await engine.modelPath(model))) {
-    if (!model.isDownloadable)
-      throw new Error(`Uzu model files are unavailable: ${model.name}`);
+  if (model.isDownloadable) {
     const downloader = engine.downloader(model);
-    if ((await downloader.state)?.phase instanceof DownloadPhaseLocked)
-      throw new Error(`Another process is downloading ${model.name}`);
-    signal?.throwIfAborted();
-    progress(`Downloading ${model.name}`);
-    try {
-      // Await startup before pausing a cancelled request, so resume cannot race pause.
-      const stream = await engine.download(model);
+    if (!((await downloader.state).phase instanceof DownloadPhaseDownloaded)) {
       signal?.throwIfAborted();
-      while (true) {
-        const update = await abortable(stream.next(), signal);
-        if (!update) break;
-        if (update.phase instanceof DownloadPhaseError)
-          throw new Error(update.phase.message);
-        if (update.phase instanceof DownloadPhaseLocked)
-          throw new Error(`Another process is downloading ${model.name}`);
-        if (update.phase instanceof DownloadPhasePaused)
-          throw new Error(`Download paused: ${model.name}`);
-        progress(
-          `Downloading ${model.name}: ${Math.round(update.progress * 100)}%`,
-        );
+      progress(`Downloading ${model.name}`);
+      try {
+        // Follow the model before starting, so that no state falls between the two. Startup is
+        // awaited before a cancelled request stops the download, so stopping cannot race it.
+        const stream = await downloader.progress();
+        await downloader.start();
+        signal?.throwIfAborted();
+        while (true) {
+          const update = await abortable(stream.next(), signal);
+          if (!update) break;
+          if (update.phase instanceof DownloadPhaseError)
+            throw new Error(update.phase.message);
+          progress(
+            update.phase instanceof DownloadPhaseWaiting
+              ? `Waiting for another app to release ${model.name}`
+              : `Downloading ${model.name}: ${Math.round(update.progress * 100)}%`,
+          );
+        }
+        signal?.throwIfAborted();
+        const state = await downloader.state;
+        if (state.phase instanceof DownloadPhaseError)
+          throw new Error(state.phase.message);
+        if (!(state.phase instanceof DownloadPhaseDownloaded))
+          throw new Error(`Download did not complete: ${model.name}`);
+      } catch (error) {
+        await downloader.stop();
+        throw error;
+      } finally {
+        progress();
       }
-      signal?.throwIfAborted();
-      const state = await downloader.state;
-      if (state?.phase instanceof DownloadPhaseError)
-        throw new Error(state.phase.message);
-      if (!(state?.phase instanceof DownloadPhaseDownloaded))
-        throw new Error(`Download did not complete: ${model.name}`);
-    } catch (error) {
-      if (!((await downloader.state)?.phase instanceof DownloadPhaseLocked))
-        await downloader.pause();
-      throw error;
-    } finally {
-      progress();
     }
   }
   signal?.throwIfAborted();

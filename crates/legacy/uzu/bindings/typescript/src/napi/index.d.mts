@@ -18,54 +18,20 @@ declare global {
   }
 }
 
-export declare class DownloadPhaseDownloaded {
-  constructor()
-}
-
-export declare class DownloadPhaseDownloading {
-  constructor()
-}
-
-export declare class DownloadPhaseError {
-  message: string
-  constructor(message: string)
-}
-
-export declare class DownloadPhaseInitializing {
-  constructor()
-}
-
-export declare class DownloadPhaseLocked {
-  managerId: string
-  constructor(managerId: string)
-}
-
-export declare class DownloadPhaseNotDownloaded {
-  constructor()
-}
-
-export declare class DownloadPhasePaused {
-  constructor()
-}
-
-export declare class DownloadState {
-  totalBytes: number
-  downloadedBytes: number
-  phase: DownloadPhase
-  constructor(totalBytes: number, downloadedBytes: number, phase: DownloadPhase)
-  get progress(): number
-  get isInProgress(): boolean
-  get canPause(): boolean
-  get canDelete(): boolean
-  get name(): string
-}
-
 export declare enum DownloadManagerType {
+  /**
+   * URLSession. In an app it keeps downloading while the app is not running. It can only be
+   * continued from where it was paused: a download that ends any other way, as when the
+   * process exits, starts over. Downloads that carry a bearer token start over after a pause
+   * as well, see `AppleActiveTask::pause`.
+   */
   Native = 'Native',
+  /**
+   * Downloads in this process, into a partial file that it flushes every few seconds and
+   * that the next download continues from, however this one ended.
+   */
   Universal = 'Universal',
 }
-
-export type DownloadPhase = DownloadPhaseNotDownloaded | DownloadPhaseDownloading | DownloadPhasePaused | DownloadPhaseDownloaded | DownloadPhaseLocked | DownloadPhaseError | DownloadPhaseInitializing
 
 /**
  * A loaded chat backend instance (model weights, tokenizer, configuration).
@@ -583,15 +549,6 @@ export declare class Feature {
   constructor(name: string, values: Array<string>)
 }
 
-export declare class File {
-  url: string
-  name: string
-  size: number
-  hashes: Array<Hash>
-  constructor(url: string, name: string, size: number, hashes: Array<Hash>)
-  get crc32C(): string | null
-}
-
 export declare class GrammarJsonAny {
   constructor()
 }
@@ -604,12 +561,6 @@ export declare class GrammarJsonSchema {
 export declare class GrammarRegex {
   pattern: string
   constructor(pattern: string)
-}
-
-export declare class Hash {
-  method: HashMethod
-  value: string
-  constructor(method: HashMethod, value: string)
 }
 
 export declare class Image {
@@ -649,10 +600,7 @@ export declare class Model {
   get isRemote(): boolean
   get isDownloadable(): boolean
   get isQuantized(): boolean
-  get cacheIdentifier(): string
-  get repoIds(): Array<string>
   get filesystemPath(): string | null
-  get checkpointVersion(): string | null
 
   static external(identifier: ModelIdentifier, registryIdentifier: string, registryName: string, backendIdentifier: string, backendName: string, backendVersion: string, specializations: Array<ModelSpecialization>, accessibility: ModelAccessibility, encoding?: Value | undefined | null): Model
   get isChatCapable(): boolean
@@ -669,8 +617,7 @@ export declare class ModelAccessibilityOnDevice {
 }
 
 export declare class ModelAccessibilityRemote {
-  repository?: Repository | null
-  constructor(repository?: Repository | null)
+  constructor()
 }
 
 export declare class ModelBackend {
@@ -721,11 +668,8 @@ export declare class ModelSourceFilesystem {
 }
 
 export declare class ModelSourceRegistry {
-  toolchainVersion: string
-  repository?: Repository | null
-  sourceRepository?: Repository | null
-  files: Array<File>
-  constructor(toolchainVersion: string, repository: Repository | null | undefined, sourceRepository: Repository | null | undefined, files: Array<File>)
+  commitHash: string
+  constructor(commitHash: string)
 }
 
 export declare class ModelSpecializationChat {
@@ -783,13 +727,6 @@ export declare class ReplyEnergyComponents {
 export declare class ReplyEnergyTotal {
   total: number
   constructor(total: number)
-}
-
-export declare class Repository {
-  identifier: string
-  commitHash?: string | null
-  paths?: Array<string> | null
-  constructor(identifier: string, commitHash?: string | null, paths?: Array<string> | null)
 }
 
 export declare class SamplingMethodGreedy {
@@ -964,12 +901,6 @@ export type DecisionQuestion = DecisionQuestionChoice | DecisionQuestionScore | 
 
 export type Grammar = GrammarJsonAny | GrammarJsonSchema | GrammarRegex
 
-export declare enum HashMethod {
-  CRC32C = 'CRC32C',
-  Sha256 = 'Sha256',
-  GitBlobSha1 = 'GitBlobSha1',
-}
-
 export declare enum ImageFormat {
   Png = 'Png',
   Webp = 'Webp',
@@ -1026,15 +957,25 @@ export declare class ChatModelInfo {
   constructor(contextLength: number | null | undefined, capabilities: ChatModelCapabilities, defaultReasoningEffort?: ReasoningEffort | null)
 }
 
+/** Controls the copy of one downloadable model on this device. */
 export declare class Downloader {
-  get state(): Promise<DownloadState | null>
-  resume(): Promise<void>
-  pause(): Promise<void>
+  get state(): Promise<DownloadState>
+  /** Starts the download, or continues it from where it stopped, and returns while it runs. */
+  start(): Promise<void>
+  /** Downloads the model and returns once it is ready to use. */
+  download(): Promise<void>
+  /** Stops the download or deletion in progress. Downloaded data is kept. */
+  stop(): Promise<void>
+  /** Removes the model from this device, waiting for sessions and other engines using it to let go. */
   delete(): Promise<void>
+  /** The states the model goes through until the work in progress on it ends. */
   progress(): Promise<DownloaderStream>
 }
 
 /**
+ * The states of a model while work on it is in progress, ending with the state it settles in.
+ * A model nothing is being done to yields no states.
+ *
  * This type implements JavaScript's async iterable protocol.
  * It can be used with `for await...of` loops.
  *
@@ -1043,6 +984,45 @@ export declare class Downloader {
 export declare class DownloaderStream {
   next(): Promise<DownloadState | null>
   [globalThis.Symbol.asyncIterator](): globalThis.__NapiRsAsyncGenerator<DownloaderStream, DownloadState, void, undefined>
+}
+
+export declare class DownloadPhaseDownloaded {
+  constructor()
+}
+
+export declare class DownloadPhaseDownloading {
+  constructor()
+}
+
+export declare class DownloadPhaseError {
+  message: string
+  constructor(message: string)
+}
+
+export declare class DownloadPhaseNotDownloaded {
+  constructor()
+}
+
+export declare class DownloadPhaseWaiting {
+  constructor()
+}
+
+export declare class DownloadState {
+  /** The size of the model's files, once the list of them is known. */
+  totalBytes?: number | null
+  /** How much of the model is on disk, counting what an earlier version left that is still valid. */
+  downloadedBytes: number
+  phase: DownloadPhase
+  constructor(totalBytes: number | null | undefined, downloadedBytes: number, phase: DownloadPhase)
+  get progress(): number
+  get isInProgress(): boolean
+  get isDownloaded(): boolean
+  /**
+   * Whether a download of the model was started and is not running: part of the model is on
+   * disk, and starting the download continues from it.
+   */
+  get isPaused(): boolean
+  get name(): string
 }
 
 export declare class Engine {
@@ -1054,15 +1034,23 @@ export declare class Engine {
   chatModelInfo(model: Model): Promise<ChatModelInfo | null>
 
   static create(config: EngineConfig): Promise<Engine>
+  /** Registers a callback that runs whenever the download state of a model changes. */
   registerCallback(callback: EngineCallback): Promise<void>
   removeRegistry(registryIdentifier: string): Promise<void>
   removeBackend(identifier: string): Promise<void>
-  get models(): Promise<Array<Model>>
   /**
-   * Refresh registries and wait until the catalog has been published to storage.
-   * Registries that fail to refresh retain their last known entries.
+   * Whether the Mirai catalog came from the registry server or from the copy saved by an
+   * earlier run, and why. `None` when the engine does not use the Mirai registry.
+   * Fails when the server gave no catalog and there is no saved copy to use instead; asking
+   * again then tries again.
    */
-  refreshModels(): Promise<Array<Model>>
+  get registryMode(): Promise<RegistryMode | null>
+  /**
+   * The models of every registry. A registry that failed to list its models contributes none;
+   * when every registry failed, so does this. Calling this again asks the registries that
+   * failed once more, and only those.
+   */
+  get models(): Promise<Array<Model>>
   get modelsOnDevice(): Promise<Array<Model>>
   get modelsRemote(): Promise<Array<Model>>
   get modelsDownloadable(): Promise<Array<Model>>
@@ -1076,16 +1064,28 @@ export declare class Engine {
   modelsByVendor(vendorIdentifier: string): Promise<Array<Model>>
   get modelFamilies(): Promise<Array<ModelFamily>>
   modelsByFamily(familyIdentifier: string): Promise<Array<Model>>
+  /** The model a registry lists under this identifier, such as `trymirai/Qwen3.5-0.8B-M`. */
   model(identifier: string): Promise<Model | null>
-  /** Resolves an interactive reference as an identifier, repository ID, directory, or shorthand. */
-  resolveModel(identifier: string): Promise<Model | null>
-  modelByIdentifier(identifier: ModelIdentifier): Promise<Model | null>
-  modelByRepoId(repoId: string): Promise<Model | null>
+  /** Resolves what a person typed: a model identifier or a model directory. */
+  resolveModel(reference: string): Promise<Model | null>
+  /** The model in the directory at `path`, which the caller keeps in place while using it. */
   modelByPath(path: string): Promise<Model | null>
-  modelPath(model: Model): Promise<string | null>
+  /** Controls the copy of a downloadable model on this device. */
   downloader(model: Model): Downloader
+  /**
+   * Makes sure the model is being downloaded and follows it until it is ready or the download
+   * stops. Models that need no download yield nothing.
+   */
   download(model: Model): Promise<DownloaderStream>
-  downloadState(model: Model): Promise<DownloadState | null>
+  downloadState(model: Model): Promise<DownloadState>
+  /**
+   * Stops every download and deletion in progress, and returns once each download has saved
+   * what it fetched. A process that exits while a download runs should wait for this first:
+   * a download that is cut off continues from the last point it happened to save, which on
+   * [`DownloadManagerType::Native`](crate::storage::DownloadManagerType) is its beginning.
+   */
+  stopDownloads(): Promise<void>
+  /** The download state of every downloadable model the registries list. */
   get downloadStates(): Promise<Record<ModelIdentifier, DownloadState>>
   chat(model: Model, config: ChatConfig): Promise<ChatSession>
   chatInstance(model: Model, config: ChatConfig): Promise<ChatInstance>
@@ -1100,7 +1100,7 @@ export declare class EngineCallback {
 }
 
 export declare class EngineConfig {
-  /** Directory for managed downloads and registry.json. None disables managed storage and automatic catalog discovery. */
+  /** Directory for managed downloads and the saved catalog. None disables managed storage and automatic catalog discovery. */
   basePath?: string | null
   useMiraiRegistry: boolean
   measureEnergy: boolean
@@ -1137,11 +1137,32 @@ export declare class EngineConfig {
   withDownloadManagerType(downloadManagerType: DownloadManagerType): EngineConfig
 }
 
+export declare class OfflineReasonFailed {
+  message: string
+  constructor(message: string)
+}
+
+export declare class OfflineReasonUnreachable {
+  message: string
+  constructor(message: string)
+}
+
 export declare class Player {
   appendPcmBatch(batch: PcmBatch): void
   stop(): void
   static create(): Promise<Player>
 }
+
+export declare class RegistryModeOffline {
+  reason: OfflineReason
+  constructor(reason: OfflineReason)
+}
+
+export declare class RegistryModeOnline {
+  constructor()
+}
+
+export type DownloadPhase = DownloadPhaseNotDownloaded | DownloadPhaseWaiting | DownloadPhaseDownloading | DownloadPhaseDownloaded | DownloadPhaseError
 
 export type EngineError =
   | { type: 'TokioError'; message: string }
@@ -1149,11 +1170,14 @@ export type EngineError =
   | { type: 'Registry'; field0: RegistryError }
   | { type: 'UnableToCreateBackend' }
   | { type: 'BackendNotFound' }
+  | { type: 'AmbiguousModel'; reference: string; message: string }
   | { type: 'ChatSession'; field0: ChatSessionError }
   | { type: 'ClassificationSession'; field0: ClassificationSessionError }
   | { type: 'DecisionSession'; field0: DecisionSessionError }
   | { type: 'TextToSpeechSession'; field0: TextToSpeechSessionError }
   | { type: 'ModelConfig'; message: string }
+
+export type OfflineReason = OfflineReasonUnreachable | OfflineReasonFailed
 
 export type PlayerError =
   | { type: 'RodioError'; message: string }
@@ -1164,10 +1188,13 @@ export type RegistryError =
   | { type: 'UnableToGetModels'; message: string }
   | { type: 'UnableToAddRegistry'; identifier: string }
 
+export type RegistryMode = RegistryModeOnline | RegistryModeOffline
+
 export type StorageError =
   | { type: 'Disabled' }
-  | { type: 'UnableToCreateDirectory'; path: string }
-  | { type: 'DownloadManager'; message: string }
-  | { type: 'Locked' }
-  | { type: 'ModelNotFound'; identifier: ModelIdentifier }
   | { type: 'UnsupportedModel'; identifier: ModelIdentifier }
+  | { type: 'NotDownloaded'; identifier: ModelIdentifier }
+  | { type: 'UnableToListFiles'; identifier: ModelIdentifier; message: string }
+  | { type: 'DownloadFailed'; message: string }
+  | { type: 'Io'; message: string }
+  | { type: 'Stopped' }

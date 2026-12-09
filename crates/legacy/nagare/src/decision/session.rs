@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use shoji::{
     traits::{Backend, backend::decision::DecisionInstance},
     types::{
-        model::{Model, ModelSpecialization},
+        model::{Checkpoint, Model, ModelSpecialization},
         session::decision::{
             DecisionAnswer, DecisionInput, DecisionOutput, DecisionQuestion, DecisionResult, DecisionStats,
         },
@@ -14,6 +14,7 @@ use shoji::{
 use tokio::sync::{Mutex, mpsc};
 
 pub use crate::decision::error::DecisionSessionError;
+use crate::util::helpers::model_reference;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use crate::util::power::EnergyRecorder;
 
@@ -29,6 +30,8 @@ struct DecisionInstanceHolder {
     encoding: DecisionEncoding,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     energy_recorder: EnergyRecorder,
+    // Declared last: the model files stay in place until everything reading them is gone.
+    _checkpoint: Option<Checkpoint>,
 }
 
 #[bindings::export(Class)]
@@ -42,21 +45,21 @@ impl DecisionSession {
     pub async fn new(
         backend: Arc<dyn Backend>,
         model: Model,
-        path: Option<String>,
+        checkpoint: Option<Checkpoint>,
     ) -> Result<Self, DecisionSessionError> {
-        Self::with_energy(backend, model, path, true).await
+        Self::with_energy(backend, model, checkpoint, true).await
     }
 
     pub async fn with_energy(
         backend: Arc<dyn Backend>,
         model: Model,
-        path: Option<String>,
+        checkpoint: Option<Checkpoint>,
         _measure_energy: bool,
     ) -> Result<Self, DecisionSessionError> {
         if !model.specializations.contains(&ModelSpecialization::Decision {}) {
             return Err(DecisionSessionError::UnsupportedModel {});
         }
-        let reference = path.unwrap_or_else(|| model.identifier.clone());
+        let reference = model_reference(&model, checkpoint.as_ref());
 
         let holder = tokio::spawn(async move {
             let decision_backend = backend.as_decision_capable().ok_or(DecisionSessionError::UnsupportedModel {})?;
@@ -72,6 +75,7 @@ impl DecisionSession {
                 encoding,
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 energy_recorder: EnergyRecorder::new(_measure_energy),
+                _checkpoint: checkpoint,
             })
         })
         .await
