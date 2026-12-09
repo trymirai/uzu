@@ -1,6 +1,6 @@
 #include <metal_stdlib>
-#include "../activation/activations.h"
 #include "../common/dsl.h"
+#include "common/conv.h"
 
 using namespace metal;
 
@@ -75,7 +75,7 @@ PUBLIC KERNEL(DeltaNetConvScan)(
     biases[j] = has_bias ? bias[first_channel + j] : 0.0f;
   }
 
-  float window[TAPS][CHANNELS];
+  float window[KERNEL_SIZE][CHANNELS];
   for (uint tap = 0; tap < TAPS; ++tap) {
     load_channels(packed + (tile_idx * TAPS + tap) * conv_dim + first_channel, window[tap]);
   }
@@ -93,21 +93,14 @@ PUBLIC KERNEL(DeltaNetConvScan)(
       if (token + r < tile_end) {
         float outputs[CHANNELS];
         for (uint j = 0; j < CHANNELS; ++j) {
-          float acc = biases[j];
-          for (uint tap = 0; tap < TAPS; ++tap) {
-            acc = fma(weights[j * KERNEL_SIZE + tap], window[tap][j], acc);
-          }
-          acc = fma(weights[j * KERNEL_SIZE + TAPS], rows[r][j], acc);
-          outputs[j] = activate_silu(acc);
+          window[TAPS][j] = rows[r][j];
+          outputs[j] = causal_conv_silu(weights + j * KERNEL_SIZE, biases[j], window, j);
         }
         store_channels(in_proj + (token + r) * size_t(out_stride) + first_channel, outputs);
-        for (uint tap = 0; tap + 1 < TAPS; ++tap) {
+        for (uint tap = 0; tap < TAPS; ++tap) {
           for (uint j = 0; j < CHANNELS; ++j) {
             window[tap][j] = window[tap + 1][j];
           }
-        }
-        for (uint j = 0; j < CHANNELS; ++j) {
-          window[TAPS - 1][j] = rows[r][j];
         }
       }
     }

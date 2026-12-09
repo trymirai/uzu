@@ -20,7 +20,7 @@ use crate::{
     backends::{
         common::{
             Backend, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context, Kernels,
-            kernel::StateAdvanceKernel,
+            gpu_types::gdn_conv::CONV_STATE_TAPS, kernel::StateAdvanceKernel,
         },
         cpu::Cpu,
     },
@@ -36,6 +36,9 @@ const HEAD_DIM: usize = 128;
 const PATH: &[u32] = &[0, 1, 3, 7, 15, 31, 47, 63, 79, 95, 111, 119, 123, 125, 126, 127];
 const TEST_NUM_V_HEADS: usize = 6;
 const TEST_NUM_K_HEADS: usize = 2;
+// Past one grid stride (TEST_NUM_V_HEADS * 8 * 128 threads) so the conv channel loop wraps.
+const TEST_CONV_DIM: usize = 6144 + 100;
+const TEST_PROJ_DIM: usize = TEST_CONV_DIM + 7;
 
 fn run<B: Backend, T: DataTypeRepr + Float>(accepted_indices: &[u32]) -> Vec<f32> {
     let context = block_on(B::Context::new()).expect("context");
@@ -56,6 +59,10 @@ fn run<B: Backend, T: DataTypeRepr + Float>(accepted_indices: &[u32]) -> Vec<f32
     let log_decay = (0..scalar_len).map(|i| -0.01 - (i % 7) as f32 * 0.002).collect::<Vec<_>>();
     let beta = (0..scalar_len).map(|i| 0.2 + (i % 5) as f32 * 0.03).collect::<Vec<_>>();
     let initial_state = (0..state_len).map(|i| (i % 23) as f32 * 0.001 - 0.011).collect::<Vec<_>>();
+    let in_proj =
+        (0..TREE_SIZE * TEST_PROJ_DIM).map(|i| T::from((i % 29) as f32 * 0.01 - 0.14).unwrap()).collect::<Vec<_>>();
+    let initial_conv_state =
+        (0..TEST_CONV_DIM * CONV_STATE_TAPS as usize).map(|i| (i % 31) as f32 * 0.1 - 1.5).collect::<Vec<_>>();
 
     let k_norm = create_buffer_with_data::<B, T>(&context, &k_norm);
     let v = create_buffer_with_data::<B, T>(&context, &v);
@@ -64,6 +71,8 @@ fn run<B: Backend, T: DataTypeRepr + Float>(accepted_indices: &[u32]) -> Vec<f32
     let accepted_len = accepted_indices.len();
     let accepted_indices = create_buffer_with_data::<B, u32>(&context, accepted_indices);
     let mut committed_state = create_buffer_with_data::<B, f32>(&context, &initial_state);
+    let in_proj = create_buffer_with_data::<B, T>(&context, &in_proj);
+    let mut conv_state = create_buffer_with_data::<B, f32>(&context, &initial_conv_state);
 
     let mut command_buffer = context.create_command_buffer(None, None).expect("command buffer");
     kernel.encode(
@@ -73,16 +82,22 @@ fn run<B: Backend, T: DataTypeRepr + Float>(accepted_indices: &[u32]) -> Vec<f32
         &beta,
         &accepted_indices,
         &mut committed_state,
+        &in_proj,
+        &mut conv_state,
         accepted_len as u32,
+        TEST_PROJ_DIM as u32,
+        TEST_CONV_DIM as u32,
         &mut command_buffer,
     );
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
-    buffer_to_vec(&*context, &committed_state)
+    let mut result = buffer_to_vec(&*context, &committed_state);
+    result.extend(buffer_to_vec::<B, f32>(&context, &conv_state));
+    result
 }
 
 #[uzu_test]
 fn test_state_advance() {
-    for path in [&PATH[..1], &PATH[..8], PATH] {
+    for path in [&PATH[..1], &PATH[..2], &PATH[..3], &PATH[..8], PATH] {
         for_each_non_cpu_backend!(|B| {
             assert_eq_float(&run::<Cpu, f32>(path), &run::<B, f32>(path), 2e-5, "F32 state");
             assert_eq_float(&run::<Cpu, bf16>(path), &run::<B, bf16>(path), 2e-5, "BF16 state");
@@ -95,6 +110,7 @@ fn test_state_advance() {
 fn bench_state_advance(c: &mut Criterion) {
     const NUM_V_HEADS: usize = 48;
     const NUM_K_HEADS: usize = 16;
+    const CONV_DIM: usize = (2 * NUM_K_HEADS + NUM_V_HEADS) * HEAD_DIM;
     const BENCHMARK: &str = "Metal/Kernel/GDNTreeVerify/StateAdvance";
 
     let context = crate::tests::util::shared_metal_context();
@@ -117,6 +133,9 @@ fn bench_state_advance(c: &mut Criterion) {
     let log_decay = create_buffer_with_data::<Metal, f32>(&context, &vec![-0.01; TREE_SIZE * NUM_V_HEADS]);
     let beta = create_buffer_with_data::<Metal, f32>(&context, &vec![0.2; TREE_SIZE * NUM_V_HEADS]);
     let initial_state = vec![0.01; NUM_V_HEADS * HEAD_DIM * HEAD_DIM];
+    let in_proj = create_buffer_with_data::<Metal, bf16>(&context, &vec![bf16::from_f32(0.01); TREE_SIZE * CONV_DIM]);
+    let mut conv_state =
+        create_buffer_with_data::<Metal, f32>(&context, &vec![0.01; CONV_DIM * CONV_STATE_TAPS as usize]);
     let mut group = c.benchmark_group(BENCHMARK);
     group.sample_size(30).warm_up_time(Duration::from_millis(300)).measurement_time(Duration::from_secs(1));
 
@@ -138,7 +157,11 @@ fn bench_state_advance(c: &mut Criterion) {
                         &beta,
                         &accepted_indices,
                         committed_states.next_mut(),
+                        &in_proj,
+                        &mut conv_state,
                         accepted_len as u32,
+                        CONV_DIM as u32,
+                        CONV_DIM as u32,
                         command_buffer,
                     );
                 },

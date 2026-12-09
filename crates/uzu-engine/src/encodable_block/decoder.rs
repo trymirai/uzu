@@ -4,15 +4,19 @@ use derive_more::Debug;
 use thiserror::Error;
 
 use crate::{
-    backends::common::{Backend, BufferRef, CommandBuffer, CommandBufferEncoding},
-    config::decoder::DecoderConfig,
+    backends::common::{Backend, BufferRef, CommandBuffer, kernel::delta_net_tree_verify::GDN_MAX_TREE_SIZE},
+    config::{decoder::DecoderConfig, token_mixer::AnyTokenMixerConfig},
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
         embedding::{Embedding, EmbeddingError},
+        mixer::{MixerNewError, delta_net::DeltaNetNewError},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         per_layer_embedding::{PerLayerEmbedding, PerLayerEmbeddingError},
-        transformer::{Transformer, TransformerEncodeError, TransformerNewError, TransformerState},
+        transformer::{
+            NGramRead, Transformer, TransformerEncodeError, TransformerNewError, TransformerPass, TransformerState,
+        },
+        transformer_layer::TransformerLayerError,
     },
     safetensors::ParameterTree,
 };
@@ -42,8 +46,14 @@ pub struct Decoder<B: Backend> {
 
 pub struct DecoderEncodeOutput<B: Backend> {
     pub logits: Option<B::ScratchBuffer>,
-    pub hidden_features: Option<Box<[B::ScratchBuffer]>>,
+    pub hidden_features: Box<[B::ScratchBuffer]>,
     pub final_hidden: Option<B::ScratchBuffer>,
+}
+
+/// See [`Decoder::begin`].
+pub struct DecoderPass<B: Backend> {
+    transformer: TransformerPass<B>,
+    per_layer_inputs: Option<B::ScratchBuffer>,
 }
 
 impl<B: Backend> Decoder<B> {
@@ -54,9 +64,30 @@ impl<B: Backend> Decoder<B> {
     pub async fn new(
         data_type: DataType,
         config: &DecoderConfig,
+        tree_budget: Option<u32>,
+        hidden_feature_indices: Option<&[u32]>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, DecoderError<B>> {
+        if let Some(budget) = tree_budget
+            && budget > GDN_MAX_TREE_SIZE
+            && let Some(layer_index) = config
+                .transformer_config
+                .layer_configs
+                .iter()
+                .position(|layer| matches!(layer.mixer.body_config, AnyTokenMixerConfig::DeltaNetConfig(_)))
+        {
+            let error = DeltaNetNewError::UnsupportedConfiguration(format!(
+                "selected tree budget of {budget} exceeds the GDN verifier limit of {GDN_MAX_TREE_SIZE} nodes"
+            ));
+            let layer_error = TransformerLayerError::Mixer(MixerNewError::DeltaNet(error));
+            return Err(TransformerNewError::Layer {
+                layer_index: layer_index as u32,
+                source: layer_error,
+            }
+            .into());
+        }
+
         let (embedding, readout_input_hadamard_factors) = Embedding::new(
             config.vocab_size,
             config.transformer_config.model_dim,
@@ -110,6 +141,7 @@ impl<B: Backend> Decoder<B> {
             data_type,
             readout_input_hadamard_factors,
             &config.transformer_config,
+            hidden_feature_indices,
             &parameter_tree.subtree("transformer"),
             context,
         )
@@ -135,6 +167,10 @@ impl<B: Backend> Decoder<B> {
         self.transformer.prefill_cache_skips_trailing_layers()
     }
 
+    pub fn transformer(&self) -> &Transformer<B> {
+        &self.transformer
+    }
+
     pub fn create_empty_state(
         &self,
         max_context_length: Option<u32>,
@@ -143,17 +179,13 @@ impl<B: Backend> Decoder<B> {
         self.transformer.create_empty_state(max_context_length, context)
     }
 
-    pub fn encode(
+    pub fn begin(
         &self,
         token_ids: impl BufferRef<Backend = B>,
         batch_dim: &BatchTopology<B>,
         output_range: Option<Range<u32>>,
-        hidden_feature_layer_indices: Option<&[u32]>,
-        state: &mut TransformerState<B>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<DecoderEncodeOutput<B>, DecoderError<B>> {
-        let command_buffer = &mut *command_buffer.debug_group("decoder");
-
+    ) -> Result<DecoderPass<B>, DecoderError<B>> {
         let embedded = self.embedding.encode_lookup(token_ids, batch_dim.size(), command_buffer)?;
         let embedded = if let Some(embedding_norm) = &self.embedding_norm {
             embedding_norm
@@ -169,15 +201,54 @@ impl<B: Backend> Decoder<B> {
             None
         };
 
-        let transformer_output = self.transformer.encode(
-            embedded,
+        let transformer = self.transformer.begin(embedded, batch_dim, output_range, command_buffer)?;
+
+        Ok(DecoderPass {
+            transformer,
+            per_layer_inputs,
+        })
+    }
+
+    /// See [`Transformer::encode_pre_ngram`].
+    pub fn encode_pre_ngram(
+        &self,
+        pass: DecoderPass<B>,
+        batch_dim: &BatchTopology<B>,
+        state: &mut TransformerState<B>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<DecoderPass<B>, DecoderError<B>> {
+        let DecoderPass {
+            transformer,
+            per_layer_inputs,
+        } = pass;
+        let transformer = self.transformer.encode_pre_ngram(
+            transformer,
             per_layer_inputs.as_ref(),
             batch_dim,
-            output_range,
-            hidden_feature_layer_indices,
             Some(state),
             command_buffer,
         )?;
+
+        Ok(DecoderPass {
+            transformer,
+            per_layer_inputs,
+        })
+    }
+
+    pub fn finish(
+        &self,
+        pass: DecoderPass<B>,
+        batch_dim: &BatchTopology<B>,
+        state: &mut TransformerState<B>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<DecoderEncodeOutput<B>, DecoderError<B>> {
+        let DecoderPass {
+            transformer,
+            per_layer_inputs,
+        } = pass;
+        let output_range = transformer.output_range();
+        let transformer_output =
+            self.transformer.finish(transformer, per_layer_inputs.as_ref(), batch_dim, Some(state), command_buffer)?;
 
         let logits = if let Some(output_range) = output_range {
             let output = transformer_output.output.as_ref().expect("decoder output range requires transformer output");
@@ -192,16 +263,46 @@ impl<B: Backend> Decoder<B> {
         } else {
             None
         };
-        let final_hidden = if hidden_feature_layer_indices.is_none() {
-            None
-        } else {
-            transformer_output.output
-        };
 
         Ok(DecoderEncodeOutput {
             logits,
             hidden_features: transformer_output.hidden_features,
-            final_hidden,
+            final_hidden: transformer_output.output,
         })
+    }
+
+    pub fn has_ngram_embeddings(&self) -> bool {
+        self.transformer.has_ngram_embeddings()
+    }
+
+    pub fn has_pre_ngram_steps(&self) -> bool {
+        self.transformer.has_pre_ngram_steps()
+    }
+
+    pub fn start_ngram_read<'a>(
+        &'a self,
+        state: &mut TransformerState<B>,
+        token_ids: &[u32],
+        parents: Option<&[i32]>,
+        ahead: Option<NGramRead<'a>>,
+    ) -> NGramRead<'a> {
+        self.transformer.start_ngram_read(state, token_ids, parents, ahead)
+    }
+
+    pub fn finish_ngram_read(
+        &self,
+        state: &mut TransformerState<B>,
+        read: NGramRead<'_>,
+    ) -> std::io::Result<()> {
+        self.transformer.finish_ngram_read(state, read)
+    }
+
+    pub fn prepare_ngram_rows(
+        &self,
+        state: &mut TransformerState<B>,
+        token_ids: &[u32],
+        parents: Option<&[i32]>,
+    ) -> std::io::Result<()> {
+        self.transformer.prepare_ngram_rows(state, token_ids, parents)
     }
 }

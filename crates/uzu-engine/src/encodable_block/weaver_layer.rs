@@ -1,6 +1,7 @@
 use crate::{
     backends::common::{
         Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
+        gpu_types::rope::RoPEKind,
         kernel::{AncestorAttentionKernel, AttentionKernel, AttentionKernelConfig, AttentionPrepareKernel},
     },
     config::{
@@ -9,8 +10,9 @@ use crate::{
         weaver::WeaverConfig,
     },
     encodable_block::{
+        batch_topology::BatchKind,
         linear::Linear,
-        mixer::attention::{KVCache, rope::RoPE},
+        mixer::attention::{KVCache, KVCacheState, rope::RoPE},
         mlp::Mlp,
         normalization::{Normalization, ShortcutMode},
         weaver::{DATA_TYPE, WeaverEncodeError, WeaverNewError},
@@ -96,9 +98,10 @@ impl<B: Backend> WeaverLayer<B> {
             context,
             DATA_TYPE,
             head_dim,
-            true,
+            RoPEKind::Sequential,
             num_heads,
             prefix_attention.kv_layout().backend_opaque_layout,
+            true,
             true,
             false,
             false,
@@ -188,16 +191,16 @@ impl<B: Backend> WeaverLayer<B> {
             .map_err(WeaverEncodeError::Backend)?;
         let mut kv_cache = KVCache::allocate_scratch(self.prefix_attention.kv_layout(), token_count, command_buffer)
             .map_err(WeaverEncodeError::Backend)?;
+        let rope = rope.arguments(&BatchKind::Flat, KVCacheState::new(0, None));
         self.attention_prepare.encode(
             &qkv,
-            &mut query_codes,
-            &mut query_scales,
+            Some(&mut query_codes),
+            Some(&mut query_scales),
             Some(kv_cache.k_codes.as_mut()),
             Some(kv_cache.k_scales.as_mut()),
             Some(kv_cache.v_codes.as_mut()),
             Some(kv_cache.v_scales.as_mut()),
-            Some(&rope.inverse_frequencies),
-            None::<&B::GlobalGpuBuffer>,
+            Some(rope.inverse_frequencies),
             None::<&B::GlobalGpuBuffer>,
             None::<&B::GlobalGpuBuffer>,
             None::<&B::GlobalGpuBuffer>,
@@ -207,13 +210,15 @@ impl<B: Backend> WeaverLayer<B> {
             self.num_heads,
             Some(rope.dim),
             Some(rope.scale),
-            Some(0),
+            Some(rope.position_offset),
+            rope.grid,
             0,
             3 * self.model_dim,
             token_count,
             token_count,
             None,
             None::<&B::GlobalGpuBuffer>,
+            None::<&mut B::GlobalGpuBuffer>,
             command_buffer,
         );
         Ok(PreparedPrefixAttention {

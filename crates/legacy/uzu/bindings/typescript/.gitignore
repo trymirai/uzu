@@ -9,3 +9,4 @@ tmp
 .eslintcache
 .claude/
 *.node
+/npm

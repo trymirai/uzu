@@ -7,6 +7,7 @@ using namespace metal;
 namespace uzu::activation_type {
 static constant constexpr float GELU_K0 = 0.044715;
 
+// sqrt(2/pi)
 static constant constexpr float GELU_K1 = 0.7978846;
 
 enum class ActivationType : uint32_t {

@@ -1,5 +1,4 @@
 mod binaries;
-mod platform;
 mod version;
 
 use std::{cmp::Ordering, fs, path::Path};
@@ -11,8 +10,8 @@ pub use version::{bump_published_version, bump_workspace_version};
 use crate::{
     configs::{Paths, PlatformsConfig, WorkspaceManifest},
     languages::{
-        LanguageBackend, PythonLanguageBackend, RustLanguageBackend, SwiftLanguageBackend, TypeScriptLanguageBackend,
-        WasmLanguageBackend,
+        KotlinLanguageBackend, LanguageBackend, PythonLanguageBackend, RustLanguageBackend, SwiftLanguageBackend,
+        TypeScriptLanguageBackend, WasmLanguageBackend,
     },
     sync::run_sync,
     types::{Command, Language},
@@ -57,7 +56,6 @@ pub fn run_release(
 
     fs::create_dir_all(release_path)?;
 
-    platform::stage_platform(&paths, &platforms, release_path)?;
     binaries::stage_binaries(&paths, &platforms, release_path)?;
 
     for language in platforms.languages.keys() {
@@ -82,5 +80,6 @@ fn backend_for_language(
         Language::Swift => Box::new(SwiftLanguageBackend::new(config)),
         Language::TypeScript => Box::new(TypeScriptLanguageBackend::new(config)),
         Language::Wasm => Box::new(WasmLanguageBackend::new(config)),
+        Language::Kotlin => Box::new(KotlinLanguageBackend::new(config)),
     }
 }

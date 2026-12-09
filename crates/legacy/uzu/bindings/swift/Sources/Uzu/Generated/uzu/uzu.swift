@@ -39,6 +39,74 @@ fileprivate extension ForeignBytes {
     init(bufferPointer: UnsafeBufferPointer<UInt8>) {
         self.init(len: Int32(bufferPointer.count), data: bufferPointer.baseAddress)
     }
+
+    init(rawBufferPointer: UnsafeRawBufferPointer) {
+        self.init(
+            len: Int32(rawBufferPointer.count),
+            data: rawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        )
+    }
+
+    init(mutableRawBufferPointer: UnsafeMutableRawBufferPointer) {
+        self.init(
+            len: Int32(mutableRawBufferPointer.count),
+            data: mutableRawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        )
+    }
+}
+
+// Converter for `&[u8]` / `[ByRef] bytes` arguments.
+//
+// Conforms to `FfiConverter` so the compiler enforces the full converter
+// method set. Only the scope-bound `lower(_:_body:)` overload is sound —
+// zero-copy byte buffers only flow foreign -> Rust, and only in argument
+// position. The four protocol-witness methods (`lift`, `lower`, `read`,
+// `write`) `fatalError` at runtime if anyone reaches them.
+//
+// The scope-bound `lower` takes a closure because the `ForeignBytes`
+// pointer is only guaranteed valid for the duration of
+// `Data.withUnsafeBytes`. Callers must run the full FFI call inside
+// the closure body.
+fileprivate enum FfiConverterByRefBytes: FfiConverter {
+    typealias SwiftType = Data
+    typealias FfiType = ForeignBytes
+
+    static func lower<R>(_ value: Data, _ body: (ForeignBytes) throws -> R) rethrows -> R {
+        return try value.withUnsafeBytes { rawBuf in
+            try body(ForeignBytes(rawBufferPointer: rawBuf))
+        }
+    }
+
+    static func lower(_ value: Data) -> ForeignBytes {
+        fatalError("ByRef bytes cannot use the plain lower: returning ForeignBytes escapes the Data.withUnsafeBytes scope. Use the scope-bound lower(_:_body:) overload instead.")
+    }
+
+    static func lift(_ value: ForeignBytes) throws -> Data {
+        fatalError("ByRef bytes cannot be lifted: zero-copy &[u8] only flows foreign->Rust")
+    }
+
+    static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Data {
+        fatalError("ByRef bytes cannot be read from a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
+
+    static func write(_ value: Data, into buf: inout [UInt8]) {
+        fatalError("ByRef bytes cannot be written to a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
+}
+
+// Converter for `&mut [u8]` / `[ByMutRef] bytes` arguments.
+//
+// Zero-copy and foreign -> Rust only, like `FfiConverterByRefBytes`, but the
+// buffer is writable: Rust's writes through the pointer land directly in the
+// caller's `Data`. The scope-bound `lower(_:_body:)` takes the `Data` `inout`
+// and runs the full FFI call inside `withUnsafeMutableBytes`, whose pointer is
+// only valid for the closure's duration.
+fileprivate enum FfiConverterByMutRefBytes {
+    static func lower<R>(_ value: inout Data, _ body: (ForeignBytes) throws -> R) rethrows -> R {
+        return try value.withUnsafeMutableBytes { rawBuf in
+            try body(ForeignBytes(mutableRawBufferPointer: rawBuf))
+        }
+    }
 }
 
 // For every type used in the interface, we provide helper methods for conveniently
@@ -457,6 +525,22 @@ fileprivate struct FfiConverterInt64: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterFloat: FfiConverterPrimitive {
+    typealias FfiType = Float
+    typealias SwiftType = Float
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Float {
+        return try lift(readFloat(&buf))
+    }
+
+    public static func write(_ value: Float, into buf: inout [UInt8]) {
+        writeFloat(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterBool : FfiConverter {
     typealias FfiType = Int8
     typealias SwiftType = Bool
@@ -493,7 +577,11 @@ fileprivate struct FfiConverterString: FfiConverter {
             return String()
         }
         let bytes = UnsafeBufferPointer<UInt8>(start: value.data!, count: Int(value.len))
-        return String(bytes: bytes, encoding: String.Encoding.utf8)!
+        // Use Swift's native UTF-8 decoder; `String(bytes:encoding:.utf8)` goes
+        // through Foundation's NSString and silently strips a leading U+FEFF BOM.
+        // Invalid UTF-8 substitutes U+FFFD instead of trapping (unreachable
+        // given Rust's `String` invariant).
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     public static func lower(_ value: String) -> RustBuffer {
@@ -509,7 +597,8 @@ fileprivate struct FfiConverterString: FfiConverter {
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> String {
         let len: Int32 = try readInt(&buf)
-        return String(bytes: try readBytes(&buf, count: Int(len)), encoding: String.Encoding.utf8)!
+        // See `lift` above for why we avoid Foundation's NSString-backed decoder here.
+        return String(decoding: try readBytes(&buf, count: Int(len)), as: UTF8.self)
     }
 
     public static func write(_ value: String, into buf: inout [UInt8]) {
@@ -522,19 +611,42 @@ fileprivate struct FfiConverterString: FfiConverter {
 
 
 
+/**
+ * Controls the copy of one downloadable model on this device.
+ */
 public protocol DownloaderProtocol: AnyObject, Sendable {
     
+    /**
+     * Removes the model from this device, waiting for sessions and other engines using it to let go.
+     */
     func delete() async throws 
     
-    func pause() async throws 
+    /**
+     * Downloads the model and returns once it is ready to use.
+     */
+    func download() async throws 
     
+    /**
+     * The states the model goes through until the work in progress on it ends.
+     */
     func progress() async throws  -> DownloaderStream
     
-    func resume() async throws 
+    /**
+     * Starts the download, or continues it from where it stopped, and returns while it runs.
+     */
+    func start() async throws 
     
-    func state() async  -> DownloadState?
+    func state() async throws  -> DownloadState
+    
+    /**
+     * Stops the download or deletion in progress. Downloaded data is kept.
+     */
+    func stop() async throws 
     
 }
+/**
+ * Controls the copy of one downloadable model on this device.
+ */
 open class Downloader: DownloaderProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
 
@@ -588,13 +700,15 @@ open class Downloader: DownloaderProtocol, @unchecked Sendable {
     
 
     
+    /**
+     * Removes the model from this device, waiting for sessions and other engines using it to let go.
+     */
 open func delete()async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_downloader_delete(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_void,
@@ -605,13 +719,15 @@ open func delete()async throws   {
         )
 }
     
-open func pause()async throws   {
+    /**
+     * Downloads the model and returns once it is ready to use.
+     */
+open func download()async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
-                uniffi_uzu_fn_method_downloader_pause(
-                    self.uniffiCloneHandle()
-                    
+                uniffi_uzu_fn_method_downloader_download(
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_void,
@@ -622,13 +738,15 @@ open func pause()async throws   {
         )
 }
     
+    /**
+     * The states the model goes through until the work in progress on it ends.
+     */
 open func progress()async throws  -> DownloaderStream  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_downloader_progress(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_u64,
@@ -639,13 +757,15 @@ open func progress()async throws  -> DownloaderStream  {
         )
 }
     
-open func resume()async throws   {
+    /**
+     * Starts the download, or continues it from where it stopped, and returns while it runs.
+     */
+open func start()async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
-                uniffi_uzu_fn_method_downloader_resume(
-                    self.uniffiCloneHandle()
-                    
+                uniffi_uzu_fn_method_downloader_start(
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_void,
@@ -656,21 +776,38 @@ open func resume()async throws   {
         )
 }
     
-open func state()async  -> DownloadState?  {
+open func state()async throws  -> DownloadState  {
     return
-        try!  await uniffiRustCallAsync(
+        try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_downloader_state(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
             completeFunc: ffi_uzu_rust_future_complete_rust_buffer,
             freeFunc: ffi_uzu_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterOptionTypeDownloadState.lift,
-            errorHandler: nil
-            
+            liftFunc: FfiConverterTypeDownloadState_lift,
+            errorHandler: FfiConverterTypeEngineError_lift
+        )
+}
+    
+    /**
+     * Stops the download or deletion in progress. Downloaded data is kept.
+     */
+open func stop()async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_uzu_fn_method_downloader_stop(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_uzu_rust_future_poll_void,
+            completeFunc: ffi_uzu_rust_future_complete_void,
+            freeFunc: ffi_uzu_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeEngineError_lift
         )
 }
     
@@ -715,7 +852,7 @@ public func FfiConverterTypeDownloader_lift(_ handle: UInt64) throws -> Download
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDownloader_lower(_ value: Downloader) -> UInt64 {
+@Sendable public func FfiConverterTypeDownloader_lower(_ value: Downloader) -> UInt64 {
     return FfiConverterTypeDownloader.lower(value)
 }
 
@@ -724,11 +861,19 @@ public func FfiConverterTypeDownloader_lower(_ value: Downloader) -> UInt64 {
 
 
 
+/**
+ * The states of a model while work on it is in progress, ending with the state it settles in.
+ * A model nothing is being done to yields no states.
+ */
 public protocol DownloaderStreamProtocol: AnyObject, Sendable {
     
     func next() async  -> DownloadState?
     
 }
+/**
+ * The states of a model while work on it is in progress, ending with the state it settles in.
+ * A model nothing is being done to yields no states.
+ */
 open class DownloaderStream: DownloaderStreamProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
 
@@ -787,8 +932,7 @@ open func next()async  -> DownloadState?  {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_downloaderstream_next(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
@@ -841,7 +985,7 @@ public func FfiConverterTypeDownloaderStream_lift(_ handle: UInt64) throws -> Do
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDownloaderStream_lower(_ value: DownloaderStream) -> UInt64 {
+@Sendable public func FfiConverterTypeDownloaderStream_lower(_ value: DownloaderStream) -> UInt64 {
     return FfiConverterTypeDownloaderStream.lower(value)
 }
 
@@ -862,30 +1006,45 @@ public protocol EngineProtocol: AnyObject, Sendable {
     
     func decision(model: Model) async throws  -> DecisionSession
     
+    /**
+     * Makes sure the model is being downloaded and follows it until it is ready or the download
+     * stops. Models that need no download yield nothing.
+     */
     func download(model: Model) async throws  -> DownloaderStream
     
-    func downloadState(model: Model) async  -> DownloadState?
+    func downloadState(model: Model) async throws  -> DownloadState
     
-    func downloadStates() async  -> [String: DownloadState]
+    /**
+     * The download state of every downloadable model the registries list.
+     */
+    func downloadStates() async throws  -> [String: DownloadState]
     
-    func downloader(model: Model)  -> Downloader
+    /**
+     * Controls the copy of a downloadable model on this device.
+     */
+    func downloader(model: Model) throws  -> Downloader
     
+    /**
+     * The model a registry lists under this identifier, such as `trymirai/Qwen3.5-0.8B-M`.
+     */
     func model(identifier: String) async throws  -> Model?
     
-    func modelByIdentifier(identifier: String) async throws  -> Model?
-    
+    /**
+     * The model in the directory at `path`, which the caller keeps in place while using it.
+     */
     func modelByPath(path: String) async throws  -> Model?
     
-    func modelByRepoId(repoId: String) async throws  -> Model?
-    
     func modelFamilies() async throws  -> [ModelFamily]
-    
-    func modelPath(model: Model) async  -> String?
     
     func modelRegistries() async throws  -> [ModelRegistry]
     
     func modelVendors() async throws  -> [ModelVendor]
     
+    /**
+     * The models of every registry. A registry that failed to list its models contributes none;
+     * when every registry failed, so does this. Calling this again asks the registries that
+     * failed once more, and only those.
+     */
     func models() async throws  -> [Model]
     
     func modelsByFamily(familyIdentifier: String) async throws  -> [Model]
@@ -909,16 +1068,34 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func modelsRemote() async throws  -> [Model]
     
     /**
-     * Refresh registries and wait until the catalog has been published to storage.
-     * Registries that fail to refresh retain their last known entries.
+     * Registers a callback that runs whenever the download state of a model changes.
      */
-    func refreshModels() async throws  -> [Model]
-    
     func registerCallback(callback: EngineCallback) async throws 
+    
+    /**
+     * Whether the Mirai catalog came from the registry server or from the copy saved by an
+     * earlier run, and why. `None` when the engine does not use the Mirai registry.
+     * Fails when the server gave no catalog and there is no saved copy to use instead; asking
+     * again then tries again.
+     */
+    func registryMode() async throws  -> RegistryMode?
     
     func removeBackend(identifier: String) async 
     
     func removeRegistry(registryIdentifier: String) async throws 
+    
+    /**
+     * Resolves what a person typed: a model identifier or a model directory.
+     */
+    func resolveModel(reference: String) async throws  -> Model?
+    
+    /**
+     * Stops every download and deletion in progress, and returns once each download has saved
+     * what it fetched. A process that exits while a download runs should wait for this first:
+     * a download that is cut off continues from the last point it happened to save, which on
+     * [`DownloadManagerType::Native`](crate::storage::DownloadManagerType) is its beginning.
+     */
+    func stopDownloads() async 
     
     func textToSpeech(model: Model) async throws  -> TextToSpeechSession
     
@@ -988,8 +1165,7 @@ open func chat(model: Model, config: ChatConfig)async throws  -> ChatSession  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_chat(
-                    self.uniffiCloneHandle(),
-                    FfiConverterTypeModel_lower(model),FfiConverterTypeChatConfig_lower(config)
+                        self.uniffiCloneHandle(),FfiConverterTypeModel_lower(model),FfiConverterTypeChatConfig_lower(config)
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_u64,
@@ -1005,8 +1181,7 @@ open func chatInstance(model: Model, config: ChatConfig)async throws  -> ChatIns
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_chat_instance(
-                    self.uniffiCloneHandle(),
-                    FfiConverterTypeModel_lower(model),FfiConverterTypeChatConfig_lower(config)
+                        self.uniffiCloneHandle(),FfiConverterTypeModel_lower(model),FfiConverterTypeChatConfig_lower(config)
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_u64,
@@ -1022,8 +1197,7 @@ open func chatWithInstance(instance: ChatInstance)async throws  -> ChatSession  
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_chat_with_instance(
-                    self.uniffiCloneHandle(),
-                    FfiConverterTypeChatInstance_lower(instance)
+                        self.uniffiCloneHandle(),FfiConverterTypeChatInstance_lower(instance)
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_u64,
@@ -1039,8 +1213,7 @@ open func classification(model: Model)async throws  -> ClassificationSession  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_classification(
-                    self.uniffiCloneHandle(),
-                    FfiConverterTypeModel_lower(model)
+                        self.uniffiCloneHandle(),FfiConverterTypeModel_lower(model)
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_u64,
@@ -1056,8 +1229,7 @@ open func decision(model: Model)async throws  -> DecisionSession  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_decision(
-                    self.uniffiCloneHandle(),
-                    FfiConverterTypeModel_lower(model)
+                        self.uniffiCloneHandle(),FfiConverterTypeModel_lower(model)
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_u64,
@@ -1068,13 +1240,16 @@ open func decision(model: Model)async throws  -> DecisionSession  {
         )
 }
     
+    /**
+     * Makes sure the model is being downloaded and follows it until it is ready or the download
+     * stops. Models that need no download yield nothing.
+     */
 open func download(model: Model)async throws  -> DownloaderStream  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_download(
-                    self.uniffiCloneHandle(),
-                    FfiConverterTypeModel_lower(model)
+                        self.uniffiCloneHandle(),FfiConverterTypeModel_lower(model)
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_u64,
@@ -1085,58 +1260,63 @@ open func download(model: Model)async throws  -> DownloaderStream  {
         )
 }
     
-open func downloadState(model: Model)async  -> DownloadState?  {
+open func downloadState(model: Model)async throws  -> DownloadState  {
     return
-        try!  await uniffiRustCallAsync(
+        try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_download_state(
-                    self.uniffiCloneHandle(),
-                    FfiConverterTypeModel_lower(model)
+                        self.uniffiCloneHandle(),FfiConverterTypeModel_lower(model)
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
             completeFunc: ffi_uzu_rust_future_complete_rust_buffer,
             freeFunc: ffi_uzu_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterOptionTypeDownloadState.lift,
-            errorHandler: nil
-            
+            liftFunc: FfiConverterTypeDownloadState_lift,
+            errorHandler: FfiConverterTypeEngineError_lift
         )
 }
     
-open func downloadStates()async  -> [String: DownloadState]  {
+    /**
+     * The download state of every downloadable model the registries list.
+     */
+open func downloadStates()async throws  -> [String: DownloadState]  {
     return
-        try!  await uniffiRustCallAsync(
+        try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_download_states(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
             completeFunc: ffi_uzu_rust_future_complete_rust_buffer,
             freeFunc: ffi_uzu_rust_future_free_rust_buffer,
             liftFunc: FfiConverterDictionaryStringTypeDownloadState.lift,
-            errorHandler: nil
-            
+            errorHandler: FfiConverterTypeEngineError_lift
         )
 }
     
-open func downloader(model: Model) -> Downloader  {
-    return try!  FfiConverterTypeDownloader_lift(try! rustCall() {
+    /**
+     * Controls the copy of a downloadable model on this device.
+     */
+open func downloader(model: Model)throws  -> Downloader  {
+    return try  FfiConverterTypeDownloader_lift(try rustCallWithError(FfiConverterTypeEngineError_lift) {
+        uniffiCallStatus in
     uniffi_uzu_fn_method_engine_downloader(
             self.uniffiCloneHandle(),
-        FfiConverterTypeModel_lower(model),$0
+        FfiConverterTypeModel_lower(model),uniffiCallStatus
     )
 })
 }
     
+    /**
+     * The model a registry lists under this identifier, such as `trymirai/Qwen3.5-0.8B-M`.
+     */
 open func model(identifier: String)async throws  -> Model?  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_model(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(identifier)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(identifier)
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
@@ -1147,47 +1327,15 @@ open func model(identifier: String)async throws  -> Model?  {
         )
 }
     
-open func modelByIdentifier(identifier: String)async throws  -> Model?  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_uzu_fn_method_engine_model_by_identifier(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(identifier)
-                )
-            },
-            pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
-            completeFunc: ffi_uzu_rust_future_complete_rust_buffer,
-            freeFunc: ffi_uzu_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterOptionTypeModel.lift,
-            errorHandler: FfiConverterTypeEngineError_lift
-        )
-}
-    
+    /**
+     * The model in the directory at `path`, which the caller keeps in place while using it.
+     */
 open func modelByPath(path: String)async throws  -> Model?  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_model_by_path(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(path)
-                )
-            },
-            pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
-            completeFunc: ffi_uzu_rust_future_complete_rust_buffer,
-            freeFunc: ffi_uzu_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterOptionTypeModel.lift,
-            errorHandler: FfiConverterTypeEngineError_lift
-        )
-}
-    
-open func modelByRepoId(repoId: String)async throws  -> Model?  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_uzu_fn_method_engine_model_by_repo_id(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(repoId)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(path)
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
@@ -1203,8 +1351,7 @@ open func modelFamilies()async throws  -> [ModelFamily]  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_model_families(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
@@ -1215,31 +1362,12 @@ open func modelFamilies()async throws  -> [ModelFamily]  {
         )
 }
     
-open func modelPath(model: Model)async  -> String?  {
-    return
-        try!  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_uzu_fn_method_engine_model_path(
-                    self.uniffiCloneHandle(),
-                    FfiConverterTypeModel_lower(model)
-                )
-            },
-            pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
-            completeFunc: ffi_uzu_rust_future_complete_rust_buffer,
-            freeFunc: ffi_uzu_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterOptionString.lift,
-            errorHandler: nil
-            
-        )
-}
-    
 open func modelRegistries()async throws  -> [ModelRegistry]  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_model_registries(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
@@ -1255,8 +1383,7 @@ open func modelVendors()async throws  -> [ModelVendor]  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_model_vendors(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
@@ -1267,13 +1394,17 @@ open func modelVendors()async throws  -> [ModelVendor]  {
         )
 }
     
+    /**
+     * The models of every registry. A registry that failed to list its models contributes none;
+     * when every registry failed, so does this. Calling this again asks the registries that
+     * failed once more, and only those.
+     */
 open func models()async throws  -> [Model]  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_models(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
@@ -1289,8 +1420,7 @@ open func modelsByFamily(familyIdentifier: String)async throws  -> [Model]  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_models_by_family(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(familyIdentifier)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(familyIdentifier)
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
@@ -1306,8 +1436,7 @@ open func modelsByVendor(vendorIdentifier: String)async throws  -> [Model]  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_models_by_vendor(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(vendorIdentifier)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vendorIdentifier)
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
@@ -1323,8 +1452,7 @@ open func modelsDownloadable()async throws  -> [Model]  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_models_downloadable(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
@@ -1340,8 +1468,7 @@ open func modelsForChat()async throws  -> [Model]  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_models_for_chat(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
@@ -1357,8 +1484,7 @@ open func modelsForClassification()async throws  -> [Model]  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_models_for_classification(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
@@ -1374,8 +1500,7 @@ open func modelsForSpeculation()async throws  -> [Model]  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_models_for_speculation(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
@@ -1391,8 +1516,7 @@ open func modelsForTextToSpeech()async throws  -> [Model]  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_models_for_text_to_speech(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
@@ -1408,8 +1532,7 @@ open func modelsForTranslation()async throws  -> [Model]  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_models_for_translation(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
@@ -1425,8 +1548,7 @@ open func modelsOnDevice()async throws  -> [Model]  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_models_on_device(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
@@ -1442,8 +1564,7 @@ open func modelsRemote()async throws  -> [Model]  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_models_remote(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
@@ -1455,33 +1576,14 @@ open func modelsRemote()async throws  -> [Model]  {
 }
     
     /**
-     * Refresh registries and wait until the catalog has been published to storage.
-     * Registries that fail to refresh retain their last known entries.
+     * Registers a callback that runs whenever the download state of a model changes.
      */
-open func refreshModels()async throws  -> [Model]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_uzu_fn_method_engine_refresh_models(
-                    self.uniffiCloneHandle()
-                    
-                )
-            },
-            pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
-            completeFunc: ffi_uzu_rust_future_complete_rust_buffer,
-            freeFunc: ffi_uzu_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeModel.lift,
-            errorHandler: FfiConverterTypeEngineError_lift
-        )
-}
-    
 open func registerCallback(callback: EngineCallback)async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_register_callback(
-                    self.uniffiCloneHandle(),
-                    FfiConverterTypeEngineCallback_lower(callback)
+                        self.uniffiCloneHandle(),FfiConverterTypeEngineCallback_lower(callback)
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_void,
@@ -1492,13 +1594,34 @@ open func registerCallback(callback: EngineCallback)async throws   {
         )
 }
     
+    /**
+     * Whether the Mirai catalog came from the registry server or from the copy saved by an
+     * earlier run, and why. `None` when the engine does not use the Mirai registry.
+     * Fails when the server gave no catalog and there is no saved copy to use instead; asking
+     * again then tries again.
+     */
+open func registryMode()async throws  -> RegistryMode?  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_uzu_fn_method_engine_registry_mode(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
+            completeFunc: ffi_uzu_rust_future_complete_rust_buffer,
+            freeFunc: ffi_uzu_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterOptionTypeRegistryMode.lift,
+            errorHandler: FfiConverterTypeEngineError_lift
+        )
+}
+    
 open func removeBackend(identifier: String)async   {
     return
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_remove_backend(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(identifier)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(identifier)
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_void,
@@ -1515,8 +1638,7 @@ open func removeRegistry(registryIdentifier: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_remove_registry(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(registryIdentifier)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(registryIdentifier)
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_void,
@@ -1527,13 +1649,54 @@ open func removeRegistry(registryIdentifier: String)async throws   {
         )
 }
     
+    /**
+     * Resolves what a person typed: a model identifier or a model directory.
+     */
+open func resolveModel(reference: String)async throws  -> Model?  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_uzu_fn_method_engine_resolve_model(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(reference)
+                )
+            },
+            pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
+            completeFunc: ffi_uzu_rust_future_complete_rust_buffer,
+            freeFunc: ffi_uzu_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterOptionTypeModel.lift,
+            errorHandler: FfiConverterTypeEngineError_lift
+        )
+}
+    
+    /**
+     * Stops every download and deletion in progress, and returns once each download has saved
+     * what it fetched. A process that exits while a download runs should wait for this first:
+     * a download that is cut off continues from the last point it happened to save, which on
+     * [`DownloadManagerType::Native`](crate::storage::DownloadManagerType) is its beginning.
+     */
+open func stopDownloads()async   {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_uzu_fn_method_engine_stop_downloads(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_uzu_rust_future_poll_void,
+            completeFunc: ffi_uzu_rust_future_complete_void,
+            freeFunc: ffi_uzu_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
 open func textToSpeech(model: Model)async throws  -> TextToSpeechSession  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_text_to_speech(
-                    self.uniffiCloneHandle(),
-                    FfiConverterTypeModel_lower(model)
+                        self.uniffiCloneHandle(),FfiConverterTypeModel_lower(model)
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_u64,
@@ -1554,8 +1717,7 @@ open func chatModelInfo(model: Model)async throws  -> ChatModelInfo?  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_uzu_fn_method_engine_chat_model_info(
-                    self.uniffiCloneHandle(),
-                    FfiConverterTypeModel_lower(model)
+                        self.uniffiCloneHandle(),FfiConverterTypeModel_lower(model)
                 )
             },
             pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
@@ -1607,7 +1769,7 @@ public func FfiConverterTypeEngine_lift(_ handle: UInt64) throws -> Engine {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeEngine_lower(_ value: Engine) -> UInt64 {
+@Sendable public func FfiConverterTypeEngine_lower(_ value: Engine) -> UInt64 {
     return FfiConverterTypeEngine.lower(value)
 }
 
@@ -1672,8 +1834,9 @@ open class EngineCallback: EngineCallbackProtocol, @unchecked Sendable {
     
 public static func create(handler: EngineCallbackHandler) -> EngineCallback  {
     return try!  FfiConverterTypeEngineCallback_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_uzu_fn_constructor_enginecallback_create(
-        FfiConverterCallbackInterfaceEngineCallbackHandler_lower(handler),$0
+        FfiConverterCallbackInterfaceEngineCallbackHandler_lower(handler),uniffiCallStatus
     )
 })
 }
@@ -1721,7 +1884,7 @@ public func FfiConverterTypeEngineCallback_lift(_ handle: UInt64) throws -> Engi
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeEngineCallback_lower(_ value: EngineCallback) -> UInt64 {
+@Sendable public func FfiConverterTypeEngineCallback_lower(_ value: EngineCallback) -> UInt64 {
     return FfiConverterTypeEngineCallback.lower(value)
 }
 
@@ -1791,16 +1954,18 @@ open class Player: PlayerProtocol, @unchecked Sendable {
 
     
 open func appendPcmBatch(batch: PcmBatch)throws   {try rustCallWithError(FfiConverterTypePlayerError_lift) {
+        uniffiCallStatus in
     uniffi_uzu_fn_method_player_append_pcm_batch(
             self.uniffiCloneHandle(),
-        FfiConverterTypePcmBatch_lower(batch),$0
+        FfiConverterTypePcmBatch_lower(batch),uniffiCallStatus
     )
 }
 }
     
 open func stop()  {try! rustCall() {
+        uniffiCallStatus in
     uniffi_uzu_fn_method_player_stop(
-            self.uniffiCloneHandle(),$0
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
 }
@@ -1846,7 +2011,7 @@ public func FfiConverterTypePlayer_lift(_ handle: UInt64) throws -> Player {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypePlayer_lower(_ value: Player) -> UInt64 {
+@Sendable public func FfiConverterTypePlayer_lower(_ value: Player) -> UInt64 {
     return FfiConverterTypePlayer.lower(value)
 }
 
@@ -1915,54 +2080,111 @@ public func FfiConverterTypeChatModelInfo_lift(_ buf: RustBuffer) throws -> Chat
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChatModelInfo_lower(_ value: ChatModelInfo) -> RustBuffer {
+@Sendable public func FfiConverterTypeChatModelInfo_lower(_ value: ChatModelInfo) -> RustBuffer {
     return FfiConverterTypeChatModelInfo.lower(value)
 }
 
 
-public struct Device: Equatable, Hashable, Codable {
-    public var osName: String?
-    public var cpuName: String?
-    public var memoryTotal: Int64?
-    public var homePath: String
+public struct DownloadState: Equatable, Hashable, Codable {
+    /**
+     * The size of the model's files, once the list of them is known.
+     */
+    public var totalBytes: Int64?
+    /**
+     * How much of the model is on disk, counting what an earlier version left that is still valid.
+     */
+    public var downloadedBytes: Int64
+    public var phase: DownloadPhase
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(osName: String?, cpuName: String?, memoryTotal: Int64?, homePath: String) {
-        self.osName = osName
-        self.cpuName = cpuName
-        self.memoryTotal = memoryTotal
-        self.homePath = homePath
+    public init(
+        /**
+         * The size of the model's files, once the list of them is known.
+         */totalBytes: Int64?, 
+        /**
+         * How much of the model is on disk, counting what an earlier version left that is still valid.
+         */downloadedBytes: Int64, phase: DownloadPhase) {
+        self.totalBytes = totalBytes
+        self.downloadedBytes = downloadedBytes
+        self.phase = phase
     }
 
+    
+public func isDownloaded() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_uzu_fn_method_downloadstate_is_downloaded(
+            FfiConverterTypeDownloadState_lower(self),uniffiCallStatus
+    )
+})
+}
+    
+public func isInProgress() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_uzu_fn_method_downloadstate_is_in_progress(
+            FfiConverterTypeDownloadState_lower(self),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Whether a download of the model was started and is not running: part of the model is on
+     * disk, and starting the download continues from it.
+     */
+public func isPaused() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_uzu_fn_method_downloadstate_is_paused(
+            FfiConverterTypeDownloadState_lower(self),uniffiCallStatus
+    )
+})
+}
+    
+public func name() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_uzu_fn_method_downloadstate_name(
+            FfiConverterTypeDownloadState_lower(self),uniffiCallStatus
+    )
+})
+}
+    
+public func progress() -> Float  {
+    return try!  FfiConverterFloat.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_uzu_fn_method_downloadstate_progress(
+            FfiConverterTypeDownloadState_lower(self),uniffiCallStatus
+    )
+})
+}
     
 
     
 }
 
 #if compiler(>=6)
-extension Device: Sendable {}
+extension DownloadState: Sendable {}
 #endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeDevice: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Device {
+public struct FfiConverterTypeDownloadState: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DownloadState {
         return
-            try Device(
-                osName: FfiConverterOptionString.read(from: &buf), 
-                cpuName: FfiConverterOptionString.read(from: &buf), 
-                memoryTotal: FfiConverterOptionInt64.read(from: &buf), 
-                homePath: FfiConverterString.read(from: &buf)
+            try DownloadState(
+                totalBytes: FfiConverterOptionInt64.read(from: &buf), 
+                downloadedBytes: FfiConverterInt64.read(from: &buf), 
+                phase: FfiConverterTypeDownloadPhase.read(from: &buf)
         )
     }
 
-    public static func write(_ value: Device, into buf: inout [UInt8]) {
-        FfiConverterOptionString.write(value.osName, into: &buf)
-        FfiConverterOptionString.write(value.cpuName, into: &buf)
-        FfiConverterOptionInt64.write(value.memoryTotal, into: &buf)
-        FfiConverterString.write(value.homePath, into: &buf)
+    public static func write(_ value: DownloadState, into buf: inout [UInt8]) {
+        FfiConverterOptionInt64.write(value.totalBytes, into: &buf)
+        FfiConverterInt64.write(value.downloadedBytes, into: &buf)
+        FfiConverterTypeDownloadPhase.write(value.phase, into: &buf)
     }
 }
 
@@ -1970,19 +2192,25 @@ public struct FfiConverterTypeDevice: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDevice_lift(_ buf: RustBuffer) throws -> Device {
-    return try FfiConverterTypeDevice.lift(buf)
+public func FfiConverterTypeDownloadState_lift(_ buf: RustBuffer) throws -> DownloadState {
+    return try FfiConverterTypeDownloadState.lift(buf)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDevice_lower(_ value: Device) -> RustBuffer {
-    return FfiConverterTypeDevice.lower(value)
+@Sendable public func FfiConverterTypeDownloadState_lower(_ value: DownloadState) -> RustBuffer {
+    return FfiConverterTypeDownloadState.lower(value)
 }
 
 
 public struct EngineConfig: Equatable, Hashable, Codable {
+    /**
+     * Directory for managed downloads and the saved catalog. None disables managed storage and automatic catalog discovery.
+     */
+    public var basePath: String?
+    public var useMiraiRegistry: Bool
+    public var measureEnergy: Bool
     public var miraiApiKey: String?
     public var localPath: String?
     public var huggingfaceApiKey: String?
@@ -1998,7 +2226,13 @@ public struct EngineConfig: Equatable, Hashable, Codable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(miraiApiKey: String?, localPath: String?, huggingfaceApiKey: String?, openaiApiKey: String?, anthropicApiKey: String?, geminiApiKey: String?, xaiApiKey: String?, basetenApiKey: String?, openrouterApiKey: String?, allowOllamaUsage: Bool, allowLmstudioUsage: Bool, downloadManagerType: DownloadManagerType) {
+    public init(
+        /**
+         * Directory for managed downloads and the saved catalog. None disables managed storage and automatic catalog discovery.
+         */basePath: String?, useMiraiRegistry: Bool, measureEnergy: Bool, miraiApiKey: String?, localPath: String?, huggingfaceApiKey: String?, openaiApiKey: String?, anthropicApiKey: String?, geminiApiKey: String?, xaiApiKey: String?, basetenApiKey: String?, openrouterApiKey: String?, allowOllamaUsage: Bool, allowLmstudioUsage: Bool, downloadManagerType: DownloadManagerType) {
+        self.basePath = basePath
+        self.useMiraiRegistry = useMiraiRegistry
+        self.measureEnergy = measureEnergy
         self.miraiApiKey = miraiApiKey
         self.localPath = localPath
         self.huggingfaceApiKey = huggingfaceApiKey
@@ -2016,108 +2250,150 @@ public struct EngineConfig: Equatable, Hashable, Codable {
     
 public func withAllowLmstudioUsage(allowLmstudioUsage: Bool) -> EngineConfig  {
     return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_uzu_fn_method_engineconfig_with_allow_lmstudio_usage(
             FfiConverterTypeEngineConfig_lower(self),
-        FfiConverterBool.lower(allowLmstudioUsage),$0
+        FfiConverterBool.lower(allowLmstudioUsage),uniffiCallStatus
     )
 })
 }
     
 public func withAllowOllamaUsage(allowOllamaUsage: Bool) -> EngineConfig  {
     return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_uzu_fn_method_engineconfig_with_allow_ollama_usage(
             FfiConverterTypeEngineConfig_lower(self),
-        FfiConverterBool.lower(allowOllamaUsage),$0
+        FfiConverterBool.lower(allowOllamaUsage),uniffiCallStatus
     )
 })
 }
     
 public func withAnthropicApiKey(anthropicApiKey: String) -> EngineConfig  {
     return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_uzu_fn_method_engineconfig_with_anthropic_api_key(
             FfiConverterTypeEngineConfig_lower(self),
-        FfiConverterString.lower(anthropicApiKey),$0
+        FfiConverterString.lower(anthropicApiKey),uniffiCallStatus
+    )
+})
+}
+    
+public func withBasePath(basePath: String?) -> EngineConfig  {
+    return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_uzu_fn_method_engineconfig_with_base_path(
+            FfiConverterTypeEngineConfig_lower(self),
+        FfiConverterOptionString.lower(basePath),uniffiCallStatus
     )
 })
 }
     
 public func withBasetenApiKey(basetenApiKey: String) -> EngineConfig  {
     return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_uzu_fn_method_engineconfig_with_baseten_api_key(
             FfiConverterTypeEngineConfig_lower(self),
-        FfiConverterString.lower(basetenApiKey),$0
+        FfiConverterString.lower(basetenApiKey),uniffiCallStatus
     )
 })
 }
     
 public func withDownloadManagerType(downloadManagerType: DownloadManagerType) -> EngineConfig  {
     return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_uzu_fn_method_engineconfig_with_download_manager_type(
             FfiConverterTypeEngineConfig_lower(self),
-        FfiConverterTypeDownloadManagerType_lower(downloadManagerType),$0
+        FfiConverterTypeDownloadManagerType_lower(downloadManagerType),uniffiCallStatus
     )
 })
 }
     
 public func withGeminiApiKey(geminiApiKey: String) -> EngineConfig  {
     return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_uzu_fn_method_engineconfig_with_gemini_api_key(
             FfiConverterTypeEngineConfig_lower(self),
-        FfiConverterString.lower(geminiApiKey),$0
+        FfiConverterString.lower(geminiApiKey),uniffiCallStatus
     )
 })
 }
     
 public func withHuggingfaceApiKey(huggingfaceApiKey: String) -> EngineConfig  {
     return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_uzu_fn_method_engineconfig_with_huggingface_api_key(
             FfiConverterTypeEngineConfig_lower(self),
-        FfiConverterString.lower(huggingfaceApiKey),$0
+        FfiConverterString.lower(huggingfaceApiKey),uniffiCallStatus
     )
 })
 }
     
 public func withLocalPath(localPath: String) -> EngineConfig  {
     return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_uzu_fn_method_engineconfig_with_local_path(
             FfiConverterTypeEngineConfig_lower(self),
-        FfiConverterString.lower(localPath),$0
+        FfiConverterString.lower(localPath),uniffiCallStatus
+    )
+})
+}
+    
+public func withMeasureEnergy(measureEnergy: Bool) -> EngineConfig  {
+    return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_uzu_fn_method_engineconfig_with_measure_energy(
+            FfiConverterTypeEngineConfig_lower(self),
+        FfiConverterBool.lower(measureEnergy),uniffiCallStatus
     )
 })
 }
     
 public func withMiraiApiKey(miraiApiKey: String) -> EngineConfig  {
     return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_uzu_fn_method_engineconfig_with_mirai_api_key(
             FfiConverterTypeEngineConfig_lower(self),
-        FfiConverterString.lower(miraiApiKey),$0
+        FfiConverterString.lower(miraiApiKey),uniffiCallStatus
     )
 })
 }
     
 public func withOpenaiApiKey(openaiApiKey: String) -> EngineConfig  {
     return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_uzu_fn_method_engineconfig_with_openai_api_key(
             FfiConverterTypeEngineConfig_lower(self),
-        FfiConverterString.lower(openaiApiKey),$0
+        FfiConverterString.lower(openaiApiKey),uniffiCallStatus
     )
 })
 }
     
 public func withOpenrouterApiKey(openrouterApiKey: String) -> EngineConfig  {
     return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_uzu_fn_method_engineconfig_with_openrouter_api_key(
             FfiConverterTypeEngineConfig_lower(self),
-        FfiConverterString.lower(openrouterApiKey),$0
+        FfiConverterString.lower(openrouterApiKey),uniffiCallStatus
+    )
+})
+}
+    
+public func withUseMiraiRegistry(useMiraiRegistry: Bool) -> EngineConfig  {
+    return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_uzu_fn_method_engineconfig_with_use_mirai_registry(
+            FfiConverterTypeEngineConfig_lower(self),
+        FfiConverterBool.lower(useMiraiRegistry),uniffiCallStatus
     )
 })
 }
     
 public func withXaiApiKey(xaiApiKey: String) -> EngineConfig  {
     return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_uzu_fn_method_engineconfig_with_xai_api_key(
             FfiConverterTypeEngineConfig_lower(self),
-        FfiConverterString.lower(xaiApiKey),$0
+        FfiConverterString.lower(xaiApiKey),uniffiCallStatus
     )
 })
 }
@@ -2137,6 +2413,9 @@ public struct FfiConverterTypeEngineConfig: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> EngineConfig {
         return
             try EngineConfig(
+                basePath: FfiConverterOptionString.read(from: &buf), 
+                useMiraiRegistry: FfiConverterBool.read(from: &buf), 
+                measureEnergy: FfiConverterBool.read(from: &buf), 
                 miraiApiKey: FfiConverterOptionString.read(from: &buf), 
                 localPath: FfiConverterOptionString.read(from: &buf), 
                 huggingfaceApiKey: FfiConverterOptionString.read(from: &buf), 
@@ -2153,6 +2432,9 @@ public struct FfiConverterTypeEngineConfig: FfiConverterRustBuffer {
     }
 
     public static func write(_ value: EngineConfig, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.basePath, into: &buf)
+        FfiConverterBool.write(value.useMiraiRegistry, into: &buf)
+        FfiConverterBool.write(value.measureEnergy, into: &buf)
         FfiConverterOptionString.write(value.miraiApiKey, into: &buf)
         FfiConverterOptionString.write(value.localPath, into: &buf)
         FfiConverterOptionString.write(value.huggingfaceApiKey, into: &buf)
@@ -2179,61 +2461,86 @@ public func FfiConverterTypeEngineConfig_lift(_ buf: RustBuffer) throws -> Engin
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeEngineConfig_lower(_ value: EngineConfig) -> RustBuffer {
+@Sendable public func FfiConverterTypeEngineConfig_lower(_ value: EngineConfig) -> RustBuffer {
     return FfiConverterTypeEngineConfig.lower(value)
 }
 
 
-public enum DeviceError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
 
+public enum DownloadPhase: Equatable, Hashable, Codable {
     
-    
-    case UnsupportedDevice
+    case notDownloaded
+    /**
+     * Another engine is using the checkout; the work goes on once it lets go.
+     */
+    case waiting
+    case downloading
+    case downloaded
+    /**
+     * The last attempt failed. What it fetched is kept and the next attempt continues from it.
+     */
+    case error(message: String
+    )
 
-    
 
-    
 
-    
-    public var errorDescription: String? {
-        String(reflecting: self)
-    }
-    
+
+
 }
 
 #if compiler(>=6)
-extension DeviceError: Sendable {}
+extension DownloadPhase: Sendable {}
 #endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeDeviceError: FfiConverterRustBuffer {
-    typealias SwiftType = DeviceError
+public struct FfiConverterTypeDownloadPhase: FfiConverterRustBuffer {
+    typealias SwiftType = DownloadPhase
 
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DeviceError {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DownloadPhase {
         let variant: Int32 = try readInt(&buf)
         switch variant {
-
         
-
+        case 1: return .notDownloaded
         
-        case 1: return .UnsupportedDevice
-
-         default: throw UniffiInternalError.unexpectedEnumCase
+        case 2: return .waiting
+        
+        case 3: return .downloading
+        
+        case 4: return .downloaded
+        
+        case 5: return .error(message: try FfiConverterString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
 
-    public static func write(_ value: DeviceError, into buf: inout [UInt8]) {
+    public static func write(_ value: DownloadPhase, into buf: inout [UInt8]) {
         switch value {
-
-        
-
         
         
-        case .UnsupportedDevice:
+        case .notDownloaded:
             writeInt(&buf, Int32(1))
         
+        
+        case .waiting:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .downloading:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .downloaded:
+            writeInt(&buf, Int32(4))
+        
+        
+        case let .error(message):
+            writeInt(&buf, Int32(5))
+            FfiConverterString.write(message, into: &buf)
+            
         }
     }
 }
@@ -2242,25 +2549,25 @@ public struct FfiConverterTypeDeviceError: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDeviceError_lift(_ buf: RustBuffer) throws -> DeviceError {
-    return try FfiConverterTypeDeviceError.lift(buf)
+public func FfiConverterTypeDownloadPhase_lift(_ buf: RustBuffer) throws -> DownloadPhase {
+    return try FfiConverterTypeDownloadPhase.lift(buf)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDeviceError_lower(_ value: DeviceError) -> RustBuffer {
-    return FfiConverterTypeDeviceError.lower(value)
+@Sendable public func FfiConverterTypeDownloadPhase_lower(_ value: DownloadPhase) -> RustBuffer {
+    return FfiConverterTypeDownloadPhase.lower(value)
 }
 
 
-public enum EngineError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
+
+public 
+enum EngineError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
 
     
     
     case TokioError(message: String
-    )
-    case Device(DeviceError
     )
     case Storage(StorageError
     )
@@ -2268,6 +2575,8 @@ public enum EngineError: Swift.Error, Equatable, Hashable, Codable, Foundation.L
     )
     case UnableToCreateBackend
     case BackendNotFound
+    case AmbiguousModel(reference: String, message: String
+    )
     case ChatSession(ChatSessionError
     )
     case ClassificationSession(ClassificationSessionError
@@ -2310,17 +2619,18 @@ public struct FfiConverterTypeEngineError: FfiConverterRustBuffer {
         case 1: return .TokioError(
             message: try FfiConverterString.read(from: &buf)
             )
-        case 2: return .Device(
-            try FfiConverterTypeDeviceError.read(from: &buf)
-            )
-        case 3: return .Storage(
+        case 2: return .Storage(
             try FfiConverterTypeStorageError.read(from: &buf)
             )
-        case 4: return .Registry(
+        case 3: return .Registry(
             try FfiConverterTypeRegistryError.read(from: &buf)
             )
-        case 5: return .UnableToCreateBackend
-        case 6: return .BackendNotFound
+        case 4: return .UnableToCreateBackend
+        case 5: return .BackendNotFound
+        case 6: return .AmbiguousModel(
+            reference: try FfiConverterString.read(from: &buf), 
+            message: try FfiConverterString.read(from: &buf)
+            )
         case 7: return .ChatSession(
             try FfiConverterTypeChatSessionError.read(from: &buf)
             )
@@ -2353,28 +2663,29 @@ public struct FfiConverterTypeEngineError: FfiConverterRustBuffer {
             FfiConverterString.write(message, into: &buf)
             
         
-        case let .Device(v1):
-            writeInt(&buf, Int32(2))
-            FfiConverterTypeDeviceError.write(v1, into: &buf)
-            
-        
         case let .Storage(v1):
-            writeInt(&buf, Int32(3))
+            writeInt(&buf, Int32(2))
             FfiConverterTypeStorageError.write(v1, into: &buf)
             
         
         case let .Registry(v1):
-            writeInt(&buf, Int32(4))
+            writeInt(&buf, Int32(3))
             FfiConverterTypeRegistryError.write(v1, into: &buf)
             
         
         case .UnableToCreateBackend:
-            writeInt(&buf, Int32(5))
+            writeInt(&buf, Int32(4))
         
         
         case .BackendNotFound:
-            writeInt(&buf, Int32(6))
+            writeInt(&buf, Int32(5))
         
+        
+        case let .AmbiguousModel(reference,message):
+            writeInt(&buf, Int32(6))
+            FfiConverterString.write(reference, into: &buf)
+            FfiConverterString.write(message, into: &buf)
+            
         
         case let .ChatSession(v1):
             writeInt(&buf, Int32(7))
@@ -2415,12 +2726,94 @@ public func FfiConverterTypeEngineError_lift(_ buf: RustBuffer) throws -> Engine
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeEngineError_lower(_ value: EngineError) -> RustBuffer {
+@Sendable public func FfiConverterTypeEngineError_lower(_ value: EngineError) -> RustBuffer {
     return FfiConverterTypeEngineError.lower(value)
 }
 
 
-public enum PlayerError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
+/**
+ * Why the catalog did not come from the registry server.
+ */
+
+public enum OfflineReason: Equatable, Hashable, Codable {
+    
+    /**
+     * The server could not be reached, as happens without a network connection.
+     */
+    case unreachable(message: String
+    )
+    /**
+     * The server was reached and did not provide a usable catalog. This is not expected to happen.
+     */
+    case failed(message: String
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension OfflineReason: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOfflineReason: FfiConverterRustBuffer {
+    typealias SwiftType = OfflineReason
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OfflineReason {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .unreachable(message: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .failed(message: try FfiConverterString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OfflineReason, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .unreachable(message):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .failed(message):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(message, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOfflineReason_lift(_ buf: RustBuffer) throws -> OfflineReason {
+    return try FfiConverterTypeOfflineReason.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeOfflineReason_lower(_ value: OfflineReason) -> RustBuffer {
+    return FfiConverterTypeOfflineReason.lower(value)
+}
+
+
+
+public 
+enum PlayerError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
 
     
     
@@ -2499,12 +2892,13 @@ public func FfiConverterTypePlayerError_lift(_ buf: RustBuffer) throws -> Player
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypePlayerError_lower(_ value: PlayerError) -> RustBuffer {
+@Sendable public func FfiConverterTypePlayerError_lower(_ value: PlayerError) -> RustBuffer {
     return FfiConverterTypePlayerError.lower(value)
 }
 
 
-public enum RegistryError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
+public 
+enum RegistryError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
 
     
     
@@ -2593,24 +2987,106 @@ public func FfiConverterTypeRegistryError_lift(_ buf: RustBuffer) throws -> Regi
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeRegistryError_lower(_ value: RegistryError) -> RustBuffer {
+@Sendable public func FfiConverterTypeRegistryError_lower(_ value: RegistryError) -> RustBuffer {
     return FfiConverterTypeRegistryError.lower(value)
 }
 
 
-public enum StorageError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
+/**
+ * Where the catalog of the Mirai registry came from.
+ */
+
+public enum RegistryMode: Equatable, Hashable, Codable {
+    
+    /**
+     * The registry server sent it.
+     */
+    case online
+    /**
+     * It is the copy an earlier run saved.
+     */
+    case offline(reason: OfflineReason
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension RegistryMode: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRegistryMode: FfiConverterRustBuffer {
+    typealias SwiftType = RegistryMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RegistryMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .online
+        
+        case 2: return .offline(reason: try FfiConverterTypeOfflineReason.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: RegistryMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .online:
+            writeInt(&buf, Int32(1))
+        
+        
+        case let .offline(reason):
+            writeInt(&buf, Int32(2))
+            FfiConverterTypeOfflineReason.write(reason, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRegistryMode_lift(_ buf: RustBuffer) throws -> RegistryMode {
+    return try FfiConverterTypeRegistryMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeRegistryMode_lower(_ value: RegistryMode) -> RustBuffer {
+    return FfiConverterTypeRegistryMode.lower(value)
+}
+
+
+
+public 
+enum StorageError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
 
     
     
-    case UnableToCreateDirectory(path: String
-    )
-    case DownloadManager(message: String
-    )
-    case Locked
-    case ModelNotFound(identifier: String
-    )
+    case Disabled
     case UnsupportedModel(identifier: String
     )
+    case NotDownloaded(identifier: String
+    )
+    case UnableToListFiles(identifier: String, message: String
+    )
+    case DownloadFailed(message: String
+    )
+    case Io(message: String
+    )
+    case Stopped
 
     
 
@@ -2640,19 +3116,24 @@ public struct FfiConverterTypeStorageError: FfiConverterRustBuffer {
         
 
         
-        case 1: return .UnableToCreateDirectory(
-            path: try FfiConverterString.read(from: &buf)
+        case 1: return .Disabled
+        case 2: return .UnsupportedModel(
+            identifier: try FfiConverterString.read(from: &buf)
             )
-        case 2: return .DownloadManager(
+        case 3: return .NotDownloaded(
+            identifier: try FfiConverterString.read(from: &buf)
+            )
+        case 4: return .UnableToListFiles(
+            identifier: try FfiConverterString.read(from: &buf), 
             message: try FfiConverterString.read(from: &buf)
             )
-        case 3: return .Locked
-        case 4: return .ModelNotFound(
-            identifier: try FfiConverterString.read(from: &buf)
+        case 5: return .DownloadFailed(
+            message: try FfiConverterString.read(from: &buf)
             )
-        case 5: return .UnsupportedModel(
-            identifier: try FfiConverterString.read(from: &buf)
+        case 6: return .Io(
+            message: try FfiConverterString.read(from: &buf)
             )
+        case 7: return .Stopped
 
          default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -2665,29 +3146,39 @@ public struct FfiConverterTypeStorageError: FfiConverterRustBuffer {
 
         
         
-        case let .UnableToCreateDirectory(path):
+        case .Disabled:
             writeInt(&buf, Int32(1))
-            FfiConverterString.write(path, into: &buf)
+        
+        
+        case let .UnsupportedModel(identifier):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(identifier, into: &buf)
             
         
-        case let .DownloadManager(message):
-            writeInt(&buf, Int32(2))
+        case let .NotDownloaded(identifier):
+            writeInt(&buf, Int32(3))
+            FfiConverterString.write(identifier, into: &buf)
+            
+        
+        case let .UnableToListFiles(identifier,message):
+            writeInt(&buf, Int32(4))
+            FfiConverterString.write(identifier, into: &buf)
             FfiConverterString.write(message, into: &buf)
             
         
-        case .Locked:
-            writeInt(&buf, Int32(3))
-        
-        
-        case let .ModelNotFound(identifier):
-            writeInt(&buf, Int32(4))
-            FfiConverterString.write(identifier, into: &buf)
-            
-        
-        case let .UnsupportedModel(identifier):
+        case let .DownloadFailed(message):
             writeInt(&buf, Int32(5))
-            FfiConverterString.write(identifier, into: &buf)
+            FfiConverterString.write(message, into: &buf)
             
+        
+        case let .Io(message):
+            writeInt(&buf, Int32(6))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case .Stopped:
+            writeInt(&buf, Int32(7))
+        
         }
     }
 }
@@ -2703,7 +3194,7 @@ public func FfiConverterTypeStorageError_lift(_ buf: RustBuffer) throws -> Stora
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeStorageError_lower(_ value: StorageError) -> RustBuffer {
+@Sendable public func FfiConverterTypeStorageError_lower(_ value: StorageError) -> RustBuffer {
     return FfiConverterTypeStorageError.lower(value)
 }
 
@@ -2744,7 +3235,8 @@ fileprivate struct UniffiCallbackInterfaceEngineCallbackHandler {
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+
+            let makeCall: @Sendable () throws -> () = {
                 () throws -> () in
                 guard let uniffiObj = try? FfiConverterCallbackInterfaceEngineCallbackHandler.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -2765,7 +3257,11 @@ fileprivate struct UniffiCallbackInterfaceEngineCallbackHandler {
 
     // Rust stores this pointer for future callback invocations, so it must live
     // for the process lifetime (not just for the init function call).
-    static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceEngineCallbackHandler> = {
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceEngineCallbackHandler> = {
         let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceEngineCallbackHandler>.allocate(capacity: 1)
         ptr.initialize(to: vtable)
         return UnsafePointer(ptr)
@@ -2832,7 +3328,7 @@ public func FfiConverterCallbackInterfaceEngineCallbackHandler_lift(_ handle: UI
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterCallbackInterfaceEngineCallbackHandler_lower(_ v: EngineCallbackHandler) -> UInt64 {
+@Sendable public func FfiConverterCallbackInterfaceEngineCallbackHandler_lower(_ v: EngineCallbackHandler) -> UInt64 {
     return FfiConverterCallbackInterfaceEngineCallbackHandler.lower(v)
 }
 
@@ -2911,30 +3407,6 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterOptionTypeDownloadState: FfiConverterRustBuffer {
-    typealias SwiftType = DownloadState?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeDownloadState.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeDownloadState.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterOptionTypeModel: FfiConverterRustBuffer {
     typealias SwiftType = Model?
 
@@ -2983,6 +3455,30 @@ fileprivate struct FfiConverterOptionTypeChatModelInfo: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeDownloadState: FfiConverterRustBuffer {
+    typealias SwiftType = DownloadState?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeDownloadState.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeDownloadState.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeReasoningEffort: FfiConverterRustBuffer {
     typealias SwiftType = ReasoningEffort?
 
@@ -2999,6 +3495,30 @@ fileprivate struct FfiConverterOptionTypeReasoningEffort: FfiConverterRustBuffer
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeReasoningEffort.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeRegistryMode: FfiConverterRustBuffer {
+    typealias SwiftType = RegistryMode?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeRegistryMode.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeRegistryMode.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -3177,12 +3697,6 @@ fileprivate func uniffiFutureContinuationCallback(handle: UInt64, pollResult: In
         print("uniffiFutureContinuationCallback invalid handle")
     }
 }
-public func deviceCreate()throws  -> Device  {
-    return try  FfiConverterTypeDevice_lift(try rustCallWithError(FfiConverterTypeDeviceError_lift) {
-    uniffi_uzu_fn_func_device_create($0
-    )
-})
-}
 public func engineCreate(config: EngineConfig)async throws  -> Engine  {
     return
         try  await uniffiRustCallAsync(
@@ -3199,7 +3713,15 @@ public func engineCreate(config: EngineConfig)async throws  -> Engine  {
 }
 public func engineConfigCreate() -> EngineConfig  {
     return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
-    uniffi_uzu_fn_func_engine_config_create($0
+        uniffiCallStatus in
+    uniffi_uzu_fn_func_engine_config_create(uniffiCallStatus
+    )
+})
+}
+public func engineConfigFromEnv() -> EngineConfig  {
+    return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_uzu_fn_func_engine_config_from_env(uniffiCallStatus
     )
 })
 }
@@ -3227,154 +3749,154 @@ private enum InitializationResult {
 // the code inside is only computed once.
 private let initializationResult: InitializationResult = {
     // Get the bindings contract version from our ComponentInterface
-    let bindings_contract_version = 30
+    let bindings_contract_version = 33
     // Get the scaffolding contract version by calling the into the dylib
     let scaffolding_contract_version = ffi_uzu_uniffi_contract_version()
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_uzu_checksum_func_device_create() != 25038) {
+    if (uniffi_uzu_checksum_func_engine_create() != 41649) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_func_engine_create() != 53665) {
+    if (uniffi_uzu_checksum_func_engine_config_create() != 21457) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_func_engine_config_create() != 64749) {
+    if (uniffi_uzu_checksum_func_engine_config_from_env() != 13402) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_func_player_create() != 61496) {
+    if (uniffi_uzu_checksum_func_player_create() != 25345) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_chat() != 2862) {
+    if (uniffi_uzu_checksum_method_engine_chat() != 63411) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_chat_instance() != 25064) {
+    if (uniffi_uzu_checksum_method_engine_chat_instance() != 29752) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_chat_with_instance() != 46821) {
+    if (uniffi_uzu_checksum_method_engine_chat_with_instance() != 52658) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_classification() != 6465) {
+    if (uniffi_uzu_checksum_method_engine_classification() != 31050) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_decision() != 35547) {
+    if (uniffi_uzu_checksum_method_engine_decision() != 30353) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_download() != 31558) {
+    if (uniffi_uzu_checksum_method_engine_download() != 55631) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_download_state() != 36334) {
+    if (uniffi_uzu_checksum_method_engine_download_state() != 44652) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_download_states() != 6598) {
+    if (uniffi_uzu_checksum_method_engine_download_states() != 36158) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_downloader() != 59345) {
+    if (uniffi_uzu_checksum_method_engine_downloader() != 53295) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_model() != 59757) {
+    if (uniffi_uzu_checksum_method_engine_model() != 31631) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_model_by_identifier() != 55868) {
+    if (uniffi_uzu_checksum_method_engine_model_by_path() != 3076) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_model_by_path() != 9095) {
+    if (uniffi_uzu_checksum_method_engine_model_families() != 17648) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_model_by_repo_id() != 34455) {
+    if (uniffi_uzu_checksum_method_engine_model_registries() != 23059) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_model_families() != 8277) {
+    if (uniffi_uzu_checksum_method_engine_model_vendors() != 54682) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_model_path() != 49820) {
+    if (uniffi_uzu_checksum_method_engine_models() != 34007) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_model_registries() != 31153) {
+    if (uniffi_uzu_checksum_method_engine_models_by_family() != 21890) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_model_vendors() != 11354) {
+    if (uniffi_uzu_checksum_method_engine_models_by_vendor() != 14862) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_models() != 12021) {
+    if (uniffi_uzu_checksum_method_engine_models_downloadable() != 32454) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_models_by_family() != 17221) {
+    if (uniffi_uzu_checksum_method_engine_models_for_chat() != 42431) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_models_by_vendor() != 45624) {
+    if (uniffi_uzu_checksum_method_engine_models_for_classification() != 27388) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_models_downloadable() != 16443) {
+    if (uniffi_uzu_checksum_method_engine_models_for_speculation() != 15481) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_models_for_chat() != 55387) {
+    if (uniffi_uzu_checksum_method_engine_models_for_text_to_speech() != 27071) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_models_for_classification() != 8401) {
+    if (uniffi_uzu_checksum_method_engine_models_for_translation() != 40069) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_models_for_speculation() != 36111) {
+    if (uniffi_uzu_checksum_method_engine_models_on_device() != 57423) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_models_for_text_to_speech() != 10176) {
+    if (uniffi_uzu_checksum_method_engine_models_remote() != 27602) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_models_for_translation() != 56970) {
+    if (uniffi_uzu_checksum_method_engine_register_callback() != 55013) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_models_on_device() != 11803) {
+    if (uniffi_uzu_checksum_method_engine_registry_mode() != 36185) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_models_remote() != 36115) {
+    if (uniffi_uzu_checksum_method_engine_remove_backend() != 3741) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_refresh_models() != 4090) {
+    if (uniffi_uzu_checksum_method_engine_remove_registry() != 6712) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_register_callback() != 18383) {
+    if (uniffi_uzu_checksum_method_engine_resolve_model() != 10149) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_remove_backend() != 2857) {
+    if (uniffi_uzu_checksum_method_engine_stop_downloads() != 34196) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_remove_registry() != 48480) {
+    if (uniffi_uzu_checksum_method_engine_text_to_speech() != 23166) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_text_to_speech() != 62782) {
+    if (uniffi_uzu_checksum_method_engine_chat_model_info() != 44779) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_engine_chat_model_info() != 60496) {
+    if (uniffi_uzu_checksum_method_downloader_delete() != 8087) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_downloader_delete() != 65010) {
+    if (uniffi_uzu_checksum_method_downloader_download() != 36796) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_downloader_pause() != 36380) {
+    if (uniffi_uzu_checksum_method_downloader_progress() != 63752) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_downloader_progress() != 28865) {
+    if (uniffi_uzu_checksum_method_downloader_start() != 62145) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_downloader_resume() != 13815) {
+    if (uniffi_uzu_checksum_method_downloader_state() != 60473) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_downloader_state() != 51713) {
+    if (uniffi_uzu_checksum_method_downloader_stop() != 6241) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_downloaderstream_next() != 51573) {
+    if (uniffi_uzu_checksum_method_downloaderstream_next() != 65119) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_player_append_pcm_batch() != 29421) {
+    if (uniffi_uzu_checksum_method_player_append_pcm_batch() != 55082) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_player_stop() != 11919) {
+    if (uniffi_uzu_checksum_method_player_stop() != 5564) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_constructor_enginecallback_create() != 1654) {
+    if (uniffi_uzu_checksum_constructor_enginecallback_create() != 47076) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_uzu_checksum_method_enginecallbackhandler_on_event() != 36847) {
+    if (uniffi_uzu_checksum_method_enginecallbackhandler_on_event() != 37003) {
         return InitializationResult.apiChecksumMismatch
     }
 

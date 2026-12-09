@@ -125,7 +125,13 @@ impl GemmKernel {
         shape: MatmulShape,
         context: &MetalContext,
     ) -> GemmProblem {
-        GemmProblem::new(shape, self.weights_data_type, self.output_data_type, context.supports_mxu)
+        GemmProblem::new(
+            shape,
+            self.weights_data_type,
+            self.output_data_type,
+            context.supports_mxu,
+            context.gpu_core_count,
+        )
     }
 
     #[cfg(test)]
@@ -165,6 +171,7 @@ impl GemmKernel {
         match arguments.b {
             MatmulB::FullPrecision {
                 b: weights,
+                ..
             } => self.encode_weights(
                 arguments.a,
                 weights,

@@ -68,37 +68,6 @@ impl Model {
     }
 
     #[bindings::export(Method(Getter))]
-    pub fn cache_identifier(&self) -> String {
-        self.identifier.replace(":", "-").replace("/", "-")
-    }
-
-    #[bindings::export(Method(Getter))]
-    pub fn repo_ids(&self) -> Vec<String> {
-        match &self.accessibility {
-            ModelAccessibility::OnDevice {
-                source:
-                    ModelSource::Registry {
-                        repository,
-                        source_repository,
-                        ..
-                    },
-            } => repository
-                .iter()
-                .chain(source_repository.iter())
-                .map(|repository| repository.identifier.clone())
-                .collect(),
-            ModelAccessibility::OnDevice {
-                source: ModelSource::Filesystem {
-                    ..
-                },
-            } => vec![],
-            ModelAccessibility::Remote {
-                repository,
-            } => repository.iter().map(|repository| repository.identifier.clone()).collect(),
-        }
-    }
-
-    #[bindings::export(Method(Getter))]
     pub fn filesystem_path(&self) -> Option<String> {
         match &self.accessibility {
             ModelAccessibility::OnDevice {
@@ -106,24 +75,6 @@ impl Model {
                     path,
                 },
             } => Some(path.clone()),
-            _ => None,
-        }
-    }
-
-    #[bindings::export(Method(Getter))]
-    pub fn checkpoint_version(&self) -> Option<String> {
-        match &self.accessibility {
-            ModelAccessibility::OnDevice {
-                source:
-                    ModelSource::Registry {
-                        toolchain_version,
-                        repository,
-                        ..
-                    },
-            } => repository
-                .as_ref()
-                .and_then(|repository| repository.commit_hash.clone())
-                .or_else(|| Some(toolchain_version.clone())),
             _ => None,
         }
     }
@@ -170,7 +121,7 @@ impl Model {
 impl Model {
     #[bindings::export(Method(Getter))]
     pub fn is_chat_capable(&self) -> bool {
-        self.specializations.contains(&ModelSpecialization::Chat {})
+        self.specializations.iter().any(|specialization| matches!(specialization, ModelSpecialization::Chat { .. }))
     }
 
     #[bindings::export(Method(Getter))]
@@ -191,5 +142,17 @@ impl Model {
     #[bindings::export(Method(Getter))]
     pub fn is_speculation_capable(&self) -> bool {
         self.specializations.contains(&ModelSpecialization::Speculation {})
+    }
+
+    #[bindings::export(Method(Getter))]
+    pub fn is_vision_capable(&self) -> bool {
+        self.specializations.iter().any(|specialization| {
+            matches!(
+                specialization,
+                ModelSpecialization::Chat {
+                    supports_vision: true
+                }
+            )
+        })
     }
 }

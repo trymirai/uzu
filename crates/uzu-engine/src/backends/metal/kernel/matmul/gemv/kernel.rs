@@ -71,7 +71,7 @@ impl GemvSpecialization {
             policy::quantized_tile(bits, block_k, shape.m, shape.n, bf16_io)
         } else {
             let input_aligned = shape.k.is_multiple_of(FP_K_BLOCK);
-            Some(policy::fp_tile(shape.m, shape.n, shape.k, input_aligned))
+            Some(policy::fp_tile(shape.m, shape.n, shape.k, input_aligned, shape.gathered))
         };
         let mut specialization = Self::select_tile(shape, gemm_b_layout, tile?)?;
         specialization.use_w8_fast_path = gemm_b_layout == GemmBLayout::MxuTiled
@@ -116,14 +116,12 @@ impl GemvSpecialization {
         } else {
             QUANT_K_BLOCK_BYTES * 8 / bits
         };
-        let input_aligned = shape.k.is_multiple_of(block_size);
-        // Batched tiles need whole K blocks; symmetric W4 and gathered rows use single-input tiles.
-        if is_quant
-            && tile.input_row_tile > 1
-            && (shape.gathered
-                || !input_aligned
-                || (bits == 4 && shape.b_prologue == GemmBPrologueKind::ScaleSymmetricDequant))
-        {
+        let prefer_bounded_input_loads =
+            is_quant && tile.input_row_tile == 1 && gemm_b_layout == GemmBLayout::MxuTiled && !shape.gathered;
+        let input_aligned = shape.k.is_multiple_of(block_size) && !prefer_bounded_input_loads;
+        let batched_quantized_tile = is_quant && tile.input_row_tile > 1;
+        let symmetric_w4 = bits == 4 && shape.b_prologue == GemmBPrologueKind::ScaleSymmetricDequant;
+        if batched_quantized_tile && (shape.gathered || !input_aligned || symmetric_w4) {
             return None;
         }
         let output_transform = output_transform_for_tile(shape, tile)?;
@@ -147,6 +145,10 @@ impl GemvSpecialization {
             use_w8_fast_path: false,
         };
         Some(specialization)
+    }
+
+    pub fn input_row_tile(&self) -> u32 {
+        self.input_row_tile
     }
 
     pub fn output_row_tile(&self) -> u32 {
@@ -377,6 +379,7 @@ impl GemvKernel {
         let weights = match b {
             MatmulB::FullPrecision {
                 b,
+                ..
             } => b,
             MatmulB::Quantized(quantized) => quantized.codes,
             MatmulB::Trellis {

@@ -1,138 +1,70 @@
-<p align="center">
-  <picture>
-    <img alt="Mirai" src="{{ image_url }}" style="max-width: 100%;">
-  </picture>
-</p>
-
-{% for badge in badges %}{{ badge }} {% endfor %}
-
 # {{ title }}
 
 {{ intro }}
 
-## Quick Start
+{% if has_multiple_languages %}{% set charts = "docs/images/benchmarks" %}{% else %}{% set charts = "https://raw.githubusercontent.com/trymirai/uzu/main/docs/images/benchmarks" %}{% endif -%}
+[![Qwen4 35B A3B output speed, input speed and memory on Apple M5 Max]({{ charts }}/qwen4-35b-a3b-m5-max.png)](https://trymirai.com/models/trymirai-qwen4-35b-a3b-m?device=macos-m5-max)
 
-{% for language in languages %}
-{% if has_multiple_languages %}
 <details>
-<summary>{{ language.display }}</summary>
-<br>
-{% endif %}
-Add the dependency:
+<summary>Apple M4 Max</summary>
 
-{{ language.dependency }}
+[![Qwen4 35B A3B output speed, input speed and memory on Apple M4 Max]({{ charts }}/qwen4-35b-a3b-m4-max.png)](https://trymirai.com/models/trymirai-qwen4-35b-a3b-m?device=macos-m4-max)
 
-Run the code below:
-
-```{{ language.code_fence }}
-{{ language.quick_start }}
-```
-{% if has_multiple_languages %}
-</details>
-{% endif %}
-{% endfor %}
-<br>
-
-Everything from model downloading to inference configuration is handled automatically. Refer to the [documentation](https://docs.trymirai.com) for details on how to customize each step of the process.
-
-## Examples
-
-You can run any example via `cargo tools example` \<{% for language in languages %}**{{ language.name }}**{% if not loop.last %} | {% endif %}{% endfor %}\> \<{% for example in examples %}**{{ example.name }}**{% if not loop.last %} | {% endif %}{% endfor %}\>:
-
-{% for example in examples %}{% if example.name != "quick-start" %}### {{ example.title }}
-
-{{ example.description }}
-
-{% for language in languages %}{% if has_multiple_languages %}<details>
-<summary>{{ language.display }}</summary>
-
-{% endif %}```{{ language.code_fence }}
-{{ language.examples[example.name] }}
-```
-{% if has_multiple_languages %}
 </details>
 
-{% endif %}{% endfor %}
-{% if example.explanation %}<br>{{ example.explanation }}
+For more benchmarks details, see [trymirai.com/metrics](https://trymirai.com/metrics).
 
-{% endif %}{% endif %}{% endfor %}{% if has_multiple_languages %}
-## Development
+## Mirai Quantization
 
-`uzu` is a native Rust crate with bindings available for:
+<p align="center">
+  <a href="https://huggingface.co/trymirai/Qwen3.8-27B-M"><img alt="KL divergence versus checkpoint size for Qwen3.8 27B Mirai-M" src="{{ charts }}/qwen3.8-27b-m-kl-vs-size.png" width="70%"></a>
+</p>
 
-- `Swift` via [uniffi-rs](https://github.com/mozilla/uniffi-rs)
-- `Python` via [pyo3](https://github.com/PyO3/pyo3)
-- `TypeScript` via [napi-rs](https://github.com/napi-rs/napi-rs)
+<details>
+<summary>Mirai-L and Mirai-S</summary>
 
-Supported backends:
+<p align="center">
+  <a href="https://huggingface.co/trymirai/Qwen3.8-27B-L"><img alt="KL divergence versus checkpoint size for Qwen3.8 27B Mirai-L" src="{{ charts }}/qwen3.8-27b-l-kl-vs-size.png" width="70%"></a>
+</p>
 
-- `metal`
-- `vulkan` (experimental)
-- `cpu`
+<p align="center">
+  <a href="https://huggingface.co/trymirai/Qwen3.8-27B-S"><img alt="KL divergence versus checkpoint size for Qwen3.8 27B Mirai-S" src="{{ charts }}/qwen3.8-27b-s-kl-vs-size.png" width="70%"></a>
+</p>
 
-<br>
-For initial setup we recommend running <code>cargo tools setup</code>, which installs all necessary dependencies (<code>rustup</code>, <code>uv</code>, <code>pnpm</code>, <code>Rust targets</code>, <code>Metal toolchain</code>, ...) if not already present.
+</details>
 
-<br>
-To unify cross-language development we introduce <code>cargo tools</code>:
+We designed our quantization format with the goal of maximising decode performance, and we deliberately traded off rate/distortion profile for hardware friendliness. Read how it works in the [blog post](https://trymirai.com/blog/quantization), and find every Mirai checkpoint in our [Hugging Face collections](https://huggingface.co/trymirai/collections). Checkpoints are exported to the uzu format with [lalamo](https://github.com/trymirai/lalamo).
+{% if has_multiple_languages %}
+## Installation
 
-- Install language specific dependencies: `cargo tools install typescript`
-- Build: `cargo tools build rust --targets apple`
-- Test: `cargo tools test python`
-- Run example: `cargo tools example swift chat`
-
-## Model Format
-
-`uzu` uses its own model format. You can export a model yourself with [lalamo](https://github.com/trymirai/lalamo):
+Install the Mirai app together with `mirai`, the uzu command line tool, using [Homebrew](https://formulae.brew.sh/cask/mirai#default). It needs an Apple Silicon Mac with macOS 27 Golden Gate or newer:
 
 ```bash
-git clone https://github.com/trymirai/lalamo.git
-cd lalamo
-uv run lalamo list-models
-uv run lalamo convert meta-llama/Llama-3.2-1B-Instruct
+brew install --cask mirai
 ```
 
-## CLI
-
-You can run `uzu` in CLI mode:
+Run `mirai` to browse, download, and chat with models. Preselect a model with `--model`, passing its identifier or repository id:
 
 ```bash
-cargo run --release -p cli
+mirai --model trymirai/Qwen4-35B-A3B-M
 ```
 
-On Linux and Windows this runs on Vulkan. The Vulkan backend is experimental: it does not yet match the quality and stability of the Metal backend.
+If the model is not downloaded yet, `mirai` starts downloading it automatically.
 
-This launches an interactive app where you can browse, download, and interact with models.
+<details>
+<summary><b>Server</b></summary>
+<blockquote>
 
-You can also preselect a model with `--model`, passing its identifier or repository id:
-
-```bash
-cargo run --release -p cli -- --model trymirai/Qwen3.5-4B-M
-```
-
-If the model is not downloaded yet, the CLI starts downloading it automatically.
-
-On Linux and Windows, Vulkan needs:
-
-- the [Vulkan SDK](https://vulkan.lunarg.com/sdk/home) through `VULKAN_SDK`, or Slang 2026.17 or newer through `SLANG_DIR`, or `SLANG_INCLUDE_DIR` and `SLANG_LIB_DIR`
-- libclang, which Windows finds through `LIBCLANG_PATH`
-- a Vulkan 1.4 driver: a GPU's, or Mesa's lavapipe, which runs Vulkan on the CPU
-- `VK_LAYER_KHRONOS_validation` (part of the SDK) for the library tests
-
-On Linux, `nix develop` provides everything but the GPU driver.
-
-## Server
-
-You can also run `uzu` as an OpenAI-compatible HTTP server:
+`mirai server` runs an OpenAI-compatible HTTP server:
 
 ```bash
-cargo run --release -p cli -- server --model trymirai/Qwen3.5-4B-M
+mirai server --model trymirai/Qwen3.8-27B-M
 ```
 
 The model is loaded on startup (and downloaded first if needed). By default the server listens on `127.0.0.1:8000`; override the address with `--host` and `--port`:
 
 ```bash
-cargo run --release -p cli -- server --model trymirai/Qwen3.5-4B-M --host 0.0.0.0 --port 8080
+mirai server --model trymirai/Qwen3.8-27B-M --host 0.0.0.0 --port 8080
 ```
 
 It exposes the following endpoints, available both at the root and under `/v1`:
@@ -144,18 +76,20 @@ It exposes the following endpoints, available both at the root and under `/v1`:
 curl http://127.0.0.1:8000/v1/chat/completions \
     -H "Content-Type: application/json" \
     -d '{
-        "model": "trymirai/Qwen3.5-4B-M",
+        "model": "trymirai/Qwen3.8-27B-M",
         "messages": [{"role": "user", "content": "Hello!"}],
         "stream": true
     }'
 ```
+
+To send images to a model that accepts them, use an array for the user message’s `content`. Include one `{"type":"image_url","image_url":{"url":"..."}}` part per image, with the image as a base64 data URL (`data:image/jpeg;base64,...`), followed by a `{"type":"text","text":"What changed between these photos?"}` part.
 
 ### Decision models
 
 When `--model` is a decision model, the server serves the [TypeSafe System One API](https://api.typesafe.ai/redoc) instead of chat completions:
 
 ```bash
-cargo run --release -p cli -- server --model trymirai/d3-flash-M
+mirai server --model trymirai/d3-flash-M
 ```
 
 It exposes the following endpoints, available both at the root and under `/v1`:
@@ -227,8 +161,61 @@ The response answers each question under its name (probabilities rounded here):
 
 Compared to the TypeSafe API, the server is text only: `state`, `instructions`, and criteria are strings, and there are no `assets` or `box` questions. `model` is optional and ignored, since the loaded model answers. Errors use the same OpenAI-style body as chat completions: an invalid question is rejected with status 400 and names it, for example `"param": "questions.satisfaction"`.
 
+</blockquote>
+</details>
 {% endif %}
+## SDK
 
+{% for language in languages %}
+<details>
+<summary>{{ language.display }}</summary>
+<br>
+
+Add the dependency:
+
+{{ language.dependency }}
+
+Run the code below:
+
+```{{ language.code_fence }}
+{{ language.quick_start }}
+```
+
+</details>
+{% endfor %}
+<br>
+
+Everything from model downloading to inference configuration is handled automatically. Refer to the [documentation](https://docs.trymirai.com) for more examples and details on how to customize each step of the process.
+{% if has_multiple_languages %}
+## Development
+
+`uzu` is a Rust crate with bindings for Swift and Kotlin ([uniffi-rs](https://github.com/mozilla/uniffi-rs)), Python ([pyo3](https://github.com/PyO3/pyo3)) and TypeScript ([napi-rs](https://github.com/napi-rs/napi-rs)). It runs on Metal, Vulkan (experimental) and CPU.
+
+`cargo tools` covers setup, builds, tests and examples for every language:
+
+```bash
+cargo tools setup                        # rustup, uv, pnpm, Rust targets, Metal toolchain, ...
+cargo tools install typescript           # language-specific dependencies
+cargo tools build rust --targets apple
+cargo tools test python
+cargo tools example swift chat
+cargo run --release -p cli               # the CLI from source, same arguments as mirai
+```
+
+<details>
+<summary>Vulkan on Linux and Windows</summary>
+
+The Vulkan backend does not yet match the quality and stability of the Metal backend. It needs:
+
+- the [Vulkan SDK](https://vulkan.lunarg.com/sdk/home) through `VULKAN_SDK`, or Slang 2026.17 or newer through `SLANG_DIR`, or `SLANG_INCLUDE_DIR` and `SLANG_LIB_DIR`
+- libclang, which Windows finds through `LIBCLANG_PATH`
+- a Vulkan 1.3 driver: a GPU's, or Mesa's lavapipe, which runs Vulkan on the CPU
+- `VK_LAYER_KHRONOS_validation` (part of the SDK) for the library tests
+
+On Linux, `nix develop` provides everything but the GPU driver.
+
+</details>
+{% endif %}
 ## Troubleshooting
 
 If you experience any problems, please contact us via [Discord](https://discord.com/invite/trymirai) or [email](mailto:contact@getmirai.co).

@@ -64,14 +64,18 @@ struct AttentionMatrixSoftmax {
   AccumType denominator[ROWS_PER_LANE] = {};
   AccumType value_bias[ROWS_PER_LANE] = {};
 
-  METAL_FUNC AttentionMatrixSoftmax() { output.clear(); }
+  // Row 1 is padding; its state is never updated.
+  bool skip_padding;
+
+  METAL_FUNC AttentionMatrixSoftmax(bool skip_padding) thread : skip_padding(skip_padding) { output.clear(); }
 
   METAL_FUNC void rescale(const threadgroup float4* slot_stats, uint blocks_in_step, uint stat_rows) thread {
     AccumType step_max[ROWS_PER_LANE] = {running_max[0], running_max[1]};
     for (uint published_block = 0; published_block < blocks_in_step; ++published_block) {
       const float4 block_stats = slot_stats[published_block * stat_rows];
       step_max[0] = metal::max(step_max[0], block_stats.x);
-      step_max[1] = metal::max(step_max[1], block_stats.z);
+      if (!skip_padding)
+        step_max[ROWS_PER_LANE - 1] = metal::max(step_max[ROWS_PER_LANE - 1], block_stats.z);
     }
     if (step_max[0] > running_max[0] + RESCALE_THRESHOLD || step_max[1] > running_max[1] + RESCALE_THRESHOLD) {
       AccumType rescale[ROWS_PER_LANE];
@@ -86,54 +90,6 @@ struct AttentionMatrixSoftmax {
       }
       output.map_rows(rescale, [](AccumType value, AccumType factor) UZU_ALWAYS_INLINE { return value * factor; });
     }
-  }
-};
-
-struct RowRange {
-  uint packed; // first | last << 16
-
-  METAL_FUNC static RowRange make(uint first, uint last) { return {first | last << 16}; }
-  METAL_FUNC static RowRange all() { return make(0u, metal::numeric_limits<ushort>::max()); }
-  METAL_FUNC uint first() const thread { return packed & 0xFFFFu; }
-  METAL_FUNC uint last() const thread { return packed >> 16; }
-  METAL_FUNC bool contains(uint row) const thread { return row >= first() && row <= last(); }
-};
-
-struct VisibleKeyBlocks {
-  uint ring_blocks;
-  uint first_ring_block;
-  uint visible_ring_blocks;
-  uint first_suffix_block;
-
-  METAL_FUNC static VisibleKeyBlocks make(uint oldest_visible, uint prefix_length, uint ring_offset, bool unrotated) {
-    constexpr uint BLOCK_KEYS = uzu::kv_layout::TILE_KEYS;
-    const uint ring_blocks = prefix_length / BLOCK_KEYS;
-    const uint visible_ring_keys = oldest_visible < prefix_length ? prefix_length - oldest_visible : 0u;
-    const uint shifted = oldest_visible + ring_offset;
-    const uint oldest_slot = shifted >= prefix_length ? shifted - prefix_length : shifted;
-    const uint oldest_block = oldest_slot / BLOCK_KEYS;
-    const bool oldest_in_partial_block = oldest_block >= ring_blocks;
-    const uint first_ring_block = oldest_in_partial_block ? 0u : oldest_block;
-    const uint visible_ring_blocks =
-        unrotated || visible_ring_keys == 0u
-            ? 0u
-            : min(ring_blocks, div_ceil(oldest_slot % BLOCK_KEYS + visible_ring_keys, BLOCK_KEYS));
-    return {
-        .ring_blocks = ring_blocks,
-        .first_ring_block = first_ring_block,
-        .visible_ring_blocks = visible_ring_blocks,
-        .first_suffix_block = unrotated ? 0u : max(oldest_visible, prefix_length) / BLOCK_KEYS
-    };
-  }
-
-  METAL_FUNC uint count_until(uint end_block) const thread {
-    return visible_ring_blocks + end_block - first_suffix_block;
-  }
-
-  METAL_FUNC uint block_at(uint i) const thread {
-    const uint ring_block = first_ring_block + i;
-    return i < visible_ring_blocks ? (ring_block >= ring_blocks ? ring_block - ring_blocks : ring_block)
-                                   : first_suffix_block + i - visible_ring_blocks;
   }
 };
 
@@ -171,6 +127,7 @@ METAL_FUNC void attention_matrix_mxu(
     const device int* selected_blocks,
     uint blocks_per_query,
     uint compression_ratio,
+    bool skip_padding,
     uint num_kv_heads,
     threadgroup float* probability_exchange,
     threadgroup uint2* row_windows,
@@ -202,6 +159,8 @@ METAL_FUNC void attention_matrix_mxu(
 
   static_assert(KEY_FRAGMENTS == 2, "probabilities pack two key fragments");
   static_assert(ROWS_PER_LANE == 2, "stats pack two rows per lane");
+  constexpr int PADDING_ROW = ROWS_PER_LANE - 1;
+  static_assert(Ops::THREAD_ELEMENT_ROW_STRIDE * ROWS_PER_LANE == Layout::TILE_ROWS, "row 1 must be the second half");
 
   // P is stored as u8: p_code = rint(255 * exp2(scores - block_max)), so p = p_code / 255.
   constexpr AccumType PROBABILITY_CODE_MAX = static_cast<AccumType>(metal::numeric_limits<uchar>::max());
@@ -228,7 +187,7 @@ METAL_FUNC void attention_matrix_mxu(
   const size_t query_group_offset = size_t(kv_head_index) * params.q_strides[1];
   query_codes += query_group_offset;
 
-  AttentionMatrixSoftmax<Fragment<AccumType, 1, VALUE_FRAGMENTS, Ops>> softmax;
+  AttentionMatrixSoftmax<Fragment<AccumType, 1, VALUE_FRAGMENTS, Ops>> softmax(skip_padding);
 
   const uint prefix_length = params.q_off;
   const uint key_length = params.k_len;
@@ -245,17 +204,14 @@ METAL_FUNC void attention_matrix_mxu(
   };
   const uint query_band_offset = uint(query_band) * uint(Layout::TILE_ROWS);
   const uint ring_offset = is_kv_cache_ring ? ring_params.ring_offset : 0u;
-  const uint window = is_sliding_window ? sliding_window_size : INVALID_POSITION;
-  // Window 0 wraps: sees nothing.
-  const uint behind = is_causal ? window - 1u : window / 2u;
-  const uint ahead = is_causal ? 0u : window / 2u;
-  const uint span = behind + ahead + 1u;
+  const KeyWindow window = KeyWindow::make(is_causal, is_sliding_window, sliding_window_size);
   if (!IS_SPARSE && !mask_free && score_position.x == 0) {
     METAL_PRAGMA_UNROLL
     for (ushort row = 0; row < ROWS_PER_LANE; ++row) {
       const uint query_index = (query_row_base + lane_rows[row]) % params.q_len;
       const uint position = is_trie && is_sliding_window ? trie[query_index].height : query_index;
-      row_windows[query_band_offset + lane_rows[row]] = uint2(prefix_length - behind + position, query_index);
+      row_windows[query_band_offset + lane_rows[row]] =
+          uint2(window.oldest_visible(prefix_length, position), query_index);
     }
   }
 
@@ -271,30 +227,19 @@ METAL_FUNC void attention_matrix_mxu(
   );
   const uint tile_first_row = query_tile_index * uint(Layout::BLOCK_ROWS);
   const uint tile_last_row = min(tile_first_row + uint(Layout::BLOCK_ROWS) - 1u, num_query_rows - 1u);
-  const bool one_head = tile_first_row / params.q_len == tile_last_row / params.q_len;
-  const uint first_query = one_head && !is_trie ? tile_first_row % params.q_len : 0u;
-  const uint last_query = one_head ? tile_last_row % params.q_len : params.q_len - 1u;
-  const uint oldest_visible = is_sliding_window ? max(prefix_length + first_query, behind) - behind : 0u;
-  auto key_position = [&](uint key) UZU_ALWAYS_INLINE {
-    if (key >= key_length) {
-      return INVALID_POSITION;
-    }
-    if (key >= prefix_length) {
-      return key;
-    }
-    return key >= ring_offset ? key - ring_offset : key + prefix_length - ring_offset;
-  };
   constexpr uint BLOCK_KEYS = uzu::kv_layout::TILE_KEYS;
-  const bool unrotated = IS_SPARSE || !(is_kv_cache_ring || is_sliding_window);
-  const VisibleKeyBlocks visible = VisibleKeyBlocks::make(oldest_visible, prefix_length, ring_offset, unrotated);
-  // This split's share of the visible blocks, stopped at the last query's causal limit.
+  const VisibleKeyBlocks visible = VisibleKeyBlocks::make<BLOCK_KEYS>(
+      window,
+      is_causal,
+      prefix_length,
+      ring_offset,
+      IS_SPARSE || !(is_kv_cache_ring || is_sliding_window),
+      tile_query_range(tile_first_row, tile_last_row, params.q_len, is_trie)
+  );
   const uint total = IS_SPARSE ? div_ceil(sparse_keys.key_count(), BLOCK_KEYS) : visible.count_until(params.nk);
-  const uint first_block = split_index * total / num_splits;
-  uint end_block = (split_index + 1u) * total / num_splits;
-  if (is_causal) {
-    end_block = min(end_block, visible.count_until(div_ceil(prefix_length + last_query + 1u, BLOCK_KEYS)));
-  }
-  const uint block_count = end_block > first_block ? end_block - first_block : 0u;
+  const uint2 split_blocks = visible.split(total, split_index, num_splits);
+  const uint first_block = split_blocks.x;
+  const uint block_count = split_blocks.y - first_block;
 
   const AccumType log2_attention_scale = AccumType(params.scale) * AccumType(M_LOG2E_F);
 
@@ -339,6 +284,9 @@ METAL_FUNC void attention_matrix_mxu(
     );
   }
   const uint head_scale_base = shape.scale_index(0u, kv_head_index);
+  // Code offset = key part + channel part.
+  const uint k_channel_offset = (uint)shape.k_code_index(0u, 0u, lane_channel);
+  const uint v_channel_offset = (uint)shape.v_code_index(0u, 0u, channel_offset + lane_channel);
   auto compute_probabilities = [&](uint block_index,
                                    uint channel_slice,
                                    threadgroup float4* slot_stats,
@@ -349,17 +297,18 @@ METAL_FUNC void attention_matrix_mxu(
     const uint key_base = key_block * uint(uzu::kv_layout::TILE_KEYS);
 
     uint lane_slot = uint(uzu::kv_layout::NO_KEY_SLOT);
-    uint key_offset;
+    uint4 key_offsets(first_key_offset + key_block * shape.block_stride());
     if constexpr (IS_SPARSE) {
       lane_slot = sparse_keys.slot(key_base + uint(lane));
-      step_slots[uint(channel_slice) * uint(uzu::kv_layout::TILE_KEYS) + uint(lane)] = lane_slot;
-      key_offset = (uint)shape.k_code_index(
-          slot_address(simd_shuffle(lane_slot, ushort(lane_first_key))),
-          kv_head_index,
-          lane_channel
-      );
-    } else {
-      key_offset = first_key_offset + key_block * shape.block_stride();
+      const uint lane_address = slot_address(lane_slot);
+      const uint lane_key_offset = (uint)shape.k_code_index(lane_address, kv_head_index, 0u);
+      // step_slots holds the V key part; readers add their channel part.
+      step_slots[uint(channel_slice) * uint(uzu::kv_layout::TILE_KEYS) + uint(lane)] =
+          (uint)shape.v_code_index(lane_address, kv_head_index, 0u);
+      METAL_PRAGMA_UNROLL
+      for (uint key = 0; key < uint(LANE_KEYS); ++key) {
+        key_offsets[key] = simd_shuffle(lane_key_offset, ushort(lane_first_key + key)) + k_channel_offset;
+      }
     }
 
     ScoreFragment scores;
@@ -367,18 +316,6 @@ METAL_FUNC void attention_matrix_mxu(
     // Q x K^T (int8).
     Fragment<int, 1, KEY_FRAGMENTS, Ops> score;
     score.clear();
-    uint4 key_offsets(key_offset);
-    if constexpr (IS_SPARSE) {
-      const uint lane_address = slot_address(lane_slot);
-      METAL_PRAGMA_UNROLL
-      for (uint key = 0; key < uint(LANE_KEYS); ++key) {
-        key_offsets[key] = (uint)shape.k_code_index(
-            simd_shuffle(lane_address, ushort(lane_first_key + key)),
-            kv_head_index,
-            lane_channel
-        );
-      }
-    }
     for (int depth_slice = 0; depth_slice < int(DEPTH_SLICES); ++depth_slice) {
       METAL_PRAGMA_UNROLL
       for (int slice_fragment = 0; slice_fragment < DEPTH_FRAGMENTS; slice_fragment += 2) {
@@ -405,6 +342,9 @@ METAL_FUNC void attention_matrix_mxu(
       }
     }
 
+    const int lane_scale =
+        lane_slot < params.k_len ? int(shape.scale_index(lane_slot, kv_head_index)) : uzu::kv_layout::NO_KEY_SLOT;
+
     // Dequantize scores to log2 units.
     AccumType key_scale_values[KEYS_PER_LANE];
     AccumType log2_value_scales[KEYS_PER_LANE];
@@ -420,13 +360,14 @@ METAL_FUNC void attention_matrix_mxu(
           uint scale_index;
           bool valid;
           if constexpr (IS_SPARSE) {
-            const uint column_slot = simd_shuffle(lane_slot, ushort(lane_column_key(lane_col)));
-            scale_index = shape.scale_index(min(column_slot, params.k_len - 1u), kv_head_index);
-            valid = column_slot < params.k_len;
+            const int column_scale = simd_shuffle(lane_scale, ushort(lane_column_key(lane_col)));
+            scale_index = uint(max(column_scale, 0));
+            valid = column_scale >= 0;
           } else {
             scale_index =
                 head_scale_base + key_block * shape.scale_block_stride() + uint(score_position.x) + uint(scale_col);
-            key_positions[lane_col] = key_position(key_base + lane_column_key(lane_col));
+            key_positions[lane_col] =
+                position_of_key(key_base + lane_column_key(lane_col), key_length, prefix_length, ring_offset);
             valid = mask_free || key_positions[lane_col] != INVALID_POSITION;
           }
           // Zero so masked scores stay -inf.
@@ -467,7 +408,7 @@ METAL_FUNC void attention_matrix_mxu(
         const uint2 query = row_windows[query_band_offset + lane_rows[row]];
         const uint oldest_visible = query.x;
         const uint query_index = query.y;
-        bool visible = key_positions[column] - oldest_visible < span;
+        bool visible = window.sees(oldest_visible, key_positions[column]);
         if (is_trie && is_causal) {
           visible = visible && seeing_rows[column].contains(query_index);
         }
@@ -486,6 +427,10 @@ METAL_FUNC void attention_matrix_mxu(
     );
     scores.for_each_lane(
         [&](ushort row, ushort column, thread AccumType& value, thread uchar& code) UZU_ALWAYS_INLINE {
+          if (skip_padding && row == PADDING_ROW) {
+            code = 0;
+            return;
+          }
           value = metal::rint(fast::exp2(value - (block_max[row] - metal::log2(PROBABILITY_CODE_MAX))));
           code = uzu::round_to_byte(value);
         },
@@ -504,8 +449,9 @@ METAL_FUNC void attention_matrix_mxu(
         uint4(as_type<uint2>(probability_codes.fragment_data[0]), as_type<uint2>(probability_codes.fragment_data[1]));
     if (score_position.x == 0) {
       slot_stats[uint(channel_slice) * STAT_ROWS] =
-          float4(block_max[0], probability_code_sum[0], block_max[1], probability_code_sum[1]);
-      slot_sums[uint(channel_slice) * STAT_ROWS] = float2(denominator_sum[0], denominator_sum[1]);
+          skip_padding ? float4(block_max[0], probability_code_sum[0], metal::numeric_limits<AccumType>::lowest(), 0.0f)
+                       : float4(block_max[0], probability_code_sum[0], block_max[1], probability_code_sum[1]);
+      slot_sums[uint(channel_slice) * STAT_ROWS] = float2(denominator_sum[0], skip_padding ? 0.0f : denominator_sum[1]);
     }
   };
 
@@ -525,6 +471,10 @@ METAL_FUNC void attention_matrix_mxu(
       AccumType block_weights[ROWS_PER_LANE];
       METAL_PRAGMA_UNROLL
       for (int row = 0; row < ROWS_PER_LANE; ++row) {
+        if (skip_padding && row == PADDING_ROW) {
+          block_weights[row] = 0.0f;
+          continue;
+        }
         block_weights[row] = fast::exp2(block_max[row] - softmax.running_max[row]) * (1.0f / PROBABILITY_CODE_MAX);
         softmax.denominator[row] += block_weights[row] * denominator_sum[row];
         softmax.value_bias[row] +=
@@ -542,11 +492,8 @@ METAL_FUNC void attention_matrix_mxu(
       if constexpr (IS_SPARSE) {
         METAL_PRAGMA_UNROLL
         for (uint key = 0; key < uint(LANE_KEYS); ++key) {
-          value_offsets[key] = (uint)shape.v_code_index(
-              slot_address(step_slots[published_block * uint(uzu::kv_layout::TILE_KEYS) + lane_first_key + key]),
-              kv_head_index,
-              channel_offset + lane_channel
-          );
+          value_offsets[key] =
+              step_slots[published_block * uint(uzu::kv_layout::TILE_KEYS) + lane_first_key + key] + v_channel_offset;
         }
       } else {
         METAL_PRAGMA_UNROLL
@@ -585,6 +532,8 @@ METAL_FUNC void attention_matrix_mxu(
         thread int* product_elements = product.elements();
         METAL_PRAGMA_UNROLL
         for (ushort row = 0; row < Ops::THREAD_ELEMENT_ROWS; ++row) {
+          if (skip_padding && row == PADDING_ROW)
+            continue;
           const AccumType block_weight = block_weights[row];
           METAL_PRAGMA_UNROLL
           for (ushort value_fragment = 0; value_fragment < FRAGMENTS_PER_PANEL; ++value_fragment) {

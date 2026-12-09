@@ -6,6 +6,7 @@ use rocket::{Config, config::LogLevel, routes};
 use tokio::sync::Mutex;
 use uzu::{
     engine::{Engine, EngineConfig},
+    storage::DownloadPhase,
     types::{basic::SamplingSeed, model::ModelSpecialization, session::chat::ChatConfig},
 };
 
@@ -25,6 +26,7 @@ pub async fn run_server(
     prefix_cache: bool,
     verbose_file_logs: bool,
     seed: Option<i64>,
+    measure_energy: bool,
 ) -> Result<()> {
     let file_logger = if verbose_file_logs {
         let cache_dir = std::env::var_os("XDG_CACHE_HOME")
@@ -39,10 +41,10 @@ pub async fn run_server(
     };
     log::init(tracing::Level::INFO, file_logger.clone(), tracing::Level::DEBUG)?;
 
-    let engine_config = EngineConfig::default();
+    let engine_config = EngineConfig::from_env().with_measure_energy(measure_energy);
     let engine = Engine::new(engine_config).await.context("Failed to create engine")?;
 
-    let resolved = engine.model(model.clone()).await?.with_context(|| format!("Model not found: {model}"))?;
+    let resolved = engine.resolve_model(model.clone()).await?.with_context(|| format!("Model not found: {model}"))?;
 
     let spinner = ProgressBar::new_spinner();
     spinner.enable_steady_tick(Duration::from_millis(100));
@@ -51,6 +53,12 @@ pub async fn run_server(
     let downloader = engine.download(&resolved).await.context("Failed to start model download")?;
     while let Some(update) = downloader.next().await {
         spinner.set_message(format!("Downloading {}: {:.0}%", resolved.identifier, update.progress() * 100.0));
+        if let DownloadPhase::Error {
+            message,
+        } = update.phase
+        {
+            bail!("Failed to download {}: {message}", resolved.identifier);
+        }
     }
     spinner.finish_with_message(format!("Loaded: {}", resolved.identifier));
 

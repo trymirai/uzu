@@ -1,7 +1,7 @@
 import definitions;
 import common.ranking;
 import common.workgroup_reduction;
-import generated.radix_top_k;
+import generated.constants;
 
 static const uint RADIX_TOP_K_THREADS = 256;
 static const uint RADIX_TOP_K_SCORE_PASSES = 2;
@@ -29,7 +29,7 @@ uint radix_top_k_shift(uint pass) {
   return 24 - 8 * (pass < RADIX_TOP_K_SCORE_PASSES ? pass : pass - RADIX_TOP_K_SCORE_PASSES);
 }
 
-void radix_top_k_replay(Ptr<uint, Access.ReadWrite> histograms, uint row, uint k, uint passes) {
+void radix_top_k_replay<let HistAccess : Access>(Ptr<uint, HistAccess> histograms, uint row, uint k, uint passes) {
   static_assert(RADIX_TOP_K_SCORE_PASSES + 4 == RADIX_TOP_K_PASSES, "two score passes, four column passes");
   static_assert(RADIX_TOP_K_THREADS == RADIX_TOP_K_BUCKETS, "an invocation per bucket");
   if (subgroup_invocation() == 0) {
@@ -98,10 +98,15 @@ func RadixTopKSmallPass(
   let shift = radix_top_k_shift(pass);
   let score_pass = pass < RADIX_TOP_K_SCORE_PASSES;
   let range = radix_top_k_partition(columns, partitions, partition);
-  for (uint column = range.x + tid; column < range.y; column += RADIX_TOP_K_THREADS) {
-    let key = radix_top_k_key(input, row * columns, column);
-    if (all((key & mask) == prefix)) {
-      InterlockedAdd(radix_top_k_histogram[((score_pass ? key.x : key.y) >> shift) & 0xffu], 1u);
+  // Every invocation runs the same number of iterations: some compilers lose shared-memory atomics from the last
+  // iteration of a loop that invocations leave at different times.
+  for (uint start = range.x; start < range.y; start += RADIX_TOP_K_THREADS) {
+    let column = start + tid;
+    if (column < range.y) {
+      let key = radix_top_k_key(input, row * columns, column);
+      if (all((key & mask) == prefix)) {
+        InterlockedAdd(radix_top_k_histogram[((score_pass ? key.x : key.y) >> shift) & 0xffu], 1u);
+      }
     }
   }
   GroupMemoryBarrierWithGroupSync();
@@ -114,7 +119,7 @@ func RadixTopKSmallPass(
 [[Kernel]]
 func RadixTopKSmallCollect(
   Ptr<bf16, Access.Read> input,
-  Ptr<uint, Access.ReadWrite> histograms,
+  Ptr<uint, Access.Read> histograms,
   Ptr<uint, Access.ReadWrite> counts,
   Ptr<uint, Access.ReadWrite> keys,
   uint rows,
@@ -146,10 +151,11 @@ func RadixTopKSmallCollect(
 func RadixTopKSmallSort(
   Ptr<uint, Access.Read> keys,
   Ptr<uint, Access.ReadWrite> output_ids,
-  Ptr<float, Access.ReadWrite> output_scores,
+  [[Optional("has_scores")]] Ptr<float, Access.ReadWrite> output_scores,
   uint rows,
   uint k,
   [[Specialize]] bool sorted,
+  [[Specialize]] bool has_scores,
   [[Groups("rows")]] uint row,
   [[Threads("256")]] uint tid,
 ) {
@@ -180,6 +186,8 @@ func RadixTopKSmallSort(
   for (uint index = tid; index < k; index += RADIX_TOP_K_THREADS) {
     let key = radix_top_k_keys[index];
     output_ids[row * k + index] = ~key.y;
-    output_scores[row * k + index] = asfloat(float_order_bits(key.x));
+    if (has_scores) {
+      output_scores[row * k + index] = asfloat(float_order_bits(key.x));
+    }
   }
 }

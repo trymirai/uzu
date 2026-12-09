@@ -1,7 +1,7 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    _ = @import("build/plugins.zig").generate(b);
+    _ = @import("build/plugins.zig").generate(b, false);
     const target = b.standardTargetOptions(.{
         .default_target = .{ .os_version_min = .{ .semver = .{ .major = 26, .minor = 2, .patch = 0 } } },
     });
@@ -9,21 +9,25 @@ pub fn build(b: *std.Build) void {
     const ios = target.result.os.tag == .ios;
     const mlx_dir = b.pathResolve(&.{
         b.root.root_dir.path orelse ".",
-        b.option([]const u8, "mlx-dir", "MLX and mlx-c install prefix") orelse "lib/mlx",
+        b.option([]const u8, "mlx-dir", "MLX install prefix") orelse "lib/mlx",
+    });
+    const mlxc_dir = b.pathResolve(&.{
+        b.root.root_dir.path orelse ".",
+        b.option([]const u8, "mlxc-dir", "mlx-c install prefix") orelse mlx_dir,
     });
     const sdk = std.mem.trim(u8, b.run(&.{ "xcrun", "--sdk", if (ios) "iphoneos" else "macosx", "--show-sdk-path" }), " \r\n");
     const common_dir = b.option([]const u8, "common-dir", "Shared benchmark sources") orelse "../../../common-cpp/src";
     const options = b.addOptions();
-    options.addOption([]const u8, "version", @import("build/config.zig").readAppVersion(b) orelse @panic("Missing upstream version"));
+    const release_tag = b.option([]const u8, "release-tag", "MLX-Serve release tag") orelse
+        std.mem.trim(u8, b.run(&.{ "git", "describe", "--tags", "--exact-match", "HEAD" }), " \r\n");
+    options.addOption([]const u8, "version", std.mem.trimStart(u8, release_tag, "v"));
     options.addOption([]const u8, "git_sha", "");
     options.addOption([]const u8, "mlx_c_version", "source");
     options.addOption([]const u8, "ds4_commit", "disabled");
     options.addOption([]const u8, "llama_tag", "disabled");
     options.addOption(bool, "ds4_engine", false);
     options.addOption(bool, "llama_engine", false);
-    options.addOption(bool, "mlx_stream", false);
     options.addOption(bool, "units", false);
-    options.addOption(bool, "plugin_profile", false);
     options.addOption(bool, "ios", ios);
     options.addOption(bool, "mas", ios);
     options.addOption(bool, "slow_tests", false);
@@ -36,30 +40,16 @@ pub fn build(b: *std.Build) void {
         .link_libcpp = true,
     });
     mod.addOptions("build_options", options);
+    mod.addImport("mlx_stamp", @import("build/config.zig").mlxStampModule(b, "lib/mlx/.version"));
     const libs = @import("build/libs.zig");
     libs.addVendoredSources(b, mod);
-    mod.addImport("stb", libs.addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), target, optimize, sdk));
-    const webp_include = std.mem.trim(u8, b.run(&.{ "pkg-config", "--variable=includedir", "libwebp" }), " \r\n");
-    mod.addImport("webp", libs.addCHeaderModule(b, .{ .cwd_relative = b.fmt("{s}/webp/decode.h", .{webp_include}) }, .{ .cwd_relative = webp_include }, target, optimize, sdk));
-
-    mod.addImport("sushi_exl3", b.createModule(.{
-        .root_source_file = b.path("src/sdk/quant/exl3/sushi/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "mlx_host", .module = mod }},
-    }));
-    mod.addImport("mlx_steel_sources", b.createModule(.{
-        .root_source_file = b.path("lib/mlx_steel_sources.zig"),
-        .target = target,
-        .optimize = optimize,
-    }));
-
-    const jinja = b.addTranslateC(.{
-        .root_source_file = b.path("lib/jinja_cpp/jinja_wrapper.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    mod.addImport("jinja_c", jinja.createModule());
+    const c_modules = libs.CModules.init(b, target, optimize);
+    mod.addImport("stb", c_modules.stb);
+    mod.addImport("webp", c_modules.webp);
+    mod.addImport("jinja_c", c_modules.jinja_c);
+    _ = libs.addExl3Module(b, mod, target, optimize);
+    const embedded = libs.Embedded.init(b, target, optimize);
+    mod.addImport("mlx_steel_sources", embedded.mlx_steel_sources);
     mod.addIncludePath(b.path("lib/jinja_cpp"));
 
     // Compile the vendored Jinja sources instead of using its checked-in archive.
@@ -69,13 +59,7 @@ pub fn build(b: *std.Build) void {
             .flags = &.{ "-std=c++17", "-O2", "-DNDEBUG" },
         });
     }
-    inline for (.{ "ane_bridge", "ane_mlp" }) |name| {
-        mod.addCSourceFile(.{
-            .file = b.path("lib/ane/" ++ name ++ ".m"),
-            .flags = &.{ "-O3", "-fobjc-arc", "-Wno-deprecated-declarations" },
-        });
-    }
-    mod.addIncludePath(b.path("lib/ane"));
+    libs.addAneSources(b, mod);
 
     const system = b.addTranslateC(.{
         .root_source_file = b.path("src/bench_system.h"),
@@ -83,7 +67,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const include: std.Build.LazyPath = .{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) };
-    jinja.addSystemIncludePath(include);
     system.addSystemIncludePath(include);
     system.addIncludePath(.{ .cwd_relative = b.pathResolve(&.{common_dir}) });
     mod.addSystemIncludePath(include);
@@ -108,13 +91,19 @@ pub fn build(b: *std.Build) void {
     });
     mod.addIncludePath(.{ .cwd_relative = b.pathResolve(&.{common_dir}) });
     mod.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ mlx_dir, "include" }) });
-    mod.addFrameworkPath(.{ .cwd_relative = b.fmt("{s}/System/Library/Frameworks", .{sdk}) });
+    mod.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ mlxc_dir, "include" }) });
+    mod.addSystemFrameworkPath(.{ .cwd_relative = b.fmt("{s}/System/Library/Frameworks", .{sdk}) });
     if (ios) {
         const lib = b.addLibrary(.{ .name = "engine-mlxserve", .root_module = mod, .linkage = .static });
         lib.bundle_compiler_rt = true;
         b.installArtifact(lib);
     } else {
+        libs.addStreamSources(b, mod, false);
+        mod.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ mlx_dir, "include/metal_cpp" }) });
+
         mod.linkSystemLibrary("webp", .{ .use_pkg_config = .force });
+        mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ mlxc_dir, "lib" }) });
+        mod.addRPath(.{ .cwd_relative = b.pathJoin(&.{ mlxc_dir, "lib" }) });
         mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ mlx_dir, "lib" }) });
         mod.addRPath(.{ .cwd_relative = b.pathJoin(&.{ mlx_dir, "lib" }) });
         mod.linkSystemLibrary("mlxc", .{ .use_pkg_config = .no });

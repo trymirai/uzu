@@ -9,8 +9,8 @@ use std::{
 
 use metal::{
     MTL4CommandAllocator, MTL4CommandQueue, MTL4CommandQueueDescriptor, MTLCaptureTarget, MTLComputePipelineState,
-    MTLDevice, MTLDeviceExt, MTLEvent, MTLEventExt, MTLFunctionConstantValues, MTLLibrary, MTLResidencySet,
-    MTLResidencySetDescriptor, MTLSparsePageSize,
+    MTLDevice, MTLDeviceExt, MTLEvent, MTLEventExt, MTLFunctionConstantValues, MTLGPUFamily, MTLLibrary,
+    MTLResidencySet, MTLResidencySetDescriptor, MTLSparsePageSize,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use parking_lot::Mutex;
@@ -43,7 +43,10 @@ pub(super) struct SparseState {
 pub struct MetalContext {
     pub device: Retained<ProtocolObject<dyn MTLDevice>>,
     pub gpu_core_count: u32,
+    pub supports_dynamic_caching: bool,
     pub supports_mxu: bool,
+    pub supports_mxu_narrow_tile_sizes: bool,
+    pub supports_simdgroup_parallel_forward_progress: bool,
     pub device_name: String,
     pub(super) residency_set: Arc<Mutex<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     pub command_queue: Retained<ProtocolObject<dyn MTL4CommandQueue>>,
@@ -102,13 +105,14 @@ impl MetalContext {
         cache_key: &str,
         function_name: &str,
         constants: Option<&MTLFunctionConstantValues>,
+        persistent: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, MetalError> {
         if let Some(pipeline) = self.pipeline_cache.lock().get(cache_key) {
             return Ok(pipeline.clone());
         }
 
         let library = self.library(library_data, library_compressed)?;
-        let pipeline = library.compute_pipeline_state(function_name, constants, Some(cache_key))?;
+        let pipeline = library.compute_pipeline_state(function_name, constants, Some(cache_key), persistent)?;
         self.pipeline_cache.lock().insert(cache_key.to_string(), pipeline.clone());
 
         Ok(pipeline)
@@ -129,7 +133,10 @@ impl Context for MetalContext {
 
         let device_name = device.name();
         let gpu_core_count = device.gpu_core_count();
+        let supports_dynamic_caching = device.supports_family(MTLGPUFamily::Apple9);
         let supports_mxu = device.supports_mxu();
+        let supports_mxu_narrow_tile_sizes = device.supports_mxu_narrow_tile_sizes();
+        let supports_simdgroup_parallel_forward_progress = device.supports_simdgroup_parallel_forward_progress();
 
         let peak_memory_usage = Arc::new(AtomicUsize::new(0));
 
@@ -166,7 +173,10 @@ impl Context for MetalContext {
         Ok(Arc::new_cyclic(|weak_self: &Weak<Self>| Self {
             device,
             gpu_core_count,
+            supports_dynamic_caching,
             supports_mxu,
+            supports_mxu_narrow_tile_sizes,
+            supports_simdgroup_parallel_forward_progress,
             device_name,
             residency_set: Arc::new(Mutex::new(residency_set)),
             command_queue,

@@ -1,24 +1,24 @@
+mod backend;
 mod buffer;
 mod command_buffer;
+mod context;
 mod device;
 mod error;
 mod gpu_types;
 mod kernel;
-mod vk_compute_pipeline;
-mod vk_context;
-mod vulkan;
+mod pipeline;
 
-pub use buffer::{VkBuffer, VkBufferCpuGpu, VkSparseBuffer};
+pub use backend::Vulkan;
+pub use buffer::{VkBuffer, VkBufferCpuGpu, VkHostBuffer, VkSparseBuffer};
 pub use command_buffer::{
     VkCommandBuffer, VkCommandBufferCompleted, VkCommandBufferEncoding, VkCommandBufferExecutable,
-    VkCommandBufferPending, VkCommandPool, VkCommandQueue, VkDebugGroupSpan, failed_segment,
+    VkCommandBufferPending, VkCommandPool, VkCommandQueue, VkDebugGroupSpan, VkTimestampRecorder,
 };
-pub use device::{
-    API_VERSION_1_4, VkCooperativeMatrix2Features, VkDevice, VkDeviceCapabilities, VkDeviceLimits, VkInstance,
-    VkPhysicalDevice, VkShaderBfloat16Features,
+pub use context::VkContext;
+pub use device::{API_VERSION, VkDevice, VkDeviceCapabilities, VkDeviceLimits, VkPhysicalDevice};
+pub use error::{
+    Error, VkBufferError, VkContextError, VkDeviceRejection, VkDeviceRejectionReason, VkKernelError,
+    VkMissingCapability,
 };
-pub use error::{Error, VkBufferError, VkCommandBufferError, VkContextError, VkKernelError, VkPipelineError};
-pub use kernel::*;
-pub use vk_compute_pipeline::{VkComputePipeline, VkComputePipelineKey, VkPipelines};
-pub use vk_context::VkContext;
-pub use vulkan::Vulkan;
+pub use kernel::VulkanKernels;
+pub use pipeline::{VkComputePipeline, VkComputePipelineKey, VkPipelines};

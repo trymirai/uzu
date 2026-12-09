@@ -7,7 +7,7 @@ mod output_stack;
 
 pub use input_preparation::InputRhtParameters;
 pub use matmul::{LinearMatmul, LinearMatmulError};
-pub use output_stack::{OutputRows, OutputStack};
+pub use output_stack::{OutputRows, OutputStack, RowPositions, RowPositionsError};
 
 use crate::{
     backends::common::{
@@ -63,6 +63,8 @@ pub type LinearInput<B> = MatmulA<<B as Backend>::ScratchBuffer>;
 
 pub enum InputPreparationMode {
     InLinear,
+    /// Return Hadamard factors and activation format. Keep preparation internal.
+    InLinearWithMetadata,
     AllowExternal {
         allow_quantized_activations: bool,
     },
@@ -87,6 +89,8 @@ pub struct LinearInputPreparation<B: Backend> {
 pub enum LinearBlockError<B: Backend> {
     #[error(transparent)]
     OutputStack(#[from] OutputStackError),
+    #[error(transparent)]
+    RowPositions(#[from] RowPositionsError<B>),
     #[error("LinearMatmul error: {0}")]
     LinearMatmulError(#[from] LinearMatmulError<B>),
     #[error("Backend error: {0}")]
@@ -221,7 +225,7 @@ impl<B: Backend> dyn Linear<B> {
         .await
     }
 
-    async fn new_with_input_preparation(
+    pub async fn new_with_input_preparation(
         input_dimension: u32,
         output_dimension: u32,
         weights_data_type: DataType,
@@ -241,23 +245,9 @@ impl<B: Backend> dyn Linear<B> {
         match spec {
             spec @ (AnyWeightMatrixSpec::FullPrecisionSpec(_)
             | AnyWeightMatrixSpec::MLXSpec(_)
-            | AnyWeightMatrixSpec::IntSpec(_)) => {
-                let matrix = LinearMatmul::load(
-                    input_dimension,
-                    output_dimension,
-                    weights_data_type,
-                    input_data_type,
-                    output_data_type,
-                    spec,
-                    None,
-                    &weights_tree,
-                    has_biases.then_some(parameter_tree),
-                    context,
-                )
-                .await?;
-                Ok((Box::new(matrix), None))
-            },
-            spec @ (AnyWeightMatrixSpec::OutputStackSpec(_) | AnyWeightMatrixSpec::HybridSpec(_)) => {
+            | AnyWeightMatrixSpec::IntSpec(_)
+            | AnyWeightMatrixSpec::OutputStackSpec(_)
+            | AnyWeightMatrixSpec::HybridSpec(_)) => {
                 let (linear, preparation) = OutputStack::load(
                     input_dimension,
                     output_dimension,

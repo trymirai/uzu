@@ -49,7 +49,7 @@ const getCurrentTemperature = uzuToolFunction({
 
 async function main() {
     const engine = await Engine.create(EngineConfig.create());
-    const model = await engine.model('alibaba:qwen3.5:0.8b:mirai:mirai-m:4');
+    const model = await engine.model('trymirai/Qwen3.5-0.8B-M');
     if (!model) {
         throw new Error('Model not found');
     }

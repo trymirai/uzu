@@ -7,9 +7,10 @@ use crate::interactive::{
     components::{ApplicationState, InputType, Selector, SelectorItem, SelectorStyle, TextInput, TextInputFocus},
     flows::{Command, DeleteModelFlow},
     helpers::{
-        HINT_COMMANDS, HINT_DECISION_QUESTION_EXAMPLES, HINT_DECISION_QUESTION_NOTES, HINT_DECISION_QUESTION_TITLE,
-        HINT_DECISION_STATE_EXAMPLES, HINT_DECISION_STATE_NOTES, HINT_DECISION_STATE_TITLE, HINT_SEND,
-        HINT_STORAGE_DELETE, HINT_STORAGE_PAUSE_RESUME, HintExample, SYMBOL_COMMAND, SYMBOL_INPUT,
+        HINT_CHAT_IMAGE, HINT_COMMANDS, HINT_DECISION_QUESTION_EXAMPLES, HINT_DECISION_QUESTION_NOTES,
+        HINT_DECISION_QUESTION_TITLE, HINT_DECISION_STATE_EXAMPLES, HINT_DECISION_STATE_NOTES,
+        HINT_DECISION_STATE_TITLE, HINT_SEND, HINT_STORAGE_DELETE, HINT_STORAGE_PAUSE_RESUME, HintExample,
+        SYMBOL_COMMAND, SYMBOL_INPUT,
     },
     sessions::decision::{is_question_mode, leave_question_mode},
     util::types_text,
@@ -20,7 +21,7 @@ const SAFE_PADDING: u16 = 1;
 #[derive(Default, Props)]
 pub struct CommandInputProps {
     pub disabled: bool,
-    pub on_submit: Handler<String>,
+    pub on_submit: Handler<(String, Vec<super::InlineImage>)>,
 }
 
 #[component]
@@ -35,6 +36,8 @@ pub fn CommandInput(
     let mut input = hooks.use_state(String::new);
     let (width, _) = hooks.use_terminal_size();
 
+    let mut paste_error = hooks.use_state(String::new);
+    let accepts_images = state.read().model_state.as_ref().is_some_and(|s| s.model.is_vision_capable());
     let input_text = input.read().clone();
     let valid = valid_commands(&input_text, state);
     let commands_shown = !valid.is_empty();
@@ -70,7 +73,7 @@ pub fn CommandInput(
         }
     });
 
-    let can_delete_model = input_text.is_empty() && state.read().deletable_model().is_some();
+    let can_delete_model = input.read().is_empty() && state.read().deletable_model().is_some();
     let focus = if disabled {
         TextInputFocus::Disabled
     } else if valid.is_empty() {
@@ -79,6 +82,7 @@ pub fn CommandInput(
         TextInputFocus::Minimal
     };
 
+    let submit_prompt = on_submit.clone();
     let padding = state.read().theme().padding();
     let accent_color = state.read().theme().accent_color;
     let subtitle_color = state.read().theme().subtitle_color;
@@ -93,6 +97,7 @@ pub fn CommandInput(
             flex_direction: FlexDirection::Column,
             background_color: if disabled { Some(overlay_color) } else { None },
         ) {
+            #((!paste_error.read().is_empty()).then(|| element! { Text(content: paste_error.read().clone(), color: subtitle_color) }))
             View(
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::FlexStart,
@@ -107,11 +112,16 @@ pub fn CommandInput(
                     maximal_width: maximal_width,
                     focus: focus,
                     r#type: InputType::Text,
+                    accepts_images: accepts_images,
+                    on_paste_status: move |error: String| { let mut status = paste_error; status.set(error); },
                     on_change: move |text: String| input.set(text),
-                    on_submit: on_submit.clone(),
+                    on_submit: move |prompt| {
+                        paste_error.set(String::new());
+                        submit_prompt(prompt);
+                    },
                 )
             }
-            #(hint_component(valid, can_delete_model, state, on_submit))
+            #(hint_component(valid, can_delete_model, state, Handler::from(move |command| on_submit((command, Vec::new())))))
         }
     }
 }
@@ -155,6 +165,9 @@ fn hint_component(
         _ => {
             hints.push(HINT_SEND.to_string());
         },
+    }
+    if state.read().model_state.as_ref().is_some_and(|model_state| model_state.model.is_vision_capable()) {
+        hints.push(HINT_CHAT_IMAGE.to_string());
     }
     hints.push(HINT_COMMANDS.to_string());
     let is_decision_model = state

@@ -1,13 +1,11 @@
 use std::{sync::Arc, time::Instant};
 
 use hanashi::{DecisionEncoding, DecisionEncodingError};
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-use keisoku::KeisokuError;
 use serde::{Deserialize, Serialize};
 use shoji::{
     traits::{Backend, backend::decision::DecisionInstance},
     types::{
-        model::{Model, ModelSpecialization},
+        model::{Checkpoint, Model, ModelSpecialization},
         session::decision::{
             DecisionAnswer, DecisionInput, DecisionOutput, DecisionQuestion, DecisionResult, DecisionStats,
         },
@@ -16,8 +14,9 @@ use shoji::{
 use tokio::sync::{Mutex, mpsc};
 
 pub use crate::decision::error::DecisionSessionError;
+use crate::util::helpers::model_reference;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-use crate::util::power::{EnergyRecorder, Error as EnergyError};
+use crate::util::power::EnergyRecorder;
 
 #[bindings::export(Enumeration)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -31,6 +30,8 @@ struct DecisionInstanceHolder {
     encoding: DecisionEncoding,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     energy_recorder: EnergyRecorder,
+    // Declared last: the model files stay in place until everything reading them is gone.
+    _checkpoint: Option<Checkpoint>,
 }
 
 #[bindings::export(Class)]
@@ -44,12 +45,21 @@ impl DecisionSession {
     pub async fn new(
         backend: Arc<dyn Backend>,
         model: Model,
-        path: Option<String>,
+        checkpoint: Option<Checkpoint>,
+    ) -> Result<Self, DecisionSessionError> {
+        Self::with_energy(backend, model, checkpoint, true).await
+    }
+
+    pub async fn with_energy(
+        backend: Arc<dyn Backend>,
+        model: Model,
+        checkpoint: Option<Checkpoint>,
+        _measure_energy: bool,
     ) -> Result<Self, DecisionSessionError> {
         if !model.specializations.contains(&ModelSpecialization::Decision {}) {
             return Err(DecisionSessionError::UnsupportedModel {});
         }
-        let reference = path.unwrap_or_else(|| model.identifier.clone());
+        let reference = model_reference(&model, checkpoint.as_ref());
 
         let holder = tokio::spawn(async move {
             let decision_backend = backend.as_decision_capable().ok_or(DecisionSessionError::UnsupportedModel {})?;
@@ -64,7 +74,8 @@ impl DecisionSession {
                 instance,
                 encoding,
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
-                energy_recorder: EnergyRecorder::new(),
+                energy_recorder: EnergyRecorder::new(_measure_energy),
+                _checkpoint: checkpoint,
             })
         })
         .await
@@ -117,7 +128,7 @@ impl DecisionSession {
             let tokens = prompt.into_iter().map(u64::from).collect::<Vec<_>>();
 
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            holder.energy_recorder.begin()?;
+            let mut energy_measurement = holder.energy_recorder.begin()?;
 
             let output = holder.instance.probabilities(&tokens, option_count(question)).await.map_err(|error| {
                 DecisionSessionError::Backend {
@@ -127,16 +138,12 @@ impl DecisionSession {
 
             // Stop sampling before propagating an inference error.
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            let energy = holder.energy_recorder.finish();
+            let energy = energy_measurement.finish();
 
             let output = output?;
 
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            let energy = match energy {
-                Ok(energy) => Some(energy),
-                Err(EnergyError::Keisoku(KeisokuError::PowerReadingUnavailable)) => None,
-                Err(error) => return Err(error.into()),
-            };
+            let energy = energy?;
 
             #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             let energy = None;

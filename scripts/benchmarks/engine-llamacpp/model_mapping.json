@@ -28,5 +28,6 @@
   "trymirai/Qwen3.6-27B-L": "unsloth/Qwen3.6-27B-MTP-GGUF:UD-Q8_K_XL",
   "trymirai/Qwen3.6-27B-M": "unsloth/Qwen3.6-27B-MTP-GGUF:Q4_K_S",
   "trymirai/Qwen3.8-27B-L": "unsloth/Qwen3.8-27B-GGUF:UD-Q8_K_XL",
-  "trymirai/Qwen3.8-27B-M": "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_S"
+  "trymirai/Qwen3.8-27B-M": "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_S",
+  "trymirai/Qwen4-35B-A3B-M": "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_NL"
 }

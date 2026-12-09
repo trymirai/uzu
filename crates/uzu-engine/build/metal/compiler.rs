@@ -22,7 +22,7 @@ use crate::{
         identifiers::KernelPath, kernel::Kernel, sources::source_files,
     },
     debug_log,
-    metal::{compression, gpu_types::gpu_type_gen},
+    metal::{compression, gpu_types::gpu_type_gen, intrinsics},
 };
 
 const MIN_VARIANTS_PER_SHARD: usize = 8;
@@ -140,6 +140,8 @@ impl MetalCompiler {
     fn compile(
         &self,
         source_path: PathBuf,
+        intrinsics: &Path,
+        gpu_types: &[&GpuTypes],
         gpu_type_paths: &GpuTypePaths,
         cache_key: &[u8; blake3::OUT_LEN],
     ) -> anyhow::Result<(KernelPath, Box<[Kernel]>, bool)> {
@@ -227,7 +229,7 @@ impl MetalCompiler {
                     let footer_path = metallib_file.with_extension("metal");
                     fs::write(&footer_path, footer)
                         .with_context(|| format!("cannot write generated Metal source {}", footer_path.display()))?;
-                    let warnings = self.toolchain.compile(&source_path, &footer_path, metallib_file)?;
+                    let warnings = self.toolchain.compile(&source_path, &footer_path, intrinsics, metallib_file)?;
 
                     if self.metallib_compressed {
                         let metallib_source = fs::read(metallib_file)?;
@@ -258,6 +260,7 @@ impl MetalCompiler {
                     super::bindgen::bindgen(
                         kernel,
                         &specialize_indices,
+                        gpu_types,
                         gpu_type_paths,
                         &library_const,
                         num_shards,
@@ -308,14 +311,21 @@ impl Compiler for MetalCompiler {
         let private_gpu_types = GpuTypes::scan("metal").context("cannot scan Metal-private gpu types")?;
         let mut gpu_type_paths = gpu_type_paths.clone();
         gpu_type_paths.extend(&private_gpu_types).context("cannot extend Metal GPU type paths")?;
-        gpu_type_gen(&self.gpu_types_directory, &[gpu_types, &private_gpu_types])
-            .context("cannot generate gpu types")?;
+        let all_gpu_types = [gpu_types, &private_gpu_types];
+        gpu_type_gen(&self.gpu_types_directory, &all_gpu_types).context("cannot generate gpu types")?;
+        let intrinsics = self.output_directory.join("intrinsics.metalar");
+        intrinsics::build(&self.toolchain, &self.source_directory.join("common"), &intrinsics)
+            .context("cannot build Metal intrinsics")?;
 
         let cache_key = {
             let mut hasher = blake3::Hasher::new();
             hasher.update(&self.cache_key);
             for path in gpu_type_paths.full_paths().sorted_unstable() {
                 hasher.update(path.as_bytes());
+                hasher.update(&[0]);
+            }
+            for tys in &all_gpu_types {
+                hasher.update(format!("{tys:?}").as_bytes());
                 hasher.update(&[0]);
             }
             hasher.finalize().into()
@@ -326,7 +336,7 @@ impl Compiler for MetalCompiler {
         let compiled: Vec<(KernelPath, Box<[Kernel]>, bool)> = metal_sources
             .into_par_iter()
             .map(|path| {
-                self.compile(path.clone(), &gpu_type_paths, &cache_key)
+                self.compile(path.clone(), &intrinsics, &all_gpu_types, &gpu_type_paths, &cache_key)
                     .with_context(|| format!("cannot compile {}", path.display()))
             })
             .collect::<anyhow::Result<_>>()?;

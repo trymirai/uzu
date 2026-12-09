@@ -1,7 +1,7 @@
 {
   "trymirai/LFM2.5-1.2B-Instruct-L": {
     "model": "trymirai/LFM2.5-1.2B-Instruct-L",
-    "model_size": 1214784642,
+    "model_size": 1214790259,
     "specdec": false,
     "sampling": {
       "temp": 0.1,
@@ -22,7 +22,7 @@
   },
   "trymirai/LFM2.5-1.2B-Instruct-M": {
     "model": "trymirai/LFM2.5-1.2B-Instruct-M",
-    "model_size": 638842050,
+    "model_size": 638847667,
     "specdec": false,
     "sampling": {
       "temp": 0.1,
@@ -43,7 +43,7 @@
   },
   "trymirai/LFM2.5-1.2B-Thinking-L": {
     "model": "trymirai/LFM2.5-1.2B-Thinking-L",
-    "model_size": 1214781494,
+    "model_size": 1214787111,
     "specdec": false,
     "sampling": {
       "temp": 0.1,
@@ -64,7 +64,7 @@
   },
   "trymirai/LFM2.5-1.2B-Thinking-M": {
     "model": "trymirai/LFM2.5-1.2B-Thinking-M",
-    "model_size": 638830945,
+    "model_size": 638836562,
     "specdec": false,
     "sampling": {
       "temp": 0.1,
@@ -85,7 +85,7 @@
   },
   "trymirai/LFM2.5-2.6B-L": {
     "model": "trymirai/LFM2.5-2.6B-L",
-    "model_size": 2806211150,
+    "model_size": 2806221274,
     "specdec": false,
     "sampling": {
       "temp": 0.1,
@@ -106,7 +106,7 @@
   },
   "trymirai/LFM2.5-2.6B-M": {
     "model": "trymirai/LFM2.5-2.6B-M",
-    "model_size": 1478840500,
+    "model_size": 1478850624,
     "specdec": false,
     "sampling": {
       "temp": 0.1,
@@ -127,7 +127,7 @@
   },
   "trymirai/LFM2.5-230M-L": {
     "model": "trymirai/LFM2.5-230M-L",
-    "model_size": 242810037,
+    "model_size": 242815044,
     "specdec": false,
     "sampling": {
       "temp": 0.1,
@@ -148,7 +148,7 @@
   },
   "trymirai/LFM2.5-230M-M": {
     "model": "trymirai/LFM2.5-230M-M",
-    "model_size": 129804739,
+    "model_size": 129809746,
     "specdec": false,
     "sampling": {
       "temp": 0.1,
@@ -169,7 +169,7 @@
   },
   "trymirai/LFM2.5-350M-L": {
     "model": "trymirai/LFM2.5-350M-L",
-    "model_size": 372068714,
+    "model_size": 372074331,
     "specdec": false,
     "sampling": {
       "temp": 0.1,
@@ -190,7 +190,7 @@
   },
   "trymirai/LFM2.5-350M-M": {
     "model": "trymirai/LFM2.5-350M-M",
-    "model_size": 197637117,
+    "model_size": 197642734,
     "specdec": false,
     "sampling": {
       "temp": 0.1,
@@ -211,7 +211,7 @@
   },
   "trymirai/Muse-Glimmer-30B-L": {
     "model": "trymirai/Muse-Glimmer-30B-L",
-    "model_size": 30294708992,
+    "model_size": 30294735409,
     "specdec": true,
     "sampling": {
       "temp": 1.0,
@@ -232,7 +232,7 @@
   },
   "trymirai/Muse-Glimmer-30B-M": {
     "model": "trymirai/Muse-Glimmer-30B-M",
-    "model_size": 16585667366,
+    "model_size": 16585693783,
     "specdec": true,
     "sampling": {
       "temp": 1.0,
@@ -253,7 +253,7 @@
   },
   "trymirai/Qwen3.5-0.8B-L": {
     "model": "trymirai/Qwen3.5-0.8B-L",
-    "model_size": 823486786,
+    "model_size": 823495743,
     "specdec": false,
     "sampling": {
       "temp": 0.6,
@@ -274,7 +274,7 @@
   },
   "trymirai/Qwen3.5-0.8B-M": {
     "model": "trymirai/Qwen3.5-0.8B-M",
-    "model_size": 459316318,
+    "model_size": 459325275,
     "specdec": false,
     "sampling": {
       "temp": 0.6,
@@ -295,7 +295,7 @@
   },
   "trymirai/Qwen3.5-2B-L": {
     "model": "trymirai/Qwen3.5-2B-L",
-    "model_size": 2024791456,
+    "model_size": 2024800413,
     "specdec": false,
     "sampling": {
       "temp": 0.6,
@@ -316,7 +316,7 @@
   },
   "trymirai/Qwen3.5-2B-M": {
     "model": "trymirai/Qwen3.5-2B-M",
-    "model_size": 1113574788,
+    "model_size": 1113583745,
     "specdec": false,
     "sampling": {
       "temp": 0.6,
@@ -337,7 +337,7 @@
   },
   "trymirai/Qwen3.5-4B-L": {
     "model": "trymirai/Qwen3.5-4B-L",
-    "model_size": 4901676401,
+    "model_size": 4901692610,
     "specdec": true,
     "sampling": {
       "temp": 0.6,
@@ -358,7 +358,7 @@
   },
   "trymirai/Qwen3.5-4B-M": {
     "model": "trymirai/Qwen3.5-4B-M",
-    "model_size": 2865018798,
+    "model_size": 2865035007,
     "specdec": true,
     "sampling": {
       "temp": 0.6,
@@ -379,7 +379,7 @@
   },
   "trymirai/Qwen3.5-9B-Dash": {
     "model": "trymirai/Qwen3.5-9B-Dash",
-    "model_size": 2804616072,
+    "model_size": 3286130019,
     "specdec": true,
     "sampling": {
       "temp": 0.6,
@@ -400,7 +400,7 @@
   },
   "trymirai/Qwen3.5-9B-L": {
     "model": "trymirai/Qwen3.5-9B-L",
-    "model_size": 9666638918,
+    "model_size": 10147160635,
     "specdec": true,
     "sampling": {
       "temp": 0.6,
@@ -421,7 +421,7 @@
   },
   "trymirai/Qwen3.5-9B-M": {
     "model": "trymirai/Qwen3.5-9B-M",
-    "model_size": 5650674491,
+    "model_size": 6132180143,
     "specdec": true,
     "sampling": {
       "temp": 0.6,
@@ -442,7 +442,7 @@
   },
   "trymirai/Qwen3.5-9B-S": {
     "model": "trymirai/Qwen3.5-9B-S",
-    "model_size": 3216712819,
+    "model_size": 3697234384,
     "specdec": true,
     "sampling": {
       "temp": 0.6,
@@ -463,7 +463,7 @@
   },
   "trymirai/Qwen3.6-27B-L": {
     "model": "trymirai/Qwen3.6-27B-L",
-    "model_size": 28787653624,
+    "model_size": 28787681033,
     "specdec": true,
     "sampling": {
       "temp": 1.0,
@@ -484,7 +484,7 @@
   },
   "trymirai/Qwen3.6-27B-M": {
     "model": "trymirai/Qwen3.6-27B-M",
-    "model_size": 15551134187,
+    "model_size": 15551161596,
     "specdec": true,
     "sampling": {
       "temp": 1.0,
@@ -505,7 +505,7 @@
   },
   "trymirai/Qwen3.8-27B-L": {
     "model": "trymirai/Qwen3.8-27B-L",
-    "model_size": 28901888847,
+    "model_size": 29387291499,
     "specdec": true,
     "sampling": {
       "temp": 1.0,
@@ -526,7 +526,7 @@
   },
   "trymirai/Qwen3.8-27B-M": {
     "model": "trymirai/Qwen3.8-27B-M",
-    "model_size": 15665364122,
+    "model_size": 16150766782,
     "specdec": true,
     "sampling": {
       "temp": 1.0,
@@ -547,7 +547,7 @@
   },
   "trymirai/Qwen3.8-27B-S": {
     "model": "trymirai/Qwen3.8-27B-S",
-    "model_size": 9862358425,
+    "model_size": 10347824146,
     "specdec": true,
     "sampling": {
       "temp": 1.0,
@@ -568,7 +568,7 @@
   },
   "trymirai/Qwen3.8-27B-XS": {
     "model": "trymirai/Qwen3.8-27B-XS",
-    "model_size": 7162469961,
+    "model_size": 7653774138,
     "specdec": true,
     "sampling": {
       "temp": 1.0,
@@ -584,6 +584,27 @@
       "low": "low",
       "medium": "medium",
       "high": "xhigh",
+      "xhigh": "xhigh"
+    }
+  },
+  "trymirai/Qwen4-35B-A3B-M": {
+    "model": "trymirai/Qwen4-35B-A3B-M",
+    "model_size": 31954541401,
+    "specdec": true,
+    "sampling": {
+      "temp": 1.0,
+      "top_k": 20,
+      "top_p": 0.95,
+      "min_p": null,
+      "repetition_penalty": null,
+      "suffix_repetition_length": null
+    },
+    "reasoning_efforts": {
+      "disabled": "disabled",
+      "default": "high",
+      "low": "low",
+      "medium": "high",
+      "high": "high",
       "xhigh": "xhigh"
     }
   }

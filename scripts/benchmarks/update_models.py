@@ -4,10 +4,12 @@
 
 import json
 import re
+import struct
 import sys
 import tempfile
 from functools import cache
 from importlib import import_module
+from io import BufferedReader
 from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -51,6 +53,39 @@ def hub_catalog(*authors):
 
 
 @cache
+def mlx_qwen4_models():
+    return catalog(model["id"] for model in hub_models(author="mlx-community", filter="qwen4_moe"))
+
+
+@cache
+def mlx_qwen4_has_mtp(repository):
+    revision = hub_revision(repository)
+    if "model.safetensors.index.json" not in hub_files(repository, revision):
+        raise ValueError(f"{repository}@{revision}: missing Qwen4 weight index")
+    with fetch(f"https://huggingface.co/{repository}/resolve/{revision}/model.safetensors.index.json") as response:
+        weights = json.load(response)["weight_map"]
+    return any(prefix + "fc_hidden.weight" in weights for prefix in ("mtp.", "language_model.mtp."))
+
+
+def gguf_catalog(*authors):
+    models = set()
+    repos = (
+        repo for author in authors for repo in hub_models(author=author, filter="gguf", **{"expand[]": "siblings"})
+    )
+    for repo in repos:
+        for file in repo["siblings"]:
+            name = Path(file["rfilename"]).name
+            if name.lower().startswith("dflash") and name.endswith(".gguf"):
+                models.add(f"{repo['id']}:{file['rfilename']}")
+            if not name.endswith(".gguf") or name.lower().startswith(("mmproj", "mtp", "dflash")):
+                continue
+            quant = re.search(r"[.-]((?:UD-)?(?:I?Q\d_[\w]+|BF16|F16|FP16|MXFP4))(?:-\d+-of-\d+)?\.gguf$", name)
+            if quant:
+                models.add(f"{repo['id']}:{quant[1]}")
+    return catalog(models)
+
+
+@cache
 def hub_revision(repository):
     with fetch(f"https://huggingface.co/api/models/{repository}/revision/main") as response:
         return json.load(response)["sha"]
@@ -65,21 +100,81 @@ def hub_files(repository, revision):
         return {file["rfilename"]: file["size"] for file in json.load(response)["siblings"]}
 
 
-def hub_size(model, revision):
-    """Bytes of a repository, of `repo:file`, or of the GGUF quantization `repo:QUANT`."""
-    repository, _, variant = model.partition(":")
-    files = hub_files(repository, revision or "main")
-    if not variant:
-        return sum(files.values())
+@cache
+def gguf_parts(repository, revision, variant):
+    files = hub_files(repository, revision)
     if variant in files:
-        return files[variant]
+        return [variant]
     # The Hub manifest names the file llama.cpp downloads for a quantization, possibly the first of several parts.
     manifest = f"https://huggingface.co/v2/{repository}/manifests/{variant}"
     with fetch(Request(manifest, headers={"User-Agent": "llama-cpp"})) as response:
         first = json.load(response)["ggufFile"]["rfilename"]
-    split = re.fullmatch(r"(.*)-\d+-of-(\d+\.gguf)", first)
-    parts = re.escape(split[1]) + r"-\d+-of-" + re.escape(split[2]) if split else re.escape(first)
-    return sum(size for name, size in files.items() if re.fullmatch(parts, name))
+    split = re.fullmatch(r"(.*)-00001-of-(\d{5})\.gguf", first)
+    if split is None:
+        return [first]
+    return [f"{split[1]}-{i:05}-of-{split[2]}.gguf" for i in range(1, int(split[2]) + 1)]
+
+
+def gguf_tensor_names(stream):
+    """Read the GGUF tensor directory without reading any weights."""
+
+    def read(n):
+        data = stream.read(n)
+        if len(data) != n:
+            raise EOFError("Truncated GGUF header")
+        return data
+
+    def number(n):
+        return int.from_bytes(read(n), "little")
+
+    def string():
+        return read(number(8))
+
+    def skip_values(kind, count):
+        if kind == 8:  # strings
+            for _ in range(count):
+                string()
+        elif kind == 9:  # arrays
+            for _ in range(count):
+                skip_values(number(4), number(8))
+        else:
+            read((1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8)[kind] * count)
+
+    magic, version, tensors, metadata = struct.unpack("<4sIQQ", read(24))
+    if magic != b"GGUF" or version not in (2, 3):
+        raise ValueError(f"Unsupported GGUF header {(magic, version)}")
+    for _ in range(metadata):
+        string()
+        skip_values(number(4), 1)
+    for _ in range(tensors):
+        yield string()
+        dimensions = number(4)
+        read(8 * dimensions + 12)  # dimensions, tensor type and offset
+
+
+@cache
+def gguf_has_mtp(model):
+    repository, variant = model.split(":")
+    revision = hub_revision(repository)
+    # The head is usually in the last shard. Some conversions retain NextN metadata but strip its tensors.
+    for part in reversed(gguf_parts(repository, revision, variant)):
+        with fetch(f"https://huggingface.co/{repository}/resolve/{revision}/{part}") as response:
+            if any(
+                re.fullmatch(rb"blk\.\d+\.nextn\.eh_proj\.weight", name)
+                for name in gguf_tensor_names(BufferedReader(response))
+            ):
+                return True
+    return False
+
+
+def hub_size(model, revision):
+    """Bytes of a repository, of `repo:file`, or of the GGUF quantization `repo:QUANT`."""
+    repository, _, variant = model.partition(":")
+    revision = revision or hub_revision(repository)
+    files = hub_files(repository, revision)
+    if not variant:
+        return sum(files.values())
+    return sum(files[name] for name in gguf_parts(repository, revision, variant))
 
 
 def sized(config, size):

@@ -13,7 +13,7 @@ use crate::{
         common::{
             Backend, CommandBufferCompleted, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending,
             Context, Kernels,
-            gpu_types::weaver::MetadataIdx,
+            gpu_types::{rope::RoPEKind, weaver::MetadataIdx},
             kernel::{AncestorAttentionKernel, AttentionPrepareKernel},
         },
         cpu::Cpu,
@@ -104,10 +104,11 @@ impl<B: Backend> Runner<B> {
                 &context,
                 DataType::BF16,
                 HEAD_DIM as u32,
-                false,
+                RoPEKind::None,
                 NUM_HEADS,
                 layout.backend_opaque_layout,
                 true,
+                false,
                 false,
                 false,
                 false,
@@ -121,17 +122,14 @@ impl<B: Backend> Runner<B> {
             command.encode_fill(kv.v_codes.as_mut(), 128);
             command.encode_fill(kv.k_scales.as_mut(), 0);
             command.encode_fill(kv.v_scales.as_mut(), 0);
-            let mut unused_q_codes = create_buffer::<B, i8>(&context, 1);
-            let mut unused_q_scales = create_buffer::<B, bf16>(&context, 1);
             prepare.encode(
                 &data,
-                &mut unused_q_codes,
-                &mut unused_q_scales,
+                None::<&mut B::GlobalGpuBuffer>,
+                None::<&mut B::GlobalGpuBuffer>,
                 Some(kv.k_codes.as_mut()),
                 Some(kv.k_scales.as_mut()),
                 Some(kv.v_codes.as_mut()),
                 Some(kv.v_scales.as_mut()),
-                None::<&B::GlobalGpuBuffer>,
                 None::<&B::GlobalGpuBuffer>,
                 None::<&B::GlobalGpuBuffer>,
                 None::<&B::GlobalGpuBuffer>,
@@ -143,12 +141,14 @@ impl<B: Backend> Runner<B> {
                 None,
                 None,
                 None,
+                None,
                 0,
                 kv_width as u32,
                 length as u32,
                 0,
                 None,
                 None::<&B::GlobalGpuBuffer>,
+                None::<&mut B::GlobalGpuBuffer>,
                 &mut command,
             );
             block_on(command.end_encoding().submit().wait_until_completed()).unwrap();

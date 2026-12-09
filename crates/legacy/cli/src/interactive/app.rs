@@ -34,6 +34,10 @@ impl CliApplication {
         }
     }
 
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
     pub async fn run_with_model(
         &self,
         model: Option<String>,
@@ -57,6 +61,7 @@ impl CliApplication {
             )
         }
         .render_loop()
+        .enable_bracketed_paste()
         .ignore_ctrl_c()
         .await
         .map_err(|error| CliError::RenderingError {

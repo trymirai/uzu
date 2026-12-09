@@ -39,6 +39,74 @@ fileprivate extension ForeignBytes {
     init(bufferPointer: UnsafeBufferPointer<UInt8>) {
         self.init(len: Int32(bufferPointer.count), data: bufferPointer.baseAddress)
     }
+
+    init(rawBufferPointer: UnsafeRawBufferPointer) {
+        self.init(
+            len: Int32(rawBufferPointer.count),
+            data: rawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        )
+    }
+
+    init(mutableRawBufferPointer: UnsafeMutableRawBufferPointer) {
+        self.init(
+            len: Int32(mutableRawBufferPointer.count),
+            data: mutableRawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        )
+    }
+}
+
+// Converter for `&[u8]` / `[ByRef] bytes` arguments.
+//
+// Conforms to `FfiConverter` so the compiler enforces the full converter
+// method set. Only the scope-bound `lower(_:_body:)` overload is sound —
+// zero-copy byte buffers only flow foreign -> Rust, and only in argument
+// position. The four protocol-witness methods (`lift`, `lower`, `read`,
+// `write`) `fatalError` at runtime if anyone reaches them.
+//
+// The scope-bound `lower` takes a closure because the `ForeignBytes`
+// pointer is only guaranteed valid for the duration of
+// `Data.withUnsafeBytes`. Callers must run the full FFI call inside
+// the closure body.
+fileprivate enum FfiConverterByRefBytes: FfiConverter {
+    typealias SwiftType = Data
+    typealias FfiType = ForeignBytes
+
+    static func lower<R>(_ value: Data, _ body: (ForeignBytes) throws -> R) rethrows -> R {
+        return try value.withUnsafeBytes { rawBuf in
+            try body(ForeignBytes(rawBufferPointer: rawBuf))
+        }
+    }
+
+    static func lower(_ value: Data) -> ForeignBytes {
+        fatalError("ByRef bytes cannot use the plain lower: returning ForeignBytes escapes the Data.withUnsafeBytes scope. Use the scope-bound lower(_:_body:) overload instead.")
+    }
+
+    static func lift(_ value: ForeignBytes) throws -> Data {
+        fatalError("ByRef bytes cannot be lifted: zero-copy &[u8] only flows foreign->Rust")
+    }
+
+    static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Data {
+        fatalError("ByRef bytes cannot be read from a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
+
+    static func write(_ value: Data, into buf: inout [UInt8]) {
+        fatalError("ByRef bytes cannot be written to a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
+}
+
+// Converter for `&mut [u8]` / `[ByMutRef] bytes` arguments.
+//
+// Zero-copy and foreign -> Rust only, like `FfiConverterByRefBytes`, but the
+// buffer is writable: Rust's writes through the pointer land directly in the
+// caller's `Data`. The scope-bound `lower(_:_body:)` takes the `Data` `inout`
+// and runs the full FFI call inside `withUnsafeMutableBytes`, whose pointer is
+// only valid for the closure's duration.
+fileprivate enum FfiConverterByMutRefBytes {
+    static func lower<R>(_ value: inout Data, _ body: (ForeignBytes) throws -> R) rethrows -> R {
+        return try value.withUnsafeMutableBytes { rawBuf in
+            try body(ForeignBytes(mutableRawBufferPointer: rawBuf))
+        }
+    }
 }
 
 // For every type used in the interface, we provide helper methods for conveniently
@@ -503,7 +571,11 @@ fileprivate struct FfiConverterString: FfiConverter {
             return String()
         }
         let bytes = UnsafeBufferPointer<UInt8>(start: value.data!, count: Int(value.len))
-        return String(bytes: bytes, encoding: String.Encoding.utf8)!
+        // Use Swift's native UTF-8 decoder; `String(bytes:encoding:.utf8)` goes
+        // through Foundation's NSString and silently strips a leading U+FEFF BOM.
+        // Invalid UTF-8 substitutes U+FFFD instead of trapping (unreachable
+        // given Rust's `String` invariant).
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     public static func lower(_ value: String) -> RustBuffer {
@@ -519,13 +591,32 @@ fileprivate struct FfiConverterString: FfiConverter {
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> String {
         let len: Int32 = try readInt(&buf)
-        return String(bytes: try readBytes(&buf, count: Int(len)), encoding: String.Encoding.utf8)!
+        // See `lift` above for why we avoid Foundation's NSString-backed decoder here.
+        return String(decoding: try readBytes(&buf, count: Int(len)), as: UTF8.self)
     }
 
     public static func write(_ value: String, into buf: inout [UInt8]) {
         let len = Int32(value.utf8.count)
         writeInt(&buf, len)
         writeBytes(&buf, value.utf8)
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterData: FfiConverterRustBuffer {
+    typealias SwiftType = Data
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Data {
+        let len: Int32 = try readInt(&buf)
+        return Data(try readBytes(&buf, count: Int(len)))
+    }
+
+    public static func write(_ value: Data, into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        writeBytes(&buf, value)
     }
 }
 
@@ -593,16 +684,18 @@ open class CancelToken: CancelTokenProtocol, @unchecked Sendable {
 
     
 open func cancel()  {try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_canceltoken_cancel(
-            self.uniffiCloneHandle(),$0
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
 }
     
 open func isCancelled() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_canceltoken_is_cancelled(
-            self.uniffiCloneHandle(),$0
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -648,7 +741,7 @@ public func FfiConverterTypeCancelToken_lift(_ handle: UInt64) throws -> CancelT
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeCancelToken_lower(_ value: CancelToken) -> UInt64 {
+@Sendable public func FfiConverterTypeCancelToken_lower(_ value: CancelToken) -> UInt64 {
     return FfiConverterTypeCancelToken.lower(value)
 }
 
@@ -669,18 +762,20 @@ public struct ChatConfig: Equatable, Hashable, Codable {
     
 public func withContextLength(contextLength: ContextLength) -> ChatConfig  {
     return try!  FfiConverterTypeChatConfig_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatconfig_with_context_length(
             FfiConverterTypeChatConfig_lower(self),
-        FfiConverterTypeContextLength_lower(contextLength),$0
+        FfiConverterTypeContextLength_lower(contextLength),uniffiCallStatus
     )
 })
 }
     
 public func withSamplingSeed(samplingSeed: SamplingSeed) -> ChatConfig  {
     return try!  FfiConverterTypeChatConfig_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatconfig_with_sampling_seed(
             FfiConverterTypeChatConfig_lower(self),
-        FfiConverterTypeSamplingSeed_lower(samplingSeed),$0
+        FfiConverterTypeSamplingSeed_lower(samplingSeed),uniffiCallStatus
     )
 })
 }
@@ -722,7 +817,7 @@ public func FfiConverterTypeChatConfig_lift(_ buf: RustBuffer) throws -> ChatCon
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChatConfig_lower(_ value: ChatConfig) -> RustBuffer {
+@Sendable public func FfiConverterTypeChatConfig_lower(_ value: ChatConfig) -> RustBuffer {
     return FfiConverterTypeChatConfig.lower(value)
 }
 
@@ -743,103 +838,115 @@ public struct ChatMessage: Equatable, Hashable, Codable {
     
 public func reasoning() -> String?  {
     return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatmessage_reasoning(
-            FfiConverterTypeChatMessage_lower(self),$0
+            FfiConverterTypeChatMessage_lower(self),uniffiCallStatus
     )
 })
 }
     
 public func reasoningEffort() -> ReasoningEffort?  {
     return try!  FfiConverterOptionTypeReasoningEffort.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatmessage_reasoning_effort(
-            FfiConverterTypeChatMessage_lower(self),$0
+            FfiConverterTypeChatMessage_lower(self),uniffiCallStatus
     )
 })
 }
     
 public func text() -> String?  {
     return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatmessage_text(
-            FfiConverterTypeChatMessage_lower(self),$0
+            FfiConverterTypeChatMessage_lower(self),uniffiCallStatus
     )
 })
 }
     
 public func toolCalls() -> [ToolCall]  {
     return try!  FfiConverterSequenceTypeToolCall.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatmessage_tool_calls(
-            FfiConverterTypeChatMessage_lower(self),$0
+            FfiConverterTypeChatMessage_lower(self),uniffiCallStatus
     )
 })
 }
     
 public func toolNamespaces() -> [ToolNamespace]  {
     return try!  FfiConverterSequenceTypeToolNamespace.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatmessage_tool_namespaces(
-            FfiConverterTypeChatMessage_lower(self),$0
+            FfiConverterTypeChatMessage_lower(self),uniffiCallStatus
     )
 })
 }
     
 public func withBlock(block: ChatContentBlock) -> ChatMessage  {
     return try!  FfiConverterTypeChatMessage_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatmessage_with_block(
             FfiConverterTypeChatMessage_lower(self),
-        FfiConverterTypeChatContentBlock_lower(block),$0
+        FfiConverterTypeChatContentBlock_lower(block),uniffiCallStatus
     )
 })
 }
     
 public func withReasoning(reasoning: String) -> ChatMessage  {
     return try!  FfiConverterTypeChatMessage_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatmessage_with_reasoning(
             FfiConverterTypeChatMessage_lower(self),
-        FfiConverterString.lower(reasoning),$0
+        FfiConverterString.lower(reasoning),uniffiCallStatus
     )
 })
 }
     
 public func withReasoningEffort(reasoningEffort: ReasoningEffort) -> ChatMessage  {
     return try!  FfiConverterTypeChatMessage_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatmessage_with_reasoning_effort(
             FfiConverterTypeChatMessage_lower(self),
-        FfiConverterTypeReasoningEffort_lower(reasoningEffort),$0
+        FfiConverterTypeReasoningEffort_lower(reasoningEffort),uniffiCallStatus
     )
 })
 }
     
 public func withText(text: String) -> ChatMessage  {
     return try!  FfiConverterTypeChatMessage_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatmessage_with_text(
             FfiConverterTypeChatMessage_lower(self),
-        FfiConverterString.lower(text),$0
+        FfiConverterString.lower(text),uniffiCallStatus
     )
 })
 }
     
 public func withToolCall(toolCall: ToolCall) -> ChatMessage  {
     return try!  FfiConverterTypeChatMessage_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatmessage_with_tool_call(
             FfiConverterTypeChatMessage_lower(self),
-        FfiConverterTypeToolCall_lower(toolCall),$0
+        FfiConverterTypeToolCall_lower(toolCall),uniffiCallStatus
     )
 })
 }
     
 public func withToolCallCandidate(value: Value) -> ChatMessage  {
     return try!  FfiConverterTypeChatMessage_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatmessage_with_tool_call_candidate(
             FfiConverterTypeChatMessage_lower(self),
-        FfiConverterTypeValue_lower(value),$0
+        FfiConverterTypeValue_lower(value),uniffiCallStatus
     )
 })
 }
     
 public func withToolNamespaces(toolNamespaces: [ToolNamespace]) -> ChatMessage  {
     return try!  FfiConverterTypeChatMessage_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatmessage_with_tool_namespaces(
             FfiConverterTypeChatMessage_lower(self),
-        FfiConverterSequenceTypeToolNamespace.lower(toolNamespaces),$0
+        FfiConverterSequenceTypeToolNamespace.lower(toolNamespaces),uniffiCallStatus
     )
 })
 }
@@ -883,7 +990,7 @@ public func FfiConverterTypeChatMessage_lift(_ buf: RustBuffer) throws -> ChatMe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChatMessage_lower(_ value: ChatMessage) -> RustBuffer {
+@Sendable public func FfiConverterTypeChatMessage_lower(_ value: ChatMessage) -> RustBuffer {
     return FfiConverterTypeChatMessage.lower(value)
 }
 
@@ -933,7 +1040,7 @@ public func FfiConverterTypeChatMessageMetadata_lift(_ buf: RustBuffer) throws -
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChatMessageMetadata_lower(_ value: ChatMessageMetadata) -> RustBuffer {
+@Sendable public func FfiConverterTypeChatMessageMetadata_lower(_ value: ChatMessageMetadata) -> RustBuffer {
     return FfiConverterTypeChatMessageMetadata.lower(value)
 }
 
@@ -1003,7 +1110,7 @@ public func FfiConverterTypeChatModelCapabilities_lift(_ buf: RustBuffer) throws
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChatModelCapabilities_lower(_ value: ChatModelCapabilities) -> RustBuffer {
+@Sendable public func FfiConverterTypeChatModelCapabilities_lower(_ value: ChatModelCapabilities) -> RustBuffer {
     return FfiConverterTypeChatModelCapabilities.lower(value)
 }
 
@@ -1061,7 +1168,7 @@ public func FfiConverterTypeChatReply_lift(_ buf: RustBuffer) throws -> ChatRepl
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChatReply_lower(_ value: ChatReply) -> RustBuffer {
+@Sendable public func FfiConverterTypeChatReply_lower(_ value: ChatReply) -> RustBuffer {
     return FfiConverterTypeChatReply.lower(value)
 }
 
@@ -1100,54 +1207,60 @@ public struct ChatReplyConfig: Equatable, Hashable, Codable {
     
 public func withGrammar(grammar: Grammar?) -> ChatReplyConfig  {
     return try!  FfiConverterTypeChatReplyConfig_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatreplyconfig_with_grammar(
             FfiConverterTypeChatReplyConfig_lower(self),
-        FfiConverterOptionTypeGrammar.lower(grammar),$0
+        FfiConverterOptionTypeGrammar.lower(grammar),uniffiCallStatus
     )
 })
 }
     
 public func withSamplingMethod(samplingMethod: SamplingMethod) -> ChatReplyConfig  {
     return try!  FfiConverterTypeChatReplyConfig_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatreplyconfig_with_sampling_method(
             FfiConverterTypeChatReplyConfig_lower(self),
-        FfiConverterTypeSamplingMethod_lower(samplingMethod),$0
+        FfiConverterTypeSamplingMethod_lower(samplingMethod),uniffiCallStatus
     )
 })
 }
     
 public func withSamplingPolicy(samplingPolicy: SamplingPolicy) -> ChatReplyConfig  {
     return try!  FfiConverterTypeChatReplyConfig_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatreplyconfig_with_sampling_policy(
             FfiConverterTypeChatReplyConfig_lower(self),
-        FfiConverterTypeSamplingPolicy_lower(samplingPolicy),$0
+        FfiConverterTypeSamplingPolicy_lower(samplingPolicy),uniffiCallStatus
     )
 })
 }
     
 public func withSamplingSeed(samplingSeed: SamplingSeed) -> ChatReplyConfig  {
     return try!  FfiConverterTypeChatReplyConfig_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatreplyconfig_with_sampling_seed(
             FfiConverterTypeChatReplyConfig_lower(self),
-        FfiConverterTypeSamplingSeed_lower(samplingSeed),$0
+        FfiConverterTypeSamplingSeed_lower(samplingSeed),uniffiCallStatus
     )
 })
 }
     
 public func withTokenLimit(tokenLimit: UInt32?) -> ChatReplyConfig  {
     return try!  FfiConverterTypeChatReplyConfig_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatreplyconfig_with_token_limit(
             FfiConverterTypeChatReplyConfig_lower(self),
-        FfiConverterOptionUInt32.lower(tokenLimit),$0
+        FfiConverterOptionUInt32.lower(tokenLimit),uniffiCallStatus
     )
 })
 }
     
 public func withToolTurnLimit(toolTurnLimit: UInt32?) -> ChatReplyConfig  {
     return try!  FfiConverterTypeChatReplyConfig_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatreplyconfig_with_tool_turn_limit(
             FfiConverterTypeChatReplyConfig_lower(self),
-        FfiConverterOptionUInt32.lower(toolTurnLimit),$0
+        FfiConverterOptionUInt32.lower(toolTurnLimit),uniffiCallStatus
     )
 })
 }
@@ -1195,7 +1308,7 @@ public func FfiConverterTypeChatReplyConfig_lift(_ buf: RustBuffer) throws -> Ch
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChatReplyConfig_lower(_ value: ChatReplyConfig) -> RustBuffer {
+@Sendable public func FfiConverterTypeChatReplyConfig_lower(_ value: ChatReplyConfig) -> RustBuffer {
     return FfiConverterTypeChatReplyConfig.lower(value)
 }
 
@@ -1249,7 +1362,7 @@ public func FfiConverterTypeChatReplySpeculatorStats_lift(_ buf: RustBuffer) thr
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChatReplySpeculatorStats_lower(_ value: ChatReplySpeculatorStats) -> RustBuffer {
+@Sendable public func FfiConverterTypeChatReplySpeculatorStats_lower(_ value: ChatReplySpeculatorStats) -> RustBuffer {
     return FfiConverterTypeChatReplySpeculatorStats.lower(value)
 }
 
@@ -1286,32 +1399,36 @@ public struct ChatReplyStats: Equatable, Hashable, Codable {
     
 public func inputJoulesPerToken() -> ChatReplyJoulesPerToken?  {
     return try!  FfiConverterOptionTypeChatReplyJoulesPerToken.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatreplystats_input_joules_per_token(
-            FfiConverterTypeChatReplyStats_lower(self),$0
+            FfiConverterTypeChatReplyStats_lower(self),uniffiCallStatus
     )
 })
 }
     
 public func outputJoulesPerToken() -> ChatReplyJoulesPerToken?  {
     return try!  FfiConverterOptionTypeChatReplyJoulesPerToken.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatreplystats_output_joules_per_token(
-            FfiConverterTypeChatReplyStats_lower(self),$0
+            FfiConverterTypeChatReplyStats_lower(self),uniffiCallStatus
     )
 })
 }
     
 public func tokensCount() -> UInt32?  {
     return try!  FfiConverterOptionUInt32.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatreplystats_tokens_count(
-            FfiConverterTypeChatReplyStats_lower(self),$0
+            FfiConverterTypeChatReplyStats_lower(self),uniffiCallStatus
     )
 })
 }
     
 public func totalJoules() -> Double?  {
     return try!  FfiConverterOptionDouble.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatreplystats_total_joules(
-            FfiConverterTypeChatReplyStats_lower(self),$0
+            FfiConverterTypeChatReplyStats_lower(self),uniffiCallStatus
     )
 })
 }
@@ -1371,7 +1488,7 @@ public func FfiConverterTypeChatReplyStats_lift(_ buf: RustBuffer) throws -> Cha
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChatReplyStats_lower(_ value: ChatReplyStats) -> RustBuffer {
+@Sendable public func FfiConverterTypeChatReplyStats_lower(_ value: ChatReplyStats) -> RustBuffer {
     return FfiConverterTypeChatReplyStats.lower(value)
 }
 
@@ -1437,7 +1554,7 @@ public func FfiConverterTypeClassificationLabel_lift(_ buf: RustBuffer) throws -
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeClassificationLabel_lower(_ value: ClassificationLabel) -> RustBuffer {
+@Sendable public func FfiConverterTypeClassificationLabel_lower(_ value: ClassificationLabel) -> RustBuffer {
     return FfiConverterTypeClassificationLabel.lower(value)
 }
 
@@ -1491,7 +1608,7 @@ public func FfiConverterTypeClassificationMessage_lift(_ buf: RustBuffer) throws
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeClassificationMessage_lower(_ value: ClassificationMessage) -> RustBuffer {
+@Sendable public func FfiConverterTypeClassificationMessage_lower(_ value: ClassificationMessage) -> RustBuffer {
     return FfiConverterTypeClassificationMessage.lower(value)
 }
 
@@ -1549,7 +1666,7 @@ public func FfiConverterTypeClassificationOutput_lift(_ buf: RustBuffer) throws 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeClassificationOutput_lower(_ value: ClassificationOutput) -> RustBuffer {
+@Sendable public func FfiConverterTypeClassificationOutput_lower(_ value: ClassificationOutput) -> RustBuffer {
     return FfiConverterTypeClassificationOutput.lower(value)
 }
 
@@ -1599,7 +1716,7 @@ public func FfiConverterTypeClassificationOutputProbabilities_lift(_ buf: RustBu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeClassificationOutputProbabilities_lower(_ value: ClassificationOutputProbabilities) -> RustBuffer {
+@Sendable public func FfiConverterTypeClassificationOutputProbabilities_lower(_ value: ClassificationOutputProbabilities) -> RustBuffer {
     return FfiConverterTypeClassificationOutputProbabilities.lower(value)
 }
 
@@ -1677,7 +1794,7 @@ public func FfiConverterTypeClassificationStats_lift(_ buf: RustBuffer) throws -
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeClassificationStats_lower(_ value: ClassificationStats) -> RustBuffer {
+@Sendable public func FfiConverterTypeClassificationStats_lower(_ value: ClassificationStats) -> RustBuffer {
     return FfiConverterTypeClassificationStats.lower(value)
 }
 
@@ -1731,7 +1848,7 @@ public func FfiConverterTypeDecisionInput_lift(_ buf: RustBuffer) throws -> Deci
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDecisionInput_lower(_ value: DecisionInput) -> RustBuffer {
+@Sendable public func FfiConverterTypeDecisionInput_lower(_ value: DecisionInput) -> RustBuffer {
     return FfiConverterTypeDecisionInput.lower(value)
 }
 
@@ -1785,7 +1902,7 @@ public func FfiConverterTypeDecisionOption_lift(_ buf: RustBuffer) throws -> Dec
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDecisionOption_lower(_ value: DecisionOption) -> RustBuffer {
+@Sendable public func FfiConverterTypeDecisionOption_lower(_ value: DecisionOption) -> RustBuffer {
     return FfiConverterTypeDecisionOption.lower(value)
 }
 
@@ -1835,7 +1952,7 @@ public func FfiConverterTypeDecisionOutput_lift(_ buf: RustBuffer) throws -> Dec
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDecisionOutput_lower(_ value: DecisionOutput) -> RustBuffer {
+@Sendable public func FfiConverterTypeDecisionOutput_lower(_ value: DecisionOutput) -> RustBuffer {
     return FfiConverterTypeDecisionOutput.lower(value)
 }
 
@@ -1889,7 +2006,7 @@ public func FfiConverterTypeDecisionResult_lift(_ buf: RustBuffer) throws -> Dec
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDecisionResult_lower(_ value: DecisionResult) -> RustBuffer {
+@Sendable public func FfiConverterTypeDecisionResult_lower(_ value: DecisionResult) -> RustBuffer {
     return FfiConverterTypeDecisionResult.lower(value)
 }
 
@@ -1951,7 +2068,7 @@ public func FfiConverterTypeDecisionStats_lift(_ buf: RustBuffer) throws -> Deci
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDecisionStats_lower(_ value: DecisionStats) -> RustBuffer {
+@Sendable public func FfiConverterTypeDecisionStats_lower(_ value: DecisionStats) -> RustBuffer {
     return FfiConverterTypeDecisionStats.lower(value)
 }
 
@@ -2005,132 +2122,8 @@ public func FfiConverterTypeFeature_lift(_ buf: RustBuffer) throws -> Feature {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFeature_lower(_ value: Feature) -> RustBuffer {
+@Sendable public func FfiConverterTypeFeature_lower(_ value: Feature) -> RustBuffer {
     return FfiConverterTypeFeature.lower(value)
-}
-
-
-public struct File: Equatable, Hashable, Codable {
-    public var url: String
-    public var name: String
-    public var size: Int64
-    public var hashes: [Hash]
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(url: String, name: String, size: Int64, hashes: [Hash]) {
-        self.url = url
-        self.name = name
-        self.size = size
-        self.hashes = hashes
-    }
-
-    
-public func crc32c() -> String?  {
-    return try!  FfiConverterOptionString.lift(try! rustCall() {
-    uniffi_shoji_fn_method_file_crc32c(
-            FfiConverterTypeFile_lower(self),$0
-    )
-})
-}
-    
-
-    
-}
-
-#if compiler(>=6)
-extension File: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeFile: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> File {
-        return
-            try File(
-                url: FfiConverterString.read(from: &buf), 
-                name: FfiConverterString.read(from: &buf), 
-                size: FfiConverterInt64.read(from: &buf), 
-                hashes: FfiConverterSequenceTypeHash.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: File, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.url, into: &buf)
-        FfiConverterString.write(value.name, into: &buf)
-        FfiConverterInt64.write(value.size, into: &buf)
-        FfiConverterSequenceTypeHash.write(value.hashes, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFile_lift(_ buf: RustBuffer) throws -> File {
-    return try FfiConverterTypeFile.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFile_lower(_ value: File) -> RustBuffer {
-    return FfiConverterTypeFile.lower(value)
-}
-
-
-public struct Hash: Equatable, Hashable, Codable {
-    public var method: HashMethod
-    public var value: String
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(method: HashMethod, value: String) {
-        self.method = method
-        self.value = value
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension Hash: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeHash: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Hash {
-        return
-            try Hash(
-                method: FfiConverterTypeHashMethod.read(from: &buf), 
-                value: FfiConverterString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: Hash, into buf: inout [UInt8]) {
-        FfiConverterTypeHashMethod.write(value.method, into: &buf)
-        FfiConverterString.write(value.value, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeHash_lift(_ buf: RustBuffer) throws -> Hash {
-    return try FfiConverterTypeHash.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeHash_lower(_ value: Hash) -> RustBuffer {
-    return FfiConverterTypeHash.lower(value)
 }
 
 
@@ -2203,7 +2196,7 @@ public func FfiConverterTypeImage_lift(_ buf: RustBuffer) throws -> Image {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeImage_lower(_ value: Image) -> RustBuffer {
+@Sendable public func FfiConverterTypeImage_lower(_ value: Image) -> RustBuffer {
     return FfiConverterTypeImage.lower(value)
 }
 
@@ -2265,7 +2258,7 @@ public func FfiConverterTypeMetadata_lift(_ buf: RustBuffer) throws -> Metadata 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeMetadata_lower(_ value: Metadata) -> RustBuffer {
+@Sendable public func FfiConverterTypeMetadata_lower(_ value: Metadata) -> RustBuffer {
     return FfiConverterTypeMetadata.lower(value)
 }
 
@@ -2296,114 +2289,110 @@ public struct Model: Equatable, Hashable, Codable {
     }
 
     
-public func cacheIdentifier() -> String  {
-    return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_shoji_fn_method_model_cache_identifier(
-            FfiConverterTypeModel_lower(self),$0
-    )
-})
-}
-    
-public func checkpointVersion() -> String?  {
-    return try!  FfiConverterOptionString.lift(try! rustCall() {
-    uniffi_shoji_fn_method_model_checkpoint_version(
-            FfiConverterTypeModel_lower(self),$0
-    )
-})
-}
-    
 public func filesystemPath() -> String?  {
     return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_model_filesystem_path(
-            FfiConverterTypeModel_lower(self),$0
+            FfiConverterTypeModel_lower(self),uniffiCallStatus
     )
 })
 }
     
 public func isChatCapable() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_model_is_chat_capable(
-            FfiConverterTypeModel_lower(self),$0
+            FfiConverterTypeModel_lower(self),uniffiCallStatus
     )
 })
 }
     
 public func isClassificationCapable() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_model_is_classification_capable(
-            FfiConverterTypeModel_lower(self),$0
+            FfiConverterTypeModel_lower(self),uniffiCallStatus
     )
 })
 }
     
 public func isDownloadable() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_model_is_downloadable(
-            FfiConverterTypeModel_lower(self),$0
+            FfiConverterTypeModel_lower(self),uniffiCallStatus
     )
 })
 }
     
 public func isOnDevice() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_model_is_on_device(
-            FfiConverterTypeModel_lower(self),$0
+            FfiConverterTypeModel_lower(self),uniffiCallStatus
     )
 })
 }
     
 public func isQuantized() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_model_is_quantized(
-            FfiConverterTypeModel_lower(self),$0
+            FfiConverterTypeModel_lower(self),uniffiCallStatus
     )
 })
 }
     
 public func isRemote() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_model_is_remote(
-            FfiConverterTypeModel_lower(self),$0
+            FfiConverterTypeModel_lower(self),uniffiCallStatus
     )
 })
 }
     
 public func isSpeculationCapable() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_model_is_speculation_capable(
-            FfiConverterTypeModel_lower(self),$0
+            FfiConverterTypeModel_lower(self),uniffiCallStatus
     )
 })
 }
     
 public func isTextToSpeechCapable() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_model_is_text_to_speech_capable(
-            FfiConverterTypeModel_lower(self),$0
+            FfiConverterTypeModel_lower(self),uniffiCallStatus
     )
 })
 }
     
 public func isTranslationCapable() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_model_is_translation_capable(
-            FfiConverterTypeModel_lower(self),$0
+            FfiConverterTypeModel_lower(self),uniffiCallStatus
+    )
+})
+}
+    
+public func isVisionCapable() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_shoji_fn_method_model_is_vision_capable(
+            FfiConverterTypeModel_lower(self),uniffiCallStatus
     )
 })
 }
     
 public func name() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_model_name(
-            FfiConverterTypeModel_lower(self),$0
-    )
-})
-}
-    
-public func repoIds() -> [String]  {
-    return try!  FfiConverterSequenceString.lift(try! rustCall() {
-    uniffi_shoji_fn_method_model_repo_ids(
-            FfiConverterTypeModel_lower(self),$0
+            FfiConverterTypeModel_lower(self),uniffiCallStatus
     )
 })
 }
@@ -2459,7 +2448,7 @@ public func FfiConverterTypeModel_lift(_ buf: RustBuffer) throws -> Model {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeModel_lower(_ value: Model) -> RustBuffer {
+@Sendable public func FfiConverterTypeModel_lower(_ value: Model) -> RustBuffer {
     return FfiConverterTypeModel.lower(value)
 }
 
@@ -2480,8 +2469,9 @@ public struct ModelBackend: Equatable, Hashable, Codable {
     
 public func name() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_modelbackend_name(
-            FfiConverterTypeModelBackend_lower(self),$0
+            FfiConverterTypeModelBackend_lower(self),uniffiCallStatus
     )
 })
 }
@@ -2525,7 +2515,7 @@ public func FfiConverterTypeModelBackend_lift(_ buf: RustBuffer) throws -> Model
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeModelBackend_lower(_ value: ModelBackend) -> RustBuffer {
+@Sendable public func FfiConverterTypeModelBackend_lower(_ value: ModelBackend) -> RustBuffer {
     return FfiConverterTypeModelBackend.lower(value)
 }
 
@@ -2546,8 +2536,9 @@ public struct ModelFamily: Equatable, Hashable, Codable {
     
 public func name() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_modelfamily_name(
-            FfiConverterTypeModelFamily_lower(self),$0
+            FfiConverterTypeModelFamily_lower(self),uniffiCallStatus
     )
 })
 }
@@ -2591,7 +2582,7 @@ public func FfiConverterTypeModelFamily_lift(_ buf: RustBuffer) throws -> ModelF
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeModelFamily_lower(_ value: ModelFamily) -> RustBuffer {
+@Sendable public func FfiConverterTypeModelFamily_lower(_ value: ModelFamily) -> RustBuffer {
     return FfiConverterTypeModelFamily.lower(value)
 }
 
@@ -2614,8 +2605,9 @@ public struct ModelProperties: Equatable, Hashable, Codable {
     
 public func name() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_modelproperties_name(
-            FfiConverterTypeModelProperties_lower(self),$0
+            FfiConverterTypeModelProperties_lower(self),uniffiCallStatus
     )
 })
 }
@@ -2661,7 +2653,7 @@ public func FfiConverterTypeModelProperties_lift(_ buf: RustBuffer) throws -> Mo
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeModelProperties_lower(_ value: ModelProperties) -> RustBuffer {
+@Sendable public func FfiConverterTypeModelProperties_lower(_ value: ModelProperties) -> RustBuffer {
     return FfiConverterTypeModelProperties.lower(value)
 }
 
@@ -2686,8 +2678,9 @@ public struct ModelQuantization: Equatable, Hashable, Codable {
     
 public func name() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_modelquantization_name(
-            FfiConverterTypeModelQuantization_lower(self),$0
+            FfiConverterTypeModelQuantization_lower(self),uniffiCallStatus
     )
 })
 }
@@ -2735,7 +2728,7 @@ public func FfiConverterTypeModelQuantization_lift(_ buf: RustBuffer) throws -> 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeModelQuantization_lower(_ value: ModelQuantization) -> RustBuffer {
+@Sendable public func FfiConverterTypeModelQuantization_lower(_ value: ModelQuantization) -> RustBuffer {
     return FfiConverterTypeModelQuantization.lower(value)
 }
 
@@ -2754,8 +2747,9 @@ public struct ModelRegistry: Equatable, Hashable, Codable {
     
 public func name() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_modelregistry_name(
-            FfiConverterTypeModelRegistry_lower(self),$0
+            FfiConverterTypeModelRegistry_lower(self),uniffiCallStatus
     )
 })
 }
@@ -2797,7 +2791,7 @@ public func FfiConverterTypeModelRegistry_lift(_ buf: RustBuffer) throws -> Mode
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeModelRegistry_lower(_ value: ModelRegistry) -> RustBuffer {
+@Sendable public func FfiConverterTypeModelRegistry_lower(_ value: ModelRegistry) -> RustBuffer {
     return FfiConverterTypeModelRegistry.lower(value)
 }
 
@@ -2816,8 +2810,9 @@ public struct ModelVendor: Equatable, Hashable, Codable {
     
 public func name() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_modelvendor_name(
-            FfiConverterTypeModelVendor_lower(self),$0
+            FfiConverterTypeModelVendor_lower(self),uniffiCallStatus
     )
 })
 }
@@ -2859,7 +2854,7 @@ public func FfiConverterTypeModelVendor_lift(_ buf: RustBuffer) throws -> ModelV
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeModelVendor_lower(_ value: ModelVendor) -> RustBuffer {
+@Sendable public func FfiConverterTypeModelVendor_lower(_ value: ModelVendor) -> RustBuffer {
     return FfiConverterTypeModelVendor.lower(value)
 }
 
@@ -2882,32 +2877,36 @@ public struct PcmBatch: Equatable, Hashable, Codable {
     
 public func batchSize() -> UInt32  {
     return try!  FfiConverterUInt32.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_pcmbatch_batch_size(
-            FfiConverterTypePcmBatch_lower(self),$0
+            FfiConverterTypePcmBatch_lower(self),uniffiCallStatus
     )
 })
 }
     
 public func duration() -> Double  {
     return try!  FfiConverterDouble.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_pcmbatch_duration(
-            FfiConverterTypePcmBatch_lower(self),$0
+            FfiConverterTypePcmBatch_lower(self),uniffiCallStatus
     )
 })
 }
     
 public func saveAsWav(path: String)throws   {try rustCallWithError(FfiConverterTypePcmBatchError_lift) {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_pcmbatch_save_as_wav(
             FfiConverterTypePcmBatch_lower(self),
-        FfiConverterString.lower(path),$0
+        FfiConverterString.lower(path),uniffiCallStatus
     )
 }
 }
     
 public func totalFrames() -> UInt32  {
     return try!  FfiConverterUInt32.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_pcmbatch_total_frames(
-            FfiConverterTypePcmBatch_lower(self),$0
+            FfiConverterTypePcmBatch_lower(self),uniffiCallStatus
     )
 })
 }
@@ -2953,66 +2952,8 @@ public func FfiConverterTypePcmBatch_lift(_ buf: RustBuffer) throws -> PcmBatch 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypePcmBatch_lower(_ value: PcmBatch) -> RustBuffer {
+@Sendable public func FfiConverterTypePcmBatch_lower(_ value: PcmBatch) -> RustBuffer {
     return FfiConverterTypePcmBatch.lower(value)
-}
-
-
-public struct Repository: Equatable, Hashable, Codable {
-    public var identifier: String
-    public var commitHash: String?
-    public var paths: [String]?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(identifier: String, commitHash: String?, paths: [String]?) {
-        self.identifier = identifier
-        self.commitHash = commitHash
-        self.paths = paths
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension Repository: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeRepository: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Repository {
-        return
-            try Repository(
-                identifier: FfiConverterString.read(from: &buf), 
-                commitHash: FfiConverterOptionString.read(from: &buf), 
-                paths: FfiConverterOptionSequenceString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: Repository, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.identifier, into: &buf)
-        FfiConverterOptionString.write(value.commitHash, into: &buf)
-        FfiConverterOptionSequenceString.write(value.paths, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeRepository_lift(_ buf: RustBuffer) throws -> Repository {
-    return try FfiConverterTypeRepository.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeRepository_lower(_ value: Repository) -> RustBuffer {
-    return FfiConverterTypeRepository.lower(value)
 }
 
 
@@ -3081,7 +3022,7 @@ public func FfiConverterTypeSamplingParameters_lift(_ buf: RustBuffer) throws ->
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSamplingParameters_lower(_ value: SamplingParameters) -> RustBuffer {
+@Sendable public func FfiConverterTypeSamplingParameters_lower(_ value: SamplingParameters) -> RustBuffer {
     return FfiConverterTypeSamplingParameters.lower(value)
 }
 
@@ -3135,7 +3076,7 @@ public func FfiConverterTypeTextToSpeechOutput_lift(_ buf: RustBuffer) throws ->
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTextToSpeechOutput_lower(_ value: TextToSpeechOutput) -> RustBuffer {
+@Sendable public func FfiConverterTypeTextToSpeechOutput_lower(_ value: TextToSpeechOutput) -> RustBuffer {
     return FfiConverterTypeTextToSpeechOutput.lower(value)
 }
 
@@ -3197,7 +3138,7 @@ public func FfiConverterTypeTextToSpeechStats_lift(_ buf: RustBuffer) throws -> 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTextToSpeechStats_lower(_ value: TextToSpeechStats) -> RustBuffer {
+@Sendable public func FfiConverterTypeTextToSpeechStats_lower(_ value: TextToSpeechStats) -> RustBuffer {
     return FfiConverterTypeTextToSpeechStats.lower(value)
 }
 
@@ -3255,7 +3196,7 @@ public func FfiConverterTypeToken_lift(_ buf: RustBuffer) throws -> Token {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeToken_lower(_ value: Token) -> RustBuffer {
+@Sendable public func FfiConverterTypeToken_lower(_ value: Token) -> RustBuffer {
     return FfiConverterTypeToken.lower(value)
 }
 
@@ -3313,7 +3254,7 @@ public func FfiConverterTypeToolCall_lift(_ buf: RustBuffer) throws -> ToolCall 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeToolCall_lower(_ value: ToolCall) -> RustBuffer {
+@Sendable public func FfiConverterTypeToolCall_lower(_ value: ToolCall) -> RustBuffer {
     return FfiConverterTypeToolCall.lower(value)
 }
 
@@ -3375,7 +3316,7 @@ public func FfiConverterTypeToolFunction_lift(_ buf: RustBuffer) throws -> ToolF
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeToolFunction_lower(_ value: ToolFunction) -> RustBuffer {
+@Sendable public func FfiConverterTypeToolFunction_lower(_ value: ToolFunction) -> RustBuffer {
     return FfiConverterTypeToolFunction.lower(value)
 }
 
@@ -3433,7 +3374,7 @@ public func FfiConverterTypeToolNamespace_lift(_ buf: RustBuffer) throws -> Tool
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeToolNamespace_lower(_ value: ToolNamespace) -> RustBuffer {
+@Sendable public func FfiConverterTypeToolNamespace_lower(_ value: ToolNamespace) -> RustBuffer {
     return FfiConverterTypeToolNamespace.lower(value)
 }
 
@@ -3483,12 +3424,13 @@ public func FfiConverterTypeValue_lift(_ buf: RustBuffer) throws -> Value {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeValue_lower(_ value: Value) -> RustBuffer {
+@Sendable public func FfiConverterTypeValue_lower(_ value: Value) -> RustBuffer {
     return FfiConverterTypeValue.lower(value)
 }
 
 
-public enum BackendError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
+public 
+enum BackendError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
 
     
     
@@ -3632,12 +3574,11 @@ public func FfiConverterTypeBackendError_lift(_ buf: RustBuffer) throws -> Backe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeBackendError_lower(_ value: BackendError) -> RustBuffer {
+@Sendable public func FfiConverterTypeBackendError_lower(_ value: BackendError) -> RustBuffer {
     return FfiConverterTypeBackendError.lower(value)
 }
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum ChatContentBlock: Equatable, Hashable, Codable {
     
@@ -3655,7 +3596,7 @@ public enum ChatContentBlock: Equatable, Hashable, Codable {
     )
     case text(value: String
     )
-    case image(url: String
+    case image(bytes: Data
     )
     case video(url: String
     )
@@ -3720,7 +3661,7 @@ public struct FfiConverterTypeChatContentBlock: FfiConverterRustBuffer {
         case 7: return .text(value: try FfiConverterString.read(from: &buf)
         )
         
-        case 8: return .image(url: try FfiConverterString.read(from: &buf)
+        case 8: return .image(bytes: try FfiConverterData.read(from: &buf)
         )
         
         case 9: return .video(url: try FfiConverterString.read(from: &buf)
@@ -3793,9 +3734,9 @@ public struct FfiConverterTypeChatContentBlock: FfiConverterRustBuffer {
             FfiConverterString.write(value, into: &buf)
             
         
-        case let .image(url):
+        case let .image(bytes):
             writeInt(&buf, Int32(8))
-            FfiConverterString.write(url, into: &buf)
+            FfiConverterData.write(bytes, into: &buf)
             
         
         case let .video(url):
@@ -3862,13 +3803,12 @@ public func FfiConverterTypeChatContentBlock_lift(_ buf: RustBuffer) throws -> C
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChatContentBlock_lower(_ value: ChatContentBlock) -> RustBuffer {
+@Sendable public func FfiConverterTypeChatContentBlock_lower(_ value: ChatContentBlock) -> RustBuffer {
     return FfiConverterTypeChatContentBlock.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum ChatContentBlockType: Equatable, Hashable, Codable {
     
@@ -4034,13 +3974,12 @@ public func FfiConverterTypeChatContentBlockType_lift(_ buf: RustBuffer) throws 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChatContentBlockType_lower(_ value: ChatContentBlockType) -> RustBuffer {
+@Sendable public func FfiConverterTypeChatContentBlockType_lower(_ value: ChatContentBlockType) -> RustBuffer {
     return FfiConverterTypeChatContentBlockType.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum ChatReplyFinishReason: Equatable, Hashable, Codable {
     
@@ -4129,13 +4068,12 @@ public func FfiConverterTypeChatReplyFinishReason_lift(_ buf: RustBuffer) throws
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChatReplyFinishReason_lower(_ value: ChatReplyFinishReason) -> RustBuffer {
+@Sendable public func FfiConverterTypeChatReplyFinishReason_lower(_ value: ChatReplyFinishReason) -> RustBuffer {
     return FfiConverterTypeChatReplyFinishReason.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum ChatReplyJoulesPerToken: Equatable, Hashable, Codable {
     
@@ -4148,8 +4086,9 @@ public enum ChatReplyJoulesPerToken: Equatable, Hashable, Codable {
 
 public func total() -> Double  {
     return try!  FfiConverterDouble.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_chatreplyjoulespertoken_total(
-            FfiConverterTypeChatReplyJoulesPerToken_lower(self),$0
+            FfiConverterTypeChatReplyJoulesPerToken_lower(self),uniffiCallStatus
     )
 })
 }
@@ -4213,13 +4152,12 @@ public func FfiConverterTypeChatReplyJoulesPerToken_lift(_ buf: RustBuffer) thro
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChatReplyJoulesPerToken_lower(_ value: ChatReplyJoulesPerToken) -> RustBuffer {
+@Sendable public func FfiConverterTypeChatReplyJoulesPerToken_lower(_ value: ChatReplyJoulesPerToken) -> RustBuffer {
     return FfiConverterTypeChatReplyJoulesPerToken.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum ChatRole: Equatable, Hashable, Codable {
     
@@ -4311,13 +4249,12 @@ public func FfiConverterTypeChatRole_lift(_ buf: RustBuffer) throws -> ChatRole 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChatRole_lower(_ value: ChatRole) -> RustBuffer {
+@Sendable public func FfiConverterTypeChatRole_lower(_ value: ChatRole) -> RustBuffer {
     return FfiConverterTypeChatRole.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum ClassificationRole: Equatable, Hashable, Codable {
     
@@ -4378,13 +4315,12 @@ public func FfiConverterTypeClassificationRole_lift(_ buf: RustBuffer) throws ->
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeClassificationRole_lower(_ value: ClassificationRole) -> RustBuffer {
+@Sendable public func FfiConverterTypeClassificationRole_lower(_ value: ClassificationRole) -> RustBuffer {
     return FfiConverterTypeClassificationRole.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum ContextLength: Equatable, Hashable, Codable {
     
@@ -4455,13 +4391,12 @@ public func FfiConverterTypeContextLength_lift(_ buf: RustBuffer) throws -> Cont
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeContextLength_lower(_ value: ContextLength) -> RustBuffer {
+@Sendable public func FfiConverterTypeContextLength_lower(_ value: ContextLength) -> RustBuffer {
     return FfiConverterTypeContextLength.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum DecisionAnswer: Equatable, Hashable, Codable {
     
@@ -4541,13 +4476,12 @@ public func FfiConverterTypeDecisionAnswer_lift(_ buf: RustBuffer) throws -> Dec
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDecisionAnswer_lower(_ value: DecisionAnswer) -> RustBuffer {
+@Sendable public func FfiConverterTypeDecisionAnswer_lower(_ value: DecisionAnswer) -> RustBuffer {
     return FfiConverterTypeDecisionAnswer.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum DecisionQuestion: Equatable, Hashable, Codable {
     
@@ -4628,13 +4562,12 @@ public func FfiConverterTypeDecisionQuestion_lift(_ buf: RustBuffer) throws -> D
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDecisionQuestion_lower(_ value: DecisionQuestion) -> RustBuffer {
+@Sendable public func FfiConverterTypeDecisionQuestion_lower(_ value: DecisionQuestion) -> RustBuffer {
     return FfiConverterTypeDecisionQuestion.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum Grammar: Equatable, Hashable, Codable {
     
@@ -4708,87 +4641,12 @@ public func FfiConverterTypeGrammar_lift(_ buf: RustBuffer) throws -> Grammar {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeGrammar_lower(_ value: Grammar) -> RustBuffer {
+@Sendable public func FfiConverterTypeGrammar_lower(_ value: Grammar) -> RustBuffer {
     return FfiConverterTypeGrammar.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
-public enum HashMethod: Equatable, Hashable, Codable {
-    
-    case crc32c
-    case sha256
-    case gitBlobSha1
-
-
-
-
-
-}
-
-#if compiler(>=6)
-extension HashMethod: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeHashMethod: FfiConverterRustBuffer {
-    typealias SwiftType = HashMethod
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> HashMethod {
-        let variant: Int32 = try readInt(&buf)
-        switch variant {
-        
-        case 1: return .crc32c
-        
-        case 2: return .sha256
-        
-        case 3: return .gitBlobSha1
-        
-        default: throw UniffiInternalError.unexpectedEnumCase
-        }
-    }
-
-    public static func write(_ value: HashMethod, into buf: inout [UInt8]) {
-        switch value {
-        
-        
-        case .crc32c:
-            writeInt(&buf, Int32(1))
-        
-        
-        case .sha256:
-            writeInt(&buf, Int32(2))
-        
-        
-        case .gitBlobSha1:
-            writeInt(&buf, Int32(3))
-        
-        }
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeHashMethod_lift(_ buf: RustBuffer) throws -> HashMethod {
-    return try FfiConverterTypeHashMethod.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeHashMethod_lower(_ value: HashMethod) -> RustBuffer {
-    return FfiConverterTypeHashMethod.lower(value)
-}
-
-
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
 public enum ImageFormat: Equatable, Hashable, Codable {
     
@@ -4856,13 +4714,12 @@ public func FfiConverterTypeImageFormat_lift(_ buf: RustBuffer) throws -> ImageF
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeImageFormat_lower(_ value: ImageFormat) -> RustBuffer {
+@Sendable public func FfiConverterTypeImageFormat_lower(_ value: ImageFormat) -> RustBuffer {
     return FfiConverterTypeImageFormat.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum ImageTheme: Equatable, Hashable, Codable {
     
@@ -4923,20 +4780,18 @@ public func FfiConverterTypeImageTheme_lift(_ buf: RustBuffer) throws -> ImageTh
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeImageTheme_lower(_ value: ImageTheme) -> RustBuffer {
+@Sendable public func FfiConverterTypeImageTheme_lower(_ value: ImageTheme) -> RustBuffer {
     return FfiConverterTypeImageTheme.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum ModelAccessibility: Equatable, Hashable, Codable {
     
     case onDevice(source: ModelSource
     )
-    case remote(repository: Repository?
-    )
+    case remote
 
 
 
@@ -4961,8 +4816,7 @@ public struct FfiConverterTypeModelAccessibility: FfiConverterRustBuffer {
         case 1: return .onDevice(source: try FfiConverterTypeModelSource.read(from: &buf)
         )
         
-        case 2: return .remote(repository: try FfiConverterOptionTypeRepository.read(from: &buf)
-        )
+        case 2: return .remote
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -4977,10 +4831,9 @@ public struct FfiConverterTypeModelAccessibility: FfiConverterRustBuffer {
             FfiConverterTypeModelSource.write(source, into: &buf)
             
         
-        case let .remote(repository):
+        case .remote:
             writeInt(&buf, Int32(2))
-            FfiConverterOptionTypeRepository.write(repository, into: &buf)
-            
+        
         }
     }
 }
@@ -4996,17 +4849,19 @@ public func FfiConverterTypeModelAccessibility_lift(_ buf: RustBuffer) throws ->
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeModelAccessibility_lower(_ value: ModelAccessibility) -> RustBuffer {
+@Sendable public func FfiConverterTypeModelAccessibility_lower(_ value: ModelAccessibility) -> RustBuffer {
     return FfiConverterTypeModelAccessibility.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum ModelSource: Equatable, Hashable, Codable {
     
-    case registry(toolchainVersion: String, repository: Repository?, sourceRepository: Repository?, files: [File]
+    /**
+     * The Hugging Face repository named by the model identifier, at this commit.
+     */
+    case registry(commitHash: String
     )
     case filesystem(path: String
     )
@@ -5031,7 +4886,7 @@ public struct FfiConverterTypeModelSource: FfiConverterRustBuffer {
         let variant: Int32 = try readInt(&buf)
         switch variant {
         
-        case 1: return .registry(toolchainVersion: try FfiConverterString.read(from: &buf), repository: try FfiConverterOptionTypeRepository.read(from: &buf), sourceRepository: try FfiConverterOptionTypeRepository.read(from: &buf), files: try FfiConverterSequenceTypeFile.read(from: &buf)
+        case 1: return .registry(commitHash: try FfiConverterString.read(from: &buf)
         )
         
         case 2: return .filesystem(path: try FfiConverterString.read(from: &buf)
@@ -5045,12 +4900,9 @@ public struct FfiConverterTypeModelSource: FfiConverterRustBuffer {
         switch value {
         
         
-        case let .registry(toolchainVersion,repository,sourceRepository,files):
+        case let .registry(commitHash):
             writeInt(&buf, Int32(1))
-            FfiConverterString.write(toolchainVersion, into: &buf)
-            FfiConverterOptionTypeRepository.write(repository, into: &buf)
-            FfiConverterOptionTypeRepository.write(sourceRepository, into: &buf)
-            FfiConverterSequenceTypeFile.write(files, into: &buf)
+            FfiConverterString.write(commitHash, into: &buf)
             
         
         case let .filesystem(path):
@@ -5072,17 +4924,17 @@ public func FfiConverterTypeModelSource_lift(_ buf: RustBuffer) throws -> ModelS
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeModelSource_lower(_ value: ModelSource) -> RustBuffer {
+@Sendable public func FfiConverterTypeModelSource_lower(_ value: ModelSource) -> RustBuffer {
     return FfiConverterTypeModelSource.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum ModelSpecialization: Equatable, Hashable, Codable {
     
-    case chat
+    case chat(supportsVision: Bool
+    )
     case classification
     case decision
     case textToSpeech
@@ -5109,7 +4961,8 @@ public struct FfiConverterTypeModelSpecialization: FfiConverterRustBuffer {
         let variant: Int32 = try readInt(&buf)
         switch variant {
         
-        case 1: return .chat
+        case 1: return .chat(supportsVision: try FfiConverterBool.read(from: &buf)
+        )
         
         case 2: return .classification
         
@@ -5129,9 +4982,10 @@ public struct FfiConverterTypeModelSpecialization: FfiConverterRustBuffer {
         switch value {
         
         
-        case .chat:
+        case let .chat(supportsVision):
             writeInt(&buf, Int32(1))
-        
+            FfiConverterBool.write(supportsVision, into: &buf)
+            
         
         case .classification:
             writeInt(&buf, Int32(2))
@@ -5167,13 +5021,14 @@ public func FfiConverterTypeModelSpecialization_lift(_ buf: RustBuffer) throws -
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeModelSpecialization_lower(_ value: ModelSpecialization) -> RustBuffer {
+@Sendable public func FfiConverterTypeModelSpecialization_lower(_ value: ModelSpecialization) -> RustBuffer {
     return FfiConverterTypeModelSpecialization.lower(value)
 }
 
 
 
-public enum PcmBatchError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
+public 
+enum PcmBatchError: Swift.Error, Equatable, Hashable, Codable, Foundation.LocalizedError {
 
     
     
@@ -5242,12 +5097,11 @@ public func FfiConverterTypePcmBatchError_lift(_ buf: RustBuffer) throws -> PcmB
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypePcmBatchError_lower(_ value: PcmBatchError) -> RustBuffer {
+@Sendable public func FfiConverterTypePcmBatchError_lower(_ value: PcmBatchError) -> RustBuffer {
     return FfiConverterTypePcmBatchError.lower(value)
 }
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum ReasoningEffort: Equatable, Hashable, Codable {
     
@@ -5336,13 +5190,12 @@ public func FfiConverterTypeReasoningEffort_lift(_ buf: RustBuffer) throws -> Re
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeReasoningEffort_lower(_ value: ReasoningEffort) -> RustBuffer {
+@Sendable public func FfiConverterTypeReasoningEffort_lower(_ value: ReasoningEffort) -> RustBuffer {
     return FfiConverterTypeReasoningEffort.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum ReplyEnergy: Equatable, Hashable, Codable {
     
@@ -5355,8 +5208,9 @@ public enum ReplyEnergy: Equatable, Hashable, Codable {
 
 public func total() -> Double  {
     return try!  FfiConverterDouble.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_method_replyenergy_total(
-            FfiConverterTypeReplyEnergy_lower(self),$0
+            FfiConverterTypeReplyEnergy_lower(self),uniffiCallStatus
     )
 })
 }
@@ -5420,13 +5274,12 @@ public func FfiConverterTypeReplyEnergy_lift(_ buf: RustBuffer) throws -> ReplyE
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeReplyEnergy_lower(_ value: ReplyEnergy) -> RustBuffer {
+@Sendable public func FfiConverterTypeReplyEnergy_lower(_ value: ReplyEnergy) -> RustBuffer {
     return FfiConverterTypeReplyEnergy.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum SamplingMethod: Equatable, Hashable, Codable {
     
@@ -5495,13 +5348,12 @@ public func FfiConverterTypeSamplingMethod_lift(_ buf: RustBuffer) throws -> Sam
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSamplingMethod_lower(_ value: SamplingMethod) -> RustBuffer {
+@Sendable public func FfiConverterTypeSamplingMethod_lower(_ value: SamplingMethod) -> RustBuffer {
     return FfiConverterTypeSamplingMethod.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum SamplingPolicy: Equatable, Hashable, Codable {
     
@@ -5565,13 +5417,12 @@ public func FfiConverterTypeSamplingPolicy_lift(_ buf: RustBuffer) throws -> Sam
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSamplingPolicy_lower(_ value: SamplingPolicy) -> RustBuffer {
+@Sendable public func FfiConverterTypeSamplingPolicy_lower(_ value: SamplingPolicy) -> RustBuffer {
     return FfiConverterTypeSamplingPolicy.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum SamplingSeed: Equatable, Hashable, Codable {
     
@@ -5635,13 +5486,12 @@ public func FfiConverterTypeSamplingSeed_lift(_ buf: RustBuffer) throws -> Sampl
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSamplingSeed_lower(_ value: SamplingSeed) -> RustBuffer {
+@Sendable public func FfiConverterTypeSamplingSeed_lower(_ value: SamplingSeed) -> RustBuffer {
     return FfiConverterTypeSamplingSeed.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum ToolDescription: Equatable, Hashable, Codable {
     
@@ -5698,13 +5548,12 @@ public func FfiConverterTypeToolDescription_lift(_ buf: RustBuffer) throws -> To
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeToolDescription_lower(_ value: ToolDescription) -> RustBuffer {
+@Sendable public func FfiConverterTypeToolDescription_lower(_ value: ToolDescription) -> RustBuffer {
     return FfiConverterTypeToolDescription.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum TranslationPayload: Equatable, Hashable, Codable {
     
@@ -5771,7 +5620,7 @@ public func FfiConverterTypeTranslationPayload_lift(_ buf: RustBuffer) throws ->
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTranslationPayload_lower(_ value: TranslationPayload) -> RustBuffer {
+@Sendable public func FfiConverterTypeTranslationPayload_lower(_ value: TranslationPayload) -> RustBuffer {
     return FfiConverterTypeTranslationPayload.lower(value)
 }
 
@@ -5971,30 +5820,6 @@ fileprivate struct FfiConverterOptionTypeModelQuantization: FfiConverterRustBuff
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterOptionTypeRepository: FfiConverterRustBuffer {
-    typealias SwiftType = Repository?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeRepository.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeRepository.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterOptionTypeValue: FfiConverterRustBuffer {
     typealias SwiftType = Value?
 
@@ -6139,30 +5964,6 @@ fileprivate struct FfiConverterOptionTypeReplyEnergy: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterOptionSequenceString: FfiConverterRustBuffer {
-    typealias SwiftType = [String]?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterSequenceString.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterSequenceString.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterSequenceUInt32: FfiConverterRustBuffer {
     typealias SwiftType = [UInt32]
 
@@ -6280,56 +6081,6 @@ fileprivate struct FfiConverterSequenceTypeDecisionResult: FfiConverterRustBuffe
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeDecisionResult.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterSequenceTypeFile: FfiConverterRustBuffer {
-    typealias SwiftType = [File]
-
-    public static func write(_ value: [File], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeFile.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [File] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [File]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeFile.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterSequenceTypeHash: FfiConverterRustBuffer {
-    typealias SwiftType = [Hash]
-
-    public static func write(_ value: [Hash], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeHash.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [Hash] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [Hash]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeHash.read(from: &buf))
         }
         return seq
     }
@@ -6613,19 +6364,22 @@ fileprivate struct FfiConverterDictionaryStringTypeValue: FfiConverterRustBuffer
 }
 public func cancelTokenCreate() -> CancelToken  {
     return try!  FfiConverterTypeCancelToken_lift(try! rustCall() {
-    uniffi_shoji_fn_func_cancel_token_create($0
+        uniffiCallStatus in
+    uniffi_shoji_fn_func_cancel_token_create(uniffiCallStatus
     )
 })
 }
 public func metadataExternal(name: String) -> Metadata  {
     return try!  FfiConverterTypeMetadata_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_func_metadata_external(
-        FfiConverterString.lower(name),$0
+        FfiConverterString.lower(name),uniffiCallStatus
     )
 })
 }
 public func modelExternal(identifier: String, registryIdentifier: String, registryName: String, backendIdentifier: String, backendName: String, backendVersion: String, specializations: [ModelSpecialization], accessibility: ModelAccessibility, encoding: Value?) -> Model  {
     return try!  FfiConverterTypeModel_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_func_model_external(
         FfiConverterString.lower(identifier),
         FfiConverterString.lower(registryIdentifier),
@@ -6635,70 +6389,80 @@ public func modelExternal(identifier: String, registryIdentifier: String, regist
         FfiConverterString.lower(backendVersion),
         FfiConverterSequenceTypeModelSpecialization.lower(specializations),
         FfiConverterTypeModelAccessibility_lower(accessibility),
-        FfiConverterOptionTypeValue.lower(encoding),$0
+        FfiConverterOptionTypeValue.lower(encoding),uniffiCallStatus
     )
 })
 }
 public func chatConfigCreate() -> ChatConfig  {
     return try!  FfiConverterTypeChatConfig_lift(try! rustCall() {
-    uniffi_shoji_fn_func_chat_config_create($0
+        uniffiCallStatus in
+    uniffi_shoji_fn_func_chat_config_create(uniffiCallStatus
     )
 })
 }
 public func chatMessageAssistant() -> ChatMessage  {
     return try!  FfiConverterTypeChatMessage_lift(try! rustCall() {
-    uniffi_shoji_fn_func_chat_message_assistant($0
+        uniffiCallStatus in
+    uniffi_shoji_fn_func_chat_message_assistant(uniffiCallStatus
     )
 })
 }
 public func chatMessageDeveloper() -> ChatMessage  {
     return try!  FfiConverterTypeChatMessage_lift(try! rustCall() {
-    uniffi_shoji_fn_func_chat_message_developer($0
+        uniffiCallStatus in
+    uniffi_shoji_fn_func_chat_message_developer(uniffiCallStatus
     )
 })
 }
 public func chatMessageForRole(role: ChatRole) -> ChatMessage  {
     return try!  FfiConverterTypeChatMessage_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_func_chat_message_for_role(
-        FfiConverterTypeChatRole_lower(role),$0
+        FfiConverterTypeChatRole_lower(role),uniffiCallStatus
     )
 })
 }
 public func chatMessageSystem() -> ChatMessage  {
     return try!  FfiConverterTypeChatMessage_lift(try! rustCall() {
-    uniffi_shoji_fn_func_chat_message_system($0
+        uniffiCallStatus in
+    uniffi_shoji_fn_func_chat_message_system(uniffiCallStatus
     )
 })
 }
 public func chatMessageTool() -> ChatMessage  {
     return try!  FfiConverterTypeChatMessage_lift(try! rustCall() {
-    uniffi_shoji_fn_func_chat_message_tool($0
+        uniffiCallStatus in
+    uniffi_shoji_fn_func_chat_message_tool(uniffiCallStatus
     )
 })
 }
 public func chatMessageUser() -> ChatMessage  {
     return try!  FfiConverterTypeChatMessage_lift(try! rustCall() {
-    uniffi_shoji_fn_func_chat_message_user($0
+        uniffiCallStatus in
+    uniffi_shoji_fn_func_chat_message_user(uniffiCallStatus
     )
 })
 }
 public func chatReplyConfigCreate() -> ChatReplyConfig  {
     return try!  FfiConverterTypeChatReplyConfig_lift(try! rustCall() {
-    uniffi_shoji_fn_func_chat_reply_config_create($0
+        uniffiCallStatus in
+    uniffi_shoji_fn_func_chat_reply_config_create(uniffiCallStatus
     )
 })
 }
 public func classificationMessageAssistant(content: String) -> ClassificationMessage  {
     return try!  FfiConverterTypeClassificationMessage_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_func_classification_message_assistant(
-        FfiConverterString.lower(content),$0
+        FfiConverterString.lower(content),uniffiCallStatus
     )
 })
 }
 public func classificationMessageUser(content: String) -> ClassificationMessage  {
     return try!  FfiConverterTypeClassificationMessage_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_shoji_fn_func_classification_message_user(
-        FfiConverterString.lower(content),$0
+        FfiConverterString.lower(content),uniffiCallStatus
     )
 })
 }
@@ -6712,55 +6476,55 @@ private enum InitializationResult {
 // the code inside is only computed once.
 private let initializationResult: InitializationResult = {
     // Get the bindings contract version from our ComponentInterface
-    let bindings_contract_version = 30
+    let bindings_contract_version = 33
     // Get the scaffolding contract version by calling the into the dylib
     let scaffolding_contract_version = ffi_shoji_uniffi_contract_version()
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_shoji_checksum_func_cancel_token_create() != 2825) {
+    if (uniffi_shoji_checksum_func_cancel_token_create() != 53567) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_shoji_checksum_func_metadata_external() != 17881) {
+    if (uniffi_shoji_checksum_func_metadata_external() != 30291) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_shoji_checksum_func_model_external() != 45448) {
+    if (uniffi_shoji_checksum_func_model_external() != 50321) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_shoji_checksum_func_chat_config_create() != 48867) {
+    if (uniffi_shoji_checksum_func_chat_config_create() != 46664) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_shoji_checksum_func_chat_message_assistant() != 14397) {
+    if (uniffi_shoji_checksum_func_chat_message_assistant() != 43837) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_shoji_checksum_func_chat_message_developer() != 24284) {
+    if (uniffi_shoji_checksum_func_chat_message_developer() != 32629) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_shoji_checksum_func_chat_message_for_role() != 13608) {
+    if (uniffi_shoji_checksum_func_chat_message_for_role() != 64743) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_shoji_checksum_func_chat_message_system() != 58558) {
+    if (uniffi_shoji_checksum_func_chat_message_system() != 29600) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_shoji_checksum_func_chat_message_tool() != 43628) {
+    if (uniffi_shoji_checksum_func_chat_message_tool() != 3483) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_shoji_checksum_func_chat_message_user() != 17601) {
+    if (uniffi_shoji_checksum_func_chat_message_user() != 7615) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_shoji_checksum_func_chat_reply_config_create() != 29041) {
+    if (uniffi_shoji_checksum_func_chat_reply_config_create() != 28780) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_shoji_checksum_func_classification_message_assistant() != 52835) {
+    if (uniffi_shoji_checksum_func_classification_message_assistant() != 761) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_shoji_checksum_func_classification_message_user() != 49384) {
+    if (uniffi_shoji_checksum_func_classification_message_user() != 61109) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_shoji_checksum_method_canceltoken_cancel() != 25416) {
+    if (uniffi_shoji_checksum_method_canceltoken_cancel() != 46365) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_shoji_checksum_method_canceltoken_is_cancelled() != 36980) {
+    if (uniffi_shoji_checksum_method_canceltoken_is_cancelled() != 10637) {
         return InitializationResult.apiChecksumMismatch
     }
 

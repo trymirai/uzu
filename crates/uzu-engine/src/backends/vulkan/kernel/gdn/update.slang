@@ -2,7 +2,7 @@ import definitions;
 import common.activation;
 import common.workgroup_reduction;
 import gdn.prefill_prep;
-import generated.delta_net;
+import generated.constants;
 
 static const uint DELTA_NET_UPDATE_THREADS = 128;
 static const uint DELTA_NET_UPDATE_LANES = 8;
@@ -11,7 +11,7 @@ static const uint DELTA_NET_UPDATE_ROWS = DELTA_NET_UPDATE_THREADS / DELTA_NET_U
 
 [[Variants("T", "float, bf16")]]
 [[Kernel]]
-[[Precondition("new", "HEAD_K_DIM == crate::backends::vulkan::gpu_types::delta_net::DELTA_NET_HEAD_K_DIM")]]
+[[Precondition("new", "HEAD_K_DIM == crate::backends::vulkan::gpu_types::constants::DELTA_NET_HEAD_K_DIM")]]
 [[Precondition("encode", "num_k_heads > 0 && num_v_heads.is_multiple_of(num_k_heads)")]]
 func DeltaNetUpdate<T: IStorageFloat>(
   Ptr<T, Access.Read> in_proj,

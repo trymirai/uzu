@@ -15,20 +15,28 @@ use crate::{
             gpu_types::quantization_method::QuantizationMethod,
             kernel::{
                 Kernels,
-                matmul::{MatmulA, MatmulArguments, MatmulB, MatmulDOps, MatmulGather, MatmulKernel, MatmulOutput},
+                matmul::{
+                    ActivationFormat, MatmulA, MatmulArguments, MatmulB, MatmulDOps, MatmulGather, MatmulKernel,
+                    MatmulOutput,
+                },
             },
         },
         cpu::Cpu,
+    },
+    config::weight_matrix::{
+        AnyWeightMatrixSpec, Layout,
+        full_precision_spec::FullPrecisionSpec,
+        output_stack::{OutputStackPart, OutputStackSpec},
     },
     data_type::DataTypeRepr,
     encodable_block::linear::{InputAccess, InputPreparationMode, OutputBasis, OutputRows, OutputStack},
     safetensors::ParameterLoader,
     tests::{
-        assert::assert_eq_float,
+        assert::{assert_eq_float, assert_parity},
         helpers::{
             buffer_readback, buffer_to_vec, create_buffer_with_data, for_each_backend, for_each_non_cpu_backend,
         },
-        matmul::{QuantBuffers, QuantInput, run_quant_cpu},
+        matmul::{QuantBuffers, QuantInput, quant_tolerance, run_quant_cpu},
     },
 };
 
@@ -118,9 +126,7 @@ fn get_output<T: DataTypeRepr + Float, B: Backend>(input: &Input<T>) -> Vec<T> {
     run_gemv::<B, T>(
         &context,
         &a,
-        MatmulB::FullPrecision {
-            b: &weights,
-        },
+        MatmulB::full_precision(&weights),
         ids.as_ref().map(|indices| MatmulGather {
             indices,
             first_row: input.gather_first_row,
@@ -152,6 +158,9 @@ fn test<T: DataTypeRepr + Float + Debug + Display>(
 #[case::m1(1, 128, 64)]
 #[case::batched(4, 128, 64)]
 #[case::max_batch(8, 128, 64)]
+#[case::batched_by_three(6, 128, 64)]
+#[case::batched_unaligned_n(2, 128, 11)]
+#[case::batched_split_k(8, 2048, 256)]
 #[case::unaligned_k(1, 33, 64)]
 #[case::unaligned_n(1, 128, 11)]
 #[case::large(1, 4096, 2048)]
@@ -197,6 +206,9 @@ fn group_major_gemv_bf16(
 #[case::m1(1, 128, 64)]
 #[case::batched(4, 128, 64)]
 #[case::max_batch(8, 128, 64)]
+#[case::batched_by_three(6, 128, 64)]
+#[case::batched_unaligned_n(2, 128, 11)]
+#[case::batched_split_k(8, 2048, 256)]
 #[case::unaligned_k(1, 33, 64)]
 #[case::unaligned_n(1, 128, 11)]
 #[case::large(1, 4096, 2048)]
@@ -216,7 +228,7 @@ fn assert_gather<T: DataTypeRepr + Float + Debug + Display>(
     vocab: usize,
     ids_per_row: usize,
     first_row: usize,
-    eps: f32,
+    (rel_tol, abs_tol): (f64, f64),
     name: &str,
 ) {
     let mut expected = vec![T::from(UNWRITTEN).unwrap(); m * ids_per_row];
@@ -228,7 +240,7 @@ fn assert_gather<T: DataTypeRepr + Float + Debug + Display>(
             }
         }
     }
-    assert_eq_float(&expected, gather, eps, &format!("gather vs dense ({name})"));
+    assert_parity(&format!("gather vs dense ({name})"), &expected, gather, rel_tol, abs_tol);
 }
 
 fn fp_gather_case<T: DataTypeRepr + Float + Debug + Display>(
@@ -246,7 +258,8 @@ fn fp_gather_case<T: DataTypeRepr + Float + Debug + Display>(
     input.gather_first_row = first_row as u32;
     for_each_backend!(|B| {
         let gather = get_output::<T, B>(&input);
-        assert_gather(&dense, &gather, &ids, m, vocab, ids_per_row, first_row, eps, std::any::type_name::<B>());
+        let tolerance = (0.0, f64::from(eps));
+        assert_gather(&dense, &gather, &ids, m, vocab, ids_per_row, first_row, tolerance, std::any::type_name::<B>());
         if soft_cap.is_none() && first_row == 0 {
             let bytes = bytemuck::cast_slice(input.b.as_ref());
             let header = serde_json::to_vec(&serde_json::json!({
@@ -257,10 +270,18 @@ fn fp_gather_case<T: DataTypeRepr + Float + Debug + Display>(
             std::fs::write(&path, [(header.len() as u64).to_le_bytes().as_slice(), &header, bytes].concat()).unwrap();
             let context = block_on(<B as Backend>::Context::new()).unwrap();
             let loader = block_on(ParameterLoader::<B>::new(&path, &context)).unwrap();
-            let part =
-                serde_json::json!({"rows": vocab / 2, "spec": {"type": "FullPrecisionSpec", "layout": "output_input"}});
-            let spec =
-                serde_json::from_value(serde_json::json!({"type": "OutputStackSpec", "parts": [part, part]})).unwrap();
+            let part = OutputStackPart {
+                rows: (vocab / 2) as u32,
+                spec: AnyWeightMatrixSpec::FullPrecisionSpec(FullPrecisionSpec {
+                    ty: Default::default(),
+                    layout: Layout::OutputInput,
+                }),
+            };
+            let spec = AnyWeightMatrixSpec::OutputStackSpec(OutputStackSpec {
+                ty: Default::default(),
+                parts: Box::new([part.clone(), part]),
+                has_row_positions: false,
+            });
             let (stack, _) = block_on(OutputStack::load(
                 k as u32,
                 vocab as u32,
@@ -298,7 +319,7 @@ fn fp_gather_case<T: DataTypeRepr + Float + Debug + Display>(
                 } else {
                     (0..m).flat_map(|_| 0..count as u32).collect()
                 };
-                assert_gather(&dense, &actual, &selected, m, vocab, count, 0, eps, "stacked readout");
+                assert_gather(&dense, &actual, &selected, m, vocab, count, 0, (0.0, f64::from(eps)), "stacked readout");
                 assert_eq!(buffer_to_vec::<B, T>(&context, &source).as_slice(), input.a.as_ref());
             }
         }
@@ -314,6 +335,12 @@ fn quant_gather_case(
     let ids: Vec<u32> = (0..m * ids_per_row).map(|i| ((i * 37 + 11) % vocab) as u32).collect();
     let dense = run_quant_cpu(&input);
     for_each_backend!(|B| {
+        // Vulkan quantizes activations to int8, so it gets the dense quantized matmul tests' tolerance.
+        let tolerance = if <B as Backend>::NAME == "vulkan" {
+            quant_tolerance(ActivationFormat::Bf16, &dense)
+        } else {
+            (0.0, f64::from(eps))
+        };
         let context = block_on(<B as Backend>::Context::new()).expect("context");
         let buffers = QuantBuffers::<B, bf16>::allocate(&context, &input);
         let ids_alloc = create_buffer_with_data::<B, u32>(&context, &ids);
@@ -331,7 +358,7 @@ fn quant_gather_case(
             k,
             None,
         );
-        assert_gather(&dense, &gather, &ids, m, vocab, ids_per_row, first_row, eps, std::any::type_name::<B>());
+        assert_gather(&dense, &gather, &ids, m, vocab, ids_per_row, first_row, tolerance, std::any::type_name::<B>());
     });
 }
 

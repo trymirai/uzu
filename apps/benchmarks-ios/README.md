@@ -19,7 +19,7 @@ On the Mac:
 
 On the iPhone or iPad:
 
-- iOS 26.4 or newer, Developer Mode on (Settings, Privacy & Security), and paired with the Mac: connect it once with a cable and trust the Mac.
+- iOS 27.0 or newer, Developer Mode on (Settings, Privacy & Security), and paired with the Mac: connect it once with a cable and trust the Mac.
 - The first run of the `Benchmarks` scheme from Xcode registers the device with the Mirai team and installs the app. After that, `platform-ios` launches the installed app.
 
 ## Build
@@ -57,4 +57,4 @@ EOF
 uv run pytest --engine ios --ios-engine uzu
 ```
 
-`push` copies a model that is already on this Mac, so the device does not download it: a uzu registry identifier from `~/.cache/mirai`, after the model has run on this Mac; a Hugging Face repository from the Hugging Face cache, after `hf download` or a run on this Mac; or a directory, which lands in the app's Documents folder and is referenced as `models/<name>`. `delete` takes a path that `models` reports.
+`push` copies a model that is already on this Mac, so the device does not download it: a repository that uzu has downloaded in full to `~/.cache/mirai`, which goes to uzu's cache on the device; a Hugging Face repository from the Hugging Face cache, after `hf download` or a run on this Mac; or a directory, which lands in the app's Documents folder and is referenced as `models/<name>`. `delete` takes a path that `models` reports.

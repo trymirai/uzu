@@ -18,5 +18,6 @@
   "trymirai/Qwen3.8-27B-M": {
     "model": "lmstudio-community/Qwen3.8-27B-MLX-4bit",
     "draft_model": "incoai/Qwen3.8-27B-DFlash2"
-  }
+  },
+  "trymirai/Qwen4-35B-A3B-M": "nace-ai/Qwen4-35B-A3B-MLX-4bit"
 }

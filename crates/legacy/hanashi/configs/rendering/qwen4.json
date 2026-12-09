@@ -1,0 +1,92 @@
+{
+    "grammar_trigger": "</think>",
+    "jinja": {
+        "template": "{%- macro render_content(content) -%}\n    {%- if content is string -%}\n        {{- content -}}\n    {%- else -%}\n        {%- for part in content -%}\n            {%- if part.type == 'image' -%}\n                {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}\n            {%- else -%}\n                {{- part.text -}}\n            {%- endif -%}\n        {%- endfor -%}\n    {%- endif -%}\n{%- endmacro -%}\n{%- set effort = reasoning_effort | default('high') -%}\n{{- '<|im_start|>system\\nReasoning effort is set to ' ~ effort ~ '.' -}}\n{%- if tools -%}\n    {{- '\\n\\n# Tools\\n\\nYou may call one or more functions to assist with the user query.\\n\\nYou are provided with function signatures within <tools></tools> XML tags:\\n<tools>\\n' -}}\n    {%- for tool in tools -%}\n        {{- tool | tojson -}}{{- '\\n' -}}\n    {%- endfor -%}\n    {{- '</tools>\\n\\nIf you choose to call a function, use exactly this format:\\n' -}}\n    {{- '<tool_call>\\n<function={function-name}>\\n<parameter={parameter-name}>\\n{parameter-value}\\n</parameter>\\n</function>\\n</tool_call>' -}}\n{%- endif -%}\n{{- '<|im_end|>\\n' -}}\n{%- for message in messages -%}\n    {{- '<|im_start|>' ~ message.role ~ '\\n' -}}\n    {%- if message.role == 'assistant' -%}\n        {{- '<think>' ~ (message.reasoning_content | default('') | trim) ~ '</think>' -}}\n        {{- render_content(message.content | default([])) | trim -}}\n        {%- for call in message.tool_calls | default([]) if call is mapping and call.name is defined and call.arguments is defined -%}\n            {{- '<tool_call>\\n<function=' ~ call.name ~ '>\\n' -}}\n            {%- if call.arguments is mapping -%}\n                {%- for name, value in call.arguments | items -%}\n                    {{- '<parameter=' ~ name ~ '>\\n' -}}\n                    {{- value if value is string else value | tojson -}}\n                    {{- '\\n</parameter>\\n' -}}\n                {%- endfor -%}\n            {%- elif call.arguments is not none and (call.arguments is not string or call.arguments | trim != '') -%}\n                {{- raise_exception('Unexpected argument types. Expected dict.') -}}\n            {%- endif -%}\n            {{- '</function>\\n</tool_call>' -}}\n        {%- endfor -%}\n    {%- elif message.role == 'tool' -%}\n        {{- message.content ~ '\\n' -}}\n    {%- else -%}\n        {{- render_content(message.content) -}}\n    {%- endif -%}\n    {{- '<|im_end|>\\n' -}}\n{%- endfor -%}\n{%- if add_generation_prompt -%}\n    {{- '<|im_start|>assistant\\n<think>' -}}\n    {%- if effort == 'off' -%}\n        {{- '</think>' -}}\n    {%- endif -%}\n{%- endif -%}\n",
+        "required_functions": [],
+        "preamble_control_key": "add_generation_prompt"
+    },
+    "canonization": {
+        "role_key": "role",
+        "type_key": "type",
+        "text_key": "text"
+    },
+    "rendering": {
+        "system": {
+            "role": "system",
+            "message": {
+                "content": {
+                    "blocks": [
+                        "text"
+                    ]
+                }
+            },
+            "context": {
+                "reasoning_effort": {
+                    "block": "reasoning_effort",
+                    "mapping": {
+                        "disabled": "off",
+                        "default": "high",
+                        "low": "low",
+                        "high": "high",
+                        "xhigh": "xhigh"
+                    }
+                }
+            }
+        },
+        "developer": {
+            "role": "developer",
+            "context": {
+                "tools": {
+                    "block": "tools"
+                }
+            }
+        },
+        "user": {
+            "role": "user",
+            "message": {
+                "content": {
+                    "required": true,
+                    "disable_raw": true,
+                    "blocks": [
+                        "text",
+                        "image"
+                    ]
+                }
+            }
+        },
+        "assistant": {
+            "role": "assistant",
+            "message": {
+                "content": {
+                    "blocks": [
+                        "text"
+                    ]
+                },
+                "reasoning_content": {
+                    "block": "reasoning"
+                },
+                "tool_calls": {
+                    "disable_raw": true,
+                    "blocks": [
+                        "tool_call",
+                        "tool_call_candidate"
+                    ]
+                }
+            }
+        },
+        "tool": {
+            "role": "tool",
+            "message": {
+                "content": {
+                    "required": true,
+                    "blocks": [
+                        "tool_call_result"
+                    ],
+                    "as_text": true,
+                    "limit": 1
+                }
+            }
+        }
+    },
+    "order_tool_results_by_call": true
+}

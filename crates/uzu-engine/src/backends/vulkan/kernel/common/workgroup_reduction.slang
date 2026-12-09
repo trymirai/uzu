@@ -1,25 +1,41 @@
 import definitions;
 
+public interface IMaxIdentity {
+  static This max_identity();
+}
+
+public extension float : IMaxIdentity {
+  public static float max_identity() { return NEGATIVE_INFINITY; }
+}
+
+public extension uint : IMaxIdentity {
+  public static uint max_identity() { return 0u; }
+}
+
 public interface IReduction {
   associatedtype Value;
+  static Value identity();
   static Value combine(Value a, Value b);
   static Value subgroup(Value value);
 }
 
 public struct Sum<T : __BuiltinArithmeticType> : IReduction {
   public typealias Value = T;
+  public static T identity() { return T(0); }
   public static T combine(T a, T b) { return a + b; }
   public static T subgroup(T value) { return WaveActiveSum(value); }
 }
 
 public struct VectorSum<let N : int> : IReduction {
   public typealias Value = vector<float, N>;
+  public static Value identity() { return Value(0.0); }
   public static Value combine(Value a, Value b) { return a + b; }
   public static Value subgroup(Value value) { return WaveActiveSum(value); }
 }
 
-public struct Max<T : __BuiltinArithmeticType> : IReduction {
+public struct Max<T : __BuiltinArithmeticType & IMaxIdentity> : IReduction {
   public typealias Value = T;
+  public static T identity() { return T.max_identity(); }
   public static T combine(T a, T b) { return max(a, b); }
   public static T subgroup(T value) { return WaveActiveMax(value); }
 }
@@ -54,18 +70,18 @@ public R.Value workgroup_reduce<R : IReduction, let THREADS : uint>(R.Value valu
     S.data[subgroup_id()] = partial;
   }
   GroupMemoryBarrierWithGroupSync();
-  if (subgroup_id() == 0) {
+  // Counted from THREADS rather than read from NumSubgroups, which some drivers report as 1 for large workgroups.
+  let subgroups = (THREADS + WaveGetLaneCount() - 1) / WaveGetLaneCount();
+  if (subgroups > 1 && subgroup_id() == 0) {
     let lane = WavePrefixCountBits(true);
     let lanes = WaveActiveCountBits(true);
-    if (lane < WaveGetNumWaves()) {
-      var total = S.data[lane];
-      for (uint entry = lane + lanes; entry < WaveGetNumWaves(); entry += lanes) {
-        total = R.combine(total, S.data[entry]);
-      }
-      total = R.subgroup(total);
-      if (lane == 0) {
-        S.data[0] = total;
-      }
+    var total = lane < subgroups ? S.data[lane] : R.identity();
+    for (uint entry = lane + lanes; entry < subgroups; entry += lanes) {
+      total = R.combine(total, S.data[entry]);
+    }
+    total = R.subgroup(total);
+    if (lane == 0) {
+      S.data[0] = total;
     }
   }
   GroupMemoryBarrierWithGroupSync();

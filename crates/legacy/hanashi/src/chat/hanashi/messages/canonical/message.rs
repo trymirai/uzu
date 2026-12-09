@@ -98,9 +98,9 @@ impl Message {
                 }
             },
             OriginalContentBlock::Image {
-                url,
-            }
-            | OriginalContentBlock::Video {
+                ..
+            } => serde_json::to_value(IndexMap::from([(config.type_key.clone(), type_name)])),
+            OriginalContentBlock::Video {
                 url,
             }
             | OriginalContentBlock::Audio {
@@ -126,11 +126,29 @@ impl Message {
             } => serde_json::to_value(value.clone()),
             OriginalContentBlock::ToolCall {
                 value,
+            } if config.openai_tool_messages => serde_json::to_value(&value.arguments).map(|arguments| {
+                serde_json::json!({
+                    "type": "function", "id": value.identifier,
+                    "function": {"name": value.name, "arguments": arguments}
+                })
+            }),
+            OriginalContentBlock::ToolCall {
+                value,
             } => serde_json::to_value(value.clone()),
             OriginalContentBlock::ToolCallCandidate {
                 value,
                 ..
             } => serde_json::to_value(value.clone()),
+            OriginalContentBlock::ToolCallResult {
+                value,
+                ..
+            } if config.openai_tool_messages => serde_json::to_value(value).map(|result| {
+                let text = match result {
+                    Value::String(text) => text,
+                    other => other.to_string(),
+                };
+                serde_json::json!({ &config.type_key: "text", &config.text_key: text })
+            }),
             OriginalContentBlock::ToolCallResult {
                 identifier: _,
                 name,

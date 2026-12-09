@@ -1,0 +1,37 @@
+<Step title="Create a new project">
+    Create a Kotlin/JVM Gradle project, for example with `gradle init --type kotlin-application`.
+</Step>
+<Step title="Add the SDK">
+    Clone [uzu](https://github.com/trymirai/uzu) and build the engine for your machine with `cargo tools build kotlin`, then include the Kotlin module:
+    ```kotlin
+    // settings.gradle.kts
+    includeBuild("<uzu checkout>/crates/legacy/uzu/bindings/kotlin")
+
+    // build.gradle.kts
+    dependencies {
+        implementation("com.trymirai:uzu")
+    }
+    ```
+    The engine runs on macOS (Apple silicon, Metal), Linux and Windows (x86-64, Vulkan 1.3), and Android (arm64, Vulkan 1.3). The structured output example also needs `implementation("org.json:json:20260814")`.
+    On Android, set `minSdk = 31`, build the engine with `cargo tools build kotlin --targets android` (it needs the Android NDK and `cargo tools install kotlin`), add the rustls-platform-verifier repository and the arm64 ABI filter shown in the [Kotlin SDK README](https://github.com/trymirai/uzu/tree/main/crates/legacy/uzu/bindings/kotlin), and call the snippet from a coroutine, for example in a `LaunchedEffect`.
+    On Windows, use a JDK whose bundled C++ runtime (`bin\msvcp140.dll`) is 14.40 or newer, such as Eclipse Temurin 27.
+    On JDK 27, keep Java's target at 26, the newest Kotlin 2.4 supports, and enable native access for JNA, which loads the engine library:
+    ```kotlin
+    // build.gradle.kts
+    java { targetCompatibility = JavaVersion.toVersion(26) }
+
+    application {
+        applicationDefaultJvmArgs = listOf("--enable-native-access=ALL-UNNAMED")
+    }
+    ```
+</Step>
+<Step title="Paste the snippet">
+    <CodeKotlin/>
+</Step>
+<Step title="Add the snippet call">
+    ```kotlin
+    fun main() = kotlinx.coroutines.runBlocking {
+        runExampleName()
+    }
+    ```
+</Step>

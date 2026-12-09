@@ -22,7 +22,10 @@ use crate::{
         output_stack::OutputStackError,
     },
     data_type::DataType,
-    encodable_block::weight_matrix::{WeightMatrix, WeightMatrixError},
+    encodable_block::{
+        linear::{RowPositions, RowPositionsError},
+        weight_matrix::{WeightMatrix, WeightMatrixError},
+    },
     safetensors::{ParameterLoaderError, ParameterTree},
 };
 
@@ -32,6 +35,8 @@ type LookupKernel<B> = <<B as Backend>::Kernels as Kernels>::InputEmbeddingLooku
 pub enum EmbeddingTableError<B: Backend> {
     #[error(transparent)]
     OutputStack(#[from] OutputStackError),
+    #[error(transparent)]
+    RowPositions(#[from] RowPositionsError<B>),
     #[error("Backend error: {0}")]
     BackendError(#[source] B::Error),
     #[error("Parameter loading error: {0}")]
@@ -80,6 +85,7 @@ struct LookupBindings<'a, B: Backend> {
 
 pub struct EmbeddingTable<B: Backend> {
     parts: Box<[Part<B>]>,
+    pub row_positions: Option<RowPositions<B>>,
     embedding_dim: u32,
 }
 
@@ -108,9 +114,6 @@ impl<B: Backend> EmbeddingTable<B> {
             )
         };
         let spec = tree.metadata::<AnyWeightMatrixSpec>("spec")?;
-        if matches!(spec, AnyWeightMatrixSpec::OutputStackSpec(_)) {
-            return Err(unsupported());
-        }
         let table = EmbeddingTable::load_spec(vocab_size, embedding_dim, data_type, spec, tree, context).await?;
         let [
             Part {
@@ -153,6 +156,7 @@ impl<B: Backend> EmbeddingTable<B> {
             rotation: None,
         }];
         let mut parts = Vec::new();
+        let mut row_positions: Option<Box<[u32]>> = None;
         while let Some(PendingPart {
             rows: range,
             spec,
@@ -172,6 +176,20 @@ impl<B: Backend> EmbeddingTable<B> {
             };
             let storage = match spec {
                 AnyWeightMatrixSpec::OutputStackSpec(stack) => {
+                    if stack.has_row_positions {
+                        let local = RowPositions::<B>::read(part_tree, rows).await?;
+                        if row_positions.is_none() && range == (0..vocab_size) {
+                            row_positions = Some(local);
+                        } else {
+                            // Compose a nested stack's row map with its ancestors in physical row order.
+                            let positions = row_positions.get_or_insert_with(|| (0..vocab_size).collect());
+                            for row in positions.iter_mut() {
+                                if range.contains(row) {
+                                    *row = range.start + local[(*row - range.start) as usize];
+                                }
+                            }
+                        }
+                    }
                     let parts = stack.into_parts(rows)?;
                     for (index, (local, spec)) in parts.into_iter().enumerate().rev() {
                         pending.push(PendingPart {
@@ -224,7 +242,8 @@ impl<B: Backend> EmbeddingTable<B> {
                     Storage::D4S4(load_d4s4(part_tree, rows, embedding_dim, data_type, spec.layout).await?)
                 },
                 spec => Storage::Matrix(Arc::new(
-                    WeightMatrix::load(embedding_dim, rows, data_type, spec, Layout::InputOutput, part_tree).await?,
+                    WeightMatrix::load(None, embedding_dim, rows, data_type, spec, Layout::InputOutput, part_tree)
+                        .await?,
                 )),
             };
             let (table_kind, quantization) = match &storage {
@@ -259,12 +278,30 @@ impl<B: Backend> EmbeddingTable<B> {
         }
         Ok(Self {
             parts: parts.into_boxed_slice(),
+            row_positions: row_positions.map(|rows| RowPositions::new(&rows, data_type, context)).transpose()?,
             embedding_dim,
         })
     }
 
     /// Gathers one row per token id into `output`, scaling by `scale`.
     pub fn encode_lookup(
+        &self,
+        token_ids: impl BufferRef<Backend = B>,
+        output: impl BufferMut<Backend = B>,
+        batch_dim: u32,
+        scale: f32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), B::Error> {
+        if let Some(positions) = &self.row_positions {
+            let ids = positions.map_ids(token_ids, batch_dim, command_buffer)?;
+            self.lookup_packed(&ids, output, batch_dim, scale, command_buffer);
+        } else {
+            self.lookup_packed(token_ids, output, batch_dim, scale, command_buffer);
+        }
+        Ok(())
+    }
+
+    fn lookup_packed(
         &self,
         token_ids: impl BufferRef<Backend = B>,
         mut output: impl BufferMut<Backend = B>,

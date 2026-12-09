@@ -64,6 +64,7 @@ impl<B: Backend> Decision<B> {
             output_data_type,
             None,
             &config.decoder_config.transformer_config,
+            None,
             &parameter_tree.subtree("transformer"),
             context,
         )
@@ -112,7 +113,9 @@ impl<B: Backend> Decision<B> {
         let mut embedded = command_buffer
             .allocate_scratch_for_shape(&[token_count, self.transformer.model_dim()], self.input_data_type)
             .map_err(DecisionError::Backend)?;
-        self.input_embedding.encode_lookup(token_ids, &mut embedded, token_count, self.input_scale, command_buffer);
+        self.input_embedding
+            .encode_lookup(token_ids, &mut embedded, token_count, self.input_scale, command_buffer)
+            .map_err(DecisionError::Backend)?;
 
         let batch_topology = BatchTopology::flat(token_count);
 
@@ -123,7 +126,6 @@ impl<B: Backend> Decision<B> {
                 None::<&B::ScratchBuffer>,
                 &batch_topology,
                 Some((token_count - 1..token_count).into()),
-                None,
                 None,
                 command_buffer,
             )?

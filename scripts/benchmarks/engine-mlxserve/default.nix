@@ -1,5 +1,6 @@
 {
   pkgs,
+  benchmarkZig,
   native,
   sources,
   benchmarksPython,
@@ -26,7 +27,7 @@
   mlxc = native {
     name = "mlx-serve-mlx-c";
     src = source + "/lib/mlxc-src";
-    patches = ["${source}/patches/mlxc-gather-qmm-global-scale.patch"];
+    patches = ["${source}/patches/mlxc-sdpa-window-size.patch"];
     nativeBuildInputs = [pkgs.cmake pkgs.ninja];
     buildInputs = [mlx];
     cmakeFlags = ["-DBUILD_SHARED_LIBS=ON" "-DMLX_C_USE_SYSTEM_MLX=ON" "-DMLX_C_BUILD_EXAMPLES=OFF" "-DCMAKE_OSX_DEPLOYMENT_TARGET=26.2"];
@@ -36,7 +37,7 @@ in
     name = "engine-mlxserve";
     src = source;
     patches = pkgs.lib.filesystem.listFilesRecursive ./patches;
-    nativeBuildInputs = [pkgs.zig_0_17 pkgs.pkg-config pkgs.makeWrapper];
+    nativeBuildInputs = [benchmarkZig pkgs.pkg-config pkgs.makeWrapper];
     buildInputs = [pkgs.libwebp mlxc mlx];
     postPatch = ''
       cp ${./src}/* src/
@@ -46,9 +47,11 @@ in
     zigBuildFlags = [
       "--build-file"
       "build-benchmarks.zig"
+      "-Drelease-tag=${(pkgs.lib.importJSON ../sources.json).mlxserve.rev}"
       "-Doptimize=ReleaseFast"
       "-Dcommon-dir=${../common-cpp/src}"
-      "-Dmlx-dir=${mlxc}"
+      "-Dmlx-dir=${mlx}"
+      "-Dmlxc-dir=${mlxc}"
     ];
     postFixup = ''
       mkdir "$out/libexec"

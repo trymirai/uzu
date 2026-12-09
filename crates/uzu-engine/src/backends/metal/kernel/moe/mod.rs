@@ -1,0 +1,178 @@
+mod mega;
+mod staged;
+
+use crate::{
+    backends::{
+        common::{
+            Backend, BufferMut, CommandBufferEncoding,
+            gpu_types::{
+                hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
+                moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
+            },
+            kernel::moe::{MoeExpertActivation, MoeKernel},
+        },
+        metal::{
+            Metal,
+            command_buffer::MetalCommandBufferEncoding,
+            context::MetalContext,
+            error::MetalError,
+            kernel::moe::{mega::MoeMega, staged::MoeStaged},
+        },
+    },
+    data_type::DataType,
+};
+
+const MEGA_MAX_BATCH: u32 = 32;
+
+pub struct MetalMoeKernel {
+    shape: MoeShape,
+    mega: Option<MoeMega>,
+    staged: MoeStaged,
+}
+
+type GlobalGpuBuffer = <Metal as Backend>::GlobalGpuBuffer;
+type ScratchBuffer = <Metal as Backend>::ScratchBuffer;
+
+struct MoeIntermediates<ExpertIds> {
+    expert_ids: ExpertIds,
+    expert_scores: ScratchBuffer,
+    hidden_output: ScratchBuffer,
+}
+
+struct MoeShape {
+    model_dim: u32,
+    hidden_dim: u32,
+    num_shared_experts: u32,
+    num_routed_total_experts: u32,
+    num_routed_active_experts: u32,
+    has_shared_gate: bool,
+    has_router_bias: bool,
+    routing_mode: MoeRoutingMode,
+    weight_scale: f32,
+    activation: MoeExpertActivation,
+    expert_format: MoeExpertFormat,
+}
+
+impl MoeShape {
+    fn routing_shape(
+        &self,
+        batch: u32,
+    ) -> [u32; 2] {
+        assert!(batch <= 4096);
+        [batch, self.num_active_experts()]
+    }
+
+    fn num_active_experts(&self) -> u32 {
+        self.num_shared_experts + self.num_routed_active_experts
+    }
+}
+
+impl MoeKernel for MetalMoeKernel {
+    type Backend = Metal;
+
+    fn new(
+        context: &MetalContext,
+        model_dim: u32,
+        hidden_dim: u32,
+        num_shared_experts: u32,
+        num_routed_total_experts: u32,
+        num_routed_active_experts: u32,
+        has_shared_gate: bool,
+        has_router_bias: bool,
+        routing_mode: MoeRoutingMode,
+        weight_scale: f32,
+        activation: MoeExpertActivation,
+        expert_format: MoeExpertFormat,
+    ) -> Result<Self, MetalError> {
+        assert!(model_dim > 256);
+        assert!(num_routed_total_experts > 0);
+        assert!(num_shared_experts + num_routed_total_experts > 1);
+        assert!(model_dim.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE));
+        assert!(hidden_dim.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE));
+        assert!(num_shared_experts + num_routed_active_experts <= 256);
+        assert!(!has_shared_gate || num_shared_experts > 0);
+        // Trellis experts decode 64-column groups behind power-of-two Kronecker rotations H_(K/32) x H_32 (<= 2048).
+        let trellis = expert_format == MoeExpertFormat::MiraiS;
+        assert!(
+            !trellis
+                || (model_dim.is_power_of_two()
+                    && hidden_dim.is_power_of_two()
+                    && (64..=2048).contains(&model_dim)
+                    && (64..=1024).contains(&hidden_dim))
+        );
+        let shape = MoeShape {
+            model_dim,
+            hidden_dim,
+            num_shared_experts,
+            num_routed_total_experts,
+            num_routed_active_experts,
+            has_shared_gate,
+            has_router_bias,
+            routing_mode,
+            weight_scale,
+            activation,
+            expert_format,
+        };
+        let mega = context.supports_dynamic_caching.then(MoeMega::default);
+        let staged = MoeStaged::new(context, &shape, mega.is_none())?;
+        Ok(Self {
+            shape,
+            mega,
+            staged,
+        })
+    }
+
+    async fn prepare_weights(
+        &self,
+        router: &mut GlobalGpuBuffer,
+        routed_up: &mut GlobalGpuBuffer,
+        routed_down: &mut GlobalGpuBuffer,
+        shared_up: Option<&mut GlobalGpuBuffer>,
+        shared_down: Option<&mut GlobalGpuBuffer>,
+        context: &MetalContext,
+    ) -> Result<(), MetalError> {
+        MoeMega::prepare_weights(&self.shape, router, routed_up, routed_down, shared_up, shared_down, context).await
+    }
+
+    fn encode(
+        &self,
+        input: &ScratchBuffer,
+        weights: MoeWeights<'_, Metal>,
+        output: &mut ScratchBuffer,
+        batch_dim: u32,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<(), MetalError> {
+        let mut expert_ids =
+            command_buffer.allocate_scratch_for_shape(&self.shape.routing_shape(batch_dim), DataType::U32)?;
+        self.encode_inner(input, weights, output, batch_dim, &mut expert_ids, command_buffer)
+    }
+}
+
+impl MetalMoeKernel {
+    pub(crate) fn encode_inner(
+        &self,
+        input: &ScratchBuffer,
+        weights: MoeWeights<'_, Metal>,
+        output: &mut ScratchBuffer,
+        batch_dim: u32,
+        expert_ids: impl BufferMut<Backend = Metal>,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<(), MetalError> {
+        let routing_shape @ [_, num_active_experts] = self.shape.routing_shape(batch_dim);
+        assert!(expert_ids.size() >= batch_dim as usize * num_active_experts as usize * size_of::<u32>());
+        let intermediates = MoeIntermediates {
+            expert_ids,
+            expert_scores: command_buffer.allocate_scratch_for_shape(&routing_shape, DataType::F32)?,
+            hidden_output: command_buffer
+                .allocate_scratch_for_shape(&[batch_dim, num_active_experts, self.shape.hidden_dim], DataType::BF16)?,
+        };
+
+        if let Some(mega) = &self.mega
+            && batch_dim <= MEGA_MAX_BATCH
+        {
+            mega.encode(&self.shape, input, weights, output, batch_dim, intermediates, command_buffer)
+        } else {
+            self.staged.encode(&self.shape, input, weights, output, batch_dim, intermediates, command_buffer)
+        }
+    }
+}

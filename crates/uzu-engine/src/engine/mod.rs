@@ -47,7 +47,9 @@ impl<B: Backend> Engine<B> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelType {
-    LanguageModel,
+    LanguageModel {
+        supports_vision: bool,
+    },
     Classifier,
     Decision,
 }
@@ -62,7 +64,9 @@ pub enum ResolveModelTypeError {
 
 pub async fn resolve_model_type(model_path: &Path) -> Result<ModelType, ResolveModelTypeError> {
     Ok(match read_model_config(model_path).await? {
-        AnyModelConfig::LanguageModelConfig(_) => ModelType::LanguageModel,
+        AnyModelConfig::LanguageModelConfig(config) => ModelType::LanguageModel {
+            supports_vision: config.vision_config.is_some(),
+        },
         AnyModelConfig::ClassifierModelConfig(_) => ModelType::Classifier,
         AnyModelConfig::DecisionModelConfig(_) => ModelType::Decision,
     })

@@ -43,6 +43,10 @@ export type StorageService = {
   deleteChat(chatId: string): Promise<void>;
   exportAllChatsZip(): Promise<Uint8Array | null>;
 
+  /** Keeps an image attachment's bytes under its id; a run reads them from there. */
+  saveAttachment(id: string, data: Uint8Array): Promise<void>;
+  deleteAttachments(ids: string[]): Promise<void>;
+
   saveBinaryFile(absolutePath: string, data: Uint8Array): Promise<boolean>;
   saveGlobalInstructions(content: string): Promise<void>;
   loadGlobalInstructions(): Promise<string | null>;

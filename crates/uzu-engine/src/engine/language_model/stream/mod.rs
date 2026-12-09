@@ -1,9 +1,10 @@
 use derive_more::Debug;
+use shoji::types::session::vision::VisionImage;
 use thiserror::Error;
 
 use crate::{
     backends::common::{Backend, capture_matcher::CaptureError},
-    encodable_block::decoder::DecoderError,
+    encodable_block::{decoder::DecoderError, vision::model::VisionEncodeError},
     engine::language_model::{
         LanguageModel,
         grammar::{Grammar, GrammarError},
@@ -17,6 +18,15 @@ pub use crate::{
 };
 
 mod stream;
+
+#[derive(Clone, Copy)]
+pub enum LanguageModelInput<'a> {
+    Image {
+        image: &'a VisionImage,
+        pad_token_id: u64,
+    },
+    Tokens(&'a [u64]),
+}
 
 pub struct LanguageModelStreamOptions {
     pub sampling_method: SamplingMethod,
@@ -32,6 +42,8 @@ pub enum LanguageModelStreamError<B: Backend> {
     Capture(#[from] CaptureError<B>),
     #[error("Decoder error: {0}")]
     Decoder(#[from] DecoderError<B>),
+    #[error("N-gram embedding read error: {0}")]
+    NGramEmbeddingRead(#[source] std::io::Error),
     #[error("Grammar error: {0}")]
     Grammar(#[from] GrammarError),
     #[error("Trie accept error: {0}")]
@@ -42,6 +54,8 @@ pub enum LanguageModelStreamError<B: Backend> {
     NoSeedToken,
     #[error("Context overflow")]
     ContextOverflow,
+    #[error("Vision error: {0}")]
+    Vision(#[from] VisionEncodeError<B>),
 }
 
 impl<B: Backend> LanguageModel<B> {
@@ -56,7 +70,7 @@ impl<B: Backend> LanguageModel<B> {
 
     pub fn stream<'a>(
         &'a self,
-        input: &[u64],
+        input: &[LanguageModelInput<'_>],
         state: &'a mut LanguageModelState<B>,
         options: LanguageModelStreamOptions,
     ) -> Result<LanguageModelStream<'a, B>, LanguageModelStreamError<B>> {

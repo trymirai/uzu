@@ -56,9 +56,7 @@ fn bench_gemm(c: &mut Criterion) {
                                     values: &a,
                                     offset: 0,
                                 },
-                                b: MatmulB::FullPrecision {
-                                    b: &b_weights,
-                                },
+                                b: MatmulB::full_precision(&b_weights),
                                 b_leading_dimension: None,
                                 b_transpose: true,
                                 output: MatmulOutput::new(&mut d, MatmulDOps::none()),

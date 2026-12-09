@@ -126,7 +126,7 @@ pub enum ChatContentBlock {
         value: String,
     },
     Image {
-        url: String,
+        bytes: Vec<u8>,
     },
     Video {
         url: String,

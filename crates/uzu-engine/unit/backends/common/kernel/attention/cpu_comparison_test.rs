@@ -1,4 +1,5 @@
 use half::bf16;
+use rand::{RngExt, SeedableRng, rngs::SmallRng, seq::SliceRandom};
 use uzu_engine_macros::uzu_test;
 
 #[cfg(backend = "metal")]
@@ -6,11 +7,11 @@ use crate::backends::metal::KVLayout;
 use crate::{
     backends::{
         common::{
-            Backend, BufferRef, CommandBufferEncoding, Context, Kernels,
-            gpu_types::trie::TrieNode,
+            Backend, BufferMut, BufferRef, CommandBufferEncoding, Context, Kernels,
+            gpu_types::{kv_layout, rope::RoPEKind, trie::TrieNode},
             kernel::{
                 AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, AttentionPrepareKernel,
-                attention::KeyBlocks,
+                attention::KeyBlocks, indexer::IndexerKernel,
             },
         },
         cpu::Cpu,
@@ -40,14 +41,29 @@ fn run<B: Backend, T: DataTypeRepr>(
     nodes: &[TrieNode],
     is_trie: bool,
 ) -> (Vec<T>, f32) {
+    run_with_inputs::<B, T>(config, cache, nodes, is_trie, None, None, None)
+}
+
+fn run_with_inputs<B: Backend, T: DataTypeRepr>(
+    config: AttentionKernelConfig,
+    cache: KVCacheState,
+    nodes: &[TrieNode],
+    is_trie: bool,
+    values_override: Option<&[T]>,
+    gate_override: Option<&[T]>,
+    selected_ids: Option<(&[i32], u32)>,
+) -> (Vec<T>, f32) {
     let context = create_context::<B>();
     let suffix = nodes.len() as u32;
     let prefix = cache.prefix_len();
     let dim = config.head_dim;
     let stride = (config.num_q_heads + 2 * config.num_groups) * dim;
-    let values: Vec<T> =
-        (0..(prefix + suffix) * stride).map(|i| T::from(((i * 17 % 251) as f32 - 125.0) / 128.0).unwrap()).collect();
-    let data = create_buffer_with_data::<B, T>(&context, &values);
+    let generated: Vec<T> = if values_override.is_none() {
+        (0..(prefix + suffix) * stride).map(|i| T::from(((i * 17 % 251) as f32 - 125.0) / 128.0).unwrap()).collect()
+    } else {
+        Vec::new()
+    };
+    let data = create_buffer_with_data::<B, T>(&context, values_override.unwrap_or(&generated));
     let kernel = <B::Kernels as Kernels>::AttentionKernel::new(&context, config).unwrap();
     let mut command = context.create_command_buffer(None, None).unwrap();
     let mut kv = KVCache::<B>::allocate_scratch(kernel.kv_layout(), prefix + suffix, &mut command).unwrap();
@@ -74,9 +90,10 @@ fn run<B: Backend, T: DataTypeRepr>(
             &context,
             config.data_type,
             dim,
-            false,
+            RoPEKind::None,
             config.num_groups,
             kernel.kv_layout().backend_opaque_layout,
+            true,
             true,
             false,
             false,
@@ -88,13 +105,12 @@ fn run<B: Backend, T: DataTypeRepr>(
         .unwrap();
         prepare.encode(
             data.subrange(offset..),
-            &mut q,
-            &mut qs,
+            Some(&mut q),
+            Some(&mut qs),
             Some(kv.k_codes.as_mut()),
             Some(kv.k_scales.as_mut()),
             Some(kv.v_codes.as_mut()),
             Some(kv.v_scales.as_mut()),
-            None::<&B::GlobalGpuBuffer>,
             None::<&B::GlobalGpuBuffer>,
             None::<&B::GlobalGpuBuffer>,
             None::<&B::GlobalGpuBuffer>,
@@ -106,23 +122,45 @@ fn run<B: Backend, T: DataTypeRepr>(
             None,
             None,
             None,
+            None,
             start,
             stride,
             length,
             heads / config.num_groups * length,
             None,
             trie,
+            None::<&mut B::GlobalGpuBuffer>,
             &mut command,
         );
     }
+    let key_blocks_buf = selected_ids.map(|(ids, blocks_per_query)| {
+        let ratio = config.sparse_compression_ratio.unwrap();
+        let indexer = <B::Kernels as Kernels>::IndexerKernel::new(&context, 4, 128, ratio).unwrap();
+        let mut packed = ids.to_vec();
+        let draft_offset = packed.len() * size_of::<i32>();
+        packed.resize(packed.len() + (suffix * ratio) as usize, i32::MIN);
+        let mut buf = create_buffer_with_data::<B, i32>(&context, &packed);
+        indexer.prepare_draft_blocks(
+            is_trie.then_some(&trie),
+            suffix,
+            prefix,
+            (&mut buf).subrange_mut(draft_offset..),
+            &mut command,
+        );
+        (buf, blocks_per_query)
+    });
     let sinks = config
         .has_sinks
         .then(|| create_buffer_with_data::<B, T>(&context, &vec![T::from(1.5).unwrap(); config.num_q_heads as usize]));
     let gate = config.gate_row_stride.map(|stride| {
-        create_buffer_with_data::<B, T>(
-            &context,
-            &(0..suffix * stride).map(|i| T::from((i * 7 % 37) as f32 / 17.0 - 1.0).unwrap()).collect::<Vec<_>>(),
-        )
+        if let Some(custom) = gate_override {
+            create_buffer_with_data::<B, T>(&context, custom)
+        } else {
+            create_buffer_with_data::<B, T>(
+                &context,
+                &(0..suffix * stride).map(|i| T::from((i * 7 % 37) as f32 / 17.0 - 1.0).unwrap()).collect::<Vec<_>>(),
+            )
+        }
     });
     let result = kernel
         .encode(
@@ -137,7 +175,10 @@ fn run<B: Backend, T: DataTypeRepr>(
             AttentionArguments {
                 suffix_length: suffix,
                 trie: is_trie.then_some(&trie),
-                key_blocks: None::<KeyBlocks<&B::ConstantBuffer>>,
+                key_blocks: key_blocks_buf.as_ref().map(|(buf, blocks_per_query)| KeyBlocks {
+                    query_blocks: buf,
+                    blocks_per_query: *blocks_per_query,
+                }),
                 sinks: sinks.as_ref(),
                 cache,
                 gate: gate.as_ref(),
@@ -360,5 +401,427 @@ fn attention_vector_partial_rows() {
             };
             compare::<f32>(config, cache, nodes, true, "INT8 vector partial rows, tree, F32, sinks and gate");
         }
+    }
+}
+
+fn path_tokens_reference(
+    nodes: &[TrieNode],
+    prefix: u32,
+    ratio: u32,
+    is_trie: bool,
+) -> Vec<i32> {
+    let mut path = Vec::new();
+    let mut rows = Vec::new();
+    for (node, trie_node) in nodes.iter().enumerate() {
+        let height = if is_trie {
+            path.truncate(trie_node.height as usize);
+            path.push(node as u32);
+            trie_node.height
+        } else {
+            node as u32
+        };
+        let length = (prefix + height + 1) as i32;
+        rows.extend((length - ratio as i32..length).map(|token| match token {
+            token if token < 0 => -1,
+            token if token < prefix as i32 => token,
+            token => {
+                (prefix
+                    + if is_trie {
+                        path[token as usize - prefix as usize]
+                    } else {
+                        token as u32 - prefix
+                    }) as i32
+            },
+        }));
+    }
+    rows
+}
+
+fn run_qsa_indexer<B: Backend>(nodes: &[TrieNode]) {
+    let context = create_context::<B>();
+    if !<<B::Kernels as Kernels>::IndexerKernel as IndexerKernel>::is_supported(&context) {
+        return;
+    }
+    let ratio = 4u32;
+    let indexer = <B::Kernels as Kernels>::IndexerKernel::new(&context, 4, 128, ratio).unwrap();
+    for is_trie in [false, true] {
+        for prefix in [0u32, 3, 6] {
+            let expected = path_tokens_reference(nodes, prefix, ratio, is_trie);
+            let trie_buf = create_buffer_with_data::<B, u32>(&context, bytemuck::cast_slice(nodes));
+            let mut block_rows = create_buffer_with_data::<B, i32>(&context, &vec![i32::MIN; expected.len()]);
+            let mut command = context.create_command_buffer(None, None).unwrap();
+            indexer.prepare_draft_blocks(
+                is_trie.then_some(&trie_buf),
+                nodes.len() as u32,
+                prefix,
+                &mut block_rows,
+                &mut command,
+            );
+            submit_command_buffer(command);
+            let actual = buffer_to_vec::<B, i32>(&context, &block_rows);
+            assert_eq!(actual, expected, "prepare_draft_blocks trie={is_trie} prefix={prefix}");
+        }
+    }
+
+    // Exact positive/negative dot selection and sentinel preservation.
+    let codes = create_buffer_with_data::<B, i8>(&context, &[vec![1; 128], vec![-1; 128]].concat().repeat(6));
+    let scales = create_buffer_with_data::<B, bf16>(&context, &[bf16::ONE; 12]);
+    let mut selected = create_buffer_with_data::<B, i32>(&context, &[-123; 12]);
+    let mut command = context.create_command_buffer(None, None).unwrap();
+    indexer
+        .select_blocks(
+            &codes,
+            &scales,
+            &codes,
+            &scales,
+            2,
+            16,
+            8,
+            4,
+            KeyBlocks {
+                query_blocks: &mut selected,
+                blocks_per_query: 2,
+            },
+            None::<&B::ConstantBuffer>,
+            &mut command,
+        )
+        .unwrap();
+    submit_command_buffer(command);
+    let mut selected_vec = buffer_to_vec::<B, i32>(&context, &selected);
+    selected_vec[..4].as_chunks_mut::<2>().0.iter_mut().for_each(|ids| ids.sort_unstable());
+    assert_eq!(&selected_vec[..4], &[0, 2, 1, 3]);
+    assert_eq!(&selected_vec[4..], &[-123; 8]);
+
+    // Multi-row, multi-block-group (>32 keys) flat and trie selection.
+    let mut rng = SmallRng::seed_from_u64(19);
+    for (is_trie, rows, prefix, cached_row, budget) in
+        [(false, 11u32, 135u32, 12u32, 7u32), (true, 8u32, 6u32, 4u32, 2u32)]
+    {
+        let cached = prefix / ratio;
+        let suffix_candidates = if is_trie {
+            rows
+        } else {
+            (prefix + rows) / ratio - cached
+        };
+        let candidates = cached + suffix_candidates;
+        let key_rows = cached_row + cached.max(rows) + suffix_candidates + ratio * 2;
+        let q: Vec<i8> = (0..4 * rows * 128).map(|_| rng.random_range(-64..=64i8)).collect();
+        let k: Vec<i8> = (0..key_rows * 128).map(|_| rng.random_range(-64..=64i8)).collect();
+        let qs: Vec<bf16> = (0..4 * rows).map(|_| bf16::from_f32(rng.random_range(0.01..0.05))).collect();
+        let ks: Vec<bf16> = (0..key_rows).map(|_| bf16::from_f32(rng.random_range(0.01..0.05))).collect();
+        let expected_ids: Vec<i32> = (0..rows)
+            .flat_map(|row| {
+                let mut scored: Vec<(f32, u32)> = (0..candidates)
+                    .map(|c| {
+                        let visible = if is_trie && c >= cached {
+                            let node = &nodes[(c - cached) as usize];
+                            (prefix + node.height + 1).is_multiple_of(ratio)
+                                && (node.trie_start..=node.trie_end).contains(&row)
+                        } else {
+                            c < (prefix + row + 1) / ratio
+                        };
+                        let score = if visible {
+                            let slot = if c < cached {
+                                cached_row + c
+                            } else if is_trie {
+                                c - cached
+                            } else {
+                                (c + 1) * ratio - 1 - prefix
+                            } as usize;
+                            let relu_sum: f32 = (0..4u32)
+                                .map(|head| {
+                                    let q_idx = (head * rows + row) as usize;
+                                    let dot: i32 = (0..128)
+                                        .map(|d| i32::from(q[q_idx * 128 + d]) * i32::from(k[slot * 128 + d]))
+                                        .sum();
+                                    (qs[q_idx].to_f32() * dot as f32).max(0.0)
+                                })
+                                .sum();
+                            bf16::from_f32(relu_sum * ks[slot].to_f32()).to_f32()
+                        } else {
+                            f32::NEG_INFINITY
+                        };
+                        (score, c)
+                    })
+                    .collect();
+                scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                scored.truncate(budget as usize);
+                scored.sort_unstable_by_key(|&(_, id)| id);
+                scored.into_iter().map(|(_, id)| id as i32)
+            })
+            .collect();
+        let trie_buf = create_buffer_with_data::<B, u32>(&context, bytemuck::cast_slice(nodes));
+        let mut actual_ids = create_buffer::<B, i32>(&context, (rows * budget) as usize);
+        let mut command = context.create_command_buffer(None, None).unwrap();
+        indexer
+            .select_blocks(
+                &create_buffer_with_data::<B, i8>(&context, &q),
+                &create_buffer_with_data::<B, bf16>(&context, &qs),
+                &create_buffer_with_data::<B, i8>(&context, &k),
+                &create_buffer_with_data::<B, bf16>(&context, &ks),
+                rows,
+                prefix,
+                cached_row,
+                candidates,
+                KeyBlocks {
+                    query_blocks: &mut actual_ids,
+                    blocks_per_query: budget,
+                },
+                is_trie.then_some(&trie_buf),
+                &mut command,
+            )
+            .unwrap();
+        submit_command_buffer(command);
+        let mut got = buffer_to_vec::<B, i32>(&context, &actual_ids);
+        got.as_chunks_mut::<1>().0.chunks_mut(budget as usize).for_each(|row| {
+            row.sort_unstable_by_key(|c| c[0]);
+        });
+        assert_eq!(got, expected_ids, "select_blocks trie={is_trie} rows={rows}");
+    }
+}
+
+#[uzu_test]
+fn qsa_indexer_prepare_and_select_blocks() {
+    let nodes: &[TrieNode] = bytemuck::cast_slice::<[u32; 4], TrieNode>(&[
+        [0, 7, 0, u32::MAX],
+        [1, 3, 1, 0],
+        [2, 2, 2, 1],
+        [3, 3, 2, 1],
+        [4, 7, 1, 0],
+        [5, 6, 2, 4],
+        [6, 6, 3, 5],
+        [7, 7, 2, 4],
+    ]);
+    for_each_non_cpu_backend!(|B| {
+        run_qsa_indexer::<B>(nodes);
+    });
+}
+
+fn sparse_cpu_reference(
+    config: AttentionKernelConfig,
+    prefix: usize,
+    nodes: &[TrieNode],
+    is_trie: bool,
+    ratio: usize,
+    dropped: &dyn Fn(usize, usize) -> bool,
+) -> Vec<bf16> {
+    let suffix = nodes.len();
+    let dim = config.head_dim as usize;
+    let q_heads = config.num_q_heads as usize;
+    let kv_heads = config.num_groups as usize;
+    let stride = (q_heads + 2 * kv_heads) * dim;
+    let values: Vec<bf16> =
+        (0..(prefix + suffix) * stride).map(|i| bf16::from_f32(((i * 17 % 251) as f32 - 125.0) / 128.0)).collect();
+    let gate_row_stride = config.gate_row_stride.unwrap_or(0) as usize;
+    let gate_data: Vec<bf16> =
+        (0..suffix * gate_row_stride).map(|i| bf16::from_f32((i * 7 % 37) as f32 / 17.0 - 1.0)).collect();
+    let dense_token_config = AttentionKernelConfig {
+        sparse_compression_ratio: None,
+        is_causal: false,
+        ..config
+    };
+    let single_node = [TrieNode {
+        trie_start: 0,
+        trie_end: 0,
+        height: 0,
+        parent: -1,
+    }];
+    let mut expected = Vec::with_capacity(suffix * q_heads * dim);
+    let mut path = Vec::new();
+    for (token, node) in nodes.iter().enumerate() {
+        let height = if is_trie {
+            path.truncate(node.height as usize);
+            path.push(token);
+            node.height as usize
+        } else {
+            token
+        };
+        let tokens = prefix + height + 1;
+        let partial_start = tokens / ratio * ratio;
+        let mut attended = Vec::new();
+        let complete = (if is_trie {
+            prefix
+        } else {
+            partial_start
+        }) / ratio;
+        for block in 0..complete {
+            if !dropped(token, block) {
+                attended.extend(block * ratio..(block + 1) * ratio);
+            }
+        }
+        if is_trie {
+            for (anc_idx, anc) in nodes.iter().enumerate() {
+                if (prefix + anc.height as usize + 1).is_multiple_of(ratio)
+                    && (anc.trie_start as usize..=anc.trie_end as usize).contains(&token)
+                {
+                    let anc_end = prefix + anc.height as usize + 1;
+                    let mut p = Vec::new();
+                    for (idx, item) in nodes.iter().enumerate().take(anc_idx + 1) {
+                        p.truncate(item.height as usize);
+                        p.push(idx);
+                    }
+                    for pos in anc_end - ratio..anc_end {
+                        attended.push(if pos < prefix {
+                            pos
+                        } else {
+                            prefix + p[pos - prefix]
+                        });
+                    }
+                }
+            }
+        }
+        for pos in partial_start..tokens {
+            attended.push(if pos < prefix {
+                pos
+            } else if is_trie {
+                prefix + path[pos - prefix]
+            } else {
+                pos
+            });
+        }
+        let mut compact = Vec::with_capacity(attended.len() * stride);
+        for &slot in &attended {
+            let mut row = values[slot * stride..(slot + 1) * stride].to_vec();
+            row[..q_heads * dim]
+                .copy_from_slice(&values[(prefix + token) * stride..(prefix + token) * stride + q_heads * dim]);
+            compact.extend(row);
+        }
+        let token_gate = config.gate_row_stride.map(|_| &gate_data[token * gate_row_stride..][..gate_row_stride]);
+        let (out, _) = run_with_inputs::<Cpu, bf16>(
+            dense_token_config,
+            KVCacheState::new(attended.len() as u32 - 1, None),
+            &single_node,
+            false,
+            Some(&compact),
+            token_gate,
+            None,
+        );
+        expected.extend(out);
+    }
+    expected
+}
+
+fn check_qsa_sparse_attention<B: Backend>(
+    config: AttentionKernelConfig,
+    prefix: u32,
+    nodes: &[TrieNode],
+    is_trie: bool,
+    block_list: &[i32],
+    blocks_per_query: u32,
+    expected_dense: &[bf16],
+    expected_sparse: &[bf16],
+) {
+    if !<<B::Kernels as Kernels>::IndexerKernel as IndexerKernel>::is_supported(&create_context::<B>()) {
+        return;
+    }
+    let suffix = nodes.len();
+    let cache = KVCacheState::new(prefix, None);
+    let (actual_none, tolerance) = run_with_inputs::<B, bf16>(config, cache, nodes, is_trie, None, None, None);
+    assert_eq_float(
+        expected_dense,
+        &actual_none,
+        tolerance.max(1.5e-2),
+        &format!("QSA key_blocks=None D{} S{suffix} L{prefix} trie={is_trie}", config.head_dim),
+    );
+    let (actual_sparse, _) =
+        run_with_inputs::<B, bf16>(config, cache, nodes, is_trie, None, None, Some((block_list, blocks_per_query)));
+    assert_eq_float(
+        expected_sparse,
+        &actual_sparse,
+        tolerance.max(1.5e-2),
+        &format!("QSA sparse D{} S{suffix} L{prefix} trie={is_trie}", config.head_dim),
+    );
+}
+
+#[uzu_test]
+fn qsa_sparse_attention_matches_reference() {
+    let trie_8: &[TrieNode] = bytemuck::cast_slice::<[u32; 4], TrieNode>(&[
+        [0, 7, 0, u32::MAX],
+        [1, 3, 1, 0],
+        [2, 2, 2, 1],
+        [3, 3, 2, 1],
+        [4, 7, 1, 0],
+        [5, 6, 2, 4],
+        [6, 6, 3, 5],
+        [7, 7, 2, 4],
+    ]);
+    let ratio = 4usize;
+    let mut rng = SmallRng::seed_from_u64(31);
+    // Metal compiles sparse attention only for the QSA models' 256-wide heads.
+    let head_dim = 256;
+    for (q_heads, kv_heads, suffix, prefix, is_trie, has_sinks, has_gate) in [
+        (8u32, 2u32, 1usize, 37usize, false, true, true),
+        (8, 2, 3, 19, true, false, true),
+        (8, 2, 8, 37, true, true, false),
+        (8, 2, 8, 29, false, false, false),
+        (8, 2, 24, 37, false, true, true),
+        (8, 2, 24, 29, true, true, true),
+        (16, 4, 64, 41, false, false, false),
+        (18, 2, 8, 37, true, false, false),
+    ] {
+        let chain_nodes: Vec<TrieNode> = (0..suffix as u32)
+            .map(|i| TrieNode {
+                trie_start: i,
+                trie_end: suffix as u32 - 1,
+                height: i,
+                parent: i as i32 - 1,
+            })
+            .collect();
+        let nodes = if is_trie && suffix == 8 {
+            trie_8
+        } else {
+            &chain_nodes
+        };
+        let config = AttentionKernelConfig {
+            head_dim,
+            num_groups: kv_heads,
+            num_q_heads: q_heads,
+            has_sinks,
+            gate_row_stride: has_gate.then_some(q_heads * head_dim + 5),
+            is_kv_cache_ring: false,
+            is_causal: true,
+            sliding_window_size: None,
+            scale: None,
+            data_type: DataType::BF16,
+            sparse_compression_ratio: Some(ratio as u32),
+        };
+        // Keep block 0 selected so empty-attention is avoided in reference compaction.
+        let dropped = |node: usize, block: usize| block != 0 && (block * 7 + node).is_multiple_of(3);
+        let completes = |node: usize, anc: usize| {
+            (prefix + nodes[anc].height as usize + 1).is_multiple_of(ratio)
+                && (nodes[anc].trie_start as usize..=nodes[anc].trie_end as usize).contains(&node)
+        };
+        let blocks_per_query = (prefix + suffix).div_ceil(ratio);
+        let block_list: Vec<i32> = (0..suffix)
+            .flat_map(|node| {
+                let tail_start = (prefix + usize::from(!is_trie) * (node + 1)) / ratio * ratio;
+                let complete = tail_start / ratio;
+                let mut row: Vec<i32> = (0..complete).filter(|&b| !dropped(node, b)).map(|b| b as i32).collect();
+                row.extend((0..suffix).filter(|&a| is_trie && completes(node, a)).map(|a| (complete + a) as i32));
+                let invalid = complete + (0..suffix).find(|&a| is_trie && !completes(node, a)).unwrap_or(0);
+                row.extend((row.len()..blocks_per_query).map(|i| [kv_layout::NO_KEY_SLOT, invalid as i32][i % 2]));
+                row.shuffle(&mut rng);
+                row
+            })
+            .collect();
+        let expected_sparse = sparse_cpu_reference(config, prefix, nodes, is_trie, ratio, &dropped);
+        let dense_config = AttentionKernelConfig {
+            sparse_compression_ratio: None,
+            ..config
+        };
+        let (expected_dense, _) =
+            run::<Cpu, bf16>(dense_config, KVCacheState::new(prefix as u32, None), nodes, is_trie);
+        for_each_non_cpu_backend!(|B| {
+            check_qsa_sparse_attention::<B>(
+                config,
+                prefix as u32,
+                nodes,
+                is_trie,
+                &block_list,
+                blocks_per_query as u32,
+                &expected_dense,
+                &expected_sparse,
+            );
+        });
     }
 }

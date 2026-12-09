@@ -38,15 +38,8 @@ impl Section {
     pub fn for_model(model_with_state: &ModelWithState) -> Self {
         match model_with_state.state.phase {
             DownloadPhase::Downloaded {} => Section::Installed,
-            DownloadPhase::Downloading {}
-            | DownloadPhase::Paused {}
-            | DownloadPhase::Locked {
-                ..
-            }
-            | DownloadPhase::Error {
-                ..
-            } => Section::Downloading,
-            DownloadPhase::Initializing {} | DownloadPhase::NotDownloaded {} => Section::Available,
+            _ if model_with_state.is_started() => Section::Downloading,
+            _ => Section::Available,
         }
     }
 

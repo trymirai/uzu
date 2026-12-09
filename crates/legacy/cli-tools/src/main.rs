@@ -1,11 +1,11 @@
 use anyhow::{Result, anyhow};
 use clap::{CommandFactory, Parser, Subcommand};
 use cli_tools::{
-    configs::PlatformsConfig,
+    configs::{HOST_TARGET, PlatformsConfig},
     hanashi::export_tokenizers,
     languages::{
-        LanguageBackend, PythonLanguageBackend, RustLanguageBackend, SwiftLanguageBackend, TypeScriptLanguageBackend,
-        WasmLanguageBackend,
+        KotlinLanguageBackend, LanguageBackend, PythonLanguageBackend, RustLanguageBackend, SwiftLanguageBackend,
+        TypeScriptLanguageBackend, WasmLanguageBackend,
     },
     release::{run_release, run_version},
     sync::run_sync,
@@ -46,12 +46,17 @@ enum Commands {
     Test {
         #[arg(value_enum)]
         language: Language,
+        #[arg(long, default_value = HOST_TARGET)]
+        target: String,
     },
     /// Run an example for a specific language
     Example {
         #[arg(value_enum)]
         language: Language,
         name: String,
+        /// Defaults to the language's default targets
+        #[arg(long, value_delimiter = ',')]
+        targets: Vec<String>,
     },
     /// Synchronize project files with platform.toml
     Sync {
@@ -116,6 +121,7 @@ fn language_backend(
         Language::Swift => Ok(Box::new(SwiftLanguageBackend::new(config))),
         Language::TypeScript => Ok(Box::new(TypeScriptLanguageBackend::new(config))),
         Language::Wasm => Ok(Box::new(WasmLanguageBackend::new(config))),
+        Language::Kotlin => Ok(Box::new(KotlinLanguageBackend::new(config))),
     }
 }
 
@@ -123,7 +129,6 @@ fn language_backend(
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = PlatformsConfig::load()?;
-    let host_target = config.host_target()?;
 
     match cli.command {
         Some(Commands::Setup {
@@ -147,21 +152,27 @@ async fn main() -> Result<()> {
         },
         Some(Commands::Test {
             language,
+            target,
         }) => {
             let configuration = Configuration::Release;
             let backend = language_backend(language, config.clone())?;
             if backend.expects_prebuild_for_run() {
-                backend.build(configuration, vec![host_target.clone()])?;
+                backend.build(configuration, vec![target.clone()])?;
             }
-            backend.test(configuration, host_target.clone())?
+            backend.test(configuration, target)?
         },
         Some(Commands::Example {
             language,
             name,
+            targets,
         }) => {
             let configuration = Configuration::Release;
             let backend = language_backend(language, config.clone())?;
-            let targets = backend.default_targets();
+            let targets = if targets.is_empty() {
+                backend.default_targets()
+            } else {
+                targets
+            };
             if backend.expects_prebuild_for_run() {
                 backend.build(configuration, targets.clone())?;
             }

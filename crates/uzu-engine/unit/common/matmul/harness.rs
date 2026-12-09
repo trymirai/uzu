@@ -148,9 +148,7 @@ pub fn run<B: Backend, T: DataTypeRepr + Float>(
                 values: &a_buffer,
                 offset: 0,
             },
-            b: MatmulB::FullPrecision {
-                b: &b_buffer,
-            },
+            b: MatmulB::full_precision(&b_buffer),
             b_leading_dimension: None,
             b_transpose: input.case.b_transpose,
             output: MatmulOutput::new(&mut d_buffer, d_transform),

@@ -6,15 +6,22 @@ use crate::{
         gpu_types::{kv_cache_update::Copy, ring::RingParams},
         kernel::{AttentionKernel, KVCacheUpdateKernel, kv_layout::KVLayout},
     },
-    encodable_block::mixer::{Mixer, MixerState, attention::Attention},
+    encodable_block::{
+        batch_topology::BatchTopology,
+        mixer::{
+            Mixer, MixerState,
+            attention::{Attention, indexer::IndexerCache},
+        },
+    },
 };
 
-pub const ATTENTION_SUFFIX_CAPACITY: u32 = 1024; // TODO: remove hardcoded suffix capacity
+pub const ATTENTION_SUFFIX_CAPACITY: u32 = 4096; // TODO: remove hardcoded suffix capacity
 
 #[derive(Clone, Copy)]
 pub struct KVCacheState {
     context_length: u32,
     ring_capacity: Option<u32>,
+    rope_position: u32,
 }
 
 impl KVCacheState {
@@ -26,11 +33,16 @@ impl KVCacheState {
         Self {
             context_length,
             ring_capacity,
+            rope_position: context_length,
         }
     }
 
     pub fn context_length(self) -> u32 {
         self.context_length
+    }
+
+    pub fn rope_position(self) -> u32 {
+        self.rope_position
     }
 
     pub fn prefix_len(self) -> u32 {
@@ -56,6 +68,7 @@ impl KVCacheState {
     fn accept(
         &mut self,
         accepted_indices: &[u32],
+        rope_advance: u32,
     ) -> Vec<Copy> {
         assert!(accepted_indices.is_sorted_by(|a, b| a < b), "unsorted accept");
         let suffix_base = self.prefix_len();
@@ -76,6 +89,8 @@ impl KVCacheState {
             }
             self.context_length += 1;
         }
+
+        self.rope_position += rope_advance;
         copies
     }
 }
@@ -105,6 +120,7 @@ impl<B: Backend> KVCache<B> {
 }
 
 pub struct AttentionState<B: Backend> {
+    pub indexer: Option<IndexerCache<B>>,
     cache: KVCacheState,
     pub kv: KVCache<B>,
     kv_cache_update: <B::Kernels as Kernels>::KVCacheUpdateKernel,
@@ -113,6 +129,15 @@ pub struct AttentionState<B: Backend> {
 impl<B: Backend> AttentionState<B> {
     pub fn cache(&self) -> KVCacheState {
         self.cache
+    }
+
+    /// Advances past `length` positions that are never read, leaving their keys and values unwritten.
+    pub fn skip(
+        &mut self,
+        length: u32,
+    ) {
+        self.cache.context_length += length;
+        self.cache.rope_position += length;
     }
 
     pub fn create_empty(
@@ -165,6 +190,16 @@ impl<B: Backend> AttentionState<B> {
         )?;
 
         Ok(Self {
+            indexer: if let Some(indexer) = &attention.indexer {
+                Some(IndexerCache::new(
+                    &indexer.config,
+                    attention.rope.as_ref().expect("sparse attention requires RoPE").kind(),
+                    max_prefix_elements,
+                    context,
+                )?)
+            } else {
+                None
+            },
             cache,
             kv,
             kv_cache_update,
@@ -197,10 +232,15 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
 
     fn encode_accept(
         &mut self,
+        batch_dim: &BatchTopology<B>,
         accepted_indices: &[u32],
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), B::Error> {
-        let copies = self.cache.accept(accepted_indices);
+        if let Some(indexer) = &mut self.indexer {
+            indexer.encode_accept(self.cache.prefix_len(), accepted_indices, command_buffer);
+        }
+        let rope_advance = batch_dim.position_advance(accepted_indices.len() as u32);
+        let copies = self.cache.accept(accepted_indices, rope_advance);
         assert!(
             copies
                 .iter()

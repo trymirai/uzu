@@ -59,6 +59,10 @@ impl MatmulMetalKernel {
         if shape.gathered || plan.engine != gemm::GemmEngine::Mxu || weights_data_type == DataType::F32 {
             return false;
         }
+        let small_dense_output = !shape.is_quant() && shape.m <= 8 && shape.n <= 256;
+        if small_dense_output {
+            return false;
+        }
         if shape.m == 5
             && (weights_data_type, input_data_type, output_data_type)
                 == (DataType::BF16, DataType::BF16, DataType::BF16)
@@ -93,7 +97,7 @@ impl MatmulMetalKernel {
         input_data_type: DataType,
         output_data_type: DataType,
     ) -> MatmulDispatch {
-        let problem = GemmProblem::new(*shape, weights_data_type, output_data_type, supports_mxu);
+        let problem = GemmProblem::new(*shape, weights_data_type, output_data_type, supports_mxu, gpu_core_count);
         if shape.b_is_trellis {
             return MatmulDispatch::Gemm(problem.select_plan());
         }
@@ -257,7 +261,27 @@ impl MatmulKernel for MatmulMetalKernel {
                 dispatch(&MatmulShape { a: prepared, ..*bf16_shape }),
                 MatmulDispatch::Gemm(plan) if plan.tiling.is_small_batch_variant()
             ),
-            ActivationFormat::Int8(_) => matches!(dispatch(bf16_shape), MatmulDispatch::Gemm(_)),
+            ActivationFormat::Int8(_) => match dispatch(bf16_shape) {
+                MatmulDispatch::Gemm(_) => true,
+                MatmulDispatch::Gemv(gemv) => {
+                    let batch_rows = bf16_shape.m;
+                    let weight_bits = bf16_shape.b_bits;
+                    let output_rows_for_one_tile_per_core =
+                        GemmTiling::Tile16x32x256_Simdgroups1x1.block_n() * context.gpu_core_count;
+                    let batch_favors_w4_gemm = matches!(batch_rows, 3 | 4)
+                        || (batch_rows == 2 && bf16_shape.b_group_size.is_some_and(|group_size| group_size >= 64));
+                    let deep_k_favors_w4_gemm =
+                        bf16_shape.k >= 8192 && bf16_shape.n < output_rows_for_one_tile_per_core / 2;
+                    let prefer_w4_gemm = weight_bits == Some(4)
+                        && !bf16_shape.gathered
+                        && (batch_favors_w4_gemm || deep_k_favors_w4_gemm);
+                    let gemv_reloads_weights = gemv.input_row_tile() < batch_rows;
+                    let batch_favors_wide_gemm = batch_rows >= 3 && weight_bits != Some(2);
+                    prefer_w4_gemm
+                        || (bf16_shape.n >= output_rows_for_one_tile_per_core
+                            && (batch_favors_wide_gemm || gemv_reloads_weights))
+                },
+            },
             _ => false,
         };
         if usable {

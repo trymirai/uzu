@@ -157,28 +157,57 @@ jobs:
         run: git diff --exit-code
 
   validate-bindings:
-    name: validate-bindings
-    runs-on: prefect-github-actions
+    name: validate-bindings (${{ matrix.host }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
 
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: 'macos'
+            runner: 'prefect-github-actions'
+            languages: 'python swift typescript kotlin'
+          - host: 'linux'
+            runner: 'uzu-n4std16'
+            languages: 'kotlin'
+          - host: 'windows'
+            runner: 'windows-2025'
+
     steps:
+      - if: ${{ runner.os == 'Windows' }}
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-nix
+      - if: ${{ runner.os != 'Windows' }}
+        uses: ./.github/actions/setup-nix
+      - if: ${{ runner.os == 'Windows' }}
+        uses: ./.github/actions/setup-legacy
+      - if: ${{ runner.os == 'Windows' }}
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '27'
 
       - name: "Verify"
         id: verify
         run: |
           cargo tools verify
 
+      - name: "Compile Kotlin"
+        if: ${{ runner.os == 'Windows' }}
+        working-directory: crates/legacy/uzu/bindings/kotlin
+        run: ./gradlew.bat jvmTestClasses
+
       - name: "Print diff"
         if: ${{ always() && steps.verify.outcome == 'failure' }}
         run: git diff
 
       - name: "Test"
+        if: ${{ matrix.languages }}
         run: |
-          cargo tools test python
-          cargo tools test swift
-          cargo tools test typescript
+          for language in ${{ matrix.languages }}; do
+            cargo tools test "$language"
+          done
 
   linters-mirai-gui:
     name: linters (mirai-gui)
@@ -284,6 +313,32 @@ jobs:
           path: target/${{ matrix.target }}/release/bundle/${{ matrix.bundle }}
           if-no-files-found: error
 
+  build-kotlin-android:
+    name: build (kotlin android)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-legacy
+      - uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '27'
+
+      - name: Build the engine and its bindings
+        run: |
+          cargo tools install kotlin
+          cargo tools build kotlin --targets android
+
+      - name: Build the SDK and its device tests
+        working-directory: crates/legacy/uzu/bindings/kotlin
+        run: ./gradlew assembleAndroidMain assembleAndroidDeviceTest
+
+      - name: Build the playground
+        working-directory: apps/playground-android
+        run: ./gradlew assembleDebug
+
   build-uzu-pi-extension:
     name: check and build (uzu-pi-extension)
     runs-on: prefect-github-actions
@@ -326,7 +381,7 @@ jobs:
     name: completed
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    needs: [linters, tests, validate-bindings, linters-mirai-gui, tests-mirai-gui, build-mirai-gui, build-uzu-pi-extension]
+    needs: [linters, tests, validate-bindings, linters-mirai-gui, tests-mirai-gui, build-mirai-gui, build-kotlin-android, build-uzu-pi-extension]
     if: ${{ always() }}
 
     steps:
@@ -337,4 +392,5 @@ jobs:
           [ "${{ needs.linters-mirai-gui.result }}" = success ]
           [ "${{ needs.tests-mirai-gui.result }}" = success ]
           [ "${{ needs.build-mirai-gui.result }}" = success ]
+          [ "${{ needs.build-kotlin-android.result }}" = success ]
           [ "${{ needs.build-uzu-pi-extension.result }}" = success ]

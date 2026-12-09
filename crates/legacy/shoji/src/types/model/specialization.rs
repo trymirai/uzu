@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ModelSpecialization {
-    Chat {},
+    Chat {
+        #[serde(default)]
+        supports_vision: bool,
+    },
     Classification {},
     Decision {},
     TextToSpeech {},
@@ -15,7 +18,9 @@ pub enum ModelSpecialization {
 impl ModelSpecialization {
     pub fn name(&self) -> String {
         match self {
-            ModelSpecialization::Chat {} => "Chat".to_string(),
+            ModelSpecialization::Chat {
+                ..
+            } => "Chat".to_string(),
             ModelSpecialization::Classification {} => "Classification".to_string(),
             ModelSpecialization::Decision {} => "Decision".to_string(),
             ModelSpecialization::TextToSpeech {} => "Text to Speech".to_string(),

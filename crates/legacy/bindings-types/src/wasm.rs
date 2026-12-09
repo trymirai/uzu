@@ -6,17 +6,33 @@
 
 use std::{any::Any, cell::RefCell, collections::HashMap, hash::BuildHasher};
 
-use js_sys::{Array, Function, Object, Reflect};
+use js_sys::{Array, Function, Object, Reflect, Uint8Array};
 use wasm_bindgen::{JsCast, JsValue};
 
 pub type JsResult<T> = Result<T, JsValue>;
 
 pub trait IntoJs {
     fn into_js(self) -> JsValue;
+
+    /// A `Vec` of these values: an `Array`, except for `u8` (a `Uint8Array`, as in napi).
+    fn vec_into_js(values: Vec<Self>) -> JsValue
+    where
+        Self: Sized,
+    {
+        values.into_iter().map(IntoJs::into_js).collect::<Array>().into()
+    }
 }
 
 pub trait FromJs: Sized {
     fn from_js(value: JsValue) -> JsResult<Self>;
+
+    /// A `Vec` of these values from an `Array`, except for `u8` (from a `Uint8Array`, as in napi).
+    fn vec_from_js(value: JsValue) -> JsResult<Vec<Self>> {
+        if !Array::is_array(&value) {
+            return Err(type_error("expected an array"));
+        }
+        Array::from(&value).iter().map(Self::from_js).collect()
+    }
 }
 
 /// The value a failed call rejects or throws with: an `Error` carrying the Rust error message.
@@ -189,7 +205,27 @@ macro_rules! number {
     )*};
 }
 
-number!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize, f32, f64);
+number!(u16, u32, u64, usize, i8, i16, i32, i64, isize, f32, f64);
+
+impl IntoJs for u8 {
+    fn into_js(self) -> JsValue {
+        JsValue::from_f64(f64::from(self))
+    }
+
+    fn vec_into_js(values: Vec<Self>) -> JsValue {
+        Uint8Array::from(values.as_slice()).into()
+    }
+}
+
+impl FromJs for u8 {
+    fn from_js(value: JsValue) -> JsResult<Self> {
+        value.as_f64().map(|number| number as u8).ok_or_else(|| type_error("expected a number"))
+    }
+
+    fn vec_from_js(value: JsValue) -> JsResult<Vec<Self>> {
+        value.dyn_into::<Uint8Array>().map(|array| array.to_vec()).map_err(|_| type_error("expected a Uint8Array"))
+    }
+}
 
 impl IntoJs for String {
     fn into_js(self) -> JsValue {
@@ -233,16 +269,13 @@ impl<T: FromJs> FromJs for Box<T> {
 
 impl<T: IntoJs> IntoJs for Vec<T> {
     fn into_js(self) -> JsValue {
-        self.into_iter().map(IntoJs::into_js).collect::<Array>().into()
+        T::vec_into_js(self)
     }
 }
 
 impl<T: FromJs> FromJs for Vec<T> {
     fn from_js(value: JsValue) -> JsResult<Self> {
-        if !Array::is_array(&value) {
-            return Err(type_error("expected an array"));
-        }
-        Array::from(&value).iter().map(T::from_js).collect()
+        T::vec_from_js(value)
     }
 }
 

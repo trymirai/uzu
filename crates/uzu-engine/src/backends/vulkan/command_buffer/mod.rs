@@ -1,9 +1,10 @@
-mod vk_command_buffer;
-mod vk_command_buffer_encoding;
-mod vk_command_queue;
+mod command_buffer;
+mod queue;
+mod timestamp_recorder;
 
-pub use vk_command_buffer::{
-    VkCommandBuffer, VkCommandBufferCompleted, VkCommandBufferExecutable, VkCommandBufferPending, failed_segment,
+pub use command_buffer::{
+    VkCommandBuffer, VkCommandBufferCompleted, VkCommandBufferEncoding, VkCommandBufferExecutable,
+    VkCommandBufferPending, VkDebugGroupSpan,
 };
-pub use vk_command_buffer_encoding::{VkCommandBufferEncoding, VkDebugGroupSpan};
-pub use vk_command_queue::{VkCommandPool, VkCommandQueue};
+pub use queue::{VkCommandPool, VkCommandQueue};
+pub use timestamp_recorder::VkTimestampRecorder;

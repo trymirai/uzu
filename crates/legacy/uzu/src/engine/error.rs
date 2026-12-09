@@ -7,8 +7,6 @@ pub enum EngineError {
         message: String,
     },
     #[error(transparent)]
-    Device(#[from] crate::device::DeviceError),
-    #[error(transparent)]
     Storage(#[from] crate::storage::StorageError),
     #[error(transparent)]
     Registry(#[from] crate::registry::RegistryError),
@@ -16,6 +14,11 @@ pub enum EngineError {
     UnableToCreateBackend {},
     #[error("Backend not found")]
     BackendNotFound {},
+    #[error("Ambiguous model reference `{reference}`: {message}")]
+    AmbiguousModel {
+        reference: String,
+        message: String,
+    },
     #[error(transparent)]
     ChatSession(#[from] nagare::chat::ChatSessionError),
     #[cfg(not(target_family = "wasm"))]

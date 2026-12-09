@@ -12,6 +12,7 @@ use crate::{
         batch_topology::BatchTopology,
         linear::{InputRhtParameters, Linear, LinearBlockError},
         mixer::{Mixer, MixerEncodeError, MixerState},
+        residual::SublayerInput,
     },
     safetensors::{ParameterLoaderError, ParameterTree},
     utils::{maybe_mut::MaybeMut, size_for_shape::size_for_shape},
@@ -43,6 +44,7 @@ impl<B: Backend> MixerState<B> for ShortConvState<B> {
 
     fn encode_accept(
         &mut self,
+        _batch_dim: &BatchTopology<B>,
         accepted_indices: &[u32],
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), B::Error> {
@@ -299,11 +301,15 @@ impl<B: Backend> Mixer<B> for ShortConv<B> {
 
     fn encode(
         &self,
-        hidden: B::ScratchBuffer,
+        hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
         state: Option<MaybeMut<dyn MixerState<B>>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
+        let SublayerInput::Single(hidden) = hidden else {
+            // Rejected in `TransformerLayer::new`.
+            unreachable!()
+        };
         let command_buffer = &mut *command_buffer.debug_group("short conv");
 
         let state = state.expect("short conv requires state");

@@ -67,8 +67,8 @@
         );
 
         metal-toolchain = import ./scripts/metal-toolchain.nix pkgs {
-          build = "27A266a";
-          hash = "sha256-vpSn2ZVUo5tNRgJ89KMBCmPE4JFefP70DfCarVagniU=";
+          build = "27B47";
+          hash = "sha256-5vz4xjlXt6U6BTe8UIKC/FG+DQkm4L9m272GlMKC7As=";
         };
 
         shader-slang-env = with pkgs; let
@@ -116,8 +116,11 @@
             export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD="1"
           '');
 
-        hostToolchainBuildInputs = with pkgs; (lib.optionals stdenv.hostPlatform.isLinux [alsa-lib]);
-        nixToolchainBuildInputs = hostToolchainBuildInputs ++ (with pkgs; lib.optionals stdenv.hostPlatform.isDarwin [apple-sdk_26]);
+        platformEnvs = (builtins.fromTOML (builtins.readFile ./.config/platforms.toml)).envs;
+        macosMinVersionHook = pkgs.darwinMinVersionHook platformEnvs.MACOSX_DEPLOYMENT_TARGET;
+        hostToolchainBuildInputs = with pkgs;
+          lib.optionals stdenv.hostPlatform.isLinux [alsa-lib] ++ lib.optionals stdenv.hostPlatform.isDarwin [macosMinVersionHook];
+        nixToolchainBuildInputs = hostToolchainBuildInputs ++ (with pkgs; lib.optionals stdenv.hostPlatform.isDarwin [apple-sdk_27]);
 
         hostToolchainNativeBuildInputs = with pkgs; [cmake shader-slang-env] ++ (lib.optionals stdenv.hostPlatform.isLinux [pkg-config bindgen-env]);
         nixToolchainNativeBuildInputs = hostToolchainNativeBuildInputs ++ (with pkgs; lib.optionals stdenv.hostPlatform.isDarwin [metal-toolchain]);
@@ -142,9 +145,14 @@
           install -Dm644 ${./scripts/benchmarks/benchman/src/completion.fish} $out/share/fish/vendor_completions.d/benchman.fish
         '';
 
+        # TensorFold checks its exact .zig-version when building the native engine.
+        benchmarkZig = pkgs.zig_0_17.override {
+          version = "0.17.0";
+          hash = "sha256-dXy3DrGQHDpXCnr+Wi/1tPEktPm9bBDJQiQ/0VyiMaM=";
+        };
         benchmarkDevshellPackages = with pkgs;
           [bash git curl gnumake ninja huggingface-cli prefect benchman benchmanCompletions]
-          ++ lib.optionals stdenv.hostPlatform.isDarwin [zig_0_17 pkg-config libwebp];
+          ++ lib.optionals stdenv.hostPlatform.isDarwin [benchmarkZig pkg-config libwebp];
         benchmarkDevshellEnvironment = {
           dontAddPythonPath = true;
         };
@@ -152,12 +160,13 @@
         commonDevshellPackages = with pkgs;
           [
             nil
+            temurin-bin-27
             playwright-env
             uv
             maturin
             nodejs_26
             pnpm_12
-            wasm-bindgen-cli_0_2_129 # Keep in sync with Cargo.toml.
+            wasm-bindgen-cli_0_2_130 # Keep in sync with Cargo.toml.
             (pkgs.callPackage ./scripts/safetensors-explorer.nix {})
             (pkgs.callPackage ./scripts/urun.nix {})
             evcxr
@@ -174,7 +183,6 @@
           ++ (with pkgs;
             lib.optionals stdenv.hostPlatform.isDarwin [
               (pkgs.callPackage ./scripts/cargo-instruments.nix {})
-              cargo-swift
               tuist
             ]);
         hostToolchainDevshellPackages = commonDevshellPackages ++ benchmarkDevshellPackages ++ [rustShimHostCC];
@@ -206,7 +214,7 @@
           doCheck = false;
         };
         benchmarks = import ./scripts/benchmarks {
-          inherit pkgs metal-toolchain pyproject-nix uv2nix pyproject-build-systems;
+          inherit pkgs benchmarkZig metal-toolchain macosMinVersionHook pyproject-nix uv2nix pyproject-build-systems;
           craneLib = craneLibNixCC;
         };
       in {

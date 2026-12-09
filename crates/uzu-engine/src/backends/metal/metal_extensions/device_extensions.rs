@@ -63,6 +63,17 @@ pub trait DeviceExt: MTLDevice + Message + NSObjectProtocol + Sized {
         optional_selector_value(self, obfstr!("supportsMXU"), false)
     }
 
+    /// Whether the MXU supports narrow tile sizes (8x16x16 / 16x8x16). True on M6+ (Apple11+).
+    fn supports_mxu_narrow_tile_sizes(&self) -> bool {
+        optional_selector_value(self, obfstr!("supportsMXUNarrowTileSizes"), false)
+    }
+
+    /// Whether the GPU supports SIMD-group parallel forward progress (`yield_simdgroup`, `atomic_wait`).
+    /// True on M6+ (Apple11+).
+    fn supports_simdgroup_parallel_forward_progress(&self) -> bool {
+        optional_selector_value(self, obfstr!("supportsSIMDGroupParallelForwardProgress"), false)
+    }
+
     /// Whether the GPU supports placement sparse resources.
     fn supports_placement_sparse_resources(&self) -> bool {
         optional_selector_value(self, obfstr!("supportsPlacementSparse"), false)

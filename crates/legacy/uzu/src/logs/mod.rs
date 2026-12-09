@@ -1,122 +1,81 @@
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Write},
-    path::PathBuf,
-    sync::Once,
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    path::{Path, PathBuf},
 };
 
-use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
-
-static INIT: Once = Once::new();
+use tracing::Dispatch;
+use tracing_appender::non_blocking::WorkerGuard;
+use tracing_subscriber::EnvFilter;
 
 const MAX_LOG_SIZE_BYTES: u64 = 50 * 1024 * 1024;
-const KEEP_LINES: usize = 50000;
 
-/// Initialize tracing for production use
-/// Logs are written to a single file that gets trimmed when it exceeds MAX_LOG_SIZE_BYTES
-/// Keeps only the last KEEP_LINES lines when trimming
-pub fn start(
-    path: PathBuf,
-    name: &str,
-    stdout: bool,
-) {
-    // Applications can install their own tracing subscriber before creating an engine.
-    if tracing::dispatcher::has_been_set() {
-        return;
-    }
+struct FileWriter(PathBuf);
 
-    INIT.call_once(|| {
-        init(path, name, MAX_LOG_SIZE_BYTES, KEEP_LINES, stdout);
-    });
-}
-
-fn init(
-    path: PathBuf,
-    name: &str,
-    max_size_bytes: u64,
-    keep_lines: usize,
-    also_stdout: bool,
-) {
-    if let Err(e) = fs::create_dir_all(&path) {
-        eprintln!("Failed to create log directory {:?}: {}", path, e);
-        return;
-    }
-
-    let log_file_path = path.join(name);
-    // Spawn trimming worker
-    start_trim_thread(log_file_path.clone(), max_size_bytes, keep_lines);
-
-    // File appender (no built-in rotation)
-    let file_appender = tracing_appender::rolling::never(&path, name);
-    let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-    // Keep guard alive for the process lifetime
-    std::mem::forget(guard);
-
-    let default_filter = "info,download_manager=debug,uzu=debug";
-    let env_filter = EnvFilter::try_from_default_env()
-        .or_else(|_| EnvFilter::try_new(default_filter))
-        .unwrap_or_else(|_| EnvFilter::new(default_filter));
-
-    let registry = tracing_subscriber::registry().with(env_filter).with(
-        fmt::layer()
-            .with_writer(non_blocking)
-            .with_ansi(false)
-            .with_target(true)
-            .with_thread_ids(true)
-            .with_line_number(true),
-    );
-
-    if also_stdout {
-        registry.with(fmt::layer().with_writer(std::io::stdout)).init();
-    } else {
-        registry.init();
-    }
-}
-
-fn trim_log_file(
-    log_path: &PathBuf,
-    keep_lines: usize,
-) -> std::io::Result<()> {
-    let file = File::open(log_path)?;
-    let reader = BufReader::new(file);
-    let lines: Vec<String> = reader
-        .lines()
-        .map_while(Result::ok)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .take(keep_lines)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-
-    let temp_path = log_path.with_extension("log.tmp");
-    let mut temp_file = OpenOptions::new().write(true).create(true).truncate(true).open(&temp_path)?;
-
-    for line in lines {
-        writeln!(temp_file, "{}", line)?;
-    }
-    temp_file.sync_all()?;
-    drop(temp_file);
-
-    fs::rename(&temp_path, log_path)?;
-    Ok(())
-}
-
-fn start_trim_thread(
-    log_path: PathBuf,
-    max_size_bytes: u64,
-    keep_lines: usize,
-) {
-    std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(60));
-            if let Ok(metadata) = fs::metadata(&log_path)
-                && metadata.len() > max_size_bytes
-            {
-                let _ = trim_log_file(&log_path, keep_lines);
-            }
+impl Write for FileWriter {
+    fn write(
+        &mut self,
+        bytes: &[u8],
+    ) -> io::Result<usize> {
+        if fs::metadata(&self.0).is_ok_and(|metadata| metadata.len() >= MAX_LOG_SIZE_BYTES) {
+            fs::rename(&self.0, self.0.with_extension("log.1"))?;
         }
-    });
+        OpenOptions::new().append(true).create(true).open(&self.0)?.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A file subscriber for applications. Attach the dispatch to a future with
+/// `WithSubscriber::with_subscriber` and retain the guard until that work finishes.
+pub fn file(directory: &Path) -> io::Result<(Dispatch, WorkerGuard)> {
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,download_manager=debug,uzu=debug"));
+    file_with_filter(directory, filter)
+}
+
+fn file_with_filter(
+    directory: &Path,
+    filter: EnvFilter,
+) -> io::Result<(Dispatch, WorkerGuard)> {
+    fs::create_dir_all(directory)?;
+    let (writer, guard) = tracing_appender::non_blocking(FileWriter(directory.join("mirai.log")));
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(writer)
+        .with_ansi(false)
+        .with_thread_ids(true)
+        .with_line_number(true)
+        .finish();
+    Ok((Dispatch::new(subscriber), guard))
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing::instrument::WithSubscriber;
+
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scoped_file_log_follows_engine_tasks_and_flushes_on_drop() {
+        let directory = tempfile::tempdir().unwrap();
+        let (dispatch, guard) = file_with_filter(directory.path(), EnvFilter::new("info")).unwrap();
+        tracing::info!("outside the file subscriber");
+        async {
+            let (finished, ready) = tokio::sync::oneshot::channel();
+            kiban::rt::spawn(async move {
+                tracing::info!("inside the engine task");
+                finished.send(()).unwrap();
+            });
+            ready.await.unwrap();
+        }
+        .with_subscriber(dispatch)
+        .await;
+        drop(guard);
+        let log = fs::read_to_string(directory.path().join("mirai.log")).unwrap();
+        assert!(log.contains("inside the engine task"));
+        assert!(!log.contains("outside the file subscriber"));
+    }
 }

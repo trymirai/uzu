@@ -67,7 +67,6 @@ bindings.workspace = true
 uzu-engine.workspace = true
 kiban.workspace = true
 shoji.workspace = true
-anyhow.workspace = true
 uniffi = { workspace = true, optional = true }
 napi = { workspace = true, optional = true }
 napi-derive = { workspace = true, optional = true }
@@ -90,6 +89,7 @@ tokio-stream.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+image.workspace = true
 futures.workspace = true
 tokio-util.workspace = true
 parking_lot = { workspace = true, features = ["send_guard"] }
@@ -119,9 +119,17 @@ fancy-regex.workspace = true
 [target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))'.dependencies]
 uzu-engine = { workspace = true, features = ["vulkan"] }
 
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
+ndk-context.workspace = true
+rustls-platform-verifier.workspace = true
+
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2.workspace = true
+objc2-core-foundation.workspace = true
+objc2-core-graphics.workspace = true
 objc2-foundation.workspace = true
+objc2-image-io.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
@@ -130,12 +138,15 @@ dotenvy.workspace = true
 schemars.workspace = true
 mock-registry.workspace = true
 rstest.workspace = true
-wiremock.workspace = true
 test-tag.workspace = true
 
 [[test]]
 name = "tool"
 path = "tests/tool/mod.rs"
+
+[[test]]
+name = "vision"
+path = "tests/vision/mod.rs"
 
 [build-dependencies]
 napi-build = { workspace = true, optional = true }

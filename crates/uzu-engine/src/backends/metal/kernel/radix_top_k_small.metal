@@ -36,13 +36,13 @@ METAL_FUNC void load_row_keys(
       const uint4 packed_scores = *reinterpret_cast<const device uint4*>(row_scores + vector_column);
       METAL_PRAGMA_UNROLL
       for (uint lane = 0; lane < VECTOR_WIDTH; ++lane) {
-        keys[vector * VECTOR_WIDTH + lane] = top_k_bf16_key(ushort(packed_scores[lane / 2] >> (16 * (lane % 2))));
+        keys[vector * VECTOR_WIDTH + lane] = top_k_16bit_key(ushort(packed_scores[lane / 2] >> (16 * (lane % 2))));
       }
     } else {
       for (uint lane = 0; lane < VECTOR_WIDTH; ++lane) {
         const uint position = vector_column + lane;
         keys[vector * VECTOR_WIDTH + lane] =
-            position - leading_pad < padded_columns - leading_pad ? top_k_bf16_key(row_scores[position]) : 0;
+            position - leading_pad < padded_columns - leading_pad ? top_k_16bit_key(row_scores[position]) : 0;
       }
     }
   }
@@ -65,14 +65,23 @@ threadgroup_prefix_sum(uint value, threadgroup uint* simdgroup_totals, const Thr
   return uint2(simd_prefix + previous_simdgroups_total, total);
 }
 
+// Slice winners keep column order, so the merge breaks ties like a single pass.
+template <typename T>
+VARIANTS(T, bfloat, half)
 KERNEL(RadixTopKSmall)(
-    const device bfloat* input,
+    const device T* input,
     device uint* output_ids,
-    device float* output_scores,
+    device float* output_scores OPTIONAL(write_scores),
     constant uint& rows,
     constant uint& columns,
     constant uint& k,
+    device T* output_values OPTIONAL(write_values),
+    const device uint* input_ids OPTIONAL(map_ids),
+    constant uint& slices,
     const bool sorted SPECIALIZE,
+    const bool write_scores SPECIALIZE,
+    const bool write_values SPECIALIZE,
+    const bool map_ids SPECIALIZE,
     threadgroup atomic_uint histograms[2 * HISTOGRAM_SIZE],
     threadgroup uint simdgroup_totals[2 * SIMDGROUPS_PER_TG],
     threadgroup uint& chosen_bucket,
@@ -81,14 +90,26 @@ KERNEL(RadixTopKSmall)(
     threadgroup uint winner_columns[MAX_K],
     const ThreadContext thread_context,
     const uint row GROUPS(rows),
+    const uint slice GROUPS(slices),
     const uint lid THREADS(THREADS_PER_TG)
 ) {
-  const device bfloat* row_input = input + ulong(row) * columns;
-  const uint leading_pad = (reinterpret_cast<ulong>(row_input) / sizeof(bfloat)) % VECTOR_WIDTH;
+  const uint slice_start = write_values ? slice * (columns / slices) : 0;
+  const uint slice_length = write_values && slice + 1 < slices ? columns / slices : columns - slice_start;
+  const uint output_row = write_values ? row * slices + slice : row;
+  const device T* row_input = input + ulong(row) * columns + slice_start;
+  const uint leading_pad = (reinterpret_cast<ulong>(row_input) / sizeof(T)) % VECTOR_WIDTH;
   const device ushort* row_scores = reinterpret_cast<const device ushort*>(row_input) - leading_pad;
-  const uint padded_columns = leading_pad + columns;
-  device uint* row_ids = output_ids + row * k;
-  device float* row_output_scores = output_scores + row * k;
+  const uint padded_columns = leading_pad + slice_length;
+  device uint* row_ids = output_ids + output_row * k;
+  device float* row_output_scores = write_scores ? output_scores + output_row * k : nullptr;
+  device T* row_output_values = write_values ? output_values + output_row * k : nullptr;
+  auto emit = [&](uint slot, uint column) {
+    row_ids[slot] = map_ids ? input_ids[ulong(row) * columns + column] : slice_start + column;
+    if (write_scores)
+      row_output_scores[slot] = float(row_input[column]);
+    if (write_values)
+      row_output_values[slot] = row_input[column];
+  };
 
   for (uint index = lid; index < 2 * HISTOGRAM_SIZE; index += THREADS_PER_TG) {
     atomic_store_explicit(&histograms[index], 0u, memory_order_relaxed);
@@ -145,7 +166,7 @@ KERNEL(RadixTopKSmall)(
     METAL_PRAGMA_UNROLL
     for (uint index = 0; index < SCORES_PER_THREAD; ++index) {
       thread_above_threshold += keys[index] > threshold_key;
-      thread_ties += keys[index] == threshold_key && first_column + index - leading_pad < columns;
+      thread_ties += keys[index] == threshold_key && first_column + index - leading_pad < slice_length;
     }
     const uint2 prefix_and_total = threadgroup_prefix_sum(
         thread_above_threshold | thread_ties << HALF_BITS,
@@ -158,15 +179,14 @@ KERNEL(RadixTopKSmall)(
     for (uint index = 0; index < SCORES_PER_THREAD; ++index) {
       const uint column = first_column + index - leading_pad;
       const bool above_threshold = keys[index] > threshold_key;
-      const bool tie = keys[index] == threshold_key && column < columns;
+      const bool tie = keys[index] == threshold_key && column < slice_length;
       const uint slot = above_threshold_slot + min(tie_rank, tie_winner_count);
       if (above_threshold || (tie && tie_rank < tie_winner_count)) {
         if (sorted) {
           winner_orders[slot] = keys[index] << HALF_BITS | (HALF_MASK - slot);
           winner_columns[slot] = column;
         } else {
-          row_ids[slot] = column;
-          row_output_scores[slot] = float(row_input[column]);
+          emit(slot, column);
         }
       }
       above_threshold_slot += above_threshold;
@@ -186,8 +206,7 @@ KERNEL(RadixTopKSmall)(
       for (uint other_slot = 0; other_slot < k; ++other_slot) {
         winners_ahead += winner_orders[other_slot] > winner_orders[slot];
       }
-      row_ids[winners_ahead] = winner_columns[slot];
-      row_output_scores[winners_ahead] = float(row_input[winner_columns[slot]]);
+      emit(winners_ahead, winner_columns[slot]);
     }
   }
 }

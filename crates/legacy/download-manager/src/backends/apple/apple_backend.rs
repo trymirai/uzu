@@ -20,7 +20,7 @@ use crate::{
         ActiveTask, Backend, BackendError, BackendEventSender, DownloadGeneration,
         apple::{
             AppleActiveTask, AppleBackendError, AppleEventRegistry, AppleEventSink, AppleSessionDelegate,
-            AppleTaskDescription, ResumeData,
+            AppleTaskDescription, ResumeData, boot_session,
         },
     },
     file_download::DownloadConfig,
@@ -190,8 +190,14 @@ impl Backend for AppleBackend {
         generation: DownloadGeneration,
         events: BackendEventSender,
     ) -> Result<Box<dyn ActiveTask>, BackendError> {
-        let resume_data = fs::asyn::read(&config.resume_artifact_path).await.unwrap_or_default();
+        let resume_data = ResumeData::load(&config.resume_artifact_path)
+            .await
+            .filter(|resume_data| resume_data.url().is_none_or(|url| url == config.source_url))
+            .map(ResumeData::into_bytes)
+            .unwrap_or_default();
         let task = if resume_data.is_empty() {
+            // Whatever is stored cannot be continued from, and must not be mistaken for progress.
+            let _ = fs::asyn::remove_file(&config.resume_artifact_path).await;
             let url = NSURL::URLWithString(&NSString::from_str(&config.source_url))
                 .ok_or_else(|| AppleBackendError::InvalidUrl(config.source_url.clone()))?;
             let request = NSMutableURLRequest::requestWithURL(&url);
@@ -216,7 +222,7 @@ impl Backend for AppleBackend {
         &self,
         resume_artifact_path: &Path,
     ) -> u64 {
-        ResumeData::new(fs::asyn::read(resume_artifact_path).await.unwrap_or_default()).bytes_received().unwrap_or(0)
+        ResumeData::load(resume_artifact_path).await.and_then(|resume_data| resume_data.bytes_received()).unwrap_or(0)
     }
 
     async fn has_pending_task(
@@ -249,10 +255,14 @@ impl Backend for AppleBackend {
         };
         let mut attached = None;
         for task in candidates {
+            // A task that outlived a restart of the system continues from files that restart may have damaged.
             if attached.is_none()
                 && Self::is_live(&task)
                 && AppleTaskDescription::of(&task).is_some_and(|description| {
-                    description.download_id == config.download_id && description.source_url == config.source_url
+                    description.download_id == config.download_id
+                        && description.source_url == config.source_url
+                        && description.boot_session.is_some()
+                        && description.boot_session.as_deref() == boot_session()
                 })
             {
                 attached = Some(self.activate(task, &config, generation, events.clone()));

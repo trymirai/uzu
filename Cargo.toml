@@ -31,7 +31,7 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 rust-version = "1.98"
-version = "0.7.5"
+version = "0.7.12"
 authors = ["Mirai Tech Inc. <contact@getmirai.co>"]
 description = "A high-performance inference engine for AI models"
 readme = "README.md"
@@ -79,6 +79,18 @@ tokenizers = { version = "0.22.2", features = [
 objc2 = "0.6.5"
 objc2-foundation = "0.3.2"
 objc2-core-foundation = "0.3.2"
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CGBitmapContext",
+    "CGColorSpace",
+    "CGContext",
+    "CGImage",
+] }
+objc2-image-io = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CGImageSource",
+    "objc2-core-graphics",
+] }
 objc2-io-kit = { version = "0.3.2", default-features = false, features = ["libc", "ps"] }
 obfstr = "0.4.6"
 metal = { package = "mtl-rs", version = "0.3.0" }
@@ -122,6 +134,8 @@ tokio = "1.53.3"
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 tokio-util = { version = "0.7.20", default-features = false, features = ["rt"] }
 blake3 = "1.8.7"
+sha1 = "0.10.7"
+sha2 = "0.10.9"
 quote = "1.0.47"
 proc-macro2 = "1.0.107"
 proc-macro-crate = "3.5.0"
@@ -148,41 +162,41 @@ futures-util = "0.3.34"
 async-fs = "2.2.0"
 http = "1.5.0"
 httparse = "1.10.1"
+rustls-platform-verifier = "0.7.1"
+jni = "0.22.4"
+ndk-context = "0.1.1"
 reqwest = { version = "0.13.5", features = [
     "json",
     "stream",
     "blocking",
     "query",
 ] }
-crc32c = "0.6.8"
 base64 = "0.23.1"
 bitflags = "2.13.2"
 bon = "3.10.2"
 jiff = { version = "0.2.38", features = ["js"] }
 jsonschema = "0.59.0"
-# Please make sure to use compatible versions of the cargo-swift / uniffi pair.
-# See: https://github.com/antoniusnaumann/cargo-swift?tab=readme-ov-file#installing-for-a-different-uniffi-version
-uniffi = { version = "0.31.2", features = ["tokio"] }
-napi = { version = "3.14.2", features = [
+uniffi = { version = "0.33.0", features = ["tokio"] }
+napi = { version = "3.16.3", features = [
     "napi10",
     "object_indexmap",
     "tokio_rt",
 ] }
-napi-derive = "3.6.12"
-napi-build = "2.6.0"
-pyo3 = { version = "0.29.3", features = [
+napi-derive = "3.7.2"
+napi-build = "2.7.0"
+pyo3 = { version = "0.30.1", features = [
     "extension-module",
     "abi3-py312",
     "experimental-async",
     "multiple-pymethods",
 ] }
-pyo3-build-config = "0.29.3"
-pyo3-async-runtimes = { version = "0.29.0", features = ["tokio-runtime"] }
-pyo3-stub-gen = "0.23.1"
+pyo3-build-config = "0.30.1"
+pyo3-async-runtimes = { version = "0.30.0", features = ["tokio-runtime"] }
+pyo3-stub-gen = "0.23.3"
 inventory = "0.3.25"
-wasm-bindgen = { version = "=0.2.129", features = ["serde-serialize"] }
-wasm-bindgen-futures = "0.4.79"
-wasm-bindgen-test = "=0.3.79" # Matches wasm-bindgen and wasm-bindgen-cli in flake.nix.
+wasm-bindgen = { version = "=0.2.130", features = ["serde-serialize"] }
+wasm-bindgen-futures = "0.4.80"
+wasm-bindgen-test = "=0.3.80" # Matches wasm-bindgen and wasm-bindgen-cli in flake.nix.
 openai-harmony = "0.0.8"
 dirs = "7.0.0"
 dotenvy = "0.15.7"
@@ -195,6 +209,7 @@ async-openai = { version = "0.42.2", features = [
     "responses",
 ] }
 hound = "3.5.1"
+image = "0.25.10"
 ignore = "0.4.35"
 convert_case = "0.12.0"
 heck = "0.5.0"
@@ -210,8 +225,8 @@ rodio = { version = "0.23.0", default-features = false, features = [
     "playback",
     "wav",
 ] }
-web-sys = "0.3.106"
-js-sys = "0.3"
+web-sys = "0.3.107"
+js-sys = "0.3.107"
 web-time = "1.1.0"
 tauri = "2.12.4"
 tauri-build = "2.7.3"
@@ -236,7 +251,7 @@ needless_range_loop = "allow" # TODO: remove
 missing_safety_doc = "allow" # TODO: maybe remove?
 
 [workspace.metadata.published]
-version = "0.7.5"
+version = "0.7.12"
 
 [workspace.metadata.dinghy]
 forward-cfgs = ["backend"]

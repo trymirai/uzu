@@ -6,7 +6,7 @@ import matmul.gemv.common.quant_chunk;
 import matmul.gemv.common.quant_metadata;
 import matmul.gemv.common.tile;
 
-public struct QuantSlice {
+public struct QuantSlice<let ROWS_PER_LANE : uint> {
   public uint BITS;
   public uint VALUES_PER_LANE;
   uint CHUNK_VALUES;
@@ -17,11 +17,11 @@ public struct QuantSlice {
   uint SLICE_WORDS;
   uint CHUNKS_PER_SLICE;
 
-  uint4 weights[GEMV_MAX_ROWS_PER_LANE][GEMV_MAX_SLICE_WORDS];
+  uint4 weights[ROWS_PER_LANE][GEMV_MAX_SLICE_WORDS];
 
   public __init(GemvTile Tile, uint group_size, uint bits) {
     [unroll]
-    for (uint r = 0; r < GEMV_MAX_ROWS_PER_LANE; r++) {
+    for (uint r = 0; r < ROWS_PER_LANE; r++) {
       [unroll]
       for (uint word = 0; word < GEMV_MAX_SLICE_WORDS; word++) { weights[r][word] = uint4(0); }
     }
@@ -44,14 +44,13 @@ public struct QuantSlice {
   public void load_weights<B : IStorageFloat>(
     uint k,
     QuantizedWeights<B> quantized,
-    uint weight_row_indices[GEMV_MAX_ROWS_PER_LANE],
+    uint weight_row_indices[ROWS_PER_LANE],
     uint row_stride,
-    GemvTile Tile,
     bool INPUT_ALIGNED
   ) {
     let offset_bytes = k * BITS / QuantChunk.BITS_PER_BYTE;
     [unroll]
-    for (uint R = 0; R < Tile.ROWS_PER_LANE; R++) {
+    for (uint R = 0; R < ROWS_PER_LANE; R++) {
       let row = weight_row_indices[R];
       let byte = quantized.code_byte(row, k);
       if (INPUT_ALIGNED) {
@@ -65,42 +64,29 @@ public struct QuantSlice {
     }
   }
 
-  public void accumulate<A : IStorageFloat, B : IStorageFloat, D : IStorageFloat>(
-    inout float result[GEMV_MAX_INPUT_ROWS][GEMV_MAX_ROWS_PER_LANE],
+  public void accumulate<A : IStorageFloat, B : IStorageFloat, D : IStorageFloat, let INPUT_ROWS : uint>(
+    inout float result[INPUT_ROWS][ROWS_PER_LANE],
     uint k,
     GemvOperands<A, B, D> ops,
     GemmParams params,
-    GemvTile Tile,
-    OutputTile tile,
-    uint batch_remaining,
-    QuantMetadata metadata,
+    uint input_rows[INPUT_ROWS],
+    QuantMetadata<ROWS_PER_LANE> metadata,
     QuantizationMethod B_PROLOGUE,
-    bool INPUT_ALIGNED,
-    bool FULL_TILE
+    bool INPUT_ALIGNED
   ) {
-    float partial[GEMV_MAX_INPUT_ROWS][GEMV_MAX_ROWS_PER_LANE];
-    float input_sum[GEMV_MAX_INPUT_ROWS];
-    [unroll]
-    for (uint I = 0; I < Tile.INPUT_ROWS; I++) {
-      input_sum[I] = 0.0;
-      [unroll]
-      for (uint R = 0; R < Tile.ROWS_PER_LANE; R++) {
-        partial[I][R] = 0.0;
-      }
-    }
+    float partial[INPUT_ROWS][ROWS_PER_LANE] = {};
+    float input_sum[INPUT_ROWS] = {};
     [unroll]
     for (uint chunk = 0; chunk < CHUNKS_PER_SLICE; chunk++) {
-      float weight_values[GEMV_MAX_ROWS_PER_LANE][QuantChunk.VALUES];
+      float weight_values[ROWS_PER_LANE][QuantChunk.VALUES];
       [unroll]
-      for (uint R = 0; R < Tile.ROWS_PER_LANE; R++) {
+      for (uint R = 0; R < ROWS_PER_LANE; R++) {
         metadata.decode(weights[R], chunk, R, weight_values[R]);
       }
       [unroll]
-      for (uint I = 0; I < Tile.INPUT_ROWS; I++) {
-        let source_row = FULL_TILE ? I : min(I, batch_remaining - 1);
-        let input_row = tile.input_row + source_row;
+      for (uint I = 0; I < INPUT_ROWS; I++) {
         float input_values[QuantChunk.VALUES];
-        QuantChunk.load(INPUT_ALIGNED, ops.a, input_values, k + chunk * CHUNK_VALUES, params.K, input_row);
+        QuantChunk.load(INPUT_ALIGNED, ops.a, input_values, k + chunk * CHUNK_VALUES, params.K, input_rows[I]);
         if (B_PROLOGUE == QuantizationMethod.ScaleBias) {
           [unroll]
           for (uint i = 0; i < CHUNK_VALUES; i++) {
@@ -108,7 +94,7 @@ public struct QuantSlice {
           }
         }
         [unroll]
-        for (uint R = 0; R < Tile.ROWS_PER_LANE; R++) {
+        for (uint R = 0; R < ROWS_PER_LANE; R++) {
           [unroll]
           for (uint i = 0; i < CHUNK_VALUES; i++) {
             partial[I][R] = fma(input_values[i], weight_values[R][i], partial[I][R]);
@@ -116,7 +102,7 @@ public struct QuantSlice {
         }
       }
     }
-    metadata.fold(result, partial, input_sum, Tile);
+    metadata.fold(result, partial, input_sum);
   }
 
   void load_words(

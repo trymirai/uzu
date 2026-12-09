@@ -96,6 +96,7 @@ fn radix_top_k_small_matches_cpu() {
     for shape @ (rows, columns, k) in [
         (1, 1, 1),
         (1, 8, 8),
+        (1, 81, 1),
         (3, 1025, 1),
         (3, 1025, TARGET_K - 1),
         (3, 1025, TARGET_K),

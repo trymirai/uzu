@@ -21,7 +21,7 @@ pub use loading::Loading;
 pub use logo::Logo;
 pub use preferences::Preferences;
 pub use progress_bar::ProgressBar;
-pub use rendered_text::RenderedText;
+pub use rendered_text::{InlineImage, RenderedText};
 pub use selected_model::SelectedModel;
 pub use selector::{Selector, SelectorItem, SelectorStyle};
 pub use text_input::{InputType, TextInput, TextInputFocus};

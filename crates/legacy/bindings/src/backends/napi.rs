@@ -5,7 +5,7 @@ use syn::{Ident, Token, Variant, punctuated::Punctuated};
 use crate::{
     backends::{
         Backend,
-        typescript::{option_inner, optional_class_field_type},
+        typescript::{is_byte_vector, option_inner, optional_class_field_type},
     },
     contexts::{
         AliasContext, ClassContext, EnumerationContext, EnumerationShape, ErrorContext, ErrorShape,
@@ -252,6 +252,9 @@ fn enum_variant_classes(
             .map(|field| {
                 let field_ident = field.ident.as_ref().expect("named field");
                 let field_type = &field.ty;
+                if is_byte_vector(field_type) {
+                    return quote! { #[napi(ts_type = "Uint8Array")] pub #field_ident: ::bindings_types::napi::Bytes };
+                }
                 // As for class structures, see `declare_nullable_fields`.
                 let ts_type = option_inner(field_type).map(|inner| {
                     let ts_type = optional_class_field_type(inner, &variant_class_ident.to_string());
@@ -262,6 +265,24 @@ fn enum_variant_classes(
             .collect();
         let field_idents: Vec<&Ident> =
             named_fields.iter().map(|field| field.ident.as_ref().expect("named field")).collect();
+        let class_field_initializers: Vec<TokenStream> = named_fields
+            .iter()
+            .map(|field| class_field_initializer(field.ident.as_ref().expect("named field"), &field.ty))
+            .collect();
+        let class_field_into_variant: Vec<TokenStream> = named_fields
+            .iter()
+            .map(|field| {
+                let field_ident = field.ident.as_ref().expect("named field");
+                variant_field_value(&field.ty, quote! { value.#field_ident })
+            })
+            .collect();
+        let class_field_clones_into_variant: Vec<TokenStream> = named_fields
+            .iter()
+            .map(|field| {
+                let field_ident = field.ident.as_ref().expect("named field");
+                variant_field_value(&field.ty, quote! { ::core::clone::Clone::clone(&inner.#field_ident) })
+            })
+            .collect();
 
         let variant_class_value_implementations = class_value_implementations(&variant_class_ident);
         variant_class_items.push(quote! {
@@ -280,7 +301,7 @@ fn enum_variant_classes(
             impl From<#variant_class_ident> for #enum_ident {
                 fn from(value: #variant_class_ident) -> Self {
                     #enum_ident::#variant_ident {
-                        #( #field_idents: value.#field_idents ),*
+                        #( #field_idents: #class_field_into_variant ),*
                     }
                 }
             }
@@ -290,7 +311,7 @@ fn enum_variant_classes(
             #enum_ident::#variant_ident { #( #field_idents ),* } => {
                 ToNapiValue::to_napi_value(
                     env,
-                    #variant_class_ident { #( #field_idents ),* },
+                    #variant_class_ident { #( #class_field_initializers ),* },
                 )
             }
         });
@@ -301,7 +322,7 @@ fn enum_variant_classes(
                 let inner: &#variant_class_ident =
                     <ClassInstance<#variant_class_ident> as ::core::ops::Deref>::deref(&instance);
                 return Ok(#enum_ident::#variant_ident {
-                    #( #field_idents: ::core::clone::Clone::clone(&inner.#field_idents) ),*
+                    #( #field_idents: #class_field_clones_into_variant ),*
                 });
             }
         });
@@ -309,11 +330,11 @@ fn enum_variant_classes(
         let wrap_expression = match &either_type_ident {
             Some(either_ident) => quote! {
                 napi::bindgen_prelude::#either_ident::#either_label(
-                    #variant_class_ident { #( #field_idents ),* },
+                    #variant_class_ident { #( #class_field_initializers ),* },
                 )
             },
             None => quote! {
-                #variant_class_ident { #( #field_idents ),* }
+                #variant_class_ident { #( #class_field_initializers ),* }
             },
         };
         enum_to_union_arms.push(quote! {
@@ -428,6 +449,30 @@ fn enum_variant_classes(
                 }
             }
         };
+    }
+}
+
+/// The initializer of a variant class field from the variant's field bound to `field_ident`.
+fn class_field_initializer(
+    field_ident: &Ident,
+    field_type: &syn::Type,
+) -> TokenStream {
+    if is_byte_vector(field_type) {
+        quote! { #field_ident: ::bindings_types::napi::Bytes(#field_ident) }
+    } else {
+        quote! { #field_ident }
+    }
+}
+
+/// The value of a variant field made from the variant class's field `value`.
+fn variant_field_value(
+    field_type: &syn::Type,
+    value: TokenStream,
+) -> TokenStream {
+    if is_byte_vector(field_type) {
+        quote! { (#value).0 }
+    } else {
+        value
     }
 }
 

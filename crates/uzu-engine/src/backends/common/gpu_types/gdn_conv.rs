@@ -1,0 +1,2 @@
+pub const CONV_KERNEL_SIZE: u32 = 4;
+pub const CONV_STATE_TAPS: u32 = CONV_KERNEL_SIZE - 1;

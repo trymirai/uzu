@@ -69,6 +69,7 @@ fn install_panic_logger() {
 pub fn run() {
     use tauri::Manager;
 
+    let _engine_log = logger::start_engine_log();
     install_panic_logger();
     let builder = tauri::Builder::default();
     #[cfg(not(target_os = "macos"))]
@@ -81,7 +82,9 @@ pub fn run() {
             let window = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default())
                 .title("Uzu")
                 .inner_size(1200.0, 800.0)
-                .min_inner_size(MIN_WIDTH, MIN_HEIGHT);
+                .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
+                // Tauri's own handler would take dropped files before the page sees them.
+                .disable_drag_drop_handler();
             #[cfg(not(target_os = "macos"))]
             let window = window.decorations(false);
             #[cfg(target_os = "macos")]
@@ -166,7 +169,6 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             cli_installer::cli_status,
             models::chat_models_get,
-            models::chat_models_refresh,
             chat::run_stream,
             chat::title_gen,
             chat::cancel_run,
@@ -174,13 +176,15 @@ pub fn run() {
             chat::eject_session,
             chat::set_auto_eject_config,
             chat::chat_sampling_defaults,
-            downloads::download_resume,
-            downloads::download_pause,
+            downloads::download_start,
+            downloads::download_stop,
             downloads::download_delete,
             storage::chat_list_files,
             storage::chat_load_file,
             storage::chat_save_file,
             storage::chat_delete_file,
+            storage::attachment_save,
+            storage::attachments_delete,
             storage::global_instructions_save,
             storage::global_instructions_load,
             storage::save_binary_file,

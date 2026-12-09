@@ -8,6 +8,9 @@ export const tauriStorage: StorageService = {
   ...chatRepository,
   exportAllChatsZip: buildChatsZip,
 
+  saveAttachment: (id, data) => invoke<void>("attachment_save", data, { headers: { "attachment-id": id } }),
+  deleteAttachments: (ids) => invoke<void>("attachments_delete", { ids }),
+
   saveBinaryFile: (absolutePath, data) => invoke<boolean>("save_binary_file", { absolutePath, data: Array.from(data) }),
   saveGlobalInstructions: (content) =>
     withFileQueue("global-instructions", () => invoke<void>("global_instructions_save", { content })),

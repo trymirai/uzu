@@ -10,7 +10,6 @@ import definitions;
   StructuredBuffer<float> dt_bias,
   RWStructuredBuffer<QKT> q_norm_out,
   RWStructuredBuffer<QKT> k_norm_out,
-  [[Optional("write_compact_v")]] RWStructuredBuffer<T> compact_v_out,
   RWStructuredBuffer<float> beta_out,
   RWStructuredBuffer<float> decay_out,
   uint32_t num_v_heads,
@@ -21,7 +20,6 @@ import definitions;
   [[Groups("suffix_len")]] uint32_t token_idx,
   [[Groups("num_k_heads")]] uint32_t hk_idx,
   [[Specialize]] bool write_log_decay,
-  [[Specialize]] bool write_compact_v,
   [[Threads("32")]] uint32_t lane,
 ) {
   // TODO

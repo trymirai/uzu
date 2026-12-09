@@ -12,10 +12,7 @@ use crate::{
             context::MetalContext,
             error::MetalError,
             gpu_types::{attention::AttnParams, kv_layout},
-            kernel::{
-                AttentionBlockScoreMetalKernel, AttentionMatrixCombineMetalKernel, AttentionMatrixMetalKernel,
-                AttentionVectorMetalKernel,
-            },
+            kernel::{AttentionMatrixCombineMetalKernel, AttentionMatrixMetalKernel, AttentionVectorMetalKernel},
         },
     },
     data_type::DataType,
@@ -27,41 +24,39 @@ pub struct AttentionMetalKernel {
     tiles: Vec<KernelTile>,
     vector: Vec<[AttentionVectorMetalKernel; 2]>,
     combine: AttentionMatrixCombineMetalKernel,
-    sparse: Option<(u32, u32, [AttentionMatrixMetalKernel; 2])>,
+    sparse: Option<SparseKernels>,
+}
+
+struct MaskKernels {
+    split: AttentionMatrixMetalKernel,
+    output: Option<AttentionMatrixMetalKernel>,
 }
 
 struct KernelTile {
     rows: u32,
     simdgroups: u32,
     mask_free_split: Option<AttentionMatrixMetalKernel>,
-    masked_split: AttentionMatrixMetalKernel,
-    trie_split: AttentionMatrixMetalKernel,
-    masked: Option<AttentionMatrixMetalKernel>,
-    trie: Option<AttentionMatrixMetalKernel>,
+    masked: MaskKernels,
+    trie: MaskKernels,
 }
 
 impl KernelTile {
-    fn output(
+    fn kernels(
         &self,
         is_trie: bool,
-    ) -> Option<&AttentionMatrixMetalKernel> {
+    ) -> &MaskKernels {
         if is_trie {
-            self.trie.as_ref()
+            &self.trie
         } else {
-            self.masked.as_ref()
+            &self.masked
         }
     }
+}
 
-    fn split(
-        &self,
-        is_trie: bool,
-    ) -> &AttentionMatrixMetalKernel {
-        if is_trie {
-            &self.trie_split
-        } else {
-            &self.masked_split
-        }
-    }
+struct SparseKernels {
+    rows: u32,
+    compression_ratio: u32,
+    cores: [AttentionMatrixMetalKernel; 2],
 }
 
 impl AttentionMetalKernel {
@@ -88,7 +83,8 @@ impl AttentionMetalKernel {
         };
         let mut tiles = Vec::new();
         for simdgroups in [1, 2, 4, 6, 8] {
-            if simdgroups % slices != 0 {
+            // Non-MXU: the one-simdgroup tile spills; two simdgroups cover its rows.
+            if simdgroups % slices != 0 || (!use_mxu && simdgroups == 1) {
                 continue;
             }
             let kernel = |mask_free, is_trie, is_split: bool| {
@@ -109,18 +105,23 @@ impl AttentionMetalKernel {
                     !is_split && config.has_sinks,
                     config.num_groups,
                     None,
+                    None,
                 )
             };
-            // TODO: simdgroup (pre-M5) kernels have no no-split path yet, so without MXU every call writes partials.
-            let output = |is_trie| use_mxu.then(|| kernel(false, is_trie, false)).transpose();
+            // Simd output: bf16 only, no head slicing (costs M2 occupancy).
+            let writes_output = use_mxu || (slices == 1 && config.data_type == DataType::BF16);
+            let kernels = |is_trie| -> Result<MaskKernels, MetalError> {
+                Ok(MaskKernels {
+                    split: kernel(false, is_trie, true)?,
+                    output: writes_output.then(|| kernel(false, is_trie, false)).transpose()?,
+                })
+            };
             let plain_causal = use_mxu && !config.is_kv_cache_ring && config.sliding_window_size.is_none();
             tiles.push(KernelTile {
                 simdgroups,
                 rows: tile_rows(simdgroups),
-                masked: output(false)?,
-                trie: output(true)?,
-                masked_split: kernel(false, false, true)?,
-                trie_split: kernel(false, true, true)?,
+                masked: kernels(false)?,
+                trie: kernels(true)?,
                 mask_free_split: plain_causal.then(|| kernel(true, false, true)).transpose()?,
             });
         }
@@ -170,7 +171,7 @@ impl AttentionMetalKernel {
                             "sparse attention is causal without window or ring".to_string(),
                         ));
                     }
-                    if compression_ratio % kv_layout::LANE_KEYS != 0 {
+                    if compression_ratio == 0 || !compression_ratio.is_multiple_of(kv_layout::LANE_KEYS) {
                         return Err(MetalError::CannotCreateFunction(format!(
                             "sparse blocks of {compression_ratio} keys must fill whole lane groups of {} keys",
                             kv_layout::LANE_KEYS
@@ -183,6 +184,13 @@ impl AttentionMetalKernel {
                             "sparse attention covers at most {rows} GQA rows"
                         )));
                     }
+                    // Non-MXU: a band of 8 rows per 8 GQA rows, a 64-channel head slice per simdgroup.
+                    let (simdgroups, rows) = if use_mxu {
+                        (simdgroups, rows)
+                    } else {
+                        let bands = (config.num_q_heads / config.num_groups).div_ceil(8);
+                        (simdgroups * bands, 8 * bands)
+                    };
                     let kernel = |is_trie| {
                         AttentionMatrixMetalKernel::new(
                             context,
@@ -201,9 +209,15 @@ impl AttentionMetalKernel {
                             false,
                             config.num_groups,
                             Some(compression_ratio),
+                            // GQA rows fit in half the tile.
+                            Some(use_mxu && config.num_q_heads / config.num_groups <= rows / 2),
                         )
                     };
-                    Ok((rows, compression_ratio, [kernel(false)?, kernel(true)?]))
+                    Ok(SparseKernels {
+                        rows,
+                        compression_ratio,
+                        cores: [kernel(false)?, kernel(true)?],
+                    })
                 })
                 .transpose()?,
         })
@@ -285,9 +299,9 @@ impl AttentionKernel for AttentionMetalKernel {
             nk: kv_length.div_ceil(kv_layout::TILE_KEYS),
         };
         let sparse = match (key_blocks, &self.sparse) {
-            (None, None) => None,
-            (Some(key_blocks), Some((rows, compression_ratio, cores))) => {
-                Some((key_blocks, &cores[usize::from(trie.is_some())], *rows, *compression_ratio))
+            (None, _) => None,
+            (Some(key_blocks), Some(sparse)) => {
+                Some((key_blocks, &sparse.cores[usize::from(trie.is_some())], sparse.rows, sparse.compression_ratio))
             },
             _ => panic!("key_blocks must match AttentionKernelConfig::sparse_compression_ratio"),
         };
@@ -322,18 +336,21 @@ impl AttentionKernel for AttentionMetalKernel {
         } else {
             let threadgroups =
                 tile.map_or(split_rows.div_ceil(4 * vector_queries), |tile| num_groups * (padded_rows / tile.rows));
+            let useful_simdgroups =
+                tile.map(|tile| (tile.simdgroups * grouped_rows.min(tile.rows)).div_ceil(tile.rows));
             policy::splits(
                 &params,
                 head_dim,
                 split_rows,
                 command_buffer.context().gpu_core_count.max(1),
                 threadgroups,
-                tile.map(|tile| tile.simdgroups),
+                useful_simdgroups,
                 self.use_mxu,
+                config.sliding_window_size,
             )
         };
 
-        let output_kernel = tile.and_then(|tile| tile.output(trie.is_some()));
+        let output_kernel = tile.and_then(|tile| tile.kernels(trie.is_some()).output.as_ref());
         let is_split = !direct && (sparse.is_some() || num_splits > 1 || output_kernel.is_none());
         let rows = split_rows * num_splits;
         let data_type = if direct {
@@ -393,9 +410,9 @@ impl AttentionKernel for AttentionMetalKernel {
                     .count() as u32
             });
             for (kernel, trie, split_base, split_count) in [
-                (prefix.unwrap_or(&tile.masked_split), None, 0, prefix_splits),
+                (prefix.unwrap_or(&tile.masked.split), None, 0, prefix_splits),
                 (
-                    output_kernel.filter(|_| !is_split).unwrap_or(tile.split(trie.is_some())),
+                    output_kernel.filter(|_| !is_split).unwrap_or(&tile.kernels(trie.is_some()).split),
                     trie,
                     prefix_splits,
                     num_splits - prefix_splits,
@@ -495,31 +512,3 @@ impl AttentionKernel for AttentionMetalKernel {
 #[cfg(test)]
 #[path = "../../../../../unit/backends/metal/kernel/attention/mod.rs"]
 mod tests;
-
-// Keeps AttentionBlockScore compiled until the QSA indexer wiring calls it.
-#[allow(dead_code)]
-fn encode_block_score(
-    context: &MetalContext,
-    buffer: impl BufferRef<Backend = Metal>,
-    scores: impl BufferMut<Backend = Metal>,
-    encoder: &mut MetalCommandBufferEncoding,
-) -> Result<(), MetalError> {
-    AttentionBlockScoreMetalKernel::new(context, 4, 128, false, 4, false)?.encode(
-        buffer,
-        buffer,
-        buffer,
-        buffer,
-        scores,
-        0,
-        0,
-        0,
-        0,
-        0,
-        16,
-        32,
-        0,
-        None::<&<Metal as Backend>::GlobalGpuBuffer>,
-        encoder,
-    );
-    Ok(())
-}

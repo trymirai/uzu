@@ -68,6 +68,9 @@ pub struct MsgIn {
     pub content: String,
     #[serde(default, rename = "reasoningContent")]
     pub reasoning_content: Option<String>,
+    /// Ids of the user message's image attachments, read from storage when the run starts.
+    #[serde(default, rename = "imageIds")]
+    pub image_ids: Vec<String>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -257,6 +260,7 @@ pub(super) fn test_message(
         role,
         content: content.to_string(),
         reasoning_content: reasoning.map(str::to_string),
+        image_ids: Vec::new(),
     }
 }
 
@@ -327,6 +331,17 @@ mod tests {
         .expect("message");
         assert_eq!(message.role, ChatRole::Assistant {});
         assert_eq!(message.reasoning_content.as_deref(), Some("reasoning"));
+    }
+
+    #[test]
+    fn deserializes_client_image_ids() {
+        let message: MsgIn = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": "what is this?",
+            "imageIds": ["1733050000000-ab12cd"]
+        }))
+        .expect("message");
+        assert_eq!(message.image_ids, ["1733050000000-ab12cd"]);
     }
 
     #[test]

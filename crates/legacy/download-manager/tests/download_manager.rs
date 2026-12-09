@@ -15,7 +15,9 @@ use wiremock::{
     matchers::{header, method, path},
 };
 
-use crate::common::{Behavior, MockRegistry, artifact_path, file_request, foreign_lock, model_request, wait_for_state};
+use crate::common::{
+    Behavior, MockFiles, artifact_path, file_request, foreign_lock, leave_partial, model_request, wait_for_state,
+};
 
 const HELLO: &[u8] = b"hello\n";
 
@@ -40,11 +42,11 @@ fn assert_sequential(
 #[cfg_attr(target_vendor = "apple", case::native(DownloadManagerType::Native))]
 #[tokio::test(flavor = "multi_thread")]
 async fn model_lifecycle(#[case] kind: DownloadManagerType) -> Result<(), Box<dyn std::error::Error>> {
-    let registry = MockRegistry::start_with(Behavior::THROTTLED).await?;
+    let mock = MockFiles::start_with(Behavior::THROTTLED).await?;
     let directory = tempfile::tempdir()?;
     let manager = manager(kind);
-    let request = model_request(&registry, directory.path());
-    let total_bytes: i64 = registry.files.iter().map(|served| served.file.size).sum();
+    let request = model_request(&mock, directory.path());
+    let total_bytes = mock.files.iter().map(|served| served.size as i64).sum::<i64>();
     let mut last_downloaded_bytes = 0;
 
     let model = manager.download_task(request.clone()).await?;
@@ -88,8 +90,8 @@ async fn model_lifecycle(#[case] kind: DownloadManagerType) -> Result<(), Box<dy
     .await;
     assert_eq!(downloaded.downloaded_bytes, total_bytes);
     assert_eq!(downloaded.total_bytes, total_bytes);
-    for served in registry.files.iter() {
-        let destination = directory.path().join(&served.file.name);
+    for served in mock.files.iter() {
+        let destination = directory.path().join(&served.name);
         assert_eq!(tokio::fs::read(&destination).await?, served.bytes.to_vec());
         assert!(!artifact_path(&destination, "checksum").exists());
     }
@@ -97,22 +99,22 @@ async fn model_lifecycle(#[case] kind: DownloadManagerType) -> Result<(), Box<dy
     model.delete().await?;
     assert_eq!(model.state().phase, DownloadPhase::NotDownloaded {});
     assert_eq!(model.state().downloaded_bytes, 0);
-    for served in registry.files.iter() {
-        let destination = directory.path().join(&served.file.name);
+    for served in mock.files.iter() {
+        let destination = directory.path().join(&served.name);
         assert!(!destination.exists());
         assert!(!artifact_path(&destination, "checksum").exists());
         assert!(!artifact_path(&destination, "lock").exists());
     }
 
-    let first = registry.files.first().expect("mock registry serves files");
-    let destination = directory.path().join(&first.file.name);
-    let expected_bytes = Some(first.file.size as u64);
+    let first = mock.files.first().expect("mock files are served");
+    let destination = directory.path().join(&first.name);
+    let expected_bytes = Some(first.size);
     let conflicting_url =
         manager.download_task(file_request("http://example.invalid/other", &destination, expected_bytes)).await;
     assert!(matches!(conflicting_url, Err(DownloadError::ConflictingConfig(_))));
-    let conflicting_size = manager.download_task(file_request(&first.file.url, &destination, Some(1))).await;
+    let conflicting_size = manager.download_task(file_request(&first.url, &destination, Some(1))).await;
     assert!(matches!(conflicting_size, Err(DownloadError::ConflictingConfig(_))));
-    let same = file_request(&first.file.url, &destination, expected_bytes);
+    let same = file_request(&first.url, &destination, expected_bytes);
     let (task_a, task_b) = tokio::join!(manager.download_task(same.clone()), manager.download_task(same));
     assert!(Arc::ptr_eq(&task_a?, &task_b?));
     Ok(())
@@ -126,14 +128,14 @@ async fn startup_reconciliation(
     #[case] kind: DownloadManagerType,
     #[case] resume_artifact_extension: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let registry = MockRegistry::start().await?;
-    let served = registry.file("config.json")?;
-    let size = Some(served.file.size as u64);
+    let mock = MockFiles::start().await?;
+    let served = mock.file("config.json")?;
+    let size = Some(served.size);
     let manager = manager(kind);
-    let request = |destination: &Path| file_request(&served.file.url, destination, size);
+    let request = |destination: &Path| file_request(&served.url, destination, size);
 
     let valid = tempfile::tempdir()?;
-    let destination = valid.path().join(&served.file.name);
+    let destination = valid.path().join(&served.name);
     let artifact = artifact_path(&destination, resume_artifact_extension);
     tokio::fs::write(&destination, served.bytes.as_ref()).await?;
     tokio::fs::write(&artifact, b"partial").await?;
@@ -143,23 +145,23 @@ async fn startup_reconciliation(
     assert!(!artifact_path(&destination, "checksum").exists());
 
     // Crash leftovers and truncated files cannot be loaded as completed models.
-    for actual_size in [served.file.size - 1, served.file.size + 1] {
+    for actual_size in [served.size - 1, served.size + 1] {
         let incomplete = tempfile::tempdir()?;
-        let destination = incomplete.path().join(&served.file.name);
-        tokio::fs::File::create(&destination).await?.set_len(actual_size as u64).await?;
+        let destination = incomplete.path().join(&served.name);
+        tokio::fs::File::create(&destination).await?.set_len(actual_size).await?;
         let task = manager.download_task(request(&destination)).await?;
         assert_eq!(task.state().phase, DownloadPhase::NotDownloaded {});
         assert!(!destination.exists());
     }
 
     let folder = tempfile::tempdir()?;
-    let destination = folder.path().join(&served.file.name);
+    let destination = folder.path().join(&served.name);
     tokio::fs::create_dir(&destination).await?;
-    let task = manager.download_task(file_request(&served.file.url, &destination, None)).await?;
+    let task = manager.download_task(file_request(&served.url, &destination, None)).await?;
     assert_eq!(task.state().phase, DownloadPhase::NotDownloaded {});
 
     let locked = tempfile::tempdir()?;
-    let destination = locked.path().join(&served.file.name);
+    let destination = locked.path().join(&served.name);
     let artifact = artifact_path(&destination, resume_artifact_extension);
     tokio::fs::write(&destination, b"corrupt").await?;
     tokio::fs::write(&artifact, b"partial").await?;
@@ -168,7 +170,7 @@ async fn startup_reconciliation(
         .download_task(
             DownloadTaskRequest::group()
                 .destination(locked.path())
-                .subrequests(vec![file_request(&served.file.url, Path::new(&served.file.name), size)])
+                .subrequests(vec![file_request(&served.url, Path::new(&served.name), size)])
                 .build(),
         )
         .await?;
@@ -178,7 +180,7 @@ async fn startup_reconciliation(
     assert!(artifact.exists());
     let mut progress = group.progress();
     if kind == DownloadManagerType::Universal {
-        tokio::fs::write(&artifact, b"partial-and-more").await?;
+        leave_partial(&destination, b"partial-and-more", Some(b"partial-and-more".len())).await;
         wait_for_state(&group, &mut progress, |state| state.downloaded_bytes == b"partial-and-more".len() as i64).await;
     }
     drop(lock);
@@ -187,7 +189,7 @@ async fn startup_reconciliation(
     assert!(artifact.exists());
 
     let paused = tempfile::tempdir()?;
-    let destination = paused.path().join(&served.file.name);
+    let destination = paused.path().join(&served.name);
     let artifact = artifact_path(&destination, resume_artifact_extension);
     tokio::fs::write(&artifact, b"partial").await?;
     let task = manager.download_task(request(&destination)).await?;
@@ -197,7 +199,7 @@ async fn startup_reconciliation(
     assert!(!artifact.exists());
 
     let empty = tempfile::tempdir()?;
-    let destination = empty.path().join(&served.file.name);
+    let destination = empty.path().join(&served.name);
     tokio::fs::write(artifact_path(&destination, resume_artifact_extension), b"").await?;
     let task = manager.download_task(request(&destination)).await?;
     assert_eq!(task.state().phase, DownloadPhase::Paused {});
@@ -217,11 +219,10 @@ async fn failures(#[case] kind: DownloadManagerType) -> Result<(), Box<dyn std::
 
     let directory = tempfile::tempdir()?;
 
-    let truncated = MockRegistry::start_with(Behavior::TRUNCATE_BODY).await?;
+    let truncated = MockFiles::start_with(Behavior::TRUNCATE_BODY).await?;
     let served = truncated.file("config.json")?;
-    let destination = directory.path().join(&served.file.name);
-    let task =
-        manager.download_task(file_request(&served.file.url, &destination, Some(served.file.size as u64))).await?;
+    let destination = directory.path().join(&served.name);
+    let task = manager.download_task(file_request(&served.url, &destination, Some(served.size))).await?;
     let mut progress = task.progress();
     task.download().await?;
     let state = wait_for_state(&task, &mut progress, |state| {
@@ -248,7 +249,7 @@ async fn download_error_preserves_resume_artifact(
     let dir = tempfile::tempdir()?;
     let destination = dir.path().join("file.bin");
     let artifact = artifact_path(&destination, "part");
-    tokio::fs::write(&artifact, b"partial").await?;
+    leave_partial(&destination, b"partial", Some(b"partial".len())).await;
 
     let manager = manager(kind);
     let task =
@@ -305,13 +306,13 @@ async fn shutdown_and_locks(
     #[case] kind: DownloadManagerType,
     #[case] resume_artifact_extension: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let registry = MockRegistry::start_with(Behavior::THROTTLED).await?;
-    let served = registry.file("tokenizer.json")?;
+    let mock = MockFiles::start_with(Behavior::THROTTLED).await?;
+    let served = mock.file("tokenizer.json")?;
     let directory = tempfile::tempdir()?;
-    let destination = directory.path().join(&served.file.name);
+    let destination = directory.path().join(&served.name);
     let lock = artifact_path(&destination, "lock");
     let artifact = artifact_path(&destination, resume_artifact_extension);
-    let request = || file_request(&served.file.url, &destination, Some(served.file.size as u64));
+    let request = || file_request(&served.url, &destination, Some(served.size));
 
     let manager_a = manager(kind);
     let task_a = manager_a.download_task(request()).await?;
@@ -364,7 +365,7 @@ async fn universal_resume() -> Result<(), Box<dyn std::error::Error>> {
         .await;
     let directory = tempfile::tempdir()?;
     let destination = directory.path().join("model.bin");
-    tokio::fs::write(artifact_path(&destination, "part"), partial_bytes).await?;
+    leave_partial(&destination, partial_bytes, Some(partial_bytes.len())).await;
     let task = manager
         .download_task(file_request(
             &format!("{}/model.bin", ignoring_range.uri()),
@@ -390,7 +391,7 @@ async fn universal_resume() -> Result<(), Box<dyn std::error::Error>> {
         .await;
     let directory = tempfile::tempdir()?;
     let destination = directory.path().join("model.bin");
-    tokio::fs::write(artifact_path(&destination, "part"), partial_bytes).await?;
+    leave_partial(&destination, partial_bytes, Some(partial_bytes.len())).await;
     let task = manager
         .download_task(file_request(
             &format!("{}/model.bin", misaligned.uri()),
@@ -418,19 +419,19 @@ async fn universal_resume() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg_attr(target_vendor = "apple", case::native(DownloadManagerType::Native))]
 #[tokio::test(flavor = "multi_thread")]
 async fn locked_takeover(#[case] kind: DownloadManagerType) -> Result<(), Box<dyn std::error::Error>> {
-    let registry = MockRegistry::start().await?;
+    let mock = MockFiles::start().await?;
     let directory = tempfile::tempdir()?;
     let manager = manager(kind);
-    let first = registry.files.first().ok_or("mock registry must include files")?;
-    let lock = foreign_lock(&directory.path().join(&first.file.name)).await;
-    let group = manager.download_task(model_request(&registry, directory.path())).await?;
+    let first = mock.files.first().ok_or("mock files are served")?;
+    let lock = foreign_lock(&directory.path().join(&first.name)).await;
+    let group = manager.download_task(model_request(&mock, directory.path())).await?;
     let mut progress = group.progress();
     group.download().await?;
     assert!(matches!(group.state().phase, DownloadPhase::Locked { .. }));
     drop(lock);
     wait_for_state(&group, &mut progress, |state| matches!(state.phase, DownloadPhase::Downloaded {})).await;
-    for served in registry.files.iter() {
-        assert_eq!(tokio::fs::read(directory.path().join(&served.file.name)).await?, served.bytes.to_vec());
+    for served in mock.files.iter() {
+        assert_eq!(tokio::fs::read(directory.path().join(&served.name)).await?, served.bytes.to_vec());
     }
     Ok(())
 }
@@ -496,5 +497,71 @@ async fn bearer_token(#[case] kind: DownloadManagerType) -> Result<(), Box<dyn s
         )
         .await;
     assert!(matches!(insecure, Err(DownloadError::InsecureRequest(_))));
+    Ok(())
+}
+
+/// After a power loss a partial file can be as long as it was while its end holds something else.
+/// Only the part of it that was flushed before is built upon.
+#[tokio::test(flavor = "multi_thread")]
+async fn universal_resume_trusts_only_flushed_bytes() -> Result<(), Box<dyn std::error::Error>> {
+    let mock = MockFiles::start().await?;
+    let served = mock.file("config.json")?;
+    let manager = manager(DownloadManagerType::Universal);
+    let flushed = 1000;
+    let mut damaged = served.bytes[..40_000].to_vec();
+    damaged[flushed..].fill(0);
+
+    // (what was recorded as flushed, where the transfer must continue from)
+    for (case, (recorded, continued_from)) in
+        [(Some(flushed), Some(flushed)), (None, None), (Some(damaged.len() + 1), None)].into_iter().enumerate()
+    {
+        let directory = tempfile::tempdir()?;
+        let destination = directory.path().join(&served.name);
+        leave_partial(&destination, &damaged, recorded).await;
+        let requests_before = mock.requests(&served.name).len();
+
+        let task = manager.download_task(file_request(&served.url, &destination, Some(served.size))).await?;
+        assert_eq!(task.state().phase, DownloadPhase::Paused {});
+        assert_eq!(task.state().downloaded_bytes, continued_from.unwrap_or(0) as i64, "case {case}");
+        let mut progress = task.progress();
+        task.download().await?;
+        wait_for_state(&task, &mut progress, |state| matches!(state.phase, DownloadPhase::Downloaded {})).await;
+
+        assert_eq!(tokio::fs::read(&destination).await?, served.bytes.to_vec(), "case {case}");
+        let requests = &mock.requests(&served.name)[requests_before..];
+        assert_eq!(requests.len(), 1, "case {case}");
+        assert_eq!(requests[0].range, continued_from.map(|offset| format!("bytes={offset}-")), "case {case}");
+        let leftovers = std::fs::read_dir(directory.path())?.count();
+        assert_eq!(leftovers, 1, "only the destination remains, case {case}");
+    }
+    Ok(())
+}
+
+/// A paused transfer records exactly what it wrote, and the next one continues from there.
+#[tokio::test(flavor = "multi_thread")]
+async fn universal_pause_flushes_what_it_wrote() -> Result<(), Box<dyn std::error::Error>> {
+    let mock = MockFiles::start_with(Behavior::THROTTLED).await?;
+    let served = mock.file("tokenizer.json")?;
+    let directory = tempfile::tempdir()?;
+    let destination = directory.path().join(&served.name);
+    let artifact = artifact_path(&destination, "part");
+    let manager = manager(DownloadManagerType::Universal);
+
+    let task = manager.download_task(file_request(&served.url, &destination, Some(served.size))).await?;
+    let mut progress = task.progress();
+    task.download().await?;
+    wait_for_state(&task, &mut progress, |state| state.downloaded_bytes > 0).await;
+    task.pause().await?;
+
+    let written = tokio::fs::read(&artifact).await?;
+    let recorded: usize = tokio::fs::read_to_string(artifact_path(&artifact, "synced")).await?.parse()?;
+    assert_eq!(recorded, written.len());
+    assert_eq!(written, served.bytes[..written.len()]);
+    assert_eq!(task.state().downloaded_bytes, written.len() as i64);
+
+    task.download().await?;
+    wait_for_state(&task, &mut progress, |state| matches!(state.phase, DownloadPhase::Downloaded {})).await;
+    assert_eq!(tokio::fs::read(&destination).await?, served.bytes.to_vec());
+    assert_eq!(mock.requests(&served.name).last().unwrap().range, Some(format!("bytes={recorded}-")));
     Ok(())
 }

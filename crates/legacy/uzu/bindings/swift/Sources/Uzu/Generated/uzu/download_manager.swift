@@ -39,6 +39,74 @@ fileprivate extension ForeignBytes {
     init(bufferPointer: UnsafeBufferPointer<UInt8>) {
         self.init(len: Int32(bufferPointer.count), data: bufferPointer.baseAddress)
     }
+
+    init(rawBufferPointer: UnsafeRawBufferPointer) {
+        self.init(
+            len: Int32(rawBufferPointer.count),
+            data: rawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        )
+    }
+
+    init(mutableRawBufferPointer: UnsafeMutableRawBufferPointer) {
+        self.init(
+            len: Int32(mutableRawBufferPointer.count),
+            data: mutableRawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        )
+    }
+}
+
+// Converter for `&[u8]` / `[ByRef] bytes` arguments.
+//
+// Conforms to `FfiConverter` so the compiler enforces the full converter
+// method set. Only the scope-bound `lower(_:_body:)` overload is sound —
+// zero-copy byte buffers only flow foreign -> Rust, and only in argument
+// position. The four protocol-witness methods (`lift`, `lower`, `read`,
+// `write`) `fatalError` at runtime if anyone reaches them.
+//
+// The scope-bound `lower` takes a closure because the `ForeignBytes`
+// pointer is only guaranteed valid for the duration of
+// `Data.withUnsafeBytes`. Callers must run the full FFI call inside
+// the closure body.
+fileprivate enum FfiConverterByRefBytes: FfiConverter {
+    typealias SwiftType = Data
+    typealias FfiType = ForeignBytes
+
+    static func lower<R>(_ value: Data, _ body: (ForeignBytes) throws -> R) rethrows -> R {
+        return try value.withUnsafeBytes { rawBuf in
+            try body(ForeignBytes(rawBufferPointer: rawBuf))
+        }
+    }
+
+    static func lower(_ value: Data) -> ForeignBytes {
+        fatalError("ByRef bytes cannot use the plain lower: returning ForeignBytes escapes the Data.withUnsafeBytes scope. Use the scope-bound lower(_:_body:) overload instead.")
+    }
+
+    static func lift(_ value: ForeignBytes) throws -> Data {
+        fatalError("ByRef bytes cannot be lifted: zero-copy &[u8] only flows foreign->Rust")
+    }
+
+    static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Data {
+        fatalError("ByRef bytes cannot be read from a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
+
+    static func write(_ value: Data, into buf: inout [UInt8]) {
+        fatalError("ByRef bytes cannot be written to a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
+}
+
+// Converter for `&mut [u8]` / `[ByMutRef] bytes` arguments.
+//
+// Zero-copy and foreign -> Rust only, like `FfiConverterByRefBytes`, but the
+// buffer is writable: Rust's writes through the pointer land directly in the
+// caller's `Data`. The scope-bound `lower(_:_body:)` takes the `Data` `inout`
+// and runs the full FFI call inside `withUnsafeMutableBytes`, whose pointer is
+// only valid for the closure's duration.
+fileprivate enum FfiConverterByMutRefBytes {
+    static func lower<R>(_ value: inout Data, _ body: (ForeignBytes) throws -> R) rethrows -> R {
+        return try value.withUnsafeMutableBytes { rawBuf in
+            try body(ForeignBytes(mutableRawBufferPointer: rawBuf))
+        }
+    }
 }
 
 // For every type used in the interface, we provide helper methods for conveniently
@@ -419,62 +487,6 @@ fileprivate final class UniffiHandleMap<T>: @unchecked Sendable {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterInt64: FfiConverterPrimitive {
-    typealias FfiType = Int64
-    typealias SwiftType = Int64
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Int64 {
-        return try lift(readInt(&buf))
-    }
-
-    public static func write(_ value: Int64, into buf: inout [UInt8]) {
-        writeInt(&buf, lower(value))
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterFloat: FfiConverterPrimitive {
-    typealias FfiType = Float
-    typealias SwiftType = Float
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Float {
-        return try lift(readFloat(&buf))
-    }
-
-    public static func write(_ value: Float, into buf: inout [UInt8]) {
-        writeFloat(&buf, lower(value))
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterBool : FfiConverter {
-    typealias FfiType = Int8
-    typealias SwiftType = Bool
-
-    public static func lift(_ value: Int8) throws -> Bool {
-        return value != 0
-    }
-
-    public static func lower(_ value: Bool) -> Int8 {
-        return value ? 1 : 0
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Bool {
-        return try lift(readInt(&buf))
-    }
-
-    public static func write(_ value: Bool, into buf: inout [UInt8]) {
-        writeInt(&buf, lower(value))
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterString: FfiConverter {
     typealias SwiftType = String
     typealias FfiType = RustBuffer
@@ -487,7 +499,11 @@ fileprivate struct FfiConverterString: FfiConverter {
             return String()
         }
         let bytes = UnsafeBufferPointer<UInt8>(start: value.data!, count: Int(value.len))
-        return String(bytes: bytes, encoding: String.Encoding.utf8)!
+        // Use Swift's native UTF-8 decoder; `String(bytes:encoding:.utf8)` goes
+        // through Foundation's NSString and silently strips a leading U+FEFF BOM.
+        // Invalid UTF-8 substitutes U+FFFD instead of trapping (unreachable
+        // given Rust's `String` invariant).
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     public static func lower(_ value: String) -> RustBuffer {
@@ -503,7 +519,8 @@ fileprivate struct FfiConverterString: FfiConverter {
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> String {
         let len: Int32 = try readInt(&buf)
-        return String(bytes: try readBytes(&buf, count: Int(len)), encoding: String.Encoding.utf8)!
+        // See `lift` above for why we avoid Foundation's NSString-backed decoder here.
+        return String(decoding: try readBytes(&buf, count: Int(len)), as: UTF8.self)
     }
 
     public static func write(_ value: String, into buf: inout [UInt8]) {
@@ -514,109 +531,20 @@ fileprivate struct FfiConverterString: FfiConverter {
 }
 
 
-public struct DownloadState: Equatable, Hashable, Codable {
-    public var totalBytes: Int64
-    public var downloadedBytes: Int64
-    public var phase: DownloadPhase
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(totalBytes: Int64, downloadedBytes: Int64, phase: DownloadPhase) {
-        self.totalBytes = totalBytes
-        self.downloadedBytes = downloadedBytes
-        self.phase = phase
-    }
-
-    
-public func canDelete() -> Bool  {
-    return try!  FfiConverterBool.lift(try! rustCall() {
-    uniffi_download_manager_fn_method_downloadstate_can_delete(
-            FfiConverterTypeDownloadState_lower(self),$0
-    )
-})
-}
-    
-public func canPause() -> Bool  {
-    return try!  FfiConverterBool.lift(try! rustCall() {
-    uniffi_download_manager_fn_method_downloadstate_can_pause(
-            FfiConverterTypeDownloadState_lower(self),$0
-    )
-})
-}
-    
-public func isInProgress() -> Bool  {
-    return try!  FfiConverterBool.lift(try! rustCall() {
-    uniffi_download_manager_fn_method_downloadstate_is_in_progress(
-            FfiConverterTypeDownloadState_lower(self),$0
-    )
-})
-}
-    
-public func name() -> String  {
-    return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_download_manager_fn_method_downloadstate_name(
-            FfiConverterTypeDownloadState_lower(self),$0
-    )
-})
-}
-    
-public func progress() -> Float  {
-    return try!  FfiConverterFloat.lift(try! rustCall() {
-    uniffi_download_manager_fn_method_downloadstate_progress(
-            FfiConverterTypeDownloadState_lower(self),$0
-    )
-})
-}
-    
-
-    
-}
-
-#if compiler(>=6)
-extension DownloadState: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeDownloadState: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DownloadState {
-        return
-            try DownloadState(
-                totalBytes: FfiConverterInt64.read(from: &buf), 
-                downloadedBytes: FfiConverterInt64.read(from: &buf), 
-                phase: FfiConverterTypeDownloadPhase.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: DownloadState, into buf: inout [UInt8]) {
-        FfiConverterInt64.write(value.totalBytes, into: &buf)
-        FfiConverterInt64.write(value.downloadedBytes, into: &buf)
-        FfiConverterTypeDownloadPhase.write(value.phase, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeDownloadState_lift(_ buf: RustBuffer) throws -> DownloadState {
-    return try FfiConverterTypeDownloadState.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeDownloadState_lower(_ value: DownloadState) -> RustBuffer {
-    return FfiConverterTypeDownloadState.lower(value)
-}
-
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
 public enum DownloadManagerType: Equatable, Hashable, Codable {
     
+    /**
+     * URLSession. In an app it keeps downloading while the app is not running. It can only be
+     * continued from where it was paused: a download that ends any other way, as when the
+     * process exits, starts over. Downloads that carry a bearer token start over after a pause
+     * as well, see `AppleActiveTask::pause`.
+     */
     case native
+    /**
+     * Downloads in this process, into a partial file that it flushes every few seconds and
+     * that the next download continues from, however this one ended.
+     */
     case universal
 
 
@@ -673,116 +601,8 @@ public func FfiConverterTypeDownloadManagerType_lift(_ buf: RustBuffer) throws -
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDownloadManagerType_lower(_ value: DownloadManagerType) -> RustBuffer {
+@Sendable public func FfiConverterTypeDownloadManagerType_lower(_ value: DownloadManagerType) -> RustBuffer {
     return FfiConverterTypeDownloadManagerType.lower(value)
-}
-
-
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
-
-public enum DownloadPhase: Equatable, Hashable, Codable {
-    
-    case notDownloaded
-    case downloading
-    case paused
-    case downloaded
-    case locked(managerId: String
-    )
-    case error(message: String
-    )
-    case initializing
-
-
-
-
-
-}
-
-#if compiler(>=6)
-extension DownloadPhase: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeDownloadPhase: FfiConverterRustBuffer {
-    typealias SwiftType = DownloadPhase
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DownloadPhase {
-        let variant: Int32 = try readInt(&buf)
-        switch variant {
-        
-        case 1: return .notDownloaded
-        
-        case 2: return .downloading
-        
-        case 3: return .paused
-        
-        case 4: return .downloaded
-        
-        case 5: return .locked(managerId: try FfiConverterString.read(from: &buf)
-        )
-        
-        case 6: return .error(message: try FfiConverterString.read(from: &buf)
-        )
-        
-        case 7: return .initializing
-        
-        default: throw UniffiInternalError.unexpectedEnumCase
-        }
-    }
-
-    public static func write(_ value: DownloadPhase, into buf: inout [UInt8]) {
-        switch value {
-        
-        
-        case .notDownloaded:
-            writeInt(&buf, Int32(1))
-        
-        
-        case .downloading:
-            writeInt(&buf, Int32(2))
-        
-        
-        case .paused:
-            writeInt(&buf, Int32(3))
-        
-        
-        case .downloaded:
-            writeInt(&buf, Int32(4))
-        
-        
-        case let .locked(managerId):
-            writeInt(&buf, Int32(5))
-            FfiConverterString.write(managerId, into: &buf)
-            
-        
-        case let .error(message):
-            writeInt(&buf, Int32(6))
-            FfiConverterString.write(message, into: &buf)
-            
-        
-        case .initializing:
-            writeInt(&buf, Int32(7))
-        
-        }
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeDownloadPhase_lift(_ buf: RustBuffer) throws -> DownloadPhase {
-    return try FfiConverterTypeDownloadPhase.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeDownloadPhase_lower(_ value: DownloadPhase) -> RustBuffer {
-    return FfiConverterTypeDownloadPhase.lower(value)
 }
 
 
@@ -795,7 +615,7 @@ private enum InitializationResult {
 // the code inside is only computed once.
 private let initializationResult: InitializationResult = {
     // Get the bindings contract version from our ComponentInterface
-    let bindings_contract_version = 30
+    let bindings_contract_version = 33
     // Get the scaffolding contract version by calling the into the dylib
     let scaffolding_contract_version = ffi_download_manager_uniffi_contract_version()
     if bindings_contract_version != scaffolding_contract_version {

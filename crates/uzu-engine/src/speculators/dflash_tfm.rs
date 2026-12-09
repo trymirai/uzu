@@ -1,4 +1,10 @@
-use std::{collections::HashMap, io, mem::size_of, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    io,
+    mem::size_of,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use derive_more::Debug;
 use serde::{Deserialize, Serialize};
@@ -11,7 +17,10 @@ use crate::{
         gpu_types::trie::TrieNode as GpuTrieNode,
         kernel::{LinearizeChainKernel, LinearizeTreeKernel},
     },
-    config::speculator::{AnySpeculatorConfig, dflash::DFlashSpeculatorConfig},
+    config::{
+        AnyDraftAdapterConfig,
+        speculator::{AnySpeculatorConfig, dflash::DFlashSpeculatorConfig},
+    },
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
@@ -19,7 +28,7 @@ use crate::{
         dflash::{DFlash, DFlashEncodeError, DFlashNewError, DFlashOutput},
         embedding::Embedding,
         sampling::{PRng, Sampling, SamplingMethod},
-        weaver::{EncodedWeaverTree, Weaver, WeaverEncodeError, WeaverNewError, WeaverTreeShape},
+        weaver::{EncodedWeaverTree, Weaver, WeaverCandidates, WeaverEncodeError, WeaverNewError, WeaverTreeShape},
     },
     safetensors::{ParameterLoader, ParameterLoaderError},
     utils::file,
@@ -45,6 +54,8 @@ pub enum DFlashSpeculatorLoadError<B: Backend> {
     IO(#[from] io::Error),
     #[error("Serde error: {0}")]
     Serde(#[from] serde_json::Error),
+    #[error("Invalide shape override: {0}")]
+    InvalidShapeOverride(#[source] serde_json::Error),
     #[error("ParameterLoader error: {0}")]
     ParameterLoader(#[from] ParameterLoaderError<B>),
     #[error("DFlash error: {0}")]
@@ -92,6 +103,21 @@ pub struct TreeDraft<B: Backend> {
     dflash_output: DFlashOutput<B>,
     dflash_depth: u32,
     root_position: u32,
+    candidates: Option<WeaverCandidates<B>>,
+}
+
+impl<B: Backend> TreeDraft<B> {
+    pub async fn guess(
+        &self,
+        context: &B::Context,
+        root: u32,
+        budget: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<i32>)>, B::Error> {
+        let Some(candidates) = &self.candidates else {
+            return Ok(None);
+        };
+        candidates.guess(context, root, budget).await.map(Some)
+    }
 }
 
 enum ProposalSource<B: Backend> {
@@ -114,31 +140,68 @@ pub struct DFlashTfmSpeculator<B: Backend> {
     sampling: Sampling<B>,
     linearize_chain: [<B::Kernels as Kernels>::LinearizeChainKernel; 2],
     linearize_tree: [<B::Kernels as Kernels>::LinearizeTreeKernel; 2],
+    shape: DFlashTfmTreeShape,
+}
+
+pub struct ResolvedDFlashTfmSpeculator {
+    model_path: PathBuf,
     config: DFlashSpeculatorConfig,
     shape: DFlashTfmTreeShape,
 }
 
-impl<B: Backend> DFlashTfmSpeculator<B> {
-    pub async fn new(
-        model_path: &Path,
-        target_embedding: &Embedding<B>,
-        context: Arc<B::Context>,
-    ) -> Result<Option<Self>, DFlashSpeculatorLoadError<B>> {
-        let mut shapes: HashMap<String, DFlashTfmTreeShape> =
-            serde_json::from_slice(&file::read(model_path.join("shapes.json")).await?)?;
+impl ResolvedDFlashTfmSpeculator {
+    pub fn hidden_feature_indices(&self) -> &[u32] {
+        &self.config.draft_config.target_layer_ids
+    }
 
-        let Some(shape) = context
-            .device_name()
-            .and_then(|device_name| shapes.remove(device_name))
-            .or_else(|| shapes.remove("default"))
-        else {
+    pub fn tree_budget(&self) -> u32 {
+        self.shape.tree_budget
+    }
+}
+
+impl<B: Backend> DFlashTfmSpeculator<B> {
+    /// Resolves the speculator before loading its weights. `UZU_TFM_SHAPE` can supply the shape as JSON
+    /// or disable speculation with `null`. When unset, the device entry in `shapes.json` takes priority over `default`.
+    pub async fn resolve(
+        model_path: &Path,
+        context: &B::Context,
+    ) -> Result<Option<ResolvedDFlashTfmSpeculator>, DFlashSpeculatorLoadError<B>> {
+        let shape = if let Some(value) = std::env::var_os("UZU_TFM_SHAPE") {
+            serde_json::from_slice(value.as_encoded_bytes()).map_err(DFlashSpeculatorLoadError::InvalidShapeOverride)?
+        } else {
+            let mut shapes: HashMap<String, DFlashTfmTreeShape> =
+                serde_json::from_slice(&file::read(model_path.join("shapes.json")).await?)?;
+            context.device_name().and_then(|device| shapes.remove(device)).or_else(|| shapes.remove("default"))
+        };
+        let Some(shape) = shape else {
             return Ok(None);
         };
 
+        let config = match serde_json::from_slice(&file::read(model_path.join("config.json")).await?)? {
+            AnySpeculatorConfig::DFlashSpeculatorConfig(config) => config,
+            AnySpeculatorConfig::DFlareSpeculatorConfig(_) => todo!("DFlare speculator"),
+        };
+
+        Ok(Some(ResolvedDFlashTfmSpeculator {
+            model_path: model_path.to_path_buf(),
+            config,
+            shape,
+        }))
+    }
+
+    pub async fn load(
+        resolved: ResolvedDFlashTfmSpeculator,
+        target_embedding: &Embedding<B>,
+        context: Arc<B::Context>,
+    ) -> Result<Self, DFlashSpeculatorLoadError<B>> {
+        let ResolvedDFlashTfmSpeculator {
+            model_path,
+            config,
+            shape,
+        } = resolved;
+
         let data_type = DataType::BF16;
 
-        let AnySpeculatorConfig::DFlashSpeculatorConfig(config) =
-            serde_json::from_slice(&file::read(model_path.join("config.json")).await?)?;
         let draft_vocab_size = config.draft_config.vocab_size;
 
         let weight_loader = ParameterLoader::new(model_path.join("model.safetensors"), &*context).await?;
@@ -152,19 +215,19 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             &*context,
         )
         .await?;
-        let weaver = if let Some(weaver_config) = &config.weaver_config {
-            Some(
+        let weaver = match &config.adapter_config {
+            Some(AnyDraftAdapterConfig::WeaverConfig(weaver_config)) => Some(
                 Weaver::new(
                     draft_vocab_size,
                     weaver_config,
                     target_embedding.readout_input_hadamard_factors(),
-                    &speculator_tree.subtree("weaver"),
+                    &speculator_tree.subtree("adapter"),
                     &*context,
                 )
                 .await?,
-            )
-        } else {
-            None
+            ),
+            Some(AnyDraftAdapterConfig::DSparkConfig(_)) => todo!("DSpark adapter"),
+            None => None,
         };
         let confidence_head = match &config.confidence_head_config {
             Some(head_config) => Some(
@@ -197,7 +260,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 .map_err(DFlashSpeculatorLoadError::Backend)?,
         ];
 
-        Ok(Some(Self {
+        Ok(Self {
             context,
             dflash,
             weaver,
@@ -205,13 +268,12 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             sampling,
             linearize_chain,
             linearize_tree,
-            config,
             shape,
-        }))
+        })
     }
 
-    pub fn hidden_feature_layer_indices(&self) -> &[u32] {
-        &self.config.draft_config.target_layer_ids
+    pub fn max_context_length(&self) -> u32 {
+        self.dflash.max_context_length()
     }
 
     pub fn empty_state(
@@ -224,37 +286,36 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
     pub fn encode_accept(
         &self,
         state: &mut DFlashState<B>,
-        target_features: impl ExactSizeIterator<Item = impl BufferRef<Backend = B>>,
+        target_features: &[B::ScratchBuffer],
         accepted_indices: &[u32],
+        prefill_end: Option<u32>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), DFlashTreeError<B>> {
         self.dflash
-            .encode_accept(target_features, accepted_indices, state, command_buffer)
+            .encode_accept(target_features, accepted_indices, prefill_end, state, command_buffer)
             .map_err(DFlashTreeError::DFlash)
     }
 
     pub fn make_shape(
         &self,
-        max_depth: Option<u32>,
+        remaining_context: Option<u32>,
     ) -> Option<DFlashTfmTreeShape> {
-        if max_depth.is_some_and(|max_depth| max_depth < 2) {
+        let draft_depth = self.shape.dflash_depth_override.unwrap_or(self.dflash.block_size());
+        if remaining_context.is_some_and(|remaining| remaining < draft_depth.max(2)) {
             return None;
         }
 
         let mut shape = self.shape.clone();
-
-        if let Some(max_depth) = max_depth {
-            shape.max_tree_depth = u32::min(shape.max_tree_depth, max_depth);
-
+        if let Some(remaining) = remaining_context {
+            shape.max_tree_depth = shape.max_tree_depth.min(remaining);
             if let DFlashTfmTreeConstructionMethod::Weaver {
                 rounds,
                 ..
             } = &mut shape.construction_method
             {
-                *rounds = u32::min(*rounds, max_depth);
+                *rounds = (*rounds).min(remaining);
             }
         }
-
         Some(shape)
     }
 
@@ -324,11 +385,18 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         let root_position = state.context_length();
         let dflash_output =
             self.dflash.encode_draft(target_embedding, target_output_token, dflash_depth, state, command_buffer)?;
+        let candidates = self
+            .weaver
+            .as_ref()
+            .filter(|_| matches!(shape.construction_method, DFlashTfmTreeConstructionMethod::Weaver { .. }))
+            .map(|weaver| weaver.encode_candidates(&dflash_output.logits, dflash_depth - 1, command_buffer))
+            .transpose()?;
 
         Ok(TreeDraft {
             dflash_output,
             dflash_depth,
             root_position,
+            candidates,
         })
     }
 
@@ -347,6 +415,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             dflash_output,
             dflash_depth,
             root_position,
+            candidates,
         } = draft;
 
         let source = match &shape.construction_method {
@@ -416,7 +485,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                     target_output_norm,
                     &dflash_output.draft_hidden,
                     target_embedding,
-                    &dflash_output.logits,
+                    candidates.as_ref().expect("weaver drafts are ranked"),
                     &depth_seeds,
                     target_output_token,
                     weaver_shape,
@@ -437,7 +506,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
     /// Encodes the tree of `shape` over `draft`, which [`Self::encode_draft`] encoded for the same shape.
     pub fn propose_tree(
         &self,
-        draft: TreeDraft<B>,
+        draft: &TreeDraft<B>,
         target_output_norm: impl BufferRef<Backend = B>,
         target_output_token: impl BufferRef<Backend = B, Buffer = B::GlobalGpuBuffer>,
         target_embedding: &Embedding<B>,
@@ -447,7 +516,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<TreeProposal<B>, DFlashTreeError<B>> {
         let source = self.encode_proposal(
-            &draft,
+            draft,
             target_output_norm,
             target_output_token,
             target_embedding,
@@ -522,7 +591,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         let is_flat = matches!(source, ProposalSource::Argmax { .. });
 
         Ok(TreeProposal {
-            topology: BatchTopology::new(Some(nodes), budget, false, is_flat),
+            topology: BatchTopology::trie(nodes, budget, is_flat),
             token_ids,
             seeds,
         })

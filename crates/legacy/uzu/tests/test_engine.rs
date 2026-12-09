@@ -25,7 +25,6 @@ async fn test_engine_chat() {
     for model in models {
         let identifier = model.identifier.clone();
         let name = model.name();
-        let repo_ids = model.repo_ids();
         let registry_identifier = model.registry.identifier.clone();
         let backend_identifiers = model.backends.iter().map(|backend| backend.identifier.clone()).collect::<Vec<_>>();
         let family_vendor_identifier = model.family.as_ref().map(|family| family.vendor.identifier.clone());
@@ -34,10 +33,9 @@ async fn test_engine_chat() {
         let quantization_vendor_identifier =
             model.quantization.as_ref().map(|quantization| quantization.vendor.identifier.clone());
         let quantization_identifier = model.quantization.as_ref().map(|quantization| quantization.identifier.clone());
-        let download_phase = engine.downloader(&model).state().await.map(|state| state.phase);
+        let download_phase = engine.download_state(&model).await.map(|state| state.phase);
         println!("identifier: {}", identifier);
         println!("name: {}", name);
-        println!("repo_ids: {:?}", repo_ids);
         println!("registry_identifier: {}", registry_identifier);
         println!("backend_identifiers: {:?}", backend_identifiers);
         println!("family_vendor_identifier: {:?}", family_vendor_identifier);
@@ -50,7 +48,7 @@ async fn test_engine_chat() {
         println!("-------------------------");
     }
 
-    let model = engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4".to_string()).await.unwrap().unwrap();
+    let model = engine.model("trymirai/Qwen3.5-0.8B-M".to_string()).await.unwrap().unwrap();
     while let Some(update) = engine.download(&model).await.unwrap().next().await {
         println!("Downloading: {}", update.progress());
     }
@@ -133,7 +131,7 @@ async fn follow_up_reply(
 #[tokio::test]
 async fn test_engine_chat_reply_seed() {
     let engine = Engine::new(EngineConfig::default()).await.unwrap();
-    let model = engine.model("alibaba:qwen3.5:0.8b:mirai:mirai-m:4".to_string()).await.unwrap().unwrap();
+    let model = engine.model("trymirai/Qwen3.5-0.8B-M".to_string()).await.unwrap().unwrap();
     let download = engine.download(&model).await.unwrap();
     while download.next().await.is_some() {}
 

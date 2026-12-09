@@ -10,7 +10,7 @@ mod storage;
 #[derive(Parser)]
 #[command(name = "cli", bin_name = "cli", version, args_conflicts_with_subcommands = true)]
 struct Cli {
-    /// Model identifier, repository ID, or local model directory.
+    /// Model repository ID, such as trymirai/Qwen3.5-0.8B-M, or local model directory.
     #[arg(long, value_name = "MODEL")]
     model: Option<String>,
     /// Send one chat message, stream the reply, and exit.
@@ -32,14 +32,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    ListCheckpoints {
-        /// Model ID shown by `list-models`.
-        #[arg(value_name = "MODEL_ID")]
-        model_id: String,
-    },
+    /// List the models that `--model` accepts.
     ListModels,
     Server {
-        /// Model identifier, repository ID, or local model directory.
+        /// Model repository ID, such as trymirai/Qwen3.5-0.8B-M, or local model directory.
         #[arg(long, value_name = "MODEL")]
         model: String,
         #[arg(long, default_value_t = 8000)]
@@ -55,6 +51,9 @@ enum Commands {
         /// Print verbose information into the file log
         #[arg(long)]
         verbose_file_log: bool,
+        /// Collect energy readings during requests on macOS and iOS.
+        #[arg(long)]
+        measure_energy: bool,
     },
     Storage {
         #[arg(long, value_enum, default_value_t = storage::DownloadManagerCliType::default())]
@@ -66,10 +65,19 @@ enum Commands {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    if !matches!(cli.command, Some(Commands::Server { .. }))
+        && std::env::var("MIRAI_FILE_LOG").as_deref() != Ok("0")
+        && let Some(path) = uzu::storage::default_base_path()
+        && let Ok((dispatch, _guard)) = uzu::logs::file(&path)
+    {
+        use tracing::instrument::WithSubscriber;
+        return run(cli).with_subscriber(dispatch).await;
+    }
+    run(cli).await
+}
+
+async fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Some(Commands::ListCheckpoints {
-            model_id,
-        }) => interactive::run_list_checkpoints(model_id).await?,
         Some(Commands::ListModels) => interactive::run_list_models().await?,
         Some(Commands::Server {
             model,
@@ -78,8 +86,18 @@ async fn main() -> Result<()> {
             prefix_cache,
             no_prefix_cache,
             verbose_file_log,
+            measure_energy,
         }) => {
-            server::run_server(model, host, port, prefix_cache || !no_prefix_cache, verbose_file_log, cli.seed).await?
+            server::run_server(
+                model,
+                host,
+                port,
+                prefix_cache || !no_prefix_cache,
+                verbose_file_log,
+                cli.seed,
+                measure_energy,
+            )
+            .await?
         },
         Some(Commands::Storage {
             download_manager,

@@ -38,6 +38,8 @@ pub enum HanashiConfig {
     Gemma4,
     #[serde(rename = "gpt-oss")]
     GptOss,
+    #[serde(rename = "inkling-2-mini")]
+    Inkling2Mini,
     #[serde(rename = "lfm2")]
     Lfm2,
     #[serde(rename = "lfm2.5-instruct")]
@@ -58,6 +60,8 @@ pub enum HanashiConfig {
     Qwen36,
     #[serde(rename = "qwen3.8")]
     Qwen38,
+    #[serde(rename = "qwen4")]
+    Qwen4,
     #[serde(rename = "muse-glimmer")]
     MuseGlimmer,
 }
@@ -123,6 +127,7 @@ impl HanashiConfig {
             HanashiConfig::Gemma3 => resolve_bundled_config("gemma-3"),
             HanashiConfig::Gemma4 => resolve_bundled_config("gemma-4"),
             HanashiConfig::GptOss => resolve_bundled_config("gpt-oss"),
+            HanashiConfig::Inkling2Mini => resolve_bundled_config("inkling-2-mini"),
             HanashiConfig::Lfm2 => resolve_bundled_config("lfm2"),
             HanashiConfig::Lfm25Instruct => resolve_bundled_config("lfm2.5-instruct"),
             HanashiConfig::Lfm25Thinking => resolve_bundled_config("lfm2.5-thinking"),
@@ -133,6 +138,7 @@ impl HanashiConfig {
             HanashiConfig::Qwen35 => resolve_bundled_config("qwen3.5"),
             HanashiConfig::Qwen36 => resolve_bundled_config("qwen3.6"),
             HanashiConfig::Qwen38 => resolve_bundled_config("qwen3.8"),
+            HanashiConfig::Qwen4 => resolve_bundled_config("qwen4"),
             HanashiConfig::MuseGlimmer => resolve_bundled_config("muse-glimmer"),
             HanashiConfig::Custom {
                 config,

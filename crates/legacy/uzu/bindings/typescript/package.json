@@ -1,6 +1,6 @@
 {
     "name": "@trymirai/uzu",
-    "version": "0.7.5",
+    "version": "0.7.12",
     "description": "A high-performance inference engine for AI models",
     "author": "Mirai Tech Inc. <contact@getmirai.co>",
     "types": "dist/index.d.ts",
@@ -12,8 +12,7 @@
     "napi": {
         "binaryName": "uzu",
         "targets": [
-            "aarch64-apple-darwin",
-            "x86_64-apple-darwin"
+            "aarch64-apple-darwin"
         ]
     },
     "files": [
@@ -35,7 +34,7 @@
     },
     "devDependencies": {
         "@arethetypeswrong/cli": "^0.17.0",
-        "@napi-rs/cli": "3.1.2",
+        "@napi-rs/cli": "3.11.1",
         "@swc/core": "^1.3.102",
         "@swc/jest": "^0.2.29",
         "@types/jest": "^29.4.0",

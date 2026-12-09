@@ -20,7 +20,9 @@ const _: () = {
 
 mod attention;
 pub mod gdn;
+mod indexer;
 pub mod matmul;
+mod moe;
 mod radix_top_k_small;
 
 include!(concat!(env!("OUT_DIR"), "/metal.rs"));
@@ -32,8 +34,14 @@ impl Kernels for MetalKernels {
 
     autogen_kernels!();
     type AttentionKernel = attention::AttentionMetalKernel;
+    type IndexerKernel = indexer::IndexerMetalKernel;
     type DeltaNetChunkedPrefill = gdn::chunked::MetalDeltaNetChunkedPrefill;
     type DeltaNetTreeVerify = TreeVerifyBlocks<Metal>;
     type MatmulKernel = matmul::MatmulMetalKernel;
+    type MoeKernel = moe::MetalMoeKernel;
     type RadixTopKSmall = radix_top_k_small::MetalRadixTopKSmall;
 }
+
+#[cfg(test)]
+#[path = "../../../../unit/backends/metal/kernel/moe_bench.rs"]
+mod moe_bench;

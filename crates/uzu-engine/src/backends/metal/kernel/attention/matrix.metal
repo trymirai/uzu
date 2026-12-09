@@ -18,7 +18,8 @@ VARIANTS(IS_SPARSE, false, true)
 CONSTRAINT(!USE_MXU || NUM_SIMDGROUPS % (HEAD_DIM / 64) == 0)
 CONSTRAINT(HEAD_DIM != 256 || NUM_SIMDGROUPS % 2 == 0)
 CONSTRAINT(HEAD_DIM != 512 || NUM_SIMDGROUPS % 4 == 0)
-CONSTRAINT(!IS_SPARSE || (HEAD_DIM == 256 && NUM_SIMDGROUPS == HEAD_DIM / 64))
+CONSTRAINT(USE_MXU || NUM_SIMDGROUPS != 1)
+CONSTRAINT(!IS_SPARSE || (HEAD_DIM == 256 && (NUM_SIMDGROUPS == HEAD_DIM / 64 || (!USE_MXU && NUM_SIMDGROUPS == HEAD_DIM / 32))))
 KERNEL(AttentionMatrix)(
     const device int8_t* query_codes,
     const device ScaleType* query_scales,
@@ -54,6 +55,7 @@ KERNEL(AttentionMatrix)(
     const bool has_sinks SPECIALIZE,
     const uint32_t num_kv_heads SPECIALIZE,
     const uint compression_ratio SPECIALIZE_IF(IS_SPARSE),
+    const bool skip_padding SPECIALIZE_IF(IS_SPARSE),
     threadgroup float probability_exchange[AttentionMatrixScratch<HEAD_DIM, USE_MXU, NUM_SIMDGROUPS, IS_SPARSE>::EXCHANGE_FLOATS],
     // Staged queries; output tile after the loop.
     threadgroup uint4 tile_scratch[AttentionMatrixScratch<HEAD_DIM, USE_MXU, NUM_SIMDGROUPS, IS_SPARSE>::TILE_SCRATCH_VECTORS],
@@ -98,6 +100,7 @@ KERNEL(AttentionMatrix)(
         selected_blocks,
         blocks_per_query,
         compression_ratio,
+        skip_padding,
         num_kv_heads,
         probability_exchange,
         row_windows,
@@ -123,11 +126,18 @@ KERNEL(AttentionMatrix)(
         partial_values,
         partial_maxima,
         partial_denominators,
+        output,
+        gate,
+        gate_row_stride,
+        sinks,
         params,
         query_tiles,
         num_splits,
         trie_nodes,
         is_trie,
+        is_split,
+        has_gate,
+        has_sinks,
         selected_blocks,
         blocks_per_query,
         compression_ratio,

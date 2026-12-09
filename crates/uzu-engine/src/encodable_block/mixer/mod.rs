@@ -15,6 +15,7 @@ use crate::{
             delta_net::{DeltaNet, DeltaNetNewError},
             short_conv::{ShortConv, ShortConvNewError},
         },
+        residual::SublayerInput,
     },
     safetensors::ParameterTree,
     utils::maybe_mut::MaybeMut,
@@ -24,6 +25,7 @@ pub mod attention;
 pub mod delta_net;
 pub mod short_conv;
 
+// TODO(arch): This should be associated types on `Mixer`.
 pub trait MixerState<B: Backend>: Any + Send {
     fn prepare(
         &mut self,
@@ -33,6 +35,7 @@ pub trait MixerState<B: Backend>: Any + Send {
 
     fn encode_accept(
         &mut self,
+        batch_dim: &BatchTopology<B>,
         accepted_indices: &[u32],
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), B::Error>;
@@ -70,7 +73,10 @@ pub trait Mixer<B: Backend>: Any + Send + Sync {
 
     fn encode(
         &self,
-        hidden: B::ScratchBuffer,
+        // TODO(arch): We should have another trait (i.e., `SeparableMixer`) that takes
+        // the separated inputs for the mixer that supports it. And then model everything
+        // properly with traits, generics, and enum dispatch.
+        hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
         state: Option<MaybeMut<dyn MixerState<B>>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
@@ -99,7 +105,7 @@ impl<B: Backend> dyn Mixer<B> {
         match config {
             AnyTokenMixerConfig::AttentionConfig(config) => {
                 let (attention, in_projection_input_hadamard_factors) =
-                    Attention::new(hidden_dim, data_type, rope_config, config, parameter_tree, context).await?;
+                    Attention::new(hidden_dim, data_type, rope_config, config, None, parameter_tree, context).await?;
 
                 Ok((Box::new(attention), in_projection_input_hadamard_factors))
             },
@@ -119,7 +125,19 @@ impl<B: Backend> dyn Mixer<B> {
 
                 Ok((Box::new(short_conv), in_projection_input_hadamard_factors))
             },
-            AnyTokenMixerConfig::SparseAttentionConfig(_) => todo!("sparse attention"),
+            AnyTokenMixerConfig::SparseAttentionConfig(config) => {
+                let (attention, input_rht) = Attention::new(
+                    hidden_dim,
+                    data_type,
+                    rope_config,
+                    &config.attention_config,
+                    Some(&config.indexer_config),
+                    parameter_tree,
+                    context,
+                )
+                .await?;
+                Ok((Box::new(attention), input_rht))
+            },
         }
     }
 }

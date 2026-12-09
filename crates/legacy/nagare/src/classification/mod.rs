@@ -13,13 +13,15 @@ use shoji::{
     traits::{Backend, State as StateTrait, backend::classification::Instance},
     types::{
         basic::CancelToken,
-        model::{Model, ModelSpecialization},
+        model::{Checkpoint, Model, ModelSpecialization},
         session::classification::{
             ClassificationMessage, ClassificationOutput, ClassificationOutputProbabilities, ClassificationStats,
         },
     },
 };
 use tokio::sync::{Mutex, mpsc};
+
+use crate::util::helpers::model_reference;
 
 #[bindings::export(Enumeration)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -32,6 +34,8 @@ struct InstanceHolder {
     instance: Box<dyn Instance>,
     state: Box<dyn StateTrait>,
     encoding: ClassificationEncoding,
+    // Declared last: the model files stay in place until everything reading them is gone.
+    _checkpoint: Option<Checkpoint>,
 }
 
 #[bindings::export(Class)]
@@ -45,12 +49,12 @@ impl ClassificationSession {
     pub async fn new(
         backend: Arc<dyn Backend>,
         model: Model,
-        path: Option<String>,
+        checkpoint: Option<Checkpoint>,
     ) -> Result<Self, ClassificationSessionError> {
         if !model.specializations.contains(&ModelSpecialization::Classification {}) {
             return Err(ClassificationSessionError::UnsupportedModel {});
         }
-        let reference = path.unwrap_or_else(|| model.identifier.clone());
+        let reference = model_reference(&model, checkpoint.as_ref());
 
         let holder = tokio::spawn(async move {
             let classification_backend =
@@ -69,6 +73,7 @@ impl ClassificationSession {
                 instance,
                 state: instance_state,
                 encoding,
+                _checkpoint: checkpoint,
             })
         })
         .await
@@ -128,6 +133,7 @@ impl ClassificationSession {
                     instance,
                     state: backend_state,
                     encoding,
+                    ..
                 } = &mut *holder;
 
                 let time_before_encoding = Instant::now();

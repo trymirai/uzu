@@ -15,6 +15,10 @@ pub fn chats_dir() -> AppResult<PathBuf> {
     Ok(mirai_data_dir()?.join("chats"))
 }
 
+pub fn attachments_dir() -> AppResult<PathBuf> {
+    Ok(mirai_data_dir()?.join("attachments"))
+}
+
 pub fn settings_path() -> AppResult<PathBuf> {
     Ok(mirai_data_dir()?.join("settings.json"))
 }
@@ -75,12 +79,50 @@ pub async fn chat_save_file(
 
 #[tauri::command]
 pub async fn chat_delete_file(path: String) -> AppResult<()> {
-    let full = resolve(&path)?;
-    match std::fs::remove_file(full) {
+    remove_optional(&resolve(&path)?)
+}
+
+fn remove_optional(path: &Path) -> AppResult<()> {
+    match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }
+}
+
+// An image attachment is a file named by its id, with the bytes as the user attached them.
+fn attachment_path(id: &str) -> AppResult<PathBuf> {
+    let name = Path::new(id).file_name().ok_or_else(|| AppError::msg(format!("Invalid attachment id: {id}")))?;
+    Ok(attachments_dir()?.join(name))
+}
+
+pub fn attachment_read(id: &str) -> AppResult<Vec<u8>> {
+    std::fs::read(attachment_path(id)?)
+        .map_err(|error| AppError::msg(format!("Attached image is no longer available: {error}")))
+}
+
+#[tauri::command]
+pub async fn attachment_save(request: tauri::ipc::Request<'_>) -> AppResult<()> {
+    let id = request
+        .headers()
+        .get("attachment-id")
+        .and_then(|id| id.to_str().ok())
+        .ok_or_else(|| AppError::msg("Attachment id is missing"))?;
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => std::borrow::Cow::Borrowed(bytes.as_slice()),
+        // When the webview blocks the IPC protocol, Tauri falls back to postMessage and the bytes
+        // arrive as a JSON array.
+        tauri::ipc::InvokeBody::Json(value) => std::borrow::Cow::Owned(serde_json::from_value(value.clone())?),
+    };
+    write_atomic(&attachment_path(id)?, &bytes)
+}
+
+#[tauri::command]
+pub async fn attachments_delete(ids: Vec<String>) -> AppResult<()> {
+    for id in ids {
+        remove_optional(&attachment_path(&id)?)?;
+    }
+    Ok(())
 }
 
 fn global_instructions_path() -> AppResult<PathBuf> {

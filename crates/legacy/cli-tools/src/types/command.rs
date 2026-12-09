@@ -187,7 +187,7 @@ impl Command {
         Self::new("cargo")
             .with_argument("install")
             .with_argument("--locked")
-            .with_argument(&format!("cargo-{name}@{}", version))
+            .with_argument(&format!("{name}@{version}"))
     }
 
     pub fn cargo_build(
@@ -208,6 +208,31 @@ impl Command {
             Configuration::Release => command.with_argument("--release"),
         };
         command
+    }
+
+    pub fn cargo_ndk_build(
+        package: String,
+        target: String,
+        features: Vec<String>,
+        configuration: Configuration,
+        output_path: &Path,
+    ) -> Self {
+        let command = Self::new("cargo")
+            .with_argument("ndk")
+            .with_arguments(vec!["--target".to_string(), target])
+            .with_argument("--link-libcxx-shared")
+            .with_argument("--link-builtins")
+            .with_arguments(vec!["--output-dir".to_string(), output_path.to_string_lossy().to_string()])
+            .with_argument("rustc")
+            .with_arguments(vec!["-p".to_string(), package])
+            .with_argument("--lib")
+            .with_arguments(vec!["--crate-type".to_string(), "cdylib".to_string()])
+            .with_argument("--no-default-features")
+            .with_arguments(vec!["--features".to_string(), features.join(",")]);
+        match configuration {
+            Configuration::Debug => command,
+            Configuration::Release => command.with_argument("--release"),
+        }
     }
 
     pub fn cargo_test(
@@ -400,32 +425,34 @@ impl Command {
 }
 
 impl Command {
-    pub fn cargo_swift_package(
-        name: String,
-        target: String,
-        features: Vec<String>,
-        configuration: Configuration,
+    fn gradle(
+        project_path: &Path,
+        task: &str,
     ) -> Self {
-        let mut command = Self::new("cargo")
-            .with_argument("swift")
-            .with_argument("package")
-            .with_arguments(vec!["--name".to_string(), name.clone()])
-            .with_arguments(vec!["--xcframework-name".to_string(), name.clone()])
-            .with_arguments(vec!["--target".to_string(), target])
-            .with_argument("--no-default-features")
-            .with_arguments(vec!["--features".to_string(), features.join(",")])
-            .with_argument("--skip-toolchains-check")
-            .with_argument("-y");
-        command = match configuration {
-            Configuration::Debug => command,
-            Configuration::Release => command.with_argument("--release"),
+        let wrapper = if cfg!(windows) {
+            "gradlew.bat"
+        } else {
+            "gradlew"
         };
-        command.with_arguments(vec![
-            "--platforms".to_string(),
-            "macos".to_string(),
-            "ios".to_string(),
-            "maccatalyst".to_string(),
-        ])
+        Self::new(&project_path.join(wrapper).to_string_lossy()).with_current_path(project_path).with_argument(task)
+    }
+
+    pub fn gradle_test(
+        project_path: &Path,
+        task: &str,
+        test_filter: &str,
+    ) -> Self {
+        Self::gradle(project_path, task)
+            .with_argument("--rerun")
+            .with_arguments(vec!["--tests".to_string(), test_filter.to_string()])
+    }
+
+    pub fn gradle_connected_android_test(
+        project_path: &Path,
+        test_filter: &str,
+    ) -> Self {
+        Self::gradle(project_path, "connectedAndroidDeviceTest")
+            .with_argument(&format!("-Pandroid.testInstrumentationRunnerArguments.class={test_filter}"))
     }
 
     pub fn xcodebuild() -> Self {

@@ -235,7 +235,9 @@ mod tests {
             "uzu".to_string(),
             "uzu".to_string(),
             "0.0".to_string(),
-            vec![ModelSpecialization::Chat {}],
+            vec![ModelSpecialization::Chat {
+                supports_vision: false,
+            }],
             ModelAccessibility::OnDevice {
                 source: ModelSource::Filesystem {
                     path: "/nonexistent".to_string(),

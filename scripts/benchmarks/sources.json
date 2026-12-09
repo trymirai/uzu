@@ -2,14 +2,14 @@
   "splash": {
     "owner": "incoai",
     "repo": "splash",
-    "rev": "1.7.0",
-    "hash": "sha256-TpOrLinozvpqkip4ep6sFbMi4xmBlaynGEup1whZQD0="
+    "rev": "1.7.6",
+    "hash": "sha256-KvyZCAV2U4OT8YuHch4CjV5C9wzywsKOeIxFOvu9PR4="
   },
   "llama_cpp": {
     "owner": "ggml-org",
     "repo": "llama.cpp",
-    "rev": "v1.0.0",
-    "hash": "sha256-aYziwYzK9Zj7sopAEsrANhMGs4BO0F2g0cDCGmYLxDA="
+    "rev": "v1.1.1",
+    "hash": "sha256-TbaztJwADE4M3BsdAQ/tz44UuzHWDRU6uWZWInzjgLw="
   },
   "cli11": {
     "owner": "CLIUtils",
@@ -26,27 +26,27 @@
   "magnitude": {
     "owner": "magnitudedev",
     "repo": "magnitude",
-    "rev": "@magnitudedev/cli@0.2.17",
-    "hash": "sha256-snxOFCFD2PQD2CEkp51AIwIffSz3iJElxY0bMksXvVM="
+    "rev": "@magnitudedev/cli@0.3.17",
+    "hash": "sha256-AXP7cTLtaI8Yo+PoMnbUhMDC+jsr46a2nVzzaAN0H+Y="
   },
   "tensorfold": {
     "owner": "ashhart",
     "repo": "TensorFold",
-    "rev": "v1.2.9",
-    "hash": "sha256-xAE5x7q7MEGjqkIkLg+qZdu5X/K8kMYFQq96fsl7q/A="
+    "rev": "v1.3.10",
+    "hash": "sha256-+i0NLuzbXfFAtjkiF5r75BTg9G7wKZOwq0y3mNeYde0="
   },
   "kapitsa": {
     "owner": "nace-ai",
     "repo": "kapitsa",
-    "rev": "v0.2.36",
-    "hash": "sha256-Fl+9NfKp6DgAdAyLObhrD+b0EMHo1AjEzQHOYXth3qg="
+    "rev": "v0.2.43",
+    "hash": "sha256-XZ05Hbh2KJxFeVr+rl75D3DKUrOwnn6Md0xY0RqMWbc="
   },
   "mlxserve": {
     "owner": "ddalcu",
     "repo": "mlx-serve",
-    "rev": "v26.11.2",
+    "rev": "v26.12.1",
     "fetchSubmodules": true,
-    "hash": "sha256-N36yU2Ltig+NwF8wDznkkfg3QXkBaQD3N4UQa7Bg7oI="
+    "hash": "sha256-7cID+pHRdmhnbY9YUifXHLNtzCNr9A2aP31mUyFGJd8="
   },
   "metal-cpp": {
     "url": "https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip",

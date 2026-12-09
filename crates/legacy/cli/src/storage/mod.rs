@@ -52,20 +52,21 @@ impl From<DownloadManagerCliType> for DownloadManagerType {
 pub(crate) async fn run(download_manager: DownloadManagerCliType) -> Result<()> {
     dotenvy::dotenv().ok();
     let runtime = tokio::runtime::Handle::current();
-    let config = EngineConfig::default().with_download_manager_type(download_manager.into());
+    let config = EngineConfig::from_env().with_download_manager_type(download_manager.into());
     let engine = Arc::new(Engine::new(config).await?);
 
     // Setup terminal
     let mut terminal = ratatui::try_init()?;
 
     // Create app and event handler
-    let app = App::new(engine.clone(), runtime).await;
+    let app = App::new(engine.clone(), runtime);
     let event_handler = EventHandler::new();
 
     // Run app
     let res = run_app(&mut terminal, app, event_handler).await;
 
     ratatui::try_restore()?;
+    crate::common::shutdown::stop_downloads(&engine).await;
 
     if let Err(error) = res {
         tracing::error!("Application error: {error:?}");

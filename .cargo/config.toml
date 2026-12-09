@@ -2,4 +2,6 @@
 tools = "run --quiet -p cli-tools --"
 
 [env]
+# Set mobile deployment targets per build so host Clang uses the macOS SDK.
+MACOSX_DEPLOYMENT_TARGET = "27.0"
 RUST_TEST_THREADS = "1"
