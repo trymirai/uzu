@@ -104,6 +104,7 @@ pub struct TreeDraft<B: Backend> {
     dflash_depth: u32,
     root_position: u32,
     candidates: Option<WeaverCandidates<B>>,
+    source: Option<ProposalSource<B>>,
 }
 
 impl<B: Backend> TreeDraft<B> {
@@ -397,6 +398,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             dflash_depth,
             root_position,
             candidates,
+            source: None,
         })
     }
 
@@ -416,6 +418,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             dflash_depth,
             root_position,
             candidates,
+            ..
         } = draft;
 
         let source = match &shape.construction_method {
@@ -506,7 +509,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
     /// Encodes the tree of `shape` over `draft`, which [`Self::encode_draft`] encoded for the same shape.
     pub fn propose_tree(
         &self,
-        draft: &TreeDraft<B>,
+        draft: &mut TreeDraft<B>,
         target_output_norm: impl BufferRef<Backend = B>,
         target_output_token: impl BufferRef<Backend = B, Buffer = B::GlobalGpuBuffer>,
         target_embedding: &Embedding<B>,
@@ -589,6 +592,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         }
 
         let is_flat = matches!(source, ProposalSource::Argmax { .. });
+        draft.source = Some(source);
 
         Ok(TreeProposal {
             topology: BatchTopology::trie(nodes, budget, is_flat),

@@ -30,6 +30,7 @@ use crate::{
         state::LanguageModelState,
         stream::{LanguageModelInput, LanguageModelStreamError, LanguageModelStreamOptions},
     },
+    speculators::dflash_tfm::TreeDraft,
     trie,
     utils::{
         size_for_shape::size_for_shape,
@@ -60,6 +61,8 @@ enum GenerationJob<B: Backend> {
         batch_dim: BatchTopology<B>,
         input_token_ids: Option<B::GlobalGpuBuffer>,
         trie_cpu: Option<(Vec<TrieNodeGpu>, Vec<u32>)>,
+        tree_draft: Option<TreeDraft<B>>,
+        trie_seeds: Option<B::GlobalGpuBuffer>,
         hidden_features: Box<[B::ScratchBuffer]>,
         capture_span: Option<CaptureMatcherSpan>,
         pendings: Box<[<<B as Backend>::CommandBuffer as CommandBuffer>::Pending]>,
@@ -126,6 +129,8 @@ impl<B: Backend> GenerationJob<B> {
                 batch_dim,
                 input_token_ids,
                 trie_cpu,
+                tree_draft,
+                trie_seeds,
                 hidden_features,
                 capture_span,
                 pendings,
@@ -134,6 +139,8 @@ impl<B: Backend> GenerationJob<B> {
                 for pending in pendings {
                     wait(pending, timestamps).await.map_err(LanguageModelStreamError::Backend)?;
                 }
+                drop(tree_draft);
+                drop(trie_seeds);
                 let gpu_tokens =
                     context.copyout::<u32>(&output_tokens_buffer).await.map_err(LanguageModelStreamError::Backend)?;
 
@@ -556,6 +563,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             batch_dim,
             input_token_ids: None,
             trie_cpu: None,
+            tree_draft: None,
+            trie_seeds: None,
             hidden_features: decoder_output.hidden_features,
             capture_span: None,
             pendings: pendings.into_boxed_slice(),
@@ -620,7 +629,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 )
             };
 
-            let draft = speculator.encode_draft(
+            let mut draft = speculator.encode_draft(
                 self.model_state.speculator_state.as_mut().unwrap(),
                 target_output_token,
                 self.model.decoder.embedding(),
@@ -632,7 +641,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             command_buffer = self.start_recording(&format!("decode {round} (tree)"))?;
 
             let proposal = speculator.propose_tree(
-                &draft,
+                &mut draft,
                 target_output_norm,
                 target_output_token,
                 self.model.decoder.embedding(),
@@ -928,6 +937,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             batch_dim,
             input_token_ids: Some(token_ids),
             trie_cpu,
+            tree_draft,
+            trie_seeds,
             hidden_features: decoder_output.hidden_features,
             capture_span,
             pendings: pendings.into_boxed_slice(),
