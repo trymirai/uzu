@@ -71,7 +71,7 @@ fn install_panic_logger() {
 pub fn run() {
     use tauri::Manager;
 
-    // Must stay first: it may rename the bundle and exit, skipping every destructor after it.
+    // May rename the bundle and exit, so it goes first.
     #[cfg(target_os = "macos")]
     legacy_bundle::leave();
     let _engine_log = logger::start_engine_log();
