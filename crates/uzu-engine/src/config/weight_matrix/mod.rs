@@ -9,6 +9,7 @@ pub mod microfloat_spec;
 pub mod mlx_spec;
 pub mod output_stack;
 pub mod qtip_gaussian;
+pub mod tail_biting_trellis_spec;
 
 #[uzu_config]
 #[serde(rename_all = "snake_case")]
@@ -28,6 +29,7 @@ pub enum Layout {
     d4s4_spec::LatticeSpec,
     qtip_gaussian::QtipGaussianSpec,
     qtip_gaussian::QtipGaussianExpertsSpec,
+    tail_biting_trellis_spec::TailBitingTrellisSpec,
     output_stack::OutputStackSpec
 )]
 pub struct WeightMatrixSpec;

@@ -119,7 +119,9 @@ impl MoeMega {
             shape.num_routed_total_experts,
             &mut cb,
         );
-        let (packed_routed, packed_shared) = if context.supports_mxu && shape.expert_format != MoeExpertFormat::MiraiS {
+        let (packed_routed, packed_shared) = if context.supports_mxu
+            && matches!(shape.expert_format, MoeExpertFormat::MiraiM | MoeExpertFormat::Nvfp4)
+        {
             let prepare = MoePrepareExpertsMetalKernel::new(context, shape.expert_format == MoeExpertFormat::MiraiM)?;
             let mut packed_routed_up = context.create_buffer_gpu(routed_up.size())?;
             let mut packed_routed_down = context.create_buffer_gpu(routed_down.size())?;

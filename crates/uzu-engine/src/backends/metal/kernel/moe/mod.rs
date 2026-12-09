@@ -1,5 +1,6 @@
 mod mega;
 mod staged;
+mod tail_biting_trellis;
 
 use crate::{
     backends::{
@@ -16,7 +17,7 @@ use crate::{
             command_buffer::MetalCommandBufferEncoding,
             context::MetalContext,
             error::MetalError,
-            kernel::moe::{mega::MoeMega, staged::MoeStaged},
+            kernel::moe::{mega::MoeMega, staged::MoeStaged, tail_biting_trellis::MoeTailBitingTrellis},
         },
     },
     data_type::DataType,
@@ -26,8 +27,16 @@ const MEGA_MAX_BATCH: u32 = 32;
 
 pub struct MetalMoeKernel {
     shape: MoeShape,
-    mega: Option<MoeMega>,
-    staged: MoeStaged,
+    engine: MoeEngine,
+}
+
+enum MoeEngine {
+    /// MiraiM, MiraiS and Nvfp4 experts.
+    Packed {
+        mega: Option<MoeMega>,
+        staged: MoeStaged,
+    },
+    TailBitingTrellis(MoeTailBitingTrellis),
 }
 
 type GlobalGpuBuffer = <Metal as Backend>::GlobalGpuBuffer;
@@ -113,12 +122,19 @@ impl MoeKernel for MetalMoeKernel {
             activation,
             expert_format,
         };
-        let mega = context.supports_dynamic_caching.then(MoeMega::default);
-        let staged = MoeStaged::new(context, &shape, mega.is_none())?;
+        let engine = if expert_format == MoeExpertFormat::TailBitingTrellis {
+            MoeEngine::TailBitingTrellis(MoeTailBitingTrellis::new(context, &shape)?)
+        } else {
+            let mega = context.supports_dynamic_caching.then(MoeMega::default);
+            let staged = MoeStaged::new(context, &shape, mega.is_none())?;
+            MoeEngine::Packed {
+                mega,
+                staged,
+            }
+        };
         Ok(Self {
             shape,
-            mega,
-            staged,
+            engine,
         })
     }
 
@@ -167,12 +183,26 @@ impl MetalMoeKernel {
                 .allocate_scratch_for_shape(&[batch_dim, num_active_experts, self.shape.hidden_dim], DataType::BF16)?,
         };
 
-        if let Some(mega) = &self.mega
-            && batch_dim <= MEGA_MAX_BATCH
-        {
-            mega.encode(&self.shape, input, weights, output, batch_dim, intermediates, command_buffer)
-        } else {
-            self.staged.encode(&self.shape, input, weights, output, batch_dim, intermediates, command_buffer)
+        match &self.engine {
+            MoeEngine::TailBitingTrellis(tail_biting_trellis) => tail_biting_trellis.encode(
+                &self.shape,
+                input,
+                weights,
+                output,
+                batch_dim,
+                intermediates,
+                command_buffer,
+            ),
+            MoeEngine::Packed {
+                mega: Some(mega),
+                ..
+            } if batch_dim <= MEGA_MAX_BATCH => {
+                mega.encode(&self.shape, input, weights, output, batch_dim, intermediates, command_buffer)
+            },
+            MoeEngine::Packed {
+                staged,
+                ..
+            } => staged.encode(&self.shape, input, weights, output, batch_dim, intermediates, command_buffer),
         }
     }
 }

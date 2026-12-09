@@ -5,6 +5,7 @@ mod layout;
 mod matmul_dispatch;
 mod matmul_metal_kernel;
 mod matmul_output_work;
+pub mod tail_biting_trellis;
 
 const U2_BLOCK_K: u32 = 128;
 

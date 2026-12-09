@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use half::bf16;
+use half::{bf16, f16};
 
 use crate::{
     backends::{
@@ -12,7 +12,10 @@ use crate::{
                 trellis::TrellisCodebook,
             },
             kernel::{
-                matmul::TrellisFormat,
+                matmul::{
+                    TrellisFormat,
+                    tail_biting_trellis::{TailBitingTrellisCode, decode_matrix},
+                },
                 moe::{MoeExpertActivation, MoeKernel},
             },
         },
@@ -22,7 +25,13 @@ use crate::{
             command_buffer::CpuCommandBufferEncoding,
             context::CpuContext,
             error::CpuError,
-            kernel::{activation_transform::hadamard_transform, matmul::reference::WeightData},
+            kernel::{
+                activation_transform::hadamard_transform,
+                matmul::{
+                    reference::WeightData,
+                    tail_biting_trellis::{rotate_input, rotate_output},
+                },
+            },
         },
     },
     utils::pointers::{SendPtr, SendPtrMut},
@@ -153,6 +162,22 @@ impl ExpertProjection {
         .decode_trellis(cols)
     }
 
+    fn decode_tail_biting_trellis(
+        &self,
+        expert: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Vec<f32> {
+        let [offset, code] = unsafe { *self.zero_points.unwrap().as_ptr().cast::<[u32; 2]>().add(expert) };
+        let code = TailBitingTrellisCode::ALL[code as usize];
+        let code_scale = unsafe { *self.global_scales.unwrap().as_ptr().add(expert) };
+        let words = code.matrix_words(rows as u32, cols as u32) as usize;
+        let codes =
+            unsafe { std::slice::from_raw_parts(self.weights.as_ptr().cast::<u32>().add(offset as usize), words) };
+        let scales = unsafe { std::slice::from_raw_parts(self.scales.as_ptr().cast::<f16>().add(expert * rows), rows) };
+        decode_matrix(code, codes, scales, code_scale, rows as u32, cols as u32)
+    }
+
     fn matvec(
         &self,
         x: &[f32],
@@ -202,6 +227,15 @@ impl ExpertProjection {
         };
         u4_matvec(x, w, scales, zeros, cols, rows)
     }
+}
+
+/// Expert `expert`'s `dim / 32` sign words in a tail-biting trellis sign table.
+fn sign_row(
+    table: &[u32],
+    expert: usize,
+    dim: usize,
+) -> &[u32] {
+    &table[expert * dim / 32..][..dim / 32]
 }
 
 fn router_logits(
@@ -373,6 +407,7 @@ impl MoeKernel for CpuMoeKernel {
         let expert_bias_ptr = weights.expert_bias.map(buffer_ptr::<f32>);
         let gate_ptr = has_shared_gate.then(|| buffer_ptr::<bf16>(weights.gate_weights.unwrap()));
         let mirai_m = self.expert_format == MoeExpertFormat::MiraiM;
+        let tail_biting_trellis = self.expert_format == MoeExpertFormat::TailBitingTrellis;
         let routed = (
             ExpertProjection {
                 weights: buffer_ptr(weights.routed_up_weights),
@@ -417,13 +452,28 @@ impl MoeKernel for CpuMoeKernel {
             let router_bias = router_bias_ptr.map(|p| unsafe { std::slice::from_raw_parts(p.as_ptr(), num_routed) });
             let expert_bias = expert_bias_ptr.map(|p| unsafe { std::slice::from_raw_parts(p.as_ptr(), num_routed) });
             let gate = gate_ptr.map(|p| unsafe { std::slice::from_raw_parts(p.as_ptr(), model_dim) });
-            let signs =
-                |ptr: Option<SendPtr<i32>>, dim| ptr.map(|p| unsafe { std::slice::from_raw_parts(p.as_ptr(), dim) });
+            // Tail-biting trellis signs are u32 words, one row per expert id; the other formats' are i32 values.
+            let tail_biting_signs = tail_biting_trellis.then(|| {
+                let table = |ptr: Option<SendPtr<i32>>, words| unsafe {
+                    std::slice::from_raw_parts(ptr.unwrap().as_ptr().cast::<u32>(), words)
+                };
+                let experts = num_shared + num_routed;
+                [
+                    table(input_signs, model_dim / 32),
+                    table(up_output_signs, experts * up_out_dim / 32),
+                    table(down_input_signs, experts * hidden_dim / 32),
+                    table(down_output_signs, experts * model_dim / 32),
+                ]
+            });
+            let signs = |ptr: Option<SendPtr<i32>>, dim| {
+                ptr.filter(|_| !tail_biting_trellis).map(|p| unsafe { std::slice::from_raw_parts(p.as_ptr(), dim) })
+            };
             let up_signs = signs(up_output_signs, up_out_dim);
             let down_in_signs = signs(down_input_signs, hidden_dim);
             let down_out_signs = signs(down_output_signs, model_dim);
             let input_signs = signs(input_signs, model_dim);
             let mut trellis_experts = HashMap::new();
+            let mut tail_biting_trellis_experts = HashMap::new();
             for token in 0..batch_dim {
                 let x: Vec<f32> =
                     input[token * model_dim..(token + 1) * model_dim].iter().map(|v| v.to_f32()).collect();
@@ -448,6 +498,30 @@ impl MoeKernel for CpuMoeKernel {
                     } else {
                         (expert - num_shared, &routed)
                     };
+                    if let Some([input_signs, up_signs, down_input_signs, down_output_signs]) = tail_biting_signs {
+                        let (up_weights, down_weights) =
+                            &*tail_biting_trellis_experts.entry(expert).or_insert_with(|| {
+                                (
+                                    up.decode_tail_biting_trellis(local_expert, up_out_dim, model_dim),
+                                    down.decode_tail_biting_trellis(local_expert, model_dim, hidden_dim),
+                                )
+                            });
+                        let mut up_gate = matvec(up_weights, &rotate_input(&x, input_signs));
+                        rotate_output(&mut up_gate, sign_row(up_signs, expert, up_out_dim));
+                        let hidden: Vec<f32> = (0..hidden_dim)
+                            .map(|h| {
+                                bf16::from_f32(expert_activation(up_gate[h], up_gate[hidden_dim + h], activation))
+                                    .to_f32()
+                            })
+                            .collect();
+                        let down_signs = sign_row(down_input_signs, expert, hidden_dim);
+                        let mut down = matvec(down_weights, &rotate_input(&hidden, down_signs));
+                        rotate_output(&mut down, sign_row(down_output_signs, expert, model_dim));
+                        for (dst, &val) in accum.iter_mut().zip(down.iter()) {
+                            *dst += score * val;
+                        }
+                        continue;
+                    }
                     let trellis = codebooks.map(|codebooks| {
                         let [up_codebook, down_codebook] = unsafe { *codebooks.as_ptr() };
                         &*trellis_experts.entry(expert).or_insert_with(|| {

@@ -38,6 +38,7 @@ impl Kernels for MetalKernels {
     type DeltaNetChunkedPrefill = gdn::chunked::MetalDeltaNetChunkedPrefill;
     type DeltaNetTreeVerify = TreeVerifyBlocks<Metal>;
     type MatmulKernel = matmul::MatmulMetalKernel;
+    type TailBitingTrellisKernel = matmul::tail_biting_trellis::MetalTailBitingTrellisKernel;
     type MoeKernel = moe::MetalMoeKernel;
     type RadixTopKSmall = radix_top_k_small::MetalRadixTopKSmall;
 }
