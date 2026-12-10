@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer, Kernels,
+        Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
         gpu_types::{
             d4s4, embedding::EmbeddingTableKind, hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
             quantization_method::QuantizationMethod,
@@ -155,7 +155,7 @@ impl<B: Backend> EmbeddingTable<B> {
             path: String::new(),
             rotation: None,
         }];
-        let mut parts = Vec::new();
+        let mut built = Vec::new();
         let mut row_positions: Option<Box<[u32]>> = None;
         while let Some(PendingPart {
             rows: range,
@@ -246,6 +246,10 @@ impl<B: Backend> EmbeddingTable<B> {
                         .await?,
                 )),
             };
+            built.push((storage, range, rotation));
+        }
+        let mut parts = Vec::new();
+        for (storage, range, rotation) in built {
             let (table_kind, quantization) = match &storage {
                 Storage::D4S4(_) => (EmbeddingTableKind::D4S4, None),
                 Storage::Matrix(matrix) => match matrix.matmul_b() {
@@ -266,9 +270,18 @@ impl<B: Backend> EmbeddingTable<B> {
                 QuantizedCorrection::ZeroPoints(_) => QuantizationMethod::ScaleZeroPoint,
             });
             let hadamard_size = rotation.as_ref().map_or(0, |(size, _)| *size);
-            let lookup =
-                LookupKernel::<B>::new(context, data_type, table_kind, group_size, mode, method, hadamard_size)
-                    .map_err(EmbeddingTableError::BackendError)?;
+            let lookup = LookupKernel::<B>::new(
+                context,
+                data_type,
+                table_kind,
+                group_size,
+                mode,
+                method,
+                hadamard_size,
+                row_positions.is_some(),
+                range.end == vocab_size,
+            )
+            .map_err(EmbeddingTableError::BackendError)?;
             parts.push(Part {
                 storage,
                 kernel: lookup,
@@ -287,28 +300,12 @@ impl<B: Backend> EmbeddingTable<B> {
     pub fn encode_lookup(
         &self,
         token_ids: impl BufferRef<Backend = B>,
-        output: impl BufferMut<Backend = B>,
-        batch_dim: u32,
-        scale: f32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<(), B::Error> {
-        if let Some(positions) = &self.row_positions {
-            let ids = positions.map_ids(token_ids, batch_dim, command_buffer)?;
-            self.lookup_packed(&ids, output, batch_dim, scale, command_buffer);
-        } else {
-            self.lookup_packed(token_ids, output, batch_dim, scale, command_buffer);
-        }
-        Ok(())
-    }
-
-    fn lookup_packed(
-        &self,
-        token_ids: impl BufferRef<Backend = B>,
         mut output: impl BufferMut<Backend = B>,
         batch_dim: u32,
         scale: f32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) {
+    ) -> Result<(), B::Error> {
+        // Each row is written by exactly one part: only the last part zero-fills ids beyond the table.
         for part in &self.parts {
             let bindings = match &part.storage {
                 Storage::Matrix(matrix) => LookupBindings {
@@ -328,6 +325,7 @@ impl<B: Backend> EmbeddingTable<B> {
             };
             part.kernel.encode(
                 token_ids,
+                self.row_positions.as_ref().map(|positions| &positions.row_positions),
                 bindings.values,
                 bindings.scales,
                 bindings.zero_points,
@@ -340,11 +338,13 @@ impl<B: Backend> EmbeddingTable<B> {
                 batch_dim,
                 part.rows.end - part.rows.start,
                 part.rows.start,
+                self.row_positions.as_ref().map_or(0, |positions| positions.size),
                 self.embedding_dim,
                 scale,
                 command_buffer,
             );
         }
+        Ok(())
     }
 }
 
