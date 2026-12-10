@@ -30,8 +30,11 @@ PUBLIC KERNEL(ConfidenceHeadPools)(
   const float log_sum = head_log_sum_exp(logit, memory.reduce, context);
   if (valid) {
     float rank = 0.0f;
-    for (uint other = 0; other < candidates; ++other) {
-      rank += memory.logits[other] > logit ? 1.0f : 0.0f;
+    const threadgroup packed_float4* others = reinterpret_cast<const threadgroup packed_float4*>(memory.logits);
+    UZU_UNROLL(8)
+    for (uint other = 0; other < (candidates + 3u) / 4u; ++other) {
+      const float4 values = float4(others[other]);
+      rank += float(values.x > logit) + float(values.y > logit) + float(values.z > logit) + float(values.w > logit);
     }
     device float* features = pool_features + depth * POOL_FEATURES * candidates;
     features[lid] = max(logit - log_sum, HEAD_LOG_PROB_FLOOR);
