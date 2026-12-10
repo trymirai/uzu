@@ -140,11 +140,11 @@ struct MxuMmaCore {
 
     const device RightElementType* bias_simdgroup = output_bias + size_t(block_col) + size_t(tile_col_offset);
 
-    threadgroup OutputElementType* tile_stage = reinterpret_cast<threadgroup OutputElementType*>(b_shared);
+    // Reuse the FP32 K-partial storage so RHT sees the full accumulator precision.
+    threadgroup float* tile_stage = reinterpret_cast<threadgroup float*>(b_shared);
     if constexpr (SIMDGROUPS_PER_K > 1) {
       static_assert(Left::QUANTIZED, "K slices park their partials in b_shared, which int8 activations leave free");
       static_assert(THREADGROUP_BLOCK_N == HADAMARD_TRANSFORM_BLOCK_SIZE, "the staged RHT runs one stripe per row");
-      static_assert(sizeof(OutputElementType) <= sizeof(AccumulatorType), "the tile must fit the partials");
     }
 
     dispatch_bool(simdgroup_rows_complete, [&](auto aligned_m) {
@@ -159,10 +159,7 @@ struct MxuMmaCore {
             thread_context
         );
 
-        if (!accumulator_tile.template reduce_k_slices<SIMDGROUPS_PER_K, 1>(
-                reinterpret_cast<threadgroup float*>(b_shared),
-                thread_context
-            )) {
+        if (!accumulator_tile.template reduce_k_slices<SIMDGROUPS_PER_K, 1>(tile_stage, thread_context)) {
           return;
         }
 
