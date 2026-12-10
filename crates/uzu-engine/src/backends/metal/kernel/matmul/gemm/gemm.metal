@@ -100,10 +100,10 @@ CONSTRAINT(
     B_PROLOGUE != GemmBPrologueKind::ScaleSymmetricDequant || BITS == 8 ||
     (BITS == 4 && BLOCK_K == 64))
 CONSTRAINT(B_PROLOGUE != GemmBPrologueKind::ScaleBiasDequant || BITS == 2 || BITS == 4 || BITS == 8)
+// Legacy W2 split-K needs float partials for output RHT.
 CONSTRAINT(
-    (BITS != 2 || A_IS_INT8 ||
-     (DT == "bfloat" &&
-      (A_PROLOGUE == GemmAPrologueKind::PackedHalf || (!USE_MXU && !GEMM_SMALL_BATCH)))))
+    BITS != 2 || A_IS_INT8 || (!USE_MXU && !GEMM_SMALL_BATCH) ||
+    (DT == "bfloat" && A_PROLOGUE == GemmAPrologueKind::PackedHalf))
 CONSTRAINT(
     B_PROLOGUE == GemmBPrologueKind::FullPrecision ||
     (TRANSPOSE_B && GEMM_TILING != GemmTiling::Tile64x32x32_Simdgroups2x2))
