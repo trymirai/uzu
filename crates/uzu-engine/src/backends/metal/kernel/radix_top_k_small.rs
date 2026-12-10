@@ -45,10 +45,9 @@ impl RadixTopKSmall for MetalRadixTopKSmall {
     ) -> Result<(), MetalError> {
         assert!(rows > 0 && columns > 0 && k > 0 && k <= MAX_K && k <= columns);
         let context = command_buffer.context.clone();
-        // Two threadgroups per core, clamped to 8..=16 slices per row (the merge grows past 16, small GPUs collapse below 8),
-        // each slice >= 2 * k columns.
+        // Two threadgroups per core, clamped to 5..=16 slices per row (merge grows past 16), each slice >= 2k columns.
         let cores = context.gpu_core_count;
-        let slices = (2 * (cores / rows)).clamp(8, 16).min(columns / (2 * k)).max(1);
+        let slices = (2 * (cores / rows)).clamp(5, 16).min(columns / (2 * k)).max(1);
         let kernel = |map_ids: bool| {
             self.kernels[usize::from(map_ids)][usize::from(sorted)].get_or_init(|| {
                 RadixTopKSmallMetalKernel::new(&context, DataType::BF16, sorted, true, false, map_ids)
