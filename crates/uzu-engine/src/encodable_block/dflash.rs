@@ -19,10 +19,7 @@ use crate::{
         embedding::{Embedding, EmbeddingError},
         embedding_table_disk::SharedFiles,
         linear::{InputRhtParameters, Linear, LinearBlockError, LinearEncodeError},
-        mixer::{
-            MixerState,
-            attention::{ATTENTION_SUFFIX_CAPACITY, Attention, AttentionNewError, AttentionState},
-        },
+        mixer::attention::{ATTENTION_SUFFIX_CAPACITY, Attention, AttentionNewError, AttentionState},
         mlp::MlpBlockNewError,
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         residual::ResidualStream,
@@ -32,17 +29,9 @@ use crate::{
     utils::{maybe_mut::MaybeMut, size_for_shape::size_for_shape},
 };
 
-pub struct DFlashState<B: Backend> {
-    layer_states: Box<[Box<dyn MixerState<B>>]>,
-    context_length: u32,
-    context_capacity: u32,
-}
+mod cache;
 
-impl<B: Backend> DFlashState<B> {
-    pub fn context_length(&self) -> u32 {
-        self.context_length
-    }
-}
+pub use cache::DFlashState;
 
 pub struct DFlash<B: Backend> {
     target_feature_projection: Box<dyn Linear<B>>,
@@ -244,104 +233,12 @@ impl<B: Backend> DFlash<B> {
         self.block_size
     }
 
-    pub fn max_context_length(&self) -> u32 {
-        self.max_context_length
-    }
-
-    pub fn empty_state(
-        &self,
-        context_capacity: u32,
-        context: &B::Context,
-    ) -> Result<DFlashState<B>, B::Error> {
-        assert!(context_capacity <= self.max_context_length, "DFlash state capacity exceeds configured RoPE capacity");
-        let layer_states = self
-            .layers
-            .iter()
-            .map(|layer| layer.mixer.create_empty_state(Some(context_capacity), context))
-            .collect::<Result<Box<[_]>, B::Error>>()?;
-        Ok(DFlashState {
-            layer_states,
-            context_length: 0,
-            context_capacity,
-        })
-    }
-
-    /// `prefill_end` is the context length at the end of the prefill that these rows belong to, if any.
-    pub fn encode_accept(
-        &self,
-        target_features: &[B::ScratchBuffer],
-        accepted_indices: &[u32],
-        prefill_end: Option<u32>,
-        state: &mut DFlashState<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<(), DFlashEncodeError<B>> {
-        if accepted_indices.is_empty() {
-            return Ok(());
-        }
-
-        let command_buffer = &mut *command_buffer.debug_group("dflash accept");
-
-        let num_tokens = accepted_indices.len() as u32;
-        let context_length = state.context_length + num_tokens;
-        assert!(context_length <= state.context_capacity, "DFlash state capacity exceeded");
-        assert!(context_length <= self.max_context_length, "DFlash context exceeds configured RoPE capacity");
-
-        // Prefill rows that end before the draft attention window of the prefill's end are never read.
-        if prefill_end.zip(self.attention_window).is_some_and(|(end, window)| context_length + window <= end) {
-            for mixer_state in state.layer_states.iter_mut() {
-                (mixer_state.as_mut() as &mut dyn Any)
-                    .downcast_mut::<AttentionState<B>>()
-                    .expect("DFlash draft layer states must be attention states")
-                    .skip(num_tokens);
-            }
-            state.context_length = context_length;
-            return Ok(());
-        }
-
-        let packed_features = self
-            .gather_accepted_features(target_features, accepted_indices, command_buffer)
-            .map_err(DFlashEncodeError::Backend)?;
-        let projected_features = self.target_feature_projection.encode(packed_features, num_tokens, command_buffer)?;
-        let normalized_features = self
-            .projected_feature_norm
-            .encode(&projected_features, 0, num_tokens, None::<&mut B::ScratchBuffer>, command_buffer)
-            .map_err(DFlashEncodeError::Backend)?;
-        let projected_kv = self.state_kv_projection.encode(normalized_features, num_tokens, command_buffer)?;
-
-        // Map every cache before advancing any layer's accepted prefix.
-        for mixer_state in state.layer_states.iter_mut() {
-            mixer_state.prepare(state.context_length, num_tokens).map_err(DFlashEncodeError::Backend)?;
-        }
-        let layer_kv_bytes = size_for_shape(&[self.layer_kv_dim], self.data_type);
-        let kv_row_stride = self.layers.len() as u32 * self.layer_kv_dim;
-        for (layer_index, (layer, mixer_state)) in self.layers.iter().zip(state.layer_states.iter_mut()).enumerate() {
-            let attention = (layer.mixer.as_ref() as &dyn Any)
-                .downcast_ref::<Attention<B>>()
-                .expect("DFlash draft layers must use attention mixers");
-            let attention_state = (mixer_state.as_mut() as &mut dyn Any)
-                .downcast_mut::<AttentionState<B>>()
-                .expect("DFlash draft layer states must be attention states");
-            attention
-                .append_projected_kv(
-                    (&projected_kv).subrange(layer_index * layer_kv_bytes..),
-                    kv_row_stride,
-                    num_tokens,
-                    attention_state,
-                    command_buffer,
-                )
-                .map_err(DFlashEncodeError::Backend)?;
-        }
-
-        state.context_length = context_length;
-        Ok(())
-    }
-
-    fn gather_accepted_features(
+    fn encode_context_features(
         &self,
         target_features: &[B::ScratchBuffer],
         accepted_indices: &[u32],
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<B::ScratchBuffer, B::Error> {
+    ) -> Result<B::ScratchBuffer, DFlashEncodeError<B>> {
         let layer_count = self.target_layer_count;
         assert_eq!(target_features.len(), layer_count as usize, "incorrect number of captured layers");
         let layer_bytes = target_features[0].size();
@@ -350,7 +247,8 @@ impl<B: Backend> DFlash<B> {
         let rows_per_layer = (layer_bytes / row_bytes) as u32;
 
         // Treat the layer-major captures as a dense table and gather in [accepted token, layer] order.
-        let mut stacked_features = command_buffer.allocate_scratch(target_features.len() * layer_bytes)?;
+        let mut stacked_features =
+            command_buffer.allocate_scratch(target_features.len() * layer_bytes).map_err(DFlashEncodeError::Backend)?;
         for (layer_index, features) in target_features.iter().enumerate() {
             assert_eq!(features.size(), layer_bytes, "captured layers differ in row count");
             let start = layer_index * layer_bytes;
@@ -362,9 +260,10 @@ impl<B: Backend> DFlash<B> {
             assert!(row < rows_per_layer, "accepted index out of feature bounds");
             row_ids.extend((0..layer_count).map(|layer| layer * rows_per_layer + row));
         }
-        let row_ids = command_buffer.allocate_constant_from_slice(&row_ids)?;
-        let mut packed_features =
-            command_buffer.allocate_scratch_for_shape(&[gather_rows, self.model_dim], self.data_type)?;
+        let row_ids = command_buffer.allocate_constant_from_slice(&row_ids).map_err(DFlashEncodeError::Backend)?;
+        let mut packed_features = command_buffer
+            .allocate_scratch_for_shape(&[gather_rows, self.model_dim], self.data_type)
+            .map_err(DFlashEncodeError::Backend)?;
         let no_buffer = None::<&B::GlobalGpuBuffer>;
         self.accepted_feature_lookup.encode(
             &row_ids,
@@ -384,7 +283,36 @@ impl<B: Backend> DFlash<B> {
             1.0,
             command_buffer,
         );
-        Ok(packed_features)
+        let num_tokens = accepted_indices.len() as u32;
+        let projected_features = self.target_feature_projection.encode(packed_features, num_tokens, command_buffer)?;
+        self.projected_feature_norm
+            .encode(&projected_features, 0, num_tokens, None::<&mut B::ScratchBuffer>, command_buffer)
+            .map_err(DFlashEncodeError::Backend)
+    }
+
+    fn attention_mixer(layer: &TransformerLayer<B>) -> &Attention<B> {
+        let mixer = layer.mixer.as_ref() as &dyn Any;
+        mixer.downcast_ref().expect("DFlash draft layers must use attention")
+    }
+
+    fn append_projected_context(
+        &self,
+        projected_kv: &B::ScratchBuffer,
+        layer_states: &mut [AttentionState<B>],
+        num_tokens: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), B::Error> {
+        let layer_kv_bytes = size_for_shape(&[self.layer_kv_dim], self.data_type);
+        let kv_row_stride = self.layers.len() as u32 * self.layer_kv_dim;
+        self.layers.iter().zip(layer_states).enumerate().try_for_each(|(index, (layer, state))| {
+            Self::attention_mixer(layer).append_projected_kv(
+                projected_kv.subrange(index * layer_kv_bytes..),
+                kv_row_stride,
+                num_tokens,
+                state,
+                command_buffer,
+            )
+        })
     }
 
     pub fn encode_draft(
@@ -398,10 +326,7 @@ impl<B: Backend> DFlash<B> {
         let command_buffer = &mut *command_buffer.debug_group("dflash draft");
 
         assert!(batch_size >= 2 && batch_size <= self.block_size, "batch size exceeds DFlash block size");
-        assert!(
-            state.context_length + batch_size <= self.max_context_length,
-            "DFlash block positions exceed configured RoPE capacity"
-        );
+        assert!(state.can_draft(batch_size), "draft block exceeds RoPE limit");
 
         let word_bytes = DataType::U32.size_in_bytes();
         assert_eq!(target_output_token.size(), word_bytes, "target output token must be a single u32");
@@ -415,14 +340,14 @@ impl<B: Backend> DFlash<B> {
         let batch_topology = BatchTopology::flat(batch_size);
 
         let mut stream = ResidualStream::Single(token_embeddings);
-        for (layer_index, (layer, mixer_state)) in self.layers.iter().zip(state.layer_states.iter_mut()).enumerate() {
+        let layer_states = state.prepare_draft(batch_size).map_err(DFlashEncodeError::Backend)?;
+        for (layer_index, (layer, layer_state)) in self.layers.iter().zip(layer_states).enumerate() {
             let command_buffer = &mut *command_buffer.debug_group(&format!("layer {layer_index}"));
-            mixer_state.prepare(state.context_length, batch_size).map_err(DFlashEncodeError::Backend)?;
             stream = layer.encode(
                 stream,
                 None::<&B::ScratchBuffer>,
                 &batch_topology,
-                Some((MaybeMut::Mut(mixer_state.as_mut()), None)),
+                Some((MaybeMut::Mut(layer_state), None)),
                 command_buffer,
             )?;
         }

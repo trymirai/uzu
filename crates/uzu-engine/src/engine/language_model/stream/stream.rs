@@ -594,6 +594,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let (batch_dim, token_ids, trie_seeds, mut speculator_pendings) = if self.propose_trie
             && let Some(speculator) = &self.model.speculator
             && let Some(shape) = speculator.make_shape(
+                self.model_state.speculator_state.as_ref().unwrap(),
                 self.model_state.max_context_length.map(|max_context_length| max_context_length - context_length),
             ) {
             let last_batch_dim = last_job.batch_dim();

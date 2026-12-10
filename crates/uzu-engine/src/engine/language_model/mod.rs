@@ -154,12 +154,7 @@ impl<B: Backend> Engine<B> {
 
 impl<B: Backend> LanguageModel<B> {
     pub fn max_context_length(&self) -> Option<u32> {
-        let decoder_limit = self.decoder.max_context_length();
-        let speculator_limit = self.speculator.as_ref().map(DFlashTfmSpeculator::max_context_length);
-        match (decoder_limit, speculator_limit) {
-            (Some(decoder_limit), Some(speculator_limit)) => Some(decoder_limit.min(speculator_limit)),
-            (limit, None) | (None, limit) => limit,
-        }
+        self.decoder.max_context_length()
     }
 
     pub fn recommended_context_length(&self) -> Option<u32> {

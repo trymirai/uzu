@@ -131,13 +131,11 @@ impl<B: Backend> AttentionState<B> {
         self.cache
     }
 
-    /// Advances past `length` positions that are never read, leaving their keys and values unwritten.
-    pub fn skip(
-        &mut self,
-        length: u32,
-    ) {
-        self.cache.context_length += length;
-        self.cache.rope_position += length;
+    /// Resets the ring's logical length and RoPE position, reusing the KV buffers.
+    pub fn reset_ring_counters(&mut self) {
+        assert!(self.cache.ring_capacity.is_some());
+        self.cache.context_length = 0;
+        self.cache.rope_position = 0;
     }
 
     pub fn create_empty(
@@ -156,7 +154,7 @@ impl<B: Backend> AttentionState<B> {
         let max_prefix_elements = attention.ring_capacity.unwrap_or_else(|| {
             max_context_length
                 .or(max_rope_length)
-                .expect("Cannot create full attention state with unlimited length for with no RoPE")
+                .expect("Full attention without a configured RoPE limit requires an explicit context length")
         });
 
         let cache = KVCacheState::new(0, attention.ring_capacity);

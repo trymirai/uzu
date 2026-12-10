@@ -273,15 +273,11 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         })
     }
 
-    pub fn max_context_length(&self) -> u32 {
-        self.dflash.max_context_length()
-    }
-
     pub fn empty_state(
         &self,
-        context_capacity: u32,
+        context_capacity: Option<u32>,
     ) -> Result<DFlashState<B>, B::Error> {
-        self.dflash.empty_state(context_capacity, &self.context)
+        DFlashState::new(&self.dflash, context_capacity, self.draft_block_size(), &self.context)
     }
 
     pub fn encode_accept(
@@ -292,17 +288,22 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         prefill_end: Option<u32>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), DFlashTreeError<B>> {
-        self.dflash
-            .encode_accept(target_features, accepted_indices, prefill_end, state, command_buffer)
+        state
+            .encode_accept(&self.dflash, target_features, accepted_indices, prefill_end, command_buffer)
             .map_err(DFlashTreeError::DFlash)
+    }
+
+    fn draft_block_size(&self) -> u32 {
+        self.shape.dflash_depth_override.unwrap_or(self.dflash.block_size())
     }
 
     pub fn make_shape(
         &self,
+        state: &DFlashState<B>,
         remaining_context: Option<u32>,
     ) -> Option<DFlashTfmTreeShape> {
-        let draft_depth = self.shape.dflash_depth_override.unwrap_or(self.dflash.block_size());
-        if remaining_context.is_some_and(|remaining| remaining < draft_depth.max(2)) {
+        let draft_depth = self.draft_block_size();
+        if !state.can_draft(draft_depth) || remaining_context.is_some_and(|remaining| remaining < draft_depth.max(2)) {
             return None;
         }
 

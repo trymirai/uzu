@@ -55,11 +55,7 @@ impl<B: Backend> LanguageModel<B> {
             });
         }
 
-        let max_context_length = if self.speculator.is_some() {
-            requested_context_length.or(model_limit)
-        } else {
-            requested_context_length
-        };
+        let max_context_length = requested_context_length.or(model_limit);
         let tokens = Vec::new();
 
         let prng = PRng::new(sampling_seed);
@@ -72,8 +68,7 @@ impl<B: Backend> LanguageModel<B> {
         let speculator_state = self
             .speculator
             .as_ref()
-            .zip(max_context_length)
-            .map(|(speculator, capacity)| speculator.empty_state(capacity))
+            .map(|speculator| speculator.empty_state(max_context_length))
             .transpose()
             .map_err(LanguageModelCreateEmptyStateError::Backend)?;
 
