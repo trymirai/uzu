@@ -58,14 +58,20 @@ export class SessionCache {
     sessionId: string | undefined,
     input: Input,
     retain: boolean,
+    onProgress?: (message?: string) => void,
   ) {
     const key = model.identifier;
     if (key !== this.modelKey) {
       this.clear();
-      this.instance = await this.engine.chatInstance(
-        model,
-        ChatConfig.create().withContextLength(new ContextLengthMaximal()),
-      );
+      onProgress?.(`Loading ${model.name}`);
+      try {
+        this.instance = await this.engine.chatInstance(
+          model,
+          ChatConfig.create().withContextLength(new ContextLengthMaximal()),
+        );
+      } finally {
+        onProgress?.();
+      }
       this.modelKey = key;
     }
     // Summaries use temporary request IDs; weights still belong to the Pi session.

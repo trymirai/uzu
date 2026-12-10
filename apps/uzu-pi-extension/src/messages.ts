@@ -2,11 +2,13 @@ import {
   getCurrentSystemPrompt,
   getCurrentTools,
   type AssistantMessage,
+  type ImageContent,
   type JsonObject,
   type SimpleStreamOptions,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import {
+  ChatContentBlockImage,
   ChatContentBlockToolCallResult,
   ChatMessage,
   ReasoningEffort,
@@ -20,6 +22,7 @@ import {
 
 export type InputBlock =
   | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string }
   | { type: "thinking"; thinking: string }
   | { type: "toolCall"; id: string; name: string; arguments: JsonObject }
   | { type: "toolResult"; id: string; name: string; text: string };
@@ -32,6 +35,15 @@ export interface Input {
   tools: { name: string; description: string; parameters: unknown }[];
   reasoning?: ReasoningEffort;
   messages: InputMessage[];
+}
+
+/**
+ * Pi keeps every image a session produced in its history, even if the user later switches to a
+ * text-only model, and expects text-only providers to substitute a placeholder rather than failing
+ * the turn and stranding the session behind an unsendable message.
+ */
+function imagePlaceholder(image: ImageContent): string {
+  return `[${image.mimeType} image omitted: this Uzu model reads text only]`;
 }
 
 export function assistantInput(message: AssistantMessage): InputMessage {
@@ -63,6 +75,7 @@ export function prepareInput(
   context: TranscriptContext,
   info: ChatModelInfo,
   options: SimpleStreamOptions,
+  supportsVision = false,
 ): Input {
   const tools =
     options.toolChoice === "none" ? [] : getCurrentTools(context.messages);
@@ -104,34 +117,70 @@ export function prepareInput(
           : message.content;
       messages.push({
         role: "user",
-        content: content.map((block) => {
-          if (block.type !== "text")
-            throw new Error(
-              "Uzu currently supports text input only; remove image attachments",
-            );
-          return { type: "text", text: block.text };
-        }),
+        content: content.map(
+          (block): InputBlock =>
+            block.type === "image"
+              ? supportsVision
+                ? { type: "image", data: block.data, mimeType: block.mimeType }
+                : { type: "text", text: imagePlaceholder(block) }
+              : { type: "text", text: block.text },
+        ),
       });
     } else {
       if (ignoredToolCalls.has(message.toolCallId)) continue;
-      const text = message.content
-        .map((block) => {
-          if (block.type !== "text")
-            throw new Error("Uzu currently supports text tool results only");
-          return block.text;
-        })
-        .join("\n");
-      messages.push({
-        role: "tool",
-        content: [
+      const hasImages =
+        supportsVision &&
+        message.content.some((block) => block.type === "image");
+      if (!hasImages) {
+        const text = message.content
+          .map((block) =>
+            block.type === "image" ? imagePlaceholder(block) : block.text,
+          )
+          .join("\n");
+        messages.push({
+          role: "tool",
+          content: [
+            {
+              type: "toolResult",
+              id: message.toolCallId,
+              name: message.toolName,
+              text,
+            },
+          ],
+        });
+      } else {
+        // Keep one leading toolResult block for call-ID / tool-name attribution, followed by
+        // images and any trailing text in their original order.
+        const leadingText: string[] = [];
+        let index = 0;
+        while (index < message.content.length) {
+          const block = message.content[index]!;
+          if (block.type !== "text") break;
+          leadingText.push(block.text);
+          index++;
+        }
+        const blocks: InputBlock[] = [
           {
             type: "toolResult",
             id: message.toolCallId,
             name: message.toolName,
-            text,
+            text: leadingText.join("\n"),
           },
-        ],
-      });
+        ];
+        for (; index < message.content.length; index++) {
+          const block = message.content[index]!;
+          if (block.type === "image") {
+            blocks.push({
+              type: "image",
+              data: block.data,
+              mimeType: block.mimeType,
+            });
+          } else {
+            blocks.push({ type: "text", text: block.text });
+          }
+        }
+        messages.push({ role: "tool", content: blocks });
+      }
     }
   }
   return {
@@ -179,6 +228,11 @@ export function nativeMessage(message: InputMessage): ChatMessage {
     switch (block.type) {
       case "text":
         native = native.withText(block.text);
+        break;
+      case "image":
+        native = native.withBlock(
+          new ChatContentBlockImage(Buffer.from(block.data, "base64")),
+        );
         break;
       case "thinking":
         native = native.withReasoning(block.thinking);

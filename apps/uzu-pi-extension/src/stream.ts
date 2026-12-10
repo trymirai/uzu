@@ -27,6 +27,7 @@ import {
 import { SessionCache } from "./cache.js";
 import { nativeTools, prepareInput, type Input } from "./messages.js";
 import type { api } from "./models.js";
+import { sample, type RequestLog, type RequestOutcome } from "./stats.js";
 
 export function emptyMessage(model: Model<string>): AssistantMessage {
   return {
@@ -279,6 +280,8 @@ export function createStream(
     id: string,
     signal?: AbortSignal,
   ) => Promise<ModelEntry | undefined>,
+  log?: RequestLog,
+  onProgress?: (message?: string) => void,
 ) {
   return (
     model: Model<string>,
@@ -290,6 +293,10 @@ export function createStream(
     void cache
       .exclusive(options.signal, async () => {
         let native: ChatSessionStream | undefined;
+        let last: ChatReply | undefined;
+        // Everything before the engine's own clock starts is queueing, preparation, and parsing.
+        const started = performance.now();
+        const elapsed = () => (performance.now() - started) / 1000;
         const abort = () => native?.cancelToken.cancel();
         options.signal?.addEventListener("abort", abort, { once: true });
         try {
@@ -329,7 +336,12 @@ export function createStream(
             );
           const entry = await resolveEntry(model.id, options.signal);
           if (!entry) throw new Error(`Uzu model is unavailable: ${model.id}`);
-          let input = prepareInput(context, entry.info, options);
+          let input = prepareInput(
+            context,
+            entry.info,
+            options,
+            entry.model.isVisionCapable,
+          );
           let config = ChatReplyConfig.create()
             .withToolTurnLimit(0)
             .withTokenLimit(tokenLimit);
@@ -370,7 +382,12 @@ export function createStream(
             options.sessionId,
             input,
             options.cacheRetention !== "none",
+            onProgress,
           );
+          // Read when publishing, because the stop reason is only known once the reply ends.
+          const outcome = (): RequestOutcome => ({
+            stopReason: message.stopReason,
+          });
           options.signal?.throwIfAborted();
           native = await prepared.session.replyWithStream(
             prepared.messages,
@@ -378,7 +395,6 @@ export function createStream(
           );
           if (options.signal?.aborted) abort();
           stream.push({ type: "start", partial: message });
-          let last: ChatReply | undefined;
           for await (const chunk of native) {
             await options.onProviderStreamEvent?.(chunk, model);
             options.signal?.throwIfAborted();
@@ -399,6 +415,8 @@ export function createStream(
                 );
               last = chunk.replies[0]!;
               events.update(last);
+              // The engine reports rates as it generates, so the status can move while it works.
+              log?.observe(sample(model.id, last, elapsed(), outcome()));
             } else
               throw new Error("Unexpected automatic tool execution in Uzu");
           }
@@ -413,6 +431,7 @@ export function createStream(
               "This Uzu model returned more tool calls than its encoding supports",
             );
           events.finish(last);
+          log?.record(sample(model.id, last, elapsed(), outcome()));
           cache.complete(message);
           if (
             options.cacheRetention === "none" ||
@@ -434,6 +453,19 @@ export function createStream(
             } catch {}
           }
           cache.invalidate();
+          const aborted =
+            options.signal?.aborted ||
+            (error instanceof Error && error.name === "AbortError");
+          log?.record(
+            sample(model.id, last, elapsed(), {
+              stopReason: aborted ? "aborted" : "error",
+              error: aborted
+                ? undefined
+                : error instanceof Error
+                  ? error.message
+                  : String(error),
+            }),
+          );
           throw error;
         } finally {
           options.signal?.removeEventListener("abort", abort);

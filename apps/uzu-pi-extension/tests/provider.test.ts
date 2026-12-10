@@ -8,6 +8,7 @@ import {
   normalizeContext,
   Type,
   type AssistantMessageEvent,
+  type ImageContent,
   type ModelThinkingLevel,
   type SimpleStreamOptions,
   type TranscriptContext,
@@ -15,7 +16,10 @@ import {
 import {
   CancelToken,
   ChatConfig,
+  ChatContentBlockImage,
+  ChatContentBlockText,
   ChatContentBlockToolCallCandidate,
+  ChatContentBlockToolCallResult,
   ChatMessage,
   ChatModelCapabilities,
   ChatModelInfo,
@@ -55,8 +59,9 @@ import {
   type AssistantMessageFrame,
 } from "@earendil-works/pi-ai/utils/assistant-message-frame";
 import { SessionCache } from "../src/cache.js";
-import { prepareInput } from "../src/messages.js";
+import { nativeMessage, prepareInput } from "../src/messages.js";
 import { discoverModels, modelDefinition } from "../src/models.js";
+import { RequestLog } from "../src/stats.js";
 import { createStream, emptyMessage } from "../src/stream.js";
 
 const model = Model.external(
@@ -113,7 +118,10 @@ async function collect(
   return { events, message: await stream.result() };
 }
 
-function fixture(getOwnerSessionId?: () => string | undefined) {
+function fixture(
+  getOwnerSessionId?: () => string | undefined,
+  log?: RequestLog,
+) {
   let resolutions = 0;
   let loads = 0;
   let resets = 0;
@@ -174,10 +182,14 @@ function fixture(getOwnerSessionId?: () => string | undefined) {
     },
   };
   const cache = new SessionCache(engine, getOwnerSessionId);
-  const stream = createStream(cache, async () => {
-    resolutions++;
-    return { model, info, definition };
-  });
+  const stream = createStream(
+    cache,
+    async () => {
+      resolutions++;
+      return { model, info, definition };
+    },
+    log,
+  );
   return {
     cache,
     stream,
@@ -1137,24 +1149,143 @@ test("sessions use Uzu's maximal context and only explicit requests limit output
   assert.equal(f.replyConfigs[1]?.tokenLimit, 12345);
 });
 
-test("images fail explicitly and foreign provider tool calls retain their IDs and arguments", () => {
-  assert.throws(
-    () =>
-      prepareInput(
-        normalizeContext({
-          messages: [
-            {
-              role: "user",
-              timestamp: 1,
-              content: [{ type: "image", mimeType: "image/png", data: "AA==" }],
-            },
-          ],
-        }),
-        info,
-        {},
-      ),
-    /text input only/,
+test("images pass through to vision models, degrade on text-only models, and foreign provider tool calls retain their IDs and arguments", () => {
+  const visionModel = Model.external(
+    "vision",
+    "local",
+    "Local",
+    "uzu",
+    "Uzu",
+    "1",
+    [new ModelSpecializationChat(true)],
+    new ModelAccessibilityOnDevice(new ModelSourceFilesystem("/test/vision")),
   );
+  assert.deepEqual(modelDefinition(model, info, true).input, ["text"]);
+  assert.deepEqual(modelDefinition(visionModel, info, true).input, [
+    "text",
+    "image",
+  ]);
+
+  const bytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47]);
+  const picture: ImageContent = {
+    type: "image",
+    mimeType: "image/png",
+    data: Buffer.from(bytes).toString("base64"),
+  };
+  assert.deepEqual(
+    prepareInput(
+      normalizeContext({
+        messages: [
+          {
+            role: "user",
+            timestamp: 1,
+            content: [{ type: "text", text: "what is this?" }, picture],
+          },
+        ],
+      }),
+      info,
+      {},
+    ).messages,
+    [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "what is this?" },
+          {
+            type: "text",
+            text: "[image/png image omitted: this Uzu model reads text only]",
+          },
+        ],
+      },
+    ],
+  );
+  const visionUser = prepareInput(
+    normalizeContext({
+      messages: [
+        {
+          role: "user",
+          timestamp: 1,
+          content: [{ type: "text", text: "what is this?" }, picture],
+        },
+      ],
+    }),
+    info,
+    {},
+    true,
+  ).messages;
+  assert.deepEqual(visionUser, [
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "what is this?" },
+        { type: "image", data: picture.data, mimeType: "image/png" },
+      ],
+    },
+  ]);
+  const nativeUser = nativeMessage(visionUser[0]!);
+  assert.equal(nativeUser.content.length, 2);
+  assert.ok(nativeUser.content[0] instanceof ChatContentBlockText);
+  assert.ok(nativeUser.content[1] instanceof ChatContentBlockImage);
+  assert.deepEqual(Array.from(nativeUser.content[1].bytes), Array.from(bytes));
+
+  const reading = emptyMessage(definition);
+  reading.stopReason = "toolUse";
+  reading.content = [{ type: "toolCall", id: "id", name: "read", arguments: {} }];
+  const toolContext = normalizeContext({
+    messages: [
+      reading,
+      {
+        role: "toolResult",
+        toolCallId: "id",
+        toolName: "read",
+        content: [
+          { type: "text", text: "Read image file [image/png]" },
+          picture,
+          { type: "text", text: "after" },
+        ],
+        isError: false,
+        timestamp: 2,
+      },
+    ],
+  });
+  assert.deepEqual(prepareInput(toolContext, info, {}).messages, [
+    { role: "assistant", content: reading.content },
+    {
+      role: "tool",
+      content: [
+        {
+          type: "toolResult",
+          id: "id",
+          name: "read",
+          text: "Read image file [image/png]\n[image/png image omitted: this Uzu model reads text only]\nafter",
+        },
+      ],
+    },
+  ]);
+  const visionTool = prepareInput(toolContext, info, {}, true).messages;
+  assert.deepEqual(visionTool, [
+    { role: "assistant", content: reading.content },
+    {
+      role: "tool",
+      content: [
+        {
+          type: "toolResult",
+          id: "id",
+          name: "read",
+          text: "Read image file [image/png]",
+        },
+        { type: "image", data: picture.data, mimeType: "image/png" },
+        { type: "text", text: "after" },
+      ],
+    },
+  ]);
+  const nativeTool = nativeMessage(visionTool[1]!);
+  assert.equal(nativeTool.content.length, 3);
+  assert.ok(nativeTool.content[0] instanceof ChatContentBlockToolCallResult);
+  assert.ok(nativeTool.content[1] instanceof ChatContentBlockImage);
+  assert.deepEqual(Array.from(nativeTool.content[1].bytes), Array.from(bytes));
+  assert.ok(nativeTool.content[2] instanceof ChatContentBlockText);
+  assert.equal(nativeTool.content[2].value, "after");
   const foreign = emptyMessage({ ...definition, provider: "foreign" });
   foreign.stopReason = "toolUse";
   foreign.content = [
@@ -1191,4 +1322,52 @@ test("images fail explicitly and foreign provider tool calls retain their IDs an
     ).messages,
     [],
   );
+});
+
+test("requests report the speed the engine measured", async () => {
+  let reports = 0;
+  const log = new RequestLog(10, () => reports++);
+  const f = fixture(undefined, log);
+  const measured = new ChatReply(
+    ChatMessage.assistant().withText("ok"),
+    new ChatReplyStats(2, 0.5, 400, 12.5, 64, 32, 12),
+    ChatReplyFinishReason.Stop,
+  );
+  const first = context();
+  f.setReplies([measured]);
+  const answer = await f.stream(definition, first, { sessionId: "s" }).result();
+  const next = normalizeContext({ messages: [...first.messages, answer] });
+  f.setReplies([measured]);
+  await f.stream(definition, next, { sessionId: "s" }).result();
+  const [cold, warm] = log.history;
+  assert.ok(cold && warm);
+  for (const stats of [cold, warm]) {
+    assert.equal(stats.model, definition.id);
+    assert.equal(stats.seconds, 2);
+    assert.equal(stats.timeToFirstToken, 0.5);
+    assert.equal(stats.prefillTokensPerSecond, 400);
+    assert.equal(stats.generateTokensPerSecond, 12.5);
+    assert.equal(stats.input, 64);
+    assert.equal(stats.cached, 32);
+    assert.equal(stats.output, 12);
+    assert.equal(stats.stopReason, "stop");
+    assert.equal(stats.error, undefined);
+  }
+  assert.equal(log.latest, warm);
+  assert.ok(reports > 2);
+});
+
+test("a request that never reaches the engine still reports why it failed", async () => {
+  const log = new RequestLog(10);
+  const f = fixture(undefined, log);
+  const result = await f
+    .stream(definition, context(), { deferred: true })
+    .result();
+  assert.equal(result.errorMessage, "Uzu does not support deferred generation");
+  assert.equal(log.history.length, 1);
+  const stats = log.history[0]!;
+  assert.equal(stats.stopReason, "error");
+  assert.equal(stats.error, "Uzu does not support deferred generation");
+  assert.ok(stats.seconds >= 0);
+  assert.equal(stats.input, 0);
 });

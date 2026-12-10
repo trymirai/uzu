@@ -4,6 +4,7 @@ import {
   cleanupSessionResources,
   getSupportedThinkingLevels,
   normalizeContext,
+  type Model as PiModel,
   type Provider,
 } from "@earendil-works/pi-ai";
 import type {
@@ -12,17 +13,27 @@ import type {
   ExtensionEvent,
 } from "@earendil-works/pi-coding-agent";
 import {
+  CancelToken,
+  ChatMessage,
   ChatModelCapabilities,
   ChatModelInfo,
+  ChatReply,
+  ChatReplyFinishReason,
+  ChatReplyStats,
+  ChatSessionStreamChunkReplies,
   Model,
   ModelAccessibilityOnDevice,
   ModelSourceFilesystem,
   ModelSpecializationChat,
   ReasoningEffort,
+  type ChatSessionStream,
+  type ChatSessionStreamChunk,
   type Engine,
 } from "@trymirai/uzu";
 import { SessionCache } from "../src/cache.js";
+import { formatHelp } from "../src/commands.js";
 import { registerUzuProvider } from "../src/index.js";
+import { STATS_ENTRY_TYPE } from "../src/stats.js";
 
 const model = Model.external(
   "test",
@@ -40,14 +51,26 @@ const info = new ChatModelInfo(
   ReasoningEffort.Default,
 );
 
-function fixture() {
+function fixture(replyChunks?: ChatSessionStreamChunk[]) {
   type Handler = (event: ExtensionEvent, ctx: ExtensionContext) => unknown;
+  type Command = {
+    description: string;
+    handler: (args: string, ctx: ExtensionContext) => unknown;
+  };
   const handlers = new Map<string, Handler>();
+  const commands = new Map<string, Command>();
+  const entries: { type: "custom"; customType: string; data: unknown }[] = [];
   let provider: Provider;
   let loads = 0;
   const pi = {
     registerProvider(value: Provider) {
       provider = value;
+    },
+    registerCommand(name: string, command: Command) {
+      commands.set(name, command);
+    },
+    appendEntry(customType: string, data: unknown) {
+      entries.push({ type: "custom", customType, data });
     },
     on(event: string, handler: Handler) {
       handlers.set(event, handler);
@@ -65,12 +88,66 @@ function fixture() {
       return {};
     },
     async chatWithInstance() {
-      throw new Error("Stop before inference");
+      if (!replyChunks) throw new Error("Stop before inference");
+      return {
+        async reset() {},
+        async replyWithStream() {
+          let index = 0;
+          const next = async () => replyChunks[index++] ?? null;
+          return {
+            cancelToken: CancelToken.create(),
+            next,
+            [Symbol.asyncIterator]() {
+              return {
+                async next() {
+                  const value = await next();
+                  return value === null
+                    ? { done: true as const, value: undefined }
+                    : { done: false as const, value };
+                },
+              };
+            },
+          } as unknown as ChatSessionStream;
+        },
+      };
     },
   } as unknown as Engine;
+  const context = (
+    sessionId = "session",
+    model?: PiModel<string>,
+    branch: readonly unknown[] = entries,
+  ) => {
+    const statuses = new Map<string, string | undefined>();
+    const statusHistory: (string | undefined)[] = [];
+    const notifications: string[] = [];
+    const ctx = {
+      model,
+      sessionManager: {
+        getSessionId: () => sessionId,
+        getBranch: () => branch,
+      },
+      ui: {
+        theme: {
+          fg: (color: string, text: string) => `<${color}>${text}</${color}>`,
+        },
+        notify: (message: string) => notifications.push(message),
+        setStatus: (key: string, text: string | undefined) => {
+          statuses.set(key, text);
+          if (key === "uzu") statusHistory.push(text);
+        },
+      },
+    } as unknown as ExtensionContext;
+    return { ctx, statuses, statusHistory, notifications };
+  };
+  const run = async (event: ExtensionEvent, ctx: ExtensionContext) =>
+    handlers.get(event.type)?.(event, ctx);
   return {
     pi,
     engine,
+    commands,
+    entries,
+    context,
+    run,
     get provider() {
       return provider;
     },
@@ -78,11 +155,7 @@ function fixture() {
       return loads;
     },
     async emit(event: ExtensionEvent, sessionId = "session") {
-      const ctx = {
-        sessionManager: { getSessionId: () => sessionId },
-        ui: { notify() {} },
-      } as unknown as ExtensionContext;
-      await handlers.get(event.type)?.(event, ctx);
+      await run(event, context(sessionId).ctx);
     },
   };
 }
@@ -179,5 +252,94 @@ test("session cleanup survives replacements and unregisters on quit or reload", 
     } finally {
       await f.emit({ type: "session_shutdown", reason: "quit" });
     }
+  }
+});
+
+test("/uzu drives the speed report, persists in session, and follows the active model", async (t) => {
+  const reply = new ChatReply(
+    ChatMessage.assistant().withText("ok"),
+    new ChatReplyStats(0.5, 0.1, 100, 42.5, 10, 0, 5),
+    ChatReplyFinishReason.Stop,
+  );
+  const f = fixture([new ChatSessionStreamChunkReplies([reply])]);
+  await registerUzuProvider(f.pi, f.engine);
+  t.after(() => f.emit({ type: "session_shutdown", reason: "quit" }));
+  const command = f.commands.get("uzu");
+  assert.ok(command?.description);
+  const definition = f.provider.getModels()[0]!;
+  const { ctx, statuses, statusHistory, notifications } = f.context(
+    "session",
+    definition,
+  );
+  await f.run({ type: "session_start", reason: "startup" }, ctx);
+  assert.equal(statuses.get("uzu"), undefined);
+  await command.handler("stats", ctx);
+  assert.deepEqual(notifications, ["No Uzu requests yet."]);
+  await f.provider.stream!(
+    definition,
+    normalizeContext({
+      messages: [{ role: "user", content: "hi", timestamp: 1 }],
+    }),
+    { sessionId: "session" },
+  ).result();
+  const status = statuses.get("uzu");
+  assert.equal(status, "<dim>42.5 t/s • 100.0 t/s prefill • ttft 0.10s</dim>");
+  assert.deepEqual(statusHistory, [
+    `<dim>Loading ${model.name}</dim>`,
+    undefined,
+    status,
+  ]);
+  assert.equal(f.entries.length, 1);
+  assert.equal(f.entries[0]?.customType, STATS_ENTRY_TYPE);
+  await command.handler("stats", ctx);
+  assert.ok(notifications.at(-1)?.includes("42.5 t/s"));
+  // Reload restores recorded stats from the branch; /tree switching branches updates both UI and /uzu stats.
+  await f.emit({ type: "session_shutdown", reason: "reload" });
+  await f.run({ type: "session_start", reason: "reload" }, ctx);
+  assert.equal(statuses.get("uzu"), status);
+  assert.equal(f.entries.length, 1);
+  const emptyBranch = f.context("session", definition, []);
+  await f.run(
+    { type: "session_tree" } as unknown as ExtensionEvent,
+    emptyBranch.ctx,
+  );
+  assert.equal(emptyBranch.statuses.get("uzu"), undefined);
+  await command.handler("stats", emptyBranch.ctx);
+  assert.equal(emptyBranch.notifications.at(-1), "No Uzu requests yet.");
+  await f.run({ type: "session_tree" } as unknown as ExtensionEvent, ctx);
+  assert.equal(statuses.get("uzu"), status);
+  // Footer toggle + explicit on/off.
+  await command.handler("footer", ctx);
+  assert.equal(statuses.get("uzu"), undefined);
+  assert.equal(notifications.at(-1), "Uzu footer speed line hidden");
+  await command.handler("footer off", ctx);
+  assert.equal(statuses.get("uzu"), undefined);
+  await command.handler("footer on", ctx);
+  assert.equal(statuses.get("uzu"), status);
+  assert.equal(notifications.at(-1), "Uzu footer speed line shown");
+  // Switching away from Uzu hides the footer; switching back restores it.
+  const other = { provider: "other", id: "other" } as unknown as PiModel<string>;
+  await f.run(
+    {
+      type: "model_select",
+      model: other,
+      previousModel: definition,
+    } as unknown as ExtensionEvent,
+    ctx,
+  );
+  assert.equal(statuses.get("uzu"), undefined);
+  await f.run(
+    {
+      type: "model_select",
+      model: definition,
+      previousModel: other,
+    } as unknown as ExtensionEvent,
+    ctx,
+  );
+  assert.equal(statuses.get("uzu"), status);
+  // Unknown forms and trailing arguments show help.
+  for (const invalid of ["", "nonsense", "stats extra", "footer on extra"]) {
+    await command.handler(invalid, ctx);
+    assert.equal(notifications.at(-1), formatHelp(), invalid);
   }
 });

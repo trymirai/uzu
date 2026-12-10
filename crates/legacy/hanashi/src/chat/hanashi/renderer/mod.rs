@@ -33,6 +33,17 @@ impl Renderer {
         }
     }
 
+    pub fn ordered_messages<'a>(
+        &self,
+        messages: &'a [ChatMessage],
+    ) -> Vec<&'a ChatMessage> {
+        let mut ordered = messages.iter().collect::<Vec<_>>();
+        if self.config.order_tool_results_by_call {
+            order_tool_results(&mut ordered);
+        }
+        ordered
+    }
+
     pub fn render(
         &self,
         messages: &[ChatMessage],
@@ -41,6 +52,24 @@ impl Renderer {
         eos_token: Option<Token>,
         additional_context: Option<&IndexMap<String, serde_json::Value>>,
     ) -> Result<String, Error> {
+        let (rendered, _) =
+            self.render_escaping(messages, should_add_preamble, bos_token, eos_token, additional_context, None, None)?;
+        Ok(rendered)
+    }
+
+    /// Renders `messages` while escaping literal occurrences of `escape_token` inside non-image
+    /// message content to a unique sentinel returned alongside the prompt. When `forced_sentinel`
+    /// is provided, that exact sentinel is reused (for prefix matching in continuations).
+    pub fn render_escaping(
+        &self,
+        messages: &[ChatMessage],
+        should_add_preamble: bool,
+        bos_token: Option<Token>,
+        eos_token: Option<Token>,
+        additional_context: Option<&IndexMap<String, serde_json::Value>>,
+        escape_token: Option<&str>,
+        forced_sentinel: Option<&str>,
+    ) -> Result<(String, Option<String>), Error> {
         let mut environment = Environment::new();
         environment.set_unknown_method_callback(unknown_method_callback);
         for function in &self.config.jinja.required_functions {
@@ -57,14 +86,38 @@ impl Renderer {
             .add_template(TEMPLATE_NAME, self.config.jinja.template.as_str())
             .map_err(|_| Error::InvalidTemplate)?;
 
+        let mut rendered_messages = self
+            .ordered_messages(messages)
+            .into_iter()
+            .map(|message| RenderedMessage::from_message(message, &self.config.canonization, &self.config.rendering))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let sentinel = match (escape_token.filter(|token| !token.is_empty()), forced_sentinel) {
+            (Some(pad), Some(sentinel)) => {
+                for rendered in &mut rendered_messages {
+                    replace_in_json_map(&mut rendered.context, pad, sentinel);
+                    replace_in_json_map(&mut rendered.message, pad, sentinel);
+                }
+                Some(sentinel.to_string())
+            },
+            (Some(pad), None)
+                if rendered_messages.iter().any(|rendered| {
+                    json_map_contains(&rendered.context, pad) || json_map_contains(&rendered.message, pad)
+                }) =>
+            {
+                let sentinel = pick_sentinel(&self.config.jinja.template, &rendered_messages);
+                for rendered in &mut rendered_messages {
+                    replace_in_json_map(&mut rendered.context, pad, &sentinel);
+                    replace_in_json_map(&mut rendered.message, pad, &sentinel);
+                }
+                Some(sentinel)
+            },
+            _ => None,
+        };
+
         let mut jinja_context = IndexMap::<String, minijinja::Value>::new();
         let mut jinja_messages = Vec::new();
-        let mut messages = messages.iter().collect::<Vec<_>>();
-        if self.config.order_tool_results_by_call {
-            order_tool_results(&mut messages);
-        }
-        for message in messages {
-            let rendered = RenderedMessage::from_message(message, &self.config.canonization, &self.config.rendering)?;
+        for rendered in &rendered_messages {
             for (key, value) in &rendered.context {
                 insert_into_context(&mut jinja_context, key.clone(), minijinja::Value::from(Serde(value)))?;
             }
@@ -134,7 +187,7 @@ impl Renderer {
             })?
             .trim_start()
             .to_string();
-        Ok(result)
+        Ok((result, sentinel))
     }
 }
 
@@ -154,20 +207,98 @@ fn order_tool_results(messages: &mut [&ChatMessage]) {
                 }
             }
         } else if run.len() > 1 {
-            let position = |message: &&ChatMessage| match message.content.as_slice() {
-                [
+            let position = |message: &&ChatMessage| {
+                let mut ids = message.content.iter().filter_map(|block| match block {
                     ChatContentBlock::ToolCallResult {
-                        identifier: Some(id),
+                        identifier,
                         ..
-                    },
-                ] => call_positions.get(id.as_str()).copied(),
-                _ => None,
+                    } => Some(identifier.as_deref()),
+                    _ => None,
+                });
+                match (ids.next(), ids.next()) {
+                    (Some(Some(id)), None) => call_positions.get(id).copied(),
+                    _ => None,
+                }
             };
             // An unresolved result makes the order of the entire run ambiguous.
             if run.iter().all(|message| position(message).is_some()) {
                 run.sort_by_key(position);
             }
         }
+    }
+}
+
+fn pick_sentinel(
+    template: &str,
+    rendered_messages: &[RenderedMessage],
+) -> String {
+    for index in 0usize.. {
+        let candidate = format!("__HANASHI_LITERAL_IMAGE_PAD_{index}__");
+        if !template.contains(&candidate)
+            && !rendered_messages.iter().any(|rendered| {
+                json_map_contains(&rendered.context, &candidate) || json_map_contains(&rendered.message, &candidate)
+            })
+        {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn json_map_contains(
+    map: &serde_json::Map<String, serde_json::Value>,
+    needle: &str,
+) -> bool {
+    map.iter().any(|(key, value)| key.contains(needle) || json_value_contains(value, needle))
+}
+
+fn json_value_contains(
+    value: &serde_json::Value,
+    needle: &str,
+) -> bool {
+    match value {
+        serde_json::Value::String(text) => text.contains(needle),
+        serde_json::Value::Array(items) => items.iter().any(|item| json_value_contains(item, needle)),
+        serde_json::Value::Object(map) => json_map_contains(map, needle),
+        _ => false,
+    }
+}
+
+fn replace_in_json_map(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    from: &str,
+    to: &str,
+) {
+    let entries = std::mem::take(map);
+    for (mut key, mut value) in entries {
+        if key.contains(from) {
+            key = key.replace(from, to);
+        }
+        replace_in_json_value(&mut value, from, to);
+        map.insert(key, value);
+    }
+}
+
+fn replace_in_json_value(
+    value: &mut serde_json::Value,
+    from: &str,
+    to: &str,
+) {
+    match value {
+        serde_json::Value::String(text) => {
+            if text.contains(from) {
+                *text = text.replace(from, to);
+            }
+        },
+        serde_json::Value::Array(items) => {
+            for item in items {
+                replace_in_json_value(item, from, to);
+            }
+        },
+        serde_json::Value::Object(map) => {
+            replace_in_json_map(map, from, to);
+        },
+        _ => {},
     }
 }
 
