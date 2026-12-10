@@ -5,6 +5,8 @@ mod cli_installer;
 mod downloads;
 mod engine;
 mod error;
+#[cfg(target_os = "macos")]
+mod legacy_bundle;
 mod logger;
 mod models;
 mod storage;
@@ -69,6 +71,9 @@ fn install_panic_logger() {
 pub fn run() {
     use tauri::Manager;
 
+    // May rename the bundle and exit, so it goes first.
+    #[cfg(target_os = "macos")]
+    legacy_bundle::leave();
     let _engine_log = logger::start_engine_log();
     install_panic_logger();
     let builder = tauri::Builder::default();
@@ -80,7 +85,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let window = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default())
-                .title("Mirai")
+                .title("Uzu")
                 .inner_size(1200.0, 800.0)
                 .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
                 // Tauri's own handler would take dropped files before the page sees them.

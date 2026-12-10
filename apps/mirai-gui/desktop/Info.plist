@@ -5,5 +5,10 @@
 	<!-- The Liquid Glass icon in Resources/Assets.car, compiled from icons/AppIcon.icon (Icon Composer). -->
 	<key>CFBundleIconName</key>
 	<string>AppIcon</string>
+	<!-- A folder still named Mirai.app shows as Uzu only while this says Mirai. -->
+	<key>CFBundleDisplayName</key>
+	<string>Mirai</string>
+	<key>LSHasLocalizedDisplayName</key>
+	<true/>
 </dict>
 </plist>
