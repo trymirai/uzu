@@ -80,7 +80,9 @@ struct MxuMmaCore {
       GemmDTransform output_transform,
       const device RightElementType* output_bias,
       const device int32_t* rht_factors,
+      bool stage_rht,
       threadgroup RightElementType* b_shared,
+      threadgroup float* rht_stage,
       const thread ThreadContext& thread_context
   ) {
     const uint partition = thread_context.threadgroup_position.z;
@@ -137,11 +139,13 @@ struct MxuMmaCore {
     const bool apply_scale = output_transform.contains(GemmDTransform::SCALE);
     const bool apply_bias = output_transform.contains(GemmDTransform::BIAS);
     const bool apply_rht = output_transform.contains(GemmDTransform::RHT);
+    const bool use_stage = SIMDGROUPS_PER_K > 1 || stage_rht;
 
     const device RightElementType* bias_simdgroup = output_bias + size_t(block_col) + size_t(tile_col_offset);
 
     // Reuse the FP32 K-partial storage so RHT sees the full accumulator precision.
-    threadgroup float* tile_stage = reinterpret_cast<threadgroup float*>(b_shared);
+    threadgroup float* partials = reinterpret_cast<threadgroup float*>(b_shared);
+    threadgroup float* tile_stage = SIMDGROUPS_PER_K > 1 ? partials : rht_stage;
     if constexpr (SIMDGROUPS_PER_K > 1) {
       static_assert(Left::QUANTIZED, "K slices park their partials in b_shared, which int8 activations leave free");
       static_assert(THREADGROUP_BLOCK_N == HADAMARD_TRANSFORM_BLOCK_SIZE, "the staged RHT runs one stripe per row");
@@ -159,7 +163,7 @@ struct MxuMmaCore {
             thread_context
         );
 
-        if (!accumulator_tile.template reduce_k_slices<SIMDGROUPS_PER_K, 1>(tile_stage, thread_context)) {
+        if (!accumulator_tile.template reduce_k_slices<SIMDGROUPS_PER_K, 1>(partials, thread_context)) {
           return;
         }
 
@@ -168,15 +172,61 @@ struct MxuMmaCore {
           accumulator_tile.map([&](auto value) { return value * scale; });
         }
 
-        if constexpr (SIMDGROUPS_PER_K > 1) {
-          if (apply_rht) {
+        if (apply_rht && use_stage) {
+          if constexpr (SIMDGROUPS_PER_K > 1) {
             simdgroup_barrier(mem_flags::mem_threadgroup);
-            accumulator_tile.template store_safe<aligned_m.value, aligned_n.value>(
-                thread_context.simd_lane_id,
-                tile_stage,
-                int(THREADGROUP_BLOCK_N),
-                short2(simdgroup_limit_n, simdgroup_limit_m)
-            );
+          }
+          accumulator_tile.template store_safe<aligned_m.value, aligned_n.value>(
+              thread_context.simd_lane_id,
+              tile_stage + tile_row_offset * THREADGROUP_BLOCK_N + tile_col_offset,
+              int(THREADGROUP_BLOCK_N),
+              short2(simdgroup_limit_n, simdgroup_limit_m)
+          );
+          return;
+        }
+
+        if (apply_rht) {
+          const ushort lane = thread_context.simd_lane_id;
+          const short2 position = FragmentOps::get_position(lane);
+          // Release each W2 stripe as it is transformed to avoid extra spills with output bias.
+          const bool store_stripe = Right::BITS == 2 && apply_bias;
+          const auto* factors = rht_factors + block_col + tile_col_offset;
+          const auto output_value = [&](float4 value, short column) {
+            const float4 sign = float4(load_vec4(factors + column));
+            return apply_bias ? fma(value, sign, float4(load_vec4(bias_simdgroup + column))) : value * sign;
+          };
+          METAL_PRAGMA_UNROLL
+          for (ushort row = 0; row < TILES_M; ++row) {
+            METAL_PRAGMA_UNROLL
+            for (ushort col = 0; col + 1 < TILES_N; col += 2) {
+              const short x = col * FragmentOps::FRAGMENT_COLS + position.x;
+              if (x >= simdgroup_limit_n)
+                continue;
+              thread auto* low = reinterpret_cast<thread float4*>(&accumulator_tile.fragment_at(row, col));
+              thread auto* high = reinterpret_cast<thread float4*>(&accumulator_tile.fragment_at(row, col + 1));
+              METAL_PRAGMA_UNROLL
+              for (ushort r = 0; r < FragmentOps::THREAD_ELEMENT_ROWS; ++r) {
+                float4 values[] = {low[r], high[r]};
+                // Bits 0 and 3 select the four lanes that share an MXU fragment row.
+                hadamard::simdgroup_transform<8, 4, 9>(lane, reinterpret_cast<thread float*>(values));
+                const float4 low_value = output_value(values[0], x);
+                const float4 high_value = output_value(values[1], x + FragmentOps::FRAGMENT_COLS);
+                if (store_stripe) {
+                  const short y =
+                      row * FragmentOps::FRAGMENT_ROWS + position.y + r * FragmentOps::THREAD_ELEMENT_ROW_STRIDE;
+                  if (aligned_m.value || y < simdgroup_limit_m) {
+                    device OutputElementType* dest = d_simdgroup + size_t(y) * params->leading_dimension_d + x;
+                    store_vec4(dest, low_value);
+                    store_vec4(dest + FragmentOps::FRAGMENT_COLS, high_value);
+                  }
+                } else {
+                  low[r] = low_value;
+                  high[r] = high_value;
+                }
+              }
+            }
+          }
+          if (store_stripe) {
             return;
           }
         }
@@ -207,74 +257,24 @@ struct MxuMmaCore {
       });
     });
 
-    if constexpr (SIMDGROUPS_PER_K > 1) {
-      if (apply_rht) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        apply_output_random_hadamard_transform<OutputElementType, RightElementType>(
-            tile_stage,
-            uint(THREADGROUP_BLOCK_N),
-            d + block_row * params->leading_dimension_d + block_col,
-            rht_factors + block_col,
-            output_bias + block_col,
-            apply_bias,
-            ushort(min(int(THREADGROUP_BLOCK_M), int(params->M) - int(block_row))),
-            ushort(THREADGROUP_BLOCK_N),
-            params->leading_dimension_d,
-            SIMDGROUPS_PER_K,
-            thread_context
-        );
-        return;
-      }
-    }
-
-    if (k_slice != 0) {
-      return;
-    }
-
-    if (output_transform.contains(GemmDTransform::RHT)) {
-      if constexpr (schedules::IntegerSchedule<Left, Right>::CENTER_RIGHT_ZERO_POINTS &&
-                    SIMDGROUP_BLOCK_N == HADAMARD_TRANSFORM_BLOCK_SIZE) {
-        if (alignment.contains(GemmAlignment::M) && alignment.contains(GemmAlignment::N)) {
-          if (simdgroup_limit_m <= 0 || simdgroup_limit_n <= 0) {
-            return;
-          }
-          simdgroup_barrier(mem_flags::mem_device);
-          apply_output_random_hadamard_transform<OutputElementType, RightElementType, true>(
-              d_simdgroup,
-              params->leading_dimension_d,
-              d_simdgroup,
-              rht_factors + block_col + tile_col_offset,
-              bias_simdgroup,
-              apply_bias,
-              SIMDGROUP_BLOCK_M,
-              SIMDGROUP_BLOCK_N,
-              params->leading_dimension_d,
-              1,
-              thread_context
-          );
-          return;
-        }
-      }
-      // Metal rejects a threadgroup barrier when the threadgroup contains one simdgroup.
-      if constexpr (SIMDGROUPS_PER_ROW * SIMDGROUPS_PER_COLUMN == 1) {
-        simdgroup_barrier(mem_flags::mem_device);
+    if (apply_rht && use_stage) {
+      constexpr ushort simdgroups = SIMDGROUPS_PER_ROW * SIMDGROUPS_PER_COLUMN * SIMDGROUPS_PER_K;
+      if constexpr (simdgroups == 1) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
       } else {
-        threadgroup_barrier(mem_flags::mem_device);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
       }
-      device OutputElementType* d_block = d + block_row * params->leading_dimension_d + block_col;
-      const ushort tile_block_rows = ushort(min(int(THREADGROUP_BLOCK_M), int(params->M) - int(block_row)));
-      const ushort tile_block_cols = ushort(min(int(THREADGROUP_BLOCK_N), int(params->N) - int(block_col)));
       apply_output_random_hadamard_transform<OutputElementType, RightElementType>(
-          d_block,
-          params->leading_dimension_d,
-          d_block,
+          tile_stage,
+          uint(THREADGROUP_BLOCK_N),
+          d + block_row * params->leading_dimension_d + block_col,
           rht_factors + block_col,
           output_bias + block_col,
           apply_bias,
-          tile_block_rows,
-          tile_block_cols,
+          ushort(min(int(THREADGROUP_BLOCK_M), int(params->M) - int(block_row))),
+          ushort(min(int(THREADGROUP_BLOCK_N), int(params->N) - int(block_col))),
           params->leading_dimension_d,
-          ushort(SIMDGROUPS_PER_ROW * SIMDGROUPS_PER_COLUMN),
+          simdgroups,
           thread_context
       );
     }

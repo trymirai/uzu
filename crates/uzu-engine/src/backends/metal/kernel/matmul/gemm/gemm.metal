@@ -98,7 +98,7 @@ CONSTRAINT((BITS == 2) == (BLOCK_K == 128))
 CONSTRAINT(B_PROLOGUE != GemmBPrologueKind::ScaleZeroPointDequant || BITS == 4)
 CONSTRAINT(
     B_PROLOGUE != GemmBPrologueKind::ScaleSymmetricDequant || BITS == 8 ||
-    (BITS == 4 && BLOCK_K == 64 && (DT == "bfloat" || A_PROLOGUE == GemmAPrologueKind::PackedHalf)))
+    (BITS == 4 && BLOCK_K == 64))
 CONSTRAINT(B_PROLOGUE != GemmBPrologueKind::ScaleBiasDequant || BITS == 2 || BITS == 4 || BITS == 8)
 CONSTRAINT(
     (BITS != 2 || A_IS_INT8 ||
@@ -168,8 +168,11 @@ KERNEL(Gemm)(
     const bool signed_codes SPECIALIZE,
     const GemmBLayout gemm_b_layout SPECIALIZE,
     const bool hoist_row_metadata SPECIALIZE,
+    const bool stage_rht SPECIALIZE,
     threadgroup AT a_shared[GEMM_TGA_ELEMENTS],
     threadgroup BT b_shared[GEMM_TGB_ELEMENTS],
+    threadgroup float rht_stage OPTIONAL(stage_rht)
+        [gemm_tiling_output_elements(GEMM_TILING)],
     const uint group_x GROUPS(group_count_x),
     const uint group_y GROUPS(group_count_y),
     const uint group_z GROUPS(group_count_z),
@@ -214,7 +217,9 @@ KERNEL(Gemm)(
         output_transform,
         output_bias,
         rht_factors,
+        stage_rht,
         b_shared,
+        rht_stage,
         thread_context
     );
   } else if constexpr (GEMM_SMALL_BATCH) {
@@ -229,6 +234,7 @@ KERNEL(Gemm)(
         output_bias,
         rht_factors,
         b_shared,
+        rht_stage,
         thread_context
     );
   } else {
@@ -244,6 +250,7 @@ KERNEL(Gemm)(
         rht_factors,
         a_shared,
         b_shared,
+        rht_stage,
         thread_context
     );
   }
