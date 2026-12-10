@@ -215,7 +215,7 @@ impl MetalCompiler {
                 .iter()
                 .map(|file| {
                     if self.metallib_compressed {
-                        file.with_added_extension("lzfse")
+                        file.with_added_extension("lzmesh")
                     } else {
                         file.clone()
                     }

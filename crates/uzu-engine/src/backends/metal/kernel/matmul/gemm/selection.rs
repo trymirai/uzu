@@ -208,6 +208,14 @@ impl GemmProblem {
         while split_k > 1 && !shape.k.is_multiple_of(split_k * align) {
             split_k -= 1;
         }
+        // With three output tiles per core, W8 and ScaleBias benefit from avoiding RHT partials.
+        let direct_rht = engine == GemmEngine::Mxu
+            && shape.a_is_quantized()
+            && shape.d_transform.contains(GemmDTransform::RHT)
+            && (shape.b_bits == Some(8) || shape.b_prologue == GemmBPrologueKind::ScaleBiasDequant);
+        if split_k == 2 && direct_rht && base_tiles >= self.gpu_core_count.saturating_mul(3) {
+            return 1;
+        }
         split_k
     }
 

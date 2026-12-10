@@ -22,7 +22,6 @@ use crate::{
                 gemv::{GemvKernel, GemvSpecialization, GemvTile},
                 layout,
                 matmul_dispatch::MatmulDispatch,
-                matmul_output_work::MatmulOutputWork,
                 weight_block_k,
             },
         },
@@ -33,7 +32,6 @@ use crate::{
 pub struct MatmulMetalKernel {
     gemv: GemvKernel,
     pub gemm: GemmKernel,
-    output_work: MatmulOutputWork,
     weights_data_type: DataType,
     input_data_type: DataType,
     output_data_type: DataType,
@@ -168,7 +166,7 @@ impl MatmulKernel for MatmulMetalKernel {
     type WeightsLayout = GemmBLayout;
 
     fn new(
-        context: &MetalContext,
+        _context: &MetalContext,
         weights_data_type: DataType,
         input_data_type: DataType,
         output_data_type: DataType,
@@ -179,14 +177,12 @@ impl MatmulKernel for MatmulMetalKernel {
             }
         }
 
-        let output_work = MatmulOutputWork::new(context, weights_data_type, output_data_type)?;
         let gemm = GemmKernel::new(weights_data_type, input_data_type, output_data_type);
         let gemv = GemvKernel::new(weights_data_type, input_data_type, output_data_type);
 
         Ok(Self {
             gemv,
             gemm,
-            output_work,
             weights_data_type,
             input_data_type,
             output_data_type,
@@ -315,12 +311,12 @@ impl MatmulKernel for MatmulMetalKernel {
         let shape = MatmulShape::from_arguments(&arguments);
         let plan = match self.select_dispatch(&shape, arguments.b.weights_layout(), command_buffer.context()) {
             MatmulDispatch::Gemv(gemv) => {
-                return self.gemv.encode(arguments, gemv, &self.output_work, command_buffer);
+                return self.gemv.encode(arguments, gemv, command_buffer);
             },
             MatmulDispatch::Gemm(plan) => plan,
         };
 
-        self.gemm.encode_plan(arguments, plan, &self.output_work, command_buffer)
+        self.gemm.encode_plan(arguments, plan, command_buffer)
     }
 }
 
@@ -341,6 +337,6 @@ impl MatmulMetalKernel {
     ) -> Result<(), MatmulMetalError> {
         let shape = MatmulShape::from_arguments(&arguments);
         let plan = self.gemm.select_plan_for_engine(&shape, engine, command_buffer.context())?;
-        self.gemm.encode_plan(arguments, plan, &self.output_work, command_buffer)
+        self.gemm.encode_plan(arguments, plan, command_buffer)
     }
 }

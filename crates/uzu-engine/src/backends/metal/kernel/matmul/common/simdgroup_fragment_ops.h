@@ -94,54 +94,5 @@ METAL_FUNC void fragment_load(thread FragT& frag, const threadgroup U* source) {
   }
 }
 
-template <typename U, int SIMDGROUP_STRIDE_X, int SIMDGROUP_STRIDE_Y, typename FragT>
-METAL_FUNC void fragment_store(thread FragT& frag, device U* destination, const int leading_dimension) {
-  constexpr ushort fragment_rows = SimdgroupFragmentOps::FRAGMENT_ROWS;
-  constexpr ushort fragment_cols = SimdgroupFragmentOps::FRAGMENT_COLS;
-  using Sg = SimdgroupMMA<typename FragT::ElementType, fragment_rows, fragment_cols>;
-  METAL_PRAGMA_UNROLL
-  for (ushort i = 0; i < FragT::ROW_FRAGMENTS; ++i) {
-    METAL_PRAGMA_UNROLL
-    for (ushort j = 0; j < FragT::COL_FRAGMENTS; ++j) {
-      Sg::store(
-          frag.fragment_at(i, j),
-          &(destination
-                [(i * fragment_rows) * SIMDGROUP_STRIDE_X * leading_dimension +
-                 (j * fragment_cols) * SIMDGROUP_STRIDE_Y]),
-          leading_dimension,
-          1
-      );
-    }
-  }
-}
-
-template <typename U, int SIMDGROUP_STRIDE_X, int SIMDGROUP_STRIDE_Y, typename FragT>
-METAL_FUNC void fragment_store_safe(
-    thread FragT& frag,
-    device U* destination,
-    const int leading_dimension,
-    const short2 destination_tile_dimensions
-) {
-  constexpr ushort fragment_rows = SimdgroupFragmentOps::FRAGMENT_ROWS;
-  constexpr ushort fragment_cols = SimdgroupFragmentOps::FRAGMENT_COLS;
-  using Sg = SimdgroupMMA<typename FragT::ElementType, fragment_rows, fragment_cols>;
-  METAL_PRAGMA_UNROLL
-  for (int i = 0; i < FragT::ROW_FRAGMENTS; ++i) {
-    METAL_PRAGMA_UNROLL
-    for (int j = 0; j < FragT::COL_FRAGMENTS; ++j) {
-      Sg::store_safe(
-          frag.fragment_at(i, j),
-          destination,
-          leading_dimension,
-          1,
-          destination_tile_dimensions.y,
-          destination_tile_dimensions.x,
-          (i * fragment_rows) * SIMDGROUP_STRIDE_X,
-          (j * fragment_cols) * SIMDGROUP_STRIDE_Y
-      );
-    }
-  }
-}
-
 } // namespace matmul
 } // namespace uzu
