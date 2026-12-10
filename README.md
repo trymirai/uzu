@@ -226,7 +226,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Add the dependency:
 
 ```bash
-uv add uzu==0.7.12
+uv add uzu==0.7.13
 ```
 
 Run the code below:
@@ -279,7 +279,7 @@ Add the dependency:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/trymirai/uzu.git", from: "0.7.12")
+    .package(url: "https://github.com/trymirai/uzu.git", from: "0.7.13")
 ]
 ```
 
@@ -329,7 +329,7 @@ public func runQuickStart() async throws {
 Add the dependency:
 
 ```bash
-pnpm add @trymirai/uzu@0.7.12
+pnpm add @trymirai/uzu@0.7.13
 ```
 
 Run the code below:
