@@ -18,3 +18,13 @@ status in the model details. Qwen3.8 27B Mirai Medium Quantization is recommende
 Uzu manages downloaded models in its own cache. To use manually converted models, set
 `LOCAL_PATH` to a model directory or a directory containing models before starting
 Pi.
+
+## Commands
+
+```
+/uzu              list Uzu commands
+/uzu stats        show request speeds for the current session
+/uzu footer       toggle the footer speed line
+/uzu footer on    show the footer speed line
+/uzu footer off   hide the footer speed line
+```
