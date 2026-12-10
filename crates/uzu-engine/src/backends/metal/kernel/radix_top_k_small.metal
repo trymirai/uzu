@@ -22,6 +22,10 @@ constant uint SCORES_PER_BLOCK = SCORES_PER_THREAD * THREADS_PER_TG;
 constant uint HALF_BITS = 16;
 constant uint HALF_MASK = (1 << HALF_BITS) - 1;
 
+static_assert((THREADS_PER_TG & (THREADS_PER_TG - 1)) == 0, "the bitonic sort needs a power-of-two threadgroup");
+static_assert(MAX_K <= THREADS_PER_TG, "the bitonic sort holds one winner per thread");
+static_assert(2 * THREADS_PER_TG <= 2 * HISTOGRAM_SIZE, "the histograms hold the sort's double-buffered exchange");
+
 METAL_FUNC void load_row_keys(
     const device ushort* row_scores,
     uint leading_pad,
@@ -63,6 +67,28 @@ threadgroup_prefix_sum(uint value, threadgroup uint* simdgroup_totals, const Thr
     total += simdgroup_total;
   }
   return uint2(simd_prefix + previous_simdgroups_total, total);
+}
+
+// Bitonic sort, one uint per thread, descending in lid; exact for distinct values, zero padding ends up last.
+// Strides below a simdgroup shuffle; larger ones ping-pong through exchange, so each costs one barrier.
+METAL_FUNC uint threadgroup_sort_descending(uint value, threadgroup uint* exchange, uint lid) {
+  uint exchange_offset = 0;
+  for (uint size = 2; size <= THREADS_PER_TG; size *= 2) {
+    for (uint stride = size / 2; stride > 0; stride /= 2) {
+      uint other;
+      if (stride < METAL_SIMD_SIZE) {
+        other = simd_shuffle_xor(value, stride);
+      } else {
+        exchange[exchange_offset + lid] = value;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        other = exchange[exchange_offset + (lid ^ stride)];
+        exchange_offset ^= THREADS_PER_TG;
+      }
+      const bool keep_larger = ((lid & stride) == 0) == ((lid & size) == 0);
+      value = keep_larger ? max(value, other) : min(value, other);
+    }
+  }
+  return value;
 }
 
 // Slice winners keep column order, so the merge breaks ties like a single pass.
@@ -183,6 +209,7 @@ KERNEL(RadixTopKSmall)(
       const uint slot = above_threshold_slot + min(tie_rank, tie_winner_count);
       if (above_threshold || (tie && tie_rank < tie_winner_count)) {
         if (sorted) {
+          // Low half is HALF_MASK - slot, so equal keys sort by ascending slot (column order).
           winner_orders[slot] = keys[index] << HALF_BITS | (HALF_MASK - slot);
           winner_columns[slot] = column;
         } else {
@@ -201,12 +228,12 @@ KERNEL(RadixTopKSmall)(
 
   if (sorted) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint slot = lid; slot < k; slot += THREADS_PER_TG) {
-      uint winners_ahead = 0;
-      for (uint other_slot = 0; other_slot < k; ++other_slot) {
-        winners_ahead += winner_orders[other_slot] > winner_orders[slot];
-      }
-      emit(winners_ahead, winner_columns[slot]);
+    // The histograms are dead here; the sort uses them as its double-buffered exchange.
+    threadgroup uint* sort_exchange = reinterpret_cast<threadgroup uint*>(histograms);
+    const uint order = threadgroup_sort_descending(lid < k ? winner_orders[lid] : 0, sort_exchange, lid);
+    if (lid < k) {
+      const uint slot = HALF_MASK - (order & HALF_MASK); // inverse of the order encoding in the collect loop
+      emit(lid, winner_columns[slot]);
     }
   }
 }
