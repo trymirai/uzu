@@ -7,11 +7,13 @@ import { cjk } from "@streamdown/cjk";
 import { createCodePlugin } from "@streamdown/code";
 import { math } from "@streamdown/math";
 import type { Element } from "hast";
+import "katex/contrib/mhchem";
 import "katex/dist/katex.min.css";
 import React, { useMemo, useRef } from "react";
 import type { BundledTheme } from "shiki";
-import { Streamdown } from "streamdown";
+import { Streamdown, defaultRemarkPlugins } from "streamdown";
 import { MarkdownBlock } from "./markdown-block";
+import { remarkChatMath } from "./markdown-math";
 
 type MarkdownRendererProps = {
   content: string;
@@ -27,6 +29,7 @@ type MarkdownRendererProps = {
 const LINK_SAFETY = { enabled: false } as const;
 // The default placeholder href gets sanitized into "[blocked]" mid-stream.
 const REMEND = { linkMode: "text-only" } as const;
+const REMARK_PLUGINS = [...Object.values(defaultRemarkPlugins), remarkChatMath];
 // Code blocks keep Streamdown's own buttons and copy/download behaviour, with our icons in them: the
 // copy icon and filled check from under messages, and the tray for download. Streamdown asks for
 // 14px; ours are drawn for 16.
@@ -330,7 +333,9 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
   // blocks even when only the trailing prose changed.
   const plugins = useMemo(() => ({ code: codePlugin, math, cjk }), [codePlugin]);
   return (
-    <div className={`wrap-break-word ${className}`}>
+    <div
+      className={`wrap-break-word [&_.katex-display]:overflow-x-auto [&_.katex-display]:overflow-y-hidden [&_.katex-display]:py-1 ${className}`}
+    >
       <Streamdown
         BlockComponent={MarkdownBlock}
         mode="streaming"
@@ -341,6 +346,7 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
         linkSafety={LINK_SAFETY}
         icons={CODE_BLOCK_ICONS}
         remend={REMEND}
+        remarkPlugins={REMARK_PLUGINS}
         components={useOneFontSize ? OneFontSizeComponents : CustomComponents}
         plugins={plugins}
       >

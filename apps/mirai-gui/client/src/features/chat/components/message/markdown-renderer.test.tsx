@@ -134,6 +134,9 @@ describe("MarkdownRenderer sanitization", () => {
 });
 
 describe("MarkdownRenderer math and CJK", () => {
+  const formulas = (container: HTMLElement) =>
+    Array.from(container.querySelectorAll("annotation")).map((a) => a.textContent);
+
   it("renders block and inline math with KaTeX, leaving single-dollar prices alone", () => {
     const { container } = render(
       <MarkdownRenderer content={"Energy: $$E = mc^2$$ costs $5 and $10.\n\n$$\n\\int_0^1 x\\,dx\n$$"} />,
@@ -141,6 +144,106 @@ describe("MarkdownRenderer math and CJK", () => {
     expect(container.querySelectorAll(".katex").length).toBe(2);
     expect(container.textContent).toContain("$5 and $10");
     expect(container.textContent).not.toContain("$$");
+  });
+
+  it("renders single-dollar inline math", () => {
+    const { container } = render(
+      <MarkdownRenderer
+        content={
+          "At $(0,0,0)$, $\\det = -2$; consistently $-2$. 设$x=1$。 Set $\\{x \\mid x > 0\\}$, $\\text{cost \\$5}$."
+        }
+      />,
+    );
+    expect(formulas(container)).toEqual([
+      "(0,0,0)",
+      "\\det = -2",
+      "-2",
+      "x=1",
+      "\\{x \\mid x > 0\\}",
+      "\\text{cost \\$5}",
+    ]);
+  });
+
+  it.each([
+    "From $5 to $10 per month.",
+    "Plans: $20/mo, $200/yr; save $40.",
+    "Range $100-$200 and $5k–$10k, from $2bn to at least $4bn.",
+    "Стоит 5$, а потом 10$ и 15$.",
+    "Costs 5$-10$ total.",
+    "Use $HOME in bash, and echo $USER.",
+    "export PATH=$HOME/bin:$PATH",
+    "ssh $USER@$HOSTNAME, pair $BTC/$ETH, key $first.$second",
+    "cd $(pwd)/$(basename x) and ${HOME}/${USER}",
+    "Costs $ 5 and $ 10, in $ or $ only.",
+    "Unclosed $x = 1 while streaming",
+  ])("keeps dollars as text in %j", (content) => {
+    const { container } = render(<MarkdownRenderer content={content} />);
+    expect(container.querySelector(".katex")).toBeNull();
+    expect(container.textContent).toBe(content);
+  });
+
+  it("renders the padded single-dollar math small models write", () => {
+    const { container } = render(
+      <MarkdownRenderer
+        content={"$ C $ and $ KE $, substitute $ F = 100 $, where $ K_{\\text{F}} = 459.67 $ K, the $n$th term."}
+      />,
+    );
+    expect(formulas(container).map((f) => f?.trim())).toEqual(["C", "KE", "F = 100", "K_{\\text{F}} = 459.67", "n"]);
+  });
+
+  it("renders math next to a price and leaves code alone", () => {
+    const { container } = render(<MarkdownRenderer content={"Pay $5 for $x^2$ units, not `$y$`."} />);
+    expect(formulas(container)).toEqual(["x^2"]);
+    expect(container.textContent).toContain("Pay $5 for ");
+    expect(container.querySelector("code")?.textContent).toBe("$y$");
+  });
+
+  it("renders \\(...\\) inline and \\[...\\] as display math", () => {
+    const { container } = render(
+      <MarkdownRenderer
+        content={"Area \\( S = \\pi r^2 \\) and\n\\[\n\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}\n\\]\ndone."}
+      />,
+    );
+    expect(formulas(container).map((f) => f?.trim())).toEqual([
+      "S = \\pi r^2",
+      "\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}",
+    ]);
+    expect(container.querySelectorAll(".katex-display").length).toBe(1);
+    expect(container.querySelector(".katex-error")).toBeNull();
+  });
+
+  it("renders \\[...\\] followed by text on the same line", () => {
+    const { container } = render(
+      <MarkdownRenderer content={"\\[ E = mc^2 \\], where \\[ m \\] is mass.\n\nNext **bold**."} />,
+    );
+    expect(formulas(container).map((f) => f?.trim())).toEqual(["E = mc^2", "m"]);
+    expect(container.querySelector(".katex-error")).toBeNull();
+    expect(container.querySelector("strong")?.textContent).toBe("bold");
+  });
+
+  it("renders chemistry written with \\ce and \\pu", () => {
+    const { container } = render(<MarkdownRenderer content={"$$\\ce{2H2 + O2 -> 2H2O}$$ at \\(\\pu{3 m/s}\\)"} />);
+    const drawn = Array.from(container.querySelectorAll(".katex-html")).map((k) => k.textContent);
+    expect(drawn.join(" ")).not.toMatch(/\\(ce|pu)/);
+    expect(container.querySelectorAll(".katex-html .msupsub").length).toBe(3);
+  });
+
+  it("keeps backslash escapes that are not math", () => {
+    const { container } = render(<MarkdownRenderer content={"\\*not bold\\* and \\( alone, a\\\\(b\\\\) x."} />);
+    expect(container.querySelector(".katex")).toBeNull();
+    expect(container.textContent).toBe("*not bold* and ( alone, a\\(b\\) x.");
+  });
+
+  it("gives the new delimiters no way to create links or attributes", () => {
+    const { container } = render(
+      <MarkdownRenderer
+        content={
+          "$\\href{javascript:alert(1)}{a}$ \\(\\url{javascript:alert(1)}\\) \\[\\htmlId{x}{y}\\] $<img src=x onerror=alert(1)>$"
+        }
+      />,
+    );
+    expect(container.querySelectorAll(".katex").length).toBe(4);
+    expect(container.querySelector("a, img, [id='x'], [onerror]")).toBeNull();
   });
 
   it("applies emphasis next to CJK punctuation", () => {

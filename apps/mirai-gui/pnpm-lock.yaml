@@ -281,6 +281,9 @@ importers:
       jsdom:
         specifier: ^26.1.0
         version: 26.1.0
+      micromark-util-types:
+        specifier: ^2.0.3
+        version: 2.0.3
       prettier:
         specifier: ^3.9.9
         version: 3.9.9
