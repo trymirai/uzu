@@ -606,6 +606,7 @@ impl<B: Backend> Weaver<B> {
                 packed_tree,
                 frontier,
                 batch_node_count,
+                next_batch_start >= tree_slot_count,
                 command_buffer,
             );
         }

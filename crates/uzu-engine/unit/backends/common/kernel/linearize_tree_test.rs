@@ -1,6 +1,7 @@
 use std::mem::size_of;
 
 use futures::executor::block_on;
+use rand::{RngExt, SeedableRng, rngs::SmallRng};
 use uzu_engine_macros::uzu_test;
 
 use crate::{
@@ -203,9 +204,11 @@ fn run_tree<B: Backend>(
     frontier: &[Slot],
     budget: u32,
     with_seeds: bool,
+    slots_per_thread: u32,
 ) -> Linearized {
     let context = create_context::<B>();
-    let kernel = <<B as Backend>::Kernels as Kernels>::LinearizeTreeKernel::new(&context, with_seeds).expect("kernel");
+    let kernel = <<B as Backend>::Kernels as Kernels>::LinearizeTreeKernel::new(&context, with_seeds, slots_per_thread)
+        .expect("kernel");
     let packed_tree = pack_columns(
         tree,
         TreeIdx::COUNT,
@@ -347,7 +350,8 @@ fn assert_tree_on_all_backends(
 ) {
     let label = format!("budget={budget} seeds={with_seeds}");
     for_each_backend!(|B| {
-        assert_linearized_eq(expected, &run_tree::<B>(tree, frontier, budget, with_seeds), &label);
+        let slots_per_thread = (tree.len() + frontier.len()).div_ceil(256).max(1) as u32;
+        assert_linearized_eq(expected, &run_tree::<B>(tree, frontier, budget, with_seeds, slots_per_thread), &label);
     });
 }
 
@@ -431,4 +435,41 @@ fn linearize_tree_tie_breaks_to_smallest_slot() {
 #[uzu_test]
 fn linearize_tree_keeps_first_open_slot_when_its_score_is_nan() {
     assert_first_child_kept_alone(f32::NAN, -0.5);
+}
+
+/// The real Weaver shape (29 tree slots, 116 frontier slots): one slot per thread matches the full-size kernel.
+#[uzu_test]
+fn linearize_tree_slots_per_thread_matches_full_size() {
+    let mut rng = SmallRng::seed_from_u64(7);
+    for case in 0..40 {
+        let mut tree = vec![slot(1000, FRONTIER_NO_WINNER, 0, 0.0)];
+        for index in 1..29u32 {
+            let parent = rng.random_range(0..index);
+            let edge = if case % 4 == 0 {
+                -0.5
+            } else {
+                -rng.random::<f32>() * 4.0
+            };
+            tree.push(Slot {
+                live: rng.random_range(0..8) != 0,
+                ..slot(1000 + index, parent, tree[parent as usize].depth + 1, edge)
+            });
+        }
+        let frontier = (0..116u32)
+            .map(|index| {
+                let parent = index / 4;
+                Slot {
+                    live: rng.random_range(0..3) != 0,
+                    ..slot(2000 + index, parent, tree[parent as usize].depth + 1, -rng.random::<f32>() * 4.0)
+                }
+            })
+            .collect::<Vec<_>>();
+        for budget in [2u32, 8, 16] {
+            let label = format!("case={case} budget={budget}");
+            for_each_backend!(|B| {
+                let full = run_tree::<B>(&tree, &frontier, budget, true, 16);
+                assert_linearized_eq(&full, &run_tree::<B>(&tree, &frontier, budget, true, 1), &label);
+            });
+        }
+    }
 }

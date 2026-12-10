@@ -161,8 +161,10 @@ PUBLIC KERNEL(LinearizeTree)(
     constant const uint64_t& prng_seed,
     constant const uint& root_position,
     const bool with_seeds SPECIALIZE,
+    const uint slots_per_thread SPECIALIZE,
     threadgroup ushort parent_slots[LINEARIZE_MAX_SLOTS],
     threadgroup ushort selected_slots[LINEARIZE_MAX_SLOTS],
+    threadgroup ushort flat_slots[LINEARIZE_MAX_SLOTS],
     threadgroup uint4 reduction[LINEARIZE_SIMDGROUP_COUNT],
     threadgroup uint& selected_slot,
     threadgroup float& selected_score,
@@ -185,7 +187,7 @@ PUBLIC KERNEL(LinearizeTree)(
   uint open_mask = 0;
   uint kept_mask = uint(tid == 0);
   METAL_PRAGMA_UNROLL
-  for (uint item = 0; item < LINEARIZE_SLOTS_PER_THREAD; item++) {
+  for (uint item = 0; item < slots_per_thread; item++) {
     parents[item] = NONE;
     scores[item] = -INFINITY;
     const uint slot = tid + item * LINEARIZE_THREADGROUP_SIZE;
@@ -210,7 +212,7 @@ PUBLIC KERNEL(LinearizeTree)(
     uint first_open = NONE;
     uint first_nan = NONE;
     METAL_PRAGMA_UNROLL
-    for (uint item = 0; item < LINEARIZE_SLOTS_PER_THREAD; item++) {
+    for (uint item = 0; item < slots_per_thread; item++) {
       if ((open_mask & (1u << item)) == 0) {
         continue;
       }
@@ -232,7 +234,7 @@ PUBLIC KERNEL(LinearizeTree)(
     }
     uint children = 0;
     METAL_PRAGMA_UNROLL
-    for (uint item = 0; item < LINEARIZE_SLOTS_PER_THREAD; item++) {
+    for (uint item = 0; item < slots_per_thread; item++) {
       const uint slot = tid + item * LINEARIZE_THREADGROUP_SIZE;
       kept_mask |= uint(slot == best) << item;
       const bool child = parents[item] == best;
@@ -246,7 +248,7 @@ PUBLIC KERNEL(LinearizeTree)(
 
   LinearizeOutputs out{nodes, token_ids, seeds};
   METAL_PRAGMA_UNROLL
-  for (uint item = 0; item < LINEARIZE_SLOTS_PER_THREAD; item++) {
+  for (uint item = 0; item < slots_per_thread; item++) {
     if ((kept_mask & (1u << item)) == 0) {
       continue;
     }
@@ -256,18 +258,17 @@ PUBLIC KERNEL(LinearizeTree)(
     const uint depth = slot_field(slot, TreeIdx::Depth, FrontierIdx::Depth);
     linearize_emit(out, with_seeds, range.x, -1, token, depth, prng_seed, root_position);
     nodes[range.x].trie_end = range.y;
-    // Reuse the existing scratch buffer as the slot-to-flat map.
-    stack[slot] = range.x;
+    flat_slots[slot] = ushort(range.x);
   }
-  threadgroup_barrier(mem_flags::mem_device);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   METAL_PRAGMA_UNROLL
-  for (uint item = 0; item < LINEARIZE_SLOTS_PER_THREAD; item++) {
+  for (uint item = 0; item < slots_per_thread; item++) {
     if ((kept_mask & (1u << item)) == 0) {
       continue;
     }
     const uint slot = tid + item * LINEARIZE_THREADGROUP_SIZE;
     const uint parent = parents[item];
-    nodes[stack[slot]].parent = parent == NONE ? -1 : int(stack[parent]);
+    nodes[flat_slots[slot]].parent = parent == NONE ? -1 : int(flat_slots[parent]);
   }
   for (uint flat = kept + tid; flat < budget; flat += LINEARIZE_THREADGROUP_SIZE) {
     linearize_pad(out, with_seeds, flat);

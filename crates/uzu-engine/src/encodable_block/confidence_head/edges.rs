@@ -12,6 +12,7 @@ use crate::{
 pub struct Edges<B: Backend> {
     steer: <B::Kernels as Kernels>::ConfidenceHeadEdgesKernel,
     refine: <B::Kernels as Kernels>::ConfidenceHeadEdgesKernel,
+    prepare: <B::Kernels as Kernels>::ConfidenceHeadEdgesKernel,
     slot_stats: B::GlobalGpuBuffer,
     input_norm: B::GlobalGpuBuffer,
     entry_weights: B::GlobalGpuBuffer,
@@ -34,8 +35,8 @@ impl<B: Backend> Edges<B> {
     ) -> Result<Self, ConfidenceHeadError<B>> {
         let (width, hidden) = (config.model_dim, config.edge_hidden_dim);
         let inputs = 3 * width + SLOT_NUMBERS;
-        let kernel = |refine| {
-            <B::Kernels as Kernels>::ConfidenceHeadEdgesKernel::new(context, width, hidden, refine)
+        let kernel = |refine, prepare| {
+            <B::Kernels as Kernels>::ConfidenceHeadEdgesKernel::new(context, width, hidden, refine, prepare)
                 .map_err(ConfidenceHeadError::Backend)
         };
         let slot_stats = parameter_tree.read_buffer("slot.stats", &[2, SLOT_NUMBERS], DATA_TYPE).await?;
@@ -63,8 +64,9 @@ impl<B: Backend> Edges<B> {
             final_norm,
             readout_weights,
             readout_biases,
-            steer: kernel(false)?,
-            refine: kernel(true)?,
+            steer: kernel(false, false)?,
+            refine: kernel(true, false)?,
+            prepare: kernel(false, true)?,
         })
     }
 
@@ -88,11 +90,14 @@ impl<B: Backend> Edges<B> {
         child_inputs: Option<impl BufferMut<Backend = B>>,
         params: ConfidenceHeadParams,
         groups: u32,
+        prepare: bool,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) {
         let refine = node_shifts.is_some();
         let kernel = if refine {
             &self.refine
+        } else if prepare {
+            &self.prepare
         } else {
             &self.steer
         };

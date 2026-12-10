@@ -36,6 +36,7 @@ import generated.confidence_head;
   [[Specialize]] uint32_t model_dim,
   [[Specialize]] uint32_t edge_hidden,
   [[Specialize]] bool refine,
+  [[Specialize]] bool prepare,
   ThreadContext context,
   [[Groups("groups")]] uint32_t group,
   [[Threads("512")]] uint32_t lid,
