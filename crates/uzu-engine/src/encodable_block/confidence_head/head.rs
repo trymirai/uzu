@@ -274,7 +274,6 @@ impl<B: Backend> ConfidenceHead<B> {
             Some(&mut step.child_inputs),
             step.params,
             rows,
-            // After the final round refinement rescores every child, so its steering scores are never read.
             final_round && self.tree_attention.is_some(),
             command_buffer,
         );

@@ -114,7 +114,7 @@ void edges_layer_norm(
 }
 
 [[Kernel]] [[Public]]
-[[Precondition("new", "!prepare")]]
+[[Precondition("new", "!stage_only")]]
 func ConfidenceHeadEdges(
   [[Optional("!refine")]] Ptr<uint, Access.Read> node_metadata,
   [[Optional("!refine")]] Ptr<uint, Access.Read> node_valid,
@@ -151,7 +151,7 @@ func ConfidenceHeadEdges(
   [[Specialize]] uint model_dim,
   [[Specialize]] uint edge_hidden,
   [[Specialize]] bool refine,
-  [[Specialize]] bool prepare,
+  [[Specialize]] bool stage_only,
 ) {
   static_assert(EDGES_THREADS == 512, "Threads(512)");
   let tree_slot_count = params.tree_slot_count;

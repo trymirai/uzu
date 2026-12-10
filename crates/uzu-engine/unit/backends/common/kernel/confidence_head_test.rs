@@ -372,7 +372,7 @@ fn child_pool_indices() -> Vec<u32> {
 
 fn run_edges<B: Backend>(
     refine: bool,
-    prepare: bool,
+    stage_only: bool,
 ) -> EdgesOutput {
     let context = create_context::<B>();
     let tree = tree();
@@ -423,7 +423,8 @@ fn run_edges<B: Backend>(
     let mut packed_tree = u32s(&tree.packed_tree);
     let mut child_inputs = bf16_buffer(&vec![0.0; CAPACITY * (WIDTH as usize + 4)]);
     let kernel =
-        <B::Kernels as Kernels>::ConfidenceHeadEdgesKernel::new(&context, WIDTH, EDGE_HIDDEN, refine, prepare).unwrap();
+        <B::Kernels as Kernels>::ConfidenceHeadEdgesKernel::new(&context, WIDTH, EDGE_HIDDEN, refine, stage_only)
+            .unwrap();
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     kernel.encode(
         (!refine).then_some(&node_metadata),
@@ -503,23 +504,17 @@ fn edges_match_cpu() {
             assert_eq!(actual.child_pools, expected.child_pools);
             assert_eq!(actual.slot_rows, expected.slot_rows);
             assert_eq!(actual.row_slots, expected.row_slots);
+            if !refine {
+                let staged = run_edges::<B>(false, true);
+                let bits = |values: &[f32]| values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&staged.child_inputs), bits(&actual.child_inputs));
+                assert_eq!(bits(&staged.child_numbers), bits(&actual.child_numbers));
+                assert_eq!(staged.child_pools, actual.child_pools);
+                assert_eq!(staged.slot_rows, actual.slot_rows);
+                assert_eq!(staged.row_slots, actual.row_slots);
+            }
         });
     }
-}
-
-/// Prepare-only steering writes the five buffers refinement and the tree tail read exactly as full steering does.
-#[uzu_test]
-fn edges_prepare_matches_steering_staging() {
-    for_each_non_cpu_backend!(|B| {
-        let steer = run_edges::<B>(false, false);
-        let prepare = run_edges::<B>(false, true);
-        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-        assert_eq!(bits(&prepare.child_inputs), bits(&steer.child_inputs));
-        assert_eq!(bits(&prepare.child_numbers), bits(&steer.child_numbers));
-        assert_eq!(prepare.child_pools, steer.child_pools);
-        assert_eq!(prepare.slot_rows, steer.slot_rows);
-        assert_eq!(prepare.row_slots, steer.row_slots);
-    });
 }
 
 fn run_tree_input<B: Backend>() -> Vec<f32> {

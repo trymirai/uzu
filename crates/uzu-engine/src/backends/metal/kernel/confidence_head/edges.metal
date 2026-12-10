@@ -55,7 +55,7 @@ PUBLIC KERNEL(ConfidenceHeadEdges)(
     const uint model_dim SPECIALIZE,
     const uint edge_hidden SPECIALIZE,
     const bool refine SPECIALIZE,
-    const bool prepare SPECIALIZE,
+    const bool stage_only SPECIALIZE,
     threadgroup EdgesMemory& memory,
     const ThreadContext context,
     const uint group GROUPS(groups),
@@ -128,17 +128,17 @@ PUBLIC KERNEL(ConfidenceHeadEdges)(
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (prepare) {
-    // Refinement rescores every child: stage only what it and the tree tail read.
+  if (stage_only) {
     const uint width = model_dim + SLOT_NUMBERS;
     for (uint index = lid; index < children * width; index += HEAD_THREADS) {
       const uint child = index / width;
       const uint column = index % width;
       const uint token = frontier[uint(FrontierIdx::TokenId) * capacity + first_entry + child];
-      // `+ 0.0f` repeats the steering path's expression so the staged bits match
-      const float value = column < model_dim ? float(token_features[token * model_dim + column]) + 0.0f
-                                             : memory.numbers[child * SLOT_NUMBERS + column - model_dim];
-      child_inputs[(first_entry + child) * width + column] = bfloat(value);
+      // + 0.0f: same bits as the steering path
+      child_inputs[(first_entry + child) * width + column] = bfloat(
+          column < model_dim ? float(token_features[token * model_dim + column]) + 0.0f
+                             : memory.numbers[child * SLOT_NUMBERS + column - model_dim]
+      );
     }
     return;
   }
