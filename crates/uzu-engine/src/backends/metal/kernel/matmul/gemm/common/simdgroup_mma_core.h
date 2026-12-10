@@ -75,7 +75,6 @@ struct SimdgroupMmaCore {
   using TileAccumulator = uzu::matmul::ThreadgroupTile<
       LeftElementType,
       RightStageType,
-      OutputElementType,
       THREADGROUP_BLOCK_M,
       THREADGROUP_BLOCK_N,
       THREADGROUP_BLOCK_K,
@@ -84,9 +83,7 @@ struct SimdgroupMmaCore {
       false,
       TRANSPOSE_B,
       SHARED_STRIDE_A,
-      SHARED_STRIDE_B,
-      float,
-      uzu::matmul::TransformNone<OutputElementType, float>>;
+      SHARED_STRIDE_B>;
 
   template <uint GEMM_ALIGNMENT_RAW, typename ALoaderType, typename BLoader>
   static METAL_FUNC void k_loop(
@@ -147,35 +144,30 @@ struct SimdgroupMmaCore {
       const constant uzu::matmul::GemmParams* params,
       const thread ushort& tile_block_rows,
       const thread ushort& tile_block_cols,
-      const bool needs_epilogue,
-      const thread uzu::matmul::TransformScale<float, float>& epilogue,
+      const bool needs_scale,
       const device RightElementType* bias_block,
       const bool needs_bias,
       const device int32_t* rht_factors_block,
       const bool needs_rht,
+      threadgroup float* rht_stage,
       const thread ThreadContext& thread_context
   ) {
     constexpr GemmAlignment gemm_alignment{GEMM_ALIGNMENT_RAW};
-    if (needs_epilogue) {
-      accumulator.apply_epilogue(epilogue);
+    if (needs_scale) {
+      accumulator.scale(params->ab_scale);
     }
-    if constexpr (gemm_alignment.contains(GemmAlignment::M) && gemm_alignment.contains(GemmAlignment::N)) {
-      if (needs_bias && !needs_rht) {
-        accumulator.apply_bias(bias_block);
-      }
-      accumulator.store_result(d, params->leading_dimension_d);
-    } else {
-      if (needs_bias && !needs_rht) {
-        accumulator.apply_bias_safe(bias_block, short2(tile_block_cols, tile_block_rows));
-      }
-      accumulator.store_result_safe(d, params->leading_dimension_d, short2(tile_block_cols, tile_block_rows));
-    }
-
+    const ushort lane = thread_context.simd_lane_id;
+    const short2 dimensions(tile_block_cols, tile_block_rows);
     if (needs_rht) {
-      threadgroup_barrier(mem_flags::mem_device);
+      accumulator.template store_result<false>(lane, rht_stage, THREADGROUP_BLOCK_N, dimensions);
+      if constexpr (SIMDGROUPS_PER_ROW * SIMDGROUPS_PER_COLUMN == 1) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+      } else {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
       apply_output_random_hadamard_transform(
-          d,
-          params->leading_dimension_d,
+          rht_stage,
+          THREADGROUP_BLOCK_N,
           d,
           rht_factors_block,
           bias_block,
@@ -186,7 +178,14 @@ struct SimdgroupMmaCore {
           ushort(SIMDGROUPS_PER_ROW * SIMDGROUPS_PER_COLUMN),
           thread_context
       );
+      return;
     }
+
+    constexpr bool aligned = gemm_alignment.contains(GemmAlignment::M) && gemm_alignment.contains(GemmAlignment::N);
+    if (needs_bias) {
+      accumulator.template apply_bias<aligned>(bias_block, dimensions);
+    }
+    accumulator.template store_result<aligned>(lane, d, params->leading_dimension_d, dimensions);
   }
 
   static METAL_FUNC void run(
@@ -200,6 +199,7 @@ struct SimdgroupMmaCore {
       const device int32_t* rht_factors,
       threadgroup LeftElementType* a_shared,
       threadgroup RightElementType* b_shared,
+      threadgroup float* rht_stage,
       const thread ThreadContext& thread_context
   ) {
     const uint partition = thread_context.threadgroup_position.z;
@@ -238,7 +238,6 @@ struct SimdgroupMmaCore {
     const bool needs_scale = output_transform.contains(GemmDTransform::SCALE);
     const bool needs_bias = output_transform.contains(GemmDTransform::BIAS);
     const bool needs_rht = output_transform.contains(GemmDTransform::RHT);
-    uzu::matmul::TransformScale<float, float> epilogue(params->ab_scale);
     const device RightElementType* bias_block = output_bias + block_col;
     const device int32_t* rht_factors_block = rht_factors + block_col;
 
@@ -272,11 +271,11 @@ struct SimdgroupMmaCore {
             tile_block_rows,
             tile_block_cols,
             needs_scale,
-            epilogue,
             bias_block,
             needs_bias,
             rht_factors_block,
             needs_rht,
+            rht_stage,
             thread_context
         );
       };
