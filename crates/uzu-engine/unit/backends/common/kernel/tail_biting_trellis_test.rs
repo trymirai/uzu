@@ -25,7 +25,9 @@ use crate::{
     tests::helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, create_context},
 };
 
-const REFERENCE_VECTORS: [(TailBitingTrellisCode, u32, u32, [u32; 4]); 7] = [
+const REFERENCE_VECTORS: [(TailBitingTrellisCode, u32, u32, [u32; 4]); 9] = [
+    (TailBitingTrellisCode::Bits1, 0x003D_D098, 0x3C93_986F, [0xBF04_BC2A, 0xBE1B_E4AC, 0xBF03_32AC, 0x3E4E_DB61]),
+    (TailBitingTrellisCode::Bits1p5, 0x0041_4C64, 0x3C93_986F, [0x3DC0_5FF4, 0xBE9D_DFE8, 0xBC67_B6E2, 0xBECB_FCA9]),
     (TailBitingTrellisCode::Bits2, 0x0043_D88E, 0x3C99_E99B, [0xBF2D_ADD8, 0x3E82_4B99, 0xBD6F_EDC0, 0x3E04_5C8C]),
     (TailBitingTrellisCode::Bits2p5, 0x003F_11F1, 0x3CA8_4241, [0x3E17_B545, 0xBE8D_6D5D, 0xBD9F_2EBE, 0xBE0E_AC46]),
     (TailBitingTrellisCode::Bits3, 0x0040_FF36, 0x3CAB_35F1, [0x3F55_53CD, 0x3EA2_C4EE, 0x3F38_CC96, 0x3E21_806D]),
@@ -72,13 +74,13 @@ fn tail_biting_trellis_reference_vectors_and_spec() {
     }
 
     let json = r#"{"type": "TailBitingTrellisSpec", "input_hadamard_block": 512, "output_hadamard_block": 128,
-        "bits_per_weight": [2, 2.5, 3.0, 3.5, 4, 5, 6.0], "code_scales": [1, 1, 1, 1, 1, 1, 1]}"#;
+        "bits_per_weight": [1, 1.5, 2, 2.5, 3.0, 3.5, 4, 5, 6.0], "code_scales": [1, 1, 1, 1, 1, 1, 1, 1, 1]}"#;
     let AnyWeightMatrixSpec::TailBitingTrellisSpec(spec) = serde_json::from_str(json).unwrap() else {
         panic!("expected TailBitingTrellisSpec");
     };
     assert_eq!(*spec.bits_per_weight, TailBitingTrellisCode::ALL);
-    assert!(spec.validate(7, 256, 512).is_ok());
-    assert!(spec.validate(7, 0, 512).is_err());
+    assert!(spec.validate(9, 256, 512).is_ok());
+    assert!(spec.validate(9, 0, 512).is_err());
     assert!(serde_json::from_str::<TailBitingTrellisSpec>(
         r#"{"type": "TailBitingTrellisSpec", "input_hadamard_block": 512, "output_hadamard_block": 128, "bits_per_weight": [2.25], "code_scales": [1]}"#
     ).is_err());

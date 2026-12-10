@@ -7,7 +7,7 @@ using namespace uzu;
 
 // Six geometries matching `GEMV_GEOMETRIES` in `tail_biting_trellis/mod.rs`.
 template <uint CODE, uint INPUT_ROW_TILE, uint OUTPUT_ROW_TILE, uint REDUCTION_LANES, uint NUM_SIMDGROUPS>
-VARIANTS(CODE, 0, 1, 2, 3, 4, 5, 6)
+VARIANTS(CODE, 0, 1, 2, 3, 4, 5, 6, 7, 8)
 VARIANTS(INPUT_ROW_TILE, 1, 2, 4, 8)
 VARIANTS(OUTPUT_ROW_TILE, 8, 16)
 VARIANTS(REDUCTION_LANES, 8, 32)

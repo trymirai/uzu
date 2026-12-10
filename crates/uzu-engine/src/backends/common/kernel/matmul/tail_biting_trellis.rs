@@ -10,6 +10,8 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "f32", into = "f32")]
 pub enum TailBitingTrellisCode {
+    Bits1,
+    Bits1p5,
     Bits2,
     Bits2p5,
     Bits3,
@@ -32,7 +34,7 @@ impl TryFrom<f32> for TailBitingTrellisCode {
 
 impl From<TailBitingTrellisCode> for f32 {
     fn from(code: TailBitingTrellisCode) -> f32 {
-        [2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0][code as usize]
+        [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0][code as usize]
     }
 }
 
@@ -80,11 +82,22 @@ impl TailBitingTrellisCodeSpec {
 }
 
 impl TailBitingTrellisCode {
-    pub const ALL: [Self; 7] =
-        [Self::Bits2, Self::Bits2p5, Self::Bits3, Self::Bits3p5, Self::Bits4, Self::Bits5, Self::Bits6];
+    pub const ALL: [Self; 9] = [
+        Self::Bits1,
+        Self::Bits1p5,
+        Self::Bits2,
+        Self::Bits2p5,
+        Self::Bits3,
+        Self::Bits3p5,
+        Self::Bits4,
+        Self::Bits5,
+        Self::Bits6,
+    ];
 
     pub const fn spec(self) -> TailBitingTrellisCodeSpec {
-        const SPECS: [TailBitingTrellisCodeSpec; 7] = [
+        const SPECS: [TailBitingTrellisCodeSpec; 9] = [
+            TailBitingTrellisCodeSpec::new(24, 4, 0, false, 0, 0, 32347),
+            TailBitingTrellisCodeSpec::new(24, 6, 0, false, 0, 0, 32347),
             TailBitingTrellisCodeSpec::new(32, 8, 0, false, 0, 0, 32347),
             TailBitingTrellisCodeSpec::new(32, 10, 0, false, 0, 0, 32347),
             TailBitingTrellisCodeSpec::new(32, 12, 0, false, 0, 0, 32347),

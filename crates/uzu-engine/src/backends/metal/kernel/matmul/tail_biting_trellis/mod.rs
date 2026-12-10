@@ -6,7 +6,7 @@ use crate::backends::{
         kernel::{
             kernel_cache::get_or_try_init,
             matmul::tail_biting_trellis::{
-                GEMV_MAX_ROWS, TailBitingTrellisKernel, TailBitingTrellisMatrix, input_block,
+                GEMV_MAX_ROWS, TailBitingTrellisCode, TailBitingTrellisKernel, TailBitingTrellisMatrix, input_block,
             },
         },
     },
@@ -47,8 +47,8 @@ fn gemv_geometry(
 pub struct MetalTailBitingTrellisKernel {
     rotate_input: [OnceLock<TailBitingTrellisRotateInputMetalKernel>; 6],
     rotate_output: TailBitingTrellisRotateOutputMetalKernel,
-    decode: [OnceLock<TailBitingTrellisDecodeMetalKernel>; 7],
-    gemv: [[OnceLock<TailBitingTrellisGemvMetalKernel>; GEMV_GEOMETRIES.len()]; 7],
+    decode: [OnceLock<TailBitingTrellisDecodeMetalKernel>; TailBitingTrellisCode::ALL.len()],
+    gemv: [[OnceLock<TailBitingTrellisGemvMetalKernel>; GEMV_GEOMETRIES.len()]; TailBitingTrellisCode::ALL.len()],
 }
 
 impl TailBitingTrellisKernel<Metal> for MetalTailBitingTrellisKernel {

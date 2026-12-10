@@ -40,7 +40,7 @@ KERNEL(TailBitingTrellisExpertGemv)(
   const device bfloat* input = a + (ulong)(pair / pairs_per_input_row) * in_vec_size;
   device bfloat* output = d + (ulong)pair * out_vec_size;
   const uint code_index = entry[1];
-  const_for_loop<0, 7, 1>([&](auto code) UZU_ALWAYS_INLINE {
+  const_for_loop<0, 9, 1>([&](auto code) UZU_ALWAYS_INLINE {
     if (code_index == uint(decltype(code)::value)) {
       tail_biting_trellis::gemv<uint(decltype(code)::value), Tile>(
           codes,

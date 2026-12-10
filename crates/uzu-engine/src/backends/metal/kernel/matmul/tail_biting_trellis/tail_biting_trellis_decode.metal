@@ -42,7 +42,7 @@ METAL_FUNC uint step_fine(const device uint* tile, uint t) {
 } // namespace
 
 template <uint CODE>
-VARIANTS(CODE, 0, 1, 2, 3, 4, 5, 6)
+VARIANTS(CODE, 0, 1, 2, 3, 4, 5, 6, 7, 8)
 KERNEL(TailBitingTrellisDecode)(
     const device uint* codes,
     const device half* scales,
