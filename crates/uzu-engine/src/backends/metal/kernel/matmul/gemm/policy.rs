@@ -9,6 +9,8 @@ use crate::backends::metal::gpu_types::gemm::GemmTiling;
 const MXU_DEFAULT_TILE: GemmTiling = GemmTiling::Tile64x64x256_Simdgroups2x2;
 
 const MXU_SKINNY_M_MAX: u32 = 16;
+const SHORT_K_MAX: u32 = 512;
+const SHORT_K_N_MAX: u32 = 1024;
 const SKINNY_SQUARE_K_MAX: u32 = 2560;
 const READOUT_N_TO_K_RATIO: u32 = 32;
 const WIDE_N_DEEP_K_MIN: u32 = 4096;
@@ -76,6 +78,10 @@ pub(super) fn mxu_fp_tile(
     n: u32,
     k: u32,
 ) -> GemmTiling {
+    // At most two K steps and few columns: a threadgroup is all latency, so the smallest tile wins.
+    if k <= SHORT_K_MAX && (64..=SHORT_K_N_MAX).contains(&n) && matches!(bucket(m, &MXU_M_BUCKET_MAXES), 1 | 2) {
+        return GemmTiling::Tile16x32x256_Simdgroups1x1;
+    }
     if m >= 64 || n < 64 {
         return mxu_mn_tile(false, m, n);
     }
