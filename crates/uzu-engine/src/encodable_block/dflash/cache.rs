@@ -243,3 +243,7 @@ impl<B: Backend> DFlashState<B> {
             .map_err(DFlashEncodeError::Backend)
     }
 }
+
+#[cfg(test)]
+#[path = "../../../unit/encodable_block/dflash_cache_test.rs"]
+mod tests;
