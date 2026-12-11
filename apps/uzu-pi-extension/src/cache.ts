@@ -1,3 +1,4 @@
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   ChatConfig,
   ContextLengthMaximal,
@@ -13,7 +14,8 @@ import {
   nativePreamble,
   type Input,
 } from "./messages.js";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+
+type Progress = (message?: string) => void;
 
 // A single resident model and KV cache bound memory use. Requests serialize, including
 // cancellation cleanup, so another turn can never race a native session still generating.
@@ -22,15 +24,22 @@ export class SessionCache {
   private instance?: ChatInstance;
   private session?: ChatSession;
   private modelKey?: string;
-  private ownerSessionId?: string;
+  /** The model the latest preload asked for, so that one overtaken while it waited is skipped. */
+  private wanted?: string;
   private sessionId?: string;
   private settings?: string;
   private history: string[] = [];
 
   constructor(
-    private readonly engine: Pick<Engine, "chatInstance" | "chatWithInstance">,
-    private readonly getOwnerSessionId?: () => string | undefined,
+    private readonly engine: () => Promise<
+      Pick<Engine, "chatInstance" | "chatWithInstance">
+    >,
   ) {}
+
+  /** The model whose weights are loaded. */
+  get resident(): string | undefined {
+    return this.modelKey;
+  }
 
   async exclusive<T>(
     signal: AbortSignal | undefined,
@@ -53,36 +62,54 @@ export class SessionCache {
     }
   }
 
+  /**
+   * Loads the model's weights before a request needs them. The engine cannot stop a load it has
+   * begun, so one that is no longer wanted runs to its end and is dropped; of those still waiting
+   * only the latest is served.
+   */
+  preload(model: Model, onProgress?: Progress): Promise<void> {
+    this.wanted = model.identifier;
+    return this.exclusive(undefined, async () => {
+      if (this.wanted === model.identifier) await this.load(model, onProgress);
+    });
+  }
+
+  private async load(model: Model, onProgress?: Progress) {
+    if (model.identifier === this.modelKey) return;
+    this.clear();
+    onProgress?.(`Loading ${model.name}`);
+    try {
+      this.instance = await (
+        await this.engine()
+      ).chatInstance(
+        model,
+        ChatConfig.create().withContextLength(new ContextLengthMaximal()),
+      );
+    } finally {
+      onProgress?.();
+    }
+    this.modelKey = model.identifier;
+  }
+
   async prepare(
     model: Model,
     sessionId: string | undefined,
     input: Input,
     retain: boolean,
-    onProgress?: (message?: string) => void,
+    onProgress?: Progress,
   ) {
-    const key = model.identifier;
-    if (key !== this.modelKey) {
-      this.clear();
-      onProgress?.(`Loading ${model.name}`);
-      try {
-        this.instance = await this.engine.chatInstance(
-          model,
-          ChatConfig.create().withContextLength(new ContextLengthMaximal()),
-        );
-      } finally {
-        onProgress?.();
-      }
-      this.modelKey = key;
-    }
-    // Summaries use temporary request IDs; weights still belong to the Pi session.
-    this.ownerSessionId =
-      this.getOwnerSessionId?.() ?? sessionId ?? this.ownerSessionId;
+    await this.load(model, onProgress);
     const settings = JSON.stringify([
       input.system,
       input.tools,
       input.reasoning,
     ]);
     const history = input.messages.map((message) => JSON.stringify(message));
+    // TODO(kv-reuse): the engine keeps its KV state only for a request that extends everything it
+    // has seen, so `history` mirrors what it holds and anything else starts over: an aborted
+    // reply, a /tree jump, a summary. Once the engine can cut its state back to a shared prefix,
+    // hand it the whole transcript, drop this mirror, and stop discarding the session on failure
+    // (see `invalidate` in stream.ts).
     const continues =
       retain &&
       sessionId !== undefined &&
@@ -91,7 +118,9 @@ export class SessionCache {
       this.history.length <= history.length &&
       this.history.every((message, index) => message === history[index]);
     if (!this.session)
-      this.session = await this.engine.chatWithInstance(this.instance!);
+      this.session = await (
+        await this.engine()
+      ).chatWithInstance(this.instance!);
     else if (!continues) await this.session.reset();
     const offset = continues ? this.history.length : 0;
     const messages = input.messages.slice(offset).map(nativeMessage);
@@ -103,9 +132,10 @@ export class SessionCache {
   }
 
   complete(message: AssistantMessage) {
-    this.history.push(JSON.stringify(assistantInput(message)));
+    this.history.push(JSON.stringify(assistantInput(message, true)));
   }
 
+  /** Forgets the conversation the engine holds; the weights stay. */
   invalidate() {
     this.session = undefined;
     this.sessionId = undefined;
@@ -113,17 +143,22 @@ export class SessionCache {
     this.history = [];
   }
 
-  clear() {
+  private clear() {
     this.invalidate();
     this.instance = undefined;
     this.modelKey = undefined;
-    this.ownerSessionId = undefined;
   }
 
-  release(sessionId?: string) {
+  /**
+   * Lets go of the weights once nothing is using them; given a model, only if they are its own.
+   * The decision is made in turn with the work on the cache, so a model that is still loading is
+   * let go when it has loaded. The bindings have no way to free a model on request, so the memory
+   * returns when the runtime next collects the dropped handles.
+   */
+  release(model?: string): Promise<void> {
+    if (model === undefined || model === this.wanted) this.wanted = undefined;
     return this.exclusive(undefined, async () => {
-      if (sessionId === undefined || sessionId === this.ownerSessionId)
-        this.clear();
+      if (model === undefined || model === this.modelKey) this.clear();
     });
   }
 }

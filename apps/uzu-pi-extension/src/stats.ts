@@ -29,8 +29,8 @@ export interface RequestOutcome {
   readonly error?: string;
 }
 
-/** Validates a persisted `uzu-stats` session entry before restoring it into memory. */
-export function parseStatsEntry(data: unknown): RequestStats | undefined {
+/** Reads a persisted `uzu-stats` session entry, which may be anything by the time it is read. */
+function parseStatsEntry(data: unknown): RequestStats | undefined {
   if (!data || typeof data !== "object") return undefined;
   const value = data as Record<string, unknown>;
   const finite = (field: unknown): field is number =>
@@ -160,7 +160,7 @@ function summarize(samples: readonly RequestStats[]): string {
   const parts = [
     `${samples.length} request${samples.length === 1 ? "" : "s"}`,
     rates.length
-      ? `decode ${median(rates).toFixed(1)} t/s median (min ${Math.min(...rates).toFixed(1)}, max ${Math.max(...rates).toFixed(1)})`
+      ? `decode ${median(rates).toFixed(1)} t/s median (min ${rates.reduce((least, rate) => Math.min(least, rate)).toFixed(1)}, max ${rates.reduce((most, rate) => Math.max(most, rate)).toFixed(1)})`
       : undefined,
     prefills.length
       ? `prefill ${median(prefills).toFixed(1)} t/s median`
@@ -170,36 +170,55 @@ function summarize(samples: readonly RequestStats[]): string {
   return parts.filter((part): part is string => part !== undefined).join(" • ");
 }
 
-/** The per-request table for `/uzu stats`, newest request first. */
-export function formatReport(samples: readonly RequestStats[]): string[] {
+/**
+ * The report of `/uzu stats`: the latest `count` requests in the order they were made, so that the
+ * newest sits nearest the prompt, above a summary of every request.
+ */
+export function formatReport(
+  samples: readonly RequestStats[],
+  count: number,
+): string[] {
   if (!samples.length) return ["No Uzu requests yet."];
   return [
     ...samples
+      .slice(Math.max(0, samples.length - count))
       .map(
         (stats) =>
           `${clock(stats.at)}  ${stats.model}  ${describe(stats, true)}${stats.error ? `: ${stats.error}` : ""}`,
-      )
-      .reverse(),
+      ),
     summarize(samples),
   ];
 }
 
 /**
- * A bounded record of recent requests on the active session branch. Only the tail is kept in
- * memory; completed entries can be persisted into the session via `onRecord` and restored via
- * `replace` when starting, reloading, or switching branches.
+ * The requests recorded on a session branch, oldest first. The session is the only place they are
+ * kept: whatever shows them reads them from there.
  */
-export class RequestLog {
-  private readonly samples: RequestStats[] = [];
+export function recordedStats(
+  branch: readonly { type: string; customType?: string; data?: unknown }[],
+): RequestStats[] {
+  return branch.flatMap((entry) => {
+    if (entry.type !== "custom" || entry.customType !== STATS_ENTRY_TYPE)
+      return [];
+    const stats = parseStatsEntry(entry.data);
+    return stats ? [stats] : [];
+  });
+}
+
+/**
+ * What the footer shows: the request being served, or else the one that finished last. A finished
+ * request is handed to `onRecord` to be kept, and nothing more of it stays here.
+ */
+export class RequestMonitor {
   private current?: RequestStats;
+  private finished?: RequestStats;
 
   constructor(
-    private readonly limit: number,
     private readonly onChange?: () => void,
     private readonly onRecord?: (stats: RequestStats) => void,
   ) {}
 
-  /** Publishes in-progress numbers without adding them to the history. */
+  /** Publishes in-progress numbers, which are not recorded. */
   observe(stats: RequestStats): void {
     this.current = stats;
     this.onChange?.();
@@ -207,25 +226,19 @@ export class RequestLog {
 
   record(stats: RequestStats): void {
     this.current = undefined;
-    this.samples.push(stats);
-    if (this.samples.length > this.limit) this.samples.shift();
+    this.finished = stats;
     this.onRecord?.(stats);
     this.onChange?.();
   }
 
-  /** Replaces the in-memory tail from a session branch without re-persisting entries. */
-  replace(entries: readonly RequestStats[]): void {
+  /** Shows the last request of the branch the session is on now, which is already recorded. */
+  show(finished: RequestStats | undefined): void {
     this.current = undefined;
-    this.samples.splice(0, this.samples.length, ...entries.slice(-this.limit));
+    this.finished = finished;
     this.onChange?.();
   }
 
-  /** The request being served, or the last one that finished. */
   get latest(): RequestStats | undefined {
-    return this.current ?? this.samples[this.samples.length - 1];
-  }
-
-  get history(): readonly RequestStats[] {
-    return this.samples;
+    return this.current ?? this.finished;
   }
 }
