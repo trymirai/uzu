@@ -1,6 +1,7 @@
 #include "../common/threadgroup_reduce.h"
 #include "../common/thread_context.h"
 #include "../common/defines.h"
+#include "../common/integral_constant.h"
 #include "../common/dsl.h"
 #include "../common/logit.h"
 #include "../common/mega.h"
