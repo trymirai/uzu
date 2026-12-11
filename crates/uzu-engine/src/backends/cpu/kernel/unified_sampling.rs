@@ -47,6 +47,7 @@ impl UnifiedSampling for CpuUnifiedSampling {
             vocab_size,
             rows,
             1,
+            0,
             command_buffer,
         )
     }

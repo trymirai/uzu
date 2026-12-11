@@ -23,7 +23,6 @@ pub mod quantization;
 pub mod quantization_method;
 pub mod ring;
 pub mod rope;
-pub mod sampling;
 pub mod trellis;
 pub mod trie;
 pub mod vision;

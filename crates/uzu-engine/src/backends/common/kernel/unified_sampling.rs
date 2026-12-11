@@ -4,9 +4,7 @@ use parking_lot::Mutex;
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
-        gpu_types::sampling::{ROW_SYNC_SCRATCH_WORDS, THREADGROUPS_PER_SPLIT_ROW},
-        kernel::UnifiedSamplingKernel,
+        Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels, kernel::UnifiedSamplingKernel,
     },
     data_type::DataType,
 };
@@ -71,15 +69,11 @@ impl<B: Backend> UnifiedSamplingKernels<B> {
         min_p: Option<f32>,
         vocab_size: u32,
         rows: u32,
-        gpu_core_count: u32,
+        threadgroups_per_row: u32,
+        sync_scratch_words_per_row: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), B::Error> {
         let is_stochastic = seeds.is_some();
-        let threadgroups_per_row = if is_stochastic && 2 * rows <= gpu_core_count {
-            THREADGROUPS_PER_SPLIT_ROW
-        } else {
-            1
-        };
         let key = UnifiedSamplingKey {
             threadgroups_per_row,
             is_stochastic,
@@ -113,7 +107,7 @@ impl<B: Backend> UnifiedSamplingKernels<B> {
         let mut sync_scratch = (threadgroups_per_row > 1)
             .then(|| {
                 command_buffer
-                    .allocate_constant_from_slice(&vec![0u32; rows as usize * ROW_SYNC_SCRATCH_WORDS as usize])
+                    .allocate_constant_from_slice(&vec![0u32; rows as usize * sync_scratch_words_per_row as usize])
             })
             .transpose()?;
 

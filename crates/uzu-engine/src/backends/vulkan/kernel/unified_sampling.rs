@@ -4,7 +4,11 @@ use crate::{
             BufferMut, BufferRef,
             kernel::unified_sampling::{UnifiedSampling, UnifiedSamplingKernels},
         },
-        vulkan::{Error, VkCommandBufferEncoding, VkContext, Vulkan, command_buffer::UNREPORTED_CORES},
+        vulkan::{
+            Error, VkCommandBufferEncoding, VkContext, Vulkan,
+            command_buffer::UNREPORTED_CORES,
+            gpu_types::sampling::{ROW_SYNC_SCRATCH_WORDS, THREADGROUPS_PER_SPLIT_ROW},
+        },
     },
     data_type::DataType,
 };
@@ -35,6 +39,13 @@ impl UnifiedSampling for VkUnifiedSampling {
         rows: u32,
         command_buffer: &mut VkCommandBufferEncoding,
     ) -> Result<(), Error> {
+        let threadgroups_per_row = if seeds.is_some()
+            && 2 * rows <= command_buffer.context().device().physical_device.gpu_core_count.unwrap_or(UNREPORTED_CORES)
+        {
+            THREADGROUPS_PER_SPLIT_ROW
+        } else {
+            1
+        };
         self.0.encode(
             logits,
             output,
@@ -46,7 +57,8 @@ impl UnifiedSampling for VkUnifiedSampling {
             min_p,
             vocab_size,
             rows,
-            command_buffer.context().device().physical_device.gpu_core_count.unwrap_or(UNREPORTED_CORES),
+            threadgroups_per_row,
+            ROW_SYNC_SCRATCH_WORDS,
             command_buffer,
         )
     }

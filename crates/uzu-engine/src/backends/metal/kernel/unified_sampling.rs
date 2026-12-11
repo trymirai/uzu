@@ -4,7 +4,13 @@ use crate::{
             BufferMut, BufferRef,
             kernel::unified_sampling::{UnifiedSampling, UnifiedSamplingKernels},
         },
-        metal::{Metal, command_buffer::MetalCommandBufferEncoding, context::MetalContext, error::MetalError},
+        metal::{
+            Metal,
+            command_buffer::MetalCommandBufferEncoding,
+            context::MetalContext,
+            error::MetalError,
+            gpu_types::sampling::{ROW_SYNC_SCRATCH_WORDS, THREADGROUPS_PER_SPLIT_ROW},
+        },
     },
     data_type::DataType,
 };
@@ -35,6 +41,11 @@ impl UnifiedSampling for MetalUnifiedSampling {
         rows: u32,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
+        let threadgroups_per_row = if seeds.is_some() && 2 * rows <= command_buffer.context.gpu_core_count {
+            THREADGROUPS_PER_SPLIT_ROW
+        } else {
+            1
+        };
         self.0.encode(
             logits,
             output,
@@ -46,7 +57,8 @@ impl UnifiedSampling for MetalUnifiedSampling {
             min_p,
             vocab_size,
             rows,
-            command_buffer.context.gpu_core_count,
+            threadgroups_per_row,
+            ROW_SYNC_SCRATCH_WORDS,
             command_buffer,
         )
     }
