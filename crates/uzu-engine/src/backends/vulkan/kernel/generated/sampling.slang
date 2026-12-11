@@ -1,0 +1,5 @@
+static const uint ROW_ARRIVAL_COUNTER_WORDS = 32;
+
+static const uint ROW_PARTIALS_WORDS = 64;
+
+static const uint ROW_SYNC_SCRATCH_WORDS = ROW_ARRIVAL_COUNTER_WORDS + 2 * ROW_PARTIALS_WORDS;

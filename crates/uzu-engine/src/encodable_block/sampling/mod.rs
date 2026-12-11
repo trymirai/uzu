@@ -9,6 +9,7 @@ use parking_lot::Mutex;
 use crate::{
     backends::common::{
         Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Context, GpuBuffer, Kernels,
+        gpu_types::sampling::ROW_SYNC_SCRATCH_WORDS,
         kernel::{RepetitionPenaltyKernel, UnifiedSamplingKernel},
     },
     data_type::DataType,
@@ -75,6 +76,7 @@ struct UnifiedSamplingKey {
     has_top_k: bool,
     has_top_p: bool,
     has_min_p: bool,
+    threadgroups_per_row: u32,
 }
 
 // TODO: repetition penalties shouldn't be stochastic only
@@ -111,6 +113,13 @@ impl<B: Backend> Sampling<B> {
 
         assert_eq!(is_stochastic, seeds.is_some(), "mismatch between sampling method type and seeds presence");
 
+        // A row's groups must all be resident at once.
+        let threadgroups_per_row = if is_stochastic && sampling_length < command_buffer.context().gpu_core_count() {
+            4
+        } else {
+            1
+        };
+
         let key = UnifiedSamplingKey {
             is_stochastic,
             has_bitmask: bitmask.is_some(),
@@ -118,6 +127,7 @@ impl<B: Backend> Sampling<B> {
             has_top_k: top_k.is_some(),
             has_top_p: top_p.is_some(),
             has_min_p: min_p.is_some(),
+            threadgroups_per_row,
         };
 
         let penalized_logits = if let Some(repetition_penalty) = repetition_penalty {
@@ -173,6 +183,7 @@ impl<B: Backend> Sampling<B> {
                 let kernel = <B::Kernels as Kernels>::UnifiedSamplingKernel::new(
                     command_buffer.context(),
                     self.data_type,
+                    key.threadgroups_per_row,
                     key.is_stochastic,
                     key.has_bitmask,
                     key.has_temperature,
@@ -187,6 +198,16 @@ impl<B: Backend> Sampling<B> {
 
         let mut output = command_buffer.context().create_buffer_gpu(sampling_length as usize * size_of::<u32>())?;
 
+        let mut sync_scratch = (threadgroups_per_row > 1)
+            .then(|| {
+                command_buffer.allocate_constant_from_slice(&vec![
+                    0u32;
+                    sampling_length as usize
+                        * ROW_SYNC_SCRATCH_WORDS as usize
+                ])
+            })
+            .transpose()?;
+
         kernel.encode(
             logits,
             &mut output,
@@ -198,6 +219,7 @@ impl<B: Backend> Sampling<B> {
             min_p,
             self.vocab_size,
             sampling_length,
+            sync_scratch.as_mut(),
             command_buffer,
         );
 

@@ -1,4 +1,5 @@
 import definitions;
+import generated.sampling;
 import common.ranking;
 import common.sampling;
 import common.workgroup_reduction;
@@ -113,9 +114,69 @@ void unified_sampling_sweep<T : IStorageFloat>(
   }
 }
 
+public interface IPartial {
+  uint2 words();
+  static This from_words(uint2 words);
+}
+
+extension float : IPartial {
+  uint2 words() { return uint2(asuint(this), 0); }
+  static float from_words(uint2 words) { return asfloat(words.x); }
+}
+
+extension uint : IPartial {
+  uint2 words() { return uint2(this, 0); }
+  static uint from_words(uint2 words) { return words.x; }
+}
+
+extension uint2 : IPartial {
+  uint2 words() { return this; }
+  static uint2 from_words(uint2 words) { return words; }
+}
+
+R.Value row_reduce<R : IReduction, let THREADGROUPS_PER_ROW : uint>(
+    R.Value value, Ptr<uint, Access.ReadWrite> sync_scratch, uint row, uint split, uint tid, inout uint sync_round)
+    where R.Value : IPartial {
+  if (THREADGROUPS_PER_ROW == 1) {
+    return workgroup_reduce<R, UNIFIED_SAMPLING_THREADS>(value);
+  }
+  let lanes = WaveGetLaneCount();
+  let subgroups = (UNIFIED_SAMPLING_THREADS + lanes - 1) / lanes;
+  let slot = row * ROW_SYNC_SCRATCH_WORDS + ROW_ARRIVAL_COUNTER_WORDS + (sync_round % 2) * ROW_PARTIALS_WORDS;
+  let partial = R.subgroup(value);
+  if (WaveIsFirstLane()) {
+    let words = partial.words();
+    let index = slot + ((split * (UNIFIED_SAMPLING_THREADS / THREADGROUPS_PER_ROW) + tid) / lanes) * 2;
+    sync_scratch[index] = words.x;
+    sync_scratch[index + 1] = words.y;
+  }
+  DeviceMemoryBarrierWithGroupSync();
+  sync_round += 1;
+  if (tid == 0) {
+    uint previous;
+    InterlockedAdd(sync_scratch[row * ROW_SYNC_SCRATCH_WORDS], 1u, previous);
+    uint arrived = 0;
+    while (arrived < sync_round * THREADGROUPS_PER_ROW) {
+      InterlockedAdd(sync_scratch[row * ROW_SYNC_SCRATCH_WORDS], 0u, arrived);
+    }
+  }
+  DeviceMemoryBarrierWithGroupSync();
+  let lane = WavePrefixCountBits(true);
+  var total = R.identity();
+  if (lane < subgroups) {
+    total = R.Value.from_words(uint2(sync_scratch[slot + lane * 2], sync_scratch[slot + lane * 2 + 1]));
+  }
+  for (uint entry = lane + lanes; entry < subgroups; entry += lanes) {
+    total = R.combine(
+        total, R.Value.from_words(uint2(sync_scratch[slot + entry * 2], sync_scratch[slot + entry * 2 + 1])));
+  }
+  return R.subgroup(total);
+}
+
 [[Variants("T", "float, bf16")]]
+[[Variants("THREADGROUPS_PER_ROW", "1, 4")]]
 [[Kernel]] [[Public]] [[Precondition("encode", "vocab_size > 0")]]
-func UnifiedSampling<T : IStorageFloat>(
+func UnifiedSampling<T : IStorageFloat, let THREADGROUPS_PER_ROW : uint>(
   Ptr<T, Access.Read> logits,
   Ptr<uint, Access.ReadWrite> output,
   [[Optional("is_stochastic")]] Ptr<uint, Access.Read> seeds,
@@ -126,23 +187,28 @@ func UnifiedSampling<T : IStorageFloat>(
   [[Optional("has_min_p")]] float min_p,
   uint vocab_size,
   uint batch_size,
+  [[Optional("THREADGROUPS_PER_ROW > 1")]] Ptr<uint, Access.ReadWrite> sync_scratch,
   [[Specialize]] bool is_stochastic,
   [[Specialize]] bool has_bitmask,
   [[Specialize]] bool has_temperature,
   [[Specialize]] bool has_top_k,
   [[Specialize]] bool has_top_p,
   [[Specialize]] bool has_min_p,
-  [[Groups("batch_size")]] uint group,
-  [[Threads("1024")]] uint tid,
+  [[Groups("batch_size * THREADGROUPS_PER_ROW")]] uint group,
+  [[Threads("1024 / THREADGROUPS_PER_ROW")]] uint local_tid,
 ) {
   static_assert(UNIFIED_SAMPLING_THREADS == 1024, "1024 invocations sweep the 1024 columns of 4096-token tiles");
+  let row = group / THREADGROUPS_PER_ROW;
+  let split = group % THREADGROUPS_PER_ROW;
+  let tid = local_tid + split * (UNIFIED_SAMPLING_THREADS / THREADGROUPS_PER_ROW);
+  var sync_round = 0u;
   let inverse_temperature = has_temperature ? 1.0 / temperature : 1.0;
   let log_min_p = has_min_p ? log(min_p) : 0.0;
-  let logits_offset = group * vocab_size;
-  let mask_offset = (vocab_size + 31) / 32 * group;
+  let logits_offset = row * vocab_size;
+  let mask_offset = (vocab_size + 31) / 32 * row;
   var seed = uint2(0, 0);
   if (is_stochastic) {
-    seed = uint2(seeds[group * 2], seeds[group * 2 + 1]);
+    seed = uint2(seeds[row * 2], seeds[row * 2 + 1]);
   }
   uint2 best;
   float2 statistics;
@@ -150,17 +216,17 @@ func UnifiedSampling<T : IStorageFloat>(
   unified_sampling_sweep(logits, logits_offset, bitmask, mask_offset, vocab_size, tid, seed, uint2(0, 0), 0.0,
                          inverse_temperature, true, is_stochastic, has_bitmask, has_temperature, has_top_p, best,
                          statistics, count);
-  var candidate = workgroup_reduce<Argmax, UNIFIED_SAMPLING_THREADS>(best);
+  var candidate = row_reduce<Argmax, THREADGROUPS_PER_ROW>(best, sync_scratch, row, split, local_tid, sync_round);
   var maximum = NEGATIVE_INFINITY;
   if (has_top_p || has_min_p) {
-    maximum = workgroup_reduce<Max<float>, UNIFIED_SAMPLING_THREADS>(statistics.x);
+    maximum = row_reduce<Max<float>, THREADGROUPS_PER_ROW>(statistics.x, sync_scratch, row, split, local_tid, sync_round);
   }
   var norm = 0.0;
   if (has_top_p) {
     if (statistics.y != 0.0) {
       statistics.y *= exp(statistics.x - maximum);
     }
-    norm = workgroup_reduce<Sum<float>, UNIFIED_SAMPLING_THREADS>(statistics.y);
+    norm = row_reduce<Sum<float>, THREADGROUPS_PER_ROW>(statistics.y, sync_scratch, row, split, local_tid, sync_round);
   }
   let threshold_key = unified_sampling_key(maximum + log_min_p);
   let empty = (has_top_k && top_k == 0) || (has_top_p && top_p <= 0.0) ||
@@ -180,14 +246,15 @@ func UnifiedSampling<T : IStorageFloat>(
       unified_sampling_sweep(logits, logits_offset, bitmask, mask_offset, vocab_size, tid, seed, rank, maximum,
                              inverse_temperature, false, is_stochastic, has_bitmask, has_temperature, has_top_p, best,
                              statistics, count);
-      let next = workgroup_reduce<Argmax, UNIFIED_SAMPLING_THREADS>(best);
+      let next = row_reduce<Argmax, THREADGROUPS_PER_ROW>(best, sync_scratch, row, split, local_tid, sync_round);
       var passed = !(has_min_p && rank.x < threshold_key);
       if (has_top_k) {
-        let above = workgroup_reduce<Sum<uint>, UNIFIED_SAMPLING_THREADS>(count);
+        let above = row_reduce<Sum<uint>, THREADGROUPS_PER_ROW>(count, sync_scratch, row, split, local_tid, sync_round);
         passed = passed && above < top_k;
       }
       if (has_top_p) {
-        let mass = workgroup_reduce<Sum<float>, UNIFIED_SAMPLING_THREADS>(statistics.y) / norm;
+        let mass = row_reduce<Sum<float>, THREADGROUPS_PER_ROW>(statistics.y, sync_scratch, row, split, local_tid,
+                                                                  sync_round) / norm;
         passed = passed && !(mass >= top_p);
       }
       if (passed) {
@@ -198,6 +265,6 @@ func UnifiedSampling<T : IStorageFloat>(
     }
   }
   if (tid == 0) {
-    output[group] = chosen;
+    output[row] = chosen;
   }
 }
