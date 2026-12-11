@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  RequestLog,
+  RequestMonitor,
+  STATS_ENTRY_TYPE,
   formatReport,
   formatStatus,
-  parseStatsEntry,
+  recordedStats,
   type RequestStats,
 } from "../src/stats.js";
 
@@ -46,11 +47,11 @@ test("the status line leads with the rates and omits footer-duplicated counts", 
   );
 });
 
-test("the report lists the newest request first and summarizes what is worth comparing", () => {
-  assert.deepEqual(formatReport([]), ["No Uzu requests yet."]);
-  const log = new RequestLog(10);
-  log.record(stats());
-  log.record(
+test("the report lists the latest requests, newest last, above a summary of all of them", () => {
+  assert.deepEqual(formatReport([], 5), ["No Uzu requests yet."]);
+  const history = [
+    stats({ generateTokensPerSecond: 20 }),
+    stats(),
     stats({
       at: Date.UTC(2026, 11, 11, 1, 4, 5),
       generateTokensPerSecond: 9.4,
@@ -61,58 +62,72 @@ test("the report lists the newest request first and summarizes what is worth com
       stopReason: "error",
       error: "Uzu rejected the request",
     }),
-  );
-  const lines = formatReport(log.history);
+  ];
+  const lines = formatReport(history, 2);
+  assert.equal(lines.length, 3);
   assert.match(
     lines[0]!,
-    /^01:04:05  Qwen4-35B-A3B-M  failed after 8\.50s: Uzu rejected the request$/,
+    /^01:02:03  Qwen4-35B-A3B-M  14\.2 t\/s • 512\.3 t\/s prefill • ttft 0\.31s • 24k in \(12k cached\) • 340 out$/,
   );
   assert.match(
     lines[1]!,
-    /^01:02:03  Qwen4-35B-A3B-M  14\.2 t\/s • 512\.3 t\/s prefill • ttft 0\.31s • 24k in \(12k cached\) • 340 out$/,
+    /^01:04:05  Qwen4-35B-A3B-M  failed after 8\.50s: Uzu rejected the request$/,
   );
-  assert.equal(
-    lines[2],
-    "2 requests • decode 14.2 t/s median (min 14.2, max 14.2) • prefill 512.3 t/s median • 1 failed",
-  );
+  // The summary is of every request, however few are listed.
+  const summary =
+    "3 requests • decode 17.1 t/s median (min 14.2, max 20.0) • prefill 512.3 t/s median • 1 failed";
+  assert.equal(lines[2], summary);
+  assert.deepEqual(formatReport(history, 1), [lines[1], summary]);
+  assert.equal(formatReport(history, 50).length, 4);
 });
 
-test("the log keeps a bounded tail, notifies persistence on record, and replaces without re-persisting", () => {
+test("the monitor shows the request in progress or the last finished one, and keeps no history", () => {
   let reports = 0;
   const persisted: RequestStats[] = [];
-  const log = new RequestLog(
-    2,
+  const monitor = new RequestMonitor(
     () => reports++,
     (entry) => persisted.push(entry),
   );
-  log.observe(stats({ generateTokensPerSecond: 1 }));
-  assert.equal(log.latest?.generateTokensPerSecond, 1);
-  assert.equal(log.history.length, 0);
+  const speed = () => monitor.latest?.generateTokensPerSecond;
+  assert.equal(speed(), undefined);
+  monitor.observe(stats({ generateTokensPerSecond: 1 }));
+  assert.equal(speed(), 1);
   assert.equal(persisted.length, 0);
-  log.record(stats({ generateTokensPerSecond: 2 }));
-  log.record(stats({ generateTokensPerSecond: 3 }));
-  log.record(stats({ generateTokensPerSecond: 4 }));
+  monitor.record(stats({ generateTokensPerSecond: 2 }));
+  monitor.record(stats({ generateTokensPerSecond: 3 }));
+  assert.equal(speed(), 3);
   assert.deepEqual(
-    log.history.map((entry) => entry.generateTokensPerSecond),
-    [3, 4],
+    persisted.map((entry) => entry.generateTokensPerSecond),
+    [2, 3],
   );
-  assert.equal(persisted.length, 3);
-  assert.equal(log.latest?.generateTokensPerSecond, 4);
-  log.replace([
-    stats({ generateTokensPerSecond: 10 }),
-    stats({ generateTokensPerSecond: 20 }),
-    stats({ generateTokensPerSecond: 30 }),
-  ]);
-  assert.deepEqual(
-    log.history.map((entry) => entry.generateTokensPerSecond),
-    [20, 30],
-  );
-  assert.equal(persisted.length, 3);
-  assert.ok(reports > 4);
-  assert.deepEqual(parseStatsEntry(stats()), {
-    ...stats(),
-    error: undefined,
+  // Another branch has its own last request, which is recorded there already.
+  monitor.observe(stats({ generateTokensPerSecond: 4 }));
+  monitor.show(stats({ generateTokensPerSecond: 30 }));
+  assert.equal(speed(), 30);
+  monitor.show(undefined);
+  assert.equal(speed(), undefined);
+  assert.equal(persisted.length, 2);
+  assert.equal(reports, 6);
+});
+
+test("recorded requests are read from the session branch, whatever else it holds", () => {
+  const entry = (data: unknown, customType = STATS_ENTRY_TYPE) => ({
+    type: "custom",
+    customType,
+    data,
   });
-  assert.equal(parseStatsEntry(null), undefined);
-  assert.equal(parseStatsEntry({ model: 123 }), undefined);
+  assert.deepEqual(
+    recordedStats([
+      { type: "message" },
+      entry(stats({ output: 1 })),
+      entry(stats({ output: 2 }), "someone-elses"),
+      entry(null),
+      entry({ model: 123 }),
+      entry({ ...stats({ output: 3 }), error: 7, extra: true }),
+    ]),
+    [
+      { ...stats({ output: 1 }), error: undefined },
+      { ...stats({ output: 3 }), error: undefined },
+    ],
+  );
 });
