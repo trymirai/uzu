@@ -378,18 +378,20 @@ struct MoeRouter {
   float weight_scale;
   const device float* expert_bias;
 
+  // `allowed`, when given, holds one bit per expert (bit `e % 32` of word `e / 32`): the others are never selected.
   template <uint REGS, typename RecordFn>
   METAL_FUNC void route_token_reg(
       device atomic_float* routed_logits,
       bool bias_gating,
       uint lane,
-      RecordFn record_winner
+      RecordFn record_winner,
+      const threadgroup uint* allowed = nullptr
   ) const {
     float held[REGS];
     UZU_UNROLL(full)
     for (uint i = 0; i < REGS; ++i) {
       uint e = i * 32 + lane;
-      bool present = e < num_routed;
+      bool present = e < num_routed && (allowed == nullptr || ((allowed[i] >> lane) & 1u) != 0u);
       float score = present ? atomic_load_explicit(routed_logits + e, memory_order_relaxed) : -INFINITY;
       if (present && mode != MoeRoutingMode::Softmax) {
         score = sigmoid(score);
@@ -413,13 +415,15 @@ struct MoeRouter {
   }
 
   // <=512 experts stay in registers (8 regs for <=256, 16 for <=512); larger routers scan L2 in-place.
+  // `allowed` (see `route_token_reg`) is only supported with <= 256 routed experts.
   template <typename RecordPair>
   METAL_FUNC void select(
       device atomic_float* routed_logits,
       coherent(device) device uint* ids,
       coherent(device) device float* scores,
       uint lane,
-      RecordPair record_pair
+      RecordPair record_pair,
+      const threadgroup uint* allowed = nullptr
   ) const {
     const bool bias_gating = mode == MoeRoutingMode::SigmoidBiasGating || mode == MoeRoutingMode::SigmoidBiasBoth;
 
@@ -459,7 +463,7 @@ struct MoeRouter {
     };
 
     if (num_routed <= 256) {
-      route_token_reg<8>(routed_logits, bias_gating, lane, record_winner);
+      route_token_reg<8>(routed_logits, bias_gating, lane, record_winner, allowed);
     } else if (num_routed <= 512) {
       route_token_reg<16>(routed_logits, bias_gating, lane, record_winner);
     } else {

@@ -13,7 +13,7 @@ use crate::{
             },
             kernel::{
                 matmul::TrellisFormat,
-                moe::{MoeExpertActivation, MoeKernel},
+                moe::{MoeExpertActivation, MoeKernel, MoeTreeSet, MoeTreeSetParameters},
             },
         },
         cpu::{
@@ -229,6 +229,7 @@ fn route_token(
     routing_mode: MoeRoutingMode,
     expert_bias: Option<&[f32]>,
     weight_scale: f32,
+    allowed: Option<&[bool]>,
 ) -> Vec<(usize, f32)> {
     let mut active = Vec::with_capacity(num_shared + num_routed_active);
     for shared in 0..num_shared {
@@ -262,7 +263,7 @@ fn route_token(
         scores.push(s);
     }
 
-    let mut ranked: Vec<usize> = (0..num_routed).collect();
+    let mut ranked: Vec<usize> = (0..num_routed).filter(|&e| allowed.is_none_or(|allowed| allowed[e])).collect();
     ranked.sort_by(|&a, &b| gating[b].total_cmp(&gating[a]).then(a.cmp(&b)));
     let winners = &ranked[..num_routed_active];
 
@@ -284,6 +285,62 @@ fn route_token(
         },
     }
     active
+}
+
+/// The set of the tree expert rule (see [`MoeKernel::encode_tree_set`]) for the routed logits of each row (softmax
+/// routing), computed in the order of the Metal kernel: values relative to each row's own top-k, gains summed over the
+/// rows in order in f32, ties to the smaller expert. Returns the membership of each expert and the set size.
+pub(crate) fn tree_set_choice(
+    logits: &[Vec<f32>],
+    node_weights: &[f32],
+    num_routed_active: usize,
+    parameters: MoeTreeSetParameters,
+) -> (Vec<bool>, usize) {
+    let k = num_routed_active;
+    let experts = logits.first().map_or(0, Vec::len);
+    let values: Vec<Vec<f32>> = logits
+        .iter()
+        .map(|row| {
+            let mut ranked: Vec<usize> = (0..experts).collect();
+            ranked.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
+            let top = row[ranked[0]];
+            let sum: f32 = ranked[..k].iter().map(|&e| (row[e] - top).exp()).sum();
+            let norm = top + sum.ln();
+            row.iter().map(|&s| (s - norm).exp()).collect()
+        })
+        .collect();
+    let mut taken = vec![false; experts];
+    // Each row's k largest values inside the set, ascending; the first is the row's threshold.
+    let mut largest = vec![vec![0.0f32; k]; logits.len()];
+    let mut size = 0;
+    loop {
+        let mut best: Option<(f32, usize)> = None;
+        for expert in (0..experts).filter(|&e| !taken[e]) {
+            let mut gain = 0.0f32;
+            for ((row, weight), kept) in values.iter().zip(node_weights).zip(&largest) {
+                gain += weight * (row[expert] - kept[0]).max(0.0);
+            }
+            if best.is_none_or(|(best_gain, _)| gain > best_gain) {
+                best = Some((gain, expert));
+            }
+        }
+        let Some((gain, expert)) = best else {
+            break;
+        };
+        if size >= k && (gain < parameters.threshold || size >= parameters.max_set as usize) {
+            break;
+        }
+        taken[expert] = true;
+        size += 1;
+        for (row, kept) in values.iter().zip(&mut largest) {
+            let value = row[expert];
+            if value > kept[0] {
+                kept[0] = value;
+                kept.sort_by(f32::total_cmp);
+            }
+        }
+    }
+    (taken, size)
 }
 
 fn buffer_ptr<T>(buf: impl BufferRef<Backend = Cpu>) -> SendPtr<T> {
@@ -355,6 +412,25 @@ impl MoeKernel for CpuMoeKernel {
         batch_dim: u32,
         command_buffer: &mut CpuCommandBufferEncoding,
     ) -> Result<(), CpuError> {
+        self.encode_tree_set(input, weights, output, batch_dim, None, command_buffer)
+    }
+
+    fn encode_tree_set(
+        &self,
+        input: &<Cpu as Backend>::ScratchBuffer,
+        weights: MoeWeights<'_, Cpu>,
+        output: &mut <Cpu as Backend>::ScratchBuffer,
+        batch_dim: u32,
+        tree_set: Option<MoeTreeSet<'_, Cpu>>,
+        command_buffer: &mut CpuCommandBufferEncoding,
+    ) -> Result<(), CpuError> {
+        assert!(
+            tree_set.is_none() || self.routing_mode == MoeRoutingMode::Softmax,
+            "the tree rule needs softmax routing"
+        );
+        let tree_set = tree_set.map(|tree_set| {
+            (buffer_ptr::<f32>(tree_set.node_weights), buffer_ptr_mut::<u32>(&mut *tree_set.stats), tree_set.parameters)
+        });
         let batch_dim = batch_dim as usize;
         let model_dim = self.model_dim;
         let hidden_dim = self.hidden_dim;
@@ -424,21 +500,43 @@ impl MoeKernel for CpuMoeKernel {
             let down_out_signs = signs(down_output_signs, model_dim);
             let input_signs = signs(input_signs, model_dim);
             let mut trellis_experts = HashMap::new();
-            for token in 0..batch_dim {
-                let x: Vec<f32> =
-                    input[token * model_dim..(token + 1) * model_dim].iter().map(|v| v.to_f32()).collect();
-                let logits = router_logits(&x, router_w, router_bias);
+            let rows: Vec<Vec<f32>> = (0..batch_dim)
+                .map(|token| input[token * model_dim..(token + 1) * model_dim].iter().map(|v| v.to_f32()).collect())
+                .collect();
+            let logits: Vec<Vec<f32>> = rows.iter().map(|x| router_logits(x, router_w, router_bias)).collect();
+            let allowed = tree_set.map(|(node_weights, stats, parameters)| {
+                let node_weights = unsafe { std::slice::from_raw_parts(node_weights.as_ptr(), batch_dim) };
+                let (taken, size) = tree_set_choice(&logits, node_weights, num_routed_active, parameters);
+                let own = |expert: usize| {
+                    logits
+                        .iter()
+                        .any(|row| row.iter().filter(|&&other| other > row[expert]).count() < num_routed_active)
+                };
+                let owned = (0..num_routed).filter(|&expert| own(expert)).count();
+                let stats = unsafe { std::slice::from_raw_parts_mut(stats.as_ptr(), 4) };
+                stats[0] += size as u32;
+                stats[1] += owned as u32;
+                stats[3] += 1;
+                (taken, parameters.apply, stats)
+            });
+            let mut routed_experts = vec![false; num_routed];
+            for (token, (x, logits)) in rows.iter().zip(&logits).enumerate() {
                 let shared_score =
                     gate.map_or(1.0, |gate| sigmoid(x.iter().zip(gate).map(|(v, w)| v * w.to_f32()).sum()));
                 let active = route_token(
-                    &logits,
+                    logits,
                     num_shared,
                     shared_score,
                     num_routed_active,
                     routing_mode,
                     expert_bias,
                     weight_scale,
+                    allowed.as_ref().filter(|(_, apply, _)| *apply).map(|(taken, _, _)| taken.as_slice()),
                 );
+                for &(expert, _) in &active[num_shared..] {
+                    routed_experts[expert - num_shared] = true;
+                }
+                let x = x.as_slice();
 
                 let rotated = input_signs.map(|signs| kronecker_rotate(&x, signs));
                 let mut accum = vec![0.0f32; model_dim];
@@ -502,8 +600,15 @@ impl MoeKernel for CpuMoeKernel {
                     *out = bf16::from_f32(value);
                 }
             }
+            if let Some((_, _, stats)) = allowed {
+                stats[2] += routed_experts.iter().filter(|&&routed| routed).count() as u32;
+            }
         });
 
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../unit/backends/cpu/kernel/moe_tree_set_test.rs"]
+mod tree_set_tests;

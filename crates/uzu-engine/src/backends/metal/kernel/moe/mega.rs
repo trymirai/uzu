@@ -8,6 +8,7 @@ use crate::{
             Buffer, BufferMut, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
             CpuBuffer,
             gpu_types::moe::{MoeExpertFormat, MoeWeights},
+            kernel::moe::MoeTreeSet,
         },
         metal::{
             Metal,
@@ -26,7 +27,8 @@ use crate::{
 
 #[derive(Default)]
 pub(super) struct MoeMega {
-    kernels: Mutex<HashMap<u32, MoeMegaMetalKernel>>,
+    /// Keyed by batch size and the mode of the tree rule (0 off, 1 applied, 2 counted only).
+    kernels: Mutex<HashMap<(u32, u32), MoeMegaMetalKernel>>,
 }
 
 fn arrival_words(
@@ -192,9 +194,15 @@ impl MoeMega {
         output: &mut ScratchBuffer,
         batch_dim: u32,
         mut intermediates: MoeIntermediates<impl BufferMut<Backend = Metal>>,
+        tree_set: Option<MoeTreeSet<'_, Metal>>,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
         let num_active_experts = shape.num_active_experts();
+        let tree_set_mode = match &tree_set {
+            None => 0,
+            Some(tree_set) if tree_set.parameters.apply => 1,
+            Some(_) => 2,
+        };
         let routed = shape.num_routed_total_experts as usize;
         let pairs = batch_dim as usize * shape.num_routed_active_experts as usize;
         let (matmul, router_parts) = {
@@ -250,7 +258,7 @@ impl MoeMega {
         let (gate_min, gate_max) = activation.gate_clipping.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
         let (up_min, up_max) = activation.up_clipping.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
         let mut kernels = self.kernels.lock();
-        let kernel = match kernels.entry(batch_dim) {
+        let kernel = match kernels.entry((batch_dim, tree_set_mode)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(MoeMegaMetalKernel::new(
                 command_buffer.context(),
@@ -279,6 +287,7 @@ impl MoeMega {
                 activation.up_soft_cap.unwrap_or_default(),
                 group_routes,
                 router_parts,
+                tree_set_mode,
             )?),
         };
         let scratch = MoeScratch {
@@ -294,7 +303,43 @@ impl MoeMega {
             hidden_sums: hidden_sums.as_mut(),
         };
 
-        kernel.encode(input, weights, scratch, &mut counters, output, command_buffer);
+        // The rule announces experts here (see `TreeSet` in the kernel): the slots taken, then 128 slots marked unwritten.
+        let mut tree_set_scratch = tree_set
+            .as_ref()
+            .map(|_| -> Result<_, MetalError> {
+                let mut scratch = command_buffer.allocate_constant((32 + 128) * size_of::<u32>())?;
+                let words = scratch.as_slice_mut::<u32>();
+                words[..32].fill(0);
+                words[32..].fill(u32::MAX);
+                Ok(scratch)
+            })
+            .transpose()?;
+        let (node_weights, stats, threshold, max_set) = match tree_set {
+            Some(MoeTreeSet {
+                node_weights,
+                stats,
+                parameters,
+            }) => {
+                assert!(node_weights.size() >= batch_dim as usize * size_of::<f32>());
+                assert!(stats.size() >= 4 * size_of::<u32>());
+                assert!(parameters.max_set >= shape.num_routed_active_experts);
+                (Some(node_weights), Some(stats), Some(parameters.threshold), Some(parameters.max_set))
+            },
+            None => (None, None, None, None),
+        };
+        kernel.encode(
+            input,
+            weights,
+            scratch,
+            &mut counters,
+            output,
+            node_weights,
+            stats,
+            tree_set_scratch.as_mut(),
+            threshold,
+            max_set,
+            command_buffer,
+        );
 
         Ok(())
     }

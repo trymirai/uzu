@@ -6,7 +6,7 @@ use thiserror::Error;
 use crate::{
     backends::common::{
         Backend, BufferRef, CommandBuffer,
-        kernel::{ActivationTransform, matmul::MatmulA},
+        kernel::{ActivationTransform, matmul::MatmulA, moe::MoeTreeSetParameters},
     },
     config::{
         residual::{AnyConnectionConfig, AnyResidualConfig, block_attention::QKVReadMode},
@@ -23,7 +23,7 @@ use crate::{
             OutputRows, OutputStack,
         },
         mixer::{Mixer, MixerEncodeError, MixerNewError, MixerState},
-        mlp::{Mlp, MlpBlockNewError, MlpEncodeError},
+        mlp::{Mlp, MlpBlockNewError, MlpEncodeError, MlpTreeSet, smoothing::MoeSmoothingConfig},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         residual::{ResidualConnection, ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput},
         stream_op::{
@@ -118,6 +118,8 @@ pub struct TransformerLayer<B: Backend> {
     pub mlp: Box<dyn Mlp<B>>,
     mlp_sublayer: Sublayer<B>,
     epilogue: Box<[StreamOp<B>]>,
+    /// The tree expert rule's parameters in this layer, used by passes over tree nodes with acceptance weights.
+    tree_set: Option<MoeTreeSetParameters>,
 }
 
 impl<B: Backend> TransformerLayerConv<B> {
@@ -481,6 +483,7 @@ impl<B: Backend> TransformerLayer<B> {
             mlp,
             mlp_sublayer,
             epilogue,
+            tree_set: MoeSmoothingConfig::from_env().and_then(|config| config.layer(layer_index, num_layers)),
         })
     }
 
@@ -544,7 +547,11 @@ impl<B: Backend> TransformerLayer<B> {
                 unreachable!()
             };
 
-            Ok(self.mlp.encode(hidden, row_count, command_buffer)?)
+            let tree_set = self.tree_set.zip(batch_dim.node_weights()).map(|(parameters, node_weights)| MlpTreeSet {
+                node_weights,
+                parameters,
+            });
+            Ok(self.mlp.encode_tree_set(hidden, row_count, tree_set, command_buffer)?)
         })?;
 
         for (index, op) in self.epilogue.iter().enumerate() {

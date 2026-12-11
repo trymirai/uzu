@@ -27,6 +27,7 @@ use crate::{
         confidence_head::{ConfidenceHead, ConfidenceHeadError},
         dflash::{DFlash, DFlashEncodeError, DFlashNewError, DFlashOutput},
         embedding::Embedding,
+        mlp::smoothing::MoeSmoothingConfig,
         sampling::{PRng, Sampling, SamplingMethod},
         weaver::{EncodedWeaverTree, Weaver, WeaverCandidates, WeaverEncodeError, WeaverNewError, WeaverTreeShape},
     },
@@ -141,6 +142,9 @@ pub struct DFlashTfmSpeculator<B: Backend> {
     sampling: Sampling<B>,
     linearize_chain: [<B::Kernels as Kernels>::LinearizeChainKernel; 2],
     linearize_tree: [<B::Kernels as Kernels>::LinearizeTreeKernel; 2],
+    /// Linearization that also writes each node's acceptance probability, for the tree expert rule of MoE targets
+    /// (built when `UZU_MOE_SMOOTHING` is set).
+    linearize_weighted_tree: Option<[<B::Kernels as Kernels>::LinearizeTreeKernel; 2]>,
     shape: DFlashTfmTreeShape,
 }
 
@@ -264,12 +268,21 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             DFlashTfmTreeConstructionMethod::Argmax => 0,
         };
         let slots_per_thread = tree_and_frontier_slots.div_ceil(256).max(1);
-        let linearize_tree = [
-            <B::Kernels as Kernels>::LinearizeTreeKernel::new(&*context, false, slots_per_thread)
-                .map_err(DFlashSpeculatorLoadError::Backend)?,
-            <B::Kernels as Kernels>::LinearizeTreeKernel::new(&*context, true, slots_per_thread)
-                .map_err(DFlashSpeculatorLoadError::Backend)?,
-        ];
+        let linearize = |with_seeds, with_node_weights| {
+            <B::Kernels as Kernels>::LinearizeTreeKernel::new(
+                &*context,
+                with_seeds,
+                with_node_weights,
+                slots_per_thread,
+            )
+            .map_err(DFlashSpeculatorLoadError::Backend)
+        };
+        let linearize_tree = [linearize(false, false)?, linearize(true, false)?];
+        let linearize_weighted_tree = if MoeSmoothingConfig::from_env().is_some() {
+            Some([linearize(false, true)?, linearize(true, true)?])
+        } else {
+            None
+        };
 
         Ok(Self {
             context,
@@ -279,6 +292,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             sampling,
             linearize_chain,
             linearize_tree,
+            linearize_weighted_tree,
             shape,
         })
     }
@@ -553,6 +567,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         } else {
             None
         };
+        let mut node_weights = None;
 
         let prng_seed = prng.seed();
         match &source {
@@ -584,12 +599,24 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 let mut stack = command_buffer
                     .allocate_scratch((total_slots + 3 * (shape.max_tree_depth as usize + 2)) * word_bytes)
                     .map_err(DFlashTreeError::Backend)?;
-                self.linearize_tree[usize::from(with_seeds)].encode(
+                let kernel = match &self.linearize_weighted_tree {
+                    Some(kernels) => {
+                        node_weights = Some(
+                            context
+                                .create_buffer_gpu(budget as usize * size_of::<f32>())
+                                .map_err(DFlashTreeError::Backend)?,
+                        );
+                        &kernels[usize::from(with_seeds)]
+                    },
+                    None => &self.linearize_tree[usize::from(with_seeds)],
+                };
+                kernel.encode(
                     tree.packed_tree(),
                     tree.frontier(),
                     &mut nodes,
                     &mut token_ids,
                     seeds.as_mut(),
+                    node_weights.as_mut(),
                     &mut stack,
                     *tree_slot_count,
                     *frontier_capacity,
@@ -605,7 +632,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         draft.source = Some(source);
 
         Ok(TreeProposal {
-            topology: BatchTopology::trie(nodes, budget, is_flat),
+            topology: BatchTopology::trie(nodes, budget, is_flat).with_node_weights(node_weights),
             token_ids,
             seeds,
         })

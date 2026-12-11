@@ -21,6 +21,7 @@ use crate::{
         batch_topology::BatchTopology,
         decoder::{DecoderEncodeOutput, DecoderError},
         mixer::attention::ATTENTION_SUFFIX_CAPACITY,
+        mlp::smoothing::MoeSmoothingConfig,
         sampling::SamplingMethod,
         vision::model::VisionEncodeError,
     },
@@ -52,6 +53,8 @@ struct StreamEnqueuer<'a, B: Backend> {
     context_ring: Option<B::GlobalGpuBuffer>,
     metrics: TokenStreamMetrics,
     propose_trie: bool,
+    /// With `UZU_MOE_SMOOTHING`: the tree expert rule's counters per layer when the stream started.
+    tree_set_start: Option<Vec<Option<[u32; 4]>>>,
 }
 
 enum GenerationJob<B: Backend> {
@@ -302,6 +305,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         };
 
         let metrics = TokenStreamMetrics::default();
+        let tree_set_start =
+            MoeSmoothingConfig::from_env().map(|_| model.decoder.tree_set_stats(&model.engine.context));
 
         Ok(StreamEnqueuer {
             model,
@@ -311,6 +316,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             context_ring,
             metrics,
             propose_trie: true,
+            tree_set_start,
         })
     }
 
@@ -1328,5 +1334,42 @@ impl<'a, B: Backend> Drop for LanguageModelStream<'a, B> {
         {
             let _ = block_on(self.close());
         }
+        if let Some(start) = &self.submitter.tree_set_start {
+            let model = self.submitter.model;
+            report_tree_set_stats(start, &model.decoder.tree_set_stats(&model.engine.context));
+        }
     }
+}
+
+/// Prints how many routed experts per MoE layer the verification passes of a stream read under the tree expert rule,
+/// against the union of the rows' own top-k (what they read without it).
+fn report_tree_set_stats(
+    start: &[Option<[u32; 4]>],
+    end: &[Option<[u32; 4]>],
+) {
+    let layers: Vec<[u64; 4]> = start
+        .iter()
+        .zip(end)
+        .filter_map(|(start, end)| {
+            let (start, end) = (start.as_ref()?, end.as_ref()?);
+            Some(std::array::from_fn(|i| u64::from(end[i] - start[i])))
+        })
+        .filter(|counts: &[u64; 4]| counts[3] > 0)
+        .collect();
+    let Some(passes) = layers.iter().map(|counts| counts[3]).max() else {
+        return;
+    };
+    let total = |i: usize| layers.iter().map(|counts| counts[i]).sum::<u64>() as f64 / passes as f64;
+    let (set, own, routed) = (total(0), total(1), total(2));
+    let per_layer = layers
+        .iter()
+        .map(|counts| format!("{:.3}", counts[1] as f64 / counts[2].max(1) as f64))
+        .collect::<Vec<_>>()
+        .join(" ");
+    eprintln!(
+        "moe smoothing: {passes} passes, {} layers, experts per pass: own {own:.1} set {set:.1} routed {routed:.1}, \
+         own/routed {:.4}; per layer own/routed {per_layer}",
+        layers.len(),
+        own / routed.max(1.0),
+    );
 }

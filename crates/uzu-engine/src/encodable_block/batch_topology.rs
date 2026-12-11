@@ -12,6 +12,8 @@ pub enum BatchKind<B: Backend> {
     Trie {
         nodes: B::GlobalGpuBuffer,
         is_flat: bool,
+        /// The probability that each node is accepted (f32), for the tree expert rule of MoE layers.
+        node_weights: Option<B::GlobalGpuBuffer>,
     },
 }
 
@@ -50,9 +52,25 @@ impl<B: Backend> BatchTopology<B> {
             kind: BatchKind::Trie {
                 nodes,
                 is_flat,
+                node_weights: None,
             },
             size,
         }
+    }
+
+    /// Attaches the nodes' acceptance probabilities to a trie batch (other batches have none).
+    pub fn with_node_weights(
+        mut self,
+        weights: Option<B::GlobalGpuBuffer>,
+    ) -> Self {
+        if let BatchKind::Trie {
+            node_weights,
+            ..
+        } = &mut self.kind
+        {
+            *node_weights = weights;
+        }
+        self
     }
 
     pub fn kind(&self) -> &BatchKind<B> {
@@ -97,6 +115,19 @@ impl<B: Backend> BatchTopology<B> {
                 is_flat,
                 ..
             } => is_flat,
+        }
+    }
+
+    pub fn node_weights(&self) -> Option<&B::GlobalGpuBuffer> {
+        match &self.kind {
+            BatchKind::Trie {
+                node_weights,
+                ..
+            } => node_weights.as_ref(),
+            BatchKind::Flat
+            | BatchKind::Image {
+                ..
+            } => None,
         }
     }
 

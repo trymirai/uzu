@@ -15,7 +15,7 @@ use crate::{
             gpu_types::moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
             kernel::{
                 Kernels,
-                moe::{MoeExpertActivation, MoeKernel},
+                moe::{MoeExpertActivation, MoeKernel, MoeTreeSet, MoeTreeSetParameters},
             },
         },
         metal::Metal,
@@ -217,13 +217,66 @@ fn rand_signs(
 #[uzu_bench(measurement = FlopsAndBytes)]
 fn bench_moe(c: &mut Criterion<FlopsAndBytes>) {
     for shape in [&QWEN4_M_SHAPE, &QWEN4_S_T4_SHAPE, &QWEN4_S_T7_SHAPE, &INKLING_SHAPE, &QWEN38_FLASH_NEXT_SHAPE] {
-        bench_moe_shape(c, shape);
+        bench_moe_shape(c, shape, None);
+    }
+}
+
+/// A verification pass under the tree expert rule (`MoeKernel::encode_tree_set`), or the same batches without it.
+struct TreeSetVariant {
+    name: &'static str,
+    parameters: Option<MoeTreeSetParameters>,
+}
+
+/// Acceptance probabilities of the nodes of a speculation tree: the root, then falling as in the release tree of
+/// Qwen4-35B-A3B-M (they sum to about 2.9 accepted tokens at 8 nodes).
+fn tree_node_weights(batch: usize) -> Vec<f32> {
+    const REACH: [f32; 16] =
+        [1.0, 0.62, 0.38, 0.27, 0.2, 0.17, 0.14, 0.12, 0.1, 0.09, 0.08, 0.07, 0.06, 0.05, 0.05, 0.04];
+    REACH[..batch].to_vec()
+}
+
+/// `Metal/Kernel/MoeTreeSet/<model>/<variant>/<batch>`: the MoE layer of a tree verification pass without the rule,
+/// with the set chosen and counted but the routes kept (`measure`: the cost of choosing) and with it applied. A
+/// threshold of 0 grows the set to its cap and an infinite one stops at k experts, so `measure` variants at several caps
+/// separate the cost of a greedy step from the fixed cost of the rule.
+#[uzu_bench(measurement = FlopsAndBytes)]
+fn bench_moe_tree_set(c: &mut Criterion<FlopsAndBytes>) {
+    let variant = |name, threshold, max_set, apply| TreeSetVariant {
+        name,
+        parameters: Some(MoeTreeSetParameters {
+            threshold,
+            max_set,
+            apply,
+        }),
+    };
+    for variant in [
+        TreeSetVariant {
+            name: "off",
+            parameters: None,
+        },
+        variant("measure-steps8", f32::INFINITY, 64, false),
+        variant("measure-steps24", 0.0, 24, false),
+        variant("measure-0.01", 0.01, 64, false),
+        variant("apply-0.01", 0.01, 64, true),
+    ] {
+        bench_moe_shape(c, &QWEN4_M_SHAPE, Some(variant));
+    }
+    for variant in [
+        TreeSetVariant {
+            name: "off",
+            parameters: None,
+        },
+        variant("measure-0.01", 0.01, 64, false),
+        variant("apply-0.01", 0.01, 64, true),
+    ] {
+        bench_moe_shape(c, &QWEN4_S_T4_SHAPE, Some(variant));
     }
 }
 
 fn bench_moe_shape(
     c: &mut Criterion<FlopsAndBytes>,
     shape: &MoeShape,
+    tree_set: Option<TreeSetVariant>,
 ) {
     let trellis_bits = shape.trellis_bits;
     let context = shared_metal_context();
@@ -379,10 +432,18 @@ fn bench_moe_shape(
         codebooks: gpu_codebooks.as_ref(),
     };
 
-    let group_name = format!("Metal/Kernel/Moe/{}", shape.name);
+    let group_name = match &tree_set {
+        Some(variant) => format!("Metal/Kernel/MoeTreeSet/{}/{}", shape.name, variant.name),
+        None => format!("Metal/Kernel/Moe/{}", shape.name),
+    };
     let mut group = c.benchmark_group(&group_name);
-    let batches = [1usize, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
-    for batch in batches {
+    let batches: &[usize] = match &tree_set {
+        Some(_) => &[8],
+        None => &[1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096],
+    };
+    for &batch in batches {
+        let node_weights = create_buffer_with_data::<Metal, _>(&context, &tree_node_weights(batch.min(16)));
+        let mut tree_set_stats = create_buffer_with_data::<Metal, u32>(&context, &[0; 4]);
         let input_count = match shape.routing_workload {
             RoutingWorkload::Qwen4 => 64,
             RoutingWorkload::Independent if batch <= 16 => 32,
@@ -406,15 +467,21 @@ fn bench_moe_shape(
         let id_bytes = ids_per_input * size_of::<u32>();
         let id_range = |i: usize| i * id_bytes..(i + 1) * id_bytes;
         let mut expert_ids = context.create_buffer_gpu(input_count * id_bytes).unwrap();
+        let tree_set_parameters = tree_set.as_ref().and_then(|variant| variant.parameters);
         let mut encode = |step: usize, expert_ids: &mut Buffer, cb: &mut _| {
             let i = step % gpu_inputs.len();
             kernel
-                .encode_inner(
+                .encode_routed(
                     &gpu_inputs[i],
                     weights(step % weight_sets.len()),
                     &mut output,
                     batch as u32,
                     expert_ids.subrange_mut(id_range(i)),
+                    tree_set_parameters.map(|parameters| MoeTreeSet {
+                        node_weights: &node_weights,
+                        stats: &mut tree_set_stats,
+                        parameters,
+                    }),
                     cb,
                 )
                 .unwrap();

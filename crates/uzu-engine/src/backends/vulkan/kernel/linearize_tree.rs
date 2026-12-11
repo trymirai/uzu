@@ -61,8 +61,11 @@ impl LinearizeTreeKernel for VkLinearizeTree {
     fn new(
         context: &VkContext,
         with_seeds: bool,
+        with_node_weights: bool,
         _slots_per_thread: u32,
     ) -> Result<Self, Error> {
+        // Node weights (for the tree expert rule) are written by the Metal and CPU kernels only.
+        assert!(!with_node_weights, "the Vulkan tree linearization does not write node weights");
         LinearizeTreeVulkanKernel::new(context, with_seeds).map(Self)
     }
 
@@ -73,6 +76,7 @@ impl LinearizeTreeKernel for VkLinearizeTree {
         nodes: impl BufferMut<Backend = Vulkan>,
         token_ids: impl BufferMut<Backend = Vulkan>,
         seeds: Option<impl BufferMut<Backend = Vulkan>>,
+        _node_weights: Option<impl BufferMut<Backend = Vulkan>>,
         _stack: impl BufferMut<Backend = Vulkan>,
         tree_slot_count: u32,
         frontier_capacity: u32,

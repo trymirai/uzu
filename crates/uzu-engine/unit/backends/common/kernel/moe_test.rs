@@ -13,7 +13,7 @@ use crate::{
                 activation_type::ActivationType,
                 moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
             },
-            kernel::moe::{MoeExpertActivation, MoeKernel},
+            kernel::moe::{MoeExpertActivation, MoeKernel, MoeTreeSet, MoeTreeSetParameters},
         },
         cpu::Cpu,
     },
@@ -24,7 +24,7 @@ use crate::{
             submit_command_buffer,
         },
         moe::{ProjectionParameters, trellis_codebooks},
-        proptest::{ComparableTestResults, TestContextes, for_each_context},
+        proptest::{ComparableTestResults, TestContextes, TestResults, for_each_context},
     },
 };
 
@@ -204,6 +204,17 @@ fn run_moe_backend<B: Backend>(
     case: &MoeCase,
     data: &MoeTestData,
 ) -> Result<MoeTestResults, TestCaseError> {
+    run_moe_backend_with::<B>(context, case, data, None).map(|(output, _)| output)
+}
+
+/// [`run_moe_backend`] that encodes through [`MoeKernel::encode_tree_set`] when given the rows' acceptance weights and
+/// the rule's parameters; also returns the rule's counters (zeros without it).
+fn run_moe_backend_with<B: Backend>(
+    context: &B::Context,
+    case: &MoeCase,
+    data: &MoeTestData,
+    tree_set: Option<(&[f32], MoeTreeSetParameters)>,
+) -> Result<(MoeTestResults, Vec<u32>), TestCaseError> {
     let kernel = <B::Kernels as Kernels>::MoeKernel::new(
         context,
         case.model_dim,
@@ -299,16 +310,31 @@ fn run_moe_backend<B: Backend>(
         input_signs: input_signs.as_ref(),
         codebooks: codebooks.as_ref(),
     };
+    let node_weights = tree_set.map(|(weights, _)| create_buffer_with_data::<B, f32>(context, weights));
+    let mut stats = create_buffer_with_data::<B, u32>(context, &[0; 4]);
     // The kernel must not depend on what an earlier dispatch left in the scratch memory it gets back from the pool.
     for input in [&scratch_decoy, &scratch_in] {
-        kernel
-            .encode(input, weights(), &mut scratch_out, case.batch_dim, &mut cb)
-            .map_err(|e| TestCaseError::fail(format!("MoeKernel::encode failed: {e}")))?;
+        match (tree_set, &node_weights) {
+            (Some((_, parameters)), Some(node_weights)) => kernel.encode_tree_set(
+                input,
+                weights(),
+                &mut scratch_out,
+                case.batch_dim,
+                Some(MoeTreeSet {
+                    node_weights,
+                    stats: &mut stats,
+                    parameters,
+                }),
+                &mut cb,
+            ),
+            _ => kernel.encode(input, weights(), &mut scratch_out, case.batch_dim, &mut cb),
+        }
+        .map_err(|e| TestCaseError::fail(format!("MoeKernel::encode failed: {e}")))?;
     }
     cb.encode_copy(&scratch_out, &mut output_global);
     submit_command_buffer(cb);
 
-    Ok(MoeTestResults(buffer_to_vec::<B, bf16>(context, &output_global)))
+    Ok((MoeTestResults(buffer_to_vec::<B, bf16>(context, &output_global)), buffer_to_vec::<B, u32>(context, &stats)))
 }
 
 fn check_case(
@@ -685,6 +711,161 @@ fn check_mirai_s<B: Backend>() {
                     "batch {batch_dim} token {token} column {column}: {g} vs {e}, limit {limit}"
                 );
             }
+        }
+    }
+}
+
+struct MoeTreeSetResults {
+    output: MoeTestResults,
+    stats: Vec<u32>,
+}
+
+impl ComparableTestResults for MoeTreeSetResults {
+    fn compare(
+        backend: &str,
+        actual: &MoeTreeSetResults,
+        reference: &MoeTreeSetResults,
+    ) -> Result<(), TestCaseError> {
+        // Set size, union of own top-k, distinct routed experts and passes: integers, equal when the sets are.
+        prop_assert_eq!(&actual.stats, &reference.stats, "{} tree rule counters differ from cpu", backend);
+        MoeTestResults::compare(backend, &actual.output, &reference.output)
+    }
+}
+
+/// Qwen4-35B-A3B's MoE layer with router logits spread like a trained router's (random data gives near-equal logits).
+fn qwen4_tree_case(
+    batch_dim: u32,
+    seed: u64,
+) -> (MoeCase, MoeTestData) {
+    qwen4_tree_case_with(batch_dim, seed, MoeExpertFormat::MiraiM)
+}
+
+fn qwen4_tree_case_with(
+    batch_dim: u32,
+    seed: u64,
+    expert_format: MoeExpertFormat,
+) -> (MoeCase, MoeTestData) {
+    let case = MoeCase {
+        model_dim: 2048,
+        hidden_dim: 512,
+        num_shared_experts: 1,
+        num_routed_total_experts: 256,
+        num_routed_active_experts: 8,
+        has_shared_gate: true,
+        has_router_bias: false,
+        routing_mode: MoeRoutingMode::Softmax,
+        weight_scale: 1.0,
+        activation: MoeExpertActivation::SWIGLU,
+        expert_format,
+        batch_dim,
+        seed,
+    };
+    let mut data = generate_data(&case);
+    let mut rng = SmallRng::seed_from_u64(seed ^ 0x5eed);
+    data.router_weights = rand_bf16(&mut rng, 256 * 2048, 1.0);
+    (case, data)
+}
+
+fn tree_weights(
+    batch_dim: u32,
+    seed: u64,
+) -> Vec<f32> {
+    let mut rng = SmallRng::seed_from_u64(seed);
+    // The root is certain, the last row is padding, the rest spread over (0, 1).
+    (0..batch_dim)
+        .map(|row| match row {
+            0 => 1.0,
+            row if row + 1 == batch_dim => 0.0,
+            _ => rng.random_range(0.0f32..1.0).powi(2),
+        })
+        .collect()
+}
+
+fn tree_set_results(
+    contextes: &TestContextes,
+    case: &MoeCase,
+    data: &MoeTestData,
+    weights: &[f32],
+    parameters: MoeTreeSetParameters,
+) -> Result<TestResults<MoeTreeSetResults>, TestCaseError> {
+    Ok(for_each_context!(contextes, |context: C| {
+        run_moe_backend_with::<<C as Context>::Backend>(context, case, data, Some((weights, parameters))).map(
+            |(output, stats)| MoeTreeSetResults {
+                output,
+                stats,
+            },
+        )
+    }))
+}
+
+/// Under the tree rule the Metal kernel chooses the same sets as the CPU reference (equal counters) and computes the
+/// same outputs; the counters also check that the rule ran in both and that rows routed only inside the set.
+#[uzu_test]
+fn test_moe_tree_set_matches_cpu() {
+    let contextes = TestContextes::new();
+    for (index, batch_dim) in [5u32, 8, 12, 16].into_iter().enumerate() {
+        let (case, data) = qwen4_tree_case(batch_dim, 2000 + index as u64);
+        let weights = tree_weights(batch_dim, 3000 + index as u64);
+        for (threshold, max_set) in [(0.0025f32, 64u32), (0.01, 64), (0.05, 64), (0.0, 20)] {
+            let parameters = MoeTreeSetParameters {
+                threshold,
+                max_set,
+                apply: true,
+            };
+            let results = tree_set_results(&contextes, &case, &data, &weights, parameters).unwrap();
+            let [size, _, routed, passes] = results.cpu.stats[..] else {
+                unreachable!()
+            };
+            // Rows route inside the set, which never exceeds the cap.
+            assert_eq!(passes, 2, "two dispatches");
+            assert!(routed <= size && size <= 2 * max_set, "batch {batch_dim}: set {size}, routed {routed}");
+            results.compare_results().unwrap();
+        }
+    }
+}
+
+/// Counted but not applied, the rule leaves every row its own top-k: the output equals the plain kernel's up to the
+/// order of the float atomics that accumulate the down projection (it depends on scheduling, so bitwise equality is not
+/// guaranteed even between two plain dispatches). Rows of bf16 outputs differ by at most about one bf16 step (2^-8
+/// relative) of the largest value; another route would change them by the order of the values themselves.
+#[uzu_test]
+fn test_moe_tree_set_measure_keeps_routes() {
+    let (case, data) = qwen4_tree_case(8, 2100);
+    let weights = tree_weights(8, 3100);
+    let parameters = MoeTreeSetParameters {
+        threshold: 0.01,
+        max_set: 64,
+        apply: false,
+    };
+    for_each_non_cpu_backend!(|B| {
+        let context = create_context::<B>();
+        let plain = run_moe_backend::<B>(&context, &case, &data).unwrap();
+        let (measured, stats) =
+            run_moe_backend_with::<B>(&context, &case, &data, Some((&weights, parameters))).unwrap();
+        let largest = plain.0.iter().map(|v| v.to_f32().abs()).fold(0.0f32, f32::max);
+        let difference =
+            plain.0.iter().zip(&measured.0).map(|(a, b)| (a.to_f32() - b.to_f32()).abs()).fold(0.0f32, f32::max);
+        assert!(largest > 0.0);
+        assert!(difference <= largest / 128.0, "measured routes changed the output: {difference} of {largest}");
+        assert_eq!(stats[1], stats[2], "without the rule the rows read exactly the union of their own top-k");
+        assert_eq!(stats[3], 2, "two dispatches counted");
+    });
+}
+
+/// The tree rule with trellis experts (Mirai S): same sets as the CPU reference, same outputs.
+#[uzu_test]
+fn test_moe_tree_set_matches_cpu_mirai_s() {
+    let contextes = TestContextes::new();
+    for (index, batch_dim) in [5u32, 8].into_iter().enumerate() {
+        let (case, data) = qwen4_tree_case_with(batch_dim, 2200 + index as u64, MoeExpertFormat::MiraiS);
+        let weights = tree_weights(batch_dim, 3200 + index as u64);
+        for threshold in [0.0025f32, 0.01] {
+            let parameters = MoeTreeSetParameters {
+                threshold,
+                max_set: 64,
+                apply: true,
+            };
+            tree_set_results(&contextes, &case, &data, &weights, parameters).unwrap().compare_results().unwrap();
         }
     }
 }

@@ -1,5 +1,10 @@
-use std::sync::Arc;
+use std::{
+    pin::pin,
+    sync::Arc,
+    task::{Poll, Waker},
+};
 
+use parking_lot::Mutex;
 use thiserror::Error;
 
 use crate::{
@@ -15,7 +20,7 @@ use crate::{
             },
             kernel::{
                 matmul::TrellisFormat,
-                moe::{MoeExpertActivation, MoeKernel},
+                moe::{MoeExpertActivation, MoeKernel, MoeTreeSet},
             },
         },
     },
@@ -39,7 +44,7 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         linear::InputRhtParameters,
-        mlp::{Mlp, MlpEncodeError},
+        mlp::{Mlp, MlpEncodeError, MlpTreeSet},
         weight_matrix::WeightMatrixError,
     },
     safetensors::{ParameterLoaderError, ParameterTree},
@@ -151,6 +156,15 @@ fn trellis_experts_spec(spec: &AnyWeightMatrixSpec) -> Option<&QtipGaussianExper
 fn upload_i32_slice<B: Backend>(
     context: &B::Context,
     values: &[i32],
+) -> Result<B::GlobalGpuBuffer, MoeMlpNewError<B>> {
+    let mut staging = context.create_buffer_cpu_gpu(size_of_val(values)).map_err(MoeMlpNewError::Backend)?;
+    staging.copyin(values);
+    staging.handoff().map_err(MoeMlpNewError::Backend)
+}
+
+fn upload_u32_slice<B: Backend>(
+    context: &B::Context,
+    values: &[u32],
 ) -> Result<B::GlobalGpuBuffer, MoeMlpNewError<B>> {
     let mut staging = context.create_buffer_cpu_gpu(size_of_val(values)).map_err(MoeMlpNewError::Backend)?;
     staging.copyin(values);
@@ -394,6 +408,8 @@ pub struct MoeMlp<B: Backend> {
     down_output_signs: Option<B::GlobalGpuBuffer>,
     input_signs: Option<B::GlobalGpuBuffer>,
     codebooks: Option<B::GlobalGpuBuffer>,
+    /// The tree expert rule's counters (see [`Mlp::tree_set_stats`]).
+    tree_set_stats: Mutex<B::GlobalGpuBuffer>,
 }
 
 impl<B: Backend> MoeMlp<B> {
@@ -573,6 +589,8 @@ impl<B: Backend> MoeMlp<B> {
             .await
             .map_err(MoeMlpNewError::Backend)?;
 
+        let tree_set_stats = Mutex::new(upload_u32_slice::<B>(context, &[0; 4])?);
+
         Ok((
             Self {
                 model_dim: model_dimension,
@@ -588,6 +606,7 @@ impl<B: Backend> MoeMlp<B> {
                 down_output_signs,
                 input_signs: trellis_input_signs,
                 codebooks,
+                tree_set_stats,
             },
             fused_input_rht,
         ))
@@ -601,12 +620,36 @@ impl<B: Backend> Mlp<B> for MoeMlp<B> {
         batch_dim: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, MlpEncodeError<B>> {
+        self.encode_tree_set(input, batch_dim, None, command_buffer)
+    }
+
+    fn tree_set_stats(
+        &self,
+        context: &B::Context,
+    ) -> Option<[u32; 4]> {
+        let stats = self.tree_set_stats.lock();
+        // Reading back a buffer the CPU shares completes on the first poll.
+        let mut read = pin!(context.copyout::<u32>(&*stats));
+        match read.as_mut().poll(&mut std::task::Context::from_waker(Waker::noop())) {
+            Poll::Ready(Ok(values)) => values.try_into().ok(),
+            Poll::Ready(Err(_)) | Poll::Pending => None,
+        }
+    }
+
+    fn encode_tree_set(
+        &self,
+        input: B::ScratchBuffer,
+        batch_dim: u32,
+        tree_set: Option<MlpTreeSet<'_, B>>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, MlpEncodeError<B>> {
         let mut output = command_buffer
             .allocate_scratch_for_shape(&[batch_dim, self.model_dim], DataType::BF16)
             .map_err(MlpEncodeError::Backend)?;
+        let mut stats = tree_set.as_ref().map(|_| self.tree_set_stats.lock());
 
         self.kernel
-            .encode(
+            .encode_tree_set(
                 &input,
                 MoeWeights {
                     router_weights: &self.router_weights,
@@ -637,6 +680,11 @@ impl<B: Backend> Mlp<B> for MoeMlp<B> {
                 },
                 &mut output,
                 batch_dim,
+                tree_set.zip(stats.as_mut()).map(|(tree_set, stats)| MoeTreeSet {
+                    node_weights: tree_set.node_weights,
+                    stats: &mut **stats,
+                    parameters: tree_set.parameters,
+                }),
                 command_buffer,
             )
             .map_err(MlpEncodeError::Backend)?;

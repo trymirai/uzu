@@ -207,9 +207,26 @@ fn run_tree<B: Backend>(
     with_seeds: bool,
     slots_per_thread: u32,
 ) -> Linearized {
+    run_weighted_tree::<B>(tree, frontier, budget, with_seeds, false, slots_per_thread).0
+}
+
+/// [`run_tree`] that also returns the node weights when `with_node_weights`.
+fn run_weighted_tree<B: Backend>(
+    tree: &[Slot],
+    frontier: &[Slot],
+    budget: u32,
+    with_seeds: bool,
+    with_node_weights: bool,
+    slots_per_thread: u32,
+) -> (Linearized, Vec<f32>) {
     let context = create_context::<B>();
-    let kernel = <<B as Backend>::Kernels as Kernels>::LinearizeTreeKernel::new(&context, with_seeds, slots_per_thread)
-        .expect("kernel");
+    let kernel = <<B as Backend>::Kernels as Kernels>::LinearizeTreeKernel::new(
+        &context,
+        with_seeds,
+        with_node_weights,
+        slots_per_thread,
+    )
+    .expect("kernel");
     let packed_tree = pack_columns(
         tree,
         TreeIdx::COUNT,
@@ -245,6 +262,7 @@ fn run_tree<B: Backend>(
     let mut nodes = create_buffer::<B, u32>(&context, budget as usize * size_of::<TrieNode>() / size_of::<u32>());
     let mut token_ids = create_buffer::<B, u32>(&context, budget as usize);
     let mut seeds = with_seeds.then(|| create_buffer::<B, u64>(&context, budget as usize));
+    let mut node_weights = with_node_weights.then(|| create_buffer::<B, f32>(&context, budget as usize));
     let mut stack = create_buffer::<B, u32>(&context, total_slots + 3 * (max_depth as usize + 2));
 
     let mut command_buffer = context.create_command_buffer(None, None).expect("command buffer");
@@ -254,6 +272,7 @@ fn run_tree<B: Backend>(
         &mut nodes,
         &mut token_ids,
         seeds.as_mut(),
+        node_weights.as_mut(),
         &mut stack,
         tree_slot_count,
         frontier_capacity,
@@ -267,7 +286,8 @@ fn run_tree<B: Backend>(
     let nodes = bytemuck::cast_slice::<u32, TrieNode>(&buffer_to_vec::<B, u32>(&*context, &nodes)).to_vec();
     let token_ids = buffer_to_vec::<B, u32>(&*context, &token_ids);
     let seeds = seeds.map(|seeds| buffer_to_vec::<B, u64>(&*context, &seeds)).unwrap_or_default();
-    (nodes, token_ids, seeds)
+    let node_weights = node_weights.map(|weights| buffer_to_vec::<B, f32>(&*context, &weights)).unwrap_or_default();
+    ((nodes, token_ids, seeds), node_weights)
 }
 
 /// Tree with an invalid slot that has the best edge logprob and must be ignored,
@@ -475,4 +495,33 @@ fn linearize_tree_tie_breaks_to_smallest_slot() {
 #[uzu_test]
 fn linearize_tree_keeps_first_open_slot_when_its_score_is_nan() {
     assert_first_child_kept_alone(f32::NAN, -0.5);
+}
+
+/// Node weights are the acceptance probabilities exp(summed edges below the root), in the emitted preorder, 1 at the
+/// root and 0 at padding rows; writing them leaves the linearization unchanged. The root's own edge must not count:
+/// with -0.3 on the root the weights stay the same.
+#[uzu_test]
+fn linearize_tree_writes_node_weights() {
+    let (tree, frontier) = main_tree();
+    // Preorder of budget 9: slots 0, 1, 3, 6, 8, 2, 4, 7, then a padding row (summed edges from `main_tree`).
+    let expected = [0.0f32, -0.5, -0.625, -0.75, -0.8125, -0.25, -0.375, -0.875].map(f32::exp);
+    let mut shifted_tree = main_tree().0;
+    shifted_tree[0].edge = -0.3;
+    for tree in [&tree, &shifted_tree] {
+        for with_seeds in [true, false] {
+            for_each_backend!(|B| {
+                for slots_per_thread in [1, FULL_SLOTS_PER_THREAD] {
+                    let (linearized, weights) =
+                        run_weighted_tree::<B>(tree, &frontier, 9, with_seeds, true, slots_per_thread);
+                    assert_linearized_eq(&expected_main_tree(9, with_seeds), &linearized, "with node weights");
+                    assert_eq!(weights.len(), 9);
+                    // float32 exp is within a few ulp (~1e-6 relative); the expected values are exact sums.
+                    for (index, (&actual, &wanted)) in weights.iter().zip(&expected).enumerate() {
+                        assert!((actual - wanted).abs() <= 1e-5 * wanted, "row {index}: {actual} vs {wanted}");
+                    }
+                    assert_eq!(weights[8], 0.0, "padding row");
+                }
+            });
+        }
+    }
 }
