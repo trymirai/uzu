@@ -517,8 +517,8 @@ pub enum RowPositionsError<B: Backend> {
 }
 
 pub struct RowPositions<B: Backend> {
-    row_positions: B::GlobalGpuBuffer,
-    size: u32,
+    pub row_positions: B::GlobalGpuBuffer,
+    pub size: u32,
     map: <B::Kernels as Kernels>::MapTokenIdsKernel,
     gather: <B::Kernels as Kernels>::GatherVocabularyLogitsKernel,
 }

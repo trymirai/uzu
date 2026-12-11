@@ -13,6 +13,7 @@ static const uint INPUT_EMBEDDING_LOOKUP_TILE = 256;
 [[Precondition("encode", "quantization_mode.is_none_or(|mode| model_dim.is_multiple_of(mode.packing_divisor()))")]]
 func InputEmbeddingLookup<T: IStorageFloat>(
   Ptr<uint, Access.Read> token_ids,
+  [[Optional("has_row_positions")]] Ptr<uint, Access.Read> row_positions,
   Ptr<uint8_t, Access.Read> values,
   [[Optional("table_kind != EmbeddingTableKind::Dense")]] Ptr<T, Access.Read> scales,
   [[Optional("quantization_method == Some(QuantizationMethod::ScaleZeroPoint)")]] Ptr<uint8_t, Access.Read> zero_points,
@@ -25,6 +26,7 @@ func InputEmbeddingLookup<T: IStorageFloat>(
   uint batch_size,
   uint vocab_size,
   uint first_row,
+  uint row_position_count,
   uint model_dim,
   float input_scale,
   [[Groups("model_dim.div_ceil(256)")]] uint tile,
@@ -35,6 +37,8 @@ func InputEmbeddingLookup<T: IStorageFloat>(
   [[Specialize]] [[Optional("table_kind == EmbeddingTableKind::Quantized")]] QuantizationMode quantization_mode,
   [[Specialize]] [[Optional("table_kind == EmbeddingTableKind::Quantized")]] QuantizationMethod quantization_method,
   [[Specialize]] uint hadamard_size,
+  [[Specialize]] bool has_row_positions,
+  [[Specialize]] bool zero_beyond_rows,
 ) {
   static_assert(INPUT_EMBEDDING_LOOKUP_TILE == 256, "one tile of Threads(256) per workgroup, Groups(div_ceil(256))");
   static_assert(COLUMNS_PER_LADDER_SCALE % VALUES_PER_CODE == 0, "D4S4 rows hold whole codes");
@@ -42,12 +46,16 @@ func InputEmbeddingLookup<T: IStorageFloat>(
   let column = tile * INPUT_EMBEDDING_LOOKUP_TILE + subgroup_invocation();
   let active = column < model_dim;
   let index = batch * model_dim + column;
-  if (token_ids[batch] < first_row) {
+  var position = token_ids[batch];
+  if (has_row_positions && position < row_position_count) {
+    position = row_positions[position];
+  }
+  if (position < first_row) {
     return;
   }
-  let token = token_ids[batch] - first_row;
+  let token = position - first_row;
   if (token >= vocab_size) {
-    if (active) {
+    if (zero_beyond_rows && active) {
       output[index] = T.fromFloat(0.0);
     }
     return;

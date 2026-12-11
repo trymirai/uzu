@@ -17,6 +17,7 @@ use crate::{
 #[variants(T, f32, bf16)]
 pub fn input_embedding_lookup<T: DataTypeRepr + Float>(
     token_ids: *const u32,
+    #[optional(has_row_positions)] row_positions: Option<*const u32>,
     values: *const u8,
     #[optional(table_kind != EmbeddingTableKind::Dense)] scales: Option<*const T>,
     #[optional(quantization_method == QuantizationMethod::ScaleZeroPoint)] zero_points: Option<*const u8>,
@@ -29,6 +30,7 @@ pub fn input_embedding_lookup<T: DataTypeRepr + Float>(
     batch_size: u32,
     vocab_size: u32,
     first_row: u32,
+    row_position_count: u32,
     model_dim: u32,
     input_scale: f32,
     #[specialize] table_kind: EmbeddingTableKind,
@@ -42,6 +44,8 @@ pub fn input_embedding_lookup<T: DataTypeRepr + Float>(
     #[optional(table_kind == EmbeddingTableKind::Quantized)]
     quantization_method: Option<QuantizationMethod>,
     #[specialize] hadamard_size: u32,
+    #[specialize] has_row_positions: bool,
+    #[specialize] zero_beyond_rows: bool,
 ) {
     let hadamard_signs = if hadamard_size != 0 {
         hadamard_factors
@@ -60,11 +64,17 @@ pub fn input_embedding_lookup<T: DataTypeRepr + Float>(
     let dense_scale = T::from(input_scale).unwrap();
     for batch in 0..batch_size as usize {
         let output_row = unsafe { std::slice::from_raw_parts_mut(output.add(batch * dim), dim) };
-        let Some(token) = unsafe { *token_ids.add(batch) }.checked_sub(first_row) else {
+        let mut position = unsafe { *token_ids.add(batch) };
+        if has_row_positions && position < row_position_count {
+            position = unsafe { *row_positions.expect("row positions").add(position as usize) };
+        }
+        let Some(token) = position.checked_sub(first_row) else {
             continue;
         };
         if token >= vocab_size {
-            output_row.fill(T::zero());
+            if zero_beyond_rows {
+                output_row.fill(T::zero());
+            }
             continue;
         }
         let token = token as usize;
