@@ -45,7 +45,7 @@ Add the dependency:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/trymirai/uzu.git", from: "0.7.12")
+    .package(url: "https://github.com/trymirai/uzu.git", from: "0.7.13")
 ]
 ```
 

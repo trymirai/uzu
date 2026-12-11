@@ -53,6 +53,17 @@ impl Encoding {
         }
     }
 
+    pub fn ordered_messages<'a>(
+        &self,
+        messages: &'a [ChatMessage],
+    ) -> Vec<&'a ChatMessage> {
+        match self {
+            Self::Hanashi(inner) => inner.ordered_messages(messages),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Harmony(_) => messages.iter().collect(),
+        }
+    }
+
     pub fn try_append(
         &mut self,
         messages: &[ChatMessage],

@@ -44,7 +44,7 @@ We designed our quantization format with the goal of maximising decode performan
 Add the dependency:
 
 ```bash
-uv add uzu==0.7.12
+uv add uzu==0.7.13
 ```
 
 Run the code below:
