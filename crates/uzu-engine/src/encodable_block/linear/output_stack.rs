@@ -294,10 +294,10 @@ impl<B: Backend> OutputStack<B> {
 impl<B: Backend> OutputStack<B> {
     pub fn encode_input(
         &self,
-        input: MatmulA<impl BufferRef<Backend = B>>,
+        input: MatmulA<impl BufferRef<B>>,
         batch_dim: u32,
-        rows: OutputRows<impl BufferRef<Backend = B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        rows: OutputRows<impl BufferRef<B>>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<B::ScratchBuffer, LinearEncodeError<B>> {
         if self.output_rotation.is_some() && !matches!(rows, OutputRows::Prefix(count) if count == self.output_dim) {
             return Err(LinearEncodeError::UnsupportedInput("output rotation requires full, ordered output"));
@@ -343,10 +343,10 @@ impl<B: Backend> OutputStack<B> {
 
     fn project(
         &self,
-        input: MatmulA<impl BufferRef<Backend = B>>,
+        input: MatmulA<impl BufferRef<B>>,
         batch_dim: u32,
-        rows: OutputRows<impl BufferRef<Backend = B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        rows: OutputRows<impl BufferRef<B>>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<B::ScratchBuffer, LinearEncodeError<B>> {
         let output_dim = match rows {
             OutputRows::Prefix(count)
@@ -443,7 +443,7 @@ impl<B: Backend> OutputStack<B> {
         &self,
         output: &mut B::ScratchBuffer,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) {
         if let Some((transform, signs)) = &self.output_rotation {
             transform.encode_fp_in_place(output, Some(signs), None, batch_dim, self.output_dim, command_buffer);
@@ -456,7 +456,7 @@ impl<B: Backend> Linear<B> for OutputStack<B> {
         &self,
         input: LinearInput<B>,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<B::ScratchBuffer, LinearEncodeError<B>> {
         if let [part] = &*self.parts
             && self.row_positions.is_none()
@@ -519,8 +519,8 @@ pub enum RowPositionsError<B: Backend> {
 pub struct RowPositions<B: Backend> {
     pub row_positions: B::GlobalGpuBuffer,
     pub size: u32,
-    map: <B::Kernels as Kernels>::MapTokenIdsKernel,
-    gather: <B::Kernels as Kernels>::GatherVocabularyLogitsKernel,
+    map: <B::Kernels as Kernels<B>>::MapTokenIdsKernel,
+    gather: <B::Kernels as Kernels<B>>::GatherVocabularyLogitsKernel,
 }
 
 impl<B: Backend> RowPositions<B> {
@@ -551,17 +551,17 @@ impl<B: Backend> RowPositions<B> {
         Ok(Self {
             row_positions: positions.handoff().map_err(RowPositionsError::Backend)?,
             size: rows.len() as u32,
-            map: <B::Kernels as Kernels>::MapTokenIdsKernel::new(context).map_err(RowPositionsError::Backend)?,
-            gather: <B::Kernels as Kernels>::GatherVocabularyLogitsKernel::new(context, data_type)
+            map: <B::Kernels as Kernels<B>>::MapTokenIdsKernel::new(context).map_err(RowPositionsError::Backend)?,
+            gather: <B::Kernels as Kernels<B>>::GatherVocabularyLogitsKernel::new(context, data_type)
                 .map_err(RowPositionsError::Backend)?,
         })
     }
 
     pub fn map_ids(
         &self,
-        ids: impl BufferRef<Backend = B>,
+        ids: impl BufferRef<B>,
         count: u32,
-        cb: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        cb: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<B::ScratchBuffer, B::Error> {
         assert!(ids.size() >= count as usize * size_of::<u32>());
         let mut mapped = cb.allocate_scratch_for_shape(&[count], DataType::U32)?;
@@ -575,7 +575,7 @@ impl<B: Backend> RowPositions<B> {
         batch: u32,
         columns: u32,
         data_type: DataType,
-        cb: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        cb: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let mut logits = cb.allocate_scratch_for_shape(&[batch, columns], data_type)?;
         self.gather.encode(packed, &self.row_positions, &mut logits, self.size, columns, batch, cb);

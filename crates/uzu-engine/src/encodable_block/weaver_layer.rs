@@ -29,9 +29,9 @@ pub struct PreparedPrefixAttention<B: Backend> {
 pub struct WeaverLayer<B: Backend> {
     pub pre_attention_norm: Normalization<B>,
     pub qkv_projection: Box<dyn Linear<B>>,
-    attention_prepare: <B::Kernels as Kernels>::AttentionPrepareKernel,
-    pub prefix_attention: <B::Kernels as Kernels>::AttentionKernel,
-    pub ancestor_attention: <B::Kernels as Kernels>::AncestorAttentionKernel,
+    attention_prepare: <B::Kernels as Kernels<B>>::AttentionPrepareKernel,
+    pub prefix_attention: <B::Kernels as Kernels<B>>::AttentionKernel,
+    pub ancestor_attention: <B::Kernels as Kernels<B>>::AncestorAttentionKernel,
     out_projection: Box<dyn Linear<B>>,
     pre_mlp_norm: Normalization<B>,
     mlp: Box<dyn Mlp<B>>,
@@ -77,7 +77,7 @@ impl<B: Backend> WeaverLayer<B> {
             context,
         )
         .await?;
-        let prefix_attention = <B::Kernels as Kernels>::AttentionKernel::new(
+        let prefix_attention = <B::Kernels as Kernels<B>>::AttentionKernel::new(
             context,
             AttentionKernelConfig {
                 head_dim,
@@ -94,7 +94,7 @@ impl<B: Backend> WeaverLayer<B> {
             },
         )
         .map_err(WeaverNewError::Attention)?;
-        let attention_prepare = <B::Kernels as Kernels>::AttentionPrepareKernel::new(
+        let attention_prepare = <B::Kernels as Kernels<B>>::AttentionPrepareKernel::new(
             context,
             DATA_TYPE,
             head_dim,
@@ -147,7 +147,7 @@ impl<B: Backend> WeaverLayer<B> {
             <dyn Mlp<B>>::new(model_dim, hidden_dim, DATA_TYPE, &mlp_config, &parameter_tree.subtree("mlp"), context)
                 .await?;
         assert!(up_input_hadamard_factors.is_none(), "Weaver MLP does not support input Hadamard factors");
-        let ancestor_attention = <B::Kernels as Kernels>::AncestorAttentionKernel::new(
+        let ancestor_attention = <B::Kernels as Kernels<B>>::AncestorAttentionKernel::new(
             context,
             head_dim,
             num_heads,
@@ -172,11 +172,11 @@ impl<B: Backend> WeaverLayer<B> {
 
     pub fn encode_prefix_attention(
         &self,
-        residual_input: impl BufferRef<Backend = B>,
-        residual_state: impl BufferMut<Backend = B>,
+        residual_input: impl BufferRef<B>,
+        residual_state: impl BufferMut<B>,
         rope: &RoPE<B>,
         token_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<PreparedPrefixAttention<B>, WeaverEncodeError<B>> {
         let input = self
             .pre_attention_norm
@@ -231,9 +231,9 @@ impl<B: Backend> WeaverLayer<B> {
     pub fn encode_post_attention(
         &self,
         attention_output: B::ScratchBuffer,
-        residual_state: impl BufferMut<Backend = B>,
+        residual_state: impl BufferMut<B>,
         token_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<B::ScratchBuffer, WeaverEncodeError<B>> {
         let projected_attention = self.out_projection.encode(attention_output, token_count, command_buffer)?;
         let mlp_input = self

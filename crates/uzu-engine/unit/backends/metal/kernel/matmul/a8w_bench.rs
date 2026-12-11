@@ -31,7 +31,7 @@ use crate::{
     },
 };
 
-type MetalMatmul = <<Metal as Backend>::Kernels as Kernels>::MatmulKernel;
+type MetalMatmul = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel;
 
 #[derive(Clone, Copy)]
 enum BenchPath {
@@ -123,7 +123,7 @@ impl BenchmarkData {
         }
     }
 
-    fn bf16_arguments<'a, D: BufferMut<Backend = Metal>>(
+    fn bf16_arguments<'a, D: BufferMut<Metal>>(
         &'a self,
         output: D,
     ) -> MatmulArguments<
@@ -160,11 +160,11 @@ impl BenchmarkData {
 fn encode_step(
     path: BenchPath,
     data: &mut BenchmarkData,
-    output: impl BufferMut<Backend = Metal>,
+    output: impl BufferMut<Metal>,
     prepare: &ActivationTransform<Metal>,
     hadamard: &ActivationTransform<Metal>,
     matmul: &mut MetalMatmul,
-    command_buffer: &mut <<Metal as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+    command_buffer: &mut <<Metal as Backend>::CommandBuffer as CommandBuffer<Metal>>::Encoding,
 ) {
     match path {
         BenchPath::A8GemmMxu => {
@@ -250,7 +250,7 @@ fn bench_bits(
     hadamard: &ActivationTransform<Metal>,
     bits: u32,
 ) {
-    let mut matmul = <MetalMatmul as MatmulKernel>::new(context, DataType::BF16, DataType::BF16, DataType::BF16)
+    let mut matmul = <MetalMatmul as MatmulKernel<Metal>>::new(context, DataType::BF16, DataType::BF16, DataType::BF16)
         .expect("matmul kernel");
     let mut group = c.benchmark_group(format!("{}/Kernel/A8W/w{bits}", type_short_name::<Metal>()));
     group.sample_size(10);

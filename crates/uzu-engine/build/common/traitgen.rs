@@ -47,10 +47,10 @@ pub fn traitgen(
             let mut ty = match &a.ty {
                 KernelArgumentType::Buffer(access) => match access {
                     KernelBufferAccess::Read => {
-                        quote! { impl crate::backends::common::BufferRef<Backend = Self::Backend> }
+                        quote! { impl crate::backends::common::BufferRef<B> }
                     },
                     KernelBufferAccess::ReadWrite => {
-                        quote! { impl crate::backends::common::BufferMut<Backend = Self::Backend> }
+                        quote! { impl crate::backends::common::BufferMut<B> }
                     },
                 },
                 KernelArgumentType::Value(ty) => {
@@ -69,21 +69,21 @@ pub fn traitgen(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    args.push(quote! { command_buffer: &mut <<Self::Backend as crate::backends::common::Backend>::CommandBuffer as crate::backends::common::CommandBuffer>::Encoding });
+    args.push(
+        quote! { command_buffer: &mut <B::CommandBuffer as crate::backends::common::CommandBuffer<B>>::Encoding },
+    );
 
     let kernel_trait = quote! {
         #[allow(clippy::style, clippy::complexity, clippy::perf)]
-        pub trait #trait_name: Sized + Send + Sync {
-            type Backend: crate::backends::common::Backend<Kernels: Kernels<#trait_name = Self>>;
-
+        pub trait #trait_name<B: crate::backends::common::Backend>: Sized + Send + Sync {
             #[allow(non_snake_case)]
-            fn new(context: &<Self::Backend as crate::backends::common::Backend>::Context #(, #params)*) -> Result<Self, <Self::Backend as crate::backends::common::Backend>::Error>;
+            fn new(context: &B::Context #(, #params)*) -> Result<Self, B::Error>;
 
             fn encode(&self, #(#args),*);
         }
     };
 
-    let kernel_type = quote! { type #trait_name: #trait_name<Backend = Self::Backend>; };
+    let kernel_type = quote! { type #trait_name: #trait_name<B>; };
 
     Ok((kernel_trait, kernel_type))
 }

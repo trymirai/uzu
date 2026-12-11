@@ -181,10 +181,10 @@ impl<B: Backend> Decoder<B> {
 
     pub fn begin(
         &self,
-        token_ids: impl BufferRef<Backend = B>,
+        token_ids: impl BufferRef<B>,
         batch_dim: &BatchTopology<B>,
         output_range: Option<Range<u32>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<DecoderPass<B>, DecoderError<B>> {
         let embedded = self.embedding.encode_lookup(token_ids, batch_dim.size(), command_buffer)?;
         let embedded = if let Some(embedding_norm) = &self.embedding_norm {
@@ -215,7 +215,7 @@ impl<B: Backend> Decoder<B> {
         pass: DecoderPass<B>,
         batch_dim: &BatchTopology<B>,
         state: &mut TransformerState<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<DecoderPass<B>, DecoderError<B>> {
         let DecoderPass {
             transformer,
@@ -240,7 +240,7 @@ impl<B: Backend> Decoder<B> {
         pass: DecoderPass<B>,
         batch_dim: &BatchTopology<B>,
         state: &mut TransformerState<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<DecoderEncodeOutput<B>, DecoderError<B>> {
         let DecoderPass {
             transformer,

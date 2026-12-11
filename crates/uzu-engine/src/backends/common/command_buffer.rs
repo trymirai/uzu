@@ -8,35 +8,25 @@ use crate::{
     utils::size_for_shape::size_for_shape,
 };
 
-pub trait CommandBuffer {
-    type Backend: Backend<CommandBuffer = Self>;
-
-    type Encoding: CommandBufferEncoding<CommandBuffer = Self>;
-    type Executable: CommandBufferExecutable<CommandBuffer = Self>;
-    type Pending: CommandBufferPending<CommandBuffer = Self>;
-    type Completed: CommandBufferCompleted<CommandBuffer = Self>;
+pub trait CommandBuffer<B: Backend> {
+    type Encoding: CommandBufferEncoding<B>;
+    type Executable: CommandBufferExecutable<B>;
+    type Pending: CommandBufferPending<B>;
+    type Completed: CommandBufferCompleted<B>;
 }
 
-pub trait CommandBufferEncoding: Send {
-    type CommandBuffer: CommandBuffer<Encoding = Self>;
-
-    fn context(&self) -> &<<Self::CommandBuffer as CommandBuffer>::Backend as Backend>::Context;
+pub trait CommandBufferEncoding<B: Backend>: Send {
+    fn context(&self) -> &B::Context;
 
     fn allocate_constant(
         &mut self,
         size: usize,
-    ) -> Result<
-        <<Self::CommandBuffer as CommandBuffer>::Backend as Backend>::ConstantBuffer,
-        <<Self::CommandBuffer as CommandBuffer>::Backend as Backend>::Error,
-    >;
+    ) -> Result<B::ConstantBuffer, B::Error>;
 
     fn allocate_constant_from_slice(
         &mut self,
         data: &[impl NoUninit + AnyBitPattern],
-    ) -> Result<
-        <<Self::CommandBuffer as CommandBuffer>::Backend as Backend>::ConstantBuffer,
-        <<Self::CommandBuffer as CommandBuffer>::Backend as Backend>::Error,
-    > {
+    ) -> Result<B::ConstantBuffer, B::Error> {
         let mut buffer = self.allocate_constant(size_of_val(data))?;
         buffer.copyin(data);
         Ok(buffer)
@@ -45,31 +35,25 @@ pub trait CommandBufferEncoding: Send {
     fn allocate_scratch(
         &mut self,
         size: usize,
-    ) -> Result<
-        <<Self::CommandBuffer as CommandBuffer>::Backend as Backend>::ScratchBuffer,
-        <<Self::CommandBuffer as CommandBuffer>::Backend as Backend>::Error,
-    >;
+    ) -> Result<B::ScratchBuffer, B::Error>;
 
     fn allocate_scratch_for_shape(
         &mut self,
         shape: &[u32],
         data_type: DataType,
-    ) -> Result<
-        <<Self::CommandBuffer as CommandBuffer>::Backend as Backend>::ScratchBuffer,
-        <<Self::CommandBuffer as CommandBuffer>::Backend as Backend>::Error,
-    > {
+    ) -> Result<B::ScratchBuffer, B::Error> {
         self.allocate_scratch(size_for_shape(shape, data_type))
     }
 
     fn encode_copy(
         &mut self,
-        src: impl BufferRef<Backend = <Self::CommandBuffer as CommandBuffer>::Backend>,
-        dst: impl BufferMut<Backend = <Self::CommandBuffer as CommandBuffer>::Backend>,
+        src: impl BufferRef<B>,
+        dst: impl BufferMut<B>,
     );
 
     fn encode_fill(
         &mut self,
-        dst: impl BufferMut<Backend = <Self::CommandBuffer as CommandBuffer>::Backend>,
+        dst: impl BufferMut<B>,
         value: u8,
     );
 
@@ -77,7 +61,7 @@ pub trait CommandBufferEncoding: Send {
     fn debug_group(
         &mut self,
         name: &str,
-    ) -> <<Self::CommandBuffer as CommandBuffer>::Backend as Backend>::DebugGroupSpan<'_>;
+    ) -> B::DebugGroupSpan<'_>;
 
     fn debug_point(
         &mut self,
@@ -87,31 +71,20 @@ pub trait CommandBufferEncoding: Send {
     fn with_timestamps(self) -> Self;
 
     #[track_caller]
-    fn end_encoding(self) -> <Self::CommandBuffer as CommandBuffer>::Executable;
+    fn end_encoding(self) -> <B::CommandBuffer as CommandBuffer<B>>::Executable;
 }
 
-pub trait CommandBufferExecutable: Send {
-    type CommandBuffer: CommandBuffer<Executable = Self>;
-
-    fn submit(self) -> <Self::CommandBuffer as CommandBuffer>::Pending;
+pub trait CommandBufferExecutable<B: Backend>: Send {
+    fn submit(self) -> <B::CommandBuffer as CommandBuffer<B>>::Pending;
 }
 
-pub trait CommandBufferPending: Send {
-    type CommandBuffer: CommandBuffer<Pending = Self>;
-
+pub trait CommandBufferPending<B: Backend>: Send {
     fn wait_until_completed(
         self
-    ) -> impl Future<
-        Output = Result<
-            <Self::CommandBuffer as CommandBuffer>::Completed,
-            <<Self::CommandBuffer as CommandBuffer>::Backend as Backend>::Error,
-        >,
-    > + Send;
+    ) -> impl Future<Output = Result<<B::CommandBuffer as CommandBuffer<B>>::Completed, B::Error>> + Send;
 }
 
-pub trait CommandBufferCompleted: Send {
-    type CommandBuffer: CommandBuffer<Completed = Self>;
-
+pub trait CommandBufferCompleted<B: Backend>: Send {
     fn gpu_execution_time(&self) -> Option<Duration>;
 
     fn timestamps(&self) -> &[TimestampSpan];

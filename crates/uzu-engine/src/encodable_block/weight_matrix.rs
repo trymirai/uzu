@@ -186,7 +186,7 @@ impl<B: Backend> WeightMatrix<B> {
         self.matmul_b().quantized()?.biases()
     }
 
-    pub fn matmul_b(&self) -> MatmulB<&B::GlobalGpuBuffer> {
+    pub fn matmul_b(&self) -> MatmulB<B, &B::GlobalGpuBuffer> {
         match &self.encoding {
             WeightEncoding::Dense {
                 weights_layout,

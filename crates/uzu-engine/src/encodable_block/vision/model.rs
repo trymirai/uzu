@@ -81,7 +81,7 @@ pub struct VisionModel<B: Backend> {
     data_type: DataType,
     image_mean: B::GlobalGpuBuffer,
     image_std: B::GlobalGpuBuffer,
-    patchify: <B::Kernels as Kernels>::VisionPatchifyKernel,
+    patchify: <B::Kernels as Kernels<B>>::VisionPatchifyKernel,
     patch_emb: Box<dyn Linear<B>>,
     pos_emb: VisionPositionEmbedding<B>,
     layers: Box<[VisionLayer<B>]>,
@@ -114,8 +114,8 @@ impl<B: Backend> VisionModel<B> {
             });
         }
 
-        let patchify =
-            <B::Kernels as Kernels>::VisionPatchifyKernel::new(context, data_type).map_err(VisionLoadError::Backend)?;
+        let patchify = <B::Kernels as Kernels<B>>::VisionPatchifyKernel::new(context, data_type)
+            .map_err(VisionLoadError::Backend)?;
 
         let patch_dim = config.encoder_config.in_channels
             * config.encoder_config.temporal_patch_size
@@ -203,7 +203,7 @@ impl<B: Backend> VisionModel<B> {
     pub fn encode(
         &self,
         image: &VisionImage,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<VisionEncodedImage<B>, VisionEncodeError<B>> {
         let grid = self.patch_grid(image)?;
         let encoder_config = &self.config.encoder_config;

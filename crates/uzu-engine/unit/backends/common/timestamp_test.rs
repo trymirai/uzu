@@ -13,7 +13,7 @@ use crate::{
 
 const GROUPS: [&str; 3] = ["decoder", "decoder/layer 0", "decoder/layer 1"];
 
-fn record<B: Backend>(mut command_buffer: <B::CommandBuffer as CommandBuffer>::Encoding) -> Box<[TimestampSpan]> {
+fn record<B: Backend>(mut command_buffer: <B::CommandBuffer as CommandBuffer<B>>::Encoding) -> Box<[TimestampSpan]> {
     {
         let command_buffer = &mut *command_buffer.debug_group("decoder");
         let mut buffer = command_buffer.allocate_scratch(256).unwrap();

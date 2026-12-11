@@ -46,7 +46,7 @@ pub struct ConfidenceHead<B: Backend> {
     draft_norm: Normalization<B>,
     draft_projection: Box<dyn Linear<B>>,
     token_features: B::GlobalGpuBuffer,
-    pools: <B::Kernels as Kernels>::ConfidenceHeadPoolsKernel,
+    pools: <B::Kernels as Kernels<B>>::ConfidenceHeadPoolsKernel,
     nodes: Nodes<B>,
     edges: Edges<B>,
     tree_attention: Option<TreeAttention<B>>,
@@ -134,17 +134,17 @@ impl<B: Backend> ConfidenceHead<B> {
             nodes,
             edges,
             tree_attention,
-            pools: <B::Kernels as Kernels>::ConfidenceHeadPoolsKernel::new(context)
+            pools: <B::Kernels as Kernels<B>>::ConfidenceHeadPoolsKernel::new(context)
                 .map_err(ConfidenceHeadError::Backend)?,
         })
     }
 
     pub fn encode_step(
         &self,
-        draft_hidden: impl BufferRef<Backend = B>,
-        candidate_logits: impl BufferRef<Backend = B>,
-        candidate_ids: impl BufferRef<Backend = B>,
-        depth_seeds: impl BufferRef<Backend = B>,
+        draft_hidden: impl BufferRef<B>,
+        candidate_logits: impl BufferRef<B>,
+        candidate_ids: impl BufferRef<B>,
+        depth_seeds: impl BufferRef<B>,
         depths: u32,
         candidates: u32,
         children: u32,
@@ -152,7 +152,7 @@ impl<B: Backend> ConfidenceHead<B> {
         vocab_size: u32,
         round_rows: u32,
         noise_scale: f32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<ConfidenceHeadStep<B>, ConfidenceHeadError<B>> {
         let params = ConfidenceHeadParams {
             candidates,
@@ -221,9 +221,9 @@ impl<B: Backend> ConfidenceHead<B> {
     pub fn encode_rows(
         &self,
         step: &mut ConfidenceHeadStep<B>,
-        node_metadata: impl BufferRef<Backend = B>,
-        node_valid: impl BufferRef<Backend = B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        node_metadata: impl BufferRef<B>,
+        node_valid: impl BufferRef<B>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) {
         command_buffer.encode_copy(node_metadata, &mut step.round_metadata);
         command_buffer.encode_copy(node_valid, &mut step.round_valid);
@@ -232,14 +232,14 @@ impl<B: Backend> ConfidenceHead<B> {
     pub fn encode_round(
         &self,
         step: &mut ConfidenceHeadStep<B>,
-        residual_logits: impl BufferRef<Backend = B>,
-        candidate_logits: impl BufferRef<Backend = B>,
-        candidate_ids: impl BufferRef<Backend = B>,
-        packed_tree: impl BufferMut<Backend = B>,
-        frontier: impl BufferMut<Backend = B>,
+        residual_logits: impl BufferRef<B>,
+        candidate_logits: impl BufferRef<B>,
+        candidate_ids: impl BufferRef<B>,
+        packed_tree: impl BufferMut<B>,
+        frontier: impl BufferMut<B>,
         rows: u32,
         final_round: bool,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) {
         self.nodes.encode(
             residual_logits,
@@ -282,11 +282,11 @@ impl<B: Backend> ConfidenceHead<B> {
     pub fn encode_prune(
         &self,
         mut step: ConfidenceHeadStep<B>,
-        mut packed_tree: impl BufferMut<Backend = B>,
-        mut frontier: impl BufferMut<Backend = B>,
-        slot_ancestors: impl BufferRef<Backend = B>,
+        mut packed_tree: impl BufferMut<B>,
+        mut frontier: impl BufferMut<B>,
+        slot_ancestors: impl BufferRef<B>,
         ancestor_stride: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<(), ConfidenceHeadError<B>> {
         let Some(tree_attention) = &self.tree_attention else {
             return Ok(());

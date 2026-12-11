@@ -66,7 +66,7 @@ pub struct VisionLayer<B: Backend> {
     attention: Attention<B>,
     pre_mlp_norm: Normalization<B>,
     mlp: UngatedMlp<B>,
-    residual_add: <B::Kernels as Kernels>::TensorAddScaleKernel,
+    residual_add: <B::Kernels as Kernels<B>>::TensorAddScaleKernel,
     model_dim: u32,
 }
 
@@ -141,7 +141,7 @@ impl<B: Backend> VisionLayer<B> {
         )
         .await?;
 
-        let residual_add = <B::Kernels as Kernels>::TensorAddScaleKernel::new(context, data_type, true, true)
+        let residual_add = <B::Kernels as Kernels<B>>::TensorAddScaleKernel::new(context, data_type, true, true)
             .map_err(VisionLayerNewError::Backend)?;
 
         Ok(Self {
@@ -158,7 +158,7 @@ impl<B: Backend> VisionLayer<B> {
         &self,
         mut stream: B::ScratchBuffer,
         batch_dim: &BatchTopology<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<B::ScratchBuffer, VisionLayerEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("vision layer");
         let row_count = batch_dim.size();

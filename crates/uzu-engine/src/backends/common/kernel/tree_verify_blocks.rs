@@ -11,15 +11,11 @@ use crate::{
 
 pub struct TreeVerifyBlocks<B: Backend> {
     arguments: TreeVerifyNewArguments,
-    up_to_8: <B::Kernels as Kernels>::TreeVerifyKernel,
-    up_to_16: <B::Kernels as Kernels>::TreeVerifyKernel,
+    up_to_8: <B::Kernels as Kernels<B>>::TreeVerifyKernel,
+    up_to_16: <B::Kernels as Kernels<B>>::TreeVerifyKernel,
 }
 
-impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = TreeVerifyBlocks<B>>>> DeltaNetTreeVerify
-    for TreeVerifyBlocks<B>
-{
-    type Backend = B;
-
+impl<B: Backend> DeltaNetTreeVerify<B> for TreeVerifyBlocks<B> {
     fn is_supported(_context: &B::Context) -> bool {
         true
     }
@@ -33,7 +29,7 @@ impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = TreeVerifyBlocks<B>>>> Del
         arguments: &TreeVerifyNewArguments,
     ) -> Result<Self, B::Error> {
         let new_kernel = |capacity| {
-            <B::Kernels as Kernels>::TreeVerifyKernel::new(
+            <B::Kernels as Kernels<B>>::TreeVerifyKernel::new(
                 context,
                 arguments.data_type,
                 capacity,
@@ -52,7 +48,7 @@ impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = TreeVerifyBlocks<B>>>> Del
     fn encode(
         &self,
         arguments: TreeVerifyEncodeArguments<'_, B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let kernel = if arguments.tree_size <= 8 {
             &self.up_to_8

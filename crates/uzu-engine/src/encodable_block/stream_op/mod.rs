@@ -63,7 +63,7 @@ impl<B: Backend> StreamOpState<B> {
     pub fn encode_accept(
         &mut self,
         accepted_indices: &[u32],
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<(), B::Error> {
         match self {
             Self::NGramInjection(state) => state.encode_accept(accepted_indices, command_buffer),
@@ -158,9 +158,9 @@ impl<B: Backend> StreamOp<B> {
         &self,
         stream: ResidualStream<B>,
         batch_dim: &BatchTopology<B>,
-        per_layer_inputs: Option<impl BufferRef<Backend = B>>,
+        per_layer_inputs: Option<impl BufferRef<B>>,
         state: Option<&mut StreamOpState<B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<ResidualStream<B>, StreamOpEncodeError<B>> {
         let row_count = batch_dim.size();
         let out = match self {

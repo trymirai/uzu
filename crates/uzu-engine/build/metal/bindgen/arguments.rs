@@ -200,7 +200,7 @@ fn parse_value_or_buffer_struct(
             GpuTypeStructParam::Backend => quote! { crate::backends::metal::Metal },
             GpuTypeStructParam::BufferView(access) => buffer_view_type(*access),
             GpuTypeStructParam::Buffer => {
-                quote! { impl crate::backends::common::GpuBuffer<Backend = crate::backends::metal::Metal> }
+                quote! { impl crate::backends::common::GpuBuffer<crate::backends::metal::Metal> }
             },
         });
         let rust_type = if struct_def.params.is_empty() {
@@ -300,7 +300,7 @@ impl ArgumentEmission {
             ArgumentEmission::Shared(_) => return None,
             ArgumentEmission::IndirectDispatch(_) => (
                 format_ident!("__dsl_indirect_dispatch_buffer"),
-                quote! { impl crate::backends::common::BufferRef<Backend = crate::backends::metal::Metal> },
+                quote! { impl crate::backends::common::BufferRef<crate::backends::metal::Metal> },
             ),
         };
         Some(EncodeArgument {
@@ -416,10 +416,10 @@ impl ArgumentEmission {
 fn buffer_view_type(access: KernelBufferAccess) -> TokenStream {
     match access {
         KernelBufferAccess::Read => quote! {
-            impl crate::backends::common::BufferRef<Backend = crate::backends::metal::Metal>
+            impl crate::backends::common::BufferRef<crate::backends::metal::Metal>
         },
         KernelBufferAccess::ReadWrite => quote! {
-            impl crate::backends::common::BufferMut<Backend = crate::backends::metal::Metal>
+            impl crate::backends::common::BufferMut<crate::backends::metal::Metal>
         },
     }
 }

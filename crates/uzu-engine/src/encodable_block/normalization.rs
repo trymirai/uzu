@@ -42,7 +42,7 @@ pub struct Normalization<B: Backend> {
     hadamard_factors: Option<Arc<B::GlobalGpuBuffer>>,
     input_data_type: DataType,
     output_data_type: DataType,
-    kernel: <B::Kernels as Kernels>::NormalizationKernel,
+    kernel: <B::Kernels as Kernels<B>>::NormalizationKernel,
 }
 
 impl<B: Backend> Normalization<B> {
@@ -105,7 +105,7 @@ impl<B: Backend> Normalization<B> {
             None
         };
 
-        let kernel = <B::Kernels as Kernels>::NormalizationKernel::new(
+        let kernel = <B::Kernels as Kernels<B>>::NormalizationKernel::new(
             context,
             input_data_type,
             DataType::F32,
@@ -139,11 +139,11 @@ impl<B: Backend> Normalization<B> {
 
     pub fn encode(
         &self,
-        input: impl BufferRef<Backend = B>,
+        input: impl BufferRef<B>,
         row_offset: u32,
         row_count: u32,
-        shortcut: Option<impl BufferMut<Backend = B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        shortcut: Option<impl BufferMut<B>>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<B::ScratchBuffer, B::Error> {
         debug_assert!(row_offset.is_multiple_of(self.mixture_size));
         let row_size = size_for_shape(&[self.element_count], self.input_data_type);

@@ -55,10 +55,10 @@ impl<B: Backend> InputPreparation<B> {
 
     pub fn prepare(
         &self,
-        input: impl BufferRef<Backend = B>,
+        input: impl BufferRef<B>,
         batch_dim: u32,
         format: ActivationFormat,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<Option<LinearInput<B>>, B::Error> {
         match self {
             Self::Scalar(preparation) => preparation.prepare(input, batch_dim, format, command_buffer),
@@ -72,7 +72,7 @@ impl<B: Backend> InputPreparation<B> {
         offset: usize,
         batch_dim: u32,
         format: ActivationFormat,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<LinearInput<B>, B::Error> {
         match self {
             Self::Scalar(preparation) => preparation.prepare_owned(input, offset, batch_dim, format, command_buffer),

@@ -27,7 +27,7 @@ pub enum LinearMatmulError<B: Backend> {
     #[error("Backend error: {0}")]
     BackendError(#[source] B::Error),
     #[error("Matmul error: {0}")]
-    Matmul(#[source] <<B::Kernels as Kernels>::MatmulKernel as MatmulKernel>::Error),
+    Matmul(#[source] <<B::Kernels as Kernels<B>>::MatmulKernel as MatmulKernel<B>>::Error),
     #[error("Parameter loading error: {0}")]
     ParameterError(#[from] ParameterLoaderError<B>),
     #[error("Weight matrix error: {0}")]
@@ -39,7 +39,7 @@ pub enum LinearMatmulError<B: Backend> {
 }
 
 pub struct LinearMatmul<B: Backend> {
-    kernel: Mutex<<B::Kernels as Kernels>::MatmulKernel>,
+    kernel: Mutex<<B::Kernels as Kernels<B>>::MatmulKernel>,
     matrix: WeightMatrix<B>,
     biases: Option<B::GlobalGpuBuffer>,
     output_hadamard_factors: Option<B::GlobalGpuBuffer>,
@@ -95,9 +95,13 @@ impl<B: Backend> LinearMatmul<B> {
 
         let biases = load_biases(weights_data_type, output_data_type, output_dim, bias_tree).await?;
 
-        let kernel =
-            <B::Kernels as Kernels>::MatmulKernel::new(context, weights_data_type, input_data_type, output_data_type)
-                .map_err(LinearMatmulError::Matmul)?;
+        let kernel = <B::Kernels as Kernels<B>>::MatmulKernel::new(
+            context,
+            weights_data_type,
+            input_data_type,
+            output_data_type,
+        )
+        .map_err(LinearMatmulError::Matmul)?;
 
         Ok(Self {
             kernel: Mutex::new(kernel),
@@ -128,14 +132,14 @@ impl<B: Backend> LinearMatmul<B> {
 
     pub(super) fn encode_columns(
         &self,
-        a: MatmulA<impl BufferRef<Backend = B>>,
+        a: MatmulA<impl BufferRef<B>>,
         batch_dim: u32,
         output: &mut B::ScratchBuffer,
         column: u32,
         column_count: u32,
         row_stride: u32,
-        gather: Option<MatmulGather<impl BufferRef<Backend = B>>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        gather: Option<MatmulGather<impl BufferRef<B>>>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<(), LinearEncodeError<B>> {
         let element = self.output_data_type.size_in_bytes();
         let first_byte = column as usize * element;
@@ -150,12 +154,12 @@ impl<B: Backend> LinearMatmul<B> {
 
     fn encode_output(
         &self,
-        a: MatmulA<impl BufferRef<Backend = B>>,
+        a: MatmulA<impl BufferRef<B>>,
         batch_dim: u32,
         output_dim: u32,
-        gather: Option<MatmulGather<impl BufferRef<Backend = B>>>,
-        output: MatmulOutput<'_, B, impl BufferMut<Backend = B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        gather: Option<MatmulGather<impl BufferRef<B>>>,
+        output: MatmulOutput<'_, B, impl BufferMut<B>>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<(), LinearEncodeError<B>> {
         if self.matmul_b().is_trellis() && !matches!(a, MatmulA::Trellis { .. }) {
             return Err(LinearEncodeError::UnsupportedInput("Trellis weights require Kronecker-prepared input"));
@@ -203,7 +207,7 @@ impl<B: Backend> LinearMatmul<B> {
         }
     }
 
-    fn matmul_b(&self) -> MatmulB<&B::GlobalGpuBuffer> {
+    fn matmul_b(&self) -> MatmulB<B, &B::GlobalGpuBuffer> {
         self.matrix.matmul_b()
     }
 
@@ -229,7 +233,7 @@ impl<B: Backend> Linear<B> for LinearMatmul<B> {
         &self,
         input: LinearInput<B>,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<B::ScratchBuffer, LinearEncodeError<B>> {
         let mut output = command_buffer
             .allocate_scratch_for_shape(&[batch_dim, self.output_dim], self.output_data_type)

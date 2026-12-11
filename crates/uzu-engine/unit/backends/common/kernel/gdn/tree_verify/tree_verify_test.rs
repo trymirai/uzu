@@ -84,7 +84,7 @@ fn verify<B: Backend>(
 ) -> [Vec<f32>; 5] {
     let n = nodes.len();
     let context = create_context::<B>();
-    let kernel = <B::Kernels as Kernels>::TreeVerifyKernel::new(
+    let kernel = <B::Kernels as Kernels<B>>::TreeVerifyKernel::new(
         &context,
         DataType::BF16,
         if n <= 8 {
@@ -159,7 +159,7 @@ fn verify<B: Backend>(
             &mut cmd,
         );
     submit_command_buffer(cmd);
-    if <<B::Kernels as Kernels>::DeltaNetTreeVerify as DeltaNetTreeVerify>::writes_out_input() {
+    if <<B::Kernels as Kernels<B>>::DeltaNetTreeVerify as DeltaNetTreeVerify<B>>::writes_out_input() {
         assert_eq!(buffer_to_vec::<B, i8>(&context, &codes), buffer_to_vec::<B, i8>(&context, &expected_codes));
         assert_eq!(buffer_to_vec::<B, f32>(&context, &scales), buffer_to_vec::<B, f32>(&context, &expected_scales));
     }
@@ -169,9 +169,9 @@ fn verify<B: Backend>(
     let is_chain = nodes.last().is_some_and(|node| node.height as usize + 1 == n);
     if is_chain && n > 1 {
         let conv_update =
-            <B::Kernels as Kernels>::DeltaNetConvUpdateKernel::new(&context, DataType::BF16, has_bias).unwrap();
+            <B::Kernels as Kernels<B>>::DeltaNetConvUpdateKernel::new(&context, DataType::BF16, has_bias).unwrap();
         let update =
-            <B::Kernels as Kernels>::DeltaNetUpdateKernel::new(&context, DataType::BF16, DIM as u32, act).unwrap();
+            <B::Kernels as Kernels<B>>::DeltaNetUpdateKernel::new(&context, DataType::BF16, DIM as u32, act).unwrap();
         let mut flat = create_buffer::<B, bf16>(&context, n * VALUE_DIM);
         let [projection_bytes, value_bytes] = [PROJ_DIM, VALUE_DIM].map(|dim| dim * size_of::<bf16>());
         let mut cmd = context.create_command_buffer(None, None).unwrap();

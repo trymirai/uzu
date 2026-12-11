@@ -1,5 +1,5 @@
 use crate::backends::common::{
-    Backend, CommandBuffer, Kernels,
+    Backend, CommandBuffer,
     gpu_types::{
         activation_type::ActivationType,
         moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
@@ -27,11 +27,9 @@ impl MoeExpertActivation {
     };
 }
 
-pub trait MoeKernel: Sized + Send + Sync {
-    type Backend: Backend<Kernels: Kernels<MoeKernel = Self>>;
-
+pub trait MoeKernel<B: Backend>: Sized + Send + Sync {
     fn new(
-        context: &<Self::Backend as Backend>::Context,
+        context: &B::Context,
         model_dim: u32,
         hidden_dim: u32,
         num_shared_experts: u32,
@@ -43,26 +41,26 @@ pub trait MoeKernel: Sized + Send + Sync {
         weight_scale: f32,
         activation: MoeExpertActivation,
         expert_format: MoeExpertFormat,
-    ) -> Result<Self, <Self::Backend as Backend>::Error>;
+    ) -> Result<Self, B::Error>;
 
     fn prepare_weights(
         &self,
-        _router: &mut <Self::Backend as Backend>::GlobalGpuBuffer,
-        _routed_up: &mut <Self::Backend as Backend>::GlobalGpuBuffer,
-        _routed_down: &mut <Self::Backend as Backend>::GlobalGpuBuffer,
-        _shared_up: Option<&mut <Self::Backend as Backend>::GlobalGpuBuffer>,
-        _shared_down: Option<&mut <Self::Backend as Backend>::GlobalGpuBuffer>,
-        _context: &<Self::Backend as Backend>::Context,
-    ) -> impl Future<Output = Result<(), <Self::Backend as Backend>::Error>> + Send {
+        _router: &mut B::GlobalGpuBuffer,
+        _routed_up: &mut B::GlobalGpuBuffer,
+        _routed_down: &mut B::GlobalGpuBuffer,
+        _shared_up: Option<&mut B::GlobalGpuBuffer>,
+        _shared_down: Option<&mut B::GlobalGpuBuffer>,
+        _context: &B::Context,
+    ) -> impl Future<Output = Result<(), B::Error>> + Send {
         std::future::ready(Ok(()))
     }
 
     fn encode(
         &self,
-        input: &<Self::Backend as Backend>::ScratchBuffer,
-        weights: MoeWeights<'_, Self::Backend>,
-        output: &mut <Self::Backend as Backend>::ScratchBuffer,
+        input: &B::ScratchBuffer,
+        weights: MoeWeights<'_, B>,
+        output: &mut B::ScratchBuffer,
         batch_dim: u32,
-        command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<(), <Self::Backend as Backend>::Error>;
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+    ) -> Result<(), B::Error>;
 }

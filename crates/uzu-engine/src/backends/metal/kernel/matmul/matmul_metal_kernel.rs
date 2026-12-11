@@ -160,8 +160,7 @@ fn all_bf16(
     (weights_data_type, input_data_type, output_data_type) == (DataType::BF16, DataType::BF16, DataType::BF16)
 }
 
-impl MatmulKernel for MatmulMetalKernel {
-    type Backend = Metal;
+impl MatmulKernel<Metal> for MatmulMetalKernel {
     type Error = MatmulMetalError;
     type WeightsLayout = GemmBLayout;
 
@@ -301,10 +300,10 @@ impl MatmulKernel for MatmulMetalKernel {
         arguments: MatmulArguments<
             '_,
             Metal,
-            impl BufferRef<Backend = Metal>,
-            impl BufferRef<Backend = Metal>,
-            impl BufferMut<Backend = Metal>,
-            impl BufferRef<Backend = Metal>,
+            impl BufferRef<Metal>,
+            impl BufferRef<Metal>,
+            impl BufferMut<Metal>,
+            impl BufferRef<Metal>,
         >,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), Self::Error> {
@@ -327,10 +326,10 @@ impl MatmulMetalKernel {
         arguments: MatmulArguments<
             '_,
             Metal,
-            impl BufferRef<Backend = Metal>,
-            impl BufferRef<Backend = Metal>,
-            impl BufferMut<Backend = Metal>,
-            impl BufferRef<Backend = Metal>,
+            impl BufferRef<Metal>,
+            impl BufferRef<Metal>,
+            impl BufferMut<Metal>,
+            impl BufferRef<Metal>,
         >,
         engine: gemm::GemmEngine,
         command_buffer: &mut MetalCommandBufferEncoding,

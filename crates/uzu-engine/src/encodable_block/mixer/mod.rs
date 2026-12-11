@@ -37,7 +37,7 @@ pub trait MixerState<B: Backend>: Any + Send {
         &mut self,
         batch_dim: &BatchTopology<B>,
         accepted_indices: &[u32],
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<(), B::Error>;
 }
 
@@ -79,7 +79,7 @@ pub trait Mixer<B: Backend>: Any + Send + Sync {
         hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
         state: Option<MaybeMut<dyn MixerState<B>>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<B::ScratchBuffer, MixerEncodeError<B>>;
 }
 

@@ -37,25 +37,23 @@ impl Drop for CpuDenseBuffer {
     }
 }
 
-impl Buffer for CpuDenseBuffer {
-    type Backend = Cpu;
-
+impl Buffer<Cpu> for CpuDenseBuffer {
     fn size(&self) -> usize {
         self.layout.size()
     }
 }
 
-impl GpuBuffer for CpuDenseBuffer {}
+impl GpuBuffer<Cpu> for CpuDenseBuffer {}
 
-impl CpuBuffer for CpuDenseBuffer {
+impl CpuBuffer<Cpu> for CpuDenseBuffer {
     fn cpu_ptr(&self) -> NonNull<c_void> {
         self.ptr
     }
 }
 
-impl GlobalGpuBuffer for CpuDenseBuffer {}
+impl GlobalGpuBuffer<Cpu> for CpuDenseBuffer {}
 
-impl GlobalBufferCpuGpu for CpuDenseBuffer {
+impl GlobalBufferCpuGpu<Cpu> for CpuDenseBuffer {
     fn handoff(self) -> Result<Self, CpuError> {
         Ok(self)
     }

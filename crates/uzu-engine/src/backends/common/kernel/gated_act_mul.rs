@@ -30,7 +30,7 @@ pub struct GatedActMulSettings {
 }
 
 pub struct GatedActMul<B: Backend> {
-    kernel: <B::Kernels as Kernels>::GatedActMulKernel,
+    kernel: <B::Kernels as Kernels<B>>::GatedActMulKernel,
     options: GatedActMulOptions,
     settings: GatedActMulSettings,
     format: ActivationFormat,
@@ -93,7 +93,7 @@ impl<B: Backend> GatedActMul<B> {
                 (GatedActMulOp::FullPrecision, false, HADAMARD_TRANSFORM_BLOCK_SIZE, HADAMARD_TRANSFORM_BLOCK_SIZE, 0)
             },
         };
-        let kernel = <B::Kernels as Kernels>::GatedActMulKernel::new(
+        let kernel = <B::Kernels as Kernels<B>>::GatedActMulKernel::new(
             context,
             data_type,
             ops,
@@ -123,15 +123,15 @@ impl<B: Backend> GatedActMul<B> {
 
     pub fn encode_fp(
         &self,
-        act_operand: impl BufferRef<Backend = B>,
-        value_operand: Option<impl BufferRef<Backend = B>>,
-        output: impl BufferMut<Backend = B>,
-        hadamard_factors: Option<impl BufferRef<Backend = B>>,
+        act_operand: impl BufferRef<B>,
+        value_operand: Option<impl BufferRef<B>>,
+        output: impl BufferMut<B>,
+        hadamard_factors: Option<impl BufferRef<B>>,
         gated_dim: u32,
         batch_dim: u32,
         value_offset: u32,
         value_row_stride: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) {
         assert_eq!(self.format, ActivationFormat::Bf16);
         assert_eq!(self.options.contains(GatedActMulOptions::INTERLEAVED), value_operand.is_none());
@@ -166,14 +166,14 @@ impl<B: Backend> GatedActMul<B> {
 
     pub fn encode_quantized(
         &self,
-        act_operand: impl BufferRef<Backend = B>,
-        values: impl BufferMut<Backend = B>,
-        scales: impl BufferMut<Backend = B>,
-        group_sums: Option<impl BufferMut<Backend = B>>,
-        hadamard_factors: impl BufferRef<Backend = B>,
+        act_operand: impl BufferRef<B>,
+        values: impl BufferMut<B>,
+        scales: impl BufferMut<B>,
+        group_sums: Option<impl BufferMut<B>>,
+        hadamard_factors: impl BufferRef<B>,
         gated_dim: u32,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) {
         let ActivationFormat::Int8(quantization) = self.format else {
             panic!("quantized gated activation required")
@@ -212,12 +212,12 @@ impl<B: Backend> GatedActMul<B> {
 
     pub fn encode_pack_half(
         &self,
-        act_operand: impl BufferRef<Backend = B>,
-        output: impl BufferMut<Backend = B>,
-        hadamard_factors: impl BufferRef<Backend = B>,
+        act_operand: impl BufferRef<B>,
+        output: impl BufferMut<B>,
+        hadamard_factors: impl BufferRef<B>,
         gated_dim: u32,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) {
         assert!(matches!(self.format, ActivationFormat::PackedHalf { .. }) && batch_dim <= 8);
         assert!(gated_dim.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE));

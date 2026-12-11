@@ -19,7 +19,7 @@ pub enum PaddedSide {
 /// Projection whose heads are narrower in the checkpoint than the attention kernels need
 pub struct HeadPaddedLinear<B: Backend> {
     projection: Box<dyn Linear<B>>,
-    head_padding: <B::Kernels as Kernels>::VisionHeadPaddingKernel,
+    head_padding: <B::Kernels as Kernels<B>>::VisionHeadPaddingKernel,
     head_count: u32,
     head_dim: u32,
     padded_head_dim: u32,
@@ -37,7 +37,7 @@ impl<B: Backend> HeadPaddedLinear<B> {
         data_type: DataType,
         context: &B::Context,
     ) -> Result<Self, B::Error> {
-        let head_padding = <B::Kernels as Kernels>::VisionHeadPaddingKernel::new(context, data_type)?;
+        let head_padding = <B::Kernels as Kernels<B>>::VisionHeadPaddingKernel::new(context, data_type)?;
         Ok(Self {
             projection,
             head_padding,
@@ -55,7 +55,7 @@ impl<B: Backend> Linear<B> for HeadPaddedLinear<B> {
         &self,
         input: LinearInput<B>,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<B::ScratchBuffer, LinearEncodeError<B>> {
         let linear_rows = linear_rows_count(batch_dim);
         match self.padded_side {

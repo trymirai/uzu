@@ -27,7 +27,7 @@ use crate::{
 };
 
 type MetalBuffer = <Metal as Backend>::GlobalGpuBuffer;
-type MetalMatmul = <<Metal as Backend>::Kernels as Kernels>::MatmulKernel;
+type MetalMatmul = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel;
 
 // The weaver's candidate readout of Qwen3.5 9B: every tree node scores its candidates against the output embedding,
 // one node in the first step of a round and four in each later step.
@@ -142,7 +142,7 @@ fn bench_trellis_gather(c: &mut Criterion) {
     let row_scales: Vec<f32> = (0..VOCABULARY_SIZE).map(|_| rng.random_range(ROW_SCALES)).collect();
     let row_scales = create_buffer_with_data::<Metal, f32>(&context, &row_scales);
     let mut matmul =
-        <MetalMatmul as MatmulKernel>::new(&context, DataType::BF16, DataType::BF16, DataType::BF16).unwrap();
+        <MetalMatmul as MatmulKernel<Metal>>::new(&context, DataType::BF16, DataType::BF16, DataType::BF16).unwrap();
 
     let mut group =
         c.benchmark_group(format!("{}/Kernel/TrellisGather/Qwen35WeaverReadout", type_short_name::<Metal>()));

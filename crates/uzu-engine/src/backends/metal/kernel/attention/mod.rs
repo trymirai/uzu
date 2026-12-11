@@ -224,8 +224,7 @@ impl AttentionMetalKernel {
     }
 }
 
-impl AttentionKernel for AttentionMetalKernel {
-    type Backend = Metal;
+impl AttentionKernel<Metal> for AttentionMetalKernel {
     type Error = MetalError;
 
     fn kv_layout(&self) -> KVLayout {
@@ -246,18 +245,8 @@ impl AttentionKernel for AttentionMetalKernel {
 
     fn encode(
         &self,
-        input: AttentionInput<
-            impl BufferRef<Backend = Metal>,
-            impl BufferRef<Backend = Metal>,
-            impl BufferRef<Backend = Metal>,
-        >,
-        arguments: AttentionArguments<
-            '_,
-            Metal,
-            impl BufferRef<Backend = Metal>,
-            impl BufferRef<Backend = Metal>,
-            impl BufferRef<Backend = Metal>,
-        >,
+        input: AttentionInput<impl BufferRef<Metal>, impl BufferRef<Metal>, impl BufferRef<Metal>>,
+        arguments: AttentionArguments<'_, Metal, impl BufferRef<Metal>, impl BufferRef<Metal>, impl BufferRef<Metal>>,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<<Metal as Backend>::ScratchBuffer, MetalError> {
         let command_buffer = &mut *command_buffer.debug_group("attention core");

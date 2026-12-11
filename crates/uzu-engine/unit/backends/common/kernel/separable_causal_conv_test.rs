@@ -34,7 +34,7 @@ fn run_kernel<B: Backend>() -> Vec<bf16> {
     let coefficient_deltas = [1.0, 2.0, 99.0, 99.0, 5.0, 6.0, 99.0, 99.0].map(bf16::from_f32);
 
     let context = block_on(B::Context::new()).expect("create context");
-    let kernel = <<B as Backend>::Kernels as Kernels>::SeparableCausalConvKernel::new(
+    let kernel = <<B as Backend>::Kernels as Kernels<B>>::SeparableCausalConvKernel::new(
         &context,
         bf16::data_type(),
         MODEL_DIM,

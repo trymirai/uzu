@@ -33,7 +33,7 @@ pub struct PredictionHead<B: Backend> {
     activation: ActivationType,
     activation_alpha: f32,
     dense_projection: Box<dyn Linear<B>>,
-    activation_kernel: <B::Kernels as Kernels>::ActivationKernel,
+    activation_kernel: <B::Kernels as Kernels<B>>::ActivationKernel,
     normalization: Normalization<B>,
     readout: Box<dyn Linear<B>>,
 }
@@ -59,7 +59,7 @@ impl<B: Backend> PredictionHead<B> {
 
         let activation = config.activation.act_type();
         let activation_alpha = config.activation.alpha();
-        let activation_kernel = <B::Kernels as Kernels>::ActivationKernel::new(context, data_type, true)
+        let activation_kernel = <B::Kernels as Kernels<B>>::ActivationKernel::new(context, data_type, true)
             .map_err(PredictionHeadError::Backend)?;
 
         let normalization = Normalization::new(
@@ -93,7 +93,7 @@ impl<B: Backend> PredictionHead<B> {
         &self,
         input: B::ScratchBuffer,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<B::ScratchBuffer, PredictionHeadError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("prediction head");
 

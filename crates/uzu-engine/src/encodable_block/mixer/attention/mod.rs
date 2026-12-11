@@ -54,11 +54,11 @@ pub struct Attention<B: Backend> {
     projection: Box<dyn Linear<B>>,
     qkv_norm_params: QKVNormParams,
     qkv_norm_scales: [Option<B::GlobalGpuBuffer>; 3],
-    prepare: <B::Kernels as Kernels>::AttentionPrepareKernel,
-    prepare_trie: <B::Kernels as Kernels>::AttentionPrepareKernel,
-    prepare_kv_only: <B::Kernels as Kernels>::AttentionPrepareKernel,
+    prepare: <B::Kernels as Kernels<B>>::AttentionPrepareKernel,
+    prepare_trie: <B::Kernels as Kernels<B>>::AttentionPrepareKernel,
+    prepare_kv_only: <B::Kernels as Kernels<B>>::AttentionPrepareKernel,
     sinks: Option<B::GlobalGpuBuffer>,
-    kernel: <B::Kernels as Kernels>::AttentionKernel,
+    kernel: <B::Kernels as Kernels<B>>::AttentionKernel,
     out_projection: Box<dyn Linear<B>>,
 }
 
@@ -67,7 +67,7 @@ pub enum AttentionNewError<B: Backend> {
     #[error("Sparse attention indexer is not supported by this backend")]
     IndexerNotSupported,
     #[error("Attention kernel error: {0}")]
-    Kernel(#[source] <<B::Kernels as Kernels>::AttentionKernel as AttentionKernel>::Error),
+    Kernel(#[source] <<B::Kernels as Kernels<B>>::AttentionKernel as AttentionKernel<B>>::Error),
     #[error("Backend error: {0}")]
     Backend(#[source] B::Error),
     #[error("Parameter loader error: {0}")]
@@ -83,7 +83,7 @@ pub enum AttentionEncodeError<B: Backend> {
     #[error("Linear error: {0}")]
     Linear(#[from] LinearEncodeError<B>),
     #[error("Attention kernel error: {0}")]
-    Kernel(#[source] <<B::Kernels as Kernels>::AttentionKernel as AttentionKernel>::Error),
+    Kernel(#[source] <<B::Kernels as Kernels<B>>::AttentionKernel as AttentionKernel<B>>::Error),
 }
 
 impl<B: Backend> Attention<B> {
@@ -234,7 +234,7 @@ impl<B: Backend> Attention<B> {
 
         let projection_dim =
             config.qkvg_head_count() * config.head_dim + indexer.as_ref().map_or(0, Indexer::projection_dim);
-        let kernel = <B::Kernels as Kernels>::AttentionKernel::new(
+        let kernel = <B::Kernels as Kernels<B>>::AttentionKernel::new(
             context,
             AttentionKernelConfig {
                 head_dim,
@@ -254,7 +254,7 @@ impl<B: Backend> Attention<B> {
 
         let rope_kind = rope.as_ref().map_or(RoPEKind::None, RoPE::kind);
         let new_prepare = |has_queries: bool, has_trie: bool| {
-            <B::Kernels as Kernels>::AttentionPrepareKernel::new(
+            <B::Kernels as Kernels<B>>::AttentionPrepareKernel::new(
                 context,
                 data_type,
                 head_dim,
@@ -304,7 +304,7 @@ impl<B: Backend> Attention<B> {
         hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
         mut state: Option<MaybeMut<AttentionState<B>>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<B::ScratchBuffer, AttentionEncodeError<B>> {
         let qkvg = match hidden {
             SublayerInput::Single(hidden) => self.projection.encode(hidden, batch_dim.size(), command_buffer)?,
@@ -412,11 +412,11 @@ impl<B: Backend> Attention<B> {
     /// Appends `batch_dim` rows of projected keys and values, `row_stride` elements apart.
     pub fn append_projected_kv(
         &self,
-        key_value: impl BufferRef<Backend = B>,
+        key_value: impl BufferRef<B>,
         row_stride: u32,
         batch_dim: u32,
         state: &mut AttentionState<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<(), B::Error> {
         let cache = state.cache();
         let batch_dim = BatchTopology::flat(batch_dim);
@@ -428,7 +428,7 @@ impl<B: Backend> Attention<B> {
 
     fn prepare(
         &self,
-        qkvg: impl BufferRef<Backend = B>,
+        qkvg: impl BufferRef<B>,
         input_row_stride: u32,
         queries: Option<(&mut B::ScratchBuffer, &mut B::ScratchBuffer)>,
         kv: &mut MaybeMut<'_, KVCache<B>>,
@@ -436,7 +436,7 @@ impl<B: Backend> Attention<B> {
         batch_kind: &BatchKind<B>,
         suffix_length: u32,
         trie: Option<&B::GlobalGpuBuffer>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) {
         assert_eq!(kv.layout, self.kernel.kv_layout(), "shared KV layout mismatch");
         let rope = self.rope.as_ref().map(|rope| rope.arguments(batch_kind, cache));
@@ -516,7 +516,7 @@ impl<B: Backend> Mixer<B> for Attention<B> {
         hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
         state: Option<MaybeMut<dyn MixerState<B>>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("attention");
 

@@ -119,9 +119,7 @@ impl MetalContext {
     }
 }
 
-impl Context for MetalContext {
-    type Backend = Metal;
-
+impl Context<Metal> for MetalContext {
     async fn new() -> Result<Arc<Self>, MetalError> {
         if CAPTURE_MATCHER.enabled() {
             unsafe {
@@ -229,13 +227,13 @@ impl Context for MetalContext {
     fn create_sparse_buffer(
         &self,
         capacity: usize,
-    ) -> Result<<Self::Backend as Backend>::SparseBuffer, <Self::Backend as Backend>::Error> {
+    ) -> Result<<Metal as Backend>::SparseBuffer, <Metal as Backend>::Error> {
         MetalSparseBuffer::new(self.weak_self.upgrade().unwrap(), capacity)
     }
 
     async fn copyout<T: bytemuck::AnyBitPattern>(
         &self,
-        buffer: impl BufferRef<Backend = Metal, Buffer = <Self::Backend as Backend>::GlobalGpuBuffer>,
+        buffer: impl BufferRef<Metal, Buffer = <Metal as Backend>::GlobalGpuBuffer>,
     ) -> Result<Vec<T>, MetalError> {
         let (buffer, range) = buffer.parts();
         let bytes = unsafe {

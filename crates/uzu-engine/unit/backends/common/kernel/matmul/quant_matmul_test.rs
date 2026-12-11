@@ -131,7 +131,7 @@ fn quant_matmul_a8_rht_bias_bf16(
     use crate::backends::metal::Metal;
 
     let context = create_context::<Metal>();
-    let matmul = <<Metal as Backend>::Kernels as Kernels>::MatmulKernel::new(
+    let matmul = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
         &context,
         DataType::BF16,
         DataType::BF16,
@@ -154,7 +154,7 @@ fn quant_matmul_a8_bf16_impl<B: Backend>(
     schemes: &[(u32, QuantizationMethod)],
 ) {
     let context = create_context::<B>();
-    let matmul = <<B as Backend>::Kernels as Kernels>::MatmulKernel::new(
+    let matmul = <<B as Backend>::Kernels as Kernels<B>>::MatmulKernel::new(
         &context,
         DataType::BF16,
         DataType::BF16,

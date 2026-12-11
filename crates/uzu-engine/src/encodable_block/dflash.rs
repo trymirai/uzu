@@ -46,7 +46,7 @@ impl<B: Backend> DFlashState<B> {
 
 pub struct DFlash<B: Backend> {
     target_feature_projection: Box<dyn Linear<B>>,
-    accepted_feature_lookup: <B::Kernels as Kernels>::InputEmbeddingLookupKernel,
+    accepted_feature_lookup: <B::Kernels as Kernels<B>>::InputEmbeddingLookupKernel,
     projected_feature_norm: Normalization<B>,
     state_kv_projection: Box<dyn Linear<B>>,
     layer_kv_dim: u32,
@@ -192,7 +192,7 @@ impl<B: Backend> DFlash<B> {
         )
         .await?;
 
-        let accepted_feature_lookup = <B::Kernels as Kernels>::InputEmbeddingLookupKernel::new(
+        let accepted_feature_lookup = <B::Kernels as Kernels<B>>::InputEmbeddingLookupKernel::new(
             context,
             data_type,
             EmbeddingTableKind::Dense,
@@ -275,7 +275,7 @@ impl<B: Backend> DFlash<B> {
         accepted_indices: &[u32],
         prefill_end: Option<u32>,
         state: &mut DFlashState<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<(), DFlashEncodeError<B>> {
         if accepted_indices.is_empty() {
             return Ok(());
@@ -342,7 +342,7 @@ impl<B: Backend> DFlash<B> {
         &self,
         target_features: &[B::ScratchBuffer],
         accepted_indices: &[u32],
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let layer_count = self.target_layer_count;
         assert_eq!(target_features.len(), layer_count as usize, "incorrect number of captured layers");
@@ -394,10 +394,10 @@ impl<B: Backend> DFlash<B> {
     pub fn encode_draft(
         &self,
         target_embedding: &Embedding<B>,
-        target_output_token: impl BufferRef<Backend = B>,
+        target_output_token: impl BufferRef<B>,
         batch_size: u32,
         state: &mut DFlashState<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<DFlashOutput<B>, DFlashEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("dflash draft");
 

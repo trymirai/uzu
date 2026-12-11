@@ -39,7 +39,7 @@ pub struct Classifier<B: Backend> {
     embedding: Embedding<B>,
     embedding_norm: Normalization<B>,
     transformer: Transformer<B>,
-    pooling: <B::Kernels as Kernels>::PoolingMeanKernel,
+    pooling: <B::Kernels as Kernels<B>>::PoolingMeanKernel,
     prediction_head: PredictionHead<B>,
 }
 
@@ -90,7 +90,7 @@ impl<B: Backend> Classifier<B> {
             )));
         }
         let pooling =
-            <B::Kernels as Kernels>::PoolingMeanKernel::new(context, data_type).map_err(ClassifierError::Backend)?;
+            <B::Kernels as Kernels<B>>::PoolingMeanKernel::new(context, data_type).map_err(ClassifierError::Backend)?;
 
         let prediction_head = PredictionHead::new(
             config.hidden_dim,
@@ -119,9 +119,9 @@ impl<B: Backend> Classifier<B> {
 
     pub fn encode(
         &self,
-        token_ids: impl BufferRef<Backend = B>,
+        token_ids: impl BufferRef<B>,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<B::ScratchBuffer, ClassifierError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("classifier");
 

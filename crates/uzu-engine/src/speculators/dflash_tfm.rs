@@ -139,8 +139,8 @@ pub struct DFlashTfmSpeculator<B: Backend> {
     weaver: Option<Weaver<B>>,
     confidence_head: Option<ConfidenceHead<B>>,
     sampling: Sampling<B>,
-    linearize_chain: [<B::Kernels as Kernels>::LinearizeChainKernel; 2],
-    linearize_tree: [<B::Kernels as Kernels>::LinearizeTreeKernel; 2],
+    linearize_chain: [<B::Kernels as Kernels<B>>::LinearizeChainKernel; 2],
+    linearize_tree: [<B::Kernels as Kernels<B>>::LinearizeTreeKernel; 2],
     shape: DFlashTfmTreeShape,
 }
 
@@ -249,9 +249,9 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         let sampling = Sampling::new(draft_vocab_size, data_type);
 
         let linearize_chain = [
-            <B::Kernels as Kernels>::LinearizeChainKernel::new(&*context, false)
+            <B::Kernels as Kernels<B>>::LinearizeChainKernel::new(&*context, false)
                 .map_err(DFlashSpeculatorLoadError::Backend)?,
-            <B::Kernels as Kernels>::LinearizeChainKernel::new(&*context, true)
+            <B::Kernels as Kernels<B>>::LinearizeChainKernel::new(&*context, true)
                 .map_err(DFlashSpeculatorLoadError::Backend)?,
         ];
         let tree_and_frontier_slots = match &shape.construction_method {
@@ -265,9 +265,9 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         };
         let slots_per_thread = tree_and_frontier_slots.div_ceil(256).max(1);
         let linearize_tree = [
-            <B::Kernels as Kernels>::LinearizeTreeKernel::new(&*context, false, slots_per_thread)
+            <B::Kernels as Kernels<B>>::LinearizeTreeKernel::new(&*context, false, slots_per_thread)
                 .map_err(DFlashSpeculatorLoadError::Backend)?,
-            <B::Kernels as Kernels>::LinearizeTreeKernel::new(&*context, true, slots_per_thread)
+            <B::Kernels as Kernels<B>>::LinearizeTreeKernel::new(&*context, true, slots_per_thread)
                 .map_err(DFlashSpeculatorLoadError::Backend)?,
         ];
 
@@ -300,7 +300,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         target_features: &[B::ScratchBuffer],
         accepted_indices: &[u32],
         prefill_end: Option<u32>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<(), DFlashTreeError<B>> {
         self.dflash
             .encode_accept(target_features, accepted_indices, prefill_end, state, command_buffer)
@@ -387,10 +387,10 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
     pub fn encode_draft(
         &self,
         state: &mut DFlashState<B>,
-        target_output_token: impl BufferRef<Backend = B>,
+        target_output_token: impl BufferRef<B>,
         target_embedding: &Embedding<B>,
         shape: &DFlashTfmTreeShape,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<TreeDraft<B>, DFlashTreeError<B>> {
         let dflash_depth = self.dflash_depth(shape)?;
         let root_position = state.context_length();
@@ -415,13 +415,13 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
     fn encode_proposal(
         &self,
         draft: &TreeDraft<B>,
-        target_output_norm: impl BufferRef<Backend = B>,
-        target_output_token: impl BufferRef<Backend = B, Buffer = B::GlobalGpuBuffer>,
+        target_output_norm: impl BufferRef<B>,
+        target_output_token: impl BufferRef<B, Buffer = B::GlobalGpuBuffer>,
         target_embedding: &Embedding<B>,
         shape: &DFlashTfmTreeShape,
         sampling_method: &SamplingMethod,
         prng: &PRng,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<ProposalSource<B>, DFlashTreeError<B>> {
         let TreeDraft {
             dflash_output,
@@ -520,13 +520,13 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
     pub fn propose_tree(
         &self,
         draft: &mut TreeDraft<B>,
-        target_output_norm: impl BufferRef<Backend = B>,
-        target_output_token: impl BufferRef<Backend = B, Buffer = B::GlobalGpuBuffer>,
+        target_output_norm: impl BufferRef<B>,
+        target_output_token: impl BufferRef<B, Buffer = B::GlobalGpuBuffer>,
         target_embedding: &Embedding<B>,
         shape: DFlashTfmTreeShape,
         sampling_method: &SamplingMethod,
         prng: &PRng,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<TreeProposal<B>, DFlashTreeError<B>> {
         let source = self.encode_proposal(
             draft,

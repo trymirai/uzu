@@ -342,7 +342,7 @@ fn quant_gemm_parameter_layout_prefix_matches_cpu(
     #[case] logical_n: u32,
 ) {
     let context = block_on(MetalContext::new()).expect("Metal context");
-    let mut matmul = <<Metal as Backend>::Kernels as Kernels>::MatmulKernel::new(
+    let mut matmul = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
         &context,
         bf16::data_type(),
         bf16::data_type(),
@@ -770,7 +770,7 @@ fn gathered_gemv_reads_weight_layout_bf16(
 
     let gather_indices_buffer = crate::tests::helpers::create_buffer_with_data::<Metal, u32>(&context, &gather_indices);
     let mut buffers = QuantBuffers::<Metal, bf16>::allocate(&context, &input);
-    let mut matmul = <<Metal as Backend>::Kernels as Kernels>::MatmulKernel::new(
+    let mut matmul = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
         &context,
         bf16::data_type(),
         bf16::data_type(),

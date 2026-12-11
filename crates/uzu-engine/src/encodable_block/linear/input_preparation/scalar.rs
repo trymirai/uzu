@@ -102,10 +102,10 @@ impl<B: Backend> ScalarPreparation<B> {
 
     pub fn prepare(
         &self,
-        input: impl BufferRef<Backend = B>,
+        input: impl BufferRef<B>,
         batch_dim: u32,
         format: ActivationFormat,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<Option<LinearInput<B>>, B::Error> {
         if let Some(quantizer) = self.quantizer.as_ref().filter(|kernel| kernel.format() == format) {
             return quantizer
@@ -132,7 +132,7 @@ impl<B: Backend> ScalarPreparation<B> {
         offset: usize,
         batch_dim: u32,
         format: ActivationFormat,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<LinearInput<B>, B::Error> {
         if self.quantizer.as_ref().is_some_and(|kernel| kernel.format() == format)
             && let Some(prepared) = self.prepare((&input).subrange(offset..), batch_dim, format, command_buffer)?

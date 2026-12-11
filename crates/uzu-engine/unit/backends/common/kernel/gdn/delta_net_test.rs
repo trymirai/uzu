@@ -39,7 +39,7 @@ fn run_conv_update<B: Backend>(
     let mut in_out = create_buffer_with_data::<B, f32>(&context, in_proj);
     let mut state_buffer = create_buffer_with_data::<B, f32>(&context, state);
 
-    let kernel = <<B as Backend>::Kernels as Kernels>::DeltaNetConvUpdateKernel::new(&context, DataType::F32, true)
+    let kernel = <<B as Backend>::Kernels as Kernels<B>>::DeltaNetConvUpdateKernel::new(&context, DataType::F32, true)
         .expect("Failed to create kernel");
 
     let mut command_buffer = context.create_command_buffer(None, None).expect("Failed to create command buffer");
@@ -83,9 +83,13 @@ fn run_delta_net_update<B: Backend, T: DataTypeRepr>(
     let mut state_buffer = create_buffer_with_data::<B, f32>(&context, state);
     let mut out = create_buffer::<B, T>(&context, value_dim as usize);
 
-    let kernel =
-        <<B as Backend>::Kernels as Kernels>::DeltaNetUpdateKernel::new(&context, T::data_type(), head_k_dim, act_type)
-            .expect("Failed to create kernel");
+    let kernel = <<B as Backend>::Kernels as Kernels<B>>::DeltaNetUpdateKernel::new(
+        &context,
+        T::data_type(),
+        head_k_dim,
+        act_type,
+    )
+    .expect("Failed to create kernel");
 
     let mut command_buffer = context.create_command_buffer(None, None).expect("Failed to create command buffer");
     kernel.encode(
@@ -202,10 +206,13 @@ fn test_delta_net_conv_scan_impl<B: Backend>(
     let num_tiles = suffix_len.div_ceil(tile_tokens);
     let mut packed_array = create_buffer::<B, f32>(&context, num_tiles * tap_count * conv_dim);
 
-    let pack_kernel =
-        <<B as Backend>::Kernels as Kernels>::DeltaNetConvPackKernel::new(&context, DataType::BF16, kernel_size as u32)
-            .expect("pack");
-    let scan_kernel = <<B as Backend>::Kernels as Kernels>::DeltaNetConvScanKernel::new(
+    let pack_kernel = <<B as Backend>::Kernels as Kernels<B>>::DeltaNetConvPackKernel::new(
+        &context,
+        DataType::BF16,
+        kernel_size as u32,
+    )
+    .expect("pack");
+    let scan_kernel = <<B as Backend>::Kernels as Kernels<B>>::DeltaNetConvScanKernel::new(
         &context,
         DataType::BF16,
         kernel_size as u32,
@@ -386,7 +393,7 @@ fn run_prefill_with_norm_gate_typed<B: Backend, T: DataTypeRepr>(
     let mut beta_array = create_buffer::<B, f32>(&context, suffix_len * num_v_heads);
     let mut decay_array = create_buffer::<B, f32>(&context, suffix_len * num_v_heads);
 
-    let prep_k = <<B as Backend>::Kernels as Kernels>::DeltaNetPrefillPrepKernel::new(
+    let prep_k = <<B as Backend>::Kernels as Kernels<B>>::DeltaNetPrefillPrepKernel::new(
         &context,
         T::data_type(),
         DataType::F32,
@@ -394,11 +401,15 @@ fn run_prefill_with_norm_gate_typed<B: Backend, T: DataTypeRepr>(
         false,
     )
     .unwrap();
-    let prefill_k =
-        <<B as Backend>::Kernels as Kernels>::DeltaNetPrefillKernel::new(&context, T::data_type(), head_k_dim as u32)
-            .unwrap();
+    let prefill_k = <<B as Backend>::Kernels as Kernels<B>>::DeltaNetPrefillKernel::new(
+        &context,
+        T::data_type(),
+        head_k_dim as u32,
+    )
+    .unwrap();
     let norm_k =
-        <<B as Backend>::Kernels as Kernels>::DeltaNetNormGateKernel::new(&context, T::data_type(), act_type).unwrap();
+        <<B as Backend>::Kernels as Kernels<B>>::DeltaNetNormGateKernel::new(&context, T::data_type(), act_type)
+            .unwrap();
 
     let mut command_buffer = context.create_command_buffer(None, None).expect("Failed to create command buffer");
     prep_k.encode(
@@ -605,7 +616,7 @@ fn test_delta_net_prefill_prep() {
     let mut cpu_beta = create_buffer::<Cpu, f32>(&cpu_ctx, suffix_len * num_v_heads);
     let mut cpu_decay = create_buffer::<Cpu, f32>(&cpu_ctx, suffix_len * num_v_heads);
 
-    let cpu_prep = <<Cpu as Backend>::Kernels as Kernels>::DeltaNetPrefillPrepKernel::new(
+    let cpu_prep = <<Cpu as Backend>::Kernels as Kernels<Cpu>>::DeltaNetPrefillPrepKernel::new(
         &cpu_ctx,
         DataType::BF16,
         DataType::BF16,
@@ -647,7 +658,7 @@ fn test_delta_net_prefill_prep() {
         let mut beta_array = create_buffer::<B, f32>(&context, suffix_len * num_v_heads);
         let mut decay_array = create_buffer::<B, f32>(&context, suffix_len * num_v_heads);
 
-        let prep_k = <<B as Backend>::Kernels as Kernels>::DeltaNetPrefillPrepKernel::new(
+        let prep_k = <<B as Backend>::Kernels as Kernels<B>>::DeltaNetPrefillPrepKernel::new(
             &context,
             DataType::BF16,
             DataType::BF16,
@@ -724,7 +735,7 @@ fn bench_delta_net_prefill() {
 
     let num_dv_groups = head_v_dim.div_ceil(16) as u32;
 
-    let prep_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetPrefillPrepKernel::new(
+    let prep_k = <<Metal as Backend>::Kernels as Kernels<Metal>>::DeltaNetPrefillPrepKernel::new(
         &context,
         DataType::BF16,
         DataType::F32,
@@ -732,13 +743,13 @@ fn bench_delta_net_prefill() {
         false,
     )
     .unwrap();
-    let prefill_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetPrefillKernel::new(
+    let prefill_k = <<Metal as Backend>::Kernels as Kernels<Metal>>::DeltaNetPrefillKernel::new(
         &context,
         DataType::BF16,
         head_k_dim as u32,
     )
     .unwrap();
-    let norm_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetNormGateKernel::new(
+    let norm_k = <<Metal as Backend>::Kernels as Kernels<Metal>>::DeltaNetNormGateKernel::new(
         &context,
         DataType::BF16,
         ActivationType::SILU,

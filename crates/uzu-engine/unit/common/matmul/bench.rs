@@ -11,7 +11,7 @@ pub fn iter_encode_loop<B: Backend, F>(
     bencher: &mut Bencher,
     encode: F,
 ) where
-    F: FnMut(&mut <B::CommandBuffer as CommandBuffer>::Encoding),
+    F: FnMut(&mut <B::CommandBuffer as CommandBuffer<B>>::Encoding),
 {
     iter_encode_loop_named::<B, _>(context, bencher, "unnamed_benchmark", encode);
 }
@@ -22,7 +22,7 @@ pub fn iter_encode_loop_named<B: Backend, F>(
     benchmark_path: &str,
     mut encode: F,
 ) where
-    F: FnMut(&mut <B::CommandBuffer as CommandBuffer>::Encoding),
+    F: FnMut(&mut <B::CommandBuffer as CommandBuffer<B>>::Encoding),
 {
     bencher.iter_custom(|n_iters| {
         let _capture_span = CAPTURE_MATCHER

@@ -60,10 +60,10 @@ impl<B: Backend> MlpGateActMulEncodable<B> {
 
     pub fn encode_for_linear(
         &self,
-        fused_up: impl BufferRef<Backend = B>,
+        fused_up: impl BufferRef<B>,
         batch_dim: u32,
         act_format: ActivationFormat,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<LinearInput<B>, B::Error> {
         if self.activation.act_type() == ActivationType::IDENTITY {
             panic!("Identity activation is not supported for kernel")

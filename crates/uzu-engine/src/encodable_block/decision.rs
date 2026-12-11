@@ -102,9 +102,9 @@ impl<B: Backend> Decision<B> {
     /// Runs the whole prompt in one stateless pass and returns the `[1, answer_count]` logits of its last token.
     pub fn encode(
         &self,
-        token_ids: impl BufferRef<Backend = B>,
+        token_ids: impl BufferRef<B>,
         token_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) -> Result<B::ScratchBuffer, DecisionError<B>> {
         assert!(token_count > 0, "decision needs at least one token");
 

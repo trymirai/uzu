@@ -155,10 +155,10 @@ impl GemmKernel {
         arguments: MatmulArguments<
             '_,
             Metal,
-            impl BufferRef<Backend = Metal>,
-            impl BufferRef<Backend = Metal>,
-            impl BufferMut<Backend = Metal>,
-            impl BufferRef<Backend = Metal>,
+            impl BufferRef<Metal>,
+            impl BufferRef<Metal>,
+            impl BufferMut<Metal>,
+            impl BufferRef<Metal>,
         >,
         plan: GemmPlan,
         command_buffer: &mut MetalCommandBufferEncoding,
@@ -198,12 +198,12 @@ impl GemmKernel {
         }
     }
 
-    fn encode_weights<WB: BufferRef<Backend = Metal>>(
+    fn encode_weights<WB: BufferRef<Metal>>(
         &mut self,
-        a: MatmulA<impl BufferRef<Backend = Metal>>,
+        a: MatmulA<impl BufferRef<Metal>>,
         weights: WB,
-        quantized: Option<QuantizedB<WB>>,
-        output: MatmulOutput<'_, Metal, impl BufferMut<Backend = Metal>>,
+        quantized: Option<QuantizedB<Metal, WB>>,
+        output: MatmulOutput<'_, Metal, impl BufferMut<Metal>>,
         shape: MatmulShape,
         plan: GemmPlan,
         command_buffer: &mut MetalCommandBufferEncoding,
@@ -406,12 +406,12 @@ impl GemmKernel {
 
     fn encode_split_k(
         &mut self,
-        a: MatmulA<impl BufferRef<Backend = Metal>>,
-        weights: impl BufferRef<Backend = Metal>,
-        scales: Option<impl BufferRef<Backend = Metal>>,
-        biases: Option<impl BufferRef<Backend = Metal>>,
-        zero_points: Option<impl BufferRef<Backend = Metal>>,
-        mut d: impl BufferMut<Backend = Metal>,
+        a: MatmulA<impl BufferRef<Metal>>,
+        weights: impl BufferRef<Metal>,
+        scales: Option<impl BufferRef<Metal>>,
+        biases: Option<impl BufferRef<Metal>>,
+        zero_points: Option<impl BufferRef<Metal>>,
+        mut d: impl BufferMut<Metal>,
         output_row_stride: u32,
         ab_scale: f32,
         scale_strides: QuantParamsStrides,
@@ -421,7 +421,7 @@ impl GemmKernel {
         gemm_b_layout: GemmBLayout,
         plan: GemmPlan,
         output_transform: GemmDTransform,
-        output_bias: Option<impl BufferRef<Backend = Metal>>,
+        output_bias: Option<impl BufferRef<Metal>>,
         rht_factors: Option<&<Metal as Backend>::GlobalGpuBuffer>,
         soft_cap: Option<f32>,
         command_buffer: &mut MetalCommandBufferEncoding,

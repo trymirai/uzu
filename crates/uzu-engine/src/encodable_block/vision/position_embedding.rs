@@ -26,7 +26,7 @@ pub struct VisionPositionEmbedding<B: Backend> {
     table: B::GlobalGpuBuffer,
     side: u32,
     model_dim: u32,
-    kernel: <B::Kernels as Kernels>::VisionPositionEmbeddingKernel,
+    kernel: <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel,
 }
 
 impl<B: Backend> VisionPositionEmbedding<B> {
@@ -47,7 +47,7 @@ impl<B: Backend> VisionPositionEmbedding<B> {
             return Err(VisionPositionEmbeddingNewError::UnsupportedModelDim(model_dim));
         }
 
-        let kernel = <B::Kernels as Kernels>::VisionPositionEmbeddingKernel::new(context, data_type)
+        let kernel = <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(context, data_type)
             .map_err(VisionPositionEmbeddingNewError::Backend)?;
         Ok(Self {
             table: tree.read_buffer("table", &[num_positions, model_dim], data_type).await?,
@@ -59,9 +59,9 @@ impl<B: Backend> VisionPositionEmbedding<B> {
 
     pub fn encode(
         &self,
-        stream: impl BufferMut<Backend = B>,
+        stream: impl BufferMut<B>,
         grid: CellGrid,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
     ) {
         let command_buffer = &mut *command_buffer.debug_group("vision embedding encode");
         self.kernel.encode(

@@ -15,18 +15,16 @@ use crate::{
 
 pub struct CpuRadixTopKSmall;
 
-impl RadixTopKSmall for CpuRadixTopKSmall {
-    type Backend = Cpu;
-
+impl RadixTopKSmall<Cpu> for CpuRadixTopKSmall {
     fn new(_context: &CpuContext) -> Result<Self, CpuError> {
         Ok(Self)
     }
 
     fn encode(
         &self,
-        input: impl BufferRef<Backend = Cpu>,
-        output_ids: impl BufferMut<Backend = Cpu>,
-        output_scores: impl BufferMut<Backend = Cpu>,
+        input: impl BufferRef<Cpu>,
+        output_ids: impl BufferMut<Cpu>,
+        output_scores: impl BufferMut<Cpu>,
         rows: u32,
         columns: u32,
         k: u32,
