@@ -6,8 +6,9 @@ import {
   getSupportedThinkingLevels,
   isContextOverflow,
   normalizeContext,
-  Type,
+  type AssistantMessage,
   type AssistantMessageEvent,
+  type ImageContent,
   type ModelThinkingLevel,
   type SimpleStreamOptions,
   type TranscriptContext,
@@ -15,7 +16,10 @@ import {
 import {
   CancelToken,
   ChatConfig,
+  ChatContentBlockImage,
+  ChatContentBlockText,
   ChatContentBlockToolCallCandidate,
+  ChatContentBlockToolCallResult,
   ChatMessage,
   ChatModelCapabilities,
   ChatModelInfo,
@@ -41,6 +45,9 @@ import {
   ModelSourceRegistry,
   ModelSpecializationChat,
   ReasoningEffort,
+  SamplingMethodStochastic,
+  SamplingParameters,
+  SamplingPolicyCustom,
   ToolCall,
   ToolDescriptionFunction,
   Value,
@@ -49,14 +56,10 @@ import {
   type ChatSessionStream,
   type ChatSessionStreamChunk,
 } from "@trymirai/uzu";
-import {
-  AssistantMessageFrameEncoder,
-  reduceAssistantMessageFrames,
-  type AssistantMessageFrame,
-} from "@earendil-works/pi-ai/utils/assistant-message-frame";
 import { SessionCache } from "../src/cache.js";
-import { prepareInput } from "../src/messages.js";
+import { nativeMessage, prepareInput } from "../src/messages.js";
 import { discoverModels, modelDefinition } from "../src/models.js";
+import { RequestMonitor, type RequestStats } from "../src/stats.js";
 import { createStream, emptyMessage } from "../src/stream.js";
 
 const model = Model.external(
@@ -81,7 +84,14 @@ const info = new ChatModelInfo(
   ),
   ReasoningEffort.Default,
 );
-const definition = modelDefinition(model, info, true);
+const definition = modelDefinition(model, info);
+const schema = (properties: Record<string, "string" | "integer">) => ({
+  type: "object",
+  properties: Object.fromEntries(
+    Object.entries(properties).map(([name, type]) => [name, { type }]),
+  ),
+  required: Object.keys(properties),
+});
 const context = (): TranscriptContext =>
   normalizeContext({
     systemPrompt: "Help",
@@ -89,7 +99,7 @@ const context = (): TranscriptContext =>
       {
         name: "read",
         description: "Read",
-        parameters: Type.Object({ path: Type.String() }),
+        parameters: schema({ path: "string" }),
       },
     ],
     messages: [{ role: "user", content: "hello", timestamp: 1 }],
@@ -113,7 +123,7 @@ async function collect(
   return { events, message: await stream.result() };
 }
 
-function fixture(getOwnerSessionId?: () => string | undefined) {
+function fixture(monitor?: RequestMonitor) {
   let resolutions = 0;
   let loads = 0;
   let resets = 0;
@@ -124,6 +134,7 @@ function fixture(getOwnerSessionId?: () => string | undefined) {
   let chunks: ChatSessionStreamChunk[] = [];
   let onNext: (() => Promise<void>) | undefined;
   let token: CancelToken;
+  let samplingDefaults: SamplingParameters | null = null;
   const engine = {
     async chatInstance(
       _model: Model,
@@ -139,7 +150,7 @@ function fixture(getOwnerSessionId?: () => string | undefined) {
         state: Promise.resolve(ChatSessionState.Idle),
         messages: Promise.resolve([]),
         supportsToolCalls: Promise.resolve(true),
-        samplingDefaults: Promise.resolve(null),
+        samplingDefaults: Promise.resolve(samplingDefaults),
         async addTool() {
           return undefined;
         },
@@ -173,11 +184,15 @@ function fixture(getOwnerSessionId?: () => string | undefined) {
       };
     },
   };
-  const cache = new SessionCache(engine, getOwnerSessionId);
-  const stream = createStream(cache, async () => {
-    resolutions++;
-    return { model, info, definition };
-  });
+  const cache = new SessionCache(async () => engine);
+  const stream = createStream(
+    cache,
+    async () => {
+      resolutions++;
+      return { model, info };
+    },
+    monitor,
+  );
   return {
     cache,
     stream,
@@ -207,19 +222,24 @@ function fixture(getOwnerSessionId?: () => string | undefined) {
     setOnNext(callback: () => Promise<void>) {
       onNext = callback;
     },
+    setSamplingDefaults(value: SamplingParameters) {
+      samplingDefaults = value;
+    },
     get token() {
       return token;
     },
   };
 }
 
-test("streams reasoning, Unicode text and tool arguments through Pi frames", async () => {
+test("streams reasoning, Unicode text and tool arguments as Pi events, each block ending when the next begins", async () => {
   const f = fixture();
   f.setReplies([
+    reply(ChatMessage.assistant().withReasoning("think")),
+    reply(ChatMessage.assistant().withReasoning("thinking").withText("🙂")),
     reply(
       ChatMessage.assistant()
-        .withReasoning("think")
-        .withText("🙂")
+        .withReasoning("thinking")
+        .withText("🙂 ok")
         .withBlock(candidate("id", "<function=read>\n<parameter=path>\n/")),
     ),
     reply(
@@ -235,42 +255,41 @@ test("streams reasoning, Unicode text and tool arguments through Pi frames", asy
   );
   assert.equal(result.message.stopReason, "toolUse");
   assert.deepEqual(
-    result.events
-      .filter((e) => e.type === "toolcall_delta")
-      .map((e) => e.delta),
+    result.events.map((event) => event.type),
+    [
+      "start",
+      "thinking_start",
+      "thinking_delta",
+      "thinking_delta",
+      "thinking_end",
+      "text_start",
+      "text_delta",
+      "text_delta",
+      "text_end",
+      "toolcall_start",
+      "toolcall_delta",
+      "toolcall_delta",
+      "toolcall_end",
+      "done",
+    ],
+  );
+  assert.deepEqual(result.message.content, [
+    { type: "thinking", thinking: "thinking" },
+    { type: "text", text: "🙂 ok" },
+    { type: "toolCall", id: "id", name: "read", arguments: { path: "/tmp" } },
+  ]);
+  const deltas = result.events.filter((e) => e.type === "toolcall_delta");
+  assert.deepEqual(
+    deltas.map((e) => e.delta),
     ['{"path":"/', 'tmp"}'],
   );
-  const encoder = new AssistantMessageFrameEncoder();
-  const frames: AssistantMessageFrame[] = [];
-  let liveArguments: unknown;
-  for (const event of result.events) {
-    const frame = encoder.encode(event);
-    if (frame) frames.push(frame);
-    if (event.type === "toolcall_delta" && liveArguments === undefined) {
-      liveArguments = reduceAssistantMessageFrames(frames)?.content.find(
-        (block) => block.type === "toolCall",
-      )?.arguments;
-    }
-  }
-  assert.deepEqual(liveArguments, { path: "/" });
-  const snapshot = result.events.find((e) => e.type === "toolcall_delta")!;
-  assert.equal(snapshot.type, "toolcall_delta");
-  if (snapshot.type === "toolcall_delta")
-    assert.deepEqual(snapshot.partial.content[2], {
-      type: "toolCall",
-      id: "id",
-      name: "read",
-      arguments: { path: "/" },
-    });
-  assert.equal(
-    result.events.filter((e) => e.type === "toolcall_start").length,
-    1,
-  );
-  assert.equal(
-    result.events.filter((e) => e.type === "toolcall_end").length,
-    1,
-  );
-  assert.equal(result.events.filter((e) => e.type === "done").length, 1);
+  // While a call streams, its arguments are what has been written of them so far.
+  assert.deepEqual(deltas[0]!.partial.content[2], {
+    type: "toolCall",
+    id: "id",
+    name: "read",
+    arguments: { path: "/" },
+  });
   assert.deepEqual(result.message.usage, {
     input: 8,
     cacheRead: 32,
@@ -279,6 +298,30 @@ test("streams reasoning, Unicode text and tool arguments through Pi frames", asy
     totalTokens: 45,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
   });
+});
+
+test("text the model writes after a tool call starts a block of its own", async () => {
+  const f = fixture();
+  f.setReplies([
+    reply(ChatMessage.assistant().withText("first")),
+    reply(
+      ChatMessage.assistant()
+        .withText("first")
+        .withToolCall(call("id", "read", { path: "a" })),
+    ),
+    reply(
+      ChatMessage.assistant()
+        .withText("first, then more")
+        .withToolCall(call("id", "read", { path: "a" })),
+      ChatReplyFinishReason.ToolCalls,
+    ),
+  ]);
+  const { message } = await collect(f.stream(definition, context()));
+  assert.deepEqual(message.content, [
+    { type: "text", text: "first" },
+    { type: "toolCall", id: "id", name: "read", arguments: { path: "a" } },
+    { type: "text", text: ", then more" },
+  ]);
 });
 
 test("tool declarations use the developer role while instructions and reasoning stay in system", async () => {
@@ -407,7 +450,7 @@ test("a different session, changed tools and cacheRetention none never reuse pri
   assert.equal(f.loads, 1);
 });
 
-test("malformed, unterminated and overflowing streams fail instead of executing partial calls", async () => {
+test("unidentified, unterminated and overflowing streams fail instead of executing partial calls", async () => {
   for (const value of [
     reply(
       ChatMessage.assistant().withBlock(
@@ -415,10 +458,9 @@ test("malformed, unterminated and overflowing streams fail instead of executing 
       ),
       ChatReplyFinishReason.ToolCalls,
     ),
+    // The model began a call the engine could not even name.
     reply(
-      ChatMessage.assistant().withToolCall(
-        call("id", "read", { __uzu_unparsed_arguments: "bad" }),
-      ),
+      ChatMessage.assistant().withBlock(candidate("id", "garbage")),
       ChatReplyFinishReason.ToolCalls,
     ),
     reply(ChatMessage.assistant().withText("unfinished")),
@@ -448,6 +490,113 @@ test("malformed, unterminated and overflowing streams fail instead of executing 
     await f.stream(definition, context(), { sessionId: "s" }).result();
     assert.equal(f.sessions, 2);
   }
+});
+
+test("a tool call the model got wrong goes back to it instead of failing the turn", async () => {
+  const unparsed = fixture();
+  unparsed.setReplies([
+    reply(
+      ChatMessage.assistant()
+        .withToolCall(
+          call("bad", "read", { __uzu_unparsed_arguments: "{oops" }),
+        )
+        .withToolCall(call("good", "read", { path: "a" })),
+      ChatReplyFinishReason.ToolCalls,
+    ),
+  ]);
+  const first = await collect(
+    unparsed.stream(definition, context(), { sessionId: "s" }),
+  );
+  assert.equal(first.message.stopReason, "toolUse");
+  assert.deepEqual(first.message.content, [
+    {
+      type: "toolCall",
+      id: "bad",
+      name: "read",
+      arguments: {},
+      argumentsError:
+        "Tool arguments must be a JSON object\n\nReceived arguments:\n{oops",
+    },
+    { type: "toolCall", id: "good", name: "read", arguments: { path: "a" } },
+  ]);
+  assert.equal(
+    first.events.filter((event) => event.type === "toolcall_end").length,
+    2,
+  );
+  // The engine holds a finished call, so the conversation goes on from where it is.
+  unparsed.setReplies([
+    reply(ChatMessage.assistant(), ChatReplyFinishReason.Stop),
+  ]);
+  await unparsed
+    .stream(
+      definition,
+      normalizeContext({
+        messages: [
+          ...context().messages,
+          first.message,
+          ...["bad", "good"].map((toolCallId) => ({
+            role: "toolResult" as const,
+            toolCallId,
+            toolName: "read",
+            content: [{ type: "text" as const, text: "result" }],
+            isError: toolCallId === "bad",
+            timestamp: 2,
+          })),
+        ],
+      }),
+      { sessionId: "s" },
+    )
+    .result();
+  assert.equal(unparsed.sessions, 1);
+  assert.equal(unparsed.inputs[1]?.length, 2);
+
+  for (const finish of [
+    ChatReplyFinishReason.ToolCalls,
+    ChatReplyFinishReason.Length,
+  ]) {
+    const raw = "<function=read>\n<parameter=path>\n/tm";
+    const unfinished = fixture();
+    unfinished.setReplies([
+      reply(ChatMessage.assistant().withBlock(candidate("id", raw)), finish),
+    ]);
+    const { message, events } = await collect(
+      unfinished.stream(definition, context(), { sessionId: "s" }),
+    );
+    assert.equal(
+      message.stopReason,
+      finish === ChatReplyFinishReason.Length ? "length" : "toolUse",
+    );
+    assert.deepEqual(message.content, [
+      {
+        type: "toolCall",
+        id: "id",
+        name: "read",
+        arguments: {},
+        argumentsError: `The tool call was not completed\n\nReceived arguments:\n${raw}`,
+      },
+    ]);
+    assert.equal(events.at(-2)?.type, "toolcall_end");
+    // The engine cannot continue from inside a call, so the next request starts it afresh.
+    unfinished.setReplies([
+      reply(ChatMessage.assistant(), ChatReplyFinishReason.Stop),
+    ]);
+    await unfinished.stream(definition, context(), { sessionId: "s" }).result();
+    assert.equal(unfinished.sessions, 2);
+  }
+
+  // A reply that ran out of tokens before its call had a name is just a short reply.
+  const cut = fixture();
+  cut.setReplies([
+    reply(
+      ChatMessage.assistant()
+        .withText("I will")
+        .withBlock(candidate("id", "<fun")),
+      ChatReplyFinishReason.Length,
+    ),
+  ]);
+  const short = await cut.stream(definition, context()).result();
+  assert.equal(short.stopReason, "length");
+  assert.deepEqual(short.content, [{ type: "text", text: "I will" }]);
 });
 
 test("native input overflow triggers Pi's compaction detector without relabeling other errors", async () => {
@@ -486,7 +635,7 @@ test("unsupported required tool constraints fail before download or inference", 
         ChatReplyFinishReason.Stop,
       ),
     ]);
-    // Runtime callers can supply values outside Pi 1.1's auto/none TypeScript union.
+    // Runtime callers can supply values outside Pi's auto/none TypeScript union.
     const options = { toolChoice: choice } as SimpleStreamOptions;
     const result = await f.stream(definition, context(), options).result();
     assert.equal(result.stopReason, "error");
@@ -502,7 +651,7 @@ test("unsupported required tool constraints fail before download or inference", 
         {
           name: "read",
           description: "Read",
-          parameters: Type.Object({ path: Type.String() }),
+          parameters: schema({ path: "string" }),
           constrainedSampling: { type: "json_schema", strict },
         },
       ],
@@ -534,7 +683,7 @@ test("unsupported required tool constraints fail before download or inference", 
   }
 });
 
-test("session cleanup releases weights after failure, cancellation, or disabled KV retention", async () => {
+test("releasing lets go of the weights whatever the last request came to", async () => {
   for (const outcome of ["failure", "cancel", "no-cache"] as const) {
     const f = fixture();
     const controller = new AbortController();
@@ -552,7 +701,7 @@ test("session cleanup releases weights after failure, cancellation, or disabled 
     if (outcome === "cancel") f.setOnNext(async () => controller.abort());
     const result = await f
       .stream(definition, context(), {
-        sessionId: "owner",
+        sessionId: "s",
         signal: controller.signal,
         cacheRetention: outcome === "no-cache" ? "none" : undefined,
       })
@@ -565,8 +714,9 @@ test("session cleanup releases weights after failure, cancellation, or disabled 
           ? "aborted"
           : "stop",
     );
-    await f.cache.release("unrelated");
-    await f.cache.release("owner");
+    assert.equal(f.cache.resident, model.identifier);
+    await f.cache.release();
+    assert.equal(f.cache.resident, undefined);
     f.setOnNext(async () => {});
     f.setReplies([reply(ChatMessage.assistant(), ChatReplyFinishReason.Stop)]);
     await f.stream(definition, context(), { sessionId: "next" }).result();
@@ -574,61 +724,53 @@ test("session cleanup releases weights after failure, cancellation, or disabled 
   }
 });
 
-test("cleanup from a previous owner does not release another session's retained weights", async () => {
+test("a model loads ahead of its first request, and of the models wished for meanwhile only the last", async () => {
   const f = fixture();
-  for (const sessionId of ["first", "second"]) {
-    f.setReplies([reply(ChatMessage.assistant(), ChatReplyFinishReason.Stop)]);
-    await f
-      .stream(definition, context(), { sessionId, cacheRetention: "none" })
-      .result();
-  }
-  await f.cache.release("first");
+  const progress: (string | undefined)[] = [];
+  await f.cache.preload(model, (message) => progress.push(message));
+  assert.equal(f.cache.resident, model.identifier);
+  assert.deepEqual(progress, [`Loading ${model.name}`, undefined]);
   f.setReplies([reply(ChatMessage.assistant(), ChatReplyFinishReason.Stop)]);
-  await f.stream(definition, context(), { sessionId: "second" }).result();
+  await f.stream(definition, context(), { sessionId: "s" }).result();
+  await f.cache.preload(model);
   assert.equal(f.loads, 1);
-  await f.cache.release("second");
-  f.setReplies([reply(ChatMessage.assistant(), ChatReplyFinishReason.Stop)]);
-  await f.stream(definition, context(), { sessionId: "third" }).result();
-  assert.equal(f.loads, 2);
-});
 
-test("temporary requests keep their owning Pi session for cleanup", async () => {
-  for (const sessionId of [undefined, "summary-request"]) {
-    let owner = "parent";
-    const f = fixture(() => owner);
-    for (const options of [
-      { sessionId: owner },
-      { sessionId, cacheRetention: "none" as const },
-    ]) {
-      f.setReplies([reply(ChatMessage.assistant(), ChatReplyFinishReason.Stop)]);
-      assert.equal(
-        (await f.stream(definition, context(), options).result()).stopReason,
-        "stop",
-      );
-    }
-    await f.cache.release("summary-request");
-    f.setReplies([reply(ChatMessage.assistant(), ChatReplyFinishReason.Stop)]);
-    await f
-      .stream(definition, context(), { sessionId, cacheRetention: "none" })
-      .result();
-    assert.equal(f.loads, 1);
-    await f.cache.release(owner);
-    owner = "next";
-    f.setReplies([reply(ChatMessage.assistant(), ChatReplyFinishReason.Stop)]);
-    await f.stream(definition, context(), { sessionId: owner }).result();
-    assert.equal(f.loads, 2);
-  }
-});
-
-test("an anonymous request does not erase an existing cache owner", async () => {
-  const f = fixture();
-  for (const sessionId of ["owner", undefined]) {
-    f.setReplies([reply(ChatMessage.assistant(), ChatReplyFinishReason.Stop)]);
-    await f.stream(definition, context(), { sessionId }).result();
-  }
-  await f.cache.release("owner");
-  f.setReplies([reply(ChatMessage.assistant(), ChatReplyFinishReason.Stop)]);
-  await f.stream(definition, context(), { sessionId: "next" }).result();
+  const other = (id: string) =>
+    Model.external(
+      id,
+      "local",
+      "Local",
+      "uzu",
+      "Uzu",
+      "1",
+      [new ModelSpecializationChat(false)],
+      new ModelAccessibilityOnDevice(new ModelSourceFilesystem(`/test/${id}`)),
+    );
+  let release!: () => void;
+  let entered!: () => void;
+  const busy = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const held = f.cache.exclusive(
+    undefined,
+    () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
+        entered();
+      }),
+  );
+  await busy;
+  // Whatever is asked for while the cache is busy waits, and only the last wish is worth a load.
+  const wishes = [
+    f.cache.preload(other("first")),
+    f.cache.preload(other("second")),
+    f.cache.release(),
+    f.cache.preload(other("third")),
+  ];
+  release();
+  await held;
+  await Promise.all(wishes);
+  assert.equal(f.cache.resident, "third");
   assert.equal(f.loads, 2);
 });
 
@@ -766,12 +908,13 @@ test("partial tool arguments can become valid, and multiple calls retain separat
 });
 
 for (const format of ["Qwen XML", "Muse Glimmer ATEM"]) {
-  test(`${format} streams escaped strings through Pi frames and preserves declared argument types`, async () => {
+  test(`${format} streams escaped strings as they are written and preserves declared argument types`, async () => {
     const f = fixture();
     const text = 'London — 🙂\n"quoted"\\path\n</parametric>\n';
-    const raw = format === "Qwen XML"
-      ? `<function=write>\n<parameter=path>\n/tmp/a\n</parameter>\n<parameter=content>\n${text}\n</parameter>\n<parameter=count>\n3\n</parameter>\n</function>`
-      : `<atem:function_calls>\n<atem:invoke name="write">\n<atem:parameter name="path">/tmp/a</atem:parameter>\n<atem:parameter name="content">${text}</atem:parameter>\n<atem:parameter name="count">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>`;
+    const raw =
+      format === "Qwen XML"
+        ? `<function=write>\n<parameter=path>\n/tmp/a\n</parameter>\n<parameter=content>\n${text}\n</parameter>\n<parameter=count>\n3\n</parameter>\n</function>`
+        : `<atem:function_calls>\n<atem:invoke name="write">\n<atem:parameter name="path">/tmp/a</atem:parameter>\n<atem:parameter name="content">${text}</atem:parameter>\n<atem:parameter name="count">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>`;
     let prefix = "";
     const replies: ChatReply[] = [];
     for (const character of raw) {
@@ -798,30 +941,27 @@ for (const format of ["Qwen XML", "Muse Glimmer ATEM"]) {
         {
           name: "write",
           description: "Write",
-          parameters: Type.Object({
-            path: Type.String(),
-            content: Type.String(),
-            count: Type.Integer(),
+          parameters: schema({
+            path: "string",
+            content: "string",
+            count: "integer",
           }),
         },
       ],
       messages: [{ role: "user", content: "Write", timestamp: 1 }],
     });
-    const encoder = new AssistantMessageFrameEncoder();
-    const frames: AssistantMessageFrame[] = [];
+    const deltas: string[] = [];
     const liveContents: string[] = [];
     const stream = f.stream(definition, input);
     for await (const event of stream) {
-      const frame = encoder.encode(event);
-      if (frame) frames.push(frame);
-      if (event.type === "toolcall_delta") {
-        const block = reduceAssistantMessageFrames(frames)?.content[0];
-        if (
-          block?.type === "toolCall" &&
-          typeof block.arguments.content === "string"
-        )
-          liveContents.push(block.arguments.content);
-      }
+      if (event.type !== "toolcall_delta") continue;
+      deltas.push(event.delta);
+      const block = event.partial.content[0];
+      if (
+        block?.type === "toolCall" &&
+        typeof block.arguments.content === "string"
+      )
+        liveContents.push(block.arguments.content);
     }
     const result = await stream.result();
     assert.equal(result.stopReason, "toolUse", result.errorMessage);
@@ -835,10 +975,12 @@ for (const format of ["Qwen XML", "Muse Glimmer ATEM"]) {
         arguments: { path: "/tmp/a", content: text, count: 3 },
       },
     ]);
-    assert.deepEqual(
-      reduceAssistantMessageFrames(frames)?.content,
-      result.content,
-    );
+    // The pieces of a call are its JSON arguments, cut wherever the model had got to.
+    assert.deepEqual(JSON.parse(deltas.join("")), {
+      path: "/tmp/a",
+      content: text,
+      count: 3,
+    });
   });
 }
 
@@ -860,26 +1002,51 @@ test("observer errors cancel generation and payload hooks can replace the native
   const success = await f
     .stream(definition, context(), {
       onPayload(payload) {
-        assert.ok(
-          payload &&
-            typeof payload === "object" &&
-            "input" in payload &&
-            "config" in payload,
-        );
+        // The request is plain data, so a hook that logs or rewrites it as JSON sees all of it.
+        assert.deepEqual(JSON.parse(JSON.stringify(payload)), {
+          ...prepareInput(context(), definition, info, {}),
+          sampling: {},
+        });
         return {
-          ...payload,
-          input: {
-            ...prepareInput(context(), info, {}),
-            messages: [
-              { role: "user", content: [{ type: "text", text: "changed" }] },
-            ],
-          },
+          ...(payload as object),
+          maxTokens: 64,
+          messages: [
+            { role: "user", content: [{ type: "text", text: "changed" }] },
+          ],
         };
       },
     })
     .result();
   assert.equal(success.stopReason, "stop");
   assert.equal(f.inputs.at(-1)?.at(-1)?.text, "changed");
+  assert.equal(f.replyConfigs.at(-1)?.tokenLimit, 64);
+  const rejected = await f
+    .stream(definition, context(), { onPayload: () => ({ messages: [] }) })
+    .result();
+  assert.match(rejected.errorMessage!, /onPayload must return/);
+});
+
+test("a request's sampling parameters are laid over the model's own", async () => {
+  const f = fixture();
+  f.setSamplingDefaults(new SamplingParameters(0.7, 20, 0.8));
+  f.setReplies([reply(ChatMessage.assistant(), ChatReplyFinishReason.Stop)]);
+  await f
+    .stream({ ...definition, samplingParams: { top_p: 0.9 } }, context(), {
+      temperature: 0.2,
+    })
+    .result();
+  const policy = f.replyConfigs[0]!.samplingPolicy;
+  assert.ok(policy instanceof SamplingPolicyCustom);
+  assert.ok(policy.method instanceof SamplingMethodStochastic);
+  assert.deepEqual(
+    [policy.method.temperature, policy.method.topK, policy.method.topP],
+    [0.2, 20, 0.9],
+  );
+  const invalid = await f
+    .stream(definition, context(), { temperature: -1 })
+    .result();
+  assert.equal(invalid.errorMessage, "Invalid temperature: -1");
+  assert.equal(f.resolutions, 1);
 });
 
 test("advertised thinking levels match native efforts without duplicate aliases", () => {
@@ -891,10 +1058,20 @@ test("advertised thinking levels match native efforts without duplicate aliases"
   }[] = [
     {
       name: "Qwen3.8",
-      capabilities: new ChatModelCapabilities(true, true, [
-        ReasoningEffort.Disabled, ReasoningEffort.Default,
-        ReasoningEffort.Low, ReasoningEffort.Medium, ReasoningEffort.XHigh,
-      ], true, true, false),
+      capabilities: new ChatModelCapabilities(
+        true,
+        true,
+        [
+          ReasoningEffort.Disabled,
+          ReasoningEffort.Default,
+          ReasoningEffort.Low,
+          ReasoningEffort.Medium,
+          ReasoningEffort.XHigh,
+        ],
+        true,
+        true,
+        false,
+      ),
       defaultEffort: ReasoningEffort.XHigh,
       expected: [
         ["off", ReasoningEffort.Disabled],
@@ -905,10 +1082,20 @@ test("advertised thinking levels match native efforts without duplicate aliases"
     },
     {
       name: "Muse Glimmer",
-      capabilities: new ChatModelCapabilities(true, false, [
-        ReasoningEffort.Default, ReasoningEffort.Low, ReasoningEffort.Medium,
-        ReasoningEffort.High, ReasoningEffort.XHigh,
-      ], true, true, false),
+      capabilities: new ChatModelCapabilities(
+        true,
+        false,
+        [
+          ReasoningEffort.Default,
+          ReasoningEffort.Low,
+          ReasoningEffort.Medium,
+          ReasoningEffort.High,
+          ReasoningEffort.XHigh,
+        ],
+        true,
+        true,
+        false,
+      ),
       defaultEffort: ReasoningEffort.High,
       expected: [
         ["low", ReasoningEffort.Low],
@@ -919,9 +1106,14 @@ test("advertised thinking levels match native efforts without duplicate aliases"
     },
     {
       name: "GPT-OSS",
-      capabilities: new ChatModelCapabilities(true, false, [
-        ReasoningEffort.Low, ReasoningEffort.Medium, ReasoningEffort.High,
-      ], true, false, false),
+      capabilities: new ChatModelCapabilities(
+        true,
+        false,
+        [ReasoningEffort.Low, ReasoningEffort.Medium, ReasoningEffort.High],
+        true,
+        false,
+        false,
+      ),
       defaultEffort: ReasoningEffort.Medium,
       expected: [
         ["low", ReasoningEffort.Low],
@@ -933,23 +1125,48 @@ test("advertised thinking levels match native efforts without duplicate aliases"
       name: "thinking toggle",
       capabilities: info.capabilities,
       defaultEffort: ReasoningEffort.Default,
-      expected: [["off", ReasoningEffort.Disabled], ["medium", ReasoningEffort.Default]],
+      expected: [
+        ["off", ReasoningEffort.Disabled],
+        ["medium", ReasoningEffort.Default],
+      ],
     },
     {
       name: "always thinking",
-      capabilities: new ChatModelCapabilities(true, false, [], true, true, false),
+      capabilities: new ChatModelCapabilities(
+        true,
+        false,
+        [],
+        true,
+        true,
+        false,
+      ),
       expected: [["medium", ReasoningEffort.Default]],
     },
     {
       name: "no thinking",
-      capabilities: new ChatModelCapabilities(false, false, [], true, true, false),
+      capabilities: new ChatModelCapabilities(
+        false,
+        false,
+        [],
+        true,
+        true,
+        false,
+      ),
       expected: [["off", undefined]],
     },
   ];
   for (const profile of profiles) {
-    const metadata = new ChatModelInfo(65536, profile.capabilities, profile.defaultEffort);
-    const definition = modelDefinition(model, metadata, true);
-    assert.equal(definition.reasoning, profile.capabilities.supportsReasoning, profile.name);
+    const metadata = new ChatModelInfo(
+      65536,
+      profile.capabilities,
+      profile.defaultEffort,
+    );
+    const definition = modelDefinition(model, metadata);
+    assert.equal(
+      definition.reasoning,
+      profile.capabilities.supportsReasoning,
+      profile.name,
+    );
     assert.deepEqual(
       getSupportedThinkingLevels(definition),
       profile.expected.map(([level]) => level),
@@ -959,11 +1176,26 @@ test("advertised thinking levels match native efforts without duplicate aliases"
     assert.equal(definition.thinkingLevelMap?.max, null, profile.name);
     for (const [level, effort] of profile.expected) {
       const options = { reasoning: level === "off" ? undefined : level };
-      assert.equal(prepareInput(context(), metadata, options).reasoning, effort, `${profile.name}: ${level}`);
+      assert.equal(
+        prepareInput(context(), definition, metadata, options).reasoning,
+        effort,
+        `${profile.name}: ${level}`,
+      );
     }
-    for (const requested of ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const) {
+    for (const requested of [
+      "off",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ] as const) {
       const clamped = clampThinkingLevel(definition, requested);
-      assert.ok(profile.expected.some(([level]) => level === clamped), `${profile.name}: ${requested}`);
+      assert.ok(
+        profile.expected.some(([level]) => level === clamped),
+        `${profile.name}: ${requested}`,
+      );
     }
   }
 });
@@ -1016,11 +1248,17 @@ test("model metadata keeps the model's full context and lists models before down
   assert.match(pending.name, /not downloaded/);
   assert.equal(pending.contextWindow, 0);
   assert.equal(pending.reasoning, true);
-  assert.equal(
-    modelDefinition(model, pendingInfo, true).contextWindow,
-    Infinity,
+  // Pi's sign for a limit it does not know, which is also right for a model that has none.
+  assert.equal(modelDefinition(model, pendingInfo).contextWindow, 0);
+  assert.equal(modelDefinition(model, pendingInfo).maxTokens, 0);
+  assert.match(
+    modelDefinition(
+      downloadable,
+      pendingInfo,
+      new DownloadState(100, 40, new DownloadPhaseNotDownloaded()),
+    ).name,
+    /\(paused\)$/,
   );
-  assert.equal(modelDefinition(model, pendingInfo, true).maxTokens, 0);
   const downloaded = await discoverModels({
     modelsOnDevice: Promise.resolve([downloadable]),
     downloadStates: Promise.resolve({
@@ -1050,18 +1288,20 @@ test("model metadata keeps the model's full context and lists models before down
     },
   });
   assert.match(invalid.errors[0]!, /bad config/);
-  const unavailable = await discoverModels({
-    modelsOnDevice: Promise.reject(new Error("registry unreachable")),
-    downloadStates: Promise.resolve({}),
-    async chatModelInfo() {
-      return info;
-    },
-  });
-  assert.equal(unavailable.entries.size, 0);
-  assert.match(unavailable.errors[0]!, /catalog is unavailable: registry unreachable/);
+  // Without a catalog there is nothing to list, and whatever was listed before stays.
+  await assert.rejects(
+    discoverModels({
+      modelsOnDevice: Promise.reject(new Error("registry unreachable")),
+      downloadStates: Promise.resolve({}),
+      async chatModelInfo() {
+        return info;
+      },
+    }),
+    /catalog is unavailable: registry unreachable/,
+  );
 });
 
-test("model discovery filters tool support and size for downloaded and missing models", async () => {
+test("model discovery filters tool support and parameter count for downloaded and missing models", async () => {
   const candidates = [
     { id: "small", size: 8_999_999_999, supportsTools: true },
     { id: "minimum", size: 9_000_000_000, supportsTools: true },
@@ -1112,14 +1352,17 @@ test("model discovery filters tool support and size for downloaded and missing m
         capabilities.supportsTools = candidates.find(
           ({ id }) => `test/${id}` === model.identifier,
         )!.supportsTools;
-        return new ChatModelInfo(65536, capabilities, info.defaultReasoningEffort);
+        return new ChatModelInfo(
+          65536,
+          capabilities,
+          info.defaultReasoningEffort,
+        );
       },
     });
-    assert.deepEqual([...catalog.entries.keys()], [
-      "test/minimum",
-      "test/large",
-      "test/unknown-size",
-    ]);
+    assert.deepEqual(
+      [...catalog.entries.keys()],
+      ["test/minimum", "test/large", "test/unknown-size"],
+    );
     assert.deepEqual(catalog.errors, []);
   }
 });
@@ -1137,24 +1380,149 @@ test("sessions use Uzu's maximal context and only explicit requests limit output
   assert.equal(f.replyConfigs[1]?.tokenLimit, 12345);
 });
 
-test("images fail explicitly and foreign provider tool calls retain their IDs and arguments", () => {
-  assert.throws(
-    () =>
-      prepareInput(
-        normalizeContext({
-          messages: [
-            {
-              role: "user",
-              timestamp: 1,
-              content: [{ type: "image", mimeType: "image/png", data: "AA==" }],
-            },
-          ],
-        }),
-        info,
-        {},
-      ),
-    /text input only/,
+test("images pass through to vision models, degrade on text-only models, and foreign provider tool calls retain their IDs and arguments", () => {
+  const visionModel = Model.external(
+    "vision",
+    "local",
+    "Local",
+    "uzu",
+    "Uzu",
+    "1",
+    [new ModelSpecializationChat(true)],
+    new ModelAccessibilityOnDevice(new ModelSourceFilesystem("/test/vision")),
   );
+  assert.deepEqual(definition.input, ["text"]);
+  const visionDefinition = modelDefinition(visionModel, info);
+  assert.deepEqual(visionDefinition.input, ["text", "image"]);
+
+  const bytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47]);
+  const picture: ImageContent = {
+    type: "image",
+    mimeType: "image/png",
+    data: Buffer.from(bytes).toString("base64"),
+  };
+  assert.deepEqual(
+    prepareInput(
+      normalizeContext({
+        messages: [
+          {
+            role: "user",
+            timestamp: 1,
+            content: [{ type: "text", text: "what is this?" }, picture],
+          },
+        ],
+      }),
+      definition,
+      info,
+      {},
+    ).messages,
+    [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "what is this?" },
+          {
+            type: "text",
+            text: "[image/png image omitted: this Uzu model reads text only]",
+          },
+        ],
+      },
+    ],
+  );
+  const visionUser = prepareInput(
+    normalizeContext({
+      messages: [
+        {
+          role: "user",
+          timestamp: 1,
+          content: [{ type: "text", text: "what is this?" }, picture],
+        },
+      ],
+    }),
+    visionDefinition,
+    info,
+    {},
+  ).messages;
+  assert.deepEqual(visionUser, [
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "what is this?" },
+        { type: "image", data: picture.data, mimeType: "image/png" },
+      ],
+    },
+  ]);
+  const nativeUser = nativeMessage(visionUser[0]!);
+  assert.equal(nativeUser.content.length, 2);
+  assert.ok(nativeUser.content[0] instanceof ChatContentBlockText);
+  assert.ok(nativeUser.content[1] instanceof ChatContentBlockImage);
+  assert.deepEqual(Array.from(nativeUser.content[1].bytes), Array.from(bytes));
+
+  const reading = emptyMessage(definition);
+  reading.stopReason = "toolUse";
+  reading.content = [
+    { type: "toolCall", id: "id", name: "read", arguments: {} },
+  ];
+  const toolContext = normalizeContext({
+    messages: [
+      reading,
+      {
+        role: "toolResult",
+        toolCallId: "id",
+        toolName: "read",
+        content: [
+          { type: "text", text: "Read image file [image/png]" },
+          picture,
+          { type: "text", text: "after" },
+        ],
+        isError: false,
+        timestamp: 2,
+      },
+    ],
+  });
+  assert.deepEqual(prepareInput(toolContext, definition, info, {}).messages, [
+    { role: "assistant", content: reading.content },
+    {
+      role: "tool",
+      content: [
+        {
+          type: "toolResult",
+          id: "id",
+          name: "read",
+          text: "Read image file [image/png]\n[image/png image omitted: this Uzu model reads text only]\nafter",
+        },
+      ],
+    },
+  ]);
+  const visionTool = prepareInput(
+    toolContext,
+    visionDefinition,
+    info,
+    {},
+  ).messages;
+  assert.deepEqual(visionTool, [
+    { role: "assistant", content: reading.content },
+    {
+      role: "tool",
+      content: [
+        {
+          type: "toolResult",
+          id: "id",
+          name: "read",
+          text: "Read image file [image/png]",
+        },
+        { type: "image", data: picture.data, mimeType: "image/png" },
+        { type: "text", text: "after" },
+      ],
+    },
+  ]);
+  const nativeTool = nativeMessage(visionTool[1]!);
+  assert.equal(nativeTool.content.length, 3);
+  assert.ok(nativeTool.content[0] instanceof ChatContentBlockToolCallResult);
+  assert.ok(nativeTool.content[1] instanceof ChatContentBlockImage);
+  assert.deepEqual(Array.from(nativeTool.content[1].bytes), Array.from(bytes));
+  assert.ok(nativeTool.content[2] instanceof ChatContentBlockText);
+  assert.equal(nativeTool.content[2].value, "after");
   const foreign = emptyMessage({ ...definition, provider: "foreign" });
   foreign.stopReason = "toolUse";
   foreign.content = [
@@ -1166,8 +1534,24 @@ test("images fail explicitly and foreign provider tool calls retain their IDs an
     },
   ];
   assert.deepEqual(
-    prepareInput(normalizeContext({ messages: [foreign] }), info, {})
-      .messages[0]?.content,
+    prepareInput(
+      normalizeContext({
+        messages: [
+          foreign,
+          {
+            role: "toolResult",
+            toolCallId: "foreign-id",
+            toolName: "read",
+            content: [{ type: "text", text: "x" }],
+            isError: false,
+            timestamp: 1,
+          },
+        ],
+      }),
+      definition,
+      info,
+      {},
+    ).messages[0]?.content,
     foreign.content,
   );
   foreign.stopReason = "aborted";
@@ -1186,9 +1570,144 @@ test("images fail explicitly and foreign provider tool calls retain their IDs an
           },
         ],
       }),
+      definition,
       info,
       {},
     ).messages,
     [],
   );
+});
+
+test("reasoning returns only to the model that wrote it, and a call nobody answered is answered", () => {
+  const written = (base: AssistantMessage): AssistantMessage => ({
+    ...base,
+    stopReason: "toolUse",
+    content: [
+      { type: "thinking", thinking: "let me look" },
+      { type: "thinking", thinking: " \n" },
+      { type: "thinking", thinking: "", redacted: true },
+      { type: "text", text: "Looking." },
+      { type: "toolCall", id: "first", name: "read", arguments: { path: "a" } },
+      {
+        type: "toolCall",
+        id: "second",
+        name: "read",
+        arguments: { path: "b" },
+      },
+    ],
+  });
+  const calls = [
+    { type: "toolCall", id: "first", name: "read", arguments: { path: "a" } },
+    { type: "toolCall", id: "second", name: "read", arguments: { path: "b" } },
+  ];
+  const answer = {
+    role: "toolResult" as const,
+    toolCallId: "first",
+    toolName: "read",
+    content: [{ type: "text" as const, text: "contents of a" }],
+    isError: false,
+    timestamp: 2,
+  };
+  const prepared = prepareInput(
+    normalizeContext({
+      messages: [
+        written(emptyMessage({ ...definition, id: "another-model" })),
+        answer,
+        { role: "user", content: "and now?", timestamp: 3 },
+        written(emptyMessage(definition)),
+      ],
+    }),
+    definition,
+    info,
+    {},
+  ).messages;
+  const unanswered = (id: string) => ({
+    role: "tool",
+    content: [
+      { type: "toolResult", id, name: "read", text: "No result provided" },
+    ],
+  });
+  assert.deepEqual(prepared, [
+    {
+      role: "assistant",
+      content: [{ type: "text", text: "Looking." }, ...calls],
+    },
+    {
+      role: "tool",
+      content: [
+        {
+          type: "toolResult",
+          id: "first",
+          name: "read",
+          text: "contents of a",
+        },
+      ],
+    },
+    unanswered("second"),
+    { role: "user", content: [{ type: "text", text: "and now?" }] },
+    {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "let me look" },
+        { type: "text", text: "Looking." },
+        ...calls,
+      ],
+    },
+    unanswered("first"),
+    unanswered("second"),
+  ]);
+});
+
+test("requests report the speed the engine measured", async () => {
+  let reports = 0;
+  const recorded: RequestStats[] = [];
+  const monitor = new RequestMonitor(
+    () => reports++,
+    (stats) => recorded.push(stats),
+  );
+  const f = fixture(monitor);
+  const measured = new ChatReply(
+    ChatMessage.assistant().withText("ok"),
+    new ChatReplyStats(2, 0.5, 400, 12.5, 64, 32, 12),
+    ChatReplyFinishReason.Stop,
+  );
+  const first = context();
+  f.setReplies([measured]);
+  const answer = await f.stream(definition, first, { sessionId: "s" }).result();
+  const next = normalizeContext({ messages: [...first.messages, answer] });
+  f.setReplies([measured]);
+  await f.stream(definition, next, { sessionId: "s" }).result();
+  const [cold, warm] = recorded;
+  assert.ok(cold && warm);
+  for (const stats of [cold, warm]) {
+    assert.equal(stats.model, definition.id);
+    assert.equal(stats.seconds, 2);
+    assert.equal(stats.timeToFirstToken, 0.5);
+    assert.equal(stats.prefillTokensPerSecond, 400);
+    assert.equal(stats.generateTokensPerSecond, 12.5);
+    assert.equal(stats.input, 64);
+    assert.equal(stats.cached, 32);
+    assert.equal(stats.output, 12);
+    assert.equal(stats.stopReason, "stop");
+    assert.equal(stats.error, undefined);
+  }
+  assert.equal(monitor.latest, warm);
+  assert.ok(reports > 2);
+});
+
+test("a request that never reaches the engine still reports why it failed", async () => {
+  const recorded: RequestStats[] = [];
+  const f = fixture(
+    new RequestMonitor(undefined, (stats) => recorded.push(stats)),
+  );
+  const result = await f
+    .stream(definition, context(), { deferred: true })
+    .result();
+  assert.equal(result.errorMessage, "Uzu does not support deferred generation");
+  assert.equal(recorded.length, 1);
+  const stats = recorded[0]!;
+  assert.equal(stats.stopReason, "error");
+  assert.equal(stats.error, "Uzu does not support deferred generation");
+  assert.ok(stats.seconds >= 0);
+  assert.equal(stats.input, 0);
 });

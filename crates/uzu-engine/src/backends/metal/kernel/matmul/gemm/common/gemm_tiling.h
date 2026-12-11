@@ -81,6 +81,8 @@ constexpr uint gemm_tiling_simdgroups_per_row(GemmTiling t) {
                                                           : 0;
 }
 
+constexpr uint gemm_tiling_output_elements(GemmTiling t) { return gemm_tiling_block_m(t) * gemm_tiling_block_n(t); }
+
 constexpr uint gemm_tiling_simdgroups_per_column(GemmTiling t) {
   return t == GemmTiling::Tile8x32x32_Simdgroups1x1       ? 1
          : t == GemmTiling::Tile64x32x32_Simdgroups2x2    ? 2

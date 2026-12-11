@@ -223,7 +223,14 @@ fn run_pools<B: Backend>() -> Vec<f32> {
 
 fn run_pools_scaled<B: Backend>(noise_scale: f32) -> Vec<f32> {
     let context = create_context::<B>();
-    let candidate_logits = create_buffer_with_data::<B, f32>(&context, &values(DEPTHS * CANDIDATES as usize, 0.3, 6.0));
+    let mut logits = values(DEPTHS * CANDIDATES as usize, 0.3, 6.0);
+    for depth_logits in logits.chunks_mut(CANDIDATES as usize) {
+        depth_logits.sort_by(|left, right| right.total_cmp(left));
+        depth_logits[3] = depth_logits[2];
+        depth_logits[4] = depth_logits[2];
+        depth_logits[CANDIDATES as usize - 1] = depth_logits[CANDIDATES as usize - 2];
+    }
+    let candidate_logits = create_buffer_with_data::<B, f32>(&context, &logits);
     let candidate_ids = create_buffer_with_data::<B, u32>(
         &context,
         &(0..DEPTHS).flat_map(|depth| (0..CANDIDATES).map(move |index| pool_token(depth, index))).collect::<Vec<_>>(),

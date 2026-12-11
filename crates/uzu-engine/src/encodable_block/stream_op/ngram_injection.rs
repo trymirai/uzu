@@ -284,6 +284,8 @@ impl<B: Backend> NGramInjection<B> {
                         Some(mode),
                         Some(method),
                         hadamard_size,
+                        false,
+                        true,
                     )
                     .map_err(StreamOpNewError::Backend)?,
                     output_signs: if hadamard_size != 0 {
@@ -495,6 +497,7 @@ impl<B: Backend> NGramInjection<B> {
             let biases = corrections.as_ref().filter(|_| quantized.method == QuantizationMethod::ScaleBias);
             quantized.lookup_kernel.encode(
                 &ids,
+                None::<&B::GlobalGpuBuffer>,
                 &codes,
                 Some(&scales),
                 zero_points,
@@ -506,6 +509,7 @@ impl<B: Backend> NGramInjection<B> {
                 &mut embeddings,
                 num_tokens * heads,
                 num_tokens * heads,
+                0,
                 0,
                 self.embedding_dim / heads,
                 1.0,

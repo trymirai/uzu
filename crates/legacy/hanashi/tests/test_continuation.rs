@@ -37,6 +37,9 @@ fn encoding_with_eos(
     );
     let mut markers = config.parsing.framing_config().tokens;
     markers.extend(["<bos>".to_string(), eos.to_string()]);
+    if let Some(image_pad) = &config.tokens.image_pad_token {
+        markers.push(image_pad.clone());
+    }
     tokenizer.add_special_tokens(&markers.into_iter().map(|value| AddedToken::from(value, true)).collect::<Vec<_>>());
     config.tokens.bos_token_id = tokenizer.token_to_id("<bos>");
     config.tokens.eos_token_id = tokenizer.token_to_id(eos);
@@ -498,4 +501,107 @@ fn inkling_renders_and_streams_tool_turns() {
         "<|content_model_end_sampling|>"
     );
     assert!(encoding.state().text().ends_with(&format!("{calls}{result}")));
+}
+
+#[test]
+fn qwen_tool_results_support_images_and_preserve_call_ordering() {
+    for config in [HanashiConfig::Qwen35, HanashiConfig::Qwen36, HanashiConfig::Qwen38, HanashiConfig::Qwen4] {
+        let mut encoding = encoding(config.clone());
+        let pad_id = encoding.image_pad_token_id().expect("qwen vision config has image_pad_token");
+        let mut messages = history();
+        encoding.encode(messages.clone()).unwrap();
+        let reply = format!("{}{}<|im_end|>", tool_call(r#"{"a":1}"#), tool_call(r#"{"b":2}"#));
+        decode(&mut encoding, &reply);
+        let mut assistant = encoding.state().messages.last().unwrap().clone();
+        let mut ids = Vec::new();
+        for block in &mut assistant.content {
+            if let ChatContentBlock::ToolCall {
+                value,
+            } = block
+            {
+                let id = format!("call_{}", ids.len() + 1);
+                value.identifier = Some(id.clone());
+                ids.push(id);
+            }
+        }
+        assert_eq!(ids.len(), 2);
+        messages.push(assistant);
+        // Supply second result first to also verify call-ID ordering on Qwen4 with multimodal tool results.
+        messages.push(ChatMessage::tool().with_block(ChatContentBlock::ToolCallResult {
+            identifier: Some(ids[1].clone()),
+            name: Some("inspect".into()),
+            value: Value::from(serde_json::json!("second")),
+        }));
+        messages.push(
+            ChatMessage::tool()
+                .with_block(ChatContentBlock::ToolCallResult {
+                    identifier: Some(ids[0].clone()),
+                    name: Some("inspect".into()),
+                    value: Value::from(serde_json::json!("Read image file [image/png]")),
+                })
+                .with_block(ChatContentBlock::Image {
+                    bytes: vec![1, 2, 3],
+                }),
+        );
+        let sampled = encoding.state().tokens.clone();
+        let suffix = encoding.try_append(&messages).unwrap().unwrap();
+        assert!(encoding.state().tokens.starts_with(&sampled));
+        assert_eq!(suffix.iter().filter(|&&id| id == pad_id).count(), 1);
+        let rendered = encoding.state().text();
+        assert!(rendered.contains("Read image file [image/png]<|vision_start|><|image_pad|><|vision_end|>"));
+        if config == HanashiConfig::Qwen4 {
+            let first_pos = rendered.find("Read image file [image/png]").unwrap();
+            let second_pos = rendered.find("second").unwrap();
+            assert!(first_pos < second_pos, "Qwen4 should order multimodal tool results by call id: {rendered}");
+        }
+    }
+}
+
+#[test]
+fn literal_image_pad_token_in_text_never_emits_image_pad_token_id() {
+    let mut encoding = encoding(HanashiConfig::Qwen4);
+    let pad_id = encoding.image_pad_token_id().expect("qwen4 has image_pad_token");
+    let mut messages = history();
+    messages[2] = ChatMessage::user().with_text("Check literal <|image_pad|> in config".into());
+    encoding.encode(messages.clone()).unwrap();
+    assert_eq!(
+        encoding.state().tokens.iter().filter(|token| token.id == pad_id).count(),
+        0,
+        "literal text must not produce image_pad_token_id"
+    );
+    assert!(encoding.state().text().contains("Check literal <|image_pad|> in config"));
+
+    // Follow up with a tool call whose result contains BOTH literal <|image_pad|> AND a real image.
+    decode(&mut encoding, &format!("{}<|im_end|>", tool_call(r#"{"path":"qwen4.json"}"#)));
+    let assistant = encoding.state().messages.last().unwrap().clone();
+    let call_id = assistant.tool_calls()[0].identifier.clone();
+    messages.push(assistant);
+    messages.push(
+        ChatMessage::tool()
+            .with_block(ChatContentBlock::ToolCallResult {
+                identifier: call_id,
+                name: Some("inspect".into()),
+                value: Value::from(serde_json::json!(r#"{"image_pad_token":"<|image_pad|>"}"#)),
+            })
+            .with_block(ChatContentBlock::Image {
+                bytes: vec![4, 5, 6],
+            }),
+    );
+
+    let sampled = encoding.state().tokens.clone();
+    let suffix = encoding.try_append(&messages).unwrap().unwrap();
+    assert!(encoding.state().tokens.starts_with(&sampled), "KV prefix should be reused");
+    assert_eq!(
+        suffix.iter().filter(|&&id| id == pad_id).count(),
+        1,
+        "only the real ChatContentBlock::Image should emit image_pad_token_id"
+    );
+    assert_eq!(encoding.state().tokens.iter().filter(|token| token.id == pad_id).count(), 1);
+    assert!(encoding.state().text().contains(r#"{"image_pad_token":"<|image_pad|>"}"#));
+    assert!(encoding.state().text().contains("<|vision_start|><|image_pad|><|vision_end|>"));
+
+    // Full re-encode must also emit exactly 1 pad_id.
+    encoding.reset().unwrap();
+    encoding.encode(messages).unwrap();
+    assert_eq!(encoding.state().tokens.iter().filter(|token| token.id == pad_id).count(), 1);
 }
