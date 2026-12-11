@@ -156,7 +156,7 @@ fn check_kernel<B: Backend, T: DataTypeRepr + Float + Debug>() {
 
 fn check_sampling<B: Backend, T: DataTypeRepr + Float + Debug>() {
     let context = block_on(B::Context::new()).unwrap();
-    let sampling = Sampling::<B>::new(VOCAB_SIZE as u32, T::data_type());
+    let sampling = Sampling::<B>::new(&context, VOCAB_SIZE as u32, T::data_type()).unwrap();
     let method = SamplingMethod::Stochastic {
         temperature: None,
         top_k: Some(1),

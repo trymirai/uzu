@@ -246,7 +246,8 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
 
         weight_loader.assert_all_tensors_read()?;
 
-        let sampling = Sampling::new(draft_vocab_size, data_type);
+        let sampling =
+            Sampling::new(&*context, draft_vocab_size, data_type).map_err(DFlashSpeculatorLoadError::Backend)?;
 
         let linearize_chain = [
             <B::Kernels as Kernels>::LinearizeChainKernel::new(&*context, false)

@@ -1,4 +1,4 @@
-use std::{mem::size_of, range::Range, sync::OnceLock};
+use std::{mem::size_of, range::Range};
 
 use crate::{
     backends::common::{
@@ -20,19 +20,20 @@ pub use prng::PRng;
 pub struct Sampling<B: Backend> {
     vocab_size: u32,
     data_type: DataType,
-    unified_sampling: OnceLock<<B::Kernels as Kernels>::UnifiedSampling>,
+    unified_sampling: <B::Kernels as Kernels>::UnifiedSampling,
 }
 
 impl<B: Backend> Sampling<B> {
     pub fn new(
+        context: &B::Context,
         vocab_size: u32,
         data_type: DataType,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, B::Error> {
+        Ok(Self {
             vocab_size,
             data_type,
-            unified_sampling: OnceLock::new(),
-        }
+            unified_sampling: <B::Kernels as Kernels>::UnifiedSampling::new(context, data_type)?,
+        })
     }
 }
 
@@ -140,16 +141,7 @@ impl<B: Backend> Sampling<B> {
 
         let mut output = command_buffer.context().create_buffer_gpu(sampling_length as usize * size_of::<u32>())?;
 
-        let unified_sampling = match self.unified_sampling.get() {
-            Some(unified_sampling) => unified_sampling,
-            None => {
-                let unified_sampling =
-                    <B::Kernels as Kernels>::UnifiedSampling::new(command_buffer.context(), self.data_type)?;
-                self.unified_sampling.get_or_init(|| unified_sampling)
-            },
-        };
-
-        unified_sampling.encode(
+        self.unified_sampling.encode(
             logits,
             &mut output,
             seeds,
