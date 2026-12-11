@@ -26,11 +26,6 @@ pub fn new<T>(
     }
 }
 
-#[cfg(test)]
-pub fn parts<T>(allocation: &BlockAllocation<T>) -> (usize, &Arc<T>) {
-    (allocation.region_index, &allocation.page)
-}
-
 impl<T> BlockAllocation<T> {
     pub fn page(&self) -> &T {
         &self.page
