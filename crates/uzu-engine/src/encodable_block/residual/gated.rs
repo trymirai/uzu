@@ -104,8 +104,8 @@ impl<B: Backend> GatedStreamReader<B> {
         })
     }
 
-    /// Returns the normalized streams (`[row_count, stream_count, model_dim]`) and their mix (`[row_count, model_dim]`).
-    fn encode(
+    /// Returns the normalized streams (`[row_count, stream_count, model_dim]`) and their low-rank down projection.
+    fn encode_down(
         &self,
         stream: impl BufferRef<Backend = B>,
         row_offset: u32,
@@ -123,13 +123,23 @@ impl<B: Backend> GatedStreamReader<B> {
             )
             .map_err(ResidualEncodeError::Backend)?;
 
-        let mut low_rank = self.down_projection.encode_input(
+        let low_rank = self.down_projection.encode_input(
             MatmulA::full_precision(&normalized),
             row_count,
             OutputRows::<&B::ScratchBuffer>::Prefix(self.low_rank_dim),
             command_buffer,
         )?;
+        Ok((normalized, low_rank))
+    }
 
+    /// Returns the mix of the normalized streams (`[row_count, model_dim]`).
+    fn encode_mix(
+        &self,
+        normalized: B::ScratchBuffer,
+        mut low_rank: B::ScratchBuffer,
+        row_count: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, ResidualEncodeError<B>> {
         self.low_rank_activation.encode(
             &mut low_rank,
             self.stream_count,
@@ -152,13 +162,13 @@ impl<B: Backend> GatedStreamReader<B> {
             command_buffer,
         );
 
-        Ok((normalized, mixed))
+        Ok(mixed)
     }
 }
 
 pub struct GatedResidualConnection<B: Backend> {
     reader: GatedStreamReader<B>,
-    injection: Box<dyn Linear<B>>,
+    injection: OutputStack<B>,
     update: <B::Kernels as Kernels>::GatedResidualUpdateKernel,
 }
 
@@ -174,12 +184,19 @@ impl<B: Backend> GatedResidualConnection<B> {
         let reader =
             GatedStreamReader::new(model_dim, data_type, config, input_rht, &parameter_tree.subtree("reader"), context)
                 .await?;
-        let injection = <dyn Linear<B>>::new(
+        let injection_tree = parameter_tree.subtree("injection").subtree("weights");
+        let (injection, _) = OutputStack::load(
             config.stream_count * model_dim,
             config.stream_count,
             data_type,
-            false,
-            &parameter_tree.subtree("injection"),
+            data_type,
+            data_type,
+            injection_tree.metadata("spec").map_err(LinearBlockError::from)?,
+            &injection_tree,
+            None,
+            InputPreparationMode::InLinear,
+            InputAccess::Preserve,
+            OutputBasis::Original,
             context,
         )
         .await?;
@@ -204,9 +221,17 @@ impl<B: Backend> GatedResidualConnection<B> {
             &mut <B::CommandBuffer as CommandBuffer>::Encoding,
         ) -> Result<B::ScratchBuffer, E>,
     ) -> Result<B::ScratchBuffer, E> {
-        let (normalized, mixed) = self.reader.encode(&stream, 0, row_count, command_buffer)?;
-        let injection_logits =
-            self.injection.encode(normalized, row_count, command_buffer).map_err(ResidualEncodeError::LinearEncode)?;
+        let (normalized, low_rank) = self.reader.encode_down(&stream, 0, row_count, command_buffer)?;
+        let injection_logits = self
+            .injection
+            .encode_input(
+                MatmulA::full_precision(&normalized),
+                row_count,
+                OutputRows::<&B::ScratchBuffer>::Prefix(self.reader.stream_count),
+                command_buffer,
+            )
+            .map_err(ResidualEncodeError::LinearEncode)?;
+        let mixed = self.reader.encode_mix(normalized, low_rank, row_count, command_buffer)?;
 
         let input = encode_pre_norm(pre_norm, MaybeOwned::Owned(mixed), row_count, command_buffer)?;
         let update = sublayer_body(SublayerInput::Single(input), command_buffer)?;
@@ -300,7 +325,7 @@ impl<B: Backend> GatedResidualHead<B> {
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, ResidualEncodeError<B>> {
         let stream = stream.as_single().unwrap();
-        let (_, mixed) = self.reader.encode(stream, row_offset, row_count, command_buffer)?;
-        Ok(mixed)
+        let (normalized, low_rank) = self.reader.encode_down(stream, row_offset, row_count, command_buffer)?;
+        self.reader.encode_mix(normalized, low_rank, row_count, command_buffer)
     }
 }
