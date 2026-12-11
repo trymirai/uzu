@@ -11,6 +11,10 @@ pub trait Context: Sized + Send + Sync {
 
     fn device_name(&self) -> Option<&str>;
 
+    fn gpu_core_count(&self) -> u32 {
+        1
+    }
+
     fn create_command_buffer(
         &self,
         name: Option<&str>,

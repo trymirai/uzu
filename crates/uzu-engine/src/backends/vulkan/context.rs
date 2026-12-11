@@ -13,7 +13,7 @@ use crate::backends::{
     },
     vulkan::{
         Error, VkBuffer, VkBufferCpuGpu, VkCommandBufferEncoding, VkCommandQueue, VkDevice, VkHostBuffer, VkPipelines,
-        VkSparseBuffer, Vulkan,
+        VkSparseBuffer, Vulkan, command_buffer::UNREPORTED_CORES,
     },
 };
 
@@ -75,6 +75,10 @@ impl Context for VkContext {
 
     fn device_name(&self) -> Option<&str> {
         Some(&self.device.physical_device.name)
+    }
+
+    fn gpu_core_count(&self) -> u32 {
+        self.device.physical_device.gpu_core_count.unwrap_or(UNREPORTED_CORES)
     }
 
     fn create_command_buffer(

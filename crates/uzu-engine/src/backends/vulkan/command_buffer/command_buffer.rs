@@ -37,7 +37,7 @@ const SLICE_MAX_BYTES_DISCRETE: u64 = 32 << 30;
 const SLICE_MAX_BYTES_INTEGRATED: u64 = 8 << 30;
 const SLICE_FLOPS_PER_CORE_SCALAR: u64 = 16_000_000_000;
 const SLICE_FLOPS_PER_CORE_TENSOR: u64 = 128_000_000_000;
-const UNREPORTED_CORES: u32 = 16;
+pub const UNREPORTED_CORES: u32 = 16;
 
 const SHADER_AND_TRANSFER_STAGES: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::from_raw(
     vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw() | vk::PipelineStageFlags2::ALL_TRANSFER.as_raw(),
