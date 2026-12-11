@@ -377,7 +377,10 @@ fn child_pool_indices() -> Vec<u32> {
     (0..CAPACITY).map(|entry| CHILD_INDEX[entry % CHILDREN] + (entry / CHILDREN) as u32).collect()
 }
 
-fn run_edges<B: Backend>(refine: bool) -> EdgesOutput {
+fn run_edges<B: Backend>(
+    refine: bool,
+    stage_only: bool,
+) -> EdgesOutput {
     let context = create_context::<B>();
     let tree = tree();
     let (metadata, ids, features) = pool_inputs();
@@ -426,7 +429,9 @@ fn run_edges<B: Backend>(refine: bool) -> EdgesOutput {
     let mut frontier = u32s(&tree.frontier);
     let mut packed_tree = u32s(&tree.packed_tree);
     let mut child_inputs = bf16_buffer(&vec![0.0; CAPACITY * (WIDTH as usize + 4)]);
-    let kernel = <B::Kernels as Kernels>::ConfidenceHeadEdgesKernel::new(&context, WIDTH, EDGE_HIDDEN, refine).unwrap();
+    let kernel =
+        <B::Kernels as Kernels>::ConfidenceHeadEdgesKernel::new(&context, WIDTH, EDGE_HIDDEN, refine, stage_only)
+            .unwrap();
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     kernel.encode(
         (!refine).then_some(&node_metadata),
@@ -477,7 +482,7 @@ fn run_edges<B: Backend>(refine: bool) -> EdgesOutput {
 fn edges_match_cpu() {
     let tree = tree();
     for refine in [false, true] {
-        let expected = run_edges::<Cpu>(refine);
+        let expected = run_edges::<Cpu>(refine, false);
         let edges = frontier_floats(&expected.frontier, FrontierIdx::EdgeLogprobBits);
         assert!(edges[..8].iter().chain(&edges[12..]).all(|edge| *edge < 0.0));
         if refine {
@@ -491,7 +496,7 @@ fn edges_match_cpu() {
             }
         }
         for_each_non_cpu_backend!(|B| {
-            let actual = run_edges::<B>(refine);
+            let actual = run_edges::<B>(refine, false);
             for field in [FrontierIdx::EdgeLogprobBits, FrontierIdx::PathLogprobBits] {
                 assert_close(
                     "frontier",
@@ -506,6 +511,19 @@ fn edges_match_cpu() {
             assert_eq!(actual.child_pools, expected.child_pools);
             assert_eq!(actual.slot_rows, expected.slot_rows);
             assert_eq!(actual.row_slots, expected.row_slots);
+            if !refine {
+                let staged = run_edges::<B>(false, true);
+                let bits = |values: &[f32]| values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&staged.child_inputs), bits(&actual.child_inputs));
+                assert_eq!(bits(&staged.child_numbers), bits(&actual.child_numbers));
+                assert_eq!(staged.child_pools, actual.child_pools);
+                assert_eq!(staged.slot_rows, actual.slot_rows);
+                assert_eq!(staged.row_slots, actual.row_slots);
+                if matches!(B::NAME, "metal" | "vulkan") {
+                    assert_eq!(staged.frontier, tree.frontier);
+                    assert_eq!(staged.packed_tree, tree.packed_tree);
+                }
+            }
         });
     }
 }

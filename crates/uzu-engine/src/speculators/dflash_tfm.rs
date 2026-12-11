@@ -254,10 +254,20 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             <B::Kernels as Kernels>::LinearizeChainKernel::new(&*context, true)
                 .map_err(DFlashSpeculatorLoadError::Backend)?,
         ];
+        let tree_and_frontier_slots = match &shape.construction_method {
+            DFlashTfmTreeConstructionMethod::Weaver {
+                rounds,
+                expand_per_round,
+                expand_width,
+                ..
+            } => (1 + rounds.saturating_sub(1) * expand_per_round) * (1 + expand_width),
+            DFlashTfmTreeConstructionMethod::Argmax => 0,
+        };
+        let slots_per_thread = tree_and_frontier_slots.div_ceil(256).max(1);
         let linearize_tree = [
-            <B::Kernels as Kernels>::LinearizeTreeKernel::new(&*context, false)
+            <B::Kernels as Kernels>::LinearizeTreeKernel::new(&*context, false, slots_per_thread)
                 .map_err(DFlashSpeculatorLoadError::Backend)?,
-            <B::Kernels as Kernels>::LinearizeTreeKernel::new(&*context, true)
+            <B::Kernels as Kernels>::LinearizeTreeKernel::new(&*context, true, slots_per_thread)
                 .map_err(DFlashSpeculatorLoadError::Backend)?,
         ];
 

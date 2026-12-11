@@ -238,6 +238,7 @@ impl<B: Backend> ConfidenceHead<B> {
         packed_tree: impl BufferMut<Backend = B>,
         frontier: impl BufferMut<Backend = B>,
         rows: u32,
+        final_round: bool,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) {
         self.nodes.encode(
@@ -273,6 +274,7 @@ impl<B: Backend> ConfidenceHead<B> {
             Some(&mut step.child_inputs),
             step.params,
             rows,
+            final_round && self.tree_attention.is_some(),
             command_buffer,
         );
     }
@@ -321,6 +323,7 @@ impl<B: Backend> ConfidenceHead<B> {
             None::<&mut B::ScratchBuffer>,
             step.params,
             slots,
+            false,
             command_buffer,
         );
         Ok(())

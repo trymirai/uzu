@@ -61,6 +61,7 @@ impl LinearizeTreeKernel for VkLinearizeTree {
     fn new(
         context: &VkContext,
         with_seeds: bool,
+        _slots_per_thread: u32,
     ) -> Result<Self, Error> {
         LinearizeTreeVulkanKernel::new(context, with_seeds).map(Self)
     }

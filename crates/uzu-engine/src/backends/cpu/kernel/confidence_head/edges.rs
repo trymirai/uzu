@@ -46,7 +46,9 @@ pub fn confidence_head_edges(
     #[specialize] model_dim: u32,
     #[specialize] edge_hidden: u32,
     #[specialize] refine: bool,
+    #[specialize] stage_only: bool,
 ) {
+    let _ = stage_only;
     let (slots, candidates, children) =
         (params.tree_slot_count as usize, params.candidates as usize, params.children as usize);
     let (width, hidden, groups) = (model_dim as usize, edge_hidden as usize, groups as usize);
