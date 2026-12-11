@@ -114,7 +114,7 @@ void edges_layer_norm(
 }
 
 [[Kernel]] [[Public]]
-[[Precondition("new", "!stage_only")]]
+// Vulkan uses full scoring for stage-only requests.
 func ConfidenceHeadEdges(
   [[Optional("!refine")]] Ptr<uint, Access.Read> node_metadata,
   [[Optional("!refine")]] Ptr<uint, Access.Read> node_valid,
