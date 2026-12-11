@@ -5,6 +5,8 @@
 using namespace metal;
 
 namespace uzu::sampling {
+static constant constexpr uint32_t THREADGROUPS_PER_SPLIT_ROW = 4;
+
 static constant constexpr uint32_t ROW_ARRIVAL_COUNTER_WORDS = 32;
 
 static constant constexpr uint32_t ROW_PARTIALS_WORDS = 64;

@@ -200,10 +200,6 @@ impl Context for MetalContext {
         Some(&self.device_name)
     }
 
-    fn gpu_core_count(&self) -> u32 {
-        self.gpu_core_count
-    }
-
     fn create_command_buffer(
         &self,
         name: Option<&str>,

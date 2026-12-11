@@ -1,3 +1,5 @@
+static const uint THREADGROUPS_PER_SPLIT_ROW = 4;
+
 static const uint ROW_ARRIVAL_COUNTER_WORDS = 32;
 
 static const uint ROW_PARTIALS_WORDS = 64;

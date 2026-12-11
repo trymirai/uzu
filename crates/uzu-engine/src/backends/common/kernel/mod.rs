@@ -16,6 +16,7 @@ pub mod radix_top_k_small;
 #[cfg(any(backend = "metal", backend = "vulkan"))]
 pub mod tree_verify_blocks;
 mod trellis;
+pub mod unified_sampling;
 
 pub use activation_transform::{ActivationQuantization, ActivationTransform};
 pub use attention::{AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig};
@@ -37,6 +38,7 @@ pub trait Kernels: Sized {
     type MatmulKernel: matmul::MatmulKernel<Backend = Self::Backend>;
     type MoeKernel: moe::MoeKernel<Backend = Self::Backend>;
     type RadixTopKSmall: radix_top_k_small::RadixTopKSmall<Backend = Self::Backend>;
+    type UnifiedSampling: unified_sampling::UnifiedSampling<Backend = Self::Backend>;
 }
 
 #[cfg(any(backend = "webgpu", backend = "cpu", backend = "vulkan"))]

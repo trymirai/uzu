@@ -1,16 +1,9 @@
-use std::{
-    collections::{HashMap, hash_map::Entry},
-    mem::size_of,
-    range::Range,
-};
-
-use parking_lot::Mutex;
+use std::{mem::size_of, range::Range, sync::OnceLock};
 
 use crate::{
     backends::common::{
         Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Context, GpuBuffer, Kernels,
-        gpu_types::sampling::ROW_SYNC_SCRATCH_WORDS,
-        kernel::{RepetitionPenaltyKernel, UnifiedSamplingKernel},
+        kernel::{RepetitionPenaltyKernel, unified_sampling::UnifiedSampling},
     },
     data_type::DataType,
     encodable_block::batch_topology::BatchTopology,
@@ -27,7 +20,7 @@ pub use prng::PRng;
 pub struct Sampling<B: Backend> {
     vocab_size: u32,
     data_type: DataType,
-    unified_kernels: Mutex<HashMap<UnifiedSamplingKey, <B::Kernels as Kernels>::UnifiedSamplingKernel>>,
+    unified_sampling: OnceLock<<B::Kernels as Kernels>::UnifiedSampling>,
 }
 
 impl<B: Backend> Sampling<B> {
@@ -38,7 +31,7 @@ impl<B: Backend> Sampling<B> {
         Self {
             vocab_size,
             data_type,
-            unified_kernels: Mutex::new(HashMap::new()),
+            unified_sampling: OnceLock::new(),
         }
     }
 }
@@ -66,17 +59,6 @@ impl SamplingMethod {
             } => *suffix_repetition_length,
         }
     }
-}
-
-#[derive(PartialEq, Eq, Hash)]
-struct UnifiedSamplingKey {
-    is_stochastic: bool,
-    has_bitmask: bool,
-    has_temperature: bool,
-    has_top_k: bool,
-    has_top_p: bool,
-    has_min_p: bool,
-    threadgroups_per_row: u32,
 }
 
 // TODO: repetition penalties shouldn't be stochastic only
@@ -112,23 +94,6 @@ impl<B: Backend> Sampling<B> {
             };
 
         assert_eq!(is_stochastic, seeds.is_some(), "mismatch between sampling method type and seeds presence");
-
-        // A row's groups must all be resident at once.
-        let threadgroups_per_row = if is_stochastic && sampling_length < command_buffer.context().gpu_core_count() {
-            4
-        } else {
-            1
-        };
-
-        let key = UnifiedSamplingKey {
-            is_stochastic,
-            has_bitmask: bitmask.is_some(),
-            has_temperature: temperature.is_some(),
-            has_top_k: top_k.is_some(),
-            has_top_p: top_p.is_some(),
-            has_min_p: min_p.is_some(),
-            threadgroups_per_row,
-        };
 
         let penalized_logits = if let Some(repetition_penalty) = repetition_penalty {
             let suffix_repetition_length =
@@ -173,42 +138,18 @@ impl<B: Backend> Sampling<B> {
             },
         };
 
-        let mut unified_kernels = self.unified_kernels.lock();
-        let entry = unified_kernels.entry(key);
-        let kernel = match entry {
-            Entry::Occupied(occupied) => occupied.into_mut(),
-            Entry::Vacant(vacant) => {
-                let key = vacant.key();
+        let mut output = command_buffer.context().create_buffer_gpu(sampling_length as usize * size_of::<u32>())?;
 
-                let kernel = <B::Kernels as Kernels>::UnifiedSamplingKernel::new(
-                    command_buffer.context(),
-                    self.data_type,
-                    key.threadgroups_per_row,
-                    key.is_stochastic,
-                    key.has_bitmask,
-                    key.has_temperature,
-                    key.has_top_k,
-                    key.has_top_p,
-                    key.has_min_p,
-                )?;
-
-                vacant.insert(kernel)
+        let unified_sampling = match self.unified_sampling.get() {
+            Some(unified_sampling) => unified_sampling,
+            None => {
+                let unified_sampling =
+                    <B::Kernels as Kernels>::UnifiedSampling::new(command_buffer.context(), self.data_type)?;
+                self.unified_sampling.get_or_init(|| unified_sampling)
             },
         };
 
-        let mut output = command_buffer.context().create_buffer_gpu(sampling_length as usize * size_of::<u32>())?;
-
-        let mut sync_scratch = (threadgroups_per_row > 1)
-            .then(|| {
-                command_buffer.allocate_constant_from_slice(&vec![
-                    0u32;
-                    sampling_length as usize
-                        * ROW_SYNC_SCRATCH_WORDS as usize
-                ])
-            })
-            .transpose()?;
-
-        kernel.encode(
+        unified_sampling.encode(
             logits,
             &mut output,
             seeds,
@@ -219,9 +160,8 @@ impl<B: Backend> Sampling<B> {
             min_p,
             self.vocab_size,
             sampling_length,
-            sync_scratch.as_mut(),
             command_buffer,
-        );
+        )?;
 
         Ok(output)
     }
