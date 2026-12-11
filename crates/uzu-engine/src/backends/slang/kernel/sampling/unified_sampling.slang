@@ -2,7 +2,8 @@
 import definitions;
 
 [[Variants("T", "float, BFloat16")]]
-[[Public]] [[Kernel]] func UnifiedSampling<T>(
+[[Variants("THREADGROUPS_PER_ROW", "1, 4")]]
+[[Public]] [[Kernel]] func UnifiedSampling<T, let THREADGROUPS_PER_ROW: uint32_t>(
   StructuredBuffer<T> logits,
   RWStructuredBuffer<uint32_t> output,
   [[Optional("is_stochastic")]] StructuredBuffer<uint64_t> seeds,
@@ -13,6 +14,7 @@ import definitions;
   [[Optional("has_min_p")]] float min_p,
   uint32_t vocab_size,
   uint32_t batch_size,
+  [[Optional("THREADGROUPS_PER_ROW > 1")]] RWStructuredBuffer<uint32_t> sync_scratch,
   [[Specialize]] bool is_stochastic,
   [[Specialize]] bool has_bitmask,
   [[Specialize]] bool has_temperature,
@@ -20,8 +22,8 @@ import definitions;
   [[Specialize]] bool has_top_p,
   [[Specialize]] bool has_min_p,
   ThreadContext thread_context,
-  [[Groups("batch_size")]] uint32_t batch_idx,
-  [[Threads("1024")]] uint32_t thread_idx,
+  [[Groups("batch_size * THREADGROUPS_PER_ROW")]] uint32_t group_idx,
+  [[Threads("1024 / THREADGROUPS_PER_ROW")]] uint32_t thread_idx,
 ) {
   // TODO
 }
