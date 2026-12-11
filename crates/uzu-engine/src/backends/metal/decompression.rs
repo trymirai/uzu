@@ -1,6 +1,6 @@
 use std::ptr::null_mut;
 
-const COMPRESSION_LZFSE: i32 = 0x801;
+const COMPRESSION_LZMESH: i32 = 0xE05;
 
 #[link(name = "compression")]
 unsafe extern "C" {
@@ -28,7 +28,7 @@ pub fn decompress(src: &[u8]) -> Vec<u8> {
             src_body.as_ptr(),
             src_body.len(),
             null_mut(),
-            COMPRESSION_LZFSE,
+            COMPRESSION_LZMESH,
         );
         assert!(decompressed_size > 0 && decompressed_size == size, "decompression failed");
         output.set_len(decompressed_size);

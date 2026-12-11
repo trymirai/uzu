@@ -1,10 +1,17 @@
-//! Tuned GEMM tile and split-K policy.
+//! Tuned GEMM tile, split-K, and output RHT policy.
 //!
 //! These functions are the retunable part of GEMM dispatch: they map shape
 //! features to choices. Eligibility, fallbacks, and legality stay in
 //! `selection.rs`.
 
-use crate::backends::metal::gpu_types::gemm::GemmTiling;
+use super::{GemmEngine, GemmPlan};
+use crate::backends::{
+    common::{
+        gpu_types::gemm::{GemmBPrologueKind, GemmDTransform},
+        kernel::matmul::MatmulShape,
+    },
+    metal::gpu_types::gemm::GemmTiling,
+};
 
 const MXU_DEFAULT_TILE: GemmTiling = GemmTiling::Tile64x64x256_Simdgroups2x2;
 
@@ -138,5 +145,32 @@ pub(super) fn split_k_target_tiles(
         (true, GemmTiling::Tile16x32x256_Simdgroups1x1x4, _) => SPLIT_K_TARGET_TILES_A8_TILE16X32_K_SPLIT,
         (true, _, _) => SPLIT_K_TARGET_TILES_A8,
         (false, _, _) => SPLIT_K_TARGET_TILES_FP,
+    }
+}
+
+pub(super) fn stage_rht(
+    plan: GemmPlan,
+    shape: MatmulShape,
+    transform: GemmDTransform,
+) -> bool {
+    if !transform.contains(GemmDTransform::RHT) {
+        return false;
+    }
+    if plan.engine == GemmEngine::Simdgroup {
+        return true;
+    }
+    if plan.tiling.simdgroups_k() > 1 {
+        return false;
+    }
+
+    let tiles = shape.m.div_ceil(plan.tiling.block_m()).saturating_mul(shape.n.div_ceil(plan.tiling.block_n()));
+    match (shape.b_bits, shape.b_prologue) {
+        (Some(2), _) => tiles >= 1024,
+        (Some(4), GemmBPrologueKind::ScaleZeroPointDequant) => shape.m >= 128 && shape.n >= 16_384,
+        (Some(8), _) if (33..64).contains(&shape.m) && shape.n >= 32_768 => true,
+        (Some(8), GemmBPrologueKind::ScaleSymmetricDequant) if shape.b_group_size == Some(64) => {
+            tiles > 4 && (shape.m >= 64 || (shape.m > 32 && shape.n >= 12_288))
+        },
+        _ => false,
     }
 }

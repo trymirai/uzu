@@ -1,7 +1,6 @@
 import ArgumentParser
 import Foundation
 
-@available(macOS 26.0, iOS 26.0, *)
 @main
 struct Example: AsyncParsableCommand {
     static var configuration = CommandConfiguration(

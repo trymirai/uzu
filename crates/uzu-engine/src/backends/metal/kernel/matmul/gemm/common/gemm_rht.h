@@ -5,7 +5,7 @@
 
 using namespace metal;
 
-template <typename T, typename BiasT, bool SINGLE_SIMDGROUP = false, typename Source>
+template <typename T, typename BiasT, typename Source>
 static METAL_FUNC void apply_output_random_hadamard_transform(
     Source source,
     uint source_stride,
@@ -23,9 +23,8 @@ static METAL_FUNC void apply_output_random_hadamard_transform(
   const ushort simd_lane = thread_context.simd_lane_id;
   const ushort lane_row = simd_lane / hadamard::LANES_PER_BLOCK;
   const ushort lane_column = simd_lane % hadamard::LANES_PER_BLOCK * hadamard::VECTOR_SIZE;
-  for (ushort first_row = (SINGLE_SIMDGROUP ? 0 : thread_context.simdgroup_index) * ROWS_PER_PASS;
-       first_row < tile_block_rows;
-       first_row += (SINGLE_SIMDGROUP ? 1 : simdgroup_count) * ROWS_PER_PASS) {
+  for (ushort first_row = thread_context.simdgroup_index * ROWS_PER_PASS; first_row < tile_block_rows;
+       first_row += simdgroup_count * ROWS_PER_PASS) {
     const ushort row = first_row + lane_row;
     const bool active = row < tile_block_rows;
     const auto source_row = source + size_t(row) * source_stride;
@@ -34,11 +33,11 @@ static METAL_FUNC void apply_output_random_hadamard_transform(
       const float4 values = active ? float4(load_vec4(source_row + column)) : 0.0f;
       const float4 rotated = hadamard::simdgroup_transform_vector(simd_lane, values, HADAMARD_TRANSFORM_BLOCK_SIZE);
       if (active) {
-        auto result = vec<T, hadamard::VECTOR_SIZE>(rotated * float4(load_vec4(rht_factors_block + column)));
+        float4 result = rotated * float4(load_vec4(rht_factors_block + column));
         if (apply_bias) {
-          result = vec<T, hadamard::VECTOR_SIZE>(float4(result) + float4(load_vec4(bias_block + column)));
+          result += float4(load_vec4(bias_block + column));
         }
-        store_vec4(output_row + column, result);
+        store_vec4(output_row + column, vec<T, hadamard::VECTOR_SIZE>(result));
       }
     }
   }
