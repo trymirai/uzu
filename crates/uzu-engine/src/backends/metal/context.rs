@@ -166,9 +166,9 @@ impl Context for MetalContext {
             event_value: 0,
         };
 
-        // 1 MiB packs small weights, per-step decode buffers, and 256 KiB constant pages while bounding sub-block pinning.
+        // Sub-allocate buffers up to 1 MiB from shared pages.
         let min_page_size = 1024 * 1024;
-        // 64 MiB keeps overlapping decode pages and turn scratch warm without caching large prefill or MoE unpack spikes.
+        // Cache up to 64 MiB of empty pages before releasing MTLBuffers.
         let max_empty_bytes = 64 * 1024 * 1024;
         let block_allocator = BlockAllocator::new(min_page_size, max_empty_bytes);
 

@@ -48,18 +48,17 @@ impl<T> BlockAllocator<T> {
     pub fn allocate<E>(
         self: &Arc<Self>,
         size: usize,
-        create_page: impl FnOnce(usize) -> Result<T, E>,
+        upstream: impl FnOnce(usize) -> Result<T, E>,
     ) -> Result<BlockAllocation<T>, E> {
         assert!(size > 0);
 
-        let aligned_size = size.checked_next_multiple_of(REGION_ALIGNMENT).unwrap();
-        let cached_region = self.take_cached_region(aligned_size);
+        let aligned_size = size.next_multiple_of(REGION_ALIGNMENT);
 
-        let (region_index, page_offset, page) = match cached_region {
+        let (region_index, page_offset, page) = match self.take_cached_region(aligned_size) {
             Some(hit) => hit,
             None => {
                 let page_size = aligned_size.max(self.min_page_size);
-                let page = Arc::new(create_page(page_size)?);
+                let page = Arc::new(upstream(page_size)?);
 
                 let mut state = self.state.lock();
                 let region_index = state.insert_region(0, page_size, DUMMY_REGION, DUMMY_REGION);
@@ -103,64 +102,64 @@ impl<T> BlockAllocator<T> {
         let page_offset = state.regions[region_index].page_offset;
         Some((region_index, page_offset, page))
     }
+}
 
-    fn free_region(
-        &self,
-        mut region_index: usize,
-        page: &Arc<T>,
-    ) {
-        let mut state = self.state.lock();
+pub fn free<T>(
+    allocator: &BlockAllocator<T>,
+    mut region_index: usize,
+    page: &Arc<T>,
+) {
+    let mut state = allocator.state.lock();
 
-        let left_neighbor = state.regions[region_index].previous_on_page;
-        let right_neighbor = state.regions[region_index].next_on_page;
+    let left_neighbor = state.regions[region_index].previous_on_page;
+    let right_neighbor = state.regions[region_index].next_on_page;
 
-        if state.regions[right_neighbor].page_when_free.is_some() {
-            state.unlink_from_bin(right_neighbor);
-            state.merge_adjacent_regions(region_index, right_neighbor);
-        }
-
-        if state.regions[left_neighbor].page_when_free.is_some() {
-            state.unlink_from_bin(left_neighbor);
-            state.merge_adjacent_regions(left_neighbor, region_index);
-            region_index = left_neighbor;
-        }
-
-        if !state.is_whole_page(region_index) {
-            state.link_into_bin(region_index, page.clone());
-            return;
-        }
-
-        let page_size = state.regions[region_index].size;
-        if page_size > self.max_empty_bytes {
-            state.recycled_region_slots.push(region_index);
-            return;
-        }
-
-        if page_size <= self.min_page_size {
-            state.link_into_bin(region_index, page.clone());
-        } else {
-            state.regions[region_index].page_when_free = Some(page.clone());
-        }
-        state.push_empty_page(region_index);
-
-        let mut evicted_pages = Vec::new();
-        while state.cached_empty_bytes > self.max_empty_bytes {
-            let oldest_empty = state.regions[DUMMY_REGION].next_empty_page;
-            state.remove_empty_page(oldest_empty);
-
-            let evicted_page = if state.regions[oldest_empty].size <= self.min_page_size {
-                state.unlink_from_bin(oldest_empty)
-            } else {
-                state.regions[oldest_empty].page_when_free.take().unwrap()
-            };
-
-            evicted_pages.push(evicted_page);
-            state.recycled_region_slots.push(oldest_empty);
-        }
-
-        drop(state);
-        drop(evicted_pages);
+    if state.regions[right_neighbor].page_when_free.is_some() {
+        state.unlink_from_bin(right_neighbor);
+        state.merge_adjacent_regions(region_index, right_neighbor);
     }
+
+    if state.regions[left_neighbor].page_when_free.is_some() {
+        state.unlink_from_bin(left_neighbor);
+        state.merge_adjacent_regions(left_neighbor, region_index);
+        region_index = left_neighbor;
+    }
+
+    if !state.is_whole_page(region_index) {
+        state.link_into_bin(region_index, page.clone());
+        return;
+    }
+
+    let page_size = state.regions[region_index].size;
+    if page_size > allocator.max_empty_bytes {
+        state.recycled_region_slots.push(region_index);
+        return;
+    }
+
+    if page_size <= allocator.min_page_size {
+        state.link_into_bin(region_index, page.clone());
+    } else {
+        state.regions[region_index].page_when_free = Some(page.clone());
+    }
+    state.push_empty_page(region_index);
+
+    let mut evicted_pages = Vec::new();
+    while state.cached_empty_bytes > allocator.max_empty_bytes {
+        let oldest_empty = state.regions[DUMMY_REGION].next_empty_page;
+        state.remove_empty_page(oldest_empty);
+
+        let evicted_page = if state.regions[oldest_empty].size <= allocator.min_page_size {
+            state.unlink_from_bin(oldest_empty)
+        } else {
+            state.regions[oldest_empty].page_when_free.take().unwrap()
+        };
+
+        evicted_pages.push(evicted_page);
+        state.recycled_region_slots.push(oldest_empty);
+    }
+
+    drop(state);
+    drop(evicted_pages);
 }
 
 impl<T> State<T> {
@@ -335,7 +334,7 @@ impl<T> State<T> {
             return Some(own_head);
         }
 
-        let search_bin = bin_index(needed_size - 1) + 1;
+        let search_bin = own_bin + 1;
         let search_class = search_bin >> SUB_BIN_SHIFT;
         let search_sub_bin = search_bin & (SUB_BINS_PER_CLASS - 1);
 
@@ -370,14 +369,6 @@ impl<T> State<T> {
 
         self.recycled_region_slots.push(right_index);
     }
-}
-
-pub fn free<T>(
-    allocator: &BlockAllocator<T>,
-    region_index: usize,
-    page: &Arc<T>,
-) {
-    allocator.free_region(region_index, page);
 }
 
 fn bin_index(size: usize) -> usize {

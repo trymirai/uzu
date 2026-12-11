@@ -9,20 +9,20 @@ pub struct BlockAllocation<T> {
     allocator: Arc<BlockAllocator<T>>,
     page: Arc<T>,
     region_index: usize,
-    byte_range: Range<usize>,
+    range: Range<usize>,
 }
 
 pub fn new<T>(
     allocator: Arc<BlockAllocator<T>>,
     page: Arc<T>,
     region_index: usize,
-    byte_range: Range<usize>,
+    range: Range<usize>,
 ) -> BlockAllocation<T> {
     BlockAllocation {
         allocator,
         page,
         region_index,
-        byte_range,
+        range,
     }
 }
 
@@ -32,7 +32,7 @@ impl<T> BlockAllocation<T> {
     }
 
     pub fn range(&self) -> Range<usize> {
-        self.byte_range
+        self.range
     }
 }
 
