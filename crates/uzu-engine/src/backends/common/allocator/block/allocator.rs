@@ -38,20 +38,10 @@ impl<T> BlockAllocator<T> {
     ) -> Arc<Self> {
         assert!(min_page_size > 0 && min_page_size.is_multiple_of(REGION_ALIGNMENT));
 
-        let mut state = State {
-            regions: Vec::new(),
-            recycled_region_slots: Vec::new(),
-            bin_heads: [DUMMY_REGION; BIN_COUNT],
-            non_empty_classes: 0,
-            non_empty_sub_bins: [0; SIZE_CLASS_COUNT],
-            cached_empty_bytes: 0,
-        };
-        Self::insert_region(&mut state, 0, 0, DUMMY_REGION, DUMMY_REGION);
-
         Arc::new(Self {
             min_page_size,
             max_empty_bytes,
-            state: Mutex::new(state),
+            state: Mutex::new(State::new()),
         })
     }
 
@@ -72,8 +62,8 @@ impl<T> BlockAllocator<T> {
                 let page = Arc::new(create_page(page_size)?);
 
                 let mut state = self.state.lock();
-                let region_index = Self::insert_region(&mut state, 0, page_size, DUMMY_REGION, DUMMY_REGION);
-                Self::split_trailing_free_space(&mut state, region_index, aligned_size, &page);
+                let region_index = state.insert_region(0, page_size, DUMMY_REGION, DUMMY_REGION);
+                state.split_trailing_free_space(region_index, aligned_size, &page);
 
                 (region_index, 0, page)
             },
@@ -92,7 +82,7 @@ impl<T> BlockAllocator<T> {
             let mut candidate = state.regions[DUMMY_REGION].previous_empty_page;
             while candidate != DUMMY_REGION {
                 if state.regions[candidate].size == needed_size {
-                    Self::remove_empty_page(&mut state, candidate);
+                    state.remove_empty_page(candidate);
                     let page = state.regions[candidate].page_when_free.take().unwrap();
                     return Some((candidate, 0, page));
                 }
@@ -101,14 +91,14 @@ impl<T> BlockAllocator<T> {
             return None;
         }
 
-        let region_index = Self::find_free_region(&state, needed_size)?;
-        let page = Self::unlink_from_bin(&mut state, region_index);
+        let region_index = state.find_free_region(needed_size)?;
+        let page = state.unlink_from_bin(region_index);
 
-        if Self::is_whole_page(&state, region_index) {
-            Self::remove_empty_page(&mut state, region_index);
+        if state.is_whole_page(region_index) {
+            state.remove_empty_page(region_index);
         }
 
-        Self::split_trailing_free_space(&mut state, region_index, needed_size, &page);
+        state.split_trailing_free_space(region_index, needed_size, &page);
 
         let page_offset = state.regions[region_index].page_offset;
         Some((region_index, page_offset, page))
@@ -125,18 +115,18 @@ impl<T> BlockAllocator<T> {
         let right_neighbor = state.regions[region_index].next_on_page;
 
         if state.regions[right_neighbor].page_when_free.is_some() {
-            Self::unlink_from_bin(&mut state, right_neighbor);
-            Self::merge_adjacent_regions(&mut state, region_index, right_neighbor);
+            state.unlink_from_bin(right_neighbor);
+            state.merge_adjacent_regions(region_index, right_neighbor);
         }
 
         if state.regions[left_neighbor].page_when_free.is_some() {
-            Self::unlink_from_bin(&mut state, left_neighbor);
-            Self::merge_adjacent_regions(&mut state, left_neighbor, region_index);
+            state.unlink_from_bin(left_neighbor);
+            state.merge_adjacent_regions(left_neighbor, region_index);
             region_index = left_neighbor;
         }
 
-        if !Self::is_whole_page(&state, region_index) {
-            Self::link_into_bin(&mut state, region_index, page.clone());
+        if !state.is_whole_page(region_index) {
+            state.link_into_bin(region_index, page.clone());
             return;
         }
 
@@ -147,19 +137,19 @@ impl<T> BlockAllocator<T> {
         }
 
         if page_size <= self.min_page_size {
-            Self::link_into_bin(&mut state, region_index, page.clone());
+            state.link_into_bin(region_index, page.clone());
         } else {
             state.regions[region_index].page_when_free = Some(page.clone());
         }
-        Self::push_empty_page(&mut state, region_index);
+        state.push_empty_page(region_index);
 
         let mut evicted_pages = Vec::new();
         while state.cached_empty_bytes > self.max_empty_bytes {
             let oldest_empty = state.regions[DUMMY_REGION].next_empty_page;
-            Self::remove_empty_page(&mut state, oldest_empty);
+            state.remove_empty_page(oldest_empty);
 
             let evicted_page = if state.regions[oldest_empty].size <= self.min_page_size {
-                Self::unlink_from_bin(&mut state, oldest_empty)
+                state.unlink_from_bin(oldest_empty)
             } else {
                 state.regions[oldest_empty].page_when_free.take().unwrap()
             };
@@ -171,9 +161,24 @@ impl<T> BlockAllocator<T> {
         drop(state);
         drop(evicted_pages);
     }
+}
+
+impl<T> State<T> {
+    fn new() -> Self {
+        let mut state = Self {
+            regions: Vec::new(),
+            recycled_region_slots: Vec::new(),
+            bin_heads: [DUMMY_REGION; BIN_COUNT],
+            non_empty_classes: 0,
+            non_empty_sub_bins: [0; SIZE_CLASS_COUNT],
+            cached_empty_bytes: 0,
+        };
+        state.insert_region(0, 0, DUMMY_REGION, DUMMY_REGION);
+        state
+    }
 
     fn insert_region(
-        state: &mut State<T>,
+        &mut self,
         page_offset: usize,
         size: usize,
         previous_on_page: usize,
@@ -191,47 +196,47 @@ impl<T> BlockAllocator<T> {
             next_empty_page: DUMMY_REGION,
         };
 
-        match state.recycled_region_slots.pop() {
+        match self.recycled_region_slots.pop() {
             Some(slot_index) => {
-                state.regions[slot_index] = region;
+                self.regions[slot_index] = region;
                 slot_index
             },
             None => {
-                state.regions.push(region);
-                state.regions.len() - 1
+                self.regions.push(region);
+                self.regions.len() - 1
             },
         }
     }
 
     fn is_whole_page(
-        state: &State<T>,
+        &self,
         region_index: usize,
     ) -> bool {
-        let region = &state.regions[region_index];
+        let region = &self.regions[region_index];
         region.previous_on_page == DUMMY_REGION && region.next_on_page == DUMMY_REGION
     }
 
     fn link_into_bin(
-        state: &mut State<T>,
+        &mut self,
         region_index: usize,
         page: Arc<T>,
     ) {
-        let bin = bin_index(state.regions[region_index].size);
+        let bin = bin_index(self.regions[region_index].size);
         let class = bin >> SUB_BIN_SHIFT;
         let sub_bin = bin & (SUB_BINS_PER_CLASS - 1);
 
-        let old_head = std::mem::replace(&mut state.bin_heads[bin], region_index);
-        state.regions[old_head].previous_in_bin = region_index;
-        state.regions[region_index].page_when_free = Some(page);
-        state.regions[region_index].previous_in_bin = DUMMY_REGION;
-        state.regions[region_index].next_in_bin = old_head;
+        let old_head = std::mem::replace(&mut self.bin_heads[bin], region_index);
+        self.regions[old_head].previous_in_bin = region_index;
+        self.regions[region_index].page_when_free = Some(page);
+        self.regions[region_index].previous_in_bin = DUMMY_REGION;
+        self.regions[region_index].next_in_bin = old_head;
 
-        state.non_empty_classes |= 1u64 << class;
-        state.non_empty_sub_bins[class] |= 1u8 << sub_bin;
+        self.non_empty_classes |= 1u64 << class;
+        self.non_empty_sub_bins[class] |= 1u8 << sub_bin;
     }
 
     fn unlink_from_bin(
-        state: &mut State<T>,
+        &mut self,
         region_index: usize,
     ) -> Arc<T> {
         let Region {
@@ -239,43 +244,43 @@ impl<T> BlockAllocator<T> {
             previous_in_bin,
             next_in_bin,
             ..
-        } = state.regions[region_index];
+        } = self.regions[region_index];
         let bin = bin_index(size);
         let class = bin >> SUB_BIN_SHIFT;
         let sub_bin = bin & (SUB_BINS_PER_CLASS - 1);
 
-        state.regions[previous_in_bin].next_in_bin = next_in_bin;
-        state.regions[next_in_bin].previous_in_bin = previous_in_bin;
-        if state.bin_heads[bin] == region_index {
-            state.bin_heads[bin] = next_in_bin;
+        self.regions[previous_in_bin].next_in_bin = next_in_bin;
+        self.regions[next_in_bin].previous_in_bin = previous_in_bin;
+        if self.bin_heads[bin] == region_index {
+            self.bin_heads[bin] = next_in_bin;
         }
 
-        if state.bin_heads[bin] == DUMMY_REGION {
-            state.non_empty_sub_bins[class] &= !(1u8 << sub_bin);
-            if state.non_empty_sub_bins[class] == 0 {
-                state.non_empty_classes &= !(1u64 << class);
+        if self.bin_heads[bin] == DUMMY_REGION {
+            self.non_empty_sub_bins[class] &= !(1u8 << sub_bin);
+            if self.non_empty_sub_bins[class] == 0 {
+                self.non_empty_classes &= !(1u64 << class);
             }
         }
 
-        state.regions[region_index].page_when_free.take().unwrap()
+        self.regions[region_index].page_when_free.take().unwrap()
     }
 
     fn push_empty_page(
-        state: &mut State<T>,
+        &mut self,
         region_index: usize,
     ) {
-        let newest_empty = state.regions[DUMMY_REGION].previous_empty_page;
+        let newest_empty = self.regions[DUMMY_REGION].previous_empty_page;
 
-        state.regions[region_index].previous_empty_page = newest_empty;
-        state.regions[region_index].next_empty_page = DUMMY_REGION;
-        state.regions[newest_empty].next_empty_page = region_index;
-        state.regions[DUMMY_REGION].previous_empty_page = region_index;
+        self.regions[region_index].previous_empty_page = newest_empty;
+        self.regions[region_index].next_empty_page = DUMMY_REGION;
+        self.regions[newest_empty].next_empty_page = region_index;
+        self.regions[DUMMY_REGION].previous_empty_page = region_index;
 
-        state.cached_empty_bytes += state.regions[region_index].size;
+        self.cached_empty_bytes += self.regions[region_index].size;
     }
 
     fn remove_empty_page(
-        state: &mut State<T>,
+        &mut self,
         region_index: usize,
     ) {
         let Region {
@@ -283,18 +288,18 @@ impl<T> BlockAllocator<T> {
             previous_empty_page,
             next_empty_page,
             ..
-        } = state.regions[region_index];
+        } = self.regions[region_index];
 
-        state.regions[previous_empty_page].next_empty_page = next_empty_page;
-        state.regions[next_empty_page].previous_empty_page = previous_empty_page;
+        self.regions[previous_empty_page].next_empty_page = next_empty_page;
+        self.regions[next_empty_page].previous_empty_page = previous_empty_page;
 
-        state.regions[region_index].previous_empty_page = DUMMY_REGION;
-        state.regions[region_index].next_empty_page = DUMMY_REGION;
-        state.cached_empty_bytes -= size;
+        self.regions[region_index].previous_empty_page = DUMMY_REGION;
+        self.regions[region_index].next_empty_page = DUMMY_REGION;
+        self.cached_empty_bytes -= size;
     }
 
     fn split_trailing_free_space(
-        state: &mut State<T>,
+        &mut self,
         region_index: usize,
         needed_size: usize,
         page: &Arc<T>,
@@ -304,29 +309,29 @@ impl<T> BlockAllocator<T> {
             size: region_size,
             next_on_page,
             ..
-        } = state.regions[region_index];
+        } = self.regions[region_index];
         if region_size <= needed_size {
             return;
         }
 
         let remainder_offset = page_offset + needed_size;
         let remainder_size = region_size - needed_size;
-        let remainder_index = Self::insert_region(state, remainder_offset, remainder_size, region_index, next_on_page);
+        let remainder_index = self.insert_region(remainder_offset, remainder_size, region_index, next_on_page);
 
-        state.regions[next_on_page].previous_on_page = remainder_index;
-        state.regions[region_index].size = needed_size;
-        state.regions[region_index].next_on_page = remainder_index;
+        self.regions[next_on_page].previous_on_page = remainder_index;
+        self.regions[region_index].size = needed_size;
+        self.regions[region_index].next_on_page = remainder_index;
 
-        Self::link_into_bin(state, remainder_index, page.clone());
+        self.link_into_bin(remainder_index, page.clone());
     }
 
     fn find_free_region(
-        state: &State<T>,
+        &self,
         needed_size: usize,
     ) -> Option<usize> {
         let own_bin = bin_index(needed_size);
-        let own_head = state.bin_heads[own_bin];
-        if state.regions[own_head].size >= needed_size {
+        let own_head = self.bin_heads[own_bin];
+        if self.regions[own_head].size >= needed_size {
             return Some(own_head);
         }
 
@@ -334,22 +339,22 @@ impl<T> BlockAllocator<T> {
         let search_class = search_bin >> SUB_BIN_SHIFT;
         let search_sub_bin = search_bin & (SUB_BINS_PER_CLASS - 1);
 
-        let sub_bins_in_same_class = state.non_empty_sub_bins[search_class] & (!0u8 << search_sub_bin);
+        let sub_bins_in_same_class = self.non_empty_sub_bins[search_class] & (!0u8 << search_sub_bin);
         let chosen_bin = if sub_bins_in_same_class != 0 {
             (search_class << SUB_BIN_SHIFT) | sub_bins_in_same_class.trailing_zeros() as usize
         } else {
-            let classes_above = state.non_empty_classes & (!1u64 << search_class);
+            let classes_above = self.non_empty_classes & (!1u64 << search_class);
             let next_class = NonZero::new(classes_above)?.trailing_zeros() as usize;
-            let lowest_sub_bin = state.non_empty_sub_bins[next_class].trailing_zeros() as usize;
+            let lowest_sub_bin = self.non_empty_sub_bins[next_class].trailing_zeros() as usize;
 
             (next_class << SUB_BIN_SHIFT) | lowest_sub_bin
         };
 
-        Some(state.bin_heads[chosen_bin])
+        Some(self.bin_heads[chosen_bin])
     }
 
     fn merge_adjacent_regions(
-        state: &mut State<T>,
+        &mut self,
         left_index: usize,
         right_index: usize,
     ) {
@@ -357,13 +362,13 @@ impl<T> BlockAllocator<T> {
             size: right_size,
             next_on_page: right_next_on_page,
             ..
-        } = state.regions[right_index];
+        } = self.regions[right_index];
 
-        state.regions[left_index].size += right_size;
-        state.regions[left_index].next_on_page = right_next_on_page;
-        state.regions[right_next_on_page].previous_on_page = left_index;
+        self.regions[left_index].size += right_size;
+        self.regions[left_index].next_on_page = right_next_on_page;
+        self.regions[right_next_on_page].previous_on_page = left_index;
 
-        state.recycled_region_slots.push(right_index);
+        self.recycled_region_slots.push(right_index);
     }
 }
 
