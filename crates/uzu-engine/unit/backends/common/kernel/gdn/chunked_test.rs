@@ -14,8 +14,7 @@ use crate::{
     },
     data_type::DataType,
     tests::helpers::{
-        buffer_readback, buffer_to_vec, create_buffer, create_buffer_with_data, create_context,
-        for_each_non_cpu_backend,
+        buffer_readback, buffer_to_vec, create_buffer_with_data, create_context, for_each_non_cpu_backend,
     },
 };
 
@@ -89,10 +88,10 @@ fn run_prefill<B: Backend>(
             )
             .expect("chunked encode");
     } else {
-        let mut q = create_buffer::<B, f32>(context, suffix_len * KEY_DIM);
-        let mut k = create_buffer::<B, f32>(context, suffix_len * KEY_DIM);
-        let mut beta = create_buffer::<B, f32>(context, suffix_len * NUM_V_HEADS);
-        let mut decay = create_buffer::<B, f32>(context, suffix_len * NUM_V_HEADS);
+        let mut q = command_buffer.allocate_scratch(suffix_len * KEY_DIM * size_of::<f32>()).unwrap();
+        let mut k = command_buffer.allocate_scratch(suffix_len * KEY_DIM * size_of::<f32>()).unwrap();
+        let mut beta = command_buffer.allocate_scratch(suffix_len * NUM_V_HEADS * size_of::<f32>()).unwrap();
+        let mut decay = command_buffer.allocate_scratch(suffix_len * NUM_V_HEADS * size_of::<f32>()).unwrap();
         <B::Kernels as Kernels>::DeltaNetPrefillPrepKernel::new(
             context,
             DataType::BF16,
