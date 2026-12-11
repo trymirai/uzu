@@ -66,7 +66,7 @@ jobs:
     name: Build signed macOS app
     needs: decide
     if: ${{ needs.decide.outputs.build == 'true' }}
-    runs-on: xcode-27
+    runs-on: prefect-github-actions
     outputs:
       artifact-id: ${{ steps.artifacts.outputs.artifact-id }}
 
@@ -95,6 +95,12 @@ jobs:
       - uses: ./.github/actions/setup-legacy
         with:
           python: ${{ github.event_name == 'workflow_dispatch' }}
+
+      - name: Set up GUI release tools
+        working-directory: .
+        run: |
+          /nix/var/nix/profiles/default/bin/nix build --inputs-from . --out-link "$RUNNER_TEMP/gui-release-tools" --print-out-paths \
+            nixpkgs#gh nixpkgs#minisign | sed 's|$|/bin|' >> "$GITHUB_PATH"
 
       # Fail here, not after the twenty-minute build.
       - name: Verify secrets and variables are configured
@@ -223,7 +229,6 @@ jobs:
         run: |
           set -euo pipefail
           # Tauri only warns when the signing key does not match the pubkey.
-          brew install --quiet minisign
           node -p "require('./desktop/tauri.conf.json').plugins.updater.pubkey" | base64 -d > "${RUNNER_TEMP}/updater.pub"
           base64 -d < "${SIG_PATH}" > "${RUNNER_TEMP}/updater.minisig"
           minisign -Vm "${TARGZ_PATH}" -p "${RUNNER_TEMP}/updater.pub" -x "${RUNNER_TEMP}/updater.minisig"
