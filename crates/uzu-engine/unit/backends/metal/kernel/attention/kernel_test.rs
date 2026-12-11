@@ -269,8 +269,9 @@ fn attention_matches_cpu() {
                         );
                         query_blocks
                     });
+                    let rows = create_buffer_with_data::<Metal, bf16>(&metal, rows);
                     prepare.encode(
-                        &create_buffer_with_data::<Metal, bf16>(&metal, rows),
+                        &rows,
                         Some(&mut query_codes),
                         Some(&mut query_scales),
                         append_kv.then_some(kv.k_codes.as_mut()),
@@ -502,19 +503,22 @@ fn block_score_matches_cpu() {
                 expected[(row * candidate_blocks + candidate) as usize] = f16::from_f32(relu_sum * ks[key].to_f32());
             }
         }
+        let q = create_buffer_with_data::<Metal, i8>(&metal, &q);
+        let qs = create_buffer_with_data::<Metal, bf16>(&metal, &qs);
+        let k = create_buffer_with_data::<Metal, i8>(&metal, &k);
+        let ks = create_buffer_with_data::<Metal, bf16>(&metal, &ks);
         for (mxu, group_rows, blocks_per_group) in [(false, 16, 32), (false, 32, 256), (true, 64, 32)] {
             if mxu && !metal.supports_mxu {
                 continue;
             }
             let kernel = AttentionBlockScoreMetalKernel::new(&metal, 4, 128, mxu, ratio, false).unwrap();
-            let buffer = |data: &[bf16]| create_buffer_with_data::<Metal, bf16>(&metal, data);
             let mut scores = create_buffer::<Metal, f16>(&metal, expected.len());
             let mut command = metal.create_command_buffer(None, None).unwrap();
             kernel.encode(
-                &create_buffer_with_data::<Metal, i8>(&metal, &q),
-                &buffer(&qs),
-                &create_buffer_with_data::<Metal, i8>(&metal, &k),
-                &buffer(&ks),
+                &q,
+                &qs,
+                &k,
+                &ks,
                 &mut scores,
                 first_row,
                 row_count,

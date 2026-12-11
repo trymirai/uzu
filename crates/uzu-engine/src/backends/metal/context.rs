@@ -166,7 +166,11 @@ impl Context for MetalContext {
             event_value: 0,
         };
 
-        let block_allocator = BlockAllocator::new(16 * 1024);
+        // Sub-allocate buffers up to 1 MiB from shared pages.
+        let min_page_size = 1024 * 1024;
+        // Cache up to 64 MiB of empty pages before releasing MTLBuffers.
+        let max_empty_bytes = 64 * 1024 * 1024;
+        let block_allocator = BlockAllocator::new(min_page_size, max_empty_bytes);
 
         let heaps = MetalHeaps::new(device.clone(), peak_memory_usage.clone(), MTLSparsePageSize::SIZE_256, 256);
 
