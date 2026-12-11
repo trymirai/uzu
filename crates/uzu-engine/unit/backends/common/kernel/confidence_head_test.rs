@@ -519,6 +519,10 @@ fn edges_match_cpu() {
                 assert_eq!(staged.child_pools, actual.child_pools);
                 assert_eq!(staged.slot_rows, actual.slot_rows);
                 assert_eq!(staged.row_slots, actual.row_slots);
+                if matches!(B::NAME, "metal" | "vulkan") {
+                    assert_eq!(staged.frontier, tree.frontier);
+                    assert_eq!(staged.packed_tree, tree.packed_tree);
+                }
             }
         });
     }
