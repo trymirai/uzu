@@ -1,5 +1,5 @@
 {
-  "originHash" : "7170308662a4f566d1da4d57058587bdd4db74f297c35e0093bd63399b429da3",
+  "originHash" : "adc697880f9561c4a10a7604796fef341523d841fd352943d3ff37a4f2dfb192",
   "pins" : [
     {
       "identity" : "abseil-cpp-binary",
@@ -116,15 +116,6 @@
       "state" : {
         "revision" : "540318ecedd63d883069ae7f1ed811a2df00b6ac",
         "version" : "2.4.0"
-      }
-    },
-    {
-      "identity" : "sfsymbols",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/Rspoon3/SFSymbols",
-      "state" : {
-        "revision" : "0860caebd6efd296b66cf128d58972b9c52800db",
-        "version" : "2.6.1"
       }
     },
     {

@@ -4,7 +4,6 @@ let projectName = "Mirai"
 
 let packages: [Package] = [
     .package(path: "../../crates/legacy/uzu/bindings/swift"),
-    .package(url: "https://github.com/Rspoon3/SFSymbols", .exact("2.6.1")),
     .package(url: "https://github.com/firebase/firebase-ios-sdk", .exact("11.15.0")),
 ]
 
@@ -71,15 +70,20 @@ let appTarget: Target = .target(
     bundleId: "com.mirai.tech.playground",
     deploymentTargets: .multiplatform(iOS: "27.0", macOS: "27.0"),
     infoPlist: .extendingDefault(with: [
+        "CFBundleDisplayName": "uzu",
         "CFBundleShortVersionString": "$(MARKETING_VERSION)",
         "CFBundleVersion": "$(CURRENT_PROJECT_VERSION)",
         "ITSAppUsesNonExemptEncryption": false,
         "LSApplicationCategoryType": "public.app-category.utilities",
         "LSRequiresIPhoneOS": true,
         "NSSupportsLiveActivities": true,
+        "NSMicrophoneUsageDescription": "uzu listens while you dictate a message.",
+        "NSSpeechRecognitionUsageDescription": "Dictation turns your voice into text on this iPhone. Nothing is sent anywhere.",
         "UIApplicationSupportsIndirectInputEvents": true,
-        "UILaunchStoryboardName": "LaunchScreen",
-        "UIRequiresFullScreen": true,
+        // Just the app's background: SplashView brings the cat in from nothing.
+        "UILaunchScreen": [
+            "UIColorName": "Background",
+        ],
         "UIRequiredDeviceCapabilities": ["arm64"],
         "UISupportedInterfaceOrientations": [
             "UIInterfaceOrientationPortrait"
@@ -90,7 +94,6 @@ let appTarget: Target = .target(
     scripts: [crashlyticsScript],
     dependencies: [
         .package(product: "Uzu"),
-        .package(product: "SFSymbols"),
         .package(product: "FirebaseCrashlytics"),
         .package(product: "FirebaseAnalytics"),
         .sdk(name: "Metal", type: .framework),
