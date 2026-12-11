@@ -198,6 +198,7 @@ func UnifiedSampling<T : IStorageFloat, let THREADGROUPS_PER_ROW : uint>(
   [[Threads("1024 / THREADGROUPS_PER_ROW")]] uint local_tid,
 ) {
   static_assert(UNIFIED_SAMPLING_THREADS == 1024, "1024 invocations sweep the 1024 columns of 4096-token tiles");
+  static_assert(THREADGROUPS_PER_ROW == 1 || THREADGROUPS_PER_ROW == THREADGROUPS_PER_SPLIT_ROW, "");
   let row = group / THREADGROUPS_PER_ROW;
   let split = group % THREADGROUPS_PER_ROW;
   let tid = local_tid + split * (UNIFIED_SAMPLING_THREADS / THREADGROUPS_PER_ROW);

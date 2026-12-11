@@ -80,6 +80,7 @@ PUBLIC KERNEL(UnifiedSampling) (
   uint group_idx GROUPS(batch_size * THREADGROUPS_PER_ROW),
   uint thread_idx THREADS(THREADGROUP_SIZE / THREADGROUPS_PER_ROW)
 ) {
+  static_assert(THREADGROUPS_PER_ROW == 1 || THREADGROUPS_PER_ROW == THREADGROUPS_PER_SPLIT_ROW);
   const uint batch_idx = group_idx / THREADGROUPS_PER_ROW;
   const uint split = group_idx % THREADGROUPS_PER_ROW;
   thread_idx += split * (THREADGROUP_SIZE / THREADGROUPS_PER_ROW);
