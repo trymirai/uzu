@@ -17,6 +17,7 @@ template <typename T>
 VARIANTS(T, float, bfloat)
 PUBLIC KERNEL(InputEmbeddingLookup)(
     const device uint* token_ids,
+    const device uint* row_positions OPTIONAL(has_row_positions),
     const device uchar* values,
     const device T* scales OPTIONAL(table_kind != EmbeddingTableKind::Dense),
     const device uchar* zero_points OPTIONAL(table_kind == EmbeddingTableKind::Quantized && quantization_method == QuantizationMethod::ScaleZeroPoint),
@@ -29,6 +30,7 @@ PUBLIC KERNEL(InputEmbeddingLookup)(
     constant uint& batch_size,
     constant uint& vocab_size,
     constant uint& first_row,
+    constant uint& row_position_count,
     constant uint& model_dim,
     constant float& input_scale,
     const EmbeddingTableKind table_kind SPECIALIZE,
@@ -36,17 +38,23 @@ PUBLIC KERNEL(InputEmbeddingLookup)(
     const uzu::quantization::QuantizationMode quantization_mode SPECIALIZE_IF(table_kind == EmbeddingTableKind::Quantized),
     const QuantizationMethod quantization_method SPECIALIZE_IF(table_kind == EmbeddingTableKind::Quantized),
     const uint hadamard_size SPECIALIZE,
+    const bool has_row_positions SPECIALIZE,
+    const bool zero_beyond_rows SPECIALIZE,
     const uint dim_idx AXIS(if hadamard_size != 0 { model_dim / HADAMARD_VECTOR_SIZE } else { model_dim }, 256),
     const uint batch_idx AXIS(batch_size, 1)
 ) {
   const uint first_dim = hadamard_size != 0 ? dim_idx * hadamard::VECTOR_SIZE : dim_idx;
   const uint output_idx = batch_idx * model_dim + first_dim;
-  if (token_ids[batch_idx] < first_row) {
+  uint position = token_ids[batch_idx];
+  if (has_row_positions && position < row_position_count) {
+    position = row_positions[position];
+  }
+  if (position < first_row) {
     return;
   }
-  const uint token_id = token_ids[batch_idx] - first_row;
+  const uint token_id = position - first_row;
   if (token_id >= vocab_size) {
-    for (uint i = 0; i < (hadamard_size != 0 ? hadamard::VECTOR_SIZE : 1); ++i) {
+    for (uint i = 0; zero_beyond_rows && i < (hadamard_size != 0 ? hadamard::VECTOR_SIZE : 1); ++i) {
       output[output_idx + i] = T(0);
     }
     return;

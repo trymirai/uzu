@@ -115,6 +115,8 @@ fn lookup<B: Backend, T: DataTypeRepr + Float>(
         mode,
         method,
         hadamard_size,
+        false,
+        true,
     )
     .unwrap();
     let token_ids = create_buffer_with_data::<B, u32>(context, &TOKEN_IDS);
@@ -122,6 +124,7 @@ fn lookup<B: Backend, T: DataTypeRepr + Float>(
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     kernel.encode(
         &token_ids,
+        None::<&<B as Backend>::GlobalGpuBuffer>,
         &values,
         scales.as_ref(),
         zero_points.as_ref(),
@@ -133,6 +136,7 @@ fn lookup<B: Backend, T: DataTypeRepr + Float>(
         &mut output,
         TOKEN_IDS.len() as u32,
         VOCAB_SIZE,
+        0,
         0,
         MODEL_DIM,
         1.5,
@@ -273,7 +277,7 @@ fn input_embedding_lookup_first_row() {
     for_each_backend!(|B| {
         let context = block_on(<B as Backend>::Context::new()).unwrap();
         let context = context.as_ref();
-        let kernel = |(mode, method, group_size): Quantization| {
+        let kernel = |(mode, method, group_size): Quantization, zero_beyond_rows| {
             <<B as Backend>::Kernels as Kernels>::InputEmbeddingLookupKernel::new(
                 context,
                 bf16::data_type(),
@@ -282,19 +286,21 @@ fn input_embedding_lookup_first_row() {
                 Some(mode),
                 Some(method),
                 0,
+                false,
+                zero_beyond_rows,
             )
             .unwrap()
         };
         let bytes = |data: &[u8]| create_buffer_with_data::<B, u8>(context, data);
         let parts = [
             (
-                kernel((U8, ScaleSymmetric, 64)),
+                kernel((U8, ScaleSymmetric, 64), false),
                 bytes(&u8_codes),
                 create_buffer_with_data::<B, bf16>(context, &u8_scales),
                 None,
             ),
             (
-                kernel((U4, ScaleZeroPoint, 32)),
+                kernel((U4, ScaleZeroPoint, 32), true),
                 bytes(&u4_codes),
                 create_buffer_with_data::<B, bf16>(context, &u4_scales),
                 Some(bytes(&u4_zero_points)),
@@ -308,6 +314,7 @@ fn input_embedding_lookup_first_row() {
         for ((kernel, values, scales, zero_points), rows) in parts.iter().zip(PART_ROWS) {
             kernel.encode(
                 &token_ids,
+                unused,
                 values,
                 Some(scales),
                 zero_points.as_ref(),
@@ -320,6 +327,7 @@ fn input_embedding_lookup_first_row() {
                 STACK_TOKEN_IDS.len() as u32,
                 rows,
                 first_row,
+                0,
                 MODEL_DIM,
                 1.5,
                 &mut command_buffer,
