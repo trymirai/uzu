@@ -4,7 +4,7 @@ use crate::backends::{
         Vulkan,
         kernel::{
             VkAttentionKernel, VkDeltaNetChunkedPrefill, VkDeltaNetUpdateKernel, VkIndexerKernel, VkLinearizeChain,
-            VkLinearizeTree, VkMatmulKernel, VkMoeKernel, VkRadixTopKSmall,
+            VkLinearizeTree, VkMatmulKernel, VkMoeKernel, VkRadixTopKSmall, VkUnifiedSampling,
         },
     },
 };
@@ -27,4 +27,5 @@ impl Kernels for VulkanKernels {
     type MatmulKernel = VkMatmulKernel;
     type MoeKernel = VkMoeKernel;
     type RadixTopKSmall = VkRadixTopKSmall;
+    type UnifiedSampling = VkUnifiedSampling;
 }

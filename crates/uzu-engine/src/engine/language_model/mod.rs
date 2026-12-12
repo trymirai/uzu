@@ -113,7 +113,8 @@ impl<B: Backend> Engine<B> {
             None => None,
         };
 
-        let sampling = Sampling::new(config.decoder_config.vocab_size, data_type);
+        let sampling = Sampling::new(&*self.context, config.decoder_config.vocab_size, data_type)
+            .map_err(EngineLoadLanguageModelError::Backend)?;
 
         let context_ring_update = <B::Kernels as Kernels>::ContextRingUpdateKernel::new(&self.context)
             .map_err(EngineLoadLanguageModelError::Backend)?;

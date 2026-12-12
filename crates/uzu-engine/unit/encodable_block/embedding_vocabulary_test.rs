@@ -133,7 +133,7 @@ fn check_order<B: Backend>(tied: bool) {
     let indices = create_buffer_with_data::<B, _>(&context, &candidates);
     let gather = embedding.encode_readout(&input, 2, 4, Some(&indices), false, &mut cb).unwrap();
 
-    let sample = Sampling::<B>::new(VOCAB, DataType::F32);
+    let sample = Sampling::<B>::new(&context, VOCAB, DataType::F32).unwrap();
     // All scores tie. Packed row zero belongs to token 43, while the official tie-break selects token zero.
     let zeros = create_buffer_with_data::<B, _>(&context, &[0.0f32; DIM as usize]);
     let ties = embedding.encode_readout(&zeros, 1, VOCAB, none, true, &mut cb).unwrap();

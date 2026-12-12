@@ -41,7 +41,7 @@ fn do_sampling_backend<B: Backend, T: DataTypeRepr + Float>(
     method: &SamplingMethod,
     batch_size: u32,
 ) -> Result<SamplingTestResults, TestCaseError> {
-    let sampling = Sampling::<B>::new(vocab_size as u32, T::data_type());
+    let sampling = Sampling::<B>::new(context, vocab_size as u32, T::data_type()).unwrap();
 
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     let logits_buffer = command_buffer.allocate_constant_from_slice(logits).unwrap();
@@ -114,7 +114,7 @@ struct SamplingCase {
 }
 
 fn sampling_case() -> impl Strategy<Value = SamplingCase> {
-    (kernel_data_type(), any::<u64>().no_shrink(), 1usize..=7, 1usize..=123456, any::<bool>()).prop_flat_map(
+    (kernel_data_type(), any::<u64>().no_shrink(), 1usize..=32, 1usize..=123456, any::<bool>()).prop_flat_map(
         |(data_type, seed, batch_size, vocab_size, bitmask)| {
             let temperature = prop_oneof![Just(None), (0.05f32..=4.0).prop_map(Some),];
 

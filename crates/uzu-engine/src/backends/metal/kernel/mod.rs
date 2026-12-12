@@ -27,6 +27,7 @@ mod indexer;
 pub mod matmul;
 mod moe;
 mod radix_top_k_small;
+mod unified_sampling;
 
 include!(concat!(env!("OUT_DIR"), "/metal.rs"));
 
@@ -43,6 +44,7 @@ impl Kernels for MetalKernels {
     type MatmulKernel = matmul::MatmulMetalKernel;
     type MoeKernel = moe::MetalMoeKernel;
     type RadixTopKSmall = radix_top_k_small::MetalRadixTopKSmall;
+    type UnifiedSampling = unified_sampling::MetalUnifiedSampling;
 }
 
 #[cfg(test)]
