@@ -10,7 +10,7 @@ use shader_slang::{
     ComponentType, LayoutRules, ParameterCategory, TypeKind,
     reflection::{Shader, TypeLayout},
 };
-use syn::{Expr, Ident, Type};
+use syn::{BinOp, Expr, ExprLit, Ident, Lit, Type};
 
 use crate::{
     common::{
@@ -697,6 +697,18 @@ fn bindgen_kernel(
                     let groups: Expr = syn::parse_str(&groups)
                         .with_context(|| format!("cannot parse groups expression {groups:?}"))?;
 
+                    let groups = if let Expr::Binary(binary) = &groups
+                        && matches!(binary.op, BinOp::Mul(_))
+                        && let Expr::Lit(ExprLit {
+                            lit: Lit::Int(value),
+                            ..
+                        }) = binary.right.as_ref()
+                        && value.base10_parse::<u32>().ok() == Some(1)
+                    {
+                        binary.left.as_ref()
+                    } else {
+                        &groups
+                    };
                     group_dispatch_counts.push(quote! { #groups });
                 },
                 _ => (),
