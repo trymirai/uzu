@@ -176,7 +176,7 @@ R.Value row_reduce<R : IReduction, let THREADGROUPS_PER_ROW : uint>(
 [[Variants("T", "float, bf16")]]
 [[Variants("THREADGROUPS_PER_ROW", "1, 4")]]
 [[Kernel]] [[Public]] [[Precondition("encode", "vocab_size > 0")]]
-func UnifiedSampling<T : IStorageFloat, let THREADGROUPS_PER_ROW : uint>(
+public func UnifiedSampling<T : IStorageFloat, let THREADGROUPS_PER_ROW : uint>(
   Ptr<T, Access.Read> logits,
   Ptr<uint, Access.ReadWrite> output,
   [[Optional("is_stochastic")]] Ptr<uint, Access.Read> seeds,
