@@ -1,11 +1,13 @@
+#[cfg(any(backend = "metal", backend = "vulkan", backend = "cpu"))]
 use std::collections::{HashMap, hash_map::Entry};
 
+#[cfg(any(backend = "metal", backend = "vulkan", backend = "cpu"))]
 use parking_lot::Mutex;
 
+#[cfg(any(backend = "metal", backend = "vulkan", backend = "cpu"))]
+use crate::backends::common::{CommandBufferEncoding, kernel::UnifiedSamplingKernel};
 use crate::{
-    backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels, kernel::UnifiedSamplingKernel,
-    },
+    backends::common::{Backend, BufferMut, BufferRef, CommandBuffer, Kernels},
     data_type::DataType,
 };
 
@@ -33,6 +35,7 @@ pub trait UnifiedSampling: Sized + Send + Sync {
     ) -> Result<(), <Self::Backend as Backend>::Error>;
 }
 
+#[cfg(any(backend = "metal", backend = "vulkan", backend = "cpu"))]
 #[derive(PartialEq, Eq, Hash)]
 struct UnifiedSamplingKey {
     threadgroups_per_row: u32,
@@ -44,11 +47,13 @@ struct UnifiedSamplingKey {
     has_min_p: bool,
 }
 
+#[cfg(any(backend = "metal", backend = "vulkan", backend = "cpu"))]
 pub struct UnifiedSamplingKernels<B: Backend> {
     data_type: DataType,
     kernels: Mutex<HashMap<UnifiedSamplingKey, <B::Kernels as Kernels>::UnifiedSamplingKernel>>,
 }
 
+#[cfg(any(backend = "metal", backend = "vulkan", backend = "cpu"))]
 impl<B: Backend> UnifiedSamplingKernels<B> {
     pub fn new(data_type: DataType) -> Self {
         Self {
