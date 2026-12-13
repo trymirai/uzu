@@ -80,14 +80,13 @@ pub fn bindgen(
         variants.iter().all(|variant| {
             let other = &variant.abi;
             other.block_size == abi.block_size
-                && other.group_size == abi.group_size
                 && other
                     .fields
                     .iter()
                     .map(|field| (&field.name, field.offset, field.size))
                     .eq(abi.fields.iter().map(|field| (&field.name, field.offset, field.size)))
         }),
-        "{kernel_name}: variants differ in layout"
+        "{kernel_name}: variants differ in push-constant layout"
     );
     ensure!(abi.block_size <= 256, "{kernel_name}: push-constant block of {} bytes exceeds 256", abi.block_size);
 
@@ -118,7 +117,7 @@ pub fn bindgen(
         grid,
         group_sizes,
         dimensions,
-    } = dispatch_plan(kernel_name, info, abi, gpu_type_paths)?;
+    } = dispatch_plan(kernel_name, info, variants, gpu_type_paths)?;
     let grid_count = grid.len();
 
     let mut used_idents = HashSet::new();
@@ -596,7 +595,7 @@ fn preconditions(
 fn dispatch_plan(
     kernel_name: &str,
     info: &SlangKernel,
-    abi: &SlangEntryPointAbi,
+    variants: &[SlangEntryPointVariant],
     gpu_type_paths: &GpuTypePaths,
 ) -> anyhow::Result<Dispatch> {
     let mut axes = Vec::new();
@@ -638,17 +637,27 @@ fn dispatch_plan(
     while group_sizes.len() < 3 {
         group_sizes.push(parse_quote! { 1u32 });
     }
-    let counts = (0..3)
-        .map(|index| match (index < grid.len(), abi.group_size[index]) {
-            (true, _) if axis => {
+    if axis {
+        for variant in variants {
+            for (index, &size) in variant.abi.group_size.iter().enumerate().skip(grid.len()) {
+                ensure!(
+                    size == 1,
+                    "{kernel_name}: reflected group size {size} on undispatched axis {index} for {}",
+                    variant.abi.name
+                );
+            }
+        }
+    }
+    let counts: Vec<_> = (0..3)
+        .map(|index| match (index < grid.len(), axis) {
+            (true, true) => {
                 let size = &group_sizes[index];
-                Ok(quote! { __dsl_grid[#index].div_ceil(#size) })
+                quote! { __dsl_grid[#index].div_ceil(#size) }
             },
-            (true, _) => Ok(quote! { __dsl_grid[#index] }),
-            (false, size) if !axis || size == 1 => Ok(quote! { 1 }),
-            (false, size) => bail!("{kernel_name}: reflected group size {size} on undispatched axis {index}"),
+            (true, false) => quote! { __dsl_grid[#index] },
+            (false, _) => quote! { 1 },
         })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+        .collect();
     let dimensions = if axis && grid.len() == 1 {
         let groups = &counts[0];
         let fold = AXIS_FOLD_GROUPS;

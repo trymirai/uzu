@@ -1,7 +1,7 @@
 use crate::{
     backends::{
         common::{
-            BufferMut, BufferRef,
+            BufferMut, BufferRef, CommandBufferEncoding,
             kernel::unified_sampling::{UnifiedSampling, UnifiedSamplingKernels},
         },
         vulkan::{
