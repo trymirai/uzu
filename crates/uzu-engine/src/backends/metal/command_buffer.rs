@@ -265,6 +265,11 @@ impl Drop for MetalCommandBufferEncoding {
         );
         self.compute_encoder.end_encoding();
         self.command_buffer.end_command_buffer();
+        // Dropped without `end_encoding` (dual verification drops the encoding it does not choose): the command buffer
+        // never runs, so its allocator can serve the next one instead of a new allocator being created.
+        if self.constant_allocator.is_some() {
+            self.context.command_allocator_cache.lock().push(self.command_allocator.clone());
+        }
     }
 }
 

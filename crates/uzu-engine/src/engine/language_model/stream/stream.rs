@@ -52,6 +52,22 @@ struct StreamEnqueuer<'a, B: Backend> {
     context_ring: Option<B::GlobalGpuBuffer>,
     metrics: TokenStreamMetrics,
     propose_trie: bool,
+    /// UZU_TREE_CUT: the summed step durations of the decode steps seen so far and how many real tree nodes each verified.
+    tree_cut_ms: f64,
+    tree_cut_real: Vec<u32>,
+}
+
+/// One encoding of a verifier pass for dual verification (see `encode_variant`).
+struct VerifierVariant<B: Backend> {
+    batch_dim: BatchTopology<B>,
+    token_ids: B::GlobalGpuBuffer,
+    seeds: Option<B::GlobalGpuBuffer>,
+    pre: <B::CommandBuffer as CommandBuffer>::Encoding,
+    post: <B::CommandBuffer as CommandBuffer>::Encoding,
+    output_tokens: B::GlobalGpuBuffer,
+    final_hidden: Option<B::ScratchBuffer>,
+    hidden_features: Box<[B::ScratchBuffer]>,
+    suffix: Option<crate::encodable_block::transformer::TransformerSuffix<B>>,
 }
 
 enum GenerationJob<B: Backend> {
@@ -311,6 +327,55 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             context_ring,
             metrics,
             propose_trie: true,
+            tree_cut_ms: 0.0,
+            tree_cut_real: Vec::new(),
+        })
+    }
+
+    /// Encodes the verifier pass of `batch_dim` into a command buffer for the layers before the n-gram injection and
+    /// one for the rest and the sampling, both left open (the second's n-gram rows come later; an encoding dropped
+    /// open returns its command allocator). The caller takes the transformer state's suffix out after it.
+    fn encode_variant(
+        &mut self,
+        round: usize,
+        tag: &str,
+        batch_dim: BatchTopology<B>,
+        token_ids: B::GlobalGpuBuffer,
+        seeds: Option<B::GlobalGpuBuffer>,
+    ) -> Result<VerifierVariant<B>, LanguageModelStreamError<B>> {
+        let model = self.model;
+        let _encode_span = CpuSpan::start(self.options.timestamps.as_ref(), "encode layers");
+        let mut pre = self.start_recording(&format!("decode {round} (forward pass{tag})"))?;
+        let pass = model.decoder.begin(&token_ids, &batch_dim, Some((0..batch_dim.size()).into()), &mut pre)?;
+        let pass =
+            model.decoder.encode_pre_ngram(pass, &batch_dim, &mut self.model_state.transformer_state, &mut pre)?;
+        let mut post = self.start_recording(&format!("decode {round} (n-gram layers{tag})"))?;
+        let decoder_output =
+            model.decoder.finish(pass, &batch_dim, &mut self.model_state.transformer_state, &mut post)?;
+        let output_tokens = model
+            .sampling
+            .encode(
+                &decoder_output.logits.unwrap(),
+                seeds.as_ref(),
+                None::<&B::ConstantBuffer>,
+                self.context_ring.as_ref(),
+                Some(&token_ids),
+                &batch_dim,
+                (0..batch_dim.size()).into(),
+                &self.options.sampling_method,
+                &mut post,
+            )
+            .map_err(LanguageModelStreamError::Backend)?;
+        Ok(VerifierVariant {
+            batch_dim,
+            token_ids,
+            seeds,
+            pre,
+            post,
+            output_tokens,
+            final_hidden: decoder_output.final_hidden.filter(|_| model.speculator.is_some()),
+            hidden_features: decoder_output.hidden_features,
+            suffix: None,
         })
     }
 
@@ -577,6 +642,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         mut last_job: GenerationJob<B>,
         target_accept_len: Option<usize>,
     ) -> Result<(ResolvedJob<B>, GenerationJob<B>), LanguageModelStreamError<B>> {
+        // DEBUG (measurements only): with UZU_DUAL_TIMING the dual pass prints its phases from here.
+        let pass_clock = std::time::Instant::now();
+        let mut pass_marks: Vec<(&'static str, f64)> = Vec::new();
         let mut capture_span = CAPTURE_MATCHER
             .capture::<B>(&self.model.engine.context, &format!("decode:{}", self.metrics.num_decode_forward_passes))?;
 
@@ -591,7 +659,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let mut cpu_token = None;
         let mut trie_cpu = None;
         let mut tree_draft = None;
-        let (batch_dim, token_ids, trie_seeds, mut speculator_pendings) = if self.propose_trie
+        let (batch_dim, token_ids, trie_seeds, mut speculator_pendings, dual_small) = if self.propose_trie
             && let Some(speculator) = &self.model.speculator
             && let Some(shape) = speculator.make_shape(
                 self.model_state.max_context_length.map(|max_context_length| max_context_length - context_length),
@@ -637,9 +705,23 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 &mut command_buffer,
             )?;
 
+            pass_marks.push(("draft encoded", pass_clock.elapsed().as_secs_f64() * 1e3));
             let draft_pending = command_buffer.end_encoding().submit();
             command_buffer = self.start_recording(&format!("decode {round} (tree)"))?;
 
+            // The request's rate prices a step's time for the tree cut: tokens returned per decode pass over the mean
+            // duration of the steps so far (passes counts the one in flight, tokens the prefill's).
+            let cut_lambda = speculator.tree_cut().map_or(0.0, |cut| {
+                let steps = self.tree_cut_real.len();
+                let mean_step_ms = if steps > 0 {
+                    self.tree_cut_ms / steps as f64
+                } else {
+                    cut.step_ms.values().last().copied().unwrap_or(20.0) as f64
+                };
+                let passes = self.metrics.num_decode_forward_passes.saturating_sub(1) as f64;
+                let tokens = self.metrics.num_tokens_accepted.saturating_sub(1) as f64;
+                cut.rate(tokens, passes, mean_step_ms)
+            });
             let proposal = speculator.propose_tree(
                 &mut draft,
                 target_output_norm,
@@ -648,14 +730,16 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 shape,
                 &self.options.sampling_method,
                 &self.model_state.prng,
+                cut_lambda,
                 &mut command_buffer,
             )?;
 
             tree_draft = Some(draft);
             let trie_pending = command_buffer.end_encoding().submit();
+            pass_marks.push(("tree submitted", pass_clock.elapsed().as_secs_f64() * 1e3));
             command_buffer = self.start_recording(&format!("decode {round} (forward pass)"))?;
 
-            (proposal.topology, proposal.token_ids, proposal.seeds, Some([draft_pending, trie_pending]))
+            (proposal.topology, proposal.token_ids, proposal.seeds, Some([draft_pending, trie_pending]), proposal.small)
         } else {
             let batch_dim = BatchTopology::flat(1);
             let context = command_buffer.context();
@@ -682,7 +766,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
 
             command_buffer.encode_copy(last_job.output_tokens_buffer().subrange(token_range), &mut token_ids);
 
-            (batch_dim, token_ids, None, None)
+            (batch_dim, token_ids, None, None, None)
         };
 
         if let (Some(accept_len), GenerationJob::Resolved(resolved)) = (target_accept_len, &last_job) {
@@ -691,6 +775,148 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 .transformer_state
                 .encode_accept(&resolved.batch_dim, accepted_indices, &mut command_buffer)
                 .map_err(LanguageModelStreamError::Backend)?;
+        }
+
+        // UZU_TREE_CUT `dual`: the verifier is encoded for both batch sizes while the GPU drafts and builds the tree
+        // (the CPU would otherwise wait for it), the tree's cut picks one, and only its command buffers are submitted.
+        // What the first encoding left in the transformer state is set aside while the second is encoded and the
+        // chosen one is put back, so the state is as if only the chosen one had been encoded.
+        if let Some(small) = dual_small
+            && self.model.decoder.has_pre_ngram_steps()
+            && self.options.grammar.is_none()
+            && let Some([draft_pending, trie_pending]) = speculator_pendings.take()
+        {
+            // The span borrows the stream's options; the variants are encoded through `&mut self`.
+            drop(queue_span);
+            // DEBUG (measurements only): UZU_DUAL_TIMING prints the CPU phases of a dual pass.
+            let timing = std::env::var_os("UZU_DUAL_TIMING").is_some();
+            let clock = pass_clock;
+            let mut phases: Vec<(&str, f64)> = pass_marks.clone();
+            phases.push(("dual start", clock.elapsed().as_secs_f64() * 1e3));
+            let mut mark = |name: &'static str, phases: &mut Vec<(&str, f64)>| {
+                if timing {
+                    phases.push((name, clock.elapsed().as_secs_f64() * 1e3));
+                }
+            };
+            let model = self.model;
+            pendings.push(command_buffer.end_encoding().submit());
+            self.model_state
+                .transformer_state
+                .prepare(context_length, batch_dim.size())
+                .map_err(LanguageModelStreamError::Backend)?;
+            mark("prepare", &mut phases);
+            let mut large = self.encode_variant(round, "", batch_dim, token_ids, trie_seeds)?;
+            large.suffix = Some(self.model_state.transformer_state.take_suffix());
+            mark("encode large", &mut phases);
+
+            let wait_span = CpuSpan::start(self.options.timestamps.as_ref(), "wait for speculator");
+            wait(draft_pending, self.options.timestamps.as_ref()).await.map_err(LanguageModelStreamError::Backend)?;
+            let mut ngram_ahead = None;
+            if let (Some(root), Some(draft)) = (cpu_token, &tree_draft)
+                && let Some((tokens, parents)) = draft
+                    .guess(&model.engine.context, root, large.batch_dim.size() as usize)
+                    .await
+                    .map_err(LanguageModelStreamError::Backend)?
+            {
+                ngram_ahead = Some(model.decoder.start_ngram_read(
+                    &mut self.model_state.transformer_state,
+                    &tokens,
+                    Some(&parents),
+                    None,
+                ));
+            }
+            drop(wait_span);
+            mark("draft + guess", &mut phases);
+            // DEBUG (measurements only): UZU_DUAL_SKIP_SMALL encodes only the large variant, to time the deferred submit.
+            let skip_small = std::env::var_os("UZU_DUAL_SKIP_SMALL").is_some();
+            let small = if skip_small {
+                drop(small);
+                None
+            } else {
+                let mut small = self.encode_variant(round, " small", small.topology, small.token_ids, small.seeds)?;
+                small.suffix = Some(self.model_state.transformer_state.take_suffix());
+                Some(small)
+            };
+            mark("encode small", &mut phases);
+
+            let wait_span = CpuSpan::start(self.options.timestamps.as_ref(), "wait for tree");
+            wait(trie_pending, self.options.timestamps.as_ref()).await.map_err(LanguageModelStreamError::Backend)?;
+            drop(wait_span);
+            mark("wait tree", &mut phases);
+            let (nodes, tokens) = copyout_trie(&*model.engine.context, &large.batch_dim, &large.token_ids).await?;
+            mark("copyout", &mut phases);
+            let real = nodes.iter().position(|node| node.trie_start == u32::MAX).unwrap_or(nodes.len());
+            let chosen = match small {
+                Some(small) if real <= small.batch_dim.size() as usize => {
+                    drop(large);
+                    small
+                },
+                small => {
+                    drop(small);
+                    large
+                },
+            };
+            if let Some(cut) = model.speculator.as_ref().and_then(|speculator| speculator.tree_cut()) {
+                self.tree_cut_ms += cut.step_ms.get(&(real as u32)).copied().unwrap_or(0.0) as f64;
+                self.tree_cut_real.push(real as u32);
+            }
+
+            let VerifierVariant {
+                batch_dim,
+                token_ids,
+                seeds,
+                pre,
+                mut post,
+                output_tokens,
+                final_hidden,
+                hidden_features,
+                suffix,
+            } = chosen;
+            self.model_state.transformer_state.restore_suffix(suffix.expect("encoded variants are set aside"));
+            mark("drop other + restore", &mut phases);
+            pendings.push(pre.end_encoding().submit());
+            mark("submit pre", &mut phases);
+            let parents = nodes[..real].iter().map(|node| node.parent).collect::<Box<[_]>>();
+            let read = model.decoder.start_ngram_read(
+                &mut self.model_state.transformer_state,
+                &tokens[..real],
+                Some(&parents),
+                ngram_ahead,
+            );
+            {
+                let _wait_span = CpuSpan::start(self.options.timestamps.as_ref(), "wait for n-gram rows");
+                model
+                    .decoder
+                    .finish_ngram_read(&mut self.model_state.transformer_state, read)
+                    .map_err(LanguageModelStreamError::NGramEmbeddingRead)?;
+            }
+            mark("n-gram read", &mut phases);
+            pendings.push(post.end_encoding().submit());
+            mark("submit post", &mut phases);
+            if timing && round % 10 == 0 {
+                eprintln!(
+                    "dual timing round {round}: {}",
+                    phases.iter().map(|(name, ms)| format!("{name} {ms:.2}")).collect::<Vec<_>>().join(" | ")
+                );
+            }
+
+            self.metrics.num_decode_forward_passes += 1;
+            self.metrics.num_tokens_proposed += batch_dim.size() as usize;
+            let size = batch_dim.size() as usize;
+            let new_job = GenerationJob::Pending {
+                output_norm: final_hidden,
+                output_tokens,
+                batch_dim,
+                input_token_ids: Some(token_ids),
+                trie_cpu: Some((nodes[..size].to_vec(), tokens[..size].to_vec())),
+                tree_draft,
+                trie_seeds: seeds,
+                hidden_features,
+                capture_span,
+                pendings: pendings.into_boxed_slice(),
+            };
+            let resolved_job = self.resolve_take(last_job).await?;
+            return Ok((resolved_job, new_job));
         }
 
         // Main (verifier) forward pass
@@ -759,6 +985,13 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
 
             let _copyout_span = CpuSpan::start(self.options.timestamps.as_ref(), "copyout trie");
             trie_cpu = Some(copyout_trie(&*self.model.engine.context, &batch_dim, &token_ids).await?);
+            if let (Some(cut), Some((nodes, _))) =
+                (self.model.speculator.as_ref().and_then(|s| s.tree_cut()), &trie_cpu)
+            {
+                let real = nodes.iter().position(|node| node.trie_start == u32::MAX).unwrap_or(nodes.len()) as u32;
+                self.tree_cut_ms += cut.step_ms.get(&real).copied().unwrap_or(0.0) as f64;
+                self.tree_cut_real.push(real);
+            }
         }
 
         let mut ngram_read = None;
@@ -1317,6 +1550,21 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
 
 impl<'a, B: Backend> Drop for LanguageModelStream<'a, B> {
     fn drop(&mut self) {
+        // UZU_TREE_CUT: how many real nodes the steps of this request verified (for measurements).
+        let real = &self.submitter.tree_cut_real;
+        if !real.is_empty() {
+            let mut counts = std::collections::BTreeMap::<u32, usize>::new();
+            for &k in real {
+                *counts.entry(k).or_default() += 1;
+            }
+            let mean = real.iter().map(|&k| k as f64).sum::<f64>() / real.len() as f64;
+            let histogram = counts.iter().map(|(k, n)| format!("{k}:{n}")).collect::<Vec<_>>().join(" ");
+            eprintln!(
+                "tree cut: {} steps, mean {mean:.3} real nodes, step model {:.3} ms, histogram {histogram}",
+                real.len(),
+                self.submitter.tree_cut_ms / real.len() as f64
+            );
+        }
         if !self.closed()
             && self
                 .submitter

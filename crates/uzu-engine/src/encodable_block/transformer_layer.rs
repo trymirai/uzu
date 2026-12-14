@@ -27,7 +27,7 @@ use crate::{
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         residual::{ResidualConnection, ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput},
         stream_op::{
-            StreamOp, StreamOpEncodeError, StreamOpNewError, StreamOpState,
+            StreamOp, StreamOpEncodeError, StreamOpNewError, StreamOpState, StreamOpSuffix,
             ngram_injection::{NGramInjection, NGramInjectionState},
         },
     },
@@ -99,6 +99,26 @@ pub struct StreamOpStates<B: Backend> {
 }
 
 impl<B: Backend> StreamOpStates<B> {
+    /// Every stream op state's suffix, prologue then epilogue: see [`StreamOpState::take_suffix`].
+    pub fn take_suffix(&mut self) -> Vec<Option<StreamOpSuffix<B>>> {
+        self.prologue
+            .iter_mut()
+            .chain(self.epilogue.iter_mut())
+            .map(|state| state.as_mut().map(StreamOpState::take_suffix))
+            .collect()
+    }
+
+    pub fn restore_suffix(
+        &mut self,
+        suffixes: Vec<Option<StreamOpSuffix<B>>>,
+    ) {
+        for (state, suffix) in self.prologue.iter_mut().chain(self.epilogue.iter_mut()).zip(suffixes) {
+            if let (Some(state), Some(suffix)) = (state.as_mut(), suffix) {
+                state.restore_suffix(suffix);
+            }
+        }
+    }
+
     pub fn encode_accept(
         &mut self,
         accepted_indices: &[u32],

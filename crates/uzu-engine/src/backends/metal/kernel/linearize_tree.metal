@@ -41,12 +41,16 @@ METAL_FUNC void linearize_emit(
   }
 }
 
-METAL_FUNC void linearize_pad(LinearizeOutputs out, bool with_seeds, uint flat) {
+METAL_FUNC void linearize_pad_token(LinearizeOutputs out, bool with_seeds, uint flat, uint token) {
   out.nodes[flat] = TrieNode{0xffffffffU, 0, 0, -1};
-  out.token_ids[flat] = 0;
+  out.token_ids[flat] = token;
   if (with_seeds) {
     out.seeds[flat] = 0;
   }
+}
+
+METAL_FUNC void linearize_pad(LinearizeOutputs out, bool with_seeds, uint flat) {
+  linearize_pad_token(out, with_seeds, flat, 0);
 }
 
 PUBLIC KERNEL(LinearizeChain)(
@@ -160,6 +164,10 @@ PUBLIC KERNEL(LinearizeTree)(
     constant const uint& budget,
     constant const uint64_t& prng_seed,
     constant const uint& root_position,
+    const device float* cut_costs,
+    constant const float& cut_lambda,
+    constant const uint& cut_force,
+    constant const uint& pad_root,
     const bool with_seeds SPECIALIZE,
     threadgroup ushort parent_slots[LINEARIZE_MAX_SLOTS],
     threadgroup ushort selected_slots[LINEARIZE_MAX_SLOTS],
@@ -182,10 +190,13 @@ PUBLIC KERNEL(LinearizeTree)(
   const float root_score = as_type<float>(packed_tree[uint(TreeIdx::EdgeLogprobBits) * tree_slot_count]);
   uint parents[LINEARIZE_SLOTS_PER_THREAD];
   float scores[LINEARIZE_SLOTS_PER_THREAD];
+  // The position in the selection order at which each slot was kept (the root is 0).
+  uint kept_order[LINEARIZE_SLOTS_PER_THREAD];
   uint open_mask = 0;
   uint kept_mask = uint(tid == 0);
   METAL_PRAGMA_UNROLL
   for (uint item = 0; item < LINEARIZE_SLOTS_PER_THREAD; item++) {
+    kept_order[item] = 0;
     parents[item] = NONE;
     scores[item] = -INFINITY;
     const uint slot = tid + item * LINEARIZE_THREADGROUP_SIZE;
@@ -203,6 +214,14 @@ PUBLIC KERNEL(LinearizeTree)(
     selected_slots[0] = 0;
   }
 
+  // Tree cut: the selection is best-first by path score, so every prefix of it is a subtree. With cut_lambda > 0 the
+  // kept prefix is the one of k nodes that maximizes E_k - cut_lambda * cut_costs[k], E_k being the expected number of
+  // accepted draft tokens among them (the sum of their path probabilities, which the confidence head calibrates),
+  // cut_costs[k] the duration of a step that verifies k real nodes and cut_lambda the tokens a millisecond yields.
+  // cut_force > 0 keeps that many nodes instead. The values are the same on every thread.
+  float expected = 0.0f;
+  float best_value = -INFINITY;
+  uint best_cut = 0;
   uint kept = 1;
   while (kept < budget) {
     float best_logprob = -INFINITY;
@@ -235,14 +254,34 @@ PUBLIC KERNEL(LinearizeTree)(
     for (uint item = 0; item < LINEARIZE_SLOTS_PER_THREAD; item++) {
       const uint slot = tid + item * LINEARIZE_THREADGROUP_SIZE;
       kept_mask |= uint(slot == best) << item;
+      kept_order[item] = slot == best ? kept : kept_order[item];
       const bool child = parents[item] == best;
       children |= uint(child) << item;
       scores[item] = child ? best_score + scores[item] : scores[item];
     }
     open_mask = (open_mask | children) & ~kept_mask;
     kept++;
+    expected += exp(min(best_score, 0.0f));
+    if (cut_lambda > 0.0f) {
+      const float value = expected - cut_lambda * cut_costs[kept];
+      if (value > best_value) {
+        best_value = value;
+        best_cut = kept;
+      }
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint cut = kept;
+  if (cut_force > 0) {
+    cut = min(cut_force, kept);
+  } else if (cut_lambda > 0.0f && best_cut >= 2) {
+    cut = best_cut;
+  }
+  METAL_PRAGMA_UNROLL
+  for (uint item = 0; item < LINEARIZE_SLOTS_PER_THREAD; item++) {
+    kept_mask &= ~(uint(kept_order[item] >= cut) << item);
+  }
 
   LinearizeOutputs out{nodes, token_ids, seeds};
   METAL_PRAGMA_UNROLL
@@ -251,7 +290,7 @@ PUBLIC KERNEL(LinearizeTree)(
       continue;
     }
     const uint slot = tid + item * LINEARIZE_THREADGROUP_SIZE;
-    const uint2 range = linearize_range(slot, kept, selected_slots, parent_slots);
+    const uint2 range = linearize_range(slot, cut, selected_slots, parent_slots);
     const uint token = slot_field(slot, TreeIdx::TokenId, FrontierIdx::TokenId);
     const uint depth = slot_field(slot, TreeIdx::Depth, FrontierIdx::Depth);
     linearize_emit(out, with_seeds, range.x, -1, token, depth, prng_seed, root_position);
@@ -269,7 +308,9 @@ PUBLIC KERNEL(LinearizeTree)(
     const uint parent = parents[item];
     nodes[stack[slot]].parent = parent == NONE ? -1 : int(stack[parent]);
   }
-  for (uint flat = kept + tid; flat < budget; flat += LINEARIZE_THREADGROUP_SIZE) {
-    linearize_pad(out, with_seeds, flat);
+  // Padding rows repeating the root's token route to the root's experts, so they add little to a MoE verifier.
+  const uint pad_token = pad_root != 0 ? slot_field(0, TreeIdx::TokenId, FrontierIdx::TokenId) : 0;
+  for (uint flat = cut + tid; flat < budget; flat += LINEARIZE_THREADGROUP_SIZE) {
+    linearize_pad_token(out, with_seeds, flat, pad_token);
   }
 }

@@ -300,7 +300,36 @@ impl<B: Backend> TransformerPass<B> {
     }
 }
 
+/// What an encoded verifier pass left in a [`TransformerState`] for its accept, taken out by
+/// [`TransformerState::take_suffix`].
+pub struct TransformerSuffix<B: Backend> {
+    states: Vec<Option<Box<dyn std::any::Any + Send>>>,
+    stream_ops: Vec<Vec<Option<crate::encodable_block::stream_op::StreamOpSuffix<B>>>>,
+}
+
 impl<B: Backend> TransformerState<B> {
+    /// Takes out what the last encoded pass left for its accept, so that the same pass can be encoded again at another
+    /// batch size (dual-budget verification); [`Self::restore_suffix`] puts back the encoding whose command buffers
+    /// are submitted. Dropping a suffix drops the scratch it holds.
+    pub fn take_suffix(&mut self) -> TransformerSuffix<B> {
+        TransformerSuffix {
+            states: self.states.iter_mut().map(|state| state.take_suffix()).collect(),
+            stream_ops: self.stream_ops.iter_mut().map(|ops| ops.take_suffix()).collect(),
+        }
+    }
+
+    pub fn restore_suffix(
+        &mut self,
+        suffix: TransformerSuffix<B>,
+    ) {
+        for (state, suffix) in self.states.iter_mut().zip(suffix.states) {
+            state.restore_suffix(suffix);
+        }
+        for (ops, suffix) in self.stream_ops.iter_mut().zip(suffix.stream_ops) {
+            ops.restore_suffix(suffix);
+        }
+    }
+
     pub fn context_length(&self) -> u32 {
         self.context_length
     }

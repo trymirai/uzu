@@ -78,6 +78,11 @@ impl LinearizeTreeKernel for VkLinearizeTree {
         budget: u32,
         prng_seed: u64,
         root_position: u32,
+        // The tree cut is Metal and CPU only for now: this kernel keeps the whole budget.
+        _cut_costs: impl BufferRef<Backend = Vulkan>,
+        _cut_lambda: f32,
+        _cut_force: u32,
+        _pad_root: u32,
         command_buffer: &mut VkCommandBufferEncoding,
     ) {
         self.0.encode(

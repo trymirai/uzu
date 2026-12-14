@@ -59,6 +59,11 @@ pub enum StreamOpState<B: Backend> {
     NGramInjection(NGramInjectionState<B>),
 }
 
+/// See [`StreamOpState::take_suffix`].
+pub enum StreamOpSuffix<B: Backend> {
+    NGramInjection(ngram_injection::NGramInjectionSuffix<B>),
+}
+
 impl<B: Backend> StreamOpState<B> {
     pub fn encode_accept(
         &mut self,
@@ -67,6 +72,21 @@ impl<B: Backend> StreamOpState<B> {
     ) -> Result<(), B::Error> {
         match self {
             Self::NGramInjection(state) => state.encode_accept(accepted_indices, command_buffer),
+        }
+    }
+
+    pub fn take_suffix(&mut self) -> StreamOpSuffix<B> {
+        match self {
+            Self::NGramInjection(state) => StreamOpSuffix::NGramInjection(state.take_suffix()),
+        }
+    }
+
+    pub fn restore_suffix(
+        &mut self,
+        suffix: StreamOpSuffix<B>,
+    ) {
+        match (self, suffix) {
+            (Self::NGramInjection(state), StreamOpSuffix::NGramInjection(suffix)) => state.restore_suffix(suffix),
         }
     }
 

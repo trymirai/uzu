@@ -39,6 +39,20 @@ pub trait MixerState<B: Backend>: Any + Send {
         accepted_indices: &[u32],
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), B::Error>;
+
+    /// Takes out what the last encoded pass left for [`Self::encode_accept`], so that the same pass can be encoded
+    /// again at another batch size; [`Self::restore_suffix`] puts back the encoding whose command buffers run. States
+    /// that keep nothing between a pass and its accept have nothing to take.
+    fn take_suffix(&mut self) -> Option<Box<dyn Any + Send>> {
+        None
+    }
+
+    fn restore_suffix(
+        &mut self,
+        suffix: Option<Box<dyn Any + Send>>,
+    ) {
+        assert!(suffix.is_none(), "this state keeps no suffix");
+    }
 }
 
 impl<'a, B: Backend> MaybeMut<'a, dyn MixerState<B>> {

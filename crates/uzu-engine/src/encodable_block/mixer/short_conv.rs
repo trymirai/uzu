@@ -34,6 +34,19 @@ pub struct ShortConvState<B: Backend> {
 }
 
 impl<B: Backend> MixerState<B> for ShortConvState<B> {
+    fn take_suffix(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
+        self.suffix_state.take().map(|suffix| Box::new(suffix) as Box<dyn std::any::Any + Send>)
+    }
+
+    fn restore_suffix(
+        &mut self,
+        suffix: Option<Box<dyn std::any::Any + Send>>,
+    ) {
+        assert!(self.suffix_state.is_none(), "short conv state restored over a suffix");
+        self.suffix_state =
+            suffix.map(|suffix| *suffix.downcast::<ShortConvStateSuffixStatus<B>>().expect("not a short conv suffix"));
+    }
+
     fn prepare(
         &mut self,
         _context_length: u32,

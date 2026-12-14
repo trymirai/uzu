@@ -29,6 +29,10 @@ import generated.trie;
   uint32_t budget,
   uint64_t prng_seed,
   uint32_t root_position,
+  StructuredBuffer<float> cut_costs,
+  float cut_lambda,
+  uint32_t cut_force,
+  uint32_t pad_root,
   [[Specialize]] bool with_seeds,
   [[Threads("(8 * 32)")]] uint32_t tid,
 ) {

@@ -59,6 +59,19 @@ pub struct DeltaNetState<B: Backend> {
 }
 
 impl<B: Backend> MixerState<B> for DeltaNetState<B> {
+    fn take_suffix(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
+        self.suffix_status.take().map(|suffix| Box::new(suffix) as Box<dyn std::any::Any + Send>)
+    }
+
+    fn restore_suffix(
+        &mut self,
+        suffix: Option<Box<dyn std::any::Any + Send>>,
+    ) {
+        assert!(self.suffix_status.is_none(), "delta net state restored over a suffix");
+        self.suffix_status =
+            suffix.map(|suffix| *suffix.downcast::<DeltaNetSuffixStatus<B>>().expect("not a delta net suffix"));
+    }
+
     fn prepare(
         &mut self,
         _context_length: u32,

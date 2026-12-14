@@ -49,6 +49,16 @@ unsafe fn pad_node(
     seeds: Option<*mut u64>,
     flat: usize,
 ) {
+    unsafe { pad_node_token(nodes, token_ids, seeds, flat, 0) };
+}
+
+unsafe fn pad_node_token(
+    nodes: *mut TrieNode,
+    token_ids: *mut u32,
+    seeds: Option<*mut u64>,
+    flat: usize,
+    token: u32,
+) {
     unsafe {
         *nodes.add(flat) = TrieNode {
             trie_start: u32::MAX,
@@ -56,7 +66,7 @@ unsafe fn pad_node(
             height: 0,
             parent: -1,
         };
-        *token_ids.add(flat) = 0;
+        *token_ids.add(flat) = token;
         if let Some(seeds) = seeds {
             *seeds.add(flat) = 0;
         }
@@ -125,6 +135,10 @@ pub fn linearize_tree(
     budget: u32,
     prng_seed: u64,
     root_position: u32,
+    cut_costs: *const f32,
+    cut_lambda: f32,
+    cut_force: u32,
+    pad_root: u32,
     #[specialize] with_seeds: bool,
 ) {
     let seeds = with_seeds.then_some(seeds).flatten();
@@ -202,6 +216,11 @@ pub fn linearize_tree(
             scores[child] = scores[0] + slot_edge_logprob(child);
         }
     }
+    // Tree cut, as in the Metal kernel: the selection is best-first, so every prefix of `order` is a subtree.
+    let mut order = vec![0usize];
+    let mut expected = 0.0f32;
+    let mut best_value = f32::NEG_INFINITY;
+    let mut best_cut = 0usize;
     while kept < budget {
         let mut best: Option<usize> = None;
         let mut best_logprob = 0.0f32;
@@ -219,13 +238,33 @@ pub fn linearize_tree(
             break;
         };
         unsafe { *state.add(best) = KEPT };
+        order.push(best);
         kept += 1;
+        expected += best_logprob.min(0.0).exp();
+        if cut_lambda > 0.0 {
+            let value = expected - cut_lambda * unsafe { *cut_costs.add(kept) };
+            if value > best_value {
+                best_value = value;
+                best_cut = kept;
+            }
+        }
         for child in 0..total_slots {
             if slot_valid(child) && slot_parent(child) == best as u32 && slot_parent(child) != FRONTIER_NO_WINNER {
                 unsafe { *state.add(child) = OPEN };
                 scores[child] = best_logprob + slot_edge_logprob(child);
             }
         }
+    }
+
+    let cut = if cut_force > 0 {
+        (cut_force as usize).min(kept)
+    } else if cut_lambda > 0.0 && best_cut >= 2 {
+        best_cut
+    } else {
+        kept
+    };
+    for &slot in &order[cut..] {
+        unsafe { *state.add(slot) = OPEN };
     }
 
     unsafe {
@@ -291,7 +330,12 @@ pub fn linearize_tree(
         }
     }
 
+    let pad_token = if pad_root != 0 {
+        slot_token(0)
+    } else {
+        0
+    };
     for i in emitted..budget {
-        unsafe { pad_node(nodes, token_ids, seeds, i) };
+        unsafe { pad_node_token(nodes, token_ids, seeds, i, pad_token) };
     }
 }

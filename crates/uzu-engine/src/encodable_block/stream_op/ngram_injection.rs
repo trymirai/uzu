@@ -61,7 +61,35 @@ pub struct NGramInjectionState<B: Backend> {
     is_empty: bool,
 }
 
+/// What [`NGramInjection::encode`] left in a state for `fill_rows` and `encode_accept`: see
+/// [`NGramInjectionState::take_suffix`].
+pub struct NGramInjectionSuffix<B: Backend> {
+    row_buffers: Vec<(B::ConstantBuffer, usize)>,
+    suffix_status: Option<NGramSuffixStatus<B>>,
+}
+
 impl<B: Backend> NGramInjectionState<B> {
+    /// Takes out what the last encoded pass left (its row buffers and suffix), so that the same pass can be encoded
+    /// again at another batch size; [`Self::restore_suffix`] puts back the encoding that runs.
+    pub fn take_suffix(&mut self) -> NGramInjectionSuffix<B> {
+        NGramInjectionSuffix {
+            row_buffers: mem::take(&mut self.row_buffers),
+            suffix_status: self.suffix_status.take(),
+        }
+    }
+
+    pub fn restore_suffix(
+        &mut self,
+        suffix: NGramInjectionSuffix<B>,
+    ) {
+        assert!(
+            self.row_buffers.is_empty() && self.suffix_status.is_none(),
+            "n-gram injection state restored over a suffix"
+        );
+        self.row_buffers = suffix.row_buffers;
+        self.suffix_status = suffix.suffix_status;
+    }
+
     pub fn encode_accept(
         &mut self,
         accepted_indices: &[u32],

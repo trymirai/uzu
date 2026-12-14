@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io,
     mem::size_of,
     path::{Path, PathBuf},
@@ -56,6 +56,8 @@ pub enum DFlashSpeculatorLoadError<B: Backend> {
     Serde(#[from] serde_json::Error),
     #[error("Invalide shape override: {0}")]
     InvalidShapeOverride(#[source] serde_json::Error),
+    #[error("Invalid UZU_TREE_CUT: {0}")]
+    InvalidTreeCut(#[source] serde_json::Error),
     #[error("ParameterLoader error: {0}")]
     ParameterLoader(#[from] ParameterLoaderError<B>),
     #[error("DFlash error: {0}")]
@@ -91,10 +93,73 @@ pub struct DFlashTfmTreeShape {
     pub construction_method: DFlashTfmTreeConstructionMethod,
 }
 
+/// `UZU_TREE_CUT`: verify fewer real tree nodes than `tree_budget` on a step. The Weaver tree is still built and the
+/// verifier still runs `tree_budget` rows; the rows past the cut are padding. Without `force` the cut is chosen on the
+/// GPU, in the linearize kernel, as the k that maximizes E_k - lambda * step_ms[k]: E_k is the expected number of
+/// accepted draft tokens among the k best nodes (their summed path probabilities, which the confidence head
+/// calibrates) and lambda the request's rate in tokens per millisecond, so choosing costs nothing on the CPU.
+#[derive(Deserialize, Debug, Clone)]
+pub struct TreeCutConfig {
+    /// The duration in milliseconds of a decode step that verifies k real nodes, for every k the cut may choose.
+    #[serde(default)]
+    pub step_ms: BTreeMap<u32, f32>,
+    /// Keep exactly this many nodes on every step instead (for latency measurements).
+    #[serde(default)]
+    pub force: Option<u32>,
+    /// Padding rows repeat the root's token, so a MoE verifier routes them to the root's experts; else token 0.
+    #[serde(default = "default_pad_root")]
+    pub pad_root: bool,
+    /// Dual verification: the verifier is encoded both for `tree_budget` rows and for this many, and the encoding whose
+    /// batch holds the cut's nodes is submitted (the smaller one when they fit). With step durations only at these two
+    /// sizes the cut chooses between them; durations at other sizes (of the batch that holds them, padding included)
+    /// let it cut inside either batch too.
+    #[serde(default)]
+    pub dual: Option<u32>,
+    /// The rate in tokens per millisecond assumed before the request has its own, and its weight in steps.
+    #[serde(default = "default_prior_rate")]
+    pub prior_rate: f32,
+    #[serde(default = "default_prior_steps")]
+    pub prior_steps: f32,
+}
+
+fn default_pad_root() -> bool {
+    true
+}
+
+fn default_prior_rate() -> f32 {
+    0.15
+}
+
+fn default_prior_steps() -> f32 {
+    5.0
+}
+
+impl TreeCutConfig {
+    /// The request's rate in tokens per millisecond: `tokens` returned over `passes` decode passes whose steps took
+    /// `mean_step_ms` on average, blended with the prior.
+    pub fn rate(
+        &self,
+        tokens: f64,
+        passes: f64,
+        mean_step_ms: f64,
+    ) -> f32 {
+        let prior = self.prior_steps as f64;
+        ((prior * self.prior_rate as f64 * mean_step_ms + tokens) / (mean_step_ms * (prior + passes))) as f32
+    }
+}
+
 pub struct TreeProposal<B: Backend> {
     pub topology: BatchTopology<B>,
     pub token_ids: B::GlobalGpuBuffer,
     /// Present iff sampling is stochastic.
+    pub seeds: Option<B::GlobalGpuBuffer>,
+    /// UZU_TREE_CUT `dual`: the first rows of the proposal as a batch of their own, the cut's subtree when it cut.
+    pub small: Option<TreeVariant<B>>,
+}
+
+pub struct TreeVariant<B: Backend> {
+    pub topology: BatchTopology<B>,
+    pub token_ids: B::GlobalGpuBuffer,
     pub seeds: Option<B::GlobalGpuBuffer>,
 }
 
@@ -142,6 +207,7 @@ pub struct DFlashTfmSpeculator<B: Backend> {
     linearize_chain: [<B::Kernels as Kernels>::LinearizeChainKernel; 2],
     linearize_tree: [<B::Kernels as Kernels>::LinearizeTreeKernel; 2],
     shape: DFlashTfmTreeShape,
+    tree_cut: Option<TreeCutConfig>,
 }
 
 pub struct ResolvedDFlashTfmSpeculator {
@@ -261,6 +327,11 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 .map_err(DFlashSpeculatorLoadError::Backend)?,
         ];
 
+        let tree_cut = std::env::var_os("UZU_TREE_CUT")
+            .map(|value| serde_json::from_slice(value.as_encoded_bytes()))
+            .transpose()
+            .map_err(DFlashSpeculatorLoadError::InvalidTreeCut)?;
+
         Ok(Self {
             context,
             dflash,
@@ -270,7 +341,12 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             linearize_chain,
             linearize_tree,
             shape,
+            tree_cut,
         })
+    }
+
+    pub fn tree_cut(&self) -> Option<&TreeCutConfig> {
+        self.tree_cut.as_ref()
     }
 
     pub fn max_context_length(&self) -> u32 {
@@ -516,6 +592,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         shape: DFlashTfmTreeShape,
         sampling_method: &SamplingMethod,
         prng: &PRng,
+        cut_lambda: f32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<TreeProposal<B>, DFlashTreeError<B>> {
         let source = self.encode_proposal(
@@ -574,6 +651,22 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 let mut stack = command_buffer
                     .allocate_scratch((total_slots + 3 * (shape.max_tree_depth as usize + 2)) * word_bytes)
                     .map_err(DFlashTreeError::Backend)?;
+                // cut_costs[k] for k = 0..=budget; a k without a step duration is never chosen.
+                let (cut_costs, cut_lambda, cut_force, pad_root) = match &self.tree_cut {
+                    Some(cut) => (
+                        (0..=budget).map(|k| cut.step_ms.get(&k).copied().unwrap_or(f32::INFINITY)).collect(),
+                        if cut.force.is_some() {
+                            0.0
+                        } else {
+                            cut_lambda
+                        },
+                        cut.force.unwrap_or(0),
+                        u32::from(cut.pad_root),
+                    ),
+                    None => (vec![0.0f32; budget as usize + 1], 0.0, 0, 0),
+                };
+                let cut_costs =
+                    command_buffer.allocate_constant_from_slice(&cut_costs).map_err(DFlashTreeError::Backend)?;
                 self.linearize_tree[usize::from(with_seeds)].encode(
                     tree.packed_tree(),
                     tree.frontier(),
@@ -586,6 +679,10 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                     budget,
                     prng_seed,
                     root_position,
+                    &cut_costs,
+                    cut_lambda,
+                    cut_force,
+                    pad_root,
                     command_buffer,
                 );
             },
@@ -594,10 +691,46 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         let is_flat = matches!(source, ProposalSource::Argmax { .. });
         draft.source = Some(source);
 
+        // Dual verification: when the cut keeps `small` nodes they are the first `small` rows, a trie of their own.
+        let small = match (&self.tree_cut, !is_flat) {
+            (
+                Some(TreeCutConfig {
+                    dual: Some(small),
+                    force: None,
+                    ..
+                }),
+                true,
+            ) if *small >= 2 && *small < budget => {
+                let rows = *small as usize;
+                let mut small_nodes =
+                    context.create_buffer_gpu(rows * size_of::<GpuTrieNode>()).map_err(DFlashTreeError::Backend)?;
+                let mut small_tokens =
+                    context.create_buffer_gpu(rows * word_bytes).map_err(DFlashTreeError::Backend)?;
+                command_buffer.encode_copy((&nodes).subrange(..rows * size_of::<GpuTrieNode>()), &mut small_nodes);
+                command_buffer.encode_copy((&token_ids).subrange(..rows * word_bytes), &mut small_tokens);
+                let small_seeds = match &seeds {
+                    Some(seeds) => {
+                        let mut small_seeds =
+                            context.create_buffer_gpu(rows * size_of::<u64>()).map_err(DFlashTreeError::Backend)?;
+                        command_buffer.encode_copy(seeds.subrange(..rows * size_of::<u64>()), &mut small_seeds);
+                        Some(small_seeds)
+                    },
+                    None => None,
+                };
+                Some(TreeVariant {
+                    topology: BatchTopology::trie(small_nodes, *small, false),
+                    token_ids: small_tokens,
+                    seeds: small_seeds,
+                })
+            },
+            _ => None,
+        };
+
         Ok(TreeProposal {
             topology: BatchTopology::trie(nodes, budget, is_flat),
             token_ids,
             seeds,
+            small,
         })
     }
 }
