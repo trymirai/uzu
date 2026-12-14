@@ -46,6 +46,11 @@ pub struct WeaverTreeShape {
     /// argmax(l / T + G) = argmax(l + T G), so child selection, pruning and the confidence head see the noise as T G.
     pub noise_scale: f32,
     pub prune_noise_scale: Option<f32>,
+    /// The scale of the noise in the ranking of a node's children; `noise_scale` unless a measurement overrides it.
+    pub select_noise_scale: f32,
+    /// The tree slots, in expansion order, whose children the layers correct; the later slots (all of them at 0)
+    /// take their children from the draft rows alone.
+    pub layer_slot_count: u32,
 }
 
 impl WeaverTreeShape {
@@ -473,7 +478,7 @@ impl<B: Backend> Weaver<B> {
                 ancestor_stride,
                 shape.max_depth - 1,
                 shape.dflash_depth - 1,
-                shape.noise_scale,
+                shape.select_noise_scale,
                 None,
                 command_buffer,
             );
@@ -487,73 +492,85 @@ impl<B: Backend> Weaver<B> {
             node_candidate_ids
         };
 
-        // Node expansion: embed the batch's tokens, run every layer against
-        // the prefix KV and each node's ancestors, then pick its children.
-        let token_embedding =
-            target_embedding.encode_lookup(node_token_ids.as_ref(), batch_node_count, command_buffer)?;
-        let normalized_embedding = self
-            .token_embedding_norm
-            .encode(&token_embedding, 0, batch_node_count, None::<&mut B::ScratchBuffer>, command_buffer)
-            .map_err(WeaverEncodeError::Backend)?;
-        let mut residual_input =
-            self.token_embedding_projection.encode(normalized_embedding, batch_node_count, command_buffer)?;
-        let mut residual_state =
-            command_buffer.allocate_scratch(residual_input.size()).map_err(WeaverEncodeError::Backend)?;
-        let node_metadata_ref = node_metadata.as_ref();
-        let metadata_field_bytes = size_for_shape(&[batch_node_count], DataType::U32);
-        for layer in &self.layers {
-            let input = layer
-                .pre_attention_norm
+        let logit_residuals = if batch_start_slot < shape.layer_slot_count {
+            // Node expansion: embed the batch's tokens, run every layer against
+            // the prefix KV and each node's ancestors, then pick its children.
+            let token_embedding =
+                target_embedding.encode_lookup(node_token_ids.as_ref(), batch_node_count, command_buffer)?;
+            let normalized_embedding = self
+                .token_embedding_norm
+                .encode(&token_embedding, 0, batch_node_count, None::<&mut B::ScratchBuffer>, command_buffer)
+                .map_err(WeaverEncodeError::Backend)?;
+            let mut residual_input =
+                self.token_embedding_projection.encode(normalized_embedding, batch_node_count, command_buffer)?;
+            let mut residual_state =
+                command_buffer.allocate_scratch(residual_input.size()).map_err(WeaverEncodeError::Backend)?;
+            let node_metadata_ref = node_metadata.as_ref();
+            let metadata_field_bytes = size_for_shape(&[batch_node_count], DataType::U32);
+            for layer in &self.layers {
+                let input = layer
+                    .pre_attention_norm
+                    .encode(&residual_input, 0, batch_node_count, Some(&mut residual_state), command_buffer)
+                    .map_err(WeaverEncodeError::Backend)?;
+                let current_qkv = layer.qkv_projection.encode(input, batch_node_count, command_buffer)?;
+                let mut attention_output = command_buffer
+                    .allocate_scratch_for_shape(&[batch_node_count, self.model_dim], DATA_TYPE)
+                    .map_err(WeaverEncodeError::Backend)?;
+                let prefix_kv = prefix_kv_layers.next().expect("missing prefix KV layer");
+                let node_kv = node_kv_layers.next().expect("missing node KV layer");
+                layer.ancestor_attention.encode(
+                    prefix_kv.k_codes.as_ref(),
+                    prefix_kv.k_scales.as_ref(),
+                    prefix_kv.v_codes.as_ref(),
+                    prefix_kv.v_scales.as_ref(),
+                    node_kv.k_codes.as_mut(),
+                    node_kv.k_scales.as_mut(),
+                    node_kv.v_codes.as_mut(),
+                    node_kv.v_scales.as_mut(),
+                    &current_qkv,
+                    &rope.inverse_frequencies,
+                    node_metadata_ref,
+                    node_ancestor_indices.as_ref(),
+                    node_metadata_ref.subrange(MetadataIdx::AncestorCount as usize * metadata_field_bytes..),
+                    node_metadata_ref.subrange(MetadataIdx::TreeSlot as usize * metadata_field_bytes..),
+                    &mut attention_output,
+                    batch_node_count,
+                    shape.dflash_depth,
+                    ancestor_stride,
+                    tree_slot_count,
+                    layer.max_depth,
+                    rope.scale,
+                    layer.attention_scale,
+                    command_buffer,
+                );
+                residual_input = layer.encode_post_attention(
+                    attention_output,
+                    &mut residual_state,
+                    batch_node_count,
+                    command_buffer,
+                )?;
+            }
+
+            let normalized_output = self
+                .readout_norm
                 .encode(&residual_input, 0, batch_node_count, Some(&mut residual_state), command_buffer)
                 .map_err(WeaverEncodeError::Backend)?;
-            let current_qkv = layer.qkv_projection.encode(input, batch_node_count, command_buffer)?;
-            let mut attention_output = command_buffer
-                .allocate_scratch_for_shape(&[batch_node_count, self.model_dim], DATA_TYPE)
-                .map_err(WeaverEncodeError::Backend)?;
-            let prefix_kv = prefix_kv_layers.next().expect("missing prefix KV layer");
-            let node_kv = node_kv_layers.next().expect("missing node KV layer");
-            layer.ancestor_attention.encode(
-                prefix_kv.k_codes.as_ref(),
-                prefix_kv.k_scales.as_ref(),
-                prefix_kv.v_codes.as_ref(),
-                prefix_kv.v_scales.as_ref(),
-                node_kv.k_codes.as_mut(),
-                node_kv.k_scales.as_mut(),
-                node_kv.v_codes.as_mut(),
-                node_kv.v_scales.as_mut(),
-                &current_qkv,
-                &rope.inverse_frequencies,
-                node_metadata_ref,
-                node_ancestor_indices.as_ref(),
-                node_metadata_ref.subrange(MetadataIdx::AncestorCount as usize * metadata_field_bytes..),
-                node_metadata_ref.subrange(MetadataIdx::TreeSlot as usize * metadata_field_bytes..),
-                &mut attention_output,
+            let query = self.readout_query_projection.encode(normalized_output, batch_node_count, command_buffer)?;
+            target_embedding.encode_readout(
+                &query,
                 batch_node_count,
-                shape.dflash_depth,
-                ancestor_stride,
-                tree_slot_count,
-                layer.max_depth,
-                rope.scale,
-                layer.attention_scale,
+                self.candidate_pool_size,
+                Some(batch_candidate_ids),
+                false,
                 command_buffer,
-            );
-            residual_input =
-                layer.encode_post_attention(attention_output, &mut residual_state, batch_node_count, command_buffer)?;
-        }
-
-        let normalized_output = self
-            .readout_norm
-            .encode(&residual_input, 0, batch_node_count, Some(&mut residual_state), command_buffer)
-            .map_err(WeaverEncodeError::Backend)?;
-        let query = self.readout_query_projection.encode(normalized_output, batch_node_count, command_buffer)?;
-        let logit_residuals = target_embedding.encode_readout(
-            &query,
-            batch_node_count,
-            self.candidate_pool_size,
-            Some(batch_candidate_ids),
-            false,
-            command_buffer,
-        )?;
+            )?
+        } else {
+            let mut zeros = command_buffer
+                .allocate_scratch_for_shape(&[batch_node_count, self.candidate_pool_size], DATA_TYPE)
+                .map_err(WeaverEncodeError::Backend)?;
+            command_buffer.encode_fill(&mut zeros, 0);
+            zeros
+        };
         let next_batch_start = batch_start_slot + batch_node_count;
         let fuse_next = fuse_select && next_batch_start < tree_slot_count;
         let select = if fuse_next {
@@ -593,7 +610,7 @@ impl<B: Backend> Weaver<B> {
             ancestor_stride,
             shape.max_depth - 1,
             shape.dflash_depth - 1,
-            shape.noise_scale,
+            shape.select_noise_scale,
             shape.prune_noise_scale,
             command_buffer,
         );
@@ -679,6 +696,7 @@ impl<B: Backend> Weaver<B> {
                 || tree_slot_count > FRONTIER_MAX_SLOTS / shape.expand_width
                 || depth_seeds.len() as u32 != self.max_depth
                 || !(shape.noise_scale > 0.0 && shape.noise_scale.is_finite())
+                || !(shape.select_noise_scale >= 0.0 && shape.select_noise_scale.is_finite())
                 || shape.prune_noise_scale.is_some_and(|scale| !(scale > 0.0 && scale.is_finite()))
             {
                 return Err(WeaverEncodeError::InvalidTreeInput);
@@ -692,8 +710,11 @@ impl<B: Backend> Weaver<B> {
                 ..
             } = candidates;
 
-            let prefix_kv_layers =
-                self.encode_prefix(target_hidden, draft_hidden, &self.rope, shape.dflash_depth, command_buffer)?;
+            let prefix_kv_layers = if shape.layer_slot_count > 0 {
+                self.encode_prefix(target_hidden, draft_hidden, &self.rope, shape.dflash_depth, command_buffer)?
+            } else {
+                Vec::new()
+            };
 
             // Per-layer KV cache for tree nodes, one slot per packed-tree slot.
             let mut node_kv_layers = prefix_kv_layers

@@ -91,6 +91,42 @@ pub struct DFlashTfmTreeShape {
     pub construction_method: DFlashTfmTreeConstructionMethod,
 }
 
+/// Switches of the tree rule for measurements, read once from `UZU_TREE_RULE` as JSON; absent fields keep the
+/// shipped behaviour.
+#[derive(Deserialize, Debug, Clone, Copy)]
+#[serde(default, deny_unknown_fields)]
+struct TreeRule {
+    /// The weight of the shared noise in the ranking of a node's children, in units of the sampling temperature.
+    select_noise_weight: f32,
+    /// Whether the confidence head of the package scores the tree; without it `prune_sigma` does.
+    head: bool,
+    /// Whether the Weaver layers run; without them the tree is built from the draft rows alone.
+    weaver: bool,
+    /// The rounds the Weaver layers run in (the root's round counts); the later rounds read the draft rows alone.
+    weaver_rounds: Option<u32>,
+}
+
+impl Default for TreeRule {
+    fn default() -> Self {
+        Self {
+            select_noise_weight: 1.0,
+            head: true,
+            weaver: true,
+            weaver_rounds: None,
+        }
+    }
+}
+
+impl TreeRule {
+    fn from_env() -> Self {
+        let rule = std::env::var_os("UZU_TREE_RULE").map_or_else(Self::default, |value| {
+            serde_json::from_slice(value.as_encoded_bytes()).expect("UZU_TREE_RULE must be a JSON object")
+        });
+        eprintln!("tree rule: {rule:?}");
+        rule
+    }
+}
+
 pub struct TreeProposal<B: Backend> {
     pub topology: BatchTopology<B>,
     pub token_ids: B::GlobalGpuBuffer,
@@ -142,6 +178,7 @@ pub struct DFlashTfmSpeculator<B: Backend> {
     linearize_chain: [<B::Kernels as Kernels>::LinearizeChainKernel; 2],
     linearize_tree: [<B::Kernels as Kernels>::LinearizeTreeKernel; 2],
     shape: DFlashTfmTreeShape,
+    rule: TreeRule,
 }
 
 pub struct ResolvedDFlashTfmSpeculator {
@@ -270,6 +307,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             linearize_chain,
             linearize_tree,
             shape,
+            rule: TreeRule::from_env(),
         })
     }
 
@@ -460,8 +498,8 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                     SamplingMethod::Stochastic {
                         ..
                     } => match &self.confidence_head {
-                        Some(head) => (Some(head), None),
-                        None => (None, *prune_sigma),
+                        Some(head) if self.rule.head => (Some(head), None),
+                        _ => (None, *prune_sigma),
                     },
                 };
                 // The target samples argmax(l / T + G) = argmax(l + T G): the tree sees the noise scaled by T.
@@ -481,6 +519,12 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                     expand_width: *expand_width,
                     noise_scale,
                     prune_noise_scale: prune_sigma.map(|sigma| noise_scale / sigma),
+                    select_noise_scale: noise_scale * self.rule.select_noise_weight,
+                    layer_slot_count: match (self.rule.weaver, self.rule.weaver_rounds) {
+                        (false, _) | (true, Some(0)) => 0,
+                        (true, Some(count)) => 1 + (count - 1) * *expand_per_round,
+                        (true, None) => u32::MAX,
+                    },
                 };
                 let tree_slot_count = weaver_shape.slot_count();
                 let frontier_capacity = tree_slot_count * weaver_shape.expand_width;
