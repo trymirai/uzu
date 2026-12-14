@@ -41,11 +41,14 @@ impl UnifiedSampling for MetalUnifiedSampling {
         rows: u32,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
-        let threadgroups_per_row = if seeds.is_some() && 2 * rows <= command_buffer.context.gpu_core_count {
-            THREADGROUPS_PER_SPLIT_ROW
-        } else {
-            1
-        };
+        let context = &command_buffer.context;
+        // Split only on M3+ to avoid cross-workgroup stalls on M1/M2.
+        let threadgroups_per_row =
+            if context.supports_dynamic_caching && seeds.is_some() && rows <= context.gpu_core_count / 2 {
+                THREADGROUPS_PER_SPLIT_ROW
+            } else {
+                1
+            };
         self.0.encode(
             logits,
             output,
