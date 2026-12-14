@@ -39,10 +39,15 @@ pub fn get_heic_rgba_image(
     }
     draw_image(&image, &mut pixels, width, height)?;
 
+    // NoneSkipLast leaves the fourth byte unspecified.
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel[3] = u8::MAX;
+    }
+
     RgbaImage::from_raw(width as u32, height as u32, pixels).ok_or(VisionImageError::Heic("bad size"))
 }
 
-/// Draws `image` onto `pixels` as opaque 8-bit sRGB RGBA.
+/// Draws `image` onto `pixels` as 8-bit sRGB with a trailing padding byte.
 fn draw_image(
     image: &CGImage,
     pixels: &mut [u8],

@@ -5,6 +5,7 @@ pub const ENCODER_IMAGE_CHANNELS: u32 = 3;
 
 pub const MAX_CHANNEL_VALUE: u32 = 255;
 
+// `light` and `dark` are the gray intensities of the checkerboard squares used to represent transparency.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, NoUninit)]
 pub struct AlphaBackground {

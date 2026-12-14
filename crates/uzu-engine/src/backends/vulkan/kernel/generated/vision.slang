@@ -1,9 +1,7 @@
 // Color channels of a vision encoder input image (RGB)
-static const uint CHANNELS = 3;
+static const uint ENCODER_IMAGE_CHANNELS = 3;
 
-static const uint SOURCE_CHANNELS = 4;
-
-static const float MAX_CHANNEL_VALUE = 255.0;
+static const uint MAX_CHANNEL_VALUE = 255;
 
 struct AlphaBackground {
   uint cell_size;
