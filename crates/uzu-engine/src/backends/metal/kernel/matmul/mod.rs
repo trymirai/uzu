@@ -4,7 +4,6 @@ mod gemv;
 mod layout;
 mod matmul_dispatch;
 mod matmul_metal_kernel;
-mod matmul_output_work;
 
 const U2_BLOCK_K: u32 = 128;
 
@@ -25,7 +24,6 @@ pub use error::MatmulMetalError;
 pub use gemm::GemmKernel;
 pub use matmul_metal_kernel::MatmulMetalKernel;
 use matmul_metal_kernel::supports_integer_right_operand;
-pub use matmul_output_work::MatmulOutputWork;
 
 #[cfg(test)]
 #[path = "../../../../../unit/backends/metal/kernel/matmul/mod.rs"]

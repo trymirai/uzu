@@ -39,7 +39,6 @@ struct Epilogue {
       threadgroup_barrier(mem_flags::mem_threadgroup);
       constexpr uint VECTORS_PER_INPUT = Tile::OUTPUT_ROWS / hadamard::VECTOR_SIZE;
       constexpr uint VECTORS = Tile::INPUT_ROWS * VECTORS_PER_INPUT;
-      using Rounded = vec<DT, hadamard::VECTOR_SIZE>;
       for (uint first = tile.simd_group * METAL_SIMD_SIZE; first < VECTORS;
            first += Tile::NUM_SIMDGROUPS * METAL_SIMD_SIZE) {
         const uint vector_index = first + tile.simd_lane;
@@ -50,18 +49,18 @@ struct Epilogue {
         const bool active = vector_index < VECTORS &&
                             (FULL_TILE || (input_row < params.batch_size && global_row < params.out_vec_size));
         const float4 values =
-            active ? float4(Rounded(load_vec4(shared_results + input_index * Tile::OUTPUT_ROWS + local_row))) : 0.0f;
+            active ? float4(load_vec4(shared_results + input_index * Tile::OUTPUT_ROWS + local_row)) : 0.0f;
         const float4 rotated = hadamard::simdgroup_transform_vector(
             static_cast<ushort>(tile.simd_lane),
             values,
             HADAMARD_TRANSFORM_BLOCK_SIZE
         );
         if (active) {
-          auto result = Rounded(rotated * float4(load_vec4(ops.hadamard_factors + global_row)));
+          float4 result = rotated * float4(load_vec4(ops.hadamard_factors + global_row));
           if (params.output_transform.contains(GemmDTransform::BIAS)) {
-            result = Rounded(float4(result) + float4(load_vec4(ops.output_bias + global_row)));
+            result += float4(load_vec4(ops.output_bias + global_row));
           }
-          store_vec4(ops.d + input_row * params.output_row_stride + global_row, result);
+          store_vec4(ops.d + input_row * params.output_row_stride + global_row, vec<DT, hadamard::VECTOR_SIZE>(result));
         }
       }
     }

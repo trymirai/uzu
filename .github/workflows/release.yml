@@ -27,7 +27,7 @@ defaults:
 
 jobs:
   release:
-    runs-on: xcode-27
+    runs-on: prefect-github-actions
     env:
       VERSION: ${{ inputs.version }}
 

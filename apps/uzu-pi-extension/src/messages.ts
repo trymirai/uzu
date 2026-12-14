@@ -2,24 +2,29 @@ import {
   getCurrentSystemPrompt,
   getCurrentTools,
   type AssistantMessage,
+  type ImageContent,
   type JsonObject,
+  type Model,
   type SimpleStreamOptions,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import {
+  ChatContentBlockImage,
   ChatContentBlockToolCallResult,
   ChatMessage,
-  ReasoningEffort,
   ToolCall,
   ToolDescriptionFunction,
   ToolFunction,
   ToolNamespace,
   Value,
   type ChatModelInfo,
+  type ReasoningEffort,
 } from "@trymirai/uzu";
+import { reasoningEffort } from "./models.js";
 
 export type InputBlock =
   | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string }
   | { type: "thinking"; thinking: string }
   | { type: "toolCall"; id: string; name: string; arguments: JsonObject }
   | { type: "toolResult"; id: string; name: string; text: string };
@@ -34,7 +39,23 @@ export interface Input {
   messages: InputMessage[];
 }
 
-export function assistantInput(message: AssistantMessage): InputMessage {
+/**
+ * Pi keeps every image a session produced in its history, even if the user later switches to a
+ * text-only model, and expects text-only providers to substitute a placeholder rather than failing
+ * the turn and stranding the session behind an unsendable message.
+ */
+function imagePlaceholder(image: ImageContent): string {
+  return `[${image.mimeType} image omitted: this Uzu model reads text only]`;
+}
+
+/**
+ * `own` says the model being asked wrote the message. Reasoning goes back only to its author:
+ * another model would take it for part of the visible reply, as Pi's own providers assume.
+ */
+export function assistantInput(
+  message: AssistantMessage,
+  own: boolean,
+): InputMessage {
   return {
     role: "assistant",
     content: message.content.flatMap((block): InputBlock[] => {
@@ -42,7 +63,7 @@ export function assistantInput(message: AssistantMessage): InputMessage {
         case "text":
           return [{ type: "text", text: block.text }];
         case "thinking":
-          return block.redacted
+          return !own || block.redacted || !block.thinking.trim()
             ? []
             : [{ type: "thinking", thinking: block.thinking }];
         case "toolCall":
@@ -59,8 +80,18 @@ export function assistantInput(message: AssistantMessage): InputMessage {
   };
 }
 
+function toolResult(id: string, name: string, text: string): InputMessage {
+  return { role: "tool", content: [{ type: "toolResult", id, name, text }] };
+}
+
+/**
+ * Turns Pi's transcript into what the model is given. It follows the rules Pi's own providers
+ * apply, which extensions cannot import: a failed reply is left out, a tool call nobody answered
+ * gets a result saying so, and images a model cannot read become a note.
+ */
 export function prepareInput(
   context: TranscriptContext,
+  model: Model<string>,
   info: ChatModelInfo,
   options: SimpleStreamOptions,
 ): Input {
@@ -70,74 +101,97 @@ export function prepareInput(
     throw new Error("This Uzu model does not support tools");
   if (!tools.length && info.capabilities.requiresTools)
     throw new Error("This Uzu model requires tool declarations");
-  const levels: Record<string, ReasoningEffort> = {
-    minimal: ReasoningEffort.Low,
-    low: ReasoningEffort.Low,
-    medium: ReasoningEffort.Medium,
-    high: ReasoningEffort.High,
-    xhigh: ReasoningEffort.XHigh,
-    max: ReasoningEffort.XHigh,
-  };
-  const requested = options.reasoning ? levels[options.reasoning] : undefined;
-  const reasoning = !info.capabilities.supportsReasoning
-    ? undefined
-    : !requested && info.capabilities.supportsDisableReasoning
-      ? ReasoningEffort.Disabled
-      : requested && info.capabilities.reasoningEfforts.includes(requested)
-        ? requested
-        : (info.defaultReasoningEffort ?? ReasoningEffort.Default);
+  const vision = model.input.includes("image");
   const messages: InputMessage[] = [];
   const ignoredToolCalls = new Set<string>();
+  let unanswered = new Map<string, string>();
+  const answerRemaining = () => {
+    for (const [id, name] of unanswered)
+      messages.push(toolResult(id, name, "No result provided"));
+    unanswered = new Map();
+  };
   for (const message of context.messages) {
     if (message.role === "system") continue;
     if (message.role === "assistant") {
+      answerRemaining();
       // Failed requests may contain incomplete tool calls that never ran.
       if (message.stopReason === "error" || message.stopReason === "aborted") {
         for (const block of message.content) {
           if (block.type === "toolCall") ignoredToolCalls.add(block.id);
         }
-      } else messages.push(assistantInput(message));
+        continue;
+      }
+      const own =
+        message.provider === model.provider &&
+        message.api === model.api &&
+        message.model === model.id;
+      const input = assistantInput(message, own);
+      for (const block of input.content) {
+        if (block.type === "toolCall") unanswered.set(block.id, block.name);
+      }
+      messages.push(input);
     } else if (message.role === "user") {
+      answerRemaining();
       const content =
         typeof message.content === "string"
           ? [{ type: "text" as const, text: message.content }]
           : message.content;
       messages.push({
         role: "user",
-        content: content.map((block) => {
-          if (block.type !== "text")
-            throw new Error(
-              "Uzu currently supports text input only; remove image attachments",
-            );
-          return { type: "text", text: block.text };
-        }),
+        content: content.map(
+          (block): InputBlock =>
+            block.type === "image"
+              ? vision
+                ? { type: "image", data: block.data, mimeType: block.mimeType }
+                : { type: "text", text: imagePlaceholder(block) }
+              : { type: "text", text: block.text },
+        ),
       });
     } else {
       if (ignoredToolCalls.has(message.toolCallId)) continue;
-      const text = message.content
-        .map((block) => {
-          if (block.type !== "text")
-            throw new Error("Uzu currently supports text tool results only");
-          return block.text;
-        })
-        .join("\n");
-      messages.push({
-        role: "tool",
-        content: [
-          {
-            type: "toolResult",
-            id: message.toolCallId,
-            name: message.toolName,
-            text,
-          },
-        ],
-      });
+      unanswered.delete(message.toolCallId);
+      const hasImages =
+        vision && message.content.some((block) => block.type === "image");
+      if (!hasImages) {
+        const text = message.content
+          .map((block) =>
+            block.type === "image" ? imagePlaceholder(block) : block.text,
+          )
+          .join("\n");
+        messages.push(toolResult(message.toolCallId, message.toolName, text));
+      } else {
+        // Keep one leading toolResult block for call-ID / tool-name attribution, followed by
+        // images and any trailing text in their original order.
+        const leadingText: string[] = [];
+        let index = 0;
+        while (index < message.content.length) {
+          const block = message.content[index]!;
+          if (block.type !== "text") break;
+          leadingText.push(block.text);
+          index++;
+        }
+        const tool = toolResult(
+          message.toolCallId,
+          message.toolName,
+          leadingText.join("\n"),
+        );
+        for (; index < message.content.length; index++) {
+          const block = message.content[index]!;
+          tool.content.push(
+            block.type === "image"
+              ? { type: "image", data: block.data, mimeType: block.mimeType }
+              : { type: "text", text: block.text },
+          );
+        }
+        messages.push(tool);
+      }
     }
   }
+  answerRemaining();
   return {
     system: getCurrentSystemPrompt(context.messages),
     tools,
-    reasoning,
+    reasoning: reasoningEffort(model, options.reasoning),
     messages,
   };
 }
@@ -179,6 +233,11 @@ export function nativeMessage(message: InputMessage): ChatMessage {
     switch (block.type) {
       case "text":
         native = native.withText(block.text);
+        break;
+      case "image":
+        native = native.withBlock(
+          new ChatContentBlockImage(Buffer.from(block.data, "base64")),
+        );
         break;
       case "thinking":
         native = native.withReasoning(block.thinking);

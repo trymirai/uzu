@@ -34,7 +34,7 @@ static METAL_FUNC void store_vec4(device T* destination, const vec<SourceT, 4> s
 namespace hadamard {
 
 /// Normalized Walsh-Hadamard transform of `VALUES_PER_LANE` values in each of `LANES` lanes.
-template <ushort VALUES_PER_LANE, ushort LANES>
+template <ushort VALUES_PER_LANE, ushort LANES, ushort LANE_MASK = LANES - 1>
 static METAL_FUNC void simdgroup_transform(ushort lane_index, thread float* values) {
   constexpr ushort SIZE = VALUES_PER_LANE * LANES;
   constexpr ushort CHUNK = VALUES_PER_LANE < 4 ? VALUES_PER_LANE : 4;
@@ -60,7 +60,9 @@ static METAL_FUNC void simdgroup_transform(ushort lane_index, thread float* valu
     }
   }
   METAL_PRAGMA_UNROLL
-  for (ushort lane_stride = 1; lane_stride < LANES; lane_stride <<= 1) {
+  for (ushort lane_stride = 1; lane_stride <= LANE_MASK; lane_stride <<= 1) {
+    if (!(LANE_MASK & lane_stride))
+      continue;
     METAL_PRAGMA_UNROLL
     for (ushort index = 0; index < VALUES_PER_LANE; index += CHUNK) {
       thread Chunk& chunk = *reinterpret_cast<thread Chunk*>(values + index);

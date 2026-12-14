@@ -200,6 +200,8 @@ impl<B: Backend> DFlash<B> {
             None,
             None,
             0,
+            false,
+            true,
         )
         .map_err(DFlashNewError::Backend)?;
 
@@ -368,6 +370,7 @@ impl<B: Backend> DFlash<B> {
         let no_buffer = None::<&B::GlobalGpuBuffer>;
         self.accepted_feature_lookup.encode(
             &row_ids,
+            no_buffer,
             &stacked_features,
             no_buffer,
             no_buffer,
@@ -379,6 +382,7 @@ impl<B: Backend> DFlash<B> {
             &mut packed_features,
             gather_rows,
             layer_count * rows_per_layer,
+            0,
             0,
             self.model_dim,
             1.0,

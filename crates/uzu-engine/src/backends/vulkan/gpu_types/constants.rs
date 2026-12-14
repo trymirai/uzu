@@ -17,3 +17,5 @@ pub const RADIX_TOP_K_MAX_K: u32 = 512;
 pub const TOP_CHILDREN_THREADS: u32 = 256;
 pub const FRONTIER_SELECT_THREADS: u32 = 256;
 pub const FRONTIER_ENTRIES_PER_THREAD: u32 = 8;
+
+pub const MOE_GROUP_TOKENS: u32 = 16;

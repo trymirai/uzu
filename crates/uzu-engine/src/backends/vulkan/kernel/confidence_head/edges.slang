@@ -150,6 +150,7 @@ func ConfidenceHeadEdges(
   [[Specialize]] uint model_dim,
   [[Specialize]] uint edge_hidden,
   [[Specialize]] bool refine,
+  [[Specialize]] bool stage_only,
 ) {
   static_assert(EDGES_THREADS == 512, "Threads(512)");
   let tree_slot_count = params.tree_slot_count;
@@ -209,6 +210,21 @@ func ConfidenceHeadEdges(
       row_slots[own_row] = slot;
     }
     GroupMemoryBarrierWithGroupSync();
+
+    if (stage_only) {
+      let width = model_dim + SLOT_NUMBERS;
+      for (uint index = invocation; index < children * width; index += EDGES_THREADS) {
+        let child = index / width;
+        let column = index % width;
+        let token = frontier[uint(FrontierIdx.TokenId) * capacity + first_entry + child];
+        // Match the steering path's addition before the BF16 store.
+        let value = column < model_dim
+          ? token_features[token * model_dim + column].toFloat() + 0.0f
+          : edges_memory[EDGES_NUMBERS + child * SLOT_NUMBERS + column - model_dim];
+        child_inputs[(first_entry + child) * width + column] = bf16.fromFloat(value);
+      }
+      return;
+    }
   }
 
   let row = refine ? slot_rows[slot] : 0u;

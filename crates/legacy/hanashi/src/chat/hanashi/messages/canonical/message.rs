@@ -140,16 +140,6 @@ impl Message {
                 ..
             } => serde_json::to_value(value.clone()),
             OriginalContentBlock::ToolCallResult {
-                value,
-                ..
-            } if config.openai_tool_messages => serde_json::to_value(value).map(|result| {
-                let text = match result {
-                    Value::String(text) => text,
-                    other => other.to_string(),
-                };
-                serde_json::json!({ &config.type_key: "text", &config.text_key: text })
-            }),
-            OriginalContentBlock::ToolCallResult {
                 identifier: _,
                 name,
                 value,
@@ -157,7 +147,7 @@ impl Message {
                 let name_key = config.custom_keys.get("tool_call_result_name");
                 let response_key = config.custom_keys.get("tool_call_result_response");
                 match (name_key, response_key, name) {
-                    (Some(name_key), Some(response_key), Some(name)) => {
+                    (Some(name_key), Some(response_key), Some(name)) if !config.openai_tool_messages => {
                         let response =
                             serde_json::to_value(value.clone()).map_err(|error| Error::SerializationFailed {
                                 reason: error.to_string(),
@@ -176,7 +166,14 @@ impl Message {
                             (response_key.clone(), response),
                         ]))
                     },
-                    _ => serde_json::to_value(value.clone()),
+                    _ if raw && !config.openai_tool_messages => serde_json::to_value(value.clone()),
+                    _ => serde_json::to_value(value).map(|result| {
+                        let text = match result {
+                            Value::String(text) => text,
+                            other => other.to_string(),
+                        };
+                        serde_json::json!({ &config.type_key: "text", &config.text_key: text })
+                    }),
                 }
             },
             OriginalContentBlock::Translation {

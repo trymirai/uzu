@@ -74,6 +74,7 @@ PUBLIC KERNEL(ConfidenceHeadTreeAttention)(
   const uint splits = METAL_SIMD_SIZE / quads;
   float4 value = 0.0f;
   const device bfloat* v = qkv + 2 * width + head * head_dim + 4 * group;
+  UZU_UNROLL(16)
   for (uint key = split; key < rows; key += splits) {
     value += memory.weights[key] * float4(*reinterpret_cast<const device bfloat4*>(v + key * 3 * width));
   }

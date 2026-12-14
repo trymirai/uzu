@@ -12,7 +12,6 @@ namespace matmul {
 template <
     typename AT,
     typename BT,
-    typename DT,
     int BLOCK_ROWS,
     int BLOCK_COLS,
     int BLOCK_DEPTH,
@@ -22,11 +21,9 @@ template <
     bool transpose_b,
     ushort THREADGROUP_LEADING_DIMENSION_A,
     ushort THREADGROUP_LEADING_DIMENSION_B,
-    typename AccumulatorType = float,
-    typename Epilogue = TransformNone<DT, AccumulatorType>>
+    typename AccumulatorType = float>
 struct ThreadgroupTile {
   UZU_CONST ushort SIMDGROUP_BLOCK_SIZE = 8;
-  using SimdgroupMMAType = SimdgroupMMA<AccumulatorType, SIMDGROUP_BLOCK_SIZE, SIMDGROUP_BLOCK_SIZE>;
 
   UZU_CONST ushort TILE_ROWS = BLOCK_ROWS / (SIMDGROUP_BLOCK_SIZE * SIMDGROUPS_PER_ROW);
   UZU_CONST ushort TILE_COLS = BLOCK_COLS / (SIMDGROUP_BLOCK_SIZE * SIMDGROUPS_PER_COLUMN);
@@ -44,6 +41,7 @@ struct ThreadgroupTile {
   Fragment<BT, 1, TILE_COLS, SimdgroupFragmentOps> b_fragment;
   Fragment<AccumulatorType, TILE_ROWS, TILE_COLS, SimdgroupFragmentOps> c_fragment;
 
+  short2 tile_origin;
   ushort simdgroup_row_offset;
   ushort simdgroup_col_offset;
 
@@ -54,7 +52,8 @@ struct ThreadgroupTile {
     ushort tile_row_base = SIMDGROUP_BLOCK_SIZE * (thread_context.simdgroup_index / SIMDGROUPS_PER_COLUMN);
     ushort tile_col_base = SIMDGROUP_BLOCK_SIZE * (thread_context.simdgroup_index % SIMDGROUPS_PER_COLUMN);
 
-    const ushort2 simdgroup_coordinates = ushort2(SimdgroupMMAType::get_lane_coordinates(thread_context.simd_lane_id));
+    tile_origin = short2(tile_col_base, tile_row_base);
+    const auto simdgroup_coordinates = SimdgroupFragmentOps::get_position(thread_context.simd_lane_id);
     simdgroup_row_offset = simdgroup_coordinates.y;
     simdgroup_col_offset = simdgroup_coordinates.x;
 
@@ -84,32 +83,16 @@ struct ThreadgroupTile {
     }
   }
 
-  METAL_FUNC void store_result(device DT* D, const int leading_dimension_d) thread {
-    c_fragment.map([](AccumulatorType value) { return Epilogue::apply(value); });
-
-    D += simdgroup_row_offset * leading_dimension_d + simdgroup_col_offset;
-
-    fragment_store<DT, SIMDGROUPS_PER_ROW, SIMDGROUPS_PER_COLUMN>(c_fragment, D, leading_dimension_d);
-  }
-
-  METAL_FUNC void store_result_safe(
-      device DT* D,
-      const int leading_dimension_d,
-      short2 destination_tile_dimensions
-  ) thread {
-    c_fragment.map([](AccumulatorType value) { return Epilogue::apply(value); });
-
-    D += simdgroup_row_offset * leading_dimension_d + simdgroup_col_offset;
-    destination_tile_dimensions -= short2(simdgroup_col_offset, simdgroup_row_offset);
-
-    if (destination_tile_dimensions.x <= 0 || destination_tile_dimensions.y <= 0)
-      return;
-
-    fragment_store_safe<DT, SIMDGROUPS_PER_ROW, SIMDGROUPS_PER_COLUMN>(
-        c_fragment,
-        D,
-        leading_dimension_d,
-        destination_tile_dimensions
+  template <bool ALIGNED, typename Destination>
+  METAL_FUNC void store_result(ushort lane, Destination destination, int stride, short2 dimensions) thread {
+    destination += tile_origin.y * stride + tile_origin.x;
+    c_fragment.template store_safe<ALIGNED, ALIGNED>(
+        lane,
+        destination,
+        stride,
+        dimensions - tile_origin,
+        Int<SIMDGROUPS_PER_ROW>{},
+        Int<SIMDGROUPS_PER_COLUMN>{}
     );
   }
 
@@ -131,26 +114,17 @@ struct ThreadgroupTile {
     }
   }
 
-  template <typename EpilogueOp>
-  METAL_FUNC void apply_epilogue(thread const EpilogueOp& op) thread {
-    c_fragment.map([&](AccumulatorType value) { return op.apply(value); });
+  METAL_FUNC void scale(float factor) thread {
+    c_fragment.map([&](AccumulatorType value) { return value * factor; });
   }
 
-  template <typename BiasT>
-  METAL_FUNC void apply_bias(const device BiasT* bias) thread {
+  template <bool ALIGNED, typename BiasT>
+  METAL_FUNC void apply_bias(const device BiasT* bias, short2 dimensions) thread {
     const device BiasT* bias_ptr = bias + simdgroup_col_offset;
-    for_each_output([&](ushort, ushort col_offset, ushort k, thread AccumulatorType& v) {
-      v += static_cast<AccumulatorType>(bias_ptr[col_offset + k]);
-    });
-  }
-
-  template <typename BiasT>
-  METAL_FUNC void apply_bias_safe(const device BiasT* bias, short2 tile_dimensions) thread {
-    const device BiasT* bias_ptr = bias + simdgroup_col_offset;
-    tile_dimensions -= short2(simdgroup_col_offset, simdgroup_row_offset);
-    for_each_output([&](ushort row_offset, ushort col_offset, ushort k, thread AccumulatorType& v) {
-      if (row_offset < tile_dimensions.y && col_offset + k < tile_dimensions.x)
-        v += static_cast<AccumulatorType>(bias_ptr[col_offset + k]);
+    dimensions -= short2(simdgroup_col_offset, simdgroup_row_offset);
+    for_each_output([&](ushort row_offset, ushort col_offset, ushort k, thread AccumulatorType& value) {
+      if (ALIGNED || (row_offset < dimensions.y && col_offset + k < dimensions.x))
+        value += static_cast<AccumulatorType>(bias_ptr[col_offset + k]);
     });
   }
 };

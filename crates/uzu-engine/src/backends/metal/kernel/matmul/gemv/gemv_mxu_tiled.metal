@@ -148,24 +148,23 @@ KERNEL(GemvMxuTiled)(
   if (output_transform.contains(GemmDTransform::SOFT_CAP)) {
     value = apply_soft_cap(value, soft_cap);
   }
-  const bfloat output = bfloat(value);
   if (fused_hadamard) {
     const uint lane_column = lane % hadamard::LANES_PER_BLOCK * hadamard::VECTOR_SIZE;
     float4 values;
     METAL_PRAGMA_UNROLL
     for (uint i = 0; i < hadamard::VECTOR_SIZE; ++i) {
-      values[i] = simd_shuffle(float(output), lane_column + i);
+      values[i] = simd_shuffle(value, lane_column + i);
     }
     const uint first_row = block * HADAMARD_TRANSFORM_BLOCK_SIZE + lane_column;
     const float4 rotated = hadamard::simdgroup_transform_vector(ushort(lane), values, HADAMARD_TRANSFORM_BLOCK_SIZE);
     if (lane < hadamard::LANES_PER_BLOCK) {
-      auto result = vec<bfloat, hadamard::VECTOR_SIZE>(rotated * float4(load_vec4(hadamard_factors + first_row)));
+      float4 result = rotated * float4(load_vec4(hadamard_factors + first_row));
       if (output_transform.contains(GemmDTransform::BIAS)) {
-        result = vec<bfloat, hadamard::VECTOR_SIZE>(float4(result) + float4(load_vec4(output_bias + first_row)));
+        result += float4(load_vec4(output_bias + first_row));
       }
-      store_vec4(d + first_row, result);
+      store_vec4(d + first_row, vec<bfloat, hadamard::VECTOR_SIZE>(result));
     }
     return;
   }
-  d[row] = output;
+  d[row] = bfloat(value);
 }

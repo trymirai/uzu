@@ -30,7 +30,7 @@ use crate::{
             context::MetalContext,
             gpu_types::gemm::{GemmBLayout, GemmTiling},
             kernel::matmul::{
-                GemmKernel, MatmulMetalKernel, MatmulOutputWork,
+                GemmKernel, MatmulMetalKernel,
                 gemm::{GemmEngine, GemmPlan},
             },
         },
@@ -39,7 +39,11 @@ use crate::{
     tests::{
         assert::assert_parity,
         helpers::{buffer_to_vec, create_buffer, create_buffer_with_data},
-        matmul::{QuantBuffers, QuantInput, quant::run_quant_cpu, quant_arguments},
+        matmul::{
+            QuantBuffers, QuantInput,
+            quant::{run_quant_cpu, run_quant_cpu_fp32_output},
+            quant_arguments,
+        },
     },
 };
 
@@ -266,11 +270,12 @@ fn parity_gemv_unaligned_width_bf16(
 #[test_attr(uzu_test)]
 #[case::decode_fused(1, 256, 64, 32, QuantizationMethod::ScaleBias, true)]
 #[case::gemv(1, 256, 64, 32, QuantizationMethod::ScaleBias, false)]
-#[case::short_prefill_deferred_rht_then_bias(2, 5120, 6144, 64, QuantizationMethod::ScaleZeroPoint, true)]
+#[case::short_prefill_rht_then_bias(2, 5120, 6144, 64, QuantizationMethod::ScaleZeroPoint, true)]
 #[case::qmv_short_prefill_m2_g64(2, 5120, 6144, 64, QuantizationMethod::ScaleZeroPoint, false)]
 #[case::short_prefill_m5_g64(5, 5120, 6144, 64, QuantizationMethod::ScaleZeroPoint, false)]
 #[case::short_prefill_m7_g64(7, 5120, 6144, 64, QuantizationMethod::ScaleZeroPoint, false)]
 #[case::gemm_nonsplit_bias(9, 64, 64, 64, QuantizationMethod::ScaleZeroPoint, true)]
+#[case::legacy_shared_stripe(24, 96, 64, 32, QuantizationMethod::ScaleBias, true)]
 fn parity_bf16_quant_rht(
     #[case] m: u32,
     #[case] k: u32,
@@ -288,8 +293,7 @@ fn parity_bf16_quant_rht(
         input
     };
 
-    // CPU reference applies the RHT through the CPU matmul kernel.
-    let reference = run_quant_cpu::<bf16>(&input);
+    let reference = run_quant_cpu_fp32_output(&input);
     let actual = run_quant_metal::<bf16>(&context, &input, GemmBLayout::RowMajor, None);
 
     assert_parity::<bf16>(
@@ -618,7 +622,11 @@ fn a8w_mxu_output_bias_parity_bf16(
     input.output_rht_factors = output_hadamard_factors.clone();
     reference_input.output_rht_factors = output_hadamard_factors;
 
-    let reference = run_quant_cpu::<bf16>(&reference_input);
+    let reference = if with_output_hadamard {
+        run_quant_cpu_fp32_output(&reference_input)
+    } else {
+        run_quant_cpu::<bf16>(&reference_input)
+    };
 
     let actual = run_quant_metal::<bf16>(&context, &input, GemmBLayout::RowMajor, Some(GemmEngine::Mxu));
 
@@ -710,7 +718,11 @@ fn gemv_reads_mxu_tiled_layout_bf16(
         .collect();
     input.output_rht_factors = output_hadamard.then_some(factors);
 
-    let reference = run_quant_cpu::<bf16>(&input);
+    let reference = if output_hadamard {
+        run_quant_cpu_fp32_output(&input)
+    } else {
+        run_quant_cpu::<bf16>(&input)
+    };
     let actual = run_quant_metal::<bf16>(&context, &input, GemmBLayout::MxuTiled, None);
 
     assert_parity::<bf16>(
@@ -823,7 +835,6 @@ fn run_packed_half_pipeline(
     let factors_buffer = create_buffer_with_data::<Metal, i32>(&context, &factors);
     let mut reference_a = create_buffer::<Metal, bf16>(&context, (batch * k) as usize);
     let mut gemm = GemmKernel::new(DataType::BF16, DataType::BF16, DataType::BF16);
-    let output_work = MatmulOutputWork::new(&context, DataType::BF16, DataType::BF16).unwrap();
     let mut packed = create_buffer::<Metal, u32>(&context, packed_half_bytes(k, group_size, bits) / size_of::<u32>());
     let mut command_buffer = context.create_command_buffer(None, None).expect("Metal command buffer");
     if !gated {
@@ -890,10 +901,10 @@ fn run_packed_half_pipeline(
         },
         split_k,
     };
-    gemm.encode_plan(arguments, plan, &output_work, &mut command_buffer).expect("prepared W4 GEMM");
+    gemm.encode_plan(arguments, plan, &mut command_buffer).expect("prepared W4 GEMM");
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
     input.x = buffer_to_vec::<Metal, bf16>(&context, &reference_a);
-    let reference = run_quant_cpu::<bf16>(&input);
+    let reference = run_quant_cpu_fp32_output(&input);
     let actual = buffer_to_vec::<Metal, bf16>(&context, &buffers.y);
     assert_parity::<bf16>(&format!("gated={gated} G{group_size} M{batch} K{k}"), &reference, &actual, 0.05, 0.4);
 }

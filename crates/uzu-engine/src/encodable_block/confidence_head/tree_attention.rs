@@ -1,13 +1,13 @@
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
+        Backend, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
         gpu_types::{
             activation_type::ActivationType,
             confidence_head::{RELATIONS, SLOT_NUMBERS, TREE_ROWS_MAX},
         },
         kernel::{
             ActivationKernel, ConfidenceHeadTreeAttentionKernel, ConfidenceHeadTreeInputKernel,
-            ConfidenceHeadTreeRelationsKernel,
+            ConfidenceHeadTreeRelationsKernel, matmul::MatmulA,
         },
     },
     config::{
@@ -16,7 +16,7 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         confidence_head::{ConfidenceHeadError, DATA_TYPE},
-        linear::Linear,
+        linear::{InputAccess, InputPreparationMode, Linear, OutputBasis, OutputRows, OutputStack},
         normalization::{Normalization, ShortcutMode},
     },
     safetensors::ParameterTree,
@@ -39,8 +39,9 @@ pub struct TreeAttention<B: Backend> {
     relation_bias: B::GlobalGpuBuffer,
     layers: Box<[TreeAttentionLayer<B>]>,
     final_norm: Normalization<B>,
-    couple_node: Box<dyn Linear<B>>,
-    couple_child: Box<dyn Linear<B>>,
+    couple_dim: u32,
+    couple_node: OutputStack<B>,
+    couple_child: OutputStack<B>,
     activation: <B::Kernels as Kernels>::ActivationKernel,
     input: <B::Kernels as Kernels>::ConfidenceHeadTreeInputKernel,
     relations: <B::Kernels as Kernels>::ConfidenceHeadTreeRelationsKernel,
@@ -139,24 +140,26 @@ impl<B: Backend> TreeAttention<B> {
             context,
         )
         .await?;
-        let couple_node = <dyn Linear<B>>::new(
-            width,
-            head_config.model_dim,
-            DATA_TYPE,
-            true,
-            &parameter_tree.subtree("couple_node"),
-            context,
-        )
-        .await?;
-        let couple_child = <dyn Linear<B>>::new(
-            width,
-            head_config.model_dim,
-            DATA_TYPE,
-            true,
-            &parameter_tree.subtree("couple_child"),
-            context,
-        )
-        .await?;
+        let couple = async |name| -> Result<OutputStack<B>, ConfidenceHeadError<B>> {
+            let tree = parameter_tree.subtree(name);
+            let weights = tree.subtree("weights");
+            let (couple, _) = OutputStack::load(
+                width,
+                head_config.model_dim,
+                DATA_TYPE,
+                DATA_TYPE,
+                DATA_TYPE,
+                weights.metadata("spec")?,
+                &weights,
+                Some(&tree),
+                InputPreparationMode::InLinear,
+                InputAccess::Preserve,
+                OutputBasis::Original,
+                context,
+            )
+            .await?;
+            Ok(couple)
+        };
         let head_dim = width / config.num_heads;
         if !matches!(head_dim, 32 | 64) {
             return Err(ConfidenceHeadError::UnsupportedShape(format!("tree attention heads of width {head_dim}")));
@@ -172,8 +175,9 @@ impl<B: Backend> TreeAttention<B> {
             relation_bias,
             layers: layers.into_boxed_slice(),
             final_norm,
-            couple_node,
-            couple_child,
+            couple_dim: head_config.model_dim,
+            couple_node: couple("couple_node").await?,
+            couple_child: couple("couple_child").await?,
             activation: <B::Kernels as Kernels>::ActivationKernel::new(context, DATA_TYPE, true)
                 .map_err(ConfidenceHeadError::Backend)?,
             input: <B::Kernels as Kernels>::ConfidenceHeadTreeInputKernel::new(context)
@@ -262,11 +266,10 @@ impl<B: Backend> TreeAttention<B> {
         let shortcut = (!self.layers.is_empty()).then_some(&mut residual);
         let finished =
             self.final_norm.encode(&hidden, 0, rows, shortcut, command_buffer).map_err(ConfidenceHeadError::Backend)?;
-        let mut finished_copy =
-            command_buffer.allocate_scratch(finished.size()).map_err(ConfidenceHeadError::Backend)?;
-        command_buffer.encode_copy(&finished, &mut finished_copy);
-        let node_shifts = self.couple_node.encode(finished, rows, command_buffer)?;
-        let child_shifts = self.couple_child.encode(finished_copy, rows, command_buffer)?;
-        Ok((node_shifts, child_shifts))
+        let mut couple = |linear: &OutputStack<B>| {
+            let output = OutputRows::<&B::ScratchBuffer>::Prefix(self.couple_dim);
+            linear.encode_input(MatmulA::full_precision(&finished), rows, output, command_buffer)
+        };
+        Ok((couple(&self.couple_node)?, couple(&self.couple_child)?))
     }
 }

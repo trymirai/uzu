@@ -126,7 +126,9 @@ pub fn linearize_tree(
     prng_seed: u64,
     root_position: u32,
     #[specialize] with_seeds: bool,
+    #[specialize] slots_per_thread: u32,
 ) {
+    let _ = slots_per_thread;
     let seeds = with_seeds.then_some(seeds).flatten();
     let tree_slots = tree_slot_count as usize;
     let frontier_slots = frontier_capacity as usize;

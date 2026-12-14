@@ -89,6 +89,7 @@ struct SmallBatchMmaCore {
       const device RightElementType* output_bias,
       const device int32_t* rht_factors,
       threadgroup RightElementType* scratch,
+      threadgroup float* rht_stage,
       const thread ThreadContext& thread_context
   ) {
     TileContext tile_context = make_tile_context(params, thread_context);
@@ -118,8 +119,7 @@ struct SmallBatchMmaCore {
         size_t(row_start) * params->leading_dimension_d;
     if (output_writer) {
       if (output_transform.contains(GemmDTransform::SCALE)) {
-        const uzu::matmul::TransformScale<float, float> scale(params->ab_scale);
-        accumulator.map([&](float value) { return scale.apply(value); });
+        accumulator.map([&](float value) { return value * params->ab_scale; });
       }
       const bool needs_bias = output_transform.contains(GemmDTransform::BIAS);
       if (needs_bias && !needs_rht) {
@@ -133,24 +133,29 @@ struct SmallBatchMmaCore {
         accumulator.map([&](float value) { return uzu::apply_soft_cap(value, soft_cap); });
       }
 
-      device OutputElementType* destination = row_destination + safe_output_col;
-      const int row_stride = Schedule::TRANSPOSED_OUTPUT ? 1 : int(params->leading_dimension_d);
-      const auto col_stride = [&]() {
-        if constexpr (Schedule::TRANSPOSED_OUTPUT) {
-          return int(params->leading_dimension_d);
-        } else {
-          return uzu::Int<1>{};
-        }
-      }();
-      accumulator.store_safe(
-          tile_context.simd_lane_id,
-          destination,
-          row_stride,
-          tile_dimensions,
-          uzu::Int<1>{},
-          uzu::Int<1>{},
-          col_stride
-      );
+      auto store = [&](auto destination, int stride) {
+        const auto column_stride = [&]() {
+          if constexpr (Schedule::TRANSPOSED_OUTPUT) {
+            return stride;
+          } else {
+            return uzu::Int<1>{};
+          }
+        }();
+        accumulator.store_safe(
+            tile_context.simd_lane_id,
+            destination,
+            Schedule::TRANSPOSED_OUTPUT ? 1 : stride,
+            tile_dimensions,
+            uzu::Int<1>{},
+            uzu::Int<1>{},
+            column_stride
+        );
+      };
+      if (needs_rht) {
+        store(rht_stage + safe_output_col - tile_context.block_geometry.block_col_start, THREADGROUP_BLOCK_N);
+      } else {
+        store(row_destination + safe_output_col, int(params->leading_dimension_d));
+      }
     }
 
     if (needs_rht) {
@@ -162,10 +167,10 @@ struct SmallBatchMmaCore {
         tile_bias += tile_col_start;
       }
 
-      threadgroup_barrier(mem_flags::mem_device);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
       apply_output_random_hadamard_transform(
-          tile_output,
-          params->leading_dimension_d,
+          rht_stage,
+          THREADGROUP_BLOCK_N,
           tile_output,
           rht_factors + tile_col_start,
           tile_bias,

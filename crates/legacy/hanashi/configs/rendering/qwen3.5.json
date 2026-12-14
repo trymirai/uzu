@@ -77,11 +77,12 @@
             "message": {
                 "content": {
                     "required": true,
+                    "disable_raw": true,
                     "blocks": [
-                        "tool_call_result"
-                    ],
-                    "as_text": true,
-                    "limit": 1
+                        "tool_call_result",
+                        "text",
+                        "image"
+                    ]
                 }
             }
         }

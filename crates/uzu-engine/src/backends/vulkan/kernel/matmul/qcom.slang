@@ -170,13 +170,16 @@ void gemm_fp16_qcom_run<let BM : int>(
               w_u32[4u + p] = bf16_word_to_f16(w1[p]);
             }
           } else {
+            // Clamped loads and selects keep this loop branch-free so the Adreno compiler unrolls it; as a loop the
+            // indexed words go to scratch memory.
+            let row_start = min(col, params.N - 1u) * params.K;
+            let end = col < params.N ? k_end : 0u;
             [unroll]
             for (uint p = 0u; p < 8u; p++) {
               let c0 = k_sub + p * 2u;
-              let c1 = c0 + 1u;
-              let h0 = (col < params.N && c0 < k_end) ? half(b_bf16[col * params.K + c0].toFloat()).storageBits() : 0u;
-              let h1 = (col < params.N && c1 < k_end) ? half(b_bf16[col * params.K + c1].toFloat()).storageBits() : 0u;
-              w_u32[p] = (h0 & 0xffffu) | (h1 << 16u);
+              let h0 = half(b_bf16[row_start + min(c0, k_end - 1u)].toFloat()).storageBits();
+              let h1 = half(b_bf16[row_start + min(c0 + 1u, k_end - 1u)].toFloat()).storageBits();
+              w_u32[p] = select(c0 < end, h0 & 0xffffu, 0u) | select(c0 + 1u < end, h1 << 16u, 0u);
             }
           }
           let mat_a = qcom_construct_coopmat<half, 64, 16, CoopMatMatrixUse.MatrixA, 16>(

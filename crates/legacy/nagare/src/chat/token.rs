@@ -256,8 +256,9 @@ impl Session {
         messages: &[ChatMessage],
     ) -> Result<usize, ChatSessionError> {
         // Every image renders to the same tokens, so the cached prefix is reusable only if its images are the same too
+        let ordered = self.encoding.ordered_messages(messages);
         let image_hashes = if self.encoding.image_pad_token_id().is_some() {
-            get_image_hashes(messages)
+            get_image_hashes(&ordered)
         } else {
             Vec::new()
         };
@@ -265,7 +266,7 @@ impl Session {
 
         let pad = self.encoding.image_pad_token_id().map(u64::from);
 
-        let all_images: Vec<&[u8]> = messages.iter().flat_map(get_msg_images).collect();
+        let all_images: Vec<&[u8]> = ordered.iter().flat_map(|message| get_msg_images(message)).collect();
         let suffix_images = all_images.iter().copied().skip(self.cached_image_ids.len());
         let cached = self.encoding.state().tokens.clone();
         if cached_images_match
