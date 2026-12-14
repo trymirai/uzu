@@ -36,7 +36,7 @@ fn run_metal_forced(
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     let arguments = operands.arguments(&mut buffers);
     let shape = MatmulShape::from_arguments(&arguments);
-    let mut gemm = GemmKernel::new(DataType::BF16, DataType::BF16, DataType::BF16);
+    let gemm = GemmKernel::new(DataType::BF16, DataType::BF16, DataType::BF16);
     let engine = if tiling.is_mxu_variant() {
         GemmEngine::Mxu
     } else {

@@ -26,7 +26,7 @@ use crate::{
 
 fn run_metal<T: DataTypeRepr + Float>(
     context: &MetalContext,
-    kernel: &mut <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel,
+    kernel: &<<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel,
     input: &Input<T>,
     dispatch: Option<GemmEngine>,
 ) -> Vec<T> {
@@ -49,7 +49,7 @@ fn gemm_engines_for_hw(context: &MetalContext) -> Vec<GemmEngine> {
 
 fn check_case<T: DataTypeRepr + Float + Debug + Display>(
     context: &MetalContext,
-    kernel: &mut <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel,
+    kernel: &<<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel,
     dispatch: Option<GemmEngine>,
     case: Case,
     tolerance: f32,
@@ -70,7 +70,7 @@ fn run_matrix<T: DataTypeRepr + Float + Debug + Display>(
     tolerance: f32,
 ) {
     let context = block_on(MetalContext::new()).expect("Metal context");
-    let mut kernel = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
+    let kernel = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
         &context,
         T::data_type(),
         T::data_type(),
@@ -80,7 +80,7 @@ fn run_matrix<T: DataTypeRepr + Float + Debug + Display>(
     for engine in gemm_engines_for_hw(&context) {
         for shape in all_correctness_shapes() {
             let case = case_for_shape(shape);
-            check_case::<T>(&context, &mut kernel, Some(engine), case, tolerance);
+            check_case::<T>(&context, &kernel, Some(engine), case, tolerance);
         }
     }
 }
@@ -112,7 +112,7 @@ fn rht_shapes() -> impl Iterator<Item = crate::tests::matmul::Shape> {
 #[uzu_test]
 fn rht_parity_bf16() {
     let context = block_on(MetalContext::new()).expect("Metal context");
-    let mut kernel = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
+    let kernel = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
         &context,
         bf16::data_type(),
         bf16::data_type(),
@@ -122,14 +122,14 @@ fn rht_parity_bf16() {
     for engine in gemm_engines_for_hw(&context) {
         for shape in rht_shapes() {
             let case = Case::new(shape).with_rht(true);
-            check_case::<bf16>(&context, &mut kernel, Some(engine), case, 1.0);
+            check_case::<bf16>(&context, &kernel, Some(engine), case, 1.0);
         }
 
         let split_k_case = Case::new(Shape::new(4, 1024, 32)).with_rht(true).with_bias(true);
-        check_case::<bf16>(&context, &mut kernel, Some(engine), split_k_case, 0.1);
+        check_case::<bf16>(&context, &kernel, Some(engine), split_k_case, 0.1);
 
         let non_split_case = Case::new(Shape::new(64, 128, 128)).with_rht(true).with_bias(true);
-        check_case::<bf16>(&context, &mut kernel, Some(engine), non_split_case, 0.1);
+        check_case::<bf16>(&context, &kernel, Some(engine), non_split_case, 0.1);
     }
 }
 
@@ -137,7 +137,7 @@ fn rht_parity_bf16() {
 fn bias_parity_bf16() {
     use crate::tests::matmul::Shape;
     let context = block_on(MetalContext::new()).expect("Metal context");
-    let mut kernel = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
+    let kernel = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
         &context,
         bf16::data_type(),
         bf16::data_type(),
@@ -148,18 +148,18 @@ fn bias_parity_bf16() {
     for engine in gemm_engines_for_hw(&context) {
         for shape in shapes {
             let case = Case::new(shape).with_bias(true);
-            check_case::<bf16>(&context, &mut kernel, Some(engine), case, 1.0);
+            check_case::<bf16>(&context, &kernel, Some(engine), case, 1.0);
         }
         let mut case = Case::new(Shape::new(4, 1024, 32)).with_ab_scale(0.5).with_bias(true);
         case.soft_cap = Some(0.1);
-        check_case::<bf16>(&context, &mut kernel, Some(engine), case, 0.01);
+        check_case::<bf16>(&context, &kernel, Some(engine), case, 0.01);
     }
 }
 
 #[uzu_test]
 fn gemv_fp_partial_output_block_bf16() {
     let context = block_on(MetalContext::new()).expect("Metal context");
-    let mut kernel = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
+    let kernel = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
         &context,
         bf16::data_type(),
         bf16::data_type(),
@@ -168,7 +168,7 @@ fn gemv_fp_partial_output_block_bf16() {
     .expect("MatmulKernel");
     let shapes = [Shape::new(1, 128, 33), Shape::new(2, 256, 65), Shape::new(4, 384, 100)];
     for shape in shapes {
-        check_case::<bf16>(&context, &mut kernel, None, Case::new(shape), 1.0);
+        check_case::<bf16>(&context, &kernel, None, Case::new(shape), 1.0);
     }
 }
 
@@ -176,7 +176,7 @@ fn gemv_fp_partial_output_block_bf16() {
 fn gemv_fp_output_transforms_bf16() {
     use crate::tests::matmul::Shape;
     let context = block_on(MetalContext::new()).expect("Metal context");
-    let mut kernel = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
+    let kernel = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
         &context,
         bf16::data_type(),
         bf16::data_type(),
@@ -191,19 +191,19 @@ fn gemv_fp_output_transforms_bf16() {
         Case::new(Shape::new(4, 128, 64)).with_bias(true).with_rht(true),
     ];
     for case in cases {
-        check_case::<bf16>(&context, &mut kernel, None, case, 1.0);
+        check_case::<bf16>(&context, &kernel, None, case, 1.0);
     }
 
     // M5 selects the ordinary 8-row, four-slice FP GEMV tile; RHT and bias are deferred.
     let split_k_rht = Case::new(Shape::new(1, 512, 1024)).with_rht(true).with_bias(true);
-    check_case::<bf16>(&context, &mut kernel, None, split_k_rht, 1.0);
+    check_case::<bf16>(&context, &kernel, None, split_k_rht, 1.0);
 }
 
 #[uzu_test]
 fn small_m_square_tile_parity() {
     use crate::tests::matmul::Shape;
     let context = block_on(MetalContext::new()).expect("Metal context");
-    let mut bf16_kernel = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
+    let bf16_kernel = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
         &context,
         bf16::data_type(),
         bf16::data_type(),
@@ -212,7 +212,7 @@ fn small_m_square_tile_parity() {
     .expect("MatmulKernel");
     for shape in [Shape::new(8, 256, 256), Shape::new(8, 512, 256)] {
         for engine in gemm_engines_for_hw(&context) {
-            check_case::<bf16>(&context, &mut bf16_kernel, Some(engine), Case::new(shape), 1.0);
+            check_case::<bf16>(&context, &bf16_kernel, Some(engine), Case::new(shape), 1.0);
         }
     }
 }

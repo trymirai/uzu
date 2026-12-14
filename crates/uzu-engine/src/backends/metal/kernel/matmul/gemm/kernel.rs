@@ -1,4 +1,4 @@
-use std::collections::{HashMap, hash_map::Entry};
+use std::sync::Arc;
 
 use crate::{
     backends::{
@@ -8,9 +8,12 @@ use crate::{
                 gemm::{GemmBPrologueKind, GemmDTransform},
                 hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
             },
-            kernel::matmul::{
-                Int8CodeLayout, MatmulA, MatmulArguments, MatmulB, MatmulOutput, MatmulShape, QuantParamsLayout,
-                QuantParamsStrides, QuantizedB,
+            kernel::{
+                kernel_cache::KernelCache,
+                matmul::{
+                    Int8CodeLayout, MatmulA, MatmulArguments, MatmulB, MatmulOutput, MatmulShape, QuantParamsLayout,
+                    QuantParamsStrides, QuantizedB,
+                },
             },
         },
         metal::{
@@ -46,8 +49,8 @@ pub struct GemmKernel {
     input_data_type: DataType,
     output_data_type: DataType,
     trellis: TrellisGemm,
-    kernels: HashMap<(GemmSpecialization, DataType), GemmMetalKernel>,
-    split_k_reduce: HashMap<(GemmDTransform, DataType, bool), GemmSplitKReduceMetalKernel>,
+    kernels: KernelCache<(GemmSpecialization, DataType), GemmMetalKernel>,
+    split_k_reduce: KernelCache<(GemmDTransform, DataType, bool), GemmSplitKReduceMetalKernel>,
 }
 
 impl GemmKernel {
@@ -65,65 +68,57 @@ impl GemmKernel {
             input_data_type,
             output_data_type,
             trellis: TrellisGemm::default(),
-            kernels: HashMap::new(),
-            split_k_reduce: HashMap::new(),
+            kernels: KernelCache::default(),
+            split_k_reduce: KernelCache::default(),
         }
     }
 
     fn get_or_create(
-        &mut self,
+        &self,
         context: &MetalContext,
         specialization: GemmSpecialization,
         output_data_type: DataType,
-    ) -> Result<&GemmMetalKernel, MetalError> {
-        match self.kernels.entry((specialization, output_data_type)) {
-            Entry::Occupied(entry) => Ok(entry.into_mut()),
-            Entry::Vacant(entry) => {
-                let kernel = GemmMetalKernel::new(
-                    context,
-                    self.input_data_type,
-                    self.weights_data_type,
-                    output_data_type,
-                    specialization.tiling,
-                    specialization.transpose_b,
-                    specialization.use_mxu,
-                    specialization.b_prologue,
-                    specialization.bits_per_b.unwrap_or(0),
-                    specialization.b_block_k.unwrap_or(0),
-                    specialization.a_prologue,
-                    specialization.a_group_size.unwrap_or(0),
-                    specialization.output_transform,
-                    specialization.alignment,
-                    specialization.signed_codes,
-                    specialization.gemm_b_layout,
-                    specialization.hoist_row_metadata,
-                    specialization.stage_rht,
-                )?;
-                Ok(entry.insert(kernel))
-            },
-        }
+    ) -> Result<Arc<GemmMetalKernel>, MetalError> {
+        self.kernels.get_or_try_insert((specialization, output_data_type), || {
+            GemmMetalKernel::new(
+                context,
+                self.input_data_type,
+                self.weights_data_type,
+                output_data_type,
+                specialization.tiling,
+                specialization.transpose_b,
+                specialization.use_mxu,
+                specialization.b_prologue,
+                specialization.bits_per_b.unwrap_or(0),
+                specialization.b_block_k.unwrap_or(0),
+                specialization.a_prologue,
+                specialization.a_group_size.unwrap_or(0),
+                specialization.output_transform,
+                specialization.alignment,
+                specialization.signed_codes,
+                specialization.gemm_b_layout,
+                specialization.hoist_row_metadata,
+                specialization.stage_rht,
+            )
+        })
     }
 
     fn get_or_create_split_k_reduce(
-        &mut self,
+        &self,
         context: &MetalContext,
         output_transform: GemmDTransform,
         partial_data_type: DataType,
         two_partitions: bool,
-    ) -> Result<&GemmSplitKReduceMetalKernel, MetalError> {
-        match self.split_k_reduce.entry((output_transform, partial_data_type, two_partitions)) {
-            Entry::Occupied(entry) => Ok(entry.into_mut()),
-            Entry::Vacant(entry) => {
-                let kernel = GemmSplitKReduceMetalKernel::new(
-                    context,
-                    partial_data_type,
-                    self.output_data_type,
-                    output_transform,
-                    two_partitions,
-                )?;
-                Ok(entry.insert(kernel))
-            },
-        }
+    ) -> Result<Arc<GemmSplitKReduceMetalKernel>, MetalError> {
+        self.split_k_reduce.get_or_try_insert((output_transform, partial_data_type, two_partitions), || {
+            GemmSplitKReduceMetalKernel::new(
+                context,
+                partial_data_type,
+                self.output_data_type,
+                output_transform,
+                two_partitions,
+            )
+        })
     }
 
     fn problem(
@@ -151,7 +146,7 @@ impl GemmKernel {
     }
 
     pub fn encode_plan(
-        &mut self,
+        &self,
         arguments: MatmulArguments<
             '_,
             Metal,
@@ -199,7 +194,7 @@ impl GemmKernel {
     }
 
     fn encode_weights<WB: BufferRef<Metal>>(
-        &mut self,
+        &self,
         a: MatmulA<impl BufferRef<Metal>>,
         weights: WB,
         quantized: Option<QuantizedB<Metal, WB>>,
@@ -405,7 +400,7 @@ impl GemmKernel {
     }
 
     fn encode_split_k(
-        &mut self,
+        &self,
         a: MatmulA<impl BufferRef<Metal>>,
         weights: impl BufferRef<Metal>,
         scales: Option<impl BufferRef<Metal>>,

@@ -296,7 +296,7 @@ impl MatmulKernel<Metal> for MatmulMetalKernel {
     }
 
     fn encode(
-        &mut self,
+        &self,
         arguments: MatmulArguments<
             '_,
             Metal,
@@ -322,7 +322,7 @@ impl MatmulKernel<Metal> for MatmulMetalKernel {
 #[cfg(test)]
 impl MatmulMetalKernel {
     pub fn encode_with_gemm_engine(
-        &mut self,
+        &self,
         arguments: MatmulArguments<
             '_,
             Metal,

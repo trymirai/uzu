@@ -219,9 +219,8 @@ pub fn run_backend<B: Backend>(
     operands: &TrellisOperands,
 ) -> Vec<bf16> {
     let mut buffers = operands.allocate::<B>(context);
-    let mut matmul =
-        <B::Kernels as Kernels<B>>::MatmulKernel::new(context, DataType::BF16, DataType::BF16, DataType::BF16)
-            .expect("MatmulKernel");
+    let matmul = <B::Kernels as Kernels<B>>::MatmulKernel::new(context, DataType::BF16, DataType::BF16, DataType::BF16)
+        .expect("MatmulKernel");
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     matmul.encode(operands.arguments(&mut buffers), &mut command_buffer).unwrap();
     submit_command_buffer(command_buffer);

@@ -1,9 +1,12 @@
-use std::collections::{HashMap, hash_map::Entry};
+use std::sync::OnceLock;
 
 use crate::backends::{
     common::{
         BufferMut, BufferRef, CommandBufferEncoding,
-        kernel::matmul::{MatmulA, MatmulArguments, MatmulB, TrellisFormat},
+        kernel::{
+            kernel_cache::{KernelCache, get_or_try_init},
+            matmul::{MatmulA, MatmulArguments, MatmulB, TrellisFormat},
+        },
     },
     metal::{
         Metal,
@@ -31,15 +34,15 @@ const DECODE_MAX_EXACT_K: u32 =
 
 #[derive(Default)]
 pub(super) struct TrellisGemm {
-    kernels: HashMap<(GemmTiling, TrellisFormat, GemmAlignment), GemmTrellisMetalKernel>,
-    decode_kernels: HashMap<(u32, TrellisFormat), GemmTrellisDecodeMetalKernel>,
-    gather_kernels: HashMap<TrellisFormat, GemmTrellisGatherMetalKernel>,
-    reduce_kernel: Option<GemmTrellisReduceMetalKernel>,
+    kernels: KernelCache<(GemmTiling, TrellisFormat, GemmAlignment), GemmTrellisMetalKernel>,
+    decode_kernels: KernelCache<(u32, TrellisFormat), GemmTrellisDecodeMetalKernel>,
+    gather_kernels: KernelCache<TrellisFormat, GemmTrellisGatherMetalKernel>,
+    reduce_kernel: OnceLock<GemmTrellisReduceMetalKernel>,
 }
 
 impl TrellisGemm {
     pub(super) fn encode_plan(
-        &mut self,
+        &self,
         arguments: MatmulArguments<
             '_,
             Metal,
@@ -89,15 +92,14 @@ impl TrellisGemm {
             if k > DECODE_MAX_EXACT_K {
                 return Err(unsupported());
             }
-            let kernel = match self.gather_kernels.entry(format) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(GemmTrellisGatherMetalKernel::new(
+            let kernel = self.gather_kernels.get_or_try_insert(format, || {
+                GemmTrellisGatherMetalKernel::new(
                     command_buffer.context(),
                     format.vector_width,
                     format.transition_bits,
                     format.restart_columns.unwrap_or(0),
-                )?),
-            };
+                )
+            })?;
             kernel.encode(
                 activations,
                 column_group_sums,
@@ -122,16 +124,15 @@ impl TrellisGemm {
             && (1..=TRELLIS_DECODE_MAX_BATCH).contains(&m)
             && k <= DECODE_MAX_EXACT_K
         {
-            let kernel = match self.decode_kernels.entry((m, format)) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(GemmTrellisDecodeMetalKernel::new(
+            let kernel = self.decode_kernels.get_or_try_insert((m, format), || {
+                GemmTrellisDecodeMetalKernel::new(
                     command_buffer.context(),
                     m,
                     format.vector_width,
                     format.transition_bits,
                     format.restart_columns.unwrap_or(0),
-                )?),
-            };
+                )
+            })?;
             kernel.encode(
                 activations,
                 column_group_sums,
@@ -162,9 +163,8 @@ impl TrellisGemm {
         let alignment =
             GemmAlignment::new(m.is_multiple_of(tiling.block_m()), n.is_multiple_of(tiling.block_n()), true);
         let key = (tiling, format, alignment);
-        let kernel = match self.kernels.entry(key) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(GemmTrellisMetalKernel::new(
+        let kernel = self.kernels.get_or_try_insert(key, || {
+            GemmTrellisMetalKernel::new(
                 command_buffer.context(),
                 tiling,
                 plan.engine == GemmEngine::Mxu,
@@ -172,8 +172,8 @@ impl TrellisGemm {
                 format.vector_width,
                 format.transition_bits,
                 format.restart_columns.unwrap_or(0),
-            )?),
-        };
+            )
+        })?;
         macro_rules! encode_gemm {
             ($destination:expr) => {
                 kernel.encode(
@@ -198,10 +198,8 @@ impl TrellisGemm {
         let partial_count = split_k as usize * m as usize * n as usize;
         let mut partial_sums = command_buffer.allocate_scratch(partial_count * std::mem::size_of::<i32>())?;
         encode_gemm!(&mut partial_sums);
-        let reduce_kernel = match &mut self.reduce_kernel {
-            Some(kernel) => kernel,
-            empty => empty.insert(GemmTrellisReduceMetalKernel::new(command_buffer.context())?),
-        };
+        let reduce_kernel =
+            get_or_try_init(&self.reduce_kernel, || GemmTrellisReduceMetalKernel::new(command_buffer.context()))?;
         reduce_kernel.encode(
             &partial_sums,
             column_group_sums,

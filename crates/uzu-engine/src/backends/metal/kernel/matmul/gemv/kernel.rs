@@ -212,12 +212,15 @@ fn full_tile(
     shape.m.is_multiple_of(tile.input_row_tile) && shape.n.is_multiple_of(tile.output_row_tile())
 }
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::sync::Arc;
 
 use crate::backends::{
     common::{
         BufferMut, BufferRef,
-        kernel::matmul::{MatmulA, MatmulArguments, MatmulOutput},
+        kernel::{
+            kernel_cache::KernelCache,
+            matmul::{MatmulA, MatmulArguments, MatmulOutput},
+        },
     },
     metal::{Metal, kernel::matmul::MatmulMetalError},
 };
@@ -227,8 +230,8 @@ pub struct GemvKernel {
     weights_data_type: DataType,
     input_data_type: DataType,
     output_data_type: DataType,
-    pipelines: HashMap<GemvSpecialization, GemvMetalKernel>,
-    mxu_tiled_pipelines: HashMap<GemvSpecialization, GemvMxuTiledMetalKernel>,
+    pipelines: KernelCache<GemvSpecialization, GemvMetalKernel>,
+    mxu_tiled_pipelines: KernelCache<GemvSpecialization, GemvMxuTiledMetalKernel>,
 }
 
 impl GemvKernel {
@@ -241,32 +244,23 @@ impl GemvKernel {
             weights_data_type,
             input_data_type,
             output_data_type,
-            pipelines: HashMap::new(),
-            mxu_tiled_pipelines: HashMap::new(),
+            pipelines: KernelCache::default(),
+            mxu_tiled_pipelines: KernelCache::default(),
         }
     }
 
     fn get_or_create(
-        &mut self,
+        &self,
         context: &MetalContext,
         specialization: GemvSpecialization,
-    ) -> Result<&GemvMetalKernel, MatmulMetalError> {
-        match self.pipelines.entry(specialization) {
-            Entry::Occupied(entry) => Ok(entry.into_mut()),
-            Entry::Vacant(entry) => {
-                let kernel = specialization.create_pipeline(
-                    context,
-                    self.weights_data_type,
-                    self.input_data_type,
-                    self.output_data_type,
-                )?;
-                Ok(entry.insert(kernel))
-            },
-        }
+    ) -> Result<Arc<GemvMetalKernel>, MatmulMetalError> {
+        Ok(self.pipelines.get_or_try_insert(specialization, || {
+            specialization.create_pipeline(context, self.weights_data_type, self.input_data_type, self.output_data_type)
+        })?)
     }
 
     pub fn encode(
-        &mut self,
+        &self,
         arguments: MatmulArguments<
             '_,
             Metal,
@@ -334,15 +328,14 @@ impl GemvKernel {
                     path: "Gemv",
                 });
             };
-            let pipeline = match self.mxu_tiled_pipelines.entry(specialization) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(GemvMxuTiledMetalKernel::new(
+            let pipeline = self.mxu_tiled_pipelines.get_or_try_insert(specialization, || {
+                GemvMxuTiledMetalKernel::new(
                     context,
                     specialization.block_k,
                     specialization.output_transform,
                     specialization.signed_codes,
-                )?),
-            };
+                )
+            })?;
             pipeline.encode(
                 quantized.codes,
                 quantized.scales,

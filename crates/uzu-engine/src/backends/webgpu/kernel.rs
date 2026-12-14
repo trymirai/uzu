@@ -76,7 +76,7 @@ impl MatmulKernel<WebGPU> for Unsupported<WebGPU> {
     }
 
     fn encode(
-        &mut self,
+        &self,
         _arguments: MatmulArguments<
             '_,
             WebGPU,

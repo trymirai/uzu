@@ -26,7 +26,7 @@ pub trait MatmulKernel<B: Backend>: Sized + Send + Sync {
     ) -> Result<Self, Self::Error>;
 
     fn encode(
-        &mut self,
+        &self,
         arguments: MatmulArguments<'_, B, impl BufferRef<B>, impl BufferRef<B>, impl BufferMut<B>, impl BufferRef<B>>,
         command_buffer: &mut Encoder<B>,
     ) -> Result<(), Self::Error>;

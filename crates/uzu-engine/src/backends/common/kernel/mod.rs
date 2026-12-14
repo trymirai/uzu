@@ -9,6 +9,8 @@ pub mod delta_net_chunked_prefill;
 pub mod delta_net_tree_verify;
 pub mod gated_act_mul;
 pub mod indexer;
+#[cfg(any(backend = "metal", backend = "vulkan"))]
+pub mod kernel_cache;
 pub mod kv_layout;
 pub mod matmul;
 pub mod moe;

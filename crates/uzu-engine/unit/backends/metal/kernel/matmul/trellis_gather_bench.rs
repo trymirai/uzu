@@ -141,7 +141,7 @@ fn bench_trellis_gather(c: &mut Criterion) {
     let codes = create_buffer_with_data::<Metal, u8>(&context, &codes);
     let row_scales: Vec<f32> = (0..VOCABULARY_SIZE).map(|_| rng.random_range(ROW_SCALES)).collect();
     let row_scales = create_buffer_with_data::<Metal, f32>(&context, &row_scales);
-    let mut matmul =
+    let matmul =
         <MetalMatmul as MatmulKernel<Metal>>::new(&context, DataType::BF16, DataType::BF16, DataType::BF16).unwrap();
 
     let mut group =
