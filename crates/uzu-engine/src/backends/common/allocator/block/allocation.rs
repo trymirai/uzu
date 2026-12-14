@@ -7,28 +7,28 @@ use crate::backends::common::{
 
 pub struct BlockAllocation<T> {
     allocator: Arc<BlockAllocator<T>>,
-    page: Arc<T>,
+    backing_buffer: Arc<T>,
     region_index: usize,
     range: Range<usize>,
 }
 
 pub fn new<T>(
     allocator: Arc<BlockAllocator<T>>,
-    page: Arc<T>,
+    backing_buffer: Arc<T>,
     region_index: usize,
     range: Range<usize>,
 ) -> BlockAllocation<T> {
     BlockAllocation {
         allocator,
-        page,
+        backing_buffer,
         region_index,
         range,
     }
 }
 
 impl<T> BlockAllocation<T> {
-    pub fn page(&self) -> &T {
-        &self.page
+    pub fn backing_buffer(&self) -> &T {
+        &self.backing_buffer
     }
 
     pub fn range(&self) -> Range<usize> {
@@ -48,12 +48,12 @@ impl<T: GpuBuffer> GpuBuffer for BlockAllocation<T> {}
 
 impl<T: CpuBuffer> CpuBuffer for BlockAllocation<T> {
     fn cpu_ptr(&self) -> NonNull<c_void> {
-        unsafe { self.page().cpu_ptr().byte_add(self.range().start) }
+        unsafe { self.backing_buffer().cpu_ptr().byte_add(self.range().start) }
     }
 }
 
 impl<T> Drop for BlockAllocation<T> {
     fn drop(&mut self) {
-        allocator::free(&self.allocator, self.region_index, &self.page);
+        allocator::free(&self.allocator, self.region_index, &self.backing_buffer);
     }
 }
