@@ -2,7 +2,7 @@ use shoji::types::session::vision::{VisionImage, VisionPixelLayout};
 use thiserror::Error;
 
 use crate::{
-    backends::common::gpu_types::vision::{CHANNELS, PixelLayout},
+    backends::common::gpu_types::vision::{ENCODER_IMAGE_CHANNELS, PixelLayout},
     encodable_block::cell_grid::CellGrid,
 };
 
@@ -91,7 +91,7 @@ pub(super) fn patch_grid(
         });
     }
 
-    let bytes = pixels.checked_mul(CHANNELS).ok_or(VisionImageError::ImageTooLarge)?;
+    let bytes = pixels.checked_mul(ENCODER_IMAGE_CHANNELS).ok_or(VisionImageError::ImageTooLarge)?;
     bytes.checked_mul(temporal_patch_size).ok_or(VisionImageError::ImageTooLarge)?;
 
     let patches = (width / patch_size) * (height / patch_size);

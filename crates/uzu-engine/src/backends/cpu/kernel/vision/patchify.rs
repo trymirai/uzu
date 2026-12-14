@@ -3,7 +3,7 @@ use uzu_engine_macros::kernel;
 
 use crate::{
     backends::{
-        common::gpu_types::vision::{CHANNELS, MAX_CHANNEL_VALUE},
+        common::gpu_types::vision::{ENCODER_IMAGE_CHANNELS, MAX_CHANNEL_VALUE},
         cpu::kernel::vision::patch_grid::vision_patch_coordinates,
     },
     data_type::DataTypeRepr,
@@ -24,7 +24,7 @@ pub fn vision_patchify<T: DataTypeRepr>(
     length: u32,
 ) {
     let patch_area = patch_size * patch_size;
-    let patch_dim = CHANNELS * temporal_patch_size * patch_area;
+    let patch_dim = ENCODER_IMAGE_CHANNELS * temporal_patch_size * patch_area;
     let grid_width = width / patch_size;
 
     for output_index in 0..length {
@@ -39,10 +39,10 @@ pub fn vision_patchify<T: DataTypeRepr>(
         let y = patch_y * patch_size + y_in_patch;
         let x = patch_x * patch_size + x_in_patch;
 
-        let pixel_idx = ((y * width + x) * CHANNELS + channel) as usize;
+        let pixel_idx = ((y * width + x) * ENCODER_IMAGE_CHANNELS + channel) as usize;
         let channel = channel as usize;
         unsafe {
-            let pixel = f32::from(*pixels.add(pixel_idx)) / MAX_CHANNEL_VALUE;
+            let pixel = f32::from(*pixels.add(pixel_idx)) / MAX_CHANNEL_VALUE as f32;
             let normalized_pixel = (pixel - *image_mean.add(channel)) / *image_std.add(channel);
             *patches.add(output_index as usize) = T::from(normalized_pixel).unwrap();
         }

@@ -14,10 +14,8 @@ pub enum VisionImageError {
     Image(#[from] ImageError),
 }
 
-/// Decodes an image into RGB, or into straight-alpha RGBA if it has alpha; the vision model scales it and blends the
-/// alpha itself
-pub fn decode_image(bytes: &[u8]) -> Result<VisionImage, VisionImageError> {
-    let image = get_image(bytes, image::Limits::default())?;
+pub fn decode_image(image_bytes: &[u8]) -> Result<VisionImage, VisionImageError> {
+    let image = get_image(image_bytes, image::Limits::default())?;
     let (width, height) = (image.width(), image.height());
 
     let (pixels, layout) = if image.color().has_alpha() {

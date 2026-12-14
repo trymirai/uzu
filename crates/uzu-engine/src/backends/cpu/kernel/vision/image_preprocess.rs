@@ -3,61 +3,61 @@ use std::slice;
 use uzu_engine_macros::kernel;
 
 use crate::backends::{
-    common::gpu_types::vision::{AlphaBackground, CHANNELS, MAX_CHANNEL_VALUE, PixelLayout},
+    common::gpu_types::vision::{AlphaBackground, ENCODER_IMAGE_CHANNELS, MAX_CHANNEL_VALUE, PixelLayout},
     cpu::kernel::vision::{
         color::{ColorChannel, background_alpha, blend_alpha, get_channel},
         resize::{resize_taps, resize_weight},
     },
 };
 
-const COLOR_CHANNELS: [ColorChannel; CHANNELS as usize] = [ColorChannel::Red, ColorChannel::Green, ColorChannel::Blue];
+const COLOR_CHANNELS: [ColorChannel; ENCODER_IMAGE_CHANNELS as usize] =
+    [ColorChannel::Red, ColorChannel::Green, ColorChannel::Blue];
 
-/// Blends an RGB or RGBA image over the alpha background and resizes it with CatmullRom into an RGB image,
-/// see `metal/kernel/vision/image_preprocess.metal`.
+/// Prepares image to patchifying, see `metal/kernel/vision/image_preprocess.metal`.
 #[kernel(VisionImagePreprocess)]
 pub fn vision_image_preprocess(
-    pixels: *const u8,
-    target: *mut u8,
-    source_width: u32,
-    source_height: u32,
-    width: u32,
-    height: u32,
-    pixel_layout: PixelLayout,
+    src_pixels: *const u8,
+    src_width: u32,
+    src_height: u32,
+    src_layout: PixelLayout,
+    dst_pixels: *mut u8,
+    dst_width: u32,
+    dst_height: u32,
     alpha_background: AlphaBackground,
 ) {
-    let pixel_size = pixel_layout.pixel_size();
-    let source_length = source_width as usize * source_height as usize * pixel_size as usize;
-    let target_length = width as usize * height as usize * CHANNELS as usize;
-    let pixels = unsafe { slice::from_raw_parts(pixels, source_length) };
-    let target = unsafe { slice::from_raw_parts_mut(target, target_length) };
+    let pixel_size = src_layout.pixel_size();
+    let source_length = src_width as usize * src_height as usize * pixel_size as usize;
+    let target_length = dst_width as usize * dst_height as usize * ENCODER_IMAGE_CHANNELS as usize;
+    let src_pixels = unsafe { slice::from_raw_parts(src_pixels, source_length) };
+    let dst_pixels = unsafe { slice::from_raw_parts_mut(dst_pixels, target_length) };
 
-    for y in 0..height {
-        let taps_y = resize_taps(y, source_height, height);
-        for x in 0..width {
-            let taps_x = resize_taps(x, source_width, width);
-            let mut value = [0.0f32; CHANNELS as usize];
-            for source_x in taps_x.first..taps_x.end {
-                let mut column = [0.0f32; CHANNELS as usize];
-                for source_y in taps_y.first..taps_y.end {
-                    let pixel_idx = ((source_y * source_width + source_x) * pixel_size) as usize;
-                    let pixel = &pixels[pixel_idx..];
-                    let alpha = get_channel(pixel, pixel_layout, ColorChannel::Alpha);
+    for y in 0..dst_height {
+        let resize_taps_y = resize_taps(y, src_height, dst_height);
+        for x in 0..dst_width {
+            let resize_taps_x = resize_taps(x, src_width, dst_width);
+            let mut pixel = [0.0f32; ENCODER_IMAGE_CHANNELS as usize];
+            for source_x in resize_taps_x.first..resize_taps_x.end {
+                let mut column = [0.0f32; ENCODER_IMAGE_CHANNELS as usize];
+                for source_y in resize_taps_y.first..resize_taps_y.end {
+                    let pixel_idx = ((source_y * src_width + source_x) * pixel_size) as usize;
+                    let pixel_ptr = &src_pixels[pixel_idx..];
+                    let alpha = get_channel(pixel_ptr, src_layout, ColorChannel::Alpha);
                     let background = background_alpha(source_x, source_y, &alpha_background);
-                    let weight = resize_weight(&taps_y, source_y);
+                    let weight = resize_weight(&resize_taps_y, source_y);
                     for (column, channel) in column.iter_mut().zip(COLOR_CHANNELS) {
-                        let blended = blend_alpha(get_channel(pixel, pixel_layout, channel), alpha, background);
+                        let blended = blend_alpha(get_channel(pixel_ptr, src_layout, channel), alpha, background);
                         *column += blended as f32 * weight;
                     }
                 }
-                let weight = resize_weight(&taps_x, source_x);
-                for (value, column) in value.iter_mut().zip(column) {
+                let weight = resize_weight(&resize_taps_x, source_x);
+                for (value, column) in pixel.iter_mut().zip(column) {
                     *value += column * weight;
                 }
             }
 
-            let target_idx = ((y * width + x) * CHANNELS) as usize;
-            for (target, value) in target[target_idx..].iter_mut().zip(value) {
-                *target = value.clamp(0.0, MAX_CHANNEL_VALUE).round() as u8;
+            let target_idx = ((y * dst_width + x) * ENCODER_IMAGE_CHANNELS) as usize;
+            for (target, value) in dst_pixels[target_idx..].iter_mut().zip(pixel) {
+                *target = value.clamp(0.0, MAX_CHANNEL_VALUE as f32).round() as u8;
             }
         }
     }

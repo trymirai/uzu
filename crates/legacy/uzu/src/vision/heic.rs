@@ -1,5 +1,5 @@
 use image::RgbaImage;
-use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, kCGColorSpaceSRGB,
 };
@@ -17,7 +17,12 @@ pub fn get_heic_rgba_image(
 ) -> Result<RgbaImage, VisionImageError> {
     let data = CFData::from_bytes(image_bytes);
     let source = unsafe { CGImageSource::with_data(&data, None) }.ok_or(VisionImageError::Heic("unreadable data"))?;
-    let options = full_size_options();
+
+    let opt_keys =
+        unsafe { [kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform] };
+    let yes: &CFType = CFBoolean::new(true);
+    let options = CFDictionary::from_slices(&opt_keys, &[yes, yes]);
+
     let image = unsafe { source.thumbnail_at_index(0, Some(options.as_opaque())) }
         .ok_or(VisionImageError::Heic("decoding failed"))?;
 
@@ -25,19 +30,16 @@ pub fn get_heic_rgba_image(
     let bytes_per_row = width * 4;
     limits.reserve_usize(bytes_per_row * height)?;
     let mut pixels = vec![0u8; bytes_per_row * height];
-    if has_alpha(&image) {
+
+    let alpha_info = CGImage::alpha_info(Some(&image));
+    let has_alpha = ![CGImageAlphaInfo::None, CGImageAlphaInfo::NoneSkipLast, CGImageAlphaInfo::NoneSkipFirst]
+        .contains(&alpha_info);
+    if has_alpha {
         pixels.fill(u8::MAX);
     }
     draw_image(&image, &mut pixels, width, height)?;
 
     RgbaImage::from_raw(width as u32, height as u32, pixels).ok_or(VisionImageError::Heic("bad size"))
-}
-
-/// A thumbnail without a size limit is the full image, and only thumbnails apply the orientation.
-fn full_size_options() -> CFRetained<CFDictionary<CFString, CFType>> {
-    let keys = unsafe { [kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform] };
-    let yes: &CFType = CFBoolean::new(true);
-    CFDictionary::from_slices(&keys, &[yes, yes])
 }
 
 /// Draws `image` onto `pixels` as opaque 8-bit sRGB RGBA.
@@ -57,9 +59,4 @@ fn draw_image(
     let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width as f64, height as f64));
     CGContext::draw_image(Some(&context), rect, Some(image));
     Ok(())
-}
-
-fn has_alpha(image: &CGImage) -> bool {
-    let alpha_info = CGImage::alpha_info(Some(image));
-    ![CGImageAlphaInfo::None, CGImageAlphaInfo::NoneSkipLast, CGImageAlphaInfo::NoneSkipFirst].contains(&alpha_info)
 }

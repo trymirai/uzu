@@ -6,9 +6,9 @@ using namespace metal;
 
 namespace uzu::vision {
 // Color channels of a vision encoder input image (RGB)
-static constant constexpr uint32_t CHANNELS = 3;
+static constant constexpr uint32_t ENCODER_IMAGE_CHANNELS = 3;
 
-static constant constexpr float MAX_CHANNEL_VALUE = 255.0;
+static constant constexpr uint32_t MAX_CHANNEL_VALUE = 255;
 
 typedef struct {
   uint32_t cell_size;

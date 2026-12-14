@@ -1,10 +1,9 @@
 use bytemuck::NoUninit;
 
 /// Color channels of a vision encoder input image (RGB)
-pub const CHANNELS: u32 = 3;
+pub const ENCODER_IMAGE_CHANNELS: u32 = 3;
 
-/// Maximum value of an 8-bit color channel
-pub const MAX_CHANNEL_VALUE: f32 = 255.0;
+pub const MAX_CHANNEL_VALUE: u32 = 255;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, NoUninit)]

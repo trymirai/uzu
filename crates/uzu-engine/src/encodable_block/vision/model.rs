@@ -6,7 +6,7 @@ use crate::{
         Backend,
         common::{
             CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
-            gpu_types::vision::{AlphaBackground, CHANNELS},
+            gpu_types::vision::{AlphaBackground, ENCODER_IMAGE_CHANNELS},
             kernel::{VisionImagePreprocessKernel, VisionPatchifyKernel},
         },
     },
@@ -26,13 +26,6 @@ use crate::{
         },
     },
     safetensors::ParameterTree,
-};
-
-/// Transparent pixels are blended over white
-const ALPHA_BACKGROUND: AlphaBackground = AlphaBackground {
-    cell_size: 0,
-    light: u8::MAX as u32,
-    dark: u8::MAX as u32,
 };
 
 #[derive(Debug, Error)]
@@ -80,7 +73,6 @@ pub enum VisionEncodeError<B: Backend> {
 
 pub struct VisionEncodedImage<B: Backend> {
     pub embeddings: B::ScratchBuffer,
-    /// Image tokens
     pub grid: CellGrid,
 }
 
@@ -111,7 +103,7 @@ impl<B: Backend> VisionModel<B> {
         };
 
         // The patchify kernels take RGB pixels
-        if config.encoder_config.in_channels != CHANNELS {
+        if config.encoder_config.in_channels != ENCODER_IMAGE_CHANNELS {
             return Err(VisionLoadError::UnsupportedInChannels(config.encoder_config.in_channels));
         }
 
@@ -225,21 +217,28 @@ impl<B: Backend> VisionModel<B> {
 
         let command_buffer = &mut *command_buffer.debug_group("vision encode");
 
+        // Default configuration for qwen models. Another models could have another values.
+        let alpha_background = AlphaBackground {
+            cell_size: 0,
+            light: u8::MAX as u32,
+            dark: u8::MAX as u32,
+        };
+
         let width = grid.width * patch_size;
         let height = grid.height * patch_size;
         let source = command_buffer.allocate_constant_from_slice(&image.pixels).map_err(VisionEncodeError::Backend)?;
         let mut pixels = command_buffer
-            .allocate_scratch((width * height * CHANNELS) as usize)
+            .allocate_scratch((width * height * ENCODER_IMAGE_CHANNELS) as usize)
             .map_err(VisionEncodeError::Backend)?;
         self.image_preprocess.encode(
             &source,
-            &mut pixels,
             image.width,
             image.height,
+            pixel_layout(&image.layout),
+            &mut pixels,
             width,
             height,
-            pixel_layout(&image.layout),
-            ALPHA_BACKGROUND,
+            alpha_background,
             command_buffer,
         );
 
@@ -311,7 +310,7 @@ impl<B: Backend> VisionModel<B> {
 
 fn channel_buffer<B: Backend>(
     context: &B::Context,
-    values: &[f32; CHANNELS as usize],
+    values: &[f32; ENCODER_IMAGE_CHANNELS as usize],
 ) -> Result<B::GlobalGpuBuffer, B::Error> {
     let mut buffer = context.create_buffer_cpu_gpu(size_of_val(values))?;
     buffer.copyin(values);

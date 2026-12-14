@@ -1,4 +1,4 @@
-use crate::backends::common::gpu_types::vision::{AlphaBackground, PixelLayout};
+use crate::backends::common::gpu_types::vision::{AlphaBackground, MAX_CHANNEL_VALUE, PixelLayout};
 
 /// See `metal/kernel/vision/color.h`.
 #[repr(u8)]
@@ -21,7 +21,7 @@ pub fn get_channel(
             ColorChannel::Red => u32::from(pixel[0]),
             ColorChannel::Green => u32::from(pixel[1]),
             ColorChannel::Blue => u32::from(pixel[2]),
-            ColorChannel::Alpha => u32::from(u8::MAX),
+            ColorChannel::Alpha => MAX_CHANNEL_VALUE,
         },
         PixelLayout::RGBA => match channel {
             ColorChannel::Red => u32::from(pixel[0]),
@@ -50,5 +50,5 @@ pub fn blend_alpha(
     alpha: u32,
     background: u32,
 ) -> u32 {
-    (color * alpha + background * (255 - alpha) + 127) / 255
+    (color * alpha + background * (MAX_CHANNEL_VALUE - alpha) + MAX_CHANNEL_VALUE / 2) / MAX_CHANNEL_VALUE
 }

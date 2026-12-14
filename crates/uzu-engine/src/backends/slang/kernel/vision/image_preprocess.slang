@@ -3,16 +3,16 @@ import definitions;
 import generated.vision;
 
 [[Public]] [[Kernel]] func VisionImagePreprocess(
-  StructuredBuffer<uint8_t> pixels,
-  RWStructuredBuffer<uint8_t> target,
-  uint32_t source_width,
-  uint32_t source_height,
-  uint32_t width,
-  uint32_t height,
-  PixelLayout pixel_layout,
+  StructuredBuffer<uint8_t> src_pixels,
+  uint32_t src_width,
+  uint32_t src_height,
+  PixelLayout src_layout,
+  RWStructuredBuffer<uint8_t> dst_pixels,
+  uint32_t dst_width,
+  uint32_t dst_height,
   AlphaBackground alpha_background,
-  [[Axis("width", "64")]] uint32_t x,
-  [[Axis("height", "1")]] uint32_t y,
+  [[Axis("dst_width", "64")]] uint32_t x,
+  [[Axis("dst_height", "1")]] uint32_t y,
 ) {
   // TODO
 }

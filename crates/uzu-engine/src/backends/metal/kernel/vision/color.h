@@ -30,7 +30,7 @@ METAL_FUNC uint get_channel(const device uchar* pixels, uzu::vision::PixelLayout
     case ColorChannel::Blue:
       return pixels[2];
     case ColorChannel::Alpha:
-      return 255;
+      return uzu::vision::MAX_CHANNEL_VALUE;
     }
   case uzu::vision::PixelLayout::RGBA:
     switch (channel) {
@@ -52,5 +52,6 @@ METAL_FUNC uint background_alpha(uint x, uint y, const constant uzu::vision::Alp
 }
 
 METAL_FUNC uint blend_alpha(uint color, uint alpha, uint background) {
-  return (color * alpha + background * (255 - alpha) + 127) / 255;
+  return (color * alpha + background * (uzu::vision::MAX_CHANNEL_VALUE - alpha) + uzu::vision::MAX_CHANNEL_VALUE / 2) /
+         uzu::vision::MAX_CHANNEL_VALUE;
 }

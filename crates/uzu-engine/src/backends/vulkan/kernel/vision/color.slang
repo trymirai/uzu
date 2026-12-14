@@ -28,7 +28,7 @@ public uint get_channel(Ptr<uint8_t, Access.Read> pixels, PixelLayout pixel_layo
     case ColorChannel.Blue:
       return uint(pixels[2]);
     case ColorChannel.Alpha:
-      return 255;
+      return MAX_CHANNEL_VALUE;
     }
   case PixelLayout.RGBA:
     switch (channel) {
@@ -54,5 +54,5 @@ public uint background_alpha(uint x, uint y, AlphaBackground alpha_background) {
 }
 
 public uint blend_alpha(uint color, uint alpha, uint background) {
-  return (color * alpha + background * (255 - alpha) + 127) / 255;
+  return (color * alpha + background * (MAX_CHANNEL_VALUE - alpha) + MAX_CHANNEL_VALUE / 2) / MAX_CHANNEL_VALUE;
 }
