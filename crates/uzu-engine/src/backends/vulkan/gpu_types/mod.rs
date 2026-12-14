@@ -2,4 +2,3 @@
 
 pub mod constants;
 pub mod gemm;
-pub mod sampling;
