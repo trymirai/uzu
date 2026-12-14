@@ -175,7 +175,7 @@ PUBLIC KERNEL(UnifiedSampling) (
       thread_context
   );
   if (!has_top_k && !has_top_p && !has_min_p) {
-    if (split == 0) {
+    if (thread_idx == 0) {
       *output = candidate_logit_post_gumbel.index;
     }
     return;
@@ -265,7 +265,7 @@ PUBLIC KERNEL(UnifiedSampling) (
     }
 
     if (filters_passed || iteration == MAX_ITERS - 1) {
-      if (split == 0) {
+      if (thread_idx == 0) {
         *output = candidate_logit_post_gumbel.index;
       }
       return;
