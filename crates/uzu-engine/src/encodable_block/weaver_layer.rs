@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder, Kernels,
         gpu_types::rope::RoPEKind,
         kernel::{AncestorAttentionKernel, AttentionKernel, AttentionKernelConfig, AttentionPrepareKernel},
     },
@@ -176,7 +176,7 @@ impl<B: Backend> WeaverLayer<B> {
         residual_state: impl BufferMut<B>,
         rope: &RoPE<B>,
         token_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<PreparedPrefixAttention<B>, WeaverEncodeError<B>> {
         let input = self
             .pre_attention_norm
@@ -233,7 +233,7 @@ impl<B: Backend> WeaverLayer<B> {
         attention_output: B::ScratchBuffer,
         residual_state: impl BufferMut<B>,
         token_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, WeaverEncodeError<B>> {
         let projected_attention = self.out_projection.encode(attention_output, token_count, command_buffer)?;
         let mlp_input = self

@@ -4,7 +4,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder,
         kernel::{
             Kernels,
             matmul::{
@@ -139,7 +139,7 @@ impl<B: Backend> LinearMatmul<B> {
         column_count: u32,
         row_stride: u32,
         gather: Option<MatmulGather<impl BufferRef<B>>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), LinearEncodeError<B>> {
         let element = self.output_data_type.size_in_bytes();
         let first_byte = column as usize * element;
@@ -159,7 +159,7 @@ impl<B: Backend> LinearMatmul<B> {
         output_dim: u32,
         gather: Option<MatmulGather<impl BufferRef<B>>>,
         output: MatmulOutput<'_, B, impl BufferMut<B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), LinearEncodeError<B>> {
         if self.matmul_b().is_trellis() && !matches!(a, MatmulA::Trellis { .. }) {
             return Err(LinearEncodeError::UnsupportedInput("Trellis weights require Kronecker-prepared input"));
@@ -233,7 +233,7 @@ impl<B: Backend> Linear<B> for LinearMatmul<B> {
         &self,
         input: LinearInput<B>,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, LinearEncodeError<B>> {
         let mut output = command_buffer
             .allocate_scratch_for_shape(&[batch_dim, self.output_dim], self.output_data_type)

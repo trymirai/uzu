@@ -55,8 +55,8 @@ pub fn record<B: Backend, Encoding: CommandBufferEncoding<B>>(
     }
 }
 
-pub async fn wait<B: Backend, Pending: CommandBufferPending<B>>(
-    pending: Pending,
+pub async fn wait<B: Backend, P: CommandBufferPending<B>>(
+    pending: P,
     timestamps: Option<&TimestampSender>,
 ) -> Result<<B::CommandBuffer as CommandBuffer<B>>::Completed, B::Error> {
     let completed = pending.wait_until_completed().await?;

@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBuffer, CommandBufferEncoding,
+        Backend, BufferRef, CommandBufferEncoding, Encoder,
         kernel::{Kernels, SeparableCausalConvKernel},
     },
     config::token_mixer::convolutions::SeparableCausalConvConfig,
@@ -77,7 +77,7 @@ impl<B: Backend> SeparableCausalConv<B> {
         coefficient_row_stride: u32,
         coefficient_column_offset: u32,
         sequence_length: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let mut output =
             command_buffer.allocate_scratch_for_shape(&[sequence_length, self.model_dim], self.data_type)?;

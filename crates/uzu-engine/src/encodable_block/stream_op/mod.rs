@@ -1,7 +1,7 @@
 use thiserror::Error;
 
 use crate::{
-    backends::common::{Backend, BufferRef, CommandBuffer},
+    backends::common::{Backend, BufferRef, Encoder},
     config::{residual::AnyResidualConfig, stream_op::AnyStreamOpConfig},
     data_type::DataType,
     encodable_block::{
@@ -63,7 +63,7 @@ impl<B: Backend> StreamOpState<B> {
     pub fn encode_accept(
         &mut self,
         accepted_indices: &[u32],
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), B::Error> {
         match self {
             Self::NGramInjection(state) => state.encode_accept(accepted_indices, command_buffer),
@@ -160,7 +160,7 @@ impl<B: Backend> StreamOp<B> {
         batch_dim: &BatchTopology<B>,
         per_layer_inputs: Option<impl BufferRef<B>>,
         state: Option<&mut StreamOpState<B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<ResidualStream<B>, StreamOpEncodeError<B>> {
         let row_count = batch_dim.size();
         let out = match self {

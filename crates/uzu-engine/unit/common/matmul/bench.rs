@@ -2,8 +2,8 @@ use criterion::Bencher;
 use futures::executor::block_on;
 
 use crate::backends::common::{
-    Backend, CommandBuffer, CommandBufferCompleted, CommandBufferEncoding, CommandBufferExecutable,
-    CommandBufferPending, Context, capture_matcher::CAPTURE_MATCHER,
+    Backend, CommandBufferCompleted, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
+    Encoder, capture_matcher::CAPTURE_MATCHER,
 };
 
 pub fn iter_encode_loop<B: Backend, F>(
@@ -11,7 +11,7 @@ pub fn iter_encode_loop<B: Backend, F>(
     bencher: &mut Bencher,
     encode: F,
 ) where
-    F: FnMut(&mut <B::CommandBuffer as CommandBuffer<B>>::Encoding),
+    F: FnMut(&mut Encoder<B>),
 {
     iter_encode_loop_named::<B, _>(context, bencher, "unnamed_benchmark", encode);
 }
@@ -22,7 +22,7 @@ pub fn iter_encode_loop_named<B: Backend, F>(
     benchmark_path: &str,
     mut encode: F,
 ) where
-    F: FnMut(&mut <B::CommandBuffer as CommandBuffer<B>>::Encoding),
+    F: FnMut(&mut Encoder<B>),
 {
     bencher.iter_custom(|n_iters| {
         let _capture_span = CAPTURE_MATCHER

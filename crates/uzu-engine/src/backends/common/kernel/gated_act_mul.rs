@@ -2,7 +2,7 @@ use bitflags::bitflags;
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer, Kernels,
+        Backend, BufferMut, BufferRef, Encoder, Kernels,
         gpu_types::{
             activation_type::ActivationType, gated_act_mul::GatedActMulOp,
             hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
@@ -131,7 +131,7 @@ impl<B: Backend> GatedActMul<B> {
         batch_dim: u32,
         value_offset: u32,
         value_row_stride: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) {
         assert_eq!(self.format, ActivationFormat::Bf16);
         assert_eq!(self.options.contains(GatedActMulOptions::INTERLEAVED), value_operand.is_none());
@@ -173,7 +173,7 @@ impl<B: Backend> GatedActMul<B> {
         hadamard_factors: impl BufferRef<B>,
         gated_dim: u32,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) {
         let ActivationFormat::Int8(quantization) = self.format else {
             panic!("quantized gated activation required")
@@ -217,7 +217,7 @@ impl<B: Backend> GatedActMul<B> {
         hadamard_factors: impl BufferRef<B>,
         gated_dim: u32,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) {
         assert!(matches!(self.format, ActivationFormat::PackedHalf { .. }) && batch_dim <= 8);
         assert!(gated_dim.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE));

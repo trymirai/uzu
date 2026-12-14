@@ -5,7 +5,7 @@ use super::Shape;
 use crate::{
     backends::{
         common::{
-            Backend, CommandBuffer, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
+            Backend, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context, Encoder,
             kernel::{
                 Kernels,
                 matmul::{MatmulA, MatmulArguments, MatmulB, MatmulDOps, MatmulKernel, MatmulOutput},
@@ -118,7 +118,7 @@ pub fn run<B: Backend, T: DataTypeRepr + Float>(
             &'a mut B::GlobalGpuBuffer,
             &'a B::GlobalGpuBuffer,
         >,
-        &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        &mut Encoder<B>,
     ),
 ) -> Vec<T> {
     let Shape {

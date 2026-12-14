@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
+        Backend, BufferRef, CommandBufferEncoding, Encoder, Kernels,
         gpu_types::{
             activation_type::ActivationType,
             confidence_head::{RELATIONS, SLOT_NUMBERS, TREE_ROWS_MAX},
@@ -199,7 +199,7 @@ impl<B: Backend> TreeAttention<B> {
         ancestor_stride: u32,
         slots: u32,
         rows: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(B::ScratchBuffer, B::ScratchBuffer), ConfidenceHeadError<B>> {
         if rows > TREE_ROWS_MAX {
             return Err(ConfidenceHeadError::UnsupportedShape(format!("tree attention over {rows} rows")));

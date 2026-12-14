@@ -4,7 +4,7 @@ use crate::{
     backends::{
         Backend,
         common::{
-            CommandBuffer, CommandBufferEncoding, Kernels, gpu_types::activation_type::ActivationType,
+            CommandBufferEncoding, Encoder, Kernels, gpu_types::activation_type::ActivationType,
             kernel::ActivationKernel,
         },
     },
@@ -81,7 +81,7 @@ impl<B: Backend> UngatedMlp<B> {
         &self,
         input: B::ScratchBuffer,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, MlpEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("ungated mlp");
 

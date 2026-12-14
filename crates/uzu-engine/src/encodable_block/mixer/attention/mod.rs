@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
+        Backend, BufferRef, CommandBufferEncoding, Encoder, Kernels,
         gpu_types::{
             qkv_norm::{QKVL2Op, QKVNormParams},
             rope::RoPEKind,
@@ -304,7 +304,7 @@ impl<B: Backend> Attention<B> {
         hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
         mut state: Option<MaybeMut<AttentionState<B>>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, AttentionEncodeError<B>> {
         let qkvg = match hidden {
             SublayerInput::Single(hidden) => self.projection.encode(hidden, batch_dim.size(), command_buffer)?,
@@ -416,7 +416,7 @@ impl<B: Backend> Attention<B> {
         row_stride: u32,
         batch_dim: u32,
         state: &mut AttentionState<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), B::Error> {
         let cache = state.cache();
         let batch_dim = BatchTopology::flat(batch_dim);
@@ -436,7 +436,7 @@ impl<B: Backend> Attention<B> {
         batch_kind: &BatchKind<B>,
         suffix_length: u32,
         trie: Option<&B::GlobalGpuBuffer>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) {
         assert_eq!(kv.layout, self.kernel.kv_layout(), "shared KV layout mismatch");
         let rope = self.rope.as_ref().map(|rope| rope.arguments(batch_kind, cache));
@@ -516,7 +516,7 @@ impl<B: Backend> Mixer<B> for Attention<B> {
         hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
         state: Option<MaybeMut<dyn MixerState<B>>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("attention");
 

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use super::{ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput, encode_pre_norm};
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
+        Backend, Buffer, BufferRef, CommandBufferEncoding, Encoder, Kernels,
         kernel::{
             GatedResidualExpandKernel, GatedResidualLowRankActivationKernel, GatedResidualMixKernel,
             GatedResidualUpdateKernel, PoolingMeanKernel, matmul::MatmulA,
@@ -116,7 +116,7 @@ impl<B: Backend> GatedStreamReader<B> {
         stream: impl BufferRef<B>,
         row_offset: u32,
         row_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(B::ScratchBuffer, B::ScratchBuffer), ResidualEncodeError<B>> {
         let normalized = self
             .norm
@@ -144,7 +144,7 @@ impl<B: Backend> GatedStreamReader<B> {
         normalized: B::ScratchBuffer,
         mut low_rank: B::ScratchBuffer,
         row_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, ResidualEncodeError<B>> {
         self.low_rank_activation.encode(
             &mut low_rank,
@@ -221,11 +221,8 @@ impl<B: Backend> GatedResidualConnection<B> {
         stream: B::ScratchBuffer,
         row_count: u32,
         pre_norm: Option<&Normalization<B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
-        sublayer_body: impl FnOnce(
-            SublayerInput<B>,
-            &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
-        ) -> Result<B::ScratchBuffer, E>,
+        command_buffer: &mut Encoder<B>,
+        sublayer_body: impl FnOnce(SublayerInput<B>, &mut Encoder<B>) -> Result<B::ScratchBuffer, E>,
     ) -> Result<B::ScratchBuffer, E> {
         let (normalized, low_rank) = self.reader.encode_down(&stream, 0, row_count, command_buffer)?;
         let injection_logits = self
@@ -294,7 +291,7 @@ impl<B: Backend> GatedResidualHead<B> {
         &self,
         embeddings: B::ScratchBuffer,
         row_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<ResidualStream<B>, B::Error> {
         let model_dim = self.reader.model_dim;
         let stream_count = self.reader.stream_count;
@@ -315,7 +312,7 @@ impl<B: Backend> GatedResidualHead<B> {
         &self,
         residuals: &B::ScratchBuffer,
         row_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let stream_count = self.reader.stream_count;
         let mut features = command_buffer.allocate_scratch(residuals.size() / stream_count as usize)?;
@@ -328,7 +325,7 @@ impl<B: Backend> GatedResidualHead<B> {
         stream: &ResidualStream<B>,
         row_offset: u32,
         row_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, ResidualEncodeError<B>> {
         let stream = stream.as_single().unwrap();
         let (normalized, low_rank) = self.reader.encode_down(stream, row_offset, row_count, command_buffer)?;

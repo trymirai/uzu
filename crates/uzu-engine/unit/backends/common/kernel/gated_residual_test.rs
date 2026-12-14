@@ -3,7 +3,7 @@ use uzu_engine_macros::uzu_test;
 
 use crate::{
     backends::common::{
-        Backend, CommandBuffer, Context, Kernels,
+        Backend, Context, Encoder, Kernels,
         kernel::{
             GatedResidualExpandKernel, GatedResidualLowRankActivationKernel, GatedResidualMixKernel,
             GatedResidualUpdateKernel,
@@ -38,7 +38,7 @@ fn values(
 
 fn run<B: Backend>(
     context: &B::Context,
-    encode: impl FnOnce(&mut <B::CommandBuffer as CommandBuffer<B>>::Encoding),
+    encode: impl FnOnce(&mut Encoder<B>),
 ) {
     let mut command_buffer = context.create_command_buffer(None, None).expect("Failed to create command buffer");
     encode(&mut command_buffer);

@@ -10,8 +10,8 @@ use shoji::{traits::backend::chat_token::TokenStreamMetrics, types::session::vis
 
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, CommandBufferExecutable, Context, CpuBuffer,
-        DeviceCapabilities, GlobalBufferCpuGpu, GpuBuffer,
+        Backend, Buffer, BufferRef, CommandBufferEncoding, CommandBufferExecutable, Context, CpuBuffer,
+        DeviceCapabilities, Encoder, GlobalBufferCpuGpu, GpuBuffer, Pending,
         capture_matcher::{CAPTURE_MATCHER, CaptureMatcherSpan},
         gpu_types::trie::TrieNode as TrieNodeGpu,
         kernel::ContextRingUpdateKernel,
@@ -65,7 +65,7 @@ enum GenerationJob<B: Backend> {
         trie_seeds: Option<B::GlobalGpuBuffer>,
         hidden_features: Box<[B::ScratchBuffer]>,
         capture_span: Option<CaptureMatcherSpan>,
-        pendings: Box<[<<B as Backend>::CommandBuffer as CommandBuffer<B>>::Pending]>,
+        pendings: Box<[Pending<B>]>,
     },
     Resolved(ResolvedJob<B>),
     Invalid,
@@ -317,7 +317,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
     fn start_recording(
         &self,
         name: &str,
-    ) -> Result<<B::CommandBuffer as CommandBuffer<B>>::Encoding, LanguageModelStreamError<B>> {
+    ) -> Result<Encoder<B>, LanguageModelStreamError<B>> {
         let command_buffer = self
             .model
             .engine
@@ -956,7 +956,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         resolved: &mut ResolvedJob<B>,
         accept_len: usize,
         target: bool,
-    ) -> Result<Option<<<B as Backend>::CommandBuffer as CommandBuffer<B>>::Pending>, LanguageModelStreamError<B>> {
+    ) -> Result<Option<Pending<B>>, LanguageModelStreamError<B>> {
         let batch_dim = &resolved.batch_dim;
 
         if batch_dim.full_accept() {
@@ -1020,8 +1020,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         tokens: &[u64],
         sample: bool,
         prefill_end: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
-        pendings: &mut Vec<<B::CommandBuffer as CommandBuffer<B>>::Pending>,
+        command_buffer: &mut Encoder<B>,
+        pendings: &mut Vec<Pending<B>>,
     ) -> Result<(DecoderEncodeOutput<B>, B::ConstantBuffer), LanguageModelStreamError<B>> {
         let row_count = tokens.len() as u32;
         let tokens_u32 = tokens.iter().map(|&id| id as u32).collect::<Box<[_]>>();
@@ -1084,7 +1084,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         image: &VisionImage,
         pad_token_id: u64,
         prefill_end: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), LanguageModelStreamError<B>> {
         let vision_model = model.vision_model.as_ref().ok_or(VisionEncodeError::<B>::NoVisionEncoder)?;
 
@@ -1139,7 +1139,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         batch_dim: &BatchTopology<B>,
         hidden_features: &[B::ScratchBuffer],
         prefill_end: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), LanguageModelStreamError<B>> {
         let rows = (0..batch_dim.size()).collect::<Box<[_]>>();
         model_state

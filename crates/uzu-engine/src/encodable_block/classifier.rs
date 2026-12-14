@@ -2,7 +2,7 @@ use derive_more::Debug;
 use thiserror::Error;
 
 use crate::{
-    backends::common::{Backend, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels, kernel::PoolingMeanKernel},
+    backends::common::{Backend, BufferRef, CommandBufferEncoding, Encoder, Kernels, kernel::PoolingMeanKernel},
     config::classifier::{ClassifierConfig, PoolingType},
     data_type::DataType,
     encodable_block::{
@@ -121,7 +121,7 @@ impl<B: Backend> Classifier<B> {
         &self,
         token_ids: impl BufferRef<B>,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, ClassifierError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("classifier");
 

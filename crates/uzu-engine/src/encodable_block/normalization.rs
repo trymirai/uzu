@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder,
         gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
         kernel::{Kernels, NormalizationKernel},
     },
@@ -143,7 +143,7 @@ impl<B: Backend> Normalization<B> {
         row_offset: u32,
         row_count: u32,
         shortcut: Option<impl BufferMut<B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, B::Error> {
         debug_assert!(row_offset.is_multiple_of(self.mixture_size));
         let row_size = size_for_shape(&[self.element_count], self.input_data_type);

@@ -1,7 +1,7 @@
 use std::error::Error;
 
 use crate::{
-    backends::common::{Backend, BufferRef, CommandBuffer, kernel::kv_layout::KVLayout},
+    backends::common::{Backend, BufferRef, Encoder, kernel::kv_layout::KVLayout},
     data_type::DataType,
     encodable_block::mixer::attention::KVCacheState,
 };
@@ -20,7 +20,7 @@ pub trait AttentionKernel<B: Backend>: Sized + Send + Sync {
         &self,
         input: AttentionInput<impl BufferRef<B>, impl BufferRef<B>, impl BufferRef<B>>,
         arguments: AttentionArguments<'_, B, impl BufferRef<B>, impl BufferRef<B>, impl BufferRef<B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, Self::Error>;
 }
 

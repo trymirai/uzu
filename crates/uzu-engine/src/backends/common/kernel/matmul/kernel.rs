@@ -2,7 +2,7 @@ use std::error::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer,
+        Backend, BufferMut, BufferRef, Encoder,
         kernel::{
             ActivationQuantization,
             matmul::{
@@ -28,7 +28,7 @@ pub trait MatmulKernel<B: Backend>: Sized + Send + Sync {
     fn encode(
         &mut self,
         arguments: MatmulArguments<'_, B, impl BufferRef<B>, impl BufferRef<B>, impl BufferMut<B>, impl BufferRef<B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), Self::Error>;
 
     fn select_activation_quantization(

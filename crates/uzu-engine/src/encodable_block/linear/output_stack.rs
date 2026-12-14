@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
+        Backend, BufferRef, CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu, Kernels,
         gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
         kernel::{
             ActivationTransform, GatherVocabularyLogitsKernel, MapTokenIdsKernel,
@@ -297,7 +297,7 @@ impl<B: Backend> OutputStack<B> {
         input: MatmulA<impl BufferRef<B>>,
         batch_dim: u32,
         rows: OutputRows<impl BufferRef<B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, LinearEncodeError<B>> {
         if self.output_rotation.is_some() && !matches!(rows, OutputRows::Prefix(count) if count == self.output_dim) {
             return Err(LinearEncodeError::UnsupportedInput("output rotation requires full, ordered output"));
@@ -346,7 +346,7 @@ impl<B: Backend> OutputStack<B> {
         input: MatmulA<impl BufferRef<B>>,
         batch_dim: u32,
         rows: OutputRows<impl BufferRef<B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, LinearEncodeError<B>> {
         let output_dim = match rows {
             OutputRows::Prefix(count)
@@ -443,7 +443,7 @@ impl<B: Backend> OutputStack<B> {
         &self,
         output: &mut B::ScratchBuffer,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) {
         if let Some((transform, signs)) = &self.output_rotation {
             transform.encode_fp_in_place(output, Some(signs), None, batch_dim, self.output_dim, command_buffer);
@@ -456,7 +456,7 @@ impl<B: Backend> Linear<B> for OutputStack<B> {
         &self,
         input: LinearInput<B>,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, LinearEncodeError<B>> {
         if let [part] = &*self.parts
             && self.row_positions.is_none()
@@ -561,7 +561,7 @@ impl<B: Backend> RowPositions<B> {
         &self,
         ids: impl BufferRef<B>,
         count: u32,
-        cb: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        cb: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, B::Error> {
         assert!(ids.size() >= count as usize * size_of::<u32>());
         let mut mapped = cb.allocate_scratch_for_shape(&[count], DataType::U32)?;
@@ -575,7 +575,7 @@ impl<B: Backend> RowPositions<B> {
         batch: u32,
         columns: u32,
         data_type: DataType,
-        cb: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        cb: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let mut logits = cb.allocate_scratch_for_shape(&[batch, columns], data_type)?;
         self.gather.encode(packed, &self.row_positions, &mut logits, self.size, columns, batch, cb);

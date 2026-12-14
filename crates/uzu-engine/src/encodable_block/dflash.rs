@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
+        Backend, Buffer, BufferMut, BufferRef, CommandBufferEncoding, Encoder, Kernels,
         gpu_types::embedding::EmbeddingTableKind, kernel::InputEmbeddingLookupKernel,
     },
     config::{
@@ -275,7 +275,7 @@ impl<B: Backend> DFlash<B> {
         accepted_indices: &[u32],
         prefill_end: Option<u32>,
         state: &mut DFlashState<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), DFlashEncodeError<B>> {
         if accepted_indices.is_empty() {
             return Ok(());
@@ -342,7 +342,7 @@ impl<B: Backend> DFlash<B> {
         &self,
         target_features: &[B::ScratchBuffer],
         accepted_indices: &[u32],
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let layer_count = self.target_layer_count;
         assert_eq!(target_features.len(), layer_count as usize, "incorrect number of captured layers");
@@ -397,7 +397,7 @@ impl<B: Backend> DFlash<B> {
         target_output_token: impl BufferRef<B>,
         batch_size: u32,
         state: &mut DFlashState<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<DFlashOutput<B>, DFlashEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("dflash draft");
 

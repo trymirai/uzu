@@ -5,7 +5,7 @@ use crate::{
     backends::{
         Backend,
         common::{
-            CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
+            CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu, Kernels,
             gpu_types::vision::CHANNELS, kernel::VisionPatchifyKernel,
         },
     },
@@ -203,7 +203,7 @@ impl<B: Backend> VisionModel<B> {
     pub fn encode(
         &self,
         image: &VisionImage,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<VisionEncodedImage<B>, VisionEncodeError<B>> {
         let grid = self.patch_grid(image)?;
         let encoder_config = &self.config.encoder_config;

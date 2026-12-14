@@ -4,7 +4,7 @@ use derive_more::Debug;
 use thiserror::Error;
 
 use crate::{
-    backends::common::{Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding},
+    backends::common::{Backend, Buffer, BufferRef, CommandBufferEncoding, Encoder},
     config::transformer::TransformerConfig,
     data_type::DataType,
     encodable_block::{
@@ -321,7 +321,7 @@ impl<B: Backend> TransformerState<B> {
         &mut self,
         batch_dim: &BatchTopology<B>,
         accepted_indices: &[u32],
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), B::Error> {
         {
             let command_buffer = &mut *command_buffer.debug_group("transformer accept");
@@ -530,7 +530,7 @@ impl<B: Backend> Transformer<B> {
         batch_dim: &BatchTopology<B>,
         output_range: Option<Range<u32>>,
         state: Option<&mut TransformerState<B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<TransformerEncodeOutput<B>, TransformerEncodeError<B>> {
         let pass = self.begin(input, batch_dim, output_range, command_buffer)?;
         self.finish(pass, per_layer_inputs, batch_dim, state, command_buffer)
@@ -542,7 +542,7 @@ impl<B: Backend> Transformer<B> {
         input: B::ScratchBuffer,
         batch_dim: &BatchTopology<B>,
         output_range: Option<Range<u32>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<TransformerPass<B>, TransformerEncodeError<B>> {
         let stream = self
             .residual_head
@@ -572,7 +572,7 @@ impl<B: Backend> Transformer<B> {
         per_layer_inputs: Option<impl BufferRef<B>>,
         batch_dim: &BatchTopology<B>,
         state: Option<&mut TransformerState<B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<TransformerPass<B>, TransformerEncodeError<B>> {
         let until = self.schedule.first_ngram_step.unwrap_or(0);
         self.encode_steps(pass, until, per_layer_inputs, batch_dim, state, command_buffer)
@@ -585,7 +585,7 @@ impl<B: Backend> Transformer<B> {
         per_layer_inputs: Option<impl BufferRef<B>>,
         batch_dim: &BatchTopology<B>,
         mut state: Option<&mut TransformerState<B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<TransformerPass<B>, TransformerEncodeError<B>> {
         let TransformerPass {
             mut stream,
@@ -674,7 +674,7 @@ impl<B: Backend> Transformer<B> {
         per_layer_inputs: Option<impl BufferRef<B>>,
         batch_dim: &BatchTopology<B>,
         state: Option<&mut TransformerState<B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<TransformerEncodeOutput<B>, TransformerEncodeError<B>> {
         let TransformerPass {
             stream,

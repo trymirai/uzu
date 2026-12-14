@@ -2,7 +2,7 @@ use std::{mem::size_of_val, sync::Arc};
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu,
         gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
         kernel::{
             ActivationTransform,
@@ -105,7 +105,7 @@ impl<B: Backend> ScalarPreparation<B> {
         input: impl BufferRef<B>,
         batch_dim: u32,
         format: ActivationFormat,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<Option<LinearInput<B>>, B::Error> {
         if let Some(quantizer) = self.quantizer.as_ref().filter(|kernel| kernel.format() == format) {
             return quantizer
@@ -132,7 +132,7 @@ impl<B: Backend> ScalarPreparation<B> {
         offset: usize,
         batch_dim: u32,
         format: ActivationFormat,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<LinearInput<B>, B::Error> {
         if self.quantizer.as_ref().is_some_and(|kernel| kernel.format() == format)
             && let Some(prepared) = self.prepare((&input).subrange(offset..), batch_dim, format, command_buffer)?

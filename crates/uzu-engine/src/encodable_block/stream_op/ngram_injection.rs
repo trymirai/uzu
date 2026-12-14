@@ -2,7 +2,7 @@ use std::mem;
 
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, Kernels,
+        Backend, Buffer, BufferRef, CommandBufferEncoding, Context, CpuBuffer, Encoder, Kernels,
         gpu_types::{
             embedding::EmbeddingTableKind, quantization::QuantizationMode, quantization_method::QuantizationMethod,
         },
@@ -65,7 +65,7 @@ impl<B: Backend> NGramInjectionState<B> {
     pub fn encode_accept(
         &mut self,
         accepted_indices: &[u32],
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), B::Error> {
         let pending_tokens = mem::take(&mut self.pending_tokens);
         self.pending_rows = None;
@@ -465,7 +465,7 @@ impl<B: Backend> NGramInjection<B> {
         mut stream: B::ScratchBuffer,
         batch_dim: &BatchTopology<B>,
         state: &mut NGramInjectionState<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, StreamOpEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("n-gram injection");
 

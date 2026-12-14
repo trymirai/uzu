@@ -8,6 +8,9 @@ use crate::{
     utils::size_for_shape::size_for_shape,
 };
 
+pub type Encoder<B> = <<B as Backend>::CommandBuffer as CommandBuffer<B>>::Encoding;
+pub type Pending<B> = <<B as Backend>::CommandBuffer as CommandBuffer<B>>::Pending;
+
 pub trait CommandBuffer<B: Backend> {
     type Encoding: CommandBufferEncoding<B>;
     type Executable: CommandBufferExecutable<B>;
@@ -75,7 +78,7 @@ pub trait CommandBufferEncoding<B: Backend>: Send {
 }
 
 pub trait CommandBufferExecutable<B: Backend>: Send {
-    fn submit(self) -> <B::CommandBuffer as CommandBuffer<B>>::Pending;
+    fn submit(self) -> Pending<B>;
 }
 
 pub trait CommandBufferPending<B: Backend>: Send {

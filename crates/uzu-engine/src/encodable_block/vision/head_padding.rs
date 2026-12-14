@@ -1,5 +1,5 @@
 use crate::{
-    backends::common::{Backend, CommandBuffer, CommandBufferEncoding, Kernels, kernel::VisionHeadPaddingKernel},
+    backends::common::{Backend, CommandBufferEncoding, Encoder, Kernels, kernel::VisionHeadPaddingKernel},
     data_type::DataType,
     encodable_block::linear::{Linear, LinearEncodeError, LinearInput},
 };
@@ -55,7 +55,7 @@ impl<B: Backend> Linear<B> for HeadPaddedLinear<B> {
         &self,
         input: LinearInput<B>,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, LinearEncodeError<B>> {
         let linear_rows = linear_rows_count(batch_dim);
         match self.padded_side {

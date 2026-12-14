@@ -7,7 +7,7 @@ use uzu_engine_macros::uzu_bench;
 use crate::{
     backends::{
         common::{
-            Backend, BufferMut, CommandBuffer, CommandBufferEncoding,
+            Backend, BufferMut, CommandBufferEncoding, Encoder,
             gpu_types::{
                 hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE, quantization::QuantizationMode,
                 quantization_method::QuantizationMethod,
@@ -164,7 +164,7 @@ fn encode_step(
     prepare: &ActivationTransform<Metal>,
     hadamard: &ActivationTransform<Metal>,
     matmul: &mut MetalMatmul,
-    command_buffer: &mut <<Metal as Backend>::CommandBuffer as CommandBuffer<Metal>>::Encoding,
+    command_buffer: &mut Encoder<Metal>,
 ) {
     match path {
         BenchPath::A8GemmMxu => {

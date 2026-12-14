@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, CommandBuffer, CommandBufferEncoding,
+        Backend, CommandBufferEncoding, Encoder,
         gpu_types::activation_type::ActivationType,
         kernel::{ActivationKernel, Kernels},
     },
@@ -93,7 +93,7 @@ impl<B: Backend> PredictionHead<B> {
         &self,
         input: B::ScratchBuffer,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer<B>>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, PredictionHeadError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("prediction head");
 
