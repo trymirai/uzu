@@ -5,15 +5,15 @@ use uzu_engine_macros::uzu_test;
 
 use crate::{
     backends::common::{
-        Backend, CommandBuffer, CommandBufferCompleted, CommandBufferEncoding, CommandBufferExecutable,
-        CommandBufferPending, Context, TimestampSpan,
+        Backend, CommandBufferCompleted, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
+        Encoder, TimestampSpan,
     },
     tests::helpers::{create_context, for_each_non_cpu_backend},
 };
 
 const GROUPS: [&str; 3] = ["decoder", "decoder/layer 0", "decoder/layer 1"];
 
-fn record<B: Backend>(mut command_buffer: <B::CommandBuffer as CommandBuffer>::Encoding) -> Box<[TimestampSpan]> {
+fn record<B: Backend>(mut command_buffer: Encoder<B>) -> Box<[TimestampSpan]> {
     {
         let command_buffer = &mut *command_buffer.debug_group("decoder");
         let mut buffer = command_buffer.allocate_scratch(256).unwrap();

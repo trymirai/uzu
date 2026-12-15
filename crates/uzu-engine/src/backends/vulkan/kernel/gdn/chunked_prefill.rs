@@ -28,9 +28,7 @@ pub struct VkDeltaNetChunkedPrefill {
     output_and_state: DeltaNetChunkedOutputAndStateVulkanKernel,
 }
 
-impl DeltaNetChunkedPrefill for VkDeltaNetChunkedPrefill {
-    type Backend = Vulkan;
-
+impl DeltaNetChunkedPrefill<Vulkan> for VkDeltaNetChunkedPrefill {
     fn new(
         context: &VkContext,
         outer_data_type: DataType,

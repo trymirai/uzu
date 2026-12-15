@@ -2,7 +2,7 @@ use std::{mem::size_of, range::Range};
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Context, GpuBuffer, Kernels,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Context, Encoder, GpuBuffer, Kernels,
         kernel::{RepetitionPenaltyKernel, unified_sampling::UnifiedSampling},
     },
     data_type::DataType,
@@ -20,7 +20,7 @@ pub use prng::PRng;
 pub struct Sampling<B: Backend> {
     vocab_size: u32,
     data_type: DataType,
-    unified_sampling: <B::Kernels as Kernels>::UnifiedSampling,
+    unified_sampling: <B::Kernels as Kernels<B>>::UnifiedSampling,
 }
 
 impl<B: Backend> Sampling<B> {
@@ -32,7 +32,7 @@ impl<B: Backend> Sampling<B> {
         Ok(Self {
             vocab_size,
             data_type,
-            unified_sampling: <B::Kernels as Kernels>::UnifiedSampling::new(context, data_type)?,
+            unified_sampling: <B::Kernels as Kernels<B>>::UnifiedSampling::new(context, data_type)?,
         })
     }
 }
@@ -67,15 +67,15 @@ impl SamplingMethod {
 impl<B: Backend> Sampling<B> {
     pub fn encode(
         &self,
-        logits: impl BufferRef<Backend = B, Buffer: Sized>,
-        seeds: Option<impl BufferRef<Backend = B>>,
-        bitmask: Option<impl BufferRef<Backend = B>>,
-        context_ring: Option<impl BufferRef<Backend = B>>,
-        token_ids: Option<impl BufferRef<Backend = B>>,
+        logits: impl BufferRef<B, Buffer: Sized>,
+        seeds: Option<impl BufferRef<B>>,
+        bitmask: Option<impl BufferRef<B>>,
+        context_ring: Option<impl BufferRef<B>>,
+        token_ids: Option<impl BufferRef<B>>,
         batch_dim: &BatchTopology<B>,
         sampling_range: Range<u32>,
         sampling_method: &SamplingMethod,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::GlobalGpuBuffer, B::Error> {
         let command_buffer = &mut *command_buffer.debug_group("sampling");
 
@@ -109,7 +109,7 @@ impl<B: Backend> Sampling<B> {
             let copy_size = self.vocab_size as usize * sampling_length as usize * self.data_type.size_in_bytes();
             command_buffer.encode_copy(logits.subrange(..copy_size), logits_copy.subrange_mut(..copy_size));
 
-            let repetition_penalty_kernel = <B::Kernels as Kernels>::RepetitionPenaltyKernel::new(
+            let repetition_penalty_kernel = <B::Kernels as Kernels<B>>::RepetitionPenaltyKernel::new(
                 command_buffer.context(),
                 self.data_type,
                 trie.is_some(),
@@ -132,10 +132,10 @@ impl<B: Backend> Sampling<B> {
             None
         };
         let logits = match &penalized_logits {
-            Some(logits) => (logits as &dyn GpuBuffer<Backend = B>).subrange(..),
+            Some(logits) => (logits as &dyn GpuBuffer<B>).subrange(..),
             None => {
                 let (buffer, range) = logits.parts();
-                (buffer as &dyn GpuBuffer<Backend = B>).subrange(range)
+                (buffer as &dyn GpuBuffer<B>).subrange(range)
             },
         };
 

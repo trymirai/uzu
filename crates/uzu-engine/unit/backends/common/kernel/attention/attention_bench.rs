@@ -30,7 +30,7 @@ fn bench_backend<B: Backend>(c: &mut Criterion) {
 
     let context = block_on(<B as Backend>::Context::new()).unwrap();
     let mut rng = SmallRng::seed_from_u64(42);
-    let kernel = <<B as Backend>::Kernels as Kernels>::AttentionKernel::new(
+    let kernel = <<B as Backend>::Kernels as Kernels<B>>::AttentionKernel::new(
         &context,
         AttentionKernelConfig {
             head_dim: HEAD_DIM,

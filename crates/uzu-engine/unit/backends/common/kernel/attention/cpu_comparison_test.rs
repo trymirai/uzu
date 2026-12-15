@@ -64,7 +64,7 @@ fn run_with_inputs<B: Backend, T: DataTypeRepr>(
         Vec::new()
     };
     let data = create_buffer_with_data::<B, T>(&context, values_override.unwrap_or(&generated));
-    let kernel = <B::Kernels as Kernels>::AttentionKernel::new(&context, config).unwrap();
+    let kernel = <B::Kernels as Kernels<B>>::AttentionKernel::new(&context, config).unwrap();
     let mut command = context.create_command_buffer(None, None).unwrap();
     let mut kv = KVCache::<B>::allocate_scratch(kernel.kv_layout(), prefix + suffix, &mut command).unwrap();
     let mut q = create_buffer::<B, i8>(&context, (config.num_q_heads * suffix * dim) as usize);
@@ -86,7 +86,7 @@ fn run_with_inputs<B: Backend, T: DataTypeRepr>(
             }) as usize
             * config.data_type.size_in_bytes();
         let trie = (heads != 0 && is_trie).then_some(&trie);
-        let prepare = <B::Kernels as Kernels>::AttentionPrepareKernel::new(
+        let prepare = <B::Kernels as Kernels<B>>::AttentionPrepareKernel::new(
             &context,
             config.data_type,
             dim,
@@ -135,7 +135,7 @@ fn run_with_inputs<B: Backend, T: DataTypeRepr>(
     }
     let key_blocks_buf = selected_ids.map(|(ids, blocks_per_query)| {
         let ratio = config.sparse_compression_ratio.unwrap();
-        let indexer = <B::Kernels as Kernels>::IndexerKernel::new(&context, 4, 128, ratio).unwrap();
+        let indexer = <B::Kernels as Kernels<B>>::IndexerKernel::new(&context, 4, 128, ratio).unwrap();
         let mut packed = ids.to_vec();
         let draft_offset = packed.len() * size_of::<i32>();
         packed.resize(packed.len() + (suffix * ratio) as usize, i32::MIN);
@@ -439,11 +439,11 @@ fn path_tokens_reference(
 
 fn run_qsa_indexer<B: Backend>(nodes: &[TrieNode]) {
     let context = create_context::<B>();
-    if !<<B::Kernels as Kernels>::IndexerKernel as IndexerKernel>::is_supported(&context) {
+    if !<<B::Kernels as Kernels<B>>::IndexerKernel as IndexerKernel<B>>::is_supported(&context) {
         return;
     }
     let ratio = 4u32;
-    let indexer = <B::Kernels as Kernels>::IndexerKernel::new(&context, 4, 128, ratio).unwrap();
+    let indexer = <B::Kernels as Kernels<B>>::IndexerKernel::new(&context, 4, 128, ratio).unwrap();
     for is_trie in [false, true] {
         for prefix in [0u32, 3, 6] {
             let expected = path_tokens_reference(nodes, prefix, ratio, is_trie);
@@ -715,7 +715,7 @@ fn check_qsa_sparse_attention<B: Backend>(
     expected_dense: &[bf16],
     expected_sparse: &[bf16],
 ) {
-    if !<<B::Kernels as Kernels>::IndexerKernel as IndexerKernel>::is_supported(&create_context::<B>()) {
+    if !<<B::Kernels as Kernels<B>>::IndexerKernel as IndexerKernel<B>>::is_supported(&create_context::<B>()) {
         return;
     }
     let suffix = nodes.len();

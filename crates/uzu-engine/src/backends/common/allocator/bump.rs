@@ -1,6 +1,9 @@
 use std::{os::raw::c_void, ptr::NonNull, range::Range, sync::Arc};
 
-use crate::backends::common::{Buffer, CpuBuffer, GpuBuffer};
+use crate::backends::{
+    Backend,
+    common::{Buffer, CpuBuffer, GpuBuffer},
+};
 
 struct BumpAllocatorPage<T> {
     page: Arc<T>,
@@ -80,17 +83,15 @@ impl<T> BumpAllocation<T> {
     }
 }
 
-impl<T: Buffer> Buffer for BumpAllocation<T> {
-    type Backend = T::Backend;
-
+impl<B: Backend, T: Buffer<B>> Buffer<B> for BumpAllocation<T> {
     fn size(&self) -> usize {
         self.range().iter().len()
     }
 }
 
-impl<T: GpuBuffer> GpuBuffer for BumpAllocation<T> {}
+impl<B: Backend, T: GpuBuffer<B>> GpuBuffer<B> for BumpAllocation<T> {}
 
-impl<T: CpuBuffer> CpuBuffer for BumpAllocation<T> {
+impl<B: Backend, T: CpuBuffer<B>> CpuBuffer<B> for BumpAllocation<T> {
     fn cpu_ptr(&self) -> NonNull<c_void> {
         unsafe { self.page().cpu_ptr().byte_add(self.range().start) }
     }

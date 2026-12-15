@@ -26,9 +26,12 @@ fn get_output<T: DataTypeRepr + Float, B: Backend>(
     soft_cap: Option<f32>,
 ) -> Vec<T> {
     let context = block_on(B::Context::new()).expect("Failed to create Context");
-    let kernel =
-        <<B as Backend>::Kernels as Kernels>::LogitTransformKernel::new(&context, T::data_type(), soft_cap.is_some())
-            .expect("Failed to create LogitTransformKernel");
+    let kernel = <<B as Backend>::Kernels as Kernels<B>>::LogitTransformKernel::new(
+        &context,
+        T::data_type(),
+        soft_cap.is_some(),
+    )
+    .expect("Failed to create LogitTransformKernel");
 
     let mut logits_buffer = create_buffer_with_data::<B, T>(&context, logits);
     let mut command_buffer = context.create_command_buffer(None, None).expect("Failed to create command buffer");

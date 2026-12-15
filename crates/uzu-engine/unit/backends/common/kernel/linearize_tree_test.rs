@@ -114,7 +114,8 @@ fn run_chain<B: Backend>(
     with_seeds: bool,
 ) -> Linearized {
     let context = create_context::<B>();
-    let kernel = <<B as Backend>::Kernels as Kernels>::LinearizeChainKernel::new(&context, with_seeds).expect("kernel");
+    let kernel =
+        <<B as Backend>::Kernels as Kernels<B>>::LinearizeChainKernel::new(&context, with_seeds).expect("kernel");
     let sampled = create_buffer_with_data::<B, u32>(&context, sampled);
     let target = create_buffer_with_data::<B, u32>(&context, &[target_output_token]);
     let mut nodes = create_buffer::<B, u32>(&context, budget as usize * size_of::<TrieNode>() / size_of::<u32>());
@@ -208,8 +209,9 @@ fn run_tree<B: Backend>(
     slots_per_thread: u32,
 ) -> Linearized {
     let context = create_context::<B>();
-    let kernel = <<B as Backend>::Kernels as Kernels>::LinearizeTreeKernel::new(&context, with_seeds, slots_per_thread)
-        .expect("kernel");
+    let kernel =
+        <<B as Backend>::Kernels as Kernels<B>>::LinearizeTreeKernel::new(&context, with_seeds, slots_per_thread)
+            .expect("kernel");
     let packed_tree = pack_columns(
         tree,
         TreeIdx::COUNT,

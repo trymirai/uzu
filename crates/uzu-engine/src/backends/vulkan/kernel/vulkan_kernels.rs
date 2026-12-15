@@ -13,9 +13,7 @@ include!(concat!(env!("OUT_DIR"), "/vulkan.rs"));
 
 pub struct VulkanKernels;
 
-impl Kernels for VulkanKernels {
-    type Backend = Vulkan;
-
+impl Kernels<Vulkan> for VulkanKernels {
     autogen_kernels!();
     type AttentionKernel = VkAttentionKernel;
     type IndexerKernel = VkIndexerKernel;

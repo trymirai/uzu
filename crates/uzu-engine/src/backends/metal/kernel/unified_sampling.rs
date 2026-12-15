@@ -17,9 +17,7 @@ use crate::{
 
 pub struct MetalUnifiedSampling(UnifiedSamplingKernels<Metal>);
 
-impl UnifiedSampling for MetalUnifiedSampling {
-    type Backend = Metal;
-
+impl UnifiedSampling<Metal> for MetalUnifiedSampling {
     fn new(
         _context: &MetalContext,
         data_type: DataType,
@@ -29,10 +27,10 @@ impl UnifiedSampling for MetalUnifiedSampling {
 
     fn encode(
         &self,
-        logits: impl BufferRef<Backend = Metal>,
-        output: impl BufferMut<Backend = Metal>,
-        seeds: Option<impl BufferRef<Backend = Metal>>,
-        bitmask: Option<impl BufferRef<Backend = Metal>>,
+        logits: impl BufferRef<Metal>,
+        output: impl BufferMut<Metal>,
+        seeds: Option<impl BufferRef<Metal>>,
+        bitmask: Option<impl BufferRef<Metal>>,
         temperature: Option<f32>,
         top_k: Option<u32>,
         top_p: Option<f32>,

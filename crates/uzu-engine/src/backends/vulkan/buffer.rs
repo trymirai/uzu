@@ -140,20 +140,20 @@ impl VkBuffer {
         self.device_address
     }
 
-    pub fn subbuffer<'a>(buffer: impl BufferRef<Backend = Vulkan> + 'a) -> Subbuffer<'a, Arc<VkBuffer>, false> {
+    pub fn subbuffer<'a>(buffer: impl BufferRef<Vulkan> + 'a) -> Subbuffer<'a, Arc<VkBuffer>, false> {
         let (buffer, range) = buffer.parts();
         let (vk, range) = Self::resolve(buffer, range);
         vk.subrange(range.start as usize..range.end as usize)
     }
 
-    pub fn is_aligned_16(buffer: impl BufferRef<Backend = Vulkan>) -> bool {
+    pub fn is_aligned_16(buffer: impl BufferRef<Vulkan>) -> bool {
         let (buffer, range) = buffer.parts();
         let (vk, range) = Self::resolve(buffer, range);
         (vk.device_address() + range.start).is_multiple_of(16)
     }
 
     pub fn resolve(
-        buffer: &(impl Buffer<Backend = Vulkan> + ?Sized),
+        buffer: &(impl Buffer<Vulkan> + ?Sized),
         range: std::range::Range<usize>,
     ) -> (&Arc<VkBuffer>, Range<u64>) {
         let (buffer, offset) = if let Some(buffer) = downcast_ref::<Arc<VkBuffer>>(buffer) {
@@ -197,16 +197,15 @@ fn device_local_info(
     }
 }
 
-impl Buffer for Arc<VkBuffer> {
-    type Backend = Vulkan;
+impl Buffer<Vulkan> for Arc<VkBuffer> {
     fn size(&self) -> usize {
         self.size
     }
 }
 
-impl GpuBuffer for Arc<VkBuffer> {}
+impl GpuBuffer<Vulkan> for Arc<VkBuffer> {}
 
-impl GlobalGpuBuffer for Arc<VkBuffer> {}
+impl GlobalGpuBuffer<Vulkan> for Arc<VkBuffer> {}
 
 // Persistently mapped HOST_VISIBLE | HOST_COHERENT buffer for pooled constants, readbacks, and discrete staging.
 pub struct VkHostBuffer(Arc<VkBuffer>);
@@ -245,16 +244,15 @@ impl VkHostBuffer {
     }
 }
 
-impl Buffer for VkHostBuffer {
-    type Backend = Vulkan;
+impl Buffer<Vulkan> for VkHostBuffer {
     fn size(&self) -> usize {
         self.0.size()
     }
 }
 
-impl GpuBuffer for VkHostBuffer {}
+impl GpuBuffer<Vulkan> for VkHostBuffer {}
 
-impl CpuBuffer for VkHostBuffer {
+impl CpuBuffer<Vulkan> for VkHostBuffer {
     fn cpu_ptr(&self) -> NonNull<c_void> {
         self.0.mapped.expect("VMA maps host-visible MAPPED allocations")
     }
@@ -298,8 +296,7 @@ impl VkBufferCpuGpu {
     }
 }
 
-impl Buffer for VkBufferCpuGpu {
-    type Backend = Vulkan;
+impl Buffer<Vulkan> for VkBufferCpuGpu {
     fn size(&self) -> usize {
         match self {
             Self::Direct(buffer)
@@ -311,7 +308,7 @@ impl Buffer for VkBufferCpuGpu {
     }
 }
 
-impl CpuBuffer for VkBufferCpuGpu {
+impl CpuBuffer<Vulkan> for VkBufferCpuGpu {
     fn cpu_ptr(&self) -> NonNull<c_void> {
         match self {
             Self::Direct(buffer) => buffer.mapped.expect("direct upload buffer is mapped"),
@@ -323,7 +320,7 @@ impl CpuBuffer for VkBufferCpuGpu {
     }
 }
 
-impl GlobalBufferCpuGpu for VkBufferCpuGpu {
+impl GlobalBufferCpuGpu<Vulkan> for VkBufferCpuGpu {
     fn handoff(self) -> Result<Arc<VkBuffer>, Error> {
         match self {
             Self::Direct(buffer) => {
@@ -351,16 +348,15 @@ impl GlobalBufferCpuGpu for VkBufferCpuGpu {
 
 pub enum VkSparseBuffer {}
 
-impl Buffer for VkSparseBuffer {
-    type Backend = Vulkan;
+impl Buffer<Vulkan> for VkSparseBuffer {
     fn size(&self) -> usize {
         match *self {}
     }
 }
 
-impl GpuBuffer for VkSparseBuffer {}
+impl GpuBuffer<Vulkan> for VkSparseBuffer {}
 
-impl SparseBuffer for VkSparseBuffer {
+impl SparseBuffer<Vulkan> for VkSparseBuffer {
     fn map(
         &mut self,
         _until: usize,

@@ -33,9 +33,7 @@ include!(concat!(env!("OUT_DIR"), "/metal.rs"));
 
 pub struct MetalKernels;
 
-impl Kernels for MetalKernels {
-    type Backend = Metal;
-
+impl Kernels<Metal> for MetalKernels {
     autogen_kernels!();
     type AttentionKernel = attention::AttentionMetalKernel;
     type IndexerKernel = indexer::IndexerMetalKernel;

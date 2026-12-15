@@ -4,7 +4,7 @@ use derive_more::Debug;
 use thiserror::Error;
 
 use crate::{
-    backends::common::{Backend, CommandBuffer, CommandBufferEncoding},
+    backends::common::{Backend, CommandBufferEncoding, Encoder},
     config::{
         activation::{AnyActivation, silu::SiLU},
         mlp::dense_mlp::DenseMLPConfig,
@@ -99,7 +99,7 @@ impl<B: Backend> Mlp<B> for DenseMlp<B> {
         &self,
         input: B::ScratchBuffer,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, MlpEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("mlp (dense)");
 

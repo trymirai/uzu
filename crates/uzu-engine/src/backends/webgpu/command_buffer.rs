@@ -22,9 +22,7 @@ use crate::backends::{
 
 pub struct WebGPUCommandBuffer;
 
-impl CommandBuffer for WebGPUCommandBuffer {
-    type Backend = WebGPU;
-
+impl CommandBuffer<WebGPU> for WebGPUCommandBuffer {
     type Encoding = WebGPUCommandBufferEncoding;
     type Executable = WebGPUCommandBufferExecutable;
     type Pending = WebGPUCommandBufferPending;
@@ -77,9 +75,7 @@ impl WebGPUCommandBufferEncoding {
     }
 }
 
-impl CommandBufferEncoding for WebGPUCommandBufferEncoding {
-    type CommandBuffer = WebGPUCommandBuffer;
-
+impl CommandBufferEncoding<WebGPU> for WebGPUCommandBufferEncoding {
     fn context(&self) -> &WebGPUContext {
         &self.context
     }
@@ -105,8 +101,8 @@ impl CommandBufferEncoding for WebGPUCommandBufferEncoding {
 
     fn encode_copy(
         &mut self,
-        src: impl BufferRef<Backend = WebGPU>,
-        dst: impl BufferMut<Backend = WebGPU>,
+        src: impl BufferRef<WebGPU>,
+        dst: impl BufferMut<WebGPU>,
     ) {
         self.ensure_none();
         let (src, src_range) = src.parts();
@@ -119,7 +115,7 @@ impl CommandBufferEncoding for WebGPUCommandBufferEncoding {
 
     fn encode_fill(
         &mut self,
-        dst: impl BufferMut<Backend = WebGPU>,
+        dst: impl BufferMut<WebGPU>,
         value: u8,
     ) {
         assert!(value == 0, "non-zero fill not supported yet"); // TODO
@@ -163,9 +159,7 @@ pub struct WebGPUCommandBufferExecutable {
     context: Arc<WebGPUContext>,
 }
 
-impl CommandBufferExecutable for WebGPUCommandBufferExecutable {
-    type CommandBuffer = WebGPUCommandBuffer;
-
+impl CommandBufferExecutable<WebGPU> for WebGPUCommandBufferExecutable {
     fn submit(self) -> WebGPUCommandBufferPending {
         let (sender, receiver) = oneshot::channel();
 
@@ -196,9 +190,7 @@ pub struct WebGPUCommandBufferPending {
     completed_signal: oneshot::Receiver<()>,
 }
 
-impl CommandBufferPending for WebGPUCommandBufferPending {
-    type CommandBuffer = WebGPUCommandBuffer;
-
+impl CommandBufferPending<WebGPU> for WebGPUCommandBufferPending {
     async fn wait_until_completed(self) -> Result<WebGPUCommandBufferCompleted, WebGPUError> {
         self.completed_signal.await.map_err(|_| WebGPUError::CommandBuffer)?;
 
@@ -208,9 +200,7 @@ impl CommandBufferPending for WebGPUCommandBufferPending {
 
 pub struct WebGPUCommandBufferCompleted;
 
-impl CommandBufferCompleted for WebGPUCommandBufferCompleted {
-    type CommandBuffer = WebGPUCommandBuffer;
-
+impl CommandBufferCompleted<WebGPU> for WebGPUCommandBufferCompleted {
     fn gpu_execution_time(&self) -> Option<Duration> {
         None
     }

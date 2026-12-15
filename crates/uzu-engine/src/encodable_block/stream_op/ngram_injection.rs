@@ -2,7 +2,7 @@ use std::mem;
 
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, Kernels,
+        Backend, Buffer, BufferRef, CommandBufferEncoding, Context, CpuBuffer, Encoder, Kernels,
         gpu_types::{
             embedding::EmbeddingTableKind, quantization::QuantizationMode, quantization_method::QuantizationMethod,
         },
@@ -65,7 +65,7 @@ impl<B: Backend> NGramInjectionState<B> {
     pub fn encode_accept(
         &mut self,
         accepted_indices: &[u32],
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), B::Error> {
         let pending_tokens = mem::take(&mut self.pending_tokens);
         self.pending_rows = None;
@@ -105,7 +105,7 @@ impl<B: Backend> NGramInjectionState<B> {
 struct QuantizedRecords<B: Backend> {
     /// This is reused from the in-memory embedding table, and here is just to
     /// dequantize, not really to look up anything per-se.
-    lookup_kernel: <B::Kernels as Kernels>::InputEmbeddingLookupKernel,
+    lookup_kernel: <B::Kernels as Kernels<B>>::InputEmbeddingLookupKernel,
     /// Present if the table has an output Hadamard.
     output_signs: Option<B::GlobalGpuBuffer>,
     method: QuantizationMethod,
@@ -131,9 +131,9 @@ pub struct NGramInjection<B: Backend> {
     /// `[stream_count * model_dim, conv_kernel_size]`, `f32`
     conv_weights: B::GlobalGpuBuffer,
     hash_config: NGramHashConfig,
-    gate_kernel: <B::Kernels as Kernels>::NGramGateKernel,
-    conv_kernel: <B::Kernels as Kernels>::NGramConvInjectKernel,
-    conv_trie_kernel: <B::Kernels as Kernels>::NGramConvInjectTrieKernel,
+    gate_kernel: <B::Kernels as Kernels<B>>::NGramGateKernel,
+    conv_kernel: <B::Kernels as Kernels<B>>::NGramConvInjectKernel,
+    conv_trie_kernel: <B::Kernels as Kernels<B>>::NGramConvInjectTrieKernel,
     model_dim: u32,
     stream_count: u32,
     embedding_dim: u32,
@@ -276,7 +276,7 @@ impl<B: Backend> NGramInjection<B> {
                 let params = QuantParams::new(QuantParamsLayout::OutputGroup, 1, row_dim.div_ceil(group_size));
                 let scale_bytes = size_for_shape(&params.scale_shape(), data_type);
                 Some(QuantizedRecords {
-                    lookup_kernel: <B::Kernels as Kernels>::InputEmbeddingLookupKernel::new(
+                    lookup_kernel: <B::Kernels as Kernels<B>>::InputEmbeddingLookupKernel::new(
                         context,
                         data_type,
                         EmbeddingTableKind::Quantized,
@@ -342,10 +342,10 @@ impl<B: Backend> NGramInjection<B> {
             .await?;
 
         let gate_kernel =
-            <B::Kernels as Kernels>::NGramGateKernel::new(context, data_type).map_err(StreamOpNewError::Backend)?;
-        let conv_kernel = <B::Kernels as Kernels>::NGramConvInjectKernel::new(context, data_type)
+            <B::Kernels as Kernels<B>>::NGramGateKernel::new(context, data_type).map_err(StreamOpNewError::Backend)?;
+        let conv_kernel = <B::Kernels as Kernels<B>>::NGramConvInjectKernel::new(context, data_type)
             .map_err(StreamOpNewError::Backend)?;
-        let conv_trie_kernel = <B::Kernels as Kernels>::NGramConvInjectTrieKernel::new(context, data_type)
+        let conv_trie_kernel = <B::Kernels as Kernels<B>>::NGramConvInjectTrieKernel::new(context, data_type)
             .map_err(StreamOpNewError::Backend)?;
 
         Ok(Self {
@@ -465,7 +465,7 @@ impl<B: Backend> NGramInjection<B> {
         mut stream: B::ScratchBuffer,
         batch_dim: &BatchTopology<B>,
         state: &mut NGramInjectionState<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, StreamOpEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("n-gram injection");
 

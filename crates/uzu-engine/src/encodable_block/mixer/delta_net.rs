@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, CommandBuffer, CommandBufferEncoding, Context, GpuBuffer, Kernels,
+        Backend, CommandBufferEncoding, Context, Encoder, GpuBuffer, Kernels,
         gpu_types::gdn_conv::{CONV_KERNEL_SIZE, CONV_STATE_TAPS},
         kernel::{
             DeltaNetConvPackKernel, DeltaNetConvScanKernel, DeltaNetConvUpdateKernel, DeltaNetNormGateKernel,
@@ -52,7 +52,7 @@ pub struct DeltaNetState<B: Backend> {
     conv_state: B::GlobalGpuBuffer,
     ssm_state: B::GlobalGpuBuffer,
     suffix_status: Option<DeltaNetSuffixStatus<B>>,
-    state_advance: <B::Kernels as Kernels>::StateAdvanceKernel,
+    state_advance: <B::Kernels as Kernels<B>>::StateAdvanceKernel,
     conv_dim: u32,
     total_proj_dim: u32,
     is_empty: bool,
@@ -71,7 +71,7 @@ impl<B: Backend> MixerState<B> for DeltaNetState<B> {
         &mut self,
         _batch_dim: &BatchTopology<B>,
         accepted_indices: &[u32],
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), B::Error> {
         let suffix_status = self.suffix_status.take().expect("delta net state has no suffix to accept");
         let accepted_index = *accepted_indices.last().expect("delta net state attempted to accept zero indices");
@@ -124,20 +124,20 @@ pub struct DeltaNet<B: Backend> {
     in_projection: Box<dyn Linear<B>>,
     conv_weight: B::GlobalGpuBuffer,
     conv_bias: Option<B::GlobalGpuBuffer>,
-    conv_update: <B::Kernels as Kernels>::DeltaNetConvUpdateKernel,
-    conv_pack: <B::Kernels as Kernels>::DeltaNetConvPackKernel,
-    conv_scan: <B::Kernels as Kernels>::DeltaNetConvScanKernel,
+    conv_update: <B::Kernels as Kernels<B>>::DeltaNetConvUpdateKernel,
+    conv_pack: <B::Kernels as Kernels<B>>::DeltaNetConvPackKernel,
+    conv_scan: <B::Kernels as Kernels<B>>::DeltaNetConvScanKernel,
     a_log: B::GlobalGpuBuffer,
     dt_bias: B::GlobalGpuBuffer,
     norm_weight: B::GlobalGpuBuffer,
     norm_epsilon: f32,
     output_gate_alpha: f32,
-    delta_net_update: <B::Kernels as Kernels>::DeltaNetUpdateKernel,
-    delta_net_prefill_prep: <B::Kernels as Kernels>::DeltaNetPrefillPrepKernel,
-    delta_net_prefill: <B::Kernels as Kernels>::DeltaNetPrefillKernel,
-    delta_net_norm_gate: <B::Kernels as Kernels>::DeltaNetNormGateKernel,
-    tree_verify: Option<<B::Kernels as Kernels>::DeltaNetTreeVerify>,
-    chunked: Option<<B::Kernels as Kernels>::DeltaNetChunkedPrefill>,
+    delta_net_update: <B::Kernels as Kernels<B>>::DeltaNetUpdateKernel,
+    delta_net_prefill_prep: <B::Kernels as Kernels<B>>::DeltaNetPrefillPrepKernel,
+    delta_net_prefill: <B::Kernels as Kernels<B>>::DeltaNetPrefillKernel,
+    delta_net_norm_gate: <B::Kernels as Kernels<B>>::DeltaNetNormGateKernel,
+    tree_verify: Option<<B::Kernels as Kernels<B>>::DeltaNetTreeVerify>,
+    chunked: Option<<B::Kernels as Kernels<B>>::DeltaNetChunkedPrefill>,
     out_projection: Box<dyn Linear<B>>,
     out_input_rht: Option<InputRhtParameters<B>>,
 }
@@ -215,12 +215,12 @@ impl<B: Backend> DeltaNet<B> {
             None
         };
         let conv_update =
-            <B::Kernels as Kernels>::DeltaNetConvUpdateKernel::new(context, outer_data_type, conv_config.has_biases)
+            <B::Kernels as Kernels<B>>::DeltaNetConvUpdateKernel::new(context, outer_data_type, conv_config.has_biases)
                 .map_err(DeltaNetNewError::Backend)?;
         let conv_pack =
-            <B::Kernels as Kernels>::DeltaNetConvPackKernel::new(context, outer_data_type, config.kernel_size)
+            <B::Kernels as Kernels<B>>::DeltaNetConvPackKernel::new(context, outer_data_type, config.kernel_size)
                 .map_err(DeltaNetNewError::Backend)?;
-        let conv_scan = <B::Kernels as Kernels>::DeltaNetConvScanKernel::new(
+        let conv_scan = <B::Kernels as Kernels<B>>::DeltaNetConvScanKernel::new(
             context,
             outer_data_type,
             config.kernel_size,
@@ -232,14 +232,14 @@ impl<B: Backend> DeltaNet<B> {
         let dt_bias = parameter_tree.read_buffer("dt_bias", &[config.num_heads], INNER_DATA_TYPE).await?;
         let norm_weight = parameter_tree.read_buffer("norm.scales", &[config.value_head_dim], INNER_DATA_TYPE).await?;
         let norm_epsilon = config.norm_config.epsilon;
-        let delta_net_update = <B::Kernels as Kernels>::DeltaNetUpdateKernel::new(
+        let delta_net_update = <B::Kernels as Kernels<B>>::DeltaNetUpdateKernel::new(
             context,
             outer_data_type,
             config.head_dim,
             config.output_gate.act_type(),
         )
         .map_err(DeltaNetNewError::Backend)?;
-        let delta_net_prefill_prep = <B::Kernels as Kernels>::DeltaNetPrefillPrepKernel::new(
+        let delta_net_prefill_prep = <B::Kernels as Kernels<B>>::DeltaNetPrefillPrepKernel::new(
             context,
             outer_data_type,
             INNER_DATA_TYPE,
@@ -248,9 +248,9 @@ impl<B: Backend> DeltaNet<B> {
         )
         .map_err(DeltaNetNewError::Backend)?;
         let delta_net_prefill =
-            <B::Kernels as Kernels>::DeltaNetPrefillKernel::new(context, outer_data_type, config.head_dim)
+            <B::Kernels as Kernels<B>>::DeltaNetPrefillKernel::new(context, outer_data_type, config.head_dim)
                 .map_err(DeltaNetNewError::Backend)?;
-        let delta_net_norm_gate = <B::Kernels as Kernels>::DeltaNetNormGateKernel::new(
+        let delta_net_norm_gate = <B::Kernels as Kernels<B>>::DeltaNetNormGateKernel::new(
             context,
             outer_data_type,
             config.output_gate.act_type(),
@@ -271,7 +271,7 @@ impl<B: Backend> DeltaNet<B> {
         .await?;
         let out_input_rht = out_input.and_then(|input| {
             if let ActivationFormat::Int8(quantization) = input.activation_format
-                && <<B::Kernels as Kernels>::DeltaNetTreeVerify as DeltaNetTreeVerifyTrait>::writes_out_input()
+                && <<B::Kernels as Kernels<B>>::DeltaNetTreeVerify as DeltaNetTreeVerifyTrait<B>>::writes_out_input()
                 && quantization.sum_group_size().is_none()
                 && !quantization.code_layout().is_grouped_by_nibble()
             {
@@ -284,10 +284,10 @@ impl<B: Backend> DeltaNet<B> {
         // threadgroup memory, which f32 does not fit.
         let tree_verify = if outer_data_type == DataType::BF16
             && config.num_heads.is_multiple_of(2)
-            && <<B::Kernels as Kernels>::DeltaNetTreeVerify as DeltaNetTreeVerifyTrait>::is_supported(context)
+            && <<B::Kernels as Kernels<B>>::DeltaNetTreeVerify as DeltaNetTreeVerifyTrait<B>>::is_supported(context)
         {
             Some(
-                <<B::Kernels as Kernels>::DeltaNetTreeVerify as DeltaNetTreeVerifyTrait>::new(
+                <<B::Kernels as Kernels<B>>::DeltaNetTreeVerify as DeltaNetTreeVerifyTrait<B>>::new(
                     context,
                     &TreeVerifyNewArguments {
                         data_type: outer_data_type,
@@ -305,7 +305,7 @@ impl<B: Backend> DeltaNet<B> {
             None
         };
 
-        let chunked = <B::Kernels as Kernels>::DeltaNetChunkedPrefill::new(
+        let chunked = <B::Kernels as Kernels<B>>::DeltaNetChunkedPrefill::new(
             context,
             outer_data_type,
             config.head_dim,
@@ -354,7 +354,7 @@ impl<B: Backend> DeltaNet<B> {
         in_projected: B::ScratchBuffer,
         batch_dim: &BatchTopology<B>,
         state: &mut DeltaNetState<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
         let tree_verify = self.tree_verify.as_ref().expect("DeltaNet tree verification is unsupported");
         let tree_size = batch_dim.size();
@@ -443,7 +443,7 @@ impl<B: Backend> DeltaNet<B> {
         &self,
         hidden: B::ScratchBuffer,
         batch_dim: &BatchTopology<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
         assert!(batch_dim.is_flat(), "stateless delta net requires sequential token order");
 
@@ -466,9 +466,9 @@ impl<B: Backend> DeltaNet<B> {
         &self,
         mut in_projected: B::ScratchBuffer,
         suffix_length: u32,
-        conv_state: &mut dyn GpuBuffer<Backend = B>,
-        ssm_state: &mut dyn GpuBuffer<Backend = B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        conv_state: &mut dyn GpuBuffer<B>,
+        ssm_state: &mut dyn GpuBuffer<B>,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
         let mut delta_output = command_buffer
             .allocate_scratch_for_shape(&[suffix_length, self.value_dim], self.outer_data_type)
@@ -635,7 +635,7 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
             INNER_DATA_TYPE,
         ))?;
 
-        let state_advance = <B::Kernels as Kernels>::StateAdvanceKernel::new(
+        let state_advance = <B::Kernels as Kernels<B>>::StateAdvanceKernel::new(
             context,
             self.outer_data_type,
             self.head_dim,
@@ -659,7 +659,7 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
         hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
         state: Option<MaybeMut<dyn MixerState<B>>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
         let SublayerInput::Single(hidden) = hidden else {
             // Rejected in `TransformerLayer::new`.

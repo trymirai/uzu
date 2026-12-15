@@ -33,9 +33,7 @@ include!(concat!(env!("OUT_DIR"), "/cpu.rs"));
 
 pub struct CpuKernels;
 
-impl Kernels for CpuKernels {
-    type Backend = Cpu;
-
+impl Kernels<Cpu> for CpuKernels {
     autogen_kernels!();
     type AttentionKernel = attention::AttentionCpuKernel;
     type IndexerKernel = Unsupported<Cpu>;

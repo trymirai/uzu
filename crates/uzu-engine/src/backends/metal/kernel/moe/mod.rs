@@ -67,9 +67,7 @@ impl MoeShape {
     }
 }
 
-impl MoeKernel for MetalMoeKernel {
-    type Backend = Metal;
-
+impl MoeKernel<Metal> for MetalMoeKernel {
     fn new(
         context: &MetalContext,
         model_dim: u32,
@@ -155,7 +153,7 @@ impl MetalMoeKernel {
         weights: MoeWeights<'_, Metal>,
         output: &mut ScratchBuffer,
         batch_dim: u32,
-        expert_ids: impl BufferMut<Backend = Metal>,
+        expert_ids: impl BufferMut<Metal>,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
         let routing_shape @ [_, num_active_experts] = self.shape.routing_shape(batch_dim);

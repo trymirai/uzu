@@ -112,7 +112,7 @@ fn check_kernel<B: Backend, T: DataTypeRepr + Float + Debug>() {
     let context = block_on(B::Context::new()).unwrap();
     for flat in [false, true] {
         let nodes = nodes(flat);
-        let kernel = <B::Kernels as Kernels>::RepetitionPenaltyKernel::new(&context, T::data_type(), !flat).unwrap();
+        let kernel = <B::Kernels as Kernels<B>>::RepetitionPenaltyKernel::new(&context, T::data_type(), !flat).unwrap();
         for window in [1, 3, 4, 16] {
             for history in [&[][..], &[8, 2][..], &[9, 1, 8, 4, 3, 2, 7, 6, 5, 2, 8, 9][..]] {
                 for offset in [0, window - 1] {

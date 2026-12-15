@@ -1,8 +1,4 @@
-use std::{
-    collections::{HashMap, hash_map::Entry},
-    hash::Hash,
-    sync::Arc,
-};
+use std::sync::{Arc, OnceLock};
 
 use crate::{
     backends::{
@@ -17,6 +13,7 @@ use crate::{
             kernel::{
                 ActivationQuantization, ActivationTransform,
                 activation_transform::ACTIVATION_SCALE_GROUP_SIZE,
+                kernel_cache::{KernelCache, get_or_try_init},
                 matmul::{
                     ActivationFormat, MatmulA, MatmulArguments, MatmulB, MatmulKernel, MatmulShape, QuantizedB,
                     TrellisFormat,
@@ -289,13 +286,12 @@ impl CachedKernel {
 
 pub struct VkMatmulKernel {
     data_types: [DataType; 3],
-    kernels: HashMap<Specialization, CachedKernel>,
-    output_rht: [Option<ActivationTransform<Vulkan>>; 2],
-    quantize_a: HashMap<(bool, u32), ActivationQuantizeVulkanKernel>,
+    kernels: KernelCache<Specialization, CachedKernel>,
+    output_rht: [OnceLock<ActivationTransform<Vulkan>>; 2],
+    quantize_a: KernelCache<(bool, u32), ActivationQuantizeVulkanKernel>,
 }
 
-impl MatmulKernel for VkMatmulKernel {
-    type Backend = Vulkan;
+impl MatmulKernel<Vulkan> for VkMatmulKernel {
     type Error = Error;
     type WeightsLayout = GemmBLayout;
 
@@ -316,9 +312,9 @@ impl MatmulKernel for VkMatmulKernel {
         }
         Ok(Self {
             data_types,
-            kernels: HashMap::new(),
-            output_rht: [None, None],
-            quantize_a: HashMap::new(),
+            kernels: KernelCache::default(),
+            output_rht: [OnceLock::new(), OnceLock::new()],
+            quantize_a: KernelCache::default(),
         })
     }
 
@@ -430,14 +426,14 @@ impl MatmulKernel for VkMatmulKernel {
     }
 
     fn encode(
-        &mut self,
+        &self,
         arguments: MatmulArguments<
             '_,
             Vulkan,
-            impl BufferRef<Backend = Vulkan>,
-            impl BufferRef<Backend = Vulkan>,
-            impl BufferMut<Backend = Vulkan>,
-            impl BufferRef<Backend = Vulkan>,
+            impl BufferRef<Vulkan>,
+            impl BufferRef<Vulkan>,
+            impl BufferMut<Vulkan>,
+            impl BufferRef<Vulkan>,
         >,
         command_buffer: &mut VkCommandBufferEncoding,
     ) -> Result<(), Error> {
@@ -604,7 +600,7 @@ impl MatmulKernel for VkMatmulKernel {
                 .map(|group| command_buffer.allocate_scratch_for_shape(&[m * k / group], DataType::I32))
                 .transpose()?;
             let quantize_key = (quantization.code_layout().is_grouped_by_nibble(), sums.unwrap_or(0));
-            let kernel = cached(&mut self.quantize_a, quantize_key, || {
+            let kernel = self.quantize_a.get_or_try_insert(quantize_key, || {
                 ActivationQuantizeVulkanKernel::new(&context, input_type, quantize_key.0, quantize_key.1)
             })?;
             kernel.encode(
@@ -733,9 +729,10 @@ impl MatmulKernel for VkMatmulKernel {
                 variant,
                 ..base_key
             };
-            let kernel =
-                cached(&mut self.kernels, key, || CachedKernel::new(&context, self.data_types, capabilities, key))?;
-            match kernel {
+            let kernel = self
+                .kernels
+                .get_or_try_insert(key, || CachedKernel::new(&context, self.data_types, capabilities, key))?;
+            match &*kernel {
                 CachedKernel::Gemv(kernel) => kernel.encode(
                     b_sub,
                     scales,
@@ -776,17 +773,15 @@ impl MatmulKernel for VkMatmulKernel {
         }
 
         if let Some(factors) = ops.rht_factors.filter(|_| rht.is_none()) {
-            let slot = &mut self.output_rht[usize::from(ops.bias.is_some())];
-            let transform = match slot {
-                Some(transform) => transform,
-                None => slot.insert(ActivationTransform::output_rht(
+            let transform = get_or_try_init(&self.output_rht[usize::from(ops.bias.is_some())], || {
+                ActivationTransform::output_rht(
                     context.as_ref(),
                     output_type,
                     ops.bias.map(|_| weights_type),
                     HADAMARD_TRANSFORM_BLOCK_SIZE,
                     true,
-                )?),
-            };
+                )
+            })?;
             transform.encode_fp_in_place(d, Some(factors), ops.bias, m, n, command_buffer);
         }
         Ok(())
@@ -814,15 +809,4 @@ fn precondition(condition: &'static str) -> Error {
         condition,
     }
     .into()
-}
-
-fn cached<K: Eq + Hash, V>(
-    cache: &mut HashMap<K, V>,
-    key: K,
-    create: impl FnOnce() -> Result<V, Error>,
-) -> Result<&V, Error> {
-    Ok(match cache.entry(key) {
-        Entry::Occupied(entry) => entry.into_mut(),
-        Entry::Vacant(entry) => entry.insert(create()?),
-    })
 }

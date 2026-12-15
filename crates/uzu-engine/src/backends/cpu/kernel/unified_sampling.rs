@@ -11,9 +11,7 @@ use crate::{
 
 pub struct CpuUnifiedSampling(UnifiedSamplingKernels<Cpu>);
 
-impl UnifiedSampling for CpuUnifiedSampling {
-    type Backend = Cpu;
-
+impl UnifiedSampling<Cpu> for CpuUnifiedSampling {
     fn new(
         _context: &CpuContext,
         data_type: DataType,
@@ -23,10 +21,10 @@ impl UnifiedSampling for CpuUnifiedSampling {
 
     fn encode(
         &self,
-        logits: impl BufferRef<Backend = Cpu>,
-        output: impl BufferMut<Backend = Cpu>,
-        seeds: Option<impl BufferRef<Backend = Cpu>>,
-        bitmask: Option<impl BufferRef<Backend = Cpu>>,
+        logits: impl BufferRef<Cpu>,
+        output: impl BufferMut<Cpu>,
+        seeds: Option<impl BufferRef<Cpu>>,
+        bitmask: Option<impl BufferRef<Cpu>>,
         temperature: Option<f32>,
         top_k: Option<u32>,
         top_p: Option<f32>,

@@ -42,7 +42,7 @@ const TEST_PROJ_DIM: usize = TEST_CONV_DIM + 7;
 
 fn run<B: Backend, T: DataTypeRepr + Float>(accepted_indices: &[u32]) -> Vec<f32> {
     let context = block_on(B::Context::new()).expect("context");
-    let kernel = <<B as Backend>::Kernels as Kernels>::StateAdvanceKernel::new(
+    let kernel = <<B as Backend>::Kernels as Kernels<B>>::StateAdvanceKernel::new(
         &context,
         T::data_type(),
         HEAD_DIM as u32,
@@ -114,7 +114,7 @@ fn bench_state_advance(c: &mut Criterion) {
     const BENCHMARK: &str = "Metal/Kernel/GDNTreeVerify/StateAdvance";
 
     let context = crate::tests::util::shared_metal_context();
-    let kernel = <<Metal as Backend>::Kernels as Kernels>::StateAdvanceKernel::new(
+    let kernel = <<Metal as Backend>::Kernels as Kernels<Metal>>::StateAdvanceKernel::new(
         &context,
         DataType::BF16,
         HEAD_DIM as u32,

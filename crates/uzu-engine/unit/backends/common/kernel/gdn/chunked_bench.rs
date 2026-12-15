@@ -30,7 +30,7 @@ fn bench_backend<B: Backend>(c: &mut Criterion) {
     let benchmark = format!("{}/Kernel/GDNChunkedPrefill/Qwen3.5-4B", type_short_name::<B>());
 
     let context = block_on(<B as Backend>::Context::new()).unwrap();
-    let Some(kernel) = <<B as Backend>::Kernels as Kernels>::DeltaNetChunkedPrefill::new(
+    let Some(kernel) = <<B as Backend>::Kernels as Kernels<B>>::DeltaNetChunkedPrefill::new(
         &context,
         DataType::BF16,
         HEAD_DIM as u32,

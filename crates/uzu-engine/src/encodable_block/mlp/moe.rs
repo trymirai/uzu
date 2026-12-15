@@ -6,7 +6,7 @@ use crate::{
     backends::{
         Backend,
         common::{
-            CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
+            CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu, Kernels,
             gpu_types::{
                 activation_type::ActivationType,
                 hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
@@ -382,7 +382,7 @@ async fn load_experts<B: Backend>(
 
 pub struct MoeMlp<B: Backend> {
     model_dim: u32,
-    kernel: <B::Kernels as Kernels>::MoeKernel,
+    kernel: <B::Kernels as Kernels<B>>::MoeKernel,
     router_weights: B::GlobalGpuBuffer,
     router_bias: Option<B::GlobalGpuBuffer>,
     expert_bias: Option<B::GlobalGpuBuffer>,
@@ -541,7 +541,7 @@ impl<B: Backend> MoeMlp<B> {
             _ => None,
         };
 
-        let kernel = <B::Kernels as Kernels>::MoeKernel::new(
+        let kernel = <B::Kernels as Kernels<B>>::MoeKernel::new(
             context,
             model_dimension,
             hidden_dimension,
@@ -599,7 +599,7 @@ impl<B: Backend> Mlp<B> for MoeMlp<B> {
         &self,
         input: B::ScratchBuffer,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, MlpEncodeError<B>> {
         let mut output = command_buffer
             .allocate_scratch_for_shape(&[batch_dim, self.model_dim], DataType::BF16)

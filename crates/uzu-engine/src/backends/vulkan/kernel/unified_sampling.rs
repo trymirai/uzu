@@ -11,9 +11,7 @@ use crate::{
 
 pub struct VkUnifiedSampling(UnifiedSamplingKernels<Vulkan>);
 
-impl UnifiedSampling for VkUnifiedSampling {
-    type Backend = Vulkan;
-
+impl UnifiedSampling<Vulkan> for VkUnifiedSampling {
     fn new(
         _context: &VkContext,
         data_type: DataType,
@@ -23,10 +21,10 @@ impl UnifiedSampling for VkUnifiedSampling {
 
     fn encode(
         &self,
-        logits: impl BufferRef<Backend = Vulkan>,
-        output: impl BufferMut<Backend = Vulkan>,
-        seeds: Option<impl BufferRef<Backend = Vulkan>>,
-        bitmask: Option<impl BufferRef<Backend = Vulkan>>,
+        logits: impl BufferRef<Vulkan>,
+        output: impl BufferMut<Vulkan>,
+        seeds: Option<impl BufferRef<Vulkan>>,
+        bitmask: Option<impl BufferRef<Vulkan>>,
         temperature: Option<f32>,
         top_k: Option<u32>,
         top_p: Option<f32>,

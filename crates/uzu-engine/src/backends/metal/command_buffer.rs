@@ -32,9 +32,7 @@ use crate::backends::{
 
 pub struct MetalCommandBuffer;
 
-impl CommandBuffer for MetalCommandBuffer {
-    type Backend = Metal;
-
+impl CommandBuffer<Metal> for MetalCommandBuffer {
     type Encoding = MetalCommandBufferEncoding;
     type Executable = MetalCommandBufferExecutable;
     type Pending = MetalCommandBufferPending;
@@ -143,9 +141,7 @@ impl MetalCommandBufferEncoding {
     }
 }
 
-impl CommandBufferEncoding for MetalCommandBufferEncoding {
-    type CommandBuffer = MetalCommandBuffer;
-
+impl CommandBufferEncoding<Metal> for MetalCommandBufferEncoding {
     fn context(&self) -> &MetalContext {
         &self.context
     }
@@ -167,8 +163,8 @@ impl CommandBufferEncoding for MetalCommandBufferEncoding {
 
     fn encode_copy(
         &mut self,
-        src: impl BufferRef<Backend = Metal>,
-        dst: impl BufferMut<Backend = Metal>,
+        src: impl BufferRef<Metal>,
+        dst: impl BufferMut<Metal>,
     ) {
         let size = src.size();
         assert_eq!(size, dst.size());
@@ -193,7 +189,7 @@ impl CommandBufferEncoding for MetalCommandBufferEncoding {
 
     fn encode_fill(
         &mut self,
-        dst: impl BufferMut<Backend = Metal>,
+        dst: impl BufferMut<Metal>,
         value: u8,
     ) {
         let (buffer, range) = dst.as_ref().parts();
@@ -235,7 +231,7 @@ impl CommandBufferEncoding for MetalCommandBufferEncoding {
         self
     }
 
-    fn end_encoding(mut self) -> <Self::CommandBuffer as CommandBuffer>::Executable {
+    fn end_encoding(mut self) -> <<Metal as Backend>::CommandBuffer as CommandBuffer<Metal>>::Executable {
         if self.label.is_some()
             && let Some(timestamps) = &mut self.timestamps
         {
@@ -305,9 +301,7 @@ pub struct MetalCommandBufferExecutable {
     timestamps: Option<MetalTimestampRecorder>,
 }
 
-impl CommandBufferExecutable for MetalCommandBufferExecutable {
-    type CommandBuffer = MetalCommandBuffer;
-
+impl CommandBufferExecutable<Metal> for MetalCommandBufferExecutable {
     fn submit(self) -> MetalCommandBufferPending {
         let mut sparse_state_locked = self.context.sparse_state.lock();
         if sparse_state_locked.did_ops {
@@ -356,9 +350,7 @@ pub struct MetalCommandBufferPending {
     receiver: mpsc::UnboundedReceiver<Result<(Duration, Box<[TimestampSpan]>), MetalError>>,
 }
 
-impl CommandBufferPending for MetalCommandBufferPending {
-    type CommandBuffer = MetalCommandBuffer;
-
+impl CommandBufferPending<Metal> for MetalCommandBufferPending {
     async fn wait_until_completed(mut self) -> Result<MetalCommandBufferCompleted, MetalError> {
         let start = std::time::Instant::now();
         let (gpu_execution_time, timestamps) = loop {
@@ -383,9 +375,7 @@ pub struct MetalCommandBufferCompleted {
     timestamps: Box<[TimestampSpan]>,
 }
 
-impl CommandBufferCompleted for MetalCommandBufferCompleted {
-    type CommandBuffer = MetalCommandBuffer;
-
+impl CommandBufferCompleted<Metal> for MetalCommandBufferCompleted {
     fn gpu_execution_time(&self) -> Option<Duration> {
         Some(self.gpu_execution_time)
     }

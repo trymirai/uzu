@@ -96,18 +96,12 @@ impl Row {
 }
 
 pub(super) fn encode(
-    input: AttentionInput<impl BufferRef<Backend = Cpu>, impl BufferRef<Backend = Cpu>, impl BufferRef<Backend = Cpu>>,
-    arguments: AttentionArguments<
-        '_,
-        Cpu,
-        impl BufferRef<Backend = Cpu>,
-        impl BufferRef<Backend = Cpu>,
-        impl BufferRef<Backend = Cpu>,
-    >,
+    input: AttentionInput<impl BufferRef<Cpu>, impl BufferRef<Cpu>, impl BufferRef<Cpu>>,
+    arguments: AttentionArguments<'_, Cpu, impl BufferRef<Cpu>, impl BufferRef<Cpu>, impl BufferRef<Cpu>>,
     config: AttentionKernelConfig,
     command_buffer: &mut CpuCommandBufferEncoding,
 ) -> Result<<Cpu as crate::backends::common::Backend>::ScratchBuffer, CpuError> {
-    fn ptr(view: impl BufferRef<Backend = Cpu>) -> SendPtr<u8> {
+    fn ptr(view: impl BufferRef<Cpu>) -> SendPtr<u8> {
         let (buffer, range) = view.parts();
         SendPtr(buffer.cpu_address().as_ptr().cast::<u8>().cast_const().wrapping_add(range.start))
     }

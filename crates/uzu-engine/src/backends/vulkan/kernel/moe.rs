@@ -49,9 +49,7 @@ struct Grouped {
     output: MoeOutputVulkanKernel,
 }
 
-impl MoeKernel for VkMoeKernel {
-    type Backend = Vulkan;
-
+impl MoeKernel<Vulkan> for VkMoeKernel {
     fn new(
         context: &VkContext,
         model_dim: u32,

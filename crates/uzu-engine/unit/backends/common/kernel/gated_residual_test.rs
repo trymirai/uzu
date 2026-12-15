@@ -3,7 +3,7 @@ use uzu_engine_macros::uzu_test;
 
 use crate::{
     backends::common::{
-        Backend, CommandBuffer, Context, Kernels,
+        Backend, Context, Encoder, Kernels,
         kernel::{
             GatedResidualExpandKernel, GatedResidualLowRankActivationKernel, GatedResidualMixKernel,
             GatedResidualUpdateKernel,
@@ -38,7 +38,7 @@ fn values(
 
 fn run<B: Backend>(
     context: &B::Context,
-    encode: impl FnOnce(&mut <B::CommandBuffer as CommandBuffer>::Encoding),
+    encode: impl FnOnce(&mut Encoder<B>),
 ) {
     let mut command_buffer = context.create_command_buffer(None, None).expect("Failed to create command buffer");
     encode(&mut command_buffer);
@@ -54,7 +54,7 @@ fn test_gated_residual_expand_bf16() {
 
     for_each_backend!(|B| {
         let context = create_context::<B>();
-        let kernel = <<B as Backend>::Kernels as Kernels>::GatedResidualExpandKernel::new(&context, DataType::BF16)
+        let kernel = <<B as Backend>::Kernels as Kernels<B>>::GatedResidualExpandKernel::new(&context, DataType::BF16)
             .expect("Failed to create GatedResidualExpandKernel");
         let input_buffer = create_buffer_with_data::<B, bf16>(&context, &input);
         let mut output_buffer = create_buffer::<B, bf16>(&context, expected.len());
@@ -86,9 +86,11 @@ fn test_gated_residual_low_rank_activation_bf16() {
 
     for_each_backend!(|B| {
         let context = create_context::<B>();
-        let kernel =
-            <<B as Backend>::Kernels as Kernels>::GatedResidualLowRankActivationKernel::new(&context, DataType::BF16)
-                .expect("Failed to create GatedResidualLowRankActivationKernel");
+        let kernel = <<B as Backend>::Kernels as Kernels<B>>::GatedResidualLowRankActivationKernel::new(
+            &context,
+            DataType::BF16,
+        )
+        .expect("Failed to create GatedResidualLowRankActivationKernel");
         let mut values_buffer = create_buffer_with_data::<B, bf16>(&context, &input);
         run::<B>(&context, |command_buffer| {
             kernel.encode(&mut values_buffer, STREAM_COUNT as u32, input.len() as u32, command_buffer)
@@ -138,7 +140,7 @@ fn test_mix(
 
     for_each_backend!(|B| {
         let context = create_context::<B>();
-        let kernel = <<B as Backend>::Kernels as Kernels>::GatedResidualMixKernel::new(
+        let kernel = <<B as Backend>::Kernels as Kernels<B>>::GatedResidualMixKernel::new(
             &context,
             DataType::BF16,
             hadamard_size as u32,
@@ -185,7 +187,7 @@ fn test_gated_residual_update_bf16() {
 
     for_each_backend!(|B| {
         let context = create_context::<B>();
-        let kernel = <<B as Backend>::Kernels as Kernels>::GatedResidualUpdateKernel::new(&context, DataType::BF16)
+        let kernel = <<B as Backend>::Kernels as Kernels<B>>::GatedResidualUpdateKernel::new(&context, DataType::BF16)
             .expect("Failed to create GatedResidualUpdateKernel");
         let streams_buffer = create_buffer_with_data::<B, bf16>(&context, &streams);
         let injection_buffer = create_buffer_with_data::<B, bf16>(&context, &injection_logits);

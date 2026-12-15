@@ -2,22 +2,21 @@ use std::{any::Any, os::raw::c_void, ptr::NonNull, range::Range};
 
 use bytemuck::{AnyBitPattern, NoUninit};
 
-use crate::backends::common::{Backend, BufferMut, BufferRef};
+use crate::backends::common::{BufferMut, BufferRef};
 
 pub mod global;
 pub mod sparse;
 
 pub mod reference;
 
-pub trait Buffer: Any + Send + Sync + Unpin {
-    type Backend: Backend;
-
+pub trait Buffer<B>: Any + Send + Sync + Unpin {
     fn size(&self) -> usize;
 }
 
-pub trait GpuBuffer: Buffer {}
+pub trait GpuBuffer<B>: Buffer<B> {}
 
-pub trait CpuBuffer: Buffer {
+// TODO: revisit as_slice/copy bounds and remove horrible unsafe metal kernel argument copyin hack
+pub trait CpuBuffer<B>: Buffer<B> {
     fn cpu_ptr(&self) -> NonNull<c_void>;
 
     fn as_slice<T: AnyBitPattern>(&self) -> &[T] {
@@ -42,15 +41,14 @@ pub trait CpuBuffer: Buffer {
     }
 }
 
-impl<B: GpuBuffer + ?Sized> BufferRef for &B {
-    type Backend = B::Backend;
-    type Buffer = B;
+impl<B, T: GpuBuffer<B> + ?Sized> BufferRef<B> for &T {
+    type Buffer = T;
 
     fn size(&self) -> usize {
-        Buffer::size(*self)
+        Buffer::<B>::size(*self)
     }
 
-    fn parts<'a>(self) -> (&'a B, Range<usize>)
+    fn parts<'a>(self) -> (&'a T, Range<usize>)
     where
         Self: 'a,
     {
@@ -58,26 +56,25 @@ impl<B: GpuBuffer + ?Sized> BufferRef for &B {
     }
 }
 
-impl<B: GpuBuffer + ?Sized> BufferMut for &mut B {
-    type Backend = B::Backend;
-    type Buffer = B;
+impl<B, T: GpuBuffer<B> + ?Sized> BufferMut<B> for &mut T {
+    type Buffer = T;
 
     fn size(&self) -> usize {
-        Buffer::size(&**self)
+        Buffer::<B>::size(&**self)
     }
 
-    fn parts<'a>(self) -> (&'a B, Range<usize>)
+    fn parts<'a>(self) -> (&'a T, Range<usize>)
     where
         Self: 'a,
     {
         (self, (0..self.size()).into())
     }
 
-    fn reborrow(&mut self) -> impl BufferMut<Backend = Self::Backend, Buffer = B> {
+    fn reborrow(&mut self) -> impl BufferMut<B, Buffer = T> {
         &mut **self
     }
 
-    fn as_ref(&self) -> impl BufferRef<Backend = Self::Backend, Buffer = B> {
+    fn as_ref(&self) -> impl BufferRef<B, Buffer = T> {
         &**self
     }
 }

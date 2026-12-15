@@ -3,15 +3,14 @@ use std::{
     range::Range,
 };
 
-use crate::backends::common::{Backend, GpuBuffer};
+use crate::backends::common::GpuBuffer;
 
-// TODO: revisit as_slice/copy bounds and remove horrible unsafe metal kernel argument copyin hack
-// TODO: also I'm not a big fan of this implementation. The implementation can be clean when BufferRef is on T
-// TODO: but then &(impl BufferRef + ?Sized) everywhere it's used is much worse than a slightly messy trait system
+// TODO: I'm not a big fan of this implementation. The implementation can be
+// clean when BufferRef is on T but then &(impl BufferRef + ?Sized) everywhere
+// it's used is much worse than a slightly messy trait system
 
-pub trait BufferRef: Copy + Send {
-    type Backend: Backend;
-    type Buffer: GpuBuffer<Backend = Self::Backend> + ?Sized;
+pub trait BufferRef<B>: Copy + Send {
+    type Buffer: GpuBuffer<B> + ?Sized;
 
     fn size(&self) -> usize;
 
@@ -34,9 +33,8 @@ pub trait BufferRef: Copy + Send {
     }
 }
 
-pub trait BufferMut: Sized + Send {
-    type Backend: Backend;
-    type Buffer: GpuBuffer<Backend = Self::Backend> + ?Sized;
+pub trait BufferMut<B>: Sized + Send {
+    type Buffer: GpuBuffer<B> + ?Sized;
 
     fn size(&self) -> usize;
 
@@ -44,9 +42,9 @@ pub trait BufferMut: Sized + Send {
     where
         Self: 'a;
 
-    fn reborrow(&mut self) -> impl BufferMut<Backend = Self::Backend, Buffer = Self::Buffer>;
+    fn reborrow(&mut self) -> impl BufferMut<B, Buffer = Self::Buffer>;
 
-    fn as_ref(&self) -> impl BufferRef<Backend = Self::Backend, Buffer = Self::Buffer>;
+    fn as_ref(&self) -> impl BufferRef<B, Buffer = Self::Buffer>;
 
     fn subrange_mut<'a>(
         self,
@@ -85,27 +83,26 @@ pub trait BufferMut: Sized + Send {
     }
 }
 
-pub struct Subbuffer<'a, B: GpuBuffer + ?Sized, const MUTABLE: bool> {
-    buffer: &'a B,
+pub struct Subbuffer<'a, T: ?Sized, const MUTABLE: bool> {
+    buffer: &'a T,
     range: Range<usize>,
 }
 
-impl<B: GpuBuffer + ?Sized> Clone for Subbuffer<'_, B, false> {
+impl<T: ?Sized> Clone for Subbuffer<'_, T, false> {
     fn clone(&self) -> Self {
         *self
     }
 }
-impl<B: GpuBuffer + ?Sized> Copy for Subbuffer<'_, B, false> {}
+impl<T: ?Sized> Copy for Subbuffer<'_, T, false> {}
 
-impl<B: GpuBuffer + ?Sized> BufferRef for Subbuffer<'_, B, false> {
-    type Backend = B::Backend;
-    type Buffer = B;
+impl<B, T: GpuBuffer<B> + ?Sized> BufferRef<B> for Subbuffer<'_, T, false> {
+    type Buffer = T;
 
     fn size(&self) -> usize {
         self.range.iter().len()
     }
 
-    fn parts<'a>(self) -> (&'a B, Range<usize>)
+    fn parts<'a>(self) -> (&'a T, Range<usize>)
     where
         Self: 'a,
     {
@@ -113,29 +110,28 @@ impl<B: GpuBuffer + ?Sized> BufferRef for Subbuffer<'_, B, false> {
     }
 }
 
-impl<B: GpuBuffer + ?Sized> BufferMut for Subbuffer<'_, B, true> {
-    type Backend = B::Backend;
-    type Buffer = B;
+impl<B, T: GpuBuffer<B> + ?Sized> BufferMut<B> for Subbuffer<'_, T, true> {
+    type Buffer = T;
 
     fn size(&self) -> usize {
         self.range.iter().len()
     }
 
-    fn parts<'a>(self) -> (&'a B, Range<usize>)
+    fn parts<'a>(self) -> (&'a T, Range<usize>)
     where
         Self: 'a,
     {
         (self.buffer, self.range)
     }
 
-    fn reborrow(&mut self) -> impl BufferMut<Backend = Self::Backend, Buffer = B> {
+    fn reborrow(&mut self) -> impl BufferMut<B, Buffer = T> {
         Subbuffer::<_, true> {
             buffer: self.buffer,
             range: self.range,
         }
     }
 
-    fn as_ref(&self) -> impl BufferRef<Backend = Self::Backend, Buffer = B> {
+    fn as_ref(&self) -> impl BufferRef<B, Buffer = T> {
         Subbuffer::<_, false> {
             buffer: self.buffer,
             range: self.range,

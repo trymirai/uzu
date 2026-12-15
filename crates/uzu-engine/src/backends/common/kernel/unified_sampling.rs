@@ -7,32 +7,30 @@ use parking_lot::Mutex;
 #[cfg(any(backend = "metal", backend = "vulkan", backend = "cpu"))]
 use crate::backends::common::{CommandBufferEncoding, kernel::UnifiedSamplingKernel};
 use crate::{
-    backends::common::{Backend, BufferMut, BufferRef, CommandBuffer, Kernels},
+    backends::common::{Backend, BufferMut, BufferRef, Encoder, Kernels},
     data_type::DataType,
 };
 
-pub trait UnifiedSampling: Sized + Send + Sync {
-    type Backend: Backend<Kernels: Kernels<UnifiedSampling = Self>>;
-
+pub trait UnifiedSampling<B: Backend>: Sized + Send + Sync {
     fn new(
-        context: &<Self::Backend as Backend>::Context,
+        context: &B::Context,
         data_type: DataType,
-    ) -> Result<Self, <Self::Backend as Backend>::Error>;
+    ) -> Result<Self, B::Error>;
 
     fn encode(
         &self,
-        logits: impl BufferRef<Backend = Self::Backend>,
-        output: impl BufferMut<Backend = Self::Backend>,
-        seeds: Option<impl BufferRef<Backend = Self::Backend>>,
-        bitmask: Option<impl BufferRef<Backend = Self::Backend>>,
+        logits: impl BufferRef<B>,
+        output: impl BufferMut<B>,
+        seeds: Option<impl BufferRef<B>>,
+        bitmask: Option<impl BufferRef<B>>,
         temperature: Option<f32>,
         top_k: Option<u32>,
         top_p: Option<f32>,
         min_p: Option<f32>,
         vocab_size: u32,
         rows: u32,
-        command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<(), <Self::Backend as Backend>::Error>;
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<(), B::Error>;
 }
 
 #[cfg(any(backend = "metal", backend = "vulkan", backend = "cpu"))]
@@ -50,7 +48,7 @@ struct UnifiedSamplingKey {
 #[cfg(any(backend = "metal", backend = "vulkan", backend = "cpu"))]
 pub struct UnifiedSamplingKernels<B: Backend> {
     data_type: DataType,
-    kernels: Mutex<HashMap<UnifiedSamplingKey, <B::Kernels as Kernels>::UnifiedSamplingKernel>>,
+    kernels: Mutex<HashMap<UnifiedSamplingKey, <B::Kernels as Kernels<B>>::UnifiedSamplingKernel>>,
 }
 
 #[cfg(any(backend = "metal", backend = "vulkan", backend = "cpu"))]
@@ -64,10 +62,10 @@ impl<B: Backend> UnifiedSamplingKernels<B> {
 
     pub fn encode(
         &self,
-        logits: impl BufferRef<Backend = B>,
-        output: impl BufferMut<Backend = B>,
-        seeds: Option<impl BufferRef<Backend = B>>,
-        bitmask: Option<impl BufferRef<Backend = B>>,
+        logits: impl BufferRef<B>,
+        output: impl BufferMut<B>,
+        seeds: Option<impl BufferRef<B>>,
+        bitmask: Option<impl BufferRef<B>>,
         temperature: Option<f32>,
         top_k: Option<u32>,
         top_p: Option<f32>,
@@ -76,7 +74,7 @@ impl<B: Backend> UnifiedSamplingKernels<B> {
         rows: u32,
         threadgroups_per_row: u32,
         sync_scratch_words_per_row: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), B::Error> {
         let is_stochastic = seeds.is_some();
         let key = UnifiedSamplingKey {
@@ -94,7 +92,7 @@ impl<B: Backend> UnifiedSamplingKernels<B> {
             Entry::Occupied(occupied) => occupied.into_mut(),
             Entry::Vacant(vacant) => {
                 let key = vacant.key();
-                let kernel = <B::Kernels as Kernels>::UnifiedSamplingKernel::new(
+                let kernel = <B::Kernels as Kernels<B>>::UnifiedSamplingKernel::new(
                     command_buffer.context(),
                     self.data_type,
                     key.threadgroups_per_row,
