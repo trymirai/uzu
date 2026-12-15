@@ -107,8 +107,8 @@ tools = ["cargo-ndk"]
 bindings = ["uniffi"]
 examples_path = "crates/legacy/uzu/bindings/kotlin/src/commonTest/kotlin/com/trymirai/uzu/examples"
 
-[binaries.mirai]
-crate = "cli"
+[binaries.uzu]
+crate = "uzu-cli"
 targets = ["aarch64-apple-darwin"]
 
 [examples]

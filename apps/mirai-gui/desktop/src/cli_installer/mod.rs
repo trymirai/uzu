@@ -6,17 +6,17 @@ use tauri::{AppHandle, Manager};
 
 use crate::error::{AppError, AppResult};
 
-// Installs a /usr/local/bin/mirai wrapper resolving the CLI bundled in app
+// Installs a /usr/local/bin/uzu wrapper resolving the CLI bundled in app
 // resources. Writing there needs admin rights; a custom Authorization Services
 // right (not system.privilege.admin) lets macOS remember the grant per app.
 
-const WRAPPER_PATH: &str = "/usr/local/bin/mirai";
-const WRAPPER_MARKER: &str = "# mirai-cli-wrapper";
+const WRAPPER_PATH: &str = "/usr/local/bin/uzu";
+const WRAPPER_MARKER: &str = "# uzu-cli-wrapper";
 
 const PROMPT_TEXT: &str = "Uzu is trying to install its command line interface (CLI) tool.";
 const RIGHT_SUFFIX: &str = "cli-symlink";
 // The wrapper resolves this one bundle; a build with another identifier owning
-// /usr/local/bin/mirai would point it at the wrong app.
+// /usr/local/bin/uzu would point it at the wrong app.
 const BUNDLE_ID: &str = "com.mirai.tech.chat";
 
 fn wrapper_script() -> String {
@@ -36,18 +36,13 @@ fi
 
 for APP_PATH in "${{APP_CANDIDATES[@]}}"; do
   [ -d "${{APP_PATH}}" ] || continue
-  CLI="${{APP_PATH}}/Contents/Resources/bin/mirai"
+  CLI="${{APP_PATH}}/Contents/Resources/bin/uzu"
   if [ -x "${{CLI}}" ]; then
-    exec "${{CLI}}" "$@"
-  fi
-  # Scoped to the bundle so it can't exec a stray 'mirai'.
-  CLI="$(/usr/bin/find "${{APP_PATH}}/Contents" -type f -name 'mirai' -perm -111 -print -quit 2>/dev/null || true)"
-  if [ -n "${{CLI}}" ]; then
     exec "${{CLI}}" "$@"
   fi
 done
 
-echo "mirai: Uzu CLI not found. Please reinstall Uzu." 1>&2
+echo "uzu: Uzu CLI not found. Please reinstall Uzu." 1>&2
 exit 1
 "#
     )
@@ -60,14 +55,14 @@ exit 1
 fn available(app: &AppHandle) -> bool {
     !cfg!(debug_assertions)
         && app.config().identifier == BUNDLE_ID
-        && app.path().resource_dir().is_ok_and(|dir| dir.join("bin/mirai").is_file())
+        && app.path().resource_dir().is_ok_and(|dir| dir.join("bin/uzu").is_file())
 }
 
 #[derive(Debug, PartialEq)]
 enum WrapperState {
     Current,
     Missing,
-    // A /usr/local/bin/mirai the app didn't write; leave it alone.
+    // A /usr/local/bin/uzu the app didn't write; leave it alone.
     Foreign,
 }
 
@@ -91,7 +86,7 @@ fn wrapper_state_at(path: &std::path::Path) -> WrapperState {
 }
 
 fn install_wrapper() -> AppResult<()> {
-    let tmp = std::env::temp_dir().join("mirai-cli-wrapper.sh");
+    let tmp = std::env::temp_dir().join("uzu-cli-wrapper.sh");
     std::fs::write(&tmp, wrapper_script())?;
     let sh_command =
         format!("mkdir -p /usr/local/bin && /usr/bin/install -m 755 '{}' '{}'", tmp.display(), WRAPPER_PATH);
@@ -171,6 +166,8 @@ pub async fn cli_install(app: AppHandle) -> AppResult<CliInstalled> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::{WRAPPER_MARKER, WrapperState, wrapper_state_at};
 
     fn scratch(
@@ -185,6 +182,21 @@ mod tests {
             std::fs::write(&path, bytes).unwrap();
         }
         path
+    }
+
+    #[test]
+    fn the_old_name_runs_the_cli_through_a_homebrew_link() {
+        let link = scratch("old-name", None);
+        let bin = link.with_file_name("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("uzu"), "#!/bin/sh\necho \"cli $*\"\n").unwrap();
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/resources/legacy/mirai"), bin.join("mirai")).unwrap();
+        std::fs::set_permissions(bin.join("uzu"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(bin.join("mirai"), &link).unwrap();
+
+        let output = std::process::Command::new(&link).args(["--model", "a b"]).output().unwrap();
+
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "cli --model a b\n");
     }
 
     #[test]

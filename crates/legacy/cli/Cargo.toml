@@ -1,5 +1,5 @@
 [package]
-name = "cli"
+name = "uzu-cli"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
@@ -9,7 +9,7 @@ repository.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "cli"
+name = "uzu-cli"
 path = "src/main.rs"
 
 [features]

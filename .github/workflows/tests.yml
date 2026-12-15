@@ -87,7 +87,7 @@ jobs:
             no-default-features: true
             features: ['uzu-engine/vulkan', 'uzu-engine/cpu']
           - host: 'linux'
-            crates: ['cli']
+            crates: ['uzu-cli']
           - host: 'linux'
             target: 'wasm32-unknown-unknown'
             crates: ['uzu']

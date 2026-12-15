@@ -199,7 +199,7 @@ cargo tools install typescript           # language-specific dependencies
 cargo tools build rust --targets apple
 cargo tools test python
 cargo tools example swift chat
-cargo run --release -p cli               # the CLI from source, same arguments as mirai
+cargo run --release -p uzu-cli           # the CLI from source, same arguments as mirai
 ```
 
 <details>

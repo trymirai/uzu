@@ -8,10 +8,10 @@ use uzu_engine::{VERSION, backends::selected_backend};
 use crate::interactive::components::ApplicationState;
 
 const LOGO: &str = indoc! {r"
-  _ __ ___   (_)  _ __   __ _  (_)
- | '_ ` _ \  | | | '__| / _` | | |
- | | | | | | | | | |   | (_| | | |
- |_| |_| |_| |_| |_|    \__,_| |_|"};
+  _   _    ____   _   _
+ | | | |  |_  /  | | | |
+ | |_| |   / /   | |_| |
+  \__,_|  /___|   \__,_|"};
 
 fn about_text() -> String {
     let current_path = std::env::current_dir().ok();

@@ -145,7 +145,7 @@ def main():
     backup_dir = args.backup_dir.expanduser().resolve()
     try:
         running = subprocess.run(
-            ["pgrep", "-x", "uzu|Mirai|mirai-gui|mirai|cli"], capture_output=True, text=True,
+            ["pgrep", "-x", "uzu|Mirai|mirai-gui|mirai|uzu-cli"], capture_output=True, text=True,
         )
         if running.returncode == 0:
             raise ValueError(f"Quit the uzu app and the CLI first (PIDs: {', '.join(running.stdout.split())})")

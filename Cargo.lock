@@ -1355,48 +1355,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
-name = "cli"
-version = "0.7.14"
-dependencies = [
- "anyhow",
- "arboard",
- "base64 0.23.1",
- "clap",
- "comfy-table",
- "confy",
- "crossterm",
- "dirs",
- "dotenvy",
- "futures-util",
- "hanashi",
- "image",
- "indexmap 2.14.2",
- "indicatif",
- "indoc",
- "iocraft",
- "jiff",
- "jsonschema",
- "nagare",
- "ratatui",
- "rocket",
- "serde",
- "serde_json",
- "shlex 2.0.1",
- "shoji",
- "thiserror 2.0.21",
- "tokio",
- "tokio-stream",
- "toml 1.1.8+spec-1.1.0",
- "tracing",
- "tracing-subscriber",
- "unicode-segmentation",
- "unicode-width 0.2.2",
- "uuid",
- "uzu",
- "uzu-engine",
-]
-
-[[package]]
 name = "cli-tools"
 version = "0.7.14"
 dependencies = [
@@ -10192,6 +10150,48 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "uzu-cli"
+version = "0.7.14"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "base64 0.23.1",
+ "clap",
+ "comfy-table",
+ "confy",
+ "crossterm",
+ "dirs",
+ "dotenvy",
+ "futures-util",
+ "hanashi",
+ "image",
+ "indexmap 2.14.2",
+ "indicatif",
+ "indoc",
+ "iocraft",
+ "jiff",
+ "jsonschema",
+ "nagare",
+ "ratatui",
+ "rocket",
+ "serde",
+ "serde_json",
+ "shlex 2.0.1",
+ "shoji",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "toml 1.1.8+spec-1.1.0",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-segmentation",
+ "unicode-width 0.2.2",
+ "uuid",
+ "uzu",
+ "uzu-engine",
 ]
 
 [[package]]

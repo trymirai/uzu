@@ -23,7 +23,7 @@ export function CliInstallSetting() {
     try {
       const result = await getPlatform().system.installCli();
       if (result === "installed" || result === "already-installed") {
-        toast.success("The mirai command is now available in your terminal");
+        toast.success("The uzu command is now available in your terminal");
         setCliMissing(false);
       }
     } catch (error) {
@@ -40,7 +40,7 @@ export function CliInstallSetting() {
     <>
       <SettingRow
         title="Command line tool"
-        description="Install the mirai command to use Uzu from the terminal"
+        description="Install the uzu command to use Uzu from the terminal"
         control={
           <Button
             kind="primary"

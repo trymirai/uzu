@@ -1,0 +1,3 @@
+#!/bin/sh
+# Old name of the uzu command, kept for installs that still call it.
+exec "$(/usr/bin/dirname "$(/bin/realpath "$0")")/uzu" "$@"
