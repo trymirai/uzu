@@ -5,9 +5,9 @@ use std::collections::{HashMap, hash_map::Entry};
 use parking_lot::Mutex;
 
 #[cfg(any(backend = "metal", backend = "vulkan", backend = "cpu"))]
-use crate::backends::common::{CommandBufferEncoding, kernel::UnifiedSamplingKernel};
+use crate::backends::common::{CommandBufferEncoding, Kernels, kernel::UnifiedSamplingKernel};
 use crate::{
-    backends::common::{Backend, BufferMut, BufferRef, Encoder, Kernels},
+    backends::common::{Backend, BufferMut, BufferRef, Encoder},
     data_type::DataType,
 };
 
