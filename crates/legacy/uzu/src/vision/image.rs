@@ -4,7 +4,7 @@ use image::{DynamicImage, ImageDecoder, ImageError, ImageReader};
 use shoji::types::session::vision::{VisionImage, VisionPixelLayout};
 
 #[cfg(target_vendor = "apple")]
-use super::heic::get_heic_rgba_image;
+use super::heic::get_heic_image;
 
 #[derive(Debug, thiserror::Error)]
 pub enum VisionImageError {
@@ -38,7 +38,7 @@ fn get_image(
 ) -> Result<DynamicImage, VisionImageError> {
     let mut reader = ImageReader::new(Cursor::new(image_bytes)).with_guessed_format().map_err(ImageError::from)?;
     if reader.format().is_none() && image_bytes.get(4..8) == Some(b"ftyp".as_slice()) {
-        return Ok(DynamicImage::ImageRgba8(get_heic_rgba_image(image_bytes, limits)?));
+        return get_heic_image(image_bytes, limits);
     }
 
     reader.limits(limits.clone());
@@ -53,9 +53,9 @@ fn get_image(
 }
 
 #[cfg(not(target_vendor = "apple"))]
-fn get_heic_rgba_image(
+fn get_heic_image(
     _image_bytes: &[u8],
     _limits: image::Limits,
-) -> Result<image::RgbaImage, VisionImageError> {
+) -> Result<DynamicImage, VisionImageError> {
     Err(VisionImageError::Heic("supported only on Apple platforms"))
 }
