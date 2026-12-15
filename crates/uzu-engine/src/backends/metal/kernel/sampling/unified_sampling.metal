@@ -19,40 +19,6 @@
 
 using namespace uzu::sampling;
 
-template <uint THREADGROUPS_PER_ROW, typename Op>
-UZU_ALWAYS_INLINE typename Op::value_type row_cooperative_reduce(
-    typename Op::value_type value,
-    threadgroup typename Op::value_type* shared,
-    device uint32_t* sync_scratch,
-    thread uint& sync_round,
-    uint thread_idx,
-    const ThreadContext thread_context
-) {
-  using Value = typename Op::value_type;
-  if constexpr (THREADGROUPS_PER_ROW == 1) {
-    return threadgroup_cooperative_reduce<Op, THREADGROUP_SIZE>(value, shared, thread_context);
-  } else {
-    device Value* partials =
-        (device Value*)(sync_scratch + ROW_ARRIVAL_COUNTER_WORDS + sync_round % 2 * ROW_PARTIALS_WORDS);
-    Value simd_partial = Op::simd_reduce(value);
-    if (thread_context.simd_lane_id == 0) {
-      partials[thread_idx / METAL_SIMD_SIZE] = simd_partial;
-    }
-    threadgroup_barrier(mem_flags::mem_device);
-    if (thread_context.simdgroup_index == 0 && thread_context.simd_lane_id == 0) {
-      grid_publish((device atomic_uint*)sync_scratch);
-    }
-    sync_round += 1;
-    grid_wait(
-        (device atomic_uint*)sync_scratch,
-        sync_round * THREADGROUPS_PER_ROW,
-        thread_context.simdgroup_index,
-        thread_context.simd_lane_id
-    );
-    return Op::simd_reduce(partials[thread_context.simd_lane_id]);
-  }
-}
-
 // NOTE: top_k + top_p combination is not exactly matching lalamo ("parallel" here, should be top-k then top-p)
 template <typename T, uint THREADGROUPS_PER_ROW>
 VARIANTS(T, float, bfloat)
@@ -84,8 +50,6 @@ PUBLIC KERNEL(UnifiedSampling) (
   const uint batch_idx = group_idx / THREADGROUPS_PER_ROW;
   const uint split = group_idx % THREADGROUPS_PER_ROW;
   thread_idx += split * (THREADGROUP_SIZE / THREADGROUPS_PER_ROW);
-  sync_scratch += ROW_SYNC_SCRATCH_WORDS * batch_idx;
-  uint sync_round = 0;
   logits += vocab_size * batch_idx;
   output += batch_idx;
   uint64_t rng_seed, rng_offset;
@@ -110,7 +74,6 @@ PUBLIC KERNEL(UnifiedSampling) (
   float thread_pre_filter_logit_max = -INFINITY;
   float thread_pre_filter_logit_norm = 0.0;
   Logit thread_post_gumbel_logit_max = Logit::LOWEST;
-  UZU_UNROLL(4)
   for (uint32_t logit_index = thread_idx; logit_index < vocab_size; logit_index += THREADGROUP_SIZE) {
     Logit logit = Logit::load(logits, logit_index);
 
@@ -124,13 +87,13 @@ PUBLIC KERNEL(UnifiedSampling) (
     }
 
     if (has_top_p && logit.value != -INFINITY) {
-      if (logit.value > thread_pre_filter_logit_max) {
-        thread_pre_filter_logit_norm =
-            thread_pre_filter_logit_norm * exp(thread_pre_filter_logit_max - logit.value) + 1.0f;
-        thread_pre_filter_logit_max = logit.value;
-      } else {
-        thread_pre_filter_logit_norm += exp(logit.value - thread_pre_filter_logit_max);
-      }
+      float new_thread_pre_filter_logit_max = max(thread_pre_filter_logit_max, logit.value);
+
+      thread_pre_filter_logit_norm =
+          thread_pre_filter_logit_norm * exp(thread_pre_filter_logit_max - new_thread_pre_filter_logit_max) +
+          exp(logit.value - new_thread_pre_filter_logit_max);
+
+      thread_pre_filter_logit_max = new_thread_pre_filter_logit_max;
     } else if (has_min_p) {
       thread_pre_filter_logit_max = max(thread_pre_filter_logit_max, logit.value);
     }
@@ -141,14 +104,40 @@ PUBLIC KERNEL(UnifiedSampling) (
 
     thread_post_gumbel_logit_max = logit > thread_post_gumbel_logit_max ? logit : thread_post_gumbel_logit_max;
   }
+  if constexpr (THREADGROUPS_PER_ROW > 1) {
+    static_assert(THREADGROUP_SIZE_IN_SIMDS % THREADGROUPS_PER_ROW == 0);
+    static_assert(THREADGROUP_SIZE_IN_SIMDS == METAL_SIMD_SIZE);
+    static_assert(THREADGROUP_SIZE_IN_SIMDS * sizeof(Logit) == ROW_PARTIALS_WORDS * sizeof(uint32_t));
+
+    device uint32_t* row_scratch = sync_scratch + ROW_SYNC_SCRATCH_WORDS * batch_idx;
+    coherent(device) device Logit* partials =
+        reinterpret_cast<coherent(device) device Logit*>(row_scratch + ROW_ARRIVAL_COUNTER_WORDS);
+    const uint simdgroup = thread_context.simdgroup_index;
+    const uint lane = thread_context.simd_lane_id;
+    const Logit partial = SimdReduceMaxLogit::simd_reduce(thread_post_gumbel_logit_max);
+    if (lane == 0) {
+      const uint partial_index = split * (THREADGROUP_SIZE_IN_SIMDS / THREADGROUPS_PER_ROW) + simdgroup;
+      partials[partial_index].value = partial.value;
+      partials[partial_index].index = partial.index;
+    }
+
+    // Publish only after this workgroup's device-memory writes are visible to its publisher.
+    threadgroup_barrier(mem_flags::mem_device);
+    if (simdgroup == 0 && last_producer((device atomic_uint*)row_scratch, THREADGROUPS_PER_ROW, lane)) {
+      const Logit row_partial = {partials[lane].value, partials[lane].index};
+      const Logit winner = SimdReduceMaxLogit::simd_reduce(row_partial);
+      if (lane == 0) {
+        *output = winner.index;
+      }
+    }
+    return;
+  }
+
   float pre_filter_logit_max;
   if (has_top_p || has_min_p) {
-    pre_filter_logit_max = row_cooperative_reduce<THREADGROUPS_PER_ROW, SimdReduceMax<float>>(
+    pre_filter_logit_max = threadgroup_cooperative_reduce<SimdReduceMax<float>, THREADGROUP_SIZE>(
         thread_pre_filter_logit_max,
         (threadgroup float*)shared,
-        sync_scratch,
-        sync_round,
-        thread_idx,
         thread_context
     );
   }
@@ -157,21 +146,15 @@ PUBLIC KERNEL(UnifiedSampling) (
     if (thread_pre_filter_logit_norm != 0.0) {
       thread_pre_filter_logit_norm *= exp(thread_pre_filter_logit_max - pre_filter_logit_max);
     }
-    pre_filter_logit_norm = row_cooperative_reduce<THREADGROUPS_PER_ROW, SimdReduceSum<float>>(
+    pre_filter_logit_norm = threadgroup_cooperative_reduce<SimdReduceSum<float>, THREADGROUP_SIZE>(
         thread_pre_filter_logit_norm,
         (threadgroup float*)shared,
-        sync_scratch,
-        sync_round,
-        thread_idx,
         thread_context
     );
   }
-  Logit candidate_logit_post_gumbel = row_cooperative_reduce<THREADGROUPS_PER_ROW, SimdReduceMaxLogit>(
+  Logit candidate_logit_post_gumbel = threadgroup_cooperative_reduce<SimdReduceMaxLogit, THREADGROUP_SIZE>(
       thread_post_gumbel_logit_max,
       shared,
-      sync_scratch,
-      sync_round,
-      thread_idx,
       thread_context
   );
   if (!has_top_k && !has_top_p && !has_min_p) {
@@ -186,10 +169,13 @@ PUBLIC KERNEL(UnifiedSampling) (
     if (has_temperature) {
       candidate_logit_pre_filter.value *= recip_temperature;
     }
+    if (is_stochastic) {
+      philox_init(&rng, rng_seed, rng_offset);
+    }
+
     uint32_t thread_num_above_candidate = 0;
     float thread_mass_above_candidate = 0.0;
     Logit thread_next_candidate_logit_post_gumbel = Logit::LOWEST;
-    UZU_UNROLL(4)
     for (uint32_t logit_index = thread_idx; logit_index < vocab_size; logit_index += THREADGROUP_SIZE) {
       Logit logit = Logit::load(logits, logit_index);
 
@@ -213,42 +199,34 @@ PUBLIC KERNEL(UnifiedSampling) (
         }
       }
 
+      if (is_stochastic) {
+        logit.value += -log(-log(uniform_float(&rng)));
+      }
+
       if (above_current_pre_filter) {
-        if (is_stochastic) {
-          logit.value += target_gumbel_noise(rng_seed, logit_index, vocab_size);
-        }
         thread_next_candidate_logit_post_gumbel =
             logit > thread_next_candidate_logit_post_gumbel ? logit : thread_next_candidate_logit_post_gumbel;
       }
     }
     uint32_t num_above_candidate;
     if (has_top_k) {
-      num_above_candidate = row_cooperative_reduce<THREADGROUPS_PER_ROW, SimdReduceSum<uint32_t>>(
+      num_above_candidate = threadgroup_cooperative_reduce<SimdReduceSum<uint32_t>, THREADGROUP_SIZE>(
           thread_num_above_candidate,
           (threadgroup uint32_t*)shared,
-          sync_scratch,
-          sync_round,
-          thread_idx,
           thread_context
       );
     }
     float mass_above_candidate;
     if (has_top_p) {
-      mass_above_candidate = row_cooperative_reduce<THREADGROUPS_PER_ROW, SimdReduceSum<float>>(
+      mass_above_candidate = threadgroup_cooperative_reduce<SimdReduceSum<float>, THREADGROUP_SIZE>(
           thread_mass_above_candidate,
           (threadgroup float*)shared,
-          sync_scratch,
-          sync_round,
-          thread_idx,
           thread_context
       );
     }
-    Logit next_candidate_logit_post_gumbel = row_cooperative_reduce<THREADGROUPS_PER_ROW, SimdReduceMaxLogit>(
+    Logit next_candidate_logit_post_gumbel = threadgroup_cooperative_reduce<SimdReduceMaxLogit, THREADGROUP_SIZE>(
         thread_next_candidate_logit_post_gumbel,
         shared,
-        sync_scratch,
-        sync_round,
-        thread_idx,
         thread_context
     );
 

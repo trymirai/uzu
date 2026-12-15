@@ -11,5 +11,5 @@ static constant constexpr uint32_t ROW_ARRIVAL_COUNTER_WORDS = 32;
 
 static constant constexpr uint32_t ROW_PARTIALS_WORDS = 64;
 
-static constant constexpr uint32_t ROW_SYNC_SCRATCH_WORDS = ROW_ARRIVAL_COUNTER_WORDS + 2 * ROW_PARTIALS_WORDS;
+static constant constexpr uint32_t ROW_SYNC_SCRATCH_WORDS = ROW_ARRIVAL_COUNTER_WORDS + ROW_PARTIALS_WORDS;
 } // namespace uzu::sampling
