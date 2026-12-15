@@ -2,24 +2,11 @@ use std::path::{Path, PathBuf};
 
 const LEGACY_BUNDLE_NAME: &str = "Mirai.app";
 const BUNDLE_NAME: &str = "Uzu.app";
-// Homebrew links the CLI by absolute path into the bundle.
-const BREW_LINK: &str = "/opt/homebrew/bin/mirai";
+const CASKROOM: &str = "/opt/homebrew/Caskroom";
 
-fn path_inside(
-    link: &Path,
-    bundle: &Path,
-) -> Option<PathBuf> {
-    link.canonicalize().ok()?.strip_prefix(bundle).ok().map(Path::to_path_buf)
-}
-
-fn relink(
-    link: &Path,
-    to: &Path,
-) {
-    let relinked = std::fs::remove_file(link).and_then(|()| std::os::unix::fs::symlink(to, link));
-    if let Err(error) = relinked {
-        crate::logger::warn("bundle:relink", Some(serde_json::json!({ "error": error.to_string() })));
-    }
+// Homebrew removes whatever is at the path it recorded, so only it may move the bundle.
+fn cask_installed(caskroom: &Path) -> bool {
+    ["mirai", "uzu"].iter().any(|cask| caskroom.join(cask).exists())
 }
 
 fn legacy_bundle_of(executable: &Path) -> Option<PathBuf> {
@@ -36,10 +23,15 @@ pub fn leave() {
     let Some(bundle) = legacy_bundle_of(&executable) else {
         return;
     };
+    if cask_installed(Path::new(CASKROOM)) {
+        return;
+    }
+    // Its entry is matched by this path, so it goes before the move.
+    if let Err(error) = crate::system_ui::remove_legacy_autostart() {
+        crate::logger::warn("autostart:cleanup", Some(serde_json::json!({ "error": error.to_string() })));
+    }
     let target = bundle.with_file_name(BUNDLE_NAME);
-    // Resolved before the rename, which breaks the link.
-    let cli = path_inside(Path::new(BREW_LINK), &bundle);
-    // An existing Uzu.app is never replaced.
+    // Fails when Uzu.app already holds something, which is then left alone.
     if let Err(error) = std::fs::rename(&bundle, &target) {
         // Another instance moved it first.
         if !bundle.exists() && target.exists() {
@@ -56,9 +48,6 @@ pub fn leave() {
         .output();
     match relaunch {
         Ok(output) if output.status.success() => {
-            if let Some(cli) = cli {
-                relink(Path::new(BREW_LINK), &target.join(cli));
-            }
             crate::logger::info("bundle:moved", Some(serde_json::json!({ "to": target })));
             std::process::exit(0)
         },
@@ -89,38 +78,13 @@ mod tests {
         assert_eq!(bundle("/uzu"), None);
     }
 
-    fn installed(name: &str) -> (PathBuf, PathBuf) {
-        let root = std::env::temp_dir().join(format!("uzu-legacy-bundle-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let cli = root.join("Mirai.app/Contents/Resources/bin/mirai");
-        std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
-        std::fs::write(&cli, "cli").unwrap();
-        let link = root.join("mirai");
-        std::os::unix::fs::symlink(&cli, &link).unwrap();
-        (root.join("Mirai.app").canonicalize().unwrap(), link)
-    }
-
     #[test]
-    fn the_homebrew_command_follows_the_bundle() {
-        let (bundle, link) = installed("follows");
-        let cli = path_inside(&link, &bundle).unwrap();
-        let target = bundle.with_file_name(BUNDLE_NAME);
-        std::fs::rename(&bundle, &target).unwrap();
-
-        relink(&link, &target.join(cli));
-
-        assert_eq!(std::fs::read_to_string(&link).unwrap(), "cli");
-    }
-
-    #[test]
-    fn a_command_from_elsewhere_is_left_alone() {
-        let (bundle, link) = installed("elsewhere");
-        let other = link.with_file_name("other");
-        std::fs::write(&other, "other").unwrap();
-        std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(&other, &link).unwrap();
-
-        assert_eq!(path_inside(&link, &bundle), None);
-        assert_eq!(path_inside(&other, &bundle), None);
+    fn an_install_recorded_by_homebrew_stays_in_place() {
+        let caskroom = std::env::temp_dir().join(format!("uzu-legacy-bundle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&caskroom);
+        std::fs::create_dir_all(&caskroom).unwrap();
+        assert!(!cask_installed(&caskroom));
+        std::fs::create_dir(caskroom.join("mirai")).unwrap();
+        assert!(cask_installed(&caskroom));
     }
 }

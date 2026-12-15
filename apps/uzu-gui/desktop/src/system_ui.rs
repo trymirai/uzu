@@ -44,11 +44,13 @@ fn remove_legacy_autostart_at(
         return Ok(());
     };
     let arguments = entry.get("ProgramArguments").and_then(plist::Value::as_array);
+    // The binary that registered it was named Mirai.
+    let registered = executable.with_file_name("Mirai");
     if entry.len() == 3
         && entry.get("Label").and_then(plist::Value::as_string) == Some("Mirai")
         && entry.get("RunAtLoad").and_then(plist::Value::as_boolean) == Some(true)
         && arguments.is_some_and(|arguments| {
-            arguments.len() == 1 && arguments[0].as_string().map(std::path::Path::new) == Some(executable)
+            arguments.len() == 1 && arguments[0].as_string().map(std::path::Path::new) == Some(&registered)
         })
     {
         std::fs::remove_file(path)?;
@@ -249,9 +251,11 @@ mod tests {
             remove_legacy_autostart_at(&path, executable).unwrap();
             assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
         }
-        std::fs::write(&path, &original).unwrap();
-        remove_legacy_autostart_at(&path, executable).unwrap();
-        assert!(!path.exists());
+        for current in [executable, &executable.with_file_name("uzu")] {
+            std::fs::write(&path, &original).unwrap();
+            remove_legacy_autostart_at(&path, current).unwrap();
+            assert!(!path.exists());
+        }
         #[cfg(unix)]
         {
             let other = directory.join("other.plist");

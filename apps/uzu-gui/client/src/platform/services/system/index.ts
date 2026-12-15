@@ -7,7 +7,7 @@ export type SystemService = {
   /** Absolute path of the backend log file, or null where there is none. */
   getLogFilePath(): Promise<string | null>;
   /**
-   * Install the mirai CLI wrapper now; also clears a persisted startup decline.
+   * Install the uzu CLI wrapper now; also clears a persisted startup decline.
    */
   installCli(): Promise<"installed" | "already-installed" | "cancelled" | "unsupported">;
   /** "missing" is the only state where offering an install makes sense. */

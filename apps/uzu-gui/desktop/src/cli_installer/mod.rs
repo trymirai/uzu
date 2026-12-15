@@ -35,7 +35,8 @@ if [ -n "${{FOUND_APP}}" ]; then
 fi
 
 for APP_PATH in "${{APP_CANDIDATES[@]}}"; do
-  [ -d "${{APP_PATH}}" ] || continue
+  ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${{APP_PATH}}/Contents/Info.plist" 2>/dev/null || true)"
+  [ "${{ID}}" = "{BUNDLE_ID}" ] || continue
   CLI="${{APP_PATH}}/Contents/Resources/bin/uzu"
   if [ -x "${{CLI}}" ]; then
     exec "${{CLI}}" "$@"
@@ -189,14 +190,14 @@ mod tests {
         let link = scratch("old-name", None);
         let bin = link.with_file_name("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("uzu"), "#!/bin/sh\necho \"cli $*\"\n").unwrap();
+        std::fs::write(bin.join("uzu"), "#!/bin/sh\necho \"cli $# $2\"\n").unwrap();
         std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/resources/legacy/mirai"), bin.join("mirai")).unwrap();
         std::fs::set_permissions(bin.join("uzu"), std::fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink(bin.join("mirai"), &link).unwrap();
 
         let output = std::process::Command::new(&link).args(["--model", "a b"]).output().unwrap();
 
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "cli --model a b\n");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "cli 2 a b\n");
     }
 
     #[test]
