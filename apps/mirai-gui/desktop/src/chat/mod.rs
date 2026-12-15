@@ -17,6 +17,7 @@ use stream::run_stream_inner;
 use tauri::{AppHandle, Manager, ipc::Channel};
 use title::{TITLE_GEN_RUN_ID, title_gen_inner};
 use uzu::{
+    engine::ReasoningSupport,
     session::chat::{ChatInstance, ChatSession},
     types::basic::{CancelToken, ReasoningEffort},
 };
@@ -25,7 +26,6 @@ use crate::{
     analytics::{AnalyticsState, Event},
     error::AppResult,
     logger::{self, with_engine_log},
-    models::ReasoningSupport,
 };
 
 const MIN_AUTO_EJECT_IDLE_MS: u64 = 60_000;

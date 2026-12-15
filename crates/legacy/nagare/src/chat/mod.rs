@@ -36,7 +36,7 @@ use shoji::{
         },
     },
 };
-use tokio::sync::{Mutex, mpsc, mpsc::UnboundedSender};
+use tokio::sync::{Mutex, Notify, mpsc, mpsc::UnboundedSender};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use uuid::Uuid;
@@ -130,6 +130,8 @@ pub struct ChatSession {
     state: Arc<Mutex<ChatSessionState>>,
     messages: Arc<Mutex<Vec<ChatMessage>>>,
     tool_registry: Option<Arc<Mutex<ToolRegistry>>>,
+    active_cancel: Arc<Mutex<Option<CancelToken>>>,
+    idle_notify: Arc<Notify>,
 }
 
 impl ChatSession {
@@ -184,6 +186,8 @@ impl ChatSession {
             state: Arc::new(Mutex::new(ChatSessionState::Idle)),
             messages: Arc::new(Mutex::new(Vec::new())),
             tool_registry: supports_tool_calls.then(|| Arc::new(Mutex::new(ToolRegistry::new()))),
+            active_cancel: Arc::new(Mutex::new(None)),
+            idle_notify: Arc::new(Notify::new()),
         })
     }
 
@@ -362,14 +366,6 @@ impl ChatSession {
         config: ChatReplyConfig,
         cancel_token: CancellationToken,
     ) {
-        // check state
-        if !self.try_transition(ChatSessionState::Idle, ChatSessionState::Generation).await {
-            let _ = sender.send(ChatSessionStreamChunk::Error {
-                error: ChatSessionError::UnableToPerformOperationInCurrentState {},
-            });
-            return;
-        }
-
         let mut tool_turns: u32 = 0;
         let mut next_input = input;
         let mut completed_stats = Vec::new();
@@ -481,7 +477,33 @@ impl ChatSession {
             }
         }
 
-        *self.state.lock().await = ChatSessionState::Idle;
+        self.set_idle().await;
+    }
+
+    async fn set_idle(&self) {
+        let mut state_guard = self.state.lock().await;
+        *state_guard = ChatSessionState::Idle;
+        *self.active_cancel.lock().await = None;
+        self.idle_notify.notify_waiters();
+    }
+
+    pub async fn cancel_and_drain(&self) {
+        loop {
+            let notified = self.idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let active = {
+                let state_guard = self.state.lock().await;
+                if *state_guard == ChatSessionState::Idle {
+                    break;
+                }
+                self.active_cancel.lock().await.clone()
+            };
+            if let Some(token) = active {
+                token.cancel();
+            }
+            notified.await;
+        }
     }
 
     async fn has_registered_tool_functions(
@@ -622,7 +644,7 @@ impl ChatSession {
         };
 
         self.messages.lock().await.clear();
-        *self.state.lock().await = ChatSessionState::Idle;
+        self.set_idle().await;
 
         result
     }
@@ -658,14 +680,29 @@ impl ChatSession {
         config: ChatReplyConfig,
     ) -> ChatSessionStream {
         let cancel_token_to_return = CancelToken::new();
-        let cancel_token = cancel_token_to_return.inner().clone();
         let (sender, receiver) = mpsc::unbounded_channel();
-        let session = self.clone();
-        let turn = async move { session.execute_turn(sender, input, config, cancel_token).await }.in_current_span();
-        #[cfg(feature = "bindings-pyo3")]
-        bindings_pyo3::spawn_with_current_task_locals(turn);
-        #[cfg(not(feature = "bindings-pyo3"))]
-        kiban::rt::spawn(turn);
+        let started = {
+            let mut state_guard = self.state.lock().await;
+            let idle = *state_guard == ChatSessionState::Idle;
+            if idle {
+                *state_guard = ChatSessionState::Generation;
+                *self.active_cancel.lock().await = Some(cancel_token_to_return.clone());
+            }
+            idle
+        };
+        if started {
+            let cancel_token = cancel_token_to_return.inner().clone();
+            let session = self.clone();
+            let turn = async move { session.execute_turn(sender, input, config, cancel_token).await }.in_current_span();
+            #[cfg(feature = "bindings-pyo3")]
+            bindings_pyo3::spawn_with_current_task_locals(turn);
+            #[cfg(not(feature = "bindings-pyo3"))]
+            kiban::rt::spawn(turn);
+        } else {
+            let _ = sender.send(ChatSessionStreamChunk::Error {
+                error: ChatSessionError::UnableToPerformOperationInCurrentState {},
+            });
+        }
         ChatSessionStream {
             receiver: Arc::new(Mutex::new(receiver)),
             cancel_token: cancel_token_to_return,
@@ -1075,6 +1112,8 @@ mod tests {
             state: Arc::new(Mutex::new(ChatSessionState::Idle)),
             messages: Arc::new(Mutex::new(Vec::new())),
             tool_registry: Some(Arc::new(Mutex::new(ToolRegistry::new()))),
+            active_cancel: Arc::new(Mutex::new(None)),
+            idle_notify: Arc::new(Notify::new()),
         };
         session
             .add_tool(ToolDescriptor::new(

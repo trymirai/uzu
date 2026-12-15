@@ -1,16 +1,10 @@
-use std::{
-    collections::HashMap,
-    sync::{Mutex, OnceLock},
-};
-
-use hanashi::chat::EncodingConfig;
 use serde::Serialize;
 use uzu::{
+    engine::{EncodingSupport, ReasoningSupport},
     storage::{DownloadPhase, DownloadState},
     types::{
-        basic::{Image, ImageFormat, ImageTheme, ReasoningEffort},
+        basic::{Image, ImageFormat, ImageTheme},
         model::{Model, ModelVendor},
-        session::chat::ChatModelCapabilities,
     },
 };
 
@@ -20,155 +14,21 @@ use crate::{
     logger::{self, with_engine_log},
 };
 
-#[derive(Serialize, Clone, Debug, PartialEq, Default)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
-pub enum ReasoningSupport {
-    #[default]
-    Unsupported,
-    AlwaysOn,
-    Toggle {
-        default_effort: ReasoningEffort,
-    },
-    Levels {
-        efforts: Vec<ReasoningEffort>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        default_effort: Option<ReasoningEffort>,
-    },
-}
-
-impl ReasoningSupport {
-    pub fn effective(
-        &self,
-        requested: Option<ReasoningEffort>,
-    ) -> Option<ReasoningEffort> {
-        match self {
-            ReasoningSupport::Unsupported | ReasoningSupport::AlwaysOn => None,
-            ReasoningSupport::Toggle {
-                ..
-            } => requested.filter(|effort| *effort == ReasoningEffort::Disabled),
-            ReasoningSupport::Levels {
-                efforts,
-                ..
-            } => requested
-                // Leave default selection to the template, including mappings
-                // whose default is not named as an explicit effort level.
-                .filter(|effort| *effort != ReasoningEffort::Default && efforts.contains(effort)),
-        }
-    }
-
-    pub fn cheapest(&self) -> Option<ReasoningEffort> {
-        match self {
-            ReasoningSupport::Unsupported | ReasoningSupport::AlwaysOn => None,
-            ReasoningSupport::Toggle {
-                ..
-            } => Some(ReasoningEffort::Disabled),
-            ReasoningSupport::Levels {
-                efforts,
-                ..
-            } => efforts.iter().copied().find(|e| *e != ReasoningEffort::Default),
-        }
-    }
-}
-
-// uzu lists efforts in template-mapping order, which differs per model.
-const EFFORT_ORDER: [ReasoningEffort; 5] = [
-    ReasoningEffort::Disabled,
-    ReasoningEffort::Low,
-    ReasoningEffort::Medium,
-    ReasoningEffort::High,
-    ReasoningEffort::XHigh,
-];
-
-// Resolving an encoding parses four bundled configs; models share a handful of variants.
-#[derive(Clone)]
-struct EncodingSupport {
-    reasoning: ReasoningSupport,
-    tools: bool,
-}
-
-static ENCODING_SUPPORT: OnceLock<Mutex<HashMap<String, Option<EncodingSupport>>>> = OnceLock::new();
-
 fn encoding_support(model: &Model) -> Option<EncodingSupport> {
-    let encoding = model.encoding.as_ref()?;
-    let cache = ENCODING_SUPPORT.get_or_init(Default::default);
-    if let Some(cached) = cache.lock().expect("encoding cache poisoned").get(&encoding.json) {
-        return cached.clone();
-    }
-    let support = parse_encoding_support(model, &encoding.json);
-    cache.lock().expect("encoding cache poisoned").insert(encoding.json.clone(), support.clone());
-    support
-}
-
-fn parse_encoding_support(
-    model: &Model,
-    encoding_json: &str,
-) -> Option<EncodingSupport> {
-    let config = match serde_json::from_str::<EncodingConfig>(encoding_json) {
-        Ok(config) => config,
+    match EncodingSupport::for_model(model) {
+        Ok(support) => support,
         Err(error) => {
             logger::warn(
                 "models:encoding:parse-error",
                 Some(serde_json::json!({ "identifier": model.identifier, "error": error.to_string() })),
             );
-            return None;
+            None
         },
-    };
-    let capabilities = match config.capabilities() {
-        Ok(capabilities) => capabilities,
-        Err(error) => {
-            logger::warn(
-                "models:encoding:capabilities-error",
-                Some(serde_json::json!({ "identifier": model.identifier, "error": error.to_string() })),
-            );
-            return None;
-        },
-    };
-    Some(EncodingSupport {
-        reasoning: classify_reasoning_support(&capabilities, config.default_reasoning_effort().ok().flatten()),
-        tools: capabilities.supports_tools,
-    })
-}
-
-fn classify_reasoning_support(
-    capabilities: &ChatModelCapabilities,
-    default_effort: Option<ReasoningEffort>,
-) -> ReasoningSupport {
-    let has_levels = capabilities.reasoning_efforts.iter().any(|effort| {
-        matches!(
-            effort,
-            ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High | ReasoningEffort::XHigh
-        )
-    });
-    if !capabilities.supports_reasoning {
-        ReasoningSupport::Unsupported
-    } else if has_levels {
-        let efforts: Vec<_> =
-            EFFORT_ORDER.into_iter().filter(|effort| capabilities.reasoning_efforts.contains(effort)).collect();
-        ReasoningSupport::Levels {
-            default_effort: default_effort.filter(|effort| efforts.contains(effort)),
-            efforts,
-        }
-    } else if capabilities.supports_disable_reasoning {
-        if default_effort != Some(ReasoningEffort::Default)
-            || !capabilities.reasoning_efforts.contains(&ReasoningEffort::Default)
-        {
-            // Identical or unresolved modes do not prove an enabled choice.
-            ReasoningSupport::Levels {
-                efforts: vec![ReasoningEffort::Disabled],
-                default_effort: default_effort.filter(|effort| *effort == ReasoningEffort::Disabled),
-            }
-        } else {
-            ReasoningSupport::Toggle {
-                default_effort: ReasoningEffort::Default,
-            }
-        }
-    } else {
-        ReasoningSupport::AlwaysOn
     }
 }
 
 pub fn reasoning_support(model: &Model) -> ReasoningSupport {
-    encoding_support(model).map(|support| support.reasoning).unwrap_or_default()
+    encoding_support(model).map_or(ReasoningSupport::Unsupported, |support| support.reasoning)
 }
 
 /// The engine's download state of a model, as the client receives it.
@@ -370,106 +230,4 @@ pub async fn chat_models_get(
             engine_model(model, state, reasoning_support(model))
         })
         .collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn support(json: &str) -> ReasoningSupport {
-        let config: EncodingConfig = serde_json::from_str(json).unwrap();
-        classify_reasoning_support(&config.capabilities().unwrap(), config.default_reasoning_effort().unwrap())
-    }
-
-    #[test]
-    fn model_level_metadata_exposes_only_real_choices_and_actual_default() {
-        assert_eq!(
-            serde_json::to_value(support(r#"{"type":"hanashi","name":"qwen3.8"}"#)).unwrap(),
-            serde_json::json!({"kind":"levels", "efforts":["disabled","low","medium","xhigh"], "defaultEffort":"xhigh"})
-        );
-        assert_eq!(
-            serde_json::to_value(support(r#"{"type":"hanashi","name":"muse-glimmer"}"#)).unwrap(),
-            serde_json::json!({"kind":"levels", "efforts":["low","medium","high","xhigh"], "defaultEffort":"high"})
-        );
-        for encoding in ["hanashi", "harmony"] {
-            assert_eq!(
-                serde_json::to_value(support(&format!(r#"{{"type":"{encoding}","name":"gpt-oss"}}"#))).unwrap(),
-                serde_json::json!({"kind":"levels", "efforts":["low","medium","high"], "defaultEffort":"medium"})
-            );
-        }
-    }
-
-    #[test]
-    fn model_toggle_metadata_uses_the_enabled_default() {
-        for name in ["qwen3", "qwen3.5", "qwen3.6", "gemma-4"] {
-            assert_eq!(
-                serde_json::to_value(support(&format!(r#"{{"type":"hanashi","name":"{name}"}}"#))).unwrap(),
-                serde_json::json!({"kind":"toggle", "defaultEffort":"default"})
-            );
-        }
-    }
-
-    #[test]
-    fn identical_toggle_modes_do_not_advertise_a_switch() {
-        let config: EncodingConfig = serde_json::from_str(r#"{"type":"hanashi","name":"qwen3.5"}"#).unwrap();
-        for default in [None, Some(ReasoningEffort::Disabled)] {
-            assert_eq!(
-                classify_reasoning_support(&config.capabilities().unwrap(), default),
-                ReasoningSupport::Levels {
-                    efforts: vec![ReasoningEffort::Disabled],
-                    default_effort: default
-                }
-            );
-        }
-        let mut capabilities = config.capabilities().unwrap();
-        capabilities.reasoning_efforts.retain(|effort| *effort != ReasoningEffort::Default);
-        assert_eq!(
-            classify_reasoning_support(&capabilities, Some(ReasoningEffort::Default)),
-            ReasoningSupport::Levels {
-                efforts: vec![ReasoningEffort::Disabled],
-                default_effort: None
-            }
-        );
-    }
-
-    #[test]
-    fn level_mapping_without_default_keeps_the_template_default_unset() {
-        let support = ReasoningSupport::Levels {
-            efforts: vec![ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::High],
-            default_effort: None,
-        };
-        assert_eq!(support.effective(None), None);
-        assert_eq!(support.effective(Some(ReasoningEffort::Default)), None);
-        assert_eq!(support.effective(Some(ReasoningEffort::Medium)), Some(ReasoningEffort::Medium));
-        assert_eq!(support.effective(Some(ReasoningEffort::Disabled)), None);
-        assert_eq!(support.effective(Some(ReasoningEffort::XHigh)), None);
-    }
-
-    #[test]
-    fn explicit_levels_are_retained_but_default_is_not_an_override() {
-        let support = ReasoningSupport::Levels {
-            efforts: vec![ReasoningEffort::Disabled, ReasoningEffort::XHigh],
-            default_effort: Some(ReasoningEffort::XHigh),
-        };
-        assert_eq!(support.effective(None), None);
-        assert_eq!(support.effective(Some(ReasoningEffort::Default)), None);
-        assert_eq!(support.effective(Some(ReasoningEffort::Disabled)), Some(ReasoningEffort::Disabled));
-        assert_eq!(support.effective(Some(ReasoningEffort::XHigh)), Some(ReasoningEffort::XHigh));
-    }
-
-    #[test]
-    fn toggles_and_fixed_reasoning_modes_only_apply_supported_overrides() {
-        let toggle = ReasoningSupport::Toggle {
-            default_effort: ReasoningEffort::Default,
-        };
-        assert_eq!(toggle.effective(None), None);
-        assert_eq!(toggle.effective(Some(ReasoningEffort::Default)), None);
-        assert_eq!(toggle.effective(Some(ReasoningEffort::High)), None);
-        assert_eq!(toggle.effective(Some(ReasoningEffort::Disabled)), Some(ReasoningEffort::Disabled));
-        for fixed in [ReasoningSupport::Unsupported, ReasoningSupport::AlwaysOn] {
-            assert_eq!(fixed.effective(None), None);
-            assert_eq!(fixed.effective(Some(ReasoningEffort::Default)), None);
-            assert_eq!(fixed.effective(Some(ReasoningEffort::Disabled)), None);
-        }
-    }
 }

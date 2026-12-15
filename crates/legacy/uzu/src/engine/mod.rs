@@ -3,8 +3,11 @@ mod callback;
 pub mod config;
 mod downloader;
 mod downloader_stream;
+mod encoding_support;
+mod encoding_support_error;
 mod error;
 mod model_info;
+mod reasoning_support;
 mod sampling;
 #[cfg(test)]
 mod tests;
@@ -17,6 +20,8 @@ pub use callback::{EngineCallback, EngineCallbackType};
 pub use config::EngineConfig;
 pub use downloader::Downloader;
 pub use downloader_stream::DownloaderStream;
+pub use encoding_support::EncodingSupport;
+pub use encoding_support_error::EncodingSupportError;
 pub use error::EngineError;
 use futures::future::join_all;
 use indexmap::IndexSet;
@@ -28,6 +33,7 @@ use nagare::{
 };
 #[cfg(not(target_family = "wasm"))]
 use nagare::{classification::ClassificationSession, text_to_speech::TextToSpeechSession};
+pub use reasoning_support::ReasoningSupport;
 use shoji::{
     traits::{Backend, Registry},
     types::{

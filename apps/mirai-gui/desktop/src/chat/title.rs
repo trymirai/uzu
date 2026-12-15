@@ -1,5 +1,6 @@
 use tauri::AppHandle;
 use uzu::{
+    engine::ReasoningSupport,
     session::chat::ChatSessionStreamChunk,
     types::{
         basic::SamplingPolicy,
@@ -14,7 +15,7 @@ use super::{
     payloads::{MsgIn, TitleGenPayload},
     session::ensure_session,
 };
-use crate::{error::AppResult, models::ReasoningSupport};
+use crate::error::AppResult;
 
 const DEFAULT_TITLE_GEN_TOKENS_LIMIT: u32 = 40;
 pub(super) const TITLE_GEN_RUN_ID: &str = "title-gen";

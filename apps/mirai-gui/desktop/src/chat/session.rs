@@ -1,6 +1,6 @@
 use tauri::{AppHandle, Manager};
 use uzu::{
-    engine::Engine,
+    engine::{Engine, ReasoningSupport},
     session::{
         chat::{ChatInstance, ChatSession},
         tool::uzu_tool_function,
@@ -17,7 +17,7 @@ use super::{
 use crate::{
     engine::engine,
     error::{AppError, AppResult},
-    models::{ReasoningSupport, find_chat_model, reasoning_support},
+    models::{find_chat_model, reasoning_support},
 };
 
 pub(super) fn arm_idle_timer(

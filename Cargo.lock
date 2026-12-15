@@ -4873,7 +4873,6 @@ dependencies = [
  "block2",
  "dirs",
  "futures",
- "hanashi",
  "jiff",
  "objc2",
  "objc2-app-kit",

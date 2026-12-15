@@ -30,7 +30,6 @@ jiff.workspace = true
 uuid.workspace = true
 dirs.workspace = true
 uzu = { workspace = true, features = ["metal"] }
-hanashi.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
