@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer, Kernels,
+        Backend, BufferMut, BufferRef, Encoder, Kernels,
         gpu_types::{
             d4s4, embedding::EmbeddingTableKind, hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
             quantization_method::QuantizationMethod,
@@ -29,7 +29,7 @@ use crate::{
     safetensors::{ParameterLoaderError, ParameterTree},
 };
 
-type LookupKernel<B> = <<B as Backend>::Kernels as Kernels>::InputEmbeddingLookupKernel;
+type LookupKernel<B> = <<B as Backend>::Kernels as Kernels<B>>::InputEmbeddingLookupKernel;
 
 #[derive(Debug, Error)]
 pub enum EmbeddingTableError<B: Backend> {
@@ -299,11 +299,11 @@ impl<B: Backend> EmbeddingTable<B> {
     /// Gathers one row per token id into `output`, scaling by `scale`.
     pub fn encode_lookup(
         &self,
-        token_ids: impl BufferRef<Backend = B>,
-        mut output: impl BufferMut<Backend = B>,
+        token_ids: impl BufferRef<B>,
+        mut output: impl BufferMut<B>,
         batch_dim: u32,
         scale: f32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), B::Error> {
         // Each row is written by exactly one part: only the last part zero-fills ids beyond the table.
         for part in &self.parts {

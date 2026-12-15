@@ -29,7 +29,7 @@ pub struct LanguageModel<B: Backend> {
     decoder: Decoder<B>,
     speculator: Option<DFlashTfmSpeculator<B>>,
     sampling: Sampling<B>,
-    context_ring_update: <B::Kernels as Kernels>::ContextRingUpdateKernel,
+    context_ring_update: <B::Kernels as Kernels<B>>::ContextRingUpdateKernel,
     generation_config: GenerationConfig,
     tokenizer: Arc<Tokenizer>,
     vision_model: Option<VisionModel<B>>,
@@ -115,7 +115,7 @@ impl<B: Backend> Engine<B> {
 
         let sampling = Sampling::new(config.decoder_config.vocab_size, data_type);
 
-        let context_ring_update = <B::Kernels as Kernels>::ContextRingUpdateKernel::new(&self.context)
+        let context_ring_update = <B::Kernels as Kernels<B>>::ContextRingUpdateKernel::new(&self.context)
             .map_err(EngineLoadLanguageModelError::Backend)?;
 
         let vision_model = if let Some(vision_config) = config.vision_config {

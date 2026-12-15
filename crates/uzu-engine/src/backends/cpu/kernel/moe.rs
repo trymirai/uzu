@@ -286,12 +286,12 @@ fn route_token(
     active
 }
 
-fn buffer_ptr<T>(buf: impl BufferRef<Backend = Cpu>) -> SendPtr<T> {
+fn buffer_ptr<T>(buf: impl BufferRef<Cpu>) -> SendPtr<T> {
     let (inner, range) = buf.parts();
     SendPtr(inner.cpu_address().as_ptr().cast::<T>().cast_const().wrapping_byte_add(range.start))
 }
 
-fn buffer_ptr_mut<T>(buf: impl BufferMut<Backend = Cpu>) -> SendPtrMut<T> {
+fn buffer_ptr_mut<T>(buf: impl BufferMut<Cpu>) -> SendPtrMut<T> {
     let (inner, range) = buf.parts();
     SendPtrMut(inner.cpu_address().as_ptr().cast::<T>().wrapping_byte_add(range.start))
 }
@@ -310,9 +310,7 @@ pub struct CpuMoeKernel {
     expert_format: MoeExpertFormat,
 }
 
-impl MoeKernel for CpuMoeKernel {
-    type Backend = Cpu;
-
+impl MoeKernel<Cpu> for CpuMoeKernel {
     fn new(
         _context: &CpuContext,
         model_dim: u32,

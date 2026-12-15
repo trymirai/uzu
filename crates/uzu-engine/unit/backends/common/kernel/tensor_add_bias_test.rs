@@ -62,7 +62,7 @@ fn get_output<T: DataTypeRepr + Float, B: Backend>(
 ) -> Vec<T> {
     let context = block_on(B::Context::new()).expect("Failed to create Context");
 
-    let kernel = <<B as Backend>::Kernels as Kernels>::TensorAddBiasKernel::new(
+    let kernel = <<B as Backend>::Kernels as Kernels<B>>::TensorAddBiasKernel::new(
         &context,
         T::data_type(),
         T::data_type(),

@@ -11,7 +11,7 @@ pub use output_stack::{OutputRows, OutputStack, RowPositions, RowPositionsError}
 
 use crate::{
     backends::common::{
-        Backend, CommandBuffer, Kernels,
+        Backend, Encoder, Kernels,
         kernel::{
             ActivationFormat,
             matmul::{MatmulA, MatmulKernel},
@@ -27,7 +27,7 @@ pub enum LinearEncodeError<B: Backend> {
     #[error("Backend error: {0}")]
     Backend(#[source] B::Error),
     #[error("Matmul error: {0}")]
-    Matmul(#[source] <<B::Kernels as Kernels>::MatmulKernel as MatmulKernel>::Error),
+    Matmul(#[source] <<B::Kernels as Kernels<B>>::MatmulKernel as MatmulKernel<B>>::Error),
     #[error("Unsupported linear input: {0}")]
     UnsupportedInput(&'static str),
 }
@@ -37,7 +37,7 @@ pub trait Linear<B: Backend>: Send + Sync {
         &self,
         input: B::ScratchBuffer,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, LinearEncodeError<B>> {
         self.encode_input(MatmulA::full_precision(input), batch_dim, command_buffer)
     }
@@ -46,7 +46,7 @@ pub trait Linear<B: Backend>: Send + Sync {
         &self,
         input: LinearInput<B>,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, LinearEncodeError<B>>;
 
     fn select_activation_format(

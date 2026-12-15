@@ -6,7 +6,6 @@ use super::super::ast::MetalKernelInfo;
 
 pub struct TraitWiring {
     pub trait_implementation_for: TokenStream,
-    pub associate_backend: TokenStream,
     pub method_visibility: TokenStream,
 }
 
@@ -16,14 +15,12 @@ pub fn build(
 ) -> TraitWiring {
     if kernel.public {
         TraitWiring {
-            trait_implementation_for: quote! { crate::backends::common::kernel::#trait_name for },
-            associate_backend: quote! { type Backend = crate::backends::metal::Metal; },
+            trait_implementation_for: quote! { crate::backends::common::kernel::#trait_name<crate::backends::metal::Metal> for },
             method_visibility: quote! {},
         }
     } else {
         TraitWiring {
             trait_implementation_for: quote! {},
-            associate_backend: quote! {},
             method_visibility: quote! { pub(crate) },
         }
     }

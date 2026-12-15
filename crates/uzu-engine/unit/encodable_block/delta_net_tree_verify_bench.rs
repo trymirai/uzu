@@ -37,7 +37,7 @@ fn bench_delta_net_tree_verify(c: &mut Criterion) {
     let context = block_on(<Metal as Backend>::Context::new()).unwrap();
     let started = Instant::now();
     let tree_verify =
-        <<Metal as Backend>::Kernels as Kernels>::DeltaNetTreeVerify::new(context.as_ref(), &arguments).unwrap();
+        <<Metal as Backend>::Kernels as Kernels<Metal>>::DeltaNetTreeVerify::new(context.as_ref(), &arguments).unwrap();
     eprintln!("GDN tree verification PSO construction: {:.2} ms", started.elapsed().as_secs_f64() * 1e3);
     let h0 = create_buffer_with_data::<Metal, f32>(&context, &vec![0.001; V_HEADS * HEAD_DIM * HEAD_DIM]);
     let norm_weight = create_buffer_with_data::<Metal, f32>(&context, &vec![1.0; HEAD_DIM]);

@@ -21,7 +21,7 @@ use crate::backends::common::{
     gpu_types::{matmul::QUANT_PARAMS_GROUP_OUTPUT_ALIGNMENT, quantization::QuantizationMode},
 };
 
-pub type WeightsLayout<B> = <<<B as Backend>::Kernels as Kernels>::MatmulKernel as MatmulKernel>::WeightsLayout;
+pub type WeightsLayout<B> = <<<B as Backend>::Kernels as Kernels<B>>::MatmulKernel as MatmulKernel<B>>::WeightsLayout;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum QuantParamsLayout {

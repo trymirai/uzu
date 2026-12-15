@@ -107,7 +107,7 @@ fn lookup<B: Backend, T: DataTypeRepr + Float>(
 
     let (mode, method, group_size) = quantization
         .map_or((None, None, None), |(mode, method, group_size)| (Some(mode), Some(method), Some(group_size)));
-    let kernel = <<B as Backend>::Kernels as Kernels>::InputEmbeddingLookupKernel::new(
+    let kernel = <<B as Backend>::Kernels as Kernels<B>>::InputEmbeddingLookupKernel::new(
         context,
         T::data_type(),
         table_kind,
@@ -278,7 +278,7 @@ fn input_embedding_lookup_first_row() {
         let context = block_on(<B as Backend>::Context::new()).unwrap();
         let context = context.as_ref();
         let kernel = |(mode, method, group_size): Quantization, zero_beyond_rows| {
-            <<B as Backend>::Kernels as Kernels>::InputEmbeddingLookupKernel::new(
+            <<B as Backend>::Kernels as Kernels<B>>::InputEmbeddingLookupKernel::new(
                 context,
                 bf16::data_type(),
                 Quantized,

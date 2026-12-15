@@ -2,7 +2,7 @@ use num_traits::AsPrimitive;
 
 use crate::{
     backends::common::{
-        Backend, CommandBuffer,
+        Backend, Encoder,
         kernel::{Kernels, TensorAddScaleKernel},
     },
     data_type::DataType,
@@ -12,7 +12,7 @@ use crate::{
 };
 
 pub struct ResidualScale<B: Backend> {
-    scale_kernel: <B::Kernels as Kernels>::TensorAddScaleKernel,
+    scale_kernel: <B::Kernels as Kernels<B>>::TensorAddScaleKernel,
     scale: f32,
     model_dim: u32,
 }
@@ -26,7 +26,7 @@ impl<B: Backend> ResidualScale<B> {
     ) -> Result<Self, StreamOpNewError<B>> {
         let scale: f32 =
             dispatch_dtype!(|(T: data_type)| parameter_tree.read_slice::<T>("scale", &[1]).await?[0].as_());
-        let scale_kernel = <B::Kernels as Kernels>::TensorAddScaleKernel::new(context, data_type, true, false)
+        let scale_kernel = <B::Kernels as Kernels<B>>::TensorAddScaleKernel::new(context, data_type, true, false)
             .map_err(StreamOpNewError::Backend)?;
 
         Ok(Self {
@@ -40,7 +40,7 @@ impl<B: Backend> ResidualScale<B> {
         &self,
         mut stream: B::ScratchBuffer,
         row_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> B::ScratchBuffer {
         let elements = row_count * self.model_dim;
         self.scale_kernel.encode(

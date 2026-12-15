@@ -293,7 +293,7 @@ fn bench_moe_shape(
     let router_flops = 2 * model_dim * (num_routed + usize::from(has_shared_gate));
     let expert_flops = 6 * model_dim * hidden_dim;
     let flops_per_token = router_flops + (num_shared + shape.top_k as usize) * expert_flops;
-    let kernel = <<Metal as Backend>::Kernels as Kernels>::MoeKernel::new(
+    let kernel = <<Metal as Backend>::Kernels as Kernels<Metal>>::MoeKernel::new(
         &context,
         shape.model_dim,
         shape.hidden_dim,

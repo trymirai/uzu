@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, Context, Kernels,
+        Backend, Buffer, BufferRef, CommandBufferEncoding, Context, Encoder, Kernels,
         kernel::{ShortConvDecodeKernel, ShortConvPackKernel, ShortConvPrefillKernel, ShortConvTrieKernel},
     },
     config::token_mixer::short_conv::ShortConvConfig,
@@ -46,7 +46,7 @@ impl<B: Backend> MixerState<B> for ShortConvState<B> {
         &mut self,
         _batch_dim: &BatchTopology<B>,
         accepted_indices: &[u32],
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), B::Error> {
         let suffix_state_type =
             self.suffix_state.take().expect("Called short conv state encode accept on a state with nothing to accept");
@@ -81,10 +81,10 @@ pub struct ShortConv<B: Backend> {
     kernel_size: u32,
     in_projection: Box<dyn Linear<B>>,
     out_projection: Box<dyn Linear<B>>,
-    short_conv_pack: <B::Kernels as Kernels>::ShortConvPackKernel,
-    short_conv_prefill: <B::Kernels as Kernels>::ShortConvPrefillKernel,
-    short_conv_decode: <B::Kernels as Kernels>::ShortConvDecodeKernel,
-    short_conv_trie: <B::Kernels as Kernels>::ShortConvTrieKernel,
+    short_conv_pack: <B::Kernels as Kernels<B>>::ShortConvPackKernel,
+    short_conv_prefill: <B::Kernels as Kernels<B>>::ShortConvPrefillKernel,
+    short_conv_decode: <B::Kernels as Kernels<B>>::ShortConvDecodeKernel,
+    short_conv_trie: <B::Kernels as Kernels<B>>::ShortConvTrieKernel,
     conv_weight: B::GlobalGpuBuffer,
     conv_bias: Option<B::GlobalGpuBuffer>,
 }
@@ -149,16 +149,16 @@ impl<B: Backend> ShortConv<B> {
             None
         };
 
-        let short_conv_pack = <B::Kernels as Kernels>::ShortConvPackKernel::new(context, data_type)
+        let short_conv_pack = <B::Kernels as Kernels<B>>::ShortConvPackKernel::new(context, data_type)
             .map_err(ShortConvNewError::Backend)?;
         let short_conv_prefill =
-            <B::Kernels as Kernels>::ShortConvPrefillKernel::new(context, data_type, conv_data_type, has_bias)
+            <B::Kernels as Kernels<B>>::ShortConvPrefillKernel::new(context, data_type, conv_data_type, has_bias)
                 .map_err(ShortConvNewError::Backend)?;
         let short_conv_decode =
-            <B::Kernels as Kernels>::ShortConvDecodeKernel::new(context, data_type, conv_data_type, has_bias, true)
+            <B::Kernels as Kernels<B>>::ShortConvDecodeKernel::new(context, data_type, conv_data_type, has_bias, true)
                 .map_err(ShortConvNewError::Backend)?;
         let short_conv_trie =
-            <B::Kernels as Kernels>::ShortConvTrieKernel::new(context, data_type, conv_data_type, has_bias)
+            <B::Kernels as Kernels<B>>::ShortConvTrieKernel::new(context, data_type, conv_data_type, has_bias)
                 .map_err(ShortConvNewError::Backend)?;
 
         Ok((
@@ -181,9 +181,9 @@ impl<B: Backend> ShortConv<B> {
 
     fn encode_decode_conv(
         &self,
-        in_projected: impl BufferRef<Backend = B>,
+        in_projected: impl BufferRef<B>,
         state: &mut ShortConvState<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let mut conv_output = command_buffer.allocate_scratch_for_shape(&[self.hidden_dim], self.data_type)?;
         self.short_conv_decode.encode(
@@ -205,10 +205,10 @@ impl<B: Backend> ShortConv<B> {
 
     fn encode_prefill_conv(
         &self,
-        in_projected: impl BufferRef<Backend = B>,
+        in_projected: impl BufferRef<B>,
         batch_dim: u32,
         state: &mut ShortConvState<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let state_stride = self.kernel_size - 1;
         let padded_rows = state_stride + batch_dim;
@@ -246,11 +246,11 @@ impl<B: Backend> ShortConv<B> {
 
     fn encode_trie_conv(
         &self,
-        in_projected: impl BufferRef<Backend = B>,
-        token_parents: impl BufferRef<Backend = B>,
+        in_projected: impl BufferRef<B>,
+        token_parents: impl BufferRef<B>,
         batch_dim: u32,
         state: &mut ShortConvState<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(B::ScratchBuffer, B::ScratchBuffer), B::Error> {
         let mut conv_output =
             command_buffer.allocate_scratch_for_shape(&[batch_dim, self.hidden_dim], self.data_type)?;
@@ -304,7 +304,7 @@ impl<B: Backend> Mixer<B> for ShortConv<B> {
         hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
         state: Option<MaybeMut<dyn MixerState<B>>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
         let SublayerInput::Single(hidden) = hidden else {
             // Rejected in `TransformerLayer::new`.

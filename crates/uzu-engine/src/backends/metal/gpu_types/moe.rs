@@ -84,7 +84,7 @@ impl MoeMatmul {
 }
 
 #[gpu_type]
-pub struct MoeScratch<'a, S: GpuBuffer<Backend = Metal>, ExpertIds: BufferMut<Backend = Metal>> {
+pub struct MoeScratch<'a, S: GpuBuffer<Metal>, ExpertIds: BufferMut<Metal>> {
     #[buffer(atomic, type = f32)]
     pub logits: Option<&'a mut S>,
     #[buffer(atomic, type = f32)]

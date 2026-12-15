@@ -23,9 +23,7 @@ pub struct VkIndexerKernel {
     top_k: VkRadixTopKSmall,
 }
 
-impl IndexerKernel for VkIndexerKernel {
-    type Backend = Vulkan;
-
+impl IndexerKernel<Vulkan> for VkIndexerKernel {
     fn is_supported(_context: &VkContext) -> bool {
         true
     }
@@ -51,10 +49,10 @@ impl IndexerKernel for VkIndexerKernel {
 
     fn prepare_draft_blocks(
         &self,
-        trie: Option<impl BufferRef<Backend = Vulkan>>,
+        trie: Option<impl BufferRef<Vulkan>>,
         rows: u32,
         prefix: u32,
-        block_token_rows: impl BufferMut<Backend = Vulkan>,
+        block_token_rows: impl BufferMut<Vulkan>,
         command_buffer: &mut VkCommandBufferEncoding,
     ) {
         self.prepare_draft[usize::from(trie.is_some())].encode(
@@ -69,16 +67,16 @@ impl IndexerKernel for VkIndexerKernel {
 
     fn select_blocks(
         &self,
-        query_codes: impl BufferRef<Backend = Vulkan>,
-        query_scales: impl BufferRef<Backend = Vulkan>,
-        key_codes: impl BufferRef<Backend = Vulkan>,
-        key_scales: impl BufferRef<Backend = Vulkan>,
+        query_codes: impl BufferRef<Vulkan>,
+        query_scales: impl BufferRef<Vulkan>,
+        key_codes: impl BufferRef<Vulkan>,
+        key_scales: impl BufferRef<Vulkan>,
         rows: u32,
         prefix_len: u32,
         cached_block_row: u32,
         candidates: u32,
-        selected: KeyBlocks<impl BufferMut<Backend = Vulkan>>,
-        trie: Option<impl BufferRef<Backend = Vulkan>>,
+        selected: KeyBlocks<impl BufferMut<Vulkan>>,
+        trie: Option<impl BufferRef<Vulkan>>,
         command_buffer: &mut VkCommandBufferEncoding,
     ) -> Result<(), Error> {
         let blocks = selected.blocks_per_query;

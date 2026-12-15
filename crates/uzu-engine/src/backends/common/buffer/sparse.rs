@@ -1,8 +1,8 @@
 use crate::backends::common::{Backend, GpuBuffer};
 
-pub trait SparseBuffer: GpuBuffer<Backend: Backend<SparseBuffer = Self>> {
+pub trait SparseBuffer<B: Backend>: GpuBuffer<B> {
     fn map(
         &mut self,
         until: usize,
-    ) -> Result<(), <Self::Backend as Backend>::Error>;
+    ) -> Result<(), B::Error>;
 }

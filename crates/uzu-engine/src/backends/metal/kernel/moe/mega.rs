@@ -191,7 +191,7 @@ impl MoeMega {
         weights: MoeWeights<'_, Metal>,
         output: &mut ScratchBuffer,
         batch_dim: u32,
-        mut intermediates: MoeIntermediates<impl BufferMut<Backend = Metal>>,
+        mut intermediates: MoeIntermediates<impl BufferMut<Metal>>,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
         let num_active_experts = shape.num_active_experts();

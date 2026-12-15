@@ -8,17 +8,15 @@ use crate::backends::{
 #[derive(Debug)]
 pub struct WebGPUSparseBuffer(Infallible);
 
-impl Buffer for WebGPUSparseBuffer {
-    type Backend = WebGPU;
-
+impl Buffer<WebGPU> for WebGPUSparseBuffer {
     fn size(&self) -> usize {
         match self.0 {}
     }
 }
 
-impl GpuBuffer for WebGPUSparseBuffer {}
+impl GpuBuffer<WebGPU> for WebGPUSparseBuffer {}
 
-impl SparseBuffer for WebGPUSparseBuffer {
+impl SparseBuffer<WebGPU> for WebGPUSparseBuffer {
     fn map(
         &mut self,
         _until: usize,

@@ -5,7 +5,7 @@ use crate::{
     backends::{
         Backend,
         common::{
-            CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
+            CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu, Kernels,
             gpu_types::vision::{AlphaBackground, ENCODER_IMAGE_CHANNELS},
             kernel::{VisionImagePreprocessKernel, VisionPatchifyKernel},
         },
@@ -81,8 +81,8 @@ pub struct VisionModel<B: Backend> {
     data_type: DataType,
     image_mean: B::GlobalGpuBuffer,
     image_std: B::GlobalGpuBuffer,
-    image_preprocess: <B::Kernels as Kernels>::VisionImagePreprocessKernel,
-    patchify: <B::Kernels as Kernels>::VisionPatchifyKernel,
+    image_preprocess: <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel,
+    patchify: <B::Kernels as Kernels<B>>::VisionPatchifyKernel,
     patch_emb: Box<dyn Linear<B>>,
     pos_emb: VisionPositionEmbedding<B>,
     layers: Box<[VisionLayer<B>]>,
@@ -116,9 +116,9 @@ impl<B: Backend> VisionModel<B> {
         }
 
         let image_preprocess =
-            <B::Kernels as Kernels>::VisionImagePreprocessKernel::new(context).map_err(VisionLoadError::Backend)?;
-        let patchify =
-            <B::Kernels as Kernels>::VisionPatchifyKernel::new(context, data_type).map_err(VisionLoadError::Backend)?;
+            <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(context).map_err(VisionLoadError::Backend)?;
+        let patchify = <B::Kernels as Kernels<B>>::VisionPatchifyKernel::new(context, data_type)
+            .map_err(VisionLoadError::Backend)?;
 
         let patch_dim = config.encoder_config.in_channels
             * config.encoder_config.temporal_patch_size
@@ -207,7 +207,7 @@ impl<B: Backend> VisionModel<B> {
     pub fn encode(
         &self,
         image: &VisionImage,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<VisionEncodedImage<B>, VisionEncodeError<B>> {
         let grid = self.patch_grid(image)?;
         let encoder_config = &self.config.encoder_config;

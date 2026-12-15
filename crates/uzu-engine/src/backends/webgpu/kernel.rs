@@ -21,9 +21,7 @@ use crate::{
 
 include!(concat!(env!("OUT_DIR"), "/webgpu.rs"));
 
-impl Kernels for WebGPUKernels {
-    type Backend = WebGPU;
-
+impl Kernels<WebGPU> for WebGPUKernels {
     autogen_kernels!();
     type AttentionKernel = Unsupported<WebGPU>;
     type IndexerKernel = Unsupported<WebGPU>;
@@ -34,8 +32,7 @@ impl Kernels for WebGPUKernels {
     type RadixTopKSmall = Unsupported<WebGPU>;
 }
 
-impl AttentionKernel for Unsupported<WebGPU> {
-    type Backend = WebGPU;
+impl AttentionKernel<WebGPU> for Unsupported<WebGPU> {
     type Error = WebGPUError;
 
     fn kv_layout(&self) -> KVLayout {
@@ -51,17 +48,13 @@ impl AttentionKernel for Unsupported<WebGPU> {
 
     fn encode(
         &self,
-        _input: AttentionInput<
-            impl BufferRef<Backend = WebGPU>,
-            impl BufferRef<Backend = WebGPU>,
-            impl BufferRef<Backend = WebGPU>,
-        >,
+        _input: AttentionInput<impl BufferRef<WebGPU>, impl BufferRef<WebGPU>, impl BufferRef<WebGPU>>,
         _arguments: AttentionArguments<
             '_,
             WebGPU,
-            impl BufferRef<Backend = WebGPU>,
-            impl BufferRef<Backend = WebGPU>,
-            impl BufferRef<Backend = WebGPU>,
+            impl BufferRef<WebGPU>,
+            impl BufferRef<WebGPU>,
+            impl BufferRef<WebGPU>,
         >,
         _command_buffer: &mut WebGPUCommandBufferEncoding,
     ) -> Result<<WebGPU as Backend>::ScratchBuffer, WebGPUError> {
@@ -69,8 +62,7 @@ impl AttentionKernel for Unsupported<WebGPU> {
     }
 }
 
-impl MatmulKernel for Unsupported<WebGPU> {
-    type Backend = WebGPU;
+impl MatmulKernel<WebGPU> for Unsupported<WebGPU> {
     type Error = WebGPUError;
     type WeightsLayout = ();
 
@@ -84,14 +76,14 @@ impl MatmulKernel for Unsupported<WebGPU> {
     }
 
     fn encode(
-        &mut self,
+        &self,
         _arguments: MatmulArguments<
             '_,
             WebGPU,
-            impl BufferRef<Backend = WebGPU>,
-            impl BufferRef<Backend = WebGPU>,
-            impl BufferMut<Backend = WebGPU>,
-            impl BufferRef<Backend = WebGPU>,
+            impl BufferRef<WebGPU>,
+            impl BufferRef<WebGPU>,
+            impl BufferMut<WebGPU>,
+            impl BufferRef<WebGPU>,
         >,
         _command_buffer: &mut WebGPUCommandBufferEncoding,
     ) -> Result<(), WebGPUError> {
@@ -99,9 +91,7 @@ impl MatmulKernel for Unsupported<WebGPU> {
     }
 }
 
-impl MoeKernel for Unsupported<WebGPU> {
-    type Backend = WebGPU;
-
+impl MoeKernel<WebGPU> for Unsupported<WebGPU> {
     fn new(
         _context: &WebGPUContext,
         _model_dim: u32,
@@ -131,18 +121,16 @@ impl MoeKernel for Unsupported<WebGPU> {
     }
 }
 
-impl RadixTopKSmall for Unsupported<WebGPU> {
-    type Backend = WebGPU;
-
+impl RadixTopKSmall<WebGPU> for Unsupported<WebGPU> {
     fn new(_context: &WebGPUContext) -> Result<Self, WebGPUError> {
         Err(WebGPUError::NotSupported)
     }
 
     fn encode(
         &self,
-        _input: impl BufferRef<Backend = WebGPU>,
-        _output_ids: impl BufferMut<Backend = WebGPU>,
-        _output_scores: impl BufferMut<Backend = WebGPU>,
+        _input: impl BufferRef<WebGPU>,
+        _output_ids: impl BufferMut<WebGPU>,
+        _output_scores: impl BufferMut<WebGPU>,
         _rows: u32,
         _columns: u32,
         _k: u32,

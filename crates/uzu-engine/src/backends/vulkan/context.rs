@@ -50,9 +50,7 @@ impl VkContext {
     }
 }
 
-impl Context for VkContext {
-    type Backend = Vulkan;
-
+impl Context<Vulkan> for VkContext {
     async fn new() -> Result<Arc<Self>, Error> {
         let is_bench = std::env::args().any(|arg| arg == "--bench");
         let validation = cfg!(test) && !is_bench && !cfg!(target_os = "android");
@@ -109,7 +107,7 @@ impl Context for VkContext {
 
     async fn copyout<T: AnyBitPattern>(
         &self,
-        buffer: impl BufferRef<Backend = Vulkan, Buffer = Arc<VkBuffer>>,
+        buffer: impl BufferRef<Vulkan, Buffer = Arc<VkBuffer>>,
     ) -> Result<Vec<T>, Error> {
         let size = buffer.size();
         if size == 0 {

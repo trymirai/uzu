@@ -76,18 +76,17 @@ fn get_test_data<T: DataTypeRepr + Float>(
 // Encode one GEMV (dense, or a per-row B-row gather when `gather` is set) and copy out.
 fn run_gemv<B: Backend, T: DataTypeRepr + Float>(
     context: &B::Context,
-    a: impl BufferRef<Backend = B>,
-    b: MatmulB<impl BufferRef<Backend = B>>,
-    gather: Option<MatmulGather<impl BufferRef<Backend = B>>>,
+    a: impl BufferRef<B>,
+    b: MatmulB<B, impl BufferRef<B>>,
+    gather: Option<MatmulGather<impl BufferRef<B>>>,
     m: usize,
     n_out: usize,
     k: usize,
     soft_cap: Option<f32>,
 ) -> Vec<T> {
     let mut d = create_buffer_with_data::<B, T>(context, &vec![T::from(UNWRITTEN).unwrap(); m * n_out]);
-    let mut kernel =
-        <B::Kernels as Kernels>::MatmulKernel::new(context, T::data_type(), T::data_type(), T::data_type())
-            .expect("MatmulKernel");
+    let kernel = <B::Kernels as Kernels<B>>::MatmulKernel::new(context, T::data_type(), T::data_type(), T::data_type())
+        .expect("MatmulKernel");
     let mut command_buffer = context.create_command_buffer(None, None).expect("command buffer");
     kernel
         .encode(

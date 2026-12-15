@@ -18,9 +18,7 @@ pub struct VkDeltaNetUpdateKernel {
     norm_gate: DeltaNetNormGateVulkanKernel,
 }
 
-impl DeltaNetUpdateKernel for VkDeltaNetUpdateKernel {
-    type Backend = Vulkan;
-
+impl DeltaNetUpdateKernel<Vulkan> for VkDeltaNetUpdateKernel {
     fn new(
         context: &VkContext,
         data_type: DataType,
@@ -35,12 +33,12 @@ impl DeltaNetUpdateKernel for VkDeltaNetUpdateKernel {
 
     fn encode(
         &self,
-        in_proj: impl BufferRef<Backend = Vulkan>,
-        a_log: impl BufferRef<Backend = Vulkan>,
-        dt_bias: impl BufferRef<Backend = Vulkan>,
-        norm_weight: impl BufferRef<Backend = Vulkan>,
-        state: impl BufferMut<Backend = Vulkan>,
-        mut out: impl BufferMut<Backend = Vulkan>,
+        in_proj: impl BufferRef<Vulkan>,
+        a_log: impl BufferRef<Vulkan>,
+        dt_bias: impl BufferRef<Vulkan>,
+        norm_weight: impl BufferRef<Vulkan>,
+        state: impl BufferMut<Vulkan>,
+        mut out: impl BufferMut<Vulkan>,
         num_v_heads: u32,
         num_k_heads: u32,
         head_v_dim: u32,

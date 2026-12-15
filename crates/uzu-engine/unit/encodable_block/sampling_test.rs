@@ -157,7 +157,7 @@ fn test_sampling_prop() {
         dispatch_dtype!(|(T: sampling_case.data_type)| {
             let (logits, seeds, bitmask) = get_data(sampling_case.seed, sampling_case.batch_size, sampling_case.vocab_size, sampling_case.bitmask, matches!(sampling_case.method, SamplingMethod::Stochastic { .. }));
 
-            for_each_context!(contextes, |context: C| do_sampling_backend::<<C as Context>::Backend, T>(
+            for_each_context!(contextes, |context: &B::Context| do_sampling_backend::<B, T>(
                 context,
                 logits.as_ref(),
                 seeds.as_ref().map(Box::as_ref),

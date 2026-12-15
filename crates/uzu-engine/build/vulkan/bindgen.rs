@@ -172,8 +172,9 @@ pub fn bindgen(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     let kernel_trait = format_ident!("{kernel_name}Kernel");
-    let trait_for = info.public.then(|| quote! { crate::backends::common::kernel::#kernel_trait for });
-    let backend = info.public.then(|| quote! { type Backend = crate::backends::vulkan::Vulkan; });
+    let trait_for = info
+        .public
+        .then(|| quote! { crate::backends::common::kernel::#kernel_trait<crate::backends::vulkan::Vulkan> for });
     let visibility = (!info.public).then(|| quote! { pub });
 
     Ok(quote! {
@@ -191,8 +192,6 @@ pub fn bindgen(
 
         #[allow(non_snake_case)]
         impl #trait_for #struct_name {
-            #backend
-
             #visibility fn new(context: &VkContext #(, #new_parameters)*) -> Result<Self, Error> {
                 let (entry_point, spirv) = #entry_selection;
                 #(#specialization_conditions)*
@@ -464,10 +463,7 @@ fn encode_arguments(
                 };
                 packing.push(pack);
                 list.push(declared);
-                (
-                    quote! { impl #reference<Backend = crate::backends::vulkan::Vulkan> },
-                    quote! { #address.to_ne_bytes() },
-                )
+                (quote! { impl #reference<crate::backends::vulkan::Vulkan> }, quote! { #address.to_ne_bytes() })
             },
             (KernelArgumentType::Value(text), Some((path, ty, stride, _)))
                 if gpu_type_paths.full_path_for(text) == Some(path) =>

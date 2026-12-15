@@ -47,25 +47,23 @@ impl Drop for MetalDenseBuffer {
     }
 }
 
-impl Buffer for MetalDenseBuffer {
-    type Backend = Metal;
-
+impl Buffer<Metal> for MetalDenseBuffer {
     fn size(&self) -> usize {
         self.buffer.length()
     }
 }
 
-impl GpuBuffer for MetalDenseBuffer {}
+impl GpuBuffer<Metal> for MetalDenseBuffer {}
 
-impl CpuBuffer for MetalDenseBuffer {
+impl CpuBuffer<Metal> for MetalDenseBuffer {
     fn cpu_ptr(&self) -> NonNull<c_void> {
         NonNull::new(self.buffer.contents()).expect("shared buffer has CPU contents")
     }
 }
 
-impl GlobalGpuBuffer for BlockAllocation<MetalDenseBuffer> {}
+impl GlobalGpuBuffer<Metal> for BlockAllocation<MetalDenseBuffer> {}
 
-impl GlobalBufferCpuGpu for BlockAllocation<MetalDenseBuffer> {
+impl GlobalBufferCpuGpu<Metal> for BlockAllocation<MetalDenseBuffer> {
     fn handoff(self) -> Result<Self, MetalError> {
         Ok(self)
     }
