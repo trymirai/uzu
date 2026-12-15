@@ -16,6 +16,13 @@ typedef struct {
   uint32_t dark;
 } AlphaBackground;
 
+enum class ColorChannel : uint32_t {
+  Red = 0,
+  Green = 1,
+  Blue = 2,
+  Alpha = 3,
+};
+
 enum class PixelLayout : uint32_t {
   RGB = 0,
   RGBA = 1,

@@ -1,14 +1,4 @@
-use crate::backends::common::gpu_types::vision::{AlphaBackground, MAX_CHANNEL_VALUE, PixelLayout};
-
-/// See `metal/kernel/vision/color.h`.
-#[repr(u8)]
-#[derive(Clone, Copy)]
-pub enum ColorChannel {
-    Red = 0,
-    Green = 1,
-    Blue = 2,
-    Alpha = 3,
-}
+use crate::backends::common::gpu_types::vision::{AlphaBackground, ColorChannel, MAX_CHANNEL_VALUE, PixelLayout};
 
 /// `pixel` starts at the first byte of the pixel.
 pub fn get_channel(

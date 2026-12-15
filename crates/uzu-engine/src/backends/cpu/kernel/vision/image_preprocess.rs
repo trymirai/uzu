@@ -3,9 +3,11 @@ use std::slice;
 use uzu_engine_macros::kernel;
 
 use crate::backends::{
-    common::gpu_types::vision::{AlphaBackground, ENCODER_IMAGE_CHANNELS, MAX_CHANNEL_VALUE, PixelLayout},
+    common::gpu_types::vision::{
+        AlphaBackground, ColorChannel, ENCODER_IMAGE_CHANNELS, MAX_CHANNEL_VALUE, PixelLayout,
+    },
     cpu::kernel::vision::{
-        color::{ColorChannel, background_alpha, blend_alpha, get_channel},
+        color::{background_alpha, blend_alpha, get_channel},
         resize::{resize_taps, resize_weight},
     },
 };

@@ -1,12 +1,5 @@
 import generated.vision;
 
-public enum ColorChannel : uint8_t {
-  Red = 0,
-  Green = 1,
-  Blue = 2,
-  Alpha = 3,
-};
-
 public uint pixel_size(PixelLayout pixel_layout) {
   switch (pixel_layout) {
   case PixelLayout.RGB:

@@ -3,13 +3,6 @@
 #include <metal_stdlib>
 #include "../generated/vision.h"
 
-enum class ColorChannel : uint8_t {
-  Red = 0,
-  Green = 1,
-  Blue = 2,
-  Alpha = 3,
-};
-
 METAL_FUNC uint pixel_size(uzu::vision::PixelLayout pixel_layout) {
   switch (pixel_layout) {
   case uzu::vision::PixelLayout::RGB:
@@ -19,28 +12,29 @@ METAL_FUNC uint pixel_size(uzu::vision::PixelLayout pixel_layout) {
   }
 }
 
-METAL_FUNC uint get_channel(const device uchar* pixels, uzu::vision::PixelLayout pixel_layout, ColorChannel channel) {
+METAL_FUNC uint
+get_channel(const device uchar* pixels, uzu::vision::PixelLayout pixel_layout, uzu::vision::ColorChannel channel) {
   switch (pixel_layout) {
   case uzu::vision::PixelLayout::RGB:
     switch (channel) {
-    case ColorChannel::Red:
+    case uzu::vision::ColorChannel::Red:
       return pixels[0];
-    case ColorChannel::Green:
+    case uzu::vision::ColorChannel::Green:
       return pixels[1];
-    case ColorChannel::Blue:
+    case uzu::vision::ColorChannel::Blue:
       return pixels[2];
-    case ColorChannel::Alpha:
+    case uzu::vision::ColorChannel::Alpha:
       return uzu::vision::MAX_CHANNEL_VALUE;
     }
   case uzu::vision::PixelLayout::RGBA:
     switch (channel) {
-    case ColorChannel::Red:
+    case uzu::vision::ColorChannel::Red:
       return pixels[0];
-    case ColorChannel::Green:
+    case uzu::vision::ColorChannel::Green:
       return pixels[1];
-    case ColorChannel::Blue:
+    case uzu::vision::ColorChannel::Blue:
       return pixels[2];
-    case ColorChannel::Alpha:
+    case uzu::vision::ColorChannel::Alpha:
       return pixels[3];
     }
   }
