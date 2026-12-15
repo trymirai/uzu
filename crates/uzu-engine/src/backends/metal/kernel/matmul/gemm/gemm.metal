@@ -1,5 +1,6 @@
 #include "../../common/dsl.h"
 #include "../../common/defines.h"
+#include "../../common/mega.h"
 #include "../../common/thread_context.h"
 #include "../generated/gemm.h"
 
@@ -163,12 +164,15 @@ KERNEL(Gemm)(
     const constant uint& group_count_x,
     const constant uint& group_count_y,
     const constant uint& group_count_z,
+    // Counts the threadgroups that have stored their tiles.
+    device atomic_uint* completion OPTIONAL(publish_completion),
     const GemmDTransform output_transform SPECIALIZE,
     const GemmAlignment alignment SPECIALIZE,
     const bool signed_codes SPECIALIZE,
     const GemmBLayout gemm_b_layout SPECIALIZE,
     const bool hoist_row_metadata SPECIALIZE,
     const bool stage_rht SPECIALIZE,
+    const bool publish_completion SPECIALIZE,
     threadgroup AT a_shared[GEMM_TGA_ELEMENTS],
     threadgroup BT b_shared[GEMM_TGB_ELEMENTS],
     threadgroup float rht_stage OPTIONAL(stage_rht)
@@ -253,5 +257,9 @@ KERNEL(Gemm)(
         rht_stage,
         thread_context
     );
+  }
+
+  if (publish_completion) {
+    threadgroup_publish(completion, thread_context.simdgroup_index == 0 && thread_context.simd_lane_id == 0);
   }
 }

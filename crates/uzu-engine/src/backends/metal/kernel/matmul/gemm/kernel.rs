@@ -98,6 +98,7 @@ impl GemmKernel {
                     specialization.gemm_b_layout,
                     specialization.hoist_row_metadata,
                     specialization.stage_rht,
+                    specialization.publish_completion,
                 )?;
                 Ok(entry.insert(kernel))
             },
@@ -368,7 +369,8 @@ impl GemmKernel {
         }
         params.use_morton = use_morton;
 
-        let specialization = GemmSpecialization::from_plan(
+        let mut completion = command_buffer.take_completion(group_count_x * group_count_y)?;
+        let mut specialization = GemmSpecialization::from_plan(
             plan,
             shape,
             gemm_b_layout,
@@ -379,6 +381,7 @@ impl GemmKernel {
             a_group_size,
             row_scaled_weights,
         )?;
+        specialization.publish_completion = completion.is_some();
         let kernel = self.get_or_create(command_buffer.context(), specialization, self.output_data_type)?;
         kernel.encode(
             a_full_precision,
@@ -398,8 +401,14 @@ impl GemmKernel {
             group_count_x,
             group_count_y,
             1,
+            completion.as_mut(),
             command_buffer,
         );
+        // Every matmul route clears it (`MatmulMetalKernel::encode`); only a publishing Gemm sets it.
+        command_buffer.published_completion = completion.map(|completion| {
+            let (buffer, range) = d.reborrow().parts();
+            (completion, buffer.gpu_address_subrange(range))
+        });
 
         Ok(())
     }
@@ -521,6 +530,7 @@ impl GemmKernel {
             base_gx,
             base_gy,
             split_k,
+            None::<&mut <Metal as Backend>::ConstantBuffer>,
             command_buffer,
         );
 

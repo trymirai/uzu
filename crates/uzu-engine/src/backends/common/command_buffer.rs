@@ -73,6 +73,11 @@ pub trait CommandBufferEncoding: Send {
         value: u8,
     );
 
+    /// A kernel encoded after the next matmul and reading its output may start before the matmul has finished.
+    /// The matmul only overlaps when no dispatch that waits in-kernel is in the barrier-free stretch before it:
+    /// such a dispatch can take every slot and starve the matmul.
+    fn overlap_next_matmul(&mut self) {}
+
     #[must_use]
     fn debug_group(
         &mut self,

@@ -10,7 +10,7 @@ use crate::{
         },
         kernel::{
             AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, AttentionPrepareKernel,
-            attention::KeyBlocks,
+            attention::{KeyBlocks, SparseLayerArguments},
         },
     },
     config::{
@@ -306,6 +306,16 @@ impl<B: Backend> Attention<B> {
         mut state: Option<MaybeMut<AttentionState<B>>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, AttentionEncodeError<B>> {
+        // The route of the sparse layer does not depend on the projection.
+        let ranked_by_attention = if let (Some(indexer), Some(MaybeMut::Mut(state))) = (&self.indexer, state.as_mut()) {
+            let ranked = indexer.ranked_by_attention(&self.kernel, batch_dim, state.cache());
+            if ranked && self.projection.ends_with_matmul() {
+                command_buffer.overlap_next_matmul();
+            }
+            ranked
+        } else {
+            false
+        };
         let qkvg = match hidden {
             SublayerInput::Single(hidden) => self.projection.encode(hidden, batch_dim.size(), command_buffer)?,
             #[expect(unused_variables)]
@@ -331,7 +341,7 @@ impl<B: Backend> Attention<B> {
             let mut query_scales = command_buffer
                 .allocate_scratch(query_count * DataType::BF16.size_in_bytes())
                 .map_err(AttentionEncodeError::Backend)?;
-            let key_blocks = if let Some(indexer) = &self.indexer {
+            let mut key_blocks = if let Some(indexer) = &self.indexer {
                 let Some(MaybeMut::Mut(state)) = state.as_mut() else {
                     panic!("sparse attention requires mutable state");
                 };
@@ -345,6 +355,7 @@ impl<B: Backend> Attention<B> {
                         self.rope.as_ref().unwrap(),
                         batch_dim,
                         cache,
+                        ranked_by_attention,
                         command_buffer,
                     )
                     .map_err(AttentionEncodeError::Backend)?
@@ -352,22 +363,60 @@ impl<B: Backend> Attention<B> {
                 None
             };
             let mut scratch_kv;
-            let (mut kv, cache) = match state {
+            let (mut kv, cache, index_keys) = match state {
                 Some(MaybeMut::Mut(state)) => {
                     let cache = state.cache();
-                    (MaybeMut::Mut(&mut state.kv), cache)
+                    (MaybeMut::Mut(&mut state.kv), cache, state.indexer.as_mut())
                 },
-                Some(MaybeMut::Const(state)) => (MaybeMut::Const(&state.kv), state.cache()),
+                Some(MaybeMut::Const(state)) => (MaybeMut::Const(&state.kv), state.cache(), None),
                 None => {
                     assert!(self.num_kv_heads.is_some(), "stateless query-only attention");
                     assert!(batch_dim.is_flat(), "stateless attention doesn't support trie");
                     scratch_kv = KVCache::allocate_scratch(self.kernel.kv_layout(), batch_dim.size(), command_buffer)
                         .map_err(AttentionEncodeError::Backend)?;
-                    (MaybeMut::Mut(&mut scratch_kv), KVCacheState::new(0, self.ring_capacity))
+                    (MaybeMut::Mut(&mut scratch_kv), KVCacheState::new(0, self.ring_capacity), None)
                 },
             };
 
             let trie = batch_dim.nodes();
+            if ranked_by_attention {
+                let ranking = self.indexer.as_ref().unwrap().ranking(
+                    key_blocks.as_mut().unwrap(),
+                    index_keys.expect("missing indexer state"),
+                    batch_dim,
+                    cache,
+                );
+                let MaybeMut::Mut(kv) = kv else {
+                    panic!("sparse attention requires mutable state");
+                };
+                let [query_norm, key_norm, value_norm] = &self.qkv_norm_scales;
+                let output = self
+                    .kernel
+                    .encode_sparse_layer(
+                        SparseLayerArguments {
+                            suffix_length: batch_dim.size(),
+                            trie,
+                            cache,
+                            sinks: self.sinks.as_ref(),
+                            ranking,
+                            qkvg: &qkvg,
+                            row_stride: self.projection_dim,
+                            norm_params: self.qkv_norm_params,
+                            norm_scales: [query_norm.as_ref(), key_norm.as_ref(), value_norm.as_ref()],
+                            rope_kind: self.rope.as_ref().map_or(RoPEKind::None, RoPE::kind),
+                            rope: self.rope.as_ref().map(|rope| rope.arguments(batch_dim.kind(), cache)),
+                            query_codes: &mut queries,
+                            query_scales: &mut query_scales,
+                            k_codes: kv.k_codes.as_mut(),
+                            k_scales: kv.k_scales.as_mut(),
+                            v_codes: kv.v_codes.as_mut(),
+                            v_scales: kv.v_scales.as_mut(),
+                        },
+                        command_buffer,
+                    )
+                    .map_err(AttentionEncodeError::Kernel)?;
+                return Ok(self.out_projection.encode(output, batch_dim.size(), command_buffer)?);
+            }
             self.prepare(
                 &qkvg,
                 self.projection_dim,

@@ -27,6 +27,7 @@ pub(super) struct GemmSpecialization {
     pub(super) gemm_b_layout: GemmBLayout,
     pub(super) hoist_row_metadata: bool,
     pub(super) a_group_size: Option<u32>,
+    pub(super) publish_completion: bool,
 }
 
 impl GemmSpecialization {
@@ -60,6 +61,7 @@ impl GemmSpecialization {
                 && matches!(a_prologue, GemmAPrologueKind::Int8Symmetric | GemmAPrologueKind::PackedHalf)
                 && shape.b_prologue == GemmBPrologueKind::ScaleBiasDequant,
             a_group_size,
+            publish_completion: false,
         };
         specialization.validate()?;
         Ok(specialization)

@@ -1,4 +1,5 @@
 use std::{
+    mem,
     ops::{Deref, DerefMut},
     range::Range,
     sync::Arc,
@@ -18,7 +19,8 @@ use rangemap::RangeSet;
 use crate::backends::{
     common::{
         Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferCompleted, CommandBufferEncoding,
-        CommandBufferExecutable, CommandBufferPending, Context, TimestampSpan, allocator::bump::BumpAllocator,
+        CommandBufferExecutable, CommandBufferPending, Context, CpuBuffer, TimestampSpan,
+        allocator::bump::BumpAllocator,
     },
     metal::{
         Metal,
@@ -53,6 +55,12 @@ pub struct MetalCommandBufferEncoding {
     pub(super) argument_table: Retained<ProtocolObject<dyn MTL4ArgumentTable>>,
     reads: RangeSet<u64>,
     writes: RangeSet<u64>,
+    /// Whether the next matmul publishes its completion.
+    pub overlap_matmul: bool,
+    /// The arrivals counter of the last matmul if it published, with the range it wrote.
+    pub published_completion: Option<(<Metal as Backend>::ConstantBuffer, Range<u64>)>,
+    /// Whether a dispatch that waits in-kernel for a producer was encoded since the last barrier.
+    pub waiting_dispatch: bool,
     constant_allocator: Option<BumpAllocator<<Metal as Backend>::GlobalGpuBuffer>>,
     allocation_pool: Arc<<Metal as Backend>::AllocationPool>,
     pub(super) context: Arc<MetalContext>,
@@ -108,6 +116,9 @@ impl MetalCommandBufferEncoding {
             argument_table,
             reads: RangeSet::new(),
             writes: RangeSet::new(),
+            overlap_matmul: false,
+            published_completion: None,
+            waiting_dispatch: false,
             constant_allocator: Some(constant_allocator),
             allocation_pool,
             context,
@@ -116,10 +127,49 @@ impl MetalCommandBufferEncoding {
         })
     }
 
+    /// The arrivals counter of the matmul that follows `overlap_next_matmul`, expecting `arrivals` publishes.
+    pub fn take_completion(
+        &mut self,
+        arrivals: u32,
+    ) -> Result<Option<<Metal as Backend>::ConstantBuffer>, MetalError> {
+        if !mem::take(&mut self.overlap_matmul) || self.waiting_dispatch {
+            return Ok(None);
+        }
+        // A cache line of its own.
+        let mut completion = self.allocate_constant(64)?;
+        completion.as_slice_mut::<u32>().fill(0);
+        Self::expect_arrivals(&mut completion, arrivals);
+        Ok(Some(completion))
+    }
+
+    /// Word 0 of a completion counts the publishes that have arrived, word 1 those to wait for.
+    pub fn expect_arrivals(
+        completion: &mut <Metal as Backend>::ConstantBuffer,
+        arrivals: u32,
+    ) {
+        completion.as_slice_mut::<u32>()[1] += arrivals;
+    }
+
+    pub fn forget_writes(
+        &mut self,
+        buffer: impl BufferRef<Backend = Metal>,
+    ) {
+        let (buffer, range) = buffer.parts();
+        self.writes.remove(buffer.gpu_address_subrange(range).into());
+    }
+
     pub(super) fn access(
         &mut self,
         accesses: &[Access],
     ) {
+        // A later write to the published output would race with the layer's in-kernel wait.
+        if let Some((_, written)) = &self.published_completion
+            && accesses
+                .iter()
+                .any(|access| access.write && access.range.start < written.end && written.start < access.range.end)
+        {
+            self.published_completion = None;
+        }
         // TODO: more fine grained barriers
         if accesses.iter().any(|access| {
             self.writes.overlaps(&access.range.into()) || (access.write && self.reads.overlaps(&access.range.into()))
@@ -131,6 +181,7 @@ impl MetalCommandBufferEncoding {
             );
             self.reads.clear();
             self.writes.clear();
+            self.waiting_dispatch = false;
         }
 
         for access in accesses {
@@ -204,6 +255,10 @@ impl CommandBufferEncoding for MetalCommandBufferEncoding {
         let kernel = context.blit_fill[usize::from(aligned)]
             .get_or_init(|| BlitFillMetalKernel::new(&context, aligned).expect("Failed to create blit fill kernel"));
         kernel.encode(dst, (range.end - range.start) as u64, u32::from(value) * 0x0101_0101, self);
+    }
+
+    fn overlap_next_matmul(&mut self) {
+        self.overlap_matmul = self.context.supports_mxu;
     }
 
     fn debug_group(

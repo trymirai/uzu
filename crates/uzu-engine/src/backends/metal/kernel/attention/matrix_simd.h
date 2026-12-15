@@ -73,6 +73,40 @@ METAL_FUNC void stage_int8_tile(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
+// Sparse tiles of one band: a simdgroup loads 32 bytes of one key per lane for its own head slice, and reads only those
+// channels, so a simdgroup barrier orders the tile and no threadgroup barrier is needed around it.
+template <uint HEAD_DIM, uint SLICE_COLS, typename Code>
+METAL_FUNC void load_slice_vectors(
+    const device Code* codes,
+    uzu::kv_layout::KVShape shape,
+    const threadgroup int* rows,
+    uint simdgroup,
+    uint lane,
+    thread uint4 (&words)[GATHER_GROUP]
+) {
+  const int row = rows[lane / 2];
+  const uint channel = simdgroup * SLICE_COLS + lane % 2 * 16 * GATHER_GROUP;
+  METAL_PRAGMA_UNROLL
+  for (uint g = 0; g < GATHER_GROUP; ++g)
+    words[g] = row >= 0
+                   ? *reinterpret_cast<const device uint4*>(codes + shape.row_code_index(uint(row), channel + g * 16))
+                   : uint4(0);
+}
+
+// The tile keeps the int8 codes (values xor 0x80, as signed codes) and the fragment loads convert them to half.
+template <uint HEAD_DIM, uint SLICE_COLS, bool IS_VALUE>
+METAL_FUNC void store_slice_tile(
+    threadgroup char* tile,
+    uint simdgroup,
+    uint lane,
+    thread uint4 (&words)[GATHER_GROUP]
+) {
+  threadgroup char* row = tile + lane / 2 * (HEAD_DIM + 16) + simdgroup * SLICE_COLS + lane % 2 * 16 * GATHER_GROUP;
+  METAL_PRAGMA_UNROLL
+  for (uint g = 0; g < GATHER_GROUP; ++g)
+    *reinterpret_cast<threadgroup uint4*>(row + g * 16) = IS_VALUE ? words[g] ^ uint4(0x80808080u) : words[g];
+}
+
 template <typename ScaleType, uint HEAD_DIM, uint NUM_SIMDGROUPS, bool IS_SPARSE>
 METAL_FUNC void attention_matrix_simd(
     const device int8_t* query_codes,
@@ -153,6 +187,9 @@ METAL_FUNC void attention_matrix_simd(
   const float query_scale = float(query_scales[query_group + query_row]) * params.scale * M_LOG2E_F;
   const uzu::kv_layout::KVShape shape{HEAD_DIM, num_kv_heads, uzu::kv_layout::KVLayout::RowMajor};
 
+  constexpr bool SLICE_TILES = IS_SPARSE && NUM_SIMDGROUPS == SLICES;
+  static_assert(!SLICE_TILES || BK == 16, "two lanes stage one key");
+  threadgroup char* const kv_bytes = reinterpret_cast<threadgroup char*>(kv_tile);
   Query queries[DEPTH_FRAGMENTS];
   METAL_PRAGMA_UNROLL
   for (ushort depth = 0; depth < DEPTH_FRAGMENTS; ++depth) {
@@ -164,7 +201,7 @@ METAL_FUNC void attention_matrix_simd(
     );
   }
 
-  const SparseKeys sparse_keys(
+  const SparseKeys<const device int*> sparse_keys(
       selected_blocks,
       blocks_per_query,
       compression_ratio,
@@ -196,7 +233,6 @@ METAL_FUNC void attention_matrix_simd(
   output.clear();
   float running_max = -INFINITY;
   float denominator = 0.0f;
-  threadgroup float* score_slot = exchange + simdgroup * Layout::SCORE_TILE_ELEMENTS;
   threadgroup int* chunk_rows = reinterpret_cast<threadgroup int*>(row_masks);
   threadgroup float* chunk_key_scales = reinterpret_cast<threadgroup float*>(chunk_rows + Scratch::CHUNK_KEYS);
   threadgroup float* chunk_value_scales = chunk_key_scales + Scratch::CHUNK_KEYS;
@@ -207,6 +243,9 @@ METAL_FUNC void attention_matrix_simd(
     const uint first_vector = thread_index * (IS_SPARSE ? GATHER_GROUP : 1);
     const uint chunk_offset = (block - split_blocks.x) % (Scratch::CHUNK_KEYS / BK) * BK;
     if (chunk_offset == 0) {
+      // The simdgroups may still read the previous chunk's tables.
+      if constexpr (SLICE_TILES)
+        threadgroup_barrier(mem_flags::mem_threadgroup);
       for (uint k = thread_index; k < Scratch::CHUNK_KEYS; k += THREADS) {
         const uint chunk_block = block + k / BK;
         const uint key = visible.block_at(chunk_block) * BK + k % BK;
@@ -222,39 +261,68 @@ METAL_FUNC void attention_matrix_simd(
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     uint4 words[GATHER_GROUP];
-    gather_vectors<HEAD_DIM, BK, NUM_SIMDGROUPS, IS_SPARSE>(
-        key_codes,
-        shape,
-        chunk_rows + chunk_offset,
-        first_vector,
-        words
-    );
-    stage_int8_tile<HEAD_DIM, BK, false, NUM_SIMDGROUPS, IS_SPARSE>(
-        key_codes,
-        kv_tile,
-        shape,
-        first_vector,
-        chunk_rows + chunk_offset,
-        words
-    );
-    // Load the value tile's first vectors now so their latency hides behind the scores.
-    gather_vectors<HEAD_DIM, BK, NUM_SIMDGROUPS, IS_SPARSE>(
-        value_codes,
-        shape,
-        chunk_rows + chunk_offset,
-        first_vector,
-        words
-    );
+    if constexpr (SLICE_TILES) {
+      load_slice_vectors<HEAD_DIM, Layout::SLICE_COLS>(
+          key_codes,
+          shape,
+          chunk_rows + chunk_offset,
+          simdgroup,
+          lane,
+          words
+      );
+      store_slice_tile<HEAD_DIM, Layout::SLICE_COLS, false>(kv_bytes, simdgroup, lane, words);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      load_slice_vectors<HEAD_DIM, Layout::SLICE_COLS>(
+          value_codes,
+          shape,
+          chunk_rows + chunk_offset,
+          simdgroup,
+          lane,
+          words
+      );
+    } else {
+      gather_vectors<HEAD_DIM, BK, NUM_SIMDGROUPS, IS_SPARSE>(
+          key_codes,
+          shape,
+          chunk_rows + chunk_offset,
+          first_vector,
+          words
+      );
+      stage_int8_tile<HEAD_DIM, BK, false, NUM_SIMDGROUPS, IS_SPARSE>(
+          key_codes,
+          kv_tile,
+          shape,
+          first_vector,
+          chunk_rows + chunk_offset,
+          words
+      );
+      // Load the value tile's first vectors now so their latency hides behind the scores.
+      gather_vectors<HEAD_DIM, BK, NUM_SIMDGROUPS, IS_SPARSE>(
+          value_codes,
+          shape,
+          chunk_rows + chunk_offset,
+          first_vector,
+          words
+      );
+    }
     Scores scores;
     scores.clear();
     METAL_PRAGMA_UNROLL
     for (ushort depth = 0; depth < DEPTH_FRAGMENTS; ++depth) {
       Keys keys;
-      keys.load_from(lane, fragment_source(kv_tile + channel_base + depth * Ops::FRAGMENT_ROWS, int(HEAD_DIM + 8)));
+      if constexpr (SLICE_TILES)
+        keys.load_from(lane, fragment_source(kv_bytes + channel_base + depth * Ops::FRAGMENT_ROWS, int(HEAD_DIM + 16)));
+      else
+        keys.load_from(lane, fragment_source(kv_tile + channel_base + depth * Ops::FRAGMENT_ROWS, int(HEAD_DIM + 8)));
       fragment_mma(scores, queries[depth], keys);
     }
+    // Slice tiles alternate two exchange buffers, so one barrier a step keeps a fast simdgroup off its neighbours'
+    // reads.
+    threadgroup float* const exchange_step =
+        SLICE_TILES ? exchange + (block - split_blocks.x) % 2 * (NUM_SIMDGROUPS * Layout::SCORE_TILE_ELEMENTS)
+                    : exchange;
     if constexpr (SLICES > 1) {
-      scores.store(lane, score_slot, int(BK));
+      scores.store(lane, exchange_step + simdgroup * Layout::SCORE_TILE_ELEMENTS, int(BK));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     METAL_PRAGMA_UNROLL
@@ -262,18 +330,26 @@ METAL_FUNC void attention_matrix_simd(
       Scores partial;
       partial.load_from(
           lane,
-          fragment_source(exchange + (band * SLICES + (slice + other) % SLICES) * Layout::SCORE_TILE_ELEMENTS, int(BK))
+          fragment_source(
+              exchange_step + (band * SLICES + (slice + other) % SLICES) * Layout::SCORE_TILE_ELEMENTS,
+              int(BK)
+          )
       );
       scores.for_each_lane([&](ushort, ushort, thread float& score, thread float& value) { score += value; }, partial);
     }
-    stage_int8_tile<HEAD_DIM, BK, true, NUM_SIMDGROUPS, IS_SPARSE>(
-        value_codes,
-        kv_tile,
-        shape,
-        first_vector,
-        chunk_rows + chunk_offset,
-        words
-    );
+    if constexpr (SLICE_TILES) {
+      store_slice_tile<HEAD_DIM, Layout::SLICE_COLS, true>(kv_bytes, simdgroup, lane, words);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+      stage_int8_tile<HEAD_DIM, BK, true, NUM_SIMDGROUPS, IS_SPARSE>(
+          value_codes,
+          kv_tile,
+          shape,
+          first_vector,
+          chunk_rows + chunk_offset,
+          words
+      );
+    }
     scores.map_coords(lane, [&](short, short col, float score) {
       return score * chunk_key_scales[chunk_offset + col];
     });
@@ -320,13 +396,24 @@ METAL_FUNC void attention_matrix_simd(
       METAL_PRAGMA_UNROLL
       for (ushort col = 0; col < VALUE_FRAGMENTS; ++col) {
         Value value;
-        value.load_from(
-            lane,
-            fragment_source(
-                kv_tile + key_fragment * Ops::FRAGMENT_ROWS * (HEAD_DIM + 8) + channel_base + col * Ops::FRAGMENT_COLS,
-                int(HEAD_DIM + 8)
-            )
-        );
+        if constexpr (SLICE_TILES)
+          value.load_from(
+              lane,
+              fragment_source(
+                  kv_bytes + key_fragment * Ops::FRAGMENT_ROWS * (HEAD_DIM + 16) + channel_base +
+                      col * Ops::FRAGMENT_COLS,
+                  int(HEAD_DIM + 16)
+              )
+          );
+        else
+          value.load_from(
+              lane,
+              fragment_source(
+                  kv_tile + key_fragment * Ops::FRAGMENT_ROWS * (HEAD_DIM + 8) + channel_base +
+                      col * Ops::FRAGMENT_COLS,
+                  int(HEAD_DIM + 8)
+              )
+          );
         SimdgroupMMA<float, 8, 8, float, half>::mma(
             output.fragment_at(0, col),
             scores.fragment_at(0, key_fragment),
@@ -335,7 +422,10 @@ METAL_FUNC void attention_matrix_simd(
         );
       }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if constexpr (SLICE_TILES)
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    else
+      threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   if constexpr (SLICES == 1) {

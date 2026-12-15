@@ -511,7 +511,7 @@ fn block_score_matches_cpu() {
             if mxu && !metal.supports_mxu {
                 continue;
             }
-            let kernel = AttentionBlockScoreMetalKernel::new(&metal, 4, 128, mxu, ratio, false).unwrap();
+            let kernel = AttentionBlockScoreMetalKernel::new(&metal, 4, 128, mxu, ratio, false, false).unwrap();
             let mut scores = create_buffer::<Metal, f16>(&metal, expected.len());
             let mut command = metal.create_command_buffer(None, None).unwrap();
             kernel.encode(
@@ -528,6 +528,11 @@ fn block_score_matches_cpu() {
                 group_rows,
                 blocks_per_group,
                 candidate_blocks,
+                None::<&mut <Metal as Backend>::ConstantBuffer>,
+                None::<&mut <Metal as Backend>::ConstantBuffer>,
+                None::<&mut <Metal as Backend>::ConstantBuffer>,
+                None,
+                None,
                 None::<&<Metal as Backend>::ConstantBuffer>,
                 &mut command,
             );

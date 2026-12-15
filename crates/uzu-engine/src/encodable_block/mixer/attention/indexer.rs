@@ -6,7 +6,9 @@ use crate::{
             rope::RoPEKind,
         },
         kernel::{
-            AttentionPrepareKernel, IndexerCacheUpdateKernel, attention::KeyBlocks, indexer::IndexerKernel,
+            AttentionKernel, AttentionPrepareKernel, IndexerCacheUpdateKernel,
+            attention::{BlockRanking, KeyBlocks},
+            indexer::IndexerKernel,
             radix_top_k_small::MAX_K,
         },
     },
@@ -100,7 +102,44 @@ impl<B: Backend> Indexer<B> {
         (self.config.num_heads + 1) * self.config.head_dim
     }
 
-    /// `projected` starts at the indexer Q/K heads.
+    /// Whether the attention kernel ranks the blocks itself, which leaves the ranking to it.
+    pub fn ranked_by_attention(
+        &self,
+        attention: &impl AttentionKernel<Backend = B>,
+        topology: &BatchTopology<B>,
+        cache: KVCacheState,
+    ) -> bool {
+        self.requires_block_ranking(topology, cache)
+            && attention.covers_sparse_layer(
+                self.config.num_heads,
+                self.config.head_dim,
+                topology.size(),
+                self.candidates(topology, cache),
+            )
+    }
+
+    fn requires_block_ranking(
+        &self,
+        topology: &BatchTopology<B>,
+        cache: KVCacheState,
+    ) -> bool {
+        (cache.prefix_len() + topology.size()) / self.config.compression_ratio
+            > self.config.token_budget / self.config.compression_ratio
+    }
+
+    fn candidates(
+        &self,
+        topology: &BatchTopology<B>,
+        cache: KVCacheState,
+    ) -> u32 {
+        if topology.nodes().is_none() {
+            (cache.prefix_len() + topology.size()) / self.config.compression_ratio
+        } else {
+            cache.prefix_len() / self.config.compression_ratio + topology.size()
+        }
+    }
+
+    /// `projected` starts at the indexer Q/K heads. `ranked_by_attention` leaves the ranking to the attention kernel.
     pub fn encode(
         &self,
         keys: &mut IndexerCache<B>,
@@ -109,6 +148,7 @@ impl<B: Backend> Indexer<B> {
         rope: &RoPE<B>,
         topology: &BatchTopology<B>,
         cache: KVCacheState,
+        ranked_by_attention: bool,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<Option<KeyBlocks<B::ScratchBuffer>>, B::Error> {
         let prefix = cache.prefix_len();
@@ -116,7 +156,7 @@ impl<B: Backend> Indexer<B> {
         let block_budget = self.config.token_budget / self.config.compression_ratio;
         let suffix = topology.size();
         assert!(suffix <= ATTENTION_SUFFIX_CAPACITY);
-        let requires_block_ranking = (prefix + suffix) / self.config.compression_ratio > block_budget;
+        let requires_block_ranking = self.requires_block_ranking(topology, cache);
         let query_heads = if requires_block_ranking {
             self.config.num_heads
         } else {
@@ -136,6 +176,12 @@ impl<B: Backend> Indexer<B> {
             (&mut query_blocks).subrange_mut(block_ids_bytes..),
             command_buffer,
         );
+        if ranked_by_attention {
+            return Ok(Some(KeyBlocks {
+                query_blocks,
+                blocks_per_query: block_budget,
+            }));
+        }
         let query_rows = suffix * query_heads;
         let (mut query_codes, mut query_scales) = if requires_block_ranking {
             let codes = command_buffer.allocate_scratch(query_rows as usize * self.config.head_dim as usize)?;
@@ -179,11 +225,6 @@ impl<B: Backend> Indexer<B> {
             return Ok(None);
         }
         let (query_codes, query_scales) = query_codes.zip(query_scales).expect("block ranking requires query buffers");
-        let candidates = if topology.nodes().is_none() {
-            (prefix + suffix) / self.config.compression_ratio
-        } else {
-            prefix / self.config.compression_ratio + suffix
-        };
         self.kernel.select_blocks(
             &query_codes,
             &query_scales,
@@ -192,7 +233,7 @@ impl<B: Backend> Indexer<B> {
             suffix,
             prefix,
             ATTENTION_SUFFIX_CAPACITY,
-            candidates,
+            self.candidates(topology, cache),
             KeyBlocks {
                 query_blocks: &mut query_blocks,
                 blocks_per_query: block_budget,
@@ -204,6 +245,30 @@ impl<B: Backend> Indexer<B> {
             query_blocks,
             blocks_per_query: block_budget,
         }))
+    }
+
+    /// The ranking left to the attention kernel, which writes the selection into `selected`.
+    pub fn ranking<'a>(
+        &'a self,
+        selected: &'a mut KeyBlocks<B::ScratchBuffer>,
+        keys: &'a mut IndexerCache<B>,
+        topology: &BatchTopology<B>,
+        cache: KVCacheState,
+    ) -> BlockRanking<'a, B> {
+        BlockRanking {
+            norm_params: self.norm_params,
+            norm_scales: [self.query_norm_scales.as_ref(), self.key_norm_scales.as_ref()],
+            key_codes: &mut keys.block_codes,
+            key_scales: &mut keys.block_scales,
+            raw_keys: &mut keys.unpooled_keys,
+            raw_rope_coordinates: keys.unpooled_rope_coordinates.as_mut(),
+            cached_block_row: ATTENTION_SUFFIX_CAPACITY,
+            candidates: self.candidates(topology, cache),
+            selected: KeyBlocks {
+                query_blocks: &mut selected.query_blocks,
+                blocks_per_query: selected.blocks_per_query,
+            },
+        }
     }
 }
 
