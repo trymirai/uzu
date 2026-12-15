@@ -35,8 +35,6 @@ if [ -n "${{FOUND_APP}}" ]; then
 fi
 
 for APP_PATH in "${{APP_CANDIDATES[@]}}"; do
-  ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${{APP_PATH}}/Contents/Info.plist" 2>/dev/null || true)"
-  [ "${{ID}}" = "{BUNDLE_ID}" ] || continue
   CLI="${{APP_PATH}}/Contents/Resources/bin/uzu"
   if [ -x "${{CLI}}" ]; then
     exec "${{CLI}}" "$@"
