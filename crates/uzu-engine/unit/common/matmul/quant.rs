@@ -591,9 +591,8 @@ fn run_quant_with_output<B: Backend, T: DataTypeRepr + Float, O: DataTypeRepr>(
     buffers: &mut QuantBuffers<B, T>,
     input: &QuantInput<T>,
 ) -> Vec<O> {
-    let mut matmul =
-        <B::Kernels as Kernels<B>>::MatmulKernel::new(context, T::data_type(), T::data_type(), O::data_type())
-            .expect("MatmulKernel");
+    let matmul = <B::Kernels as Kernels<B>>::MatmulKernel::new(context, T::data_type(), T::data_type(), O::data_type())
+        .expect("MatmulKernel");
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     matmul.encode(quant_arguments(buffers, input), &mut command_buffer).expect("encode quant");
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();

@@ -1,5 +1,4 @@
 use derive_more::Debug;
-use parking_lot::Mutex;
 use thiserror::Error;
 
 use crate::{
@@ -39,7 +38,7 @@ pub enum LinearMatmulError<B: Backend> {
 }
 
 pub struct LinearMatmul<B: Backend> {
-    kernel: Mutex<<B::Kernels as Kernels<B>>::MatmulKernel>,
+    kernel: <B::Kernels as Kernels<B>>::MatmulKernel,
     matrix: WeightMatrix<B>,
     biases: Option<B::GlobalGpuBuffer>,
     output_hadamard_factors: Option<B::GlobalGpuBuffer>,
@@ -104,7 +103,7 @@ impl<B: Backend> LinearMatmul<B> {
         .map_err(LinearMatmulError::Matmul)?;
 
         Ok(Self {
-            kernel: Mutex::new(kernel),
+            kernel,
             matrix,
             biases,
             output_hadamard_factors,
@@ -119,14 +118,12 @@ impl<B: Backend> LinearMatmul<B> {
         &mut self,
         context: &B::Context,
     ) -> Result<ActivationFormat, B::Error> {
-        {
-            let shape = self.matmul_shape(1, ActivationFormat::Bf16);
-            let kernel = self.kernel.lock();
-            self.matrix.optimize_weights_layout(|weights| kernel.optimize_weights_layout(&shape, weights, context))?;
-        }
+        let shape = self.matmul_shape(1, ActivationFormat::Bf16);
+        self.matrix.optimize_weights_layout(|weights| self.kernel.optimize_weights_layout(&shape, weights, context))?;
+        // Recompute in case `signed_codes` are updated.
         let shape = self.matmul_shape(1, ActivationFormat::Bf16);
         self.prepared_activation_format =
-            self.kernel.lock().activation_preparation(&shape, self.matmul_b().weights_layout(), context);
+            self.kernel.activation_preparation(&shape, self.matmul_b().weights_layout(), context);
         Ok(self.prepared_activation_format)
     }
 
@@ -165,7 +162,6 @@ impl<B: Backend> LinearMatmul<B> {
             return Err(LinearEncodeError::UnsupportedInput("Trellis weights require Kronecker-prepared input"));
         }
         self.kernel
-            .lock()
             .encode(
                 MatmulArguments {
                     a,
@@ -257,7 +253,7 @@ impl<B: Backend> Linear<B> for LinearMatmul<B> {
     ) -> ActivationFormat {
         let mut shape = self.matmul_shape(batch_dim, ActivationFormat::Bf16);
         shape.n = output_dim.unwrap_or(self.output_dim);
-        self.kernel.lock().select_activation_format(
+        self.kernel.select_activation_format(
             &shape,
             self.matmul_b().weights_layout(),
             self.prepared_activation_format,

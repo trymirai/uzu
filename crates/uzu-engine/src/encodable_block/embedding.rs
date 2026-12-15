@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use derive_more::Debug;
-use parking_lot::Mutex;
 use thiserror::Error;
 
 use crate::{
@@ -51,7 +50,7 @@ enum EmbeddingTying<B: Backend> {
     Tied {
         table: EmbeddingTable<B>,
         matrix: Arc<WeightMatrix<B>>,
-        readout: Mutex<<B::Kernels as Kernels<B>>::MatmulKernel>,
+        readout: <B::Kernels as Kernels<B>>::MatmulKernel,
     },
     Untied {
         input_table: EmbeddingTable<B>,
@@ -111,10 +110,8 @@ impl<B: Backend> Embedding<B> {
                 EmbeddingTying::Tied {
                     table,
                     matrix,
-                    readout: Mutex::new(
-                        <B::Kernels as Kernels<B>>::MatmulKernel::new(context, data_type, data_type, data_type)
-                            .map_err(EmbeddingError::Matmul)?,
-                    ),
+                    readout: <B::Kernels as Kernels<B>>::MatmulKernel::new(context, data_type, data_type, data_type)
+                        .map_err(EmbeddingError::Matmul)?,
                 }
             },
             AnyEmbeddingConfig::UntiedEmbeddingConfig(_) => {
@@ -320,7 +317,7 @@ impl<B: Backend> Embedding<B> {
                     n: output_dim,
                     k: self.model_dim,
                 };
-                readout.lock().encode(arguments, command_buffer).map_err(EmbeddingError::Matmul)?;
+                readout.encode(arguments, command_buffer).map_err(EmbeddingError::Matmul)?;
                 Ok(output)
             },
         }

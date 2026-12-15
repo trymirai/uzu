@@ -77,7 +77,7 @@ fn run_quant_metal<T: DataTypeRepr + Float>(
     dispatch: Option<GemmEngine>,
 ) -> Vec<T> {
     let mut buffers = QuantBuffers::<Metal, T>::allocate(context, input);
-    let mut matmul =
+    let matmul =
         MatmulMetalKernel::new(context, T::data_type(), T::data_type(), T::data_type()).expect("MatmulMetalKernel");
     if gemm_b_layout == GemmBLayout::MxuTiled {
         tile_weights(&matmul, &mut buffers, input, context);
@@ -342,7 +342,7 @@ fn quant_gemm_parameter_layout_prefix_matches_cpu(
     #[case] logical_n: u32,
 ) {
     let context = block_on(MetalContext::new()).expect("Metal context");
-    let mut matmul = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
+    let matmul = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
         &context,
         bf16::data_type(),
         bf16::data_type(),
@@ -645,7 +645,7 @@ fn gemv_mxu_tiled_prefix_preserves_output_bounds() {
     if !context.supports_mxu {
         return;
     }
-    let mut matmul = MatmulMetalKernel::new(&context, DataType::BF16, DataType::BF16, DataType::BF16).unwrap();
+    let matmul = MatmulMetalKernel::new(&context, DataType::BF16, DataType::BF16, DataType::BF16).unwrap();
     for m in [1, 4] {
         let input = QuantInput::<bf16>::new(m, 2048, 2080, 64, 8, QuantizationMethod::ScaleSymmetric, 0)
             .with_group_output()
@@ -770,7 +770,7 @@ fn gathered_gemv_reads_weight_layout_bf16(
 
     let gather_indices_buffer = crate::tests::helpers::create_buffer_with_data::<Metal, u32>(&context, &gather_indices);
     let mut buffers = QuantBuffers::<Metal, bf16>::allocate(&context, &input);
-    let mut matmul = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
+    let matmul = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
         &context,
         bf16::data_type(),
         bf16::data_type(),
@@ -834,7 +834,7 @@ fn run_packed_half_pipeline(
     let source_buffer = create_buffer_with_data::<Metal, bf16>(&context, &source);
     let factors_buffer = create_buffer_with_data::<Metal, i32>(&context, &factors);
     let mut reference_a = create_buffer::<Metal, bf16>(&context, (batch * k) as usize);
-    let mut gemm = GemmKernel::new(DataType::BF16, DataType::BF16, DataType::BF16);
+    let gemm = GemmKernel::new(DataType::BF16, DataType::BF16, DataType::BF16);
     let mut packed = create_buffer::<Metal, u32>(&context, packed_half_bytes(k, group_size, bits) / size_of::<u32>());
     let mut command_buffer = context.create_command_buffer(None, None).expect("Metal command buffer");
     if !gated {

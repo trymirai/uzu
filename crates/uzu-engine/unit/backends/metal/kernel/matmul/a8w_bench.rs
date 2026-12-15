@@ -163,7 +163,7 @@ fn encode_step(
     output: impl BufferMut<Metal>,
     prepare: &ActivationTransform<Metal>,
     hadamard: &ActivationTransform<Metal>,
-    matmul: &mut MetalMatmul,
+    matmul: &MetalMatmul,
     command_buffer: &mut Encoder<Metal>,
 ) {
     match path {
@@ -250,7 +250,7 @@ fn bench_bits(
     hadamard: &ActivationTransform<Metal>,
     bits: u32,
 ) {
-    let mut matmul = <MetalMatmul as MatmulKernel<Metal>>::new(context, DataType::BF16, DataType::BF16, DataType::BF16)
+    let matmul = <MetalMatmul as MatmulKernel<Metal>>::new(context, DataType::BF16, DataType::BF16, DataType::BF16)
         .expect("matmul kernel");
     let mut group = c.benchmark_group(format!("{}/Kernel/A8W/w{bits}", type_short_name::<Metal>()));
     group.sample_size(10);
@@ -279,7 +279,7 @@ fn bench_bits(
                 let benchmark_path =
                     format!("{}/Kernel/A8W/w{bits}/{}/{shape_label}", type_short_name::<Metal>(), path.label());
                 iter_encode_loop_named::<Metal, _>(context, bench, &benchmark_path, |command_buffer| {
-                    encode_step(path, &mut data, &mut output, prepare, hadamard, &mut matmul, command_buffer);
+                    encode_step(path, &mut data, &mut output, prepare, hadamard, &matmul, command_buffer);
                 });
             });
         }

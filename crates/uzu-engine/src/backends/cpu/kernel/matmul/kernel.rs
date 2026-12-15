@@ -91,7 +91,7 @@ impl MatmulKernel<Cpu> for MatmulCpuKernel {
     }
 
     fn encode(
-        &mut self,
+        &self,
         arguments: MatmulArguments<
             '_,
             Cpu,
