@@ -1,11 +1,11 @@
 /// Source pixels that one target pixel reads along one axis, and what their CatmullRom weights need.
 /// Same window and weights as `image::imageops::resize(.., FilterType::CatmullRom)`.
-pub struct ResizeTaps {
+struct ResizeTaps {
     /// First source pixel of the window
-    pub first: u32,
+    first: u32,
 
     /// One past the last source pixel: the window is [first, end), clamped to the image
-    pub end: u32,
+    end: u32,
 
     /// Center of the target pixel in source pixel indices (source pixel i is centered at i)
     center: f32,
@@ -31,7 +31,7 @@ fn catmull_rom(x: f32) -> f32 {
 }
 
 /// Taps of target pixel `target` when `source_size` pixels are resized to `target_size` along one axis.
-pub fn resize_taps(
+fn resize_taps(
     target: u32,
     source_size: u32,
     target_size: u32,
@@ -58,9 +58,47 @@ pub fn resize_taps(
 }
 
 /// Normalized weight of source pixel `source` from the window of `taps`; the weights of a window sum to 1
-pub fn resize_weight(
+fn resize_weight(
     taps: &ResizeTaps,
     source: u32,
 ) -> f32 {
     catmull_rom((source as f32 - taps.center) / taps.scale) / taps.weight_sum
+}
+
+/// Windows and weights of all target pixels along one axis, as `VisionImagePreprocess` reads them.
+pub struct ResizeTable {
+    /// [target_size, 2]: first and end source pixel of each window
+    pub windows: Box<[u32]>,
+
+    /// [target_size, window_capacity]: normalized weights of each window, from its first source pixel
+    pub weights: Box<[f32]>,
+
+    /// Length of the longest window
+    pub window_capacity: u32,
+}
+
+impl ResizeTable {
+    pub fn new(
+        source_size: u32,
+        target_size: u32,
+    ) -> Self {
+        let taps: Vec<ResizeTaps> =
+            (0..target_size).map(|target| resize_taps(target, source_size, target_size)).collect();
+        let window_capacity = taps.iter().map(|taps| taps.end - taps.first).max().unwrap_or(1);
+
+        let mut windows = Vec::with_capacity(2 * taps.len());
+        let mut weights = vec![0.0; taps.len() * window_capacity as usize];
+        for (target_weights, taps) in weights.chunks_exact_mut(window_capacity as usize).zip(&taps) {
+            windows.extend([taps.first, taps.end]);
+            for (weight, source) in target_weights.iter_mut().zip(taps.first..taps.end) {
+                *weight = resize_weight(taps, source);
+            }
+        }
+
+        Self {
+            windows: windows.into(),
+            weights: weights.into(),
+            window_capacity,
+        }
+    }
 }

@@ -9,7 +9,7 @@ use crate::{
         common::{
             CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu, Kernels,
             gpu_types::vision::{AlphaBackground, ENCODER_IMAGE_CHANNELS, PixelLayout},
-            kernel::{VisionImagePreprocessKernel, VisionPatchifyKernel},
+            kernel::{VisionImagePreprocessKernel, VisionPatchifyKernel, vision_resize::ResizeTable},
         },
     },
     config::vision::VisionConfig,
@@ -226,41 +226,15 @@ impl<B: Backend> VisionModel<B> {
 
         let command_buffer = &mut *command_buffer.debug_group("vision encode");
 
-        // Default configuration for qwen models. Another models could have another values.
-        let alpha_background = AlphaBackground {
-            cell_size: 0,
-            light: u8::MAX as u32,
-            dark: u8::MAX as u32,
-        };
-
         let width = grid.width * patch_size;
         let height = grid.height * patch_size;
-        let source = command_buffer.allocate_constant_from_slice(&image.pixels).map_err(VisionEncodeError::Backend)?;
-        let mut pixels = command_buffer
-            .allocate_scratch((width * height * ENCODER_IMAGE_CHANNELS) as usize)
-            .map_err(VisionEncodeError::Backend)?;
-        let pixel_layout = pixel_layout(&image.layout);
-        let image_preprocess = self
-            .image_preprocess_kernels
-            .get(&pixel_layout)
-            .ok_or_else(|| VisionEncodeError::PixelLayoutNotSupported(format!("{pixel_layout:?}")))?;
-        image_preprocess.encode(
-            &source,
-            image.width,
-            image.height,
-            &mut pixels,
-            width,
-            height,
-            alpha_background,
-            command_buffer,
-        );
+        let pixels = self.preprocess(command_buffer, image, width, height)?;
 
         let linear_rows = linear_rows_count(rows);
         let mut patches = command_buffer
             .allocate_scratch_for_shape(&[linear_rows, patch_dim], self.data_type)
             .map_err(VisionEncodeError::Backend)?;
         command_buffer.encode_fill(&mut patches, 0);
-
         self.patchify.encode(
             &pixels,
             &mut patches,
@@ -301,6 +275,61 @@ impl<B: Backend> VisionModel<B> {
         image: &VisionImage,
     ) -> Result<usize, VisionImageError> {
         Ok(self.patch_grid(image)?.merged().cell_count() as usize)
+    }
+
+    fn preprocess(
+        &self,
+        command_buffer: &mut Encoder<B>,
+        image: &VisionImage,
+        width: u32,
+        height: u32,
+    ) -> Result<B::ScratchBuffer, VisionEncodeError<B>> {
+        let source = command_buffer.allocate_constant_from_slice(&image.pixels).map_err(VisionEncodeError::Backend)?;
+        let mut pixels = command_buffer
+            .allocate_scratch((width * height * ENCODER_IMAGE_CHANNELS) as usize)
+            .map_err(VisionEncodeError::Backend)?;
+
+        // Default configuration for qwen models. Another models could have another values.
+        let alpha_background = AlphaBackground {
+            cell_size: 0,
+            light: u8::MAX as u32,
+            dark: u8::MAX as u32,
+        };
+
+        let x_table = ResizeTable::new(image.width, width);
+        let y_table = ResizeTable::new(image.height, height);
+        let x_windows =
+            command_buffer.allocate_constant_from_slice(&x_table.windows).map_err(VisionEncodeError::Backend)?;
+        let x_weights =
+            command_buffer.allocate_constant_from_slice(&x_table.weights).map_err(VisionEncodeError::Backend)?;
+        let y_windows =
+            command_buffer.allocate_constant_from_slice(&y_table.windows).map_err(VisionEncodeError::Backend)?;
+        let y_weights =
+            command_buffer.allocate_constant_from_slice(&y_table.weights).map_err(VisionEncodeError::Backend)?;
+        let pixel_layout = pixel_layout(&image.layout);
+
+        let image_preprocess = self
+            .image_preprocess_kernels
+            .get(&pixel_layout)
+            .ok_or_else(|| VisionEncodeError::PixelLayoutNotSupported(format!("{pixel_layout:?}")))?;
+        image_preprocess.encode(
+            &source,
+            image.width,
+            image.height,
+            &mut pixels,
+            width,
+            height,
+            alpha_background,
+            &x_windows,
+            &x_weights,
+            x_table.window_capacity,
+            &y_windows,
+            &y_weights,
+            y_table.window_capacity,
+            command_buffer,
+        );
+
+        Ok(pixels)
     }
 
     fn patch_grid(

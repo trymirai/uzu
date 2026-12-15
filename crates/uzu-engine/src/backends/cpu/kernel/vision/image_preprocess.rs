@@ -1,4 +1,4 @@
-use std::slice;
+use std::{ops::Range, slice};
 
 use uzu_engine_macros::kernel;
 
@@ -6,10 +6,7 @@ use crate::backends::{
     common::gpu_types::vision::{
         AlphaBackground, ColorChannel, ENCODER_IMAGE_CHANNELS, MAX_CHANNEL_VALUE, PixelLayout,
     },
-    cpu::kernel::vision::{
-        color::{background_alpha, blend_alpha, get_channel},
-        resize::{resize_taps, resize_weight},
-    },
+    cpu::kernel::vision::color::{background_alpha, blend_alpha, get_channel},
 };
 
 const COLOR_CHANNELS: [ColorChannel; ENCODER_IMAGE_CHANNELS as usize] =
@@ -25,6 +22,12 @@ pub fn vision_image_preprocess(
     dst_width: u32,
     dst_height: u32,
     alpha_background: AlphaBackground,
+    x_windows: *const u32,
+    x_weights: *const f32,
+    x_window_capacity: u32,
+    y_windows: *const u32,
+    y_weights: *const f32,
+    y_window_capacity: u32,
     #[specialize] src_layout: PixelLayout,
 ) {
     let pixel_size = src_layout.pixel_size();
@@ -32,28 +35,30 @@ pub fn vision_image_preprocess(
     let target_length = dst_width as usize * dst_height as usize * ENCODER_IMAGE_CHANNELS as usize;
     let src_pixels = unsafe { slice::from_raw_parts(src_pixels, source_length) };
     let dst_pixels = unsafe { slice::from_raw_parts_mut(dst_pixels, target_length) };
+    let x_windows = unsafe { slice::from_raw_parts(x_windows, 2 * dst_width as usize) };
+    let x_weights = unsafe { slice::from_raw_parts(x_weights, dst_width as usize * x_window_capacity as usize) };
+    let y_windows = unsafe { slice::from_raw_parts(y_windows, 2 * dst_height as usize) };
+    let y_weights = unsafe { slice::from_raw_parts(y_weights, dst_height as usize * y_window_capacity as usize) };
 
     for y in 0..dst_height {
-        let resize_taps_y = resize_taps(y, src_height, dst_height);
+        let (sources_y, weights_y) = window(y_windows, y_weights, y_window_capacity, y);
         for x in 0..dst_width {
-            let resize_taps_x = resize_taps(x, src_width, dst_width);
+            let (sources_x, weights_x) = window(x_windows, x_weights, x_window_capacity, x);
             let mut pixel = [0.0f32; ENCODER_IMAGE_CHANNELS as usize];
-            for source_x in resize_taps_x.first..resize_taps_x.end {
+            for (source_x, &weight_x) in sources_x.zip(weights_x) {
                 let mut column = [0.0f32; ENCODER_IMAGE_CHANNELS as usize];
-                for source_y in resize_taps_y.first..resize_taps_y.end {
+                for (source_y, &weight_y) in sources_y.clone().zip(weights_y) {
                     let pixel_idx = ((source_y * src_width + source_x) * pixel_size) as usize;
                     let pixel_ptr = &src_pixels[pixel_idx..];
                     let alpha = get_channel(pixel_ptr, src_layout, ColorChannel::Alpha);
                     let background = background_alpha(source_x, source_y, &alpha_background);
-                    let weight = resize_weight(&resize_taps_y, source_y);
                     for (column, channel) in column.iter_mut().zip(COLOR_CHANNELS) {
                         let blended = blend_alpha(get_channel(pixel_ptr, src_layout, channel), alpha, background);
-                        *column += blended as f32 * weight;
+                        *column += blended as f32 * weight_y;
                     }
                 }
-                let weight = resize_weight(&resize_taps_x, source_x);
                 for (value, column) in pixel.iter_mut().zip(column) {
-                    *value += column * weight;
+                    *value += column * weight_x;
                 }
             }
 
@@ -63,4 +68,16 @@ pub fn vision_image_preprocess(
             }
         }
     }
+}
+
+/// Source pixels of the window of `target` along one axis, and their weights
+fn window<'a>(
+    windows: &[u32],
+    weights: &'a [f32],
+    window_capacity: u32,
+    target: u32,
+) -> (Range<u32>, &'a [f32]) {
+    let (first, end) = (windows[2 * target as usize], windows[2 * target as usize + 1]);
+    let weights_first = target as usize * window_capacity as usize;
+    (first..end, &weights[weights_first..weights_first + (end - first) as usize])
 }

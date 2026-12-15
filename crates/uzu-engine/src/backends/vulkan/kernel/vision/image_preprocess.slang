@@ -1,7 +1,6 @@
 import definitions;
 import generated.vision;
 import vision.color;
-import vision.resize;
 
 // SPIR-V `Round` leaves the direction of .5 to the driver; Metal and Rust round it away from zero.
 uint8_t round_channel(float value) {
@@ -10,7 +9,7 @@ uint8_t round_channel(float value) {
   return uint8_t(clamped - whole >= 0.5 ? whole + 1.0 : whole);
 }
 
-// Prepares image to patchifying, see `metal/kernel/vision/image_preprocess.metal`.
+// Prepares image to patchifying, see `metal/kernel/vision/image_preprocess.metal`. One thread per target pixel.
 [[Kernel]] [[Public]] func VisionImagePreprocess(
   Ptr<uint8_t, Access.Read> src_pixels,
   uint src_width,
@@ -19,17 +18,25 @@ uint8_t round_channel(float value) {
   uint dst_width,
   uint dst_height,
   AlphaBackground alpha_background,
+  Ptr<uint, Access.Read> x_windows,
+  Ptr<float, Access.Read> x_weights,
+  uint x_window_capacity,
+  Ptr<uint, Access.Read> y_windows,
+  Ptr<float, Access.Read> y_weights,
+  uint y_window_capacity,
   [[Specialize]] PixelLayout src_layout,
   [[Axis("dst_width", "64")]] uint x,
   [[Axis("dst_height", "1")]] uint y,
 ) {
-  let resize_taps_x = resize_taps(x, src_width, dst_width);
-  let resize_taps_y = resize_taps(y, src_height, dst_height);
+  let first_x = x_windows[2 * x];
+  let end_x = x_windows[2 * x + 1];
+  let first_y = y_windows[2 * y];
+  let end_y = y_windows[2 * y + 1];
 
   var pixel = float3(0.0);
-  for (uint source_x = resize_taps_x.first; source_x < resize_taps_x.end; ++source_x) {
+  for (uint source_x = first_x; source_x < end_x; ++source_x) {
     var column = float3(0.0);
-    for (uint source_y = resize_taps_y.first; source_y < resize_taps_y.end; ++source_y) {
+    for (uint source_y = first_y; source_y < end_y; ++source_y) {
       let pixel_idx = (source_y * src_width + source_x) * pixel_size(src_layout);
       let pixel_ptr = src_pixels + pixel_idx;
       var color = uint3(
@@ -46,9 +53,9 @@ uint8_t round_channel(float value) {
           blend_alpha(color.z, alpha, background),
         );
       }
-      column += float3(color) * resize_weight(resize_taps_y, source_y);
+      column += float3(color) * y_weights[y * y_window_capacity + source_y - first_y];
     }
-    pixel += column * resize_weight(resize_taps_x, source_x);
+    pixel += column * x_weights[x * x_window_capacity + source_x - first_x];
   }
 
   let target_idx = (y * dst_width + x) * ENCODER_IMAGE_CHANNELS;
