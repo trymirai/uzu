@@ -51,7 +51,7 @@ jobs:
 
       - name: Check with cargo-deny
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: cargo deny --exclude mirai-gui check -D warnings
+        run: cargo deny --exclude uzu-gui check -D warnings
 
       - name: Check sync
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
@@ -209,14 +209,14 @@ jobs:
             cargo tools test "$language"
           done
 
-  linters-mirai-gui:
-    name: linters (mirai-gui)
+  linters-uzu-gui:
+    name: linters (uzu-gui)
     runs-on: prefect-github-actions
     timeout-minutes: 120
 
     defaults:
       run:
-        working-directory: apps/mirai-gui
+        working-directory: apps/uzu-gui
 
     steps:
       - uses: actions/checkout@v7
@@ -240,17 +240,17 @@ jobs:
 
       - name: Check with cargo-deny
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        working-directory: apps/mirai-gui/desktop
+        working-directory: apps/uzu-gui/desktop
         run: cargo deny check -D warnings
 
-  tests-mirai-gui:
-    name: tests (mirai-gui)
+  tests-uzu-gui:
+    name: tests (uzu-gui)
     runs-on: prefect-github-actions
     timeout-minutes: 120
 
     defaults:
       run:
-        working-directory: apps/mirai-gui
+        working-directory: apps/uzu-gui
 
     env:
       CARGO_ENCODED_RUSTFLAGS: "-Dwarnings"
@@ -265,8 +265,8 @@ jobs:
       - name: Run client tests
         run: pnpm test
 
-  build-mirai-gui:
-    name: build (mirai-gui, ${{ matrix.host }})
+  build-uzu-gui:
+    name: build (uzu-gui, ${{ matrix.host }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
 
@@ -277,21 +277,21 @@ jobs:
             runner: 'prefect-github-actions'
             target: 'aarch64-apple-darwin'
             bundle: 'dmg/*.dmg'
-            artifact: 'mirai-gui-macos-arm64'
+            artifact: 'uzu-gui-macos-arm64'
           - host: 'linux'
             runner: 'ubuntu-22.04'
             target: 'x86_64-unknown-linux-gnu'
             bundle: 'deb/*.deb'
-            artifact: 'mirai-gui-linux-x86_64'
+            artifact: 'uzu-gui-linux-x86_64'
           - host: 'windows'
             runner: 'windows-2025'
             target: 'x86_64-pc-windows-msvc'
             bundle: 'nsis/*.exe'
-            artifact: 'mirai-gui-windows-x86_64'
+            artifact: 'uzu-gui-windows-x86_64'
 
     defaults:
       run:
-        working-directory: apps/mirai-gui
+        working-directory: apps/uzu-gui
 
     steps:
       - uses: actions/checkout@v7
@@ -381,7 +381,7 @@ jobs:
     name: completed
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    needs: [linters, tests, validate-bindings, linters-mirai-gui, tests-mirai-gui, build-mirai-gui, build-kotlin-android, build-uzu-pi-extension]
+    needs: [linters, tests, validate-bindings, linters-uzu-gui, tests-uzu-gui, build-uzu-gui, build-kotlin-android, build-uzu-pi-extension]
     if: ${{ always() }}
 
     steps:
@@ -389,8 +389,8 @@ jobs:
           [ "${{ needs.linters.result }}" = success ]
           [ "${{ needs.tests.result }}" = success ]
           [ "${{ needs.validate-bindings.result }}" = success ]
-          [ "${{ needs.linters-mirai-gui.result }}" = success ]
-          [ "${{ needs.tests-mirai-gui.result }}" = success ]
-          [ "${{ needs.build-mirai-gui.result }}" = success ]
+          [ "${{ needs.linters-uzu-gui.result }}" = success ]
+          [ "${{ needs.tests-uzu-gui.result }}" = success ]
+          [ "${{ needs.build-uzu-gui.result }}" = success ]
           [ "${{ needs.build-kotlin-android.result }}" = success ]
           [ "${{ needs.build-uzu-pi-extension.result }}" = success ]

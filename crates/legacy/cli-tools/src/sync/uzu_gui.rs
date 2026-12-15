@@ -8,7 +8,7 @@ use crate::{
 
 /// Writes the app's macOS Tauri config, which Tauri merges over `tauri.conf.json`, so the minimum macOS version
 /// follows platforms.toml.
-pub struct MiraiGuiSyncTask;
+pub struct UzuGuiSyncTask;
 
 #[derive(Serialize)]
 struct TauriConfig<'a> {
@@ -27,7 +27,7 @@ struct MacOsBundle<'a> {
     minimum_system_version: &'a str,
 }
 
-impl SyncTask for MiraiGuiSyncTask {
+impl SyncTask for UzuGuiSyncTask {
     fn process(
         &self,
         platforms: &PlatformsConfig,

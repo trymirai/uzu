@@ -1,5 +1,5 @@
 {
-  "name": "mirai-gui",
+  "name": "uzu-gui",
   "version": "0.7.14",
   "author": "Mirai Team",
   "type": "module",
@@ -20,8 +20,8 @@
     "typecheck": "tsc -p client/tsconfig.json --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
-    "lint:rust": "cargo clippy -p mirai-gui --all-targets -- -D warnings",
-    "test:rust": "cargo test -p mirai-gui",
+    "lint:rust": "cargo clippy -p uzu-gui --all-targets -- -D warnings",
+    "test:rust": "cargo test -p uzu-gui",
     "check": "pnpm typecheck && pnpm lint && pnpm test && pnpm lint:rust && pnpm test:rust",
     "format": "prettier --write \"**/*.{js,jsx,ts,tsx,json,css,md}\"",
     "format:check": "prettier --check \"**/*.{js,jsx,ts,tsx,json,css,md}\""

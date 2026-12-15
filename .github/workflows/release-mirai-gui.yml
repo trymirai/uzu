@@ -38,7 +38,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          STAMPED="$(node -p "require('./apps/mirai-gui/package.json').version")"
+          STAMPED="$(node -p "require('./apps/uzu-gui/package.json').version")"
           echo "version=${STAMPED}" >> "$GITHUB_OUTPUT"
           if [ "${GITHUB_EVENT_NAME}" = workflow_dispatch ]; then
             echo "build=true" >> "$GITHUB_OUTPUT"
@@ -50,7 +50,7 @@ jobs:
             exit 0
           fi
           if [ "${STAMPED}" != "${TAG}" ]; then
-            echo "apps/mirai-gui/package.json is at ${STAMPED}, tag is ${TAG}: cargo tools sync did not run before tagging" >&2
+            echo "apps/uzu-gui/package.json is at ${STAMPED}, tag is ${TAG}: cargo tools sync did not run before tagging" >&2
             exit 1
           fi
           # latest.json is attached after every other asset.
@@ -72,7 +72,7 @@ jobs:
 
     defaults:
       run:
-        working-directory: apps/mirai-gui
+        working-directory: apps/uzu-gui
 
     env:
       TAG: ${{ github.event.release.tag_name }}
@@ -142,8 +142,8 @@ jobs:
               '--target', target, '--no-default-features', '--features', ','.join(features),
           ], env=env, check=True)
           PY
-          install -d apps/mirai-gui/desktop/resources/cli
-          install -m 755 target/aarch64-apple-darwin/release/uzu-cli apps/mirai-gui/desktop/resources/cli/uzu
+          install -d apps/uzu-gui/desktop/resources/cli
+          install -m 755 target/aarch64-apple-darwin/release/uzu-cli apps/uzu-gui/desktop/resources/cli/uzu
 
       - name: Import signing certificate and read its identity
         run: |
@@ -296,7 +296,7 @@ jobs:
 
     defaults:
       run:
-        working-directory: apps/mirai-gui
+        working-directory: apps/uzu-gui
 
     steps:
       - uses: actions/checkout@v7

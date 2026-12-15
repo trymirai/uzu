@@ -196,7 +196,7 @@
               (craneLibNixCC.fileset.cargoTomlAndLock ./.)
               (craneLibNixCC.fileset.configToml ./.)
               ./crates
-              (craneLibNixCC.fileset.commonCargoSources ./apps/mirai-gui/desktop)
+              (craneLibNixCC.fileset.commonCargoSources ./apps/uzu-gui/desktop)
               (craneLibNixCC.fileset.commonCargoSources ./scripts/benchmarks/engine-uzu)
             ];
           };

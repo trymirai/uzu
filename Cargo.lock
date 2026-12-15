@@ -4825,36 +4825,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mirai-gui"
-version = "0.7.14"
-dependencies = [
- "block2",
- "dirs",
- "futures",
- "hanashi",
- "jiff",
- "objc2",
- "objc2-app-kit",
- "objc2-foundation",
- "plist",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tauri-plugin-notification",
- "tauri-plugin-single-instance",
- "tauri-plugin-updater",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tracing-appender",
- "uuid",
- "uzu",
-]
-
-[[package]]
 name = "mock-registry"
 version = "0.7.14"
 dependencies = [
@@ -10268,6 +10238,36 @@ version = "0.7.14"
 dependencies = [
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "uzu-gui"
+version = "0.7.14"
+dependencies = [
+ "block2",
+ "dirs",
+ "futures",
+ "hanashi",
+ "jiff",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "plist",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tauri-plugin-notification",
+ "tauri-plugin-single-instance",
+ "tauri-plugin-updater",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-appender",
+ "uuid",
+ "uzu",
 ]
 
 [[package]]

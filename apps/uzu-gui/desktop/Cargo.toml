@@ -1,5 +1,5 @@
 [package]
-name = "mirai-gui"
+name = "uzu-gui"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
