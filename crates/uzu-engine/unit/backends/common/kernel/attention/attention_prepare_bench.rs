@@ -39,7 +39,7 @@ fn bench_backend<B: Backend>(c: &mut Criterion) {
     let context = block_on(<B as Backend>::Context::new()).unwrap();
     let mut rng = SmallRng::seed_from_u64(42);
     let layout = kv_layout::<B>(&context, HEAD_DIM, NUM_KV_HEADS);
-    let kernel = <<B as Backend>::Kernels as Kernels>::AttentionPrepareKernel::new(
+    let kernel = <<B as Backend>::Kernels as Kernels<B>>::AttentionPrepareKernel::new(
         &context,
         DataType::BF16,
         HEAD_DIM,

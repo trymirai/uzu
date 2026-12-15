@@ -63,7 +63,7 @@ fn path_tokens(
 #[uzu_test]
 fn attention_matches_cpu() {
     let metal = block_on(<Metal as Backend>::Context::new()).unwrap();
-    type Prepare = <<Metal as Backend>::Kernels as Kernels>::AttentionPrepareKernel;
+    type Prepare = <<Metal as Backend>::Kernels as Kernels<Metal>>::AttentionPrepareKernel;
     const NAN: u16 = bf16::NAN.to_bits();
     const DENORMAL: u16 = 1; // 1 / scale overflows to inf
     for (use_mxu, sparse) in [(false, false), (false, true), (true, false), (true, true)]

@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer, Kernels,
+        Backend, BufferMut, BufferRef, Encoder, Kernels,
         gpu_types::confidence_head::{ConfidenceHeadParams, POOL_INPUTS},
         kernel::ConfidenceHeadNodesKernel,
     },
@@ -10,7 +10,7 @@ use crate::{
 };
 
 pub struct Nodes<B: Backend> {
-    kernel: <B::Kernels as Kernels>::ConfidenceHeadNodesKernel,
+    kernel: <B::Kernels as Kernels<B>>::ConfidenceHeadNodesKernel,
     pool_entry_weights: B::GlobalGpuBuffer,
     pool_entry_biases: B::GlobalGpuBuffer,
     pool_hidden_weights: B::GlobalGpuBuffer,
@@ -42,25 +42,25 @@ impl<B: Backend> Nodes<B> {
             pool_hidden_biases,
             pool_out_weights,
             pool_out_biases,
-            kernel: <B::Kernels as Kernels>::ConfidenceHeadNodesKernel::new(context, width, pool)
+            kernel: <B::Kernels as Kernels<B>>::ConfidenceHeadNodesKernel::new(context, width, pool)
                 .map_err(ConfidenceHeadError::Backend)?,
         })
     }
 
     pub fn encode(
         &self,
-        residual_logits: impl BufferRef<Backend = B>,
-        candidate_logits: impl BufferRef<Backend = B>,
-        pool_features: impl BufferRef<Backend = B>,
-        round_metadata: impl BufferRef<Backend = B>,
-        round_valid: impl BufferRef<Backend = B>,
-        draft: impl BufferRef<Backend = B>,
-        scores: impl BufferMut<Backend = B>,
-        nodes: impl BufferMut<Backend = B>,
-        node_inputs: impl BufferMut<Backend = B>,
+        residual_logits: impl BufferRef<B>,
+        candidate_logits: impl BufferRef<B>,
+        pool_features: impl BufferRef<B>,
+        round_metadata: impl BufferRef<B>,
+        round_valid: impl BufferRef<B>,
+        draft: impl BufferRef<B>,
+        scores: impl BufferMut<B>,
+        nodes: impl BufferMut<B>,
+        node_inputs: impl BufferMut<B>,
         params: ConfidenceHeadParams,
         rows: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) {
         self.kernel.encode(
             residual_logits,

@@ -294,8 +294,7 @@ pub struct VkMatmulKernel {
     quantize_a: HashMap<(bool, u32), ActivationQuantizeVulkanKernel>,
 }
 
-impl MatmulKernel for VkMatmulKernel {
-    type Backend = Vulkan;
+impl MatmulKernel<Vulkan> for VkMatmulKernel {
     type Error = Error;
     type WeightsLayout = GemmBLayout;
 
@@ -434,10 +433,10 @@ impl MatmulKernel for VkMatmulKernel {
         arguments: MatmulArguments<
             '_,
             Vulkan,
-            impl BufferRef<Backend = Vulkan>,
-            impl BufferRef<Backend = Vulkan>,
-            impl BufferMut<Backend = Vulkan>,
-            impl BufferRef<Backend = Vulkan>,
+            impl BufferRef<Vulkan>,
+            impl BufferRef<Vulkan>,
+            impl BufferMut<Vulkan>,
+            impl BufferRef<Vulkan>,
         >,
         command_buffer: &mut VkCommandBufferEncoding,
     ) -> Result<(), Error> {

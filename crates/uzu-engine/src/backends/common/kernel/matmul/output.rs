@@ -14,14 +14,14 @@ pub struct MatmulOutputError {
     ops: GemmDTransform,
 }
 
-pub struct MatmulOutput<'d, B: Backend, T: BufferMut<Backend = B>> {
+pub struct MatmulOutput<'d, B: Backend, T: BufferMut<B>> {
     pub values: T,
     /// Elements between output rows; `None` means the logical output width `n`.
     pub row_stride: Option<u32>,
     pub ops: MatmulDOps<'d, B>,
 }
 
-impl<'d, B: Backend, T: BufferMut<Backend = B>> MatmulOutput<'d, B, T> {
+impl<'d, B: Backend, T: BufferMut<B>> MatmulOutput<'d, B, T> {
     pub fn new(
         values: T,
         ops: MatmulDOps<'d, B>,

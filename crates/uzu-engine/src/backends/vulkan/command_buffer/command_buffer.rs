@@ -51,9 +51,7 @@ const SHADER_AND_TRANSFER_ACCESS: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
 
 pub struct VkCommandBuffer;
 
-impl CommandBuffer for VkCommandBuffer {
-    type Backend = Vulkan;
-
+impl CommandBuffer<Vulkan> for VkCommandBuffer {
     type Encoding = VkCommandBufferEncoding;
     type Executable = VkCommandBufferExecutable;
     type Pending = VkCommandBufferPending;
@@ -70,9 +68,7 @@ pub struct VkCommandBufferExecutable {
     error: Option<vk::Result>,
 }
 
-impl CommandBufferExecutable for VkCommandBufferExecutable {
-    type CommandBuffer = VkCommandBuffer;
-
+impl CommandBufferExecutable<Vulkan> for VkCommandBufferExecutable {
     fn submit(mut self) -> VkCommandBufferPending {
         let uploads = self.uploads.take().expect("executable owns uploads until submitted");
         let result = self.context.command_queue().submit(
@@ -101,9 +97,7 @@ pub struct VkCommandBufferPending {
     result: Result<oneshot::Receiver<Result<VkCommandBufferCompleted, Error>>, Error>,
 }
 
-impl CommandBufferPending for VkCommandBufferPending {
-    type CommandBuffer = VkCommandBuffer;
-
+impl CommandBufferPending<Vulkan> for VkCommandBufferPending {
     async fn wait_until_completed(self) -> Result<VkCommandBufferCompleted, Error> {
         match self.result {
             Ok(receiver) => receiver.await.expect("vulkan waiter thread exited before completing batch"),
@@ -144,9 +138,7 @@ impl VkCommandBufferCompleted {
     }
 }
 
-impl CommandBufferCompleted for VkCommandBufferCompleted {
-    type CommandBuffer = VkCommandBuffer;
-
+impl CommandBufferCompleted<Vulkan> for VkCommandBufferCompleted {
     fn gpu_execution_time(&self) -> Option<Duration> {
         self.gpu_execution_time
     }
@@ -435,9 +427,7 @@ impl Drop for VkCommandBufferEncoding {
     }
 }
 
-impl CommandBufferEncoding for VkCommandBufferEncoding {
-    type CommandBuffer = VkCommandBuffer;
-
+impl CommandBufferEncoding<Vulkan> for VkCommandBufferEncoding {
     fn context(&self) -> &VkContext {
         &self.context
     }
@@ -461,8 +451,8 @@ impl CommandBufferEncoding for VkCommandBufferEncoding {
 
     fn encode_copy(
         &mut self,
-        src: impl BufferRef<Backend = Vulkan>,
-        dst: impl BufferMut<Backend = Vulkan>,
+        src: impl BufferRef<Vulkan>,
+        dst: impl BufferMut<Vulkan>,
     ) {
         let (source, source_range) = src.parts();
         // Host staging memory stays alive until the batch completes, so the queue's staging budget covers it.
@@ -496,7 +486,7 @@ impl CommandBufferEncoding for VkCommandBufferEncoding {
 
     fn encode_fill(
         &mut self,
-        dst: impl BufferMut<Backend = Vulkan>,
+        dst: impl BufferMut<Vulkan>,
         value: u8,
     ) {
         let (destination, range) = dst.parts();

@@ -11,7 +11,7 @@ use self::{
 };
 use crate::{
     backends::common::{
-        Backend, Buffer, CommandBuffer, CommandBufferEncoding, gpu_types::attention_residual::ATTN_RES_MAX_SOURCES,
+        Backend, Buffer, CommandBufferEncoding, Encoder, gpu_types::attention_residual::ATTN_RES_MAX_SOURCES,
     },
     config::residual::{AnyConnectionConfig, AnyResidualConfig},
     data_type::DataType,
@@ -118,11 +118,8 @@ impl<B: Backend> ResidualConnection<B> {
         stream: ResidualStream<B>,
         row_count: u32,
         pre_norm: Option<&Normalization<B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-        body: impl FnOnce(
-            SublayerInput<B>,
-            &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-        ) -> Result<B::ScratchBuffer, E>,
+        command_buffer: &mut Encoder<B>,
+        body: impl FnOnce(SublayerInput<B>, &mut Encoder<B>) -> Result<B::ScratchBuffer, E>,
     ) -> Result<ResidualStream<B>, E> {
         Ok(match self {
             Self::Additive(connection) => ResidualStream::Single(connection.encode(
@@ -148,7 +145,7 @@ fn encode_pre_norm<B: Backend>(
     pre_norm: Option<&Normalization<B>>,
     input: MaybeOwned<'_, B::ScratchBuffer>,
     row_count: u32,
-    command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    command_buffer: &mut Encoder<B>,
 ) -> Result<B::ScratchBuffer, ResidualEncodeError<B>> {
     match (pre_norm, input) {
         (Some(pre_norm), input) => pre_norm
@@ -206,7 +203,7 @@ impl<B: Backend> ResidualHead<B> {
         &self,
         embeddings: B::ScratchBuffer,
         row_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<ResidualStream<B>, B::Error> {
         match self {
             Self::Additive => Ok(ResidualStream::Single(embeddings)),
@@ -229,7 +226,7 @@ impl<B: Backend> ResidualHead<B> {
     pub fn restart_loop(
         &self,
         stream: &mut ResidualStream<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), B::Error> {
         match self {
             Self::BlockAttention(head) => head.restart_loop(stream, command_buffer),
@@ -247,7 +244,7 @@ impl<B: Backend> ResidualHead<B> {
         &self,
         stream: &ResidualStream<B>,
         row_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, B::Error> {
         match (self, stream) {
             (Self::Additive, ResidualStream::Single(stream)) => {
@@ -267,7 +264,7 @@ impl<B: Backend> ResidualHead<B> {
         stream: &ResidualStream<B>,
         row_offset: u32,
         row_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<Option<B::ScratchBuffer>, ResidualEncodeError<B>> {
         match self {
             Self::Additive => Ok(None),

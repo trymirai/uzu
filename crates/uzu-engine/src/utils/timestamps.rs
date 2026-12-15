@@ -45,7 +45,7 @@ impl Drop for TimestampSender {
     }
 }
 
-pub fn record<Encoding: CommandBufferEncoding>(
+pub fn record<B: Backend, Encoding: CommandBufferEncoding<B>>(
     command_buffer: Encoding,
     timestamps: Option<&TimestampSender>,
 ) -> Encoding {
@@ -55,13 +55,10 @@ pub fn record<Encoding: CommandBufferEncoding>(
     }
 }
 
-pub async fn wait<Pending: CommandBufferPending>(
-    pending: Pending,
+pub async fn wait<B: Backend, P: CommandBufferPending<B>>(
+    pending: P,
     timestamps: Option<&TimestampSender>,
-) -> Result<
-    <Pending::CommandBuffer as CommandBuffer>::Completed,
-    <<Pending::CommandBuffer as CommandBuffer>::Backend as Backend>::Error,
-> {
+) -> Result<<B::CommandBuffer as CommandBuffer<B>>::Completed, B::Error> {
     let completed = pending.wait_until_completed().await?;
     if let Some(timestamps) = timestamps {
         let _ = timestamps.sender().send(completed.timestamps().into());

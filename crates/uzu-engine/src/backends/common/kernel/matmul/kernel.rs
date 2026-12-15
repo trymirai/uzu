@@ -2,7 +2,7 @@ use std::error::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer, Kernels,
+        Backend, BufferMut, BufferRef, Encoder,
         kernel::{
             ActivationQuantization,
             matmul::{
@@ -14,13 +14,12 @@ use crate::{
     data_type::DataType,
 };
 
-pub trait MatmulKernel: Sized + Send + Sync {
-    type Backend: Backend<Kernels: Kernels<MatmulKernel = Self>>;
+pub trait MatmulKernel<B: Backend>: Sized + Send + Sync {
     type Error: Error + Send + 'static;
     type WeightsLayout: Copy + Default + PartialEq + Send + Sync;
 
     fn new(
-        context: &<Self::Backend as Backend>::Context,
+        context: &B::Context,
         weights_data_type: DataType,
         input_data_type: DataType,
         output_data_type: DataType,
@@ -28,21 +27,14 @@ pub trait MatmulKernel: Sized + Send + Sync {
 
     fn encode(
         &mut self,
-        arguments: MatmulArguments<
-            '_,
-            Self::Backend,
-            impl BufferRef<Backend = Self::Backend>,
-            impl BufferRef<Backend = Self::Backend>,
-            impl BufferMut<Backend = Self::Backend>,
-            impl BufferRef<Backend = Self::Backend>,
-        >,
-        command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+        arguments: MatmulArguments<'_, B, impl BufferRef<B>, impl BufferRef<B>, impl BufferMut<B>, impl BufferRef<B>>,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), Self::Error>;
 
     fn select_activation_quantization(
         &self,
         _candidate: &MatmulShape,
-        _context: &<Self::Backend as Backend>::Context,
+        _context: &B::Context,
     ) -> Option<ActivationQuantization> {
         None
     }
@@ -51,7 +43,7 @@ pub trait MatmulKernel: Sized + Send + Sync {
         &self,
         _shape: &MatmulShape,
         _weights_layout: Self::WeightsLayout,
-        _context: &<Self::Backend as Backend>::Context,
+        _context: &B::Context,
     ) -> ActivationFormat {
         ActivationFormat::Bf16
     }
@@ -61,7 +53,7 @@ pub trait MatmulKernel: Sized + Send + Sync {
         _bf16_shape: &MatmulShape,
         _weights_layout: Self::WeightsLayout,
         _prepared: ActivationFormat,
-        _context: &<Self::Backend as Backend>::Context,
+        _context: &B::Context,
     ) -> ActivationFormat {
         ActivationFormat::Bf16
     }
@@ -69,9 +61,9 @@ pub trait MatmulKernel: Sized + Send + Sync {
     fn optimize_weights_layout(
         &self,
         a8_shape: &MatmulShape,
-        _weights: &mut <Self::Backend as Backend>::GlobalGpuBuffer,
-        _context: &<Self::Backend as Backend>::Context,
-    ) -> Result<(Self::WeightsLayout, bool), <Self::Backend as Backend>::Error> {
+        _weights: &mut B::GlobalGpuBuffer,
+        _context: &B::Context,
+    ) -> Result<(Self::WeightsLayout, bool), B::Error> {
         Ok((Self::WeightsLayout::default(), a8_shape.signed_codes))
     }
 }

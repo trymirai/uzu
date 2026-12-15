@@ -14,9 +14,7 @@ use crate::backends::{
 
 pub struct VkLinearizeChain(LinearizeChainVulkanKernel);
 
-impl LinearizeChainKernel for VkLinearizeChain {
-    type Backend = Vulkan;
-
+impl LinearizeChainKernel<Vulkan> for VkLinearizeChain {
     fn new(
         context: &VkContext,
         with_seeds: bool,
@@ -26,11 +24,11 @@ impl LinearizeChainKernel for VkLinearizeChain {
 
     fn encode(
         &self,
-        sampled: impl BufferRef<Backend = Vulkan>,
-        target_output_token: impl BufferRef<Backend = Vulkan>,
-        nodes: impl BufferMut<Backend = Vulkan>,
-        token_ids: impl BufferMut<Backend = Vulkan>,
-        seeds: Option<impl BufferMut<Backend = Vulkan>>,
+        sampled: impl BufferRef<Vulkan>,
+        target_output_token: impl BufferRef<Vulkan>,
+        nodes: impl BufferMut<Vulkan>,
+        token_ids: impl BufferMut<Vulkan>,
+        seeds: Option<impl BufferMut<Vulkan>>,
         chain_length: u32,
         budget: u32,
         prng_seed: u64,
@@ -55,9 +53,7 @@ impl LinearizeChainKernel for VkLinearizeChain {
 
 pub struct VkLinearizeTree(LinearizeTreeVulkanKernel);
 
-impl LinearizeTreeKernel for VkLinearizeTree {
-    type Backend = Vulkan;
-
+impl LinearizeTreeKernel<Vulkan> for VkLinearizeTree {
     fn new(
         context: &VkContext,
         with_seeds: bool,
@@ -68,12 +64,12 @@ impl LinearizeTreeKernel for VkLinearizeTree {
 
     fn encode(
         &self,
-        packed_tree: impl BufferRef<Backend = Vulkan>,
-        frontier: impl BufferRef<Backend = Vulkan>,
-        nodes: impl BufferMut<Backend = Vulkan>,
-        token_ids: impl BufferMut<Backend = Vulkan>,
-        seeds: Option<impl BufferMut<Backend = Vulkan>>,
-        _stack: impl BufferMut<Backend = Vulkan>,
+        packed_tree: impl BufferRef<Vulkan>,
+        frontier: impl BufferRef<Vulkan>,
+        nodes: impl BufferMut<Vulkan>,
+        token_ids: impl BufferMut<Vulkan>,
+        seeds: Option<impl BufferMut<Vulkan>>,
+        _stack: impl BufferMut<Vulkan>,
         tree_slot_count: u32,
         frontier_capacity: u32,
         budget: u32,

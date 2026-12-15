@@ -8,7 +8,7 @@ use thiserror::Error;
 pub use ungated::{UngatedMlp, UngatedMlpNewError};
 
 use crate::{
-    backends::common::{Backend, CommandBuffer},
+    backends::common::{Backend, Encoder},
     config::mlp::AnyMLPConfig,
     data_type::DataType,
     encodable_block::{
@@ -34,7 +34,7 @@ pub trait Mlp<B: Backend>: Send + Sync {
         &self,
         input: B::ScratchBuffer,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, MlpEncodeError<B>>;
 }
 

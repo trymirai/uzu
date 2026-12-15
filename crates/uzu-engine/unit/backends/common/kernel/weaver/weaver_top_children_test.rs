@@ -77,7 +77,8 @@ fn run_top_children_scaled<B: Backend>(
     let mut valid = create_buffer_with_data::<B, u32>(&context, node_valid);
     let mut frontier = create_buffer_with_data::<B, u32>(&context, &vec![42; FrontierIdx::COUNT * FRONTIER_CAPACITY]);
     let kernel =
-        <B::Kernels as Kernels>::WeaverSelectKernel::new(&context, 256, Children, prune_noise_scale.is_some()).unwrap();
+        <B::Kernels as Kernels<B>>::WeaverSelectKernel::new(&context, 256, Children, prune_noise_scale.is_some())
+            .unwrap();
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     kernel.encode(
         Some(&residual),

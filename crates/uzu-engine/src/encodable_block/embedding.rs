@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
+        Backend, BufferRef, CommandBufferEncoding, Encoder, Kernels,
         kernel::{
             LogitTransformKernel,
             matmul::{MatmulA, MatmulArguments, MatmulDOps, MatmulGather, MatmulKernel, MatmulOutput},
@@ -36,7 +36,7 @@ pub enum EmbeddingError<B: Backend> {
     #[error("Backend error: {0}")]
     BackendError(#[source] B::Error),
     #[error("Matmul error: {0}")]
-    Matmul(#[source] <<B::Kernels as Kernels>::MatmulKernel as MatmulKernel>::Error),
+    Matmul(#[source] <<B::Kernels as Kernels<B>>::MatmulKernel as MatmulKernel<B>>::Error),
     #[error("Parameter loading error: {0}")]
     ParameterError(#[from] ParameterLoaderError<B>),
     #[error("Embedding table error: {0}")]
@@ -51,7 +51,7 @@ enum EmbeddingTying<B: Backend> {
     Tied {
         table: EmbeddingTable<B>,
         matrix: Arc<WeightMatrix<B>>,
-        readout: Mutex<<B::Kernels as Kernels>::MatmulKernel>,
+        readout: Mutex<<B::Kernels as Kernels<B>>::MatmulKernel>,
     },
     Untied {
         input_table: EmbeddingTable<B>,
@@ -71,7 +71,7 @@ pub struct Embedding<B: Backend> {
 struct LogitTransform<B: Backend> {
     scale: f32,
     soft_cap: Option<f32>,
-    kernel: <B::Kernels as Kernels>::LogitTransformKernel,
+    kernel: <B::Kernels as Kernels<B>>::LogitTransformKernel,
 }
 
 impl<B: Backend> Embedding<B> {
@@ -112,7 +112,7 @@ impl<B: Backend> Embedding<B> {
                     table,
                     matrix,
                     readout: Mutex::new(
-                        <B::Kernels as Kernels>::MatmulKernel::new(context, data_type, data_type, data_type)
+                        <B::Kernels as Kernels<B>>::MatmulKernel::new(context, data_type, data_type, data_type)
                             .map_err(EmbeddingError::Matmul)?,
                     ),
                 }
@@ -163,7 +163,7 @@ impl<B: Backend> Embedding<B> {
         let logit_soft_cap = *embedding_config.logit_soft_cap();
         let logit_transform = if logit_scale != 1.0 || logit_soft_cap.is_some() {
             let kernel =
-                <B::Kernels as Kernels>::LogitTransformKernel::new(context, data_type, logit_soft_cap.is_some())
+                <B::Kernels as Kernels<B>>::LogitTransformKernel::new(context, data_type, logit_soft_cap.is_some())
                     .map_err(EmbeddingError::BackendError)?;
             Some(LogitTransform {
                 scale: logit_scale,
@@ -188,9 +188,9 @@ impl<B: Backend> Embedding<B> {
 
     pub fn encode_lookup(
         &self,
-        token_ids: impl BufferRef<Backend = B>,
+        token_ids: impl BufferRef<B>,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, EmbeddingError<B>> {
         let mut output = command_buffer
             .allocate_scratch_for_shape(&[batch_dim, self.model_dim], self.data_type)
@@ -215,12 +215,12 @@ impl<B: Backend> Embedding<B> {
 
     pub fn encode_readout(
         &self,
-        input_buffer: impl BufferRef<Backend = B>,
+        input_buffer: impl BufferRef<B>,
         batch_dim: u32,
         output_dim: u32,
-        gather_indices: Option<impl BufferRef<Backend = B>>,
+        gather_indices: Option<impl BufferRef<B>>,
         apply_logit_transform: bool,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, EmbeddingError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("embedding readout");
 
@@ -274,11 +274,11 @@ impl<B: Backend> Embedding<B> {
 
     fn project_rows(
         &self,
-        input_buffer: impl BufferRef<Backend = B>,
+        input_buffer: impl BufferRef<B>,
         batch_dim: u32,
         output_dim: u32,
-        gather_indices: Option<impl BufferRef<Backend = B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        gather_indices: Option<impl BufferRef<B>>,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, EmbeddingError<B>> {
         match &self.tying {
             EmbeddingTying::Untied {

@@ -33,9 +33,9 @@ impl Projections {
         input_scales: Option<&ScratchBuffer>,
         input_sums: Option<&ScratchBuffer>,
         weights: MoeWeights<'_, Metal>,
-        routes: impl BufferRef<Backend = Metal>,
+        routes: impl BufferRef<Metal>,
         chunks: Option<&ScratchBuffer>,
-        mut sync: impl BufferMut<Backend = Metal>,
+        mut sync: impl BufferMut<Metal>,
         hidden_output: &mut ScratchBuffer,
         mut hidden_scales: Option<&mut ScratchBuffer>,
         hidden_rotate: Option<&MoeTrellisRotateInPlaceMetalKernel>,
@@ -202,7 +202,7 @@ impl MoeStaged {
         weights: MoeWeights<'_, Metal>,
         output: &mut ScratchBuffer,
         batch: u32,
-        mut intermediates: MoeIntermediates<impl BufferMut<Backend = Metal>>,
+        mut intermediates: MoeIntermediates<impl BufferMut<Metal>>,
         cb: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
         let routed = shape.num_routed_total_experts;

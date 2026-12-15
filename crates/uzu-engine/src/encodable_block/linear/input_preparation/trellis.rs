@@ -4,7 +4,7 @@ use bytemuck::{AnyBitPattern, NoUninit};
 
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
+        Backend, BufferRef, CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu, Kernels,
         gpu_types::trellis::{COLUMN_GROUP_COUNT, MAX_DIMENSION, MAX_HADAMARD_SIZE, MIN_HADAMARD_SIZE},
         kernel::{TrellisTransformKernel, matmul::MatmulA, mixing_dimension},
     },
@@ -15,7 +15,7 @@ use crate::{
 };
 
 pub struct TrellisPreparation<B: Backend> {
-    kernel: <B::Kernels as Kernels>::TrellisTransformKernel,
+    kernel: <B::Kernels as Kernels<B>>::TrellisTransformKernel,
     signs: B::GlobalGpuBuffer,
     orthogonal_factor: B::GlobalGpuBuffer,
     input_dimension: u32,
@@ -69,7 +69,7 @@ impl<B: Backend> TrellisPreparation<B> {
             return Ok(Arc::clone(preparation));
         }
         let preparation = Arc::new(Self {
-            kernel: <B::Kernels as Kernels>::TrellisTransformKernel::new(context, input_dimension)
+            kernel: <B::Kernels as Kernels<B>>::TrellisTransformKernel::new(context, input_dimension)
                 .map_err(LinearBlockError::Backend)?,
             signs: upload::<B>(&signs, context).map_err(LinearBlockError::Backend)?,
             orthogonal_factor: upload::<B>(&orthogonal_factor, context).map_err(LinearBlockError::Backend)?,
@@ -81,9 +81,9 @@ impl<B: Backend> TrellisPreparation<B> {
 
     pub fn prepare(
         &self,
-        input: impl BufferRef<Backend = B>,
+        input: impl BufferRef<B>,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<LinearInput<B>, B::Error> {
         let mut values = command_buffer.allocate_scratch_for_shape(&[batch_dim, self.input_dimension], DataType::I8)?;
         let mut column_group_sums =

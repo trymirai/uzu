@@ -56,17 +56,15 @@ impl MetalSparseBuffer {
     }
 }
 
-impl Buffer for MetalSparseBuffer {
-    type Backend = Metal;
-
+impl Buffer<Metal> for MetalSparseBuffer {
     fn size(&self) -> usize {
         self.capacity
     }
 }
 
-impl GpuBuffer for MetalSparseBuffer {}
+impl GpuBuffer<Metal> for MetalSparseBuffer {}
 
-impl SparseBuffer for MetalSparseBuffer {
+impl SparseBuffer<Metal> for MetalSparseBuffer {
     fn map(
         &mut self,
         until: usize,

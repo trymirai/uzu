@@ -28,9 +28,9 @@ pub struct VkRadixTopKSmall {
 impl VkRadixTopKSmall {
     pub fn encode_optional(
         &self,
-        input: impl BufferRef<Backend = Vulkan>,
-        output_ids: impl BufferMut<Backend = Vulkan>,
-        output_scores: Option<impl BufferMut<Backend = Vulkan>>,
+        input: impl BufferRef<Vulkan>,
+        output_ids: impl BufferMut<Vulkan>,
+        output_scores: Option<impl BufferMut<Vulkan>>,
         rows: u32,
         columns: u32,
         k: u32,
@@ -61,9 +61,7 @@ impl VkRadixTopKSmall {
     }
 }
 
-impl RadixTopKSmall for VkRadixTopKSmall {
-    type Backend = Vulkan;
-
+impl RadixTopKSmall<Vulkan> for VkRadixTopKSmall {
     fn new(context: &VkContext) -> Result<Self, Error> {
         Ok(Self {
             pass: RadixTopKSmallPassVulkanKernel::new(context)?,
@@ -83,9 +81,9 @@ impl RadixTopKSmall for VkRadixTopKSmall {
 
     fn encode(
         &self,
-        input: impl BufferRef<Backend = Vulkan>,
-        output_ids: impl BufferMut<Backend = Vulkan>,
-        output_scores: impl BufferMut<Backend = Vulkan>,
+        input: impl BufferRef<Vulkan>,
+        output_ids: impl BufferMut<Vulkan>,
+        output_scores: impl BufferMut<Vulkan>,
         rows: u32,
         columns: u32,
         k: u32,

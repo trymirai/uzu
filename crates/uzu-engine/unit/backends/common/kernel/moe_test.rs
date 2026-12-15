@@ -204,7 +204,7 @@ fn run_moe_backend<B: Backend>(
     case: &MoeCase,
     data: &MoeTestData,
 ) -> Result<MoeTestResults, TestCaseError> {
-    let kernel = <B::Kernels as Kernels>::MoeKernel::new(
+    let kernel = <B::Kernels as Kernels<B>>::MoeKernel::new(
         context,
         case.model_dim,
         case.hidden_dim,
@@ -316,8 +316,7 @@ fn check_case(
     case: &MoeCase,
 ) -> Result<(), TestCaseError> {
     let data = generate_data(case);
-    for_each_context!(contextes, |context: C| run_moe_backend::<<C as Context>::Backend>(context, case, &data))
-        .compare_results()
+    for_each_context!(contextes, |context: &B::Context| run_moe_backend::<B>(context, case, &data)).compare_results()
 }
 
 #[rstest]

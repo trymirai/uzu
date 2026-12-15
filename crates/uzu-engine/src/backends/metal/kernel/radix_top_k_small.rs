@@ -19,9 +19,7 @@ pub struct MetalRadixTopKSmall {
     slice_kernel: RadixTopKSmallMetalKernel,
 }
 
-impl RadixTopKSmall for MetalRadixTopKSmall {
-    type Backend = Metal;
-
+impl RadixTopKSmall<Metal> for MetalRadixTopKSmall {
     fn new(context: &MetalContext) -> Result<Self, MetalError> {
         let kernels: [[OnceLock<_>; 2]; 2] = Default::default();
         kernels[0][1].set(RadixTopKSmallMetalKernel::new(context, DataType::BF16, true, true, false, false)?).ok();
@@ -34,9 +32,9 @@ impl RadixTopKSmall for MetalRadixTopKSmall {
 
     fn encode(
         &self,
-        input: impl BufferRef<Backend = Metal>,
-        output_ids: impl BufferMut<Backend = Metal>,
-        output_scores: impl BufferMut<Backend = Metal>,
+        input: impl BufferRef<Metal>,
+        output_ids: impl BufferMut<Metal>,
+        output_scores: impl BufferMut<Metal>,
         rows: u32,
         columns: u32,
         k: u32,

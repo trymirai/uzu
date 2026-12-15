@@ -76,14 +76,14 @@ pub fn create_buffer_with_data<B: Backend, T: DataTypeRepr>(
 
 pub fn buffer_to_vec<B: Backend, T: DataTypeRepr>(
     context: &B::Context,
-    buffer: impl BufferRef<Backend = B, Buffer = B::GlobalGpuBuffer>,
+    buffer: impl BufferRef<B, Buffer = B::GlobalGpuBuffer>,
 ) -> Vec<T> {
     block_on(context.copyout(buffer)).expect("Failed to read buffer")
 }
 
 pub fn buffer_prefix_to_vec<B: Backend, T: DataTypeRepr>(
     context: &B::Context,
-    buffer: impl BufferRef<Backend = B, Buffer = B::GlobalGpuBuffer>,
+    buffer: impl BufferRef<B, Buffer = B::GlobalGpuBuffer>,
     elements_count: usize,
 ) -> Vec<T> {
     let mut values = buffer_to_vec::<B, T>(context, buffer);
@@ -96,13 +96,13 @@ pub fn create_context<B: Backend>() -> Arc<<B as Backend>::Context> {
         .unwrap_or_else(|_| panic!("Failed to create context for {}", std::any::type_name::<B>()))
 }
 
-pub fn submit_command_buffer<E: CommandBufferEncoding>(command_buffer: E) {
+pub fn submit_command_buffer<B: Backend, E: CommandBufferEncoding<B>>(command_buffer: E) {
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
 }
 
 pub fn buffer_readback<B: Backend>(
     context: &B::Context,
-    buffer: impl BufferRef<Backend = B>,
+    buffer: impl BufferRef<B>,
 ) -> B::GlobalGpuBuffer {
     let mut output_buffer = create_buffer::<B, u8>(context, buffer.size());
 

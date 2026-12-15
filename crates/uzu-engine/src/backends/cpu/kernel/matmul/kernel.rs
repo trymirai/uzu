@@ -35,8 +35,8 @@ enum AData {
 }
 
 fn int8_a_data(
-    values: impl BufferRef<Backend = Cpu>,
-    scales: impl BufferRef<Backend = Cpu>,
+    values: impl BufferRef<Cpu>,
+    scales: impl BufferRef<Cpu>,
     group_size: usize,
     code_layout: Int8CodeLayout,
 ) -> AData {
@@ -55,11 +55,10 @@ pub struct MatmulCpuKernel {
     input_data_type: DataType,
     output_data_type: DataType,
     output_rht: ActivationTransform<Cpu>,
-    bias_add: <<Cpu as Backend>::Kernels as Kernels>::TensorAddBiasKernel,
+    bias_add: <<Cpu as Backend>::Kernels as Kernels<Cpu>>::TensorAddBiasKernel,
 }
 
-impl MatmulKernel for MatmulCpuKernel {
-    type Backend = Cpu;
+impl MatmulKernel<Cpu> for MatmulCpuKernel {
     type Error = MatmulCpuError;
     type WeightsLayout = ();
 
@@ -76,7 +75,7 @@ impl MatmulKernel for MatmulCpuKernel {
         }
         let output_rht =
             ActivationTransform::output_rht(context, output_data_type, None, HADAMARD_TRANSFORM_BLOCK_SIZE, true)?;
-        let bias_add = <<Cpu as Backend>::Kernels as Kernels>::TensorAddBiasKernel::new(
+        let bias_add = <<Cpu as Backend>::Kernels as Kernels<Cpu>>::TensorAddBiasKernel::new(
             context,
             output_data_type,
             weights_data_type,
@@ -96,10 +95,10 @@ impl MatmulKernel for MatmulCpuKernel {
         arguments: MatmulArguments<
             '_,
             Cpu,
-            impl BufferRef<Backend = Cpu>,
-            impl BufferRef<Backend = Cpu>,
-            impl BufferMut<Backend = Cpu>,
-            impl BufferRef<Backend = Cpu>,
+            impl BufferRef<Cpu>,
+            impl BufferRef<Cpu>,
+            impl BufferMut<Cpu>,
+            impl BufferRef<Cpu>,
         >,
         command_buffer: &mut CpuCommandBufferEncoding,
     ) -> Result<(), Self::Error> {

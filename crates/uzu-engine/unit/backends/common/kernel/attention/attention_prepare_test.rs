@@ -170,7 +170,7 @@ fn run_prepare<B: Backend, const DIM: usize>(
     );
     let mut affine = normalization.affine.map(|affine| affine && fused);
     affine[0] &= has_queries;
-    let kernel = <B::Kernels as Kernels>::AttentionPrepareKernel::new(
+    let kernel = <B::Kernels as Kernels<B>>::AttentionPrepareKernel::new(
         &context,
         DataType::BF16,
         DIM as u32,
@@ -326,7 +326,7 @@ fn run_rope_queries<B: Backend>(
     grid: Option<(RoPEKind, RoPEGridParams)>,
 ) -> (Vec<i8>, Vec<bf16>) {
     let suffix = rows.len() / dim;
-    let kernel = <B::Kernels as Kernels>::AttentionPrepareKernel::new(
+    let kernel = <B::Kernels as Kernels<B>>::AttentionPrepareKernel::new(
         context,
         DataType::BF16,
         dim as u32,

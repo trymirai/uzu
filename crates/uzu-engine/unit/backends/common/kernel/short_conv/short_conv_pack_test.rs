@@ -32,7 +32,7 @@ struct Input<T: DataTypeRepr + Float> {
 fn get_output<T: DataTypeRepr + Float, B: Backend>(input: &Input<T>) -> Vec<T> {
     let context = block_on(B::Context::new()).expect("Failed to create Context");
 
-    let kernel = <<B as Backend>::Kernels as Kernels>::ShortConvPackKernel::new(&context, T::data_type())
+    let kernel = <<B as Backend>::Kernels as Kernels<B>>::ShortConvPackKernel::new(&context, T::data_type())
         .expect("Failed to create ShortConvPackKernel");
 
     let state_in = create_buffer_with_data::<B, T>(&context, &input.state_in);
