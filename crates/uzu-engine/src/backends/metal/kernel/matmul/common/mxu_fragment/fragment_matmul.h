@@ -155,5 +155,22 @@ METAL_FUNC static void fragment_mma(
     thread LeftFragment& left,
     thread RightFragment& right
 ) {
-  fragment_matmul<MatmulMode::multiply_accumulate, transpose_left, transpose_right>(output, left, right);
+  if constexpr (NARROW) {
+    // 8-row left and output fragments; the right operand keeps its 16x16 fragments.
+    constexpr bool signed_left = metal::is_same_v<typename LeftFragment::ElementType, int8_t>;
+    constexpr bool signed_right = metal::is_same_v<typename RightFragment::ElementType, int8_t>;
+    METAL_PRAGMA_UNROLL
+    for (ushort col = 0; col < OutputFragment::COL_FRAGMENTS; ++col) {
+      METAL_PRAGMA_UNROLL
+      for (ushort depth = 0; depth < LeftFragment::COL_FRAGMENTS; ++depth) {
+        output.fragment_at(0, col) = igemm8x16x16<signed_left, signed_right, transpose_left, transpose_right>(
+            as_type<uint>(left.fragment_at(0, depth, metal::bool_constant<transpose_left>{})),
+            as_type<uint2>(right.fragment_at(depth, col, metal::bool_constant<transpose_right>{})),
+            output.fragment_at(0, col)
+        );
+      }
+    }
+  } else {
+    fragment_matmul<MatmulMode::multiply_accumulate, transpose_left, transpose_right>(output, left, right);
+  }
 }

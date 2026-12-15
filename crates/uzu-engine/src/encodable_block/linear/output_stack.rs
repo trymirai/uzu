@@ -491,6 +491,11 @@ impl<B: Backend> Linear<B> for OutputStack<B> {
         }
     }
 
+    fn ends_with_matmul(&self) -> bool {
+        matches!(&*self.parts, [part] if self.row_positions.is_none() && part.preparation.supports_owned_input())
+            && self.output_rotation.is_none()
+    }
+
     fn select_activation_format(
         &self,
         batch_dim: u32,

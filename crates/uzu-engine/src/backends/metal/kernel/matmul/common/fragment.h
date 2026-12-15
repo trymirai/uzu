@@ -509,9 +509,8 @@ using OperandFragment = Fragment<
 template <class OutputFragment, class LeftFragment, class RightFragment>
 METAL_FUNC void fragment_mma(thread OutputFragment& output, thread LeftFragment& left, thread RightFragment& right) {
   static_assert(
-      metal::is_same_v<typename OutputFragment::FragmentOpsType, typename LeftFragment::FragmentOpsType> &&
-          metal::is_same_v<typename OutputFragment::FragmentOpsType, typename RightFragment::FragmentOpsType>,
-      "fragment_mma requires output, left, and right fragments to use the same FragmentOps"
+      metal::is_same_v<typename OutputFragment::FragmentOpsType, typename LeftFragment::FragmentOpsType>,
+      "fragment_mma requires output and left fragments to use the same FragmentOps"
   );
   OutputFragment::FragmentOpsType::template fragment_mma<LeftFragment::MMA_TRANSPOSE, RightFragment::MMA_TRANSPOSE>(
       output,

@@ -50,7 +50,9 @@ struct AttentionMatrixScratch {
   // Head slices sum their partial scores.
   UZU_CONST int SIMD_PARTIAL_SCORE_FLOATS = SimdLayout::SIMDGROUPS * SimdLayout::SCORE_TILE_ELEMENTS;
   // No empty Metal arrays.
-  UZU_CONST int EXCHANGE_FLOATS = USE_MXU ? 2 * SLOT_FLOATS : (SIMD_SLICES > 1 ? SIMD_PARTIAL_SCORE_FLOATS : 1);
+  // Sparse tiles alternate two score exchanges.
+  UZU_CONST int EXCHANGE_FLOATS =
+      USE_MXU ? 2 * SLOT_FLOATS : (SIMD_SLICES > 1 ? (IS_SPARSE ? 2 : 1) * SIMD_PARTIAL_SCORE_FLOATS : 1);
   UZU_CONST int STAGING_VECTORS = USE_MXU ? QUERY_VECTORS : SIMD_KEYS * (HEAD_DIM + 8) / 8;
 
   // Also holds the output tile.

@@ -6,6 +6,7 @@ use crate::backends::{
         Metal,
         buffer::MetalBufferExt,
         gpu_types::{
+            attention::PREPARE_DRAFT_BLOCKS_THREADS,
             gemm::{
                 gemm_tiling_output_elements, gemm_tiling_simdgroups_per_column, gemm_tiling_simdgroups_per_k,
                 gemm_tiling_simdgroups_per_row,

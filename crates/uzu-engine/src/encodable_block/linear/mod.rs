@@ -57,6 +57,11 @@ pub trait Linear<B: Backend>: Send + Sync {
     ) -> ActivationFormat {
         ActivationFormat::Bf16
     }
+
+    /// The output is written by the last matmul `encode` dispatches and nothing after it.
+    fn ends_with_matmul(&self) -> bool {
+        false
+    }
 }
 
 pub type LinearInput<B> = MatmulA<<B as Backend>::ScratchBuffer>;

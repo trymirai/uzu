@@ -117,29 +117,31 @@ struct VisibleKeyBlocks {
 };
 
 // The incomplete block is always attended independently of top-k.
+template <typename TokenRows>
 struct PartialBlock {
-  const device int* token_rows;
+  TokenRows token_rows;
   uint token_count;
 
   METAL_FUNC uint slot(uint key) const { return key < token_count ? uint(token_rows[key]) : uint(NO_KEY_SLOT); }
 };
 
 // KeyBlocks packs per-query block IDs before the shared draft-member rows.
+template <typename BlockIds>
 struct SparseKeys {
-  const device int* block_ids;
+  BlockIds block_ids;
   const device TrieNode* trie;
-  const device int* block_token_rows;
+  BlockIds block_token_rows;
   uint compression_ratio;
   uint block_keys;
   uint contiguous_blocks;
   uint prefix_length;
   uint suffix_length;
-  PartialBlock partial_block;
+  PartialBlock<BlockIds> partial_block;
   uint query_position;
   bool is_trie;
 
   METAL_FUNC SparseKeys(
-      const device int* selected_blocks,
+      BlockIds selected_blocks,
       const uint blocks_per_query,
       const uint compression_ratio,
       const device TrieNode* trie,

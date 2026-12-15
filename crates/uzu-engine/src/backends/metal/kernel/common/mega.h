@@ -13,6 +13,13 @@ METAL_FUNC void grid_publish(device atomic_uint* arrived) {
   atomic_fetch_add_explicit(arrived, 1u, memory_order_release, mem_flags::mem_device);
 }
 
+// The leader publishes after every thread of its threadgroup has made its writes visible.
+METAL_FUNC void threadgroup_publish(device atomic_uint* arrived, bool leader) {
+  threadgroup_barrier(mem_flags::mem_device);
+  if (leader)
+    grid_publish(arrived);
+}
+
 // Poll from one lane. Callers consuming the published data supply the acquire fence.
 METAL_FUNC void wait_for_count_relaxed(device atomic_uint* count, uint expected) {
   while (atomic_fetch_add_explicit(count, 0u, memory_order_relaxed) < expected) {

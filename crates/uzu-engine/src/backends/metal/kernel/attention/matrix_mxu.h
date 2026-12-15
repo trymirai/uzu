@@ -39,12 +39,18 @@ METAL_FUNC void prepare_queries(
   for (int slice_pair = 0; slice_pair < SLICE_PAIRS; ++slice_pair) {
     const int query_fragment = (int(channel_slice) * SLICE_PAIRS + slice_pair) * 2;
     uint4 packed_queries;
-    packed_queries.x = *reinterpret_cast<const device uint*>(query_row0 + query_fragment * int(Ops::FRAGMENT_ROWS));
-    packed_queries.y = *reinterpret_cast<const device uint*>(query_row1 + query_fragment * int(Ops::FRAGMENT_ROWS));
-    packed_queries.z =
-        *reinterpret_cast<const device uint*>(query_row0 + (query_fragment + 1) * int(Ops::FRAGMENT_ROWS));
-    packed_queries.w =
-        *reinterpret_cast<const device uint*>(query_row1 + (query_fragment + 1) * int(Ops::FRAGMENT_ROWS));
+    packed_queries.x = *reinterpret_cast<const device uint*>(query_row0 + query_fragment * int(Ops::FRAGMENT_COLS));
+    // The narrow tile has no second row: its two fragments are x and y.
+    if constexpr (Ops::THREAD_ELEMENT_ROWS == 1) {
+      packed_queries.y =
+          *reinterpret_cast<const device uint*>(query_row0 + (query_fragment + 1) * int(Ops::FRAGMENT_COLS));
+    } else {
+      packed_queries.y = *reinterpret_cast<const device uint*>(query_row1 + query_fragment * int(Ops::FRAGMENT_COLS));
+      packed_queries.z =
+          *reinterpret_cast<const device uint*>(query_row0 + (query_fragment + 1) * int(Ops::FRAGMENT_COLS));
+      packed_queries.w =
+          *reinterpret_cast<const device uint*>(query_row1 + (query_fragment + 1) * int(Ops::FRAGMENT_COLS));
+    }
     staged_query[(int(channel_slice) * SLICE_PAIRS + slice_pair) * METAL_SIMD_SIZE] = packed_queries;
   }
 }
@@ -57,12 +63,9 @@ struct AttentionMatrixSoftmax {
   UZU_CONST AccumType RESCALE_THRESHOLD = 8.0f;
 
   OutputFragment output;
-  AccumType running_max[ROWS_PER_LANE] = {
-      metal::numeric_limits<AccumType>::lowest(),
-      metal::numeric_limits<AccumType>::lowest()
-  };
-  AccumType denominator[ROWS_PER_LANE] = {};
-  AccumType value_bias[ROWS_PER_LANE] = {};
+  AccumType running_max[2] = {metal::numeric_limits<AccumType>::lowest(), metal::numeric_limits<AccumType>::lowest()};
+  AccumType denominator[2] = {};
+  AccumType value_bias[2] = {};
 
   // Row 1 is padding; its state is never updated.
   bool skip_padding;
@@ -70,7 +73,7 @@ struct AttentionMatrixSoftmax {
   METAL_FUNC AttentionMatrixSoftmax(bool skip_padding) thread : skip_padding(skip_padding) { output.clear(); }
 
   METAL_FUNC void rescale(const threadgroup float4* slot_stats, uint blocks_in_step, uint stat_rows) thread {
-    AccumType step_max[ROWS_PER_LANE] = {running_max[0], running_max[1]};
+    AccumType step_max[2] = {running_max[0], running_max[1]};
     for (uint published_block = 0; published_block < blocks_in_step; ++published_block) {
       const float4 block_stats = slot_stats[published_block * stat_rows];
       step_max[0] = metal::max(step_max[0], block_stats.x);
@@ -93,7 +96,14 @@ struct AttentionMatrixSoftmax {
   }
 };
 
-template <typename ScaleType, uint HEAD_DIM, uint NUM_SIMDGROUPS, bool IS_SPARSE>
+template <
+    typename ScaleType,
+    uint HEAD_DIM,
+    uint NUM_SIMDGROUPS,
+    bool IS_SPARSE,
+    bool NARROW,
+    typename SelectedBlocks,
+    typename WaitForSelection>
 METAL_FUNC void attention_matrix_mxu(
     const device int8_t* query_codes,
     const device ScaleType* query_scales,
@@ -124,7 +134,7 @@ METAL_FUNC void attention_matrix_mxu(
     bool is_split,
     bool has_gate,
     bool has_sinks,
-    const device int* selected_blocks,
+    SelectedBlocks selected_blocks,
     uint blocks_per_query,
     uint compression_ratio,
     bool skip_padding,
@@ -134,7 +144,9 @@ METAL_FUNC void attention_matrix_mxu(
     threadgroup uint4* tile_scratch,
     ThreadContext thread_context,
     uint tile_split_index,
-    uint kv_head_index
+    uint kv_head_index,
+    bool score_partial_first,
+    WaitForSelection wait_for_selection
 ) {
   using Layout = AttentionMatrixLayout<
       uzu::kv_layout::TILE_KEYS,
@@ -143,24 +155,27 @@ METAL_FUNC void attention_matrix_mxu(
       true,
       NUM_SIMDGROUPS>;
   using Scratch = AttentionMatrixScratch<HEAD_DIM, true, NUM_SIMDGROUPS>;
-  using Ops = typename Layout::Ops;
+  // NARROW (skip_padding, Apple11+): queries and scores on the 8-row tile; keys and values keep their 16x16 fragments.
+  using KeyOps = typename Layout::Ops;
+  using Ops = metal::conditional_t<NARROW, MxuFragmentOps<true, true>, KeyOps>;
   using AccumType = float;
 
   constexpr uint DEPTH_SLICES = HEAD_DIM / uzu::kv_layout::SLICE_DIMS;
 
   constexpr int KEY_FRAGMENTS = int(uzu::kv_layout::TILE_KEYS) / Ops::FRAGMENT_COLS;
-  constexpr int DEPTH_FRAGMENTS = Layout::SLICE_COLS / Ops::FRAGMENT_ROWS;
+  constexpr int DEPTH_FRAGMENTS = Layout::SLICE_COLS / Ops::FRAGMENT_COLS;
   constexpr int VALUE_FRAGMENTS = Layout::SLICE_COLS / Ops::FRAGMENT_COLS;
   constexpr int FRAGMENTS_PER_PANEL = 2;
   constexpr int VALUE_PANELS = VALUE_FRAGMENTS / FRAGMENTS_PER_PANEL;
   constexpr int ROWS_PER_LANE = Ops::THREAD_ELEMENT_ROWS;
   constexpr int KEYS_PER_LANE = KEY_FRAGMENTS * Ops::THREAD_ELEMENT_COLS;
-  constexpr uint STAT_ROWS = uint(Layout::TILE_ROWS / ROWS_PER_LANE);
+  constexpr uint STAT_ROWS = uint(Ops::FRAGMENT_ROWS / ROWS_PER_LANE);
 
   static_assert(KEY_FRAGMENTS == 2, "probabilities pack two key fragments");
-  static_assert(ROWS_PER_LANE == 2, "stats pack two rows per lane");
-  constexpr int PADDING_ROW = ROWS_PER_LANE - 1;
-  static_assert(Ops::THREAD_ELEMENT_ROW_STRIDE * ROWS_PER_LANE == Layout::TILE_ROWS, "row 1 must be the second half");
+  static_assert(ROWS_PER_LANE == (NARROW ? 1 : 2), "stats pack two rows per lane");
+  static_assert(!NARROW || IS_SPARSE, "the narrow tile holds the GQA rows of a sparse tile");
+  constexpr int PADDING_ROW = 1;
+  static_assert(Ops::THREAD_ELEMENT_ROW_STRIDE * ROWS_PER_LANE == Ops::FRAGMENT_ROWS, "row 1 must be the second half");
 
   // P is stored as u8: p_code = rint(255 * exp2(scores - block_max)), so p = p_code / 255.
   constexpr AccumType PROBABILITY_CODE_MAX = static_cast<AccumType>(metal::numeric_limits<uchar>::max());
@@ -192,7 +207,7 @@ METAL_FUNC void attention_matrix_mxu(
   const uint prefix_length = params.q_off;
   const uint key_length = params.k_len;
   const short2 score_position = ScoreFragment::get_position(lane);
-  const uint lane_rows[ROWS_PER_LANE] = {
+  const uint lane_rows[2] = {
       uint(score_position.y) * query_row_step,
       (uint(score_position.y) + uint(Ops::THREAD_ELEMENT_ROW_STRIDE)) * query_row_step
   };
@@ -215,7 +230,7 @@ METAL_FUNC void attention_matrix_mxu(
     }
   }
 
-  const SparseKeys sparse_keys(
+  const SparseKeys<SelectedBlocks> sparse_keys(
       selected_blocks,
       blocks_per_query,
       compression_ratio,
@@ -284,6 +299,10 @@ METAL_FUNC void attention_matrix_mxu(
     );
   }
   const uint head_scale_base = shape.scale_index(0u, kv_head_index);
+  // Each simdgroup publishes its key slots' scale terms after the staged queries.
+  threadgroup float4* const key_scale_terms =
+      reinterpret_cast<threadgroup float4*>(tile_scratch + Scratch::QUERY_VECTORS) +
+      uint(channel_slice) * uzu::kv_layout::TILE_KEYS;
   // Code offset = key part + channel part.
   const uint k_channel_offset = (uint)shape.k_code_index(0u, 0u, lane_channel);
   const uint v_channel_offset = (uint)shape.v_code_index(0u, 0u, channel_offset + lane_channel);
@@ -320,12 +339,18 @@ METAL_FUNC void attention_matrix_mxu(
       METAL_PRAGMA_UNROLL
       for (int slice_fragment = 0; slice_fragment < DEPTH_FRAGMENTS; slice_fragment += 2) {
         const int depth_fragment = depth_slice * DEPTH_FRAGMENTS + slice_fragment;
-        using CodeVector = typename Ops::template ThreadVector<int8_t>;
+        using QueryVector = typename Ops::template ThreadVector<int8_t>;
+        using CodeVector = typename KeyOps::template ThreadVector<int8_t>;
         OperandFragment<int8_t, 1, 2, Ops> query_fragments;
         const uint4 packed_queries = staged_query[(depth_fragment / 2) * METAL_SIMD_SIZE];
-        query_fragments.fragment_data[0] = as_type<CodeVector>(packed_queries.xy);
-        query_fragments.fragment_data[1] = as_type<CodeVector>(packed_queries.zw);
-        OperandFragment<int8_t, 2, 2, Ops, ReadTranspose> key_fragments;
+        if constexpr (NARROW) {
+          query_fragments.fragment_data[0] = as_type<QueryVector>(packed_queries.x);
+          query_fragments.fragment_data[1] = as_type<QueryVector>(packed_queries.y);
+        } else {
+          query_fragments.fragment_data[0] = as_type<QueryVector>(packed_queries.xy);
+          query_fragments.fragment_data[1] = as_type<QueryVector>(packed_queries.zw);
+        }
+        OperandFragment<int8_t, 2, 2, KeyOps, ReadTranspose> key_fragments;
         METAL_PRAGMA_UNROLL
         for (int pair_index = 0; pair_index < 2; ++pair_index) {
           const int fragment_offset = (depth_fragment + pair_index) * int(uzu::kv_layout::BLOCK_FRAGMENT_BYTES);
@@ -344,6 +369,22 @@ METAL_FUNC void attention_matrix_mxu(
 
     const int lane_scale =
         lane_slot < params.k_len ? int(shape.scale_index(lane_slot, kv_head_index)) : uzu::kv_layout::NO_KEY_SLOT;
+    // Half tiles: the slot owner computes its key's scale terms once (full tiles keep the shuffles).
+    if constexpr (IS_SPARSE) {
+      if (skip_padding) {
+        // Zero, -inf, zero keep an invalid key's score at -inf.
+        const bool valid = lane_slot < params.k_len;
+        const uint scale_index = valid ? shape.scale_index(lane_slot, kv_head_index) : 0u;
+        const float value_scale = float(value_scales[scale_index]);
+        key_scale_terms[lane] = float4(
+            valid ? float(key_scales[scale_index]) : 0.0f,
+            valid ? metal::precise::log2(value_scale) : -INFINITY,
+            valid ? metal::precise::divide(1.0f, value_scale) : 0.0f,
+            0.0f
+        );
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    }
 
     // Dequantize scores to log2 units.
     AccumType key_scale_values[KEYS_PER_LANE];
@@ -360,6 +401,13 @@ METAL_FUNC void attention_matrix_mxu(
           uint scale_index;
           bool valid;
           if constexpr (IS_SPARSE) {
+            if (skip_padding) {
+              const float4 terms = key_scale_terms[lane_column_key(lane_col)];
+              key_scale_values[lane_col] = terms.x;
+              log2_value_scales[lane_col] = terms.y;
+              inverse_value_scales[lane_col] = terms.z;
+              continue;
+            }
             const int column_scale = simd_shuffle(lane_scale, ushort(lane_column_key(lane_col)));
             scale_index = uint(max(column_scale, 0));
             valid = column_scale >= 0;
@@ -417,8 +465,8 @@ METAL_FUNC void attention_matrix_mxu(
     }
 
     // Quantize probabilities and reduce row statistics.
-    AccumType block_max[ROWS_PER_LANE];
-    AccumType probability_code_sum[ROWS_PER_LANE];
+    AccumType block_max[2];
+    AccumType probability_code_sum[2];
     ProbabilityFragment probability_codes;
     scores.row_reduce(
         block_max,
@@ -439,14 +487,18 @@ METAL_FUNC void attention_matrix_mxu(
     scores.row_reduce(probability_code_sum, AccumType(0), [](AccumType a, AccumType b) UZU_ALWAYS_INLINE {
       return a + b;
     });
-    AccumType denominator_sum[ROWS_PER_LANE];
+    AccumType denominator_sum[2];
     scores.for_each_lane([&](ushort row, ushort column, thread AccumType& value)
                              UZU_ALWAYS_INLINE { value *= inverse_value_scales[column]; });
     scores.row_reduce(denominator_sum, AccumType(0), [](AccumType a, AccumType b) UZU_ALWAYS_INLINE { return a + b; });
 
     // Publish probabilities and row statistics.
-    *reinterpret_cast<threadgroup uint4*>(slot_codes + uint(channel_slice) * uint(Layout::SCORE_TILE_ELEMENTS)) =
-        uint4(as_type<uint2>(probability_codes.fragment_data[0]), as_type<uint2>(probability_codes.fragment_data[1]));
+    if constexpr (NARROW)
+      *reinterpret_cast<threadgroup uint2*>(slot_codes + uint(channel_slice) * uint(Layout::SCORE_TILE_ELEMENTS)) =
+          uint2(as_type<uint>(probability_codes.fragment_data[0]), as_type<uint>(probability_codes.fragment_data[1]));
+    else
+      *reinterpret_cast<threadgroup uint4*>(slot_codes + uint(channel_slice) * uint(Layout::SCORE_TILE_ELEMENTS)) =
+          uint4(as_type<uint2>(probability_codes.fragment_data[0]), as_type<uint2>(probability_codes.fragment_data[1]));
     if (score_position.x == 0) {
       slot_stats[uint(channel_slice) * STAT_ROWS] =
           skip_padding ? float4(block_max[0], probability_code_sum[0], metal::numeric_limits<AccumType>::lowest(), 0.0f)
@@ -464,10 +516,10 @@ METAL_FUNC void attention_matrix_mxu(
     // P x V over the published blocks.
     for (uint published_block = 0; published_block < blocks_in_step; ++published_block) {
       const float4 block_stats = slot_stats[published_block * STAT_ROWS];
-      const AccumType block_max[ROWS_PER_LANE] = {block_stats.x, block_stats.z};
-      const AccumType probability_code_sum[ROWS_PER_LANE] = {block_stats.y, block_stats.w};
+      const AccumType block_max[2] = {block_stats.x, block_stats.z};
+      const AccumType probability_code_sum[2] = {block_stats.y, block_stats.w};
       const float2 block_sums = slot_sums[published_block * STAT_ROWS];
-      const AccumType denominator_sum[ROWS_PER_LANE] = {block_sums.x, block_sums.y};
+      const AccumType denominator_sum[2] = {block_sums.x, block_sums.y};
       AccumType block_weights[ROWS_PER_LANE];
       METAL_PRAGMA_UNROLL
       for (int row = 0; row < ROWS_PER_LANE; ++row) {
@@ -483,10 +535,18 @@ METAL_FUNC void attention_matrix_mxu(
       }
 
       ProbabilityFragment probability_codes;
-      const uint4 packed_codes =
-          *reinterpret_cast<const threadgroup uint4*>(slot_codes + published_block * Layout::SCORE_TILE_ELEMENTS);
-      probability_codes.fragment_data[0] = as_type<typename ProbabilityFragment::ThreadVectorType>(packed_codes.xy);
-      probability_codes.fragment_data[1] = as_type<typename ProbabilityFragment::ThreadVectorType>(packed_codes.zw);
+      using ProbabilityVector = typename ProbabilityFragment::ThreadVectorType;
+      if constexpr (NARROW) {
+        const uint2 packed_codes =
+            *reinterpret_cast<const threadgroup uint2*>(slot_codes + published_block * Layout::SCORE_TILE_ELEMENTS);
+        probability_codes.fragment_data[0] = as_type<ProbabilityVector>(packed_codes.x);
+        probability_codes.fragment_data[1] = as_type<ProbabilityVector>(packed_codes.y);
+      } else {
+        const uint4 packed_codes =
+            *reinterpret_cast<const threadgroup uint4*>(slot_codes + published_block * Layout::SCORE_TILE_ELEMENTS);
+        probability_codes.fragment_data[0] = as_type<ProbabilityVector>(packed_codes.xy);
+        probability_codes.fragment_data[1] = as_type<ProbabilityVector>(packed_codes.zw);
+      }
 
       uint value_offsets[LANE_KEYS] = {};
       if constexpr (IS_SPARSE) {
@@ -505,10 +565,10 @@ METAL_FUNC void attention_matrix_mxu(
       }
       thread AccumType* output_elements = softmax.output.elements();
       // Accumulate V panels directly into their output columns.
-      using ValueVector = typename Ops::template ThreadVector<uchar>;
+      using ValueVector = typename KeyOps::template ThreadVector<uchar>;
       METAL_PRAGMA_UNROLL
       for (int panel = 0; panel < VALUE_PANELS; ++panel) {
-        OperandFragment<uchar, KEY_FRAGMENTS, FRAGMENTS_PER_PANEL, Ops> value_fragments;
+        OperandFragment<uchar, KEY_FRAGMENTS, FRAGMENTS_PER_PANEL, KeyOps> value_fragments;
         METAL_PRAGMA_UNROLL
         for (int key_fragment = 0; key_fragment < KEY_FRAGMENTS; ++key_fragment) {
           const device uchar* panel_values = value_codes + panel * uzu::kv_layout::BLOCK_FRAGMENT_BYTES;
@@ -565,11 +625,28 @@ METAL_FUNC void attention_matrix_mxu(
       channel_slice
   );
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  // The incomplete block's tile needs no block ids: a split that would end on it alone scores it before the wait.
+  const uint lead_blocks = IS_SPARSE && score_partial_first && sparse_keys.partial_block.token_count != 0u &&
+                                   first_block + block_count == total && block_count % uint(int(DEPTH_SLICES)) == 1u
+                               ? 1u
+                               : 0u;
+  uint selection_end = 0u;
+  if constexpr (IS_SPARSE) {
+    selection_end = min(div_ceil((first_block + block_count) * BLOCK_KEYS, compression_ratio), blocks_per_query);
+    if (lead_blocks == 0u)
+      wait_for_selection(selection_end);
+  }
 
   // Per step, each depth-slice simdgroup scores one key block and publishes P; then all accumulate P x V.
   uint block_index = 0;
   while (block_index < block_count) {
-    const uint blocks_in_step = min(uint(int(DEPTH_SLICES)), block_count - block_index);
+    if constexpr (IS_SPARSE) {
+      if (block_index == lead_blocks && lead_blocks != 0u)
+        wait_for_selection(selection_end);
+    }
+    const bool lead_step = block_index < lead_blocks;
+    const uint tile_index = lead_step ? block_count - 1u : block_index - lead_blocks;
+    const uint blocks_in_step = lead_step ? 1u : min(uint(int(DEPTH_SLICES)), block_count - block_index);
     threadgroup float4* slot_stats = lane_stats + slot_offset / 4u;
     threadgroup float2* slot_sums = lane_sums + slot_offset / 2u;
     threadgroup uchar* slot_codes = lane_codes + 4u * slot_offset;
@@ -577,14 +654,14 @@ METAL_FUNC void attention_matrix_mxu(
         slot_lists + (slot_offset != 0u ? DEPTH_SLICES * uint(uzu::kv_layout::TILE_KEYS) : 0u);
 
     if (uint(channel_slice) < blocks_in_step) {
-      compute_probabilities(block_index, channel_slice, slot_stats, slot_sums, slot_codes, step_slots);
+      compute_probabilities(tile_index, channel_slice, slot_stats, slot_sums, slot_codes, step_slots);
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     softmax.rescale(slot_stats, blocks_in_step, STAT_ROWS);
 
-    accumulate_output(block_index, blocks_in_step, slot_stats, slot_sums, slot_codes, step_slots);
+    accumulate_output(tile_index, blocks_in_step, slot_stats, slot_sums, slot_codes, step_slots);
 
     // Alternate slots to avoid a second barrier.
     slot_offset = uint(Scratch::SLOT_FLOATS) - slot_offset;
@@ -594,14 +671,27 @@ METAL_FUNC void attention_matrix_mxu(
   softmax.output.map_rows(softmax.value_bias, [](float value, float bias) UZU_ALWAYS_INLINE { return value - bias; });
 
   const uint row_base = IS_SPARSE ? query_tile_index : query_tile_index * uint(Layout::BLOCK_ROWS) + query_band_offset;
+  const bool compact_rows = IS_SPARSE && skip_padding;
+  const uint stored_rows = compact_rows ? uint(Ops::THREAD_ELEMENT_ROW_STRIDE) : uint(Layout::BLOCK_ROWS);
   const uint output_row =
-      ((split_index - split_base) * num_kv_heads + kv_head_index) * query_tiles * uint(Layout::BLOCK_ROWS) + row_base;
+      ((split_index - split_base) * num_kv_heads + kv_head_index) * query_tiles * stored_rows + row_base;
   if (IS_SPARSE || is_split) {
-    softmax.output
-        .store(lane, partial_values + size_t(output_row) * HEAD_DIM + channel_offset, int(query_row_step * HEAD_DIM));
+    device bfloat* const partial_row = partial_values + size_t(output_row) * HEAD_DIM + channel_offset;
+    if (compact_rows) {
+      softmax.output.template store_safe<false, true>(
+          lane,
+          partial_row,
+          int(query_row_step * HEAD_DIM),
+          short2(Layout::SLICE_COLS, Ops::THREAD_ELEMENT_ROW_STRIDE)
+      );
+    } else {
+      softmax.output.store(lane, partial_row, int(query_row_step * HEAD_DIM));
+    }
     if (channel_slice == 0 && score_position.x == 0) {
       METAL_PRAGMA_UNROLL
       for (int row = 0; row < ROWS_PER_LANE; ++row) {
+        if (compact_rows && row == PADDING_ROW)
+          continue;
         partial_maxima[output_row + lane_rows[row]] = softmax.running_max[row];
         partial_denominators[output_row + lane_rows[row]] = softmax.denominator[row];
       }
@@ -654,4 +744,18 @@ METAL_FUNC void attention_matrix_mxu(
       );
     }
   }
+}
+
+// Picks the tile at run time: the specialization constant leaves one of the two instantiations.
+template <typename ScaleType, uint HEAD_DIM, uint NUM_SIMDGROUPS, bool IS_SPARSE, typename... Arguments>
+METAL_FUNC void attention_matrix_mxu_tile(bool narrow, Arguments&&... arguments) {
+  if constexpr (IS_SPARSE) {
+    if (narrow) {
+      attention_matrix_mxu<ScaleType, HEAD_DIM, NUM_SIMDGROUPS, IS_SPARSE, true>(
+          static_cast<Arguments&&>(arguments)...
+      );
+      return;
+    }
+  }
+  attention_matrix_mxu<ScaleType, HEAD_DIM, NUM_SIMDGROUPS, IS_SPARSE, false>(static_cast<Arguments&&>(arguments)...);
 }

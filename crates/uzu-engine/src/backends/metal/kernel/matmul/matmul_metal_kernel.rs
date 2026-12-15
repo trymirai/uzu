@@ -308,15 +308,15 @@ impl MatmulKernel for MatmulMetalKernel {
         >,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), Self::Error> {
+        command_buffer.published_completion = None;
         let shape = MatmulShape::from_arguments(&arguments);
-        let plan = match self.select_dispatch(&shape, arguments.b.weights_layout(), command_buffer.context()) {
-            MatmulDispatch::Gemv(gemv) => {
-                return self.gemv.encode(arguments, gemv, command_buffer);
-            },
-            MatmulDispatch::Gemm(plan) => plan,
+        let result = match self.select_dispatch(&shape, arguments.b.weights_layout(), command_buffer.context()) {
+            MatmulDispatch::Gemv(gemv) => self.gemv.encode(arguments, gemv, command_buffer),
+            MatmulDispatch::Gemm(plan) => self.gemm.encode_plan(arguments, plan, command_buffer),
         };
-
-        self.gemm.encode_plan(arguments, plan, command_buffer)
+        // Only the Gemm takes the overlap request; no other route leaves it for a later matmul.
+        command_buffer.overlap_matmul = false;
+        result
     }
 }
 
