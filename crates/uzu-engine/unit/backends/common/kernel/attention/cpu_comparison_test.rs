@@ -551,14 +551,18 @@ fn run_qsa_indexer<B: Backend>(nodes: &[TrieNode]) {
             })
             .collect();
         let trie_buf = create_buffer_with_data::<B, u32>(&context, bytemuck::cast_slice(nodes));
+        let q_buf = create_buffer_with_data::<B, i8>(&context, &q);
+        let qs_buf = create_buffer_with_data::<B, bf16>(&context, &qs);
+        let k_buf = create_buffer_with_data::<B, i8>(&context, &k);
+        let ks_buf = create_buffer_with_data::<B, bf16>(&context, &ks);
         let mut actual_ids = create_buffer::<B, i32>(&context, (rows * budget) as usize);
         let mut command = context.create_command_buffer(None, None).unwrap();
         indexer
             .select_blocks(
-                &create_buffer_with_data::<B, i8>(&context, &q),
-                &create_buffer_with_data::<B, bf16>(&context, &qs),
-                &create_buffer_with_data::<B, i8>(&context, &k),
-                &create_buffer_with_data::<B, bf16>(&context, &ks),
+                &q_buf,
+                &qs_buf,
+                &k_buf,
+                &ks_buf,
                 rows,
                 prefix,
                 cached_row,
