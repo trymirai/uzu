@@ -7,15 +7,15 @@ use crate::{
 };
 
 pub struct Affine<Buf, K> {
-    codes: Buf,
-    scales: Buf,
-    correction: Correction<Buf>,
+    pub(super) codes: Buf,
+    pub(super) scales: Buf,
+    pub(super) correction: Correction<Buf>,
     dtype: QuantDataType,
     group_size: u32,
-    rotation: Option<HadamardRotation<Buf>>,
-    rows: u32,
-    columns: u32,
-    kernel: K,
+    pub(super) rotation: Option<HadamardRotation<Buf>>,
+    pub(super) rows: u32,
+    pub(super) columns: u32,
+    pub(super) kernel: K,
 }
 
 pub enum Correction<Buf> {
@@ -25,19 +25,19 @@ pub enum Correction<Buf> {
 }
 
 pub struct HadamardRotation<Buf> {
-    signs: Buf,
+    pub(super) signs: Buf,
 }
 
 pub struct Lattice<Buf, K> {
-    codes: Buf,
-    row_scales: Buf,
-    ladder_indices: Buf,
-    ladder: Buf,
-    codebook: Buf,
-    rotation: Option<HadamardRotation<Buf>>,
-    rows: u32,
-    columns: u32,
-    kernel: K,
+    pub(super) codes: Buf,
+    pub(super) row_scales: Buf,
+    pub(super) ladder_indices: Buf,
+    pub(super) ladder: Buf,
+    pub(super) codebook: Buf,
+    pub(super) rotation: Option<HadamardRotation<Buf>>,
+    pub(super) rows: u32,
+    pub(super) columns: u32,
+    pub(super) kernel: K,
 }
 
 pub struct Trellis<Buf, K> {
@@ -45,8 +45,8 @@ pub struct Trellis<Buf, K> {
     row_scales: Buf,
     codebook: TrellisCodebook,
     format: TrellisFormat,
-    rows: u32,
-    columns: u32,
+    pub(super) rows: u32,
+    pub(super) columns: u32,
     kernel: K,
 }
 
