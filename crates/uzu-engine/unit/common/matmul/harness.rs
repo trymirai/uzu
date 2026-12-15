@@ -5,7 +5,7 @@ use super::Shape;
 use crate::{
     backends::{
         common::{
-            Backend, CommandBuffer, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
+            Backend, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context, Encoder,
             kernel::{
                 Kernels,
                 matmul::{MatmulA, MatmulArguments, MatmulB, MatmulDOps, MatmulKernel, MatmulOutput},
@@ -106,10 +106,10 @@ pub fn deterministic_input<T: DataTypeRepr + Float>(case: Case) -> Input<T> {
 
 pub fn run<B: Backend, T: DataTypeRepr + Float>(
     context: &B::Context,
-    kernel: &mut <B::Kernels as Kernels>::MatmulKernel,
+    kernel: &<B::Kernels as Kernels<B>>::MatmulKernel,
     input: &Input<T>,
     encode: impl for<'a> FnOnce(
-        &mut <B::Kernels as Kernels>::MatmulKernel,
+        &<B::Kernels as Kernels<B>>::MatmulKernel,
         MatmulArguments<
             'a,
             B,
@@ -118,7 +118,7 @@ pub fn run<B: Backend, T: DataTypeRepr + Float>(
             &'a mut B::GlobalGpuBuffer,
             &'a B::GlobalGpuBuffer,
         >,
-        &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        &mut Encoder<B>,
     ),
 ) -> Vec<T> {
     let Shape {
@@ -165,14 +165,14 @@ pub fn run<B: Backend, T: DataTypeRepr + Float>(
 
 pub fn cpu_reference<T: DataTypeRepr + Float>(input: &Input<T>) -> Vec<T> {
     let context = block_on(<Cpu as Backend>::Context::new()).expect("CPU context");
-    let mut kernel = <<Cpu as Backend>::Kernels as Kernels>::MatmulKernel::new(
+    let kernel = <<Cpu as Backend>::Kernels as Kernels<Cpu>>::MatmulKernel::new(
         &context,
         T::data_type(),
         T::data_type(),
         T::data_type(),
     )
     .expect("CPU MatmulKernel");
-    run::<Cpu, T>(&context, &mut kernel, input, |kernel, args, command_buffer| {
+    run::<Cpu, T>(&context, &kernel, input, |kernel, args, command_buffer| {
         kernel.encode(args, command_buffer).expect("encode failed");
     })
 }

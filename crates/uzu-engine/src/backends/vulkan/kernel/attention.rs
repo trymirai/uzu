@@ -31,8 +31,7 @@ struct SparseAttentionKernels {
     two_pass: [AttentionTwoPass1VulkanKernel; 2],
 }
 
-impl AttentionKernel for VkAttentionKernel {
-    type Backend = Vulkan;
+impl AttentionKernel<Vulkan> for VkAttentionKernel {
     type Error = Error;
 
     fn new(
@@ -102,17 +101,13 @@ impl AttentionKernel for VkAttentionKernel {
 
     fn encode(
         &self,
-        input: AttentionInput<
-            impl BufferRef<Backend = Vulkan>,
-            impl BufferRef<Backend = Vulkan>,
-            impl BufferRef<Backend = Vulkan>,
-        >,
+        input: AttentionInput<impl BufferRef<Vulkan>, impl BufferRef<Vulkan>, impl BufferRef<Vulkan>>,
         arguments: AttentionArguments<
             '_,
             Vulkan,
-            impl BufferRef<Backend = Vulkan>,
-            impl BufferRef<Backend = Vulkan>,
-            impl BufferRef<Backend = Vulkan>,
+            impl BufferRef<Vulkan>,
+            impl BufferRef<Vulkan>,
+            impl BufferRef<Vulkan>,
         >,
         command_buffer: &mut VkCommandBufferEncoding,
     ) -> Result<<Vulkan as Backend>::ScratchBuffer, Error> {

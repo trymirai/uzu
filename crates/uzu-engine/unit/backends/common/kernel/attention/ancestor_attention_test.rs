@@ -33,7 +33,7 @@ const MAX_DEPTH: u32 = 16;
 
 struct Runner<B: Backend> {
     context: Arc<B::Context>,
-    kernel: <B::Kernels as Kernels>::AncestorAttentionKernel,
+    kernel: <B::Kernels as Kernels<B>>::AncestorAttentionKernel,
     prefix_kv: KVCache<B>,
     node_kv: KVCache<B>,
     current_qkv: B::GlobalGpuBuffer,
@@ -90,7 +90,7 @@ impl<B: Backend> Runner<B> {
         if let Some(layout_override) = layout_override {
             layout.backend_opaque_layout = layout_override;
         }
-        let kernel = <B::Kernels as Kernels>::AncestorAttentionKernel::new(
+        let kernel = <B::Kernels as Kernels<B>>::AncestorAttentionKernel::new(
             context.as_ref(),
             HEAD_DIM as u32,
             NUM_HEADS,
@@ -100,7 +100,7 @@ impl<B: Backend> Runner<B> {
         let prepare_cache = |length: usize, offset| {
             let mut command = context.create_command_buffer(None, None).unwrap();
             let mut kv = KVCache::<B>::allocate_scratch(layout, length as u32, &mut command).unwrap();
-            let prepare = <B::Kernels as Kernels>::AttentionPrepareKernel::new(
+            let prepare = <B::Kernels as Kernels<B>>::AttentionPrepareKernel::new(
                 &context,
                 DataType::BF16,
                 HEAD_DIM as u32,

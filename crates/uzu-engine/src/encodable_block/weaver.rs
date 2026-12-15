@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Context, GpuBuffer, Kernels,
+        Backend, Buffer, BufferMut, BufferRef, CommandBufferEncoding, Context, Encoder, GpuBuffer, Kernels,
         gpu_types::{
             hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
             weaver::{
@@ -109,11 +109,11 @@ pub struct Weaver<B: Backend> {
     readout_query_projection: Box<dyn Linear<B>>,
     prefix_unrotation: Option<PrefixUnrotation<B>>,
     rope: RoPE<B>,
-    top_k: <B::Kernels as Kernels>::RadixTopKSmall,
-    top_children: <B::Kernels as Kernels>::WeaverSelectKernel,
-    top_children_with_prune_noise: <B::Kernels as Kernels>::WeaverSelectKernel,
-    frontier_select: <B::Kernels as Kernels>::WeaverSelectKernel,
-    expand_select: <B::Kernels as Kernels>::WeaverSelectKernel,
+    top_k: <B::Kernels as Kernels<B>>::RadixTopKSmall,
+    top_children: <B::Kernels as Kernels<B>>::WeaverSelectKernel,
+    top_children_with_prune_noise: <B::Kernels as Kernels<B>>::WeaverSelectKernel,
+    frontier_select: <B::Kernels as Kernels<B>>::WeaverSelectKernel,
+    expand_select: <B::Kernels as Kernels<B>>::WeaverSelectKernel,
     model_dim: u32,
     target_model_dim: u32,
     max_depth: u32,
@@ -129,7 +129,7 @@ struct PrefixUnrotation<B: Backend> {
 #[derive(Debug, Error)]
 pub enum WeaverNewError<B: Backend> {
     #[error("Attention kernel error: {0}")]
-    Attention(#[source] <<B::Kernels as Kernels>::AttentionKernel as AttentionKernel>::Error),
+    Attention(#[source] <<B::Kernels as Kernels<B>>::AttentionKernel as AttentionKernel<B>>::Error),
     #[error("linear error: {0}")]
     Linear(#[from] LinearBlockError<B>),
     #[error("mlp error: {0}")]
@@ -167,7 +167,7 @@ pub enum WeaverEncodeError<B: Backend> {
     #[error("MLP error: {0}")]
     Mlp(#[from] MlpEncodeError<B>),
     #[error("Attention kernel error: {0}")]
-    Attention(#[source] <<B::Kernels as Kernels>::AttentionKernel as AttentionKernel>::Error),
+    Attention(#[source] <<B::Kernels as Kernels<B>>::AttentionKernel as AttentionKernel<B>>::Error),
     #[error("embedding error: {0}")]
     Embedding(#[from] EmbeddingError<B>),
     #[error("invalid Weaver tree input")]
@@ -299,15 +299,15 @@ impl<B: Backend> Weaver<B> {
             })
             .transpose()
             .map_err(WeaverNewError::Backend)?;
-        let top_k = <B::Kernels as Kernels>::RadixTopKSmall::new(context).map_err(WeaverNewError::Backend)?;
-        let top_children = <B::Kernels as Kernels>::WeaverSelectKernel::new(context, 256, Children, false)
+        let top_k = <B::Kernels as Kernels<B>>::RadixTopKSmall::new(context).map_err(WeaverNewError::Backend)?;
+        let top_children = <B::Kernels as Kernels<B>>::WeaverSelectKernel::new(context, 256, Children, false)
             .map_err(WeaverNewError::Backend)?;
         let top_children_with_prune_noise =
-            <B::Kernels as Kernels>::WeaverSelectKernel::new(context, 256, Children, true)
+            <B::Kernels as Kernels<B>>::WeaverSelectKernel::new(context, 256, Children, true)
                 .map_err(WeaverNewError::Backend)?;
-        let frontier_select = <B::Kernels as Kernels>::WeaverSelectKernel::new(context, 256, Frontier, false)
+        let frontier_select = <B::Kernels as Kernels<B>>::WeaverSelectKernel::new(context, 256, Frontier, false)
             .map_err(WeaverNewError::Backend)?;
-        let expand_select = <B::Kernels as Kernels>::WeaverSelectKernel::new(context, 1024, Fused, false)
+        let expand_select = <B::Kernels as Kernels<B>>::WeaverSelectKernel::new(context, 1024, Fused, false)
             .map_err(WeaverNewError::Backend)?;
         Ok(Self {
             token_embedding_norm,
@@ -338,11 +338,11 @@ impl<B: Backend> Weaver<B> {
 
     fn encode_prefix(
         &self,
-        target_hidden: impl BufferRef<Backend = B>,
-        draft_hidden: impl BufferRef<Backend = B>,
+        target_hidden: impl BufferRef<B>,
+        draft_hidden: impl BufferRef<B>,
         rope: &RoPE<B>,
         depth: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<Vec<KVCache<B>>, WeaverEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("weaver prefix");
 
@@ -417,29 +417,29 @@ impl<B: Backend> Weaver<B> {
         Ok(prefix_kv_layers)
     }
 
-    fn encode_step<'a, Logits: BufferRef<Backend = B>>(
+    fn encode_step<'a, Logits: BufferRef<B>>(
         &self,
         target_embedding: &Embedding<B>,
         mut prefix_kv_layers: impl Iterator<Item = &'a KVCache<B>>,
         rope: &RoPE<B>,
         mut node_kv_layers: impl Iterator<Item = &'a mut KVCache<B>>,
-        mut packed_tree: impl BufferMut<Backend = B>,
-        mut frontier: impl BufferMut<Backend = B>,
-        mut slot_ancestors: impl BufferMut<Backend = B>,
-        mut node_token_ids: impl BufferMut<Backend = B>,
-        mut node_metadata: impl BufferMut<Backend = B>,
-        mut node_ancestor_indices: impl BufferMut<Backend = B>,
-        mut node_valid: impl BufferMut<Backend = B>,
+        mut packed_tree: impl BufferMut<B>,
+        mut frontier: impl BufferMut<B>,
+        mut slot_ancestors: impl BufferMut<B>,
+        mut node_token_ids: impl BufferMut<B>,
+        mut node_metadata: impl BufferMut<B>,
+        mut node_ancestor_indices: impl BufferMut<B>,
+        mut node_valid: impl BufferMut<B>,
         mut node_candidate_ids: &mut B::ScratchBuffer,
-        mut node_candidate_logits: impl BufferMut<Backend = B, Buffer = Logits::Buffer>,
-        depth_seeds_buffer: impl BufferRef<Backend = B>,
+        mut node_candidate_logits: impl BufferMut<B, Buffer = Logits::Buffer>,
+        depth_seeds_buffer: impl BufferRef<B>,
         candidate_ids: &B::GlobalGpuBuffer,
         candidate_logits: Logits,
         shape: &WeaverTreeShape,
         batch_node_count: u32,
         batch_start_slot: u32,
         mut head: Option<(&ConfidenceHead<B>, &mut ConfidenceHeadStep<B>)>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), WeaverEncodeError<B>> {
         let tree_slot_count = shape.slot_count();
         let ancestor_stride = self.max_depth;
@@ -481,7 +481,7 @@ impl<B: Backend> Weaver<B> {
         if let Some((head, step)) = head.as_mut() {
             head.encode_rows(step, node_metadata.as_ref(), node_valid.as_ref(), command_buffer);
         }
-        let batch_candidate_ids: &dyn GpuBuffer<Backend = B> = if batch_start_slot == 0 {
+        let batch_candidate_ids: &dyn GpuBuffer<B> = if batch_start_slot == 0 {
             candidate_ids
         } else {
             node_candidate_ids
@@ -616,9 +616,9 @@ impl<B: Backend> Weaver<B> {
 
     pub fn encode_candidates(
         &self,
-        logits: impl BufferRef<Backend = B>,
+        logits: impl BufferRef<B>,
         rows: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<WeaverCandidates<B>, WeaverEncodeError<B>> {
         assert!(
             logits.size() >= size_for_shape(&[rows, self.vocab_size], DATA_TYPE),
@@ -652,15 +652,15 @@ impl<B: Backend> Weaver<B> {
 
     pub fn encode_tree(
         &self,
-        target_hidden: impl BufferRef<Backend = B>,
-        draft_hidden: impl BufferRef<Backend = B>,
+        target_hidden: impl BufferRef<B>,
+        draft_hidden: impl BufferRef<B>,
         target_embedding: &Embedding<B>,
         candidates: &WeaverCandidates<B>,
         depth_seeds: &[u64],
-        root_token: impl BufferRef<Backend = B>,
+        root_token: impl BufferRef<B>,
         shape: WeaverTreeShape,
         confidence_head: Option<&ConfidenceHead<B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<EncodedWeaverTree<B>, WeaverEncodeError<B>> {
         let (packed_tree, frontier) = {
             let command_buffer = &mut *command_buffer.debug_group("weaver tree");

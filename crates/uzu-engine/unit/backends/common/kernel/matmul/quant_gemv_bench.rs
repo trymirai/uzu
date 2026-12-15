@@ -34,7 +34,7 @@ fn bench_gemv_typed<B: Backend, T: DataTypeRepr + Float>(
         let input = QuantInput::<T>::new(m, k, n, group_size, bits, quant_method, 42);
         let mut buffers =
             ColdPool::new(input.weight_buffer_bytes(), || QuantBuffers::<B, T>::allocate(context, &input));
-        let mut matmul = <<B as Backend>::Kernels as Kernels>::MatmulKernel::new(
+        let matmul = <<B as Backend>::Kernels as Kernels<B>>::MatmulKernel::new(
             context,
             T::data_type(),
             T::data_type(),

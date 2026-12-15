@@ -41,13 +41,13 @@ pub enum WeightData {
 
 impl WeightData {
     pub(super) fn from_b(
-        b: MatmulB<impl BufferRef<Backend = Cpu>>,
+        b: MatmulB<Cpu, impl BufferRef<Cpu>>,
         b_leading_dimension: Option<u32>,
         b_transpose: bool,
         k: usize,
         n: usize,
     ) -> Result<Self, MatmulCpuError> {
-        fn buffer_ptr(view: impl BufferRef<Backend = Cpu>) -> SendPtr<u8> {
+        fn buffer_ptr(view: impl BufferRef<Cpu>) -> SendPtr<u8> {
             let (buffer, range) = view.parts();
             SendPtr(buffer.cpu_address().as_ptr().cast::<u8>().cast_const().wrapping_byte_add(range.start))
         }

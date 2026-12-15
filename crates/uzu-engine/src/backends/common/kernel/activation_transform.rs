@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder, Kernels,
         gpu_types::{activation_transform::ActivationTransformOp, hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE},
         kernel::{
             ActivationTransformKernel,
@@ -58,7 +58,7 @@ impl ActivationQuantization {
 }
 
 pub struct ActivationTransform<B: Backend> {
-    kernel: <B::Kernels as Kernels>::ActivationTransformKernel,
+    kernel: <B::Kernels as Kernels<B>>::ActivationTransformKernel,
     in_place: bool,
     has_bias: bool,
     format: ActivationFormat,
@@ -90,7 +90,7 @@ impl<B: Backend> ActivationTransform<B> {
                 (false, HADAMARD_TRANSFORM_BLOCK_SIZE, HADAMARD_TRANSFORM_BLOCK_SIZE, 0)
             },
         };
-        let kernel = <B::Kernels as Kernels>::ActivationTransformKernel::new(
+        let kernel = <B::Kernels as Kernels<B>>::ActivationTransformKernel::new(
             context,
             data_type,
             bias_data_type.unwrap_or(data_type),
@@ -165,11 +165,11 @@ impl<B: Backend> ActivationTransform<B> {
 
     pub fn prepare_quantized(
         &self,
-        input: impl BufferRef<Backend = B>,
-        rht_factors: Option<impl BufferRef<Backend = B>>,
+        input: impl BufferRef<B>,
+        rht_factors: Option<impl BufferRef<B>>,
         batch_dim: u32,
         input_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<MatmulA<B::ScratchBuffer>, B::Error> {
         if let ActivationFormat::PackedHalf {
             block_k,
@@ -225,12 +225,12 @@ impl<B: Backend> ActivationTransform<B> {
     /// `input` and `output` must be distinct buffers.
     pub fn encode_fp(
         &self,
-        input: impl BufferRef<Backend = B>,
-        output: impl BufferMut<Backend = B>,
-        rht_factors: Option<impl BufferRef<Backend = B>>,
+        input: impl BufferRef<B>,
+        output: impl BufferMut<B>,
+        rht_factors: Option<impl BufferRef<B>>,
         batch_size: u32,
         element_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) {
         assert!(self.format == ActivationFormat::Bf16 && !self.in_place && !self.has_bias);
         assert_row_width(element_count);
@@ -251,12 +251,12 @@ impl<B: Backend> ActivationTransform<B> {
 
     pub fn encode_fp_in_place(
         &self,
-        data: impl BufferMut<Backend = B>,
-        rht_factors: Option<impl BufferRef<Backend = B>>,
+        data: impl BufferMut<B>,
+        rht_factors: Option<impl BufferRef<B>>,
         bias: Option<&B::GlobalGpuBuffer>,
         batch_size: u32,
         element_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) {
         assert!(self.format == ActivationFormat::Bf16 && self.in_place && self.has_bias == bias.is_some());
         assert_row_width(element_count);
@@ -277,14 +277,14 @@ impl<B: Backend> ActivationTransform<B> {
 
     pub fn encode_quantize(
         &self,
-        input: impl BufferRef<Backend = B>,
-        q_out: impl BufferMut<Backend = B>,
-        scales_out: impl BufferMut<Backend = B>,
-        group_sums_out: Option<impl BufferMut<Backend = B>>,
-        rht_factors: Option<impl BufferRef<Backend = B>>,
+        input: impl BufferRef<B>,
+        q_out: impl BufferMut<B>,
+        scales_out: impl BufferMut<B>,
+        group_sums_out: Option<impl BufferMut<B>>,
+        rht_factors: Option<impl BufferRef<B>>,
         batch_size: u32,
         element_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) {
         let ActivationFormat::Int8(quantization) = self.format else {
             panic!("quantized activation transform required")
@@ -315,12 +315,12 @@ impl<B: Backend> ActivationTransform<B> {
 
     pub fn encode_pack_half(
         &self,
-        input: impl BufferRef<Backend = B>,
-        output: impl BufferMut<Backend = B>,
-        rht_factors: Option<impl BufferRef<Backend = B>>,
+        input: impl BufferRef<B>,
+        output: impl BufferMut<B>,
+        rht_factors: Option<impl BufferRef<B>>,
         batch_size: u32,
         element_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) {
         assert!(matches!(self.format, ActivationFormat::PackedHalf { .. }) && batch_size <= 8);
         assert_row_width(element_count);

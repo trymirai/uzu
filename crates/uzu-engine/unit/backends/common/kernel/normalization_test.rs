@@ -37,7 +37,7 @@ fn get_output<
     rht: Option<(&[i32], u32)>,
 ) -> Vec<OutputT> {
     let context = block_on(B::Context::new()).expect("Failed to create Context");
-    let kernel = <<B as Backend>::Kernels as Kernels>::NormalizationKernel::new(
+    let kernel = <<B as Backend>::Kernels as Kernels<B>>::NormalizationKernel::new(
         &context,
         InputT::data_type(),
         AffineT::data_type(),

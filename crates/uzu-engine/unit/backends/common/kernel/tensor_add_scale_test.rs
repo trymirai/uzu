@@ -45,9 +45,13 @@ fn get_output<T: DataTypeRepr + Float, B: Backend>(
 ) -> Vec<T> {
     let context = block_on(B::Context::new()).expect("Failed to create Context");
 
-    let kernel =
-        <<B as Backend>::Kernels as Kernels>::TensorAddScaleKernel::new(&context, T::data_type(), in_place, has_bias)
-            .expect("Failed to create TensorAddScaleKernel");
+    let kernel = <<B as Backend>::Kernels as Kernels<B>>::TensorAddScaleKernel::new(
+        &context,
+        T::data_type(),
+        in_place,
+        has_bias,
+    )
+    .expect("Failed to create TensorAddScaleKernel");
 
     let length = input.length as usize;
     let num_cols = input.num_cols as usize;

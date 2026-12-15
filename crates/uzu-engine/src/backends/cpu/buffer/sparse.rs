@@ -10,21 +10,19 @@ pub struct CpuSparseBuffer {
     never: Infallible,
 }
 
-impl Buffer for CpuSparseBuffer {
-    type Backend = Cpu;
-
+impl Buffer<Cpu> for CpuSparseBuffer {
     fn size(&self) -> usize {
         match self.never {}
     }
 }
 
-impl GpuBuffer for CpuSparseBuffer {}
+impl GpuBuffer<Cpu> for CpuSparseBuffer {}
 
-impl SparseBuffer for CpuSparseBuffer {
+impl SparseBuffer<Cpu> for CpuSparseBuffer {
     fn map(
         &mut self,
         _until: usize,
-    ) -> Result<(), <Self::Backend as Backend>::Error> {
+    ) -> Result<(), <Cpu as Backend>::Error> {
         match self.never {}
     }
 }

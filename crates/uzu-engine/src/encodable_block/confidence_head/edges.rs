@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer, Kernels,
+        Backend, BufferMut, BufferRef, Encoder, Kernels,
         gpu_types::confidence_head::{ConfidenceHeadParams, SLOT_NUMBERS},
         kernel::ConfidenceHeadEdgesKernel,
     },
@@ -10,9 +10,9 @@ use crate::{
 };
 
 pub struct Edges<B: Backend> {
-    steer: <B::Kernels as Kernels>::ConfidenceHeadEdgesKernel,
-    refine: <B::Kernels as Kernels>::ConfidenceHeadEdgesKernel,
-    stage_only: <B::Kernels as Kernels>::ConfidenceHeadEdgesKernel,
+    steer: <B::Kernels as Kernels<B>>::ConfidenceHeadEdgesKernel,
+    refine: <B::Kernels as Kernels<B>>::ConfidenceHeadEdgesKernel,
+    stage_only: <B::Kernels as Kernels<B>>::ConfidenceHeadEdgesKernel,
     slot_stats: B::GlobalGpuBuffer,
     input_norm: B::GlobalGpuBuffer,
     entry_weights: B::GlobalGpuBuffer,
@@ -36,7 +36,7 @@ impl<B: Backend> Edges<B> {
         let (width, hidden) = (config.model_dim, config.edge_hidden_dim);
         let inputs = 3 * width + SLOT_NUMBERS;
         let kernel = |refine, stage_only| {
-            <B::Kernels as Kernels>::ConfidenceHeadEdgesKernel::new(context, width, hidden, refine, stage_only)
+            <B::Kernels as Kernels<B>>::ConfidenceHeadEdgesKernel::new(context, width, hidden, refine, stage_only)
                 .map_err(ConfidenceHeadError::Backend)
         };
         let slot_stats = parameter_tree.read_buffer("slot.stats", &[2, SLOT_NUMBERS], DATA_TYPE).await?;
@@ -72,26 +72,26 @@ impl<B: Backend> Edges<B> {
 
     pub fn encode(
         &self,
-        node_metadata: Option<impl BufferRef<Backend = B>>,
-        node_valid: Option<impl BufferRef<Backend = B>>,
-        candidate_ids: Option<impl BufferRef<Backend = B>>,
-        pool_features: Option<impl BufferRef<Backend = B>>,
-        slot_rows: impl BufferMut<Backend = B>,
-        row_slots: Option<impl BufferMut<Backend = B>>,
-        nodes: impl BufferRef<Backend = B>,
-        node_shifts: Option<impl BufferRef<Backend = B>>,
-        child_shifts: Option<impl BufferRef<Backend = B>>,
-        token_features: impl BufferRef<Backend = B>,
-        child_numbers: impl BufferMut<Backend = B>,
-        child_pools: impl BufferMut<Backend = B>,
-        scores: impl BufferRef<Backend = B>,
-        frontier: impl BufferMut<Backend = B>,
-        packed_tree: impl BufferMut<Backend = B>,
-        child_inputs: Option<impl BufferMut<Backend = B>>,
+        node_metadata: Option<impl BufferRef<B>>,
+        node_valid: Option<impl BufferRef<B>>,
+        candidate_ids: Option<impl BufferRef<B>>,
+        pool_features: Option<impl BufferRef<B>>,
+        slot_rows: impl BufferMut<B>,
+        row_slots: Option<impl BufferMut<B>>,
+        nodes: impl BufferRef<B>,
+        node_shifts: Option<impl BufferRef<B>>,
+        child_shifts: Option<impl BufferRef<B>>,
+        token_features: impl BufferRef<B>,
+        child_numbers: impl BufferMut<B>,
+        child_pools: impl BufferMut<B>,
+        scores: impl BufferRef<B>,
+        frontier: impl BufferMut<B>,
+        packed_tree: impl BufferMut<B>,
+        child_inputs: Option<impl BufferMut<B>>,
         params: ConfidenceHeadParams,
         groups: u32,
         stage_only: bool,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) {
         let refine = node_shifts.is_some();
         let kernel = if refine {

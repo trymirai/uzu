@@ -32,9 +32,7 @@ pub struct MetalDeltaNetChunkedPrefill {
     output_and_state: DeltaNetChunkedOutputAndStateMetalKernel,
 }
 
-impl DeltaNetChunkedPrefill for MetalDeltaNetChunkedPrefill {
-    type Backend = Metal;
-
+impl DeltaNetChunkedPrefill<Metal> for MetalDeltaNetChunkedPrefill {
     fn new(
         context: &MetalContext,
         outer_data_type: DataType,

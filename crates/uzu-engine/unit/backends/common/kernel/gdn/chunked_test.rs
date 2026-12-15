@@ -14,8 +14,7 @@ use crate::{
     },
     data_type::DataType,
     tests::helpers::{
-        buffer_readback, buffer_to_vec, create_buffer, create_buffer_with_data, create_context,
-        for_each_non_cpu_backend,
+        buffer_readback, buffer_to_vec, create_buffer_with_data, create_context, for_each_non_cpu_backend,
     },
 };
 
@@ -51,7 +50,7 @@ fn random_in_proj(tokens: usize) -> Vec<bf16> {
 fn run_prefill<B: Backend>(
     context: &B::Context,
     in_proj_data: &[bf16],
-    chunked: Option<&<B::Kernels as Kernels>::DeltaNetChunkedPrefill>,
+    chunked: Option<&<B::Kernels as Kernels<B>>::DeltaNetChunkedPrefill>,
     state: &mut B::GlobalGpuBuffer,
 ) -> Vec<f32> {
     let suffix_len = in_proj_data.len() / TOTAL_PROJ_DIM;
@@ -89,11 +88,11 @@ fn run_prefill<B: Backend>(
             )
             .expect("chunked encode");
     } else {
-        let mut q = create_buffer::<B, f32>(context, suffix_len * KEY_DIM);
-        let mut k = create_buffer::<B, f32>(context, suffix_len * KEY_DIM);
-        let mut beta = create_buffer::<B, f32>(context, suffix_len * NUM_V_HEADS);
-        let mut decay = create_buffer::<B, f32>(context, suffix_len * NUM_V_HEADS);
-        <B::Kernels as Kernels>::DeltaNetPrefillPrepKernel::new(
+        let mut q = command_buffer.allocate_scratch(suffix_len * KEY_DIM * size_of::<f32>()).unwrap();
+        let mut k = command_buffer.allocate_scratch(suffix_len * KEY_DIM * size_of::<f32>()).unwrap();
+        let mut beta = command_buffer.allocate_scratch(suffix_len * NUM_V_HEADS * size_of::<f32>()).unwrap();
+        let mut decay = command_buffer.allocate_scratch(suffix_len * NUM_V_HEADS * size_of::<f32>()).unwrap();
+        <B::Kernels as Kernels<B>>::DeltaNetPrefillPrepKernel::new(
             context,
             DataType::BF16,
             DataType::F32,
@@ -116,7 +115,7 @@ fn run_prefill<B: Backend>(
             suffix_len as u32,
             &mut command_buffer,
         );
-        <B::Kernels as Kernels>::DeltaNetPrefillKernel::new(context, DataType::BF16, HEAD_K_DIM as u32)
+        <B::Kernels as Kernels<B>>::DeltaNetPrefillKernel::new(context, DataType::BF16, HEAD_K_DIM as u32)
             .expect("prefill")
             .encode(
                 &q,
@@ -143,7 +142,7 @@ fn run_prefill<B: Backend>(
 
 fn check<B: Backend>(
     context: &B::Context,
-    chunked: &<B::Kernels as Kernels>::DeltaNetChunkedPrefill,
+    chunked: &<B::Kernels as Kernels<B>>::DeltaNetChunkedPrefill,
     state0: &[f32],
     in_proj: &[bf16],
     calls: usize,
@@ -171,7 +170,7 @@ fn check<B: Backend>(
 
 fn chunked_prefill_matches_recurrent_prefill_impl<B: Backend>() {
     let context = create_context::<B>();
-    let Some(chunked) = <B::Kernels as Kernels>::DeltaNetChunkedPrefill::new(
+    let Some(chunked) = <B::Kernels as Kernels<B>>::DeltaNetChunkedPrefill::new(
         &context,
         DataType::BF16,
         HEAD_K_DIM as u32,

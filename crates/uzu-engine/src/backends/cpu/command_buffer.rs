@@ -23,9 +23,7 @@ use crate::{
 
 pub struct CpuCommandBuffer;
 
-impl CommandBuffer for CpuCommandBuffer {
-    type Backend = Cpu;
-
+impl CommandBuffer<Cpu> for CpuCommandBuffer {
     type Encoding = CpuCommandBufferEncoding;
     type Executable = CpuCommandBufferExecutable;
     type Pending = CpuCommandBufferPending;
@@ -61,9 +59,7 @@ impl CpuCommandBufferEncoding {
     }
 }
 
-impl CommandBufferEncoding for CpuCommandBufferEncoding {
-    type CommandBuffer = CpuCommandBuffer;
-
+impl CommandBufferEncoding<Cpu> for CpuCommandBufferEncoding {
     fn context(&self) -> &CpuContext {
         &self.context
     }
@@ -85,8 +81,8 @@ impl CommandBufferEncoding for CpuCommandBufferEncoding {
 
     fn encode_copy(
         &mut self,
-        src: impl BufferRef<Backend = Cpu>,
-        dst: impl BufferMut<Backend = Cpu>,
+        src: impl BufferRef<Cpu>,
+        dst: impl BufferMut<Cpu>,
     ) {
         let (src, src_range) = src.parts();
         let (dst, dst_range) = dst.parts();
@@ -102,7 +98,7 @@ impl CommandBufferEncoding for CpuCommandBufferEncoding {
 
     fn encode_fill(
         &mut self,
-        dst: impl BufferMut<Backend = Cpu>,
+        dst: impl BufferMut<Cpu>,
         value: u8,
     ) {
         let (dst, range) = dst.parts();
@@ -148,9 +144,7 @@ pub struct CpuCommandBufferExecutable {
     context: Arc<CpuContext>,
 }
 
-impl CommandBufferExecutable for CpuCommandBufferExecutable {
-    type CommandBuffer = CpuCommandBuffer;
-
+impl CommandBufferExecutable<Cpu> for CpuCommandBufferExecutable {
     fn submit(self) -> CpuCommandBufferPending {
         let (return_sender, return_receiver) = oneshot::channel();
         let allocation_pool = self.allocation_pool.clone();
@@ -188,9 +182,7 @@ pub struct CpuCommandBufferPending {
     _allocation_pool: Arc<<Cpu as Backend>::AllocationPool>,
 }
 
-impl CommandBufferPending for CpuCommandBufferPending {
-    type CommandBuffer = CpuCommandBuffer;
-
+impl CommandBufferPending<Cpu> for CpuCommandBufferPending {
     async fn wait_until_completed(self) -> Result<CpuCommandBufferCompleted, CpuError> {
         self.return_receiver.await.map_err(|_| CpuError::CommandBufferExecutionFailed)
     }
@@ -201,9 +193,7 @@ pub struct CpuCommandBufferCompleted {
     _allocation_pool: Arc<<Cpu as Backend>::AllocationPool>,
 }
 
-impl CommandBufferCompleted for CpuCommandBufferCompleted {
-    type CommandBuffer = CpuCommandBuffer;
-
+impl CommandBufferCompleted<Cpu> for CpuCommandBufferCompleted {
     fn gpu_execution_time(&self) -> Option<Duration> {
         Some(self.gpu_execution_time)
     }

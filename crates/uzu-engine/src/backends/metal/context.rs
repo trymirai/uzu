@@ -119,9 +119,7 @@ impl MetalContext {
     }
 }
 
-impl Context for MetalContext {
-    type Backend = Metal;
-
+impl Context<Metal> for MetalContext {
     async fn new() -> Result<Arc<Self>, MetalError> {
         if CAPTURE_MATCHER.enabled() {
             unsafe {
@@ -166,7 +164,11 @@ impl Context for MetalContext {
             event_value: 0,
         };
 
-        let block_allocator = BlockAllocator::new(16 * 1024);
+        // Sub-allocate buffers up to 1 MiB from shared backing buffers.
+        let min_backing_buffer_size = 1024 * 1024;
+        // Cache up to 64 MiB of empty backing buffers before releasing MTLBuffers.
+        let max_empty_bytes = 64 * 1024 * 1024;
+        let block_allocator = BlockAllocator::new(min_backing_buffer_size, max_empty_bytes);
 
         let heaps = MetalHeaps::new(device.clone(), peak_memory_usage.clone(), MTLSparsePageSize::SIZE_256, 256);
 
@@ -225,13 +227,13 @@ impl Context for MetalContext {
     fn create_sparse_buffer(
         &self,
         capacity: usize,
-    ) -> Result<<Self::Backend as Backend>::SparseBuffer, <Self::Backend as Backend>::Error> {
+    ) -> Result<<Metal as Backend>::SparseBuffer, <Metal as Backend>::Error> {
         MetalSparseBuffer::new(self.weak_self.upgrade().unwrap(), capacity)
     }
 
     async fn copyout<T: bytemuck::AnyBitPattern>(
         &self,
-        buffer: impl BufferRef<Backend = Metal, Buffer = <Self::Backend as Backend>::GlobalGpuBuffer>,
+        buffer: impl BufferRef<Metal, Buffer = <Metal as Backend>::GlobalGpuBuffer>,
     ) -> Result<Vec<T>, MetalError> {
         let (buffer, range) = buffer.parts();
         let bytes = unsafe {

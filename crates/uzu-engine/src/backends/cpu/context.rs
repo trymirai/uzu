@@ -18,9 +18,7 @@ pub struct CpuContext {
     weak_self: Weak<CpuContext>,
 }
 
-impl Context for CpuContext {
-    type Backend = Cpu;
-
+impl Context<Cpu> for CpuContext {
     async fn new() -> Result<Arc<Self>, CpuError> {
         let (command_queue_sender, command_queue_receiever) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
 
@@ -67,13 +65,13 @@ impl Context for CpuContext {
     fn create_sparse_buffer(
         &self,
         _capacity: usize,
-    ) -> Result<<Self::Backend as Backend>::SparseBuffer, <Self::Backend as Backend>::Error> {
+    ) -> Result<<Cpu as Backend>::SparseBuffer, <Cpu as Backend>::Error> {
         Err(CpuError::NotSupported)
     }
 
     async fn copyout<T: bytemuck::AnyBitPattern>(
         &self,
-        buffer: impl BufferRef<Backend = Cpu, Buffer = CpuDenseBuffer>,
+        buffer: impl BufferRef<Cpu, Buffer = CpuDenseBuffer>,
     ) -> Result<Vec<T>, CpuError> {
         let (buffer, range) = buffer.parts();
         let bytes = unsafe {

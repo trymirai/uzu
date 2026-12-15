@@ -21,8 +21,7 @@ pub struct AttentionCpuKernel {
     config: AttentionKernelConfig,
 }
 
-impl AttentionKernel for AttentionCpuKernel {
-    type Backend = Cpu;
+impl AttentionKernel<Cpu> for AttentionCpuKernel {
     type Error = CpuError;
 
     fn new(
@@ -43,18 +42,8 @@ impl AttentionKernel for AttentionCpuKernel {
 
     fn encode(
         &self,
-        input: AttentionInput<
-            impl BufferRef<Backend = Cpu>,
-            impl BufferRef<Backend = Cpu>,
-            impl BufferRef<Backend = Cpu>,
-        >,
-        arguments: AttentionArguments<
-            '_,
-            Cpu,
-            impl BufferRef<Backend = Cpu>,
-            impl BufferRef<Backend = Cpu>,
-            impl BufferRef<Backend = Cpu>,
-        >,
+        input: AttentionInput<impl BufferRef<Cpu>, impl BufferRef<Cpu>, impl BufferRef<Cpu>>,
+        arguments: AttentionArguments<'_, Cpu, impl BufferRef<Cpu>, impl BufferRef<Cpu>, impl BufferRef<Cpu>>,
         command_buffer: &mut CpuCommandBufferEncoding,
     ) -> Result<<Cpu as Backend>::ScratchBuffer, CpuError> {
         compute::encode(input, arguments, self.config, command_buffer)

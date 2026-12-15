@@ -41,17 +41,15 @@ impl WebGPUDenseBufferGpu {
     }
 }
 
-impl Buffer for WebGPUDenseBufferGpu {
-    type Backend = WebGPU;
-
+impl Buffer<WebGPU> for WebGPUDenseBufferGpu {
     fn size(&self) -> usize {
         self.size
     }
 }
 
-impl GpuBuffer for WebGPUDenseBufferGpu {}
+impl GpuBuffer<WebGPU> for WebGPUDenseBufferGpu {}
 
-impl GlobalGpuBuffer for WebGPUDenseBufferGpu {}
+impl GlobalGpuBuffer<WebGPU> for WebGPUDenseBufferGpu {}
 
 #[derive(Debug)]
 pub struct WebGPUDenseBufferCpuGpu {
@@ -100,23 +98,21 @@ impl Drop for WebGPUDenseBufferCpuGpu {
     }
 }
 
-impl Buffer for WebGPUDenseBufferCpuGpu {
-    type Backend = WebGPU;
-
+impl Buffer<WebGPU> for WebGPUDenseBufferCpuGpu {
     fn size(&self) -> usize {
         self.size
     }
 }
 
-impl GpuBuffer for BumpAllocation<WebGPUDenseBufferCpuGpu> {}
+impl GpuBuffer<WebGPU> for BumpAllocation<WebGPUDenseBufferCpuGpu> {}
 
-impl CpuBuffer for WebGPUDenseBufferCpuGpu {
+impl CpuBuffer<WebGPU> for WebGPUDenseBufferCpuGpu {
     fn cpu_ptr(&self) -> NonNull<c_void> {
         unsafe { NonNull::new_unchecked(self.cpu_ptr.as_ptr()) }
     }
 }
 
-impl GlobalBufferCpuGpu for WebGPUDenseBufferCpuGpu {
+impl GlobalBufferCpuGpu<WebGPU> for WebGPUDenseBufferCpuGpu {
     fn handoff(self) -> Result<WebGPUDenseBufferGpu, WebGPUError> {
         let gpu = WebGPUDenseBufferGpu {
             buffer: self.buffer.clone(),

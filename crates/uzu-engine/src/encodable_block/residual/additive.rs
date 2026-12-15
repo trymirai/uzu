@@ -1,6 +1,6 @@
 use super::{ResidualEncodeError, SublayerInput, encode_pre_norm};
 use crate::{
-    backends::common::{Backend, Buffer, CommandBuffer, CommandBufferEncoding, Kernels, kernel::TensorAddScaleKernel},
+    backends::common::{Backend, Buffer, CommandBufferEncoding, Encoder, Kernels, kernel::TensorAddScaleKernel},
     data_type::DataType,
     encodable_block::normalization::Normalization,
     utils::maybe_owned::MaybeOwned,
@@ -8,7 +8,7 @@ use crate::{
 
 pub struct AdditiveResidualConnection<B: Backend> {
     model_dim: u32,
-    residual_add: <B::Kernels as Kernels>::TensorAddScaleKernel,
+    residual_add: <B::Kernels as Kernels<B>>::TensorAddScaleKernel,
 }
 
 impl<B: Backend> AdditiveResidualConnection<B> {
@@ -19,7 +19,7 @@ impl<B: Backend> AdditiveResidualConnection<B> {
     ) -> Result<Self, B::Error> {
         Ok(Self {
             model_dim,
-            residual_add: <B::Kernels as Kernels>::TensorAddScaleKernel::new(context, data_type, false, true)?,
+            residual_add: <B::Kernels as Kernels<B>>::TensorAddScaleKernel::new(context, data_type, false, true)?,
         })
     }
 
@@ -28,11 +28,8 @@ impl<B: Backend> AdditiveResidualConnection<B> {
         stream: B::ScratchBuffer,
         row_count: u32,
         pre_norm: Option<&Normalization<B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-        sublayer_body: impl FnOnce(
-            SublayerInput<B>,
-            &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-        ) -> Result<B::ScratchBuffer, E>,
+        command_buffer: &mut Encoder<B>,
+        sublayer_body: impl FnOnce(SublayerInput<B>, &mut Encoder<B>) -> Result<B::ScratchBuffer, E>,
     ) -> Result<B::ScratchBuffer, E> {
         let input = encode_pre_norm(pre_norm, MaybeOwned::Borrowed(&stream), row_count, command_buffer)?;
         let update = sublayer_body(SublayerInput::Single(input), command_buffer)?;

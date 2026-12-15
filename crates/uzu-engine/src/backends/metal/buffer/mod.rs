@@ -14,10 +14,10 @@ use crate::{
 pub mod dense;
 pub mod sparse;
 
-pub(super) trait MetalBufferExt: GpuBuffer<Backend = Metal> {
+pub(super) trait MetalBufferExt: GpuBuffer<Metal> {
     fn downcast(&self) -> (&Retained<ProtocolObject<dyn MTLBuffer>>, usize) {
         if let Some(buffer) = downcast_ref::<<Metal as Backend>::GlobalGpuBuffer>(self) {
-            (buffer.page().mtl_buffer(), buffer.range().start)
+            (buffer.backing_buffer().mtl_buffer(), buffer.range().start)
         } else if let Some(buffer) = downcast_ref::<<Metal as Backend>::ConstantBuffer>(self) {
             let (page, offset) = buffer.page().downcast();
             (page, offset + buffer.range().start)
@@ -46,4 +46,4 @@ pub(super) trait MetalBufferExt: GpuBuffer<Backend = Metal> {
     }
 }
 
-impl<T: GpuBuffer<Backend = Metal> + ?Sized> MetalBufferExt for T {}
+impl<T: GpuBuffer<Metal> + ?Sized> MetalBufferExt for T {}

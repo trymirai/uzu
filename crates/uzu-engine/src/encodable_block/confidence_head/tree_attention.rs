@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
+        Backend, BufferRef, CommandBufferEncoding, Encoder, Kernels,
         gpu_types::{
             activation_type::ActivationType,
             confidence_head::{RELATIONS, SLOT_NUMBERS, TREE_ROWS_MAX},
@@ -42,10 +42,10 @@ pub struct TreeAttention<B: Backend> {
     couple_dim: u32,
     couple_node: OutputStack<B>,
     couple_child: OutputStack<B>,
-    activation: <B::Kernels as Kernels>::ActivationKernel,
-    input: <B::Kernels as Kernels>::ConfidenceHeadTreeInputKernel,
-    relations: <B::Kernels as Kernels>::ConfidenceHeadTreeRelationsKernel,
-    attention: <B::Kernels as Kernels>::ConfidenceHeadTreeAttentionKernel,
+    activation: <B::Kernels as Kernels<B>>::ActivationKernel,
+    input: <B::Kernels as Kernels<B>>::ConfidenceHeadTreeInputKernel,
+    relations: <B::Kernels as Kernels<B>>::ConfidenceHeadTreeRelationsKernel,
+    attention: <B::Kernels as Kernels<B>>::ConfidenceHeadTreeAttentionKernel,
 }
 
 impl<B: Backend> TreeAttention<B> {
@@ -165,7 +165,7 @@ impl<B: Backend> TreeAttention<B> {
             return Err(ConfidenceHeadError::UnsupportedShape(format!("tree attention heads of width {head_dim}")));
         }
         let attention =
-            <B::Kernels as Kernels>::ConfidenceHeadTreeAttentionKernel::new(context, config.num_heads, head_dim)
+            <B::Kernels as Kernels<B>>::ConfidenceHeadTreeAttentionKernel::new(context, config.num_heads, head_dim)
                 .map_err(ConfidenceHeadError::Backend)?;
         Ok(Self {
             config: config.clone(),
@@ -178,11 +178,11 @@ impl<B: Backend> TreeAttention<B> {
             couple_dim: head_config.model_dim,
             couple_node: couple("couple_node").await?,
             couple_child: couple("couple_child").await?,
-            activation: <B::Kernels as Kernels>::ActivationKernel::new(context, DATA_TYPE, true)
+            activation: <B::Kernels as Kernels<B>>::ActivationKernel::new(context, DATA_TYPE, true)
                 .map_err(ConfidenceHeadError::Backend)?,
-            input: <B::Kernels as Kernels>::ConfidenceHeadTreeInputKernel::new(context)
+            input: <B::Kernels as Kernels<B>>::ConfidenceHeadTreeInputKernel::new(context)
                 .map_err(ConfidenceHeadError::Backend)?,
-            relations: <B::Kernels as Kernels>::ConfidenceHeadTreeRelationsKernel::new(context)
+            relations: <B::Kernels as Kernels<B>>::ConfidenceHeadTreeRelationsKernel::new(context)
                 .map_err(ConfidenceHeadError::Backend)?,
             attention,
         })
@@ -192,14 +192,14 @@ impl<B: Backend> TreeAttention<B> {
         &self,
         node_inputs: B::ScratchBuffer,
         child_inputs: B::ScratchBuffer,
-        frontier: impl BufferRef<Backend = B>,
+        frontier: impl BufferRef<B>,
         row_slots: &B::ScratchBuffer,
         slot_rows: &B::ScratchBuffer,
-        slot_ancestors: impl BufferRef<Backend = B>,
+        slot_ancestors: impl BufferRef<B>,
         ancestor_stride: u32,
         slots: u32,
         rows: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(B::ScratchBuffer, B::ScratchBuffer), ConfidenceHeadError<B>> {
         if rows > TREE_ROWS_MAX {
             return Err(ConfidenceHeadError::UnsupportedShape(format!("tree attention over {rows} rows")));

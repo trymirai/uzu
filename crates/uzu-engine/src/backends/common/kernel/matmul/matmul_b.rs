@@ -1,7 +1,7 @@
 use super::{QuantParams, QuantParamsLayout, WeightsLayout};
 use crate::{
     backends::common::{
-        BufferRef,
+        Backend, BufferRef,
         gpu_types::{gemm::GemmBPrologueKind, quantization::QuantizationMode, trellis::TrellisCodebook},
     },
     data_type::DataType,
@@ -31,12 +31,12 @@ impl TrellisFormat {
     }
 }
 
-pub enum MatmulB<TB: BufferRef> {
+pub enum MatmulB<B: Backend, TB: BufferRef<B>> {
     FullPrecision {
         b: TB,
-        weights_layout: WeightsLayout<TB::Backend>,
+        weights_layout: WeightsLayout<B>,
     },
-    Quantized(QuantizedB<TB>),
+    Quantized(QuantizedB<B, TB>),
     Trellis {
         codes: TB,
         row_scales: TB,
@@ -45,7 +45,7 @@ pub enum MatmulB<TB: BufferRef> {
     },
 }
 
-pub struct QuantizedB<TB: BufferRef> {
+pub struct QuantizedB<B: Backend, TB: BufferRef<B>> {
     pub codes: TB,
     pub scales: TB,
     pub correction: QuantizedCorrection<TB>,
@@ -53,7 +53,7 @@ pub struct QuantizedB<TB: BufferRef> {
     pub mode: QuantizationMode,
     pub group_size: u32,
     pub signed_codes: bool,
-    pub weights_layout: WeightsLayout<TB::Backend>,
+    pub weights_layout: WeightsLayout<B>,
 }
 
 #[derive(Clone, Copy)]
@@ -87,7 +87,7 @@ impl<T> QuantizedCorrection<T> {
     }
 }
 
-impl<TB: BufferRef> QuantizedB<TB> {
+impl<B: Backend, TB: BufferRef<B>> QuantizedB<B, TB> {
     pub fn bits(&self) -> u32 {
         DataType::from(self.mode).size_in_bits() as u32
     }
@@ -113,7 +113,7 @@ impl<TB: BufferRef> QuantizedB<TB> {
     }
 }
 
-impl<TB: BufferRef> MatmulB<TB> {
+impl<B: Backend, TB: BufferRef<B>> MatmulB<B, TB> {
     pub fn full_precision(b: TB) -> Self {
         Self::FullPrecision {
             b,
@@ -125,7 +125,7 @@ impl<TB: BufferRef> MatmulB<TB> {
         matches!(self, Self::Trellis { .. })
     }
 
-    pub fn quantized(&self) -> Option<&QuantizedB<TB>> {
+    pub fn quantized(&self) -> Option<&QuantizedB<B, TB>> {
         match self {
             Self::FullPrecision {
                 ..
@@ -153,7 +153,7 @@ impl<TB: BufferRef> MatmulB<TB> {
         self.quantized().is_some_and(|quantized| quantized.signed_codes)
     }
 
-    pub fn weights_layout(&self) -> WeightsLayout<TB::Backend> {
+    pub fn weights_layout(&self) -> WeightsLayout<B> {
         match self {
             Self::FullPrecision {
                 weights_layout,

@@ -40,7 +40,7 @@ fn run_gate<T: DataTypeRepr + Float, B: Backend>(
     model_dim: u32,
 ) -> (Vec<T>, Vec<T>) {
     let context = create_context::<B>();
-    let kernel = <B::Kernels as Kernels>::NGramGateKernel::new(&context, T::data_type())
+    let kernel = <B::Kernels as Kernels<B>>::NGramGateKernel::new(&context, T::data_type())
         .expect("Failed to create NGramGateKernel");
     let rows = (num_tokens * stream_count) as usize;
     let dim = model_dim as usize;
@@ -134,7 +134,7 @@ impl<T: DataTypeRepr + Float> ConvInput<T> {
 
 fn run_conv_on<T: DataTypeRepr + Float, B: Backend>(input: &ConvInput<T>) -> (Vec<T>, Vec<T>) {
     let context = create_context::<B>();
-    let kernel = <B::Kernels as Kernels>::NGramConvInjectKernel::new(&context, T::data_type())
+    let kernel = <B::Kernels as Kernels<B>>::NGramConvInjectKernel::new(&context, T::data_type())
         .expect("Failed to create NGramConvInjectKernel");
 
     let conv_input = create_buffer_with_data::<B, T>(&context, &input.conv_input);
@@ -176,7 +176,7 @@ fn run_conv_trie_on<T: DataTypeRepr + Float, B: Backend>(
 ) -> (Vec<T>, Vec<T>) {
     assert_eq!(parents.len(), input.num_tokens as usize);
     let context = create_context::<B>();
-    let kernel = <B::Kernels as Kernels>::NGramConvInjectTrieKernel::new(&context, T::data_type())
+    let kernel = <B::Kernels as Kernels<B>>::NGramConvInjectTrieKernel::new(&context, T::data_type())
         .expect("Failed to create NGramConvInjectTrieKernel");
 
     let trie = parents

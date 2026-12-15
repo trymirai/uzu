@@ -38,7 +38,7 @@ fn bench_unified_quant_typed<T: DataTypeRepr + Float>(
         let (m, k, n) = (shape.m, shape.k, shape.n);
         let input = QuantInput::<T>::new(m, k, n, group_size, bits, quant_method, 42);
         let mut buffers = QuantBuffers::<Metal, T>::allocate(context, &input);
-        let mut matmul = <<Metal as Backend>::Kernels as Kernels>::MatmulKernel::new(
+        let matmul = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
             context,
             T::data_type(),
             T::data_type(),

@@ -38,8 +38,9 @@ fn make_data<T: DataTypeRepr + Float>(n: usize) -> Vec<T> {
 
 fn get_output<T: DataTypeRepr + Float, B: Backend>(input: &Input<T>) -> Vec<T> {
     let context = block_on(B::Context::new()).expect("Failed to create Context");
-    let kernel = <<B as Backend>::Kernels as Kernels>::ActivationKernel::new(&context, T::data_type(), input.in_place)
-        .expect("Failed to create ActivationKernel");
+    let kernel =
+        <<B as Backend>::Kernels as Kernels<B>>::ActivationKernel::new(&context, T::data_type(), input.in_place)
+            .expect("Failed to create ActivationKernel");
 
     let n = input.data.len();
 
