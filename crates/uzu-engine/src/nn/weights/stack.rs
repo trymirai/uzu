@@ -1,16 +1,15 @@
-use super::quant::Decompress;
 use crate::{
     backends::{
         Backend,
-        common::{BufferMut, BufferRef, Encoder},
+        common::{BufferMut, BufferRef, CommandBufferEncoding, Encoder, kernel::InputEmbeddingLookupKernel},
     },
     data_type::DataType,
     nn::{
-        self, Fused,
+        Encode, Fresh, Fused,
         weights::{
-            DynQuantMatrix, Matrix,
-            quant::{Decompress, DecompressExpr},
-            row_gather::{RowGatherExec, RowGatherExpr},
+            DynQuantMatrix, FullPrecision, Matrix, MatrixDim,
+            quant::{Affine, Correction, Decompress, DecompressExpr, Lattice},
+            row_gather::{RowGather, RowGatherExec, RowGatherExpr},
         },
     },
 };
@@ -72,24 +71,241 @@ struct RowPositions<Buf, K> {
     kernel: K,
 }
 
-impl<W, Buf, K> Decompress for Stack<W, Buf, K> where W: Decompress {}
+/// Token ids as one part of a [`Stack`] sees them.
+pub struct StackIds<'a, Indices, Buf> {
+    indices: Indices,
+    row_positions: Option<&'a Buf>,
+    /// Rows of the whole stack; ids at or past this are left unmapped.
+    stack_rows: u32,
+    /// First stacked row of the part receiving these ids.
+    first_row: u32,
+}
 
-type GatherStack<B: Backend> = Stack<DynQuantMatrix<B::GlobalGpuBuffer, RowGatherExec<B>>, B::GlobalGpuBuffer, Fused>;
+impl<W, Buf, K> Decompress for Stack<W, Buf, K>
+where
+    W: Decompress,
+{
+    fn decompressed_dim(&self) -> MatrixDim {
+        todo!()
+    }
+}
 
-impl<B, Out, Ids> nn::Encode<B, Out> for RowGatherExpr<'_, DecompressExpr<'_, GatherStack<B>>, Ids>
+impl<B, Ids> Encode<B>
+    for RowGatherExpr<
+        '_,
+        DecompressExpr<'_, Stack<DynQuantMatrix<B::GlobalGpuBuffer, RowGatherExec<B>>, B::GlobalGpuBuffer, Fused>>,
+        Ids,
+    >
 where
     B: Backend,
+    Ids: BufferRef<B>,
+{
+    type Output = B::ScratchBuffer;
+
+    fn encode_expr(
+        self,
+        _: Fresh,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<Self::Output, B::Error> {
+        let RowGatherExpr {
+            weights: &DecompressExpr(stack),
+            indices,
+        } = self;
+
+        let batch = (indices.size() / size_of::<u32>()) as u32;
+        // Every part has the same columns; checked when the stack is loaded.
+        let columns = stack.parts[0].decompressed_dim().columns;
+        let mut out = command_buffer.allocate_scratch_for_shape(&[batch, columns], stack.output_dtype)?;
+
+        let row_positions = stack.row_positions.as_ref().map(|positions| &positions.indices);
+        let stack_rows: u32 = stack.parts.iter().map(|m| m.decompress().rows()).sum();
+        // Each part only writes the ids that fall in its rows; the last part also zero-fills ids past the stack.
+        let mut first_row = 0;
+        for part in &stack.parts {
+            let ids = StackIds {
+                indices,
+                row_positions,
+                stack_rows,
+                first_row,
+            };
+            part.decompress().gather_rows(ids).encode_expr(&mut out, command_buffer)?;
+            first_row += part.decompress().rows();
+        }
+
+        Ok(out)
+    }
+}
+
+impl<B: Backend, Ids, Out> Encode<B, Out>
+    for RowGatherExpr<
+        '_,
+        DecompressExpr<'_, DynQuantMatrix<B::GlobalGpuBuffer, RowGatherExec<B>>>,
+        StackIds<'_, Ids, B::GlobalGpuBuffer>,
+    >
+where
     Ids: BufferRef<B>,
     Out: BufferMut<B>,
 {
     type Output = ();
+
     fn encode_expr(
         self,
-        dest: Out,
+        out: Out,
         command_buffer: &mut Encoder<B>,
     ) -> Result<Self::Output, B::Error> {
-        let stack = self.weights.0;
+        let RowGatherExpr {
+            weights: &DecompressExpr(part),
+            indices: ids,
+        } = self;
 
+        match part {
+            DynQuantMatrix::FullPrecision(weights) => weights.gather_rows(ids).encode_expr(out, command_buffer),
+            DynQuantMatrix::Affine(weights) => weights.decompress().gather_rows(ids).encode_expr(out, command_buffer),
+            DynQuantMatrix::Lattice(weights) => weights.decompress().gather_rows(ids).encode_expr(out, command_buffer),
+            // TODO: return `Unsupported` once `Encode` has an error type for it.
+            DynQuantMatrix::Trellis(_) => unimplemented!("no lookup kernel reads trellis codes"),
+        }
+    }
+}
+
+impl<B: Backend, Ids, Out> Encode<B, Out>
+    for RowGatherExpr<'_, FullPrecision<B::GlobalGpuBuffer, RowGatherExec<B>>, StackIds<'_, Ids, B::GlobalGpuBuffer>>
+where
+    Ids: BufferRef<B>,
+    Out: BufferMut<B>,
+{
+    type Output = ();
+
+    fn encode_expr(
+        self,
+        out: Out,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<Self::Output, B::Error> {
+        let RowGatherExpr {
+            weights,
+            indices,
+        } = self;
+
+        let none = None::<&B::GlobalGpuBuffer>;
+        weights.kernel.0.encode(
+            indices.indices,
+            indices.row_positions,
+            &weights.data,
+            none,
+            none,
+            none,
+            none,
+            none,
+            none,
+            none,
+            out,
+            (indices.indices.size() / size_of::<u32>()) as u32,
+            weights.rows,
+            indices.first_row,
+            indices.stack_rows,
+            weights.columns,
+            1.0,
+            command_buffer,
+        );
+        Ok(())
+    }
+}
+
+impl<B: Backend, Ids, Out> Encode<B, Out>
+    for RowGatherExpr<
+        '_,
+        DecompressExpr<'_, Affine<B::GlobalGpuBuffer, RowGatherExec<B>>>,
+        StackIds<'_, Ids, B::GlobalGpuBuffer>,
+    >
+where
+    Ids: BufferRef<B>,
+    Out: BufferMut<B>,
+{
+    type Output = ();
+
+    fn encode_expr(
+        self,
+        out: Out,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<Self::Output, B::Error> {
+        let RowGatherExpr {
+            weights: &DecompressExpr(weights),
+            indices,
+        } = self;
+
+        let (zero_points, biases) = match &weights.correction {
+            Correction::Symmetric => (None, None),
+            Correction::ZeroPoints(zero_points) => (Some(zero_points), None),
+            Correction::Biases(biases) => (None, Some(biases)),
+        };
+        let none = None::<&B::GlobalGpuBuffer>;
+        weights.kernel.0.encode(
+            indices.indices,
+            indices.row_positions,
+            &weights.codes,
+            Some(&weights.scales),
+            zero_points,
+            biases,
+            weights.rotation.as_ref().map(|rotation| &rotation.signs),
+            none,
+            none,
+            none,
+            out,
+            (indices.indices.size() / size_of::<u32>()) as u32,
+            weights.rows,
+            indices.first_row,
+            indices.stack_rows,
+            weights.columns,
+            1.0,
+            command_buffer,
+        );
+        Ok(())
+    }
+}
+
+impl<B: Backend, Ids, Out> Encode<B, Out>
+    for RowGatherExpr<
+        '_,
+        DecompressExpr<'_, Lattice<B::GlobalGpuBuffer, RowGatherExec<B>>>,
+        StackIds<'_, Ids, B::GlobalGpuBuffer>,
+    >
+where
+    Ids: BufferRef<B>,
+    Out: BufferMut<B>,
+{
+    type Output = ();
+
+    fn encode_expr(
+        self,
+        out: Out,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<Self::Output, B::Error> {
+        let RowGatherExpr {
+            weights: &DecompressExpr(weights),
+            indices,
+        } = self;
+
+        let none = None::<&B::GlobalGpuBuffer>;
+        weights.kernel.0.encode(
+            indices.indices,
+            indices.row_positions,
+            &weights.codes,
+            Some(&weights.row_scales),
+            none,
+            none,
+            weights.rotation.as_ref().map(|rotation| &rotation.signs),
+            Some(&weights.ladder_indices),
+            Some(&weights.ladder),
+            Some(&weights.codebook),
+            out,
+            (indices.indices.size() / size_of::<u32>()) as u32,
+            weights.rows,
+            indices.first_row,
+            indices.stack_rows,
+            weights.columns,
+            1.0,
+            command_buffer,
+        );
         Ok(())
     }
 }
