@@ -15,11 +15,11 @@ uint8_t round_channel(float value) {
   Ptr<uint8_t, Access.Read> src_pixels,
   uint src_width,
   uint src_height,
-  PixelLayout src_layout,
   Ptr<uint8_t, Access.ReadWrite> dst_pixels,
   uint dst_width,
   uint dst_height,
   AlphaBackground alpha_background,
+  [[Specialize]] PixelLayout src_layout,
   [[Axis("dst_width", "64")]] uint x,
   [[Axis("dst_height", "1")]] uint y,
 ) {
@@ -32,13 +32,21 @@ uint8_t round_channel(float value) {
     for (uint source_y = resize_taps_y.first; source_y < resize_taps_y.end; ++source_y) {
       let pixel_idx = (source_y * src_width + source_x) * pixel_size(src_layout);
       let pixel_ptr = src_pixels + pixel_idx;
-      let alpha = get_channel(pixel_ptr, src_layout, ColorChannel.Alpha);
-      let background = background_alpha(source_x, source_y, alpha_background);
-      let r_bl = blend_alpha(get_channel(pixel_ptr, src_layout, ColorChannel.Red), alpha, background);
-      let g_bl = blend_alpha(get_channel(pixel_ptr, src_layout, ColorChannel.Green), alpha, background);
-      let b_bl = blend_alpha(get_channel(pixel_ptr, src_layout, ColorChannel.Blue), alpha, background);
-      let blended = float3(float(r_bl), float(g_bl), float(b_bl));
-      column += blended * resize_weight(resize_taps_y, source_y);
+      var color = uint3(
+        get_channel(pixel_ptr, src_layout, ColorChannel.Red),
+        get_channel(pixel_ptr, src_layout, ColorChannel.Green),
+        get_channel(pixel_ptr, src_layout, ColorChannel.Blue),
+      );
+      if (src_layout == PixelLayout.RGBA) {
+        let alpha = get_channel(pixel_ptr, src_layout, ColorChannel.Alpha);
+        let background = background_alpha(source_x, source_y, alpha_background);
+        color = uint3(
+          blend_alpha(color.x, alpha, background),
+          blend_alpha(color.y, alpha, background),
+          blend_alpha(color.z, alpha, background),
+        );
+      }
+      column += float3(color) * resize_weight(resize_taps_y, source_y);
     }
     pixel += column * resize_weight(resize_taps_x, source_x);
   }

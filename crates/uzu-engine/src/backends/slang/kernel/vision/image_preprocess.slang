@@ -6,11 +6,11 @@ import generated.vision;
   StructuredBuffer<uint8_t> src_pixels,
   uint32_t src_width,
   uint32_t src_height,
-  PixelLayout src_layout,
   RWStructuredBuffer<uint8_t> dst_pixels,
   uint32_t dst_width,
   uint32_t dst_height,
   AlphaBackground alpha_background,
+  [[Specialize]] PixelLayout src_layout,
   [[Axis("dst_width", "64")]] uint32_t x,
   [[Axis("dst_height", "1")]] uint32_t y,
 ) {

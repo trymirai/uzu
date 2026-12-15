@@ -21,11 +21,11 @@ pub fn vision_image_preprocess(
     src_pixels: *const u8,
     src_width: u32,
     src_height: u32,
-    src_layout: PixelLayout,
     dst_pixels: *mut u8,
     dst_width: u32,
     dst_height: u32,
     alpha_background: AlphaBackground,
+    #[specialize] src_layout: PixelLayout,
 ) {
     let pixel_size = src_layout.pixel_size();
     let source_length = src_width as usize * src_height as usize * pixel_size as usize;
