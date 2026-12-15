@@ -10,6 +10,7 @@ struct CatalogModel: Identifiable, Hashable, Sendable {
     let sizeBytes: Int64
     let supportsThinking: Bool
     let canDisableThinking: Bool
+    var supportsVision = false
 
     /// "LFM2.5 1.2B Instruct" reads as "1.2B Instruct" under an "LFM2.5" header.
     var shortName: String {
@@ -54,6 +55,7 @@ struct ChatTurn: Sendable {
     enum Role: Sendable { case user, assistant }
     let role: Role
     let text: String
+    var images: [Data] = []
 }
 
 struct ReplyStats: Codable, Hashable, Sendable {

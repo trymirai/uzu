@@ -1,6 +1,10 @@
 import Foundation
 import Uzu
 
+#if os(iOS)
+    import os
+#endif
+
 /// The real engine: models download from the Mirai registry and run on this device with uzu.
 final class UzuBackend: EngineBackend, @unchecked Sendable {
     private var engine: Engine?
@@ -29,7 +33,7 @@ final class UzuBackend: EngineBackend, @unchecked Sendable {
             .filter { model in
                 model.isOnDevice() && model.specializations.contains { if case .chat = $0 { true } else { false } }
             }
-        let states = await engine.downloadStates()
+        let states = (try? await engine.downloadStates()) ?? [:]
 
         var catalog: [CatalogModel] = []
         var downloads: [String: DownloadInfo] = [:]
@@ -44,7 +48,8 @@ final class UzuBackend: EngineBackend, @unchecked Sendable {
                     quantization: model.quantization?.name(),
                     sizeBytes: model.properties?.size ?? states[model.identifier]?.totalBytes ?? 0,
                     supportsThinking: caps?.supportsReasoning ?? false,
-                    canDisableThinking: caps?.supportsDisableReasoning ?? false
+                    canDisableThinking: caps?.supportsDisableReasoning ?? false,
+                    supportsVision: model.specializations.contains(.chat(supportsVision: true))
                 ))
             if let state = states[model.identifier] {
                 downloads[model.identifier] = DownloadInfo(state)
@@ -64,7 +69,7 @@ final class UzuBackend: EngineBackend, @unchecked Sendable {
     private func downloader(for id: String) async -> Downloader? {
         let (engine, model) = lock.withLock { (self.engine, modelsByID[id]) }
         guard let engine, let model else { return nil }
-        return engine.downloader(model: model)
+        return try? engine.downloader(model: model)
     }
 
     func download(_ id: String) async {
@@ -82,6 +87,13 @@ final class UzuBackend: EngineBackend, @unchecked Sendable {
     func loadSession(for id: String) async throws -> any ChatBackendSession {
         let (engine, model, caps) = lock.withLock { (self.engine, modelsByID[id], capabilities[id]) }
         guard let engine, let model else { throw EngineError.modelUnavailable }
+        #if os(iOS)
+            if let modelBytes = try await engine.downloadState(model: model).totalBytes,
+                modelBytes > os_proc_available_memory()
+            {
+                throw EngineError.insufficientMemory
+            }
+        #endif
         let session = try await engine.chat(model: model, config: .create())
         return UzuChatSession(session: session, canDisableThinking: caps?.supportsDisableReasoning ?? false)
     }
@@ -89,10 +101,12 @@ final class UzuBackend: EngineBackend, @unchecked Sendable {
 
 enum EngineError: LocalizedError {
     case modelUnavailable
+    case insufficientMemory
 
     var errorDescription: String? {
         switch self {
         case .modelUnavailable: "This model isn't on your iPhone yet."
+        case .insufficientMemory: "This model exceeds available memory. Choose a smaller model."
         }
     }
 }
@@ -116,7 +130,10 @@ private final class UzuChatSession: ChatBackendSession, @unchecked Sendable {
             input.append(system)
         }
         input += turns.map { turn in
-            ChatMessage.forRole(role: turn.role == .user ? .user : .assistant).withText(text: turn.text)
+            var message = ChatMessage.forRole(role: turn.role == .user ? .user : .assistant)
+            for image in turn.images { message = message.withBlock(block: .image(bytes: image)) }
+            if !turn.text.isEmpty { message = message.withText(text: turn.text) }
+            return message
         }
 
         return AsyncThrowingStream { continuation in

@@ -77,6 +77,8 @@ let appTarget: Target = .target(
         "LSApplicationCategoryType": "public.app-category.utilities",
         "LSRequiresIPhoneOS": true,
         "NSSupportsLiveActivities": true,
+        "NSCameraUsageDescription": "Take a photo to attach to your chat.",
+        "NSPhotoLibraryUsageDescription": "Choose photos to attach to your chat.",
         "NSMicrophoneUsageDescription": "uzu listens while you dictate a message.",
         "NSSpeechRecognitionUsageDescription": "Dictation turns your voice into text on this iPhone. Nothing is sent anywhere.",
         "UIApplicationSupportsIndirectInputEvents": true,

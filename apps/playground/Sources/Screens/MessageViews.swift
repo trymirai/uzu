@@ -6,23 +6,30 @@ struct UserBubble: View {
     var body: some View {
         VStack(alignment: .trailing, spacing: 6) {
             ForEach(message.attachments ?? []) { attachment in
-                HStack(spacing: 8) {
-                    Icon(.document, size: 18)
-                        .foregroundStyle(Color.textSecondary)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(attachment.name)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(Color.textPrimary)
-                            .lineLimit(1)
-                        Text("\(attachment.text.count.formatted()) characters")
-                            .font(.caption)
-                            .foregroundStyle(Color.textMuted)
-                            .monospacedDigit()
+                if let image = attachment.image {
+                    AttachmentImage(data: image)
+                        .frame(width: 180, height: 140)
+                        .clipShape(.rect(cornerRadius: 14))
+                        .accessibilityLabel(attachment.name)
+                } else if let text = attachment.text {
+                    HStack(spacing: 8) {
+                        Icon(.document, size: 18)
+                            .foregroundStyle(Color.textSecondary)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(attachment.name)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(Color.textPrimary)
+                                .lineLimit(1)
+                            Text("\(text.count.formatted()) characters")
+                                .font(.caption)
+                                .foregroundStyle(Color.textMuted)
+                                .monospacedDigit()
+                        }
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(Color.hairline) }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(Color.hairline) }
             }
             if !message.text.isEmpty {
                 Text(message.text)

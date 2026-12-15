@@ -12,15 +12,14 @@ struct StoredMessage: Codable, Identifiable, Hashable {
     var stats: ReplyStats?
     var error: String?
     var modelID: String?
-    /// Text files sent with a user message.
     var attachments: [Attachment]?
 }
 
-/// A text file the user attached. Its contents go to the model with the message.
 struct Attachment: Codable, Identifiable, Hashable {
     var id = UUID()
     var name: String
-    var text: String
+    var text: String?
+    var image: Data?
 }
 
 struct Conversation: Codable, Identifiable, Hashable {
@@ -203,7 +202,20 @@ final class ChatStore {
         let conversation = conversations.first { $0.id == id }
         let turns = (conversation?.messages ?? []).compactMap { message -> ChatTurn? in
             guard message.error == nil else { return nil }
-            return ChatTurn(role: message.role == .user ? .user : .assistant, text: Self.modelText(for: message))
+            let images = (message.attachments ?? []).compactMap(\.image)
+            return ChatTurn(
+                role: message.role == .user ? .user : .assistant,
+                text: Self.modelText(for: message), images: images)
+        }
+        guard
+            models.models.first(where: { $0.id == modelID })?.supportsVision == true
+                || turns.allSatisfy({ $0.images.isEmpty })
+        else {
+            var unsupported = reply
+            unsupported.error = "Choose a model that can read images to continue this chat."
+            update(id) { $0.messages.append(unsupported) }
+            save()
+            return
         }
         let systemPrompt = conversation?.systemPrompt
         update(id) { $0.messages.append(reply) }
@@ -266,7 +278,9 @@ final class ChatStore {
 
     /// What the model reads for a message: attached files first, each fenced and named, then the text.
     private static func modelText(for message: StoredMessage) -> String {
-        let files = (message.attachments ?? []).map { "\($0.name):\n```\n\($0.text)\n```" }
+        let files = (message.attachments ?? []).compactMap { attachment in
+            attachment.text.map { "\(attachment.name):\n```\n\($0)\n```" }
+        }
         return (files + [message.text]).filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 

@@ -24,6 +24,11 @@ struct ChatScreen: View {
     @State private var draft = ""
     @State private var attachments: [Attachment] = []
     @FocusState private var composerFocused: Bool
+    #if os(iOS)
+        @Namespace private var imageNamespace
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @State private var imageSource: ImageSource?
+    #endif
     @State private var position = ScrollPosition(edge: .bottom)
     @State private var atBottom = true
     /// The reader's finger is on the list: don't pull it to the bottom under them.
@@ -50,24 +55,17 @@ struct ChatScreen: View {
         // edge as under the title.
         .safeAreaBar(edge: .bottom, spacing: 0) {
             VStack(spacing: 10) {
-                Composer(
-                    draft: $draft,
-                    attachments: $attachments,
-                    focused: $composerFocused,
-                    onSend: send,
-                    onStop: chats.stop,
-                    onManageModels: openModels
-                )
-                .frame(maxWidth: 760)
-                // Floats above the composer instead of taking room in the inset: if it took
-                // room, showing it would move the end of the chat away and keep it showing.
-                .overlay(alignment: .topTrailing) {
-                    if !atBottom && chats.current != nil {
-                        scrollToBottomButton
-                            .offset(y: -54)
-                            .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                composer
+                    .frame(maxWidth: 760)
+                    // Floats above the composer instead of taking room in the inset: if it took
+                    // room, showing it would move the end of the chat away and keep it showing.
+                    .overlay(alignment: .topTrailing) {
+                        if !atBottom && chats.current != nil {
+                            scrollToBottomButton
+                                .offset(y: -54)
+                                .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                        }
                     }
-                }
             }
             .animation(Motion.settle, value: atBottom)
             .padding(.horizontal, 12 + wideMargin)
@@ -89,6 +87,19 @@ struct ChatScreen: View {
         .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { titleTopInset = $0 }
         #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarVisibility(imageSource == nil ? .automatic : .hidden, for: .navigationBar)
+            .overlay {
+                if let imageSource {
+                    ChatImagePicker(source: imageSource, namespace: imageNamespace) { attachment in
+                        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : Motion.settle) {
+                            if let attachment { attachments.append(attachment) }
+                            self.imageSource = nil
+                        }
+                    }
+                    .transition(.opacity)
+                    .zIndex(1)
+                }
+            }
         #endif
         .toolbar {
             ToolbarItem(placement: .navigation) {
@@ -233,6 +244,22 @@ struct ChatScreen: View {
         }
     }
 
+    private var composer: some View {
+        #if os(iOS)
+            Composer(
+                draft: $draft, attachments: $attachments, focused: $composerFocused,
+                onSend: send, onStop: chats.stop, onManageModels: openModels,
+                onPickImage: { source in
+                    composerFocused = false
+                    withAnimation(Motion.settle) { imageSource = source }
+                }, imageNamespace: imageNamespace)
+        #else
+            Composer(
+                draft: $draft, attachments: $attachments, focused: $composerFocused,
+                onSend: send, onStop: chats.stop, onManageModels: openModels)
+        #endif
+    }
+
     private func send() {
         let text = draft
         let files = attachments
@@ -338,11 +365,11 @@ struct ChatScreen: View {
                 .foregroundStyle(Color.textMuted)
                 .padding(.top, 6)
             if models.isReady && models.installedModels.isEmpty {
-                Button("Browse Models", action: openModels)
-                    .buttonStyle(.glassProminent)
-                    .tint(Color.textPrimary)
-                    .controlSize(.large)
-                    .padding(.top, 24)
+                Button(action: openModels) {
+                    PrimaryGlassLabel(title: "Browse Models")
+                }
+                .buttonStyle(.pressable)
+                .padding(.top, 24)
             }
             Spacer()
         }

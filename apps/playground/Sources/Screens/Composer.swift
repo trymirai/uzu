@@ -1,5 +1,11 @@
 import SwiftUI
 import UniformTypeIdentifiers
+#if os(iOS)
+    import AVFoundation
+    import ImageIO
+    import Photos
+    import UIKit
+#endif
 
 /// The floating glass composer: attached files and text on top; attach, model and Thinking on the
 /// left; dictate, send or stop on the right.
@@ -10,6 +16,8 @@ struct Composer: View {
     let onSend: () -> Void
     let onStop: () -> Void
     let onManageModels: () -> Void
+    var onPickImage: ((ImageSource) -> Void)?
+    var imageNamespace: Namespace.ID?
 
     @Environment(ModelStore.self) private var models
     @Environment(ChatStore.self) private var chats
@@ -24,7 +32,8 @@ struct Composer: View {
     private var isEmpty: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty }
     private var canSend: Bool { hasModel && !chats.isGenerating && !isEmpty }
 
-    /// Text files only: every model here reads text, none reads images yet.
+    private var supportsVision: Bool { models.selectedModel?.supportsVision == true }
+
     private static let maxFileBytes = 32_000
 
     private var placeholder: String {
@@ -210,27 +219,28 @@ struct Composer: View {
 
     private var attachMenu: some View {
         Menu {
-            // What this model can't take is shown, dimmed, with the reason, rather than hidden.
-            // The native menu sets its own width, so the reason is the section title, not a
-            // subtitle that would wrap.
-            Section("This model reads text only") {
-                Button {} label: {
-                    Text("Camera")
-                    Text("Not supported")
-                    Image(AppIcon.camera.name)
+            if let onPickImage {
+                Section(supportsVision ? "Images" : "This model reads text only") {
+                    Button {
+                        onPickImage(.camera)
+                    } label: {
+                        Label("Camera", icon: .camera)
+                    }
+                    .disabled(!supportsVision)
+                    Button {
+                        onPickImage(.gallery)
+                    } label: {
+                        Label("Photos", icon: .photos)
+                    }
+                    .disabled(!supportsVision)
                 }
-                .disabled(true)
-                Button {} label: {
-                    Text("Photos")
-                    Text("Not supported")
-                    Image(AppIcon.photos.name)
-                }
-                .disabled(true)
-                Button { importing = true } label: {
-                    Text("Files")
-                    Text("Text, code or CSV")
-                    Image(AppIcon.files.name)
-                }
+            }
+            Button {
+                importing = true
+            } label: {
+                Text("Files")
+                Text("Text, code or CSV")
+                Image(AppIcon.files.name)
             }
         } label: {
             Icon(.plus, size: 20)
@@ -250,12 +260,20 @@ struct Composer: View {
             HStack(spacing: 6) {
                 ForEach(attachments) { attachment in
                     HStack(spacing: 6) {
-                        Icon(.document, size: 16)
-                            .foregroundStyle(Color.textSecondary)
-                        Text(attachment.name)
-                            .font(.footnote.weight(.medium))
-                            .lineLimit(1)
-                            .frame(maxWidth: 160, alignment: .leading)
+                        if let image = attachment.image, let imageNamespace {
+                            AttachmentImage(data: image)
+                                .frame(width: 48, height: 48)
+                                .clipShape(.rect(cornerRadius: 10))
+                                .matchedGeometryEffect(id: attachment.id, in: imageNamespace)
+                                .accessibilityLabel(attachment.name)
+                        } else {
+                            Icon(.document, size: 16)
+                                .foregroundStyle(Color.textSecondary)
+                            Text(attachment.name)
+                                .font(.footnote.weight(.medium))
+                                .lineLimit(1)
+                                .frame(maxWidth: 160, alignment: .leading)
+                        }
                         Button {
                             attachments.removeAll { $0.id == attachment.id }
                         } label: {
@@ -269,8 +287,8 @@ struct Composer: View {
                     }
                     .foregroundStyle(Color.textPrimary)
                     .padding(.leading, 10)
-                    .frame(height: 32)
-                    .background(Color.controlFill, in: .capsule)
+                    .frame(height: attachment.image == nil ? 32 : 56)
+                    .background(Color.controlFill, in: .rect(cornerRadius: 16))
                     .transition(.opacity.combined(with: .scale(scale: 0.9)))
                 }
             }
@@ -543,3 +561,286 @@ private struct Shimmer: ViewModifier {
         }
     }
 }
+
+enum ImageSource {
+    case camera, gallery
+}
+
+struct AttachmentImage: View {
+    let data: Data
+
+    var body: some View {
+        GeometryReader { proxy in
+            #if os(iOS)
+                if let image = UIImage(data: data) {
+                    Image(uiImage: image).resizable().scaledToFill()
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                }
+            #else
+                if let image = NSImage(data: data) {
+                    Image(nsImage: image).resizable().scaledToFill()
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                }
+            #endif
+        }
+        .clipped()
+    }
+}
+
+#if os(iOS)
+    struct ChatImagePicker: View {
+        let source: ImageSource
+        let namespace: Namespace.ID
+        let finish: (Attachment?) -> Void
+
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @State private var camera = ChatCapture()
+        @State private var assets: [PHAsset] = []
+        @State private var review: Attachment?
+        @State private var problem: String?
+        @State private var loading = true
+        @State private var photoRequest: PHImageRequestID?
+
+        var body: some View {
+            VStack(spacing: 16) {
+                HStack {
+                    Button("Cancel") { finish(nil) }
+                    Spacer()
+                    Text(source == .camera ? "Camera" : "Photos").font(.headline)
+                    Spacer()
+                    if review != nil {
+                        Button("Use Photo") { finish(review) }.fontWeight(.semibold)
+                    }
+                }
+                .padding(.horizontal)
+                if let review, let data = review.image, let image = UIImage(data: data) {
+                    Image(uiImage: image).resizable().scaledToFit()
+                        .clipShape(.rect(cornerRadius: 18))
+                        .matchedGeometryEffect(id: review.id, in: namespace)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Button(source == .camera ? "Retake" : "Choose Another") {
+                        withAnimation(reduceMotion ? nil : Motion.settle) { self.review = nil }
+                    }
+                } else if let problem {
+                    ContentUnavailableView(
+                        problem, systemImage: source == .camera ? "camera" : "photo")
+                } else if loading {
+                    ProgressView().frame(maxHeight: .infinity)
+                } else if source == .camera {
+                    ChatCameraPreview(session: camera.session)
+                        .clipShape(.rect(cornerRadius: 20))
+                    Button {
+                        camera.capture { data in
+                            if let data {
+                                accept(data)
+                            } else {
+                                problem = "The photo couldn’t be captured."
+                            }
+                        }
+                    } label: {
+                        Circle().strokeBorder(Color.textPrimary, lineWidth: 3)
+                            .overlay { Circle().fill(Color.textPrimary).padding(7) }
+                            .frame(width: 66, height: 66)
+                    }
+                    .buttonStyle(.pressable)
+                    .accessibilityLabel("Take Photo")
+                } else {
+                    ScrollView {
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 92), spacing: 3)], spacing: 3
+                        ) {
+                            ForEach(assets, id: \.localIdentifier) { asset in
+                                Button {
+                                    select(asset)
+                                } label: {
+                                    ChatPhotoCell(asset: asset)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(photoRequest != nil)
+                                .accessibilityLabel(
+                                    asset.creationDate?.formatted(
+                                        date: .abbreviated, time: .shortened) ?? "Photo")
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.vertical, 12)
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.surface.ignoresSafeArea())
+            .task { await prepare() }
+            .onDisappear {
+                if let photoRequest { PHImageManager.default().cancelImageRequest(photoRequest) }
+                photoRequest = nil
+                camera.stop()
+            }
+        }
+
+        private func prepare() async {
+            defer { loading = false }
+            if source == .camera {
+                guard await AVCaptureDevice.requestAccess(for: .video) else {
+                    problem = "Allow camera access in Settings to take photos."
+                    return
+                }
+                if !Task.isCancelled, !(await camera.start()) {
+                    problem = "The camera is unavailable."
+                }
+                if Task.isCancelled { camera.stop() }
+            } else {
+                let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+                guard status == .authorized || status == .limited else {
+                    problem = "Allow photo access in Settings to choose photos."
+                    return
+                }
+                let options = PHFetchOptions()
+                options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+                let result = PHAsset.fetchAssets(with: .image, options: options)
+                assets = result.objects(at: IndexSet(integersIn: 0..<result.count))
+                if assets.isEmpty { problem = "There are no photos to choose." }
+            }
+        }
+
+        private func select(_ asset: PHAsset) {
+            let options = PHImageRequestOptions()
+            options.isNetworkAccessAllowed = true
+            options.deliveryMode = .highQualityFormat
+            photoRequest = PHImageManager.default().requestImageDataAndOrientation(
+                for: asset, options: options
+            ) {
+                data, _, _, info in
+                guard info?[PHImageCancelledKey] as? Bool != true else { return }
+                Task { @MainActor in
+                    guard photoRequest != nil else { return }
+                    photoRequest = nil
+                    if let data { accept(data) } else { problem = "The photo couldn’t be opened." }
+                }
+            }
+        }
+
+        private func accept(_ data: Data) {
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                let preview = CGImageSourceCreateThumbnailAtIndex(
+                    source, 0,
+                    [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: 1536,
+                    ] as CFDictionary),
+                let jpeg = UIImage(cgImage: preview).jpegData(compressionQuality: 0.86)
+            else {
+                problem = "The photo couldn’t be opened."
+                return
+            }
+            withAnimation(reduceMotion ? nil : Motion.settle) {
+                review = Attachment(name: "Photo", image: jpeg)
+            }
+        }
+    }
+
+    private struct ChatPhotoCell: View {
+        let asset: PHAsset
+        @State private var thumbnail: UIImage?
+        @State private var request: PHImageRequestID?
+
+        var body: some View {
+            Color.controlFill
+                .aspectRatio(1, contentMode: .fit)
+                .overlay {
+                    if let thumbnail { Image(uiImage: thumbnail).resizable().scaledToFill() }
+                }
+                .clipped()
+                .onAppear {
+                    request = PHImageManager.default().requestImage(
+                        for: asset, targetSize: CGSize(width: 260, height: 260),
+                        contentMode: .aspectFill, options: nil
+                    ) { image, _ in
+                        Task { @MainActor in thumbnail = image }
+                    }
+                }
+                .onDisappear {
+                    if let request { PHImageManager.default().cancelImageRequest(request) }
+                }
+        }
+    }
+
+    private struct ChatCameraPreview: UIViewRepresentable {
+        let session: AVCaptureSession
+
+        func makeUIView(context: Context) -> Preview {
+            let view = Preview()
+            view.previewLayer.videoGravity = .resizeAspectFill
+            view.previewLayer.session = session
+            return view
+        }
+
+        func updateUIView(_ view: Preview, context: Context) {}
+
+        final class Preview: UIView {
+            override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+            var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+        }
+    }
+
+    private final class ChatCapture: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
+        let session = AVCaptureSession()
+        private let output = AVCapturePhotoOutput()
+        private let queue = DispatchQueue(label: "uzu.chat.camera")
+        private var completion: (@MainActor @Sendable (Data?) -> Void)?
+
+        func start() async -> Bool {
+            await withCheckedContinuation { continuation in
+                queue.async {
+                    if self.session.inputs.isEmpty {
+                        guard let device = AVCaptureDevice.default(for: .video),
+                            let input = try? AVCaptureDeviceInput(device: device),
+                            self.session.canAddInput(input), self.session.canAddOutput(self.output)
+                        else {
+                            continuation.resume(returning: false)
+                            return
+                        }
+                        self.session.beginConfiguration()
+                        self.session.sessionPreset = .photo
+                        self.session.addInput(input)
+                        self.session.addOutput(self.output)
+                        self.session.commitConfiguration()
+                    }
+                    self.session.startRunning()
+                    continuation.resume(returning: self.session.isRunning)
+                }
+            }
+        }
+
+        func stop() {
+            queue.async {
+                self.completion = nil
+                self.session.stopRunning()
+            }
+        }
+
+        func capture(completion: @escaping @MainActor @Sendable (Data?) -> Void) {
+            queue.async {
+                guard self.completion == nil else { return }
+                guard self.session.isRunning else {
+                    Task { @MainActor in completion(nil) }
+                    return
+                }
+                self.completion = completion
+                self.output.capturePhoto(with: AVCapturePhotoSettings(), delegate: self)
+            }
+        }
+
+        func photoOutput(
+            _ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto,
+            error: Error?
+        ) {
+            let data = error == nil ? photo.fileDataRepresentation() : nil
+            queue.async {
+                guard let completion = self.completion else { return }
+                self.completion = nil
+                Task { @MainActor in completion(data) }
+            }
+        }
+    }
+#endif
