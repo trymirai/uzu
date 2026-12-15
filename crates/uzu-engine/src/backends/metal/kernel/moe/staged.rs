@@ -88,6 +88,16 @@ impl Projections {
     }
 }
 
+pub(super) fn moe_matmul(context: &MetalContext) -> MoeMatmul {
+    if context.supports_mxu_narrow_tile_sizes {
+        MoeMatmul::Mxu8x16x16
+    } else if context.supports_mxu {
+        MoeMatmul::Mxu16x16x16
+    } else {
+        MoeMatmul::SimdMat8x8x8
+    }
+}
+
 pub(super) struct MoeStaged {
     chunk_size: u32,
     logits: MoeRouterLogitsMetalKernel,
@@ -118,13 +128,7 @@ impl MoeStaged {
         let activation = shape.activation;
         let (gate_min, gate_max) = activation.gate_clipping.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
         let (up_min, up_max) = activation.up_clipping.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
-        let matmul = if context.supports_mxu_narrow_tile_sizes {
-            MoeMatmul::Mxu8x16x16
-        } else if context.supports_mxu {
-            MoeMatmul::Mxu16x16x16
-        } else {
-            MoeMatmul::SimdMat8x8x8
-        };
+        let matmul = moe_matmul(context);
         let int8_mxu = matmul.is_mxu()
             && format == MoeExpertFormat::MiraiM
             && model.is_multiple_of(64)

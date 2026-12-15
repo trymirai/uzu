@@ -34,6 +34,7 @@ use crate::{
             int_spec::IntSpec,
             microfloat_spec::{MicrofloatScaleMode, MicrofloatSpec},
             qtip_gaussian::QtipGaussianExpertsSpec,
+            tail_biting_trellis_spec::TailBitingTrellisSpec,
         },
     },
     data_type::DataType,
@@ -148,19 +149,19 @@ fn trellis_experts_spec(spec: &AnyWeightMatrixSpec) -> Option<&QtipGaussianExper
     }
 }
 
-fn upload_i32_slice<B: Backend>(
+fn upload_slice<B: Backend>(
     context: &B::Context,
-    values: &[i32],
+    values: &[impl bytemuck::NoUninit + bytemuck::AnyBitPattern],
 ) -> Result<B::GlobalGpuBuffer, MoeMlpNewError<B>> {
     let mut staging = context.create_buffer_cpu_gpu(size_of_val(values)).map_err(MoeMlpNewError::Backend)?;
     staging.copyin(values);
     staging.handoff().map_err(MoeMlpNewError::Backend)
 }
 
-fn check_common_rows<B: Backend>(
-    rows: &[i32],
+fn check_common_rows<B: Backend, T: PartialEq + Clone>(
+    rows: &[T],
     row_len: usize,
-    expected: &mut Option<Box<[i32]>>,
+    expected: &mut Option<Box<[T]>>,
     label: &str,
 ) -> Result<(), MoeMlpNewError<B>> {
     let reference = expected.get_or_insert_with(|| rows[..row_len].into());
@@ -200,6 +201,9 @@ impl<B: Backend> ExpertProjection<B> {
                 )
             },
             MoeExpertFormat::MiraiS => unreachable!("trellis experts load through load_trellis_projection"),
+            MoeExpertFormat::TailBitingTrellis => {
+                unreachable!("tail-biting trellis experts load through load_tail_biting_projection")
+            },
             MoeExpertFormat::Nvfp4 => (
                 tree.read_buffer("weights", &[experts, rows, cols / 2], DataType::U8).await?,
                 tree.read_buffer("scales", &[experts, rows, cols / 16], DataType::F8E4M3).await?,
@@ -248,7 +252,7 @@ async fn load_trellis_projection<B: Backend>(
         return Err(unsupported(format!("{name}: orthogonal factor")));
     }
     let signs = tree.read_slice::<i32>("incoherence_signs.signs", &[cols]).await?;
-    check_common_rows::<B>(&signs, cols as usize, common_signs, &format!("{name} Kronecker signs"))?;
+    check_common_rows::<B, _>(&signs, cols as usize, common_signs, &format!("{name} Kronecker signs"))?;
     if common_codebook.get_or_insert(*codebook) != codebook {
         return Err(unsupported(format!("{name}: codebook must be identical across experts")));
     }
@@ -279,10 +283,46 @@ async fn load_trellis_projection<B: Backend>(
     })
 }
 
+async fn load_tail_biting_projection<B: Backend>(
+    tree: &ParameterTree<'_, B>,
+    spec: &TailBitingTrellisSpec,
+    num_experts: u32,
+    rows: u32,
+    cols: u32,
+    context: &B::Context,
+) -> Result<(ExpertProjection<B>, Box<[u32]>, Box<[u32]>), MoeMlpNewError<B>> {
+    let unsupported = |msg: String| MoeMlpNewError::from(WeightMatrixError::UnsupportedConfiguration(msg));
+    spec.validate(num_experts as usize, rows, cols).map_err(unsupported)?;
+    let mut experts = Vec::with_capacity(2 * num_experts as usize);
+    let mut words = 0u64;
+    for &code in &spec.bits_per_weight {
+        experts.extend([words as u32, code as u32]);
+        words += code.matrix_words(rows, cols);
+    }
+    let words = u32::try_from(words).map_err(|_| unsupported("expert codes exceed 2^32 words".into()))?;
+    Ok((
+        ExpertProjection {
+            weights: tree.read_buffer("codes", &[words], DataType::U32).await?,
+            scales: tree.read_buffer("row_scales", &[num_experts, rows], DataType::F16).await?,
+            zero_points: Some(upload_slice::<B>(context, &experts)?),
+            global_scales: Some(upload_slice::<B>(context, &spec.code_scales)?),
+        },
+        tree.read_slice::<u32>("input_signs", &[num_experts, cols / 32]).await?,
+        tree.read_slice::<u32>("output_signs", &[num_experts, rows / 32]).await?,
+    ))
+}
+
+struct TailBitingSigns {
+    up_output: Box<[u32]>,
+    down_input: Box<[u32]>,
+    down_output: Box<[u32]>,
+}
+
 struct ExpertBuffers<B: Backend> {
     format: MoeExpertFormat,
     up: ExpertProjection<B>,
     down: ExpertProjection<B>,
+    tail_biting_signs: Option<TailBitingSigns>,
 }
 
 struct CommonExpertSigns {
@@ -291,6 +331,7 @@ struct CommonExpertSigns {
     down_input: Option<Box<[i32]>>,
     down_output: Option<Box<[i32]>>,
     trellis_input: Option<Box<[i32]>>,
+    tail_biting_input: Option<Box<[u32]>>,
     codebooks: [Option<TrellisCodebook>; 2],
 }
 
@@ -305,6 +346,36 @@ async fn load_experts<B: Backend>(
 ) -> Result<ExpertBuffers<B>, MoeMlpNewError<B>> {
     let up = tree.subtree("up_projection").subtree("weights");
     let down = tree.subtree("down_projection").subtree("weights");
+    // A projection pair that mixes tail-biting trellis with another format fails below, in the other format's loader.
+    if let (
+        AnyWeightMatrixSpec::TailBitingTrellisSpec(up_spec),
+        AnyWeightMatrixSpec::TailBitingTrellisSpec(down_spec),
+    ) = (up.metadata::<AnyWeightMatrixSpec>("spec")?, down.metadata::<AnyWeightMatrixSpec>("spec")?)
+    {
+        let (up, up_input, up_output) =
+            load_tail_biting_projection(&up, &up_spec, num_experts, 2 * hidden_dimension, model_dimension, context)
+                .await?;
+        let (down, down_input, down_output) =
+            load_tail_biting_projection(&down, &down_spec, num_experts, model_dimension, hidden_dimension, context)
+                .await?;
+        let label = format!("{name}.up_projection tail-biting trellis input signs");
+        check_common_rows::<B, _>(
+            &up_input,
+            model_dimension as usize / 32,
+            &mut common_signs.tail_biting_input,
+            &label,
+        )?;
+        return Ok(ExpertBuffers {
+            format: MoeExpertFormat::TailBitingTrellis,
+            up,
+            down,
+            tail_biting_signs: Some(TailBitingSigns {
+                up_output,
+                down_input,
+                down_output,
+            }),
+        });
+    }
     if trellis_experts_spec(&up.metadata::<AnyWeightMatrixSpec>("spec")?).is_some() {
         let [up_codebook, down_codebook] = &mut common_signs.codebooks;
         return Ok(ExpertBuffers {
@@ -331,6 +402,7 @@ async fn load_experts<B: Backend>(
                 &format!("{name}.down_projection"),
             )
             .await?,
+            tail_biting_signs: None,
         });
     }
     let format = |weights: &ParameterTree<'_, B>, projection| -> Result<_, MoeMlpNewError<B>> {
@@ -370,13 +442,14 @@ async fn load_experts<B: Backend>(
             ),
         ] {
             let rows = weights.read_slice::<i32>(field, &shape).await?;
-            check_common_rows::<B>(&rows, *shape.last().unwrap() as usize, target, &format!("{name}.{field}"))?;
+            check_common_rows::<B, _>(&rows, *shape.last().unwrap() as usize, target, &format!("{name}.{field}"))?;
         }
     }
     Ok(ExpertBuffers {
         format: expert_format,
         up: ExpertProjection::load(&up, expert_format, num_experts, up_dim, model_dimension).await?,
         down: ExpertProjection::load(&down, expert_format, num_experts, model_dimension, hidden_dimension).await?,
+        tail_biting_signs: None,
     })
 }
 
@@ -447,6 +520,7 @@ impl<B: Backend> MoeMlp<B> {
             down_input: None,
             down_output: None,
             trellis_input: None,
+            tail_biting_input: None,
             codebooks: [None, None],
         };
         let mut routed = load_experts(
@@ -498,8 +572,8 @@ impl<B: Backend> MoeMlp<B> {
         };
 
         let gate_weights = if has_shared_gate {
-            // With trellis experts, router and gate read the unrotated input.
-            let signs = if routed.format == MoeExpertFormat::MiraiS {
+            // With trellis or tail-biting trellis experts, router and gate read the unrotated input.
+            let signs = if matches!(routed.format, MoeExpertFormat::MiraiS | MoeExpertFormat::TailBitingTrellis) {
                 None
             } else {
                 Some(input_signs.ok_or_else(|| {
@@ -521,16 +595,36 @@ impl<B: Backend> MoeMlp<B> {
             None
         };
         let fused_input_rht = input_signs
-            .map(|signs| upload_i32_slice::<B>(context, signs).map(|buffer| InputRhtParameters::h32(Arc::new(buffer))))
+            .map(|signs| upload_slice::<B>(context, signs).map(|buffer| InputRhtParameters::h32(Arc::new(buffer))))
             .transpose()?;
-        let up_output_signs =
-            common_signs.up_output.as_deref().map(|s| upload_i32_slice::<B>(context, s)).transpose()?;
-        let down_input_signs =
-            common_signs.down_input.as_deref().map(|s| upload_i32_slice::<B>(context, s)).transpose()?;
-        let down_output_signs =
-            common_signs.down_output.as_deref().map(|s| upload_i32_slice::<B>(context, s)).transpose()?;
+        let (up_output_signs, down_input_signs, down_output_signs) =
+            if routed.format == MoeExpertFormat::TailBitingTrellis {
+                // One row per kernel expert id: the shared experts, then the routed ones.
+                let table = |rows: fn(&TailBitingSigns) -> &[u32]| {
+                    let words: Vec<u32> = shared
+                        .iter()
+                        .chain([&routed])
+                        .flat_map(|experts| rows(experts.tail_biting_signs.as_ref().unwrap()))
+                        .copied()
+                        .collect();
+                    upload_slice::<B>(context, &words).map(Some)
+                };
+                (
+                    table(|signs| &signs.up_output[..])?,
+                    table(|signs| &signs.down_input[..])?,
+                    table(|signs| &signs.down_output[..])?,
+                )
+            } else {
+                (
+                    common_signs.up_output.as_deref().map(|s| upload_slice::<B>(context, s)).transpose()?,
+                    common_signs.down_input.as_deref().map(|s| upload_slice::<B>(context, s)).transpose()?,
+                    common_signs.down_output.as_deref().map(|s| upload_slice::<B>(context, s)).transpose()?,
+                )
+            };
         let trellis_input_signs =
-            common_signs.trellis_input.as_deref().map(|s| upload_i32_slice::<B>(context, s)).transpose()?;
+            common_signs.trellis_input.as_deref().map(|s| upload_slice::<B>(context, s)).transpose()?;
+        let tail_biting_input_signs =
+            common_signs.tail_biting_input.as_deref().map(|s| upload_slice::<B>(context, s)).transpose()?;
         let codebooks = match common_signs.codebooks {
             [Some(up), Some(down)] => {
                 let mut staging =
@@ -586,7 +680,7 @@ impl<B: Backend> MoeMlp<B> {
                 up_output_signs,
                 down_input_signs,
                 down_output_signs,
-                input_signs: trellis_input_signs,
+                input_signs: trellis_input_signs.or(tail_biting_input_signs),
                 codebooks,
             },
             fused_input_rht,
