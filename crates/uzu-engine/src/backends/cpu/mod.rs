@@ -3,6 +3,6 @@ mod buffer;
 mod command_buffer;
 mod context;
 mod error;
-mod kernel;
+pub(crate) mod kernel;
 
 pub use backend::Cpu;

@@ -1,5 +1,8 @@
 use crate::backends::{
-    common::{Kernels, kernel::tree_verify_blocks::TreeVerifyBlocks},
+    common::{
+        Kernels,
+        kernel::{Unsupported, tree_verify_blocks::TreeVerifyBlocks},
+    },
     vulkan::{
         Vulkan,
         kernel::{
@@ -23,6 +26,7 @@ impl Kernels<Vulkan> for VulkanKernels {
     type LinearizeChainKernel = VkLinearizeChain;
     type LinearizeTreeKernel = VkLinearizeTree;
     type MatmulKernel = VkMatmulKernel;
+    type TailBitingTrellisKernel = Unsupported<Vulkan>;
     type MoeKernel = VkMoeKernel;
     type RadixTopKSmall = VkRadixTopKSmall;
 }

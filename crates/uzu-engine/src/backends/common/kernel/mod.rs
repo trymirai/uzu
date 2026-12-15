@@ -35,6 +35,7 @@ pub trait Kernels<B: Backend>: Sized {
     type DeltaNetChunkedPrefill: delta_net_chunked_prefill::DeltaNetChunkedPrefill<B>;
     type DeltaNetTreeVerify: delta_net_tree_verify::DeltaNetTreeVerify<B>;
     type MatmulKernel: matmul::MatmulKernel<B>;
+    type TailBitingTrellisKernel: matmul::tail_biting_trellis::TailBitingTrellisKernel<B>;
     type MoeKernel: moe::MoeKernel<B>;
     type RadixTopKSmall: radix_top_k_small::RadixTopKSmall<B>;
 }

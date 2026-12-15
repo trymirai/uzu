@@ -4,6 +4,7 @@ use thiserror::Error;
 mod input_preparation;
 mod matmul;
 mod output_stack;
+mod tail_biting_trellis;
 
 pub use input_preparation::InputRhtParameters;
 pub use matmul::{LinearMatmul, LinearMatmulError};
@@ -239,6 +240,23 @@ impl<B: Backend> dyn Linear<B> {
     ) -> Result<(Box<dyn Linear<B>>, Option<LinearInputPreparation<B>>), LinearBlockError<B>> {
         let weights_tree = parameter_tree.subtree("weights");
         let spec = weights_tree.metadata::<AnyWeightMatrixSpec>("spec")?;
+        if tail_biting_trellis::has_tail_biting_trellis_rows(&spec) {
+            let bf16 = [weights_data_type, input_data_type, output_data_type] == [DataType::BF16; 3];
+            if has_biases || !bf16 || matches!(output_basis, OutputBasis::Rotated) {
+                return Err(LinearBlockError::UnsupportedConfiguration(
+                    "tail-biting trellis linears are bf16, without biases, in the original output basis".into(),
+                ));
+            }
+            let linear = tail_biting_trellis::TailBitingTrellisLinear::load(
+                input_dimension,
+                output_dimension,
+                spec,
+                &weights_tree,
+                context,
+            )
+            .await?;
+            return Ok((Box::new(linear), None));
+        }
         if matches!(output_basis, OutputBasis::Rotated) && !matches!(spec, AnyWeightMatrixSpec::HybridSpec(_)) {
             return Err(LinearBlockError::UnsupportedConfiguration("expected input-output Hadamard transform".into()));
         }
