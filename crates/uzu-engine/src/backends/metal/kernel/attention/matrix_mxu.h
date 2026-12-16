@@ -291,17 +291,19 @@ METAL_FUNC void attention_matrix_mxu(
   // Code offset = key part + channel part.
   const uint k_channel_offset = (uint)shape.k_code_index(0u, 0u, lane_channel);
   const uint v_channel_offset = (uint)shape.v_code_index(0u, 0u, channel_offset + lane_channel);
-  const device bfloat* row_relative_logits[ROWS_PER_LANE] = {};
-  uint row_positions[ROWS_PER_LANE] = {};
+  RelativeBias relative_biases[ROWS_PER_LANE] = {};
   if (!IS_SPARSE && has_relative_bias) {
     METAL_PRAGMA_UNROLL
     for (int row = 0; row < ROWS_PER_LANE; ++row) {
       const uint query_row = min(query_row_base + lane_rows[row], num_query_rows - 1u);
-      const uint query_index = query_row % params.q_len;
-      const uint q_head = kv_head_index * params.gqa_factor + query_row / params.q_len;
-      row_relative_logits[row] =
-          relative_logits + (size_t(query_index) * num_kv_heads * params.gqa_factor + q_head) * relative_extent;
-      row_positions[row] = prefix_length + query_index;
+      relative_biases[row] = RelativeBias::make(
+          relative_logits,
+          relative_extent,
+          num_kv_heads * params.gqa_factor,
+          kv_head_index * params.gqa_factor + query_row / params.q_len,
+          query_row % params.q_len,
+          prefix_length
+      );
     }
   }
   auto compute_probabilities = [&](uint block_index,
@@ -409,10 +411,7 @@ METAL_FUNC void attention_matrix_mxu(
 
     if (!IS_SPARSE && has_relative_bias) {
       scores.for_each_lane([&](ushort row, ushort column, thread AccumType& value) UZU_ALWAYS_INLINE {
-        const uint distance = row_positions[row] - key_positions[column];
-        if (distance < relative_extent) {
-          value += AccumType(row_relative_logits[row][distance]) * AccumType(M_LOG2E_F);
-        }
+        value += AccumType(relative_biases[row].at(key_positions[column]));
       });
     }
 
