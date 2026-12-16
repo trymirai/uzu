@@ -39,9 +39,6 @@ impl AttentionKernel<Vulkan> for VkAttentionKernel {
         config: AttentionKernelConfig,
     ) -> Result<Self, Error> {
         let gqa_factor = config.num_q_heads / config.num_groups;
-        if config.token_logit_bias.is_some() && config.has_sinks {
-            return Err(Error::NotSupported);
-        }
         macro_rules! by_trie {
             ($kernel:ident, $is_sparse:expr, $compression_ratio:expr) => {{
                 let new = |is_trie| {
@@ -93,7 +90,7 @@ impl AttentionKernel<Vulkan> for VkAttentionKernel {
                 context,
                 config.data_type,
                 config.head_dim,
-                config.has_sinks || config.token_logit_bias.is_some(),
+                config.has_sinks,
                 config.gate_row_stride.is_some(),
             )?,
         })
@@ -107,8 +104,6 @@ impl AttentionKernel<Vulkan> for VkAttentionKernel {
         &self,
         input: AttentionInput<impl BufferRef<Vulkan>, impl BufferRef<Vulkan>, impl BufferRef<Vulkan>>,
         arguments: AttentionArguments<
-            '_,
-            Vulkan,
             impl BufferRef<Vulkan>,
             impl BufferRef<Vulkan>,
             impl BufferRef<Vulkan>,
@@ -167,11 +162,10 @@ impl AttentionKernel<Vulkan> for VkAttentionKernel {
         let is_trie = usize::from(arguments.trie.is_some());
         let ring_params = arguments.cache.ring_params();
         assert_eq!(
-            arguments.token_logit_bias.is_some(),
+            arguments.relative_logits.is_some(),
             config.token_logit_bias.is_some(),
-            "token_logit_bias must match AttentionKernelConfig::token_logit_bias"
+            "relative_logits must match AttentionKernelConfig::token_logit_bias"
         );
-        let relative_logits = arguments.token_logit_bias.as_ref().map(|bias| bias.relative_logits);
         let relative_extent = config.token_logit_bias.map(|bias| bias.relative_extent);
         let scale = config.scale.unwrap_or(1.0 / (config.head_dim as f32).sqrt());
         let blocks_per_query = sparse.as_ref().map(|(key_blocks, _)| key_blocks.blocks_per_query);
@@ -195,7 +189,7 @@ impl AttentionKernel<Vulkan> for VkAttentionKernel {
                     scale,
                     arguments.trie,
                     config.sliding_window_size,
-                    relative_logits,
+                    arguments.relative_logits,
                     relative_extent,
                     sparse.as_ref().map(|(key_blocks, _)| key_blocks.query_blocks),
                     blocks_per_query,
@@ -214,29 +208,20 @@ impl AttentionKernel<Vulkan> for VkAttentionKernel {
             (None, Some(gemm)) if use_gemm => partials!(gemm[is_trie]),
             (None, _) => partials!(self.two_pass[is_trie]),
         }
-        macro_rules! merge {
-            ($sinks:expr, $sink_row_stride:expr) => {
-                self.merge.encode(
-                    &partials,
-                    &sums,
-                    &maxs,
-                    &mut output,
-                    $sinks,
-                    arguments.gate,
-                    config.num_q_heads,
-                    suffix_length,
-                    config.gate_row_stride,
-                    $sink_row_stride,
-                    blocks,
-                    command_buffer,
-                )
-            };
-        }
-        // Per-head sinks repeat for every query.
-        match (&arguments.token_logit_bias, config.token_logit_bias) {
-            (Some(bias), Some(bias_config)) => merge!(Some(bias.sinks), bias_config.sink_row_stride),
-            _ => merge!(arguments.sinks, 0),
-        }
+        self.merge.encode(
+            &partials,
+            &sums,
+            &maxs,
+            &mut output,
+            arguments.sinks,
+            arguments.gate,
+            config.num_q_heads,
+            suffix_length,
+            config.gate_row_stride,
+            config.token_logit_bias.map_or(0, |bias| bias.sink_row_stride),
+            blocks,
+            command_buffer,
+        );
         Ok(output)
     }
 }

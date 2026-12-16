@@ -55,8 +55,6 @@ impl AttentionKernel<WebGPU> for Unsupported<WebGPU> {
         &self,
         _input: AttentionInput<impl BufferRef<WebGPU>, impl BufferRef<WebGPU>, impl BufferRef<WebGPU>>,
         _arguments: AttentionArguments<
-            '_,
-            WebGPU,
             impl BufferRef<WebGPU>,
             impl BufferRef<WebGPU>,
             impl BufferRef<WebGPU>,

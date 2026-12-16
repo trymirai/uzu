@@ -32,9 +32,6 @@ impl AttentionKernel<Cpu> for AttentionCpuKernel {
         if config.sparse_compression_ratio.is_some() {
             return Err(CpuError::NotSupported);
         }
-        if config.token_logit_bias.is_some() && config.has_sinks {
-            return Err(CpuError::NotSupported);
-        }
         Ok(Self {
             config,
         })
@@ -48,8 +45,6 @@ impl AttentionKernel<Cpu> for AttentionCpuKernel {
         &self,
         input: AttentionInput<impl BufferRef<Cpu>, impl BufferRef<Cpu>, impl BufferRef<Cpu>>,
         arguments: AttentionArguments<
-            '_,
-            Cpu,
             impl BufferRef<Cpu>,
             impl BufferRef<Cpu>,
             impl BufferRef<Cpu>,

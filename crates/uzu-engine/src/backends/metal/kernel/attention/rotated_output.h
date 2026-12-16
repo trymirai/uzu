@@ -5,7 +5,7 @@
 #include "../hadamard_transform/hadamard_transform.h"
 #include "kv_layout.h"
 
-// Sink (per head when `sink_row_stride` is 0), single divide, inverse Hadamard + sign, gate, store.
+// Sink, single divide, inverse Hadamard + sign, gate, store.
 template <typename T, ushort HEAD_DIM>
 METAL_FUNC void store_output_row(
     const ushort lane,

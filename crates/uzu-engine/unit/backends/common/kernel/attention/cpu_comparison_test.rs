@@ -11,7 +11,7 @@ use crate::{
             gpu_types::{kv_layout, rope::RoPEKind, trie::TrieNode},
             kernel::{
                 AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, AttentionPrepareKernel,
-                attention::{KeyBlocks, TokenLogitBias, TokenLogitBiasConfig},
+                attention::{KeyBlocks, TokenLogitBiasConfig},
                 indexer::IndexerKernel,
             },
         },
@@ -36,7 +36,6 @@ fn ring_cache(
     KVCacheState::new(prefix + offset, Some(prefix.max(1)))
 }
 
-/// Per-token sinks `[suffix, sink_row_stride]` and relative logits `[suffix, num_q_heads, relative_extent]`.
 struct TokenBias {
     sinks: Vec<f32>,
     relative_logits: Vec<f32>,
@@ -173,9 +172,13 @@ fn run_with_inputs<B: Backend, T: DataTypeRepr>(
         );
         (buf, blocks_per_query)
     });
-    let sinks = config
-        .has_sinks
-        .then(|| create_buffer_with_data::<B, T>(&context, &vec![T::from(1.5).unwrap(); config.num_q_heads as usize]));
+    let sinks = config.has_sinks.then(|| {
+        let sinks: Vec<T> = match token_bias {
+            Some(bias) => bias.sinks.iter().map(|&sink| T::from(sink).unwrap()).collect(),
+            None => vec![T::from(1.5).unwrap(); config.num_q_heads as usize],
+        };
+        create_buffer_with_data::<B, T>(&context, &sinks)
+    });
     let gate = config.gate_row_stride.map(|stride| {
         if let Some(custom) = gate_override {
             create_buffer_with_data::<B, T>(&context, custom)
@@ -186,13 +189,9 @@ fn run_with_inputs<B: Backend, T: DataTypeRepr>(
             )
         }
     });
-    let token_bias = token_bias.map(|bias| {
-        let sinks: Vec<T> = bias.sinks.iter().map(|&sink| T::from(sink).unwrap()).collect();
+    let relative_logits = token_bias.map(|bias| {
         let relative_logits: Vec<bf16> = bias.relative_logits.iter().map(|&logit| bf16::from_f32(logit)).collect();
-        (
-            create_buffer_with_data::<B, T>(&context, &sinks),
-            create_buffer_with_data::<B, bf16>(&context, &relative_logits),
-        )
+        create_buffer_with_data::<B, bf16>(&context, &relative_logits)
     });
     let result = kernel
         .encode(
@@ -214,10 +213,7 @@ fn run_with_inputs<B: Backend, T: DataTypeRepr>(
                 sinks: sinks.as_ref(),
                 cache,
                 gate: gate.as_ref(),
-                token_logit_bias: token_bias.as_ref().map(|(sinks, relative_logits)| TokenLogitBias {
-                    sinks,
-                    relative_logits,
-                }),
+                relative_logits: relative_logits.as_ref(),
             },
             &mut command,
         )
@@ -231,10 +227,6 @@ fn run_with_inputs<B: Backend, T: DataTypeRepr>(
     #[cfg(backend = "metal")]
     let tolerance = if kernel.kv_layout().backend_opaque_layout == KVLayout::MxuTiled as u32 {
         if config.token_logit_bias.is_some() {
-            // Relative logits make tiles peaky, so the u8 probabilities lose more precision. Rounding the
-            // same way on the CPU brings the error down to one bf16 step, so it's not a bug. 2.4e-2 is just
-            // above the worst case we've seen on an M5 Pro (0.0234375).
-            // TODO: Derive this from an end-to-end comparison against the f32 probability path.
             2.4e-2
         } else {
             1.5e-2
@@ -470,7 +462,7 @@ fn token_bias_config(
         head_dim,
         num_groups,
         num_q_heads,
-        has_sinks: false,
+        has_sinks: true,
         gate_row_stride: Some(3 * num_q_heads * head_dim + 5),
         is_kv_cache_ring: ring,
         is_causal: true,
@@ -516,7 +508,6 @@ fn attention_relative_bias_can_isolate_tokens() {
     let nodes = flat_nodes(suffix);
     let cache = KVCacheState::new(prefix, None);
     let config = token_bias_config(128, 2, 8, false, None, prefix + suffix);
-    // Far below any query-key logit, so only the query's own key and no sink keep weight.
     let token_bias = TokenBias {
         sinks: vec![-10_000.0; (suffix * config.token_logit_bias.unwrap().sink_row_stride) as usize],
         relative_logits: (0..suffix * config.num_q_heads * (prefix + suffix))
@@ -531,6 +522,7 @@ fn attention_relative_bias_can_isolate_tokens() {
     };
     let (biased, tolerance) = run::<Cpu, bf16>(config, cache, &nodes, false, Some(&token_bias));
     let windowed_config = AttentionKernelConfig {
+        has_sinks: false,
         sliding_window_size: Some(1),
         token_logit_bias: None,
         ..config
@@ -551,7 +543,6 @@ fn attention_uniform_token_sinks_match_head_sinks() {
     };
     let (token_sinks, tolerance) = run::<Cpu, bf16>(config, cache, &nodes, false, Some(&token_bias));
     let head_sinks_config = AttentionKernelConfig {
-        has_sinks: true,
         token_logit_bias: None,
         ..config
     };

@@ -51,10 +51,8 @@ impl AttentionMetalKernel {
         use_mxu: bool,
     ) -> Result<Self, MetalError> {
         let has_token_logit_bias = config.token_logit_bias.is_some();
-        if has_token_logit_bias && (config.has_sinks || config.sparse_compression_ratio.is_some()) {
-            return Err(MetalError::CannotCreateFunction(
-                "token logit bias excludes per-head sinks and sparsity".to_string(),
-            ));
+        if has_token_logit_bias && config.sparse_compression_ratio.is_some() {
+            return Err(MetalError::CannotCreateFunction("token logit bias excludes sparsity".to_string()));
         }
         let slices = (config.head_dim
             / if use_mxu {
@@ -163,7 +161,6 @@ impl AttentionMetalKernel {
                 config.head_dim,
                 config.gate_row_stride.is_some(),
                 config.has_sinks,
-                has_token_logit_bias,
             )?,
             sparse: config
                 .sparse_compression_ratio
@@ -229,8 +226,6 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
         &self,
         input: AttentionInput<impl BufferRef<Metal>, impl BufferRef<Metal>, impl BufferRef<Metal>>,
         arguments: AttentionArguments<
-            '_,
-            Metal,
             impl BufferRef<Metal>,
             impl BufferRef<Metal>,
             impl BufferRef<Metal>,
@@ -246,16 +241,16 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
             cache,
             gate,
             sinks,
-            token_logit_bias,
+            relative_logits,
         } = arguments;
         assert_eq!(
-            token_logit_bias.is_some(),
+            relative_logits.is_some(),
             self.config.token_logit_bias.is_some(),
-            "token_logit_bias must match AttentionKernelConfig::token_logit_bias"
+            "relative_logits must match AttentionKernelConfig::token_logit_bias"
         );
-        let token_sinks = token_logit_bias.as_ref().map(|bias| bias.sinks);
-        let relative_logits = token_logit_bias.as_ref().map(|bias| bias.relative_logits);
+        assert!(trie.is_none() || relative_logits.is_none(), "token logit bias doesn't support trie");
         let relative_extent = self.config.token_logit_bias.map(|bias| bias.relative_extent);
+        let sink_row_stride = sinks.map(|_| self.config.token_logit_bias.map_or(0, |bias| bias.sink_row_stride));
         let config = &self.config;
         let (head_dim, num_q_heads, num_groups) = (config.head_dim, config.num_q_heads, config.num_groups);
         let prefix_len = cache.prefix_len();
@@ -298,8 +293,7 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
         } else {
             None
         };
-        // Only the combine kernel reads per-token sinks, so they always split.
-        let direct_vector = matrix.is_none() && !self.use_mxu && short_context && token_sinks.is_none();
+        let direct_vector = matrix.is_none() && !self.use_mxu && short_context;
         let vector_queries = if grouped_rows.is_multiple_of(2) {
             2
         } else {
@@ -335,14 +329,14 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
 
         let trie_index = trie.map_or(TrieMode::Disabled, |_| TrieMode::Enabled) as usize;
         let matrix_output = matrix
-            .filter(|_| num_splits == 1 && token_sinks.is_none())
+            .filter(|_| num_splits == 1)
             .and_then(|(tile, _)| tile.kernels.output.as_ref())
             .map(|kernels| &kernels[trie_index]);
         let direct_output = direct_vector || matrix_output.is_some();
-        let (output_gate, output_gate_stride, output_sinks) = if direct_output {
-            (gate, config.gate_row_stride, sinks)
+        let (output_gate, output_gate_stride, output_sinks, output_sink_row_stride) = if direct_output {
+            (gate, config.gate_row_stride, sinks, sink_row_stride)
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
         let mut partials = if direct_output {
             None
@@ -400,6 +394,7 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
                     output_gate,
                     output_gate_stride,
                     output_sinks,
+                    output_sink_row_stride,
                     relative_logits,
                     relative_extent,
                     params,
@@ -438,6 +433,7 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
                 output_gate,
                 output_sinks,
                 output_gate_stride,
+                output_sink_row_stride,
                 relative_logits,
                 relative_extent,
                 params,
@@ -455,14 +451,13 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
                 &mut output,
                 gate,
                 sinks,
-                token_sinks,
                 params,
                 grouped_rows,
                 padded_rows,
                 num_groups,
                 num_splits,
                 config.gate_row_stride,
-                config.token_logit_bias.map(|bias| bias.sink_row_stride),
+                sink_row_stride,
                 command_buffer,
             );
         }

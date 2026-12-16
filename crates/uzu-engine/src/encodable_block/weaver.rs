@@ -15,9 +15,7 @@ use crate::{
         },
         kernel::{
             ActivationTransform, AncestorAttentionKernel, AttentionArguments, AttentionInput, AttentionKernel,
-            WeaverSelectKernel,
-            attention::{KeyBlocks, TokenLogitBias},
-            radix_top_k_small::RadixTopKSmall,
+            WeaverSelectKernel, attention::KeyBlocks, radix_top_k_small::RadixTopKSmall,
         },
     },
     config::weaver::WeaverConfig,
@@ -402,7 +400,7 @@ impl<B: Backend> Weaver<B> {
                         sinks: None,
                         cache,
                         gate: None::<&B::ConstantBuffer>,
-                        token_logit_bias: None::<TokenLogitBias<&B::ConstantBuffer>>,
+                        relative_logits: None::<&B::ConstantBuffer>,
                     },
                     command_buffer,
                 )

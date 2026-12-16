@@ -10,8 +10,7 @@ use crate::{
             gpu_types::{kv_layout, rope::RoPEKind, trie::TrieNode as GpuTrieNode},
             kernel::{
                 AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, AttentionPrepareKernel,
-                attention::{KeyBlocks, TokenLogitBias},
-                indexer::IndexerKernel,
+                attention::KeyBlocks, indexer::IndexerKernel,
             },
         },
         metal::{
@@ -319,7 +318,7 @@ fn attention_matches_cpu() {
                         trie: trie.as_ref(),
                         cache: KVCacheState::new(prefix as u32, None),
                         gate: gate.as_ref(),
-                        token_logit_bias: None::<TokenLogitBias<&<Metal as Backend>::ConstantBuffer>>,
+                        relative_logits: None::<&<Metal as Backend>::ConstantBuffer>,
                         key_blocks: key_blocks.as_ref().map(|query_blocks| KeyBlocks {
                             query_blocks,
                             blocks_per_query: blocks_per_query as u32,
