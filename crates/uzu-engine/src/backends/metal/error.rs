@@ -18,6 +18,11 @@ pub enum MetalError {
     CannotCreateBuffer,
     #[error("Cannot create heap")]
     CannotCreateHeap,
+    #[error("Out of memory: {requested} bytes requested, {available} bytes available")]
+    OutOfMemory {
+        requested: usize,
+        available: usize,
+    },
     #[error("Cannot resolve counter heap")]
     CannotResolveCounterHeap,
     #[error("Timestamp {0} was not written by the GPU")]

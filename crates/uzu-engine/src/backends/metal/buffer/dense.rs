@@ -5,7 +5,7 @@ use objc2::{rc::Retained, runtime::ProtocolObject};
 
 use crate::backends::{
     common::{Buffer, CpuBuffer, GlobalBufferCpuGpu, GlobalGpuBuffer, GpuBuffer, allocator::block::BlockAllocation},
-    metal::{Metal, context::MetalContext, error::MetalError},
+    metal::{Metal, context::MetalContext, error::MetalError, metal_extensions::DeviceExt},
 };
 
 pub struct MetalDenseBuffer {
@@ -18,6 +18,7 @@ impl MetalDenseBuffer {
         context: &MetalContext,
         size: usize,
     ) -> Result<Self, MetalError> {
+        context.device.ensure_memory_available(size)?;
         let buffer = context
             .device
             .new_buffer(size, MTLResourceOptions::STORAGE_MODE_SHARED)

@@ -9,6 +9,16 @@ use objc2::{
     runtime::{NSObjectProtocol, ProtocolObject, Sel},
 };
 
+use crate::backends::metal::error::MetalError;
+
+#[cfg(all(not(target_os = "macos"), target_abi = ""))]
+const UNTRACKED_MEMORY_RESERVE: usize = 256 << 20;
+
+#[cfg(all(not(target_os = "macos"), target_abi = ""))]
+unsafe extern "C" {
+    fn os_proc_available_memory() -> usize;
+}
+
 // Used to bypass objc2's debug-mode class validation for proxy objects like
 // `CaptureMTLDevice` which forward messages at the ObjC runtime level (via
 // `forwardingTargetForSelector:`) but don't have the methods in their own class
@@ -77,6 +87,29 @@ pub trait DeviceExt: MTLDevice + Message + NSObjectProtocol + Sized {
     /// Whether the GPU supports placement sparse resources.
     fn supports_placement_sparse_resources(&self) -> bool {
         optional_selector_value(self, obfstr!("supportsPlacementSparse"), false)
+    }
+
+    fn available_memory(&self) -> usize {
+        let allocated = self.current_allocated_size();
+        let limit = self.recommended_max_working_set_size() as usize;
+        #[cfg(all(not(target_os = "macos"), target_abi = ""))]
+        let limit =
+            limit.min(allocated + unsafe { os_proc_available_memory() }.saturating_sub(UNTRACKED_MEMORY_RESERVE));
+        limit.saturating_sub(allocated)
+    }
+
+    fn ensure_memory_available(
+        &self,
+        requested: usize,
+    ) -> Result<(), MetalError> {
+        let available = self.available_memory();
+        if requested > available {
+            return Err(MetalError::OutOfMemory {
+                requested,
+                available,
+            });
+        }
+        Ok(())
     }
 }
 

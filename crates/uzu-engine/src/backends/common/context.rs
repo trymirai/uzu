@@ -39,6 +39,8 @@ pub trait Context<B: Backend>: Sized + Send + Sync {
 
     fn peak_memory_usage(&self) -> Option<usize>;
 
+    fn memory_limit(&self) -> Option<usize>;
+
     fn start_capture(
         &self,
         output_path: &Path,

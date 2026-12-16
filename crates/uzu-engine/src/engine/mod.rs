@@ -10,6 +10,7 @@ use crate::{
     },
     config::{model::AnyModelConfig, token_mixer::AnyTokenMixerConfig},
     encodable_block::sampling::SamplingMethod,
+    safetensors::{ResidentTensorBytesError, resident_tensor_bytes},
 };
 
 pub mod classifier_model;
@@ -42,6 +43,10 @@ impl<B: Backend> Engine<B> {
 
     pub fn peak_memory_usage(&self) -> Option<usize> {
         self.context.peak_memory_usage()
+    }
+
+    pub fn memory_limit(&self) -> Option<usize> {
+        self.context.memory_limit()
     }
 }
 
@@ -97,6 +102,10 @@ pub async fn resolve_model_context_length(model_path: &Path) -> Result<Option<u3
         })
         .filter_map(|layer| layer.rope_config.as_ref().map(|rope| *rope.max_sequence_length()))
         .min())
+}
+
+pub async fn resolve_model_weights_size(model_path: &Path) -> Result<u64, ResidentTensorBytesError> {
+    resident_tensor_bytes(&model_path.join("model.safetensors")).await
 }
 
 async fn read_model_config(model_path: &Path) -> Result<AnyModelConfig, ResolveModelTypeError> {

@@ -13,6 +13,7 @@ use thiserror::Error;
 use crate::{
     backends::common::{Backend, Context, CpuBuffer, GlobalBufferCpuGpu},
     data_type::{DataType, DataTypeRepr},
+    encodable_block::embedding_table_disk::RECORDS_TENSOR,
     utils::{file::File, size_for_shape::size_for_shape, strict_serde::DeserializeStrictOwned},
 };
 
@@ -81,6 +82,32 @@ pub struct TensorRegion {
     pub range: std::range::Range<u64>,
 }
 
+#[derive(Debug, Error)]
+pub enum ResidentTensorBytesError {
+    #[error("IO error: {0}")]
+    IO(#[from] std::io::Error),
+    #[error("Unable to deserialize safetensors header JSON: {0}")]
+    HeaderDeserialization(#[from] serde_json::Error),
+}
+
+async fn read_header(file: &File) -> std::io::Result<Vec<u8>> {
+    let mut header_size = [0; 8];
+    file.read_exact_at(&mut header_size, 0).await?;
+    let mut header = vec![0; u64::from_le_bytes(header_size) as usize];
+    file.read_exact_at(&mut header, 8).await?;
+    Ok(header)
+}
+
+pub async fn resident_tensor_bytes(path: &Path) -> Result<u64, ResidentTensorBytesError> {
+    let header: Header = serde_json::from_slice(&read_header(&File::open(path).await?).await?)?;
+    Ok(header
+        .tensors
+        .iter()
+        .filter(|(name, _)| name.rsplit('.').next() != Some(RECORDS_TENSOR))
+        .map(|(_, tensor)| tensor.data_offsets.1 - tensor.data_offsets.0)
+        .sum())
+}
+
 pub struct ParameterLoader<'a, B: Backend> {
     #[cfg(not(target_arch = "wasm32"))]
     path: PathBuf,
@@ -97,11 +124,8 @@ impl<'a, B: Backend> ParameterLoader<'a, B> {
     ) -> Result<Self, ParameterLoaderError<B>> {
         let path = path.as_ref().to_path_buf();
         let file = File::open(&path).await?;
-        let mut header_size = [0; 8];
-        file.read_exact_at(&mut header_size, 0).await?;
-        let header_size = u64::from_le_bytes(header_size);
-        let mut header = vec![0; header_size as usize];
-        file.read_exact_at(&mut header, 8).await?;
+        let header = read_header(&file).await?;
+        let data_offset = 8 + header.len() as u64;
         let header: Header = serde_json::from_slice(&header)?;
         Ok(Self {
             #[cfg(not(target_arch = "wasm32"))]
@@ -109,7 +133,7 @@ impl<'a, B: Backend> ParameterLoader<'a, B> {
             file,
             context,
             header,
-            data_offset: 8 + header_size,
+            data_offset,
         })
     }
 

@@ -88,6 +88,10 @@ impl Context<Cpu> for CpuContext {
         None
     }
 
+    fn memory_limit(&self) -> Option<usize> {
+        None
+    }
+
     fn start_capture(
         &self,
         _output_path: &Path,

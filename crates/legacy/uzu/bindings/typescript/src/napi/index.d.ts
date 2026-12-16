@@ -954,7 +954,8 @@ export declare class ChatModelInfo {
   contextLength?: number | null
   capabilities: ChatModelCapabilities
   defaultReasoningEffort?: ReasoningEffort | null
-  constructor(contextLength: number | null | undefined, capabilities: ChatModelCapabilities, defaultReasoningEffort?: ReasoningEffort | null)
+  exceedsMemoryLimit?: boolean | null
+  constructor(contextLength: number | null | undefined, capabilities: ChatModelCapabilities, defaultReasoningEffort: ReasoningEffort | null | undefined, exceedsMemoryLimit?: boolean | null)
 }
 
 /** Controls the copy of one downloadable model on this device. */

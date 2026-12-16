@@ -1,5 +1,6 @@
 use hanashi::chat::EncodingConfig;
 use shoji::types::{basic::ReasoningEffort, model::Model, session::chat::ChatModelCapabilities};
+use uzu_engine::backends::{Backend, BackendSelection, select_backend};
 
 use crate::engine::{Engine, EngineError};
 
@@ -11,6 +12,19 @@ pub struct ChatModelInfo {
     pub context_length: Option<u32>,
     pub capabilities: ChatModelCapabilities,
     pub default_reasoning_effort: Option<ReasoningEffort>,
+    pub exceeds_memory_limit: Option<bool>,
+}
+
+struct MemoryLimitSelection;
+
+impl BackendSelection for MemoryLimitSelection {
+    type Output = Option<usize>;
+    type Error = EngineError;
+
+    async fn select<B: Backend>(self) -> Result<Self::Output, Self::Error> {
+        let engine = uzu_engine::engine::Engine::<B>::new().await.map_err(|_| EngineError::UnableToCreateBackend {})?;
+        Ok(engine.memory_limit())
+    }
 }
 
 #[bindings::export(Implementation)]
@@ -44,6 +58,17 @@ impl Engine {
             },
             capabilities: config.capabilities().map_err(config_error)?,
             default_reasoning_effort: config.default_reasoning_effort().map_err(config_error)?,
+            exceeds_memory_limit: match &checkpoint {
+                Some(checkpoint) => {
+                    let weights_size = uzu_engine::engine::resolve_model_weights_size(checkpoint.path())
+                        .await
+                        .map_err(config_error)?;
+                    select_backend(MemoryLimitSelection, EngineError::UnableToCreateBackend {})
+                        .await?
+                        .map(|memory_limit| weights_size > memory_limit as u64)
+                },
+                None => None,
+            },
         }))
     }
 }

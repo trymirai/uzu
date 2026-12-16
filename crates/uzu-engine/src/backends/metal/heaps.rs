@@ -14,7 +14,10 @@ use objc2::{rc::Retained, runtime::ProtocolObject};
 use parking_lot::Mutex;
 use rangemap::RangeSet;
 
-use crate::backends::metal::{error::MetalError, metal_extensions::SparsePageSizeExt};
+use crate::backends::metal::{
+    error::MetalError,
+    metal_extensions::{DeviceExt, SparsePageSizeExt},
+};
 
 struct MetalHeapsInnerNonfull {
     heap: Retained<ProtocolObject<dyn MTLHeap>>,
@@ -126,7 +129,9 @@ impl MetalHeaps {
             let descriptor = MTLHeapDescriptor::new();
             descriptor.set_type(MTLHeapType::PLACEMENT);
             descriptor.set_storage_mode(MTLStorageMode::PRIVATE);
-            descriptor.set_size(self.pages_per_heap * self.page_size.in_bytes());
+            let heap_size = self.pages_per_heap * self.page_size.in_bytes();
+            self.device.ensure_memory_available(heap_size)?;
+            descriptor.set_size(heap_size);
             descriptor.set_sparse_page_size(self.page_size);
             descriptor.set_max_compatible_placement_sparse_page_size(Some(self.page_size));
             let heap = self.device.new_heap_with_descriptor(&descriptor).ok_or(MetalError::CannotCreateHeap)?;

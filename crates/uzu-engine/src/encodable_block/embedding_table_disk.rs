@@ -18,6 +18,8 @@ use crate::{
     utils::file::{self, open_random_access},
 };
 
+pub const RECORDS_TENSOR: &str = "records";
+
 /// Like [`EmbeddingTable`](super::embedding_table::EmbeddingTable), but stored on disk (used for ngram embeddings).
 #[cfg(not(target_arch = "wasm32"))]
 pub struct EmbeddingTableDisk {
@@ -103,7 +105,7 @@ impl EmbeddingTableDisk {
         tree: &ParameterTree<'_, B>,
         files: &mut SharedFiles,
     ) -> Result<Self, EmbeddingTableDiskError<B>> {
-        let region = tree.claim("records", &[num_rows, row_size as u32], DataType::U8)?;
+        let region = tree.claim(RECORDS_TENSOR, &[num_rows, row_size as u32], DataType::U8)?;
         let file = files.open(&region.path).map_err(EmbeddingTableDiskError::Open)?;
         Ok(Self {
             file,

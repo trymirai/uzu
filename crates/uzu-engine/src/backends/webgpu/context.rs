@@ -259,6 +259,10 @@ impl Context<WebGPU> for WebGPUContext {
         None
     }
 
+    fn memory_limit(&self) -> Option<usize> {
+        None
+    }
+
     fn start_capture(
         &self,
         _trace_path: &Path,

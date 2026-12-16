@@ -138,7 +138,7 @@ export function machine() {
     async chatModelInfo(model: Model) {
       // The context limit is read from the model's files.
       return model.isDownloadable && !states.get(model.identifier)!.isDownloaded
-        ? new ChatModelInfo(undefined, info.capabilities)
+        ? new ChatModelInfo(undefined, info.capabilities, undefined)
         : info;
     },
     async download(model: Model) {

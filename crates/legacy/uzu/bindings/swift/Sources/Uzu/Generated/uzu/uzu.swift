@@ -2056,16 +2056,18 @@ public struct ChatModelInfo: Equatable, Hashable, Codable {
     public var contextLength: UInt32?
     public var capabilities: ChatModelCapabilities
     public var defaultReasoningEffort: ReasoningEffort?
+    public var exceedsMemoryLimit: Bool?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(
         /**
          * Architectural limit; absent before download or for models without a finite limit.
-         */contextLength: UInt32?, capabilities: ChatModelCapabilities, defaultReasoningEffort: ReasoningEffort?) {
+         */contextLength: UInt32?, capabilities: ChatModelCapabilities, defaultReasoningEffort: ReasoningEffort?, exceedsMemoryLimit: Bool?) {
         self.contextLength = contextLength
         self.capabilities = capabilities
         self.defaultReasoningEffort = defaultReasoningEffort
+        self.exceedsMemoryLimit = exceedsMemoryLimit
     }
 
     
@@ -2086,7 +2088,8 @@ public struct FfiConverterTypeChatModelInfo: FfiConverterRustBuffer {
             try ChatModelInfo(
                 contextLength: FfiConverterOptionUInt32.read(from: &buf), 
                 capabilities: FfiConverterTypeChatModelCapabilities.read(from: &buf), 
-                defaultReasoningEffort: FfiConverterOptionTypeReasoningEffort.read(from: &buf)
+                defaultReasoningEffort: FfiConverterOptionTypeReasoningEffort.read(from: &buf), 
+                exceedsMemoryLimit: FfiConverterOptionBool.read(from: &buf)
         )
     }
 
@@ -2094,6 +2097,7 @@ public struct FfiConverterTypeChatModelInfo: FfiConverterRustBuffer {
         FfiConverterOptionUInt32.write(value.contextLength, into: &buf)
         FfiConverterTypeChatModelCapabilities.write(value.capabilities, into: &buf)
         FfiConverterOptionTypeReasoningEffort.write(value.defaultReasoningEffort, into: &buf)
+        FfiConverterOptionBool.write(value.exceedsMemoryLimit, into: &buf)
     }
 }
 
@@ -3522,6 +3526,30 @@ fileprivate struct FfiConverterOptionInt64: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterInt64.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionBool: FfiConverterRustBuffer {
+    typealias SwiftType = Bool?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterBool.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterBool.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
