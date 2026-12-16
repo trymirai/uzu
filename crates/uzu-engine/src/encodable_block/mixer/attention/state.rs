@@ -123,7 +123,7 @@ pub struct AttentionState<B: Backend> {
     pub indexer: Option<IndexerCache<B>>,
     cache: KVCacheState,
     pub kv: KVCache<B>,
-    pub(super) conv: Option<KeyValueConvState<B>>,
+    pub conv: Option<KeyValueConvState<B>>,
     kv_cache_update: <B::Kernels as Kernels<B>>::KVCacheUpdateKernel,
 }
 
@@ -272,11 +272,10 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
             );
         }
 
-        // The tails already advanced past the whole suffix during encode.
         if self.conv.is_some() {
             assert!(
-                batch_dim.is_flat() && accepted_indices.iter().copied().eq(0..batch_dim.size()),
-                "key/value convolutions only accept a whole flat suffix"
+                accepted_indices.iter().copied().eq(0..batch_dim.size()),
+                "key/value convolutions only accept a whole suffix"
             );
         }
 
