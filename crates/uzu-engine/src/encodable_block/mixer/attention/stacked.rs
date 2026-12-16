@@ -1,7 +1,7 @@
 use crate::{
     backends::common::{
         Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder, GpuBuffer, Kernels, Subbuffer,
-        kernel::{AttentionRelativeLogitsKernel, attention::TokenLogitBiasConfig},
+        kernel::{AttentionRelativeLogitsKernel, attention::TokenLogitBiasConfig, matmul::MatmulA},
     },
     config::token_mixer::attention::{
         AttentionConfig, L2ClipConfig, LogScalingConfig, ProjectionLayout, StackedProjectionConfig,
@@ -9,7 +9,7 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         convolution::StatefulCausalConv,
-        linear::Linear,
+        linear::{InputAccess, InputPreparationMode, Linear, LinearBlockError, OutputBasis, OutputRows, OutputStack},
         mixer::attention::{AttentionEncodeError, AttentionNewError},
         residual::SublayerInput,
     },
@@ -34,7 +34,7 @@ pub struct StackedProjection<B: Backend> {
     relative_clip: L2ClipConfig,
     relative_profiles: B::GlobalGpuBuffer,
     relative_logits: <B::Kernels as Kernels<B>>::AttentionRelativeLogitsKernel,
-    key_value_projections: Option<[Box<dyn Linear<B>>; 2]>,
+    key_value_projections: Option<[OutputStack<B>; 2]>,
     key_value_sources: [KeyValueSource; 2],
     convs: [StatefulCausalConv<B>; 2],
 }
@@ -104,17 +104,24 @@ impl<B: Backend> StackedProjection<B> {
                 let projections_tree = parameter_tree.subtree("key_value_projections");
                 let mut projections = Vec::with_capacity(2);
                 for index in 0..2 {
-                    projections.push(
-                        <dyn Linear<B>>::new(
-                            hidden_dim,
-                            projection_dim,
-                            data_type,
-                            config.has_qkvg_biases,
-                            &projections_tree.subtree(&index.to_string()),
-                            context,
-                        )
-                        .await?,
-                    );
+                    let projection_tree = projections_tree.subtree(&index.to_string());
+                    let weights_tree = projection_tree.subtree("weights");
+                    let (projection, _) = OutputStack::load(
+                        hidden_dim,
+                        projection_dim,
+                        data_type,
+                        data_type,
+                        data_type,
+                        weights_tree.metadata("spec").map_err(LinearBlockError::from)?,
+                        &weights_tree,
+                        config.has_qkvg_biases.then_some(&projection_tree),
+                        InputPreparationMode::InLinear,
+                        InputAccess::Preserve,
+                        OutputBasis::Original,
+                        context,
+                    )
+                    .await?;
+                    projections.push(projection);
                 }
                 let source = KeyValueSource {
                     row_stride: projection_dim,
@@ -200,29 +207,28 @@ impl<B: Backend> StackedProjection<B> {
                 key_values: KeyValueProjections::QueryRows(key_value_rows),
             });
         };
-        // TODO(perf): We could skip this copy with a borrowing `Linear::encode` (same as for ngram injections).
-        let (hidden, block_size, key_block, value_block) = match hidden {
-            SublayerInput::Single(hidden) => {
-                let size = (&hidden).size();
-                (hidden, size, 0, 0)
-            },
+        let (hidden, [key_offset, value_offset]) = match hidden {
+            SublayerInput::Single(hidden) => (hidden, [0, 0]),
             SublayerInput::StackedQkv(hidden) => {
-                let size = (&hidden).size() / 3;
-                (hidden, size, 1, 2)
+                let block_size = (&hidden).size() / 3;
+                (hidden, [block_size, 2 * block_size])
             },
         };
-        let mut copy = |block: usize| {
-            let mut copy = command_buffer.allocate_scratch(block_size).map_err(AttentionEncodeError::Backend)?;
-            command_buffer.encode_copy((&hidden).subrange(block * block_size..(block + 1) * block_size), &mut copy);
-            Ok::<_, AttentionEncodeError<B>>(copy)
+        let mut project = |projection: &OutputStack<B>, offset| {
+            projection.encode_input(
+                MatmulA::FullPrecision {
+                    values: &hidden,
+                    offset,
+                },
+                row_count,
+                OutputRows::<&B::ScratchBuffer>::Prefix(self.key_value_sources[0].row_stride),
+                command_buffer,
+            )
         };
-        let (key, value) = (copy(key_block)?, copy(value_block)?);
+        let key_values = [project(key_projection, key_offset)?, project(value_projection, value_offset)?];
         Ok(StackedProjections {
             query: query_projection.encode(hidden, row_count, command_buffer)?,
-            key_values: KeyValueProjections::Separate([
-                key_projection.encode(key, row_count, command_buffer)?,
-                value_projection.encode(value, row_count, command_buffer)?,
-            ]),
+            key_values: KeyValueProjections::Separate(key_values),
         })
     }
 
