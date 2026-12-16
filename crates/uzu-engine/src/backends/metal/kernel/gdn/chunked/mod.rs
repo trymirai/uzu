@@ -2,19 +2,13 @@ use crate::{
     backends::{
         common::{
             Backend, CommandBufferEncoding,
-            kernel::{
-                DeltaNetPrefillPrepKernel,
-                delta_net_chunked_prefill::{DeltaNetChunkedPrefill, DeltaNetChunkedPrefillArgs},
-            },
+            kernel::delta_net_chunked_prefill::{DeltaNetChunkedPrefill, DeltaNetChunkedPrefillArgs},
         },
         metal::{
             Metal,
             command_buffer::MetalCommandBufferEncoding,
             context::MetalContext,
-            kernel::{
-                DeltaNetChunkedOutputAndStateMetalKernel, DeltaNetChunkedPrecomputeMetalKernel,
-                DeltaNetPrefillPrepMetalKernel,
-            },
+            kernel::{DeltaNetChunkedOutputAndStateMetalKernel, DeltaNetChunkedPrecomputeMetalKernel},
         },
     },
     data_type::DataType,
@@ -27,7 +21,6 @@ const INNER_DATA_TYPE: DataType = DataType::F32;
 
 pub struct MetalDeltaNetChunkedPrefill {
     min_t: u32,
-    prep: DeltaNetPrefillPrepMetalKernel,
     precompute: DeltaNetChunkedPrecomputeMetalKernel,
     output_and_state: DeltaNetChunkedOutputAndStateMetalKernel,
 }
@@ -60,8 +53,7 @@ impl DeltaNetChunkedPrefill<Metal> for MetalDeltaNetChunkedPrefill {
 
         Ok(Some(Self {
             min_t: MXU_MIN_T,
-            prep: DeltaNetPrefillPrepMetalKernel::new(context, outer_data_type, INNER_DATA_TYPE, head_dim, true)?,
-            precompute: DeltaNetChunkedPrecomputeMetalKernel::new(context, head_dim, CHUNK_SIZE)?,
+            precompute: DeltaNetChunkedPrecomputeMetalKernel::new(context, outer_data_type, head_dim, CHUNK_SIZE)?,
             output_and_state: DeltaNetChunkedOutputAndStateMetalKernel::new(
                 context,
                 outer_data_type,
@@ -89,25 +81,20 @@ impl DeltaNetChunkedPrefill<Metal> for MetalDeltaNetChunkedPrefill {
         let suffix_len = args.suffix_len;
         let num_chunks = suffix_len.div_ceil(CHUNK_SIZE);
 
-        let mut q_norm = command_buffer.allocate_scratch_for_shape(&[suffix_len, args.key_dim], INNER_DATA_TYPE)?;
-        let mut k_norm = command_buffer.allocate_scratch_for_shape(&[suffix_len, args.key_dim], INNER_DATA_TYPE)?;
-        let mut beta = command_buffer.allocate_scratch_for_shape(&[suffix_len, args.num_heads], INNER_DATA_TYPE)?;
-        let mut log_decay =
-            command_buffer.allocate_scratch_for_shape(&[suffix_len, args.num_heads], INNER_DATA_TYPE)?;
-        let mut g = command_buffer.allocate_scratch_for_shape(&[suffix_len, args.num_heads], INNER_DATA_TYPE)?;
+        let mut token_scales =
+            command_buffer.allocate_scratch_for_shape(&[args.num_heads, suffix_len, 4], INNER_DATA_TYPE)?;
         let mut qk = command_buffer
             .allocate_scratch_for_shape(&[num_chunks, args.num_heads, CHUNK_SIZE, CHUNK_SIZE], INNER_DATA_TYPE)?;
         let mut t_mat = command_buffer
             .allocate_scratch_for_shape(&[num_chunks, args.num_heads, CHUNK_SIZE, CHUNK_SIZE], DataType::BF16)?;
 
-        self.prep.encode(
+        self.precompute.encode(
             args.in_projected,
             args.a_log,
             args.dt_bias,
-            &mut q_norm,
-            &mut k_norm,
-            &mut beta,
-            &mut log_decay,
+            &mut token_scales,
+            &mut qk,
+            &mut t_mat,
             args.num_heads,
             args.num_groups,
             args.key_dim,
@@ -115,28 +102,11 @@ impl DeltaNetChunkedPrefill<Metal> for MetalDeltaNetChunkedPrefill {
             suffix_len,
             command_buffer,
         );
-        self.precompute.encode(
-            &q_norm,
-            &k_norm,
-            &log_decay,
-            &beta,
-            &mut g,
-            &mut qk,
-            &mut t_mat,
-            args.num_heads,
-            args.num_groups,
-            args.key_dim,
-            suffix_len,
-            command_buffer,
-        );
         self.output_and_state.encode(
-            &q_norm,
-            &k_norm,
             args.in_projected,
+            &token_scales,
             &qk,
             &t_mat,
-            &g,
-            &beta,
             args.ssm_state,
             args.delta_output,
             args.num_heads,
