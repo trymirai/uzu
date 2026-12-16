@@ -4,14 +4,18 @@ use super::{Model, Token};
 use crate::{
     backends::{
         Backend,
-        common::{Buffer, CommandBufferEncoding, Encoder},
+        common::{Buffer, CommandBufferEncoding, Encoder, GpuBuffer},
     },
-    nn::embedding::{self, Embedding},
+    nn::{
+        Encode, Fresh,
+        embedding::{self, Embedding},
+        residual,
+    },
 };
 
 pub struct Qwen4<B: Backend> {
     embedding: embedding::Untied<B>,
-    // residual: GatedResidualHead<B>,
+    residual_head: residual::gated::Head<B>,
     // pre_ngram_layer: DeltaNetLayer<B>,
     // ngram_layer: NGramDeltaNetLayer<B>,
     // post_ngram_layers: Box<[Qwen4HybridBlock]>,
@@ -37,6 +41,7 @@ impl<B: Backend> Model<B> for Qwen4<B> {
         state: &mut Self::State,
         command_buffer: &mut Encoder<B>,
     ) -> Result<Token, B::Error> {
+        // XXX: Wrong logic
         let readout_batch = if !state.pending_tokens.iter().take(input.len()).eq(input) {
             todo!("Discard state if necessary and do prefill except last");
             todo!("last prefill batch") as &[Token]
@@ -47,7 +52,7 @@ impl<B: Backend> Model<B> for Qwen4<B> {
 
         let input_buffer = command_buffer.allocate_constant_from_slice(readout_batch)?;
         let input_embedding = self.embedding.embed(&input_buffer, command_buffer)?;
-        let output_embedding = self.forward(input_embedding);
+        let output_embedding = self.forward(input_embedding, command_buffer);
 
         let sampled = todo!("Do sampling");
 
@@ -72,8 +77,11 @@ impl<B: Backend> Qwen4<B> {
 
     fn forward(
         &self,
-        input: Embedding<impl Buffer<B>>,
-    ) -> Embedding<impl Buffer<B>> {
+        input: Embedding<impl GpuBuffer<B>>,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<Embedding<impl Buffer<B>>, B::Error> {
+        let stream = self.residual_head.expand(input).encode_expr(Fresh, command_buffer)?;
+
         todo!("Do layer 0");
         todo!("Do ngrams");
         todo!("Do rest of layers");

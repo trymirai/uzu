@@ -15,13 +15,11 @@
 //! need to implement unfused versions of an operation we always fuse, we don't need to implement ngrams
 //! for block attention residuals, etc.).
 //!
+//! Expressions form a tree, and leaves are always concrete structs (either weights or values).
+//!
 //! Components should be encapsulated properly. This means that there should be no design decision
 //! that is answered by "because the caller expects XYZ". Decisions should be justified at a relatively
 //! high level of abstraction.
-//!
-//! A few design principles:
-//! - Components should be properly encapsulated
-//! - Implementations
 //!
 //! [`RowGather`]: weights::row_gather::RowGather
 //! [`RowGatherExpr`]: weights::row_gather::RowGatherExpr
@@ -33,6 +31,8 @@ pub mod weights;
 
 pub mod embedding;
 pub mod mixer;
+pub mod mlp;
+pub mod residual;
 
 /// Kernel slot of a leaf whose operation is realized by an ancestor's or a descendant's fused kernel instead of its own.
 // TODO: list a few examples
@@ -55,3 +55,18 @@ pub trait Encode<B: Backend, Dest = Fresh> {
 
 /// Indicates that an [`Encode`] implementation is expected to allocate a new buffer to return its result.
 pub struct Fresh;
+
+/// Convenience method for calling [`Encode::encode_expr`] and getting a clear error if it's not
+/// implemented. The problem is that this loses the "back link", meaning that you can't do a "go to
+/// references" to see where an implementation is called.
+pub fn encode<B, E, Dest>(
+    expr: E,
+    dest: Dest,
+    command_buffer: &mut Encoder<B>,
+) -> Result<E::Output, B::Error>
+where
+    B: Backend,
+    E: Encode<B, Dest>,
+{
+    expr.encode_expr(dest, command_buffer)
+}
