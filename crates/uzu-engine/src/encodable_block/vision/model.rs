@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use half::bf16;
 use shoji::types::session::vision::VisionImage;
 use thiserror::Error;
 
@@ -7,7 +8,7 @@ use crate::{
     backends::{
         Backend,
         common::{
-            CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu, Kernels,
+            BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu, Kernels,
             gpu_types::vision::{AlphaBackground, ENCODER_IMAGE_CHANNELS, PixelLayout},
             kernel::{VisionImagePreprocessKernel, VisionPatchifyKernel, vision_resize::ResizeTable},
         },
@@ -27,7 +28,8 @@ use crate::{
             position_embedding::{VisionPositionEmbedding, VisionPositionEmbeddingNewError},
         },
     },
-    safetensors::ParameterTree,
+    safetensors::{ParameterLoaderError, ParameterTree},
+    utils::size_for_shape::size_for_shape,
 };
 
 #[derive(Debug, Error)]
@@ -45,6 +47,8 @@ pub enum VisionLoadError<B: Backend> {
         output_dim: u32,
         decoder_model_dim: u32,
     },
+    #[error("Parameter loading error: {0}")]
+    Parameter(#[from] ParameterLoaderError<B>),
     #[error("Position embedding error: {0}")]
     PositionEmbedding(#[from] VisionPositionEmbeddingNewError<B>),
     #[error("MLP error: {0}")]
@@ -93,6 +97,8 @@ pub struct VisionModel<B: Backend> {
     patchify: <B::Kernels as Kernels<B>>::VisionPatchifyKernel,
     patch_emb: Box<dyn Linear<B>>,
     pos_emb: VisionPositionEmbedding<B>,
+    cls_emb: Option<B::GlobalGpuBuffer>,
+    pre_encoder_norm: Option<Normalization<B>>,
     layers: Box<[VisionLayer<B>]>,
     merger_norm: Option<Normalization<B>>,
     merger_mlp: UngatedMlp<B>,
@@ -178,6 +184,29 @@ impl<B: Backend> VisionModel<B> {
         )
         .await?;
 
+        let cls_emb = if config.encoder_config.has_class_token {
+            Some(load_class_embedding(parameter_tree, model_dim, context).await?)
+        } else {
+            None
+        };
+
+        let pre_encoder_norm = if let Some(pre_encoder_norm_config) = &config.encoder_config.pre_encoder_norm_config {
+            let normalization = Normalization::new(
+                model_dim,
+                data_type,
+                data_type,
+                None,
+                ShortcutMode::None,
+                pre_encoder_norm_config,
+                &parameter_tree.subtree("pre_encoder_norm"),
+                context,
+            )
+            .await?;
+            Some(normalization)
+        } else {
+            None
+        };
+
         let mut layers = Vec::with_capacity(config.encoder_config.layer_configs.len());
         for (index, layer_config) in config.encoder_config.layer_configs.iter().enumerate() {
             let layer_tree = parameter_tree.subtree(&format!("layers.{index}"));
@@ -239,6 +268,8 @@ impl<B: Backend> VisionModel<B> {
             patchify,
             patch_emb,
             pos_emb,
+            cls_emb,
+            pre_encoder_norm,
             layers: layers.into(),
             merger_norm,
             merger_mlp,
@@ -263,8 +294,10 @@ impl<B: Backend> VisionModel<B> {
         let pixels = self.preprocess(command_buffer, image, width, height)?;
 
         // patchify
-        let rows = grid.cell_count();
-        let linear_rows = linear_rows_count(rows);
+        let patch_rows = grid.cell_count();
+        let class_rows = u32::from(self.cls_emb.is_some());
+        let encoder_rows = class_rows + patch_rows;
+        let linear_rows = linear_rows_count(encoder_rows);
         let patch_dim = self.config.encoder_config.in_channels
             * self.config.encoder_config.temporal_patch_size
             * patch_size
@@ -278,7 +311,7 @@ impl<B: Backend> VisionModel<B> {
             width,
             height,
             &mut patches,
-            rows * patch_dim,
+            patch_rows * patch_dim,
             &self.image_mean,
             &self.image_std,
             patch_size,
@@ -290,9 +323,19 @@ impl<B: Backend> VisionModel<B> {
         // embeddings
         let mut stream = self.patch_emb.encode(patches, linear_rows, command_buffer)?;
         self.pos_emb.encode(&mut stream, grid, command_buffer);
+        if let Some(cls_emb) = &self.cls_emb {
+            stream = self.prepend_class_token(cls_emb, &stream, linear_rows, command_buffer)?;
+        }
+
+        // pre-encoder norm
+        if let Some(pre_encoder_norm) = &self.pre_encoder_norm {
+            stream = pre_encoder_norm
+                .encode(&stream, 0, linear_rows, None::<&mut B::ScratchBuffer>, command_buffer)
+                .map_err(VisionEncodeError::Backend)?;
+        }
 
         // layers
-        let batch_dim = BatchTopology::image(grid, 0..rows);
+        let batch_dim = BatchTopology::image(grid, 0..encoder_rows);
         for layer in self.layers.iter() {
             stream = layer.encode(stream, &batch_dim, command_buffer)?;
         }
@@ -302,7 +345,7 @@ impl<B: Backend> VisionModel<B> {
         let embeddings: B::ScratchBuffer;
         if let Some(merger_norm) = &self.merger_norm {
             let normalized = merger_norm
-                .encode(&stream, 0, rows, None::<&mut B::ScratchBuffer>, command_buffer)
+                .encode(&stream, class_rows, patch_rows, None::<&mut B::ScratchBuffer>, command_buffer)
                 .map_err(VisionEncodeError::Backend)?;
             token_grid = grid.merged();
             embeddings = self.merger_mlp.encode(normalized, token_grid.cell_count(), command_buffer)?
@@ -371,6 +414,24 @@ impl<B: Backend> VisionModel<B> {
         Ok(pixels)
     }
 
+    fn prepend_class_token(
+        &self,
+        cls_emb: &B::GlobalGpuBuffer,
+        stream: &B::ScratchBuffer,
+        linear_rows: u32,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<B::ScratchBuffer, VisionEncodeError<B>> {
+        let model_dim = self.config.encoder_config.model_dim;
+        let row_size = size_for_shape(&[model_dim], self.data_type);
+        let patches_size = size_for_shape(&[linear_rows - 1, model_dim], self.data_type);
+        let mut output = command_buffer
+            .allocate_scratch_for_shape(&[linear_rows, model_dim], self.data_type)
+            .map_err(VisionEncodeError::Backend)?;
+        command_buffer.encode_copy(cls_emb, output.subrange_mut(..row_size));
+        command_buffer.encode_copy(stream.subrange(..patches_size), output.subrange_mut(row_size..));
+        Ok(output)
+    }
+
     fn patch_grid(
         &self,
         image: &VisionImage,
@@ -389,6 +450,19 @@ impl<B: Backend> VisionModel<B> {
 
 fn rgb_channels(color: &RgbColor) -> [u32; ENCODER_IMAGE_CHANNELS as usize] {
     [color.red, color.green, color.blue]
+}
+
+async fn load_class_embedding<B: Backend>(
+    parameter_tree: &ParameterTree<'_, B>,
+    model_dim: u32,
+    context: &B::Context,
+) -> Result<B::GlobalGpuBuffer, VisionLoadError<B>> {
+    let embedding = parameter_tree.read_slice::<bf16>("class_embedding", &[model_dim]).await?;
+    let position = parameter_tree.read_slice::<bf16>("class_position_embedding", &[model_dim]).await?;
+    let sum: Box<[bf16]> = embedding.iter().zip(&position).map(|(embedding, position)| embedding + position).collect();
+    let mut buffer = context.create_buffer_cpu_gpu(size_of_val(&*sum)).map_err(VisionLoadError::Backend)?;
+    buffer.copyin(&sum);
+    buffer.handoff().map_err(VisionLoadError::Backend)
 }
 
 fn channel_buffer<B: Backend>(
