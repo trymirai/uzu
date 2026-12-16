@@ -71,8 +71,8 @@ pub enum TransformerLayerError<B: Backend> {
     },
     #[error("MLP has a query/key/value connection config, but MLPs read a single input")]
     QKVReadIntoMlp,
-    #[error("Mixer reads separate query/key/value inputs, which only attention supports")]
-    SeparateReadIntoNonAttentionMixer,
+    #[error("Mixer reads separate query/key/value inputs, which only attention with stacked projections supports")]
+    SeparateReadWithoutStackedProjections,
     #[error("Mixer reads separate query/key/value inputs, but its sublayer convolution needs a single input")]
     SeparateReadWithSublayerConv,
     #[error("Output convolutions need their own state, which KV-sharing layers don't have")]
@@ -434,9 +434,13 @@ impl<B: Backend> TransformerLayer<B> {
             &layer_config.mixer.common.connection_config,
             Some(AnyConnectionConfig::AttnResQKVReadConfig(config)) if matches!(config.read_mode, QKVReadMode::Separate)
         );
-        if mixer_reads_separately && !matches!(layer_config.mixer.body_config, AnyTokenMixerConfig::AttentionConfig(_))
+        if mixer_reads_separately
+            && !matches!(
+                &layer_config.mixer.body_config,
+                AnyTokenMixerConfig::AttentionConfig(attention) if attention.stacked_projection_config.is_some()
+            )
         {
-            return Err(TransformerLayerError::SeparateReadIntoNonAttentionMixer);
+            return Err(TransformerLayerError::SeparateReadWithoutStackedProjections);
         }
         if mixer_reads_separately && layer_config.mixer.common.conv_config.is_some() {
             return Err(TransformerLayerError::SeparateReadWithSublayerConv);
@@ -658,15 +662,18 @@ impl<B: Backend> LayerState<B> {
         self.mixer.as_mut()
     }
 
-    pub(crate) fn encode_accept(
+    pub fn encode_accept(
         &mut self,
         batch_dim: &BatchTopology<B>,
         accepted_indices: &[u32],
         command_buffer: &mut Encoder<B>,
     ) -> Result<(), B::Error> {
         self.mixer.encode_accept(batch_dim, accepted_indices, command_buffer)?;
-        if self.output_conv_tails.iter().any(|t| t.is_some()) {
-            assert!(batch_dim.full_accept(), "output convolutions only accept a whole flat suffix");
+        if self.output_conv_tails.iter().any(Option::is_some) {
+            assert!(
+                accepted_indices.iter().copied().eq(0..batch_dim.size()),
+                "output convolutions only accept a whole suffix"
+            );
         }
 
         Ok(())
