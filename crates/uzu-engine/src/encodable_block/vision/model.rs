@@ -169,10 +169,9 @@ impl<B: Backend> VisionModel<B> {
         )
         .await?;
 
-        let num_positions = config.encoder_config.position_embedding_config.num_positions;
         let pos_emb = VisionPositionEmbedding::new(
             data_type,
-            num_positions,
+            &config.encoder_config.position_embedding_config,
             model_dim,
             &parameter_tree.subtree("position_embedding"),
             context,

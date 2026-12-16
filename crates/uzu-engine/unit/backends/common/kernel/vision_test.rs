@@ -23,13 +23,17 @@ const PATCH_COUNT: usize = 24;
 const PATCH_FRAME_DIM: usize = 3 * 2 * 2;
 
 /// (x, y) of each patch: merge blocks go row by row, and so do the patches inside each block
-fn patch_order() -> Vec<(usize, usize)> {
+fn patch_order(
+    grid_width: usize,
+    grid_height: usize,
+    merge_size: usize,
+) -> Vec<(usize, usize)> {
     let mut order = Vec::new();
-    for block_y in 0..3 {
-        for block_x in 0..2 {
-            for y in 0..2 {
-                for x in 0..2 {
-                    order.push((block_x * 2 + x, block_y * 2 + y));
+    for block_y in 0..grid_height / merge_size {
+        for block_x in 0..grid_width / merge_size {
+            for y in 0..merge_size {
+                for x in 0..merge_size {
+                    order.push((block_x * merge_size + x, block_y * merge_size + y));
                 }
             }
         }
@@ -45,7 +49,7 @@ fn expected_patches(
     frames: usize,
 ) -> Vec<bf16> {
     let mut expected = Vec::new();
-    for (px, py) in patch_order() {
+    for (px, py) in patch_order(4, 6, 2) {
         for c in 0..3 {
             for _frame in 0..frames {
                 for y in py * 2..py * 2 + 2 {
@@ -83,7 +87,7 @@ fn check_kernels<B: Backend>() {
         (0..9 * MODEL_DIM).map(|i| bf16::from_f32((i / MODEL_DIM) as f32 + 0.25 * (i % MODEL_DIM) as f32)).collect();
     let table = create_buffer_with_data::<B, _>(&ctx, &table);
     let mut stream = create_buffer_with_data::<B, _>(&ctx, &[bf16::ONE; PATCH_COUNT * MODEL_DIM]);
-    let pos = <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(&ctx, DataType::BF16).unwrap();
+    let pos = <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(&ctx, DataType::BF16, true).unwrap();
     pos.encode(&table, &mut stream, 3, 4, 6, 2, MODEL_DIM as u32, (PATCH_COUNT * MODEL_DIM) as u32, &mut commands);
     submit_command_buffer(commands);
 
@@ -91,7 +95,7 @@ fn check_kernels<B: Backend>() {
     // Resize the 3x3 table to 4x6: the columns land on x = 0, 2/3, 4/3, 2 and the rows on y = 0, 2/5, .., 2.
     // The sum is rounded to BF16 once, when it is added to the stream.
     let mut expected_positions = Vec::new();
-    for (px, py) in patch_order() {
+    for (px, py) in patch_order(4, 6, 2) {
         let x = px as f32 * 2.0 / 3.0;
         let y = py as f32 * 2.0 / 5.0;
         for channel in 0..MODEL_DIM {
@@ -261,6 +265,75 @@ fn check_image_preprocess<B: Backend>(
     }
 }
 
+/// Weights of all table cells for one patch along one axis, as in `torch.nn.functional.interpolate`
+fn bilinear_weights(
+    patch: usize,
+    patch_count: usize,
+    side: usize,
+    align_corners: bool,
+) -> Vec<f64> {
+    let (patch, patch_count, last) = (patch as f64, patch_count as f64, (side - 1) as f64);
+    let center = if align_corners {
+        patch * last / (patch_count - 1.0).max(1.0)
+    } else {
+        (patch + 0.5) * side as f64 / patch_count - 0.5
+    };
+    let center = center.clamp(0.0, last);
+    (0..side).map(|cell| (1.0 - (cell as f64 - center).abs()).max(0.0)).collect()
+}
+
+fn check_position_embedding<B: Backend>(
+    align_corners: bool,
+    grid_width: usize,
+    grid_height: usize,
+    merge_size: usize,
+) {
+    const SIDE: usize = 5;
+    const MODEL_DIM: usize = 8;
+    let ctx = create_context::<B>();
+    let mut commands = ctx.create_command_buffer(None, None).unwrap();
+    let table: Vec<_> = (0..SIDE * SIDE * MODEL_DIM).map(|i| bf16::from_f32((i * 37 % 101) as f32 / 32.0)).collect();
+    let table_buffer = create_buffer_with_data::<B, _>(&ctx, &table);
+    let length = grid_width * grid_height * MODEL_DIM;
+    let mut stream = create_buffer_with_data::<B, _>(&ctx, &vec![bf16::ONE; length]);
+    let kernel =
+        <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(&ctx, DataType::BF16, align_corners).unwrap();
+    kernel.encode(
+        &table_buffer,
+        &mut stream,
+        SIDE as u32,
+        grid_width as u32,
+        grid_height as u32,
+        merge_size as u32,
+        MODEL_DIM as u32,
+        length as u32,
+        &mut commands,
+    );
+    submit_command_buffer(commands);
+
+    let stream = buffer_to_vec::<B, bf16>(&ctx, &stream);
+    let order = patch_order(grid_width, grid_height, merge_size);
+    for ((px, py), actual) in order.into_iter().zip(stream.as_chunks::<MODEL_DIM>().0) {
+        let weights_x = bilinear_weights(px, grid_width, SIDE, align_corners);
+        let weights_y = bilinear_weights(py, grid_height, SIDE, align_corners);
+        for (channel, actual) in actual.iter().enumerate() {
+            let mut expected = 1.0;
+            for (row, weight_y) in weights_y.iter().enumerate() {
+                for (column, weight_x) in weights_x.iter().enumerate() {
+                    let value = table[(row * SIDE + column) * MODEL_DIM + channel];
+                    expected += value.to_f64() * weight_x * weight_y;
+                }
+            }
+            // BF16 keeps 8 significant bits
+            assert!(
+                (actual.to_f64() - expected).abs() <= expected / 256.0,
+                "align_corners = {align_corners}, {grid_width}x{grid_height}: channel {channel} of patch ({px}, {py}) \
+                 is {actual}, expected {expected}"
+            );
+        }
+    }
+}
+
 fn check_head_padding<B: Backend>() {
     const HEAD_DIM: usize = 4;
     const PADDED_HEAD_DIM: usize = 8;
@@ -346,6 +419,17 @@ fn vision_image_preprocess() {
             for (source, target) in sizes {
                 for_each_backend!(|B| check_image_preprocess::<B>(layout, source, target, background));
             }
+        }
+    }
+}
+
+#[uzu_test]
+fn vision_position_embedding() {
+    // The table is 5x5: larger, smaller and mixed grids, its own size and an axis of one patch
+    let grids = [(8, 8, 2), (2, 2, 2), (2, 12, 2), (5, 5, 1), (1, 3, 1)];
+    for align_corners in [true, false] {
+        for (grid_width, grid_height, merge_size) in grids {
+            for_each_backend!(|B| check_position_embedding::<B>(align_corners, grid_width, grid_height, merge_size));
         }
     }
 }

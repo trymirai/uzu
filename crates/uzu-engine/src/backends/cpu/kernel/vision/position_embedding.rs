@@ -23,6 +23,22 @@ fn vision_linspace(
     }
 }
 
+/// Where the `index`-th of `count` patches along an axis falls in a table of `side` cells,
+/// see the example in `metal/kernel/vision/position_embedding.metal`.
+fn vision_table_coordinate(
+    index: u32,
+    count: u32,
+    side: u32,
+    align_corners: bool,
+) -> f32 {
+    if align_corners {
+        return vision_linspace(index, count, side);
+    }
+
+    let center = (index as f32 + 0.5) * side as f32 / count as f32 - 0.5;
+    center.clamp(0.0, (side - 1) as f32)
+}
+
 /// Adds the learned position embedding, bilinearly resized to the patch grid, to the patch embeddings,
 /// see `metal/kernel/vision/position_embedding.metal`.
 #[kernel(VisionPositionEmbedding)]
@@ -36,14 +52,15 @@ pub fn vision_position_embedding<T: DataTypeRepr>(
     merge_size: u32,
     model_dim: u32,
     length: u32,
+    #[specialize] align_corners: bool,
 ) {
     for output_index in 0..length {
         let row = output_index / model_dim;
         let channel = output_index % model_dim;
 
         let (patch_x, patch_y) = vision_patch_coordinates(row, grid_width, merge_size);
-        let y = vision_linspace(patch_y, grid_height, side);
-        let x = vision_linspace(patch_x, grid_width, side);
+        let y = vision_table_coordinate(patch_y, grid_height, side, align_corners);
+        let x = vision_table_coordinate(patch_x, grid_width, side, align_corners);
         let y_floor = y as u32;
         let x_floor = x as u32;
         let y_ceil = (y_floor + 1).min(side - 1);
