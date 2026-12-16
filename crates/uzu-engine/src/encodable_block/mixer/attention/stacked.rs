@@ -1,12 +1,11 @@
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder, Kernels,
-        kernel::{
-            AttentionRelativeLogitsKernel,
-            attention::{TokenLogitBias, TokenLogitBiasConfig},
-        },
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder, GpuBuffer, Kernels, Subbuffer,
+        kernel::{AttentionRelativeLogitsKernel, attention::TokenLogitBiasConfig},
     },
-    config::token_mixer::attention::{AttentionConfig, L2ClipConfig, ProjectionLayout, StackedProjectionConfig},
+    config::token_mixer::attention::{
+        AttentionConfig, L2ClipConfig, LogScalingConfig, ProjectionLayout, StackedProjectionConfig,
+    },
     data_type::DataType,
     encodable_block::{
         convolution::StatefulCausalConv,
@@ -38,17 +37,19 @@ pub struct StackedProjection<B: Backend> {
     key_value_projections: Option<[Box<dyn Linear<B>>; 2]>,
     key_value_sources: [KeyValueSource; 2],
     convs: [StatefulCausalConv<B>; 2],
-    log_scaling: Option<(f32, u32)>,
 }
 
 pub struct StackedProjections<B: Backend> {
     pub query: B::ScratchBuffer,
-    key_values: Option<[B::ScratchBuffer; 2]>,
-    key_value_rows: [u32; 2],
+    key_values: KeyValueProjections<B>,
+}
+
+enum KeyValueProjections<B: Backend> {
+    QueryRows([u32; 2]),
+    Separate([B::ScratchBuffer; 2]),
 }
 
 impl<B: Backend> StackedProjection<B> {
-    /// The output dimension of the query stack.
     pub fn query_stack_dim(
         config: &AttentionConfig,
         stacked_config: &StackedProjectionConfig,
@@ -71,10 +72,11 @@ impl<B: Backend> StackedProjection<B> {
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, AttentionNewError<B>> {
-        assert!(
-            config.has_sinks && config.has_gate && !config.is_kv_sharing,
-            "stacked projections always project per-token sinks and a gate, and their own keys and values"
-        );
+        if !config.has_sinks || !config.has_gate || config.is_kv_sharing {
+            return Err(AttentionNewError::UnsupportedConfiguration(
+                "stacked projections need sinks, a gate, and their own keys and values",
+            ));
+        }
 
         let num_heads = config.num_heads;
         let query_dim = num_heads * config.head_dim;
@@ -102,22 +104,17 @@ impl<B: Backend> StackedProjection<B> {
                 let projections_tree = parameter_tree.subtree("key_value_projections");
                 let mut projections = Vec::with_capacity(2);
                 for index in 0..2 {
-                    let (projection, input_hadamard_factors) = <dyn Linear<B>>::new_with_input_rht(
-                        hidden_dim,
-                        projection_dim,
-                        data_type,
-                        config.has_qkvg_biases,
-                        &projections_tree.subtree(&index.to_string()),
-                        context,
-                    )
-                    .await?;
-                    // The sublayer can apply only one set of input Hadamard factors, which goes to the
-                    // query stack.
-                    assert!(
-                        input_hadamard_factors.is_none(),
-                        "input Hadamard transforms on key/value projections are unsupported"
+                    projections.push(
+                        <dyn Linear<B>>::new(
+                            hidden_dim,
+                            projection_dim,
+                            data_type,
+                            config.has_qkvg_biases,
+                            &projections_tree.subtree(&index.to_string()),
+                            context,
+                        )
+                        .await?,
                     );
-                    projections.push(projection);
                 }
                 let source = KeyValueSource {
                     row_stride: projection_dim,
@@ -149,13 +146,12 @@ impl<B: Backend> StackedProjection<B> {
         let relative_profiles = parameter_tree
             .read_buffer("relative_profiles", &[relative_channels, relative_extent], DataType::F32)
             .await?;
-        let log_scaling = config.log_scaling_config.as_ref().map(|config| (config.alpha, config.position_floor));
         let relative_logits = <B::Kernels as Kernels<B>>::AttentionRelativeLogitsKernel::new(
             context,
             data_type,
             num_heads,
             relative_channels,
-            log_scaling.is_some(),
+            config.log_scaling_config.is_some(),
         )
         .map_err(AttentionNewError::Backend)?;
 
@@ -173,7 +169,6 @@ impl<B: Backend> StackedProjection<B> {
             key_value_projections,
             key_value_sources,
             convs,
-            log_scaling,
         })
     }
 
@@ -202,8 +197,7 @@ impl<B: Backend> StackedProjection<B> {
             };
             return Ok(StackedProjections {
                 query: query_projection.encode(hidden, row_count, command_buffer)?,
-                key_values: None,
-                key_value_rows,
+                key_values: KeyValueProjections::QueryRows(key_value_rows),
             });
         };
         // TODO(perf): We could skip this copy with a borrowing `Linear::encode` (same as for ngram injections).
@@ -225,11 +219,10 @@ impl<B: Backend> StackedProjection<B> {
         let (key, value) = (copy(key_block)?, copy(value_block)?);
         Ok(StackedProjections {
             query: query_projection.encode(hidden, row_count, command_buffer)?,
-            key_values: Some([
+            key_values: KeyValueProjections::Separate([
                 key_projection.encode(key, row_count, command_buffer)?,
                 value_projection.encode(value, row_count, command_buffer)?,
             ]),
-            key_value_rows: [0, 0],
         })
     }
 
@@ -246,8 +239,8 @@ impl<B: Backend> StackedProjection<B> {
             command_buffer.allocate_scratch_for_shape(&[row_count, output_row_stride], self.data_type)?;
         for (index, (source, conv)) in self.key_value_sources.iter().zip(&self.convs).enumerate() {
             let (input, row_offset) = match &projections.key_values {
-                Some(key_values) => (&key_values[index], 0),
-                None => (&projections.query, projections.key_value_rows[index]),
+                KeyValueProjections::Separate(key_values) => (&key_values[index], 0),
+                KeyValueProjections::QueryRows(rows) => (&projections.query, rows[index]),
             };
             let offset = |column: u32| (row_offset * source.row_stride + column) as usize * element_size;
             conv.encode(
@@ -269,6 +262,7 @@ impl<B: Backend> StackedProjection<B> {
         projections: &StackedProjections<B>,
         row_count: u32,
         position_offset: u32,
+        log_scaling: Option<&LogScalingConfig>,
         command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let mut output = command_buffer
@@ -282,32 +276,23 @@ impl<B: Backend> StackedProjection<B> {
             self.relative_extent,
             self.relative_clip.threshold,
             self.relative_clip.epsilon,
-            self.log_scaling.map(|_| position_offset),
-            self.log_scaling.map(|(alpha, _)| alpha),
-            self.log_scaling.map(|(_, position_floor)| position_floor),
+            log_scaling.map(|_| position_offset),
+            log_scaling.map(|log_scaling| log_scaling.alpha),
+            log_scaling.map(|log_scaling| log_scaling.position_floor),
             command_buffer,
         );
         Ok(output)
     }
 
-    pub fn token_logit_bias<'a>(
+    pub fn sinks<'a>(
         &self,
         projections: &'a StackedProjections<B>,
-        relative_logits: &'a B::ScratchBuffer,
-    ) -> TokenLogitBias<impl BufferRef<B> + 'a> {
-        TokenLogitBias {
-            sinks: (&projections.query).subrange(self.sink_offset as usize * self.data_type.size_in_bytes()..),
-            relative_logits: relative_logits.subrange(..),
-        }
+    ) -> Subbuffer<'a, dyn GpuBuffer<B>, false> {
+        (&projections.query as &dyn GpuBuffer<B>).subrange(self.sink_offset as usize * self.data_type.size_in_bytes()..)
     }
 }
 
-/// History of the key and value convolutions of a `StackedProjection`.
 pub struct KeyValueConvState<B: Backend> {
-    /// Per keys and values, the last `kernel_size - 1` inputs, `[kernel_size - 1, key_value_dim]` f32, oldest
-    /// first.
-    // Advanced during encode rather than on accept, so it needs no copy of the suffix. That's only correct because
-    // a flat suffix is always accepted whole, which `AttentionState::encode_accept` asserts.
     tails: [B::GlobalGpuBuffer; 2],
 }
 

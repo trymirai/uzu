@@ -94,6 +94,7 @@ METAL_FUNC void attention_matrix_simd(
     const device bfloat* gate,
     uint gate_row_stride,
     const device bfloat* sinks,
+    uint sink_row_stride,
     const constant uzu::attention::AttnParams& params,
     uint query_tiles,
     uint num_splits,
@@ -282,19 +283,9 @@ METAL_FUNC void attention_matrix_simd(
     });
     if (has_relative_bias) {
       const uint q_head = kv_head_index * params.gqa_factor + query_row / params.q_len;
-      // The frame `window` masks in.
-      const uint logical_query =
-          prefix_length + (is_trie && is_sliding_window ? trie[query_position].height : query_position);
+      const uint logical_query = prefix_length + query_position;
       scores.map_coords(lane, [&](short, short col, float score) {
-        const uint key = key_base + uint(col);
-        // Later keys are masked below.
-        if (key >= params.k_len) {
-          return score;
-        }
-        uint key_position = position_of_key(key, params.k_len, prefix_length, ring_offset);
-        if (is_trie && is_sliding_window && key >= prefix_length) {
-          key_position = prefix_length + trie[key - prefix_length].height;
-        }
+        const uint key_position = position_of_key(key_base + uint(col), params.k_len, prefix_length, ring_offset);
         return score + relative_bias(
                            relative_logits,
                            relative_extent,
@@ -393,7 +384,7 @@ METAL_FUNC void attention_matrix_simd(
           stats.x,
           stats.y,
           sinks,
-          0u,
+          sink_row_stride,
           has_sinks,
           output_rows,
           gate,

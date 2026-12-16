@@ -114,6 +114,7 @@ METAL_FUNC void attention_matrix_mxu(
     const device bfloat* gate,
     uint gate_row_stride,
     const device bfloat* sinks,
+    uint sink_row_stride,
     const constant uzu::attention::AttnParams& params,
     uint query_tiles,
     uint num_splits,
@@ -290,7 +291,6 @@ METAL_FUNC void attention_matrix_mxu(
   // Code offset = key part + channel part.
   const uint k_channel_offset = (uint)shape.k_code_index(0u, 0u, lane_channel);
   const uint v_channel_offset = (uint)shape.v_code_index(0u, 0u, channel_offset + lane_channel);
-  // Each lane row's relative logits, and its position in the frame of `key_position`.
   const device bfloat* row_relative_logits[ROWS_PER_LANE] = {};
   uint row_positions[ROWS_PER_LANE] = {};
   if (!IS_SPARSE && has_relative_bias) {
@@ -409,7 +409,6 @@ METAL_FUNC void attention_matrix_mxu(
 
     if (!IS_SPARSE && has_relative_bias) {
       scores.for_each_lane([&](ushort row, ushort column, thread AccumType& value) UZU_ALWAYS_INLINE {
-        // Keys after the query, and invalid keys, wrap to huge distances.
         const uint distance = row_positions[row] - key_positions[column];
         if (distance < relative_extent) {
           value += AccumType(row_relative_logits[row][distance]) * AccumType(M_LOG2E_F);
@@ -670,7 +669,7 @@ METAL_FUNC void attention_matrix_mxu(
           stats.x,
           stats.y,
           sinks,
-          0u,
+          sink_row_stride,
           has_sinks,
           output,
           gate,

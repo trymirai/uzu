@@ -31,6 +31,7 @@ KERNEL(AttentionVector)(
     const device T* gate OPTIONAL(!SPLIT_KV && has_gate),
     const device T* sinks OPTIONAL(!SPLIT_KV && has_sinks),
     const constant uint& gate_row_stride OPTIONAL(!SPLIT_KV && has_gate),
+    const constant uint& sink_row_stride OPTIONAL(!SPLIT_KV && has_sinks),
     const device bfloat* relative_logits OPTIONAL(has_relative_bias),
     const constant uint& relative_extent OPTIONAL(has_relative_bias),
     const constant uzu::attention::AttnParams& params,
@@ -143,16 +144,13 @@ KERNEL(AttentionVector)(
         const size_t scale_index = shape.scale_index(key, kv_head);
         float bias = 0.0f;
         if (has_relative_bias && visible) {
-          // The frame of `key_positions`.
-          const uint query_position =
-              prefix_length + (is_trie && is_sliding_window ? trie[q_position[q]].height : q_position[q]);
           bias = relative_bias(
                      relative_logits,
                      relative_extent,
                      q_position[q],
                      (row + q) / params.q_len,
                      num_kv_heads * params.gqa_factor,
-                     query_position,
+                     prefix_length + q_position[q],
                      key_positions[i]
                  ) *
                  M_LOG2E_F;
@@ -225,7 +223,7 @@ KERNEL(AttentionVector)(
           maximum[q],
           denominator[q],
           sinks,
-          0u,
+          sink_row_stride,
           has_sinks,
           output,
           gate,

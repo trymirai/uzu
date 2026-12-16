@@ -116,7 +116,6 @@ struct VisibleKeyBlocks {
   }
 };
 
-// The logit `relative_logits` adds for `query_position` attending to a key at `key_position`.
 static inline float relative_bias(
     const device bfloat* relative_logits,
     const uint relative_extent,
@@ -127,7 +126,6 @@ static inline float relative_bias(
     const uint key_position
 ) {
   const uint distance = query_position - key_position;
-  // Keys after the query wrap to huge distances.
   return distance < relative_extent
              ? float(relative_logits[(size_t(token) * num_q_heads + q_head) * relative_extent + distance])
              : 0.0f;
