@@ -253,7 +253,13 @@ fn attention_matches_cpu() {
                         trie.is_some(),
                         false,
                         None,
+                        None,
+                        None,
+                        None,
+                        None,
                         false,
+                        None,
+                        None,
                     )
                     .unwrap();
                     let mut query_codes = create_buffer::<Metal, i8>(&metal, kv_heads * query_rows * head_dim);
@@ -297,15 +303,12 @@ fn attention_matches_cpu() {
                         prefix as u32,
                         stride as u32,
                         suffix as u32,
-                        query_rows as u32,
+                        None,
                         None,
                         trie.as_ref(),
                         None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
                         None::<&<Metal as Backend>::GlobalGpuBuffer>,
-                        None::<&<Metal as Backend>::GlobalGpuBuffer>,
                         None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
-                        None,
-                        None,
                         &mut command_buffer,
                     );
                     if !attend {
