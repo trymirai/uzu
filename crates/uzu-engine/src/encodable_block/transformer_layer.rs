@@ -318,10 +318,9 @@ impl<B: Backend> Sublayer<B> {
                 StatefulCausalConv::new(
                     model_dim,
                     output_conv_config.kernel_size,
-                    model_dim,
-                    false,
+                    None,
                     data_type,
-                    &output_conv_config.conv_config,
+                    output_conv_config.conv_config.has_biases,
                     &parameter_tree.subtree("output_conv"),
                     context,
                 )
@@ -378,16 +377,18 @@ impl<B: Backend> Sublayer<B> {
                 let mut output =
                     command_buffer.allocate_scratch((&hidden).size()).map_err(TransformerLayerError::Backend)?;
 
-                output_conv.encode(
-                    &hidden,
-                    output_conv.channels(),
-                    None::<(&B::ScratchBuffer, u32)>,
-                    tail,
-                    &mut output,
-                    output_conv.channels(),
-                    row_count,
-                    command_buffer,
-                );
+                output_conv
+                    .encode(
+                        &hidden,
+                        output_conv.channels(),
+                        None::<(&B::ScratchBuffer, u32)>,
+                        tail,
+                        &mut output,
+                        output_conv.channels(),
+                        row_count,
+                        command_buffer,
+                    )
+                    .map_err(TransformerLayerError::Backend)?;
                 hidden = output;
             }
 

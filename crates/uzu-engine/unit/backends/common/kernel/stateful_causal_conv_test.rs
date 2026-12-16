@@ -16,7 +16,6 @@ use crate::{
     },
 };
 
-/// Deterministic values that are exact in bf16.
 fn values(
     count: usize,
     seed: usize,
@@ -36,7 +35,6 @@ const HISTORY: usize = KERNEL_SIZE - 1;
 struct ConvCase {
     suffix: usize,
     has_taps: bool,
-    has_state: bool,
 }
 
 fn conv_expected(
@@ -53,8 +51,7 @@ fn conv_expected(
         .flat_map(|row| {
             (0..CHANNELS).map(move |channel| match row.checked_sub(HISTORY) {
                 Some(token) => input[token * input_row_stride + channel],
-                None if case.has_state => tail[row * CHANNELS + channel],
-                None => 0.0,
+                None => tail[row * CHANNELS + channel],
             })
         })
         .collect();
@@ -93,10 +90,9 @@ fn run_conv<B: Backend>(case: &ConvCase) {
         DataType::BF16,
         CHANNELS as u32,
         KERNEL_SIZE as u32,
-        GROUP_SIZE as u32,
         case.has_taps,
+        case.has_taps.then_some(GROUP_SIZE as u32),
         true,
-        case.has_state,
     )
     .unwrap();
     let input_buffer = create_buffer_with_data::<B, bf16>(&context, &input);
@@ -111,7 +107,7 @@ fn run_conv<B: Backend>(case: &ConvCase) {
         case.has_taps.then_some(&taps_buffer),
         &weights_buffer,
         Some(&biases_buffer),
-        case.has_state.then_some(&tail_buffer),
+        &tail_buffer,
         &mut output,
         case.suffix as u32,
         input_row_stride as u32,
@@ -125,13 +121,7 @@ fn run_conv<B: Backend>(case: &ConvCase) {
         conv_expected(case, &input_f32, input_row_stride, &taps_f32, taps_row_stride, &weights, &biases, &tail);
     let output: Vec<f32> = buffer_to_vec::<B, bf16>(&context, &output).iter().map(|value| value.to_f32()).collect();
     let written: Vec<f32> = output.chunks(output_row_stride).flat_map(|row| row[..CHANNELS].iter().copied()).collect();
-    let label = format!(
-        "{} conv suffix={} taps={} state={}",
-        std::any::type_name::<B>(),
-        case.suffix,
-        case.has_taps,
-        case.has_state
-    );
+    let label = format!("{} conv suffix={} taps={}", std::any::type_name::<B>(), case.suffix, case.has_taps);
     assert_parity(&label, &expected, &written, 1e-2, 1e-2);
     assert!(
         output.chunks(output_row_stride).all(|row| row[CHANNELS..].iter().all(|&value| value == 0.0)),
@@ -143,14 +133,11 @@ fn run_conv<B: Backend>(case: &ConvCase) {
 fn stateful_causal_conv_matches_reference() {
     for suffix in [2, 6] {
         for has_taps in [false, true] {
-            for has_state in [false, true] {
-                let case = ConvCase {
-                    suffix,
-                    has_taps,
-                    has_state,
-                };
-                for_each_backend!(|B| run_conv::<B>(&case));
-            }
+            let case = ConvCase {
+                suffix,
+                has_taps,
+            };
+            for_each_backend!(|B| run_conv::<B>(&case));
         }
     }
 }
@@ -194,7 +181,6 @@ fn stateful_causal_conv_advance_shifts_tail() {
     }
 }
 
-/// Convolves `TOKENS` tokens as chunks of the given lengths, advancing one tail between them.
 fn run_conv_chunks<B: Backend>(chunks: &[usize]) -> Vec<f32> {
     const TOKENS: usize = 7;
     assert_eq!(chunks.iter().sum::<usize>(), TOKENS);
@@ -202,20 +188,16 @@ fn run_conv_chunks<B: Backend>(chunks: &[usize]) -> Vec<f32> {
     let taps_row_stride = CHANNELS / GROUP_SIZE * KERNEL_SIZE;
     let input = to_bf16(&values(TOKENS * CHANNELS, 11));
     let taps = to_bf16(&values(TOKENS * taps_row_stride, 12));
-    let new_kernel = |has_state| {
-        <B::Kernels as Kernels<B>>::StatefulCausalConvKernel::new(
-            &context,
-            DataType::BF16,
-            CHANNELS as u32,
-            KERNEL_SIZE as u32,
-            GROUP_SIZE as u32,
-            true,
-            false,
-            has_state,
-        )
-        .unwrap()
-    };
-    let conv = new_kernel(true);
+    let conv = <B::Kernels as Kernels<B>>::StatefulCausalConvKernel::new(
+        &context,
+        DataType::BF16,
+        CHANNELS as u32,
+        KERNEL_SIZE as u32,
+        true,
+        Some(GROUP_SIZE as u32),
+        false,
+    )
+    .unwrap();
     let advance = <B::Kernels as Kernels<B>>::StatefulCausalConvAdvanceKernel::new(
         &context,
         DataType::BF16,
@@ -237,7 +219,7 @@ fn run_conv_chunks<B: Backend>(chunks: &[usize]) -> Vec<f32> {
             Some(taps_buffer.subrange(start * taps_row_stride * 2..)),
             &weights,
             None::<&B::GlobalGpuBuffer>,
-            Some(&tail),
+            &tail,
             (&mut output).subrange_mut(start * CHANNELS * 2..),
             length as u32,
             CHANNELS as u32,

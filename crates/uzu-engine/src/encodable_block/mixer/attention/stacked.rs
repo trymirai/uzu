@@ -129,17 +129,15 @@ impl<B: Backend> StackedProjection<B> {
             },
         };
 
-        let conv_config = &stacked_config.key_value_conv_config.conv_config;
         let mut convs = Vec::with_capacity(2);
         for name in ["key_conv", "value_conv"] {
             convs.push(
                 StatefulCausalConv::new(
                     key_value_dim,
                     kernel_size,
-                    config.head_dim,
-                    key_value_projections.is_some(),
+                    key_value_projections.is_some().then_some(config.head_dim),
                     data_type,
-                    conv_config,
+                    stacked_config.key_value_conv_config.conv_config.has_biases,
                     &parameter_tree.subtree(name),
                     context,
                 )
@@ -261,7 +259,7 @@ impl<B: Backend> StackedProjection<B> {
                 output_row_stride,
                 row_count,
                 command_buffer,
-            );
+            )?;
         }
         Ok(key_values)
     }
