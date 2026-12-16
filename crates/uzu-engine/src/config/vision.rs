@@ -71,13 +71,13 @@ pub struct VisionEncoderConfig {
 #[uzu_config_abstract(ImageResizeConfig, ImageResizePaddingConfig)]
 pub struct ImageSizeConfig;
 
-#[uzu_config(ImageSizeConfig)]
+#[uzu_config(self::ImageSizeConfig)]
 pub struct ImageResizeConfig {
     pub min_pixels: u32,
     pub max_pixels: u32,
 }
 
-#[uzu_config(ImageSizeConfig)]
+#[uzu_config(self::ImageSizeConfig)]
 pub struct ImageResizePaddingConfig {
     pub padding_value: f32,
 }
@@ -85,12 +85,12 @@ pub struct ImageResizePaddingConfig {
 #[uzu_config_abstract(ImageSolidBackgroundConfig, ImageCheckerboardBackgroundConfig)]
 pub struct ImageAlphaBackgroundConfig;
 
-#[uzu_config(ImageAlphaBackgroundConfig)]
+#[uzu_config(self::ImageAlphaBackgroundConfig)]
 pub struct ImageSolidBackgroundConfig {
     pub color: RgbColor,
 }
 
-#[uzu_config(ImageAlphaBackgroundConfig)]
+#[uzu_config(self::ImageAlphaBackgroundConfig)]
 pub struct ImageCheckerboardBackgroundConfig {
     pub cell_size: u32,
     pub light: RgbColor,

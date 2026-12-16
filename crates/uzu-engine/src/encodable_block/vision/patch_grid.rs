@@ -3,6 +3,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::gpu_types::vision::{ENCODER_IMAGE_CHANNELS, PixelLayout},
+    config::vision::AnyImageSizeConfig,
     encodable_block::cell_grid::CellGrid,
 };
 
@@ -41,16 +42,15 @@ pub enum VisionImageError {
     ImageTooLarge,
 }
 
-/// Checks the pixel buffer, scales the image size and checks the vision kernel dispatch sizes before returning the
-/// patch grid of the scaled image.
+/// Checks the pixel buffer, scales or pads the image size and checks the vision kernel dispatch sizes before returning
+/// the patch grid of the resulting image.
 pub(super) fn patch_grid(
     image: &VisionImage,
     patch_size: u32,
     merge_size: u32,
     temporal_patch_size: u32,
     model_dim: u32,
-    min_pixels: u32,
-    max_pixels: u32,
+    image_size_config: &AnyImageSizeConfig,
 ) -> Result<CellGrid, VisionImageError> {
     let block_size =
         patch_size.checked_mul(merge_size).filter(|&size| size != 0).ok_or(VisionImageError::InvalidBlockSize {
@@ -74,7 +74,15 @@ pub(super) fn patch_grid(
         });
     }
 
-    let (width, height) = target_size(image.width, image.height, block_size, min_pixels, max_pixels)?;
+    let (width, height) = match image_size_config {
+        AnyImageSizeConfig::ImageResizeConfig(config) => {
+            target_size(image.width, image.height, block_size, config.min_pixels, config.max_pixels)?
+        },
+        AnyImageSizeConfig::ImageResizePaddingConfig(_) => (
+            image.width.checked_next_multiple_of(block_size).ok_or(VisionImageError::ImageTooLarge)?,
+            image.height.checked_next_multiple_of(block_size).ok_or(VisionImageError::ImageTooLarge)?,
+        ),
+    };
     if width == 0 || height == 0 {
         return Err(VisionImageError::InvalidDimensions {
             width,
@@ -83,11 +91,13 @@ pub(super) fn patch_grid(
     }
 
     let pixels = width.checked_mul(height).ok_or(VisionImageError::ImageTooLarge)?;
-    if !(min_pixels..=max_pixels).contains(&pixels) {
+    if let AnyImageSizeConfig::ImageResizeConfig(config) = image_size_config
+        && !(config.min_pixels..=config.max_pixels).contains(&pixels)
+    {
         return Err(VisionImageError::PixelCount {
             pixels,
-            min_pixels,
-            max_pixels,
+            min_pixels: config.min_pixels,
+            max_pixels: config.max_pixels,
         });
     }
 

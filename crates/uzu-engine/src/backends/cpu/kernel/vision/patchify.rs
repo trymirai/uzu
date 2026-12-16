@@ -13,21 +13,27 @@ use crate::{
 #[kernel(VisionPatchify)]
 #[variants(T, bf16)]
 pub fn vision_patchify<T: DataTypeRepr>(
-    pixels: *const u8,
+    src_pixels: *const u8,
+    src_width: u32,
+    src_height: u32,
     patches: *mut T,
+    patches_length: u32,
     image_mean: *const f32,
     image_std: *const f32,
-    width: u32,
     patch_size: u32,
     merge_size: u32,
     temporal_patch_size: u32,
-    length: u32,
+    #[specialize] pad_pixels: bool,
 ) {
     let patch_area = patch_size * patch_size;
     let patch_dim = ENCODER_IMAGE_CHANNELS * temporal_patch_size * patch_area;
-    let grid_width = width / patch_size;
+    let grid_width = if pad_pixels {
+        src_width.div_ceil(patch_size * merge_size) * merge_size
+    } else {
+        src_width / patch_size
+    };
 
-    for output_index in 0..length {
+    for output_index in 0..patches_length {
         let patch_row = output_index / patch_dim;
         let patch_col = output_index % patch_dim;
 
@@ -39,11 +45,16 @@ pub fn vision_patchify<T: DataTypeRepr>(
         let y = patch_y * patch_size + y_in_patch;
         let x = patch_x * patch_size + x_in_patch;
 
-        let pixel_idx = ((y * width + x) * ENCODER_IMAGE_CHANNELS + channel) as usize;
+        let pixel = if pad_pixels && (x >= src_width || y >= src_height) {
+            -1.0
+        } else {
+            let pixel_idx = ((y * src_width + x) * ENCODER_IMAGE_CHANNELS + channel) as usize;
+            f32::from(unsafe { *src_pixels.add(pixel_idx) })
+        };
+        let rescaled_pixel = pixel / MAX_CHANNEL_VALUE as f32;
         let channel = channel as usize;
         unsafe {
-            let pixel = f32::from(*pixels.add(pixel_idx)) / MAX_CHANNEL_VALUE as f32;
-            let normalized_pixel = (pixel - *image_mean.add(channel)) / *image_std.add(channel);
+            let normalized_pixel = (rescaled_pixel - *image_mean.add(channel)) / *image_std.add(channel);
             *patches.add(output_index as usize) = T::from(normalized_pixel).unwrap();
         }
     }

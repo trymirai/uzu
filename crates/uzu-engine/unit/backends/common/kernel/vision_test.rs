@@ -23,8 +23,8 @@ fn check_kernels<B: Backend>() {
     let means = create_buffer_with_data::<B, _>(&ctx, &mean);
     let stds = create_buffer_with_data::<B, _>(&ctx, &std);
     let mut patches = create_buffer::<B, bf16>(&ctx, 192);
-    let patchify = <B::Kernels as Kernels<B>>::VisionPatchifyKernel::new(&ctx, DataType::BF16).unwrap();
-    patchify.encode(&rgb, &mut patches, &means, &stds, 8, 2, 2, 2, 192, &mut commands);
+    let patchify = <B::Kernels as Kernels<B>>::VisionPatchifyKernel::new(&ctx, DataType::BF16, false).unwrap();
+    patchify.encode(&rgb, 8, 4, &mut patches, 192, &means, &stds, 2, 2, 2, &mut commands);
 
     // The kernels take four channels at a time, so the model dim is a multiple of 4.
     // The 3x3 table is linear in the position and the channel, so its bilinear resize is linear too.
@@ -63,6 +63,59 @@ fn check_kernels<B: Backend>() {
         }
     }
     assert_eq!(buffer_to_vec::<B, bf16>(&ctx, &stream), expected_positions);
+}
+
+fn check_patchify_padding<B: Backend>() {
+    // The 5x3 image pads to 8x4: two side-by-side merge blocks of four 2x2 patches each
+    const WIDTH: usize = 5;
+    const HEIGHT: usize = 3;
+    const PATCH_DIM: usize = 3 * 2 * 2;
+    const PATCH_COUNT: usize = 8;
+    let ctx = create_context::<B>();
+    let mut commands = ctx.create_command_buffer(None, None).unwrap();
+    let pixels: Vec<u8> = (0..(WIDTH * HEIGHT * 3) as u8).collect();
+    let mean = [0.5, 0.25, 0.0];
+    let std = [0.25, 0.5, 1.0];
+    let rgb = create_buffer_with_data::<B, _>(&ctx, &pixels);
+    let means = create_buffer_with_data::<B, _>(&ctx, &mean);
+    let stds = create_buffer_with_data::<B, _>(&ctx, &std);
+    // The padding overwrites whatever the output held
+    let mut patches = create_buffer_with_data::<B, _>(&ctx, &[bf16::ONE; PATCH_COUNT * PATCH_DIM]);
+    let patchify = <B::Kernels as Kernels<B>>::VisionPatchifyKernel::new(&ctx, DataType::BF16, true).unwrap();
+    patchify.encode(
+        &rgb,
+        WIDTH as u32,
+        HEIGHT as u32,
+        &mut patches,
+        (PATCH_COUNT * PATCH_DIM) as u32,
+        &means,
+        &stds,
+        2,
+        2,
+        1,
+        &mut commands,
+    );
+    submit_command_buffer(commands);
+
+    let patch_order = [(0, 0), (1, 0), (0, 1), (1, 1), (2, 0), (3, 0), (2, 1), (3, 1)];
+    let mut expected = Vec::new();
+    for (px, py) in patch_order {
+        for c in 0..3 {
+            for y in py * 2..py * 2 + 2 {
+                for x in px * 2..px * 2 + 2 {
+                    // Padding is -1 on the 0-255 scale, before rescaling and normalization
+                    let pixel = if x < WIDTH && y < HEIGHT {
+                        f32::from(pixels[(y * WIDTH + x) * 3 + c])
+                    } else {
+                        -1.0
+                    };
+                    let sample = pixel / 255.0;
+                    expected.push(bf16::from_f32((sample - mean[c]) / std[c]));
+                }
+            }
+        }
+    }
+    assert_eq!(buffer_to_vec::<B, bf16>(&ctx, &patches), expected);
 }
 
 fn check_head_padding<B: Backend>() {
@@ -109,6 +162,11 @@ fn check_head_padding<B: Backend>() {
 #[uzu_test]
 fn vision_kernels() {
     for_each_backend!(|B| check_kernels::<B>());
+}
+
+#[uzu_test]
+fn vision_patchify_padding() {
+    for_each_backend!(|B| check_patchify_padding::<B>());
 }
 
 #[uzu_test]

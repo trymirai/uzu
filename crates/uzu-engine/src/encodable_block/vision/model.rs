@@ -53,6 +53,8 @@ pub enum VisionLoadError<B: Backend> {
     UnsupportedDataType(DataType),
     #[error("Unsupported input channel count: {0}, expected RGB")]
     UnsupportedInChannels(u32),
+    #[error("Unsupported image padding value: {0}, expected -1")]
+    UnsupportedPaddingValue(f32),
 }
 
 #[derive(Debug, Error)]
@@ -84,6 +86,7 @@ pub struct VisionModel<B: Backend> {
     pub config: VisionConfig,
     data_type: DataType,
     alpha_background: AlphaBackground,
+    pad_pixels: bool,
     image_mean: B::GlobalGpuBuffer,
     image_std: B::GlobalGpuBuffer,
     image_preprocess_kernels: HashMap<PixelLayout, <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel>,
@@ -133,6 +136,15 @@ impl<B: Backend> VisionModel<B> {
             },
         };
 
+        let pad_pixels = match &config.preprocessing_config.image_size_config {
+            AnyImageSizeConfig::ImageResizeConfig(_) => false,
+            // The patchify kernels pad with -1 only
+            AnyImageSizeConfig::ImageResizePaddingConfig(config) if config.padding_value == -1.0 => true,
+            AnyImageSizeConfig::ImageResizePaddingConfig(config) => {
+                return Err(VisionLoadError::UnsupportedPaddingValue(config.padding_value));
+            },
+        };
+
         let mut image_preprocess_kernels = HashMap::new();
         for layout in PixelLayout::ALL {
             let kernel = <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(context, layout)
@@ -140,7 +152,7 @@ impl<B: Backend> VisionModel<B> {
             image_preprocess_kernels.insert(layout, kernel);
         }
 
-        let patchify = <B::Kernels as Kernels<B>>::VisionPatchifyKernel::new(context, data_type)
+        let patchify = <B::Kernels as Kernels<B>>::VisionPatchifyKernel::new(context, data_type, pad_pixels)
             .map_err(VisionLoadError::Backend)?;
 
         let patch_dim = config.encoder_config.in_channels
@@ -221,6 +233,7 @@ impl<B: Backend> VisionModel<B> {
             config,
             data_type,
             alpha_background,
+            pad_pixels,
             image_mean,
             image_std,
             image_preprocess_kernels,
@@ -243,8 +256,11 @@ impl<B: Backend> VisionModel<B> {
         // preprocess
         let grid = self.patch_grid(image)?;
         let patch_size = self.config.encoder_config.patch_size;
-        let width = grid.width * patch_size;
-        let height = grid.height * patch_size;
+        let (width, height) = if self.pad_pixels {
+            (image.width, image.height)
+        } else {
+            (grid.width * patch_size, grid.height * patch_size)
+        };
         let pixels = self.preprocess(command_buffer, image, width, height)?;
 
         // patchify
@@ -260,14 +276,15 @@ impl<B: Backend> VisionModel<B> {
         command_buffer.encode_fill(&mut patches, 0);
         self.patchify.encode(
             &pixels,
+            width,
+            height,
             &mut patches,
+            rows * patch_dim,
             &self.image_mean,
             &self.image_std,
-            width,
             patch_size,
             grid.merge_size,
             self.config.encoder_config.temporal_patch_size,
-            rows * patch_dim,
             command_buffer,
         );
 
@@ -359,11 +376,6 @@ impl<B: Backend> VisionModel<B> {
         &self,
         image: &VisionImage,
     ) -> Result<CellGrid, VisionImageError> {
-        let AnyImageSizeConfig::ImageResizeConfig(image_resize) =
-            self.config.preprocessing_config.image_size_config.clone()
-        else {
-            panic!("Not implemented!")
-        };
         let config = &self.config.encoder_config;
         patch_grid(
             image,
@@ -371,8 +383,7 @@ impl<B: Backend> VisionModel<B> {
             config.spatial_merge_size,
             config.temporal_patch_size,
             config.model_dim,
-            image_resize.min_pixels,
-            image_resize.max_pixels,
+            &self.config.preprocessing_config.image_size_config,
         )
     }
 }

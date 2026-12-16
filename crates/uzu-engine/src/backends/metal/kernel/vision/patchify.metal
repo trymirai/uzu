@@ -31,30 +31,35 @@ using namespace uzu::vision;
 //    row 0:  aR bR eR fR aR bR eR fR │ aG … aG … │ aB … aB …
 //            └─ frame0 ─┘└─ frame1 ─┘
 //
-// @param pixels                — input image [height, width, ENCODER_IMAGE_CHANNELS]
+// @param src_pixels            — input image [src_height, src_width, ENCODER_IMAGE_CHANNELS]
+// @param src_width             — image width
+// @param src_height            — image height
 // @param patches               — result patches
 //                                [rows, ENCODER_IMAGE_CHANNELS * temporal_patch_size * patch_size * patch_size]
+// @param patches_length        — number of elements in patches (rows * patch_dim), one thread per element
 // @param image_mean            — mean for image normalization [ENCODER_IMAGE_CHANNELS], each value for each channel
 // @param image_std             — std dev for image normalization [ENCODER_IMAGE_CHANNELS],
 //                                each value for each channel
-// @param width                 — image width
 // @param patch_size            — patch side size
 // @param merge_size            — block side size for merger (how many patches merge in 1 token)
 // @param temporal_patch_size   — frames count per patch
-// @param length                — number of elements in patches (rows * patch_dim), one thread per element
+// @param pad_pixels            — the grid covers the image rounded up to whole merge blocks, and pixels outside the
+//                                image are -1 on the 0-255 scale, before rescaling and normalization
 template <typename T>
 VARIANTS(T, bfloat)
 PUBLIC KERNEL(VisionPatchify)(
-    const device uchar* pixels,
+    const device uchar* src_pixels,
+    constant uint& src_width,
+    constant uint& src_height,
     device T* patches,
+    constant uint& patches_length,
     const device float* image_mean,
     const device float* image_std,
-    constant uint& width,
     constant uint& patch_size,
     constant uint& merge_size,
     constant uint& temporal_patch_size,
-    constant uint& length,
-    const uint output_index AXIS(length, 256)
+    const bool pad_pixels SPECIALIZE,
+    const uint output_index AXIS(patches_length, 256)
 ) {
   const uint patch_area = patch_size * patch_size;
   const uint patch_dim = ENCODER_IMAGE_CHANNELS * temporal_patch_size * patch_area;
@@ -65,13 +70,20 @@ PUBLIC KERNEL(VisionPatchify)(
   const uint y_in_patch = (patch_col % patch_area) / patch_size;
   const uint x_in_patch = patch_col % patch_size;
 
-  const uint grid_width = width / patch_size;
+  const uint block_size = patch_size * merge_size;
+  const uint grid_width = pad_pixels ? (src_width + block_size - 1) / block_size * merge_size : src_width / patch_size;
   const uint2 patch_position = vision_patch_coordinates(patch_row, grid_width, merge_size);
   const uint y = patch_position.y * patch_size + y_in_patch;
   const uint x = patch_position.x * patch_size + x_in_patch;
 
-  const uint pixel_idx = (y * width + x) * ENCODER_IMAGE_CHANNELS + channel;
-  const float pixel = static_cast<float>(pixels[pixel_idx]) / MAX_CHANNEL_VALUE;
-  const float normalized_pixel = (pixel - image_mean[channel]) / image_std[channel];
+  float pixel;
+  if (pad_pixels && (x >= src_width || y >= src_height)) {
+    pixel = -1.0f;
+  } else {
+    const uint pixel_idx = (y * src_width + x) * ENCODER_IMAGE_CHANNELS + channel;
+    pixel = static_cast<float>(src_pixels[pixel_idx]);
+  }
+  const float rescaled_pixel = pixel / MAX_CHANNEL_VALUE;
+  const float normalized_pixel = (rescaled_pixel - image_mean[channel]) / image_std[channel];
   patches[output_index] = static_cast<T>(normalized_pixel);
 }
