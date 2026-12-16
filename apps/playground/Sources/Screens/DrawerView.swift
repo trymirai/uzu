@@ -1,36 +1,20 @@
 import SwiftUI
 
-/// The chat list. On top, the cat with search (its own sheet) and Models on glass; in the middle, chats only;
-/// at the bottom, settings and About us on the left and New chat, the primary action, on the right.
+/// The chat list, laid out as Notes lays out its notes: a large title, More at the top, and
+/// Search and New Chat at the bottom.
 struct DrawerView: View {
     let onSelect: (UUID) -> Void
     let onNewChat: () -> Void
     let onModels: () -> Void
     let onSettings: () -> Void
     let onAbout: () -> Void
-    /// Only animates the cat while the sidebar can be seen.
-    var isVisible = true
 
     @Environment(ChatStore.self) private var chats
-    @Environment(ModelStore.self) private var models
-    @Environment(\.hasVerticalBar) private var hasVerticalBar
     @State private var searching = false
     @State private var pendingDelete: Conversation?
 
     var body: some View {
         List {
-            // A plain row rather than a section header, so it shares the chat titles' inset exactly.
-            Text("Chats")
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(Color.textMuted)
-                .padding(.horizontal, 12)
-                .frame(maxWidth: .infinity, minHeight: 32, alignment: .bottomLeading)
-                .padding(.bottom, 4)
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-                .listRowInsets(EdgeInsets())
-                .accessibilityAddTraits(.isHeader)
-
             if chats.conversations.isEmpty {
                 emptyRecent
             } else {
@@ -43,16 +27,31 @@ struct DrawerView: View {
         .scrollContentBackground(.hidden)
         .environment(\.defaultMinListRowHeight, 32)
         .contentMargins(.horizontal, 8, for: .scrollContent)
-        // The bars float over the list, as in the chat: chats scroll under them and soften
-        // away at the edges instead of being cut off by a solid band.
-        .safeAreaBar(edge: .top, spacing: 0) {
-            // Lines up with the chat's menu button: 44 pt, flush with the safe area.
-            topBar
-                .padding(.horizontal, 16)
-                .padding(.bottom, 12)
+        .navigationTitle("Chats")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    Button(action: onModels) { Label("Models", icon: .models) }
+                    Button(action: onSettings) { Label("Settings", icon: .settings) }
+                    Button(action: onAbout) { Label("About", icon: .info) }
+                } label: {
+                    Label { Text("More") } icon: { Icon(.more, size: 22) }
+                }
+                .menuOrder(.fixed)
+            }
+            ToolbarItem(placement: .bottomBar) {
+                Button { searching = true } label: {
+                    Label { Text("Search") } icon: { Icon(.search, size: 22) }
+                }
+            }
+            ToolbarSpacer(.flexible, placement: .bottomBar)
+            ToolbarItem(placement: .bottomBar) {
+                Button(action: onNewChat) {
+                    Label { Text("New Chat") } icon: { Icon(.newChat, size: 22) }
+                }
+            }
+            .visibilityPriority(.high)
         }
-        .safeAreaBar(edge: .bottom, spacing: 0) { bottomBar }
-        .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
         .background(Color.sidebar.ignoresSafeArea())
         // Search is a page of its own, so the keyboard never squeezes the drawer.
         .sheet(isPresented: $searching) {
@@ -69,25 +68,6 @@ struct DrawerView: View {
             }
         } message: { conversation in
             Text("“\(conversation.title)” will be removed from this iPhone.")
-        }
-    }
-
-    // MARK: - Top
-
-    private var topBar: some View {
-        HStack(spacing: 8) {
-            UzuCat(mood: .idle, size: 36, animated: isVisible)
-                .accessibilityHidden(true)
-            Spacer()
-            Button { searching = true } label: {
-                GlassLabel(icon: .search)
-            }
-            .buttonStyle(.pressable)
-            .accessibilityLabel("Search chats")
-            Button(action: onModels) {
-                GlassLabel(title: "Explore models")
-            }
-            .buttonStyle(.pressable)
         }
     }
 
@@ -145,23 +125,5 @@ struct DrawerView: View {
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
         .listRowInsets(EdgeInsets())
-    }
-
-    // MARK: - Bottom
-
-    private var bottomBar: some View {
-        HStack(spacing: 8) {
-            Button(action: onSettings) { GlassLabel(icon: .settings) }
-                .buttonStyle(.pressable)
-                .accessibilityLabel("Settings")
-            Button(action: onAbout) { GlassLabel(title: "About") }
-                .buttonStyle(.pressable)
-            Spacer(minLength: 0)
-            Button(action: onNewChat) { PrimaryGlassLabel(title: "New chat") }
-                .buttonStyle(.pressable)
-        }
-        .padding(.horizontal, 16)
-        // Level with the chat's composer, which sits lower on the Duo.
-        .padding(.bottom, hasVerticalBar ? -6 : 8)
     }
 }

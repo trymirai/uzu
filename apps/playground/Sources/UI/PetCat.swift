@@ -22,12 +22,6 @@ final class CatPetting {
         "Prrr… I could get used to this",
     ]
 
-    /// Where the pettable cat is on screen, so the drawer's sideways drag leaves strokes that start
-    /// on it alone. Decided from where the drag began, so it never depends on which gesture fires first.
-    static var frame: CGRect = .null
-
-    static func covers(_ point: CGPoint) -> Bool { frame.contains(point) }
-
     /// Petting lasts this long after the last stroke; a heart lives this long.
     static let hold: Duration = .milliseconds(750)
     static let heartLife: Duration = .milliseconds(1100)
@@ -140,11 +134,7 @@ private struct Pettable: ViewModifier {
             }
             .allowsHitTesting(false)
         }
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
-            width = frame.width
-            CatPetting.frame = frame
-        }
-        .onDisappear { CatPetting.frame = .null }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .simultaneousGesture(
             SpatialTapGesture().onEnded { value in petting.pet(at: value.location.x, width: width) }
         )

@@ -54,7 +54,7 @@ enum AppIcon: String {
     case models, chats, settings, privacy, developer
     // Actions
     case newChat = "new-chat"
-    case menu, search, copy, retry, rename, export, share, trash, clear, close, download, eject, pause
+    case search, copy, retry, rename, export, share, trash, clear, close, download, eject, pause
     case plus, voice, camera, photos, files, think
     case systemPrompt = "system-prompt"
     // Signs

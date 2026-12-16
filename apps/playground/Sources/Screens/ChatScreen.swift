@@ -1,21 +1,12 @@
 import SwiftUI
 
 struct ChatScreen: View {
-    let openDrawer: () -> Void
     let openModels: () -> Void
 
     @Environment(ChatStore.self) private var chats
     @Environment(ModelStore.self) private var models
     @Environment(SplashAnchor.self) private var splashAnchor
-    /// iPhone Duo puts the bar down the trailing edge: no title row, icon-only buttons there.
-    @Environment(\.hasVerticalBar) private var hasVerticalBar
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @Environment(\.reportContentTop) private var reportContentTop
-    @State private var titleTopInset: CGFloat = 0
-    /// Icon-only bar, no title row: in the Duo's vertical bar, and beside the sidebar, where the
-    /// unfolded Duo puts the status bar in the same row and squeezed the title to a few letters.
-    /// What Claude and ChatGPT do there too.
-    private var iconChrome: Bool { hasVerticalBar || sizeClass == .regular }
 
     /// More room at the chat's sides on a wide screen, so it doesn't run up against the sidebar.
     private var wideMargin: CGFloat { sizeClass == .regular ? 16 : 0 }
@@ -47,8 +38,6 @@ struct ChatScreen: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // Where the chat starts under its bar, for the drawer to line its top row up with the bar.
-        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { reportContentTop($0) }
         // Under the keyboard too: its rounded top corners show what's behind them.
         .background(Color.surface.ignoresSafeArea())
         // A bar, not an inset: the chat scrolling under the composer gets the same soft, blurred
@@ -69,22 +58,9 @@ struct ChatScreen: View {
             }
             .animation(Motion.settle, value: atBottom)
             .padding(.horizontal, 12 + wideMargin)
-            // On the Duo the composer sits lower, into the home indicator's margin, as Claude and
-            // ChatGPT do there; above the keyboard it keeps its gap.
-            .padding(.bottom, hasVerticalBar && !composerFocused ? -6 : 8)
+            .padding(.bottom, 8)
         }
-        // Beside the Duo's vertical bar the chat draws its own title (below); the system's sat at
-        // the screen's edge and cut off early. Beside the sidebar it would sit centred in the
-        // cramped row, so there's none.
-        .navigationTitle(iconChrome ? "" : chats.current?.title ?? "")
-        .safeAreaBar(edge: .top, spacing: 0) {
-            if hasVerticalBar, let conversation = chats.current, !conversation.messages.isEmpty {
-                verticalBarTitle(conversation.title)
-            }
-        }
-        // The safe area above the title, so it can stand where the system's title stood,
-        // measured from the screen's top: the unfolded Duo insets its corners, the folded one doesn't.
-        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { titleTopInset = $0 }
+        .navigationTitle(chats.current?.title ?? "")
         #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             .toolbarVisibility(imageSource == nil ? .automatic : .hidden, for: .navigationBar)
@@ -102,29 +78,13 @@ struct ChatScreen: View {
             }
         #endif
         .toolbar {
-            ToolbarItem(placement: .navigation) {
-                // Drawn at 22 pt, the size of the drawer's search glyph; the toolbar would draw 24.
-                Button(action: openDrawer) {
-                    Label { Text("Chats") } icon: { Icon(.menu, size: 22) }
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    chatMenuContent
+                } label: {
+                    Label { Text("Chat Options") } icon: { Icon(.more, size: 22) }
                 }
-
-            }
-            if iconChrome {
-                // A title can't stand on its side: the chat's menu becomes an icon in the bar.
-                ToolbarItem(placement: .primaryAction) {
-                    Menu {
-                        chatMenuContent
-                    } label: {
-                        Label { Text("Chat Options") } icon: { Icon(.more, size: 22) }
-                    }
-                    .menuOrder(.fixed)
-                }
-            } else {
-                ToolbarItem(placement: .principal) {
-                    chatMenu
-                }
-                // Plain title text, no glass behind it; it still opens the menu.
-                .sharedBackgroundVisibility(.hidden)
+                .menuOrder(.fixed)
             }
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -135,6 +95,7 @@ struct ChatScreen: View {
                 }
                 .disabled(chats.current == nil)
             }
+            .visibilityPriority(.high)
         }
         .sheet(isPresented: $editingSystemPrompt) {
             SystemPromptSheet(prompt: chats.systemPrompt ?? "", onSave: chats.setSystemPrompt)
@@ -162,44 +123,6 @@ struct ChatScreen: View {
     }
 
     // MARK: - Chat menu
-
-    /// The chat's name on glass; it opens everything about this chat.
-    private var chatMenu: some View {
-        let conversation = chats.current
-        return Menu {
-            chatMenuContent
-        } label: {
-            Text(conversation?.title ?? "New chat")
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(1)
-                .foregroundStyle(Color.textPrimary)
-                .frame(maxWidth: 200)
-                .padding(.horizontal, 12)
-                .frame(minHeight: 44)
-                .contentShape(.rect)
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuOrder(.fixed)
-        .accessibilityLabel(conversation?.title ?? "New chat")
-        .accessibilityHint("Model, system prompt and chat options")
-    }
-
-    /// The chat's name beside the Duo's vertical bar: on the message column's leading edge and as
-    /// wide as the column, level with the bar's first button row.
-    private func verticalBarTitle(_ title: String) -> some View {
-        Text(title)
-            .font(.headline)
-            .foregroundStyle(Color.textPrimary)
-            .lineLimit(1)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .padding(.horizontal, 20 + wideMargin)
-            .frame(maxWidth: 760)
-            .frame(maxWidth: .infinity)
-            .padding(.top, max(26 - titleTopInset, 0))
-            .padding(.bottom, 12)
-            .accessibilityAddTraits(.isHeader)
-    }
 
     @ViewBuilder private var chatMenuContent: some View {
         @Bindable var models = models
