@@ -16,7 +16,11 @@ use crate::{
 };
 
 /// Vectors in a model's embedding space.
-pub struct Embedding<Buf>(Buf);
+pub struct Embedding<Buf> {
+    pub(in crate::nn) data: Buf,
+    pub(in crate::nn) model_dim: u32,
+    pub(in crate::nn) len: u32,
+}
 
 /// Distribution of tokens.
 pub struct Logits<Buf>(Buf);
@@ -32,10 +36,8 @@ impl<B: Backend> Untied<B> {
         &self,
         indices: impl BufferRef<B>,
         command_buffer: &mut Encoder<B>,
-    ) -> Result<Hidden<B::ScratchBuffer>, B::Error> {
-        let hidden = self.lookup.decompress().gather_rows(indices).encode_expr(Fresh, command_buffer)?;
-
-        Ok(Embedding(hidden))
+    ) -> Result<Embedding<B::ScratchBuffer>, B::Error> {
+        Ok(self.lookup.decompress().gather_rows(indices).encode_expr(Fresh, command_buffer)?)
     }
 
     pub fn readout() {}

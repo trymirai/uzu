@@ -6,6 +6,7 @@ use crate::{
     data_type::DataType,
     nn::{
         Encode, Fresh, Fused,
+        embedding::Embedding,
         weights::{
             DynQuantMatrix, FullPrecision, Matrix, MatrixDim,
             quant::{Affine, Correction, Decompress, DecompressExpr, Lattice},
@@ -86,7 +87,17 @@ where
     W: Decompress,
 {
     fn decompressed_dim(&self) -> MatrixDim {
-        todo!()
+        let rows = self.parts.iter().map(|part| part.decompress().rows()).sum();
+        let columns = self.parts[0].decompress().columns();
+
+        // Paranoia check
+        if cfg!(debug_assertions) {
+            for part in &self.parts[1..] {
+                assert_eq!(part.decompress().columns(), columns)
+            }
+        }
+
+        (rows, columns).into()
     }
 }
 
@@ -100,7 +111,7 @@ where
     B: Backend,
     Ids: BufferRef<B>,
 {
-    type Output = B::ScratchBuffer;
+    type Output = Embedding<B::ScratchBuffer>;
 
     fn encode_expr(
         self,
@@ -132,7 +143,11 @@ where
             first_row += part.decompress().rows();
         }
 
-        Ok(out)
+        Ok(Embedding {
+            data: out,
+            model_dim: stack.decompress().columns(),
+            len: batch,
+        })
     }
 }
 
