@@ -14,23 +14,21 @@ using namespace uzu::matmul;
 #define OUTPUT_STATE_CHUNK 64
 #define OUTPUT_STATE_KEY_TILE (HEAD_K_DIM / OUTPUT_STATE_NUM_SIMDGROUPS)
 
-// q_norm:    [suffix_len, key_dim].
-// k_norm:    [suffix_len, key_dim].
-// in_proj:   [suffix_len, total_proj_dim]; V starts at offset 2*key_dim.
-// qk_scaled: [chunks, num_v_heads, CHUNK, CHUNK] from Gram.
-// t_mat:     [chunks, num_v_heads, CHUNK, CHUNK] dense causal inverse, bf16.
-// g:         [num_v_heads, suffix_len] cumulative log decay.
-// beta:      [suffix_len, num_v_heads].
-// state:     [num_v_heads, head_v_dim, HEAD_K_DIM], f32 input/output.
-// out:       [suffix_len, value_dim].
-// ScratchT:  R/Vnew threadgroup storage precision.
+// in_proj:      [suffix_len, total_proj_dim]; raw (not normalized) q at 0, raw k at key_dim, V at 2*key_dim.
+// token_scales: [num_v_heads, suffix_len] float4 from Precompute: beta, exp(g) / |k|, exp(g) / (|q| sqrt(HEAD_K_DIM)),
+//               exp(g_last - g) / |k|. The inverse norms are folded into them.
+// qk_scaled:    [chunks, num_v_heads, CHUNK, CHUNK] from Precompute.
+// t_mat:        [chunks, num_v_heads, CHUNK, CHUNK] dense causal inverse, bf16.
+// state:        [num_v_heads, head_v_dim, HEAD_K_DIM], f32 input/output.
+// out:          [suffix_len, value_dim].
+// ScratchT:     R/Vnew threadgroup storage precision.
 //
 // One threadgroup owns one (v-head, value-slice). It loads the state slice as
-// S^T in threadgroup memory, then scans chunks:
-// 1. R = beta * (V - exp(g) * K * S^T).
+// S^T in threadgroup memory, then scans chunks (K and Q are the raw rows of in_proj):
+// 1. R = beta * (V - (exp(g) / |k|) * K * S^T).
 // 2. Vnew = T * R.
-// 3. out = exp(g) * Q * S^T + qk_scaled * Vnew.
-// 4. S^T = exp(g_last) * S^T + (exp(g_last - g) * K)^T * Vnew.
+// 3. out = exp(g) / (|q| sqrt(d)) * Q * S^T + qk_scaled * Vnew.
+// 4. S^T = exp(g_last) * S^T + K^T * ((exp(g_last - g) / |k|) * Vnew), the decay scaling the columns of Vnew.
 template <typename T, typename O, typename ScratchT, uint HEAD_K_DIM, uint VT, bool USE_MXU>
 VARIANTS(T, float, bfloat)
 VARIANTS(O, float, bfloat)
@@ -39,13 +37,10 @@ VARIANTS(HEAD_K_DIM, 128)
 VARIANTS(VT, 32)
 VARIANTS(USE_MXU, false, true)
 KERNEL(DeltaNetChunkedOutputAndState)(
-    device const float* q_norm,
-    device const float* k_norm,
     device const T* in_proj,
+    device const float4* token_scales,
     device const float* qk_scaled,
     device const bfloat* t_mat,
-    device const float* g,
-    device const float* beta,
     device float* state,
     device O* out,
     constant const uint& num_v_heads,
@@ -70,7 +65,6 @@ KERNEL(DeltaNetChunkedOutputAndState)(
   static_assert(OUTPUT_STATE_KEY_TILE % FC == 0, "key tile must be a multiple of fragment columns");
 
   constexpr uint TOKEN_TILE = (VT >= 32) ? 16u : 32u;
-  constexpr uint NUM_TOKEN_TILES = OUTPUT_STATE_CHUNK / TOKEN_TILE;
   constexpr ushort TOKEN_FRAGMENTS = TOKEN_TILE / FR;
   constexpr ushort VALUE_FRAGMENTS = VT / FC;
   constexpr ushort KEY_FRAGMENTS = OUTPUT_STATE_KEY_TILE / FC;
@@ -78,14 +72,16 @@ KERNEL(DeltaNetChunkedOutputAndState)(
   constexpr ushort ROW_STRIDE = Ops::THREAD_ELEMENT_ROW_STRIDE;
   constexpr ushort ROW_SLOTS = Ops::THREAD_ELEMENT_ROWS;
   constexpr ushort TOKEN_ROW_SLOTS = TOKEN_FRAGMENTS * ROW_SLOTS;
+  constexpr ushort QK_LOADS_IN_FLIGHT = 2;
 
   using TokenValueFragment = Fragment<float, TOKEN_FRAGMENTS, VALUE_FRAGMENTS, Ops>;
-  using TokenKeyFragment = OperandFragment<float, TOKEN_FRAGMENTS, 1, Ops>;
+  using TokenTokenFragment = OperandFragment<float, TOKEN_FRAGMENTS, 1, Ops>;
+  using TokenKeyFragment = OperandFragment<T, TOKEN_FRAGMENTS, 1, Ops>;
   using KeyValueFragment = OperandFragment<float, 1, VALUE_FRAGMENTS, Ops>;
   using ScratchKeyValueFragment = OperandFragment<ScratchT, 1, VALUE_FRAGMENTS, Ops>;
   using ValueKeyFragment = Fragment<float, VALUE_FRAGMENTS, KEY_FRAGMENTS, Ops>;
-  using ScratchValueTokenFragment = OperandFragment<ScratchT, VALUE_FRAGMENTS, 1, Ops>;
-  using TokenKeyTileFragment = OperandFragment<float, 1, KEY_FRAGMENTS, Ops>;
+  using ValueTokenFragment = OperandFragment<float, VALUE_FRAGMENTS, 1, Ops>;
+  using TokenKeyTileFragment = OperandFragment<T, 1, KEY_FRAGMENTS, Ops>;
 
   const uint lane = thread_context.simd_lane_id;
   const uint simdgroup_idx = thread_context.simdgroup_index;
@@ -98,7 +94,7 @@ KERNEL(DeltaNetChunkedOutputAndState)(
   const uint num_chunks = (suffix_len + OUTPUT_STATE_CHUNK - 1) / OUTPUT_STATE_CHUNK;
   const uint conv_dim = 2 * key_dim + value_dim;
   const uint total_proj_dim = conv_dim + value_dim + num_v_heads + num_v_heads;
-  const device float* g_head = g + hv_idx * suffix_len;
+  const device float4* token_scales_head = token_scales + hv_idx * suffix_len;
 
   // Load the initial state slice transposed into threadgroup memory:
   //   transposed_state_tile[key * VT + value] = state[(hv, value_base + value, key)]
@@ -111,57 +107,55 @@ KERNEL(DeltaNetChunkedOutputAndState)(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
+  const uint token_tile_base = simdgroup_idx * TOKEN_TILE;
   for (uint chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
     const uint token_base = chunk_idx * OUTPUT_STATE_CHUNK;
     const uint valid_tokens = token_base < suffix_len ? min(uint(OUTPUT_STATE_CHUNK), suffix_len - token_base) : 0u;
     const uint chunk_head_base = (chunk_idx * num_v_heads + hv_idx);
     const bool full_chunk = valid_tokens == OUTPUT_STATE_CHUNK;
+    const uint valid_token_rows =
+        token_tile_base < valid_tokens ? min(uint(TOKEN_TILE), valid_tokens - token_tile_base) : 0u;
     auto chunk_source = [&](auto source, const short rows, const short cols) {
       return full_chunk ? source : source.bounded(rows, cols);
     };
 
     TokenValueFragment output_acc;
     float row_beta[TOKEN_ROW_SLOTS];
-    float row_exp_g[TOKEN_ROW_SLOTS];
-    // -- R phase: R = beta (.) (V - e^g (.) (K . S^T)) into residual_new_value_tile ----------
-    if (simdgroup_idx < NUM_TOKEN_TILES) {
-      const uint token_tile_base = simdgroup_idx * TOKEN_TILE;
-      const uint valid_token_rows =
-          token_tile_base < valid_tokens ? min(uint(TOKEN_TILE), valid_tokens - token_tile_base) : 0u;
-
+    float row_q_scale[TOKEN_ROW_SLOTS];
+    // -- R phase: R = beta (.) (V - e^g/|k| (.) (K . S^T)) into residual_new_value_tile ----------
+    {
       TokenValueFragment residual_acc;
       residual_acc.clear();
-      const device float* k_tile = k_norm + (token_base + token_tile_base) * key_dim + hk_idx * HEAD_K_DIM;
+      const device T* query_tile = in_proj + (token_base + token_tile_base) * total_proj_dim + hk_idx * HEAD_K_DIM;
+      const device T* k_tile = query_tile + key_dim;
       output_acc.clear();
-      const uint query_tile_base = (token_base + token_tile_base) * key_dim + hk_idx * HEAD_K_DIM;
       for (uint key_block_start = 0; key_block_start < HEAD_K_DIM; key_block_start += FR) {
         TokenKeyFragment key_frag;
         TokenKeyFragment query_frag;
         KeyValueFragment state_frag;
         key_frag.load_from(
             lane,
-            chunk_source(fragment_source(k_tile + key_block_start, int(key_dim)), valid_token_rows, FR)
-        );
-        query_frag.load_from(
-            lane,
-            chunk_source(
-                fragment_source(q_norm + query_tile_base + key_block_start, int(key_dim)),
-                valid_token_rows,
-                FR
-            )
+            chunk_source(fragment_source(k_tile + key_block_start, int(total_proj_dim)), valid_token_rows, FR)
         );
         state_frag.load_from(lane, fragment_source(transposed_state_tile + key_block_start * VT, int(VT), 1));
+        query_frag.load_from(
+            lane,
+            chunk_source(fragment_source(query_tile + key_block_start, int(total_proj_dim)), valid_token_rows, FR)
+        );
         fragment_mma(residual_acc, key_frag, state_frag);
         fragment_mma(output_acc, query_frag, state_frag);
       }
 
+      float row_k_scale[TOKEN_ROW_SLOTS];
       METAL_PRAGMA_UNROLL
       for (ushort slot = 0; slot < TOKEN_ROW_SLOTS; ++slot) {
         const uint row = uint(lane_row + slot * ROW_STRIDE);
         const uint token = token_base + token_tile_base + row;
         const bool valid = row < valid_token_rows;
-        row_beta[slot] = valid ? beta[token * num_v_heads + hv_idx] : 0.0f;
-        row_exp_g[slot] = valid ? fast::exp(g_head[token]) : 0.0f;
+        const float4 scales = valid ? token_scales_head[token] : float4(0.0f);
+        row_beta[slot] = scales.x;
+        row_k_scale[slot] = scales.y;
+        row_q_scale[slot] = scales.z;
       }
 
       const device T* value_input_tile =
@@ -171,7 +165,7 @@ KERNEL(DeltaNetChunkedOutputAndState)(
           return 0.0f;
         }
         const float value_input = float(value_input_tile[uint(row) * total_proj_dim + uint(col)]);
-        return row_beta[row / ROW_STRIDE] * (value_input - row_exp_g[row / ROW_STRIDE] * state_projection);
+        return row_beta[row / ROW_STRIDE] * (value_input - row_k_scale[row / ROW_STRIDE] * state_projection);
       });
       residual_acc.store(lane, residual_new_value_tile + token_tile_base * VT, int(VT));
     }
@@ -179,11 +173,7 @@ KERNEL(DeltaNetChunkedOutputAndState)(
 
     // -- Vnew phase: Vnew = T . R (dense bf16 T streamed from device) --------
     TokenValueFragment new_value_acc;
-    if (simdgroup_idx < NUM_TOKEN_TILES) {
-      const uint token_tile_base = simdgroup_idx * TOKEN_TILE;
-      const uint valid_token_rows =
-          token_tile_base < valid_tokens ? min(uint(TOKEN_TILE), valid_tokens - token_tile_base) : 0u;
-
+    {
       new_value_acc.clear();
       const device bfloat* causal_inv_rows =
           t_mat + chunk_head_base * OUTPUT_STATE_CHUNK * OUTPUT_STATE_CHUNK + token_tile_base * OUTPUT_STATE_CHUNK;
@@ -191,7 +181,7 @@ KERNEL(DeltaNetChunkedOutputAndState)(
       const uint causal_col_end = min(uint(OUTPUT_STATE_CHUNK), token_tile_base + TOKEN_TILE);
       for (uint source_token_block_start = 0; source_token_block_start < causal_col_end;
            source_token_block_start += FR) {
-        TokenKeyFragment causal_inv_frag;
+        TokenTokenFragment causal_inv_frag;
         ScratchKeyValueFragment residual_frag;
         causal_inv_frag.load_from(
             lane,
@@ -211,43 +201,46 @@ KERNEL(DeltaNetChunkedOutputAndState)(
     // Barrier before overwriting residual_new_value_tile (R) with Vnew: all simdgroups must be
     // done reading R above.
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simdgroup_idx < NUM_TOKEN_TILES) {
-      const uint token_tile_base = simdgroup_idx * TOKEN_TILE;
-      new_value_acc.store(lane, residual_new_value_tile + token_tile_base * VT, int(VT));
-    }
+    new_value_acc.store(lane, residual_new_value_tile + token_tile_base * VT, int(VT));
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // -- Y phase: Y = e^g (.) (Q . S^T) + A . Vnew ; cast+store to out -------
-    if (simdgroup_idx < NUM_TOKEN_TILES) {
-      const uint token_tile_base = simdgroup_idx * TOKEN_TILE;
-      const uint valid_token_rows =
-          token_tile_base < valid_tokens ? min(uint(TOKEN_TILE), valid_tokens - token_tile_base) : 0u;
-
-      output_acc.map_coords(lane, [&](short row, short, float value) { return value * row_exp_g[row / ROW_STRIDE]; });
+    // -- Y phase: Y = e^g/(|q| sqrt(d)) (.) (Q . S^T) + A . Vnew ; cast+store to out -------
+    {
+      output_acc.map_coords(lane, [&](short row, short, float value) { return value * row_q_scale[row / ROW_STRIDE]; });
 
       const uint qk_tile_base =
           chunk_head_base * OUTPUT_STATE_CHUNK * OUTPUT_STATE_CHUNK + token_tile_base * OUTPUT_STATE_CHUNK;
+      auto qk_source = [&](uint source_token_block_start) {
+        return chunk_source(
+            fragment_source(qk_scaled + qk_tile_base + source_token_block_start, int(OUTPUT_STATE_CHUNK)),
+            valid_token_rows,
+            FR
+        );
+      };
       // Skip fully upper-causal qk tiles.
       const uint causal_col_end = min(uint(OUTPUT_STATE_CHUNK), token_tile_base + TOKEN_TILE);
-      for (uint source_token_block_start = 0; source_token_block_start < causal_col_end;
-           source_token_block_start += FR) {
-        const uint valid_source_tokens =
-            source_token_block_start < valid_tokens ? min(uint(FR), valid_tokens - source_token_block_start) : 0u;
-        TokenKeyFragment qk_frag;
-        ScratchKeyValueFragment new_value_frag;
-        qk_frag.load_from(
-            lane,
-            chunk_source(
-                fragment_source(qk_scaled + qk_tile_base + source_token_block_start, int(OUTPUT_STATE_CHUNK)),
-                valid_token_rows,
-                valid_source_tokens
-            )
-        );
-        new_value_frag.load_from(
-            lane,
-            fragment_source(residual_new_value_tile + source_token_block_start * VT, int(VT), 1)
-        );
-        fragment_mma(output_acc, qk_frag, new_value_frag);
+      // Load the qk fragments of a step together, ahead of the products that use them.
+      for (uint step_start = 0; step_start < causal_col_end; step_start += QK_LOADS_IN_FLIGHT * FR) {
+        TokenTokenFragment qk_frags[QK_LOADS_IN_FLIGHT];
+        METAL_PRAGMA_UNROLL
+        for (ushort slot = 0; slot < QK_LOADS_IN_FLIGHT; ++slot) {
+          const uint source_token_block_start = step_start + slot * FR;
+          if (source_token_block_start < causal_col_end) {
+            qk_frags[slot].load_from(lane, qk_source(source_token_block_start));
+          }
+        }
+        METAL_PRAGMA_UNROLL
+        for (ushort slot = 0; slot < QK_LOADS_IN_FLIGHT; ++slot) {
+          const uint source_token_block_start = step_start + slot * FR;
+          if (source_token_block_start < causal_col_end) {
+            ScratchKeyValueFragment new_value_frag;
+            new_value_frag.load_from(
+                lane,
+                fragment_source(residual_new_value_tile + source_token_block_start * VT, int(VT), 1)
+            );
+            fragment_mma(output_acc, qk_frags[slot], new_value_frag);
+          }
+        }
       }
 
       const uint output_tile_base = (token_base + token_tile_base) * value_dim + hv_idx * head_v_dim + value_base;
@@ -259,14 +252,11 @@ KERNEL(DeltaNetChunkedOutputAndState)(
           short2(short(VT), short(valid_token_rows))
       );
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // -- Update phase: S^T <- exp(g_last) . S^T + (decay_scale (.) K)^T . Vnew -----
+    // No barrier before the update phase: it reads only Vnew and writes S^T, which Q . S^T no longer needs.
+    // -- Update phase: S^T <- exp(g_last) . S^T + K^T . (decay_scale (.) Vnew) -----
     {
       const uint key_tile_base = simdgroup_idx * OUTPUT_STATE_KEY_TILE;
-      const uint g_last_token = token_base + (valid_tokens > 0 ? valid_tokens - 1 : 0u);
-      const float g_last = g_head[g_last_token];
-      const float state_decay = fast::exp(g_last);
 
       ValueKeyFragment state_update_acc;
       state_update_acc.clear();
@@ -274,7 +264,7 @@ KERNEL(DeltaNetChunkedOutputAndState)(
            source_token_block_start += FR) {
         const uint valid_source_tokens =
             source_token_block_start < valid_tokens ? min(uint(FR), valid_tokens - source_token_block_start) : 0u;
-        ScratchValueTokenFragment new_value_frag;
+        ValueTokenFragment new_value_frag;
         TokenKeyTileFragment key_frag;
         new_value_frag.load_from(
             lane,
@@ -284,29 +274,26 @@ KERNEL(DeltaNetChunkedOutputAndState)(
                 short(valid_source_tokens)
             )
         );
-        const device float* k_tile =
-            k_norm + (token_base + source_token_block_start) * key_dim + hk_idx * HEAD_K_DIM + key_tile_base;
+        const device T* k_tile = in_proj + (token_base + source_token_block_start) * total_proj_dim + key_dim +
+                                 hk_idx * HEAD_K_DIM + key_tile_base;
         key_frag.load_from(
             lane,
             chunk_source(
-                fragment_source(k_tile, int(key_dim)),
+                fragment_source(k_tile, int(total_proj_dim)),
                 short(valid_source_tokens),
                 short(OUTPUT_STATE_KEY_TILE)
             )
         );
-        float row_decay[ROW_SLOTS];
-        METAL_PRAGMA_UNROLL
-        for (ushort slot = 0; slot < ROW_SLOTS; ++slot) {
-          const uint row = uint(lane_row + slot * ROW_STRIDE);
-          row_decay[slot] = row < valid_source_tokens
-                                ? fast::exp(g_last - g_head[token_base + source_token_block_start + row])
-                                : 0.0f;
-        }
         // beta is already folded into Vnew through R.
-        key_frag.map_coords(lane, [&](short row, short, float value) { return value * row_decay[row / ROW_STRIDE]; });
+        new_value_frag.map_coords(lane, [&](short, short col, float value) {
+          const uint token = token_base + source_token_block_start + uint(col);
+          return uint(col) < valid_source_tokens ? value * token_scales_head[token].w : 0.0f;
+        });
         fragment_mma(state_update_acc, new_value_frag, key_frag);
       }
 
+      const float4 last_scales = token_scales_head[token_base + valid_tokens - 1];
+      const float state_decay = last_scales.y / last_scales.w;
       state_update_acc.map_coords(lane, [&](short row, short col, float value) {
         return state_decay * transposed_state_tile[(key_tile_base + uint(col)) * VT + uint(row)] + value;
       });

@@ -760,7 +760,7 @@ fn qsa_sparse_attention_matches_reference() {
         (8, 2, 8, 29, false, false, false),
         (8, 2, 24, 37, false, true, true),
         (8, 2, 24, 29, true, true, true),
-        (16, 4, 64, 41, false, false, false),
+        (16, 4, 64, 41, false, true, true),
         (18, 2, 8, 37, true, false, false),
     ] {
         let chain_nodes: Vec<TrieNode> = (0..suffix as u32)
