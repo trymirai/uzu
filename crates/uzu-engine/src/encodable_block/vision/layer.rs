@@ -82,6 +82,7 @@ impl<B: Backend> VisionLayer<B> {
         data_type: DataType,
         config: &VisionLayerConfig,
         rope_config: &VisionRoPEConfig,
+        class_rows: u32,
         parameter_tree: &ParameterTree<'_, B>,
         model_dim: u32,
         hidden_dim: u32,
@@ -106,6 +107,7 @@ impl<B: Backend> VisionLayer<B> {
             data_type,
             &config.attention_config,
             rope_config,
+            class_rows,
             &parameter_tree.subtree("attention"),
             model_dim,
             padded_head_dim,
@@ -232,6 +234,7 @@ impl<B: Backend> VisionLayer<B> {
         data_type: DataType,
         config: &AttentionConfig,
         rope_config: &VisionRoPEConfig,
+        class_rows: u32,
         tree: &ParameterTree<'_, B>,
         model_dim: u32,
         padded_head_dim: u32,
@@ -282,7 +285,7 @@ impl<B: Backend> VisionLayer<B> {
         padded_config.head_dim = padded_head_dim;
         padded_config.scale = Some(config.scale.unwrap_or(1.0 / (config.head_dim as f32).sqrt()));
 
-        let rope = create_vision_rope(rope_config, context).map_err(VisionLayerNewError::Backend)?;
+        let rope = create_vision_rope(rope_config, class_rows, context).map_err(VisionLayerNewError::Backend)?;
         let attention = Attention::with_projections(
             data_type,
             Some(rope),
@@ -300,6 +303,7 @@ impl<B: Backend> VisionLayer<B> {
 
 fn create_vision_rope<B: Backend>(
     rope_config: &VisionRoPEConfig,
+    class_rows: u32,
     context: &B::Context,
 ) -> Result<RoPE<B>, B::Error> {
     let half_dim = rope_config.head_dim / 2;
@@ -315,6 +319,8 @@ fn create_vision_rope<B: Backend>(
             width_pairs: frequency_count,
             width_first: matches!(rope_config.axis_order, AxisOrder::WidthHeight),
             adjacent_pairs: rope_config.interleaved,
+            class_rows,
+            position_offset: rope_config.position_offset,
         },
         ..RoPE::from_inverse_frequencies(&inverse_frequencies, 1.0, rope_config.head_dim, u32::MAX, context)?
     })

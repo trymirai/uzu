@@ -15,6 +15,8 @@ pub enum RoPEAxes {
         width_pairs: u32,
         width_first: bool,
         adjacent_pairs: bool,
+        class_rows: u32,
+        position_offset: u32,
     },
     InterleavedGrid {
         height_pairs: u32,
@@ -181,7 +183,13 @@ impl<B: Backend> RoPE<B> {
             scale: self.scale,
             position_offset: match self.axes {
                 RoPEAxes::Sequential => cache.context_length(),
-                _ => cache.rope_position(),
+                RoPEAxes::ContiguousGrid {
+                    position_offset,
+                    ..
+                } => cache.rope_position() + position_offset,
+                RoPEAxes::InterleavedGrid {
+                    ..
+                } => cache.rope_position(),
             },
             grid: self.grid_params(batch_kind),
         }
@@ -191,18 +199,20 @@ impl<B: Backend> RoPE<B> {
         &self,
         batch_kind: &BatchKind<B>,
     ) -> Option<RoPEGridParams> {
-        let (height_pairs, width_pairs, width_first, adjacent_pairs) = match self.axes {
+        let (height_pairs, width_pairs, width_first, adjacent_pairs, class_rows) = match self.axes {
             RoPEAxes::Sequential => return None,
             RoPEAxes::ContiguousGrid {
                 height_pairs,
                 width_pairs,
                 width_first,
                 adjacent_pairs,
-            } => (height_pairs, width_pairs, width_first, adjacent_pairs),
+                class_rows,
+                ..
+            } => (height_pairs, width_pairs, width_first, adjacent_pairs, class_rows),
             RoPEAxes::InterleavedGrid {
                 height_pairs,
                 width_pairs,
-            } => (height_pairs, width_pairs, false, false),
+            } => (height_pairs, width_pairs, false, false, 0),
         };
         let (grid, first_cell) = match batch_kind {
             &BatchKind::Image {
@@ -212,6 +222,7 @@ impl<B: Backend> RoPE<B> {
             _ => (CellGrid::new(1, 1, 1), 0),
         };
         Some(RoPEGridParams {
+            class_rows,
             grid_width: grid.width,
             grid_height: grid.height,
             first_cell,

@@ -214,6 +214,7 @@ impl<B: Backend> VisionModel<B> {
                 data_type,
                 layer_config,
                 &config.encoder_config.rope_config,
+                u32::from(config.encoder_config.has_class_token),
                 &layer_tree,
                 model_dim,
                 config.encoder_config.hidden_dim,

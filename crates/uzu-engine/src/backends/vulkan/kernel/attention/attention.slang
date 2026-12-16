@@ -58,7 +58,10 @@ public uint mrope_axis_offset(
 }
 
 public uint3 mrope_coordinates(RoPEGridParams grid, uint position_offset, uint row) {
-  let cell = grid.first_cell + row;
+  if (row < grid.class_rows) {
+    return uint3(0);
+  }
+  let cell = grid.first_cell + row - grid.class_rows;
   let grid_size = grid.grid_width * grid.grid_height;
   let patch = vision_patch_coordinates(cell % grid_size, grid.grid_width, grid.merge_size);
   return uint3(

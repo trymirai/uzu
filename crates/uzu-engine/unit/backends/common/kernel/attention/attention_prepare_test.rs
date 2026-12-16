@@ -58,6 +58,7 @@ fn run_prepare<B: Backend, const DIM: usize>(
     has_trie: bool,
 ) -> PrepareOutput {
     let grid = (rope == Some(RoPEKind::InterleavedGrid)).then_some(RoPEGridParams {
+        class_rows: 0,
         first_cell: 4,
         grid_width: 3,
         grid_height: 2,
@@ -416,6 +417,7 @@ fn check_mrope<B: Backend>(
 fn check_adjacent_pairs<B: Backend>(
     axes: &[usize],
     grid: (RoPEKind, RoPEGridParams),
+    position_offset: u32,
     positions: &[[u32; 3]],
 ) {
     let context = block_on(B::Context::new()).unwrap();
@@ -433,7 +435,7 @@ fn check_adjacent_pairs<B: Backend>(
             rotated.push(bf16::from_f32(second * cos + first * sin));
         }
     }
-    let (codes, scales) = run_rope_queries::<B>(&context, dim, &rows, &frequencies, 0, Some(grid));
+    let (codes, scales) = run_rope_queries::<B>(&context, dim, &rows, &frequencies, position_offset, Some(grid));
     // Zero frequencies leave the rows as they are
     let (expected_codes, expected_scales) = run_rope_queries::<B>(&context, dim, &rotated, &vec![0.0; pairs], 0, None);
     // Backends compute sines differently, which can change the last bit of a rotated value
@@ -508,12 +510,15 @@ fn test_attention_prepare_mrope() {
                     width_pairs: 18,
                     width_first,
                     adjacent_pairs: false,
+                    class_rows: 0,
+                    position_offset: 0,
                 },
                 BatchTopology::image(CellGrid::new(6, 4, 2), 0..24),
             );
             check_mrope::<B>(128, &axes.concat(), vision_grid, 0, &patches);
         }
-        let adjacent_grid = grid_params::<B>(
+        // Inkling: pairs of adjacent channels, a class token that doesn't rotate, patches count from one
+        let class_grid = grid_params::<B>(
             &context,
             32,
             RoPEAxes::ContiguousGrid {
@@ -521,9 +526,13 @@ fn test_attention_prepare_mrope() {
                 width_pairs: 16,
                 width_first: true,
                 adjacent_pairs: true,
+                class_rows: 1,
+                position_offset: 1,
             },
-            BatchTopology::image(CellGrid::new(6, 4, 2), 0..24),
+            BatchTopology::image(CellGrid::new(6, 4, 2), 0..25),
         );
-        check_adjacent_pairs::<B>(&[[2; 16], [1; 16]].concat(), adjacent_grid, &patches);
+        let mut rows = vec![[0; 3]];
+        rows.extend(patches.iter().map(|[_, row, column]| [1, row + 1, column + 1]));
+        check_adjacent_pairs::<B>(&[[2; 16], [1; 16]].concat(), class_grid, 1, &rows);
     });
 }
