@@ -124,6 +124,9 @@ fn run_with_inputs<B: Backend, T: DataTypeRepr>(
             false,
             0,
             trie.is_some(),
+            false,
+            None,
+            false,
         )
         .unwrap();
         prepare.encode(
@@ -153,6 +156,11 @@ fn run_with_inputs<B: Backend, T: DataTypeRepr>(
             None,
             trie,
             None::<&mut B::GlobalGpuBuffer>,
+            None::<&B::GlobalGpuBuffer>,
+            None::<&B::GlobalGpuBuffer>,
+            None::<&mut B::GlobalGpuBuffer>,
+            None,
+            None,
             &mut command,
         );
     }
