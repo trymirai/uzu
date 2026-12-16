@@ -110,6 +110,9 @@ impl<B: Backend> WeaverLayer<B> {
             false,
             0,
             false,
+            false,
+            None,
+            false,
         )
         .map_err(WeaverNewError::Backend)?;
         let pre_attention_norm = Normalization::new(
@@ -220,6 +223,11 @@ impl<B: Backend> WeaverLayer<B> {
             None,
             None::<&B::GlobalGpuBuffer>,
             None::<&mut B::GlobalGpuBuffer>,
+            None::<&B::GlobalGpuBuffer>,
+            None::<&B::GlobalGpuBuffer>,
+            None::<&mut B::GlobalGpuBuffer>,
+            None,
+            None,
             command_buffer,
         );
         Ok(PreparedPrefixAttention {

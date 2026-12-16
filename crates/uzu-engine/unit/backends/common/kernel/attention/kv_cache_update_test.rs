@@ -46,6 +46,9 @@ fn prepare_cache<B: Backend>(
         false,
         0,
         false,
+        false,
+        None,
+        false,
     )
     .unwrap();
     prepare.encode(
@@ -75,6 +78,11 @@ fn prepare_cache<B: Backend>(
         None,
         None::<&B::GlobalGpuBuffer>,
         None::<&mut B::GlobalGpuBuffer>,
+        None::<&B::GlobalGpuBuffer>,
+        None::<&B::GlobalGpuBuffer>,
+        None::<&mut B::GlobalGpuBuffer>,
+        None,
+        None,
         &mut command,
     );
     submit_command_buffer(command);

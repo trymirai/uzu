@@ -6,11 +6,12 @@ use crate::{
         Backend, BufferRef, CommandBufferEncoding, GpuBuffer, Kernels,
         gpu_types::{
             qkv_norm::{QKVL2Op, QKVNormParams},
+            query_logits::LogScalingParams,
             rope::RoPEKind,
         },
         kernel::{
             AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, AttentionPrepareKernel,
-            AttentionQueryLogScalingKernel, attention::KeyBlocks,
+            attention::KeyBlocks,
         },
     },
     config::{
@@ -66,7 +67,7 @@ pub struct Attention<B: Backend> {
     prepare: <B::Kernels as Kernels<B>>::AttentionPrepareKernel,
     prepare_trie: <B::Kernels as Kernels<B>>::AttentionPrepareKernel,
     prepare_kv_only: <B::Kernels as Kernels<B>>::AttentionPrepareKernel,
-    log_scaling: Option<(LogScalingConfig, <B::Kernels as Kernels<B>>::AttentionQueryLogScalingKernel)>,
+    log_scaling: Option<LogScalingConfig>,
     sinks: Option<B::GlobalGpuBuffer>,
     kernel: <B::Kernels as Kernels<B>>::AttentionKernel,
     out_projection: Box<dyn Linear<B>>,
@@ -320,7 +321,11 @@ impl<B: Backend> Attention<B> {
         .map_err(AttentionNewError::Kernel)?;
 
         let rope_kind = rope.as_ref().map_or(RoPEKind::None, RoPE::kind);
-        let new_prepare = |append_kv: bool, has_queries: bool, has_trie: bool| {
+        let relative_channels = config
+            .stacked_projection_config
+            .as_ref()
+            .map(|stacked_config| stacked_config.relative_bias_config.num_channels);
+        let new_prepare = |append_kv: bool, has_queries: bool, has_trie: bool, relative_channels: Option<u32>| {
             <B::Kernels as Kernels<B>>::AttentionPrepareKernel::new(
                 context,
                 data_type,
@@ -336,21 +341,15 @@ impl<B: Backend> Attention<B> {
                 false,
                 0,
                 has_trie,
+                relative_channels.is_some(),
+                relative_channels,
+                has_queries && config.log_scaling_config.is_some(),
             )
             .map_err(AttentionNewError::Backend)
         };
-        let prepare = new_prepare(!is_kv_sharing && stacked.is_none(), true, false)?;
-        let prepare_trie = new_prepare(!is_kv_sharing, true, true)?;
-        let prepare_kv_only = new_prepare(!is_kv_sharing, false, false)?;
-        let log_scaling = config
-            .log_scaling_config
-            .clone()
-            .map(|log_scaling_config| {
-                <B::Kernels as Kernels<B>>::AttentionQueryLogScalingKernel::new(context)
-                    .map(|kernel| (log_scaling_config, kernel))
-                    .map_err(AttentionNewError::Backend)
-            })
-            .transpose()?;
+        let prepare = new_prepare(!is_kv_sharing && stacked.is_none(), true, false, relative_channels)?;
+        let prepare_trie = new_prepare(!is_kv_sharing, true, true, None)?;
+        let prepare_kv_only = new_prepare(!is_kv_sharing, false, false, None)?;
 
         Ok(Self {
             indexer,
@@ -370,7 +369,7 @@ impl<B: Backend> Attention<B> {
             prepare,
             prepare_trie,
             prepare_kv_only,
-            log_scaling,
+            log_scaling: config.log_scaling_config.clone(),
             sinks,
             kernel,
             out_projection,
@@ -454,7 +453,7 @@ impl<B: Backend> Attention<B> {
             };
 
             let trie = batch_dim.nodes();
-            let relative_logits_buffer;
+            let mut relative_logits_buffer;
             let (sinks, relative_logits) = match &projections {
                 Projections::Fused(qkvg) => {
                     self.prepare(
@@ -466,6 +465,7 @@ impl<B: Backend> Attention<B> {
                         qkvg,
                         self.projection_dim,
                         Some((&mut queries, &mut query_scales)),
+                        None,
                         &mut kv,
                         cache,
                         batch_dim.kind(),
@@ -487,6 +487,7 @@ impl<B: Backend> Attention<B> {
                             &key_values,
                             2 * stacked.key_value_dim(),
                             None,
+                            None,
                             &mut MaybeMut::Mut(&mut **kv),
                             cache,
                             batch_dim.kind(),
@@ -495,11 +496,18 @@ impl<B: Backend> Attention<B> {
                             command_buffer,
                         );
                     }
+                    relative_logits_buffer = command_buffer
+                        .allocate_scratch_for_shape(
+                            &[suffix_length, self.num_q_heads, stacked.relative_bias.extent],
+                            DataType::BF16,
+                        )
+                        .map_err(AttentionEncodeError::Backend)?;
                     self.prepare(
                         &self.prepare,
                         &projections.query,
                         self.projection_dim,
                         Some((&mut queries, &mut query_scales)),
+                        Some((stacked, projections, &mut relative_logits_buffer)),
                         &mut MaybeMut::Const(&*kv),
                         cache,
                         batch_dim.kind(),
@@ -507,34 +515,12 @@ impl<B: Backend> Attention<B> {
                         None,
                         command_buffer,
                     );
-                    relative_logits_buffer = stacked
-                        .encode_relative_logits(
-                            projections,
-                            suffix_length,
-                            cache.context_length(),
-                            self.log_scaling.as_ref().map(|(log_scaling_config, _)| log_scaling_config),
-                            command_buffer,
-                        )
-                        .map_err(AttentionEncodeError::Backend)?;
                     (
                         Some(stacked.sinks(projections)),
                         Some((&relative_logits_buffer as &dyn GpuBuffer<B>).subrange(..)),
                     )
                 },
             };
-
-            if let Some((log_scaling_config, log_scaling)) = &self.log_scaling {
-                assert!(trie.is_none(), "log scaling doesn't support trie");
-                log_scaling.encode(
-                    &mut query_scales,
-                    suffix_length,
-                    self.num_q_heads,
-                    cache.context_length(),
-                    log_scaling_config.alpha,
-                    log_scaling_config.position_floor,
-                    command_buffer,
-                );
-            }
 
             let input = AttentionInput {
                 query_codes: &queries,
@@ -585,6 +571,7 @@ impl<B: Backend> Attention<B> {
             key_value,
             row_stride,
             None,
+            None,
             kv,
             cache,
             batch_dim.kind(),
@@ -602,6 +589,7 @@ impl<B: Backend> Attention<B> {
         qkvg: impl BufferRef<B>,
         input_row_stride: u32,
         queries: Option<(&mut B::ScratchBuffer, &mut B::ScratchBuffer)>,
+        relative_bias: Option<(&StackedProjection<B>, &StackedProjections<B>, &mut B::ScratchBuffer)>,
         kv: &mut MaybeMut<'_, KVCache<B>>,
         cache: KVCacheState,
         batch_kind: &BatchKind<B>,
@@ -621,7 +609,9 @@ impl<B: Backend> Attention<B> {
             MaybeMut::Const(_) => (None, None, None, None),
         };
         let (query_codes, query_scales) = queries.unzip();
+        let stacked = relative_bias.as_ref().map(|&(stacked, projections, _)| (stacked, projections));
         let has_queries = query_codes.is_some();
+        let log_scaling = self.log_scaling.as_ref().filter(|_| has_queries);
         let num_q_heads = if has_queries {
             self.num_q_heads
         } else {
@@ -655,6 +645,15 @@ impl<B: Backend> Attention<B> {
             None,
             trie,
             None::<&mut B::GlobalGpuBuffer>,
+            stacked.map(|(stacked, projections)| stacked.relative_states(projections)),
+            stacked.map(|(stacked, _)| &stacked.relative_profiles),
+            relative_bias.map(|(_, _, relative_logits)| relative_logits),
+            stacked.map(|(stacked, _)| stacked.relative_bias),
+            log_scaling.map(|log_scaling| LogScalingParams {
+                position_offset: cache.context_length(),
+                alpha: log_scaling.alpha,
+                position_floor: log_scaling.position_floor,
+            }),
             command_buffer,
         );
     }

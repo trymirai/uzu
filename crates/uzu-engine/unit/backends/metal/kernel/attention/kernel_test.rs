@@ -251,6 +251,9 @@ fn attention_matches_cpu() {
                         false,
                         0,
                         trie.is_some(),
+                        false,
+                        None,
+                        false,
                     )
                     .unwrap();
                     let mut query_codes = create_buffer::<Metal, i8>(&metal, kv_heads * query_rows * head_dim);
@@ -298,6 +301,11 @@ fn attention_matches_cpu() {
                         None,
                         trie.as_ref(),
                         None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
+                        None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                        None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                        None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
+                        None,
+                        None,
                         &mut command_buffer,
                     );
                     if !attend {

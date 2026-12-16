@@ -1,11 +1,10 @@
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder, GpuBuffer, Kernels, Subbuffer,
-        kernel::{AttentionRelativeLogitsKernel, attention::TokenLogitBiasConfig, matmul::MatmulA},
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder, GpuBuffer, Subbuffer,
+        gpu_types::query_logits::RelativeBiasParams,
+        kernel::{attention::TokenLogitBiasConfig, matmul::MatmulA},
     },
-    config::token_mixer::attention::{
-        AttentionConfig, L2ClipConfig, LogScalingConfig, ProjectionLayout, StackedProjectionConfig,
-    },
+    config::token_mixer::attention::{AttentionConfig, ProjectionLayout, StackedProjectionConfig},
     data_type::DataType,
     encodable_block::{
         convolution::StatefulCausalConv,
@@ -25,15 +24,12 @@ struct KeyValueSource {
 
 pub struct StackedProjection<B: Backend> {
     data_type: DataType,
-    num_heads: u32,
     key_value_dim: u32,
     query_stack_dim: u32,
     relative_offset: u32,
     sink_offset: u32,
-    relative_extent: u32,
-    relative_clip: L2ClipConfig,
-    relative_profiles: B::GlobalGpuBuffer,
-    relative_logits: <B::Kernels as Kernels<B>>::AttentionRelativeLogitsKernel,
+    pub relative_bias: RelativeBiasParams,
+    pub relative_profiles: B::GlobalGpuBuffer,
     key_value_projections: Option<[OutputStack<B>; 2]>,
     key_value_sources: [KeyValueSource; 2],
     convs: [StatefulCausalConv<B>; 2],
@@ -153,26 +149,18 @@ impl<B: Backend> StackedProjection<B> {
         let relative_profiles = parameter_tree
             .read_buffer("relative_profiles", &[relative_channels, relative_extent], DataType::F32)
             .await?;
-        let relative_logits = <B::Kernels as Kernels<B>>::AttentionRelativeLogitsKernel::new(
-            context,
-            data_type,
-            num_heads,
-            relative_channels,
-            config.log_scaling_config.is_some(),
-        )
-        .map_err(AttentionNewError::Backend)?;
-
         Ok(Self {
             data_type,
-            num_heads,
             key_value_dim,
             query_stack_dim,
             relative_offset,
             sink_offset,
-            relative_extent,
-            relative_clip: relative_config.clip_config.clone(),
+            relative_bias: RelativeBiasParams {
+                extent: relative_extent,
+                clip_threshold: relative_config.clip_config.threshold,
+                clip_epsilon: relative_config.clip_config.epsilon,
+            },
             relative_profiles,
-            relative_logits,
             key_value_projections,
             key_value_sources,
             convs,
@@ -182,7 +170,7 @@ impl<B: Backend> StackedProjection<B> {
     pub fn token_logit_bias_config(&self) -> TokenLogitBiasConfig {
         TokenLogitBiasConfig {
             sink_row_stride: self.query_stack_dim,
-            relative_extent: self.relative_extent,
+            relative_extent: self.relative_bias.extent,
         }
     }
 
@@ -263,31 +251,12 @@ impl<B: Backend> StackedProjection<B> {
         Ok(key_values)
     }
 
-    pub fn encode_relative_logits(
+    pub fn relative_states<'a>(
         &self,
-        projections: &StackedProjections<B>,
-        row_count: u32,
-        position_offset: u32,
-        log_scaling: Option<&LogScalingConfig>,
-        command_buffer: &mut Encoder<B>,
-    ) -> Result<B::ScratchBuffer, B::Error> {
-        let mut output = command_buffer
-            .allocate_scratch_for_shape(&[row_count, self.num_heads, self.relative_extent], DataType::BF16)?;
-        self.relative_logits.encode(
-            (&projections.query).subrange(self.relative_offset as usize * self.data_type.size_in_bytes()..),
-            &self.relative_profiles,
-            &mut output,
-            row_count,
-            self.query_stack_dim,
-            self.relative_extent,
-            self.relative_clip.threshold,
-            self.relative_clip.epsilon,
-            log_scaling.map(|_| position_offset),
-            log_scaling.map(|log_scaling| log_scaling.alpha),
-            log_scaling.map(|log_scaling| log_scaling.position_floor),
-            command_buffer,
-        );
-        Ok(output)
+        projections: &'a StackedProjections<B>,
+    ) -> Subbuffer<'a, dyn GpuBuffer<B>, false> {
+        (&projections.query as &dyn GpuBuffer<B>)
+            .subrange(self.relative_offset as usize * self.data_type.size_in_bytes()..)
     }
 
     pub fn sinks<'a>(
