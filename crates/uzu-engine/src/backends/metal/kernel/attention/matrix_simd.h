@@ -338,45 +338,43 @@ METAL_FUNC void attention_matrix_simd(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  if constexpr (SLICES == 1) {
-    if (!IS_SPARSE && !is_split) {
-      threadgroup bfloat* tile_values = reinterpret_cast<threadgroup bfloat*>(kv_tile);
-      threadgroup float2* tile_stats = reinterpret_cast<threadgroup float2*>(row_masks);
-      output.store(lane, tile_values + band * Ops::FRAGMENT_ROWS * HEAD_DIM, int(HEAD_DIM));
-      if (position.x == 0) {
-        tile_stats[band * Ops::FRAGMENT_ROWS + position.y] = float2(running_max, denominator);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      constexpr ushort VALUES_PER_LANE = HEAD_DIM / METAL_SIMD_SIZE;
-      for (uint row = simdgroup; row < BLOCK_ROWS; row += NUM_SIMDGROUPS) {
-        const uint grouped_row = tile_first + row;
-        if (grouped_row >= grouped_rows) {
-          continue;
-        }
-        const float2 stats = tile_stats[row];
-        float rotated[VALUES_PER_LANE];
-        METAL_PRAGMA_UNROLL
-        for (ushort value_index = 0; value_index < VALUES_PER_LANE; ++value_index) {
-          rotated[value_index] = float(tile_values[row * HEAD_DIM + value_index * METAL_SIMD_SIZE + lane]);
-        }
-        store_output_row<bfloat, HEAD_DIM>(
-            lane,
-            rotated,
-            stats.x,
-            stats.y,
-            sinks,
-            has_sinks,
-            output_rows,
-            gate,
-            params,
-            kv_head_index,
-            grouped_row,
-            gate_row_stride,
-            has_gate
-        );
-      }
-      return;
+  if (!is_split) {
+    threadgroup bfloat* tile_values = reinterpret_cast<threadgroup bfloat*>(kv_tile);
+    threadgroup float2* tile_stats = reinterpret_cast<threadgroup float2*>(row_masks);
+    output.store(lane, tile_values + band * Ops::FRAGMENT_ROWS * HEAD_DIM + channel_base, int(HEAD_DIM));
+    if (slice == 0 && position.x == 0) {
+      tile_stats[band * Ops::FRAGMENT_ROWS + position.y] = float2(running_max, denominator);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr ushort VALUES_PER_LANE = HEAD_DIM / METAL_SIMD_SIZE;
+    for (uint row = simdgroup; row < BLOCK_ROWS; row += NUM_SIMDGROUPS) {
+      const uint grouped_row = (IS_SPARSE ? query_tile : tile_first) + row * query_row_step;
+      if (grouped_row >= grouped_rows) {
+        continue;
+      }
+      const float2 stats = tile_stats[row];
+      float rotated[VALUES_PER_LANE];
+      METAL_PRAGMA_UNROLL
+      for (ushort value_index = 0; value_index < VALUES_PER_LANE; ++value_index) {
+        rotated[value_index] = float(tile_values[row * HEAD_DIM + value_index * METAL_SIMD_SIZE + lane]);
+      }
+      store_output_row<bfloat, HEAD_DIM>(
+          lane,
+          rotated,
+          stats.x,
+          stats.y,
+          sinks,
+          has_sinks,
+          output_rows,
+          gate,
+          params,
+          kv_head_index,
+          grouped_row,
+          gate_row_stride,
+          has_gate
+      );
+    }
+    return;
   }
   const uint partial_row = (split * num_kv_heads + kv_head_index) * query_tiles * BLOCK_ROWS + row_base;
   output.store(lane, partial_values + size_t(partial_row) * HEAD_DIM + channel_base, int(query_row_step * HEAD_DIM));
