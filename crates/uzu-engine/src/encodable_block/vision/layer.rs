@@ -7,7 +7,7 @@ use crate::{
     },
     config::{
         token_mixer::attention::AttentionConfig,
-        vision::{VisionLayerConfig, VisionRoPEConfig},
+        vision::{AxisOrder, VisionLayerConfig, VisionRoPEConfig},
     },
     data_type::DataType,
     encodable_block::{
@@ -309,10 +309,11 @@ fn create_vision_rope<B: Backend>(
         .map(|pair| 1.0 / rope_config.base.powf((2 * (pair % frequency_count)) as f32 / half_dim as f32))
         .collect();
     Ok(RoPE {
-        // The first half of the pairs rotates by the patch row, the second by its column
+        // One half of the pairs rotates by the patch row, the other by its column
         axes: RoPEAxes::ContiguousGrid {
             height_pairs: frequency_count,
             width_pairs: frequency_count,
+            width_first: matches!(rope_config.axis_order, AxisOrder::WidthHeight),
         },
         ..RoPE::from_inverse_frequencies(&inverse_frequencies, 1.0, rope_config.head_dim, u32::MAX, context)?
     })

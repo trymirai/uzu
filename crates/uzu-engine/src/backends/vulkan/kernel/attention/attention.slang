@@ -61,7 +61,10 @@ public uint3 mrope_coordinates(RoPEGridParams grid, uint position_offset, uint r
   let cell = grid.first_cell + row;
   let grid_size = grid.grid_width * grid.grid_height;
   let patch = vision_patch_coordinates(cell % grid_size, grid.grid_width, grid.merge_size);
-  return uint3(position_offset + cell / grid_size * max(grid.grid_width, grid.grid_height), patch);
+  return uint3(
+      position_offset + cell / grid_size * max(grid.grid_width, grid.grid_height),
+      grid.is_width_first != 0 ? patch.yx : patch
+  );
 }
 
 float rotation_sign(uint channel) {

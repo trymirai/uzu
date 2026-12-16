@@ -64,6 +64,7 @@ fn run_prepare<B: Backend, const DIM: usize>(
         height_pairs: 2,
         width_pairs: 2,
         merge_size: 1,
+        is_width_first: 0,
     });
     let rope_kind = rope.unwrap_or(RoPEKind::None);
     let rope = rope.is_some();
@@ -451,17 +452,6 @@ fn test_attention_prepare_mrope() {
         let text: Vec<[u32; 3]> = (7..10).map(|position| [position; 3]).collect();
         check_mrope::<B>(64, &axes, decoder_grid(BatchTopology::flat(3)), 7, &text);
 
-        // Vision encoder: the first half of the pairs rotates by the row, the second by the column
-        let axes = [[1; 18], [2; 18]].concat();
-        let vision_grid = grid_params::<B>(
-            &context,
-            36,
-            RoPEAxes::ContiguousGrid {
-                height_pairs: 18,
-                width_pairs: 18,
-            },
-            BatchTopology::image(CellGrid::new(6, 4, 2), 0..24),
-        );
         // Patches go block by block, each 2x2 block in raster order
         let mut patches = Vec::new();
         for block_row in 0..2 {
@@ -473,6 +463,19 @@ fn test_attention_prepare_mrope() {
                 }
             }
         }
-        check_mrope::<B>(128, &axes, vision_grid, 0, &patches);
+        // Vision encoder: the first half of the pairs rotates by the row, the second by the column, or vice versa
+        for (width_first, axes) in [(false, [[1; 18], [2; 18]]), (true, [[2; 18], [1; 18]])] {
+            let vision_grid = grid_params::<B>(
+                &context,
+                36,
+                RoPEAxes::ContiguousGrid {
+                    height_pairs: 18,
+                    width_pairs: 18,
+                    width_first,
+                },
+                BatchTopology::image(CellGrid::new(6, 4, 2), 0..24),
+            );
+            check_mrope::<B>(128, &axes.concat(), vision_grid, 0, &patches);
+        }
     });
 }
