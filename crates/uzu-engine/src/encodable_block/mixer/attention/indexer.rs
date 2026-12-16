@@ -77,6 +77,9 @@ impl<B: Backend> Indexer<B> {
                 true,
                 config.compression_ratio,
                 has_trie,
+                false,
+                None,
+                false,
             )
             .map_err(AttentionNewError::Backend)
         };
@@ -173,6 +176,11 @@ impl<B: Backend> Indexer<B> {
             Some(prefix),
             topology.nodes(),
             keys.unpooled_rope_coordinates.as_mut(),
+            None::<&B::GlobalGpuBuffer>,
+            None::<&B::GlobalGpuBuffer>,
+            None::<&mut B::GlobalGpuBuffer>,
+            None,
+            None,
             command_buffer,
         );
         if !requires_block_ranking {
