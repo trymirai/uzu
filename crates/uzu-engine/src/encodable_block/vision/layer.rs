@@ -314,6 +314,7 @@ fn create_vision_rope<B: Backend>(
             height_pairs: frequency_count,
             width_pairs: frequency_count,
             width_first: matches!(rope_config.axis_order, AxisOrder::WidthHeight),
+            adjacent_pairs: rope_config.interleaved,
         },
         ..RoPE::from_inverse_frequencies(&inverse_frequencies, 1.0, rope_config.head_dim, u32::MAX, context)?
     })

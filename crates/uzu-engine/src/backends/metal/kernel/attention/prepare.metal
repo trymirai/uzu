@@ -191,6 +191,7 @@ PUBLIC KERNEL(AttentionPrepare)(
     grid_row = coordinates.z;
   }
 
+  const bool has_adjacent_pairs = rope_kind == RoPEKind::ContiguousGrid && rope_grid.has_adjacent_pairs;
   float values[VALUES_PER_LANE];
   METAL_PRAGMA_UNROLL
   for (ushort value_index = 0; value_index < VALUES_PER_LANE; ++value_index) {
@@ -207,7 +208,16 @@ PUBLIC KERNEL(AttentionPrepare)(
     );
     if (has_rope && (is_query || is_key) && channel < rope_dim) {
       const uint half_dim = rope_dim / 2;
-      const uint paired_channel = channel < half_dim ? channel + half_dim : channel - half_dim;
+      uint paired_channel;
+      uint rope_channel;
+      if (has_adjacent_pairs) {
+        paired_channel = channel ^ 1;
+        rope_channel = channel / 2 + channel % 2 * half_dim;
+      } else {
+        paired_channel = channel < half_dim ? channel + half_dim : channel - half_dim;
+        rope_channel = channel;
+      }
+
       const float paired = float(prepare_norm(
           input(paired_channel),
           paired_channel,
@@ -222,7 +232,7 @@ PUBLIC KERNEL(AttentionPrepare)(
       uint32_t position = rope_position;
       if (has_mrope) {
         position += mrope_axis_offset(
-            channel % half_dim,
+            rope_channel % half_dim,
             half_dim,
             grid_row,
             grid_column,
@@ -232,7 +242,7 @@ PUBLIC KERNEL(AttentionPrepare)(
         );
       }
       element = ElementT(
-          rope_rotate(float(element), paired, rope_inverse_frequencies, rope_scale, position, channel, rope_dim)
+          rope_rotate(float(element), paired, rope_inverse_frequencies, rope_scale, position, rope_channel, rope_dim)
       );
     }
     values[value_index] = float(element);

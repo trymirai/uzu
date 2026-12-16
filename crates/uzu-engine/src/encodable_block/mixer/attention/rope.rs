@@ -14,6 +14,7 @@ pub enum RoPEAxes {
         height_pairs: u32,
         width_pairs: u32,
         width_first: bool,
+        adjacent_pairs: bool,
     },
     InterleavedGrid {
         height_pairs: u32,
@@ -190,17 +191,18 @@ impl<B: Backend> RoPE<B> {
         &self,
         batch_kind: &BatchKind<B>,
     ) -> Option<RoPEGridParams> {
-        let (height_pairs, width_pairs, width_first) = match self.axes {
+        let (height_pairs, width_pairs, width_first, adjacent_pairs) = match self.axes {
             RoPEAxes::Sequential => return None,
             RoPEAxes::ContiguousGrid {
                 height_pairs,
                 width_pairs,
                 width_first,
-            } => (height_pairs, width_pairs, width_first),
+                adjacent_pairs,
+            } => (height_pairs, width_pairs, width_first, adjacent_pairs),
             RoPEAxes::InterleavedGrid {
                 height_pairs,
                 width_pairs,
-            } => (height_pairs, width_pairs, false),
+            } => (height_pairs, width_pairs, false, false),
         };
         let (grid, first_cell) = match batch_kind {
             &BatchKind::Image {
@@ -217,6 +219,7 @@ impl<B: Backend> RoPE<B> {
             width_pairs,
             merge_size: grid.merge_size,
             is_width_first: u32::from(width_first),
+            has_adjacent_pairs: u32::from(adjacent_pairs),
         })
     }
 }

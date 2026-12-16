@@ -198,6 +198,7 @@ func AttentionPrepare<ElementT : IStorageFloat>(
     grid_row = coordinates.z;
   }
 
+  let has_adjacent_pairs = rope_kind == RoPEKind.ContiguousGrid && rope_grid.has_adjacent_pairs != 0;
   float values[ATTENTION_DIMS];
   for (uint a = 0; a < dims; a++) {
     values[a] = 0.0;
@@ -207,7 +208,13 @@ func AttentionPrepare<ElementT : IStorageFloat>(
       var element = prepare_norm<ElementT>(input, channel, row_scale, scales, has_scales, enabled, full_layer, scale_offset);
       if (has_rope && (is_query || is_key) && channel < rope_dim) {
         let half = rope_dim / 2;
-        let paired_channel = channel < half ? channel + half : channel - half;
+        var paired_channel = channel < half ? channel + half : channel - half;
+        var rope_channel = channel;
+        if (has_adjacent_pairs) {
+          // Adjacent channels (2i, 2i + 1) rotate like channels (i, i + half)
+          paired_channel = channel ^ 1;
+          rope_channel = channel / 2 + channel % 2 * half;
+        }
         let paired_input = prepare_input(qkvg, local_head, row, paired_channel, is_pooled_key);
         let paired = prepare_norm<ElementT>(
             paired_input, paired_channel, row_scale, scales, has_scales, enabled, full_layer, scale_offset
@@ -215,7 +222,7 @@ func AttentionPrepare<ElementT : IStorageFloat>(
         var position = rope_position;
         if (has_mrope) {
           position += mrope_axis_offset(
-              channel % half,
+              rope_channel % half,
               half,
               grid_row,
               grid_column,
@@ -224,7 +231,7 @@ func AttentionPrepare<ElementT : IStorageFloat>(
               rope_kind == RoPEKind.InterleavedGrid
           );
         }
-        let rotated = rope_rotate(element, paired, rope_inverse_frequencies, rope_scale, position, channel, rope_dim);
+        let rotated = rope_rotate(element, paired, rope_inverse_frequencies, rope_scale, position, rope_channel, rope_dim);
         element = ElementT.fromFloat(rotated).toFloat();
       }
       values[a] = element;

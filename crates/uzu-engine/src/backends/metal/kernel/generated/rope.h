@@ -28,6 +28,7 @@ enum class RoPEKind : uint32_t {
 // - `width_pairs`: number of pairs rotated by the cell's column; the rest rotate by the grid's position.
 // - `merge_size`: cells within a grid go in raster order of `merge_size`×`merge_size` blocks.
 // - `is_width_first`: nonzero swaps the axes: `height_pairs` rotate by the cell's column, `width_pairs` by its row.
+// - `has_adjacent_pairs`: nonzero if pair `i` is channels `(2i, 2i + 1)` instead of `(i, i + rope_dim / 2)`.
 typedef struct {
   uint32_t first_cell;
   uint32_t grid_width;
@@ -36,5 +37,6 @@ typedef struct {
   uint32_t width_pairs;
   uint32_t merge_size;
   uint32_t is_width_first;
+  uint32_t has_adjacent_pairs;
 } RoPEGridParams;
 } // namespace uzu::rope

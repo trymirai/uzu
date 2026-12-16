@@ -65,6 +65,7 @@ fn run_prepare<B: Backend, const DIM: usize>(
         width_pairs: 2,
         merge_size: 1,
         is_width_first: 0,
+        has_adjacent_pairs: 0,
     });
     let rope_kind = rope.unwrap_or(RoPEKind::None);
     let rope = rope.is_some();
@@ -410,6 +411,40 @@ fn check_mrope<B: Backend>(
     }
 }
 
+/// Checks M-RoPE over `grid` with pairs of adjacent channels against rows rotated here. `axes` and `positions` are the
+/// same as in `check_mrope`.
+fn check_adjacent_pairs<B: Backend>(
+    axes: &[usize],
+    grid: (RoPEKind, RoPEGridParams),
+    positions: &[[u32; 3]],
+) {
+    let context = block_on(B::Context::new()).unwrap();
+    let pairs = axes.len();
+    let dim = 2 * pairs;
+    let frequencies: Vec<f32> = (0..pairs).map(|pair| 10_000f32.powf(-(pair as f32) / pairs as f32)).collect();
+    let rows: Vec<bf16> = (0..positions.len() * dim).map(|i| bf16::from_f32((i as f32 * 0.37).sin())).collect();
+    let mut rotated = Vec::new();
+    for (row, positions) in positions.iter().enumerate() {
+        for (pair, &axis) in axes.iter().enumerate() {
+            let first = rows[row * dim + 2 * pair].to_f32();
+            let second = rows[row * dim + 2 * pair + 1].to_f32();
+            let (sin, cos) = (positions[axis] as f32 * frequencies[pair]).sin_cos();
+            rotated.push(bf16::from_f32(first * cos - second * sin));
+            rotated.push(bf16::from_f32(second * cos + first * sin));
+        }
+    }
+    let (codes, scales) = run_rope_queries::<B>(&context, dim, &rows, &frequencies, 0, Some(grid));
+    // Zero frequencies leave the rows as they are
+    let (expected_codes, expected_scales) = run_rope_queries::<B>(&context, dim, &rotated, &vec![0.0; pairs], 0, None);
+    // Backends compute sines differently, which can change the last bit of a rotated value
+    for (index, (code, expected)) in codes.iter().zip(&expected_codes).enumerate() {
+        assert!(code.abs_diff(*expected) <= 1, "row {} channel {}: {code} != {expected}", index / dim, index % dim);
+    }
+    for (row, (scale, expected)) in scales.iter().zip(&expected_scales).enumerate() {
+        assert!(scale.to_bits().abs_diff(expected.to_bits()) <= 1, "row {row}: scale {scale} != {expected}");
+    }
+}
+
 /// Kernel kind and grid the attention block passes to the kernel for `batch`
 fn grid_params<B: Backend>(
     context: &B::Context,
@@ -472,10 +507,23 @@ fn test_attention_prepare_mrope() {
                     height_pairs: 18,
                     width_pairs: 18,
                     width_first,
+                    adjacent_pairs: false,
                 },
                 BatchTopology::image(CellGrid::new(6, 4, 2), 0..24),
             );
             check_mrope::<B>(128, &axes.concat(), vision_grid, 0, &patches);
         }
+        let adjacent_grid = grid_params::<B>(
+            &context,
+            32,
+            RoPEAxes::ContiguousGrid {
+                height_pairs: 16,
+                width_pairs: 16,
+                width_first: true,
+                adjacent_pairs: true,
+            },
+            BatchTopology::image(CellGrid::new(6, 4, 2), 0..24),
+        );
+        check_adjacent_pairs::<B>(&[[2; 16], [1; 16]].concat(), adjacent_grid, &patches);
     });
 }

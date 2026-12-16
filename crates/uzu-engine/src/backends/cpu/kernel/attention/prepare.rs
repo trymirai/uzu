@@ -12,7 +12,7 @@ use crate::{
         },
         cpu::kernel::{
             activation_transform::{INT8_SYMMETRIC_QUANTIZATION_MAXIMUM as INT8_MAX, hadamard_transform},
-            attention::rope::{apply_rope, mrope_axis_offset, mrope_coordinates},
+            attention::rope::{mrope_axis_offset, mrope_coordinates, rope_rotate},
         },
     },
     data_type::DataTypeRepr,
@@ -201,14 +201,23 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
                 }
                 source = normalized.as_ptr();
             }
+            let has_adjacent_pairs =
+                rope_kind == RoPEKind::ContiguousGrid && rope_grid.unwrap().has_adjacent_pairs != 0;
             for (channel, value) in values.iter_mut().enumerate() {
                 let element = if (is_query || is_key) && channel < rope_dim {
+                    let half_dim = rope_dim / 2;
+                    // Adjacent channels (2i, 2i + 1) rotate like channels (i, i + half_dim)
+                    let (paired_channel, rope_channel) = if has_adjacent_pairs {
+                        (channel ^ 1, channel / 2 + channel % 2 * half_dim)
+                    } else {
+                        ((channel + half_dim) % rope_dim, channel)
+                    };
                     let mut position = rope_position;
                     if has_mrope {
                         let grid = rope_grid.unwrap();
                         position += mrope_axis_offset(
-                            (channel % (rope_dim / 2)) as u32,
-                            (rope_dim / 2) as u32,
+                            (rope_channel % half_dim) as u32,
+                            half_dim as u32,
                             grid_row,
                             grid_column,
                             grid.height_pairs,
@@ -216,14 +225,16 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
                             rope_kind == RoPEKind::InterleavedGrid,
                         );
                     }
-                    apply_rope::<ElementT, _>(
-                        source,
+                    let rotated = rope_rotate(
+                        unsafe { *source.add(channel) }.to_f32().unwrap(),
+                        unsafe { *source.add(paired_channel) }.to_f32().unwrap(),
                         rope_inverse_frequencies.unwrap(),
                         rope_scale.unwrap(),
                         position,
-                        channel,
+                        rope_channel,
                         rope_dim,
-                    )
+                    );
+                    ElementT::from(rotated).unwrap()
                 } else {
                     unsafe { *source.add(channel) }
                 }
