@@ -97,6 +97,7 @@ impl SlangTarget for VulkanTarget {
     fn specialization_type(slang_type: &str) -> &str {
         match slang_type {
             "bool" => "bool",
+            "float" => "float",
             _ => "uint",
         }
     }
@@ -167,6 +168,7 @@ impl SlangTarget for VulkanTarget {
                 {
                     let wire = match Self::specialization_type(&argument.slang_type) {
                         "bool" => ScalarType::Bool,
+                        "float" => ScalarType::Float32,
                         _ => ScalarType::Uint32,
                     };
                     declared.insert(specialization_name(&kernel.name, &argument.name), wire);
