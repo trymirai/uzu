@@ -481,7 +481,7 @@ METAL_FUNC void project_nax_int8_32x32_l1(
   }
 }
 
-// Non-persistent dynamic work-stealing GateUp: fixed `workers` TGs keep stack/TLB footprint tiny (~1 MB)
+// Non-persistent dynamic work-stealing GateUp: fixed `workers` TGs keep stack/TLB footprint tiny
 // and balance skewed routed chunks (<= 32 tokens each) across all cores with zero grid barriers.
 template <uzu::moe::MoeMatmul MATMUL>
 VARIANTS(MATMUL, MoeMatmul::SimdMat8x8x8, MoeMatmul::Mxu16x16x16, MoeMatmul::Mxu8x16x16)
@@ -512,7 +512,7 @@ KERNEL(MoeGateUp)(
     const float gate_soft_cap SPECIALIZE,
     const bool has_up_soft_cap SPECIALIZE,
     const float up_soft_cap SPECIALIZE,
-    const uint workers AUTOSPECIALIZE(4 * context.gpu_core_count),
+    const uint workers AUTOSPECIALIZE(MATMUL.staged_gate_up_workers(grouped, int8_mxu, context.gpu_core_count)),
     const constant uint& batch_dim,
     threadgroup float* projection THREADGROUP(MATMUL.staged_gate_up_tgm_floats(grouped, int8_mxu)),
     uint worker GROUPS(workers),
