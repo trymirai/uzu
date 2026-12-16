@@ -40,7 +40,6 @@ public struct AttentionMask {
     return suffix_position + (is_trie ? trie[query].height : query);
   }
 
-  // In the frame of `query_position`.
   public uint key_position(uint key) {
     if (key >= prefix_length) {
       let in_suffix = key - prefix_length;
@@ -81,7 +80,6 @@ public struct AttentionMask {
   }
 }
 
-// The logit `relative_logits` adds for `query_position` attending to a key at `key_position`.
 public float relative_bias(
   Ptr<bf16, Access.Read> relative_logits,
   uint relative_extent,
@@ -91,7 +89,6 @@ public float relative_bias(
   uint query_position,
   uint key_position
 ) {
-  // Keys after the query wrap to huge distances.
   let distance = query_position - key_position;
   return distance < relative_extent ? relative_logits[(token * num_heads + head) * relative_extent + distance].toFloat()
                                     : 0.0;
