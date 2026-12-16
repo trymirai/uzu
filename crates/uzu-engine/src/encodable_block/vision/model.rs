@@ -292,8 +292,8 @@ impl<B: Backend> VisionModel<B> {
         // Default configuration for qwen models. Another models could have another values.
         let alpha_background = AlphaBackground {
             cell_size: 0,
-            light: u8::MAX as u32,
-            dark: u8::MAX as u32,
+            light: [u8::MAX as u32; 3],
+            dark: [u8::MAX as u32; 3],
         };
 
         let x_table = ResizeTable::new(image.width, width);

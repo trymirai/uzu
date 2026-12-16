@@ -39,7 +39,7 @@ uint8_t round_channel(float value) {
     for (uint source_y = first_y; source_y < end_y; ++source_y) {
       let pixel_idx = (source_y * src_width + source_x) * pixel_size(src_layout);
       let pixel_ptr = src_pixels + pixel_idx;
-      var color = uint3(
+      var color = uint8_t3(
         get_channel(pixel_ptr, src_layout, ColorChannel.Red),
         get_channel(pixel_ptr, src_layout, ColorChannel.Green),
         get_channel(pixel_ptr, src_layout, ColorChannel.Blue),
@@ -47,11 +47,7 @@ uint8_t round_channel(float value) {
       if (src_layout == PixelLayout.RGBA) {
         let alpha = get_channel(pixel_ptr, src_layout, ColorChannel.Alpha);
         let background = background_alpha(source_x, source_y, alpha_background);
-        color = uint3(
-          blend_alpha(color.x, alpha, background),
-          blend_alpha(color.y, alpha, background),
-          blend_alpha(color.z, alpha, background),
-        );
+        color = blend_alpha(color, alpha, background);
       }
       column += float3(color) * y_weights[y * y_window_capacity + source_y - first_y];
     }

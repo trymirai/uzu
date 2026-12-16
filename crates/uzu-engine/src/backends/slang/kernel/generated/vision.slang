@@ -5,8 +5,8 @@ static const uint MAX_CHANNEL_VALUE = 255;
 
 struct AlphaBackground {
   uint cell_size;
-  uint light;
-  uint dark;
+  uint light[3];
+  uint dark[3];
 };
 
 enum ColorChannel : uint32_t {

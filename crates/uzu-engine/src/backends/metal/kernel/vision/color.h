@@ -12,7 +12,7 @@ METAL_FUNC uint pixel_size(uzu::vision::PixelLayout pixel_layout) {
   }
 }
 
-METAL_FUNC uint
+METAL_FUNC uchar
 get_channel(const device uchar* pixels, uzu::vision::PixelLayout pixel_layout, uzu::vision::ColorChannel channel) {
   switch (pixel_layout) {
   case uzu::vision::PixelLayout::RGB:
@@ -40,12 +40,15 @@ get_channel(const device uchar* pixels, uzu::vision::PixelLayout pixel_layout, u
   }
 }
 
-METAL_FUNC uint background_alpha(uint x, uint y, const constant uzu::vision::AlphaBackground& alpha_background) {
+METAL_FUNC uchar3 background_alpha(uint x, uint y, const constant uzu::vision::AlphaBackground& alpha_background) {
   const uint cell_size = alpha_background.cell_size;
-  return cell_size == 0 || (x / cell_size + y / cell_size) % 2 == 0 ? alpha_background.light : alpha_background.dark;
+  const bool is_light = cell_size == 0 || (x / cell_size + y / cell_size) % 2 == 0;
+  const constant uint* color = is_light ? alpha_background.light : alpha_background.dark;
+  return uchar3(color[0], color[1], color[2]);
 }
 
-METAL_FUNC uint blend_alpha(uint color, uint alpha, uint background) {
-  return (color * alpha + background * (uzu::vision::MAX_CHANNEL_VALUE - alpha) + uzu::vision::MAX_CHANNEL_VALUE / 2) /
-         uzu::vision::MAX_CHANNEL_VALUE;
+METAL_FUNC uchar3 blend_alpha(uchar3 color, uchar alpha, uchar3 background) {
+  // The products don't fit into 8 bits
+  const uint3 weighted = uint3(color) * alpha + uint3(background) * (uzu::vision::MAX_CHANNEL_VALUE - alpha);
+  return uchar3((weighted + uzu::vision::MAX_CHANNEL_VALUE / 2) / uzu::vision::MAX_CHANNEL_VALUE);
 }

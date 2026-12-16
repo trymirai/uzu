@@ -18,19 +18,15 @@ METAL_FUNC float3 source_color(
     const constant AlphaBackground& alpha_background
 ) {
   const device uchar* pixel_ptr = src_pixels + (source_y * src_width + source_x) * pixel_size(src_layout);
-  uint3 color = uint3(
+  uchar3 color = uchar3(
       get_channel(pixel_ptr, src_layout, ColorChannel::Red),
       get_channel(pixel_ptr, src_layout, ColorChannel::Green),
       get_channel(pixel_ptr, src_layout, ColorChannel::Blue)
   );
   if (src_layout == PixelLayout::RGBA) {
-    const uint alpha = get_channel(pixel_ptr, src_layout, ColorChannel::Alpha);
-    const uint background = background_alpha(source_x, source_y, alpha_background);
-    color = uint3(
-        blend_alpha(color.r, alpha, background),
-        blend_alpha(color.g, alpha, background),
-        blend_alpha(color.b, alpha, background)
-    );
+    const uchar alpha = get_channel(pixel_ptr, src_layout, ColorChannel::Alpha);
+    const uchar3 background = background_alpha(source_x, source_y, alpha_background);
+    color = blend_alpha(color, alpha, background);
   }
   return float3(color);
 }
@@ -50,8 +46,8 @@ METAL_FUNC float3 source_color(
 // @param dst_pixels         — result image [dst_height, dst_width, ENCODER_IMAGE_CHANNELS]
 // @param dst_width          — result image width
 // @param dst_height         — result image height
-// @param alpha_background   — checkerboard behind transparent pixels: cells of cell_size source pixels, light in the
-//                             top-left cell, dark in the others; cell_size = 0 is a solid light background
+// @param alpha_background   — checkerboard behind transparent pixels: cells of cell_size source pixels, RGB color light
+//                             in the top-left cell, dark in its neighbors; cell_size = 0 is a solid light background
 // @param x_windows          — [dst_width, 2] first and end source column of the window of each target column
 // @param x_weights          — [dst_width, x_window_capacity] normalized weights of each window, from its first column
 // @param x_window_capacity  — length of the longest window along x

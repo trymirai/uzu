@@ -12,8 +12,8 @@ static constant constexpr uint32_t MAX_CHANNEL_VALUE = 255;
 
 typedef struct {
   uint32_t cell_size;
-  uint32_t light;
-  uint32_t dark;
+  uint32_t light[3];
+  uint32_t dark[3];
 } AlphaBackground;
 
 enum class ColorChannel : uint32_t {

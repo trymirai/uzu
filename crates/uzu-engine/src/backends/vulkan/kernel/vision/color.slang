@@ -10,42 +10,44 @@ public uint pixel_size(PixelLayout pixel_layout) {
   return 0;
 }
 
-public uint get_channel(Ptr<uint8_t, Access.Read> pixels, PixelLayout pixel_layout, ColorChannel channel) {
+public uint8_t get_channel(Ptr<uint8_t, Access.Read> pixels, PixelLayout pixel_layout, ColorChannel channel) {
   switch (pixel_layout) {
   case PixelLayout.RGB:
     switch (channel) {
     case ColorChannel.Red:
-      return uint(pixels[0]);
+      return pixels[0];
     case ColorChannel.Green:
-      return uint(pixels[1]);
+      return pixels[1];
     case ColorChannel.Blue:
-      return uint(pixels[2]);
+      return pixels[2];
     case ColorChannel.Alpha:
-      return MAX_CHANNEL_VALUE;
+      return uint8_t(MAX_CHANNEL_VALUE);
     }
   case PixelLayout.RGBA:
     switch (channel) {
     case ColorChannel.Red:
-      return uint(pixels[0]);
+      return pixels[0];
     case ColorChannel.Green:
-      return uint(pixels[1]);
+      return pixels[1];
     case ColorChannel.Blue:
-      return uint(pixels[2]);
+      return pixels[2];
     case ColorChannel.Alpha:
-      return uint(pixels[3]);
+      return pixels[3];
     }
   }
   return 0;
 }
 
-public uint background_alpha(uint x, uint y, AlphaBackground alpha_background) {
+public uint8_t3 background_alpha(uint x, uint y, AlphaBackground alpha_background) {
   let cell_size = alpha_background.cell_size;
   if (cell_size == 0 || (x / cell_size + y / cell_size) % 2 == 0) {
-    return alpha_background.light;
+    return uint8_t3(uint3(alpha_background.light[0], alpha_background.light[1], alpha_background.light[2]));
   }
-  return alpha_background.dark;
+  return uint8_t3(uint3(alpha_background.dark[0], alpha_background.dark[1], alpha_background.dark[2]));
 }
 
-public uint blend_alpha(uint color, uint alpha, uint background) {
-  return (color * alpha + background * (MAX_CHANNEL_VALUE - alpha) + MAX_CHANNEL_VALUE / 2) / MAX_CHANNEL_VALUE;
+public uint8_t3 blend_alpha(uint8_t3 color, uint8_t alpha, uint8_t3 background) {
+  // The products don't fit into 8 bits
+  let weighted = uint3(color) * uint(alpha) + uint3(background) * (MAX_CHANNEL_VALUE - uint(alpha));
+  return uint8_t3((weighted + MAX_CHANNEL_VALUE / 2) / MAX_CHANNEL_VALUE);
 }

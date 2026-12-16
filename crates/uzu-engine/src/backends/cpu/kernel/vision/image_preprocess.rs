@@ -9,9 +9,6 @@ use crate::backends::{
     cpu::kernel::vision::color::{background_alpha, blend_alpha, get_channel},
 };
 
-const COLOR_CHANNELS: [ColorChannel; ENCODER_IMAGE_CHANNELS as usize] =
-    [ColorChannel::Red, ColorChannel::Green, ColorChannel::Blue];
-
 /// Prepares image to patchifying, see `metal/kernel/vision/image_preprocess.metal`.
 #[kernel(VisionImagePreprocess)]
 pub fn vision_image_preprocess(
@@ -50,11 +47,15 @@ pub fn vision_image_preprocess(
                 for (source_y, &weight_y) in sources_y.clone().zip(weights_y) {
                     let pixel_idx = ((source_y * src_width + source_x) * pixel_size) as usize;
                     let pixel_ptr = &src_pixels[pixel_idx..];
+                    let color = [
+                        get_channel(pixel_ptr, src_layout, ColorChannel::Red),
+                        get_channel(pixel_ptr, src_layout, ColorChannel::Green),
+                        get_channel(pixel_ptr, src_layout, ColorChannel::Blue),
+                    ];
                     let alpha = get_channel(pixel_ptr, src_layout, ColorChannel::Alpha);
                     let background = background_alpha(source_x, source_y, &alpha_background);
-                    for (column, channel) in column.iter_mut().zip(COLOR_CHANNELS) {
-                        let blended = blend_alpha(get_channel(pixel_ptr, src_layout, channel), alpha, background);
-                        *column += blended as f32 * weight_y;
+                    for (column, blended) in column.iter_mut().zip(blend_alpha(color, alpha, background)) {
+                        *column += f32::from(blended) * weight_y;
                     }
                 }
                 for (value, column) in pixel.iter_mut().zip(column) {
