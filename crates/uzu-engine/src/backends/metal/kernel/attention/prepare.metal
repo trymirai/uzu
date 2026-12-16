@@ -289,12 +289,14 @@ PUBLIC KERNEL(AttentionPrepare)(
       squares = fma(state, state, squares);
     }
     const float factor =
-        min(relative_bias.clip_threshold / (precise::sqrt(simd_sum(squares)) + relative_bias.clip_epsilon), 1.0f) * log_scale;
+        min(relative_bias.clip_threshold / (precise::sqrt(simd_sum(squares)) + relative_bias.clip_epsilon), 1.0f) *
+        log_scale;
     device bfloat* logits = relative_logits + (size_t(token_idx) * num_q_heads + head_idx) * relative_bias.extent;
     for (uint distance = lane_index; distance < relative_bias.extent; distance += METAL_SIMD_SIZE) {
       float logit = 0.0f;
       for (uint channel = 0; channel < relative_channels; ++channel) {
-        logit = fma(float(states[channel]) * factor, relative_profiles[channel * relative_bias.extent + distance], logit);
+        logit =
+            fma(float(states[channel]) * factor, relative_profiles[channel * relative_bias.extent + distance], logit);
       }
       logits[distance] = bfloat(logit);
     }
