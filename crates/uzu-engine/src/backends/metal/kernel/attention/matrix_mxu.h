@@ -596,7 +596,7 @@ METAL_FUNC void attention_matrix_mxu(
   const uint row_base = IS_SPARSE ? query_tile_index : query_tile_index * uint(Layout::BLOCK_ROWS) + query_band_offset;
   const uint output_row =
       ((split_index - split_base) * num_kv_heads + kv_head_index) * query_tiles * uint(Layout::BLOCK_ROWS) + row_base;
-  if (IS_SPARSE || is_split) {
+  if (is_split) {
     softmax.output
         .store(lane, partial_values + size_t(output_row) * HEAD_DIM + channel_offset, int(query_row_step * HEAD_DIM));
     if (channel_slice == 0 && score_position.x == 0) {
@@ -627,7 +627,7 @@ METAL_FUNC void attention_matrix_mxu(
 
     constexpr ushort VALUES_PER_LANE = HEAD_DIM / METAL_SIMD_SIZE;
     for (uint row = thread_context.simdgroup_index; row < uint(Layout::BLOCK_ROWS); row += NUM_SIMDGROUPS) {
-      const uint grouped_row = row_base - query_band_offset + row;
+      const uint grouped_row = row_base - query_band_offset + row * query_row_step;
       if (grouped_row >= num_query_rows) {
         continue;
       }
