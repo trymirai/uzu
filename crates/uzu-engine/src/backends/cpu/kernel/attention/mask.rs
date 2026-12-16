@@ -1,7 +1,5 @@
 use crate::backends::common::gpu_types::{ring::RingParams, trie::TrieNode};
 
-/// The position of cache row `i`, in the frame where suffix row `j` sits at `suffix_position + j` (or at its trie
-/// height past `suffix_position`).
 pub fn key_position(
     ring_params: Option<RingParams>,
     trie: Option<*const TrieNode>,

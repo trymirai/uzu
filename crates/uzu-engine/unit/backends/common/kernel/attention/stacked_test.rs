@@ -16,7 +16,6 @@ use crate::{
     },
 };
 
-/// Deterministic values that are exact in bf16.
 fn values(
     count: usize,
     seed: usize,
