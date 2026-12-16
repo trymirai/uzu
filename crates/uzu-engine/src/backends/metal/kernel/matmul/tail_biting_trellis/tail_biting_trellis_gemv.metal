@@ -40,6 +40,7 @@ KERNEL(TailBitingTrellisGemv)(
       scales,
       a,
       activation_sums,
+      [](uint r) { return r; },
       d,
       in_vec_size,
       out_vec_size,

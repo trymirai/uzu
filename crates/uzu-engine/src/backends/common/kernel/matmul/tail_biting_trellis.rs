@@ -150,11 +150,17 @@ pub trait TailBitingTrellisKernel<B: Backend>: Sized + Send + Sync {
         command_buffer: &mut Encoder<B>,
     ) -> Result<(), B::Error>;
 
+    fn gemv_takes_any_rows(
+        &self,
+        columns: u32,
+    ) -> bool;
+
     fn encode_gemv(
         &self,
         matrix: TailBitingTrellisMatrix<impl BufferRef<B>>,
         rotated: impl BufferRef<B>,
         sums: impl BufferRef<B>,
+        output_signs: impl BufferRef<B>,
         output: impl BufferMut<B>,
         rows: u32,
         row_stride: u32,
@@ -198,11 +204,19 @@ impl<B: Backend> TailBitingTrellisKernel<B> for Unsupported<B> {
         match self.never {}
     }
 
+    fn gemv_takes_any_rows(
+        &self,
+        _columns: u32,
+    ) -> bool {
+        match self.never {}
+    }
+
     fn encode_gemv(
         &self,
         _matrix: TailBitingTrellisMatrix<impl BufferRef<B>>,
         _rotated: impl BufferRef<B>,
         _sums: impl BufferRef<B>,
+        _output_signs: impl BufferRef<B>,
         _output: impl BufferMut<B>,
         _rows: u32,
         _row_stride: u32,

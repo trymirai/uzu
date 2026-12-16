@@ -118,7 +118,9 @@ KERNEL(MoeRouterLogits)(
     const uint num_routed SPECIALIZE,
     const bool has_router_bias SPECIALIZE,
     const constant uint& batch_dim,
+    threadgroup float partial_sums[3 * METAL_SIMD_SIZE * 2 * 8],
     uint lane THREADS(METAL_SIMD_SIZE),
+    uint simd_group THREADS(4),
     uint expert_tile GROUPS(MATMUL.router_expert_tiles(num_routed)),
     uint token_tile GROUPS(MATMUL.router_token_tiles(batch_dim))
 ) {
@@ -136,7 +138,8 @@ KERNEL(MoeRouterLogits)(
   constexpr uint block_cols = MXU ? 64u : 32u;
   uint blocks = div_ceil(model_dim, block_cols);
   Tile<SIDE> sums[2] = {};
-  for (uint block = 0; block < blocks; ++block) {
+  // The four simdgroups split K, summed in threadgroup memory into simdgroup 0.
+  for (uint block = simd_group; block < blocks; block += 4u) {
     uint k = block * block_cols, stripe = k / 256u;
     uint packets = stripe_columns(model_dim, stripe) / 8u;
     auto w = [&](uint r, uint pkt) {
@@ -153,6 +156,19 @@ KERNEL(MoeRouterLogits)(
                                                    : uint4(0);
     };
     router_mma(x, w, (k % 256u) / 8u + cell.y, panels, lane, sums);
+  }
+  constexpr uint ELEMENTS = SIDE * SIDE / 32u;
+  threadgroup float* own = partial_sums + 2u * ELEMENTS * lane;
+  if (simd_group != 0u) {
+    for (uint e = 0; e < 2u * ELEMENTS; ++e)
+      own[64u * ELEMENTS * (simd_group - 1u) + e] = sums[e / ELEMENTS][e % ELEMENTS];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_group != 0u)
+    return;
+  for (uint s = 0; s < 3u; ++s) {
+    for (uint e = 0; e < 2u * ELEMENTS; ++e)
+      sums[e / ELEMENTS][e % ELEMENTS] += own[64u * ELEMENTS * s + e];
   }
 
   constexpr uint span = SIDE / 4u;

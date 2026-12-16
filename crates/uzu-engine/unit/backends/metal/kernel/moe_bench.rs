@@ -47,6 +47,13 @@ struct MoeShape {
     trellis_bits: Option<u32>,
 }
 
+// The 2-bit code everywhere, the commonest expert code at Qwen4's shape.
+const QWEN4_TBT_SHAPE: MoeShape = MoeShape {
+    name: "Qwen4-35B-A3B-TBT-2bit",
+    expert_format: MoeExpertFormat::TailBitingTrellis,
+    ..QWEN4_M_SHAPE
+};
+
 const QWEN4_M_SHAPE: MoeShape = MoeShape {
     name: "Qwen4-35B-A3B-M",
     routing_workload: RoutingWorkload::Qwen4,
@@ -216,7 +223,14 @@ fn rand_signs(
 
 #[uzu_bench(measurement = FlopsAndBytes)]
 fn bench_moe(c: &mut Criterion<FlopsAndBytes>) {
-    for shape in [&QWEN4_M_SHAPE, &QWEN4_S_T4_SHAPE, &QWEN4_S_T7_SHAPE, &INKLING_SHAPE, &QWEN38_FLASH_NEXT_SHAPE] {
+    for shape in [
+        &QWEN4_M_SHAPE,
+        &QWEN4_TBT_SHAPE,
+        &QWEN4_S_T4_SHAPE,
+        &QWEN4_S_T7_SHAPE,
+        &INKLING_SHAPE,
+        &QWEN38_FLASH_NEXT_SHAPE,
+    ] {
         bench_moe_shape(c, shape);
     }
 }
@@ -245,8 +259,12 @@ fn bench_moe_shape(
     let gate_w = has_shared_gate.then(|| rand_bf16(&mut rng, model_dim, 1.0 / 64.0));
     let expert_format = shape.expert_format;
     let shared_trellis_bits = trellis_bits.map(|_| 10);
+    let tail_biting = expert_format == MoeExpertFormat::TailBitingTrellis;
     let mut projection = |experts, rows, cols, trellis_bits: Option<u32>| match trellis_bits {
         Some(bits) => ProjectionParameters::trellis_projection(&mut rng, experts, rows, cols, 1.0 / 64.0, |_| bits),
+        None if tail_biting => {
+            ProjectionParameters::tail_biting_projection(&mut rng, experts, rows, cols, 1.0 / 4096.0, |_| 0)
+        },
         None => (
             rand_u8(&mut rng, experts * rows * (cols / 2)),
             ProjectionParameters::random(&mut rng, expert_format, experts, rows, cols),
@@ -263,10 +281,17 @@ fn bench_moe_shape(
     let expert_signs = |rng: &mut SmallRng, n, used: bool| {
         used.then(|| create_buffer_with_data::<Metal, _>(&context, &rand_signs(rng, n)))
     };
-    let gpu_up_signs = expert_signs(&mut rng, up_n, mirai_m);
-    let gpu_down_in_signs = expert_signs(&mut rng, hidden_dim, mirai_m || trellis);
-    let gpu_down_out_signs = expert_signs(&mut rng, model_dim, mirai_m);
-    let gpu_input_signs = expert_signs(&mut rng, model_dim, trellis);
+    // Tail-biting trellis signs are packed bits, one row per expert id past the input's.
+    let experts = num_shared + num_routed;
+    let (up_signs, down_in_signs, down_out_signs, input_signs) = if tail_biting {
+        (experts * up_n / 32, experts * hidden_dim / 32, experts * model_dim / 32, model_dim / 32)
+    } else {
+        (up_n, hidden_dim, model_dim, model_dim)
+    };
+    let gpu_up_signs = expert_signs(&mut rng, up_signs, mirai_m || tail_biting);
+    let gpu_down_in_signs = expert_signs(&mut rng, down_in_signs, mirai_m || trellis || tail_biting);
+    let gpu_down_out_signs = expert_signs(&mut rng, down_out_signs, mirai_m || tail_biting);
+    let gpu_input_signs = expert_signs(&mut rng, input_signs, trellis || tail_biting);
     let gpu_codebooks = trellis.then(|| create_buffer_with_data::<Metal, _>(&context, &trellis_codebooks()));
 
     struct WeightsSet {

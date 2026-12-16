@@ -197,35 +197,44 @@ impl<B: Backend> Linear<B> for TailBitingTrellisLinear<B> {
             let first_byte = column as usize * DataType::BF16.size_in_bytes();
             let part_output =
                 first_byte..first_byte + ((batch_dim - 1) * n + rows) as usize * DataType::BF16.size_in_bytes();
-            if batch_dim <= GEMV_MAX_ROWS {
+            if batch_dim <= GEMV_MAX_ROWS || self.kernel.gemv_takes_any_rows(k) {
                 self.kernel
-                    .encode_gemv(matrix, &rotated, &sums, output.subrange_mut(part_output.clone()), batch_dim, n, cb)
-                    .map_err(LinearEncodeError::Backend)?;
-            } else {
-                let mut decoded =
-                    cb.allocate_scratch_for_shape(&[rows, k], DataType::BF16).map_err(LinearEncodeError::Backend)?;
-                self.kernel.encode_decode(matrix, &mut decoded, cb).map_err(LinearEncodeError::Backend)?;
-                self.gemm
-                    .encode(
-                        MatmulArguments {
-                            a: MatmulA::full_precision(&rotated),
-                            b: MatmulB::full_precision(&decoded),
-                            b_leading_dimension: None,
-                            b_transpose: true,
-                            output: MatmulOutput {
-                                values: output.subrange_mut(part_output.clone()),
-                                row_stride: Some(n),
-                                ops: MatmulDOps::none(),
-                            },
-                            gather: None::<MatmulGather<&B::ScratchBuffer>>,
-                            m: batch_dim,
-                            n: rows,
-                            k,
-                        },
+                    .encode_gemv(
+                        matrix,
+                        &rotated,
+                        &sums,
+                        output_signs,
+                        output.subrange_mut(part_output),
+                        batch_dim,
+                        n,
                         cb,
                     )
-                    .map_err(LinearEncodeError::Matmul)?;
+                    .map_err(LinearEncodeError::Backend)?;
+                continue;
             }
+            let mut decoded =
+                cb.allocate_scratch_for_shape(&[rows, k], DataType::BF16).map_err(LinearEncodeError::Backend)?;
+            self.kernel.encode_decode(matrix, &mut decoded, cb).map_err(LinearEncodeError::Backend)?;
+            self.gemm
+                .encode(
+                    MatmulArguments {
+                        a: MatmulA::full_precision(&rotated),
+                        b: MatmulB::full_precision(&decoded),
+                        b_leading_dimension: None,
+                        b_transpose: true,
+                        output: MatmulOutput {
+                            values: output.subrange_mut(part_output.clone()),
+                            row_stride: Some(n),
+                            ops: MatmulDOps::none(),
+                        },
+                        gather: None::<MatmulGather<&B::ScratchBuffer>>,
+                        m: batch_dim,
+                        n: rows,
+                        k,
+                    },
+                    cb,
+                )
+                .map_err(LinearEncodeError::Matmul)?;
             self.kernel
                 .encode_rotate_output(output.subrange_mut(part_output), output_signs, batch_dim, rows, n, cb)
                 .map_err(LinearEncodeError::Backend)?;
