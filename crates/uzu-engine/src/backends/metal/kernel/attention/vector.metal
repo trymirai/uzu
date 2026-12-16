@@ -72,9 +72,20 @@ KERNEL(AttentionVector)(
   float4 result[QUERIES][N] = {};
   float maximum[QUERIES];
   float denominator[QUERIES];
+  RelativeBias relative_biases[QUERIES] = {};
   METAL_PRAGMA_UNROLL
   for (uint q = 0; q < QUERIES; ++q) {
     q_position[q] = (row + q) % params.q_len;
+    if (has_relative_bias) {
+      relative_biases[q] = RelativeBias::make(
+          relative_logits,
+          relative_extent,
+          num_kv_heads * params.gqa_factor,
+          (row + q) / params.q_len,
+          q_position[q],
+          prefix_length
+      );
+    }
     oldest_visible[q] =
         window.oldest_visible(prefix_length, is_trie && is_sliding_window ? trie[q_position[q]].height : q_position[q]);
     query_scale[q] = float(query_scales[row + q]) * params.scale * M_LOG2E_F;
@@ -142,20 +153,9 @@ KERNEL(AttentionVector)(
         const bool visible = window.sees(oldest_visible[q], key_positions[i]) &&
                              (!(is_trie && is_causal) || seeing_rows[i].contains(q_position[q]));
         const size_t scale_index = shape.scale_index(key, kv_head);
-        float bias = 0.0f;
-        if (has_relative_bias && visible) {
-          bias = relative_bias(
-                     relative_logits,
-                     relative_extent,
-                     q_position[q],
-                     (row + q) / params.q_len,
-                     num_kv_heads * params.gqa_factor,
-                     prefix_length + q_position[q],
-                     key_positions[i]
-                 ) *
-                 M_LOG2E_F;
-        }
-        scores[q][i] = visible ? scores[q][i] * query_scale[q] * float(key_scales[scale_index]) + bias : -INFINITY;
+        scores[q][i] = visible ? scores[q][i] * query_scale[q] * float(key_scales[scale_index]) +
+                                     (has_relative_bias ? relative_biases[q].at(key_positions[i]) : 0.0f)
+                               : -INFINITY;
         value_scale[i] = visible ? float(value_scales[scale_index]) : 0.0f;
       }
       const float tile_max =
