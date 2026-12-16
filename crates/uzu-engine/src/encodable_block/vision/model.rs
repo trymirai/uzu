@@ -218,19 +218,22 @@ impl<B: Backend> VisionModel<B> {
         image: &VisionImage,
         command_buffer: &mut Encoder<B>,
     ) -> Result<VisionEncodedImage<B>, VisionEncodeError<B>> {
-        let grid = self.patch_grid(image)?;
-        let encoder_config = &self.config.encoder_config;
-        let patch_size = encoder_config.patch_size;
-        let rows = grid.cell_count();
-        let patch_dim = encoder_config.in_channels * encoder_config.temporal_patch_size * patch_size * patch_size;
-
         let command_buffer = &mut *command_buffer.debug_group("vision encode");
 
+        // preprocess
+        let grid = self.patch_grid(image)?;
+        let patch_size = self.config.encoder_config.patch_size;
         let width = grid.width * patch_size;
         let height = grid.height * patch_size;
         let pixels = self.preprocess(command_buffer, image, width, height)?;
 
+        // patchify
+        let rows = grid.cell_count();
         let linear_rows = linear_rows_count(rows);
+        let patch_dim = self.config.encoder_config.in_channels
+            * self.config.encoder_config.temporal_patch_size
+            * patch_size
+            * patch_size;
         let mut patches = command_buffer
             .allocate_scratch_for_shape(&[linear_rows, patch_dim], self.data_type)
             .map_err(VisionEncodeError::Backend)?;
@@ -243,24 +246,26 @@ impl<B: Backend> VisionModel<B> {
             width,
             patch_size,
             grid.merge_size,
-            encoder_config.temporal_patch_size,
+            self.config.encoder_config.temporal_patch_size,
             rows * patch_dim,
             command_buffer,
         );
 
+        // embeddings
         let mut stream = self.patch_emb.encode(patches, linear_rows, command_buffer)?;
         self.pos_emb.encode(&mut stream, grid, command_buffer);
 
+        // layers
         let batch_dim = BatchTopology::image(grid, 0..rows);
         for layer in self.layers.iter() {
             stream = layer.encode(stream, &batch_dim, command_buffer)?;
         }
 
+        // merger
         let normalized = self
             .merger_norm
             .encode(&stream, 0, rows, None::<&mut B::ScratchBuffer>, command_buffer)
             .map_err(VisionEncodeError::Backend)?;
-
         let token_grid = grid.merged();
         let embeddings = self.merger_mlp.encode(normalized, token_grid.cell_count(), command_buffer)?;
 
