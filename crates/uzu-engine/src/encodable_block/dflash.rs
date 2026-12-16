@@ -235,6 +235,12 @@ impl<B: Backend> DFlash<B> {
             if layer.rope_config.as_ref() != Some(&config.rope_config) {
                 return Err(DFlashNewError::InvalidConfig("draft layers must use the draft RoPE config"));
             }
+            if attention.stacked_projection_config.is_some()
+                || layer.mixer.common.output_conv_config.is_some()
+                || layer.mlp.common.output_conv_config.is_some()
+            {
+                return Err(DFlashNewError::InvalidConfig("draft layers can't advance convolution state on drafts"));
+            }
         }
         kv_width.ok_or(DFlashNewError::InvalidConfig("at least one draft layer is required"))
     }
