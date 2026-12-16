@@ -4,6 +4,7 @@ use thiserror::Error;
 use crate::{
     backends::common::{
         Backend, BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu,
+        GpuBuffer,
         kernel::{Kernels, SeparableCausalConvKernel, StatefulCausalConvAdvanceKernel, StatefulCausalConvKernel},
     },
     config::token_mixer::convolutions::SeparableCausalConvConfig,
@@ -18,6 +19,8 @@ pub enum ConvolutionNewError<B: Backend> {
     Backend(#[source] B::Error),
     #[error("Parameter loading error: {0}")]
     Parameter(#[from] ParameterLoaderError<B>),
+    #[error("Causal convolution kernel size {0} leaves no history")]
+    KernelSizeWithoutHistory(u32),
 }
 
 pub struct SeparableCausalConv<B: Backend> {
@@ -103,7 +106,6 @@ pub struct StatefulCausalConv<B: Backend> {
     weights: B::GlobalGpuBuffer,
     biases: Option<B::GlobalGpuBuffer>,
     conv: <B::Kernels as Kernels<B>>::StatefulCausalConvKernel,
-    stateless_conv: <B::Kernels as Kernels<B>>::StatefulCausalConvKernel,
     advance: <B::Kernels as Kernels<B>>::StatefulCausalConvAdvanceKernel,
 }
 
@@ -111,40 +113,36 @@ impl<B: Backend> StatefulCausalConv<B> {
     pub async fn new(
         channels: u32,
         kernel_size: u32,
-        group_size: u32,
-        has_taps: bool,
+        tap_group_size: Option<u32>,
         data_type: DataType,
-        config: &SeparableCausalConvConfig,
+        has_biases: bool,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, ConvolutionNewError<B>> {
-        assert!(kernel_size > 1, "a causal convolution needs history");
+        if kernel_size < 2 {
+            return Err(ConvolutionNewError::KernelSizeWithoutHistory(kernel_size));
+        }
         let weights = parameter_tree.read_buffer("weights", &[channels, kernel_size], DataType::F32).await?;
-        let biases = if config.has_biases {
+        let biases = if has_biases {
             Some(parameter_tree.read_buffer("biases", &[channels], DataType::F32).await?)
         } else {
             None
-        };
-        let new_conv = |has_state| {
-            <B::Kernels as Kernels<B>>::StatefulCausalConvKernel::new(
-                context,
-                data_type,
-                channels,
-                kernel_size,
-                group_size,
-                has_taps,
-                config.has_biases,
-                has_state,
-            )
-            .map_err(ConvolutionNewError::Backend)
         };
         Ok(Self {
             channels,
             kernel_size,
             weights,
             biases,
-            conv: new_conv(true)?,
-            stateless_conv: new_conv(false)?,
+            conv: <B::Kernels as Kernels<B>>::StatefulCausalConvKernel::new(
+                context,
+                data_type,
+                channels,
+                kernel_size,
+                tap_group_size.is_some(),
+                tap_group_size,
+                has_biases,
+            )
+            .map_err(ConvolutionNewError::Backend)?,
             advance: <B::Kernels as Kernels<B>>::StatefulCausalConvAdvanceKernel::new(
                 context,
                 data_type,
@@ -179,19 +177,24 @@ impl<B: Backend> StatefulCausalConv<B> {
         output_row_stride: u32,
         row_count: u32,
         command_buffer: &mut Encoder<B>,
-    ) {
-        let kernel = if tail.is_some() {
-            &self.conv
-        } else {
-            &self.stateless_conv
+    ) -> Result<(), B::Error> {
+        let mut empty_tail;
+        let conv_tail: &dyn GpuBuffer<B> = match &tail {
+            Some(tail) => &**tail,
+            None => {
+                empty_tail =
+                    command_buffer.allocate_scratch_for_shape(&[self.kernel_size - 1, self.channels], DataType::F32)?;
+                command_buffer.encode_fill(&mut empty_tail, 0);
+                &empty_tail
+            },
         };
         let (taps, taps_row_stride) = taps.unzip();
-        kernel.encode(
+        self.conv.encode(
             input,
             taps,
             &self.weights,
             self.biases.as_ref(),
-            tail.as_deref(),
+            conv_tail,
             output,
             row_count,
             input_row_stride,
@@ -202,5 +205,6 @@ impl<B: Backend> StatefulCausalConv<B> {
         if let Some(tail) = tail {
             self.advance.encode(tail, input, row_count, input_row_stride, command_buffer);
         }
+        Ok(())
     }
 }
