@@ -10,13 +10,21 @@ pub enum IncoherenceProcessingMode {
     InputOutput,
 }
 
-#[uzu_config_abstract(HadamardSpec, KroneckerSpec)]
+#[uzu_config_abstract(HadamardSpec, PackedHadamardSpec, KroneckerSpec)]
 pub struct IncoherenceProcessorSpec;
 
 #[uzu_config(self::IncoherenceProcessorSpec)]
 pub struct HadamardSpec {
     pub block_size: u32,
     pub processing_mode: IncoherenceProcessingMode,
+}
+
+/// One bit per sign, with a row for every expert, instead of i32 signs.
+#[uzu_config(self::IncoherenceProcessorSpec)]
+pub struct PackedHadamardSpec {
+    pub block_size: u32,
+    pub processing_mode: IncoherenceProcessingMode,
+    pub output_block_size: u32,
 }
 
 #[uzu_config(self::IncoherenceProcessorSpec)]

@@ -30,6 +30,7 @@ use crate::{
             full_precision_spec::FullPrecisionSpec,
             hybrid_spec::{
                 AnyIncoherenceProcessorSpec, HadamardSpec, HybridSpec, IncoherenceProcessingMode, KroneckerSpec,
+                PackedHadamardSpec,
             },
             int_spec::IntSpec,
             microfloat_spec::{MicrofloatScaleMode, MicrofloatSpec},
@@ -285,14 +286,14 @@ async fn load_trellis_projection<B: Backend>(
 
 async fn load_tail_biting_projection<B: Backend>(
     tree: &ParameterTree<'_, B>,
-    spec: &TailBitingTrellisSpec,
+    (spec, hadamard): (&TailBitingTrellisSpec, &PackedHadamardSpec),
     num_experts: u32,
     rows: u32,
     cols: u32,
     context: &B::Context,
 ) -> Result<(ExpertProjection<B>, Box<[u32]>, Box<[u32]>), MoeMlpNewError<B>> {
     let unsupported = |msg: String| MoeMlpNewError::from(WeightMatrixError::UnsupportedConfiguration(msg));
-    spec.validate(num_experts as usize, rows, cols).map_err(unsupported)?;
+    spec.validate(hadamard, num_experts as usize, rows, cols).map_err(unsupported)?;
     let mut experts = Vec::with_capacity(2 * num_experts as usize);
     let mut words = 0u64;
     for &code in &spec.bits_per_weight {
@@ -302,13 +303,13 @@ async fn load_tail_biting_projection<B: Backend>(
     let words = u32::try_from(words).map_err(|_| unsupported("expert codes exceed 2^32 words".into()))?;
     Ok((
         ExpertProjection {
-            weights: tree.read_buffer("codes", &[words], DataType::U32).await?,
-            scales: tree.read_buffer("row_scales", &[num_experts, rows], DataType::F16).await?,
+            weights: tree.read_buffer("quantized.codes", &[words], DataType::U32).await?,
+            scales: tree.read_buffer("quantized.row_scales", &[num_experts, rows], DataType::F16).await?,
             zero_points: Some(upload_slice::<B>(context, &experts)?),
             global_scales: Some(upload_slice::<B>(context, &spec.code_scales)?),
         },
-        tree.read_slice::<u32>("input_signs", &[num_experts, cols / 32]).await?,
-        tree.read_slice::<u32>("output_signs", &[num_experts, rows / 32]).await?,
+        tree.read_slice::<u32>("incoherence_signs.input_signs", &[num_experts, cols / 32]).await?,
+        tree.read_slice::<u32>("incoherence_signs.output_signs", &[num_experts, rows / 32]).await?,
     ))
 }
 
@@ -347,16 +348,15 @@ async fn load_experts<B: Backend>(
     let up = tree.subtree("up_projection").subtree("weights");
     let down = tree.subtree("down_projection").subtree("weights");
     // A projection pair that mixes tail-biting trellis with another format fails below, in the other format's loader.
-    if let (
-        AnyWeightMatrixSpec::TailBitingTrellisSpec(up_spec),
-        AnyWeightMatrixSpec::TailBitingTrellisSpec(down_spec),
-    ) = (up.metadata::<AnyWeightMatrixSpec>("spec")?, down.metadata::<AnyWeightMatrixSpec>("spec")?)
+    let (up_spec, down_spec) = (up.metadata("spec")?, down.metadata("spec")?);
+    if let (Some(up_spec), Some(down_spec)) =
+        (TailBitingTrellisSpec::from_hybrid(&up_spec), TailBitingTrellisSpec::from_hybrid(&down_spec))
     {
         let (up, up_input, up_output) =
-            load_tail_biting_projection(&up, &up_spec, num_experts, 2 * hidden_dimension, model_dimension, context)
+            load_tail_biting_projection(&up, up_spec, num_experts, 2 * hidden_dimension, model_dimension, context)
                 .await?;
         let (down, down_input, down_output) =
-            load_tail_biting_projection(&down, &down_spec, num_experts, model_dimension, hidden_dimension, context)
+            load_tail_biting_projection(&down, down_spec, num_experts, model_dimension, hidden_dimension, context)
                 .await?;
         let label = format!("{name}.up_projection tail-biting trellis input signs");
         check_common_rows::<B, _>(
@@ -376,7 +376,7 @@ async fn load_experts<B: Backend>(
             }),
         });
     }
-    if trellis_experts_spec(&up.metadata::<AnyWeightMatrixSpec>("spec")?).is_some() {
+    if trellis_experts_spec(&up_spec).is_some() {
         let [up_codebook, down_codebook] = &mut common_signs.codebooks;
         return Ok(ExpertBuffers {
             format: MoeExpertFormat::MiraiS,

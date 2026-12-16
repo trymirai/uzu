@@ -10,7 +10,7 @@ use crate::{
             },
         },
     },
-    config::weight_matrix::AnyWeightMatrixSpec,
+    config::weight_matrix::{AnyWeightMatrixSpec, tail_biting_trellis_spec::TailBitingTrellisSpec},
     data_type::DataType,
     encodable_block::linear::{Linear, LinearBlockError, LinearEncodeError, LinearInput, LinearMatmul},
     safetensors::ParameterTree,
@@ -38,11 +38,10 @@ pub struct TailBitingTrellisLinear<B: Backend> {
 
 pub fn has_tail_biting_trellis_rows(spec: &AnyWeightMatrixSpec) -> bool {
     match spec {
-        AnyWeightMatrixSpec::TailBitingTrellisSpec(_) => true,
         AnyWeightMatrixSpec::OutputStackSpec(stack) => {
-            stack.parts.iter().any(|part| matches!(part.spec, AnyWeightMatrixSpec::TailBitingTrellisSpec(_)))
+            stack.parts.iter().any(|part| TailBitingTrellisSpec::from_hybrid(&part.spec).is_some())
         },
-        _ => false,
+        spec => TailBitingTrellisSpec::from_hybrid(spec).is_some(),
     }
 }
 
@@ -70,11 +69,11 @@ impl<B: Backend> TailBitingTrellisLinear<B> {
             let part_tree = stacked.then(|| tree.subtree(&format!("parts.{index}")));
             let tree = part_tree.as_ref().unwrap_or(tree);
             let row_count = rows.end - rows.start;
-            let weights = match spec {
-                AnyWeightMatrixSpec::TailBitingTrellisSpec(spec) => {
-                    spec.validate(1, row_count, input_dim).map_err(unsupported)?;
+            let weights = match TailBitingTrellisSpec::from_hybrid(&spec) {
+                Some((spec, hadamard)) => {
+                    spec.validate(hadamard, 1, row_count, input_dim).map_err(unsupported)?;
                     let (code, code_scale) = (spec.bits_per_weight[0], spec.code_scales[0]);
-                    let signs = tree.read_slice::<u32>("input_signs", &[input_dim / 32]).await?;
+                    let signs = tree.read_slice::<u32>("incoherence_signs.input_signs", &[input_dim / 32]).await?;
                     if let Some(shared) = &input_signs {
                         if *shared != signs {
                             return Err(unsupported("trellis parts of one linear must share input signs".into()));
@@ -85,14 +84,16 @@ impl<B: Backend> TailBitingTrellisLinear<B> {
                     let words = u32::try_from(code.matrix_words(row_count, input_dim))
                         .map_err(|_| unsupported("codes exceed 2^32 words".into()))?;
                     PartWeights::TailBitingTrellis {
-                        codes: tree.read_buffer("codes", &[words], DataType::U32).await?,
-                        row_scales: tree.read_buffer("row_scales", &[row_count], DataType::F16).await?,
-                        output_signs: tree.read_buffer("output_signs", &[row_count / 32], DataType::U32).await?,
+                        codes: tree.read_buffer("quantized.codes", &[words], DataType::U32).await?,
+                        row_scales: tree.read_buffer("quantized.row_scales", &[row_count], DataType::F16).await?,
+                        output_signs: tree
+                            .read_buffer("incoherence_signs.output_signs", &[row_count / 32], DataType::U32)
+                            .await?,
                         code,
                         code_scale,
                     }
                 },
-                spec => PartWeights::Dense(
+                None => PartWeights::Dense(
                     LinearMatmul::load(
                         input_dim,
                         row_count,

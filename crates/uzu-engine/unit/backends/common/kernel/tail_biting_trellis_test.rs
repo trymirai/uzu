@@ -52,7 +52,7 @@ fn xorshift_words(
 }
 
 #[uzu_test]
-fn tail_biting_trellis_reference_vectors_and_spec() {
+fn tail_biting_trellis_reference_vectors() {
     for (code, check, code_scale_bits, first_weights) in REFERENCE_VECTORS {
         let tile = xorshift_words(0x1234_5678, code.spec().words() as usize);
         let values = decode_tile(code, &tile);
@@ -72,18 +72,26 @@ fn tail_biting_trellis_reference_vectors_and_spec() {
         );
         assert_eq!(weights[..4].iter().map(|w| w.to_bits()).collect::<Vec<_>>(), first_weights, "{code:?}");
     }
+}
 
-    let json = r#"{"type": "TailBitingTrellisSpec", "input_hadamard_block": 512, "output_hadamard_block": 128,
-        "bits_per_weight": [1, 1.5, 2, 2.5, 3.0, 3.5, 4, 5, 6.0], "code_scales": [1, 1, 1, 1, 1, 1, 1, 1, 1]}"#;
-    let AnyWeightMatrixSpec::TailBitingTrellisSpec(spec) = serde_json::from_str(json).unwrap() else {
-        panic!("expected TailBitingTrellisSpec");
+#[uzu_test]
+fn tail_biting_trellis_spec_reads_from_hybrid_spec() {
+    let hybrid = |input_block: u32, bits_per_weight: &str| {
+        format!(
+            r#"{{"type": "HybridSpec", "adapter_spec": null, "quantization_spec": {{"type": "TailBitingTrellisSpec",
+            "bits_per_weight": {bits_per_weight}, "code_scales": [1, 1, 1, 1, 1, 1, 1, 1, 1]}},
+            "incoherence_spec": {{"type": "PackedHadamardSpec", "block_size": {input_block},
+            "processing_mode": "input_output", "output_block_size": 128}}}}"#
+        )
     };
-    assert_eq!(*spec.bits_per_weight, TailBitingTrellisCode::ALL);
-    assert!(spec.validate(9, 256, 512).is_ok());
-    assert!(spec.validate(9, 0, 512).is_err());
-    assert!(serde_json::from_str::<TailBitingTrellisSpec>(
-        r#"{"type": "TailBitingTrellisSpec", "input_hadamard_block": 512, "output_hadamard_block": 128, "bits_per_weight": [2.25], "code_scales": [1]}"#
-    ).is_err());
+    let all_codes = "[1, 1.5, 2, 2.5, 3.0, 3.5, 4, 5, 6.0]";
+    let spec: AnyWeightMatrixSpec = serde_json::from_str(&hybrid(512, all_codes)).unwrap();
+    let (trellis, hadamard) = TailBitingTrellisSpec::from_hybrid(&spec).unwrap();
+    assert_eq!(*trellis.bits_per_weight, TailBitingTrellisCode::ALL);
+    assert!(trellis.validate(hadamard, 9, 256, 512).is_ok());
+    assert!(trellis.validate(hadamard, 9, 0, 512).is_err());
+    assert!(trellis.validate(hadamard, 9, 256, 1024).is_err());
+    assert!(serde_json::from_str::<AnyWeightMatrixSpec>(&hybrid(512, "[2.25]")).is_err());
 }
 
 #[cfg(backend = "metal")]
