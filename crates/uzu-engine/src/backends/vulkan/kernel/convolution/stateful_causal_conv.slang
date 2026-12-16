@@ -7,7 +7,7 @@ func StatefulCausalConv<T: IStorageFloat>(
   [[Optional("has_taps")]] Ptr<T, Access.Read> taps,
   Ptr<float, Access.Read> weights,
   [[Optional("has_biases")]] Ptr<float, Access.Read> biases,
-  [[Optional("has_state")]] Ptr<float, Access.Read> tail,
+  Ptr<float, Access.Read> tail,
   Ptr<T, Access.ReadWrite> output,
   uint suffix_length,
   uint input_row_stride,
@@ -17,20 +17,18 @@ func StatefulCausalConv<T: IStorageFloat>(
   [[Axis("channels", "256")]] uint channel,
   [[Specialize]] uint channels,
   [[Specialize]] uint kernel_size,
-  [[Specialize]] uint group_size,
   [[Specialize]] bool has_taps,
+  [[Specialize]] [[Optional("has_taps")]] uint group_size,
   [[Specialize]] bool has_biases,
-  [[Specialize]] bool has_state,
 ) {
   let history = kernel_size - 1;
   var sum = has_biases ? biases[channel] : 0.0;
   for (uint tap = 0; tap < kernel_size; tap++) {
-    // Tap `kernel_size - 1` is the current token; earlier taps reach into the tail.
     let context_index = token + tap;
     var value = 0.0;
     if (context_index >= history) {
       value = input[(context_index - history) * input_row_stride + channel].toFloat();
-    } else if (has_state) {
+    } else {
       value = tail[context_index * channels + channel];
     }
     var weight = weights[channel * kernel_size + tap];
@@ -54,7 +52,6 @@ func StatefulCausalConvAdvance<T: IStorageFloat>(
   [[Specialize]] uint kernel_size,
 ) {
   let history = kernel_size - 1;
-  // Ascending rows only read rows at or after the one they write, so the shift is safe in place.
   for (uint row = 0; row < history; row++) {
     let source = row + suffix_length;
     tail[row * channels + channel] = source < history ? tail[source * channels + channel]

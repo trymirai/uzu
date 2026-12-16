@@ -11,7 +11,7 @@ pub fn stateful_causal_conv<T: DataTypeRepr + Float>(
     #[optional(has_taps)] taps: Option<*const T>,
     weights: *const f32,
     #[optional(has_biases)] biases: Option<*const f32>,
-    #[optional(has_state)] tail: Option<*const f32>,
+    tail: *const f32,
     output: *mut T,
     suffix_length: u32,
     input_row_stride: u32,
@@ -19,12 +19,13 @@ pub fn stateful_causal_conv<T: DataTypeRepr + Float>(
     output_row_stride: u32,
     #[specialize] channels: u32,
     #[specialize] kernel_size: u32,
-    #[specialize] group_size: u32,
     #[specialize] has_taps: bool,
+    #[specialize]
+    #[optional(has_taps)]
+    group_size: Option<u32>,
     #[specialize] has_biases: bool,
-    #[specialize] has_state: bool,
 ) {
-    let (channels, kernel_size, group_size) = (channels as usize, kernel_size as usize, group_size as usize);
+    let (channels, kernel_size) = (channels as usize, kernel_size as usize);
     let history = kernel_size - 1;
     let input_at = |token: usize, channel: usize| unsafe {
         (*input.add(token * input_row_stride as usize + channel)).to_f32().unwrap()
@@ -37,15 +38,15 @@ pub fn stateful_causal_conv<T: DataTypeRepr + Float>(
                 0.0
             };
             for tap in 0..kernel_size {
-                // Tap `kernel_size - 1` is the current token; earlier taps reach into the tail.
                 let value = match (token + tap).checked_sub(history) {
                     Some(source) => input_at(source, channel),
-                    None if has_state => unsafe { *tail.unwrap().add((token + tap) * channels + channel) },
-                    None => 0.0,
+                    None => unsafe { *tail.add((token + tap) * channels + channel) },
                 };
                 let mut weight = unsafe { *weights.add(channel * kernel_size + tap) };
                 if has_taps {
-                    let index = token * taps_row_stride.unwrap() as usize + channel / group_size * kernel_size + tap;
+                    let index = token * taps_row_stride.unwrap() as usize
+                        + channel / group_size.unwrap() as usize * kernel_size
+                        + tap;
                     weight += unsafe { *taps.unwrap().add(index) }.to_f32().unwrap();
                 }
                 sum += value * weight;
@@ -67,8 +68,6 @@ pub fn stateful_causal_conv_advance<T: DataTypeRepr + Float>(
 ) {
     let (channels, history, suffix) = (channels as usize, kernel_size as usize - 1, suffix_length as usize);
     for channel in 0..channels {
-        // Row `row` of the new tail is row `row + suffix` of the old tail followed by the suffix. Ascending rows
-        // only read rows at or after the one they write, so the shift is safe in place.
         for row in 0..history {
             let source = row + suffix;
             let value = if source < history {
