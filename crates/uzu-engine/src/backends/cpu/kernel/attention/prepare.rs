@@ -7,6 +7,7 @@ use crate::{
         common::gpu_types::{
             kv_layout,
             qkv_norm::{QKVL2Op, QKVNormParams},
+            query_logits::{LogScalingParams, RelativeBiasParams},
             rope::{RoPEGridParams, RoPEKind},
             trie::TrieNode,
         },
@@ -51,6 +52,11 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
     #[optional(has_trie)] trie: Option<*const TrieNode>,
     #[optional(pool_keys && (rope_kind == RoPEKind::ContiguousGrid || rope_kind == RoPEKind::InterleavedGrid))]
     raw_rope_coordinates: Option<*mut u32>,
+    #[optional(has_relative_bias)] relative_states: Option<*const ElementT>,
+    #[optional(has_relative_bias)] relative_profiles: Option<*const f32>,
+    #[optional(has_relative_bias)] relative_logits: Option<*mut bf16>,
+    #[optional(has_relative_bias)] relative_bias: Option<RelativeBiasParams>,
+    #[optional(has_log_scaling)] log_scaling: Option<LogScalingParams>,
     #[specialize] rope_kind: RoPEKind,
     #[specialize] num_kv_heads: u32,
     #[specialize] backend_opaque_layout: u32,
@@ -62,6 +68,11 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
     #[specialize] pool_keys: bool,
     #[specialize] compression_ratio: u32,
     #[specialize] has_trie: bool,
+    #[specialize] has_relative_bias: bool,
+    #[specialize]
+    #[optional(has_relative_bias)]
+    relative_channels: Option<u32>,
+    #[specialize] has_log_scaling: bool,
 ) {
     let head_dim = HEAD_DIM as usize;
     let has_rope = rope_kind != RoPEKind::None;
@@ -262,7 +273,37 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
                     }
                 }
             }
-            unsafe { *scales.unwrap().add(scale_index) = scale };
+            let log_scale = if has_log_scaling && is_query {
+                let log_scaling = log_scaling.unwrap();
+                let position = (log_scaling.position_offset + height + 1) as f32;
+                1.0 + log_scaling.alpha * (position / log_scaling.position_floor as f32).max(1.0).ln()
+            } else {
+                1.0
+            };
+            unsafe { *scales.unwrap().add(scale_index) = bf16::from_f32(scale.to_f32() * log_scale) };
+            if has_relative_bias && is_query {
+                let relative_bias = relative_bias.unwrap();
+                let (channels, extent) = (relative_channels.unwrap() as usize, relative_bias.extent as usize);
+                let states: Vec<f32> = (0..channels)
+                    .map(|channel| {
+                        let index = (token * input_row_stride) as usize + head as usize * channels + channel;
+                        unsafe { *relative_states.unwrap().add(index) }.to_f32().unwrap()
+                    })
+                    .collect();
+                let norm = states.iter().map(|state| state * state).sum::<f32>().sqrt();
+                let factor = (relative_bias.clip_threshold / (norm + relative_bias.clip_epsilon)).min(1.0) * log_scale;
+                for distance in 0..extent {
+                    let logit = states
+                        .iter()
+                        .enumerate()
+                        .map(|(channel, state)| {
+                            state * factor * unsafe { *relative_profiles.unwrap().add(channel * extent + distance) }
+                        })
+                        .sum::<f32>();
+                    let index = ((token * num_q_heads + head) as usize) * extent + distance;
+                    unsafe { *relative_logits.unwrap().add(index) = bf16::from_f32(logit) };
+                }
+            }
         }
     }
 }

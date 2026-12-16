@@ -3,6 +3,7 @@ import attention.attention;
 import common.workgroup_reduction;
 import generated.kv_layout;
 import generated.qkv_norm;
+import generated.query_logits;
 import generated.rope;
 import generated.trie;
 
@@ -81,6 +82,11 @@ func AttentionPrepare<ElementT : IStorageFloat>(
     [[Optional("pool_keys")]] uint prefix_tokens,
     [[Optional("has_trie")]] Ptr<TrieNode, Access.Read> trie,
     [[Optional("pool_keys && (rope_kind == RoPEKind::ContiguousGrid || rope_kind == RoPEKind::InterleavedGrid)")]] Ptr<uint, Access.ReadWrite> raw_rope_coordinates,
+    [[Optional("has_relative_bias")]] Ptr<ElementT, Access.Read> relative_states,
+    [[Optional("has_relative_bias")]] Ptr<float, Access.Read> relative_profiles,
+    [[Optional("has_relative_bias")]] Ptr<bf16, Access.ReadWrite> relative_logits,
+    [[Optional("has_relative_bias")]] RelativeBiasParams relative_bias,
+    [[Optional("has_log_scaling")]] LogScalingParams log_scaling,
     [[Groups("suffix_length")]] uint token,
     [[Groups("(num_q_heads + num_kv_heads * (if pool_keys { 1 } else { 2 })).div_ceil(2)")]] uint head_pair,
     [[Threads("64")]] uint tid,
@@ -96,6 +102,9 @@ func AttentionPrepare<ElementT : IStorageFloat>(
     [[Specialize]] bool pool_keys,
     [[Specialize]] uint compression_ratio,
     [[Specialize]] bool has_trie,
+    [[Specialize]] bool has_relative_bias,
+    [[Specialize]] [[Optional("has_relative_bias")]] uint relative_channels,
+    [[Specialize]] bool has_log_scaling,
 ) {
   static_assert(SIMD_SIZE == 32, "logical 32-lane segments inside Threads(64)");
   let invocation = subgroup_invocation();
@@ -233,6 +242,11 @@ func AttentionPrepare<ElementT : IStorageFloat>(
   attention_rotate<64>(values, dims, lane);
   int codes[ATTENTION_DIMS];
   let scale = attention_quantize<64>(values, dims, codes);
+  let log_scale = has_log_scaling && is_query
+    ? 1.0 + log_scaling.alpha * log(max(
+        float(log_scaling.position_offset + token_height + 1) / float(log_scaling.position_floor), 1.0
+      ))
+    : 1.0;
 
   if (active) {
     if (is_query) {
@@ -242,7 +256,7 @@ func AttentionPrepare<ElementT : IStorageFloat>(
         q_codes[query_row * HEAD_DIM + first + a] = int8_t(codes[a]);
       }
       if (lane == 0) {
-        q_scales[query_row] = scale;
+        q_scales[query_row] = bf16.fromFloat(scale.toFloat() * log_scale);
       }
     } else {
       let kv_row = (kv_token_offset + token) * num_kv_heads + head - num_q_heads - (is_key ? 0 : num_kv_heads);
@@ -260,6 +274,32 @@ func AttentionPrepare<ElementT : IStorageFloat>(
         if (lane == 0) {
           v_scales[kv_row] = scale;
         }
+      }
+    }
+  }
+  if (has_relative_bias) {
+    let states = token * input_row_stride + head * relative_channels;
+    var squares = 0.0;
+    if (is_query) {
+      for (uint channel = lane; channel < relative_channels; channel += SIMD_SIZE) {
+        let state = relative_states[states + channel].toFloat();
+        squares = fma(state, state, squares);
+      }
+    }
+    let norm = sqrt(segment_reduce<Sum<float>, 64>(squares, SIMD_SIZE));
+    if (is_query) {
+      let factor = min(relative_bias.clip_threshold / (norm + relative_bias.clip_epsilon), 1.0) * log_scale;
+      let logits = (token * num_q_heads + head) * relative_bias.extent;
+      for (uint distance = lane; distance < relative_bias.extent; distance += SIMD_SIZE) {
+        var logit = 0.0;
+        for (uint channel = 0; channel < relative_channels; channel++) {
+          logit = fma(
+            relative_states[states + channel].toFloat() * factor,
+            relative_profiles[channel * relative_bias.extent + distance],
+            logit
+          );
+        }
+        relative_logits[logits + distance] = bf16.fromFloat(logit);
       }
     }
   }
