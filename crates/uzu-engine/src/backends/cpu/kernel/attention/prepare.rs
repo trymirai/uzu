@@ -7,7 +7,6 @@ use crate::{
         common::gpu_types::{
             kv_layout,
             qkv_norm::{QKVL2Op, QKVNormParams},
-            query_logits::{LogScalingParams, RelativeBiasParams},
             rope::{RoPEGridParams, RoPEKind},
             trie::TrieNode,
         },
@@ -47,16 +46,13 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
     kv_token_offset: u32,
     input_row_stride: u32,
     suffix_length: u32,
-    query_rows: u32,
     #[optional(pool_keys)] prefix_tokens: Option<u32>,
+    #[optional(has_log_scaling)] log_scaling_position_offset: Option<u32>,
     #[optional(has_trie)] trie: Option<*const TrieNode>,
     #[optional(pool_keys && (rope_kind == RoPEKind::ContiguousGrid || rope_kind == RoPEKind::InterleavedGrid))]
     raw_rope_coordinates: Option<*mut u32>,
-    #[optional(has_relative_bias)] relative_states: Option<*const ElementT>,
     #[optional(has_relative_bias)] relative_profiles: Option<*const f32>,
     #[optional(has_relative_bias)] relative_logits: Option<*mut bf16>,
-    #[optional(has_relative_bias)] relative_bias: Option<RelativeBiasParams>,
-    #[optional(has_log_scaling)] log_scaling: Option<LogScalingParams>,
     #[specialize] rope_kind: RoPEKind,
     #[specialize] num_kv_heads: u32,
     #[specialize] backend_opaque_layout: u32,
@@ -72,7 +68,25 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
     #[specialize]
     #[optional(has_relative_bias)]
     relative_channels: Option<u32>,
+    #[specialize]
+    #[optional(has_relative_bias)]
+    relative_extent: Option<u32>,
+    #[specialize]
+    #[optional(has_relative_bias)]
+    relative_offset: Option<u32>,
+    #[specialize]
+    #[optional(has_relative_bias)]
+    relative_clip_threshold: Option<f32>,
+    #[specialize]
+    #[optional(has_relative_bias)]
+    relative_clip_epsilon: Option<f32>,
     #[specialize] has_log_scaling: bool,
+    #[specialize]
+    #[optional(has_log_scaling)]
+    log_scaling_alpha: Option<f32>,
+    #[specialize]
+    #[optional(has_log_scaling)]
+    log_scaling_position_floor: Option<u32>,
 ) {
     let head_dim = HEAD_DIM as usize;
     let has_rope = rope_kind != RoPEKind::None;
@@ -96,7 +110,6 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
     let block_start = prefix - prefix % ratio.max(1);
     let raw_row = |row: usize| unsafe { raw_keys.unwrap().add(row * head_dim) };
     let rope_coordinates = raw_rope_coordinates.map(|coordinates| coordinates.cast::<[u32; 3]>());
-    let gqa_factor = num_q_heads / num_kv_heads;
     let v_head_start = num_q_heads + num_kv_heads;
     let head_count = if pool_keys {
         v_head_start
@@ -256,7 +269,7 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
                 1.0
             });
             let scale_index = if is_query {
-                ((head / gqa_factor) * query_rows + (head % gqa_factor) * suffix_length + token) as usize
+                (head * suffix_length + token) as usize
             } else {
                 ((kv_token_offset + token) * num_kv_heads + kv_head) as usize
             };
@@ -274,24 +287,25 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
                 }
             }
             let log_scale = if has_log_scaling && is_query {
-                let log_scaling = log_scaling.unwrap();
-                let position = (log_scaling.position_offset + height + 1) as f32;
-                1.0 + log_scaling.alpha * (position / log_scaling.position_floor as f32).max(1.0).ln()
+                let position = (log_scaling_position_offset.unwrap() + height + 1) as f32;
+                1.0 + log_scaling_alpha.unwrap() * (position / log_scaling_position_floor.unwrap() as f32).max(1.0).ln()
             } else {
                 1.0
             };
             unsafe { *scales.unwrap().add(scale_index) = bf16::from_f32(scale.to_f32() * log_scale) };
             if has_relative_bias && is_query {
-                let relative_bias = relative_bias.unwrap();
-                let (channels, extent) = (relative_channels.unwrap() as usize, relative_bias.extent as usize);
+                let (channels, extent) = (relative_channels.unwrap() as usize, relative_extent.unwrap() as usize);
                 let states: Vec<f32> = (0..channels)
                     .map(|channel| {
-                        let index = (token * input_row_stride) as usize + head as usize * channels + channel;
-                        unsafe { *relative_states.unwrap().add(index) }.to_f32().unwrap()
+                        let index = (token * input_row_stride + relative_offset.unwrap()) as usize
+                            + head as usize * channels
+                            + channel;
+                        unsafe { *qkvg.add(index) }.to_f32().unwrap()
                     })
                     .collect();
                 let norm = states.iter().map(|state| state * state).sum::<f32>().sqrt();
-                let factor = (relative_bias.clip_threshold / (norm + relative_bias.clip_epsilon)).min(1.0) * log_scale;
+                let factor =
+                    (relative_clip_threshold.unwrap() / (norm + relative_clip_epsilon.unwrap())).min(1.0) * log_scale;
                 for distance in 0..extent {
                     let logit = states
                         .iter()

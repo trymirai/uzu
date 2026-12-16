@@ -56,7 +56,13 @@ fn bench_backend<B: Backend>(c: &mut Criterion) {
         false,
         false,
         None,
+        None,
+        None,
+        None,
+        None,
         false,
+        None,
+        None,
     )
     .expect("kernel");
     let norm_params = QKVNormParams {
@@ -122,15 +128,12 @@ fn bench_backend<B: Backend>(c: &mut Criterion) {
                         PREFIX_TOKENS,
                         input_row_stride,
                         suffix_length,
-                        NUM_Q_HEADS / NUM_KV_HEADS * suffix_length,
+                        None,
                         None,
                         None::<&<B as Backend>::GlobalGpuBuffer>,
                         None::<&mut <B as Backend>::GlobalGpuBuffer>,
                         None::<&B::GlobalGpuBuffer>,
-                        None::<&B::GlobalGpuBuffer>,
                         None::<&mut B::GlobalGpuBuffer>,
-                        None,
-                        None,
                         command_buffer,
                     );
                 },

@@ -22,7 +22,6 @@ pub mod moe;
 pub mod qkv_norm;
 pub mod quantization;
 pub mod quantization_method;
-pub mod query_logits;
 pub mod ring;
 pub mod rope;
 pub mod trellis_open;

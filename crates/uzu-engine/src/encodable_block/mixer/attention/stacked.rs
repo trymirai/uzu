@@ -1,10 +1,9 @@
 use crate::{
     backends::common::{
         Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder, GpuBuffer, Subbuffer,
-        gpu_types::query_logits::RelativeBiasParams,
         kernel::{attention::TokenLogitBiasConfig, matmul::MatmulA},
     },
-    config::token_mixer::attention::{AttentionConfig, ProjectionLayout, StackedProjectionConfig},
+    config::token_mixer::attention::{AttentionConfig, ProjectionLayout, RelativeBiasConfig, StackedProjectionConfig},
     data_type::DataType,
     encodable_block::{
         convolution::StatefulCausalConv,
@@ -26,9 +25,9 @@ pub struct StackedProjection<B: Backend> {
     data_type: DataType,
     key_value_dim: u32,
     query_stack_dim: u32,
-    relative_offset: u32,
+    pub relative_offset: u32,
     sink_offset: u32,
-    pub relative_bias: RelativeBiasParams,
+    pub relative_bias: RelativeBiasConfig,
     pub relative_profiles: B::GlobalGpuBuffer,
     key_value_projections: Option<[OutputStack<B>; 2]>,
     key_value_sources: [KeyValueSource; 2],
@@ -155,11 +154,7 @@ impl<B: Backend> StackedProjection<B> {
             query_stack_dim,
             relative_offset,
             sink_offset,
-            relative_bias: RelativeBiasParams {
-                extent: relative_extent,
-                clip_threshold: relative_config.clip_config.threshold,
-                clip_epsilon: relative_config.clip_config.epsilon,
-            },
+            relative_bias: relative_config.clone(),
             relative_profiles,
             key_value_projections,
             key_value_sources,
@@ -249,14 +244,6 @@ impl<B: Backend> StackedProjection<B> {
             )?;
         }
         Ok(key_values)
-    }
-
-    pub fn relative_states<'a>(
-        &self,
-        projections: &'a StackedProjections<B>,
-    ) -> Subbuffer<'a, dyn GpuBuffer<B>, false> {
-        (&projections.query as &dyn GpuBuffer<B>)
-            .subrange(self.relative_offset as usize * self.data_type.size_in_bytes()..)
     }
 
     pub fn sinks<'a>(
