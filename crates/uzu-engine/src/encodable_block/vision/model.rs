@@ -341,17 +341,15 @@ impl<B: Backend> VisionModel<B> {
         }
 
         // merger
-        let token_grid: CellGrid;
-        let embeddings: B::ScratchBuffer;
         if let Some(merger_norm) = &self.merger_norm {
-            let normalized = merger_norm
+            stream = merger_norm
                 .encode(&stream, class_rows, patch_rows, None::<&mut B::ScratchBuffer>, command_buffer)
                 .map_err(VisionEncodeError::Backend)?;
-            token_grid = grid.merged();
-            embeddings = self.merger_mlp.encode(normalized, token_grid.cell_count(), command_buffer)?
-        } else {
-            panic!("Not implemented")
+        } else if class_rows > 0 {
+            stream = self.remove_class_token(&stream, patch_rows, command_buffer)?;
         }
+        let token_grid = grid.merged();
+        let embeddings = self.merger_mlp.encode(stream, token_grid.cell_count(), command_buffer)?;
 
         Ok(VisionEncodedImage {
             embeddings,
@@ -430,6 +428,22 @@ impl<B: Backend> VisionModel<B> {
         command_buffer.encode_copy(cls_emb, output.subrange_mut(..row_size));
         command_buffer.encode_copy(stream.subrange(..patches_size), output.subrange_mut(row_size..));
         Ok(output)
+    }
+
+    fn remove_class_token(
+        &self,
+        stream: &B::ScratchBuffer,
+        patch_rows: u32,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<B::ScratchBuffer, VisionEncodeError<B>> {
+        let model_dim = self.config.encoder_config.model_dim;
+        let row_size = size_for_shape(&[model_dim], self.data_type);
+        let patches_size = size_for_shape(&[patch_rows, model_dim], self.data_type);
+        let mut patches = command_buffer
+            .allocate_scratch_for_shape(&[patch_rows, model_dim], self.data_type)
+            .map_err(VisionEncodeError::Backend)?;
+        command_buffer.encode_copy(stream.subrange(row_size..row_size + patches_size), &mut patches);
+        Ok(patches)
     }
 
     fn patch_grid(
