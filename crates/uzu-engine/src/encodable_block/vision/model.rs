@@ -12,7 +12,7 @@ use crate::{
             kernel::{VisionImagePreprocessKernel, VisionPatchifyKernel, vision_resize::ResizeTable},
         },
     },
-    config::vision::VisionConfig,
+    config::vision::{AnyImageAlphaBackgroundConfig, AnyImageSizeConfig, RgbColor, VisionConfig},
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
@@ -83,6 +83,7 @@ pub struct VisionEncodedImage<B: Backend> {
 pub struct VisionModel<B: Backend> {
     pub config: VisionConfig,
     data_type: DataType,
+    alpha_background: AlphaBackground,
     image_mean: B::GlobalGpuBuffer,
     image_std: B::GlobalGpuBuffer,
     image_preprocess_kernels: HashMap<PixelLayout, <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel>,
@@ -90,7 +91,7 @@ pub struct VisionModel<B: Backend> {
     patch_emb: Box<dyn Linear<B>>,
     pos_emb: VisionPositionEmbedding<B>,
     layers: Box<[VisionLayer<B>]>,
-    merger_norm: Normalization<B>,
+    merger_norm: Option<Normalization<B>>,
     merger_mlp: UngatedMlp<B>,
 }
 
@@ -119,6 +120,19 @@ impl<B: Backend> VisionModel<B> {
             });
         }
 
+        let alpha_background = match &config.preprocessing_config.alpha_background_config {
+            AnyImageAlphaBackgroundConfig::ImageSolidBackgroundConfig(config) => AlphaBackground {
+                cell_size: 0,
+                light: rgb_channels(&config.color),
+                dark: rgb_channels(&config.color),
+            },
+            AnyImageAlphaBackgroundConfig::ImageCheckerboardBackgroundConfig(config) => AlphaBackground {
+                cell_size: config.cell_size,
+                light: rgb_channels(&config.light),
+                dark: rgb_channels(&config.dark),
+            },
+        };
+
         let mut image_preprocess_kernels = HashMap::new();
         for layout in PixelLayout::ALL {
             let kernel = <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(context, layout)
@@ -137,7 +151,7 @@ impl<B: Backend> VisionModel<B> {
             patch_dim,
             model_dim,
             data_type,
-            true,
+            config.encoder_config.has_patch_embedding_biases,
             &parameter_tree.subtree("patch_embedding"),
             context,
         )
@@ -169,17 +183,22 @@ impl<B: Backend> VisionModel<B> {
             layers.push(vision_layer);
         }
 
-        let merger_norm = Normalization::new(
-            model_dim,
-            data_type,
-            data_type,
-            None,
-            ShortcutMode::None,
-            &config.encoder_config.merger_norm_config,
-            &parameter_tree.subtree("merger_norm"),
-            context,
-        )
-        .await?;
+        let merger_norm = if let Some(merger_norm_config) = &config.encoder_config.merger_norm_config {
+            let normalization = Normalization::new(
+                model_dim,
+                data_type,
+                data_type,
+                None,
+                ShortcutMode::None,
+                merger_norm_config,
+                &parameter_tree.subtree("merger_norm"),
+                context,
+            )
+            .await?;
+            Some(normalization)
+        } else {
+            None
+        };
 
         let merged_dim = model_dim * config.encoder_config.spatial_merge_size.pow(2);
         let merger_mlp = UngatedMlp::new(
@@ -187,7 +206,7 @@ impl<B: Backend> VisionModel<B> {
             &config.encoder_config.merger_mlp_config,
             &parameter_tree.subtree("merger_mlp"),
             merged_dim,
-            merged_dim,
+            config.encoder_config.merger_hidden_dim,
             config.encoder_config.output_dim,
             context,
         )
@@ -201,6 +220,7 @@ impl<B: Backend> VisionModel<B> {
         Ok(Self {
             config,
             data_type,
+            alpha_background,
             image_mean,
             image_std,
             image_preprocess_kernels,
@@ -262,12 +282,17 @@ impl<B: Backend> VisionModel<B> {
         }
 
         // merger
-        let normalized = self
-            .merger_norm
-            .encode(&stream, 0, rows, None::<&mut B::ScratchBuffer>, command_buffer)
-            .map_err(VisionEncodeError::Backend)?;
-        let token_grid = grid.merged();
-        let embeddings = self.merger_mlp.encode(normalized, token_grid.cell_count(), command_buffer)?;
+        let token_grid: CellGrid;
+        let embeddings: B::ScratchBuffer;
+        if let Some(merger_norm) = &self.merger_norm {
+            let normalized = merger_norm
+                .encode(&stream, 0, rows, None::<&mut B::ScratchBuffer>, command_buffer)
+                .map_err(VisionEncodeError::Backend)?;
+            token_grid = grid.merged();
+            embeddings = self.merger_mlp.encode(normalized, token_grid.cell_count(), command_buffer)?
+        } else {
+            panic!("Not implemented")
+        }
 
         Ok(VisionEncodedImage {
             embeddings,
@@ -294,13 +319,6 @@ impl<B: Backend> VisionModel<B> {
             .allocate_scratch((width * height * ENCODER_IMAGE_CHANNELS) as usize)
             .map_err(VisionEncodeError::Backend)?;
 
-        // Default configuration for qwen models. Another models could have another values.
-        let alpha_background = AlphaBackground {
-            cell_size: 0,
-            light: [u8::MAX as u32; 3],
-            dark: [u8::MAX as u32; 3],
-        };
-
         let x_table = ResizeTable::new(image.width, width);
         let y_table = ResizeTable::new(image.height, height);
         let x_windows =
@@ -324,7 +342,7 @@ impl<B: Backend> VisionModel<B> {
             &mut pixels,
             width,
             height,
-            alpha_background,
+            self.alpha_background,
             &x_windows,
             &x_weights,
             x_table.window_capacity,
@@ -341,18 +359,26 @@ impl<B: Backend> VisionModel<B> {
         &self,
         image: &VisionImage,
     ) -> Result<CellGrid, VisionImageError> {
+        let AnyImageSizeConfig::ImageResizeConfig(image_resize) =
+            self.config.preprocessing_config.image_size_config.clone()
+        else {
+            panic!("Not implemented!")
+        };
         let config = &self.config.encoder_config;
-        let preprocessing_config = &self.config.preprocessing_config;
         patch_grid(
             image,
             config.patch_size,
             config.spatial_merge_size,
             config.temporal_patch_size,
             config.model_dim,
-            preprocessing_config.min_pixels,
-            preprocessing_config.max_pixels,
+            image_resize.min_pixels,
+            image_resize.max_pixels,
         )
     }
+}
+
+fn rgb_channels(color: &RgbColor) -> [u32; ENCODER_IMAGE_CHANNELS as usize] {
+    [color.red, color.green, color.blue]
 }
 
 fn channel_buffer<B: Backend>(
