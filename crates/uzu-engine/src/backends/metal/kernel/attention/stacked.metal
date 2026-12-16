@@ -3,7 +3,7 @@
 
 using namespace metal;
 
-static inline float log_scale(uint position, float alpha, uint position_floor) {
+METAL_FUNC float log_scale(uint position, float alpha, uint position_floor) {
   return 1.0f + alpha * precise::log(max((float(position) + 1.0f) / float(position_floor), 1.0f));
 }
 

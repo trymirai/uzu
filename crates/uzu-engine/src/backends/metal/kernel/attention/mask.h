@@ -116,7 +116,7 @@ struct VisibleKeyBlocks {
   }
 };
 
-static inline float relative_bias(
+METAL_FUNC float relative_bias(
     const device bfloat* relative_logits,
     const uint relative_extent,
     const uint token,
