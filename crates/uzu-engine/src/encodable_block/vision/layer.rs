@@ -23,7 +23,10 @@ use crate::{
         mlp::{MlpEncodeError, UngatedMlp, UngatedMlpNewError},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         residual::SublayerInput,
-        vision::head_padding::{HeadPaddedLinear, PaddedSide, linear_rows_count},
+        vision::{
+            head_padding::{HeadPaddedLinear, PaddedSide, linear_rows_count},
+            layer_scale::{LayerScale, LayerScaleNewError},
+        },
     },
     safetensors::ParameterTree,
 };
@@ -41,6 +44,8 @@ pub enum VisionLayerNewError<B: Backend> {
         rope_dim: u32,
         head_dim: u32,
     },
+    #[error("Layer scale error: {0}")]
+    LayerScale(#[from] LayerScaleNewError<B>),
     #[error("Linear error: {0}")]
     Linear(#[from] LinearBlockError<B>),
     #[error("Normalization error: {0}")]
@@ -64,8 +69,10 @@ pub enum VisionLayerEncodeError<B: Backend> {
 pub struct VisionLayer<B: Backend> {
     pre_attention_norm: Normalization<B>,
     attention: Attention<B>,
+    attention_scale: Option<LayerScale<B>>,
     pre_mlp_norm: Normalization<B>,
     mlp: UngatedMlp<B>,
+    mlp_scale: Option<LayerScale<B>>,
     residual_add: <B::Kernels as Kernels<B>>::TensorAddScaleKernel,
     model_dim: u32,
 }
@@ -141,14 +148,25 @@ impl<B: Backend> VisionLayer<B> {
         )
         .await?;
 
+        let (attention_scale, mlp_scale) = if config.has_layer_scale {
+            let attention_scale =
+                LayerScale::new(data_type, "attention_scale", model_dim, parameter_tree, context).await?;
+            let mlp_scale = LayerScale::new(data_type, "mlp_scale", model_dim, parameter_tree, context).await?;
+            (Some(attention_scale), Some(mlp_scale))
+        } else {
+            (None, None)
+        };
+
         let residual_add = <B::Kernels as Kernels<B>>::TensorAddScaleKernel::new(context, data_type, true, true)
             .map_err(VisionLayerNewError::Backend)?;
 
         Ok(Self {
             pre_attention_norm,
             attention,
+            attention_scale,
             pre_mlp_norm,
             mlp,
+            mlp_scale,
             residual_add,
             model_dim,
         })
@@ -170,7 +188,12 @@ impl<B: Backend> VisionLayer<B> {
             .encode(&stream, 0, linear_rows, None::<&mut B::ScratchBuffer>, command_buffer)
             .map_err(VisionLayerEncodeError::Backend)?;
 
-        let attention = self.attention.encode(SublayerInput::Single(hidden), batch_dim, None, command_buffer)?;
+        let mut attention = self.attention.encode(SublayerInput::Single(hidden), batch_dim, None, command_buffer)?;
+        if let Some(attention_scale) = &self.attention_scale {
+            attention = attention_scale
+                .encode(&attention, row_count, command_buffer)
+                .map_err(VisionLayerEncodeError::Backend)?;
+        }
 
         self.residual_add.encode(
             None::<&B::ScratchBuffer>,
@@ -187,7 +210,10 @@ impl<B: Backend> VisionLayer<B> {
             .encode(&stream, 0, linear_rows, None::<&mut B::ScratchBuffer>, command_buffer)
             .map_err(VisionLayerEncodeError::Backend)?;
 
-        let mlp = self.mlp.encode(hidden, linear_rows, command_buffer)?;
+        let mut mlp = self.mlp.encode(hidden, linear_rows, command_buffer)?;
+        if let Some(mlp_scale) = &self.mlp_scale {
+            mlp = mlp_scale.encode(&mlp, row_count, command_buffer).map_err(VisionLayerEncodeError::Backend)?;
+        }
 
         self.residual_add.encode(
             None::<&B::ScratchBuffer>,
