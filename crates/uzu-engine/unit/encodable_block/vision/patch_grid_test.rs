@@ -74,6 +74,11 @@ fn vision_image_padding() {
     assert_eq!(grid(5, 9, 180).unwrap(), CellGrid::new(4, 6, 2));
     // The aspect ratio limit is for resizing only
     assert_eq!(grid(201, 1, 804).unwrap(), CellGrid::new(102, 2, 2));
+    // Inkling: 40x40 blocks of 2x2 patches, one frame per patch
+    for (width, height, expected) in [(640, 480, CellGrid::new(32, 24, 2)), (641, 479, CellGrid::new(34, 24, 2))] {
+        let image = rgba_image(width, height, (width * height * 4) as usize);
+        assert_eq!(patch_grid(&image, 20, 2, 1, 1024, &padding).unwrap(), expected);
+    }
     assert!(matches!(grid(5, 9, 179), Err(VisionImageError::PixelLength { .. })));
     assert!(matches!(grid(0, 4, 0), Err(VisionImageError::InvalidDimensions { .. })));
 }

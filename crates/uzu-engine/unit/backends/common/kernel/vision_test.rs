@@ -20,7 +20,7 @@ const IMAGE_MEAN: [f32; 3] = [0.5, 0.25, 0.0];
 const IMAGE_STD: [f32; 3] = [0.25, 0.5, 1.0];
 // An 8x12 image makes 4x6 patches of 2x2 pixels: three rows of two 2x2 merge blocks
 const PATCH_COUNT: usize = 24;
-const PATCH_DIM: usize = 3 * 2 * 2 * 2;
+const PATCH_FRAME_DIM: usize = 3 * 2 * 2;
 
 /// (x, y) of each patch: merge blocks go row by row, and so do the patches inside each block
 fn patch_order() -> Vec<(usize, usize)> {
@@ -42,11 +42,12 @@ fn expected_patches(
     pixels: &[u8],
     width: usize,
     height: usize,
+    frames: usize,
 ) -> Vec<bf16> {
     let mut expected = Vec::new();
     for (px, py) in patch_order() {
         for c in 0..3 {
-            for _frame in 0..2 {
+            for _frame in 0..frames {
                 for y in py * 2..py * 2 + 2 {
                     for x in px * 2..px * 2 + 2 {
                         let pixel = if x < width && y < height {
@@ -64,6 +65,7 @@ fn expected_patches(
 }
 
 fn check_kernels<B: Backend>() {
+    const PATCH_DIM: usize = 2 * PATCH_FRAME_DIM;
     let ctx = create_context::<B>();
     let mut commands = ctx.create_command_buffer(None, None).unwrap();
     let pixels: Vec<u8> = (0..8 * 12 * 3).map(|i| (i % 251) as u8).collect();
@@ -85,7 +87,7 @@ fn check_kernels<B: Backend>() {
     pos.encode(&table, &mut stream, 3, 4, 6, 2, MODEL_DIM as u32, (PATCH_COUNT * MODEL_DIM) as u32, &mut commands);
     submit_command_buffer(commands);
 
-    assert_eq!(buffer_to_vec::<B, bf16>(&ctx, &patches), expected_patches(&pixels, 8, 12));
+    assert_eq!(buffer_to_vec::<B, bf16>(&ctx, &patches), expected_patches(&pixels, 8, 12, 2));
     // Resize the 3x3 table to 4x6: the columns land on x = 0, 2/3, 4/3, 2 and the rows on y = 0, 2/5, .., 2.
     // The sum is rounded to BF16 once, when it is added to the stream.
     let mut expected_positions = Vec::new();
@@ -99,10 +101,11 @@ fn check_kernels<B: Backend>() {
     assert_eq!(buffer_to_vec::<B, bf16>(&ctx, &stream), expected_positions);
 }
 
-fn check_patchify_padding<B: Backend>() {
+fn check_patchify_padding<B: Backend>(frames: usize) {
     // The 5x9 image pads to 8x12, so the last column and the last row of patches are padding only
     const WIDTH: usize = 5;
     const HEIGHT: usize = 9;
+    let patches_length = PATCH_COUNT * PATCH_FRAME_DIM * frames;
     let ctx = create_context::<B>();
     let mut commands = ctx.create_command_buffer(None, None).unwrap();
     let pixels: Vec<u8> = (0..(WIDTH * HEIGHT * 3) as u8).collect();
@@ -110,24 +113,24 @@ fn check_patchify_padding<B: Backend>() {
     let means = create_buffer_with_data::<B, _>(&ctx, &IMAGE_MEAN);
     let stds = create_buffer_with_data::<B, _>(&ctx, &IMAGE_STD);
     // The padding overwrites whatever the output held
-    let mut patches = create_buffer_with_data::<B, _>(&ctx, &[bf16::ONE; PATCH_COUNT * PATCH_DIM]);
+    let mut patches = create_buffer_with_data::<B, _>(&ctx, &vec![bf16::ONE; patches_length]);
     let patchify = <B::Kernels as Kernels<B>>::VisionPatchifyKernel::new(&ctx, DataType::BF16, true).unwrap();
     patchify.encode(
         &rgb,
         WIDTH as u32,
         HEIGHT as u32,
         &mut patches,
-        (PATCH_COUNT * PATCH_DIM) as u32,
+        patches_length as u32,
         &means,
         &stds,
         2,
         2,
-        2,
+        frames as u32,
         &mut commands,
     );
     submit_command_buffer(commands);
 
-    assert_eq!(buffer_to_vec::<B, bf16>(&ctx, &patches), expected_patches(&pixels, WIDTH, HEIGHT));
+    assert_eq!(buffer_to_vec::<B, bf16>(&ctx, &patches), expected_patches(&pixels, WIDTH, HEIGHT, frames));
 }
 
 /// Source pixels with noisy colors and alphas from transparent to opaque
@@ -306,7 +309,10 @@ fn vision_kernels() {
 
 #[uzu_test]
 fn vision_patchify_padding() {
-    for_each_backend!(|B| check_patchify_padding::<B>());
+    // Inkling patches hold one frame, Qwen patches hold two
+    for frames in [1, 2] {
+        for_each_backend!(|B| check_patchify_padding::<B>(frames));
+    }
 }
 
 #[uzu_test]
@@ -321,16 +327,22 @@ fn vision_image_preprocess() {
         cell_size: 0,
         ..checkerboard
     };
+    let inkling = AlphaBackground {
+        cell_size: 8,
+        light: [204; 3],
+        dark: [153; 3],
+    };
     let sizes = [
         // The source size keeps the blended pixels as they are
         ((6, 4), (6, 4)),
+        ((17, 9), (17, 9)),
         ((5, 3), (8, 6)),
         ((9, 14), (4, 4)),
         // The Metal kernel makes 256 target pixels per threadgroup and reads 256 source columns at a time
         ((1200, 5), (300, 8)),
     ];
     for layout in PixelLayout::ALL {
-        for background in [solid, checkerboard] {
+        for background in [solid, checkerboard, inkling] {
             for (source, target) in sizes {
                 for_each_backend!(|B| check_image_preprocess::<B>(layout, source, target, background));
             }

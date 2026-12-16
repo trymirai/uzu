@@ -1,4 +1,4 @@
-use image::{DynamicImage, RgbImage};
+use image::{DynamicImage, RgbImage, RgbaImage};
 use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, kCGColorSpaceSRGB,
@@ -10,7 +10,7 @@ use objc2_image_io::{
 use crate::vision::image::VisionImageError;
 
 /// ImageIO applies the orientation (`irot`/`imir`) and converts colors to sRGB.
-/// CoreGraphics blends transparent pixels onto white itself, so the image is returned as RGB.
+/// Transparent images are returned as RGBA with straight alpha: the engine puts the model's background behind them.
 pub fn get_heic_image(
     image_bytes: &[u8],
     mut limits: image::Limits,
@@ -31,26 +31,38 @@ pub fn get_heic_image(
     limits.reserve_usize(bytes_per_row * height)?;
     let mut pixels = vec![0u8; bytes_per_row * height];
 
-    let alpha_info = CGImage::alpha_info(Some(&image));
-    let has_alpha = ![CGImageAlphaInfo::None, CGImageAlphaInfo::NoneSkipLast, CGImageAlphaInfo::NoneSkipFirst]
-        .contains(&alpha_info);
-    if has_alpha {
-        pixels.fill(u8::MAX);
-    }
     draw_image(&image, &mut pixels, width, height)?;
 
-    // CoreGraphics can't draw 8-bit RGB into 3 bytes per pixel, so the buffer has 4.
-    // NoneSkipLast leaves the fourth byte unspecified: drop it in place.
-    for index in 1..width * height {
-        pixels.copy_within(index * 4..index * 4 + 3, index * 3);
-    }
-    pixels.truncate(width * height * 3);
-
-    let image = RgbImage::from_raw(width as u32, height as u32, pixels).ok_or(VisionImageError::Heic("bad size"))?;
-    Ok(DynamicImage::ImageRgb8(image))
+    // The thumbnail has an alpha channel even when the file has none, so look at the pixels
+    let is_opaque = pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == u8::MAX);
+    let decoded = if is_opaque {
+        // CoreGraphics can't draw 8-bit RGB into 3 bytes per pixel, so the buffer has 4: drop the alpha in place.
+        for index in 1..width * height {
+            pixels.copy_within(index * 4..index * 4 + 3, index * 3);
+        }
+        pixels.truncate(width * height * 3);
+        RgbImage::from_raw(width as u32, height as u32, pixels).map(DynamicImage::ImageRgb8)
+    } else {
+        unpremultiply_alpha(&mut pixels);
+        RgbaImage::from_raw(width as u32, height as u32, pixels).map(DynamicImage::ImageRgba8)
+    };
+    decoded.ok_or(VisionImageError::Heic("bad size"))
 }
 
-/// Draws `image` onto `pixels` as 8-bit sRGB with a trailing padding byte.
+/// Restores straight alpha: CoreGraphics draws transparent images only with colors multiplied by alpha.
+fn unpremultiply_alpha(pixels: &mut [u8]) {
+    for [red, green, blue, alpha] in pixels.as_chunks_mut::<4>().0 {
+        let alpha = u32::from(*alpha);
+        if alpha == 0 {
+            continue;
+        }
+        for color in [red, green, blue] {
+            *color = ((u32::from(*color) * 255 + alpha / 2) / alpha).min(255) as u8;
+        }
+    }
+}
+
+/// Draws `image` onto `pixels` as 8-bit sRGB with premultiplied alpha.
 fn draw_image(
     image: &CGImage,
     pixels: &mut [u8],
@@ -59,7 +71,7 @@ fn draw_image(
 ) -> Result<(), VisionImageError> {
     let color_space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
         .ok_or(VisionImageError::Heic("no sRGB color space"))?;
-    let bitmap_info = CGImageAlphaInfo::NoneSkipLast.0;
+    let bitmap_info = CGImageAlphaInfo::PremultipliedLast.0;
     let context = unsafe {
         CGBitmapContextCreate(pixels.as_mut_ptr().cast(), width, height, 8, width * 4, Some(&color_space), bitmap_info)
     }
