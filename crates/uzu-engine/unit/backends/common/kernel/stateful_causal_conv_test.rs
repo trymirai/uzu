@@ -2,10 +2,7 @@ use half::bf16;
 use uzu_engine_macros::uzu_test;
 
 use crate::{
-    backends::common::{
-        Backend, BufferMut, BufferRef, Context, Kernels,
-        kernel::{StatefulCausalConvAdvanceKernel, StatefulCausalConvKernel},
-    },
+    backends::common::{Backend, BufferMut, BufferRef, Context, Kernels, kernel::StatefulCausalConvKernel},
     data_type::DataType,
     tests::{
         assert::assert_parity,
@@ -99,7 +96,7 @@ fn run_conv<B: Backend>(case: &ConvCase) {
     let taps_buffer = create_buffer_with_data::<B, bf16>(&context, &taps);
     let weights_buffer = create_buffer_with_data::<B, f32>(&context, &weights);
     let biases_buffer = create_buffer_with_data::<B, f32>(&context, &biases);
-    let tail_buffer = create_buffer_with_data::<B, f32>(&context, &tail);
+    let mut tail_buffer = create_buffer_with_data::<B, f32>(&context, &tail);
     let mut output = create_buffer_with_data::<B, bf16>(&context, &vec![bf16::ZERO; case.suffix * output_row_stride]);
     let mut command = context.create_command_buffer(None, None).unwrap();
     kernel.encode(
@@ -107,7 +104,7 @@ fn run_conv<B: Backend>(case: &ConvCase) {
         case.has_taps.then_some(&taps_buffer),
         &weights_buffer,
         Some(&biases_buffer),
-        &tail_buffer,
+        &mut tail_buffer,
         &mut output,
         case.suffix as u32,
         input_row_stride as u32,
@@ -127,11 +124,21 @@ fn run_conv<B: Backend>(case: &ConvCase) {
         output.chunks(output_row_stride).all(|row| row[CHANNELS..].iter().all(|&value| value == 0.0)),
         "{label}: wrote past its channels"
     );
+    let history: Vec<f32> = tail
+        .iter()
+        .copied()
+        .chain(input_f32.chunks(input_row_stride).flat_map(|row| row[..CHANNELS].iter().copied()))
+        .collect();
+    assert_eq!(
+        buffer_to_vec::<B, f32>(&context, &tail_buffer),
+        history[history.len() - HISTORY * CHANNELS..],
+        "{label}: tail"
+    );
 }
 
 #[uzu_test]
 fn stateful_causal_conv_matches_reference() {
-    for suffix in [2, 6] {
+    for suffix in [1, 2, 7] {
         for has_taps in [false, true] {
             let case = ConvCase {
                 suffix,
@@ -139,45 +146,6 @@ fn stateful_causal_conv_matches_reference() {
             };
             for_each_backend!(|B| run_conv::<B>(&case));
         }
-    }
-}
-
-fn run_conv_advance<B: Backend>(suffix: usize) {
-    let context = create_context::<B>();
-    let input_row_stride = CHANNELS + 3;
-    let tail = values(HISTORY * CHANNELS, 6);
-    let input = to_bf16(&values(suffix * input_row_stride, 7));
-    let kernel = <B::Kernels as Kernels<B>>::StatefulCausalConvAdvanceKernel::new(
-        &context,
-        DataType::BF16,
-        CHANNELS as u32,
-        KERNEL_SIZE as u32,
-    )
-    .unwrap();
-    let mut tail_buffer = create_buffer_with_data::<B, f32>(&context, &tail);
-    let input_buffer = create_buffer_with_data::<B, bf16>(&context, &input);
-    let mut command = context.create_command_buffer(None, None).unwrap();
-    kernel.encode(&mut tail_buffer, &input_buffer, suffix as u32, input_row_stride as u32, &mut command);
-    submit_command_buffer(command);
-
-    let history: Vec<f32> = tail
-        .iter()
-        .copied()
-        .chain(input.chunks(input_row_stride).flat_map(|row| row[..CHANNELS].iter().map(|value| value.to_f32())))
-        .collect();
-    let expected = history[history.len() - HISTORY * CHANNELS..].to_vec();
-    assert_eq!(
-        buffer_to_vec::<B, f32>(&context, &tail_buffer),
-        expected,
-        "{} conv advance by {suffix}",
-        std::any::type_name::<B>()
-    );
-}
-
-#[uzu_test]
-fn stateful_causal_conv_advance_shifts_tail() {
-    for suffix in [1, 2, 3, 5] {
-        for_each_backend!(|B| run_conv_advance::<B>(suffix));
     }
 }
 
@@ -198,13 +166,6 @@ fn run_conv_chunks<B: Backend>(chunks: &[usize]) -> Vec<f32> {
         false,
     )
     .unwrap();
-    let advance = <B::Kernels as Kernels<B>>::StatefulCausalConvAdvanceKernel::new(
-        &context,
-        DataType::BF16,
-        CHANNELS as u32,
-        KERNEL_SIZE as u32,
-    )
-    .unwrap();
     let input_buffer = create_buffer_with_data::<B, bf16>(&context, &input);
     let taps_buffer = create_buffer_with_data::<B, bf16>(&context, &taps);
     let weights = create_buffer_with_data::<B, f32>(&context, &values(CHANNELS * KERNEL_SIZE, 13));
@@ -213,13 +174,12 @@ fn run_conv_chunks<B: Backend>(chunks: &[usize]) -> Vec<f32> {
     let mut command = context.create_command_buffer(None, None).unwrap();
     let mut start = 0;
     for &length in chunks {
-        let input = input_buffer.subrange(start * CHANNELS * 2..);
         conv.encode(
-            input,
+            input_buffer.subrange(start * CHANNELS * 2..),
             Some(taps_buffer.subrange(start * taps_row_stride * 2..)),
             &weights,
             None::<&B::GlobalGpuBuffer>,
-            &tail,
+            &mut tail,
             (&mut output).subrange_mut(start * CHANNELS * 2..),
             length as u32,
             CHANNELS as u32,
@@ -227,7 +187,6 @@ fn run_conv_chunks<B: Backend>(chunks: &[usize]) -> Vec<f32> {
             CHANNELS as u32,
             &mut command,
         );
-        advance.encode(&mut tail, input, length as u32, CHANNELS as u32, &mut command);
         start += length;
     }
     submit_command_buffer(command);
