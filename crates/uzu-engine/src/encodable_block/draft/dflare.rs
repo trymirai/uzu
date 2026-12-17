@@ -44,6 +44,9 @@ impl<B: Backend> DFlare<B> {
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, DraftNewError<B>> {
+        if !config.model_dim.is_multiple_of(4) {
+            return Err(DraftNewError::InvalidConfig("DFlare model_dim must be a multiple of 4 for TapMix"));
+        }
         let tap_count = config.target_layer_ids.len() as u32;
         let contexts_tree = parameter_tree.subtree("contexts");
         let mut layer_contexts = Vec::with_capacity(config.layer_configs.len());
