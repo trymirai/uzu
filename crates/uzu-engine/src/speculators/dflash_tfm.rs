@@ -13,7 +13,7 @@ use thiserror::Error;
 pub use crate::encodable_block::dflash::DFlashState;
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBufferEncoding, Context, Encoder, Kernels,
+        Backend, BufferRef, CommandBufferEncoding, Context, Kernels,
         gpu_types::trie::TrieNode as GpuTrieNode,
         kernel::{LinearizeChainKernel, LinearizeTreeKernel},
     },
@@ -300,7 +300,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         target_features: &[B::ScratchBuffer],
         accepted_indices: &[u32],
         prefill_end: Option<u32>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), DFlashTreeError<B>> {
         self.dflash
             .encode_accept(target_features, accepted_indices, prefill_end, state, command_buffer)
@@ -390,7 +390,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         target_output_token: impl BufferRef<B>,
         target_embedding: &Embedding<B>,
         shape: &DFlashTfmTreeShape,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<TreeDraft<B>, DFlashTreeError<B>> {
         let dflash_depth = self.dflash_depth(shape)?;
         let root_position = state.context_length();
@@ -421,7 +421,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         shape: &DFlashTfmTreeShape,
         sampling_method: &SamplingMethod,
         prng: &PRng,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<ProposalSource<B>, DFlashTreeError<B>> {
         let TreeDraft {
             dflash_output,
@@ -526,7 +526,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         shape: DFlashTfmTreeShape,
         sampling_method: &SamplingMethod,
         prng: &PRng,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<TreeProposal<B>, DFlashTreeError<B>> {
         let source = self.encode_proposal(
             draft,

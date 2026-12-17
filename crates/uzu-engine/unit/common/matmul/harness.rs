@@ -4,7 +4,7 @@ use num_traits::Float;
 use crate::{
     backends::{
         common::{
-            Backend, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context, Encoder,
+            Backend, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
             kernel::{
                 Kernels,
                 matmul::{MatmulA, MatmulArguments, MatmulB, MatmulDOps, MatmulKernel, MatmulOutput},
@@ -120,7 +120,7 @@ pub fn run<B: Backend, T: DataTypeRepr + Float>(
             &'a mut B::GlobalGpuBuffer,
             &'a B::GlobalGpuBuffer,
         >,
-        &mut Encoder<B>,
+        &mut B::Encoder,
     ),
 ) -> Vec<T> {
     let Shape {

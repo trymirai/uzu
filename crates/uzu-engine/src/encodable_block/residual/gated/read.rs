@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder, Kernels,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Kernels,
         gpu_types::gated_residual::{GatedResidualReadWeights, GatedResidualWeightsFormat},
         kernel::gated_residual::{GatedResidualPendingWrite, GatedResidualReadKernel},
     },
@@ -244,7 +244,7 @@ impl<B: Backend> GatedResidualRead<B> {
         stream: impl BufferMut<B>,
         pending_write: Option<GatedResidualPendingWrite<impl BufferRef<B>, impl BufferRef<B>>>,
         batch_dim: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(B::ScratchBuffer, Option<B::ScratchBuffer>), ResidualEncodeError<B>> {
         let mut output = command_buffer
             .allocate_scratch_for_shape(&[batch_dim, self.model_dim], DataType::BF16)
