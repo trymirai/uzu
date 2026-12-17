@@ -643,6 +643,13 @@ public protocol DownloaderProtocol: AnyObject, Sendable {
      */
     func stop() async throws 
     
+    /**
+     * Reads the model's files and compares them with the hashes they were listed with, which
+     * nothing does otherwise. Files that do not match are removed and their paths returned:
+     * the model is then no longer downloaded, and a download fetches those files again.
+     */
+    func verify() async throws  -> [String]
+    
 }
 /**
  * Controls the copy of one downloadable model on this device.
@@ -807,6 +814,27 @@ open func stop()async throws   {
             completeFunc: ffi_uzu_rust_future_complete_void,
             freeFunc: ffi_uzu_rust_future_free_void,
             liftFunc: { $0 },
+            errorHandler: FfiConverterTypeEngineError_lift
+        )
+}
+    
+    /**
+     * Reads the model's files and compares them with the hashes they were listed with, which
+     * nothing does otherwise. Files that do not match are removed and their paths returned:
+     * the model is then no longer downloaded, and a download fetches those files again.
+     */
+open func verify()async throws  -> [String]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_uzu_fn_method_downloader_verify(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_uzu_rust_future_poll_rust_buffer,
+            completeFunc: ffi_uzu_rust_future_complete_rust_buffer,
+            freeFunc: ffi_uzu_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceString.lift,
             errorHandler: FfiConverterTypeEngineError_lift
         )
 }
@@ -2223,13 +2251,20 @@ public struct EngineConfig: Equatable, Hashable, Codable {
     public var allowOllamaUsage: Bool
     public var allowLmstudioUsage: Bool
     public var downloadManagerType: DownloadManagerType
+    /**
+     * How managed downloads are kept under the base path.
+     */
+    public var storageMode: StorageMode
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(
         /**
          * Directory for managed downloads and the saved catalog. None disables managed storage and automatic catalog discovery.
-         */basePath: String?, useMiraiRegistry: Bool, measureEnergy: Bool, miraiApiKey: String?, localPath: String?, huggingfaceApiKey: String?, openaiApiKey: String?, anthropicApiKey: String?, geminiApiKey: String?, xaiApiKey: String?, basetenApiKey: String?, openrouterApiKey: String?, allowOllamaUsage: Bool, allowLmstudioUsage: Bool, downloadManagerType: DownloadManagerType) {
+         */basePath: String?, useMiraiRegistry: Bool, measureEnergy: Bool, miraiApiKey: String?, localPath: String?, huggingfaceApiKey: String?, openaiApiKey: String?, anthropicApiKey: String?, geminiApiKey: String?, xaiApiKey: String?, basetenApiKey: String?, openrouterApiKey: String?, allowOllamaUsage: Bool, allowLmstudioUsage: Bool, downloadManagerType: DownloadManagerType, 
+        /**
+         * How managed downloads are kept under the base path.
+         */storageMode: StorageMode) {
         self.basePath = basePath
         self.useMiraiRegistry = useMiraiRegistry
         self.measureEnergy = measureEnergy
@@ -2245,6 +2280,7 @@ public struct EngineConfig: Equatable, Hashable, Codable {
         self.allowOllamaUsage = allowOllamaUsage
         self.allowLmstudioUsage = allowLmstudioUsage
         self.downloadManagerType = downloadManagerType
+        self.storageMode = storageMode
     }
 
     
@@ -2378,6 +2414,16 @@ public func withOpenrouterApiKey(openrouterApiKey: String) -> EngineConfig  {
 })
 }
     
+public func withStorageMode(storageMode: StorageMode) -> EngineConfig  {
+    return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_uzu_fn_method_engineconfig_with_storage_mode(
+            FfiConverterTypeEngineConfig_lower(self),
+        FfiConverterTypeStorageMode_lower(storageMode),uniffiCallStatus
+    )
+})
+}
+    
 public func withUseMiraiRegistry(useMiraiRegistry: Bool) -> EngineConfig  {
     return try!  FfiConverterTypeEngineConfig_lift(try! rustCall() {
         uniffiCallStatus in
@@ -2427,7 +2473,8 @@ public struct FfiConverterTypeEngineConfig: FfiConverterRustBuffer {
                 openrouterApiKey: FfiConverterOptionString.read(from: &buf), 
                 allowOllamaUsage: FfiConverterBool.read(from: &buf), 
                 allowLmstudioUsage: FfiConverterBool.read(from: &buf), 
-                downloadManagerType: FfiConverterTypeDownloadManagerType.read(from: &buf)
+                downloadManagerType: FfiConverterTypeDownloadManagerType.read(from: &buf), 
+                storageMode: FfiConverterTypeStorageMode.read(from: &buf)
         )
     }
 
@@ -2447,6 +2494,7 @@ public struct FfiConverterTypeEngineConfig: FfiConverterRustBuffer {
         FfiConverterBool.write(value.allowOllamaUsage, into: &buf)
         FfiConverterBool.write(value.allowLmstudioUsage, into: &buf)
         FfiConverterTypeDownloadManagerType.write(value.downloadManagerType, into: &buf)
+        FfiConverterTypeStorageMode.write(value.storageMode, into: &buf)
     }
 }
 
@@ -3087,6 +3135,9 @@ enum StorageError: Swift.Error, Equatable, Hashable, Codable, Foundation.Localiz
     case Io(message: String
     )
     case Stopped
+    case UnsupportedFormat(path: String, found: String, supported: UInt32
+    )
+    case UnsupportedMode
 
     
 
@@ -3134,6 +3185,12 @@ public struct FfiConverterTypeStorageError: FfiConverterRustBuffer {
             message: try FfiConverterString.read(from: &buf)
             )
         case 7: return .Stopped
+        case 8: return .UnsupportedFormat(
+            path: try FfiConverterString.read(from: &buf), 
+            found: try FfiConverterString.read(from: &buf), 
+            supported: try FfiConverterUInt32.read(from: &buf)
+            )
+        case 9: return .UnsupportedMode
 
          default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -3179,6 +3236,17 @@ public struct FfiConverterTypeStorageError: FfiConverterRustBuffer {
         case .Stopped:
             writeInt(&buf, Int32(7))
         
+        
+        case let .UnsupportedFormat(path,found,supported):
+            writeInt(&buf, Int32(8))
+            FfiConverterString.write(path, into: &buf)
+            FfiConverterString.write(found, into: &buf)
+            FfiConverterUInt32.write(supported, into: &buf)
+            
+        
+        case .UnsupportedMode:
+            writeInt(&buf, Int32(9))
+        
         }
     }
 }
@@ -3197,6 +3265,85 @@ public func FfiConverterTypeStorageError_lift(_ buf: RustBuffer) throws -> Stora
 @Sendable public func FfiConverterTypeStorageError_lower(_ value: StorageError) -> RustBuffer {
     return FfiConverterTypeStorageError.lower(value)
 }
+
+
+/**
+ * How downloaded models are kept on disk.
+ */
+
+public enum StorageMode: Equatable, Hashable, Codable {
+    
+    /**
+     * One checkout per repository under `models/`, brought from commit to commit in place.
+     * Engines that want different commits of a repository take turns at its checkout, and
+     * each takes the other's model away.
+     */
+    case inPlace
+    /**
+     * A checkout per commit under `store/`, made of links to content that the checkouts share.
+     * Engines that want different commits each keep theirs, and a file the commits have in
+     * common is on disk once. Needs a file system with hard links.
+     */
+    case contentAddressed
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension StorageMode: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeStorageMode: FfiConverterRustBuffer {
+    typealias SwiftType = StorageMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> StorageMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .inPlace
+        
+        case 2: return .contentAddressed
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: StorageMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .inPlace:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .contentAddressed:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeStorageMode_lift(_ buf: RustBuffer) throws -> StorageMode {
+    return try FfiConverterTypeStorageMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeStorageMode_lower(_ value: StorageMode) -> RustBuffer {
+    return FfiConverterTypeStorageMode.lower(value)
+}
+
 
 
 
@@ -3521,6 +3668,31 @@ fileprivate struct FfiConverterOptionTypeRegistryMode: FfiConverterRustBuffer {
         case 1: return try FfiConverterTypeRegistryMode.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
+    typealias SwiftType = [String]
+
+    public static func write(_ value: [String], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterString.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [String]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterString.read(from: &buf))
+        }
+        return seq
     }
 }
 
@@ -3882,6 +4054,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_uzu_checksum_method_downloader_stop() != 6241) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_uzu_checksum_method_downloader_verify() != 42316) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_uzu_checksum_method_downloaderstream_next() != 65119) {

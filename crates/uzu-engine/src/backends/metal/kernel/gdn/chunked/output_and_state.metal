@@ -65,7 +65,6 @@ KERNEL(DeltaNetChunkedOutputAndState)(
   static_assert(OUTPUT_STATE_KEY_TILE % FC == 0, "key tile must be a multiple of fragment columns");
 
   constexpr uint TOKEN_TILE = (VT >= 32) ? 16u : 32u;
-  constexpr uint NUM_TOKEN_TILES = OUTPUT_STATE_CHUNK / TOKEN_TILE;
   constexpr ushort TOKEN_FRAGMENTS = TOKEN_TILE / FR;
   constexpr ushort VALUE_FRAGMENTS = VT / FC;
   constexpr ushort KEY_FRAGMENTS = OUTPUT_STATE_KEY_TILE / FC;
@@ -73,6 +72,7 @@ KERNEL(DeltaNetChunkedOutputAndState)(
   constexpr ushort ROW_STRIDE = Ops::THREAD_ELEMENT_ROW_STRIDE;
   constexpr ushort ROW_SLOTS = Ops::THREAD_ELEMENT_ROWS;
   constexpr ushort TOKEN_ROW_SLOTS = TOKEN_FRAGMENTS * ROW_SLOTS;
+  constexpr ushort QK_LOADS_IN_FLIGHT = 2;
 
   using TokenValueFragment = Fragment<float, TOKEN_FRAGMENTS, VALUE_FRAGMENTS, Ops>;
   using TokenTokenFragment = OperandFragment<float, TOKEN_FRAGMENTS, 1, Ops>;
@@ -107,11 +107,14 @@ KERNEL(DeltaNetChunkedOutputAndState)(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
+  const uint token_tile_base = simdgroup_idx * TOKEN_TILE;
   for (uint chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
     const uint token_base = chunk_idx * OUTPUT_STATE_CHUNK;
     const uint valid_tokens = token_base < suffix_len ? min(uint(OUTPUT_STATE_CHUNK), suffix_len - token_base) : 0u;
     const uint chunk_head_base = (chunk_idx * num_v_heads + hv_idx);
     const bool full_chunk = valid_tokens == OUTPUT_STATE_CHUNK;
+    const uint valid_token_rows =
+        token_tile_base < valid_tokens ? min(uint(TOKEN_TILE), valid_tokens - token_tile_base) : 0u;
     auto chunk_source = [&](auto source, const short rows, const short cols) {
       return full_chunk ? source : source.bounded(rows, cols);
     };
@@ -120,11 +123,7 @@ KERNEL(DeltaNetChunkedOutputAndState)(
     float row_beta[TOKEN_ROW_SLOTS];
     float row_q_scale[TOKEN_ROW_SLOTS];
     // -- R phase: R = beta (.) (V - e^g/|k| (.) (K . S^T)) into residual_new_value_tile ----------
-    if (simdgroup_idx < NUM_TOKEN_TILES) {
-      const uint token_tile_base = simdgroup_idx * TOKEN_TILE;
-      const uint valid_token_rows =
-          token_tile_base < valid_tokens ? min(uint(TOKEN_TILE), valid_tokens - token_tile_base) : 0u;
-
+    {
       TokenValueFragment residual_acc;
       residual_acc.clear();
       const device T* query_tile = in_proj + (token_base + token_tile_base) * total_proj_dim + hk_idx * HEAD_K_DIM;
@@ -138,13 +137,25 @@ KERNEL(DeltaNetChunkedOutputAndState)(
             lane,
             chunk_source(fragment_source(k_tile + key_block_start, int(total_proj_dim)), valid_token_rows, FR)
         );
+        state_frag.load_from(lane, fragment_source(transposed_state_tile + key_block_start * VT, int(VT), 1));
         query_frag.load_from(
             lane,
             chunk_source(fragment_source(query_tile + key_block_start, int(total_proj_dim)), valid_token_rows, FR)
         );
-        state_frag.load_from(lane, fragment_source(transposed_state_tile + key_block_start * VT, int(VT), 1));
         fragment_mma(residual_acc, key_frag, state_frag);
         fragment_mma(output_acc, query_frag, state_frag);
+      }
+
+      const device T* value_input_tile =
+          in_proj + (token_base + token_tile_base) * total_proj_dim + 2 * key_dim + hv_idx * head_v_dim + value_base;
+      // Load the BF16 V tile ahead of the row scales. A full FP32 tile adds register spills.
+      constexpr bool LOAD_VALUE_FRAGMENT = USE_MXU && metal::is_same_v<T, bfloat>;
+      Fragment<T, TOKEN_FRAGMENTS, VALUE_FRAGMENTS, Ops> values;
+      if constexpr (LOAD_VALUE_FRAGMENT) {
+        values.load_from(
+            lane,
+            chunk_source(fragment_source(value_input_tile, int(total_proj_dim)), valid_token_rows, VT)
+        );
       }
 
       float row_k_scale[TOKEN_ROW_SLOTS];
@@ -159,26 +170,32 @@ KERNEL(DeltaNetChunkedOutputAndState)(
         row_q_scale[slot] = scales.z;
       }
 
-      const device T* value_input_tile =
-          in_proj + (token_base + token_tile_base) * total_proj_dim + 2 * key_dim + hv_idx * head_v_dim + value_base;
-      residual_acc.map_coords(lane, [&](short row, short col, float state_projection) {
-        if (uint(row) >= valid_token_rows) {
-          return 0.0f;
-        }
-        const float value_input = float(value_input_tile[uint(row) * total_proj_dim + uint(col)]);
-        return row_beta[row / ROW_STRIDE] * (value_input - row_k_scale[row / ROW_STRIDE] * state_projection);
-      });
+      if constexpr (LOAD_VALUE_FRAGMENT) {
+        TokenValueFragment::zip_for_each_coord(
+            lane,
+            [&](short row, short, thread float& sum, thread T& value) {
+              const ushort slot = row / ROW_STRIDE;
+              sum = uint(row) < valid_token_rows ? row_beta[slot] * (float(value) - row_k_scale[slot] * sum) : 0.0f;
+            },
+            residual_acc,
+            values
+        );
+      } else {
+        residual_acc.map_coords(lane, [&](short row, short col, float state_projection) {
+          if (uint(row) >= valid_token_rows) {
+            return 0.0f;
+          }
+          const float value_input = float(value_input_tile[uint(row) * total_proj_dim + uint(col)]);
+          return row_beta[row / ROW_STRIDE] * (value_input - row_k_scale[row / ROW_STRIDE] * state_projection);
+        });
+      }
       residual_acc.store(lane, residual_new_value_tile + token_tile_base * VT, int(VT));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // -- Vnew phase: Vnew = T . R (dense bf16 T streamed from device) --------
     TokenValueFragment new_value_acc;
-    if (simdgroup_idx < NUM_TOKEN_TILES) {
-      const uint token_tile_base = simdgroup_idx * TOKEN_TILE;
-      const uint valid_token_rows =
-          token_tile_base < valid_tokens ? min(uint(TOKEN_TILE), valid_tokens - token_tile_base) : 0u;
-
+    {
       new_value_acc.clear();
       const device bfloat* causal_inv_rows =
           t_mat + chunk_head_base * OUTPUT_STATE_CHUNK * OUTPUT_STATE_CHUNK + token_tile_base * OUTPUT_STATE_CHUNK;
@@ -206,43 +223,46 @@ KERNEL(DeltaNetChunkedOutputAndState)(
     // Barrier before overwriting residual_new_value_tile (R) with Vnew: all simdgroups must be
     // done reading R above.
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simdgroup_idx < NUM_TOKEN_TILES) {
-      const uint token_tile_base = simdgroup_idx * TOKEN_TILE;
-      new_value_acc.store(lane, residual_new_value_tile + token_tile_base * VT, int(VT));
-    }
+    new_value_acc.store(lane, residual_new_value_tile + token_tile_base * VT, int(VT));
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // -- Y phase: Y = e^g/(|q| sqrt(d)) (.) (Q . S^T) + A . Vnew ; cast+store to out -------
-    if (simdgroup_idx < NUM_TOKEN_TILES) {
-      const uint token_tile_base = simdgroup_idx * TOKEN_TILE;
-      const uint valid_token_rows =
-          token_tile_base < valid_tokens ? min(uint(TOKEN_TILE), valid_tokens - token_tile_base) : 0u;
-
+    {
       output_acc.map_coords(lane, [&](short row, short, float value) { return value * row_q_scale[row / ROW_STRIDE]; });
 
       const uint qk_tile_base =
           chunk_head_base * OUTPUT_STATE_CHUNK * OUTPUT_STATE_CHUNK + token_tile_base * OUTPUT_STATE_CHUNK;
+      auto qk_source = [&](uint source_token_block_start) {
+        return chunk_source(
+            fragment_source(qk_scaled + qk_tile_base + source_token_block_start, int(OUTPUT_STATE_CHUNK)),
+            valid_token_rows,
+            FR
+        );
+      };
       // Skip fully upper-causal qk tiles.
       const uint causal_col_end = min(uint(OUTPUT_STATE_CHUNK), token_tile_base + TOKEN_TILE);
-      for (uint source_token_block_start = 0; source_token_block_start < causal_col_end;
-           source_token_block_start += FR) {
-        const uint valid_source_tokens =
-            source_token_block_start < valid_tokens ? min(uint(FR), valid_tokens - source_token_block_start) : 0u;
-        TokenTokenFragment qk_frag;
-        ScratchKeyValueFragment new_value_frag;
-        qk_frag.load_from(
-            lane,
-            chunk_source(
-                fragment_source(qk_scaled + qk_tile_base + source_token_block_start, int(OUTPUT_STATE_CHUNK)),
-                valid_token_rows,
-                valid_source_tokens
-            )
-        );
-        new_value_frag.load_from(
-            lane,
-            fragment_source(residual_new_value_tile + source_token_block_start * VT, int(VT), 1)
-        );
-        fragment_mma(output_acc, qk_frag, new_value_frag);
+      // Load the qk fragments of a step together, ahead of the products that use them.
+      for (uint step_start = 0; step_start < causal_col_end; step_start += QK_LOADS_IN_FLIGHT * FR) {
+        TokenTokenFragment qk_frags[QK_LOADS_IN_FLIGHT];
+        METAL_PRAGMA_UNROLL
+        for (ushort slot = 0; slot < QK_LOADS_IN_FLIGHT; ++slot) {
+          const uint source_token_block_start = step_start + slot * FR;
+          if (source_token_block_start < causal_col_end) {
+            qk_frags[slot].load_from(lane, qk_source(source_token_block_start));
+          }
+        }
+        METAL_PRAGMA_UNROLL
+        for (ushort slot = 0; slot < QK_LOADS_IN_FLIGHT; ++slot) {
+          const uint source_token_block_start = step_start + slot * FR;
+          if (source_token_block_start < causal_col_end) {
+            ScratchKeyValueFragment new_value_frag;
+            new_value_frag.load_from(
+                lane,
+                fragment_source(residual_new_value_tile + source_token_block_start * VT, int(VT), 1)
+            );
+            fragment_mma(output_acc, qk_frags[slot], new_value_frag);
+          }
+        }
       }
 
       const uint output_tile_base = (token_base + token_tile_base) * value_dim + hv_idx * head_v_dim + value_base;
@@ -254,8 +274,8 @@ KERNEL(DeltaNetChunkedOutputAndState)(
           short2(short(VT), short(valid_token_rows))
       );
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    // No barrier before the update phase: it reads only Vnew and writes S^T, which Q . S^T no longer needs.
     // -- Update phase: S^T <- exp(g_last) . S^T + K^T . (decay_scale (.) Vnew) -----
     {
       const uint key_tile_base = simdgroup_idx * OUTPUT_STATE_KEY_TILE;
