@@ -1,0 +1,45 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Uzu",
+  "mainBinaryName": "uzu",
+  "version": "../package.json",
+  "identifier": "com.mirai.tech.chat",
+  "build": {
+    "beforeDevCommand": "pnpm run client:dev",
+    "devUrl": "http://localhost:3002",
+    "beforeBuildCommand": "pnpm run client:build",
+    "frontendDist": "../client/dist-tauri",
+    "additionalWatchFolders": ["../../../crates"]
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://assets.trymirai.com; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU4RjRBNEIxRDVCNjEzMkQKUldRdEU3YlZzYVQwNkxkeWw5cFlRUE5veE1mdmMwdDVFcEQvSXdsVVZKNVhGUFovWDZOK0tKYloK",
+      "endpoints": ["https://github.com/trymirai/uzu/releases/latest/download/latest.json"]
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app", "dmg"],
+    "icon": ["icons/icon.png", "icons/icon.icns", "icons/icon.ico"],
+    "category": "public.app-category.productivity",
+    "macOS": {
+      "files": {
+        "Resources/Assets.car": "icons/Assets.car",
+        "Resources/en.lproj/InfoPlist.strings": "en.lproj/InfoPlist.strings"
+      },
+      "signingIdentity": "-",
+      "dmg": {
+        "background": "dmg-background.tiff",
+        "windowSize": { "width": 660, "height": 408 },
+        "appPosition": { "x": 180, "y": 184 },
+        "applicationFolderPosition": { "x": 480, "y": 184 }
+      }
+    }
+  }
+}

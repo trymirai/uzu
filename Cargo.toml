@@ -6,7 +6,7 @@ members = [
     # -- benches
     "scripts/benchmarks/engine-uzu",
     # -- apps
-    "apps/mirai-gui/desktop",
+    "apps/uzu-gui/desktop",
     # --- to be rewritten
     "crates/legacy/bindings-types",
     "crates/legacy/bindings",

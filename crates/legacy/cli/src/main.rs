@@ -8,7 +8,7 @@ mod server;
 mod storage;
 
 #[derive(Parser)]
-#[command(name = "cli", bin_name = "cli", version, args_conflicts_with_subcommands = true)]
+#[command(name = "uzu", bin_name = "uzu", version, args_conflicts_with_subcommands = true)]
 struct Cli {
     /// Model repository ID, such as trymirai/Qwen3.5-0.8B-M, or local model directory.
     #[arg(long, value_name = "MODEL")]

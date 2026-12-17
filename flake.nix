@@ -196,15 +196,15 @@
               (craneLibNixCC.fileset.cargoTomlAndLock ./.)
               (craneLibNixCC.fileset.configToml ./.)
               ./crates
-              (craneLibNixCC.fileset.commonCargoSources ./apps/mirai-gui/desktop)
+              (craneLibNixCC.fileset.commonCargoSources ./apps/uzu-gui/desktop)
               (craneLibNixCC.fileset.commonCargoSources ./scripts/benchmarks/engine-uzu)
             ];
           };
 
-          cargoExtraArgs = "-p cli";
+          cargoExtraArgs = "-p uzu-cli";
           installPhaseCommand = ''
             mkdir -p $out/bin
-            install -Dm755 target/release/cli $out/bin/mirai-cli
+            install -Dm755 target/release/uzu-cli $out/bin/mirai-cli
           '';
 
           buildInputs = nixToolchainBuildInputs;

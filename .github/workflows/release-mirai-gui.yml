@@ -38,7 +38,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          STAMPED="$(node -p "require('./apps/mirai-gui/package.json').version")"
+          STAMPED="$(node -p "require('./apps/uzu-gui/package.json').version")"
           echo "version=${STAMPED}" >> "$GITHUB_OUTPUT"
           if [ "${GITHUB_EVENT_NAME}" = workflow_dispatch ]; then
             echo "build=true" >> "$GITHUB_OUTPUT"
@@ -50,7 +50,7 @@ jobs:
             exit 0
           fi
           if [ "${STAMPED}" != "${TAG}" ]; then
-            echo "apps/mirai-gui/package.json is at ${STAMPED}, tag is ${TAG}: cargo tools sync did not run before tagging" >&2
+            echo "apps/uzu-gui/package.json is at ${STAMPED}, tag is ${TAG}: cargo tools sync did not run before tagging" >&2
             exit 1
           fi
           # latest.json is attached after every other asset.
@@ -72,7 +72,7 @@ jobs:
 
     defaults:
       run:
-        working-directory: apps/mirai-gui
+        working-directory: apps/uzu-gui
 
     env:
       TAG: ${{ github.event.release.tag_name }}
@@ -109,19 +109,19 @@ jobs:
 
       # Already signed and notarized by the engine's release job; Tauri leaves
       # files under Resources unsigned.
-      - name: Take the mirai CLI from the engine release
+      - name: Take the uzu CLI from the engine release
         if: ${{ github.event_name == 'release' }}
         run: |
           set -euo pipefail
-          gh release download "${TAG}" --dir "${RUNNER_TEMP}" --pattern mirai-aarch64-apple-darwin.tar.gz
-          tar -xzf "${RUNNER_TEMP}/mirai-aarch64-apple-darwin.tar.gz" -C "${RUNNER_TEMP}"
+          gh release download "${TAG}" --dir "${RUNNER_TEMP}" --pattern uzu-aarch64-apple-darwin.tar.gz
+          tar -xzf "${RUNNER_TEMP}/uzu-aarch64-apple-darwin.tar.gz" -C "${RUNNER_TEMP}"
           install -d desktop/resources/cli
-          install -m 755 "${RUNNER_TEMP}/mirai-aarch64-apple-darwin" desktop/resources/cli/mirai
+          install -m 755 "${RUNNER_TEMP}/uzu-aarch64-apple-darwin" desktop/resources/cli/uzu
           codesign --verify --strict --verbose=2 \
             -R="anchor apple generic and certificate leaf[subject.OU] = \"${APPLE_TEAM_ID}\"" \
-            desktop/resources/cli/mirai
+            desktop/resources/cli/uzu
 
-      - name: Build the mirai CLI from the selected commit
+      - name: Build the uzu CLI from the selected commit
         if: ${{ github.event_name == 'workflow_dispatch' }}
         working-directory: .
         run: |
@@ -138,12 +138,12 @@ jobs:
           features = platform['features']
           env = os.environ | {key: config['envs'][key] for key in platform['required_envs']}
           subprocess.run([
-              'cargo', 'build', '--locked', '--release', '-p', config['binaries']['mirai']['crate'],
+              'cargo', 'build', '--locked', '--release', '-p', config['binaries']['uzu']['crate'],
               '--target', target, '--no-default-features', '--features', ','.join(features),
           ], env=env, check=True)
           PY
-          install -d apps/mirai-gui/desktop/resources/cli
-          install -m 755 target/aarch64-apple-darwin/release/cli apps/mirai-gui/desktop/resources/cli/mirai
+          install -d apps/uzu-gui/desktop/resources/cli
+          install -m 755 target/aarch64-apple-darwin/release/uzu-cli apps/uzu-gui/desktop/resources/cli/uzu
 
       - name: Import signing certificate and read its identity
         run: |
@@ -178,12 +178,12 @@ jobs:
         if: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
           set -euo pipefail
-          codesign --force --options runtime --timestamp --sign "${APPLE_SIGNING_IDENTITY}" desktop/resources/cli/mirai
+          codesign --force --options runtime --timestamp --sign "${APPLE_SIGNING_IDENTITY}" desktop/resources/cli/uzu
           codesign --verify --strict --verbose=2 \
             -R="anchor apple generic and certificate leaf[subject.OU] = \"${APPLE_TEAM_ID}\"" \
-            desktop/resources/cli/mirai
-          ditto -c -k --sequesterRsrc --keepParent desktop/resources/cli/mirai "${RUNNER_TEMP}/mirai-cli.zip"
-          xcrun notarytool submit "${RUNNER_TEMP}/mirai-cli.zip" \
+            desktop/resources/cli/uzu
+          ditto -c -k --sequesterRsrc --keepParent desktop/resources/cli/uzu "${RUNNER_TEMP}/uzu-cli.zip"
+          xcrun notarytool submit "${RUNNER_TEMP}/uzu-cli.zip" \
             --apple-id "${APPLE_ID}" --team-id "${APPLE_TEAM_ID}" --password "${APPLE_PASSWORD}" --wait
 
       - name: Build and sign Tauri app
@@ -205,8 +205,8 @@ jobs:
           for p in "${APP_PATH}" "${APP_PATH}.tar.gz" "${APP_PATH}.tar.gz.sig"; do
             test -e "${p}" || { echo "Missing bundle artifact: ${p}" >&2; ls -la "${BUNDLE_DIR}/macos" >&2; exit 1; }
           done
-          # public.api matches ^mirai-<version>-aarch64-apple-darwin.dmg$ exactly.
-          DMG_NAME="mirai-${APP_VERSION}-aarch64-apple-darwin.dmg"
+          # public.api matches ^uzu-<version>-aarch64-apple-darwin.dmg$ exactly.
+          DMG_NAME="uzu-${APP_VERSION}-aarch64-apple-darwin.dmg"
           DMG_TARGET="${BUNDLE_DIR}/dmg/${DMG_NAME}"
           mkdir -p "${BUNDLE_DIR}/dmg"
           DMG_APP_PATH="${APP_PATH}" \
@@ -232,11 +232,13 @@ jobs:
             echo "Built app is ${BUILT}, expected ${APP_VERSION}" >&2
             exit 1
           fi
-          # Installed /usr/local/bin wrappers point at this path.
-          if [ ! -x "${APP_PATH}/Contents/Resources/bin/mirai" ]; then
-            echo "CLI missing from bundle at ${APP_PATH}/Contents/Resources/bin/mirai" >&2
-            exit 1
-          fi
+          # Installed wrappers and Homebrew links point at these paths.
+          for NAME in uzu mirai; do
+            if [ ! -x "${APP_PATH}/Contents/Resources/bin/${NAME}" ]; then
+              echo "CLI missing from bundle at ${APP_PATH}/Contents/Resources/bin/${NAME}" >&2
+              exit 1
+            fi
+          done
 
       - name: Notarize the DMG
         run: |
@@ -294,7 +296,7 @@ jobs:
 
     defaults:
       run:
-        working-directory: apps/mirai-gui
+        working-directory: apps/uzu-gui
 
     steps:
       - uses: actions/checkout@v7
@@ -328,7 +330,7 @@ jobs:
       TAG: ${{ github.event.release.tag_name }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
-      DMG_TARGET: mirai-${{ needs.decide.outputs.version }}-aarch64-apple-darwin.dmg
+      DMG_TARGET: uzu-${{ needs.decide.outputs.version }}-aarch64-apple-darwin.dmg
       TARGZ_NAME: mirai-${{ needs.decide.outputs.version }}.app.tar.gz
 
     steps:

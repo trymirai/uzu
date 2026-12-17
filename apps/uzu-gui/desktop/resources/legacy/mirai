@@ -1,0 +1,3 @@
+#!/bin/sh
+# Homebrew and old wrappers still call mirai.
+exec "$(/usr/bin/dirname "$(/bin/realpath "$0")")/uzu" "$@"

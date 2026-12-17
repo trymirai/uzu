@@ -12,7 +12,7 @@ craneLib.buildPackage {
       (craneLib.fileset.cargoTomlAndLock ../../..)
       (craneLib.fileset.configToml ../../..)
       ../../../crates
-      (craneLib.fileset.commonCargoSources ../../../apps/mirai-gui/desktop)
+      (craneLib.fileset.commonCargoSources ../../../apps/uzu-gui/desktop)
       (craneLib.fileset.commonCargoSources ./.)
       ../common-cpp/src
     ];
