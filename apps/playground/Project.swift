@@ -4,8 +4,8 @@ let projectName = "Mirai"
 
 let packages: [Package] = [
     .package(path: "../../crates/legacy/uzu/bindings/swift"),
-    .package(url: "https://github.com/Rspoon3/SFSymbols", .exact("2.6.1")),
-    .package(url: "https://github.com/firebase/firebase-ios-sdk", .exact("11.15.0")),
+    .package(url: "https://github.com/firebase/firebase-ios-sdk", .upToNextMajor(from: "13.3.0")),
+    .package(url: "https://github.com/pointfreeco/swift-composable-architecture", .upToNextMajor(from: "1.27.0")),
 ]
 
 let settings: Settings = .settings(
@@ -20,6 +20,7 @@ let settings: Settings = .settings(
         "SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD": "NO",
         "MARKETING_VERSION": "0.7.15",
         "CURRENT_PROJECT_VERSION": "2",
+        "SWIFT_VERSION": "6.0",
     ],
     configurations: [
         .debug(
@@ -71,15 +72,21 @@ let appTarget: Target = .target(
     bundleId: "com.mirai.tech.playground",
     deploymentTargets: .multiplatform(iOS: "27.0", macOS: "27.0"),
     infoPlist: .extendingDefault(with: [
+        "CFBundleDisplayName": "uzu",
         "CFBundleShortVersionString": "$(MARKETING_VERSION)",
         "CFBundleVersion": "$(CURRENT_PROJECT_VERSION)",
         "ITSAppUsesNonExemptEncryption": false,
         "LSApplicationCategoryType": "public.app-category.utilities",
         "LSRequiresIPhoneOS": true,
         "NSSupportsLiveActivities": true,
+        "NSCameraUsageDescription": "Take a photo to attach to your chat.",
+        "NSPhotoLibraryUsageDescription": "Choose photos to attach to your chat.",
+        "NSMicrophoneUsageDescription": "uzu listens while you dictate a message.",
+        "NSSpeechRecognitionUsageDescription": "Dictation turns your voice into text on this iPhone. Nothing is sent anywhere.",
         "UIApplicationSupportsIndirectInputEvents": true,
-        "UILaunchStoryboardName": "LaunchScreen",
-        "UIRequiresFullScreen": true,
+        "UILaunchScreen": [
+            "UIColorName": "Background",
+        ],
         "UIRequiredDeviceCapabilities": ["arm64"],
         "UISupportedInterfaceOrientations": [
             "UIInterfaceOrientationPortrait"
@@ -90,20 +97,29 @@ let appTarget: Target = .target(
     scripts: [crashlyticsScript],
     dependencies: [
         .package(product: "Uzu"),
-        .package(product: "SFSymbols"),
+        .package(product: "ComposableArchitecture"),
         .package(product: "FirebaseCrashlytics"),
         .package(product: "FirebaseAnalytics"),
         .sdk(name: "Metal", type: .framework),
     ],
     settings: .settings(base: [
         "CODE_SIGN_ENTITLEMENTS": "Resources/Playground.entitlements",
-        // macOS needs to be unsandboxed to read IOReport/SMC power; iOS stays sandboxed.
         "CODE_SIGN_ENTITLEMENTS[sdk=macosx*]": "Resources/Playground-macOS.entitlements",
         "DERIVED_SOURCES_DIR": "$(SRCROOT)/Generated",
-        // Generate debug symbols for both the stub and the debug dylib
         "COPY_PHASE_STRIP": "NO",
         "STRIP_INSTALLED_PRODUCT": "NO",
     ])
+)
+
+let testTarget: Target = .target(
+    name: "MiraiTests",
+    destinations: [.iPhone, .iPad, .mac],
+    product: .unitTests,
+    bundleId: "com.mirai.tech.playground.tests",
+    deploymentTargets: .multiplatform(iOS: "27.0", macOS: "27.0"),
+    infoPlist: .default,
+    sources: ["Tests/**"],
+    dependencies: [.target(name: projectName)]
 )
 
 let appScheme: Scheme = .scheme(
@@ -134,6 +150,7 @@ let appScheme: Scheme = .scheme(
             )
         ]
     ),
+    testAction: .targets(["MiraiTests"], configuration: .debug),
     runAction: .runAction(configuration: .release),
     archiveAction: .archiveAction(configuration: .release),
     profileAction: .profileAction(configuration: .release),
@@ -145,7 +162,7 @@ let project = Project(
     organizationName: "Mirai",
     packages: packages,
     settings: settings,
-    targets: [appTarget],
+    targets: [appTarget, testTarget],
     schemes: [appScheme],
     resourceSynthesizers: [
         .assets(),
