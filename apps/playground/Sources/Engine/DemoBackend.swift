@@ -34,7 +34,7 @@ actor DemoBackend: EngineBackend {
 
     private var downloads: [String: DownloadInfo] = [:]
     private var tasks: [String: Task<Void, Never>] = [:]
-    private var onChange: (@Sendable (EngineSnapshot) -> Void)?
+    private var continuation: AsyncStream<EngineSnapshot>.Continuation?
 
     init() {
         for model in catalog {
@@ -46,14 +46,19 @@ actor DemoBackend: EngineBackend {
         }
     }
 
-    func start(onChange: @escaping @Sendable (EngineSnapshot) -> Void) async {
-        self.onChange = onChange
-        try? await Task.sleep(for: .milliseconds(250))
-        publish()
+    func snapshots() -> AsyncStream<EngineSnapshot> {
+        let (stream, continuation) = AsyncStream.makeStream(of: EngineSnapshot.self, bufferingPolicy: .bufferingNewest(1))
+        self.continuation = continuation
+        let task = Task {
+            try? await Task.sleep(for: .milliseconds(250))
+            publish()
+        }
+        continuation.onTermination = { _ in task.cancel() }
+        return stream
     }
 
     private func publish() {
-        onChange?(EngineSnapshot(models: catalog, downloads: downloads))
+        continuation?.yield(EngineSnapshot(models: catalog, downloads: downloads))
     }
 
     func download(_ id: String) async {

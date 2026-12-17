@@ -17,6 +17,8 @@ final class Dictation {
     @ObservationIgnored private let engine = AVAudioEngine()
     @ObservationIgnored private var request: SFSpeechAudioBufferRecognitionRequest?
     @ObservationIgnored private var task: SFSpeechRecognitionTask?
+    @ObservationIgnored private var feeding: Task<Void, Never>?
+    @ObservationIgnored private var listening: Task<Void, Never>?
 
     var isActive: Bool { state != .idle }
 
@@ -48,13 +50,20 @@ final class Dictation {
             request.addsPunctuation = true
             self.request = request
 
-            Self.installTap(on: engine.inputNode, feeding: request)
+            let buffers = try Self.tap(engine.inputNode)
+            feeding = Task {
+                for await buffer in buffers { request.append(AVAudioPCMBuffer(copying: buffer)) }
+            }
             engine.prepare()
             try engine.start()
 
-            task = Self.recognize(with: recognizer, request: request) { [weak self] text, isDone in
-                if let text { onText(text) }
-                if isDone { self?.stop() }
+            let (task, transcripts) = Self.recognize(with: recognizer, request: request)
+            self.task = task
+            listening = Task { [weak self] in
+                for await transcript in transcripts {
+                    if let text = transcript.text { onText(text) }
+                    if transcript.isDone { self?.stop() }
+                }
             }
             state = .listening
         } catch {
@@ -71,8 +80,12 @@ final class Dictation {
         // Cancel rather than finish: the partial results are already in the draft, and a late final
         // result must not refill a message that has just been sent.
         task?.cancel()
+        feeding?.cancel()
+        listening?.cancel()
         request = nil
         task = nil
+        feeding = nil
+        listening = nil
         state = .idle
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
@@ -83,8 +96,8 @@ final class Dictation {
         problem = message
     }
 
-    // The audio tap and the recogniser call back off the main thread, so they're set up
-    // outside the main actor and hop back onto it.
+    // The audio tap and the recogniser call back off the main thread, so their callbacks are made
+    // outside the main actor and only feed streams the main actor reads.
 
     private nonisolated static func speechAuthorized() async -> Bool {
         await withCheckedContinuation { continuation in
@@ -92,23 +105,21 @@ final class Dictation {
         }
     }
 
-    private nonisolated static func installTap(on input: AVAudioInputNode, feeding request: SFSpeechAudioBufferRecognitionRequest) {
-        let format = input.outputFormat(forBus: 0)
-        nonisolated(unsafe) let request = request
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            request.append(buffer)
+    private nonisolated static func tap(_ input: AVAudioInputNode) throws -> AsyncStream<AVReadOnlyAudioPCMBuffer> {
+        let (buffers, feed) = AsyncStream.makeStream(of: AVReadOnlyAudioPCMBuffer.self)
+        try input.installAudioTap(onBus: 0, bufferSize: 1024, format: input.outputFormat(forBus: 0)) { buffer, _ in
+            feed.yield(buffer)
         }
+        return buffers
     }
 
     private nonisolated static func recognize(
-        with recognizer: SFSpeechRecognizer,
-        request: SFSpeechAudioBufferRecognitionRequest,
-        update: @escaping @MainActor (String?, Bool) -> Void
-    ) -> SFSpeechRecognitionTask {
-        recognizer.recognitionTask(with: request) { result, error in
-            let text = result?.bestTranscription.formattedString
-            let isDone = error != nil || result?.isFinal == true
-            Task { @MainActor in update(text, isDone) }
+        with recognizer: SFSpeechRecognizer, request: SFSpeechAudioBufferRecognitionRequest
+    ) -> (SFSpeechRecognitionTask, AsyncStream<(text: String?, isDone: Bool)>) {
+        let (transcripts, report) = AsyncStream.makeStream(of: (text: String?, isDone: Bool).self)
+        let task = recognizer.recognitionTask(with: request) { result, error in
+            report.yield((result?.bestTranscription.formattedString, error != nil || result?.isFinal == true))
         }
+        return (task, transcripts)
     }
 }

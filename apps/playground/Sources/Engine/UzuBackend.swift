@@ -6,29 +6,34 @@ import Uzu
 #endif
 
 /// The real engine: models download from the Mirai registry and run on this device with uzu.
-final class UzuBackend: EngineBackend, @unchecked Sendable {
+actor UzuBackend: EngineBackend {
     private var engine: Engine?
     private var modelsByID: [String: Uzu.Model] = [:]
     private var capabilities: [String: ChatModelCapabilities] = [:]
-    private var onChange: (@Sendable (EngineSnapshot) -> Void)?
-    private let lock = NSLock()
 
-    func start(onChange: @escaping @Sendable (EngineSnapshot) -> Void) async {
-        self.onChange = onChange
+    func snapshots() -> AsyncStream<EngineSnapshot> {
+        let (stream, continuation) = AsyncStream.makeStream(of: EngineSnapshot.self, bufferingPolicy: .bufferingNewest(1))
+        let task = Task { await run(continuation) }
+        continuation.onTermination = { _ in task.cancel() }
+        return stream
+    }
+
+    private func run(_ continuation: AsyncStream<EngineSnapshot>.Continuation) async {
         do {
             let engine = try await Engine.create(config: .create())
-            try await engine.registerCallback(callback: .create { [weak self] in
-                Task { await self?.publish() }
-            })
-            lock.withLock { self.engine = engine }
-            await publish()
+            let (changes, changed) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+            try await engine.registerCallback(callback: .create { changed.yield() })
+            self.engine = engine
+            continuation.yield(await snapshot(of: engine))
+            for await _ in changes {
+                continuation.yield(await snapshot(of: engine))
+            }
         } catch {
-            onChange(EngineSnapshot(models: [], downloads: [:]))
+            continuation.yield(EngineSnapshot(models: [], downloads: [:]))
         }
     }
 
-    private func publish() async {
-        guard let engine = lock.withLock({ self.engine }) else { return }
+    private func snapshot(of engine: Engine) async -> EngineSnapshot {
         let models = ((try? await engine.models()) ?? [])
             .filter { model in
                 model.isOnDevice() && model.specializations.contains { if case .chat = $0 { true } else { false } }
@@ -55,20 +60,19 @@ final class UzuBackend: EngineBackend, @unchecked Sendable {
                 downloads[model.identifier] = DownloadInfo(state)
             }
         }
-        lock.withLock { modelsByID = Dictionary(uniqueKeysWithValues: models.map { ($0.identifier, $0) }) }
-        onChange?(EngineSnapshot(models: catalog, downloads: downloads))
+        modelsByID = Dictionary(uniqueKeysWithValues: models.map { ($0.identifier, $0) })
+        return EngineSnapshot(models: catalog, downloads: downloads)
     }
 
     private func capabilities(for model: Uzu.Model, engine: Engine) async -> ChatModelCapabilities? {
-        if let cached = lock.withLock({ capabilities[model.identifier] }) { return cached }
+        if let cached = capabilities[model.identifier] { return cached }
         guard let info = try? await engine.chatModelInfo(model: model) else { return nil }
-        lock.withLock { capabilities[model.identifier] = info.capabilities }
+        capabilities[model.identifier] = info.capabilities
         return info.capabilities
     }
 
-    private func downloader(for id: String) async -> Downloader? {
-        let (engine, model) = lock.withLock { (self.engine, modelsByID[id]) }
-        guard let engine, let model else { return nil }
+    private func downloader(for id: String) -> Downloader? {
+        guard let engine, let model = modelsByID[id] else { return nil }
         return try? engine.downloader(model: model)
     }
 
@@ -85,8 +89,7 @@ final class UzuBackend: EngineBackend, @unchecked Sendable {
     }
 
     func loadSession(for id: String) async throws -> any ChatBackendSession {
-        let (engine, model, caps) = lock.withLock { (self.engine, modelsByID[id], capabilities[id]) }
-        guard let engine, let model else { throw EngineError.modelUnavailable }
+        guard let engine, let model = modelsByID[id] else { throw EngineError.modelUnavailable }
         #if os(iOS)
             if let modelBytes = try await engine.downloadState(model: model).totalBytes,
                 modelBytes > os_proc_available_memory()
@@ -95,7 +98,7 @@ final class UzuBackend: EngineBackend, @unchecked Sendable {
             }
         #endif
         let session = try await engine.chat(model: model, config: .create())
-        return UzuChatSession(session: session, canDisableThinking: caps?.supportsDisableReasoning ?? false)
+        return UzuChatSession(session: session, canDisableThinking: capabilities[id]?.supportsDisableReasoning ?? false)
     }
 }
 
@@ -111,7 +114,7 @@ enum EngineError: LocalizedError {
     }
 }
 
-private final class UzuChatSession: ChatBackendSession, @unchecked Sendable {
+private final class UzuChatSession: ChatBackendSession {
     let session: ChatSession
     let canDisableThinking: Bool
 
@@ -121,15 +124,15 @@ private final class UzuChatSession: ChatBackendSession, @unchecked Sendable {
     }
 
     func reply(to turns: [ChatTurn], systemPrompt: String?, thinking: Bool) -> AsyncThrowingStream<ReplyUpdate, Error> {
-        var input: [ChatMessage] = []
         let disablesThinking = !thinking && canDisableThinking
+        var system: [ChatMessage] = []
         if systemPrompt != nil || disablesThinking {
-            var system = ChatMessage.system()
-            if let systemPrompt { system = system.withText(text: systemPrompt) }
-            if disablesThinking { system = system.withReasoningEffort(reasoningEffort: .disabled) }
-            input.append(system)
+            var message = ChatMessage.system()
+            if let systemPrompt { message = message.withText(text: systemPrompt) }
+            if disablesThinking { message = message.withReasoningEffort(reasoningEffort: .disabled) }
+            system.append(message)
         }
-        input += turns.map { turn in
+        let input = system + turns.map { turn in
             var message = ChatMessage.forRole(role: turn.role == .user ? .user : .assistant)
             for image in turn.images { message = message.withBlock(block: .image(bytes: image)) }
             if !turn.text.isEmpty { message = message.withText(text: turn.text) }

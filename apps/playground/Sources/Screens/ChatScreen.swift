@@ -1,10 +1,11 @@
+import ComposableArchitecture
 import SwiftUI
 
 struct ChatScreen: View {
+    let store: StoreOf<Chat>
     let openModels: () -> Void
 
-    @Environment(ChatStore.self) private var chats
-    @Environment(ModelStore.self) private var models
+    @Shared(.selectedModelID) private var selectedModelID
     @Environment(SplashAnchor.self) private var splashAnchor
     @Environment(\.horizontalSizeClass) private var sizeClass
 
@@ -31,7 +32,7 @@ struct ChatScreen: View {
 
     var body: some View {
         Group {
-            if let conversation = chats.current, !conversation.messages.isEmpty {
+            if let conversation = store.current, !conversation.messages.isEmpty {
                 messages(conversation)
             } else {
                 emptyState
@@ -49,7 +50,7 @@ struct ChatScreen: View {
                     // Floats above the composer instead of taking room in the inset: if it took
                     // room, showing it would move the end of the chat away and keep it showing.
                     .overlay(alignment: .topTrailing) {
-                        if !atBottom && chats.current != nil {
+                        if !atBottom && store.current != nil {
                             scrollToBottomButton
                                 .offset(y: -54)
                                 .transition(.opacity.combined(with: .scale(scale: 0.9)))
@@ -60,7 +61,7 @@ struct ChatScreen: View {
             .padding(.horizontal, 12 + wideMargin)
             .padding(.bottom, 8)
         }
-        .navigationTitle(chats.current?.title ?? "")
+        .navigationTitle(store.current?.title ?? "")
         #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             .toolbarVisibility(imageSource == nil ? .automatic : .hidden, for: .navigationBar)
@@ -88,36 +89,36 @@ struct ChatScreen: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    chats.newChat()
+                    store.send(.newChatTapped)
                     draft = ""
                 } label: {
                     Label { Text("New Chat") } icon: { Icon(.newChat, size: 22) }
                 }
-                .disabled(chats.current == nil)
+                .disabled(store.current == nil)
             }
             .visibilityPriority(.high)
         }
         .sheet(isPresented: $editingSystemPrompt) {
-            SystemPromptSheet(prompt: chats.systemPrompt ?? "", onSave: chats.setSystemPrompt)
+            SystemPromptSheet(prompt: store.systemPrompt ?? "", onSave: { store.send(.systemPromptSaved($0)) })
         }
         .alert("Rename Chat", isPresented: $renaming) {
             TextField("Name", text: $newTitle)
             Button("Cancel", role: .cancel) {}
             Button("Rename") {
-                if let id = chats.current?.id { chats.rename(id, to: newTitle) }
+                if let id = store.current?.id { store.send(.renamed(id: id, title: newTitle)) }
             }
         }
         .confirmationDialog("Delete this chat?", isPresented: $confirmingDelete, titleVisibility: .visible) {
             Button("Delete Chat", role: .destructive) {
-                if let id = chats.current?.id {
-                    withAnimation(Motion.settle) { chats.delete(id) }
+                if let id = store.current?.id {
+                    store.send(.deleteConfirmed(id), animation: Motion.settle)
                 }
             }
         } message: {
-            Text("“\(chats.current?.title ?? "")” will be removed from this iPhone.")
+            Text("“\(store.current?.title ?? "")” will be removed from this iPhone.")
         }
-        .sensoryFeedback(.impact(weight: .light), trigger: chats.sendCount)
-        .onChange(of: chats.currentID) {
+        .sensoryFeedback(.impact(weight: .light), trigger: store.sendCount)
+        .onChange(of: store.currentID) {
             atBottom = true
         }
     }
@@ -125,24 +126,23 @@ struct ChatScreen: View {
     // MARK: - Chat menu
 
     @ViewBuilder private var chatMenuContent: some View {
-        @Bindable var models = models
-        let conversation = chats.current
+        let conversation = store.current
         Section {
-            Picker(selection: $models.selectedModelID) {
-                ForEach(models.installedModels) { model in
+            Picker(selection: Binding($selectedModelID)) {
+                ForEach(store.engine.installedModels) { model in
                     Text(model.name).tag(Optional(model.id))
                 }
             } label: {
                 Text("Model")
-                Text(models.selectedModel?.name ?? "None")
+                Text(store.engine.model(selectedModelID)?.name ?? "None")
                 Image(AppIcon.models.name)
             }
             .pickerStyle(.menu)
-            .disabled(chats.isGenerating || models.installedModels.isEmpty)
+            .disabled(store.isGenerating || store.engine.installedModels.isEmpty)
 
             Button { editingSystemPrompt = true } label: {
                 Text("System Prompt")
-                Text(chats.systemPrompt ?? "None")
+                Text(store.systemPrompt ?? "None")
                 Image(AppIcon.systemPrompt.name)
             }
         }
@@ -162,7 +162,7 @@ struct ChatScreen: View {
                 Button(role: .destructive) { confirmingDelete = true } label: {
                     Label { Text("Delete Chat") } icon: { Image.destructive(.trash) }
                 }
-                .disabled(chats.isGenerating)
+                .disabled(store.isGenerating)
             }
         }
     }
@@ -171,7 +171,7 @@ struct ChatScreen: View {
         #if os(iOS)
             Composer(
                 draft: $draft, attachments: $attachments, focused: $composerFocused,
-                onSend: send, onStop: chats.stop, onManageModels: openModels,
+                onSend: send, onStop: { store.send(.stopTapped) }, onManageModels: openModels,
                 onPickImage: { source in
                     composerFocused = false
                     withAnimation(Motion.settle) { imageSource = source }
@@ -179,7 +179,7 @@ struct ChatScreen: View {
         #else
             Composer(
                 draft: $draft, attachments: $attachments, focused: $composerFocused,
-                onSend: send, onStop: chats.stop, onManageModels: openModels)
+                onSend: send, onStop: { store.send(.stopTapped) }, onManageModels: openModels)
         #endif
     }
 
@@ -188,7 +188,7 @@ struct ChatScreen: View {
         let files = attachments
         draft = ""
         attachments = []
-        chats.send(text, attachments: files, models: models)
+        store.send(.sendTapped(text: text, attachments: files))
     }
 
     // MARK: - Messages
@@ -203,9 +203,9 @@ struct ChatScreen: View {
                     case .assistant:
                         AssistantMessage(
                             message: message,
-                            phase: chats.generatingMessageID == message.id ? chats.phase : nil,
-                            modelName: models.model(message.modelID)?.name,
-                            onRetry: { modelID in chats.retry(message.id, with: modelID, models: models) },
+                            phase: store.generation?.messageID == message.id ? store.generation?.phase : nil,
+                            modelName: store.engine.model(message.modelID)?.name,
+                            onRetry: { modelID in store.send(.retryTapped(messageID: message.id, modelID: modelID)) },
                             onManageModels: openModels)
                     }
                 }
@@ -228,11 +228,14 @@ struct ChatScreen: View {
             // How far the end of the chat is below the composer: 0 when scrolled to the bottom.
             // visibleRect spans the whole scroll view, under the bars too; the composer covers its bottom.
             let visibleEnd = geometry.visibleRect.maxY - geometry.contentInsets.bottom
-            return ScrollEnd(distance: geometry.contentSize.height - visibleEnd, height: geometry.contentSize.height)
+            return ScrollEnd(
+                distance: geometry.contentSize.height - visibleEnd,
+                height: geometry.contentSize.height,
+                visibleHeight: visibleEnd - geometry.visibleRect.minY)
         } action: { old, new in
-            // Follow the reply as it streams, and the action row it gains at the end,
-            // unless the reader has scrolled up.
-            if old.distance <= ScrollEnd.slack, new.height > old.height, !scrolling {
+            // Follow the reply as it streams, the action row it gains at the end, and the keyboard
+            // or a taller composer covering the end, unless the reader has scrolled up.
+            if old.distance <= ScrollEnd.slack, new.height > old.height || new.visibleHeight < old.visibleHeight, !scrolling {
                 position.scrollTo(edge: .bottom)
                 return
             }
@@ -244,7 +247,7 @@ struct ChatScreen: View {
             try? await Task.sleep(for: .milliseconds(150))
             position.scrollTo(edge: .bottom)
         }
-        .onChange(of: chats.sendCount) {
+        .onChange(of: store.sendCount) {
             withAnimation(Motion.settle) { position.scrollTo(edge: .bottom) }
         }
     }
@@ -287,7 +290,7 @@ struct ChatScreen: View {
                 .font(.subheadline)
                 .foregroundStyle(Color.textMuted)
                 .padding(.top, 6)
-            if models.isReady && models.installedModels.isEmpty {
+            if store.engine.isReady && store.engine.installedModels.isEmpty {
                 Button(action: openModels) {
                     PrimaryGlassLabel(title: "Browse Models")
                 }
@@ -304,21 +307,21 @@ struct ChatScreen: View {
 
     private var catMood: UzuCat.Mood {
         if petting.isPetting { return .happy }
-        if !models.isReady { return .loading }
-        if models.installedModels.isEmpty { return .sleeping }
+        if !store.engine.isReady { return .loading }
+        if store.engine.installedModels.isEmpty { return .sleeping }
         if !draft.isEmpty { return .watching(Double(draft.count) / 40) }
         return .idle
     }
 
     private var emptyTitle: String {
-        if !models.isReady { return "Waking up" }
-        if models.installedModels.isEmpty { return "Get a model to start" }
+        if !store.engine.isReady { return "Waking up" }
+        if store.engine.installedModels.isEmpty { return "Get a model to start" }
         return "Start a private chat"
     }
 
     private var emptySubtitle: String {
-        if !models.isReady { return "Starting the engine" }
-        if models.installedModels.isEmpty { return "Nothing you type leaves your iPhone" }
+        if !store.engine.isReady { return "Starting the engine" }
+        if store.engine.installedModels.isEmpty { return "Nothing you type leaves your iPhone" }
         return "It stays fully on your device"
     }
 }
@@ -329,4 +332,5 @@ private struct ScrollEnd: Equatable {
     static let slack: CGFloat = 32
     var distance: CGFloat
     var height: CGFloat
+    var visibleHeight: CGFloat
 }

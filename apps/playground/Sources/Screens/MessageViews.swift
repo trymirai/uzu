@@ -1,3 +1,4 @@
+import ComposableArchitecture
 import SwiftUI
 
 struct UserBubble: View {
@@ -50,13 +51,13 @@ struct UserBubble: View {
 struct AssistantMessage: View {
     let message: StoredMessage
     /// The live phase when this is the reply being generated, otherwise nil.
-    let phase: ChatStore.Phase?
+    let phase: Generation.Phase?
     let modelName: String?
     /// Writes it again: nil keeps the model, an id switches to that one.
     let onRetry: (String?) -> Void
     let onManageModels: () -> Void
 
-    @Environment(ModelStore.self) private var models
+    @SharedReader(.engine) private var engine
 
     @State private var showsReasoning = false
     @State private var showsStats = false
@@ -141,7 +142,7 @@ struct AssistantMessage: View {
         case .loadingModel: return "Loading \(modelName ?? "model")…"
         case .reading: return "Reading…"
         case .thinking: return "Thinking…"
-        case .writing, .idle, nil:
+        case .writing, nil:
             guard message.reasoning != nil else { return nil }
             if let seconds = message.thinkingSeconds { return "Thought for \(Format.seconds(seconds))" }
             return "Thought"
@@ -188,7 +189,7 @@ struct AssistantMessage: View {
     private var retryMenu: some View {
         Menu {
             Section("Try again with") {
-                ForEach(models.installedModels) { model in
+                ForEach(engine.installedModels) { model in
                     Button { onRetry(model.id) } label: {
                         if model.id == message.modelID {
                             Label(model.name, icon: .check)

@@ -1,7 +1,9 @@
+import ComposableArchitecture
 import SwiftUI
 import UniformTypeIdentifiers
 #if os(iOS)
     import AVFoundation
+    import Synchronization
     import ImageIO
     import Photos
     import UIKit
@@ -19,8 +21,10 @@ struct Composer: View {
     var onPickImage: ((ImageSource) -> Void)?
     var imageNamespace: Namespace.ID?
 
-    @Environment(ModelStore.self) private var models
-    @Environment(ChatStore.self) private var chats
+    @Shared(.selectedModelID) private var selectedModelID
+    @Shared(.thinkingEnabled) private var thinkingEnabled
+    @SharedReader(.engine) private var engine
+    @SharedReader(.generation) private var generation
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var dictation = Dictation()
@@ -28,11 +32,13 @@ struct Composer: View {
     @State private var importing = false
     @State private var notice: String?
 
-    private var hasModel: Bool { models.selectedModel != nil }
+    private var selectedModel: CatalogModel? { engine.model(selectedModelID) }
+    private var isGenerating: Bool { generation != nil }
+    private var hasModel: Bool { selectedModel != nil }
     private var isEmpty: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty }
-    private var canSend: Bool { hasModel && !chats.isGenerating && !isEmpty }
+    private var canSend: Bool { hasModel && !isGenerating && !isEmpty }
 
-    private var supportsVision: Bool { models.selectedModel?.supportsVision == true }
+    private var supportsVision: Bool { selectedModel?.supportsVision == true }
 
     private static let maxFileBytes = 32_000
 
@@ -51,7 +57,7 @@ struct Composer: View {
         composerContent
         .glassEffect(.regular, in: .rect(cornerRadius: 26))
         .animation(Motion.settle, value: recording)
-        .animation(Motion.settle, value: models.selectedModelID)
+        .animation(Motion.settle, value: selectedModelID)
         .animation(Motion.settle, value: attachments)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.text], allowsMultipleSelection: true, onCompletion: attach)
         .alert(
@@ -104,7 +110,7 @@ struct Composer: View {
                 }
                 HStack(spacing: 6) {
                     modelMenu
-                    if let model = models.selectedModel, model.supportsThinking, model.canDisableThinking {
+                    if let model = selectedModel, model.supportsThinking, model.canDisableThinking {
                         thinkingToggle
                     }
                 }
@@ -324,8 +330,7 @@ struct Composer: View {
 
     @ViewBuilder
     private var modelMenu: some View {
-        @Bindable var models = models
-        if models.installedModels.isEmpty {
+        if engine.installedModels.isEmpty {
             Button(action: onManageModels) {
                 pill {
                     Icon(.download, size: 18)
@@ -335,8 +340,8 @@ struct Composer: View {
             .buttonStyle(.pressable)
         } else {
             Menu {
-                Picker("Model", selection: $models.selectedModelID) {
-                    ForEach(models.installedModels) { model in
+                Picker("Model", selection: Binding($selectedModelID)) {
+                    ForEach(engine.installedModels) { model in
                         Text(model.name).tag(Optional(model.id))
                     }
                 }
@@ -344,7 +349,7 @@ struct Composer: View {
                 Button("Download Models", action: onManageModels)
             } label: {
                 pill {
-                    if let model = models.selectedModel {
+                    if let model = selectedModel {
                         VendorIcon(vendor: model.vendor, size: 15)
                         Text(model.name)
                             .lineLimit(1)
@@ -354,16 +359,15 @@ struct Composer: View {
                 }
             }
             .menuOrder(.fixed)
-            .sensoryFeedback(.selection, trigger: models.selectedModelID)
-            .accessibilityLabel("Model, \(models.selectedModel?.name ?? "none")")
+            .sensoryFeedback(.selection, trigger: selectedModelID)
+            .accessibilityLabel("Model, \(selectedModel?.name ?? "none")")
         }
     }
 
     private var thinkingToggle: some View {
-        @Bindable var models = models
-        let isOn = models.thinkingEnabled
+        let isOn = thinkingEnabled
         return Button {
-            models.thinkingEnabled.toggle()
+            $thinkingEnabled.withLock { $0.toggle() }
         } label: {
             pill(filled: isOn) {
                 Icon(.think, size: 18)
@@ -397,7 +401,7 @@ struct Composer: View {
     private var trailingButton: some View {
         if dictation.isActive {
             listeningButton
-        } else if isEmpty && !chats.isGenerating && hasModel {
+        } else if isEmpty && !isGenerating && hasModel {
             micButton
         } else {
             sendButton
@@ -407,7 +411,7 @@ struct Composer: View {
     private var micButton: some View {
         Button {
             // The demo fakes voice end to end; the real engine dictates on the device.
-            if models.isDemo {
+            if engine.isDemo {
                 startRecording()
             } else {
                 Task { await dictation.start { draft = $0 } }
@@ -452,7 +456,7 @@ struct Composer: View {
     }
 
     private var sendButton: some View {
-        let generating = chats.isGenerating
+        let generating = isGenerating
         let active = canSend || generating
         return Button(action: generating ? onStop : { dictation.stop(); onSend() }) {
             ZStack {
@@ -630,8 +634,8 @@ struct AttachmentImage: View {
                     ChatCameraPreview(session: camera.session)
                         .clipShape(.rect(cornerRadius: 20))
                     Button {
-                        camera.capture { data in
-                            if let data {
+                        Task {
+                            if let data = await camera.capture() {
                                 accept(data)
                             } else {
                                 problem = "The photo couldn’t be captured."
@@ -673,7 +677,7 @@ struct AttachmentImage: View {
             .onDisappear {
                 if let photoRequest { PHImageManager.default().cancelImageRequest(photoRequest) }
                 photoRequest = nil
-                camera.stop()
+                Task { [camera] in await camera.stop() }
             }
         }
 
@@ -687,7 +691,7 @@ struct AttachmentImage: View {
                 if !Task.isCancelled, !(await camera.start()) {
                     problem = "The camera is unavailable."
                 }
-                if Task.isCancelled { camera.stop() }
+                if Task.isCancelled { await camera.stop() }
             } else {
                 let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
                 guard status == .authorized || status == .limited else {
@@ -783,64 +787,67 @@ struct AttachmentImage: View {
         }
     }
 
-    private final class ChatCapture: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
-        let session = AVCaptureSession()
+    // Capture sessions block while they start, so the session lives on its own serial queue,
+    // which is also this actor's executor. The preview layer reads the session on the main actor;
+    // AVFoundation synchronises that internally, but the type isn't marked Sendable.
+    private actor ChatCapture {
+        nonisolated(unsafe) let session = AVCaptureSession()
         private let output = AVCapturePhotoOutput()
-        private let queue = DispatchQueue(label: "uzu.chat.camera")
-        private var completion: (@MainActor @Sendable (Data?) -> Void)?
+        private let queue = DispatchSerialQueue(label: "uzu.chat.camera")
+        private var pending: PhotoDelegate?
 
-        func start() async -> Bool {
-            await withCheckedContinuation { continuation in
-                queue.async {
-                    if self.session.inputs.isEmpty {
-                        guard let device = AVCaptureDevice.default(for: .video),
-                            let input = try? AVCaptureDeviceInput(device: device),
-                            self.session.canAddInput(input), self.session.canAddOutput(self.output)
-                        else {
-                            continuation.resume(returning: false)
-                            return
-                        }
-                        self.session.beginConfiguration()
-                        self.session.sessionPreset = .photo
-                        self.session.addInput(input)
-                        self.session.addOutput(self.output)
-                        self.session.commitConfiguration()
-                    }
-                    self.session.startRunning()
-                    continuation.resume(returning: self.session.isRunning)
-                }
+        nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+
+        func start() -> Bool {
+            if session.inputs.isEmpty {
+                guard let device = AVCaptureDevice.default(for: .video),
+                    let input = try? AVCaptureDeviceInput(device: device),
+                    session.canAddInput(input), session.canAddOutput(output)
+                else { return false }
+                session.beginConfiguration()
+                session.sessionPreset = .photo
+                session.addInput(input)
+                session.addOutput(output)
+                session.commitConfiguration()
             }
+            session.startRunning()
+            return session.isRunning
         }
 
         func stop() {
-            queue.async {
-                self.completion = nil
-                self.session.stopRunning()
-            }
+            pending?.finish(nil)
+            pending = nil
+            session.stopRunning()
         }
 
-        func capture(completion: @escaping @MainActor @Sendable (Data?) -> Void) {
-            queue.async {
-                guard self.completion == nil else { return }
-                guard self.session.isRunning else {
-                    Task { @MainActor in completion(nil) }
-                    return
-                }
-                self.completion = completion
-                self.output.capturePhoto(with: AVCapturePhotoSettings(), delegate: self)
+        func capture() async -> Data? {
+            guard pending == nil, session.isRunning else { return nil }
+            let data = await withCheckedContinuation { continuation in
+                let delegate = PhotoDelegate(continuation)
+                pending = delegate
+                output.capturePhoto(with: AVCapturePhotoSettings(), delegate: delegate)
             }
+            pending = nil
+            return data
+        }
+    }
+
+    private final class PhotoDelegate: NSObject, AVCapturePhotoCaptureDelegate, Sendable {
+        private let continuation: Mutex<CheckedContinuation<Data?, Never>?>
+
+        init(_ continuation: CheckedContinuation<Data?, Never>) {
+            self.continuation = Mutex(continuation)
+        }
+
+        func finish(_ data: Data?) {
+            continuation.withLock { $0.take() }?.resume(returning: data)
         }
 
         func photoOutput(
             _ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto,
             error: Error?
         ) {
-            let data = error == nil ? photo.fileDataRepresentation() : nil
-            queue.async {
-                guard let completion = self.completion else { return }
-                self.completion = nil
-                Task { @MainActor in completion(data) }
-            }
+            finish(error == nil ? photo.fileDataRepresentation() : nil)
         }
     }
 #endif

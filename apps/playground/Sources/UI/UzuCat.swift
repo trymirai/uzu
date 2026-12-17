@@ -457,7 +457,7 @@ private final class FaceTracker {
     }
 }
 
-extension View {
+extension UzuCat {
     /// The Mac cat's happy hop: up a little as it smiles, landing with a small squash. Plays once
     /// each time `trigger` changes; callers skip it under Reduce Motion.
     func catHop(trigger: Int, height: CGFloat = 14) -> some View {
@@ -490,10 +490,9 @@ private struct CatHop {
 }
 
 extension UzuCat.Mood {
-    init(_ phase: ChatStore.Phase) {
+    init(_ phase: Generation.Phase) {
         self =
             switch phase {
-            case .idle: .idle
             case .loadingModel: .loading
             case .reading: .reading
             case .thinking: .thinking

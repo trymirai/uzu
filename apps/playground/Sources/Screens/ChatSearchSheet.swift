@@ -1,3 +1,4 @@
+import ComposableArchitecture
 import SwiftUI
 
 /// Search on its own page: the title and close button stay put, the field sits above the keyboard,
@@ -7,15 +8,15 @@ struct ChatSearchSheet: View {
     let onSelect: (UUID) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(ChatStore.self) private var chats
+    @SharedReader(.conversations) private var conversations
     @State private var query = ""
     @FocusState private var focused: Bool
 
     private var trimmed: String { query.trimmingCharacters(in: .whitespaces) }
 
     private var results: [(conversation: Conversation, snippet: AttributedString?)] {
-        guard !trimmed.isEmpty else { return chats.conversations.map { ($0, nil) } }
-        return chats.conversations.compactMap { conversation in
+        guard !trimmed.isEmpty else { return conversations.map { ($0, nil) } }
+        return conversations.compactMap { conversation in
             if conversation.title.localizedCaseInsensitiveContains(trimmed) {
                 return (conversation, nil)
             }

@@ -4,7 +4,8 @@ let projectName = "Mirai"
 
 let packages: [Package] = [
     .package(path: "../../crates/legacy/uzu/bindings/swift"),
-    .package(url: "https://github.com/firebase/firebase-ios-sdk", .exact("11.15.0")),
+    .package(url: "https://github.com/firebase/firebase-ios-sdk", .upToNextMajor(from: "13.3.0")),
+    .package(url: "https://github.com/pointfreeco/swift-composable-architecture", .upToNextMajor(from: "1.27.0")),
 ]
 
 let settings: Settings = .settings(
@@ -19,6 +20,7 @@ let settings: Settings = .settings(
         "SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD": "NO",
         "MARKETING_VERSION": "0.7.15",
         "CURRENT_PROJECT_VERSION": "2",
+        "SWIFT_VERSION": "6.0",
     ],
     configurations: [
         .debug(
@@ -96,6 +98,7 @@ let appTarget: Target = .target(
     scripts: [crashlyticsScript],
     dependencies: [
         .package(product: "Uzu"),
+        .package(product: "ComposableArchitecture"),
         .package(product: "FirebaseCrashlytics"),
         .package(product: "FirebaseAnalytics"),
         .sdk(name: "Metal", type: .framework),
@@ -109,6 +112,17 @@ let appTarget: Target = .target(
         "COPY_PHASE_STRIP": "NO",
         "STRIP_INSTALLED_PRODUCT": "NO",
     ])
+)
+
+let testTarget: Target = .target(
+    name: "MiraiTests",
+    destinations: [.iPhone, .iPad, .mac],
+    product: .unitTests,
+    bundleId: "com.mirai.tech.playground.tests",
+    deploymentTargets: .multiplatform(iOS: "27.0", macOS: "27.0"),
+    infoPlist: .default,
+    sources: ["Tests/**"],
+    dependencies: [.target(name: projectName)]
 )
 
 let appScheme: Scheme = .scheme(
@@ -139,6 +153,7 @@ let appScheme: Scheme = .scheme(
             )
         ]
     ),
+    testAction: .targets(["MiraiTests"], configuration: .debug),
     runAction: .runAction(configuration: .release),
     archiveAction: .archiveAction(configuration: .release),
     profileAction: .profileAction(configuration: .release),
@@ -150,7 +165,7 @@ let project = Project(
     organizationName: "Mirai",
     packages: packages,
     settings: settings,
-    targets: [appTarget],
+    targets: [appTarget, testTarget],
     schemes: [appScheme],
     resourceSynthesizers: [
         .assets(),

@@ -1,3 +1,4 @@
+import ComposableArchitecture
 import SwiftUI
 
 #if DEBUG
@@ -6,12 +7,8 @@ import SwiftUI
 
 /// The top level only says where things are: a share card, then one row per page.
 struct SettingsScreen: View {
-    var onReplayLaunch: () -> Void = {}
+    let store: StoreOf<Settings>
 
-    @Environment(\.dismiss) private var dismiss
-    @Environment(ModelStore.self) private var models
-    @Environment(ChatStore.self) private var chats
-    @AppStorage(AppSettings.demoEngineKey) private var demoEngine = AppSettings.demoEngineDefault
     @State private var sharing = false
 
     var body: some View {
@@ -23,11 +20,11 @@ struct SettingsScreen: View {
                 .settingsRows()
 
                 Section {
-                    NavigationLink { ModelsScreen() } label: {
-                        SettingsRow("Models", icon: .models, value: models.selectedModel?.family)
+                    NavigationLink { ModelsScreen(store: store.scope(state: \.models, action: \.models)) } label: {
+                        SettingsRow("Models", icon: .models, value: store.models.engine.model(store.models.selectedModelID)?.family)
                     }
-                    NavigationLink { ChatSettingsScreen() } label: {
-                        SettingsRow("Chats", icon: .chats, value: chats.conversations.count.formatted())
+                    NavigationLink { ChatSettingsScreen(store: store) } label: {
+                        SettingsRow("Chats", icon: .chats, value: store.conversations.count.formatted())
                     }
                     NavigationLink { PrivacyScreen() } label: {
                         SettingsRow("Privacy", icon: .privacy)
@@ -37,12 +34,9 @@ struct SettingsScreen: View {
 
                 Section {
                     NavigationLink {
-                        DeveloperScreen(onReplayLaunch: {
-                            dismiss()
-                            onReplayLaunch()
-                        })
+                        DeveloperScreen(store: store)
                     } label: {
-                        SettingsRow("Developer", icon: .developer, value: demoEngine ? "Demo" : nil)
+                        SettingsRow("Developer", icon: .developer, value: store.demoEngine ? "Demo" : nil)
                     }
                     NavigationLink { AboutScreen() } label: {
                         SettingsRow("About", icon: .info)
@@ -97,15 +91,13 @@ private struct ShareCard: View {
 // MARK: - Chats
 
 struct ChatSettingsScreen: View {
-    @Environment(ModelStore.self) private var models
-    @Environment(ChatStore.self) private var chats
+    let store: StoreOf<Settings>
     @State private var confirmingDelete = false
 
     var body: some View {
-        @Bindable var models = models
         Form {
             Section {
-                Toggle("Think before answering", isOn: $models.thinkingEnabled)
+                Toggle("Think before answering", isOn: Binding(get: { store.thinkingEnabled }, set: { store.send(.thinkingToggled($0)) }))
             } footer: {
                 Text("Thinking models show their reasoning first.")
             }
@@ -113,21 +105,21 @@ struct ChatSettingsScreen: View {
 
             Section {
                 Button("Delete All Chats", role: .destructive) { confirmingDelete = true }
-                    .disabled(chats.conversations.isEmpty)
+                    .disabled(store.conversations.isEmpty)
             } footer: {
-                Text(chats.conversations.isEmpty
+                Text(store.conversations.isEmpty
                      ? "No chats on this iPhone."
-                     : "\(chats.conversations.count) chats, saved only on this iPhone.")
+                     : "\(store.conversations.count) chats, saved only on this iPhone.")
             }
             .settingsRows()
         }
         .settingsPage("Chats")
         .confirmationDialog("Delete all chats?", isPresented: $confirmingDelete, titleVisibility: .visible) {
-            Button("Delete All Chats", role: .destructive) { chats.deleteAll() }
+            Button("Delete All Chats", role: .destructive) { store.send(.deleteAllConfirmed) }
         } message: {
             Text("They can't be brought back.")
         }
-        .sensoryFeedback(.success, trigger: chats.conversations.isEmpty) { old, new in !old && new }
+        .sensoryFeedback(.success, trigger: store.conversations.isEmpty) { old, new in !old && new }
     }
 }
 
@@ -176,24 +168,21 @@ struct PrivacyScreen: View {
 
 /// The demo engine and the tools for recording the app.
 struct DeveloperScreen: View {
-    var onReplayLaunch: () -> Void
-
-    @Environment(ChatStore.self) private var chats
-    @AppStorage(AppSettings.demoEngineKey) private var demoEngine = AppSettings.demoEngineDefault
+    let store: StoreOf<Settings>
     @State private var confirmingSamples = false
     @State private var samplesLoaded = 0
 
     var body: some View {
         Form {
             Section {
-                Toggle("Demo engine", isOn: $demoEngine)
+                Toggle("Demo engine", isOn: Binding(get: { store.demoEngine }, set: { store.send(.demoEngineToggled($0)) }))
             } footer: {
                 Text("Scripted answers and instant downloads.")
             }
             .settingsRows()
 
             Section {
-                Button("Replay Launch Animation", action: onReplayLaunch)
+                Button("Replay Launch Animation") { store.send(.replayLaunchTapped) }
                     .foregroundStyle(Color.textPrimary)
                 Button("Load Sample Chats") { confirmingSamples = true }
                     .foregroundStyle(Color.textPrimary)
@@ -217,7 +206,7 @@ struct DeveloperScreen: View {
         .settingsPage("Developer")
         .confirmationDialog("Replace all chats with samples?", isPresented: $confirmingSamples, titleVisibility: .visible) {
             Button("Replace Chats", role: .destructive) {
-                chats.loadSamples()
+                store.send(.samplesConfirmed)
                 samplesLoaded += 1
             }
         } message: {
@@ -228,8 +217,6 @@ struct DeveloperScreen: View {
 }
 
 enum AppSettings {
-    static let demoEngineKey = "demoEngine"
-
     /// The simulator can't run real models usefully, so it starts in demo mode.
     static var demoEngineDefault: Bool {
         #if targetEnvironment(simulator)
@@ -237,10 +224,6 @@ enum AppSettings {
         #else
             false
         #endif
-    }
-
-    static var demoEngine: Bool {
-        UserDefaults.standard.object(forKey: demoEngineKey) as? Bool ?? demoEngineDefault
     }
 
     static var version: String {

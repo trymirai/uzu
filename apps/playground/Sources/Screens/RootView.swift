@@ -1,58 +1,32 @@
+import ComposableArchitecture
 import SwiftUI
 
 /// The chat list and the chat, as Notes has its list and notes. On an iPhone and the Duo's outer
 /// screen the chat sits on top of the list, with Back to it; opened up (the Duo, an iPad) the two
 /// stand side by side. One view tree, so unfolding mid-sentence keeps the draft and the scroll.
 struct RootView: View {
-    enum Destination: Hashable {
-        case models
-    }
-
-    @Environment(ChatStore.self) private var chats
-    /// Launch on the chat; the list is one step back.
-    @State private var compactColumn = NavigationSplitViewColumn.detail
-    @State private var path: [Destination] = []
-    @State private var showsSettings = false
-    @State private var showsAbout = false
+    @Bindable var store: StoreOf<AppFeature>
     @State private var showsSplash = true
     @Environment(\.scenePhase) private var scenePhase
     /// Set when the app goes to the background, so coming back from the Home Screen plays the splash.
     @State private var wasBackgrounded = false
     @State private var splashPlaying = true
-    /// Bumps to play the launch animation again (Settings).
     @State private var splashRun = 0
     @State private var splashAnchor = SplashAnchor()
     @State private var bird = UzuBirdHost()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        NavigationSplitView(preferredCompactColumn: $compactColumn) {
-            DrawerView(
-                onSelect: { id in
-                    chats.open(id)
-                    showChat()
-                },
-                onNewChat: {
-                    chats.newChat()
-                    showChat()
-                },
-                onModels: {
-                    path = [.models]
-                    showChat()
-                },
-                onSettings: { showsSettings = true },
-                onAbout: { showsAbout = true }
-            )
+        NavigationSplitView(preferredCompactColumn: $store.compactColumn.animation(Motion.settle)) {
+            DrawerView(store: store)
         } detail: {
-            NavigationStack(path: $path) {
-                ChatScreen(openModels: { path = [.models] })
-                    .navigationDestination(for: Destination.self) { destination in
-                        switch destination {
-                        case .models: ModelsScreen()
-                        }
-                    }
+            NavigationStack(path: $store.scope(state: \.path, action: \.path)) {
+                ChatScreen(store: store.scope(state: \.chat, action: \.chat), openModels: { store.send(.modelsTapped) })
+            } destination: { store in
+                ModelsScreen(store: store)
             }
         }
+        .task { await store.send(.task).finish() }
         .overlay {
             if showsSplash {
                 SplashView(playing: splashPlaying)
@@ -99,26 +73,17 @@ struct RootView: View {
         .fullScreenCover(isPresented: Binding(get: { bird.isOpen }, set: { bird.isOpen = $0 })) {
             UzuBirdView()
                 .environment(bird)
-                .environment(chats)
         }
         #if os(iOS)
             .background(SystemBackground())
         #endif
-        .sheet(isPresented: $showsSettings) {
-            SettingsScreen(onReplayLaunch: replayLaunch)
+        .sheet(item: $store.scope(state: \.settings, action: \.settings)) { store in
+            SettingsScreen(store: store)
         }
-        .sheet(isPresented: $showsAbout) {
+        .sheet(isPresented: $store.showsAbout) {
             AboutSheet()
         }
-        // Back to a new chat from anywhere, the Settings sheet included: picking a model opens one.
-        .environment(\.openChat) {
-            chats.newChat()
-            showsSettings = false
-            withAnimation(Motion.settle) {
-                path = []
-                compactColumn = .detail
-            }
-        }
+        .onChange(of: store.launchReplays) { replayLaunch() }
     }
 
     /// Plays the launch animation again once the Settings sheet has gone.
@@ -128,18 +93,7 @@ struct RootView: View {
             splashAnchor.isActive = true
             showsSplash = true
             splashRun += 1
-            // Under the splash, back to the chat itself: the replay ends on the main screen.
-            var instant = Transaction()
-            instant.disablesAnimations = true
-            withTransaction(instant) {
-                path = []
-                compactColumn = .detail
-            }
         }
-    }
-
-    private func showChat() {
-        withAnimation(Motion.settle) { compactColumn = .detail }
     }
 }
 
@@ -161,8 +115,3 @@ struct RootView: View {
         }
     }
 #endif
-
-extension EnvironmentValues {
-    /// Closes whatever is open and starts a new chat with the selected model.
-    @Entry var openChat: () -> Void = {}
-}

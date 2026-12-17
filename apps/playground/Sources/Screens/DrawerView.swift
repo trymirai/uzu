@@ -1,15 +1,12 @@
+import ComposableArchitecture
 import SwiftUI
 
-/// The chat list, laid out as Notes lays out its notes: a large title, More at the top, and
+/// The chat list, laid out as Notes lays out its notes: a large title, Models, Settings and About at the top, and
 /// Search and New Chat at the bottom.
 struct DrawerView: View {
-    let onSelect: (UUID) -> Void
-    let onNewChat: () -> Void
-    let onModels: () -> Void
-    let onSettings: () -> Void
-    let onAbout: () -> Void
+    let store: StoreOf<AppFeature>
 
-    @Environment(ChatStore.self) private var chats
+    private var chats: Chat.State { store.chat }
     @State private var searching = false
     @State private var pendingDelete: Conversation?
 
@@ -29,11 +26,11 @@ struct DrawerView: View {
         .contentMargins(.horizontal, 8, for: .scrollContent)
         .navigationTitle("Chats")
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItem(placement: .topBarLeading) {
                 Menu {
-                    Button(action: onModels) { Label("Models", icon: .models) }
-                    Button(action: onSettings) { Label("Settings", icon: .settings) }
-                    Button(action: onAbout) { Label("About", icon: .info) }
+                    Button { store.send(.modelsTapped, animation: Motion.settle) } label: { Label("Models", icon: .models) }
+                    Button { store.send(.settingsTapped) } label: { Label("Settings", icon: .settings) }
+                    Button { store.send(.aboutTapped) } label: { Label("About", icon: .info) }
                 } label: {
                     Label { Text("More") } icon: { Icon(.more, size: 22) }
                 }
@@ -46,7 +43,7 @@ struct DrawerView: View {
             }
             ToolbarSpacer(.flexible, placement: .bottomBar)
             ToolbarItem(placement: .bottomBar) {
-                Button(action: onNewChat) {
+                Button { store.send(.chat(.newChatTapped), animation: Motion.settle) } label: {
                     Label { Text("New Chat") } icon: { Icon(.newChat, size: 22) }
                 }
             }
@@ -55,7 +52,7 @@ struct DrawerView: View {
         .background(Color.sidebar.ignoresSafeArea())
         // Search is a page of its own, so the keyboard never squeezes the drawer.
         .sheet(isPresented: $searching) {
-            ChatSearchSheet(onSelect: onSelect)
+            ChatSearchSheet(onSelect: open)
         }
         .confirmationDialog(
             "Delete this chat?",
@@ -64,11 +61,15 @@ struct DrawerView: View {
             presenting: pendingDelete
         ) { conversation in
             Button("Delete Chat", role: .destructive) {
-                withAnimation(Motion.settle) { chats.delete(conversation.id) }
+                store.send(.chat(.deleteConfirmed(conversation.id)), animation: Motion.settle)
             }
         } message: { conversation in
             Text("“\(conversation.title)” will be removed from this iPhone.")
         }
+    }
+
+    private func open(_ id: UUID) {
+        store.send(.chat(.chatOpened(id)), animation: Motion.settle)
     }
 
     // MARK: - Chats
@@ -76,15 +77,15 @@ struct DrawerView: View {
     private func chatRow(_ conversation: Conversation) -> some View {
         let selected = conversation.id == chats.currentID
         return Button {
-            onSelect(conversation.id)
+            open(conversation.id)
         } label: {
             HStack(spacing: 8) {
                 Text(conversation.title)
                     .lineLimit(1)
                     .foregroundStyle(Color.textPrimary)
                 Spacer(minLength: 0)
-                if chats.isGenerating && selected {
-                    UzuCat(mood: UzuCat.Mood(chats.phase), size: 18)
+                if let generation = chats.generation, generation.conversationID == conversation.id {
+                    UzuCat(mood: UzuCat.Mood(generation.phase), size: 18)
                 }
             }
             .font(.body)
@@ -103,6 +104,7 @@ struct DrawerView: View {
             } label: {
                 Label("Delete", icon: .trash)
             }
+            .tint(Color.danger)
         }
         .contextMenu {
             Button(role: .destructive) {

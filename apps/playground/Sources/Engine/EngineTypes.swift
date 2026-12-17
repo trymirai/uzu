@@ -73,13 +73,13 @@ struct ReplyUpdate: Sendable {
     var stats: ReplyStats?
 }
 
-protocol ChatBackendSession: AnyObject, Sendable {
+protocol ChatBackendSession: Sendable {
     func reply(to turns: [ChatTurn], systemPrompt: String?, thinking: Bool) -> AsyncThrowingStream<ReplyUpdate, Error>
 }
 
-protocol EngineBackend: AnyObject, Sendable {
-    /// Starts the engine and calls `onChange` with every catalog or download change.
-    func start(onChange: @escaping @Sendable (EngineSnapshot) -> Void) async
+protocol EngineBackend: Actor {
+    /// Starts the engine and streams every catalog or download change.
+    func snapshots() -> AsyncStream<EngineSnapshot>
     func download(_ id: String) async
     func pause(_ id: String) async
     func delete(_ id: String) async

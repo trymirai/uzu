@@ -1,18 +1,19 @@
+import ComposableArchitecture
 import SwiftUI
 
 /// What's on this iPhone first; everything else one level down, a page per model family.
 /// A downloaded row picks the chat model, swipe to delete.
 struct ModelsScreen: View {
-    @Environment(ModelStore.self) private var models
+    let store: StoreOf<Models>
     @State private var pendingDelete: CatalogModel?
 
     /// Downloaded, downloading or stuck: anything that has started to live here.
     private var onDevice: [CatalogModel] {
-        models.models.filter { (models.downloads[$0.id]?.phase ?? .notDownloaded) != .notDownloaded }
+        store.engine.models.filter { (store.engine.downloads[$0.id]?.phase ?? .notDownloaded) != .notDownloaded }
     }
 
     private var usedBytes: Int64 {
-        models.installedModels.reduce(0) { $0 + $1.sizeBytes }
+        store.engine.installedModels.reduce(0) { $0 + $1.sizeBytes }
     }
 
     var body: some View {
@@ -28,9 +29,10 @@ struct ModelsScreen: View {
                 Section {
                     ForEach(onDevice) { model in
                         ModelRow(
+                            store: store,
                             model: model,
-                            download: models.downloads[model.id],
-                            isSelected: models.selectedModelID == model.id,
+                            download: store.engine.downloads[model.id],
+                            isSelected: store.selectedModelID == model.id,
                             showsFamily: true,
                             onDelete: { pendingDelete = model })
                     }
@@ -43,8 +45,8 @@ struct ModelsScreen: View {
             }
 
             Section {
-                ForEach(models.families, id: \.name) { family in
-                    NavigationLink { ModelFamilyScreen(familyName: family.name) } label: {
+                ForEach(store.engine.families, id: \.name) { family in
+                    NavigationLink { ModelFamilyScreen(store: store, familyName: family.name) } label: {
                         HStack(spacing: 14) {
                             VendorIcon(vendor: family.vendor, size: 22)
                             VStack(alignment: .leading, spacing: 2) {
@@ -74,31 +76,31 @@ struct ModelsScreen: View {
         .contentMargins(.top, 0, for: .scrollContent)
         .settingsPage("Models")
         .overlay {
-            if !models.isReady {
+            if !store.engine.isReady {
                 UzuCat(mood: .loading, size: 64)
             }
         }
-        .modelDeletion($pendingDelete)
+        .modelDeletion($pendingDelete, store: store)
     }
 }
 
 /// One family's sizes, each with Get, the download ring, or the pick.
 struct ModelFamilyScreen: View {
+    let store: StoreOf<Models>
     let familyName: String
-
-    @Environment(ModelStore.self) private var models
     @State private var pendingDelete: CatalogModel?
 
     var body: some View {
-        let family = models.families.first { $0.name == familyName }
+        let family = store.engine.families.first { $0.name == familyName }
         List {
             if let family {
                 Section {
                     ForEach(family.models) { model in
                         ModelRow(
+                            store: store,
                             model: model,
-                            download: models.downloads[model.id],
-                            isSelected: models.selectedModelID == model.id,
+                            download: store.engine.downloads[model.id],
+                            isSelected: store.selectedModelID == model.id,
                             showsFamily: true,
                             onDelete: { pendingDelete = model })
                     }
@@ -115,35 +117,27 @@ struct ModelFamilyScreen: View {
         }
         .listStyle(.insetGrouped)
         .settingsPage(familyName)
-        .modelDeletion($pendingDelete)
+        .modelDeletion($pendingDelete, store: store)
     }
 }
 
 private extension View {
-    func modelDeletion(_ model: Binding<CatalogModel?>) -> some View {
+    func modelDeletion(_ model: Binding<CatalogModel?>, store: StoreOf<Models>) -> some View {
         confirmationDialog(
             "Delete this model?",
             isPresented: Binding(get: { model.wrappedValue != nil }, set: { if !$0 { model.wrappedValue = nil } }),
             titleVisibility: .visible,
             presenting: model.wrappedValue
         ) { pending in
-            ModelDeleteButton(model: pending)
+            Button("Delete \(pending.name)", role: .destructive) { store.send(.deleteConfirmed(pending.id)) }
         } message: { pending in
             Text("Frees \(Format.bytes(pending.sizeBytes)). You can get it again later.")
         }
     }
 }
 
-private struct ModelDeleteButton: View {
-    let model: CatalogModel
-    @Environment(ModelStore.self) private var models
-
-    var body: some View {
-        Button("Delete \(model.name)", role: .destructive) { models.delete(model.id) }
-    }
-}
-
 private struct ModelRow: View {
+    let store: StoreOf<Models>
     let model: CatalogModel
     let download: DownloadInfo?
     let isSelected: Bool
@@ -152,21 +146,13 @@ private struct ModelRow: View {
     var showsFamily = false
     let onDelete: () -> Void
 
-    @Environment(ModelStore.self) private var models
-    @Environment(\.openChat) private var openChat
 
     private var phase: DownloadInfo.Phase { download?.phase ?? .notDownloaded }
     private var isDownloaded: Bool { phase == .downloaded }
 
     var body: some View {
         Button {
-            // Picking a model means chatting with it: show the check, then go straight to a chat.
-            guard isDownloaded else { return }
-            models.selectedModelID = model.id
-            Task {
-                try? await Task.sleep(for: .milliseconds(200))
-                openChat()
-            }
+            store.send(.modelTapped(model.id))
         } label: {
             HStack(spacing: 12) {
                 if showsFamily {
@@ -195,6 +181,7 @@ private struct ModelRow: View {
         .swipeActions(edge: .trailing) {
             if isDownloaded {
                 Button(role: .destructive, action: onDelete) { Label("Delete", icon: .trash) }
+                    .tint(Color.danger)
             }
         }
         .sensoryFeedback(.success, trigger: isDownloaded) { old, new in !old && new }
@@ -224,17 +211,17 @@ private struct ModelRow: View {
     private var control: some View {
         switch phase {
         case .notDownloaded:
-            Button("Get") { models.download(model.id) }
+            Button("Get") { store.send(.getTapped(model.id)) }
                 .buttonStyle(.glass)
                 .fontWeight(.semibold)
                 .accessibilityLabel("Download \(model.name)")
         case .failed:
-            Button("Retry") { models.download(model.id) }
+            Button("Retry") { store.send(.getTapped(model.id)) }
                 .buttonStyle(.glass)
                 .fontWeight(.semibold)
         case .downloading, .paused:
             Button {
-                phase == .paused ? models.download(model.id) : models.pause(model.id)
+                store.send(phase == .paused ? .getTapped(model.id) : .pauseTapped(model.id))
             } label: {
                 ProgressRing(progress: download?.progress ?? 0, paused: phase == .paused)
                     .frame(width: 44, height: 44)

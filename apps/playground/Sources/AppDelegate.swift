@@ -42,19 +42,20 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 @MainActor
 enum BackgroundCover {
     private static let tag = 0x757a75
+    private static var observers: [NotificationCenter.ObservationToken] = []
 
     static func install() {
         // Per scene, not per app: each window scene goes to the background and comes back on
         // its own, and each covers only its own windows.
         let center = NotificationCenter.default
-        center.addObserver(forName: UIScene.didEnterBackgroundNotification, object: nil, queue: .main) { note in
-            let scene = note.object as? UIWindowScene
-            MainActor.assumeIsolated { scene.map(cover) }
-        }
-        center.addObserver(forName: UIScene.didActivateNotification, object: nil, queue: .main) { note in
-            let scene = note.object as? UIWindowScene
-            MainActor.assumeIsolated { scene.map(uncover) }
-        }
+        observers = [
+            center.addObserver(of: UIScene.self, for: .didEnterBackground) { message in
+                (message.scene as? UIWindowScene).map(cover)
+            },
+            center.addObserver(of: UIScene.self, for: .didActivate) { message in
+                (message.scene as? UIWindowScene).map(uncover)
+            },
+        ]
     }
 
     private static func cover(_ scene: UIWindowScene) {

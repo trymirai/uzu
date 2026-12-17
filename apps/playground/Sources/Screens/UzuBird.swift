@@ -1,3 +1,4 @@
+import ComposableArchitecture
 import SwiftUI
 
 /*
@@ -23,13 +24,13 @@ final class UzuBirdHost {
 /// A cat that opens the game on a double tap.
 struct BirdTrigger: ViewModifier {
     @Environment(UzuBirdHost.self) private var bird
-    @Environment(ChatStore.self) private var chats
+    @SharedReader(.generation) private var generation
 
     func body(content: Content) -> some View {
         content
             // Small avatars get a finger-sized target.
             .contentShape(Rectangle().inset(by: -11))
-            .onTapGesture(count: 2) { bird.open(whileGenerating: chats.isGenerating) }
+            .onTapGesture(count: 2) { bird.open(whileGenerating: generation != nil) }
     }
 }
 
@@ -186,13 +187,13 @@ private final class Ticker: NSObject {
 
 struct UzuBirdView: View {
     @Environment(UzuBirdHost.self) private var host
-    @Environment(ChatStore.self) private var chats
+    @SharedReader(.generation) private var generation
     @Environment(\.dismiss) private var dismiss
     @AppStorage("uzuBird.best") private var best = 0
     @State private var game = BirdGame()
     @State private var touching = false
 
-    private var answerReady: Bool { host.waitingForAnswer && !chats.isGenerating }
+    private var answerReady: Bool { host.waitingForAnswer && generation == nil }
 
     var body: some View {
         GeometryReader { screen in
