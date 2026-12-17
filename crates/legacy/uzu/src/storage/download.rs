@@ -10,16 +10,21 @@ use kiban::fs::{FileLock, FileLockMode, asyn as fs};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    DownloadPhase, DownloadState, StorageError, entry::Entry, layout::Layout, manifest::ManifestFile, record::Record,
+    DownloadPhase, DownloadState, StorageError,
+    entry::Entry,
+    if_present,
+    layout::{Content, Layout},
+    manifest::ManifestFile,
+    record::Record,
     storage::Shared,
 };
 
-/// Brings the checkout to the entry's commit.
+/// Brings the entry's checkout to the entry's commit.
 ///
-/// Once this holds the checkout's lock, the record is moved to the new commit before any file is
-/// touched. From then on the previous commit is gone and an interruption at any point, a power
-/// loss included, leaves a checkout that the next attempt continues from. Files the two commits
-/// share stay where they are.
+/// Once this holds the checkout's lock, the record is moved to the commit before any file is
+/// touched. From then on a commit the checkout was at before is gone, and an interruption at
+/// any point, a power loss included, leaves a checkout that the next attempt continues from.
+/// Files the two commits share stay where they are.
 pub async fn download(
     shared: &Shared,
     entry: &Entry,
@@ -38,7 +43,8 @@ pub async fn download(
         phase: DownloadPhase::Downloading {},
     };
 
-    let _lock = lock_exclusive(entry, cancel).await?;
+    let _store = shared.enter_store().await?;
+    let _lock = lock_exclusive(entry, &layout.lock, cancel).await?;
     let mut record = Record::retargeted((*manifest).clone(), Record::read(layout).await.as_ref());
     record.write(layout).await?;
     sweep(layout, &record).await?;
@@ -52,31 +58,38 @@ pub async fn download(
         record.write(layout).await?;
         entry.publish(downloading(record.downloaded_bytes()));
     }
-    if_present(fs::remove_dir_all(&layout.partial).await)?;
+    if let Content::Partial(directory) = &layout.content {
+        if_present(fs::remove_dir_all(directory).await)?;
+    }
     Ok(())
 }
 
-/// Removes everything stored for the entry's repository, whichever commit it is at.
+/// Removes the entry's checkout, whichever commit it is at. Content it shared with other
+/// checkouts stays for them.
 pub async fn delete(
+    shared: &Shared,
     entry: &Entry,
     cancel: &CancellationToken,
 ) -> Result<(), StorageError> {
     let layout = &entry.layout;
-    let _lock = lock_exclusive(entry, cancel).await?;
+    let _store = shared.enter_store().await?;
+    let _lock = lock_exclusive(entry, &layout.lock, cancel).await?;
     // The record goes first, for good: without it the rest is debris, however far the removal gets.
     if_present(fs::remove_file(&layout.record).await)?;
     layout.sync().await?;
     if_present(fs::remove_dir_all(&layout.checkout).await)?;
-    if_present(fs::remove_dir_all(&layout.partial).await)?;
+    if let Content::Partial(directory) = &layout.content {
+        if_present(fs::remove_dir_all(directory).await)?;
+    }
     Ok(())
 }
 
-/// Waits for every other user of the checkout, in this process or another, to let go of it.
+/// Waits for every other holder of the lock at `path`, in this process or another, to let go of it.
 async fn lock_exclusive(
     entry: &Entry,
+    path: &Path,
     cancel: &CancellationToken,
 ) -> Result<FileLock, StorageError> {
-    let path = &entry.layout.lock;
     if let Some(lock) = FileLock::try_acquire_with(path, FileLockMode::Exclusive).await? {
         return Ok(lock);
     }
@@ -86,7 +99,7 @@ async fn lock_exclusive(
 }
 
 /// Removes what the record does not account for: files of another commit from the checkout, and
-/// partial downloads of content that is no longer wanted.
+/// from a partial directory the downloads of content that is no longer wanted.
 async fn sweep(
     layout: &Layout,
     record: &Record,
@@ -110,8 +123,11 @@ async fn sweep(
         }
     }
 
+    let Content::Partial(partial) = &layout.content else {
+        return Ok(());
+    };
     let wanted = record.missing().map(|file| file.hash.hex()).collect::<HashSet<_>>();
-    for path in if_present(fs::read_dir(&layout.partial).await)?.unwrap_or_default() {
+    for path in if_present(fs::read_dir(partial).await)?.unwrap_or_default() {
         // A transfer keeps its bookkeeping next to the file, named `<hash>.<kind>`.
         let hash = path.file_name().and_then(|name| name.to_str()).and_then(|name| name.split('.').next());
         if hash.is_some_and(|hash| wanted.contains(hash)) {
@@ -126,10 +142,10 @@ async fn sweep(
     Ok(())
 }
 
-/// Downloads one file next to the checkout and moves it into place.
+/// Fetches the content of one file and gives it its place in the checkout.
 ///
-/// The transfer gives a file its name in the partial directory only once all of it has reached
-/// the disk, so a file found under that name, by this run or a later one, is whole.
+/// The transfer gives content its name only once all of it has reached the disk, so content
+/// found under that name, by this run or a later one, of this checkout or another, is whole.
 async fn fetch(
     shared: &Shared,
     entry: &Entry,
@@ -140,9 +156,14 @@ async fn fetch(
     let failed = |reason: &str| StorageError::DownloadFailed {
         message: format!("{}: {reason}", file.path),
     };
-    let partial = entry.layout.partial_file(&file.hash);
+    let content = entry.layout.content_file(&file.hash);
+    // Whoever else has a file with this content waits here and then finds it fetched.
+    let _claim = match entry.layout.content_claim(&file.hash) {
+        Some(claim) => Some(lock_exclusive(entry, &claim, cancel).await?),
+        None => None,
+    };
     let request = DownloadTaskRequest::file()
-        .destination(&partial)
+        .destination(&content)
         .source_url(shared.hub.file_url(&entry.revision.repository, &entry.revision.commit, &file.path))
         .maybe_bearer_token(shared.hub.token().cloned())
         .expected_bytes(file.size)
@@ -185,18 +206,5 @@ async fn fetch(
     drop(changes);
     drop(transfer);
 
-    let destination = entry.layout.file(&file.path);
-    if let Some(directory) = destination.parent() {
-        fs::create_dir_all(directory).await?;
-    }
-    fs::rename(&partial, &destination).await?;
-    Ok(())
-}
-
-fn if_present<T>(result: io::Result<T>) -> io::Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+    Ok(entry.layout.place(file).await?)
 }

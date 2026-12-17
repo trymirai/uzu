@@ -95,6 +95,8 @@ tokio-util.workspace = true
 parking_lot = { workspace = true, features = ["send_guard"] }
 tokenizers.workspace = true
 rand.workspace = true
+sha1.workspace = true
+sha2.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dependencies]
