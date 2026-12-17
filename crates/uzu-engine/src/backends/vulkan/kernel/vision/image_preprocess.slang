@@ -25,6 +25,7 @@ uint8_t round_channel(float value) {
   Ptr<float, Access.Read> y_weights,
   uint y_window_capacity,
   [[Specialize]] PixelLayout src_layout,
+  [[Specialize]] bool solid_background,
   [[Axis("dst_width", "64")]] uint x,
   [[Axis("dst_height", "1")]] uint y,
 ) {
@@ -46,7 +47,9 @@ uint8_t round_channel(float value) {
       );
       if (src_layout == PixelLayout.RGBA) {
         let alpha = get_channel(pixel_ptr, src_layout, ColorChannel.Alpha);
-        let background = background_alpha(source_x, source_y, alpha_background);
+        let light = alpha_background.light;
+        let background = solid_background ? uint8_t3(uint3(light[0], light[1], light[2]))
+                                          : background_alpha(source_x, source_y, alpha_background);
         color = blend_alpha(color, alpha, background);
       }
       column += float3(color) * y_weights[y * y_window_capacity + source_y - first_y];

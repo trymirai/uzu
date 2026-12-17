@@ -26,6 +26,7 @@ pub fn vision_image_preprocess(
     y_weights: *const f32,
     y_window_capacity: u32,
     #[specialize] src_layout: PixelLayout,
+    #[specialize] solid_background: bool,
 ) {
     let pixel_size = src_layout.pixel_size();
     let source_length = src_width as usize * src_height as usize * pixel_size as usize;
@@ -53,7 +54,11 @@ pub fn vision_image_preprocess(
                         get_channel(pixel_ptr, src_layout, ColorChannel::Blue),
                     ];
                     let alpha = get_channel(pixel_ptr, src_layout, ColorChannel::Alpha);
-                    let background = background_alpha(source_x, source_y, &alpha_background);
+                    let background = if solid_background {
+                        alpha_background.light.map(|channel| channel as u8)
+                    } else {
+                        background_alpha(source_x, source_y, &alpha_background)
+                    };
                     for (column, blended) in column.iter_mut().zip(blend_alpha(color, alpha, background)) {
                         *column += f32::from(blended) * weight_y;
                     }

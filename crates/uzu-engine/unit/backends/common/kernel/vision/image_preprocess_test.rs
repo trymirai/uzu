@@ -16,7 +16,7 @@ use crate::{
 /// How far from an exact .5 the f32 sums of a backend may still round to either side
 const ROUNDING_TOLERANCE: f64 = 0.01;
 
-fn check_image_preprocess<B: Backend>() {
+fn check_image_preprocess<B: Backend>(alpha_background: AlphaBackground) {
     // The Metal kernel makes 256 target pixels of a row per threadgroup, so the second one of the 300 is partial,
     // and the first one reads over 500 source columns, which it sums in chunks of 256.
     const SRC_WIDTH: u32 = 610;
@@ -26,11 +26,6 @@ fn check_image_preprocess<B: Backend>() {
     // Every alpha that is a multiple of 4 occurs, 0 included, and the channels differ from each other
     let pixels: Vec<u8> =
         (0..SRC_WIDTH * SRC_HEIGHT * PixelLayout::RGBA.pixel_size()).map(|i| (i * 73 + 41) as u8).collect();
-    let alpha_background = AlphaBackground {
-        cell_size: 3,
-        light: [230, 200, 170],
-        dark: [20, 50, 80],
-    };
     let x_table = ResizeTable::new(SRC_WIDTH, DST_WIDTH);
     let y_table = ResizeTable::new(SRC_HEIGHT, DST_HEIGHT);
 
@@ -42,7 +37,12 @@ fn check_image_preprocess<B: Backend>() {
     let x_weights = create_buffer_with_data::<B, _>(&ctx, &x_table.weights);
     let y_windows = create_buffer_with_data::<B, _>(&ctx, &y_table.windows);
     let y_weights = create_buffer_with_data::<B, _>(&ctx, &y_table.weights);
-    let kernel = <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(&ctx, PixelLayout::RGBA).unwrap();
+    let kernel = <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(
+        &ctx,
+        PixelLayout::RGBA,
+        alpha_background.cell_size == 0,
+    )
+    .unwrap();
     kernel.encode(
         &source,
         SRC_WIDTH,
@@ -83,7 +83,7 @@ fn check_image_preprocess<B: Backend>() {
     }
 }
 
-/// Straight-alpha source pixel over the checkerboard, rounded to integers
+/// Straight-alpha source pixel over the checkerboard (the light color when cell_size = 0), rounded to integers
 fn blend_over_background(
     pixel: &[u8; 4],
     x: u32,
@@ -91,7 +91,7 @@ fn blend_over_background(
     alpha_background: &AlphaBackground,
 ) -> [u8; 3] {
     let cell_size = alpha_background.cell_size;
-    let background = if (x / cell_size + y / cell_size).is_multiple_of(2) {
+    let background = if cell_size == 0 || (x / cell_size + y / cell_size).is_multiple_of(2) {
         alpha_background.light
     } else {
         alpha_background.dark
@@ -141,5 +141,16 @@ fn round_channel(value: f64) -> u8 {
 
 #[uzu_test]
 fn vision_image_preprocess() {
-    for_each_backend!(|B| check_image_preprocess::<B>());
+    let checkerboard = AlphaBackground {
+        cell_size: 3,
+        light: [230, 200, 170],
+        dark: [20, 50, 80],
+    };
+    let solid = AlphaBackground {
+        cell_size: 0,
+        ..checkerboard
+    };
+    for alpha_background in [checkerboard, solid] {
+        for_each_backend!(|B| check_image_preprocess::<B>(alpha_background));
+    }
 }

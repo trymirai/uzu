@@ -76,6 +76,13 @@ pub struct VisionEncodedImage<B: Backend> {
     pub grid: CellGrid,
 }
 
+/// Background behind transparent pixels: the default configuration for qwen models, other models could use other values
+const ALPHA_BACKGROUND: AlphaBackground = AlphaBackground {
+    cell_size: 0,
+    light: [u8::MAX as u32; 3],
+    dark: [u8::MAX as u32; 3],
+};
+
 pub struct VisionModel<B: Backend> {
     pub config: VisionConfig,
     data_type: DataType,
@@ -116,11 +123,12 @@ impl<B: Backend> VisionModel<B> {
             });
         }
 
+        let solid_background = ALPHA_BACKGROUND.cell_size == 0;
         let image_preprocess_rgb =
-            <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(context, PixelLayout::RGB)
+            <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(context, PixelLayout::RGB, solid_background)
                 .map_err(VisionLoadError::Backend)?;
         let image_preprocess_rgba =
-            <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(context, PixelLayout::RGBA)
+            <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(context, PixelLayout::RGBA, solid_background)
                 .map_err(VisionLoadError::Backend)?;
 
         let patchify = <B::Kernels as Kernels<B>>::VisionPatchifyKernel::new(context, data_type)
@@ -292,13 +300,6 @@ impl<B: Backend> VisionModel<B> {
             .allocate_scratch((width * height * ENCODER_IMAGE_CHANNELS) as usize)
             .map_err(VisionEncodeError::Backend)?;
 
-        // Default configuration for qwen models. Another models could have another values.
-        let alpha_background = AlphaBackground {
-            cell_size: 0,
-            light: [u8::MAX as u32; 3],
-            dark: [u8::MAX as u32; 3],
-        };
-
         let x_table = ResizeTable::new(image.width, width);
         let y_table = ResizeTable::new(image.height, height);
         let x_windows =
@@ -321,7 +322,7 @@ impl<B: Backend> VisionModel<B> {
             &mut pixels,
             width,
             height,
-            alpha_background,
+            ALPHA_BACKGROUND,
             &x_windows,
             &x_weights,
             x_table.window_capacity,
