@@ -644,10 +644,6 @@ impl<B: Backend> TransformerLayer<B> {
             ],
         })
     }
-
-    pub fn has_output_convs(&self) -> bool {
-        self.mixer_sublayer.output_conv.is_some() || self.mlp_sublayer.output_conv.is_some()
-    }
 }
 
 impl<B: Backend> LayerState<B> {

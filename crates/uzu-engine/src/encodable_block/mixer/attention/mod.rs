@@ -66,6 +66,7 @@ pub struct Attention<B: Backend> {
     prepare: <B::Kernels as Kernels<B>>::AttentionPrepareKernel,
     prepare_trie: <B::Kernels as Kernels<B>>::AttentionPrepareKernel,
     prepare_kv_only: <B::Kernels as Kernels<B>>::AttentionPrepareKernel,
+    prepare_kv_only_trie: <B::Kernels as Kernels<B>>::AttentionPrepareKernel,
     log_scaling: Option<LogScalingConfig>,
     sinks: Option<B::GlobalGpuBuffer>,
     kernel: <B::Kernels as Kernels<B>>::AttentionKernel,
@@ -352,8 +353,9 @@ impl<B: Backend> Attention<B> {
                 .map_err(AttentionNewError::Backend)
             };
         let prepare = new_prepare(!is_kv_sharing && stacked.is_none(), true, false, stacked.as_ref())?;
-        let prepare_trie = new_prepare(!is_kv_sharing, true, true, None)?;
+        let prepare_trie = new_prepare(!is_kv_sharing && stacked.is_none(), true, true, stacked.as_ref())?;
         let prepare_kv_only = new_prepare(!is_kv_sharing, false, false, None)?;
+        let prepare_kv_only_trie = new_prepare(!is_kv_sharing, false, true, None)?;
 
         Ok(Self {
             indexer,
@@ -373,6 +375,7 @@ impl<B: Backend> Attention<B> {
             prepare,
             prepare_trie,
             prepare_kv_only,
+            prepare_kv_only_trie,
             log_scaling: config.log_scaling_config.clone(),
             sinks,
             kernel,
@@ -457,15 +460,16 @@ impl<B: Backend> Attention<B> {
             };
 
             let trie = batch_dim.nodes();
+            let (prepare, prepare_kv_only) = if trie.is_some() {
+                (&self.prepare_trie, &self.prepare_kv_only_trie)
+            } else {
+                (&self.prepare, &self.prepare_kv_only)
+            };
             let mut relative_logits_buffer;
             let (sinks, relative_logits) = match &projections {
                 Projections::Fused(qkvg) => {
                     self.prepare(
-                        if trie.is_some() {
-                            &self.prepare_trie
-                        } else {
-                            &self.prepare
-                        },
+                        prepare,
                         qkvg,
                         self.projection_dim,
                         Some((&mut queries, &mut query_scales)),
@@ -475,19 +479,18 @@ impl<B: Backend> Attention<B> {
                         batch_dim.kind(),
                         suffix_length,
                         trie,
+                        self.qkv_norm_scales[1].as_ref(),
                         command_buffer,
                     );
                     (self.sinks.as_ref().map(|sinks| (sinks as &dyn GpuBuffer<B>).subrange(..)), None)
                 },
                 Projections::Stacked(stacked, projections) => {
-                    assert!(trie.is_none(), "stacked projections don't support trie");
-
                     if let MaybeMut::Mut(kv) = &mut kv {
                         let key_values = stacked
                             .encode_key_values(projections, conv_state, batch_dim, command_buffer)
                             .map_err(AttentionEncodeError::Backend)?;
                         self.prepare(
-                            &self.prepare_kv_only,
+                            prepare_kv_only,
                             &key_values,
                             2 * stacked.key_value_dim(),
                             None,
@@ -496,7 +499,8 @@ impl<B: Backend> Attention<B> {
                             cache,
                             batch_dim.kind(),
                             suffix_length,
-                            None,
+                            trie,
+                            self.qkv_norm_scales[1].as_ref(),
                             command_buffer,
                         );
                     }
@@ -507,7 +511,7 @@ impl<B: Backend> Attention<B> {
                         )
                         .map_err(AttentionEncodeError::Backend)?;
                     self.prepare(
-                        &self.prepare,
+                        prepare,
                         &projections.query,
                         self.projection_dim,
                         Some((&mut queries, &mut query_scales)),
@@ -516,7 +520,8 @@ impl<B: Backend> Attention<B> {
                         cache,
                         batch_dim.kind(),
                         suffix_length,
-                        None,
+                        trie,
+                        self.qkv_norm_scales[1].as_ref(),
                         command_buffer,
                     );
                     (
@@ -563,6 +568,7 @@ impl<B: Backend> Attention<B> {
         key_value: impl BufferRef<B>,
         row_stride: u32,
         batch_dim: u32,
+        key_norm_scales: Option<&B::GlobalGpuBuffer>,
         state: &mut AttentionState<B>,
         command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error> {
@@ -581,6 +587,7 @@ impl<B: Backend> Attention<B> {
             batch_dim.kind(),
             batch_dim.size(),
             None,
+            key_norm_scales.or(self.qkv_norm_scales[1].as_ref()),
             command_buffer,
         );
         state.encode_accept(&batch_dim, &(0..batch_dim.size()).collect::<Box<[u32]>>(), command_buffer)?;
@@ -599,6 +606,7 @@ impl<B: Backend> Attention<B> {
         batch_kind: &BatchKind<B>,
         suffix_length: u32,
         trie: Option<&B::GlobalGpuBuffer>,
+        key_norm_scales: Option<&B::GlobalGpuBuffer>,
         command_buffer: &mut B::Encoder,
     ) {
         assert_eq!(kv.layout, self.kernel.kv_layout(), "shared KV layout mismatch");
@@ -631,7 +639,7 @@ impl<B: Backend> Attention<B> {
             v_scales,
             rope.as_ref().map(|rope| rope.inverse_frequencies),
             self.qkv_norm_scales[0].as_ref().filter(|_| has_queries),
-            self.qkv_norm_scales[1].as_ref(),
+            key_norm_scales,
             self.qkv_norm_scales[2].as_ref(),
             None::<&B::GlobalGpuBuffer>,
             None::<&mut B::GlobalGpuBuffer>,
@@ -657,8 +665,7 @@ impl<B: Backend> Attention<B> {
 
 impl<B: Backend> Mixer<B> for Attention<B> {
     fn speculation_supported(&self) -> bool {
-        // TODO(feat): Supporting log scaling speculation is easy, supporting stacked is non-trivial.
-        self.stacked.is_none() && self.log_scaling.is_none()
+        true
     }
 
     fn max_context_length(&self) -> Option<u32> {

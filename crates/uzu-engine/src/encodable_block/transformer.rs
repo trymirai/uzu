@@ -482,9 +482,7 @@ impl<B: Backend> Transformer<B> {
     }
 
     pub fn speculation_supported(&self) -> bool {
-        self.residual_head.supports_hidden_features()
-            && self.layers.iter().all(|layer| layer.speculation_supported())
-            && self.layers.iter().all(|layer| !layer.has_output_convs())
+        self.residual_head.supports_hidden_features() && self.layers.iter().all(|layer| layer.speculation_supported())
     }
 
     pub fn max_context_length(&self) -> Option<u32> {
