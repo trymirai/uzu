@@ -7,7 +7,7 @@ use objc2_image_io::{
     CGImageSource, kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
 };
 
-use crate::vision::image::VisionImageError;
+use crate::vision::decode::VisionImageError;
 
 /// ImageIO applies the orientation (`irot`/`imir`) and converts colors to sRGB.
 /// Transparent images are returned as RGBA with straight alpha: the engine puts the model's background behind them.

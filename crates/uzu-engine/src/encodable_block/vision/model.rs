@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use half::bf16;
 use shoji::types::session::vision::VisionImage;
 use thiserror::Error;
@@ -77,8 +75,6 @@ pub enum VisionEncodeError<B: Backend> {
     Mlp(#[from] MlpEncodeError<B>),
     #[error("Model has no vision encoder")]
     NoVisionEncoder,
-    #[error("PixelLayout {0} not supported")]
-    PixelLayoutNotSupported(String),
 }
 
 pub struct VisionEncodedImage<B: Backend> {
@@ -93,7 +89,8 @@ pub struct VisionModel<B: Backend> {
     pad_pixels: bool,
     image_mean: B::GlobalGpuBuffer,
     image_std: B::GlobalGpuBuffer,
-    image_preprocess_kernels: HashMap<PixelLayout, <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel>,
+    image_preprocess_rgb: <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel,
+    image_preprocess_rgba: <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel,
     patchify: <B::Kernels as Kernels<B>>::VisionPatchifyKernel,
     patch_emb: Box<dyn Linear<B>>,
     pos_emb: VisionPositionEmbedding<B>,
@@ -151,12 +148,12 @@ impl<B: Backend> VisionModel<B> {
             },
         };
 
-        let mut image_preprocess_kernels = HashMap::new();
-        for layout in PixelLayout::ALL {
-            let kernel = <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(context, layout)
+        let image_preprocess_rgb =
+            <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(context, PixelLayout::RGB)
                 .map_err(VisionLoadError::Backend)?;
-            image_preprocess_kernels.insert(layout, kernel);
-        }
+        let image_preprocess_rgba =
+            <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(context, PixelLayout::RGBA)
+                .map_err(VisionLoadError::Backend)?;
 
         let patchify = <B::Kernels as Kernels<B>>::VisionPatchifyKernel::new(context, data_type, pad_pixels)
             .map_err(VisionLoadError::Backend)?;
@@ -265,7 +262,8 @@ impl<B: Backend> VisionModel<B> {
             pad_pixels,
             image_mean,
             image_std,
-            image_preprocess_kernels,
+            image_preprocess_rgb,
+            image_preprocess_rgba,
             patchify,
             patch_emb,
             pos_emb,
@@ -387,12 +385,11 @@ impl<B: Backend> VisionModel<B> {
             command_buffer.allocate_constant_from_slice(&y_table.windows).map_err(VisionEncodeError::Backend)?;
         let y_weights =
             command_buffer.allocate_constant_from_slice(&y_table.weights).map_err(VisionEncodeError::Backend)?;
-        let pixel_layout = pixel_layout(&image.layout);
 
-        let image_preprocess = self
-            .image_preprocess_kernels
-            .get(&pixel_layout)
-            .ok_or_else(|| VisionEncodeError::PixelLayoutNotSupported(format!("{pixel_layout:?}")))?;
+        let image_preprocess = match pixel_layout(image.layout) {
+            PixelLayout::RGB => &self.image_preprocess_rgb,
+            PixelLayout::RGBA => &self.image_preprocess_rgba,
+        };
         image_preprocess.encode(
             &source,
             image.width,

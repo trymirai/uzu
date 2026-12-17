@@ -31,8 +31,6 @@ pub enum PixelLayout {
 }
 
 impl PixelLayout {
-    pub const ALL: [PixelLayout; 2] = [PixelLayout::RGB, PixelLayout::RGBA];
-
     pub fn pixel_size(self) -> u32 {
         match self {
             PixelLayout::RGB => 3,
