@@ -3,12 +3,13 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu,
+        Backend, Buffer, BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu,
         GpuBuffer,
         kernel::{Kernels, SeparableCausalConvKernel, StatefulCausalConvKernel},
     },
     config::token_mixer::convolutions::SeparableCausalConvConfig,
     data_type::DataType,
+    encodable_block::batch_topology::BatchTopology,
     safetensors::{ParameterLoaderError, ParameterTree},
     utils::size_for_shape::size_for_shape,
 };
@@ -100,12 +101,39 @@ impl<B: Backend> SeparableCausalConv<B> {
     }
 }
 
+pub struct CausalConvState<B: Backend> {
+    tail: B::GlobalGpuBuffer,
+    node_states: Option<B::ScratchBuffer>,
+}
+
+impl<B: Backend> CausalConvState<B> {
+    pub fn encode_accept(
+        &mut self,
+        batch_dim: &BatchTopology<B>,
+        accepted_indices: &[u32],
+        command_buffer: &mut Encoder<B>,
+    ) {
+        let Some(node_states) = self.node_states.take() else {
+            assert!(
+                accepted_indices.iter().copied().eq(0..batch_dim.size()),
+                "causal convolutions only accept a whole flat suffix"
+            );
+            return;
+        };
+        let accepted = *accepted_indices.last().expect("causal convolution accepted no rows") as usize;
+        let tail_size = self.tail.size();
+        command_buffer
+            .encode_copy(node_states.subrange(accepted * tail_size..(accepted + 1) * tail_size), &mut self.tail);
+    }
+}
+
 pub struct StatefulCausalConv<B: Backend> {
     channels: u32,
     kernel_size: u32,
     weights: B::GlobalGpuBuffer,
     biases: Option<B::GlobalGpuBuffer>,
     conv: <B::Kernels as Kernels<B>>::StatefulCausalConvKernel,
+    conv_trie: <B::Kernels as Kernels<B>>::StatefulCausalConvKernel,
 }
 
 impl<B: Backend> StatefulCausalConv<B> {
@@ -127,12 +155,8 @@ impl<B: Backend> StatefulCausalConv<B> {
         } else {
             None
         };
-        Ok(Self {
-            channels,
-            kernel_size,
-            weights,
-            biases,
-            conv: <B::Kernels as Kernels<B>>::StatefulCausalConvKernel::new(
+        let conv = |has_trie| {
+            <B::Kernels as Kernels<B>>::StatefulCausalConvKernel::new(
                 context,
                 data_type,
                 channels,
@@ -140,8 +164,17 @@ impl<B: Backend> StatefulCausalConv<B> {
                 tap_group_size.is_some(),
                 tap_group_size,
                 has_biases,
+                has_trie,
             )
-            .map_err(ConvolutionNewError::Backend)?,
+            .map_err(ConvolutionNewError::Backend)
+        };
+        Ok(Self {
+            channels,
+            kernel_size,
+            weights,
+            biases,
+            conv: conv(false)?,
+            conv_trie: conv(true)?,
         })
     }
 
@@ -149,14 +182,17 @@ impl<B: Backend> StatefulCausalConv<B> {
         self.channels
     }
 
-    pub fn create_tail(
+    pub fn create_state(
         &self,
         context: &B::Context,
-    ) -> Result<B::GlobalGpuBuffer, B::Error> {
+    ) -> Result<CausalConvState<B>, B::Error> {
         let mut tail =
             context.create_buffer_cpu_gpu(size_for_shape(&[self.kernel_size - 1, self.channels], DataType::F32))?;
         tail.as_slice_mut::<u8>().fill(0);
-        tail.handoff()
+        Ok(CausalConvState {
+            tail: tail.handoff()?,
+            node_states: None,
+        })
     }
 
     pub fn encode(
@@ -164,29 +200,42 @@ impl<B: Backend> StatefulCausalConv<B> {
         input: impl BufferRef<B>,
         input_row_stride: u32,
         taps: Option<(impl BufferRef<B>, u32)>,
-        tail: Option<&mut B::GlobalGpuBuffer>,
+        mut state: Option<&mut CausalConvState<B>>,
         output: impl BufferMut<B>,
         output_row_stride: u32,
-        row_count: u32,
+        batch_dim: &BatchTopology<B>,
         command_buffer: &mut Encoder<B>,
     ) -> Result<(), B::Error> {
+        let row_count = batch_dim.size();
+        let trie = batch_dim.nodes();
+        let history = self.kernel_size - 1;
+        let mut node_states = trie
+            .map(|_| command_buffer.allocate_scratch_for_shape(&[row_count, history, self.channels], DataType::F32))
+            .transpose()?;
         let mut empty_tail;
-        let tail: &mut dyn GpuBuffer<B> = match tail {
-            Some(tail) => tail,
+        let tail: &mut dyn GpuBuffer<B> = match state.as_deref_mut() {
+            Some(state) => &mut state.tail,
             None => {
-                empty_tail =
-                    command_buffer.allocate_scratch_for_shape(&[self.kernel_size - 1, self.channels], DataType::F32)?;
+                assert!(trie.is_none(), "trie causal convolutions need a state to accept into");
+                empty_tail = command_buffer.allocate_scratch_for_shape(&[history, self.channels], DataType::F32)?;
                 command_buffer.encode_fill(&mut empty_tail, 0);
                 &mut empty_tail
             },
         };
         let (taps, taps_row_stride) = taps.unzip();
-        self.conv.encode(
+        let conv = if trie.is_some() {
+            &self.conv_trie
+        } else {
+            &self.conv
+        };
+        conv.encode(
             input,
             taps,
             &self.weights,
             self.biases.as_ref(),
             tail,
+            trie,
+            node_states.as_mut(),
             output,
             row_count,
             input_row_stride,
@@ -194,6 +243,9 @@ impl<B: Backend> StatefulCausalConv<B> {
             output_row_stride,
             command_buffer,
         );
+        if let Some(state) = state {
+            state.node_states = node_states;
+        }
         Ok(())
     }
 }

@@ -485,7 +485,7 @@ impl<B: Backend> Attention<B> {
 
                     if let MaybeMut::Mut(kv) = &mut kv {
                         let key_values = stacked
-                            .encode_key_values(projections, conv_state, suffix_length, command_buffer)
+                            .encode_key_values(projections, conv_state, batch_dim, command_buffer)
                             .map_err(AttentionEncodeError::Backend)?;
                         self.prepare(
                             &self.prepare_kv_only,

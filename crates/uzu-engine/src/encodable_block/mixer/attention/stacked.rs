@@ -6,7 +6,8 @@ use crate::{
     config::token_mixer::attention::{AttentionConfig, ProjectionLayout, RelativeBiasConfig, StackedProjectionConfig},
     data_type::DataType,
     encodable_block::{
-        convolution::StatefulCausalConv,
+        batch_topology::BatchTopology,
+        convolution::{CausalConvState, StatefulCausalConv},
         linear::{InputAccess, InputPreparationMode, Linear, LinearBlockError, OutputBasis, OutputRows, OutputStack},
         mixer::attention::{AttentionEncodeError, AttentionNewError},
         residual::SublayerInput,
@@ -219,9 +220,10 @@ impl<B: Backend> StackedProjection<B> {
         &self,
         projections: &StackedProjections<B>,
         mut state: Option<&mut KeyValueConvState<B>>,
-        row_count: u32,
+        batch_dim: &BatchTopology<B>,
         command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, B::Error> {
+        let row_count = batch_dim.size();
         let element_size = self.data_type.size_in_bytes();
         let output_row_stride = 2 * self.key_value_dim;
         let mut key_values =
@@ -239,7 +241,7 @@ impl<B: Backend> StackedProjection<B> {
                 state.as_deref_mut().map(|state| &mut state.tails[index]),
                 (&mut key_values).subrange_mut(index * self.key_value_dim as usize * element_size..),
                 output_row_stride,
-                row_count,
+                batch_dim,
                 command_buffer,
             )?;
         }
@@ -255,7 +257,7 @@ impl<B: Backend> StackedProjection<B> {
 }
 
 pub struct KeyValueConvState<B: Backend> {
-    tails: [B::GlobalGpuBuffer; 2],
+    pub tails: [CausalConvState<B>; 2],
 }
 
 impl<B: Backend> KeyValueConvState<B> {
@@ -265,7 +267,7 @@ impl<B: Backend> KeyValueConvState<B> {
     ) -> Result<Self, B::Error> {
         let [key_conv, value_conv] = &stacked.convs;
         Ok(Self {
-            tails: [key_conv.create_tail(context)?, value_conv.create_tail(context)?],
+            tails: [key_conv.create_state(context)?, value_conv.create_state(context)?],
         })
     }
 }
