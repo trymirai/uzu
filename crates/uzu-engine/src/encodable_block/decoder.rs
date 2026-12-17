@@ -66,6 +66,7 @@ impl<B: Backend> Decoder<B> {
         config: &DecoderConfig,
         tree_budget: Option<u32>,
         hidden_feature_indices: Option<&[u32]>,
+        captures_output: bool,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, DecoderError<B>> {
@@ -142,6 +143,7 @@ impl<B: Backend> Decoder<B> {
             readout_input_hadamard_factors,
             &config.transformer_config,
             hidden_feature_indices,
+            captures_output,
             &parameter_tree.subtree("transformer"),
             context,
         )

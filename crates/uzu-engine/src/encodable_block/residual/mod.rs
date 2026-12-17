@@ -228,10 +228,6 @@ impl<B: Backend> ResidualHead<B> {
         }
     }
 
-    pub fn supports_hidden_features(&self) -> bool {
-        matches!(self, Self::Additive | Self::Gated(_))
-    }
-
     /// Snapshots one feature row per token. Gated residuals average their streams.
     pub fn capture_hidden_feature(
         &self,
@@ -248,7 +244,8 @@ impl<B: Backend> ResidualHead<B> {
             (Self::Gated(head), ResidualStream::Single(stream)) => {
                 head.average_residuals(stream, row_count, command_buffer)
             },
-            _ => unreachable!("hidden feature capture requires an additive or gated residual stream"),
+            (Self::BlockAttention(head), stream) => head.capture_partial(stream, command_buffer),
+            _ => unreachable!("hidden feature capture got a stream of another residual type"),
         }
     }
 

@@ -74,6 +74,11 @@ pub enum DFlashSpeculatorLoadError<B: Backend> {
         target_model_dim: u32,
         target_vocab_size: u32,
     },
+    #[error("DFlare target layers {target_layer_ids:?} must end with the final output {}", num_target_layers - 1)]
+    DFlareTapsMissOutput {
+        target_layer_ids: Box<[u32]>,
+        num_target_layers: u32,
+    },
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
@@ -164,8 +169,15 @@ impl ResolvedDFlashTfmSpeculator {
     pub fn hidden_feature_indices(&self) -> &[u32] {
         match &self.config {
             AnySpeculatorConfig::DFlashSpeculatorConfig(config) => &config.draft_config.target_layer_ids,
-            AnySpeculatorConfig::DFlareSpeculatorConfig(config) => &config.draft_config.target_layer_ids,
+            AnySpeculatorConfig::DFlareSpeculatorConfig(config) => {
+                let (_, layers) = config.draft_config.target_layer_ids.split_last().expect("validated in resolve");
+                layers
+            },
         }
+    }
+
+    pub fn captures_output(&self) -> bool {
+        matches!(self.config, AnySpeculatorConfig::DFlareSpeculatorConfig(_))
     }
 
     pub fn tree_budget(&self) -> u32 {
@@ -192,6 +204,15 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         };
 
         let config = serde_json::from_slice(&file::read(model_path.join("config.json")).await?)?;
+        if let AnySpeculatorConfig::DFlareSpeculatorConfig(config) = &config {
+            let draft_config = &config.draft_config;
+            if draft_config.target_layer_ids.last() != Some(&(draft_config.num_target_layers - 1)) {
+                return Err(DFlashSpeculatorLoadError::DFlareTapsMissOutput {
+                    target_layer_ids: draft_config.target_layer_ids.clone(),
+                    num_target_layers: draft_config.num_target_layers,
+                });
+            }
+        }
 
         Ok(Some(ResolvedDFlashTfmSpeculator {
             model_path: model_path.to_path_buf(),

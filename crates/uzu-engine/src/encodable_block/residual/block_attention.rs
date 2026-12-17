@@ -521,6 +521,25 @@ impl<B: Backend> BlockAttnResHead<B> {
         Ok(())
     }
 
+    pub fn capture_partial(
+        &self,
+        stream: &ResidualStream<B>,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<B::ScratchBuffer, B::Error> {
+        let ResidualStream::AttentionBlocks {
+            blocks,
+            blocks_len,
+            ..
+        } = stream
+        else {
+            unreachable!();
+        };
+        let slot_size = blocks.size() / self.source_capacity as usize;
+        let mut partial = command_buffer.allocate_scratch(slot_size)?;
+        command_buffer.encode_copy(blocks.subrange(blocks_len * slot_size..(blocks_len + 1) * slot_size), &mut partial);
+        Ok(partial)
+    }
+
     pub(super) fn readout(
         &self,
         stream: &ResidualStream<B>,
