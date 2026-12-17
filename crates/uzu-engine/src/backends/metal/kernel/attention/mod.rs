@@ -248,7 +248,6 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
             self.config.token_logit_bias.is_some(),
             "relative_logits must match AttentionKernelConfig::token_logit_bias"
         );
-        assert!(trie.is_none() || relative_logits.is_none(), "token logit bias doesn't support trie");
         let relative_extent = self.config.token_logit_bias.map(|bias| bias.relative_extent);
         let sink_row_stride = sinks.map(|_| self.config.token_logit_bias.map_or(0, |bias| bias.sink_row_stride));
         let config = &self.config;
@@ -352,7 +351,10 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
             command_buffer.allocate_scratch_for_shape(&[suffix_length, num_q_heads, head_dim], config.data_type)?;
         if let Some((tile, query_tiles)) = matrix {
             let kernel = matrix_output.unwrap_or(&tile.kernels.split[trie_index]);
-            let prefix = tile.mask_free_split.as_ref().filter(|_| !direct_output);
+            let prefix = tile
+                .mask_free_split
+                .as_ref()
+                .filter(|_| !direct_output && (trie.is_none() || relative_logits.is_none()));
             let prefix_splits = prefix.map_or(0, |_| {
                 (0..num_splits)
                     .take_while(|split| ((split + 1) * params.nk / num_splits) * kv_layout::TILE_KEYS <= params.q_off)

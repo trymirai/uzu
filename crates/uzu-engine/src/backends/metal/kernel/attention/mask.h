@@ -127,11 +127,11 @@ struct RelativeBias {
       uint num_q_heads,
       uint q_head,
       uint query_index,
-      uint prefix_length
+      uint query_position
   ) {
     return {
         relative_logits + (size_t(query_index) * num_q_heads + q_head) * relative_extent,
-        prefix_length + query_index,
+        query_position,
         relative_extent
     };
   }

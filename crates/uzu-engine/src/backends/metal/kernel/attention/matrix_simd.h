@@ -194,8 +194,8 @@ METAL_FUNC void attention_matrix_simd(
   const uint total =
       IS_SPARSE ? div_ceil(sparse_keys.key_count(), BK) : visible.count_until(div_ceil(params.k_len, BK));
   const uint2 split_blocks = visible.split(total, split, num_splits);
-  const uint oldest_visible =
-      window.oldest_visible(prefix_length, is_trie && is_sliding_window ? trie[query_position].height : query_position);
+  const uint query_height = is_trie ? trie[query_position].height : query_position;
+  const uint oldest_visible = window.oldest_visible(prefix_length, query_height);
   const RelativeBias relative_bias = has_relative_bias
                                          ? RelativeBias::make(
                                                relative_logits,
@@ -203,7 +203,7 @@ METAL_FUNC void attention_matrix_simd(
                                                num_kv_heads * params.gqa_factor,
                                                kv_head_index * params.gqa_factor + query_row / params.q_len,
                                                query_position,
-                                               prefix_length
+                                               prefix_length + query_height
                                            )
                                          : RelativeBias{};
   Output output;
@@ -306,9 +306,7 @@ METAL_FUNC void attention_matrix_simd(
           if (is_trie && key >= prefix_length && key < params.k_len) {
             const auto node = trie[key - prefix_length];
             seeing_rows = RowRange::make(node.trie_start, node.trie_end);
-            if (is_sliding_window) {
-              key_position = prefix_length + node.height;
-            }
+            key_position = prefix_length + node.height;
           }
           visible = window.sees(oldest_visible, key_position) &&
                     (!(is_trie && is_causal) || seeing_rows.contains(query_position));
