@@ -4,7 +4,7 @@ use image::{DynamicImage, ImageDecoder, ImageError, ImageReader};
 use shoji::types::session::vision::{VisionImage, VisionPixelLayout};
 
 #[cfg(target_vendor = "apple")]
-use super::heic::get_heic_image;
+use crate::vision::heic::get_heic_image;
 
 #[derive(Debug, thiserror::Error)]
 pub enum VisionImageError {

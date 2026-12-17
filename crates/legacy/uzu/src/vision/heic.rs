@@ -7,7 +7,7 @@ use objc2_image_io::{
     CGImageSource, kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
 };
 
-use crate::vision::image::VisionImageError;
+use crate::vision::decode::VisionImageError;
 
 /// ImageIO applies the orientation (`irot`/`imir`) and converts colors to sRGB.
 /// CoreGraphics blends transparent pixels onto white itself, so the image is returned as RGB.
