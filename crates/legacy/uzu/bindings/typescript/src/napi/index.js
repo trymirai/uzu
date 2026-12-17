@@ -972,3 +972,4 @@ module.exports.OfflineReasonUnreachable = nativeBinding.OfflineReasonUnreachable
 module.exports.Player = nativeBinding.Player
 module.exports.RegistryModeOffline = nativeBinding.RegistryModeOffline
 module.exports.RegistryModeOnline = nativeBinding.RegistryModeOnline
+module.exports.StorageMode = nativeBinding.StorageMode

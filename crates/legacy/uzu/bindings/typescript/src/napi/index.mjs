@@ -143,3 +143,4 @@ export const OfflineReasonUnreachable = cjs.OfflineReasonUnreachable;
 export const Player = cjs.Player;
 export const RegistryModeOffline = cjs.RegistryModeOffline;
 export const RegistryModeOnline = cjs.RegistryModeOnline;
+export const StorageMode = cjs.StorageMode;
