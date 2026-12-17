@@ -16,7 +16,6 @@ using namespace metal;
 
 constant constexpr uint CHANNELS = 8;
 constant constexpr uint VECTOR_WIDTH = 4;
-constant constexpr uint ROWS_IN_FLIGHT = 4;
 
 template <typename T>
 METAL_FUNC void load_channels(const device T* source, thread float (&values)[CHANNELS]) {
@@ -82,26 +81,16 @@ PUBLIC KERNEL(DeltaNetConvScan)(
 
   const uint tile_begin = tile_idx * tile_tokens;
   const uint tile_end = min(tile_begin + tile_tokens, suffix_len);
-  for (uint token = tile_begin; token < tile_end; token += ROWS_IN_FLIGHT) {
-    float rows[ROWS_IN_FLIGHT][CHANNELS];
-    for (uint r = 0; r < ROWS_IN_FLIGHT; ++r) {
-      if (token + r < tile_end) {
-        load_channels(in_proj + (token + r) * size_t(out_stride) + first_channel, rows[r]);
-      }
+  for (uint token = tile_begin; token < tile_end; ++token) {
+    load_channels(in_proj + token * size_t(out_stride) + first_channel, window[TAPS]);
+    float outputs[CHANNELS];
+    for (uint j = 0; j < CHANNELS; ++j) {
+      outputs[j] = causal_conv_silu(weights + j * KERNEL_SIZE, biases[j], window, j);
     }
-    for (uint r = 0; r < ROWS_IN_FLIGHT; ++r) {
-      if (token + r < tile_end) {
-        float outputs[CHANNELS];
-        for (uint j = 0; j < CHANNELS; ++j) {
-          window[TAPS][j] = rows[r][j];
-          outputs[j] = causal_conv_silu(weights + j * KERNEL_SIZE, biases[j], window, j);
-        }
-        store_channels(in_proj + (token + r) * size_t(out_stride) + first_channel, outputs);
-        for (uint tap = 0; tap < TAPS; ++tap) {
-          for (uint j = 0; j < CHANNELS; ++j) {
-            window[tap][j] = window[tap + 1][j];
-          }
-        }
+    store_channels(in_proj + token * size_t(out_stride) + first_channel, outputs);
+    for (uint tap = 0; tap < TAPS; ++tap) {
+      for (uint j = 0; j < CHANNELS; ++j) {
+        window[tap][j] = window[tap + 1][j];
       }
     }
   }
