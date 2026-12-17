@@ -1,4 +1,4 @@
-use half::bf16;
+use half::{bf16, f16};
 use rand::{RngExt, rngs::SmallRng};
 
 use crate::{
@@ -96,11 +96,11 @@ impl ProjectionParameters {
         let mut table = Vec::with_capacity(2 * experts);
         let mut words = 0u32;
         for expert in 0..experts {
-            table.extend([words, code(expert) as u32]);
-            words += TailBitingTrellisCode::ALL[code(expert)].matrix_words(rows as u32, cols as u32) as u32;
+            let code = TailBitingTrellisCode::ALL[code(expert)];
+            table.extend([words, code as u32]);
+            words += code.matrix_words(rows as u32, cols as u32) as u32;
         }
-        let row_scales: Vec<half::f16> =
-            (0..experts * rows).map(|_| half::f16::from_f32(rng.random_range(0.5f32..1.5))).collect();
+        let row_scales: Vec<f16> = (0..experts * rows).map(|_| f16::from_f32(rng.random_range(0.5f32..1.5))).collect();
         (
             (0..4 * words).map(|_| rng.random()).collect(),
             Self {

@@ -6,7 +6,7 @@ use crate::backends::{
         kernel::{
             kernel_cache::get_or_try_init,
             matmul::tail_biting_trellis::{
-                GEMV_MAX_ROWS, TailBitingTrellisCode, TailBitingTrellisKernel, TailBitingTrellisMatrix, input_block,
+                GEMV_MAX_ROWS, HADAMARD_BLOCK, TailBitingTrellisCode, TailBitingTrellisKernel, TailBitingTrellisMatrix,
             },
         },
     },
@@ -22,8 +22,6 @@ use crate::backends::{
         },
     },
 };
-
-const MIN_BLOCK: u32 = 128;
 
 // With an MXU, GEMVs of this many rows and up run on it; above 16 rows the batch kernel also rotates the output.
 const MMA_MIN_ROWS: u32 = 3;
@@ -50,7 +48,7 @@ fn gemv_geometry(
 
 pub struct MetalTailBitingTrellisKernel {
     supports_mxu: bool,
-    rotate_input: [OnceLock<TailBitingTrellisRotateInputMetalKernel>; 6],
+    rotate_input: TailBitingTrellisRotateInputMetalKernel,
     rotate_output: TailBitingTrellisRotateOutputMetalKernel,
     decode: [OnceLock<TailBitingTrellisDecodeMetalKernel>; TailBitingTrellisCode::ALL.len()],
     gemv: [[OnceLock<TailBitingTrellisGemvMetalKernel>; GEMV_GEOMETRIES.len()]; TailBitingTrellisCode::ALL.len()],
@@ -62,7 +60,7 @@ impl TailBitingTrellisKernel<Metal> for MetalTailBitingTrellisKernel {
     fn new(context: &MetalContext) -> Result<Self, MetalError> {
         Ok(Self {
             supports_mxu: context.supports_mxu,
-            rotate_input: Default::default(),
+            rotate_input: TailBitingTrellisRotateInputMetalKernel::new(context, true)?,
             rotate_output: TailBitingTrellisRotateOutputMetalKernel::new(context)?,
             decode: Default::default(),
             gemv: Default::default(),
@@ -81,13 +79,8 @@ impl TailBitingTrellisKernel<Metal> for MetalTailBitingTrellisKernel {
         columns: u32,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
-        let block = input_block(columns);
-        assert!(block >= MIN_BLOCK);
-        let index = (block / MIN_BLOCK).trailing_zeros() as usize;
-        let kernel = get_or_try_init(&self.rotate_input[index], || {
-            TailBitingTrellisRotateInputMetalKernel::new(&command_buffer.context, block, true)
-        })?;
-        kernel.encode(input, signs, rotated, Some(sums), rows, columns, command_buffer);
+        assert!(columns.is_multiple_of(HADAMARD_BLOCK));
+        self.rotate_input.encode(input, signs, rotated, Some(sums), rows, columns, command_buffer);
         Ok(())
     }
 
@@ -109,7 +102,7 @@ impl TailBitingTrellisKernel<Metal> for MetalTailBitingTrellisKernel {
         row_stride: u32,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
-        assert!(matrix.rows.is_multiple_of(128));
+        assert!(matrix.rows.is_multiple_of(HADAMARD_BLOCK));
         let code = matrix.code as u32;
         let mxu = self.gemv_takes_any_rows(matrix.columns);
         if mxu && rows > 16 {
@@ -152,7 +145,7 @@ impl TailBitingTrellisKernel<Metal> for MetalTailBitingTrellisKernel {
         } else {
             let geometry = gemv_geometry(rows, matrix.columns);
             let (input_rows, output_rows, lanes, simdgroups) = GEMV_GEOMETRIES[geometry];
-            assert!(matrix.rows.is_multiple_of(output_rows) && matrix.columns.is_multiple_of(16 * lanes));
+            assert!(matrix.columns.is_multiple_of(16 * lanes));
             let kernel = get_or_try_init(&self.gemv[code as usize][geometry], || {
                 TailBitingTrellisGemvMetalKernel::new(
                     &command_buffer.context,
@@ -213,7 +206,7 @@ impl TailBitingTrellisKernel<Metal> for MetalTailBitingTrellisKernel {
         row_stride: u32,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
-        assert!(columns.is_multiple_of(128));
+        assert!(columns.is_multiple_of(HADAMARD_BLOCK));
         self.rotate_output.encode(values, signs, rows, columns, row_stride, command_buffer);
         Ok(())
     }

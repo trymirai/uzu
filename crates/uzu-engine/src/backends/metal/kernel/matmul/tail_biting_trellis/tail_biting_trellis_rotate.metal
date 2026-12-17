@@ -1,14 +1,10 @@
-#include <metal_stdlib>
-#include "../../common/defines.h"
 #include "../../common/dsl.h"
 #include "tail_biting_trellis_rotate.h"
 
 using namespace metal;
 using namespace uzu::tail_biting_trellis;
 
-// `rotated[r] = H_BLOCK(s_in * input[r])`; with `write_sums`, 32-column sums for the GEMV centre term.
-template <uint BLOCK>
-VARIANTS(BLOCK, 128, 256, 512, 1024, 2048, 4096)
+// `rotated[r] = H_128(s_in * input[r])`; with `write_sums`, 32-column sums for the GEMV centre term.
 KERNEL(TailBitingTrellisRotateInput)(
     const device bfloat* input,
     const device uint* signs,
@@ -17,23 +13,28 @@ KERNEL(TailBitingTrellisRotateInput)(
     const constant uint& rows,
     const constant uint& columns,
     const bool write_sums SPECIALIZE,
-    threadgroup float exchange[BLOCK],
     const uint row GROUPS(rows),
-    const uint block GROUPS(columns / BLOCK),
-    const uint thread_index THREADS(BLOCK / 8)
+    const uint group GROUPS(columns.div_ceil(512)),
+    const uint thread_index THREADS(64)
 ) {
-  const uint first = block * BLOCK + thread_index * ROTATE_VALUES;
-  const device bfloat* source = input + (ulong)row * columns + first;
-  float values[ROTATE_VALUES];
+  const uint first = group * 512u + thread_index * ROTATE_VALUES;
+  if (first >= columns) {
+    return;
+  }
+  const device bfloat* source = input + size_t(row) * columns + first;
+  alignas(16) float values[ROTATE_VALUES];
   METAL_PRAGMA_UNROLL
   for (uint j = 0; j < ROTATE_VALUES; j++) {
     values[j] = float(source[j]) * sign_of(signs, first + j);
   }
-  butterflies_in_block<BLOCK>(values, thread_index, exchange);
-  write_rotated<BLOCK>(
+  hadamard::simdgroup_transform<ROTATE_VALUES, ROTATE_LANES, ROTATE_LANES - 1, false>(
+      ushort(thread_index % METAL_SIMD_SIZE),
+      values
+  );
+  write_rotated(
       values,
-      rotated + (ulong)row * columns + first,
-      sums + (ulong)row * (columns / 32u) + first / 32u,
+      rotated + size_t(row) * columns + first,
+      write_sums ? sums + size_t(row) * (columns / 32u) + first / 32u : nullptr,
       write_sums,
       thread_index
   );
@@ -50,18 +51,20 @@ KERNEL(TailBitingTrellisRotateOutput)(
     const uint group GROUPS(columns.div_ceil(512)),
     const uint thread_index THREADS(64)
 ) {
-  const uint block = group * 4u + thread_index / 16u;
-  if (block * 128u >= columns) {
+  const uint first = group * 512u + thread_index * ROTATE_VALUES;
+  if (first >= columns) {
     return;
   }
-  const uint first = block * 128u + (thread_index % 16u) * ROTATE_VALUES;
-  device bfloat* target = values + (ulong)row * row_stride + first;
-  float block_values[ROTATE_VALUES];
+  device bfloat* target = values + size_t(row) * row_stride + first;
+  alignas(16) float block_values[ROTATE_VALUES];
   METAL_PRAGMA_UNROLL
   for (uint j = 0; j < ROTATE_VALUES; j++) {
     block_values[j] = float(target[j]);
   }
-  butterflies_in_lanes(block_values, thread_index % 32u, 16u);
+  hadamard::simdgroup_transform<ROTATE_VALUES, ROTATE_LANES, ROTATE_LANES - 1, false>(
+      ushort(thread_index % METAL_SIMD_SIZE),
+      block_values
+  );
   const float normalization = rsqrt(128.0f);
   METAL_PRAGMA_UNROLL
   for (uint j = 0; j < ROTATE_VALUES; j++) {

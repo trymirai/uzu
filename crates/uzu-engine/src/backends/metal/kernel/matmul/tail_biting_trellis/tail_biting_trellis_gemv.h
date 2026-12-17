@@ -31,8 +31,7 @@ struct TileSlice {
     Tile::for_each_output_row([&](auto output_index) UZU_ALWAYS_INLINE {
       constexpr uint R = decltype(output_index)::value;
       const uint row = row0 + R;
-      const device uint* tile_row = codes + (ulong)(row >> 4u) * (ulong)tile_row_words;
-      slice.tile_words[R] = tile_row + (ulong)block_lane * (ulong)C::WORDS;
+      slice.tile_words[R] = codes + size_t(row >> 4u) * tile_row_words + size_t(block_lane) * C::WORDS;
       slice.rows[R] = Row::make(row & 15u);
     });
     return slice;
@@ -75,7 +74,6 @@ METAL_FUNC void gemv(
     uint output_row_stride,
     uint batch_size,
     float code_scale,
-    threadgroup float* shared_results,
     uint input_tile_idx,
     uint output_tile_idx,
     uint simd_lane,
@@ -95,7 +93,7 @@ METAL_FUNC void gemv(
   const device bfloat* inputs[Tile::INPUT_ROWS];
   Tile::for_each_input_row([&](auto input_index) UZU_ALWAYS_INLINE {
     constexpr uint I = decltype(input_index)::value;
-    inputs[I] = a + (ulong)row_of(min(tile.input_row + I, last_input_row)) * in_vec_size;
+    inputs[I] = a + size_t(row_of(min(tile.input_row + I, last_input_row))) * in_vec_size;
   });
 
   float result[Tile::INPUT_ROWS][Tile::ROWS_PER_LANE] = {{0}};
@@ -132,13 +130,12 @@ METAL_FUNC void gemv(
     column += Slice::BLOCK_VALUES;
   }
 
-  constexpr float CENTRE_OFFSET = 128.0f - float(C::CENTRE256) / 256.0f;
   if constexpr (!READ_SUMS) {
     Tile::for_each_input_row([&](auto input_index) UZU_ALWAYS_INLINE {
       constexpr uint I = decltype(input_index)::value;
       Tile::for_each_output_row([&](auto output_index) UZU_ALWAYS_INLINE {
         constexpr uint R = decltype(output_index)::value;
-        result[I][R] += CENTRE_OFFSET * x_sums[I];
+        result[I][R] += C::CENTRE_OFFSET * x_sums[I];
       });
     });
   } else {
@@ -146,13 +143,13 @@ METAL_FUNC void gemv(
     const uint chunks = in_vec_size / 32u;
     Tile::for_each_input_row([&](auto input_index) UZU_ALWAYS_INLINE {
       constexpr uint I = decltype(input_index)::value;
-      const device float* row_sums = activation_sums + (ulong)row_of(min(tile.input_row + I, last_input_row)) * chunks;
+      const device float* row_sums = activation_sums + size_t(row_of(min(tile.input_row + I, last_input_row))) * chunks;
       float sum = 0.0f;
-      for (uint chunk = tile.simd_lane; chunk < chunks; chunk += 32u) {
+      for (uint chunk = tile.simd_lane; chunk < chunks; chunk += METAL_SIMD_SIZE) {
         sum += row_sums[chunk];
       }
       sum = simd_sum(sum);
-      const float centre = tile.reduction_lane == 0 ? CENTRE_OFFSET * sum : 0.0f;
+      const float centre = tile.reduction_lane == 0 ? C::CENTRE_OFFSET * sum : 0.0f;
       Tile::for_each_output_row([&](auto output_index) UZU_ALWAYS_INLINE {
         constexpr uint R = decltype(output_index)::value;
         result[I][R] += centre;
@@ -169,7 +166,7 @@ METAL_FUNC void gemv(
     });
   });
 
-  Reduce<Tile, true>::run(result, shared_results, tile);
+  Reduce<Tile, true>::run(result, nullptr, tile);
   if (tile.reduction_lane != 0) {
     return;
   }

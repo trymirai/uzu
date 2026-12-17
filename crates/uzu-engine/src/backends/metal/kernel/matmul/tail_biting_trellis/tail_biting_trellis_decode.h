@@ -13,12 +13,13 @@ template <uint CODE>
 struct Code {
   static_assert(CODE < 9, "expected tail-biting trellis code in 0..9");
   UZU_CONST uint L = CODE < 2 || CODE == 5 ? 24 : 32;
-  UZU_CONST uint COARSE_BITS = CODE == 0 ? 4 : CODE == 1 ? 6 : CODE == 3 ? 10 : CODE == 4 ? 12 : CODE == 5 ? 6 : 8;
+  UZU_CONST uint COARSE_BITS = CODE == 0 ? 4 : (CODE == 1 || CODE == 5) ? 6 : CODE == 3 ? 10 : CODE == 4 ? 12 : 8;
   UZU_CONST uint FINE_BITS = CODE < 5 ? 0 : CODE < 7 ? 2 : CODE == 7 ? 3 : 4;
   UZU_CONST bool ONE_MULTIPLY = CODE == 5;
   UZU_CONST uint COARSE_SCALE = CODE < 7 ? 1 : 4;
   UZU_CONST uint FINE_SCALE = CODE < 7 ? 4 : CODE == 7 ? 7 : 3;
   UZU_CONST uint CENTRE256 = CODE < 5 ? 32347 : CODE == 5 ? 5376 : CODE == 6 ? 7296 : CODE == 7 ? 29312 : 28800;
+  UZU_CONST float CENTRE_OFFSET = 128.0f - float(CENTRE256) / 256.0f;
   UZU_CONST uint COARSE_WORDS = 2 * COARSE_BITS;
   UZU_CONST uint WORDS = COARSE_WORDS + 8 * FINE_BITS;
 };
@@ -41,49 +42,6 @@ METAL_FUNC uint split_word(uint state, uint phase, uint fine) {
     coarse += (state * SPLIT_MULTIPLIERS_1[phase]) & 0x0F0F0F0Fu;
   }
   return (C::COARSE_SCALE * coarse + C::FINE_SCALE * fine) ^ 0x80808080u;
-}
-
-// Step `t`'s state: the `L` circular stream bits ending just before bit `(t + 1) * COARSE_BITS`.
-template <typename C>
-METAL_FUNC uint step_state(const device uint* tile, uint t) {
-  constexpr uint STREAM_BITS = 64u * C::COARSE_BITS;
-  const uint start = ((t + 1u) * C::COARSE_BITS + STREAM_BITS - C::L) % STREAM_BITS;
-  const uint word = start >> 5u;
-  const uint shift = start & 31u;
-  const uint high = tile[word];
-  const uint low = tile[(word + 1u) % C::COARSE_WORDS];
-  const uint joined = shift == 0u ? high : (high << shift) | (low >> (32u - shift));
-  return joined >> (32u - C::L);
-}
-
-template <typename C>
-METAL_FUNC uint step_fine(const device uint* tile, uint t) {
-  const device uint* fine = tile + C::COARSE_WORDS;
-  if constexpr (C::FINE_BITS == 2) {
-    return (fine[t >> 2u] >> (2u * (t & 3u))) & 0x03030303u;
-  } else if constexpr (C::FINE_BITS == 4) {
-    return (fine[t >> 1u] >> (4u * (t & 1u))) & 0x0F0F0F0Fu;
-  } else {
-    const device uint* group = fine + 3u * (t >> 3u);
-    const uint lane = t & 7u;
-    if (lane < 6u) {
-      return (group[lane >> 1u] >> (3u * (lane & 1u))) & 0x07070707u;
-    }
-    if (lane == 6u) {
-      return ((group[0] >> 6u) & 0x03030303u) | ((group[1] >> 4u) & 0x04040404u);
-    }
-    return ((group[1] >> 7u) & 0x01010101u) | ((group[2] >> 5u) & 0x06060606u);
-  }
-}
-
-template <typename C>
-METAL_FUNC uint step_word(const device uint* tile, uint t) {
-  const uint state = step_state<C>(tile, t);
-  if constexpr (C::FINE_BITS == 0) {
-    return hash_word(state, t & 3u);
-  } else {
-    return split_word<C>(state, t & 3u, step_fine<C>(tile, t));
-  }
 }
 
 // Tile row `rr`'s 16 values (steps `4 rr .. 4 rr + 3`) from one MSB-aligned run of the coarse stream; the offsets
@@ -137,7 +95,7 @@ struct TileRow {
     }
     METAL_PRAGMA_UNROLL
     for (uint i = 0; i < RUN_WORDS; i++) {
-      run.words[i] = uint((((ulong)raw[i] << 32) | (ulong)raw[i + 1]) >> (32u - shift));
+      run.words[i] = uint(((uint64_t(raw[i]) << 32) | uint64_t(raw[i + 1])) >> (32u - shift));
     }
     return run;
   }
@@ -170,21 +128,13 @@ private:
     } else {
       // `f = 3`: an even tile row holds group steps 0..3, an odd one 4..7.
       const uint u0 = run.fine[0], u1 = run.fine[1], u2 = run.fine[2];
-      uint even, odd;
-      if constexpr (S == 0) {
-        even = u0 & 0x07070707u;
-        odd = u2 & 0x07070707u;
-      } else if constexpr (S == 1) {
-        even = (u0 >> 3u) & 0x07070707u;
-        odd = (u2 >> 3u) & 0x07070707u;
+      if constexpr (S < 2) {
+        return ((odd_row ? u2 : u0) >> (3u * S)) & 0x07070707u;
       } else if constexpr (S == 2) {
-        even = u1 & 0x07070707u;
-        odd = ((u0 >> 6u) & 0x03030303u) | ((u1 >> 4u) & 0x04040404u);
+        return odd_row ? (((u0 >> 6u) & 0x03030303u) | ((u1 >> 4u) & 0x04040404u)) : (u1 & 0x07070707u);
       } else {
-        even = (u1 >> 3u) & 0x07070707u;
-        odd = ((u1 >> 7u) & 0x01010101u) | ((u2 >> 5u) & 0x06060606u);
+        return odd_row ? (((u1 >> 7u) & 0x01010101u) | ((u2 >> 5u) & 0x06060606u)) : ((u1 >> 3u) & 0x07070707u);
       }
-      return odd_row ? odd : even;
     }
   }
 };

@@ -33,8 +33,8 @@ static METAL_FUNC void store_vec4(device T* destination, const vec<SourceT, 4> s
 
 namespace hadamard {
 
-/// Normalized Walsh-Hadamard transform of `VALUES_PER_LANE` values in each of `LANES` lanes.
-template <ushort VALUES_PER_LANE, ushort LANES, ushort LANE_MASK = LANES - 1>
+/// Walsh-Hadamard transform of `VALUES_PER_LANE` values in each of `LANES` lanes (normalized by default).
+template <ushort VALUES_PER_LANE, ushort LANES, ushort LANE_MASK = LANES - 1, bool NORMALIZE = true>
 static METAL_FUNC void simdgroup_transform(ushort lane_index, thread float* values) {
   constexpr ushort SIZE = VALUES_PER_LANE * LANES;
   constexpr ushort CHUNK = VALUES_PER_LANE < 4 ? VALUES_PER_LANE : 4;
@@ -70,9 +70,11 @@ static METAL_FUNC void simdgroup_transform(ushort lane_index, thread float* valu
       chunk = fma(chunk, Chunk((lane_index & lane_stride) ? -1.0f : 1.0f), partner);
     }
   }
-  METAL_PRAGMA_UNROLL
-  for (ushort index = 0; index < VALUES_PER_LANE; ++index) {
-    values[index] /= sqrt(static_cast<float>(SIZE));
+  if constexpr (NORMALIZE) {
+    METAL_PRAGMA_UNROLL
+    for (ushort index = 0; index < VALUES_PER_LANE; ++index) {
+      values[index] /= sqrt(static_cast<float>(SIZE));
+    }
   }
 }
 

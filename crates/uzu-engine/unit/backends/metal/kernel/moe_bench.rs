@@ -15,6 +15,7 @@ use crate::{
             gpu_types::moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
             kernel::{
                 Kernels,
+                matmul::tail_biting_trellis::TailBitingTrellisCode,
                 moe::{MoeExpertActivation, MoeKernel},
             },
         },
@@ -47,13 +48,6 @@ struct MoeShape {
     trellis_bits: Option<u32>,
 }
 
-// The 2-bit code everywhere, the commonest expert code at Qwen4's shape.
-const QWEN4_TBT_SHAPE: MoeShape = MoeShape {
-    name: "Qwen4-35B-A3B-TBT-2bit",
-    expert_format: MoeExpertFormat::TailBitingTrellis,
-    ..QWEN4_M_SHAPE
-};
-
 const QWEN4_M_SHAPE: MoeShape = MoeShape {
     name: "Qwen4-35B-A3B-M",
     routing_workload: RoutingWorkload::Qwen4,
@@ -68,6 +62,13 @@ const QWEN4_M_SHAPE: MoeShape = MoeShape {
     activation: MoeExpertActivation::SWIGLU,
     expert_format: MoeExpertFormat::MiraiM,
     trellis_bits: None,
+};
+
+// The 2-bit code everywhere, the commonest expert code at Qwen4's shape.
+const QWEN4_TBT_SHAPE: MoeShape = MoeShape {
+    name: "Qwen4-35B-A3B-TBT-2bit",
+    expert_format: MoeExpertFormat::TailBitingTrellis,
+    ..QWEN4_M_SHAPE
 };
 
 const QWEN4_S_T4_SHAPE: MoeShape = MoeShape {
@@ -263,7 +264,9 @@ fn bench_moe_shape(
     let mut projection = |experts, rows, cols, trellis_bits: Option<u32>| match trellis_bits {
         Some(bits) => ProjectionParameters::trellis_projection(&mut rng, experts, rows, cols, 1.0 / 64.0, |_| bits),
         None if tail_biting => {
-            ProjectionParameters::tail_biting_projection(&mut rng, experts, rows, cols, 1.0 / 4096.0, |_| 0)
+            ProjectionParameters::tail_biting_projection(&mut rng, experts, rows, cols, 1.0 / 4096.0, |_| {
+                TailBitingTrellisCode::Bits2 as usize
+            })
         },
         None => (
             rand_u8(&mut rng, experts * rows * (cols / 2)),
@@ -279,7 +282,14 @@ fn bench_moe_shape(
     let mirai_m = expert_format == MoeExpertFormat::MiraiM;
     let trellis = expert_format == MoeExpertFormat::MiraiS;
     let expert_signs = |rng: &mut SmallRng, n, used: bool| {
-        used.then(|| create_buffer_with_data::<Metal, _>(&context, &rand_signs(rng, n)))
+        used.then(|| {
+            let values: Vec<i32> = if tail_biting {
+                (0..n).map(|_| rng.random()).collect()
+            } else {
+                rand_signs(rng, n)
+            };
+            create_buffer_with_data::<Metal, _>(&context, &values)
+        })
     };
     // Tail-biting trellis signs are packed bits, one row per expert id past the input's.
     let experts = num_shared + num_routed;

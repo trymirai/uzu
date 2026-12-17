@@ -5,7 +5,7 @@ use crate::{
         common::{
             BufferMut, BufferRef,
             kernel::matmul::tail_biting_trellis::{
-                OUTPUT_BLOCK, TailBitingTrellisCode, TailBitingTrellisKernel, TailBitingTrellisMatrix, input_block,
+                HADAMARD_BLOCK, TailBitingTrellisCode, TailBitingTrellisKernel, TailBitingTrellisMatrix,
             },
         },
         cpu::{
@@ -119,7 +119,7 @@ pub(crate) fn rotate_input(
     signs: &[u32],
 ) -> Vec<f32> {
     let mut values: Vec<f32> = x.iter().enumerate().map(|(c, &v)| v * sign(signs, c)).collect();
-    values.chunks_exact_mut(input_block(x.len() as u32) as usize).for_each(hadamard_transform);
+    values.as_chunks_mut::<{ HADAMARD_BLOCK as usize }>().0.iter_mut().for_each(|block| hadamard_transform(block));
     values.iter_mut().for_each(|v| *v = bf16::from_f32(*v).to_f32());
     values
 }
@@ -128,11 +128,10 @@ pub(crate) fn rotate_output(
     y: &mut [f32],
     signs: &[u32],
 ) {
-    y.as_chunks_mut::<{ OUTPUT_BLOCK as usize }>().0.iter_mut().for_each(|block| hadamard_transform(block));
+    y.as_chunks_mut::<{ HADAMARD_BLOCK as usize }>().0.iter_mut().for_each(|block| hadamard_transform(block));
     y.iter_mut().enumerate().for_each(|(c, v)| *v *= sign(signs, c));
 }
 
-// Decodes the whole matrix when the command runs.
 fn decoder(matrix: TailBitingTrellisMatrix<impl BufferRef<Cpu>>) -> Box<dyn FnOnce() -> Vec<f32> + Send> {
     let (codes, row_scales) = (read::<u32>(matrix.codes), read::<f16>(matrix.row_scales));
     let (code, code_scale, rows, columns) = (matrix.code, matrix.code_scale, matrix.rows, matrix.columns);
@@ -174,13 +173,6 @@ impl TailBitingTrellisKernel<Cpu> for CpuTailBitingTrellisKernel {
             }
         });
         Ok(())
-    }
-
-    fn gemv_takes_any_rows(
-        &self,
-        _columns: u32,
-    ) -> bool {
-        false
     }
 
     fn encode_gemv(
@@ -250,7 +242,7 @@ impl TailBitingTrellisKernel<Cpu> for CpuTailBitingTrellisKernel {
         command_buffer: &mut CpuCommandBufferEncoding,
     ) -> Result<(), CpuError> {
         let (rows, columns, row_stride) = (rows as usize, columns as usize, row_stride as usize);
-        assert!(columns.is_multiple_of(OUTPUT_BLOCK as usize));
+        assert!(columns.is_multiple_of(HADAMARD_BLOCK as usize));
         let (values, signs) = (write::<bf16>(values), read::<u32>(signs));
         command_buffer.push_command(move || {
             let values = unsafe { std::slice::from_raw_parts_mut(values.as_ptr(), (rows - 1) * row_stride + columns) };

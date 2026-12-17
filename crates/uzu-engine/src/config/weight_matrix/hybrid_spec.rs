@@ -19,12 +19,10 @@ pub struct HadamardSpec {
     pub processing_mode: IncoherenceProcessingMode,
 }
 
-/// One bit per sign, with a row for every expert, instead of i32 signs.
 #[uzu_config(self::IncoherenceProcessorSpec)]
 pub struct PackedHadamardSpec {
     pub block_size: u32,
     pub processing_mode: IncoherenceProcessingMode,
-    pub output_block_size: u32,
 }
 
 #[uzu_config(self::IncoherenceProcessorSpec)]

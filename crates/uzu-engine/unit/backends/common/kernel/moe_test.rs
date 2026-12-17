@@ -202,12 +202,14 @@ fn generate_data(case: &MoeCase) -> MoeTestData {
     let gate = case.has_shared_gate.then(|| rand_bf16(&mut rng, model_dim, 1.0 / 16.0));
     // Tail-biting trellis signs are packed bits, one row per expert id past the input's; the others' are one i32 each.
     let tail_biting = case.expert_format == MoeExpertFormat::TailBitingTrellis;
-    let (sign_rows, values_per_sign) = if tail_biting {
-        (num_shared + num_routed, 32)
-    } else {
-        (1, 1)
+    let sign_rows = num_shared + num_routed;
+    let signs = |rng: &mut SmallRng, rows: usize, dim: usize| -> Vec<i32> {
+        if tail_biting {
+            (0..rows * dim / 32).map(|_| rng.random()).collect()
+        } else {
+            rand_signs(rng, dim)
+        }
     };
-    let sign_len = |dim: usize| dim / values_per_sign;
     MoeTestData {
         input: rand_bf16(&mut rng, batch * model_dim, 1.0 / 32.0),
         router_weights,
@@ -217,11 +219,11 @@ fn generate_data(case: &MoeCase) -> MoeTestData {
         routed: generate_experts(&mut rng, num_routed, case.expert_format, model_dim, hidden_dim, false),
         shared: (num_shared > 0)
             .then(|| generate_experts(&mut rng, num_shared, case.expert_format, model_dim, hidden_dim, true)),
-        up_output_signs: rand_signs(&mut rng, sign_rows * sign_len(2 * hidden_dim)),
-        down_input_signs: rand_signs(&mut rng, sign_rows * sign_len(hidden_dim)),
-        down_output_signs: rand_signs(&mut rng, sign_rows * sign_len(model_dim)),
+        up_output_signs: signs(&mut rng, sign_rows, 2 * hidden_dim),
+        down_input_signs: signs(&mut rng, sign_rows, hidden_dim),
+        down_output_signs: signs(&mut rng, sign_rows, model_dim),
         input_signs: matches!(case.expert_format, MoeExpertFormat::MiraiS | MoeExpertFormat::TailBitingTrellis)
-            .then(|| rand_signs(&mut rng, sign_len(model_dim))),
+            .then(|| signs(&mut rng, 1, model_dim)),
     }
 }
 
@@ -676,68 +678,64 @@ fn test_moe_prop() {
 /// Checked against the CPU reference within 2% of each token's largest output.
 #[uzu_test]
 fn test_moe_mirai_s() {
-    for_each_non_cpu_backend!(|B| check_mirai_s::<B>());
+    for_each_non_cpu_backend!(|B| check_against_cpu::<B>(&[1, 2, 4, 5, 8, 16, 64, 512], |idx, batch_dim| MoeCase {
+        model_dim: 2048,
+        hidden_dim: 512,
+        num_shared_experts: 1,
+        num_routed_total_experts: 256,
+        num_routed_active_experts: 8,
+        has_shared_gate: true,
+        has_router_bias: false,
+        routing_mode: MoeRoutingMode::Softmax,
+        weight_scale: 1.0,
+        activation: MoeExpertActivation::SWIGLU,
+        expert_format: MoeExpertFormat::MiraiS,
+        batch_dim,
+        seed: 3000 + idx as u64,
+    }));
 }
 
-fn check_mirai_s<B: Backend>() {
-    for (idx, batch_dim) in [1, 2, 4, 5, 8, 16, 64, 512].into_iter().enumerate() {
-        check_against_cpu::<B>(&MoeCase {
-            model_dim: 2048,
-            hidden_dim: 512,
-            num_shared_experts: 1,
-            num_routed_total_experts: 256,
-            num_routed_active_experts: 8,
-            has_shared_gate: true,
-            has_router_bias: false,
-            routing_mode: MoeRoutingMode::Softmax,
-            weight_scale: 1.0,
-            activation: MoeExpertActivation::SWIGLU,
-            expert_format: MoeExpertFormat::MiraiS,
-            batch_dim,
-            seed: 3000 + idx as u64,
-        });
-    }
-}
-
-// Batches 1 and 3 run one GEMV per pair; 7, 64 and 300 sort pairs by expert (300 fills chunks).
+#[cfg(backend = "metal")]
 #[uzu_test]
 fn test_moe_tail_biting_trellis() {
-    for_each_non_cpu_backend!(|B| check_tail_biting_trellis::<B>());
+    check_against_cpu::<crate::backends::metal::Metal>(&[1, 3, 7, 64, 300], |idx, batch_dim| MoeCase {
+        model_dim: 1024,
+        hidden_dim: 512,
+        num_shared_experts: 1,
+        num_routed_total_experts: 64,
+        num_routed_active_experts: 4,
+        has_shared_gate: true,
+        has_router_bias: false,
+        routing_mode: MoeRoutingMode::Softmax,
+        weight_scale: 1.0,
+        activation: MoeExpertActivation::SWIGLU,
+        expert_format: MoeExpertFormat::TailBitingTrellis,
+        batch_dim,
+        seed: 4000 + idx as u64,
+    });
 }
 
-fn check_tail_biting_trellis<B: Backend>() {
-    for (idx, batch_dim) in [1, 3, 7, 64, 300].into_iter().enumerate() {
-        check_against_cpu::<B>(&MoeCase {
-            model_dim: 1024,
-            hidden_dim: 512,
-            num_shared_experts: 1,
-            num_routed_total_experts: 64,
-            num_routed_active_experts: 4,
-            has_shared_gate: true,
-            has_router_bias: false,
-            routing_mode: MoeRoutingMode::Softmax,
-            weight_scale: 1.0,
-            activation: MoeExpertActivation::SWIGLU,
-            expert_format: MoeExpertFormat::TailBitingTrellis,
-            batch_dim,
-            seed: 4000 + idx as u64,
-        });
-    }
-}
-
-fn check_against_cpu<B: Backend>(case: &MoeCase) {
-    let model_dim = case.model_dim as usize;
-    let data = generate_data(case);
-    let cpu = run_moe_backend::<Cpu>(TestContextes::new().cpu.as_ref(), case, &data).unwrap();
-    let actual = run_moe_backend::<B>(&create_context::<B>(), case, &data).unwrap();
-    for (token, (got, expected)) in actual.0.chunks(model_dim).zip(cpu.0.chunks(model_dim)).enumerate() {
-        let limit = 2e-2 * expected.iter().map(|v| v.to_f32().abs()).fold(0.0, f32::max);
-        for (column, (g, e)) in got.iter().zip(expected).enumerate() {
-            assert!(
-                (g.to_f32() - e.to_f32()).abs() <= limit,
-                "batch {} token {token} column {column}: {g} vs {e}, limit {limit}",
-                case.batch_dim
-            );
+fn check_against_cpu<B: Backend>(
+    batches: &[u32],
+    make_case: impl Fn(usize, u32) -> MoeCase,
+) {
+    let contextes = TestContextes::new();
+    let context = create_context::<B>();
+    for (idx, &batch_dim) in batches.iter().enumerate() {
+        let case = make_case(idx, batch_dim);
+        let model_dim = case.model_dim as usize;
+        let data = generate_data(&case);
+        let cpu = run_moe_backend::<Cpu>(contextes.cpu.as_ref(), &case, &data).unwrap();
+        let actual = run_moe_backend::<B>(&context, &case, &data).unwrap();
+        for (token, (got, expected)) in actual.0.chunks_exact(model_dim).zip(cpu.0.chunks_exact(model_dim)).enumerate()
+        {
+            let limit = 2e-2 * expected.iter().map(|v| v.to_f32().abs()).fold(0.0, f32::max);
+            for (column, (g, e)) in got.iter().zip(expected).enumerate() {
+                assert!(
+                    (g.to_f32() - e.to_f32()).abs() <= limit,
+                    "batch {batch_dim} token {token} column {column}: {g} vs {e}, limit {limit}",
+                );
+            }
         }
     }
 }

@@ -28,12 +28,12 @@ METAL_FUNC void mma_tiles(
   using Row = TileRow<CODE>;
   const ushort2 cell = nax_16x16x16_element_coordinates(lane, 0);
   const uint window_tile = cell.y / 4u;
-  const device uint* tile = codes + ((ulong)(row0 / 16u) * (in_vec_size / 16u) + t_begin + window_tile) * C::WORDS;
+  const device uint* tile = codes + (size_t(row0 / 16u) * (in_vec_size / 16u) + t_begin + window_tile) * C::WORDS;
   const Row weight_rows[2] = {Row::make(cell.x), Row::make(cell.x + 8u)};
   const device bfloat* inputs[PANELS][2];
   for (uint p = 0; p < PANELS; p++) {
     for (uint h = 0; h < 2; h++) {
-      inputs[p][h] = a + (ulong)row_of(16u * p + cell.x + 8u * h) * in_vec_size + 16u * window_tile;
+      inputs[p][h] = a + size_t(row_of(16u * p + cell.x + 8u * h)) * in_vec_size + 16u * window_tile;
     }
   }
   for (uint t = t_begin; t < t_end; t += 4u, tile += 4u * C::WORDS) {
@@ -76,10 +76,9 @@ METAL_FUNC void mma_store(
   using C = Code<CODE>;
   const ushort2 cell = nax_16x16x16_element_coordinates(lane, 0);
   static_assert(PANELS <= 2, "one input row per lane");
-  constexpr float CENTRE_OFFSET = 128.0f - float(C::CENTRE256) / 256.0f;
   const uint sum_quads = in_vec_size / 128u;
   const device float4* row_sums = reinterpret_cast<const device float4*>(
-      activation_sums + (ulong)row_of(min(lane, 16u * PANELS - 1u)) * 4u * sum_quads
+      activation_sums + size_t(row_of(min(lane, 16u * PANELS - 1u))) * 4u * sum_quads
   );
   float4 part = 0.0f;
   for (uint q = 0; q < sum_quads; q++) {
@@ -98,44 +97,10 @@ METAL_FUNC void mma_store(
     for (uint h = 0; h < 2; h++) {
       const uint row = 16u * p + cell.x + 8u * h;
       if (row < rows) {
-        store(row, output_row, BF16x4(((h ? sums[p].hi : sums[p].lo) + CENTRE_OFFSET * totals[p][h]) * scale));
+        store(row, output_row, BF16x4(((h ? sums[p].hi : sums[p].lo) + C::CENTRE_OFFSET * totals[p][h]) * scale));
       }
     }
   }
-}
-
-// `d[r] = W~ a[row_of(r)]` for `r < rows <= 16 PANELS`, one 16-row output tile.
-template <uint CODE, uint PANELS, typename RowOf>
-METAL_FUNC void mma_output_tile(
-    const device uint* codes,
-    const device half* scales,
-    float code_scale,
-    const device bfloat* a,
-    const device float* activation_sums,
-    RowOf row_of,
-    device bfloat* d,
-    uint in_vec_size,
-    uint output_row_stride,
-    uint rows,
-    uint row0,
-    uint lane
-) {
-  F32x8 sums[PANELS] = {};
-  mma_tiles<CODE, PANELS>(codes, a, row_of, in_vec_size, row0, 0u, in_vec_size / 16u, lane, sums);
-  mma_store<CODE, PANELS>(
-      sums,
-      scales,
-      code_scale,
-      activation_sums,
-      row_of,
-      [&](uint row, uint column, BF16x4 values) {
-        *reinterpret_cast<device BF16x4*>(d + (ulong)row * output_row_stride + column) = values;
-      },
-      in_vec_size,
-      rows,
-      row0,
-      lane
-  );
 }
 
 } // namespace tail_biting_trellis

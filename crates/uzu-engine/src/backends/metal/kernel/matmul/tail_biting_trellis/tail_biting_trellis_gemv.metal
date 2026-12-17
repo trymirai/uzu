@@ -1,5 +1,4 @@
 #include "../../common/dsl.h"
-#include "../../common/integral_constant.h"
 #include "tail_biting_trellis_gemv.h"
 
 using namespace metal;
@@ -28,10 +27,9 @@ KERNEL(TailBitingTrellisGemv)(
     const constant uint& output_row_stride,
     const constant uint& batch_size,
     const constant float& code_scale,
-    threadgroup float shared_results[INPUT_ROW_TILE * OUTPUT_ROW_TILE],
     const uint input_tile_idx GROUPS(batch_size.div_ceil(INPUT_ROW_TILE)),
     const uint output_tile_idx GROUPS(out_vec_size / OUTPUT_ROW_TILE),
-    const uint simd_lane THREADS(32),
+    const uint simd_lane THREADS(METAL_SIMD_SIZE),
     const uint simd_group THREADS(NUM_SIMDGROUPS)
 ) {
   using Tile = gemm::GemvTile<INPUT_ROW_TILE, OUTPUT_ROW_TILE, REDUCTION_LANES, 1, NUM_SIMDGROUPS, 1>;
@@ -47,7 +45,6 @@ KERNEL(TailBitingTrellisGemv)(
       output_row_stride,
       batch_size,
       code_scale,
-      shared_results,
       input_tile_idx,
       output_tile_idx,
       simd_lane,

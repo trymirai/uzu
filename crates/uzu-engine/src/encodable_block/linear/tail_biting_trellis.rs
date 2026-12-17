@@ -12,7 +12,9 @@ use crate::{
     },
     config::weight_matrix::{AnyWeightMatrixSpec, tail_biting_trellis_spec::TailBitingTrellisSpec},
     data_type::DataType,
-    encodable_block::linear::{Linear, LinearBlockError, LinearEncodeError, LinearInput, LinearMatmul},
+    encodable_block::linear::{
+        Linear, LinearBlockError, LinearEncodeError, LinearInput, LinearMatmul, LinearMatmulError,
+    },
     safetensors::ParameterTree,
 };
 
@@ -27,7 +29,7 @@ enum PartWeights<B: Backend> {
     Dense(LinearMatmul<B>),
 }
 
-pub struct TailBitingTrellisLinear<B: Backend> {
+pub(super) struct TailBitingTrellisLinear<B: Backend> {
     kernel: <B::Kernels as Kernels<B>>::TailBitingTrellisKernel,
     gemm: <B::Kernels as Kernels<B>>::MatmulKernel,
     input_signs: B::GlobalGpuBuffer,
@@ -36,7 +38,7 @@ pub struct TailBitingTrellisLinear<B: Backend> {
     parts: Box<[(Range<u32>, PartWeights<B>)]>,
 }
 
-pub fn has_tail_biting_trellis_rows(spec: &AnyWeightMatrixSpec) -> bool {
+pub(super) fn has_tail_biting_trellis_rows(spec: &AnyWeightMatrixSpec) -> bool {
     match spec {
         AnyWeightMatrixSpec::OutputStackSpec(stack) => {
             stack.parts.iter().any(|part| TailBitingTrellisSpec::from_hybrid(&part.spec).is_some())
@@ -46,18 +48,19 @@ pub fn has_tail_biting_trellis_rows(spec: &AnyWeightMatrixSpec) -> bool {
 }
 
 impl<B: Backend> TailBitingTrellisLinear<B> {
-    pub async fn load(
+    pub(super) async fn load(
         input_dim: u32,
         output_dim: u32,
         spec: AnyWeightMatrixSpec,
         tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, LinearBlockError<B>> {
-        let unsupported = |msg: String| LinearBlockError::UnsupportedConfiguration(msg);
         let (specs, stacked) = match spec {
             AnyWeightMatrixSpec::OutputStackSpec(stack) => {
                 if stack.has_row_positions {
-                    return Err(unsupported("tail-biting trellis stacks with row positions".into()));
+                    return Err(LinearBlockError::UnsupportedConfiguration(
+                        "tail-biting trellis stacks with row positions".into(),
+                    ));
                 }
                 (stack.into_parts(output_dim)?, true)
             },
@@ -71,18 +74,21 @@ impl<B: Backend> TailBitingTrellisLinear<B> {
             let row_count = rows.end - rows.start;
             let weights = match TailBitingTrellisSpec::from_hybrid(&spec) {
                 Some((spec, hadamard)) => {
-                    spec.validate(hadamard, 1, row_count, input_dim).map_err(unsupported)?;
+                    spec.validate(hadamard, 1, row_count, input_dim)
+                        .map_err(LinearBlockError::UnsupportedConfiguration)?;
                     let (code, code_scale) = (spec.bits_per_weight[0], spec.code_scales[0]);
                     let signs = tree.read_slice::<u32>("incoherence_signs.input_signs", &[input_dim / 32]).await?;
                     if let Some(shared) = &input_signs {
                         if *shared != signs {
-                            return Err(unsupported("trellis parts of one linear must share input signs".into()));
+                            return Err(LinearBlockError::UnsupportedConfiguration(
+                                "trellis parts of one linear must share input signs".into(),
+                            ));
                         }
                     } else {
                         input_signs = Some(signs);
                     }
                     let words = u32::try_from(code.matrix_words(row_count, input_dim))
-                        .map_err(|_| unsupported("codes exceed 2^32 words".into()))?;
+                        .map_err(|_| LinearBlockError::UnsupportedConfiguration("codes exceed 2^32 words".into()))?;
                     PartWeights::TailBitingTrellis {
                         codes: tree.read_buffer("quantized.codes", &[words], DataType::U32).await?,
                         row_scales: tree.read_buffer("quantized.row_scales", &[row_count], DataType::F16).await?,
@@ -111,8 +117,7 @@ impl<B: Backend> TailBitingTrellisLinear<B> {
             };
             parts.push((rows, weights));
         }
-        let input_signs =
-            input_signs.ok_or_else(|| unsupported("tail-biting trellis linear has no trellis parts".into()))?;
+        let input_signs = input_signs.unwrap();
         let mut signs_buffer =
             context.create_buffer_cpu_gpu(size_of_val(&*input_signs)).map_err(LinearBlockError::Backend)?;
         signs_buffer.copyin(&input_signs);
@@ -125,7 +130,7 @@ impl<B: Backend> TailBitingTrellisLinear<B> {
                 DataType::BF16,
                 DataType::BF16,
             )
-            .map_err(|error| unsupported(error.to_string()))?,
+            .map_err(LinearMatmulError::Matmul)?,
             input_signs: signs_buffer.handoff().map_err(LinearBlockError::Backend)?,
             input_dim,
             output_dim,
@@ -195,8 +200,8 @@ impl<B: Backend> Linear<B> for TailBitingTrellisLinear<B> {
                 ),
             };
             let first_byte = column as usize * DataType::BF16.size_in_bytes();
-            let part_output =
-                first_byte..first_byte + ((batch_dim - 1) * n + rows) as usize * DataType::BF16.size_in_bytes();
+            let part_output = first_byte
+                ..first_byte + ((batch_dim as usize - 1) * n as usize + rows as usize) * DataType::BF16.size_in_bytes();
             if batch_dim <= GEMV_MAX_ROWS || self.kernel.gemv_takes_any_rows(k) {
                 self.kernel
                     .encode_gemv(
