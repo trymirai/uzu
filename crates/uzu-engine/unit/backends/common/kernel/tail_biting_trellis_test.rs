@@ -2,13 +2,13 @@ use half::{bf16, f16};
 use uzu_engine_macros::uzu_test;
 
 #[cfg(backend = "metal")]
-use crate::backends::metal::Metal;
+use crate::backends::{common::kernel::matmul::tail_biting_trellis::GEMV_MAX_ROWS, metal::Metal};
 use crate::{
     backends::{
         common::{
             Backend, Context, Kernels,
             kernel::matmul::tail_biting_trellis::{
-                GEMV_MAX_ROWS, HADAMARD_BLOCK, TailBitingTrellisCode, TailBitingTrellisKernel, TailBitingTrellisMatrix,
+                HADAMARD_BLOCK, TailBitingTrellisCode, TailBitingTrellisKernel, TailBitingTrellisMatrix,
             },
         },
         cpu::{
