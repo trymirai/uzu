@@ -9,7 +9,7 @@ use crate::{
         embedding::Embedding,
         weights::{
             DynQuantMatrix, FullPrecision, Matrix, MatrixDim,
-            quant::{Affine, Correction, Decompress, DecompressExpr, Lattice},
+            quant::{Affine, Correction, Decompress, DecompressExpr, HadamardRotation, Lattice},
             row_gather::{RowGather, RowGatherExec, RowGatherExpr},
         },
     },
@@ -43,14 +43,16 @@ use crate::{
 /// ```
 ///
 /// The actual weights stored are the stacked ones.
-pub struct Stack<W, Buf, K> {
+pub struct Stack<B: Backend, W, K> {
     // TODO: The convention is that each stack part has weights encoded with
     // different parameters (because it would be stupid to store the same kind
     // of thing twice), but this is not enforced anywhere yet.
     parts: Box<[W]>,
 
     /// Mapping from reference rows to stacked rows.
-    row_positions: Option<RowPositions<Buf, K>>,
+    row_positions: Option<RowPositions<B::GlobalGpuBuffer, K>>,
+
+    rotation: Option<HadamardRotation<B::GlobalGpuBuffer>>,
 
     // TODO: Arguably, this should be an encode-time parameter. The problem
     // really is that we need to specialize the kernel when compiling it. So
@@ -73,13 +75,12 @@ struct RowPositions<Buf, K> {
 pub struct StackIds<'a, Indices, Buf> {
     indices: Indices,
     row_positions: Option<&'a Buf>,
-    /// Rows of the whole stack; ids at or past this are left unmapped.
     stack_rows: u32,
-    /// First stacked row of the part receiving these ids.
     first_row: u32,
+    rotation: Option<&'a HadamardRotation<Buf>>,
 }
 
-impl<W, Buf, K> Decompress for Stack<W, Buf, K>
+impl<B: Backend, W, K> Decompress for Stack<B, W, K>
 where
     W: Decompress,
 {
@@ -98,12 +99,7 @@ where
     }
 }
 
-impl<B, Ids> Encode<B>
-    for RowGatherExpr<
-        '_,
-        DecompressExpr<'_, Stack<DynQuantMatrix<B::GlobalGpuBuffer, RowGatherExec<B>>, B::GlobalGpuBuffer, Fused>>,
-        Ids,
-    >
+impl<B, Ids> Encode<B> for RowGatherExpr<&DecompressExpr<&Stack<B, DynQuantMatrix<B, RowGatherExec<B>>, Fused>>, Ids>
 where
     B: Backend,
     Ids: BufferRef<B>,
@@ -135,6 +131,7 @@ where
                 row_positions,
                 stack_rows,
                 first_row,
+                rotation: stack.rotation.as_ref(),
             };
             part.decompress().gather_rows(ids).encode_expr(&mut out, command_buffer)?;
             first_row += part.decompress().rows();
@@ -148,13 +145,10 @@ where
     }
 }
 
-impl<B: Backend, Ids, Out> Encode<B, Out>
-    for RowGatherExpr<
-        '_,
-        DecompressExpr<'_, DynQuantMatrix<B::GlobalGpuBuffer, RowGatherExec<B>>>,
-        StackIds<'_, Ids, B::GlobalGpuBuffer>,
-    >
+impl<B, Ids, Out> Encode<B, Out>
+    for RowGatherExpr<&DecompressExpr<&DynQuantMatrix<B, RowGatherExec<B>>>, StackIds<'_, Ids, B::GlobalGpuBuffer>>
 where
+    B: Backend,
     Ids: BufferRef<B>,
     Out: BufferMut<B>,
 {
@@ -181,7 +175,7 @@ where
 }
 
 impl<B: Backend, Ids, Out> Encode<B, Out>
-    for RowGatherExpr<'_, FullPrecision<B::GlobalGpuBuffer, RowGatherExec<B>>, StackIds<'_, Ids, B::GlobalGpuBuffer>>
+    for RowGatherExpr<&FullPrecision<B, RowGatherExec<B>>, StackIds<'_, Ids, B::GlobalGpuBuffer>>
 where
     Ids: BufferRef<B>,
     Out: BufferMut<B>,
@@ -224,11 +218,7 @@ where
 }
 
 impl<B: Backend, Ids, Out> Encode<B, Out>
-    for RowGatherExpr<
-        '_,
-        DecompressExpr<'_, Affine<B::GlobalGpuBuffer, RowGatherExec<B>>>,
-        StackIds<'_, Ids, B::GlobalGpuBuffer>,
-    >
+    for RowGatherExpr<&DecompressExpr<&Affine<B, RowGatherExec<B>>>, StackIds<'_, Ids, B::GlobalGpuBuffer>>
 where
     Ids: BufferRef<B>,
     Out: BufferMut<B>,
@@ -258,7 +248,7 @@ where
             Some(&weights.scales),
             zero_points,
             biases,
-            weights.rotation.as_ref().map(|rotation| &rotation.signs),
+            indices.rotation.map(|rotation| &rotation.signs),
             none,
             none,
             none,
@@ -275,13 +265,10 @@ where
     }
 }
 
-impl<B: Backend, Ids, Out> Encode<B, Out>
-    for RowGatherExpr<
-        '_,
-        DecompressExpr<'_, Lattice<B::GlobalGpuBuffer, RowGatherExec<B>>>,
-        StackIds<'_, Ids, B::GlobalGpuBuffer>,
-    >
+impl<B, Ids, Out> Encode<B, Out>
+    for RowGatherExpr<&DecompressExpr<&Lattice<B, RowGatherExec<B>>>, StackIds<'_, Ids, B::GlobalGpuBuffer>>
 where
+    B: Backend,
     Ids: BufferRef<B>,
     Out: BufferMut<B>,
 {
@@ -305,7 +292,7 @@ where
             Some(&weights.row_scales),
             none,
             none,
-            weights.rotation.as_ref().map(|rotation| &rotation.signs),
+            indices.rotation.map(|rotation| &rotation.signs),
             Some(&weights.ladder_indices),
             Some(&weights.ladder),
             Some(&weights.codebook),

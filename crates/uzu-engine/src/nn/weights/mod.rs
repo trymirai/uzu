@@ -17,11 +17,13 @@ pub mod quant;
 mod stack;
 pub use stack::Stack;
 
+use crate::backends::Backend;
+
 pub mod matmul;
 pub mod row_gather;
 
-pub struct FullPrecision<Buf, K> {
-    data: Buf,
+pub struct FullPrecision<B: Backend, K> {
+    data: B::GlobalGpuBuffer,
     rows: u32,
     columns: u32,
     kernel: K,
@@ -54,20 +56,20 @@ impl From<(u32, u32)> for MatrixDim {
     }
 }
 
-impl<Buf, K> Matrix for FullPrecision<Buf, K> {
+impl<B: Backend, K> Matrix for FullPrecision<B, K> {
     fn dim(&self) -> MatrixDim {
         (self.rows, self.columns).into()
     }
 }
 
-pub enum DynQuantMatrix<Buf, K> {
-    FullPrecision(FullPrecision<Buf, K>),
-    Affine(quant::Affine<Buf, K>),
-    Lattice(quant::Lattice<Buf, K>),
-    Trellis(quant::Trellis<Buf, K>),
+pub enum DynQuantMatrix<B: Backend, K> {
+    FullPrecision(FullPrecision<B, K>),
+    Affine(quant::Affine<B, K>),
+    Lattice(quant::Lattice<B, K>),
+    Trellis(quant::Trellis<B, K>),
 }
 
-impl<Buf, K> quant::Decompress for DynQuantMatrix<Buf, K> {
+impl<B: Backend, K> quant::Decompress for DynQuantMatrix<B, K> {
     fn decompressed_dim(&self) -> MatrixDim {
         match self {
             DynQuantMatrix::FullPrecision(w) => w.dim(),
