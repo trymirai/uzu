@@ -23,6 +23,7 @@ mod pooling;
 mod radix_top_k_small;
 mod sampling;
 mod short_conv;
+mod tap_mix;
 mod tensor_add_bias;
 mod tensor_add_scale;
 mod trellis_tail_biting;
