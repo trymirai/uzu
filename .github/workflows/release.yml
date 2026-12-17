@@ -391,17 +391,34 @@ jobs:
       # ---------------------------------------------------------------
       # Publish TypeScript
       # ---------------------------------------------------------------
-      - name: "Publish TypeScript"
+      - name: "Publish TypeScript platform packages"
         working-directory: ${{ env.UZU_RELEASE_PATH }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
-          # The umbrella package goes last: it depends on the platform packages. wasm-npm/ goes before it
-          # once the WebGPU kernels land.
-          for package_path in typescript-npm-platforms/*/ typescript-npm/; do
+          for package_path in typescript-npm-platforms/*/; do
             (cd "$package_path" && pnpm publish --access public --no-git-checks)
           done
+
+      - name: "Wait for TypeScript platform packages on npm"
+        working-directory: ${{ env.UZU_RELEASE_PATH }}/typescript-npm
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          jq -r '.optionalDependencies | to_entries[] | "\(.key)@\(.value)"' package.json |
+            while IFS= read -r dependency; do
+              until npm cache add "$dependency" --prefer-online; do
+                echo "Waiting for $dependency on npm"
+                sleep 10
+              done
+            done
+
+      - name: "Publish TypeScript umbrella package"
+        working-directory: ${{ env.UZU_RELEASE_PATH }}/typescript-npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: pnpm publish --access public --no-git-checks
 
       # ---------------------------------------------------------------
       # Publish Python
