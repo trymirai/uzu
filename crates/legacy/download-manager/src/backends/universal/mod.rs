@@ -1,4 +1,5 @@
 mod content_range;
+mod resume_point;
 mod universal_active_task;
 mod universal_backend;
 mod universal_backend_error;

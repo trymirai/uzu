@@ -8,7 +8,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine_config = EngineConfig::default();
     let engine = Engine::new(engine_config).await?;
 
-    let model = engine.model_by_repo_id("trymirai/d3-flash-M".to_string()).await?.ok_or("Model not found")?;
+    let model = engine.model("trymirai/d3-flash-M".to_string()).await?.ok_or("Model not found")?;
     let downloader = engine.download(&model).await?;
     while let Some(update) = downloader.next().await {
         print!("\r\u{001B}[2KDownload progress: {:.2}%", update.progress() * 100.0);

@@ -144,8 +144,16 @@ public void simdgroup_mma_core_run<
   static_assert(THREADGROUP_BLOCK_K / 2 * THREADGROUP_BLOCK_N >= threadgroup_threads,
                 "at least one U4 pack per invocation");
 
-  let block_row = threadgroup_position.y * uint(THREADGROUP_BLOCK_M);
-  let block_col = threadgroup_position.x * uint(THREADGROUP_BLOCK_N);
+  let swizzled = swizzle_tile(
+    threadgroup_position.x,
+    threadgroup_position.y,
+    params.N,
+    params.M,
+    uint(THREADGROUP_BLOCK_N),
+    uint(THREADGROUP_BLOCK_M),
+  );
+  let block_row = swizzled.y * uint(THREADGROUP_BLOCK_M);
+  let block_col = swizzled.x * uint(THREADGROUP_BLOCK_N);
 
   var loader_a = ThreadgroupLoader<A>(
     left.values,

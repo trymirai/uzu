@@ -69,12 +69,10 @@ public struct QuantSlice<let ROWS_PER_LANE : uint> {
     uint k,
     GemvOperands<A, B, D> ops,
     GemmParams params,
-    OutputTile tile,
-    uint batch_remaining,
+    uint input_rows[INPUT_ROWS],
     QuantMetadata<ROWS_PER_LANE> metadata,
     QuantizationMethod B_PROLOGUE,
-    bool INPUT_ALIGNED,
-    bool FULL_TILE
+    bool INPUT_ALIGNED
   ) {
     float partial[INPUT_ROWS][ROWS_PER_LANE] = {};
     float input_sum[INPUT_ROWS] = {};
@@ -87,10 +85,8 @@ public struct QuantSlice<let ROWS_PER_LANE : uint> {
       }
       [unroll]
       for (uint I = 0; I < INPUT_ROWS; I++) {
-        let source_row = FULL_TILE ? I : min(I, batch_remaining - 1);
-        let input_row = tile.input_row + source_row;
         float input_values[QuantChunk.VALUES];
-        QuantChunk.load(INPUT_ALIGNED, ops.a, input_values, k + chunk * CHUNK_VALUES, params.K, input_row);
+        QuantChunk.load(INPUT_ALIGNED, ops.a, input_values, k + chunk * CHUNK_VALUES, params.K, input_rows[I]);
         if (B_PROLOGUE == QuantizationMethod.ScaleBias) {
           [unroll]
           for (uint i = 0; i < CHUNK_VALUES; i++) {

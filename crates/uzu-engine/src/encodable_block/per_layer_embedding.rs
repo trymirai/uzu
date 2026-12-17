@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBuffer, CommandBufferEncoding,
+        Backend, BufferRef, CommandBufferEncoding, Encoder,
         kernel::{Kernels, TensorAddScaleKernel},
     },
     config::per_layer_embedding::PLEModelConfig,
@@ -34,7 +34,7 @@ pub struct PerLayerEmbedding<B: Backend> {
     token_embedding: EmbeddingTable<B>,
     model_projection: Box<dyn Linear<B>>,
     projection_norm: Normalization<B>,
-    add_scale: <B::Kernels as Kernels>::TensorAddScaleKernel,
+    add_scale: <B::Kernels as Kernels<B>>::TensorAddScaleKernel,
     ple_dim: u32,
     num_layers: u32,
     model_dim: u32,
@@ -90,7 +90,7 @@ impl<B: Backend> PerLayerEmbedding<B> {
         )
         .await?;
 
-        let add_scale = <B::Kernels as Kernels>::TensorAddScaleKernel::new(context, data_type, false, true)
+        let add_scale = <B::Kernels as Kernels<B>>::TensorAddScaleKernel::new(context, data_type, false, true)
             .map_err(PerLayerEmbeddingError::BackendError)?;
 
         Ok(Self {
@@ -109,10 +109,10 @@ impl<B: Backend> PerLayerEmbedding<B> {
 
     pub fn encode(
         &self,
-        token_ids: impl BufferRef<Backend = B>,
-        inner_features: impl BufferRef<Backend = B>,
+        token_ids: impl BufferRef<B>,
+        inner_features: impl BufferRef<B>,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, PerLayerEmbeddingError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("per layer embedding");
 
@@ -123,7 +123,9 @@ impl<B: Backend> PerLayerEmbedding<B> {
         let mut token_ple = command_buffer
             .allocate_scratch_for_shape(&[batch_dim, total_ple_dim], self.data_type)
             .map_err(PerLayerEmbeddingError::BackendError)?;
-        self.token_embedding.encode_lookup(token_ids, &mut token_ple, batch_dim, self.token_scale, command_buffer);
+        self.token_embedding
+            .encode_lookup(token_ids, &mut token_ple, batch_dim, self.token_scale, command_buffer)
+            .map_err(PerLayerEmbeddingError::BackendError)?;
 
         let mut model_projection_input = command_buffer
             .allocate_scratch_for_shape(&[batch_dim, self.model_dim], self.data_type)

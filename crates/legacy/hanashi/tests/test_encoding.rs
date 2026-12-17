@@ -750,3 +750,8 @@ fn test_rendering_functiongemma_structured_tool_results() {
         assert!(rendered.contains(expected), "rendered prompt did not preserve the tool result: {rendered}");
     }
 }
+
+#[test]
+fn test_encoding_inkling_2_mini() {
+    run_encoding_test(&hanashi(HanashiConfig::Inkling2Mini), None, None, false, false, None);
+}

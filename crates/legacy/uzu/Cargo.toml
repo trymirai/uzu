@@ -138,7 +138,6 @@ dotenvy.workspace = true
 schemars.workspace = true
 mock-registry.workspace = true
 rstest.workspace = true
-wiremock.workspace = true
 test-tag.workspace = true
 
 [[test]]

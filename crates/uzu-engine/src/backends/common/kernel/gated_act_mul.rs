@@ -2,7 +2,7 @@ use bitflags::bitflags;
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer, Kernels,
+        Backend, BufferMut, BufferRef, Encoder, Kernels,
         gpu_types::{
             activation_type::ActivationType, gated_act_mul::GatedActMulOp,
             hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
@@ -30,7 +30,7 @@ pub struct GatedActMulSettings {
 }
 
 pub struct GatedActMul<B: Backend> {
-    kernel: <B::Kernels as Kernels>::GatedActMulKernel,
+    kernel: <B::Kernels as Kernels<B>>::GatedActMulKernel,
     options: GatedActMulOptions,
     settings: GatedActMulSettings,
     format: ActivationFormat,
@@ -42,13 +42,14 @@ impl<B: Backend> GatedActMul<B> {
         data_type: DataType,
         interleaved: bool,
         hadamard_size: Option<u32>,
+        act_type: ActivationType,
         settings: GatedActMulSettings,
     ) -> Result<Self, B::Error> {
         let mut options = GatedActMulOptions::empty();
         options.set(GatedActMulOptions::INTERLEAVED, interleaved);
         options.set(GatedActMulOptions::HADAMARD, hadamard_size.is_some());
         let hadamard_size = hadamard_size.unwrap_or(HADAMARD_TRANSFORM_BLOCK_SIZE);
-        Self::new(context, data_type, options, hadamard_size, settings, ActivationFormat::Bf16)
+        Self::new(context, data_type, options, hadamard_size, act_type, settings, ActivationFormat::Bf16)
     }
 
     pub fn quantized(
@@ -56,10 +57,11 @@ impl<B: Backend> GatedActMul<B> {
         data_type: DataType,
         hadamard_size: u32,
         quantization: ActivationFormat,
+        act_type: ActivationType,
         settings: GatedActMulSettings,
     ) -> Result<Self, B::Error> {
         let options = GatedActMulOptions::INTERLEAVED | GatedActMulOptions::HADAMARD;
-        Self::new(context, data_type, options, hadamard_size, settings, quantization)
+        Self::new(context, data_type, options, hadamard_size, act_type, settings, quantization)
     }
 
     fn new(
@@ -67,6 +69,7 @@ impl<B: Backend> GatedActMul<B> {
         data_type: DataType,
         options: GatedActMulOptions,
         hadamard_size: u32,
+        act_type: ActivationType,
         settings: GatedActMulSettings,
         format: ActivationFormat,
     ) -> Result<Self, B::Error> {
@@ -90,7 +93,7 @@ impl<B: Backend> GatedActMul<B> {
                 (GatedActMulOp::FullPrecision, false, HADAMARD_TRANSFORM_BLOCK_SIZE, HADAMARD_TRANSFORM_BLOCK_SIZE, 0)
             },
         };
-        let kernel = <B::Kernels as Kernels>::GatedActMulKernel::new(
+        let kernel = <B::Kernels as Kernels<B>>::GatedActMulKernel::new(
             context,
             data_type,
             ops,
@@ -104,6 +107,7 @@ impl<B: Backend> GatedActMul<B> {
             settings.activation_alpha.is_some(),
             settings.gate_clipping.into_pair().is_some(),
             settings.value_clipping.into_pair().is_some(),
+            act_type,
         )?;
         Ok(Self {
             kernel,
@@ -119,16 +123,15 @@ impl<B: Backend> GatedActMul<B> {
 
     pub fn encode_fp(
         &self,
-        act_operand: impl BufferRef<Backend = B>,
-        value_operand: Option<impl BufferRef<Backend = B>>,
-        output: impl BufferMut<Backend = B>,
-        hadamard_factors: Option<impl BufferRef<Backend = B>>,
+        act_operand: impl BufferRef<B>,
+        value_operand: Option<impl BufferRef<B>>,
+        output: impl BufferMut<B>,
+        hadamard_factors: Option<impl BufferRef<B>>,
         gated_dim: u32,
         batch_dim: u32,
         value_offset: u32,
         value_row_stride: u32,
-        act_type: ActivationType,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) {
         assert_eq!(self.format, ActivationFormat::Bf16);
         assert_eq!(self.options.contains(GatedActMulOptions::INTERLEAVED), value_operand.is_none());
@@ -151,7 +154,6 @@ impl<B: Backend> GatedActMul<B> {
             batch_dim,
             value_offset,
             value_row_stride,
-            act_type,
             self.settings.activation_alpha,
             gate_clip_min,
             gate_clip_max,
@@ -164,15 +166,14 @@ impl<B: Backend> GatedActMul<B> {
 
     pub fn encode_quantized(
         &self,
-        act_operand: impl BufferRef<Backend = B>,
-        values: impl BufferMut<Backend = B>,
-        scales: impl BufferMut<Backend = B>,
-        group_sums: Option<impl BufferMut<Backend = B>>,
-        hadamard_factors: impl BufferRef<Backend = B>,
+        act_operand: impl BufferRef<B>,
+        values: impl BufferMut<B>,
+        scales: impl BufferMut<B>,
+        group_sums: Option<impl BufferMut<B>>,
+        hadamard_factors: impl BufferRef<B>,
         gated_dim: u32,
         batch_dim: u32,
-        act_type: ActivationType,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) {
         let ActivationFormat::Int8(quantization) = self.format else {
             panic!("quantized gated activation required")
@@ -199,7 +200,6 @@ impl<B: Backend> GatedActMul<B> {
             batch_dim,
             0,
             0,
-            act_type,
             self.settings.activation_alpha,
             gate_clip_min,
             gate_clip_max,
@@ -212,13 +212,12 @@ impl<B: Backend> GatedActMul<B> {
 
     pub fn encode_pack_half(
         &self,
-        act_operand: impl BufferRef<Backend = B>,
-        output: impl BufferMut<Backend = B>,
-        hadamard_factors: impl BufferRef<Backend = B>,
+        act_operand: impl BufferRef<B>,
+        output: impl BufferMut<B>,
+        hadamard_factors: impl BufferRef<B>,
         gated_dim: u32,
         batch_dim: u32,
-        act_type: ActivationType,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) {
         assert!(matches!(self.format, ActivationFormat::PackedHalf { .. }) && batch_dim <= 8);
         assert!(gated_dim.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE));
@@ -236,7 +235,6 @@ impl<B: Backend> GatedActMul<B> {
             batch_dim,
             0,
             0,
-            act_type,
             self.settings.activation_alpha,
             gate_clip_min,
             gate_clip_max,

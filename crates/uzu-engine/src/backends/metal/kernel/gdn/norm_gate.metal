@@ -2,20 +2,20 @@
 #include "../activation/activations.h"
 #include "../common/dsl.h"
 #include "../common/thread_context.h"
-#include "../common/threadgroup_reduce.h"
+#include "../hadamard_transform/hadamard_transform.h"
 
 using namespace metal;
 
 // In-place RMSNorm + output gate for DeltaNet prefill output.
-// One threadgroup per (token, head).
+// One simdgroup per (token, head), four channels per lane.
 //
 // in_out[i] = in_out[i] * inv_rms * norm_weight[i] * act(z[i])
 
-// TODO: support different head_v_dim via VARIANTS template when needed
 #define HEAD_V_DIM 128
+#define HEADS_PER_GROUP 4
 
 template <typename T>
-VARIANTS(T, float, bfloat)
+VARIANTS(T, bfloat)
 PUBLIC KERNEL(DeltaNetNormGate)(
     device T* in_out,
     device const T* in_proj,
@@ -29,30 +29,27 @@ PUBLIC KERNEL(DeltaNetNormGate)(
     constant const float& activation_alpha,
     constant const uint& suffix_len,
     const ActivationType act_type SPECIALIZE,
-    threadgroup float shared_scratch[32],
     const ThreadContext thread_context,
     const uint token_idx GROUPS(suffix_len),
-    const uint hv_idx GROUPS(num_v_heads),
-    const uint tid THREADS(HEAD_V_DIM)
+    const uint head_group GROUPS(num_v_heads.div_ceil(HEADS_PER_GROUP)),
+    const uint tid THREADS(HEADS_PER_GROUP * METAL_SIMD_SIZE)
 ) {
-  const bool active = (tid < head_v_dim);
-  const uint base = token_idx * value_dim + hv_idx * head_v_dim;
-
-  // Load value
-  float o_i = active ? float(in_out[base + tid]) : 0.0f;
-
-  // RMSNorm: cooperative sum of squares
-  float o_sq = active ? o_i * o_i : 0.0f;
-  float o_sumsq =
-      threadgroup_cooperative_reduce<SimdReduceSum<float>, HEAD_V_DIM>(o_sq, shared_scratch, thread_context);
-  float inv_rms = rsqrt(o_sumsq / float(head_v_dim) + norm_epsilon);
-
-  // Apply norm + output gate (in-place)
-  if (active) {
-    float nw = float(norm_weight[tid]);
-    uint z_idx = token_idx * total_proj_dim + conv_dim + hv_idx * head_v_dim + tid;
-    float z_i = float(in_proj[z_idx]);
-    float z_gate = activate(z_i, act_type, activation_alpha);
-    in_out[base + tid] = static_cast<T>(o_i * inv_rms * nw * z_gate);
+  static_assert(HEAD_V_DIM == METAL_SIMD_SIZE * hadamard::VECTOR_SIZE, "a simdgroup owns one head");
+  const uint hv_idx = head_group * HEADS_PER_GROUP + thread_context.simdgroup_index;
+  if (hv_idx >= num_v_heads) {
+    return;
   }
+  const uint channel = thread_context.simd_lane_id * hadamard::VECTOR_SIZE;
+  const uint column = hv_idx * HEAD_V_DIM + channel;
+
+  device T* out = in_out + token_idx * value_dim + column;
+  const float4 values = float4(load_vec4(out));
+  const float inv_rms = rsqrt(simd_sum(dot(values, values)) / float(head_v_dim) + norm_epsilon);
+  const float4 weights = load_vec4(norm_weight + channel);
+  const float4 gates = float4(load_vec4(in_proj + token_idx * total_proj_dim + conv_dim + column));
+  float4 result;
+  for (uint i = 0; i < hadamard::VECTOR_SIZE; ++i) {
+    result[i] = values[i] * inv_rms * weights[i] * activate(gates[i], act_type, activation_alpha);
+  }
+  store_vec4(out, result);
 }

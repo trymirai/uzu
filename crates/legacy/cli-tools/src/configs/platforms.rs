@@ -24,7 +24,6 @@ pub struct ExampleConfig {
 #[serde(rename_all = "snake_case")]
 pub struct PlatformsConfig {
     pub envs: IndexMap<String, String>,
-    pub badges: IndexMap<String, String>,
     pub examples: IndexMap<String, ExampleConfig>,
     pub tools: IndexMap<String, ToolConfig>,
     pub targets: IndexMap<String, TargetConfig>,
@@ -75,16 +74,18 @@ impl PlatformsConfig {
         requested_targets: Vec<String>,
     ) -> Result<Vec<String>> {
         let host_target = self.host_target()?;
-        let target_configs = self.targets.iter().collect::<Vec<_>>();
-        let requested_targets = target_configs
+        let requested_targets = self
+            .targets
             .iter()
             .filter(|(name, config)| {
-                requested_targets.contains(name)
-                    || config.aliases.iter().any(|alias| requested_targets.contains(alias))
-                    || (requested_targets.contains(&HOST_TARGET.to_string()) && (*name == &host_target))
-                    || requested_targets.contains(&ALL_TARGET.to_string())
+                requested_targets.iter().any(|target| {
+                    target == *name
+                        || target == ALL_TARGET
+                        || (target == HOST_TARGET && *name == &host_target)
+                        || config.aliases.contains(target)
+                })
             })
-            .map(|(name, _)| (*name).clone())
+            .map(|(name, _)| name.clone())
             .collect::<Vec<_>>();
 
         let language_config = self.languages.get(&language).context("Language not found")?;

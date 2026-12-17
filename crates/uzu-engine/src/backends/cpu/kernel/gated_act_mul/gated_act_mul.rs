@@ -31,7 +31,6 @@ pub fn gated_act_mul<T: DataTypeRepr + Float>(
     batch_dim: u32,
     value_offset: u32,
     value_row_stride: u32,
-    act_type: ActivationType,
     #[optional(custom_activation_alpha)] activation_alpha: Option<f32>,
     #[optional(clip_gate)] gate_clip_min: Option<f32>,
     #[optional(clip_gate)] gate_clip_max: Option<f32>,
@@ -55,6 +54,7 @@ pub fn gated_act_mul<T: DataTypeRepr + Float>(
     custom_activation_alpha: bool,
     #[specialize] clip_gate: bool,
     #[specialize] clip_value: bool,
+    #[specialize] act_type: ActivationType,
 ) {
     assert_eq!(hadamard_factors.is_some(), use_hadamard);
     let quantize = matches!(ops, GatedActMulOp::Quantize | GatedActMulOp::QuantizeWithGroupSums);

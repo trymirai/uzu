@@ -23,6 +23,11 @@ use crate::{
         },
         cpu::Cpu,
     },
+    config::weight_matrix::{
+        AnyWeightMatrixSpec, Layout,
+        full_precision_spec::FullPrecisionSpec,
+        output_stack::{OutputStackPart, OutputStackSpec},
+    },
     data_type::DataTypeRepr,
     encodable_block::linear::{InputAccess, InputPreparationMode, OutputBasis, OutputRows, OutputStack},
     safetensors::ParameterLoader,
@@ -71,18 +76,17 @@ fn get_test_data<T: DataTypeRepr + Float>(
 // Encode one GEMV (dense, or a per-row B-row gather when `gather` is set) and copy out.
 fn run_gemv<B: Backend, T: DataTypeRepr + Float>(
     context: &B::Context,
-    a: impl BufferRef<Backend = B>,
-    b: MatmulB<impl BufferRef<Backend = B>>,
-    gather: Option<MatmulGather<impl BufferRef<Backend = B>>>,
+    a: impl BufferRef<B>,
+    b: MatmulB<B, impl BufferRef<B>>,
+    gather: Option<MatmulGather<impl BufferRef<B>>>,
     m: usize,
     n_out: usize,
     k: usize,
     soft_cap: Option<f32>,
 ) -> Vec<T> {
     let mut d = create_buffer_with_data::<B, T>(context, &vec![T::from(UNWRITTEN).unwrap(); m * n_out]);
-    let mut kernel =
-        <B::Kernels as Kernels>::MatmulKernel::new(context, T::data_type(), T::data_type(), T::data_type())
-            .expect("MatmulKernel");
+    let kernel = <B::Kernels as Kernels<B>>::MatmulKernel::new(context, T::data_type(), T::data_type(), T::data_type())
+        .expect("MatmulKernel");
     let mut command_buffer = context.create_command_buffer(None, None).expect("command buffer");
     kernel
         .encode(
@@ -153,7 +157,12 @@ fn test<T: DataTypeRepr + Float + Debug + Display>(
 #[case::m1(1, 128, 64)]
 #[case::batched(4, 128, 64)]
 #[case::max_batch(8, 128, 64)]
+#[case::batched_by_three(6, 128, 64)]
+#[case::batched_unaligned_n(2, 128, 11)]
+#[case::batched_split_k(8, 2048, 256)]
 #[case::unaligned_k(1, 33, 64)]
+#[case::max_batch_unaligned_k(8, 33, 64)]
+#[case::max_batch_unaligned_n(8, 128, 11)]
 #[case::unaligned_n(1, 128, 11)]
 #[case::large(1, 4096, 2048)]
 #[case::small_n(1, 128, 3)]
@@ -198,6 +207,9 @@ fn group_major_gemv_bf16(
 #[case::m1(1, 128, 64)]
 #[case::batched(4, 128, 64)]
 #[case::max_batch(8, 128, 64)]
+#[case::batched_by_three(6, 128, 64)]
+#[case::batched_unaligned_n(2, 128, 11)]
+#[case::batched_split_k(8, 2048, 256)]
 #[case::unaligned_k(1, 33, 64)]
 #[case::unaligned_n(1, 128, 11)]
 #[case::large(1, 4096, 2048)]
@@ -259,10 +271,18 @@ fn fp_gather_case<T: DataTypeRepr + Float + Debug + Display>(
             std::fs::write(&path, [(header.len() as u64).to_le_bytes().as_slice(), &header, bytes].concat()).unwrap();
             let context = block_on(<B as Backend>::Context::new()).unwrap();
             let loader = block_on(ParameterLoader::<B>::new(&path, &context)).unwrap();
-            let part =
-                serde_json::json!({"rows": vocab / 2, "spec": {"type": "FullPrecisionSpec", "layout": "output_input"}});
-            let spec =
-                serde_json::from_value(serde_json::json!({"type": "OutputStackSpec", "parts": [part, part]})).unwrap();
+            let part = OutputStackPart {
+                rows: (vocab / 2) as u32,
+                spec: AnyWeightMatrixSpec::FullPrecisionSpec(FullPrecisionSpec {
+                    ty: Default::default(),
+                    layout: Layout::OutputInput,
+                }),
+            };
+            let spec = AnyWeightMatrixSpec::OutputStackSpec(OutputStackSpec {
+                ty: Default::default(),
+                parts: Box::new([part.clone(), part]),
+                has_row_positions: false,
+            });
             let (stack, _) = block_on(OutputStack::load(
                 k as u32,
                 vocab as u32,

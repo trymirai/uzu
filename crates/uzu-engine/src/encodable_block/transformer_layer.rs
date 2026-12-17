@@ -4,7 +4,10 @@ use derive_more::Debug;
 use thiserror::Error;
 
 use crate::{
-    backends::common::{Backend, BufferRef, CommandBuffer, CommandBufferEncoding, kernel::ActivationTransform},
+    backends::common::{
+        Backend, BufferRef, CommandBufferEncoding, Encoder,
+        kernel::{ActivationTransform, matmul::MatmulA},
+    },
     config::{
         residual::{AnyConnectionConfig, AnyResidualConfig, block_attention::QKVReadMode},
         token_mixer::AnyTokenMixerConfig,
@@ -15,7 +18,10 @@ use crate::{
         batch_topology::BatchTopology,
         convolution::{ConvolutionNewError, SeparableCausalConv, StatefulCausalConv},
         embedding_table_disk::SharedFiles,
-        linear::{InputRhtParameters, Linear, LinearBlockError, LinearEncodeError},
+        linear::{
+            InputAccess, InputPreparationMode, InputRhtParameters, LinearBlockError, LinearEncodeError, OutputBasis,
+            OutputRows, OutputStack,
+        },
         mixer::{Mixer, MixerEncodeError, MixerNewError, MixerState},
         mlp::{Mlp, MlpBlockNewError, MlpEncodeError},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
@@ -59,14 +65,14 @@ pub enum TransformerLayerError<B: Backend> {
     StreamOp(#[from] StreamOpNewError<B>),
     #[error("Stream op encoding error: {0}")]
     StreamOpEncode(#[from] StreamOpEncodeError<B>),
-    #[error("{sublayer} body expects RHT-rotated input but has no pre_norm or conv to apply it")]
+    #[error("{sublayer} body expects RHT-rotated input and requires pre_norm, conv, or a gated residual connection")]
     UnappliedInputRht {
         sublayer: &'static str,
     },
     #[error("MLP has a query/key/value connection config, but MLPs read a single input")]
     QKVReadIntoMlp,
-    #[error("Mixer reads separate query/key/value inputs, which only attention supports")]
-    SeparateReadIntoNonAttentionMixer,
+    #[error("Mixer reads separate query/key/value inputs, which only attention with stacked projections supports")]
+    SeparateReadWithoutStackedProjections,
     #[error("Mixer reads separate query/key/value inputs, but its sublayer convolution needs a single input")]
     SeparateReadWithSublayerConv,
     #[error("Output convolutions need their own state, which KV-sharing layers don't have")]
@@ -76,7 +82,7 @@ pub enum TransformerLayerError<B: Backend> {
 struct TransformerLayerConv<B: Backend> {
     model_dim: u32,
     pre_conv: SeparableCausalConv<B>,
-    kernel_projection: Box<dyn Linear<B>>,
+    kernel_projection: OutputStack<B>,
     post_conv: SeparableCausalConv<B>,
     input_rht: Option<(ActivationTransform<B>, Arc<B::GlobalGpuBuffer>)>,
     coefficient_count: u32,
@@ -99,7 +105,7 @@ impl<B: Backend> StreamOpStates<B> {
     pub fn encode_accept(
         &mut self,
         accepted_indices: &[u32],
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), B::Error> {
         for state in self.prologue.iter_mut().chain(self.epilogue.iter_mut()).flatten() {
             state.encode_accept(accepted_indices, command_buffer)?;
@@ -154,12 +160,19 @@ impl<B: Backend> TransformerLayerConv<B> {
 
         let coefficient_count = config.conv_kernel_size * (model_dim / config.conv_group_size);
         let projection_dim = coefficient_count * 2;
-        let kernel_projection = <dyn Linear<B>>::new(
+        let kernel_projection_tree = parameter_tree.subtree("kernel_projection").subtree("weights");
+        let (kernel_projection, _) = OutputStack::load(
             model_dim,
             projection_dim,
             data_type,
-            false,
-            &parameter_tree.subtree("kernel_projection"),
+            data_type,
+            data_type,
+            kernel_projection_tree.metadata("spec").map_err(LinearBlockError::from)?,
+            &kernel_projection_tree,
+            None,
+            InputPreparationMode::InLinear,
+            InputAccess::Preserve,
+            OutputBasis::Original,
             context,
         )
         .await?;
@@ -184,14 +197,16 @@ impl<B: Backend> TransformerLayerConv<B> {
 
     fn encode_pre_convolution(
         &self,
-        input: impl BufferRef<Backend = B>,
+        input: impl BufferRef<B>,
         sequence_length: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(B::ScratchBuffer, B::ScratchBuffer), TransformerLayerError<B>> {
-        let mut projection_input =
-            command_buffer.allocate_scratch(input.size()).map_err(TransformerLayerError::Backend)?;
-        command_buffer.encode_copy(input, &mut projection_input);
-        let coefficients = self.kernel_projection.encode(projection_input, sequence_length, command_buffer)?;
+        let coefficients = self.kernel_projection.encode_input(
+            MatmulA::full_precision(input.subrange(..)),
+            sequence_length,
+            OutputRows::<&B::ScratchBuffer>::Prefix(2 * self.coefficient_count),
+            command_buffer,
+        )?;
         let mut output = self
             .pre_conv
             .encode(input, &coefficients, 2 * self.coefficient_count, 0, sequence_length, command_buffer)
@@ -211,10 +226,10 @@ impl<B: Backend> TransformerLayerConv<B> {
 
     fn encode_post_convolution(
         &self,
-        input: impl BufferRef<Backend = B>,
-        coefficients: impl BufferRef<Backend = B>,
+        input: impl BufferRef<B>,
+        coefficients: impl BufferRef<B>,
         sequence_length: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, B::Error> {
         self.post_conv.encode(
             input,
@@ -274,7 +289,7 @@ impl<B: Backend> Sublayer<B> {
             None
         };
 
-        if input_hadamard_factors.is_some() {
+        if input_hadamard_factors.is_some() && !matches!(residual_config, AnyResidualConfig::GatedResidualConfig(_)) {
             return Err(TransformerLayerError::UnappliedInputRht {
                 sublayer: name,
             });
@@ -303,10 +318,9 @@ impl<B: Backend> Sublayer<B> {
                 StatefulCausalConv::new(
                     model_dim,
                     output_conv_config.kernel_size,
-                    model_dim,
-                    false,
+                    None,
                     data_type,
-                    &output_conv_config.conv_config,
+                    output_conv_config.conv_config.has_biases,
                     &parameter_tree.subtree("output_conv"),
                     context,
                 )
@@ -321,6 +335,7 @@ impl<B: Backend> Sublayer<B> {
             config.connection_config.as_ref(),
             model_dim,
             data_type,
+            input_hadamard_factors,
             &parameter_tree.subtree("connection"),
             context,
         )
@@ -339,12 +354,9 @@ impl<B: Backend> Sublayer<B> {
         &self,
         stream: ResidualStream<B>,
         row_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
         tail: Option<&mut B::GlobalGpuBuffer>,
-        body: impl FnOnce(
-            SublayerInput<B>,
-            &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-        ) -> Result<B::ScratchBuffer, TransformerLayerError<B>>,
+        body: impl FnOnce(SublayerInput<B>, &mut Encoder<B>) -> Result<B::ScratchBuffer, TransformerLayerError<B>>,
     ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
         self.connection.encode(stream, row_count, self.pre_norm.as_ref(), command_buffer, |input, command_buffer| {
             let mut hidden = if let Some(conv) = &self.conv {
@@ -365,16 +377,18 @@ impl<B: Backend> Sublayer<B> {
                 let mut output =
                     command_buffer.allocate_scratch((&hidden).size()).map_err(TransformerLayerError::Backend)?;
 
-                output_conv.encode(
-                    &hidden,
-                    output_conv.channels(),
-                    None::<(&B::ScratchBuffer, u32)>,
-                    tail,
-                    &mut output,
-                    output_conv.channels(),
-                    row_count,
-                    command_buffer,
-                );
+                output_conv
+                    .encode(
+                        &hidden,
+                        output_conv.channels(),
+                        None::<(&B::ScratchBuffer, u32)>,
+                        tail,
+                        &mut output,
+                        output_conv.channels(),
+                        row_count,
+                        command_buffer,
+                    )
+                    .map_err(TransformerLayerError::Backend)?;
                 hidden = output;
             }
 
@@ -420,9 +434,13 @@ impl<B: Backend> TransformerLayer<B> {
             &layer_config.mixer.common.connection_config,
             Some(AnyConnectionConfig::AttnResQKVReadConfig(config)) if matches!(config.read_mode, QKVReadMode::Separate)
         );
-        if mixer_reads_separately && !matches!(layer_config.mixer.body_config, AnyTokenMixerConfig::AttentionConfig(_))
+        if mixer_reads_separately
+            && !matches!(
+                &layer_config.mixer.body_config,
+                AnyTokenMixerConfig::AttentionConfig(attention) if attention.stacked_projection_config.is_some()
+            )
         {
-            return Err(TransformerLayerError::SeparateReadIntoNonAttentionMixer);
+            return Err(TransformerLayerError::SeparateReadWithoutStackedProjections);
         }
         if mixer_reads_separately && layer_config.mixer.common.conv_config.is_some() {
             return Err(TransformerLayerError::SeparateReadWithSublayerConv);
@@ -540,10 +558,10 @@ impl<B: Backend> TransformerLayer<B> {
         self.prologue.iter().chain(self.epilogue.iter()).any(|op| op.as_ngram_injection().is_some())
     }
 
-    pub fn ngram_injections<'a>(
+    pub fn ngram_injections<'a, 's>(
         &'a self,
-        states: &'a mut StreamOpStates<B>,
-    ) -> impl Iterator<Item = (&'a NGramInjection<B>, &'a mut NGramInjectionState<B>)> {
+        states: &'s mut StreamOpStates<B>,
+    ) -> impl Iterator<Item = (&'a NGramInjection<B>, &'s mut NGramInjectionState<B>)> {
         self.prologue
             .iter()
             .zip(states.prologue.iter_mut())
@@ -559,10 +577,10 @@ impl<B: Backend> TransformerLayer<B> {
     pub fn encode(
         &self,
         mut stream: ResidualStream<B>,
-        per_layer_inputs: Option<impl BufferRef<Backend = B>>,
+        per_layer_inputs: Option<impl BufferRef<B>>,
         batch_dim: &BatchTopology<B>,
         state: Option<(MaybeMut<LayerState<B>>, Option<&mut StreamOpStates<B>>)>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
         let row_count = batch_dim.size();
 
@@ -644,15 +662,18 @@ impl<B: Backend> LayerState<B> {
         self.mixer.as_mut()
     }
 
-    pub(crate) fn encode_accept(
+    pub fn encode_accept(
         &mut self,
         batch_dim: &BatchTopology<B>,
         accepted_indices: &[u32],
-        command_buffer: &mut <<B as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), B::Error> {
         self.mixer.encode_accept(batch_dim, accepted_indices, command_buffer)?;
-        if self.output_conv_tails.iter().any(|t| t.is_some()) {
-            assert!(batch_dim.full_accept(), "output convolutions only accept a whole flat suffix");
+        if self.output_conv_tails.iter().any(Option::is_some) {
+            assert!(
+                accepted_indices.iter().copied().eq(0..batch_dim.size()),
+                "output convolutions only accept a whole suffix"
+            );
         }
 
         Ok(())

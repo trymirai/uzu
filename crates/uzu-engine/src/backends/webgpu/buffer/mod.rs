@@ -12,7 +12,7 @@ pub mod dense;
 pub mod sparse;
 
 pub fn binding_parts(
-    buffer: &(impl GpuBuffer<Backend = WebGPU> + ?Sized),
+    buffer: &(impl GpuBuffer<WebGPU> + ?Sized),
     range: Range<usize>,
 ) -> (&wgpu::Buffer, usize, usize) {
     let (buffer, offset) = if let Some(buffer) = downcast_ref::<<WebGPU as Backend>::GlobalGpuBuffer>(buffer) {

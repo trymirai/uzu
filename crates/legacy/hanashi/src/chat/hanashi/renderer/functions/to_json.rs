@@ -1,14 +1,16 @@
 use std::io;
 
-/// JSON formatter matching Python's `json.dumps` default separators (`, ` and `: `)
-struct SpacedJsonFormatter;
+struct JsonSeparators<'a> {
+    item: &'a str,
+    key: &'a str,
+}
 
-impl serde_json::ser::Formatter for SpacedJsonFormatter {
+impl serde_json::ser::Formatter for JsonSeparators<'_> {
     fn begin_object_value<W: ?Sized + io::Write>(
         &mut self,
         writer: &mut W,
     ) -> io::Result<()> {
-        writer.write_all(b": ")
+        writer.write_all(self.key.as_bytes())
     }
 
     fn begin_array_value<W: ?Sized + io::Write>(
@@ -19,7 +21,7 @@ impl serde_json::ser::Formatter for SpacedJsonFormatter {
         if first {
             Ok(())
         } else {
-            writer.write_all(b", ")
+            writer.write_all(self.item.as_bytes())
         }
     }
 
@@ -31,7 +33,7 @@ impl serde_json::ser::Formatter for SpacedJsonFormatter {
         if first {
             Ok(())
         } else {
-            writer.write_all(b", ")
+            writer.write_all(self.item.as_bytes())
         }
     }
 }
@@ -54,7 +56,36 @@ pub fn to_json(
             None => Some(usize::try_from(val.clone())?),
         },
     };
+    let sort_keys = args.get::<Option<bool>>("sort_keys")?.unwrap_or(false);
+    let separators = args.get::<Option<Vec<String>>>("separators")?;
     args.assert_all_used()?;
+    let separators = match separators.as_deref() {
+        None => JsonSeparators {
+            item: ", ",
+            key: ": ",
+        },
+        Some([item, key]) if indent.is_none() => JsonSeparators {
+            item,
+            key,
+        },
+        _ => {
+            return Err(minijinja::Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                "tojson requires two separators and no indent when separators are specified",
+            ));
+        },
+    };
+    let sorted;
+    let value = if sort_keys {
+        let mut json = serde_json::to_value(value).map_err(|e| {
+            minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, "cannot serialize to JSON").with_source(e)
+        })?;
+        json.sort_all_objects();
+        sorted = minijinja::Value::from(minijinja::value::Serde(&json));
+        &sorted
+    } else {
+        value
+    };
     if let Some(indent) = indent {
         let mut out = Vec::<u8>::new();
         let indentation = " ".repeat(indent);
@@ -63,7 +94,7 @@ pub fn to_json(
         serde::Serialize::serialize(&value, &mut s).map(|_| unsafe { String::from_utf8_unchecked(out) })
     } else {
         let mut out = Vec::<u8>::new();
-        let mut s = serde_json::Serializer::with_formatter(&mut out, SpacedJsonFormatter);
+        let mut s = serde_json::Serializer::with_formatter(&mut out, separators);
         serde::Serialize::serialize(&value, &mut s).map(|_| unsafe { String::from_utf8_unchecked(out) })
     }
     .map_err(|err| {

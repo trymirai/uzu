@@ -12,7 +12,7 @@ use crate::{
             Metal,
             context::MetalContext,
             gpu_types::gemm::GemmTiling,
-            kernel::matmul::{GemmKernel, MatmulOutputWork, gemm::GemmEngine},
+            kernel::matmul::{GemmKernel, gemm::GemmEngine},
         },
     },
     data_type::DataType,
@@ -36,7 +36,7 @@ fn run_metal_forced(
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     let arguments = operands.arguments(&mut buffers);
     let shape = MatmulShape::from_arguments(&arguments);
-    let mut gemm = GemmKernel::new(DataType::BF16, DataType::BF16, DataType::BF16);
+    let gemm = GemmKernel::new(DataType::BF16, DataType::BF16, DataType::BF16);
     let engine = if tiling.is_mxu_variant() {
         GemmEngine::Mxu
     } else {
@@ -45,8 +45,7 @@ fn run_metal_forced(
     let mut plan = gemm.select_plan_for_engine(&shape, engine, context).unwrap();
     plan.tiling = tiling;
     plan.split_k = split_k;
-    let output_work = MatmulOutputWork::new(context, DataType::BF16, DataType::BF16).unwrap();
-    gemm.encode_plan(arguments, plan, &output_work, &mut command_buffer).unwrap();
+    gemm.encode_plan(arguments, plan, &mut command_buffer).unwrap();
     submit_command_buffer(command_buffer);
     buffer_to_vec::<Metal, bf16>(context, &buffers.output)
 }
@@ -103,6 +102,8 @@ fn run_forced_plans(format: TrellisFormat) {
 #[case::v4_t6_r40(V4_T6_R40)]
 #[case::v4_t8_no_restart(V4_T8_NO_RESTART)]
 #[case::v2_t1(TrellisFormat { transition_bits: 1, ..V2_T4 })]
+#[case::v2_t9(TrellisFormat { transition_bits: 9, ..V2_T4 })]
+#[case::v2_t10(TrellisFormat { transition_bits: 10, ..V2_T4 })]
 #[case::v4_t1(TrellisFormat { transition_bits: 1, ..V4_T8_NO_RESTART })]
 #[case::v4_t2(TrellisFormat { transition_bits: 2, ..V4_T8_NO_RESTART })]
 fn trellis_forced_plans_match_cpu_reference(#[case] format: TrellisFormat) {

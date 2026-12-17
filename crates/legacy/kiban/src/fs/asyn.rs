@@ -206,3 +206,20 @@ pub async fn write_with_sync_all(
         file.sync_all().await
     }
 }
+
+/// Returns once the creations, renames and removals of entries directly in `path` would survive
+/// a power loss. Where a directory cannot be flushed this does nothing, and the order in which
+/// the file system makes its changes durable is all there is to rely on.
+pub async fn sync_dir(path: impl AsRef<Path>) -> Result<(), io::Error> {
+    #[cfg(unix)]
+    {
+        let path = path.as_ref().to_path_buf();
+        crate::rt::run_blocking(move || std::fs::File::open(path)?.sync_all()).await
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}

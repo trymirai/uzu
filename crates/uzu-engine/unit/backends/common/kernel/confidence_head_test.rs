@@ -223,14 +223,21 @@ fn run_pools<B: Backend>() -> Vec<f32> {
 
 fn run_pools_scaled<B: Backend>(noise_scale: f32) -> Vec<f32> {
     let context = create_context::<B>();
-    let candidate_logits = create_buffer_with_data::<B, f32>(&context, &values(DEPTHS * CANDIDATES as usize, 0.3, 6.0));
+    let mut logits = values(DEPTHS * CANDIDATES as usize, 0.3, 6.0);
+    for depth_logits in logits.chunks_mut(CANDIDATES as usize) {
+        depth_logits.sort_by(|left, right| right.total_cmp(left));
+        depth_logits[3] = depth_logits[2];
+        depth_logits[4] = depth_logits[2];
+        depth_logits[CANDIDATES as usize - 1] = depth_logits[CANDIDATES as usize - 2];
+    }
+    let candidate_logits = create_buffer_with_data::<B, f32>(&context, &logits);
     let candidate_ids = create_buffer_with_data::<B, u32>(
         &context,
         &(0..DEPTHS).flat_map(|depth| (0..CANDIDATES).map(move |index| pool_token(depth, index))).collect::<Vec<_>>(),
     );
     let depth_seeds = create_buffer_with_data::<B, u64>(&context, &[0x9E3779B97F4A7C15, 0xD1B54A32D192ED03, 7, 9]);
     let mut pool_features = create_buffer_with_data::<B, f32>(&context, &vec![0.0; DEPTHS * 3 * CANDIDATES as usize]);
-    let kernel = <B::Kernels as Kernels>::ConfidenceHeadPoolsKernel::new(&context).unwrap();
+    let kernel = <B::Kernels as Kernels<B>>::ConfidenceHeadPoolsKernel::new(&context).unwrap();
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     kernel.encode(
         &candidate_logits,
@@ -301,7 +308,7 @@ fn run_nodes<B: Backend>() -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let mut scores = f32s(&vec![0.0; SLOTS * 2 * CANDIDATES as usize]);
     let mut nodes = bf16_buffer(&vec![0.0; SLOTS * WIDTH as usize]);
     let mut node_inputs = bf16_buffer(&vec![0.0; SLOTS * WIDTH as usize]);
-    let kernel = <B::Kernels as Kernels>::ConfidenceHeadNodesKernel::new(&context, WIDTH, POOL_HIDDEN).unwrap();
+    let kernel = <B::Kernels as Kernels<B>>::ConfidenceHeadNodesKernel::new(&context, WIDTH, POOL_HIDDEN).unwrap();
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     kernel.encode(
         &residual_logits,
@@ -370,7 +377,10 @@ fn child_pool_indices() -> Vec<u32> {
     (0..CAPACITY).map(|entry| CHILD_INDEX[entry % CHILDREN] + (entry / CHILDREN) as u32).collect()
 }
 
-fn run_edges<B: Backend>(refine: bool) -> EdgesOutput {
+fn run_edges<B: Backend>(
+    refine: bool,
+    stage_only: bool,
+) -> EdgesOutput {
     let context = create_context::<B>();
     let tree = tree();
     let (metadata, ids, features) = pool_inputs();
@@ -419,7 +429,9 @@ fn run_edges<B: Backend>(refine: bool) -> EdgesOutput {
     let mut frontier = u32s(&tree.frontier);
     let mut packed_tree = u32s(&tree.packed_tree);
     let mut child_inputs = bf16_buffer(&vec![0.0; CAPACITY * (WIDTH as usize + 4)]);
-    let kernel = <B::Kernels as Kernels>::ConfidenceHeadEdgesKernel::new(&context, WIDTH, EDGE_HIDDEN, refine).unwrap();
+    let kernel =
+        <B::Kernels as Kernels<B>>::ConfidenceHeadEdgesKernel::new(&context, WIDTH, EDGE_HIDDEN, refine, stage_only)
+            .unwrap();
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     kernel.encode(
         (!refine).then_some(&node_metadata),
@@ -470,7 +482,7 @@ fn run_edges<B: Backend>(refine: bool) -> EdgesOutput {
 fn edges_match_cpu() {
     let tree = tree();
     for refine in [false, true] {
-        let expected = run_edges::<Cpu>(refine);
+        let expected = run_edges::<Cpu>(refine, false);
         let edges = frontier_floats(&expected.frontier, FrontierIdx::EdgeLogprobBits);
         assert!(edges[..8].iter().chain(&edges[12..]).all(|edge| *edge < 0.0));
         if refine {
@@ -484,7 +496,7 @@ fn edges_match_cpu() {
             }
         }
         for_each_non_cpu_backend!(|B| {
-            let actual = run_edges::<B>(refine);
+            let actual = run_edges::<B>(refine, false);
             for field in [FrontierIdx::EdgeLogprobBits, FrontierIdx::PathLogprobBits] {
                 assert_close(
                     "frontier",
@@ -499,6 +511,19 @@ fn edges_match_cpu() {
             assert_eq!(actual.child_pools, expected.child_pools);
             assert_eq!(actual.slot_rows, expected.slot_rows);
             assert_eq!(actual.row_slots, expected.row_slots);
+            if !refine {
+                let staged = run_edges::<B>(false, true);
+                let bits = |values: &[f32]| values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&staged.child_inputs), bits(&actual.child_inputs));
+                assert_eq!(bits(&staged.child_numbers), bits(&actual.child_numbers));
+                assert_eq!(staged.child_pools, actual.child_pools);
+                assert_eq!(staged.slot_rows, actual.slot_rows);
+                assert_eq!(staged.row_slots, actual.row_slots);
+                if matches!(B::NAME, "metal" | "vulkan") {
+                    assert_eq!(staged.frontier, tree.frontier);
+                    assert_eq!(staged.packed_tree, tree.packed_tree);
+                }
+            }
         });
     }
 }
@@ -514,7 +539,7 @@ fn run_tree_input<B: Backend>() -> Vec<f32> {
     let frontier = create_buffer_with_data::<B, u32>(&context, &tree.frontier);
     let row_slots = create_buffer_with_data::<B, u32>(&context, &tree.row_slots);
     let mut output = bf16_buffer(&vec![0.0; ROWS * width as usize]);
-    let kernel = <B::Kernels as Kernels>::ConfidenceHeadTreeInputKernel::new(&context).unwrap();
+    let kernel = <B::Kernels as Kernels<B>>::ConfidenceHeadTreeInputKernel::new(&context).unwrap();
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     kernel.encode(
         &depth_embedding,
@@ -545,7 +570,7 @@ fn run_tree_relations<B: Backend>() -> Vec<u32> {
     let slot_ancestors = create_buffer_with_data::<B, u32>(&context, &tree.slot_ancestors);
     let slot_rows = create_buffer_with_data::<B, u32>(&context, &tree.slot_rows);
     let mut relations = create_buffer_with_data::<B, u32>(&context, &[0; ROWS * ROWS]);
-    let kernel = <B::Kernels as Kernels>::ConfidenceHeadTreeRelationsKernel::new(&context).unwrap();
+    let kernel = <B::Kernels as Kernels<B>>::ConfidenceHeadTreeRelationsKernel::new(&context).unwrap();
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     kernel.encode(
         &frontier,
@@ -585,7 +610,7 @@ fn run_tree_attention<B: Backend>() -> Vec<f32> {
     let relation_bias = create_buffer_with_data::<B, bf16>(&context, &bf16s(&values(12, 2.2, 3.0)));
     let mut output =
         create_buffer_with_data::<B, bf16>(&context, &vec![bf16::ZERO; ROWS * (heads * head_dim) as usize]);
-    let kernel = <B::Kernels as Kernels>::ConfidenceHeadTreeAttentionKernel::new(&context, heads, head_dim).unwrap();
+    let kernel = <B::Kernels as Kernels<B>>::ConfidenceHeadTreeAttentionKernel::new(&context, heads, head_dim).unwrap();
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     kernel.encode(&qkv, &relations, &relation_bias, &mut output, ROWS as u32, &mut command_buffer);
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();

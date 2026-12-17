@@ -16,7 +16,6 @@ use crate::{
             kernel::{
                 GemvMetalKernel, GemvMxuTiledMetalKernel,
                 matmul::{
-                    MatmulOutputWork,
                     gemv::policy::{self, DEFAULT_RESULTS_PER_SIMDGROUP, FP_K_BLOCK},
                     weight_block_k,
                 },
@@ -71,7 +70,7 @@ impl GemvSpecialization {
             policy::quantized_tile(bits, block_k, shape.m, shape.n, bf16_io)
         } else {
             let input_aligned = shape.k.is_multiple_of(FP_K_BLOCK);
-            Some(policy::fp_tile(shape.m, shape.n, shape.k, input_aligned))
+            Some(policy::fp_tile(shape.m, shape.n, shape.k, input_aligned, shape.gathered))
         };
         let mut specialization = Self::select_tile(shape, gemm_b_layout, tile?)?;
         specialization.use_w8_fast_path = gemm_b_layout == GemmBLayout::MxuTiled
@@ -116,17 +115,35 @@ impl GemvSpecialization {
         } else {
             QUANT_K_BLOCK_BYTES * 8 / bits
         };
-        let input_aligned = shape.k.is_multiple_of(block_size);
-        // Batched tiles need whole K blocks; symmetric W4 and gathered rows use single-input tiles.
-        if is_quant
-            && tile.input_row_tile > 1
-            && (shape.gathered
-                || !input_aligned
-                || (bits == 4 && shape.b_prologue == GemmBPrologueKind::ScaleSymmetricDequant))
-        {
+        let prefer_bounded_input_loads =
+            is_quant && tile.input_row_tile == 1 && gemm_b_layout == GemmBLayout::MxuTiled && !shape.gathered;
+        let input_aligned = shape.k.is_multiple_of(block_size) && !prefer_bounded_input_loads;
+        let batched_quantized_tile = is_quant && tile.input_row_tile > 1;
+        let symmetric_w4 = bits == 4 && shape.b_prologue == GemmBPrologueKind::ScaleSymmetricDequant;
+        if batched_quantized_tile && (shape.gathered || !input_aligned || symmetric_w4) {
             return None;
         }
-        let output_transform = output_transform_for_tile(shape, tile)?;
+        let output_transform = shape.d_transform;
+        let tile = if output_transform.contains(GemmDTransform::RHT) {
+            if !shape.n.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE) {
+                return None;
+            }
+            if tile.output_row_tile() == HADAMARD_TRANSFORM_BLOCK_SIZE {
+                tile
+            } else if is_quant {
+                policy::GemvTile::quantized_output_tile(
+                    4,
+                    HADAMARD_TRANSFORM_BLOCK_SIZE,
+                    tile.input_row_tile,
+                    tile.reduction_lanes,
+                    tile.group_lanes,
+                )
+            } else {
+                policy::GemvTile::quantized(8, 4, tile.input_row_tile, 32, 1)
+            }
+        } else {
+            tile
+        };
         let specialization = Self {
             b_prologue: shape.b_prologue,
             block_k: weight_block_k(shape.b_bits, shape.b_group_size).unwrap_or(0),
@@ -149,12 +166,12 @@ impl GemvSpecialization {
         Some(specialization)
     }
 
-    pub fn output_row_tile(&self) -> u32 {
-        self.output_row_tile
+    pub fn input_row_tile(&self) -> u32 {
+        self.input_row_tile
     }
 
-    pub fn fuses_rht(&self) -> bool {
-        self.output_transform.contains(GemmDTransform::RHT)
+    pub fn output_row_tile(&self) -> u32 {
+        self.output_row_tile
     }
 
     fn create_pipeline(
@@ -188,29 +205,6 @@ impl GemvSpecialization {
     }
 }
 
-fn output_transform_for_tile(
-    shape: &MatmulShape,
-    tile: policy::GemvTile,
-) -> Option<GemmDTransform> {
-    let transform = shape.d_transform;
-    if !transform.contains(GemmDTransform::RHT) {
-        return Some(transform);
-    }
-    if !shape.n.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE) {
-        return None;
-    }
-
-    let output_rows = tile.output_row_tile();
-    let can_fuse = (tile.k_split == 1 || (shape.is_quant() && tile.input_row_tile == 1))
-        && output_rows >= HADAMARD_TRANSFORM_BLOCK_SIZE
-        && output_rows.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE);
-    if can_fuse {
-        Some(transform)
-    } else {
-        Some(transform.difference(GemmDTransform::RHT | GemmDTransform::BIAS))
-    }
-}
-
 fn full_tile(
     shape: &MatmulShape,
     tile: policy::GemvTile,
@@ -218,12 +212,15 @@ fn full_tile(
     shape.m.is_multiple_of(tile.input_row_tile) && shape.n.is_multiple_of(tile.output_row_tile())
 }
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::sync::Arc;
 
 use crate::backends::{
     common::{
         BufferMut, BufferRef,
-        kernel::matmul::{MatmulA, MatmulArguments, MatmulOutput},
+        kernel::{
+            kernel_cache::KernelCache,
+            matmul::{MatmulA, MatmulArguments, MatmulOutput},
+        },
     },
     metal::{Metal, kernel::matmul::MatmulMetalError},
 };
@@ -233,8 +230,8 @@ pub struct GemvKernel {
     weights_data_type: DataType,
     input_data_type: DataType,
     output_data_type: DataType,
-    pipelines: HashMap<GemvSpecialization, GemvMetalKernel>,
-    mxu_tiled_pipelines: HashMap<GemvSpecialization, GemvMxuTiledMetalKernel>,
+    pipelines: KernelCache<GemvSpecialization, GemvMetalKernel>,
+    mxu_tiled_pipelines: KernelCache<GemvSpecialization, GemvMxuTiledMetalKernel>,
 }
 
 impl GemvKernel {
@@ -247,42 +244,32 @@ impl GemvKernel {
             weights_data_type,
             input_data_type,
             output_data_type,
-            pipelines: HashMap::new(),
-            mxu_tiled_pipelines: HashMap::new(),
+            pipelines: KernelCache::default(),
+            mxu_tiled_pipelines: KernelCache::default(),
         }
     }
 
     fn get_or_create(
-        &mut self,
+        &self,
         context: &MetalContext,
         specialization: GemvSpecialization,
-    ) -> Result<&GemvMetalKernel, MatmulMetalError> {
-        match self.pipelines.entry(specialization) {
-            Entry::Occupied(entry) => Ok(entry.into_mut()),
-            Entry::Vacant(entry) => {
-                let kernel = specialization.create_pipeline(
-                    context,
-                    self.weights_data_type,
-                    self.input_data_type,
-                    self.output_data_type,
-                )?;
-                Ok(entry.insert(kernel))
-            },
-        }
+    ) -> Result<Arc<GemvMetalKernel>, MatmulMetalError> {
+        Ok(self.pipelines.get_or_try_insert(specialization, || {
+            specialization.create_pipeline(context, self.weights_data_type, self.input_data_type, self.output_data_type)
+        })?)
     }
 
     pub fn encode(
-        &mut self,
+        &self,
         arguments: MatmulArguments<
             '_,
             Metal,
-            impl BufferRef<Backend = Metal>,
-            impl BufferRef<Backend = Metal>,
-            impl BufferMut<Backend = Metal>,
-            impl BufferRef<Backend = Metal>,
+            impl BufferRef<Metal>,
+            impl BufferRef<Metal>,
+            impl BufferMut<Metal>,
+            impl BufferRef<Metal>,
         >,
         specialization: GemvSpecialization,
-        output_work: &MatmulOutputWork,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MatmulMetalError> {
         let MatmulArguments {
@@ -305,12 +292,6 @@ impl GemvKernel {
         let output_bias = ops.bias;
         let rht_factors = ops.rht_factors;
         let soft_cap = ops.soft_cap;
-        let deferred_factors = rht_factors.filter(|_| !specialization.fuses_rht());
-        let (gemv_bias, gemv_rht_factors) = if deferred_factors.is_some() {
-            (None, None)
-        } else {
-            (output_bias, rht_factors)
-        };
         let MatmulA::FullPrecision {
             values: a,
             offset: a_offset,
@@ -347,22 +328,21 @@ impl GemvKernel {
                     path: "Gemv",
                 });
             };
-            let pipeline = match self.mxu_tiled_pipelines.entry(specialization) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(GemvMxuTiledMetalKernel::new(
+            let pipeline = self.mxu_tiled_pipelines.get_or_try_insert(specialization, || {
+                GemvMxuTiledMetalKernel::new(
                     context,
                     specialization.block_k,
                     specialization.output_transform,
                     specialization.signed_codes,
-                )?),
-            };
+                )
+            })?;
             pipeline.encode(
                 quantized.codes,
                 quantized.scales,
                 a,
                 d.reborrow(),
-                gemv_bias,
-                gemv_rht_factors,
+                output_bias,
+                rht_factors,
                 k,
                 n,
                 ab_scale,
@@ -395,8 +375,8 @@ impl GemvKernel {
             biases,
             a,
             d.reborrow(),
-            gemv_bias,
-            gemv_rht_factors,
+            output_bias,
+            rht_factors,
             gather.map(|gather| gather.indices),
             k,
             n,
@@ -413,10 +393,6 @@ impl GemvKernel {
             gather.map(|gather| gather.row_count),
             command_buffer,
         );
-
-        if let Some(factors) = deferred_factors {
-            output_work.apply(d, factors, output_bias, m, n, command_buffer);
-        }
 
         Ok(())
     }

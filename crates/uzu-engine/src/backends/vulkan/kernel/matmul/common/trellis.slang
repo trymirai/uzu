@@ -21,18 +21,18 @@ uint state_field(uint word0, uint word1, uint word2, uint first_bit) {
   return value & 0xFFFFu;
 }
 
-uint hash_without_final_fold(uint code_state) {
+public uint hash_without_final_fold(uint code_state) {
   var hash = code_state * 0xCFCCB83Fu + 0x584B4AA3u;
   hash ^= hash >> 16;
   return hash * 0x85EBCA6Bu;
 }
 
-uint final_fold(uint hash) {
+public uint final_fold(uint hash) {
   return hash ^ (hash >> 16);
 }
 
 // Per byte b: level + 54 = 8 * (sum of b's four 2-bit fields) + ((3 * (b & 15)) & 15).
-uint biased_weights(uint hash_bytes) {
+public uint biased_weights(uint hash_bytes) {
   let nibble_field_sums = hash_bytes - 3u * ((hash_bytes >> 2) & 0x33333333u);
   let byte_field_sums = (nibble_field_sums + (nibble_field_sums >> 4)) & 0x0F0F0F0Fu;
   let low_nibble_dither = ((hash_bytes & 0x0F0F0F0Fu) * 3u) & 0x0F0F0F0Fu;

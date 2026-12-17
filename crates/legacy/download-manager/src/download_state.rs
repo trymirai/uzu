@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{DownloadPhase, file_download::DownloadConfig};
 
-#[bindings::export(Structure(Class))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DownloadState {
     pub total_bytes: i64,
@@ -20,9 +19,7 @@ impl Default for DownloadState {
     }
 }
 
-#[bindings::export(Implementation)]
 impl DownloadState {
-    #[bindings::export(Method(Getter))]
     pub fn progress(&self) -> f32 {
         if self.total_bytes == 0 {
             0.0
@@ -31,17 +28,14 @@ impl DownloadState {
         }
     }
 
-    #[bindings::export(Method(Getter))]
     pub fn is_in_progress(&self) -> bool {
         self.phase.is_in_progress()
     }
 
-    #[bindings::export(Method(Getter))]
     pub fn can_pause(&self) -> bool {
         matches!(self.phase, DownloadPhase::Downloading {})
     }
 
-    #[bindings::export(Method(Getter))]
     pub fn can_delete(&self) -> bool {
         !matches!(
             self.phase,
@@ -49,7 +43,6 @@ impl DownloadState {
         )
     }
 
-    #[bindings::export(Method(Getter))]
     pub fn name(&self) -> String {
         match &self.phase {
             DownloadPhase::Initializing {} => "Loading".to_string(),

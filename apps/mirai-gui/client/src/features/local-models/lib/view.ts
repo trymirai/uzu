@@ -1,23 +1,27 @@
-import { modelDownloadPhases } from "@/types/model-manager";
+import { isPausedDownload, modelDownloadPhases, type ModelDownloadState } from "@/types/model-manager";
 import type { PlatformModel } from "@/types/models";
 import { createNewestTextModelComparator } from "./model-sort";
 import type { ModelCardState } from "../components/model-card/types";
 
-export function toModelCardState(phase?: string, downloadedKbytes?: number, totalKbytes?: number): ModelCardState {
+export function toModelCardState(state?: ModelDownloadState): ModelCardState {
+  if (!state) return { status: "available" };
   const progress =
-    totalKbytes && totalKbytes > 0 ? Math.min(100, Math.round(((downloadedKbytes ?? 0) / totalKbytes) * 100)) : 0;
+    state.totalBytes && state.totalBytes > 0
+      ? Math.min(100, Math.round((state.downloadedBytes / state.totalBytes) * 100))
+      : 0;
 
-  const mappedState: Record<string, ModelCardState> = {
-    [modelDownloadPhases.initializing]: { status: "initializing" },
-    [modelDownloadPhases.downloaded]: { status: "downloaded" },
-    [modelDownloadPhases.paused]: { status: "paused", progress },
-    [modelDownloadPhases.downloading]: { status: "downloading", progress },
-    [modelDownloadPhases.error]: progress > 0 ? { status: "error", progress } : { status: "error" },
-    [modelDownloadPhases.notDownloaded]: { status: "available" },
-    [modelDownloadPhases.locked]: { status: "available" },
-  };
-
-  return mappedState[phase ?? modelDownloadPhases.notDownloaded] ?? { status: "available" };
+  switch (state.phase) {
+    case modelDownloadPhases.downloaded:
+      return { status: "downloaded" };
+    // Waiting for another app is still a download under way: it goes on by itself and can be paused.
+    case modelDownloadPhases.downloading:
+    case modelDownloadPhases.waiting:
+      return { status: "downloading", progress };
+    case modelDownloadPhases.error:
+      return progress > 0 ? { status: "error", progress } : { status: "error" };
+    case modelDownloadPhases.notDownloaded:
+      return isPausedDownload(state) ? { status: "paused", progress } : { status: "available" };
+  }
 }
 
 function formatParamSize(params?: number): string | undefined {

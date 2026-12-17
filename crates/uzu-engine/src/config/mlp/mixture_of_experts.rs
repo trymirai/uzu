@@ -11,8 +11,10 @@ pub struct MixtureOfExpertsConfig {
     pub router_config: LinearConfig,
     pub routing_function: AnyRoutingFunction,
 
-    pub num_routed_experts: u32,
-    pub num_active_routed_experts: u32,
+    #[serde(rename = "num_routed_experts")]
+    pub num_routed_total_experts: u32,
+    #[serde(rename = "num_active_routed_experts")]
+    pub num_routed_active_experts: u32,
     pub router_has_biases: bool,
 
     pub num_shared_experts: u32,

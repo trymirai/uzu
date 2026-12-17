@@ -1,5 +1,16 @@
-use std::{io, path::Path};
+use std::{io, path::Path, time::Duration};
 
+const ACQUIRE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Any number of shared holders may coexist; an exclusive holder excludes everyone else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileLockMode {
+    Shared,
+    Exclusive,
+}
+
+/// An advisory lock on a path, held until dropped and released by the OS if the process dies.
+/// Every acquisition contends with every other one, including those made by the same process.
 pub struct FileLock {
     #[cfg(not(target_family = "wasm"))]
     file: std::fs::File,
@@ -11,6 +22,26 @@ pub struct FileLock {
 
 impl FileLock {
     pub async fn try_acquire(path: &Path) -> Result<Option<Self>, io::Error> {
+        Self::try_acquire_with(path, FileLockMode::Exclusive).await
+    }
+
+    /// Waits until the lock can be taken. Dropping the future abandons the wait.
+    pub async fn acquire(
+        path: &Path,
+        mode: FileLockMode,
+    ) -> Result<Self, io::Error> {
+        loop {
+            if let Some(lock) = Self::try_acquire_with(path, mode).await? {
+                return Ok(lock);
+            }
+            crate::time::sleep(ACQUIRE_POLL_INTERVAL).await;
+        }
+    }
+
+    pub async fn try_acquire_with(
+        path: &Path,
+        mode: FileLockMode,
+    ) -> Result<Option<Self>, io::Error> {
         if let Some(parent) = path.parent() {
             super::asyn::create_dir_all(parent).await?;
         }
@@ -38,6 +69,11 @@ impl FileLock {
                 .map_err(to_io)?;
             let options = Object::new();
             Reflect::set(&options, &JsValue::from_str("ifAvailable"), &JsValue::TRUE).map_err(to_io)?;
+            let mode = match mode {
+                FileLockMode::Shared => "shared",
+                FileLockMode::Exclusive => "exclusive",
+            };
+            Reflect::set(&options, &JsValue::from_str("mode"), &JsValue::from_str(mode)).map_err(to_io)?;
             let (granted_sender, granted_receiver) = tokio::sync::oneshot::channel();
             let callback = Closure::once_into_js(move |lock: JsValue| -> JsValue {
                 if lock.is_null() {
@@ -66,7 +102,11 @@ impl FileLock {
         #[cfg(not(target_family = "wasm"))]
         {
             let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
-            match file.try_lock() {
+            let locked = match mode {
+                FileLockMode::Shared => file.try_lock_shared(),
+                FileLockMode::Exclusive => file.try_lock(),
+            };
+            match locked {
                 Ok(()) => Ok(Some(Self {
                     file,
                 })),
@@ -102,3 +142,9 @@ impl Drop for FileLock {
         let _ = self.release.call0(&web_sys::wasm_bindgen::JsValue::NULL);
     }
 }
+
+// Single-threaded wasm has no other thread to send the lock to.
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+unsafe impl Send for FileLock {}
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+unsafe impl Sync for FileLock {}

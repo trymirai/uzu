@@ -150,7 +150,7 @@ pub fn uzu_config(
                     #(#input_attrs)*
                     #input_vis struct #input_ident #input_generics {
                         #[serde(rename = "type")]
-                        ty: monostate::MustBe!(#input_ident_str),
+                        pub ty: monostate::MustBe!(#input_ident_str),
                         $($super_fields)*
                         #(#struct_fields,)*
                     }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <metal_stdlib>
+#include "defines.h"
 
 using namespace metal;
 
@@ -10,18 +11,20 @@ using namespace metal;
 #define DSL_META(...)
 #endif
 
-#define DSL_STR(X) #X
-#define DSL_XSTR(X) DSL_STR(X)
-
 #define VARIANTS(TYPENAME, ...) DSL_META("dsl.variants", #TYPENAME, #__VA_ARGS__)
-#define CONSTRAINT(C) DSL_META("dsl.constraint", DSL_XSTR(C))
+#define AUTOVARIANTS(NAME, EXPR, ...) DSL_META("dsl.autovariants", #NAME, UZU_XSTR(EXPR), #__VA_ARGS__)
+#define CONSTRAINT(C) DSL_META("dsl.constraint", UZU_XSTR(C))
 #define PUBLIC DSL_META("dsl.public")
+#define PERSISTENT DSL_META("dsl.persistent")
 #define KERNEL(NAME) DSL_META("dsl.kernel") void NAME
 
 #define SPECIALIZE DSL_META("dsl.specialize")
-#define SPECIALIZE_IF(EXPR) DSL_META("dsl.specialize_if", DSL_XSTR(EXPR))
-#define OPTIONAL(EXPR) DSL_META("dsl.optional", DSL_XSTR(EXPR))
+#define AUTOSPECIALIZE(EXPR) DSL_META("dsl.autospecialize", UZU_XSTR(EXPR))
+#define SPECIALIZE_IF(EXPR) DSL_META("dsl.specialize_if", UZU_XSTR(EXPR))
+#define OPTIONAL(EXPR) DSL_META("dsl.optional", UZU_XSTR(EXPR))
 
-#define AXIS(TDS, TPG) DSL_META("dsl.axis", DSL_XSTR(TDS), DSL_XSTR(TPG))
-#define GROUPS(EXPR) DSL_META("dsl.groups", DSL_XSTR(EXPR))
-#define THREADS(EXPR) DSL_META("dsl.threads", DSL_XSTR(EXPR))
+#define THREADGROUP(EXPR) DSL_META("dsl.threadgroup", UZU_XSTR(EXPR))
+
+#define AXIS(TDS, TPG) DSL_META("dsl.axis", UZU_XSTR(TDS), UZU_XSTR(TPG))
+#define GROUPS(EXPR) DSL_META("dsl.groups", UZU_XSTR(EXPR))
+#define THREADS(EXPR) DSL_META("dsl.threads", UZU_XSTR(EXPR))

@@ -7,11 +7,11 @@ mod output_stack;
 
 pub use input_preparation::InputRhtParameters;
 pub use matmul::{LinearMatmul, LinearMatmulError};
-pub use output_stack::{OutputRows, OutputStack};
+pub use output_stack::{OutputRows, OutputStack, RowPositions, RowPositionsError};
 
 use crate::{
     backends::common::{
-        Backend, CommandBuffer, Kernels,
+        Backend, Encoder, Kernels,
         kernel::{
             ActivationFormat,
             matmul::{MatmulA, MatmulKernel},
@@ -27,7 +27,7 @@ pub enum LinearEncodeError<B: Backend> {
     #[error("Backend error: {0}")]
     Backend(#[source] B::Error),
     #[error("Matmul error: {0}")]
-    Matmul(#[source] <<B::Kernels as Kernels>::MatmulKernel as MatmulKernel>::Error),
+    Matmul(#[source] <<B::Kernels as Kernels<B>>::MatmulKernel as MatmulKernel<B>>::Error),
     #[error("Unsupported linear input: {0}")]
     UnsupportedInput(&'static str),
 }
@@ -37,7 +37,7 @@ pub trait Linear<B: Backend>: Send + Sync {
         &self,
         input: B::ScratchBuffer,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, LinearEncodeError<B>> {
         self.encode_input(MatmulA::full_precision(input), batch_dim, command_buffer)
     }
@@ -46,7 +46,7 @@ pub trait Linear<B: Backend>: Send + Sync {
         &self,
         input: LinearInput<B>,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, LinearEncodeError<B>>;
 
     fn select_activation_format(
@@ -63,6 +63,8 @@ pub type LinearInput<B> = MatmulA<<B as Backend>::ScratchBuffer>;
 
 pub enum InputPreparationMode {
     InLinear,
+    /// Return Hadamard factors and activation format. Keep preparation internal.
+    InLinearWithMetadata,
     AllowExternal {
         allow_quantized_activations: bool,
     },
@@ -87,6 +89,8 @@ pub struct LinearInputPreparation<B: Backend> {
 pub enum LinearBlockError<B: Backend> {
     #[error(transparent)]
     OutputStack(#[from] OutputStackError),
+    #[error(transparent)]
+    RowPositions(#[from] RowPositionsError<B>),
     #[error("LinearMatmul error: {0}")]
     LinearMatmulError(#[from] LinearMatmulError<B>),
     #[error("Backend error: {0}")]
@@ -221,7 +225,7 @@ impl<B: Backend> dyn Linear<B> {
         .await
     }
 
-    async fn new_with_input_preparation(
+    pub async fn new_with_input_preparation(
         input_dimension: u32,
         output_dimension: u32,
         weights_data_type: DataType,

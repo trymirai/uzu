@@ -63,7 +63,7 @@ fn qwen38_exposes_tool_candidates_before_the_call_closes() {
             .unwrap();
     }
     let messages: Vec<Message> = serde_json::from_value(parser.state().value.clone()).unwrap();
-    let blocks = messages.into_iter().last().unwrap().content.unwrap().blocks(&ChatRole::Assistant {});
+    let blocks = messages.into_iter().last().unwrap().content.unwrap().blocks(&ChatRole::Assistant {}, false);
     let candidate = blocks
         .iter()
         .find_map(|block| match block {
@@ -111,7 +111,7 @@ fn preserves_reasoning_whitespace_but_normalizes_text() {
             value: Some(" answer \n".to_string()),
         },
     ])
-    .blocks(&ChatRole::Assistant {});
+    .blocks(&ChatRole::Assistant {}, false);
 
     assert_eq!(
         blocks,
@@ -139,7 +139,7 @@ fn removes_qwen_template_separators_from_visible_text() {
             value: Some("\n\nHello!".to_string()),
         },
     ])
-    .blocks(&ChatRole::Assistant {});
+    .blocks(&ChatRole::Assistant {}, false);
 
     assert_eq!(
         blocks,
@@ -164,7 +164,7 @@ fn drops_whitespace_only_text_sections() {
             value: Some("\t".to_string()),
         },
     ])
-    .blocks(&ChatRole::Assistant {});
+    .blocks(&ChatRole::Assistant {}, false);
 
     assert!(blocks.is_empty());
 }

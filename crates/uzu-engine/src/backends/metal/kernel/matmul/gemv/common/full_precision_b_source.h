@@ -16,7 +16,7 @@ struct FullPrecisionBSource {
       const thread GemvParams& params,
       const thread OutputTile<Tile, FULL_TILE>& tile
   ) {
-    static_assert(Tile::INPUT_ROWS == 1, "full-precision GEMV uses one input row");
+    static_assert(Tile::INPUT_ROWS == 1 || INPUT_ALIGNED, "batched full-precision GEMV needs whole K blocks");
     constexpr uint VALUES_PER_THREAD = 4;
     constexpr uint BLOCK_SIZE = VALUES_PER_THREAD * METAL_SIMD_SIZE;
     using W4 = vec<BT, 4>;
@@ -26,8 +26,12 @@ struct FullPrecisionBSource {
     const uint thread_k = tile.reduction_lane * VALUES_PER_THREAD + k_start;
     const uint weights_row_stride = params.in_vec_size;
     const uint input_row = tile.input_row;
-    const device AT* input = ops.a + input_row * params.in_vec_size + thread_k;
-    thread const device BT* weight_rows[Tile::ROWS_PER_LANE];
+    const device AT* inputs[Tile::INPUT_ROWS];
+    METAL_PRAGMA_UNROLL
+    for (uint input_index = 0; input_index < Tile::INPUT_ROWS; input_index++) {
+      inputs[input_index] = ops.a + (input_row + input_index) * params.in_vec_size + thread_k;
+    }
+    const device BT* weight_rows[Tile::ROWS_PER_LANE];
     const uint last_row = params.out_vec_size > 0 ? params.out_vec_size - 1 : 0;
 
     METAL_PRAGMA_UNROLL
@@ -43,17 +47,24 @@ struct FullPrecisionBSource {
 
     uint k = k_start;
     for (; k + BLOCK_SIZE <= params.in_vec_size; k += k_stride) {
-      const float4 input_values = static_cast<float4>(*reinterpret_cast<const device I4*>(input));
+      float4 input_values[Tile::INPUT_ROWS];
+      METAL_PRAGMA_UNROLL
+      for (uint input_index = 0; input_index < Tile::INPUT_ROWS; input_index++) {
+        input_values[input_index] = static_cast<float4>(*reinterpret_cast<const device I4*>(inputs[input_index]));
+        inputs[input_index] += k_stride;
+      }
       METAL_PRAGMA_UNROLL
       for (uint output_index = 0; output_index < Tile::ROWS_PER_LANE; output_index++) {
         const uint global_row = tile.row0 + output_index;
         if (FULL_TILE || global_row < params.out_vec_size) {
-          result[0][output_index] +=
-              dot(static_cast<float4>(*reinterpret_cast<const device W4*>(weight_rows[output_index])), input_values);
+          const float4 weights = static_cast<float4>(*reinterpret_cast<const device W4*>(weight_rows[output_index]));
+          METAL_PRAGMA_UNROLL
+          for (uint input_index = 0; input_index < Tile::INPUT_ROWS; input_index++) {
+            result[input_index][output_index] += dot(weights, input_values[input_index]);
+          }
         }
         weight_rows[output_index] += k_stride;
       }
-      input += k_stride;
     }
 
     if constexpr (Tile::K_SPLIT == 1 && !INPUT_ALIGNED) {
@@ -69,7 +80,7 @@ struct FullPrecisionBSource {
           if (OutputTile<Tile, FULL_TILE>::row_in_range(global_row, params.out_vec_size)) {
             for (int index = 0; index < remaining; index++) {
               result[0][output_index] +=
-                  static_cast<U>(weight_rows[output_index][index]) * static_cast<U>(input[index]);
+                  static_cast<U>(weight_rows[output_index][index]) * static_cast<U>(inputs[0][index]);
             }
           }
         }

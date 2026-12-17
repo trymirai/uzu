@@ -4,9 +4,9 @@ import PackageDescription
 let package = Package(
     name: "Uzu",
     platforms: [
-        .iOS("26.4"),
-        .macOS("26.4"),
-        .macCatalyst("26.4"),
+        .iOS("27.0"),
+        .macOS("27.0"),
+        .macCatalyst("27.0"),
     ],
     products: [
         .library(name: "Uzu", targets: ["Uzu"]),
@@ -18,8 +18,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "uzu",
-            url: "https://artifacts.trymirai.com/uzu-swift/releases/0.7.7.zip",
-            checksum: "6d5aa88c08153e699a3ee76eadd0373e49105a50ed6b93bec896a278981dae2e"
+            url: "https://artifacts.trymirai.com/uzu-swift/releases/0.7.14.zip",
+            checksum: "fa96d759c094f0c0e8a442b7d9723fd0ed1a6c075fd129b63ea62f6ffb539c08"
         ),
         .target(
             name: "Uzu",

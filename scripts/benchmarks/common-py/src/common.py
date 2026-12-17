@@ -131,7 +131,7 @@ def get_template_renderer(
     def render(effort: ReasoningEffort) -> str | None:
         try:
             return tokenizer.apply_chat_template(messages, tokenize=False, **options, **get_template_reasoning(effort))
-        except TemplateError:
+        except (TemplateError, ValueError):
             return None
 
     return render

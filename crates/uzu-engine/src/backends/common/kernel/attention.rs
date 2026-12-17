@@ -1,17 +1,16 @@
 use std::error::Error;
 
 use crate::{
-    backends::common::{Backend, BufferRef, CommandBuffer, Kernels, kernel::kv_layout::KVLayout},
+    backends::common::{Backend, BufferRef, Encoder, kernel::kv_layout::KVLayout},
     data_type::DataType,
     encodable_block::mixer::attention::KVCacheState,
 };
 
-pub trait AttentionKernel: Sized + Send + Sync {
-    type Backend: Backend<Kernels: Kernels<AttentionKernel = Self>>;
+pub trait AttentionKernel<B: Backend>: Sized + Send + Sync {
     type Error: Error + Send + 'static;
 
     fn new(
-        context: &<Self::Backend as Backend>::Context,
+        context: &B::Context,
         config: AttentionKernelConfig,
     ) -> Result<Self, Self::Error>;
 
@@ -19,21 +18,10 @@ pub trait AttentionKernel: Sized + Send + Sync {
 
     fn encode(
         &self,
-        input: AttentionInput<
-            impl BufferRef<Backend = Self::Backend>,
-            impl BufferRef<Backend = Self::Backend>,
-            impl BufferRef<Backend = Self::Backend>,
-        >,
-        arguments: AttentionArguments<
-            '_,
-            Self::Backend,
-            impl BufferRef<Backend = Self::Backend>,
-            impl BufferRef<Backend = Self::Backend>,
-            impl BufferRef<Backend = Self::Backend>,
-            impl BufferRef<Backend = Self::Backend>,
-        >,
-        command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<<Self::Backend as Backend>::ScratchBuffer, Self::Error>;
+        input: AttentionInput<impl BufferRef<B>, impl BufferRef<B>, impl BufferRef<B>>,
+        arguments: AttentionArguments<impl BufferRef<B>, impl BufferRef<B>, impl BufferRef<B>, impl BufferRef<B>>,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<B::ScratchBuffer, Self::Error>;
 }
 
 #[derive(Clone, Copy)]
@@ -54,31 +42,18 @@ pub struct AttentionKernelConfig {
 
 #[derive(Clone, Copy)]
 pub struct TokenLogitBiasConfig {
-    /// Distance in elements between consecutive tokens' rows of `TokenLogitBias::sinks`.
     pub sink_row_stride: u32,
     pub relative_extent: u32,
 }
 
-pub struct AttentionArguments<
-    'a,
-    B: Backend,
-    TT: BufferRef<Backend = B>,
-    GT: BufferRef<Backend = B>,
-    ST: BufferRef<Backend = B>,
-    BT: BufferRef<Backend = B>,
-> {
+pub struct AttentionArguments<TT, GT, ST, BT> {
     pub suffix_length: u32,
     pub trie: Option<TT>,
     pub key_blocks: Option<KeyBlocks<ST>>,
-    pub sinks: Option<&'a B::GlobalGpuBuffer>,
+    pub sinks: Option<BT>,
     pub cache: KVCacheState,
     pub gate: Option<GT>,
-    pub token_logit_bias: Option<TokenLogitBias<BT>>,
-}
-
-pub struct TokenLogitBias<BT: BufferRef> {
-    pub sinks: BT,
-    pub relative_logits: BT,
+    pub relative_logits: Option<BT>,
 }
 
 pub struct KeyBlocks<ST> {
@@ -87,7 +62,7 @@ pub struct KeyBlocks<ST> {
 }
 
 #[derive(Clone, Copy)]
-pub struct AttentionInput<QT: BufferRef, KT: BufferRef, VT: BufferRef> {
+pub struct AttentionInput<QT, KT, VT> {
     pub query_codes: QT,
     pub query_scales: QT,
     pub k_codes: KT,

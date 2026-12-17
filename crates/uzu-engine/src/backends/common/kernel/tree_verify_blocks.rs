@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, CommandBuffer, CommandBufferEncoding, Kernels,
+        Backend, CommandBufferEncoding, Encoder, Kernels,
         kernel::{
             TreeVerifyKernel,
             delta_net_tree_verify::{DeltaNetTreeVerify, GDN_MAX_TREE_SIZE},
@@ -11,17 +11,17 @@ use crate::{
 
 pub struct TreeVerifyBlocks<B: Backend> {
     arguments: TreeVerifyNewArguments,
-    up_to_8: <B::Kernels as Kernels>::TreeVerifyKernel,
-    up_to_16: <B::Kernels as Kernels>::TreeVerifyKernel,
+    up_to_8: <B::Kernels as Kernels<B>>::TreeVerifyKernel,
+    up_to_16: <B::Kernels as Kernels<B>>::TreeVerifyKernel,
 }
 
-impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = TreeVerifyBlocks<B>>>> DeltaNetTreeVerify
-    for TreeVerifyBlocks<B>
-{
-    type Backend = B;
-
+impl<B: Backend> DeltaNetTreeVerify<B> for TreeVerifyBlocks<B> {
     fn is_supported(_context: &B::Context) -> bool {
         true
+    }
+
+    fn writes_out_input() -> bool {
+        B::NAME == "metal"
     }
 
     fn new(
@@ -29,12 +29,13 @@ impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = TreeVerifyBlocks<B>>>> Del
         arguments: &TreeVerifyNewArguments,
     ) -> Result<Self, B::Error> {
         let new_kernel = |capacity| {
-            <B::Kernels as Kernels>::TreeVerifyKernel::new(
+            <B::Kernels as Kernels<B>>::TreeVerifyKernel::new(
                 context,
                 arguments.data_type,
                 capacity,
                 arguments.has_conv_bias,
                 arguments.act_type,
+                arguments.output_hadamard_size,
             )
         };
         Ok(Self {
@@ -47,7 +48,7 @@ impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = TreeVerifyBlocks<B>>>> Del
     fn encode(
         &self,
         arguments: TreeVerifyEncodeArguments<'_, B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let kernel = if arguments.tree_size <= 8 {
             &self.up_to_8
@@ -73,6 +74,9 @@ impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = TreeVerifyBlocks<B>>>> Del
             arguments.v,
             arguments.beta,
             arguments.log_decay,
+            arguments.output_codes,
+            arguments.output_scales,
+            arguments.output_signs,
             arguments.norm_epsilon,
             arguments.activation_alpha,
             arguments.tree_size,

@@ -1,16 +1,21 @@
+use std::sync::Arc;
+
 use super::{ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput, encode_pre_norm};
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
+        Backend, Buffer, BufferRef, CommandBufferEncoding, Encoder, Kernels,
         kernel::{
             GatedResidualExpandKernel, GatedResidualLowRankActivationKernel, GatedResidualMixKernel,
-            GatedResidualUpdateKernel,
+            GatedResidualUpdateKernel, PoolingMeanKernel, matmul::MatmulA,
         },
     },
     config::residual::gated::GatedResidualConfig,
     data_type::DataType,
     encodable_block::{
-        linear::Linear,
+        linear::{
+            InputAccess, InputPreparationMode, InputRhtParameters, Linear, LinearBlockError, OutputBasis, OutputRows,
+            OutputStack,
+        },
         normalization::{Normalization, ShortcutMode},
     },
     safetensors::ParameterTree,
@@ -22,10 +27,11 @@ struct GatedStreamReader<B: Backend> {
     stream_count: u32,
     low_rank_dim: u32,
     norm: Normalization<B>,
-    down_projection: Box<dyn Linear<B>>,
+    down_projection: OutputStack<B>,
     up_projection: Box<dyn Linear<B>>,
-    low_rank_activation: <B::Kernels as Kernels>::GatedResidualLowRankActivationKernel,
-    mix: <B::Kernels as Kernels>::GatedResidualMixKernel,
+    low_rank_activation: <B::Kernels as Kernels<B>>::GatedResidualLowRankActivationKernel,
+    mix: <B::Kernels as Kernels<B>>::GatedResidualMixKernel,
+    rht_signs: Option<Arc<B::GlobalGpuBuffer>>,
 }
 
 impl<B: Backend> GatedStreamReader<B> {
@@ -33,9 +39,16 @@ impl<B: Backend> GatedStreamReader<B> {
         model_dim: u32,
         data_type: DataType,
         config: &GatedResidualConfig,
+        input_rht: Option<InputRhtParameters<B>>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, ResidualNewError<B>> {
+        if data_type != DataType::BF16 {
+            return Err(ResidualNewError::UnsupportedDataType {
+                residual: "Gated residual",
+                data_type,
+            });
+        }
         let stream_dim = config.stream_count * model_dim;
         let norm = Normalization::new_mixture(
             Some(config.stream_count),
@@ -49,12 +62,19 @@ impl<B: Backend> GatedStreamReader<B> {
             context,
         )
         .await?;
-        let down_projection = <dyn Linear<B>>::new(
+        let down_tree = parameter_tree.subtree("down_projection").subtree("weights");
+        let (down_projection, _) = OutputStack::load(
             stream_dim,
             config.low_rank_dim,
             data_type,
-            false,
-            &parameter_tree.subtree("down_projection"),
+            data_type,
+            data_type,
+            down_tree.metadata("spec").map_err(LinearBlockError::from)?,
+            &down_tree,
+            None,
+            InputPreparationMode::InLinear,
+            InputAccess::Preserve,
+            OutputBasis::Original,
             context,
         )
         .await?;
@@ -68,6 +88,7 @@ impl<B: Backend> GatedStreamReader<B> {
         )
         .await?;
 
+        let (hadamard_size, rht_signs) = input_rht.map(|rht| (rht.hadamard_size, rht.signs)).unzip();
         Ok(Self {
             model_dim,
             stream_count: config.stream_count,
@@ -75,20 +96,27 @@ impl<B: Backend> GatedStreamReader<B> {
             norm,
             down_projection,
             up_projection,
-            low_rank_activation: <B::Kernels as Kernels>::GatedResidualLowRankActivationKernel::new(context, data_type)
-                .map_err(ResidualNewError::Backend)?,
-            mix: <B::Kernels as Kernels>::GatedResidualMixKernel::new(context, data_type)
-                .map_err(ResidualNewError::Backend)?,
+            low_rank_activation: <B::Kernels as Kernels<B>>::GatedResidualLowRankActivationKernel::new(
+                context, data_type,
+            )
+            .map_err(ResidualNewError::Backend)?,
+            mix: <B::Kernels as Kernels<B>>::GatedResidualMixKernel::new(
+                context,
+                data_type,
+                hadamard_size.unwrap_or(0),
+            )
+            .map_err(ResidualNewError::Backend)?,
+            rht_signs,
         })
     }
 
-    /// Returns the normalized streams (`[row_count, stream_count, model_dim]`) and their mix (`[row_count, model_dim]`).
-    fn encode(
+    /// Returns the normalized streams (`[row_count, stream_count, model_dim]`) and their low-rank down projection.
+    fn encode_down(
         &self,
-        stream: impl BufferRef<Backend = B>,
+        stream: impl BufferRef<B>,
         row_offset: u32,
         row_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(B::ScratchBuffer, B::ScratchBuffer), ResidualEncodeError<B>> {
         let normalized = self
             .norm
@@ -101,13 +129,23 @@ impl<B: Backend> GatedStreamReader<B> {
             )
             .map_err(ResidualEncodeError::Backend)?;
 
-        // TODO: We could avoid this copy if we make a method on `Linear` that
-        // doesn't modify the input.
-        let mut down_input =
-            command_buffer.allocate_scratch(normalized.size()).map_err(ResidualEncodeError::Backend)?;
-        command_buffer.encode_copy(&normalized, &mut down_input);
-        let mut low_rank = self.down_projection.encode(down_input, row_count, command_buffer)?;
+        let low_rank = self.down_projection.encode_input(
+            MatmulA::full_precision(&normalized),
+            row_count,
+            OutputRows::<&B::ScratchBuffer>::Prefix(self.low_rank_dim),
+            command_buffer,
+        )?;
+        Ok((normalized, low_rank))
+    }
 
+    /// Returns the mix of the normalized streams (`[row_count, model_dim]`).
+    fn encode_mix(
+        &self,
+        normalized: B::ScratchBuffer,
+        mut low_rank: B::ScratchBuffer,
+        row_count: u32,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<B::ScratchBuffer, ResidualEncodeError<B>> {
         self.low_rank_activation.encode(
             &mut low_rank,
             self.stream_count,
@@ -122,6 +160,7 @@ impl<B: Backend> GatedStreamReader<B> {
         self.mix.encode(
             &normalized,
             &mix_logits,
+            self.rht_signs.as_deref(),
             &mut mixed,
             self.model_dim,
             self.stream_count,
@@ -129,14 +168,14 @@ impl<B: Backend> GatedStreamReader<B> {
             command_buffer,
         );
 
-        Ok((normalized, mixed))
+        Ok(mixed)
     }
 }
 
 pub struct GatedResidualConnection<B: Backend> {
     reader: GatedStreamReader<B>,
-    injection: Box<dyn Linear<B>>,
-    update: <B::Kernels as Kernels>::GatedResidualUpdateKernel,
+    injection: OutputStack<B>,
+    update: <B::Kernels as Kernels<B>>::GatedResidualUpdateKernel,
 }
 
 impl<B: Backend> GatedResidualConnection<B> {
@@ -144,21 +183,30 @@ impl<B: Backend> GatedResidualConnection<B> {
         model_dim: u32,
         data_type: DataType,
         config: &GatedResidualConfig,
+        input_rht: Option<InputRhtParameters<B>>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, ResidualNewError<B>> {
         let reader =
-            GatedStreamReader::new(model_dim, data_type, config, &parameter_tree.subtree("reader"), context).await?;
-        let injection = <dyn Linear<B>>::new(
+            GatedStreamReader::new(model_dim, data_type, config, input_rht, &parameter_tree.subtree("reader"), context)
+                .await?;
+        let injection_tree = parameter_tree.subtree("injection").subtree("weights");
+        let (injection, _) = OutputStack::load(
             config.stream_count * model_dim,
             config.stream_count,
             data_type,
-            false,
-            &parameter_tree.subtree("injection"),
+            data_type,
+            data_type,
+            injection_tree.metadata("spec").map_err(LinearBlockError::from)?,
+            &injection_tree,
+            None,
+            InputPreparationMode::InLinear,
+            InputAccess::Preserve,
+            OutputBasis::Original,
             context,
         )
         .await?;
-        let update = <B::Kernels as Kernels>::GatedResidualUpdateKernel::new(context, data_type)
+        let update = <B::Kernels as Kernels<B>>::GatedResidualUpdateKernel::new(context, data_type)
             .map_err(ResidualNewError::Backend)?;
 
         Ok(Self {
@@ -173,15 +221,20 @@ impl<B: Backend> GatedResidualConnection<B> {
         stream: B::ScratchBuffer,
         row_count: u32,
         pre_norm: Option<&Normalization<B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-        sublayer_body: impl FnOnce(
-            SublayerInput<B>,
-            &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-        ) -> Result<B::ScratchBuffer, E>,
+        command_buffer: &mut Encoder<B>,
+        sublayer_body: impl FnOnce(SublayerInput<B>, &mut Encoder<B>) -> Result<B::ScratchBuffer, E>,
     ) -> Result<B::ScratchBuffer, E> {
-        let (normalized, mixed) = self.reader.encode(&stream, 0, row_count, command_buffer)?;
-        let injection_logits =
-            self.injection.encode(normalized, row_count, command_buffer).map_err(ResidualEncodeError::LinearEncode)?;
+        let (normalized, low_rank) = self.reader.encode_down(&stream, 0, row_count, command_buffer)?;
+        let injection_logits = self
+            .injection
+            .encode_input(
+                MatmulA::full_precision(&normalized),
+                row_count,
+                OutputRows::<&B::ScratchBuffer>::Prefix(self.reader.stream_count),
+                command_buffer,
+            )
+            .map_err(ResidualEncodeError::LinearEncode)?;
+        let mixed = self.reader.encode_mix(normalized, low_rank, row_count, command_buffer)?;
 
         let input = encode_pre_norm(pre_norm, MaybeOwned::Owned(mixed), row_count, command_buffer)?;
         let update = sublayer_body(SublayerInput::Single(input), command_buffer)?;
@@ -205,7 +258,8 @@ impl<B: Backend> GatedResidualConnection<B> {
 
 pub struct GatedResidualHead<B: Backend> {
     reader: GatedStreamReader<B>,
-    expand: <B::Kernels as Kernels>::GatedResidualExpandKernel,
+    expand: <B::Kernels as Kernels<B>>::GatedResidualExpandKernel,
+    mean_pool: <B::Kernels as Kernels<B>>::PoolingMeanKernel,
 }
 
 impl<B: Backend> GatedResidualHead<B> {
@@ -217,9 +271,18 @@ impl<B: Backend> GatedResidualHead<B> {
         context: &B::Context,
     ) -> Result<Self, ResidualNewError<B>> {
         Ok(Self {
-            reader: GatedStreamReader::new(model_dim, data_type, config, &parameter_tree.subtree("reader"), context)
-                .await?,
-            expand: <B::Kernels as Kernels>::GatedResidualExpandKernel::new(context, data_type)
+            reader: GatedStreamReader::new(
+                model_dim,
+                data_type,
+                config,
+                None,
+                &parameter_tree.subtree("reader"),
+                context,
+            )
+            .await?,
+            expand: <B::Kernels as Kernels<B>>::GatedResidualExpandKernel::new(context, data_type)
+                .map_err(ResidualNewError::Backend)?,
+            mean_pool: <B::Kernels as Kernels<B>>::PoolingMeanKernel::new(context, data_type)
                 .map_err(ResidualNewError::Backend)?,
         })
     }
@@ -228,7 +291,7 @@ impl<B: Backend> GatedResidualHead<B> {
         &self,
         embeddings: B::ScratchBuffer,
         row_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<ResidualStream<B>, B::Error> {
         let model_dim = self.reader.model_dim;
         let stream_count = self.reader.stream_count;
@@ -244,15 +307,28 @@ impl<B: Backend> GatedResidualHead<B> {
         Ok(ResidualStream::Single(stream))
     }
 
+    /// Averages the parallel residual paths for each token.
+    pub(super) fn average_residuals(
+        &self,
+        residuals: &B::ScratchBuffer,
+        row_count: u32,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<B::ScratchBuffer, B::Error> {
+        let stream_count = self.reader.stream_count;
+        let mut features = command_buffer.allocate_scratch(residuals.size() / stream_count as usize)?;
+        self.mean_pool.encode(residuals, &mut features, stream_count, self.reader.model_dim, row_count, command_buffer);
+        Ok(features)
+    }
+
     pub(super) fn readout(
         &self,
         stream: &ResidualStream<B>,
         row_offset: u32,
         row_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, ResidualEncodeError<B>> {
         let stream = stream.as_single().unwrap();
-        let (_, mixed) = self.reader.encode(stream, row_offset, row_count, command_buffer)?;
-        Ok(mixed)
+        let (normalized, low_rank) = self.reader.encode_down(stream, row_offset, row_count, command_buffer)?;
+        self.reader.encode_mix(normalized, low_rank, row_count, command_buffer)
     }
 }

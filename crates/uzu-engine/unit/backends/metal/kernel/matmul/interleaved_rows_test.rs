@@ -33,7 +33,7 @@ fn run(
     gather_indices: Option<&<Metal as Backend>::GlobalGpuBuffer>,
     n: u32,
 ) -> Vec<bf16> {
-    let mut matmul = MatmulMetalKernel::new(context, DataType::BF16, DataType::BF16, DataType::BF16).expect("matmul");
+    let matmul = MatmulMetalKernel::new(context, DataType::BF16, DataType::BF16, DataType::BF16).expect("matmul");
     let mut buffers = QuantBuffers::<Metal, bf16>::allocate(context, input);
     if interleaved_rows {
         let shape = MatmulShape::from_arguments(&quant_arguments(&mut buffers, input));

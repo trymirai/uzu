@@ -181,7 +181,17 @@ A saved file or tag is loaded only by the version of `benchman` that saved it.
 ./merge_bench.sh main -h macs-fleet/bench-m5max -e uzu mlx -m Qwen3.5-2B-M
 ```
 
-Without arguments it measures Uzu on the fleet's M5 Max, with three models and eight tasks of the fast mixture from its shortest context to its longest, and on its M4 Max, with two models and the six shortest of those; each after one warmup and unseeded: on the M5 Max the 27B model twice, the 9B three times and the 2B five times, and on the M4 Max twice. A commit that was measured before, as the fork point usually was when it was merged, is not measured again. It measures nothing, and says so, if the fork point's `benchman` is of another version.
+Without arguments it measures Uzu on the fleet with tasks of the fast mixture, from its shortest context on: all eight on the M5 Max and the first six on the other hosts. Each task runs unseeded, with one warmup before its measured repeats:
+
+| Host | Models | Tasks | Repeats |
+| --- | --- | --- | --- |
+| M3 Max | Qwen4-35B-A3B-M | 6 | 2 |
+| M4 Max | Qwen3.8-27B-M, Qwen3.5-9B-Dash | 6 | 2 |
+| M5 Max | Qwen4-35B-A3B-M, Qwen3.8-27B-M | 8 | 2 |
+| M5 Max | Qwen3.5-9B-Dash | 8 | 3 |
+| M5 Max | Qwen3.5-2B-M | 8 | 5 |
+
+A commit that was measured before, as the fork point usually was when it was merged, is not measured again. It measures nothing, and says so, if the fork point's `benchman` is of another version.
 
 The [merge benchmark workflow](../../.github/workflows/merge-bench.yml) runs it for each commit of `main` against its parent. On a pull request whose branch is in this repository, someone with write access can comment `!bench`, or `!bench` followed by the script's arguments, as in `!bench -h macs-fleet/bench-m{4,5}max -e uzu mlx -m Qwen3.5-2B-M`, to compare the branch against where it forked from the branch it merges into. The comparison goes to the workflow run's summary and `merge-bench` artifact, and into a comment on the pull request: the one commented on, or the one that the commit of `main` merged. For a commit of `main` it also goes to the benchmark channel on Discord, as an image. These are tables that [merge_report.py](merge_report.py) makes of the saved runs. They show output speed as its two factors, forward passes per second and tokens per forward pass, of which the first is the steady one; without speculative decoding that is the output speed and 1, also against a commit that decodes the model speculatively. A run that failed or is missing is a row that says so, and an error before any result is replied as text.
 
@@ -194,7 +204,7 @@ uv run --project benchman benchman -h 'macs-fleet/bench-*' -e uzu -m '*' -d oneo
 uv run --project benchman benchman -i tag:macs-fleet/0.6.18
 ```
 
-The [release benchmark workflow](../../.github/workflows/release-bench.yml) does that when a GitHub release is published, with the release's tag as the name. Started by hand on a branch, it takes the selection and the name as inputs: by default the same with the fast mixture once, under the commit's eight-character hash. With other engines after `-e` it benchmarks the competition. It doesn't wait for the fleet, and its summary names the tag.
+The [release benchmark workflow](../../.github/workflows/release-bench.yml) does that when the [release workflow](../../.github/workflows/release.yml) is run with "Run benches" enabled, with the release's tag as the name. Started by hand on a branch, it takes the selection and the name as inputs: by default the same with the fast mixture once, under the commit's eight-character hash. With other engines after `-e` it benchmarks the competition. It doesn't wait for the fleet, and its summary names the tag.
 
 [release_summary.py](release_summary.py) turns a saved release benchmark into what the website shows, one entry per run:
 

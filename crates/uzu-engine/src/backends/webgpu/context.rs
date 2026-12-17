@@ -135,9 +135,7 @@ impl WebGPUContext {
     }
 }
 
-impl Context for WebGPUContext {
-    type Backend = WebGPU;
-
+impl Context<WebGPU> for WebGPUContext {
     async fn new() -> Result<Arc<Self>, WebGPUError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await?;
@@ -201,8 +199,8 @@ impl Context for WebGPUContext {
 
     fn copyout<T: bytemuck::AnyBitPattern>(
         &self,
-        buffer: impl BufferRef<Backend = WebGPU, Buffer = WebGPUDenseBufferGpu>,
-    ) -> impl Future<Output = Result<Vec<T>, <Self::Backend as Backend>::Error>> + Send {
+        buffer: impl BufferRef<WebGPU, Buffer = WebGPUDenseBufferGpu>,
+    ) -> impl Future<Output = Result<Vec<T>, <WebGPU as Backend>::Error>> + Send {
         let (buffer, buffer_range) = buffer.parts();
 
         let cpu_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -253,7 +251,7 @@ impl Context for WebGPUContext {
     fn create_sparse_buffer(
         &self,
         _capacity: usize,
-    ) -> Result<<Self::Backend as Backend>::SparseBuffer, <Self::Backend as Backend>::Error> {
+    ) -> Result<<WebGPU as Backend>::SparseBuffer, <WebGPU as Backend>::Error> {
         Err(WebGPUError::NotSupported)
     }
 

@@ -2,6 +2,8 @@ mod config;
 mod error;
 mod functions;
 
+use std::collections::HashMap;
+
 pub use config::{JinjaFunction, RendererConfig};
 pub use error::Error;
 pub use functions::{raise_exception, strftime_now, to_json};
@@ -10,7 +12,7 @@ use minijinja::{Environment, value::Serde};
 use minijinja_contrib::pycompat::unknown_method_callback;
 use shoji::types::{
     basic::{ReasoningEffort, Token},
-    session::chat::ChatMessage,
+    session::chat::{ChatContentBlock, ChatMessage, ChatRole},
 };
 
 use crate::chat::hanashi::messages::rendered::{FieldConfig, Message as RenderedMessage};
@@ -31,6 +33,17 @@ impl Renderer {
         }
     }
 
+    pub fn ordered_messages<'a>(
+        &self,
+        messages: &'a [ChatMessage],
+    ) -> Vec<&'a ChatMessage> {
+        let mut ordered = messages.iter().collect::<Vec<_>>();
+        if self.config.order_tool_results_by_call {
+            order_tool_results(&mut ordered);
+        }
+        ordered
+    }
+
     pub fn render(
         &self,
         messages: &[ChatMessage],
@@ -39,6 +52,24 @@ impl Renderer {
         eos_token: Option<Token>,
         additional_context: Option<&IndexMap<String, serde_json::Value>>,
     ) -> Result<String, Error> {
+        let (rendered, _) =
+            self.render_escaping(messages, should_add_preamble, bos_token, eos_token, additional_context, None, None)?;
+        Ok(rendered)
+    }
+
+    /// Renders `messages` while escaping literal occurrences of `escape_token` inside non-image
+    /// message content to a unique sentinel returned alongside the prompt. When `forced_sentinel`
+    /// is provided, that exact sentinel is reused (for prefix matching in continuations).
+    pub fn render_escaping(
+        &self,
+        messages: &[ChatMessage],
+        should_add_preamble: bool,
+        bos_token: Option<Token>,
+        eos_token: Option<Token>,
+        additional_context: Option<&IndexMap<String, serde_json::Value>>,
+        escape_token: Option<&str>,
+        forced_sentinel: Option<&str>,
+    ) -> Result<(String, Option<String>), Error> {
         let mut environment = Environment::new();
         environment.set_unknown_method_callback(unknown_method_callback);
         for function in &self.config.jinja.required_functions {
@@ -55,10 +86,38 @@ impl Renderer {
             .add_template(TEMPLATE_NAME, self.config.jinja.template.as_str())
             .map_err(|_| Error::InvalidTemplate)?;
 
+        let mut rendered_messages = self
+            .ordered_messages(messages)
+            .into_iter()
+            .map(|message| RenderedMessage::from_message(message, &self.config.canonization, &self.config.rendering))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let sentinel = match (escape_token.filter(|token| !token.is_empty()), forced_sentinel) {
+            (Some(pad), Some(sentinel)) => {
+                for rendered in &mut rendered_messages {
+                    replace_in_json_map(&mut rendered.context, pad, sentinel);
+                    replace_in_json_map(&mut rendered.message, pad, sentinel);
+                }
+                Some(sentinel.to_string())
+            },
+            (Some(pad), None)
+                if rendered_messages.iter().any(|rendered| {
+                    json_map_contains(&rendered.context, pad) || json_map_contains(&rendered.message, pad)
+                }) =>
+            {
+                let sentinel = pick_sentinel(&self.config.jinja.template, &rendered_messages);
+                for rendered in &mut rendered_messages {
+                    replace_in_json_map(&mut rendered.context, pad, &sentinel);
+                    replace_in_json_map(&mut rendered.message, pad, &sentinel);
+                }
+                Some(sentinel)
+            },
+            _ => None,
+        };
+
         let mut jinja_context = IndexMap::<String, minijinja::Value>::new();
         let mut jinja_messages = Vec::new();
-        for message in messages {
-            let rendered = RenderedMessage::from_message(message, &self.config.canonization, &self.config.rendering)?;
+        for rendered in &rendered_messages {
             for (key, value) in &rendered.context {
                 insert_into_context(&mut jinja_context, key.clone(), minijinja::Value::from(Serde(value)))?;
             }
@@ -95,11 +154,9 @@ impl Renderer {
                 }
             }
         }
-        insert_into_context(
-            &mut jinja_context,
-            self.config.jinja.preamble_control_key.clone(),
-            minijinja::Value::from(should_add_preamble),
-        )?;
+        if let Some(key) = &self.config.jinja.preamble_control_key {
+            insert_into_context(&mut jinja_context, key.clone(), minijinja::Value::from(should_add_preamble))?;
+        }
         if let Some(bos_token_key) = &self.config.jinja.bos_token_key {
             let bos_token = bos_token.ok_or(Error::BosTokenRequired)?;
             insert_into_context(
@@ -130,7 +187,118 @@ impl Renderer {
             })?
             .trim_start()
             .to_string();
-        Ok(result)
+        Ok((result, sentinel))
+    }
+}
+
+fn order_tool_results(messages: &mut [&ChatMessage]) {
+    let mut call_positions = HashMap::new();
+    let is_tool = |message: &&ChatMessage| matches!(message.role, ChatRole::Tool {});
+    for run in messages.chunk_by_mut(|left, right| is_tool(left) && is_tool(right)) {
+        if matches!(run[0].role, ChatRole::Assistant {}) {
+            call_positions.clear();
+            for (position, block) in run[0].content.iter().enumerate() {
+                if let ChatContentBlock::ToolCall {
+                    value,
+                } = block
+                    && let Some(id) = &value.identifier
+                {
+                    call_positions.entry(id.as_str()).or_insert(position);
+                }
+            }
+        } else if run.len() > 1 {
+            let position = |message: &&ChatMessage| {
+                let mut ids = message.content.iter().filter_map(|block| match block {
+                    ChatContentBlock::ToolCallResult {
+                        identifier,
+                        ..
+                    } => Some(identifier.as_deref()),
+                    _ => None,
+                });
+                match (ids.next(), ids.next()) {
+                    (Some(Some(id)), None) => call_positions.get(id).copied(),
+                    _ => None,
+                }
+            };
+            // An unresolved result makes the order of the entire run ambiguous.
+            if run.iter().all(|message| position(message).is_some()) {
+                run.sort_by_key(position);
+            }
+        }
+    }
+}
+
+fn pick_sentinel(
+    template: &str,
+    rendered_messages: &[RenderedMessage],
+) -> String {
+    for index in 0usize.. {
+        let candidate = format!("__HANASHI_LITERAL_IMAGE_PAD_{index}__");
+        if !template.contains(&candidate)
+            && !rendered_messages.iter().any(|rendered| {
+                json_map_contains(&rendered.context, &candidate) || json_map_contains(&rendered.message, &candidate)
+            })
+        {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn json_map_contains(
+    map: &serde_json::Map<String, serde_json::Value>,
+    needle: &str,
+) -> bool {
+    map.iter().any(|(key, value)| key.contains(needle) || json_value_contains(value, needle))
+}
+
+fn json_value_contains(
+    value: &serde_json::Value,
+    needle: &str,
+) -> bool {
+    match value {
+        serde_json::Value::String(text) => text.contains(needle),
+        serde_json::Value::Array(items) => items.iter().any(|item| json_value_contains(item, needle)),
+        serde_json::Value::Object(map) => json_map_contains(map, needle),
+        _ => false,
+    }
+}
+
+fn replace_in_json_map(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    from: &str,
+    to: &str,
+) {
+    let entries = std::mem::take(map);
+    for (mut key, mut value) in entries {
+        if key.contains(from) {
+            key = key.replace(from, to);
+        }
+        replace_in_json_value(&mut value, from, to);
+        map.insert(key, value);
+    }
+}
+
+fn replace_in_json_value(
+    value: &mut serde_json::Value,
+    from: &str,
+    to: &str,
+) {
+    match value {
+        serde_json::Value::String(text) => {
+            if text.contains(from) {
+                *text = text.replace(from, to);
+            }
+        },
+        serde_json::Value::Array(items) => {
+            for item in items {
+                replace_in_json_value(item, from, to);
+            }
+        },
+        serde_json::Value::Object(map) => {
+            replace_in_json_map(map, from, to);
+        },
+        _ => {},
     }
 }
 
@@ -150,10 +318,7 @@ fn insert_into_context(
 
 #[cfg(test)]
 mod tests {
-    use shoji::types::{
-        basic::{ToolCall, Value},
-        session::chat::ChatContentBlock,
-    };
+    use shoji::types::basic::{ToolCall, Value};
 
     use super::*;
     use crate::chat::hanashi::config::HanashiConfig;
@@ -416,6 +581,31 @@ mod tests {
             let rendered = render(&renderer, continuation);
             assert!(rendered.starts_with(&cached_text), "cached prefix changed for {items}: {rendered}");
         }
+    }
+
+    #[test]
+    fn qwen4_efforts_set_the_system_preamble_and_generation_prompt() {
+        let renderer = renderer(HanashiConfig::Qwen4);
+        let render_effort =
+            |effort| renderer.render(&[system_message_with_effort(effort), user_message()], true, None, None, None);
+
+        for (effort, name, generation_prompt) in [
+            (ReasoningEffort::Disabled, "off", "<think></think>"),
+            (ReasoningEffort::Default, "high", "<think>"),
+            (ReasoningEffort::Low, "low", "<think>"),
+            (ReasoningEffort::High, "high", "<think>"),
+            (ReasoningEffort::XHigh, "xhigh", "<think>"),
+        ] {
+            assert_eq!(
+                render_effort(effort).unwrap(),
+                format!(
+                    "<|im_start|>system\nReasoning effort is set to {name}.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n{generation_prompt}"
+                )
+            );
+        }
+        assert_eq!(render(&renderer, vec![user_message()]), render_effort(ReasoningEffort::High).unwrap());
+        assert!(matches!(render_effort(ReasoningEffort::Medium),
+            Err(Error::Message(crate::chat::hanashi::messages::Error::UnmappedValue { value, .. })) if value == "medium"));
     }
 
     #[test]

@@ -25,10 +25,11 @@ from mach import MemoryCounters, get_gpu_energy, get_memory_counters
 from mlx import core as mx
 from omlx.engine.base import GenerationOutput
 from omlx.engine.batched import BatchedEngine
+from omlx.engine.vlm import VLMBatchedEngine
 from omlx.engine_core import get_mlx_executor
-from omlx.model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS, ModelSettings
+from omlx.model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS, ModelSettings, is_qwen4_exp_model_type
 from omlx.speculative.dflash import load_dflash_drafter
-from omlx.utils.model_loading import _checkpoint_has_mtp_weights, _is_mtp_compatible
+from omlx.utils.model_loading import lightning_mtp_supported
 
 
 class OMLXConfig(ModelConfig):
@@ -39,7 +40,7 @@ class OMLXConfig(ModelConfig):
 
 
 class OMLXEngine(InferenceEngine):
-    engine: BatchedEngine
+    engine: BatchedEngine | VLMBatchedEngine
     runner: asyncio.Runner
     closed: bool
     mtp: bool
@@ -77,16 +78,13 @@ class OMLXEngine(InferenceEngine):
         else:
             checkpoint = json.loads((Path(model_path) / "config.json").read_text())
             model_type = checkpoint.get("model_type")
-            self.mtp = (
-                _is_mtp_compatible(checkpoint, model_type)
-                # Gemma 4 MTP requires oMLX's VLM engine, not BatchedEngine.
-                and model_type not in ("gemma4", "gemma4_unified")
-                and _checkpoint_has_mtp_weights(model_path)
-            )
-            self.engine = BatchedEngine(
-                model_name=model_path,
-                model_settings=ModelSettings(mtp_enabled=self.mtp),
-            )
+            self.mtp = model_type not in ("gemma4", "gemma4_unified") and lightning_mtp_supported(model_path)
+            settings = ModelSettings(mtp_enabled=self.mtp)
+            if is_qwen4_exp_model_type(model_type):
+                # The Qwen4 checkpoint supplies its tokenizer and chat processor.
+                self.engine = VLMBatchedEngine(model_name=model_path, model_settings=settings, trust_remote_code=True)
+            else:
+                self.engine = BatchedEngine(model_name=model_path, model_settings=settings)
 
         default_depth = max_depth
         self.runner = asyncio.Runner()
@@ -103,7 +101,9 @@ class OMLXEngine(InferenceEngine):
                     _resolve_mtp_chain_depth,
                 )
 
-                self.mtp_model = self.engine._model
+                self.mtp_model = (
+                    self.engine._adapter if isinstance(self.engine, VLMBatchedEngine) else self.engine._model
+                )
                 if not _model_has_mtp_module(self.mtp_model) or not _model_mtp_decode_enabled(self.mtp_model):
                     raise ValueError("Detected MTP weights, but oMLX did not load and enable the model's MTP heads")
 

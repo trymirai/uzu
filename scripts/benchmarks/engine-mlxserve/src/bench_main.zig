@@ -7,6 +7,7 @@ pub const env = @import("env.zig");
 const model = @import("sdk/config/model.zig");
 const tokenizer = @import("sdk/tokenizer/tokenizer.zig");
 const chat = @import("host/chat/chat.zig");
+const chat_effort = @import("host/chat/effort.zig");
 const transformer = @import("engines/mlx/transformer.zig");
 const generate = @import("engines/mlx/generate.zig");
 const bench = @import("bench.zig");
@@ -40,7 +41,7 @@ const Engine = struct {
         self.config = try model.parseConfig(io, allocator, path);
         errdefer self.config.deinit(allocator);
 
-        self.tok = try tokenizer.loadTokenizer(io, allocator, path);
+        self.tok = try tokenizer.loadTokenizerAny(io, allocator, path);
         errdefer self.tok.deinit();
 
         self.chat_config = try chat.loadChatConfig(io, allocator, path);
@@ -158,6 +159,13 @@ const Engine = struct {
     fn checkedThinking(self: *Engine, a: std.mem.Allocator, messages: []const chat.Message, tools_json: ?[]const u8, instruction: ?[]const u8, effort: bench.ReasoningEffort) !Thinking {
         const requested = self.nativeThinking(effort, tools_json != null);
         if (effort == .default) return requested;
+        if (chat_effort.isQwen4EffortTemplate(self.chat_config.chat_template)) {
+            // The renderer maps unsupported levels (including medium) to high.
+            const rendered = chat_effort.qwen4EffortFor(requested.effort, requested.enable);
+            const expected = if (effort == .disabled) "off" else @tagName(effort);
+            if (!std.mem.eql(u8, expected, rendered)) return error.ReasoningEffortUnsupported;
+            return requested;
+        }
 
         const prompt = try chat.renderChatTemplate(a, messages, &self.chat_config, tools_json, instruction, requested.enable, requested.effort, false);
         var honored = false;

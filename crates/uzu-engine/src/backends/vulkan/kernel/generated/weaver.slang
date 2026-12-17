@@ -38,9 +38,3 @@ static const uint FRONTIER_MAX_SLOTS = 2048;
 static const uint FRONTIER_MAX_WIDTH = 32;
 
 static const uint PADDING_DEPTH = 0;
-
-static const uint TOP_CHILDREN_THREADS = 256;
-
-static const uint FRONTIER_SELECT_THREADS = 256;
-
-static const uint FRONTIER_ENTRIES_PER_THREAD = 8;

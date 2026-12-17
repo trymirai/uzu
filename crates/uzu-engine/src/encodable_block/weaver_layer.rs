@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder, Kernels,
         gpu_types::rope::RoPEKind,
         kernel::{AncestorAttentionKernel, AttentionKernel, AttentionKernelConfig, AttentionPrepareKernel},
     },
@@ -29,9 +29,9 @@ pub struct PreparedPrefixAttention<B: Backend> {
 pub struct WeaverLayer<B: Backend> {
     pub pre_attention_norm: Normalization<B>,
     pub qkv_projection: Box<dyn Linear<B>>,
-    attention_prepare: <B::Kernels as Kernels>::AttentionPrepareKernel,
-    pub prefix_attention: <B::Kernels as Kernels>::AttentionKernel,
-    pub ancestor_attention: <B::Kernels as Kernels>::AncestorAttentionKernel,
+    attention_prepare: <B::Kernels as Kernels<B>>::AttentionPrepareKernel,
+    pub prefix_attention: <B::Kernels as Kernels<B>>::AttentionKernel,
+    pub ancestor_attention: <B::Kernels as Kernels<B>>::AncestorAttentionKernel,
     out_projection: Box<dyn Linear<B>>,
     pre_mlp_norm: Normalization<B>,
     mlp: Box<dyn Mlp<B>>,
@@ -77,7 +77,7 @@ impl<B: Backend> WeaverLayer<B> {
             context,
         )
         .await?;
-        let prefix_attention = <B::Kernels as Kernels>::AttentionKernel::new(
+        let prefix_attention = <B::Kernels as Kernels<B>>::AttentionKernel::new(
             context,
             AttentionKernelConfig {
                 head_dim,
@@ -95,7 +95,7 @@ impl<B: Backend> WeaverLayer<B> {
             },
         )
         .map_err(WeaverNewError::Attention)?;
-        let attention_prepare = <B::Kernels as Kernels>::AttentionPrepareKernel::new(
+        let attention_prepare = <B::Kernels as Kernels<B>>::AttentionPrepareKernel::new(
             context,
             DATA_TYPE,
             head_dim,
@@ -110,6 +110,15 @@ impl<B: Backend> WeaverLayer<B> {
             false,
             0,
             false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
         )
         .map_err(WeaverNewError::Backend)?;
         let pre_attention_norm = Normalization::new(
@@ -148,7 +157,7 @@ impl<B: Backend> WeaverLayer<B> {
             <dyn Mlp<B>>::new(model_dim, hidden_dim, DATA_TYPE, &mlp_config, &parameter_tree.subtree("mlp"), context)
                 .await?;
         assert!(up_input_hadamard_factors.is_none(), "Weaver MLP does not support input Hadamard factors");
-        let ancestor_attention = <B::Kernels as Kernels>::AncestorAttentionKernel::new(
+        let ancestor_attention = <B::Kernels as Kernels<B>>::AncestorAttentionKernel::new(
             context,
             head_dim,
             num_heads,
@@ -173,11 +182,11 @@ impl<B: Backend> WeaverLayer<B> {
 
     pub fn encode_prefix_attention(
         &self,
-        residual_input: impl BufferRef<Backend = B>,
-        residual_state: impl BufferMut<Backend = B>,
+        residual_input: impl BufferRef<B>,
+        residual_state: impl BufferMut<B>,
         rope: &RoPE<B>,
         token_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<PreparedPrefixAttention<B>, WeaverEncodeError<B>> {
         let input = self
             .pre_attention_norm
@@ -216,8 +225,10 @@ impl<B: Backend> WeaverLayer<B> {
             0,
             3 * self.model_dim,
             token_count,
-            token_count,
             None,
+            None,
+            None::<&B::GlobalGpuBuffer>,
+            None::<&mut B::GlobalGpuBuffer>,
             None::<&B::GlobalGpuBuffer>,
             None::<&mut B::GlobalGpuBuffer>,
             command_buffer,
@@ -232,9 +243,9 @@ impl<B: Backend> WeaverLayer<B> {
     pub fn encode_post_attention(
         &self,
         attention_output: B::ScratchBuffer,
-        residual_state: impl BufferMut<Backend = B>,
+        residual_state: impl BufferMut<B>,
         token_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, WeaverEncodeError<B>> {
         let projected_attention = self.out_projection.encode(attention_output, token_count, command_buffer)?;
         let mlp_input = self

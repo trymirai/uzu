@@ -1,4 +1,4 @@
-use std::{collections::HashMap, io, io::Write, path::Path, str::FromStr, sync::Arc, time::Instant};
+use std::{collections::HashMap, io, io::Write, str::FromStr, sync::Arc, time::Instant};
 
 use anyhow::{Context, ensure};
 use futures::StreamExt;
@@ -55,9 +55,13 @@ impl UzuEngine {
             eprintln!();
         }
 
-        let path = engine.model_path(&model).await.context("Model download did not complete")?;
+        let encoding_config =
+            serde_json::from_str(&model.encoding.as_ref().context("Model has no chat encoding")?.json)
+                .context("Invalid Hanashi encoding config")?;
+        let shared = engine.chat_instance(model, ChatConfig::default()).await?;
+        let checkpoint = shared.checkpoint().context("An on-device model is loaded from a checkpoint")?;
         // Uzu decodes speculatively whenever the model ships a speculator.
-        let speculative = Path::new(&path).join("speculator").exists();
+        let speculative = checkpoint.path().join("speculator").exists();
         if let Some(specdec) = config.specdec {
             ensure!(
                 specdec == speculative,
@@ -69,10 +73,6 @@ impl UzuEngine {
                 }
             );
         }
-        let encoding_config =
-            serde_json::from_str(&model.encoding.as_ref().context("Model has no chat encoding")?.json)
-                .context("Invalid Hanashi encoding config")?;
-        let shared = engine.chat_instance(model, ChatConfig::default()).await?;
         let ChatInstanceKind::Token(instance) = shared.kind() else {
             anyhow::bail!("Uzu benchmarks require a token backend");
         };

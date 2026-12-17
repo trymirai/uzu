@@ -49,7 +49,11 @@ fn DeleteModel(
             let name = name.clone();
             // The delete outlives the prompt, which closes at once, so it reports its own result.
             tokio::spawn(async move {
-                let result = match engine.downloader(&model).delete().await {
+                let deleted = match engine.downloader(&model) {
+                    Ok(downloader) => downloader.delete().await,
+                    Err(error) => Err(error),
+                };
+                let result = match deleted {
                     Ok(()) => format!("Deleted {name}"),
                     Err(error) => format!("Unable to delete {name}: {error}"),
                 };

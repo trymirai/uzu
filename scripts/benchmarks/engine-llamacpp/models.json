@@ -472,7 +472,8 @@
   "trymirai/Qwen3.8-27B-L": {
     "model": "unsloth/Qwen3.8-27B-GGUF:UD-Q8_K_XL",
     "model_size": 31457991680,
-    "specdec": false,
+    "speculative_depth": 2,
+    "specdec": true,
     "sampling": {
       "temp": 1.0,
       "top_k": 20,
@@ -493,7 +494,8 @@
   "trymirai/Qwen3.8-27B-M": {
     "model": "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_S",
     "model_size": 15358213024,
-    "specdec": false,
+    "speculative_depth": 2,
+    "specdec": true,
     "sampling": {
       "temp": 1.0,
       "top_k": 20,
@@ -508,6 +510,28 @@
       "low": "low",
       "medium": "medium",
       "high": "xhigh",
+      "xhigh": "xhigh"
+    }
+  },
+  "trymirai/Qwen4-35B-A3B-M": {
+    "model": "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_NL",
+    "model_size": 33102024992,
+    "speculative_depth": 2,
+    "specdec": true,
+    "sampling": {
+      "temp": 1.0,
+      "top_k": 20,
+      "top_p": 0.95,
+      "min_p": null,
+      "repetition_penalty": null,
+      "suffix_repetition_length": null
+    },
+    "reasoning_efforts": {
+      "disabled": "disabled",
+      "default": "high",
+      "low": "low",
+      "medium": "high",
+      "high": "high",
       "xhigh": "xhigh"
     }
   }

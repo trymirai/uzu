@@ -1,6 +1,6 @@
 import definitions;
 import common.workgroup_reduction;
-import generated.delta_net;
+import generated.constants;
 
 static const uint DELTA_NET_PREFILL_THREADS = 128;
 static const uint DELTA_NET_PREFILL_DV_PER_SIMDGROUP = 4;
@@ -8,7 +8,7 @@ static const uint DELTA_NET_PREFILL_SIMDGROUPS = DELTA_NET_PREFILL_THREADS / SIM
 
 [[Variants("T", "float, bf16")]]
 [[Kernel]] [[Public]]
-[[Precondition("new", "HEAD_K_DIM == crate::backends::vulkan::gpu_types::delta_net::DELTA_NET_HEAD_K_DIM")]]
+[[Precondition("new", "HEAD_K_DIM == crate::backends::vulkan::gpu_types::constants::DELTA_NET_HEAD_K_DIM")]]
 [[Precondition("encode", "num_k_heads > 0")]]
 [[Precondition("encode", "num_v_heads >= num_k_heads")]]
 [[Precondition("encode", "num_v_heads * head_v_dim <= value_dim")]]

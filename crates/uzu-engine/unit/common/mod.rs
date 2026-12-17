@@ -7,7 +7,9 @@ pub mod cold_pool;
 pub mod harness;
 pub mod helpers;
 pub mod matmul;
+pub mod measurement;
 pub mod metrics;
+pub mod moe;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod path;
 pub mod perf;

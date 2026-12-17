@@ -59,6 +59,7 @@ fn run_interleaved<T: DataTypeRepr + Float, B: Backend>(
         T::data_type(),
         true,
         use_hadamard.then_some(HADAMARD_TRANSFORM_BLOCK_SIZE),
+        input.act_type,
         GatedActMulSettings::default(),
     )
     .expect("create GatedActMul");
@@ -79,7 +80,6 @@ fn run_interleaved<T: DataTypeRepr + Float, B: Backend>(
         input.batch_dim,
         0,
         0,
-        input.act_type,
         &mut command_buffer,
     );
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
@@ -140,6 +140,7 @@ fn run_nibble_grouped_quantized<B: Backend>(
             ActivationQuantization::new(128, 128, false, Int8CodeLayout::GroupedByNibble)
                 .expect("supported activation quantization"),
         ),
+        input.act_type,
         GatedActMulSettings::default(),
     )
     .expect("create quantized GatedActMul");
@@ -152,7 +153,6 @@ fn run_nibble_grouped_quantized<B: Backend>(
         &factors,
         input.gated_dim,
         input.batch_dim,
-        input.act_type,
         &mut command_buffer,
     );
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
@@ -238,9 +238,15 @@ fn separate_input<T: DataTypeRepr + Float>() -> (SeparateInput<T>, Vec<T>) {
 
 fn run_separate<T: DataTypeRepr + Float, B: Backend>(input: &SeparateInput<T>) -> Vec<T> {
     let context = block_on(B::Context::new()).expect("create context");
-    let kernel =
-        GatedActMul::<B>::full_precision(&context, T::data_type(), false, None, GatedActMulSettings::default())
-            .expect("create GatedActMul");
+    let kernel = GatedActMul::<B>::full_precision(
+        &context,
+        T::data_type(),
+        false,
+        None,
+        input.act_type,
+        GatedActMulSettings::default(),
+    )
+    .expect("create GatedActMul");
 
     let gate_out = create_buffer_with_data::<B, T>(&context, &input.gate_out);
     let per_layer_input = create_buffer_with_data::<B, T>(&context, &input.per_layer_input);
@@ -256,7 +262,6 @@ fn run_separate<T: DataTypeRepr + Float, B: Backend>(input: &SeparateInput<T>) -
         input.batch_dim,
         input.value_offset,
         input.value_row_stride,
-        input.act_type,
         &mut command_buffer,
     );
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
@@ -317,8 +322,9 @@ fn transformed_interleaved_test<T: DataTypeRepr + Float + Debug + Display>(
 
     for_each_backend!(|B| {
         let context = block_on(<B as Backend>::Context::new()).expect("create context");
-        let kernel = GatedActMul::<B>::full_precision(&context, T::data_type(), true, None, settings)
-            .expect("create transformed GatedActMul");
+        let kernel =
+            GatedActMul::<B>::full_precision(&context, T::data_type(), true, None, ActivationType::SILU, settings)
+                .expect("create transformed GatedActMul");
         let fused_up = create_buffer_with_data::<B, T>(&context, &fused_up);
         let mut output = create_buffer::<B, T>(&context, GATED_DIM as usize);
         let mut command_buffer = context.create_command_buffer(None, None).expect("create command buffer");
@@ -331,7 +337,6 @@ fn transformed_interleaved_test<T: DataTypeRepr + Float + Debug + Display>(
             1,
             0,
             0,
-            ActivationType::SILU,
             &mut command_buffer,
         );
         block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();

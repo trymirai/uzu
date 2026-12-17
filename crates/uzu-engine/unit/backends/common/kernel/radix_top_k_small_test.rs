@@ -46,7 +46,7 @@ fn radix_top_k_small<B: Backend>(
     let input = create_buffer_with_data::<B, bf16>(&context, input);
     let mut ids = create_buffer::<B, u32>(&context, rows * k);
     let mut scores = create_buffer::<B, f32>(&context, rows * k);
-    let kernel = <B::Kernels as Kernels>::RadixTopKSmall::new(&context).unwrap();
+    let kernel = <B::Kernels as Kernels<B>>::RadixTopKSmall::new(&context).unwrap();
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     kernel
         .encode(&input, &mut ids, &mut scores, rows as u32, columns as u32, k as u32, sorted, &mut command_buffer)
@@ -96,6 +96,7 @@ fn radix_top_k_small_matches_cpu() {
     for shape @ (rows, columns, k) in [
         (1, 1, 1),
         (1, 8, 8),
+        (1, 81, 1),
         (3, 1025, 1),
         (3, 1025, TARGET_K - 1),
         (3, 1025, TARGET_K),
@@ -146,7 +147,7 @@ fn bench_radix_top_k_small(c: &mut Criterion) {
     );
     let mut ids = create_buffer::<Metal, u32>(&context, ROWS * TARGET_K);
     let mut scores = create_buffer::<Metal, f32>(&context, ROWS * TARGET_K);
-    let kernel = <<Metal as Backend>::Kernels as Kernels>::RadixTopKSmall::new(&context).unwrap();
+    let kernel = <<Metal as Backend>::Kernels as Kernels<Metal>>::RadixTopKSmall::new(&context).unwrap();
     let mut group = c.benchmark_group(BENCHMARK);
     group.sample_size(20).warm_up_time(Duration::from_millis(300)).measurement_time(Duration::from_secs(2));
     group.bench_function("sorted", |bencher| {
@@ -182,7 +183,7 @@ fn benchmark_radix_top_k_small() {
     );
     let mut ids = create_buffer::<Metal, u32>(&context, ROWS * TARGET_K);
     let mut scores = create_buffer::<Metal, f32>(&context, ROWS * TARGET_K);
-    let kernel = <<Metal as Backend>::Kernels as Kernels>::RadixTopKSmall::new(&context).unwrap();
+    let kernel = <<Metal as Backend>::Kernels as Kernels<Metal>>::RadixTopKSmall::new(&context).unwrap();
     let mut run = || {
         let start = Instant::now();
         let mut command_buffer = context.create_command_buffer(None, None).unwrap();

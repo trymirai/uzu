@@ -22,7 +22,7 @@ fn problem(
     shape: MatmulShape,
     output_data_type: DataType,
 ) -> GemmProblem {
-    GemmProblem::new(shape, DataType::BF16, output_data_type, true)
+    GemmProblem::new(shape, DataType::BF16, output_data_type, true, 40)
 }
 
 #[uzu_test]
@@ -41,7 +41,7 @@ fn illegal_layouts_fall_back() {
 fn forced_engine_errors_are_preserved() {
     let huge = shape(u32::MAX, u32::MAX, u32::MAX);
     assert_eq!(
-        GemmProblem::new(huge, DataType::BF16, DataType::BF16, false).select_plan_for_engine(GemmEngine::Mxu),
+        GemmProblem::new(huge, DataType::BF16, DataType::BF16, false, 40).select_plan_for_engine(GemmEngine::Mxu),
         Err(GemmPlanError::MxuUnavailable)
     );
 

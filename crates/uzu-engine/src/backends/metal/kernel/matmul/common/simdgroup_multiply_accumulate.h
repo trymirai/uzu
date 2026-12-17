@@ -42,13 +42,6 @@ struct SimdgroupMMA<AccumulatorT, SIMDGROUP_MMA_ROWS, SIMDGROUP_MMA_COLS, LeftT,
   typedef AccumulatorMatrixType SimdgroupMatrixType;
   typedef AccumulatorThreadDataType ThreadDataType;
 
-  METAL_FUNC static constexpr short2 get_lane_coordinates(ushort simd_lane_id [[thread_index_in_simdgroup]]) {
-    const short quad_index = simd_lane_id / 4;
-    const short lane_row = (quad_index & 4) + ((simd_lane_id / 2) % 4);
-    const short lane_col = (quad_index & 2) * 2 + (simd_lane_id % 2) * 2;
-    return short2{lane_col, lane_row};
-  }
-
   template <typename SourcePointerType, typename RowStride, typename ColStride>
   METAL_FUNC static constexpr void load(
       thread ThreadDataType& destination,
@@ -61,56 +54,6 @@ struct SimdgroupMMA<AccumulatorT, SIMDGROUP_MMA_ROWS, SIMDGROUP_MMA_COLS, LeftT,
       METAL_PRAGMA_UNROLL
       for (ushort j = 0; j < THREAD_ELEMENT_COLS; j++) {
         destination[i * THREAD_ELEMENT_COLS + j] = static_cast<AccumulatorT>(source[i * row_stride + j * col_stride]);
-      }
-    }
-  }
-
-  template <typename DestinationPointerType, typename RowStride, typename ColStride>
-  METAL_FUNC static constexpr void store(
-      const thread ThreadDataType& source,
-      DestinationPointerType destination,
-      RowStride row_stride,
-      ColStride col_stride
-  ) {
-    using U = PointerElementType<DestinationPointerType>;
-
-    METAL_PRAGMA_UNROLL
-    for (ushort i = 0; i < THREAD_ELEMENT_ROWS; i++) {
-      METAL_PRAGMA_UNROLL
-      for (ushort j = 0; j < THREAD_ELEMENT_COLS; j++) {
-        destination[i * row_stride + j * col_stride] = static_cast<U>(source[i * THREAD_ELEMENT_COLS + j]);
-      }
-    }
-  }
-
-  template <
-      typename DestinationPointerType,
-      typename RowStride,
-      typename ColStride,
-      typename RowLimit,
-      typename ColLimit,
-      typename RowOffset,
-      typename ColOffset>
-  METAL_FUNC static constexpr void store_safe(
-      const thread ThreadDataType& source,
-      DestinationPointerType destination,
-      RowStride row_stride,
-      ColStride col_stride,
-      RowLimit row_limit,
-      ColLimit col_limit,
-      RowOffset row_offset = 0,
-      ColOffset col_offset = 0
-  ) {
-    using U = PointerElementType<DestinationPointerType>;
-
-    METAL_PRAGMA_UNROLL
-    for (ushort i = 0; i < THREAD_ELEMENT_ROWS; i++) {
-      METAL_PRAGMA_UNROLL
-      for (ushort j = 0; j < THREAD_ELEMENT_COLS; j++) {
-        if ((row_offset + i) < row_limit && (col_offset + j) < col_limit) {
-          destination[(row_offset + i) * row_stride + (col_offset + j) * col_stride] =
-              static_cast<U>(source[i * THREAD_ELEMENT_COLS + j]);
-        }
       }
     }
   }

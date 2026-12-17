@@ -5,6 +5,7 @@ import sys
 import time
 from contextlib import redirect_stdout
 from ctypes import CFUNCTYPE, POINTER, byref, c_char_p, c_int, c_size_t, c_void_p
+from functools import cache, cached_property
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, Any
@@ -19,14 +20,13 @@ from common import (
     get_sampling,
     get_supported_reasoning_efforts,
     get_template_reasoning,
+    honors_reasoning_effort,
     run_loop,
 )
 from mach import get_gpu_energy, get_memory_counters
 
 PROJECT_DIR = Path(__file__).resolve().parent
 DELTA = CFUNCTYPE(c_int, c_char_p, c_size_t, c_void_p)
-# The thinking level Kapitsa reports for each effort it has. It reads `high` as `xhigh`.
-THINKING_LEVELS: dict[ReasoningEffort, str] = {"disabled": "off", "low": "low", "medium": "medium", "xhigh": "xhigh"}
 
 
 class KapitsaConfig(ModelConfig):
@@ -47,7 +47,6 @@ class KapitsaEngine(InferenceEngine):
             raise ValueError("Kapitsa requires top_k in [1, 32]")
         if config.draft_revision is not None and config.draft_model is None:
             raise ValueError("draft_revision requires draft_model")
-        check_specdec(config, config.draft_model is not None)
         self.config = config
 
         library = os.environ.get("BENCHMARK_KAPITSA_LIBRARY")
@@ -55,21 +54,25 @@ class KapitsaEngine(InferenceEngine):
             library = str(PROJECT_DIR / "deps/kapitsa/build/libkapitsa_sdk.dylib")
         self.library = ctypes.CDLL(library)
         self.library.kapitsa_engine_create.argtypes = [c_char_p, POINTER(c_void_p), POINTER(c_void_p)]
+        self.library.kapitsa_render_prompt.argtypes = [c_void_p, c_char_p, POINTER(c_void_p), POINTER(c_void_p)]
         self.library.kapitsa_request_create.argtypes = [c_void_p, c_char_p, POINTER(c_void_p), POINTER(c_void_p)]
         self.library.kapitsa_generate.argtypes = [c_void_p, DELTA, c_void_p, POINTER(c_void_p), POINTER(c_void_p)]
         self.library.kapitsa_request_destroy.argtypes = [c_void_p]
         self.library.kapitsa_engine_destroy.argtypes = [c_void_p]
         self.library.kapitsa_string_free.argtypes = [c_void_p]
 
+        model_path = get_model_path(config.model, config.revision)
+        self.specdec = config.draft_model is not None or (Path(model_path) / "mtp.safetensors").is_file()
+        check_specdec(config, self.specdec)
         options: dict[str, Any] = {
-            "model_dir": get_model_path(config.model, config.revision),
+            "model_dir": model_path,
             "slots": 1,
             "disk_cache": "0",
         }
         if config.draft_model is not None:
             options["dflash"] = get_model_path(config.draft_model, config.draft_revision)
         else:
-            options |= {"dflash": "none", "spec_depth": 0}
+            options |= {"dflash": "none", "spec_depth": -1 if self.specdec else 0}
         self.engine = c_void_p()
         error = c_void_p()
         status = self.library.kapitsa_engine_create(json.dumps(options).encode(), byref(self.engine), byref(error))
@@ -106,23 +109,36 @@ class KapitsaEngine(InferenceEngine):
         output = json.loads(ctypes.string_at(result)) if result else {}
         self.library.kapitsa_string_free(result)
         self._check(status, error)
-        if first is None:
-            raise RuntimeError("Kapitsa generated nothing")
-        return output, first - started
+        # A stop or control token can complete a request without a text delta.
+        return output, (first if first is not None else time.perf_counter()) - started
 
-    def _honors(self, effort: ReasoningEffort) -> bool:
-        """Kapitsa's slot caches the last conversation, with no switch for it. This other conversation evicts it, and
-        reports the thinking level Kapitsa makes of the effort."""
-        reasoning = get_template_reasoning(effort)
-        other, _ = self._generate(
-            {"messages": [{"role": "user", "content": "."}], "max_tokens": 1, "template_kwargs": reasoning}
-        )
-        return other["thinking_level"] == THINKING_LEVELS.get(effort)
+    @cached_property
+    def supported_efforts(self) -> list[ReasoningEffort]:
+        @cache
+        def render(effort: ReasoningEffort) -> bytes | None:
+            request = {
+                "messages": [{"role": "user", "content": "."}],
+                "template_kwargs": get_template_reasoning(effort),
+            }
+            prompt, error = c_void_p(), c_void_p()
+            status = self.library.kapitsa_render_prompt(
+                self.engine, json.dumps(request).encode(), byref(prompt), byref(error)
+            )
+            if status == 1 and effort != "default":  # KAPITSA_INVALID_ARGUMENT
+                self.library.kapitsa_string_free(error)
+                return None
+            self._check(status, error)
+            try:
+                return ctypes.string_at(prompt)
+            finally:
+                self.library.kapitsa_string_free(prompt)
+
+        return get_supported_reasoning_efforts(lambda effort: honors_reasoning_effort(effort, render))
 
     def ready(self) -> ReadyResponse:
         return ReadyResponse(
-            specdec=self.config.draft_model is not None,
-            supported_reasoning_efforts=get_supported_reasoning_efforts(self._honors),
+            specdec=self.specdec,
+            supported_reasoning_efforts=self.supported_efforts,
         )
 
     def execute(self, request: BenchRequest) -> BenchResponse:
@@ -131,8 +147,10 @@ class KapitsaEngine(InferenceEngine):
         if request.seed == 2**32 - 1:
             raise ValueError("Kapitsa has no seed after 2**32 - 1")
         effort = request.reasoning_effort
-        if not self._honors(effort) and effort != "default":
+        if effort != "default" and effort not in self.supported_efforts:
             raise ValueError(f"The model does not support reasoning_effort {effort}")
+        # Kapitsa keeps the last conversation in its slot. Evict it before timing this one.
+        self._generate({"messages": [{"role": "user", "content": "."}], "max_tokens": 1})
 
         sampling = self.sampling
         body = {
@@ -163,7 +181,7 @@ class KapitsaEngine(InferenceEngine):
         decode_tokens = result["completion_tokens"] - 1
         decode_seconds = result["decode_ms"] / 1000
         # The first token takes no decoding cycle.
-        speculative = decode_tokens > 0 and result["kflash_source"] != "none"
+        speculative = decode_tokens > 0 and result["kflash_cycles"] > 0 and result["kflash_source"] not in ("", "none")
         if decode_tokens > 0:
             check_specdec(self.config, speculative)
 

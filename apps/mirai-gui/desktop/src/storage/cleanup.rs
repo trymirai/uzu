@@ -1,7 +1,14 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use uzu::storage::DownloadPhase;
 
 use super::{attachments_dir, chats_dir};
 use crate::error::AppResult;
+
+const DELETE_PATIENCE: Duration = Duration::from_secs(5);
 
 #[derive(serde::Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -69,36 +76,17 @@ fn dir_size(
     out
 }
 
-// The UI passes resident-session repoIds as the skip list, while
-// download_states is keyed by engine identifier; match against both.
-async fn is_skipped(
-    identifier: &str,
-    skip: &[String],
-) -> bool {
-    if skip.is_empty() {
-        return false;
-    }
-    if skip.iter().any(|s| s == identifier) {
-        return true;
-    }
-    match crate::models::find_model_by_identifier(identifier).await {
-        Some(model) => model.repo_ids().iter().any(|repo_id| skip.iter().any(|s| s == repo_id)),
-        None => false,
-    }
-}
-
 async fn downloaded_models(skip: &[String]) -> ModelsCategory {
     let mut models = ModelsCategory::default();
     let Ok(engine) = crate::engine::engine().await else {
         return models;
     };
-    let states = engine.download_states().await;
-    for (identifier, state) in states.iter() {
-        if !matches!(state.phase, uzu::storage::DownloadPhase::Downloaded {}) || is_skipped(identifier, skip).await {
+    for (identifier, state) in engine.download_states().await.unwrap_or_default() {
+        if !state.is_downloaded() || skip.contains(&identifier) {
             continue;
         }
         models.count += 1;
-        models.size_bytes += state.total_bytes.max(0) as u64;
+        models.size_bytes += state.total_bytes.unwrap_or(0).max(0) as u64;
     }
     models
 }
@@ -148,6 +136,21 @@ fn clear_dir(
     }
 }
 
+/// Deletes a model unless something has it loaded: deletion waits for that, and a cleanup does not.
+async fn delete_unused(
+    engine: &uzu::engine::Engine,
+    model: &uzu::types::model::Model,
+) -> Result<bool, uzu::engine::EngineError> {
+    let downloader = engine.downloader(model)?;
+    match tokio::time::timeout(DELETE_PATIENCE, downloader.delete()).await {
+        Ok(deleted) => deleted.map(|()| true),
+        Err(_) => {
+            downloader.stop().await?;
+            Ok(false)
+        },
+    }
+}
+
 #[tauri::command]
 pub async fn cleanup_execute(
     categories: Vec<Category>,
@@ -167,32 +170,36 @@ pub async fn cleanup_execute(
         let mut all_deleted = false;
         if let Ok(engine) = crate::engine::engine().await {
             all_deleted = true;
-            let states = engine.download_states().await;
-            for (identifier, state) in states.iter() {
-                let is_active = matches!(
-                    state.phase,
-                    uzu::storage::DownloadPhase::Initializing {}
-                        | uzu::storage::DownloadPhase::Downloading {}
-                        | uzu::storage::DownloadPhase::Paused {}
-                        | uzu::storage::DownloadPhase::Locked { .. }
-                );
-                let is_removable = matches!(
-                    state.phase,
-                    uzu::storage::DownloadPhase::Downloaded {} | uzu::storage::DownloadPhase::Error { .. }
-                );
-                if is_active || is_skipped(identifier, &skip).await {
-                    models_skipped.push(identifier.clone());
-                } else if is_removable && let Some(model) = crate::models::find_model_by_identifier(identifier).await {
-                    match engine.downloader(&model).delete().await {
-                        Ok(()) => crate::downloads::forget_download_intent(&model),
-                        Err(error) => {
-                            crate::logger::error(
-                                "cleanup:model-delete",
-                                Some(serde_json::json!({ "identifier": identifier, "error": error.to_string() })),
-                            );
-                            all_deleted = false;
-                        },
-                    }
+            let models = engine.models_downloadable().await.unwrap_or_default();
+            let states = engine.download_states().await.unwrap_or_default();
+            for model in models {
+                let Some(state) = states.get(&model.identifier) else {
+                    continue;
+                };
+                // A download that is running, waiting or stopped half way is someone's work in
+                // progress; cleanup takes what is finished or failed.
+                let kept = match state.phase {
+                    DownloadPhase::Downloaded {}
+                    | DownloadPhase::Error {
+                        ..
+                    } => skip.contains(&model.identifier),
+                    DownloadPhase::NotDownloaded {} if !state.is_paused() => continue,
+                    DownloadPhase::NotDownloaded {} | DownloadPhase::Waiting {} | DownloadPhase::Downloading {} => true,
+                };
+                if kept {
+                    models_skipped.push(model.identifier);
+                    continue;
+                }
+                match delete_unused(&engine, &model).await {
+                    Ok(true) => crate::downloads::forget_download_intent(&model),
+                    Ok(false) => models_skipped.push(model.identifier),
+                    Err(error) => {
+                        crate::logger::error(
+                            "cleanup:model-delete",
+                            Some(serde_json::json!({ "identifier": model.identifier, "error": error.to_string() })),
+                        );
+                        all_deleted = false;
+                    },
                 }
             }
         }

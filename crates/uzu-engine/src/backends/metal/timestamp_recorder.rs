@@ -31,9 +31,8 @@ impl MetalGpuClock {
     pub fn sample(device: &ProtocolObject<dyn MTLDevice>) -> Self {
         let (_, instant, nanoseconds) = (0..CLOCK_SAMPLE_ATTEMPTS)
             .map(|_| {
-                let (mut cpu_nanoseconds, mut gpu_nanoseconds) = (0, 0);
                 let before = Instant::now();
-                device.sample_timestamps_gpu_timestamp(&mut cpu_nanoseconds, &mut gpu_nanoseconds);
+                let (_, gpu_nanoseconds) = device.sample_timestamps();
                 let bracket = before.elapsed();
                 (bracket, before + bracket / 2, gpu_nanoseconds)
             })
@@ -107,7 +106,7 @@ impl MetalTimestampRecorder {
             counter_heap.invalidate_counter_range(0..COUNTER_HEAP_CAPACITY);
             self.counter_heaps.push(counter_heap);
         }
-        encoder.write_timestamp_with_granularity_into_heap_at_index(
+        encoder.write_timestamp(
             MTL4TimestampGranularity::PRECISE,
             &self.counter_heaps[slot / COUNTER_HEAP_CAPACITY],
             slot % COUNTER_HEAP_CAPACITY,

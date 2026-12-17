@@ -35,7 +35,11 @@ public struct QuantBSource {
         params.gathered ? params.gathered_row(ops.gather_indices[tile.input_row * params.N + output_row]) : output_row;
     }
 
-    let batch_remaining = params.M - tile.input_row;
+    uint input_rows[INPUT_ROWS];
+    [unroll]
+    for (uint I = 0; I < INPUT_ROWS; I++) {
+      input_rows[I] = min(tile.input_row + I, params.M - 1);
+    }
 
     for (uint group = group_slot; group < groups; group += Tile.GROUPS_PER_STEP) {
       QuantMetadata<ROWS_PER_LANE> metadata;
@@ -43,8 +47,7 @@ public struct QuantBSource {
       for (uint slice = 0; slice < current.SLICES_PER_LANE; slice++) {
         let k = group * weights.group_size + group_offset + slice * current.SLICE_VALUES;
         current.load_weights(k, weights, weight_row_indices, row_stride, INPUT_ALIGNED);
-        current.accumulate(
-          result, k, ops, params, tile, batch_remaining, metadata, weights.method, INPUT_ALIGNED, FULL_TILE);
+        current.accumulate(result, k, ops, params, input_rows, metadata, weights.method, INPUT_ALIGNED);
       }
     }
   }

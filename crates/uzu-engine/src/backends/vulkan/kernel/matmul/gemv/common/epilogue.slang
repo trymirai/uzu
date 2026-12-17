@@ -23,7 +23,7 @@ public struct Epilogue {
     [unroll]
     for (uint I = 0; I < INPUT_ROWS; I++) {
       let input_row = tile.input_row + I;
-      if (!(FULL_TILE || input_row < params.M)) {
+      if (input_row >= params.M) {
         continue;
       }
       [unroll]
@@ -32,7 +32,7 @@ public struct Epilogue {
         if (!OutputTile.row_in_range(FULL_TILE, global_row, params.N)) {
           continue;
         }
-        if (global_row < tile.tile_row + tile.local_row) {
+        if (!FULL_TILE && global_row < tile.tile_row + tile.local_row) {
           continue;
         }
         if (params.gathered && !params.gathers(ops.gather_indices[input_row * params.N + global_row])) {

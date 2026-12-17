@@ -73,18 +73,30 @@ BETTER, WORSE, LACKING = "#57d38c", "#f47b7b", "#e5c453"
 SCALE = 2
 # The size of Qwen3.8-27B-M.
 PREFILL_SIZE = 14.6 * 2**30
+# Active weight sizes for prefill scaling where `model_size` overstates per-token work
+# (Qwen4-35B-A3B-M is a ~3B-active 4-bit MoE whose checkpoint also includes disk n-gram tables).
+PREFILL_SIZES: dict[str, float] = {
+    "trymirai/Qwen4-35B-A3B-M": 1.6 * 2**30,
+}
+# Per-model multipliers on the shading tolerances.
+TOLERANCES: dict[str, float] = {
+    "trymirai/Qwen3.5-9B-Dash": 2,
+    "trymirai/Qwen3.8-27B-M": 1.5,
+}
 
 
-def shade(percent: float, grey: float, full: float) -> float:
+def shade(run: Run, percent: float, grey: float, full: float) -> float:
     """How coloured a change is, from 0 to 1: not up to `grey`, fully from `full`, the more the larger between."""
-    return min(max((abs(percent) - grey) / (full - grey), 0), 1)
+    scale = TOLERANCES.get(run.model, 1)
+    return min(max((abs(percent) - grey * scale) / ((full - grey) * scale), 0), 1)
 
 
 def prefill_shade(run: Run, percent: float) -> float:
     """Prefill speed varies more the smaller the model: the shades widen as many times as it is smaller, up to 6."""
     # A model of an unknown size gets no allowance.
-    wider = min(max(PREFILL_SIZE / run.config.get("model_size", PREFILL_SIZE), 1), 6)
-    return shade(percent, 0.5 * wider, 1 * wider)
+    size = PREFILL_SIZES.get(run.model) or run.config.get("model_size") or PREFILL_SIZE
+    wider = min(max(PREFILL_SIZE / size, 1), 6)
+    return shade(run, percent, 0.5 * wider, 1 * wider)
 
 
 def first_token_shade(run: Run, percent: float) -> float:
@@ -93,11 +105,11 @@ def first_token_shade(run: Run, percent: float) -> float:
 
 
 SHADES: dict[str, Callable[[Run, float], float]] = {
-    "Forwards": lambda run, percent: shade(percent, 0.5, 1),
-    "Accepted": lambda run, percent: shade(percent, 15, 30),
+    "Forwards": lambda run, percent: shade(run, percent, 0.5, 1),
+    "Accepted": lambda run, percent: shade(run, percent, 15, 30),
     "Prefill": prefill_shade,
     "First token": first_token_shade,
-    "Memory": lambda run, percent: shade(percent, 0.2, 0.6),
+    "Memory": lambda run, percent: shade(run, percent, 0.2, 0.6),
 }
 
 

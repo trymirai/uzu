@@ -102,9 +102,7 @@ impl RegistryTrait for Registry {
                         vec![ModelSpecialization::Chat {
                             supports_vision: false,
                         }],
-                        ModelAccessibility::Remote {
-                            repository: None,
-                        },
+                        ModelAccessibility::Remote {},
                         None,
                     )
                 })

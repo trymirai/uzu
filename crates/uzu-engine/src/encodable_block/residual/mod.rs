@@ -11,12 +11,12 @@ use self::{
 };
 use crate::{
     backends::common::{
-        Backend, Buffer, CommandBuffer, CommandBufferEncoding, gpu_types::attention_residual::ATTN_RES_MAX_SOURCES,
+        Backend, Buffer, CommandBufferEncoding, Encoder, gpu_types::attention_residual::ATTN_RES_MAX_SOURCES,
     },
     config::residual::{AnyConnectionConfig, AnyResidualConfig},
     data_type::DataType,
     encodable_block::{
-        linear::{LinearBlockError, LinearEncodeError},
+        linear::{InputRhtParameters, LinearBlockError, LinearEncodeError},
         normalization::{Normalization, NormalizationNewError},
     },
     safetensors::{ParameterLoaderError, ParameterTree},
@@ -25,7 +25,7 @@ use crate::{
 
 // TODO(arch): Residual should be a trait and these should be associated types.
 pub enum ResidualStream<B: Backend> {
-    /// For additive and gated
+    /// One buffer holding the additive residual or all of the gated residual paths.
     Single(B::ScratchBuffer),
     AttentionBlocks {
         blocks: B::ScratchBuffer,
@@ -67,8 +67,11 @@ pub enum ResidualNewError<B: Backend> {
     TooManyBlockAttentionSources {
         capacity: u32,
     },
-    #[error("Block attention only supports bf16, got {0:?}")]
-    UnsupportedBlockAttentionDataType(DataType),
+    #[error("{residual} only supports bf16, got {data_type:?}")]
+    UnsupportedDataType {
+        residual: &'static str,
+        data_type: DataType,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -91,17 +94,18 @@ impl<B: Backend> ResidualConnection<B> {
         connection_config: Option<&AnyConnectionConfig>,
         model_dim: u32,
         data_type: DataType,
+        input_rht: Option<InputRhtParameters<B>>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, ResidualNewError<B>> {
-        Ok(match (config, connection_config) {
-            (AnyResidualConfig::AdditiveResidualConfig(_), None) => Self::Additive(
+        Ok(match (config, connection_config, input_rht) {
+            (AnyResidualConfig::AdditiveResidualConfig(_), None, None) => Self::Additive(
                 AdditiveResidualConnection::new(model_dim, context, data_type).map_err(ResidualNewError::Backend)?,
             ),
-            (AnyResidualConfig::GatedResidualConfig(config), None) => {
-                Self::Gated(GatedResidualConnection::new(model_dim, data_type, config, parameter_tree, context).await?)
-            },
-            (AnyResidualConfig::BlockAttnResConfig(config), Some(connection_config)) => Self::BlockAttention(
+            (AnyResidualConfig::GatedResidualConfig(config), None, input_rht) => Self::Gated(
+                GatedResidualConnection::new(model_dim, data_type, config, input_rht, parameter_tree, context).await?,
+            ),
+            (AnyResidualConfig::BlockAttnResConfig(config), Some(connection_config), None) => Self::BlockAttention(
                 BlockAttnResConnection::new(model_dim, data_type, config, connection_config, parameter_tree, context)
                     .await?,
             ),
@@ -114,11 +118,8 @@ impl<B: Backend> ResidualConnection<B> {
         stream: ResidualStream<B>,
         row_count: u32,
         pre_norm: Option<&Normalization<B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-        body: impl FnOnce(
-            SublayerInput<B>,
-            &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-        ) -> Result<B::ScratchBuffer, E>,
+        command_buffer: &mut Encoder<B>,
+        body: impl FnOnce(SublayerInput<B>, &mut Encoder<B>) -> Result<B::ScratchBuffer, E>,
     ) -> Result<ResidualStream<B>, E> {
         Ok(match self {
             Self::Additive(connection) => ResidualStream::Single(connection.encode(
@@ -144,7 +145,7 @@ fn encode_pre_norm<B: Backend>(
     pre_norm: Option<&Normalization<B>>,
     input: MaybeOwned<'_, B::ScratchBuffer>,
     row_count: u32,
-    command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    command_buffer: &mut Encoder<B>,
 ) -> Result<B::ScratchBuffer, ResidualEncodeError<B>> {
     match (pre_norm, input) {
         (Some(pre_norm), input) => pre_norm
@@ -195,7 +196,7 @@ impl<B: Backend> ResidualHead<B> {
         &self,
         embeddings: B::ScratchBuffer,
         row_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<ResidualStream<B>, B::Error> {
         match self {
             Self::Additive => Ok(ResidualStream::Single(embeddings)),
@@ -218,7 +219,7 @@ impl<B: Backend> ResidualHead<B> {
     pub fn restart_loop(
         &self,
         stream: &mut ResidualStream<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), B::Error> {
         match self {
             Self::BlockAttention(head) => head.restart_loop(stream, command_buffer),
@@ -227,12 +228,36 @@ impl<B: Backend> ResidualHead<B> {
         }
     }
 
+    pub fn supports_hidden_features(&self) -> bool {
+        matches!(self, Self::Additive | Self::Gated(_))
+    }
+
+    /// Snapshots one feature row per token. Gated residuals average their streams.
+    pub fn capture_hidden_feature(
+        &self,
+        stream: &ResidualStream<B>,
+        row_count: u32,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<B::ScratchBuffer, B::Error> {
+        match (self, stream) {
+            (Self::Additive, ResidualStream::Single(stream)) => {
+                let mut copy = command_buffer.allocate_scratch(stream.size())?;
+                command_buffer.encode_copy(stream, &mut copy);
+                Ok(copy)
+            },
+            (Self::Gated(head), ResidualStream::Single(stream)) => {
+                head.average_residuals(stream, row_count, command_buffer)
+            },
+            _ => unreachable!("hidden feature capture requires an additive or gated residual stream"),
+        }
+    }
+
     pub fn readout(
         &self,
         stream: &ResidualStream<B>,
         row_offset: u32,
         row_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<Option<B::ScratchBuffer>, ResidualEncodeError<B>> {
         match self {
             Self::Additive => Ok(None),

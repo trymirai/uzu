@@ -1,6 +1,6 @@
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{FnArg, ItemFn, parse_macro_input};
+use syn::{Fields, FnArg, ItemFn, ItemStruct, parse_macro_input};
 
 pub fn kernel(
     args: TokenStream,
@@ -26,4 +26,17 @@ pub fn kernel(
         include!(concat!(env!("OUT_DIR"), #file));
     }
     .into()
+}
+
+pub fn gpu_type(
+    _args: TokenStream,
+    input: TokenStream,
+) -> TokenStream {
+    let mut item = parse_macro_input!(input as ItemStruct);
+    if let Fields::Named(fields) = &mut item.fields {
+        for field in &mut fields.named {
+            field.attrs.retain(|attr| !attr.path().is_ident("buffer"));
+        }
+    }
+    quote! { #item }.into()
 }

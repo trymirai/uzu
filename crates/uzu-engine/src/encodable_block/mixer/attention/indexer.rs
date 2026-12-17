@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Context, Kernels,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Context, Encoder, Kernels,
         gpu_types::{
             qkv_norm::{QKVL2Op, QKVNormParams},
             rope::RoPEKind,
@@ -27,8 +27,8 @@ pub struct Indexer<B: Backend> {
     norm_params: QKVNormParams,
     query_norm_scales: Option<B::GlobalGpuBuffer>,
     key_norm_scales: Option<B::GlobalGpuBuffer>,
-    prepare: [[<B::Kernels as Kernels>::AttentionPrepareKernel; 2]; 2],
-    kernel: <B::Kernels as Kernels>::IndexerKernel,
+    prepare: [[<B::Kernels as Kernels<B>>::AttentionPrepareKernel; 2]; 2],
+    kernel: <B::Kernels as Kernels<B>>::IndexerKernel,
 }
 
 impl<B: Backend> Indexer<B> {
@@ -38,7 +38,7 @@ impl<B: Backend> Indexer<B> {
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, AttentionNewError<B>> {
-        if !<B::Kernels as Kernels>::IndexerKernel::is_supported(context) {
+        if !<B::Kernels as Kernels<B>>::IndexerKernel::is_supported(context) {
             return Err(AttentionNewError::IndexerNotSupported);
         }
         assert!(
@@ -62,7 +62,7 @@ impl<B: Backend> Indexer<B> {
         let query_norm_scales = load_norm(0, &config.query_norm_config, "query_norm").await?;
         let key_norm_scales = load_norm(1, &config.key_norm_config, "key_norm").await?;
         let prepare = |has_queries, has_trie| {
-            <B::Kernels as Kernels>::AttentionPrepareKernel::new(
+            <B::Kernels as Kernels<B>>::AttentionPrepareKernel::new(
                 context,
                 DataType::BF16,
                 config.head_dim,
@@ -77,12 +77,21 @@ impl<B: Backend> Indexer<B> {
                 true,
                 config.compression_ratio,
                 has_trie,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
             )
             .map_err(AttentionNewError::Backend)
         };
         Ok(Self {
             prepare: [[prepare(false, false)?, prepare(false, true)?], [prepare(true, false)?, prepare(true, true)?]],
-            kernel: <B::Kernels as Kernels>::IndexerKernel::new(
+            kernel: <B::Kernels as Kernels<B>>::IndexerKernel::new(
                 context,
                 config.num_heads,
                 config.head_dim,
@@ -104,12 +113,12 @@ impl<B: Backend> Indexer<B> {
     pub fn encode(
         &self,
         keys: &mut IndexerCache<B>,
-        projected: impl BufferRef<Backend = B>,
+        projected: impl BufferRef<B>,
         projected_row_stride: u32,
         rope: &RoPE<B>,
         topology: &BatchTopology<B>,
         cache: KVCacheState,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<Option<KeyBlocks<B::ScratchBuffer>>, B::Error> {
         let prefix = cache.prefix_len();
         let rope = rope.arguments(topology.kind(), cache);
@@ -169,10 +178,12 @@ impl<B: Backend> Indexer<B> {
             0,
             projected_row_stride,
             suffix,
-            query_rows,
             Some(prefix),
+            None,
             topology.nodes(),
             keys.unpooled_rope_coordinates.as_mut(),
+            None::<&B::GlobalGpuBuffer>,
+            None::<&mut B::GlobalGpuBuffer>,
             command_buffer,
         );
         if !requires_block_ranking {
@@ -212,7 +223,7 @@ pub struct IndexerCache<B: Backend> {
     block_codes: B::GlobalGpuBuffer,
     block_scales: B::GlobalGpuBuffer,
     unpooled_rope_coordinates: Option<B::GlobalGpuBuffer>,
-    accept: <B::Kernels as Kernels>::IndexerCacheUpdateKernel,
+    accept: <B::Kernels as Kernels<B>>::IndexerCacheUpdateKernel,
 }
 
 impl<B: Backend> IndexerCache<B> {
@@ -233,7 +244,7 @@ impl<B: Backend> IndexerCache<B> {
             unpooled_rope_coordinates: has_rope_coordinates
                 .then(|| context.create_buffer_gpu(unpooled_rows * 3 * size_of::<u32>()))
                 .transpose()?,
-            accept: <B::Kernels as Kernels>::IndexerCacheUpdateKernel::new(
+            accept: <B::Kernels as Kernels<B>>::IndexerCacheUpdateKernel::new(
                 context,
                 config.head_dim,
                 config.compression_ratio,
@@ -246,7 +257,7 @@ impl<B: Backend> IndexerCache<B> {
         &mut self,
         prefix: u32,
         accepted: &[u32],
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) {
         if !accepted.is_empty() {
             self.accept.encode(

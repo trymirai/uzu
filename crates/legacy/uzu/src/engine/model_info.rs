@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use hanashi::chat::EncodingConfig;
 use shoji::types::{basic::ReasoningEffort, model::Model, session::chat::ChatModelCapabilities};
 
@@ -31,16 +29,16 @@ impl Engine {
         {
             return Ok(None);
         }
-        let path = self.model_path(model).await;
+        let checkpoint = self.checkpoint_if_available(model).await;
         let encoding = model.encoding.clone();
         let encoding = encoding.ok_or_else(|| EngineError::ModelConfig {
             message: "Chat model has no supported encoding".into(),
         })?;
         let config: EncodingConfig = serde_json::from_str(&encoding.json).map_err(config_error)?;
         Ok(Some(ChatModelInfo {
-            context_length: match path {
-                Some(path) => {
-                    uzu_engine::engine::resolve_model_context_length(Path::new(&path)).await.map_err(config_error)?
+            context_length: match &checkpoint {
+                Some(checkpoint) => {
+                    uzu_engine::engine::resolve_model_context_length(checkpoint.path()).await.map_err(config_error)?
                 },
                 None => None,
             },

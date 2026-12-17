@@ -10,7 +10,7 @@ mod storage;
 #[derive(Parser)]
 #[command(name = "cli", bin_name = "cli", version, args_conflicts_with_subcommands = true)]
 struct Cli {
-    /// Model identifier, repository ID, or local model directory.
+    /// Model repository ID, such as trymirai/Qwen3.5-0.8B-M, or local model directory.
     #[arg(long, value_name = "MODEL")]
     model: Option<String>,
     /// Send one chat message, stream the reply, and exit.
@@ -32,14 +32,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    ListCheckpoints {
-        /// Model ID shown by `list-models`.
-        #[arg(value_name = "MODEL_ID")]
-        model_id: String,
-    },
+    /// List the models that `--model` accepts.
     ListModels,
     Server {
-        /// Model identifier, repository ID, or local model directory.
+        /// Model repository ID, such as trymirai/Qwen3.5-0.8B-M, or local model directory.
         #[arg(long, value_name = "MODEL")]
         model: String,
         #[arg(long, default_value_t = 8000)]
@@ -82,9 +78,6 @@ async fn main() -> Result<()> {
 
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Some(Commands::ListCheckpoints {
-            model_id,
-        }) => interactive::run_list_checkpoints(model_id).await?,
         Some(Commands::ListModels) => interactive::run_list_models().await?,
         Some(Commands::Server {
             model,

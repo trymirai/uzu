@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Context, Kernels,
+        Backend, Buffer, BufferMut, BufferRef, CommandBufferEncoding, Context, Encoder, GpuBuffer, Kernels,
         gpu_types::{
             hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
             weaver::{
@@ -15,9 +15,7 @@ use crate::{
         },
         kernel::{
             ActivationTransform, AncestorAttentionKernel, AttentionArguments, AttentionInput, AttentionKernel,
-            WeaverSelectKernel,
-            attention::{KeyBlocks, TokenLogitBias},
-            radix_top_k_small::RadixTopKSmall,
+            WeaverSelectKernel, attention::KeyBlocks, radix_top_k_small::RadixTopKSmall,
         },
     },
     config::weaver::WeaverConfig,
@@ -56,6 +54,36 @@ impl WeaverTreeShape {
     }
 }
 
+/// The draft's top tokens per lookahead row, best first.
+pub struct WeaverCandidates<B: Backend> {
+    ids: B::GlobalGpuBuffer,
+    logits: B::ScratchBuffer,
+    pool_size: usize,
+}
+
+impl<B: Backend> WeaverCandidates<B> {
+    /// Top-1 chain under `root` plus runner-ups at the first depths; call once the draft completed.
+    pub async fn guess(
+        &self,
+        context: &B::Context,
+        root: u32,
+        budget: usize,
+    ) -> Result<(Vec<u32>, Vec<i32>), B::Error> {
+        let ids = context.copyout::<u32>(&self.ids).await?;
+        let (mut tokens, mut parents) = (vec![root], vec![-1]);
+        let mut parent = 0;
+        for (row, width) in ids.chunks(self.pool_size).zip([3, 2, 1, 1]) {
+            let start = tokens.len();
+            tokens.extend(row.iter().take(width));
+            parents.resize(tokens.len(), parent);
+            parent = start as i32;
+        }
+        tokens.truncate(budget);
+        parents.truncate(budget);
+        Ok((tokens, parents))
+    }
+}
+
 pub struct EncodedWeaverTree<B: Backend> {
     packed_tree: B::GlobalGpuBuffer,
     frontier: B::GlobalGpuBuffer,
@@ -81,11 +109,11 @@ pub struct Weaver<B: Backend> {
     readout_query_projection: Box<dyn Linear<B>>,
     prefix_unrotation: Option<PrefixUnrotation<B>>,
     rope: RoPE<B>,
-    top_k: <B::Kernels as Kernels>::RadixTopKSmall,
-    top_children: <B::Kernels as Kernels>::WeaverSelectKernel,
-    top_children_with_prune_noise: <B::Kernels as Kernels>::WeaverSelectKernel,
-    frontier_select: <B::Kernels as Kernels>::WeaverSelectKernel,
-    expand_select: <B::Kernels as Kernels>::WeaverSelectKernel,
+    top_k: <B::Kernels as Kernels<B>>::RadixTopKSmall,
+    top_children: <B::Kernels as Kernels<B>>::WeaverSelectKernel,
+    top_children_with_prune_noise: <B::Kernels as Kernels<B>>::WeaverSelectKernel,
+    frontier_select: <B::Kernels as Kernels<B>>::WeaverSelectKernel,
+    expand_select: <B::Kernels as Kernels<B>>::WeaverSelectKernel,
     model_dim: u32,
     target_model_dim: u32,
     max_depth: u32,
@@ -101,7 +129,7 @@ struct PrefixUnrotation<B: Backend> {
 #[derive(Debug, Error)]
 pub enum WeaverNewError<B: Backend> {
     #[error("Attention kernel error: {0}")]
-    Attention(#[source] <<B::Kernels as Kernels>::AttentionKernel as AttentionKernel>::Error),
+    Attention(#[source] <<B::Kernels as Kernels<B>>::AttentionKernel as AttentionKernel<B>>::Error),
     #[error("linear error: {0}")]
     Linear(#[from] LinearBlockError<B>),
     #[error("mlp error: {0}")]
@@ -139,7 +167,7 @@ pub enum WeaverEncodeError<B: Backend> {
     #[error("MLP error: {0}")]
     Mlp(#[from] MlpEncodeError<B>),
     #[error("Attention kernel error: {0}")]
-    Attention(#[source] <<B::Kernels as Kernels>::AttentionKernel as AttentionKernel>::Error),
+    Attention(#[source] <<B::Kernels as Kernels<B>>::AttentionKernel as AttentionKernel<B>>::Error),
     #[error("embedding error: {0}")]
     Embedding(#[from] EmbeddingError<B>),
     #[error("invalid Weaver tree input")]
@@ -271,15 +299,15 @@ impl<B: Backend> Weaver<B> {
             })
             .transpose()
             .map_err(WeaverNewError::Backend)?;
-        let top_k = <B::Kernels as Kernels>::RadixTopKSmall::new(context).map_err(WeaverNewError::Backend)?;
-        let top_children = <B::Kernels as Kernels>::WeaverSelectKernel::new(context, 256, Children, false)
+        let top_k = <B::Kernels as Kernels<B>>::RadixTopKSmall::new(context).map_err(WeaverNewError::Backend)?;
+        let top_children = <B::Kernels as Kernels<B>>::WeaverSelectKernel::new(context, 256, Children, false)
             .map_err(WeaverNewError::Backend)?;
         let top_children_with_prune_noise =
-            <B::Kernels as Kernels>::WeaverSelectKernel::new(context, 256, Children, true)
+            <B::Kernels as Kernels<B>>::WeaverSelectKernel::new(context, 256, Children, true)
                 .map_err(WeaverNewError::Backend)?;
-        let frontier_select = <B::Kernels as Kernels>::WeaverSelectKernel::new(context, 256, Frontier, false)
+        let frontier_select = <B::Kernels as Kernels<B>>::WeaverSelectKernel::new(context, 256, Frontier, false)
             .map_err(WeaverNewError::Backend)?;
-        let expand_select = <B::Kernels as Kernels>::WeaverSelectKernel::new(context, 1024, Fused, false)
+        let expand_select = <B::Kernels as Kernels<B>>::WeaverSelectKernel::new(context, 1024, Fused, false)
             .map_err(WeaverNewError::Backend)?;
         Ok(Self {
             token_embedding_norm,
@@ -310,11 +338,11 @@ impl<B: Backend> Weaver<B> {
 
     fn encode_prefix(
         &self,
-        target_hidden: impl BufferRef<Backend = B>,
-        draft_hidden: impl BufferRef<Backend = B>,
+        target_hidden: impl BufferRef<B>,
+        draft_hidden: impl BufferRef<B>,
         rope: &RoPE<B>,
         depth: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<Vec<KVCache<B>>, WeaverEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("weaver prefix");
 
@@ -372,7 +400,7 @@ impl<B: Backend> Weaver<B> {
                         sinks: None,
                         cache,
                         gate: None::<&B::ConstantBuffer>,
-                        token_logit_bias: None::<TokenLogitBias<&B::ConstantBuffer>>,
+                        relative_logits: None::<&B::ConstantBuffer>,
                     },
                     command_buffer,
                 )
@@ -390,29 +418,29 @@ impl<B: Backend> Weaver<B> {
         Ok(prefix_kv_layers)
     }
 
-    fn encode_step<'a, Ids: BufferRef<Backend = B>, Logits: BufferRef<Backend = B>>(
+    fn encode_step<'a, Logits: BufferRef<B>>(
         &self,
         target_embedding: &Embedding<B>,
         mut prefix_kv_layers: impl Iterator<Item = &'a KVCache<B>>,
         rope: &RoPE<B>,
         mut node_kv_layers: impl Iterator<Item = &'a mut KVCache<B>>,
-        mut packed_tree: impl BufferMut<Backend = B>,
-        mut frontier: impl BufferMut<Backend = B>,
-        mut slot_ancestors: impl BufferMut<Backend = B>,
-        mut node_token_ids: impl BufferMut<Backend = B>,
-        mut node_metadata: impl BufferMut<Backend = B>,
-        mut node_ancestor_indices: impl BufferMut<Backend = B>,
-        mut node_valid: impl BufferMut<Backend = B>,
-        mut node_candidate_ids: impl BufferMut<Backend = B, Buffer = Ids::Buffer>,
-        mut node_candidate_logits: impl BufferMut<Backend = B, Buffer = Logits::Buffer>,
-        depth_seeds_buffer: impl BufferRef<Backend = B>,
-        candidate_ids: Ids,
+        mut packed_tree: impl BufferMut<B>,
+        mut frontier: impl BufferMut<B>,
+        mut slot_ancestors: impl BufferMut<B>,
+        mut node_token_ids: impl BufferMut<B>,
+        mut node_metadata: impl BufferMut<B>,
+        mut node_ancestor_indices: impl BufferMut<B>,
+        mut node_valid: impl BufferMut<B>,
+        mut node_candidate_ids: &mut B::ScratchBuffer,
+        mut node_candidate_logits: impl BufferMut<B, Buffer = Logits::Buffer>,
+        depth_seeds_buffer: impl BufferRef<B>,
+        candidate_ids: &B::GlobalGpuBuffer,
         candidate_logits: Logits,
         shape: &WeaverTreeShape,
         batch_node_count: u32,
         batch_start_slot: u32,
         mut head: Option<(&ConfidenceHead<B>, &mut ConfidenceHeadStep<B>)>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), WeaverEncodeError<B>> {
         let tree_slot_count = shape.slot_count();
         let ancestor_stride = self.max_depth;
@@ -454,10 +482,10 @@ impl<B: Backend> Weaver<B> {
         if let Some((head, step)) = head.as_mut() {
             head.encode_rows(step, node_metadata.as_ref(), node_valid.as_ref(), command_buffer);
         }
-        let batch_candidate_ids = if batch_start_slot == 0 {
-            candidate_ids.subrange(..)
+        let batch_candidate_ids: &dyn GpuBuffer<B> = if batch_start_slot == 0 {
+            candidate_ids
         } else {
-            node_candidate_ids.as_ref().subrange(..)
+            node_candidate_ids
         };
 
         // Node expansion: embed the batch's tokens, run every layer against
@@ -579,6 +607,7 @@ impl<B: Backend> Weaver<B> {
                 packed_tree,
                 frontier,
                 batch_node_count,
+                next_batch_start >= tree_slot_count,
                 command_buffer,
             );
         }
@@ -586,17 +615,53 @@ impl<B: Backend> Weaver<B> {
         Ok(())
     }
 
+    pub fn encode_candidates(
+        &self,
+        logits: impl BufferRef<B>,
+        rows: u32,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<WeaverCandidates<B>, WeaverEncodeError<B>> {
+        assert!(
+            logits.size() >= size_for_shape(&[rows, self.vocab_size], DATA_TYPE),
+            "draft logits do not cover the lookahead rows"
+        );
+        let shape = [rows, self.candidate_pool_size];
+        let mut ids = command_buffer
+            .context()
+            .create_buffer_gpu(size_for_shape(&shape, DataType::U32))
+            .map_err(WeaverEncodeError::Backend)?;
+        let mut candidate_logits =
+            command_buffer.allocate_scratch_for_shape(&shape, DataType::F32).map_err(WeaverEncodeError::Backend)?;
+        self.top_k
+            .encode(
+                logits,
+                &mut ids,
+                &mut candidate_logits,
+                rows,
+                self.vocab_size,
+                self.candidate_pool_size,
+                true,
+                command_buffer,
+            )
+            .map_err(WeaverEncodeError::Backend)?;
+        Ok(WeaverCandidates {
+            ids,
+            logits: candidate_logits,
+            pool_size: self.candidate_pool_size as usize,
+        })
+    }
+
     pub fn encode_tree(
         &self,
-        target_hidden: impl BufferRef<Backend = B>,
-        draft_hidden: impl BufferRef<Backend = B>,
+        target_hidden: impl BufferRef<B>,
+        draft_hidden: impl BufferRef<B>,
         target_embedding: &Embedding<B>,
-        logits: impl BufferRef<Backend = B>,
+        candidates: &WeaverCandidates<B>,
         depth_seeds: &[u64],
-        root_token: impl BufferRef<Backend = B>,
+        root_token: impl BufferRef<B>,
         shape: WeaverTreeShape,
         confidence_head: Option<&ConfidenceHead<B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<EncodedWeaverTree<B>, WeaverEncodeError<B>> {
         let (packed_tree, frontier) = {
             let command_buffer = &mut *command_buffer.debug_group("weaver tree");
@@ -622,32 +687,12 @@ impl<B: Backend> Weaver<B> {
             }
             let frontier_capacity = tree_slot_count * shape.expand_width;
             let pool_depth_count = shape.dflash_depth - 1;
-
-            // Rank the draft logits: the top `candidate_pool_size` tokens per
-            // lookahead row form the candidate pool node expansions draw from.
             let vocab_size = self.vocab_size;
-            assert!(
-                logits.size() >= size_for_shape(&[pool_depth_count, vocab_size], DATA_TYPE),
-                "draft logits do not cover the lookahead rows"
-            );
-            let mut candidate_ids = command_buffer
-                .allocate_scratch_for_shape(&[pool_depth_count, self.candidate_pool_size], DataType::U32)
-                .map_err(WeaverEncodeError::Backend)?;
-            let mut candidate_logits = command_buffer
-                .allocate_scratch_for_shape(&[pool_depth_count, self.candidate_pool_size], DataType::F32)
-                .map_err(WeaverEncodeError::Backend)?;
-            self.top_k
-                .encode(
-                    logits,
-                    &mut candidate_ids,
-                    &mut candidate_logits,
-                    pool_depth_count,
-                    vocab_size,
-                    self.candidate_pool_size,
-                    true,
-                    command_buffer,
-                )
-                .map_err(WeaverEncodeError::Backend)?;
+            let WeaverCandidates {
+                ids: candidate_ids,
+                logits: candidate_logits,
+                ..
+            } = candidates;
 
             let prefix_kv_layers =
                 self.encode_prefix(target_hidden, draft_hidden, &self.rope, shape.dflash_depth, command_buffer)?;
@@ -721,8 +766,8 @@ impl<B: Backend> Weaver<B> {
                 .map(|head| {
                     head.encode_step(
                         draft_hidden,
-                        &candidate_logits,
-                        &candidate_ids,
+                        candidate_logits,
+                        candidate_ids,
                         &depth_seeds_buffer,
                         pool_depth_count,
                         self.candidate_pool_size,
@@ -759,8 +804,8 @@ impl<B: Backend> Weaver<B> {
                     &mut node_candidate_ids,
                     &mut node_candidate_logits,
                     &depth_seeds_buffer,
-                    &candidate_ids,
-                    &candidate_logits,
+                    candidate_ids,
+                    candidate_logits,
                     &shape,
                     batch_node_count,
                     batch_start_slot,

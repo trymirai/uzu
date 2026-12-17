@@ -23,6 +23,7 @@ impl Content {
     pub fn blocks(
         self,
         role: &ChatRole,
+        preserve_whitespace: bool,
     ) -> Vec<ChatContentBlock> {
         match self {
             Content::Text(text) => vec![ChatContentBlock::Text {
@@ -102,10 +103,15 @@ impl Content {
 
                 // Text sections may include separators owned by the template rather than the reply
                 // (for example Qwen's newlines around <think>), so keep them out of visible content.
-                let text = text_parts.concat().trim().to_string();
+                let text = text_parts.concat();
+                let text = if preserve_whitespace {
+                    text
+                } else {
+                    text.trim().to_owned()
+                };
 
                 let mut blocks = Vec::new();
-                if !reasoning.trim().is_empty() {
+                if !reasoning.trim().is_empty() || (preserve_whitespace && !reasoning.is_empty()) {
                     blocks.push(ChatContentBlock::Reasoning {
                         value: reasoning,
                     });

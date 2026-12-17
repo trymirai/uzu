@@ -5,12 +5,18 @@ use shoji::{
         Backend,
         backend::{chat_message::Instance as ChatMessageInstance, chat_token::Instance as ChatTokenInstance},
     },
-    types::{model::Model, session::chat::ChatConfig},
+    types::{
+        model::{Checkpoint, Model},
+        session::chat::ChatConfig,
+    },
 };
 #[cfg(not(target_family = "wasm"))]
 use tracing::instrument::WithSubscriber;
 
-use crate::chat::{ChatSessionError, message, token};
+use crate::{
+    chat::{ChatSessionError, message, token},
+    util::helpers::model_reference,
+};
 
 #[derive(Clone)]
 pub enum ChatInstanceKind {
@@ -27,6 +33,7 @@ pub struct ChatInstance {
     kind: ChatInstanceKind,
     model: Model,
     reference: String,
+    checkpoint: Option<Checkpoint>,
 }
 
 impl ChatInstance {
@@ -34,12 +41,12 @@ impl ChatInstance {
         backend: Arc<dyn Backend>,
         config: ChatConfig,
         model: Model,
-        path: Option<String>,
+        checkpoint: Option<Checkpoint>,
     ) -> Result<Self, ChatSessionError> {
         if !model.is_chat_capable() {
             return Err(ChatSessionError::UnsupportedModel {});
         }
-        let reference = path.unwrap_or_else(|| model.identifier.clone());
+        let reference = model_reference(&model, checkpoint.as_ref());
 
         let kind_future = {
             let reference = reference.clone();
@@ -64,6 +71,7 @@ impl ChatInstance {
             kind,
             model,
             reference,
+            checkpoint,
         })
     }
 
@@ -73,6 +81,10 @@ impl ChatInstance {
 
     pub fn reference(&self) -> String {
         self.reference.clone()
+    }
+
+    pub fn checkpoint(&self) -> Option<Checkpoint> {
+        self.checkpoint.clone()
     }
 }
 

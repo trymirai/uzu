@@ -16,24 +16,14 @@ const errorText = (e: unknown): string => (e instanceof Error ? e.message : Stri
 export const useDownloadManager = () => {
   const toast = useToast();
 
+  // Starting and resuming are one request; they differ in what the user is told when it fails.
   const begin = useCallback(
     async (model: PlatformModel, action: keyof typeof failureCopy) => {
-      const { getModelState, updateModelState } = useModelsStore.getState();
-      // A retry starts from a clean row instead of showing the previous failure until the first tick.
-      if (getModelState(model.repoId)?.phase === modelDownloadPhases.error) {
-        updateModelState(model.repoId, {
-          phase: modelDownloadPhases.downloading,
-          downloadedKbytes: 0,
-          totalKbytes: 0,
-          error: "",
-        });
-      }
-      const { models } = getPlatform();
       try {
-        await (action === "start" ? models.startDownload(model.repoId) : models.resumeDownload(model.repoId));
+        await getPlatform().models.startDownload(model.repoId);
       } catch (e) {
         const error = errorText(e);
-        updateModelState(model.repoId, { phase: modelDownloadPhases.error, error });
+        useModelsStore.getState().updateModelState(model.repoId, { phase: modelDownloadPhases.error, error });
         toast.error(
           <>
             {failureCopy[action]} <InlineModelName name={model.name} />
@@ -51,7 +41,7 @@ export const useDownloadManager = () => {
   const handlePause = useCallback(
     async (model: PlatformModel) => {
       try {
-        await getPlatform().models.pauseDownload(model.repoId);
+        await getPlatform().models.stopDownload(model.repoId);
       } catch (e) {
         toast.error(
           <>

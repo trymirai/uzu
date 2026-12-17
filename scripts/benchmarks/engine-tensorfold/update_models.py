@@ -12,7 +12,9 @@ SAMPLING = ("temp", "top_k", "top_p", "min_p")
 
 def update():
     source = upstream("tensorfold", "app/electron/agent/engine/catalog.ts").split("SUGGESTED_MODELS:", 1)[1]
-    models = hub_catalog("mlx-community", "LiquidAI", "incoai") | catalog(re.findall(r"repo: '([^']+)'", source))
+    models = hub_catalog("mlx-community", "LiquidAI", "incoai", "TensorFold") | catalog(
+        re.findall(r"repo: '([^']+)'", source)
+    )
     write_catalog(
         Path(__file__).resolve().parent,
         models,

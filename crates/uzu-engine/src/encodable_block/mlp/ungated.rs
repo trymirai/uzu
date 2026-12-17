@@ -4,7 +4,7 @@ use crate::{
     backends::{
         Backend,
         common::{
-            CommandBuffer, CommandBufferEncoding, Kernels, gpu_types::activation_type::ActivationType,
+            CommandBufferEncoding, Encoder, Kernels, gpu_types::activation_type::ActivationType,
             kernel::ActivationKernel,
         },
     },
@@ -26,7 +26,7 @@ pub enum UngatedMlpNewError<B: Backend> {
 }
 
 pub struct UngatedMlp<B: Backend> {
-    activation: <B::Kernels as Kernels>::ActivationKernel,
+    activation: <B::Kernels as Kernels<B>>::ActivationKernel,
     up: Box<dyn Linear<B>>,
     down: Box<dyn Linear<B>>,
     hidden_dim: u32,
@@ -44,7 +44,7 @@ impl<B: Backend> UngatedMlp<B> {
         output_dim: u32,
         context: &B::Context,
     ) -> Result<Self, UngatedMlpNewError<B>> {
-        let activation = <B::Kernels as Kernels>::ActivationKernel::new(context, data_type, true)
+        let activation = <B::Kernels as Kernels<B>>::ActivationKernel::new(context, data_type, true)
             .map_err(UngatedMlpNewError::Backend)?;
 
         let up = <dyn Linear<B>>::new(
@@ -81,7 +81,7 @@ impl<B: Backend> UngatedMlp<B> {
         &self,
         input: B::ScratchBuffer,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, MlpEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("ungated mlp");
 

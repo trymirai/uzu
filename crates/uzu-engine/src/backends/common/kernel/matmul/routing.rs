@@ -36,14 +36,7 @@ pub struct MatmulShape {
 
 impl MatmulShape {
     pub fn from_arguments<B: Backend>(
-        arguments: &MatmulArguments<
-            '_,
-            B,
-            impl BufferRef<Backend = B>,
-            impl BufferRef<Backend = B>,
-            impl BufferMut<Backend = B>,
-            impl BufferRef<Backend = B>,
-        >
+        arguments: &MatmulArguments<'_, B, impl BufferRef<B>, impl BufferRef<B>, impl BufferMut<B>, impl BufferRef<B>>
     ) -> Self {
         Self {
             m: arguments.m,

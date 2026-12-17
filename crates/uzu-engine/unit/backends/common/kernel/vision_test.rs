@@ -23,7 +23,7 @@ fn check_kernels<B: Backend>() {
     let means = create_buffer_with_data::<B, _>(&ctx, &mean);
     let stds = create_buffer_with_data::<B, _>(&ctx, &std);
     let mut patches = create_buffer::<B, bf16>(&ctx, 192);
-    let patchify = <B::Kernels as Kernels>::VisionPatchifyKernel::new(&ctx, DataType::BF16).unwrap();
+    let patchify = <B::Kernels as Kernels<B>>::VisionPatchifyKernel::new(&ctx, DataType::BF16).unwrap();
     patchify.encode(&rgb, &mut patches, &means, &stds, 8, 2, 2, 2, 192, &mut commands);
 
     // The kernels take four channels at a time, so the model dim is a multiple of 4.
@@ -33,7 +33,7 @@ fn check_kernels<B: Backend>() {
         (0..9 * MODEL_DIM).map(|i| bf16::from_f32((i / MODEL_DIM) as f32 + 0.25 * (i % MODEL_DIM) as f32)).collect();
     let table = create_buffer_with_data::<B, _>(&ctx, &table);
     let mut stream = create_buffer_with_data::<B, _>(&ctx, &[bf16::ONE; 8 * MODEL_DIM]);
-    let pos = <B::Kernels as Kernels>::VisionPositionEmbeddingKernel::new(&ctx, DataType::BF16).unwrap();
+    let pos = <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(&ctx, DataType::BF16).unwrap();
     pos.encode(&table, &mut stream, 3, 4, 2, 2, MODEL_DIM as u32, (8 * MODEL_DIM) as u32, &mut commands);
     submit_command_buffer(commands);
 
@@ -77,7 +77,7 @@ fn check_head_padding<B: Backend>() {
     // The padding overwrites whatever the output held
     let mut padded = create_buffer_with_data::<B, _>(&ctx, &[bf16::ONE; HEAD_COUNT * PADDED_HEAD_DIM]);
     let mut restored = create_buffer::<B, bf16>(&ctx, HEAD_COUNT * HEAD_DIM);
-    let kernel = <B::Kernels as Kernels>::VisionHeadPaddingKernel::new(&ctx, DataType::BF16).unwrap();
+    let kernel = <B::Kernels as Kernels<B>>::VisionHeadPaddingKernel::new(&ctx, DataType::BF16).unwrap();
     kernel.encode(
         &input,
         &mut padded,

@@ -12,14 +12,18 @@ use crate::{
     tests::{
         assert::assert_parity,
         helpers::{create_context, for_each_non_cpu_backend},
-        matmul::{QuantBuffers, QuantInput, production_quant_input, quant_tolerance, run_quant_cpu, run_quant_with},
+        matmul::{
+            QuantBuffers, QuantInput, production_quant_input, quant::run_quant_cpu_fp32_output, quant_tolerance,
+            run_quant_cpu, run_quant_with,
+        },
     },
 };
 
-const SCHEMES: [(u32, QuantizationMethod); 3] = [
+const SCHEMES: [(u32, QuantizationMethod); 4] = [
     (4, QuantizationMethod::ScaleBias),
     (4, QuantizationMethod::ScaleZeroPoint),
     (8, QuantizationMethod::ScaleSymmetric),
+    (8, QuantizationMethod::ScaleBias),
 ];
 
 #[rstest]
@@ -110,6 +114,38 @@ fn quant_matmul_a8_narrow_bf16(
     for_each_non_cpu_backend!(|B| quant_matmul_a8_bf16_impl::<B>(m, k, n, &[32, 64], &SCHEMES));
 }
 
+#[cfg(backend = "metal")]
+#[rstest]
+#[test_attr(uzu_test)]
+#[case::w4_g64_split_k(32, 8192, 256, 64, 4, QuantizationMethod::ScaleSymmetric)]
+#[case::w2_g128_direct_tail(67, 256, 96, 128, 2, QuantizationMethod::ScaleBias)]
+#[case::w8_g64_stage(64, 256, 512, 64, 8, QuantizationMethod::ScaleSymmetric)]
+fn quant_matmul_a8_rht_bias_bf16(
+    #[case] m: u32,
+    #[case] k: u32,
+    #[case] n: u32,
+    #[case] group_size: u32,
+    #[case] bits: u32,
+    #[case] method: QuantizationMethod,
+) {
+    use crate::backends::metal::Metal;
+
+    let context = create_context::<Metal>();
+    let matmul = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
+        &context,
+        DataType::BF16,
+        DataType::BF16,
+        DataType::BF16,
+    )
+    .expect("MatmulKernel");
+    let input = QuantInput::<bf16>::new(m, k, n, group_size, bits, method, 0).with_group_output().with_output_rht(true);
+    let (input, format, mut buffers) = production_quant_input::<Metal, bf16>(&context, &matmul, input);
+    let expected = run_quant_cpu_fp32_output(&input);
+    let actual = run_quant_with::<Metal, bf16>(&context, &mut buffers, &input);
+    let (rel_tol, abs_tol) = quant_tolerance(format, &expected);
+    assert_parity("A8 biased output RHT", &expected, &actual, rel_tol, abs_tol);
+}
+
 fn quant_matmul_a8_bf16_impl<B: Backend>(
     m: u32,
     k: u32,
@@ -118,7 +154,7 @@ fn quant_matmul_a8_bf16_impl<B: Backend>(
     schemes: &[(u32, QuantizationMethod)],
 ) {
     let context = create_context::<B>();
-    let matmul = <<B as Backend>::Kernels as Kernels>::MatmulKernel::new(
+    let matmul = <<B as Backend>::Kernels as Kernels<B>>::MatmulKernel::new(
         &context,
         DataType::BF16,
         DataType::BF16,
@@ -134,7 +170,11 @@ fn quant_matmul_a8_bf16_impl<B: Backend>(
                 input
             };
             let (input, format, mut buffers) = production_quant_input::<B, bf16>(&context, &matmul, input);
-            let expected = run_quant_cpu(&input);
+            let expected = if B::NAME == "metal" && input.output_rht_factors.is_some() {
+                run_quant_cpu_fp32_output(&input)
+            } else {
+                run_quant_cpu(&input)
+            };
             let (rel_tol, abs_tol) = quant_tolerance(format, &expected);
             let actual = run_quant_with::<B, bf16>(&context, &mut buffers, &input);
             let backend = std::any::type_name::<B>();

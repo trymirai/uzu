@@ -30,6 +30,7 @@ import generated.trie;
   uint64_t prng_seed,
   uint32_t root_position,
   [[Specialize]] bool with_seeds,
+  [[Specialize]] uint32_t slots_per_thread,
   [[Threads("(8 * 32)")]] uint32_t tid,
 ) {
   // TODO

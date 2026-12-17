@@ -10,8 +10,7 @@ use crate::{
             gpu_types::{kv_layout, rope::RoPEKind, trie::TrieNode as GpuTrieNode},
             kernel::{
                 AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, AttentionPrepareKernel,
-                attention::{KeyBlocks, TokenLogitBias},
-                indexer::IndexerKernel,
+                attention::KeyBlocks, indexer::IndexerKernel,
             },
         },
         metal::{
@@ -64,7 +63,7 @@ fn path_tokens(
 #[uzu_test]
 fn attention_matches_cpu() {
     let metal = block_on(<Metal as Backend>::Context::new()).unwrap();
-    type Prepare = <<Metal as Backend>::Kernels as Kernels>::AttentionPrepareKernel;
+    type Prepare = <<Metal as Backend>::Kernels as Kernels<Metal>>::AttentionPrepareKernel;
     const NAN: u16 = bf16::NAN.to_bits();
     const DENORMAL: u16 = 1; // 1 / scale overflows to inf
     for (use_mxu, sparse) in [(false, false), (false, true), (true, false), (true, true)]
@@ -252,6 +251,15 @@ fn attention_matches_cpu() {
                         false,
                         0,
                         trie.is_some(),
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        false,
+                        None,
+                        None,
                     )
                     .unwrap();
                     let mut query_codes = create_buffer::<Metal, i8>(&metal, kv_heads * query_rows * head_dim);
@@ -271,8 +279,9 @@ fn attention_matches_cpu() {
                         );
                         query_blocks
                     });
+                    let rows = create_buffer_with_data::<Metal, bf16>(&metal, rows);
                     prepare.encode(
-                        &create_buffer_with_data::<Metal, bf16>(&metal, rows),
+                        &rows,
                         Some(&mut query_codes),
                         Some(&mut query_scales),
                         append_kv.then_some(kv.k_codes.as_mut()),
@@ -294,9 +303,11 @@ fn attention_matches_cpu() {
                         prefix as u32,
                         stride as u32,
                         suffix as u32,
-                        query_rows as u32,
+                        None,
                         None,
                         trie.as_ref(),
+                        None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
+                        None::<&<Metal as Backend>::GlobalGpuBuffer>,
                         None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
                         &mut command_buffer,
                     );
@@ -318,7 +329,7 @@ fn attention_matches_cpu() {
                         trie: trie.as_ref(),
                         cache: KVCacheState::new(prefix as u32, None),
                         gate: gate.as_ref(),
-                        token_logit_bias: None::<TokenLogitBias<&<Metal as Backend>::ConstantBuffer>>,
+                        relative_logits: None::<&<Metal as Backend>::ConstantBuffer>,
                         key_blocks: key_blocks.as_ref().map(|query_blocks| KeyBlocks {
                             query_blocks,
                             blocks_per_query: blocks_per_query as u32,
@@ -505,19 +516,22 @@ fn block_score_matches_cpu() {
                 expected[(row * candidate_blocks + candidate) as usize] = f16::from_f32(relu_sum * ks[key].to_f32());
             }
         }
+        let q = create_buffer_with_data::<Metal, i8>(&metal, &q);
+        let qs = create_buffer_with_data::<Metal, bf16>(&metal, &qs);
+        let k = create_buffer_with_data::<Metal, i8>(&metal, &k);
+        let ks = create_buffer_with_data::<Metal, bf16>(&metal, &ks);
         for (mxu, group_rows, blocks_per_group) in [(false, 16, 32), (false, 32, 256), (true, 64, 32)] {
             if mxu && !metal.supports_mxu {
                 continue;
             }
             let kernel = AttentionBlockScoreMetalKernel::new(&metal, 4, 128, mxu, ratio, false).unwrap();
-            let buffer = |data: &[bf16]| create_buffer_with_data::<Metal, bf16>(&metal, data);
             let mut scores = create_buffer::<Metal, f16>(&metal, expected.len());
             let mut command = metal.create_command_buffer(None, None).unwrap();
             kernel.encode(
-                &create_buffer_with_data::<Metal, i8>(&metal, &q),
-                &buffer(&qs),
-                &create_buffer_with_data::<Metal, i8>(&metal, &k),
-                &buffer(&ks),
+                &q,
+                &qs,
+                &k,
+                &ks,
                 &mut scores,
                 first_row,
                 row_count,
@@ -552,7 +566,7 @@ fn radix_top_k_small_half() {
         &[f16::NEG_INFINITY, f16::MAX, f16::ONE, f16::NEG_ONE, f16::INFINITY, f16::from_f32(2.0)],
     );
     for (sorted, write_scores) in [(false, false), (false, true), (true, false), (true, true)] {
-        let kernel = RadixTopKSmallMetalKernel::new(&metal, DataType::F16, sorted, write_scores).unwrap();
+        let kernel = RadixTopKSmallMetalKernel::new(&metal, DataType::F16, sorted, write_scores, false, false).unwrap();
         let mut packed = create_buffer_with_data::<Metal, i32>(&metal, &[-123; 7]);
         let mut scores = create_buffer::<Metal, f32>(&metal, 3);
         let mut command_buffer = metal.create_command_buffer(None, None).unwrap();
@@ -563,6 +577,9 @@ fn radix_top_k_small_half() {
             1,
             6,
             3,
+            None::<&mut <Metal as Backend>::ScratchBuffer>,
+            None::<&<Metal as Backend>::ScratchBuffer>,
+            1,
             &mut command_buffer,
         );
         submit_command_buffer(command_buffer);

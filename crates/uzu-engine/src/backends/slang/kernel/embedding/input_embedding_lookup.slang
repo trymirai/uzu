@@ -5,9 +5,9 @@ import generated.quantization;
 import generated.quantization_method;
 
 [[Variants("T", "float, BFloat16")]]
-[[Public]] [[Kernel]]
-func InputEmbeddingLookup<T>(
+[[Public]] [[Kernel]] func InputEmbeddingLookup<T>(
   StructuredBuffer<uint32_t> token_ids,
+  [[Optional("has_row_positions")]] StructuredBuffer<uint32_t> row_positions,
   StructuredBuffer<uint8_t> values,
   [[Optional("table_kind != EmbeddingTableKind::Dense")]] StructuredBuffer<T> scales,
   [[Optional("table_kind == EmbeddingTableKind::Quantized && quantization_method == QuantizationMethod::ScaleZeroPoint")]] StructuredBuffer<uint8_t> zero_points,
@@ -20,6 +20,7 @@ func InputEmbeddingLookup<T>(
   uint32_t batch_size,
   uint32_t vocab_size,
   uint32_t first_row,
+  uint32_t row_position_count,
   uint32_t model_dim,
   float input_scale,
   [[Specialize]] EmbeddingTableKind table_kind,
@@ -27,7 +28,9 @@ func InputEmbeddingLookup<T>(
   [[Specialize]] [[Optional("table_kind == EmbeddingTableKind::Quantized")]] QuantizationMode quantization_mode,
   [[Specialize]] [[Optional("table_kind == EmbeddingTableKind::Quantized")]] QuantizationMethod quantization_method,
   [[Specialize]] uint32_t hadamard_size,
-  [[Axis("model_dim", "256")]] uint32_t dim_idx,
+  [[Specialize]] bool has_row_positions,
+  [[Specialize]] bool zero_beyond_rows,
+  [[Axis("if hadamard_size != 0 { model_dim / 4 } else { model_dim }", "256")]] uint32_t dim_idx,
   [[Axis("batch_size", "1")]] uint32_t batch_idx,
 ) {
   // TODO

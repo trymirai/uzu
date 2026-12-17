@@ -1,11 +1,11 @@
 package com.trymirai.playground.engine
 
+import com.trymirai.uzu.DownloadState
 import com.trymirai.uzu.Downloader
 import com.trymirai.uzu.Engine
 import com.trymirai.uzu.EngineCallback
 import com.trymirai.uzu.EngineConfig
 import com.trymirai.uzu.create
-import com.trymirai.uzu.downloadmanager.DownloadState
 import com.trymirai.uzu.nagare.ChatSession
 import com.trymirai.uzu.nagare.TextToSpeechSession
 import com.trymirai.uzu.shoji.ChatConfig
@@ -20,7 +20,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
-/** The app's one engine and the catalog it publishes, refreshed whenever the engine reports a change. */
+/** The app's one engine, its catalog, and where each model's download stands, read again whenever one changes. */
 class EngineRepository {
     private val _failure = MutableStateFlow<String?>(null)
 
@@ -63,9 +63,11 @@ class EngineRepository {
         return engine.textToSpeech(engine.requireModel(identifier))
     }
 
-    fun download(model: Model) = withDownloader(model) { it.resume() }
+    /** Starts downloading [model], or continues a download that was paused. */
+    fun download(model: Model) = withDownloader(model) { it.start() }
 
-    fun pause(model: Model) = withDownloader(model) { it.pause() }
+    /** Stops downloading [model], keeping what was fetched. */
+    fun pause(model: Model) = withDownloader(model) { it.stop() }
 
     fun delete(model: Model) = withDownloader(model) { it.delete() }
 

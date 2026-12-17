@@ -118,9 +118,10 @@ struct Block {
 impl Block {
     fn new() -> Self {
         let num_rows = HEAD_VOCAB_SIZES.iter().sum::<u32>();
+        let row_dim = EMBEDDING_DIM / num_heads(&hasher());
         let channels = STREAM_COUNT * MODEL_DIM;
         let tensors = [
-            ("ngram_embedding.weights", vec![num_rows, EMBEDDING_DIM / num_heads(&hasher())]),
+            ("ngram_embedding.records", vec![num_rows, row_dim]),
             ("key_projection.weights.weights", vec![channels, EMBEDDING_DIM]),
             ("value_projection.weights.weights", vec![MODEL_DIM, EMBEDDING_DIM]),
             ("key_norm.scales", vec![STREAM_COUNT, MODEL_DIM]),
@@ -130,6 +131,7 @@ impl Block {
         ];
         let spec = r#"{"type": "FullPrecisionSpec", "layout": "output_input"}"#;
         let mut header = serde_json::json!({"__metadata__": {
+            "ngram_embedding.spec": r#"{"type": "InterleavedRowsSpec", "quantization_spec": null, "float_dtype": "float32"}"#,
             "key_projection.weights.spec": spec,
             "value_projection.weights.spec": spec,
         }});
@@ -141,6 +143,9 @@ impl Block {
             header[name] =
                 serde_json::json!({"dtype": DataType::F32, "shape": shape, "data_offsets": [start, data.len()]});
         }
+        // Unquantized records are the rows' f32 values, stored as bytes.
+        header["ngram_embedding.records"]["dtype"] = serde_json::json!(DataType::U8);
+        header["ngram_embedding.records"]["shape"] = serde_json::json!([num_rows, row_dim * 4]);
         let header = serde_json::to_vec(&header).expect("safetensors header");
         let path = std::env::temp_dir().join(format!("uzu-ngram-injection-{}.safetensors", std::process::id()));
         std::fs::write(&path, [(header.len() as u64).to_le_bytes().as_slice(), &header, &data].concat())
@@ -154,7 +159,6 @@ impl Block {
             has_scale: true,
             has_biases: false,
         };
-        // Both configs carry a private `type` tag, so they can only be built through serde.
         let config = serde_json::from_value::<NGramInjectionConfig>(serde_json::json!({
             "type": "NGramInjectionConfig",
             "hash_config": hasher(),
@@ -212,11 +216,12 @@ impl Block {
     ) -> Vec<f32> {
         let num_tokens = tokens.len() as u32;
         let ngram_ids = self.block.ngram_ids(state, tokens, parents);
-        let rows = embedding_table_disk::lookup(&[(self.block.ngram_embedding(), ngram_ids)])
+        let rows = embedding_table_disk::start_lookup(&[(self.block.ngram_embedding(), ngram_ids)], None)
+            .finish()
             .expect("lookup")
             .pop()
             .expect("one lookup, one result");
-        self.block.prepare(state, tokens, rows);
+        self.block.fill_rows(state, tokens, rows);
 
         let batch_dim = match parents {
             None => BatchTopology::flat(num_tokens),

@@ -49,7 +49,7 @@ fn get_test_data<T: DataTypeRepr + Float>(
 fn get_output<T: DataTypeRepr + Float, B: Backend>(input: &Input<T>) -> Vec<T> {
     let context = block_on(B::Context::new()).expect("Failed to create Context");
 
-    let kernel = <<B as Backend>::Kernels as Kernels>::PoolingMeanKernel::new(&context, T::data_type())
+    let kernel = <<B as Backend>::Kernels as Kernels<B>>::PoolingMeanKernel::new(&context, T::data_type())
         .expect("Failed to create PoolingMeanKernel");
 
     let output_len = (input.batch_size * input.hidden_dim) as usize;

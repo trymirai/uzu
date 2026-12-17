@@ -1,5 +1,5 @@
-mod same_origin;
+mod lazy;
 mod shared_access;
 
-pub use same_origin::same_origin;
+pub use lazy::Lazy;
 pub use shared_access::SharedAccess;

@@ -13,6 +13,8 @@ pub struct Message {
     #[serde(deserialize_with = "deserialize_trimmed_role")]
     pub role: ChatRole,
     pub content: Option<Content>,
+    #[serde(default)]
+    pub preserve_whitespace: bool,
 }
 
 fn deserialize_trimmed_role<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ChatRole, D::Error> {
@@ -24,7 +26,7 @@ impl From<Message> for CommonMessage {
     fn from(message: Message) -> Self {
         CommonMessage {
             content: match message.content {
-                Some(content) => content.blocks(&message.role),
+                Some(content) => content.blocks(&message.role, message.preserve_whitespace),
                 None => Vec::new(),
             },
             role: message.role,

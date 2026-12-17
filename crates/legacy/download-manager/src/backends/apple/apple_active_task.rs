@@ -4,14 +4,13 @@ use std::{
 };
 
 use block2::RcBlock;
-use kiban::fs;
 use objc2::rc::Retained;
 use objc2_foundation::{NSData, NSURLSessionDownloadTask};
 use tokio::sync::oneshot::channel as tokio_oneshot_channel;
 
 use crate::backends::{
     ActiveTask, BackendError,
-    apple::{AppleBackendError, AppleEventRegistry},
+    apple::{AppleBackendError, AppleEventRegistry, ResumeData},
 };
 
 pub struct AppleActiveTask {
@@ -66,7 +65,7 @@ impl ActiveTask for AppleActiveTask {
             }
         }
         let resume_data = receiver.await.map_err(AppleBackendError::CallbackDropped)?;
-        fs::asyn::write(resume_artifact_path, resume_data).await?;
+        ResumeData::new(resume_data).store(resume_artifact_path).await?;
         Ok(())
     }
 

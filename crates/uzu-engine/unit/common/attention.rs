@@ -11,7 +11,7 @@ pub(crate) fn kv_layout<B: Backend>(
     head_dim: u32,
     num_kv_heads: u32,
 ) -> KVLayout {
-    <B::Kernels as Kernels>::AttentionKernel::new(
+    <B::Kernels as Kernels<B>>::AttentionKernel::new(
         context,
         AttentionKernelConfig {
             head_dim,

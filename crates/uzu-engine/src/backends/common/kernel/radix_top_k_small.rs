@@ -1,21 +1,19 @@
-use crate::backends::common::{Backend, BufferMut, BufferRef, CommandBuffer, Kernels};
+use crate::backends::common::{Backend, BufferMut, BufferRef, Encoder};
 
 pub const MAX_K: u32 = 512;
 
-pub trait RadixTopKSmall: Sized + Send + Sync {
-    type Backend: Backend<Kernels: Kernels<RadixTopKSmall = Self>>;
-
-    fn new(context: &<Self::Backend as Backend>::Context) -> Result<Self, <Self::Backend as Backend>::Error>;
+pub trait RadixTopKSmall<B: Backend>: Sized + Send + Sync {
+    fn new(context: &B::Context) -> Result<Self, B::Error>;
 
     fn encode(
         &self,
-        input: impl BufferRef<Backend = Self::Backend>,
-        output_ids: impl BufferMut<Backend = Self::Backend>,
-        output_scores: impl BufferMut<Backend = Self::Backend>,
+        input: impl BufferRef<B>,
+        output_ids: impl BufferMut<B>,
+        output_scores: impl BufferMut<B>,
         rows: u32,
         columns: u32,
         k: u32,
         sorted: bool,
-        command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<(), <Self::Backend as Backend>::Error>;
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<(), B::Error>;
 }

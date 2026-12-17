@@ -4,7 +4,7 @@ use derive_more::Debug;
 use thiserror::Error;
 
 use crate::{
-    backends::common::{Backend, CommandBuffer, CommandBufferEncoding},
+    backends::common::{Backend, CommandBufferEncoding, Encoder},
     config::{
         activation::{AnyActivation, silu::SiLU},
         mlp::dense_mlp::DenseMLPConfig,
@@ -54,7 +54,7 @@ impl<B: Backend> DenseMlp<B> {
         ) {
             return Err(DenseMlpNewError::UnsupportedConfiguration("soft-capped SiLU activation"));
         }
-        let (up, up_input_hadamard_factors) = <dyn Linear<B>>::new_with_input_rht(
+        let (up, input_hadamard_factors) = <dyn Linear<B>>::new_with_input_rht(
             model_dimension,
             2 * hidden_dimension,
             data_type,
@@ -91,7 +91,7 @@ impl<B: Backend> DenseMlp<B> {
                 gate,
                 down,
             },
-            up_input_hadamard_factors,
+            input_hadamard_factors,
         ))
     }
 }
@@ -101,7 +101,7 @@ impl<B: Backend> Mlp<B> for DenseMlp<B> {
         &self,
         input: B::ScratchBuffer,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, MlpEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("mlp (dense)");
 

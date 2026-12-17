@@ -18,7 +18,7 @@ import generated.activation_type;
   [[Specialize]] ActivationType act_type,
   ThreadContext thread_context,
   [[Groups("suffix_len")]] uint32_t token_idx,
-  [[Groups("num_v_heads")]] uint32_t hv_idx,
+  [[Groups("num_v_heads.div_ceil(4)")]] uint32_t head_group,
   [[Threads("128")]] uint32_t tid,
 ) {
   // TODO

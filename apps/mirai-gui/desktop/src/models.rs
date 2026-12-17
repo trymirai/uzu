@@ -171,54 +171,70 @@ pub fn reasoning_support(model: &Model) -> ReasoningSupport {
     encoding_support(model).map(|support| support.reasoning).unwrap_or_default()
 }
 
-// Serialized by variant name; the client matches on these strings.
+/// The engine's download state of a model, as the client receives it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelDownloadState {
+    pub phase: Phase,
+    /// Absent until the engine knows the model's files.
+    pub total_bytes: Option<i64>,
+    pub downloaded_bytes: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    // Orders this state against every other the client receives for the model, from snapshots
+    // and events alike.
+    pub seq: u64,
+}
+
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PhaseKind {
-    Initializing,
+#[serde(rename_all = "camelCase")]
+pub enum Phase {
     NotDownloaded,
+    Waiting,
     Downloading,
-    Paused,
     Downloaded,
-    Locked,
     Error,
 }
 
-impl From<&DownloadPhase> for PhaseKind {
+impl From<&DownloadPhase> for Phase {
     fn from(phase: &DownloadPhase) -> Self {
         match phase {
-            DownloadPhase::Initializing {} => PhaseKind::Initializing,
-            DownloadPhase::NotDownloaded {} => PhaseKind::NotDownloaded,
-            DownloadPhase::Downloading {} => PhaseKind::Downloading,
-            DownloadPhase::Paused {} => PhaseKind::Paused,
-            DownloadPhase::Downloaded {} => PhaseKind::Downloaded,
-            DownloadPhase::Locked {
-                ..
-            } => PhaseKind::Locked,
+            DownloadPhase::NotDownloaded {} => Phase::NotDownloaded,
+            DownloadPhase::Waiting {} => Phase::Waiting,
+            DownloadPhase::Downloading {} => Phase::Downloading,
+            DownloadPhase::Downloaded {} => Phase::Downloaded,
             DownloadPhase::Error {
                 ..
-            } => PhaseKind::Error,
+            } => Phase::Error,
         }
     }
 }
 
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct ModelDownloadState {
-    pub total_kbytes: u64,
-    pub downloaded_kbytes: u64,
-    pub phase: PhaseKind,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    // Event sequence at the time of the snapshot; download events carry theirs.
-    pub seq: u64,
+impl ModelDownloadState {
+    pub fn new(
+        state: &DownloadState,
+        seq: u64,
+    ) -> Self {
+        Self {
+            phase: Phase::from(&state.phase),
+            total_bytes: state.total_bytes,
+            downloaded_bytes: state.downloaded_bytes,
+            error: match &state.phase {
+                DownloadPhase::Error {
+                    message,
+                } => Some(message.clone()),
+                _ => None,
+            },
+            seq,
+        }
+    }
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineModel {
+    /// The repository of a downloadable model; the directory name of one served from LOCAL_PATH.
     pub identifier: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repo_id: Option<String>,
     pub vendor: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vendor_icons: Option<VendorIcons>,
@@ -238,51 +254,24 @@ pub struct EngineModel {
     pub state: ModelDownloadState,
 }
 
-// Models served from a plain directory (LOCAL_PATH) have nothing to download.
-pub fn model_download_state(
+/// The state of a model in the catalog. One served from a plain directory has nothing to
+/// download and is there for as long as it is listed.
+fn model_download_state(
     model: &Model,
     state: Option<&DownloadState>,
     seq: u64,
 ) -> ModelDownloadState {
-    if model.is_downloadable() {
-        map_download_state(state, seq)
-    } else {
-        ModelDownloadState {
-            total_kbytes: 0,
-            downloaded_kbytes: 0,
-            phase: PhaseKind::Downloaded,
-            error: None,
-            seq,
-        }
-    }
-}
-
-pub fn map_download_state(
-    state: Option<&DownloadState>,
-    seq: u64,
-) -> ModelDownloadState {
-    let Some(state) = state else {
-        return ModelDownloadState {
-            total_kbytes: 0,
-            downloaded_kbytes: 0,
-            phase: PhaseKind::Initializing,
-            error: None,
-            seq,
-        };
+    let present = DownloadState {
+        total_bytes: None,
+        downloaded_bytes: 0,
+        phase: DownloadPhase::Downloaded {},
     };
-    let error = match &state.phase {
-        DownloadPhase::Error {
-            message,
-        } => Some(message.clone()),
-        _ => None,
+    let state = match (model.is_downloadable(), state) {
+        (true, Some(state)) => state.clone(),
+        (true, None) => DownloadState::default(),
+        (false, _) => present,
     };
-    ModelDownloadState {
-        total_kbytes: (state.total_bytes.max(0) as u64) / 1024,
-        downloaded_kbytes: (state.downloaded_bytes.max(0) as u64) / 1024,
-        phase: PhaseKind::from(&state.phase),
-        error,
-        seq,
-    }
+    ModelDownloadState::new(&state, seq)
 }
 
 #[derive(Serialize)]
@@ -320,7 +309,6 @@ pub fn engine_model(
     let vendor = model.family.as_ref().map(|f| &f.vendor).or_else(|| model.quantization.as_ref().map(|q| &q.vendor));
     EngineModel {
         identifier: model.identifier.clone(),
-        repo_id: model.repo_ids().first().cloned(),
         vendor: vendor.map(|v| v.name()).unwrap_or_default(),
         vendor_icons: vendor.and_then(vendor_icons),
         name: model.name(),
@@ -338,93 +326,50 @@ pub fn engine_model(
 
 pub fn find_in(
     models: Vec<Model>,
-    repo_id: &str,
+    identifier: &str,
 ) -> Option<Model> {
-    let local: Vec<Model> = models.into_iter().filter(|m| m.is_on_device()).collect();
-    local
-        .iter()
-        .find(|m| m.repo_ids().first().is_some_and(|id| id == repo_id))
-        .or_else(|| local.iter().find(|m| m.repo_ids().iter().any(|id| id == repo_id)))
-        // LOCAL_PATH models have no repo id; the client keys them by identifier.
-        .or_else(|| local.iter().find(|m| m.identifier == repo_id))
-        .cloned()
+    models.into_iter().find(|m| m.is_on_device() && m.identifier == identifier)
 }
 
-// List-based lookup on purpose: engine.model() can mis-resolve when provider
-// keys are registered.
-pub async fn find_chat_model(repo_id: &str) -> AppResult<Model> {
+pub async fn find_chat_model(identifier: &str) -> AppResult<Model> {
     let engine = engine().await?;
     let models = engine.models_for_chat().await?;
-    find_in(models, repo_id).ok_or_else(|| AppError::msg(format!("Model not found: {repo_id}")))
+    find_in(models, identifier).ok_or_else(|| AppError::msg(format!("Model not found: {identifier}")))
 }
 
-// Cleanup enumerates by engine identifier (download_states' key), not repo_id.
-// Searches every engine list, not just chat: the model cache is shared with
+// Searches every kind of model, not just chat: the model cache is shared with
 // other uzu-based apps, so it can hold weights this app never downloads.
-pub async fn find_model_by_identifier(identifier: &str) -> Option<Model> {
-    let engine = engine().await.ok()?;
-    for models in [
-        engine.models_for_chat().await.ok(),
-        engine.models_for_text_to_speech().await.ok(),
-        engine.models_for_classification().await.ok(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Some(model) = models.into_iter().find(|m| m.identifier == identifier) {
-            return Some(model);
-        }
-    }
-    None
-}
-
-pub async fn find_downloadable_model(key: &str) -> AppResult<Model> {
+pub async fn find_downloadable_model(identifier: &str) -> AppResult<Model> {
     let engine = engine().await?;
-    let chat = engine.models_for_chat().await?;
-    if let Some(model) = find_in(chat, key) {
-        return Ok(model);
-    }
-    find_model_by_identifier(key).await.ok_or_else(|| AppError::msg(format!("Model not found: {key}")))
+    let models = engine.models_downloadable().await?;
+    models
+        .into_iter()
+        .find(|m| m.identifier == identifier)
+        .ok_or_else(|| AppError::msg(format!("Model not found: {identifier}")))
 }
 
+/// The chat models the engine lists and where each stands. Fails while the engine has no
+/// catalog; calling again makes it try for one again.
 #[tauri::command]
 pub async fn chat_models_get(
     app: tauri::AppHandle,
     state: tauri::State<'_, crate::downloads::DownloadsState>,
-) -> AppResult<ModelCatalog> {
+) -> AppResult<Vec<EngineModel>> {
     let engine = engine().await?;
     crate::downloads::ensure_watcher(app, &state);
-    let (models, complete) = engine.catalog_snapshot().await?;
+    let models = with_engine_log(engine.models()).await?;
     // Taken before the states: an event emitted while they are read then
     // carries a newer seq than this snapshot and wins on the client.
     let seq = state.event_seq();
-    let states = engine.download_states().await;
-    let local: Vec<Model> = models.into_iter().filter(|m| m.is_on_device() && m.is_chat_capable()).collect();
-    state.remember_repo_ids(&local).await;
-    let mut result = Vec::with_capacity(local.len());
-    for model in &local {
-        let reasoning = reasoning_support(model);
-        let state = model_download_state(model, states.get(&model.identifier), seq);
-        result.push(engine_model(model, state, reasoning));
-    }
-    Ok(ModelCatalog {
-        models: result,
-        complete,
-        refreshing: engine.catalog_is_refreshing(),
-    })
-}
-
-#[tauri::command]
-pub async fn chat_models_refresh() -> AppResult<()> {
-    with_engine_log(engine().await?.refresh_catalog()).await?;
-    Ok(())
-}
-
-#[derive(Serialize)]
-pub struct ModelCatalog {
-    pub models: Vec<EngineModel>,
-    pub complete: bool,
-    pub refreshing: bool,
+    let states = with_engine_log(engine.download_states()).await?;
+    Ok(models
+        .iter()
+        .filter(|model| model.is_on_device() && model.is_chat_capable())
+        .map(|model| {
+            let state = model_download_state(model, states.get(&model.identifier), seq);
+            engine_model(model, state, reasoning_support(model))
+        })
+        .collect())
 }
 
 #[cfg(test)]

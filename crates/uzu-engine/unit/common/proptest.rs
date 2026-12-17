@@ -48,22 +48,22 @@ pub struct TestResults<T> {
 }
 
 macro_rules! for_each_context {
-    ($CONTEXTES:ident, |$CONTEXT_NAME:ident: $CONTEXT_TYPE:ident| $body:expr) => {
+    ($CONTEXTES:ident, |$CONTEXT_NAME:ident: &$BACKEND:ident::Context| $body:expr) => {
         crate::tests::proptest::TestResults {
             #[cfg(backend = "metal")]
             metal: ({
-                type $CONTEXT_TYPE = <crate::backends::metal::Metal as crate::backends::common::Backend>::Context;
+                type $BACKEND = crate::backends::metal::Metal;
                 let $CONTEXT_NAME = $CONTEXTES.metal.as_ref();
                 $body
             })?,
             #[cfg(backend = "vulkan")]
             vulkan: ({
-                type $CONTEXT_TYPE = <crate::backends::vulkan::Vulkan as crate::backends::common::Backend>::Context;
+                type $BACKEND = crate::backends::vulkan::Vulkan;
                 let $CONTEXT_NAME = $CONTEXTES.vulkan.as_ref();
                 $body
             })?,
             cpu: ({
-                type $CONTEXT_TYPE = <crate::backends::cpu::Cpu as crate::backends::common::Backend>::Context;
+                type $BACKEND = crate::backends::cpu::Cpu;
                 let $CONTEXT_NAME = $CONTEXTES.cpu.as_ref();
                 $body
             })?,

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::{
-    backends::common::{Backend, BufferRef, CommandBuffer, kernel::ActivationFormat},
+    backends::common::{Backend, BufferRef, Encoder, kernel::ActivationFormat},
     encodable_block::linear::LinearInput,
 };
 mod scalar;
@@ -26,6 +26,18 @@ impl<B: Backend> InputPreparation<B> {
         }
     }
 
+    /// Whether parts with these preparations, the same rotation and format can share one prepared input.
+    pub fn shares_input(
+        &self,
+        other: &Self,
+    ) -> bool {
+        match (self, other) {
+            (Self::Trellis(preparation), Self::Trellis(other)) => Arc::ptr_eq(preparation, other),
+            (Self::Scalar(_), Self::Scalar(_)) => true,
+            _ => false,
+        }
+    }
+
     pub fn is_identity(&self) -> bool {
         matches!(self, Self::Scalar(preparation) if preparation.is_identity())
     }
@@ -43,10 +55,10 @@ impl<B: Backend> InputPreparation<B> {
 
     pub fn prepare(
         &self,
-        input: impl BufferRef<Backend = B>,
+        input: impl BufferRef<B>,
         batch_dim: u32,
         format: ActivationFormat,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<Option<LinearInput<B>>, B::Error> {
         match self {
             Self::Scalar(preparation) => preparation.prepare(input, batch_dim, format, command_buffer),
@@ -60,7 +72,7 @@ impl<B: Backend> InputPreparation<B> {
         offset: usize,
         batch_dim: u32,
         format: ActivationFormat,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<LinearInput<B>, B::Error> {
         match self {
             Self::Scalar(preparation) => preparation.prepare_owned(input, offset, batch_dim, format, command_buffer),

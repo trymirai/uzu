@@ -16,6 +16,7 @@ mod gdn;
 mod linearize_tree;
 mod logit_transform;
 mod matmul;
+mod moe;
 mod ngram_injection;
 mod normalization;
 mod pooling;
@@ -32,14 +33,13 @@ include!(concat!(env!("OUT_DIR"), "/cpu.rs"));
 
 pub struct CpuKernels;
 
-impl Kernels for CpuKernels {
-    type Backend = Cpu;
-
+impl Kernels<Cpu> for CpuKernels {
     autogen_kernels!();
     type AttentionKernel = attention::AttentionCpuKernel;
     type IndexerKernel = Unsupported<Cpu>;
     type DeltaNetChunkedPrefill = Unsupported<Cpu>;
     type DeltaNetTreeVerify = Unsupported<Cpu>;
     type MatmulKernel = matmul::MatmulCpuKernel;
+    type MoeKernel = moe::CpuMoeKernel;
     type RadixTopKSmall = radix_top_k_small::CpuRadixTopKSmall;
 }

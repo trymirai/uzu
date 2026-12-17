@@ -1,7 +1,7 @@
 import definitions;
 import matmul.common.matmul;
 import matmul.common.loader;
-import generated.gemm_tiling;
+import generated.gemm;
 import matmul.gemm.common.operands;
 import matmul.gemm.common.simdgroup_mma_core;
 
@@ -15,23 +15,23 @@ public void gemm_simdgroup<A : IStorageFloat, B : IStorageFloat, D : IStorageFlo
   uint2 threadgroup_position,
   ThreadContext thread_context,
 ) {
-  if (tiling == GemmTiling.Tile8x32x32_Simdgroups1x1) {
+  if (tiling == GemmTiling.Tile8x32x32Simdgroups1x1) {
     simdgroup_mma_core_run<A, B, D, R, SA, SB, 8, 32, 32, 1, 1>(
       left, right, d, output_bias, params, threadgroup_position, thread_context
     );
-  } else if (tiling == GemmTiling.Tile64x32x32_Simdgroups2x2) {
+  } else if (tiling == GemmTiling.Tile64x32x32Simdgroups2x2) {
     simdgroup_mma_core_run<A, B, D, R, SA, SB, 64, 32, 32, 2, 2>(
       left, right, d, output_bias, params, threadgroup_position, thread_context
     );
-  } else if (tiling == GemmTiling.Tile64x64x16_Simdgroups2x2) {
+  } else if (tiling == GemmTiling.Tile64x64x16Simdgroups2x2) {
     simdgroup_mma_core_run<A, B, D, R, SA, SB, 64, 64, 16, 2, 2>(
       left, right, d, output_bias, params, threadgroup_position, thread_context
     );
-  } else if (tiling == GemmTiling.Tile64x64x32_Simdgroups2x2) {
+  } else if (tiling == GemmTiling.Tile64x64x32Simdgroups2x2) {
     simdgroup_mma_core_run<A, B, D, R, SA, SB, 64, 64, 32, 2, 2>(
       left, right, d, output_bias, params, threadgroup_position, thread_context
     );
-  } else if (tiling == GemmTiling.Tile32x32x32_Simdgroups2x2) {
+  } else if (tiling == GemmTiling.Tile32x32x32Simdgroups2x2) {
     simdgroup_mma_core_run<A, B, D, R, SA, SB, 32, 32, 32, 2, 2>(
       left, right, d, output_bias, params, threadgroup_position, thread_context
     );

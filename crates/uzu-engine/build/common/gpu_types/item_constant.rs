@@ -5,16 +5,20 @@ use syn::{
     TypePath, UnOp,
 };
 
+use crate::common::gpu_types::parse_doc_comments;
+
 #[derive(Debug)]
 pub struct GpuTypeConstant {
     pub name: Box<str>,
     pub ty: Box<str>,
     pub array_length: Option<Box<str>>,
     pub value_expression: Box<str>,
+    pub docs: Box<[Box<str>]>,
 }
 
 impl GpuTypeConstant {
     pub fn parse(item: ItemConst) -> anyhow::Result<Self> {
+        let docs = parse_doc_comments(&item.attrs);
         let (ty, array_length) = match *item.ty {
             Type::Array(array) => (*array.elem, Some(render_const_expr(&array.len, false)?.into())),
             ty => (ty, None),
@@ -36,6 +40,7 @@ impl GpuTypeConstant {
             ty: path.into_token_stream().to_string().into(),
             array_length,
             value_expression,
+            docs,
         })
     }
 }

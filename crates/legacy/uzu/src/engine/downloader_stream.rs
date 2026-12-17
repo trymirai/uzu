@@ -1,30 +1,31 @@
-use shoji::types::model::ModelIdentifier;
-use tokio_stream::{StreamExt, wrappers::BroadcastStream};
+use tokio::sync::watch;
 
 use crate::{helpers::SharedAccess, storage::DownloadState};
 
+/// The states of a model while work on it is in progress, ending with the state it settles in.
+/// A model nothing is being done to yields no states.
 #[bindings::export(Class(Stream))]
 #[derive(Clone)]
 pub struct DownloaderStream {
-    identifier: ModelIdentifier,
-    stream: SharedAccess<Option<BroadcastStream<(ModelIdentifier, DownloadState)>>>,
+    states: SharedAccess<States>,
+}
+
+enum States {
+    Unread(watch::Receiver<DownloadState>),
+    Following(watch::Receiver<DownloadState>),
+    Ended,
 }
 
 impl DownloaderStream {
-    pub fn new(
-        identifier: ModelIdentifier,
-        stream: BroadcastStream<(ModelIdentifier, DownloadState)>,
-    ) -> Self {
+    pub(crate) fn new(states: watch::Receiver<DownloadState>) -> Self {
         Self {
-            identifier,
-            stream: SharedAccess::new(Some(stream)),
+            states: SharedAccess::new(States::Unread(states)),
         }
     }
 
-    pub fn empty(identifier: ModelIdentifier) -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
-            identifier,
-            stream: SharedAccess::new(None),
+            states: SharedAccess::new(States::Ended),
         }
     }
 }
@@ -33,27 +34,21 @@ impl DownloaderStream {
 impl DownloaderStream {
     #[bindings::export(Method(StreamNext))]
     pub async fn next(&self) -> Option<DownloadState> {
-        let mut stream_guard = self.stream.lock().await;
-        let stream = stream_guard.as_mut()?;
-        while let Some(result) = stream.next().await {
-            match result {
-                Ok((identifier, state)) => {
-                    if identifier == self.identifier {
-                        if !state.is_in_progress() {
-                            *stream_guard = None;
-                        }
-                        return Some(state);
-                    }
-                },
-                Err(error) => {
-                    tracing::warn!(
-                        identifier = self.identifier,
-                        ?error,
-                        "downloader progress stream lagged; some updates were dropped"
-                    );
-                },
-            }
+        let mut states = self.states.lock().await;
+        let (mut receiver, was_in_progress) = match std::mem::replace(&mut *states, States::Ended) {
+            States::Unread(receiver) => (receiver, false),
+            States::Following(mut receiver) => {
+                receiver.changed().await.ok()?;
+                (receiver, true)
+            },
+            States::Ended => return None,
+        };
+        let state = receiver.borrow_and_update().clone();
+        if state.is_in_progress() {
+            *states = States::Following(receiver);
+            Some(state)
+        } else {
+            was_in_progress.then_some(state)
         }
-        None
     }
 }

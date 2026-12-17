@@ -1,5 +1,6 @@
 mod accessibility;
 mod backend;
+mod checkpoint;
 mod family;
 mod model;
 mod model_identifier;
@@ -12,6 +13,7 @@ mod vendor;
 
 pub use accessibility::ModelAccessibility;
 pub use backend::ModelBackend;
+pub use checkpoint::Checkpoint;
 pub use family::ModelFamily;
 pub use model::Model;
 pub use model_identifier::ModelIdentifier;

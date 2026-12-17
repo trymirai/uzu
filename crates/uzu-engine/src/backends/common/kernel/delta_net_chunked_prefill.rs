@@ -1,7 +1,7 @@
 #[cfg(any(backend = "webgpu", backend = "cpu"))]
 use crate::backends::common::kernel::Unsupported;
 use crate::{
-    backends::common::{Backend, CommandBuffer, GpuBuffer, Kernels},
+    backends::common::{Backend, Encoder, GpuBuffer},
     data_type::DataType,
 };
 
@@ -9,7 +9,7 @@ pub struct DeltaNetChunkedPrefillArgs<'a, B: Backend> {
     pub in_projected: &'a B::ScratchBuffer,
     pub a_log: &'a B::GlobalGpuBuffer,
     pub dt_bias: &'a B::GlobalGpuBuffer,
-    pub ssm_state: &'a mut dyn GpuBuffer<Backend = B>,
+    pub ssm_state: &'a mut dyn GpuBuffer<B>,
     pub delta_output: &'a mut B::ScratchBuffer,
     pub num_heads: u32,
     pub num_groups: u32,
@@ -19,15 +19,13 @@ pub struct DeltaNetChunkedPrefillArgs<'a, B: Backend> {
     pub suffix_len: u32,
 }
 
-pub trait DeltaNetChunkedPrefill: Sized + Send + Sync {
-    type Backend: Backend<Kernels: Kernels<DeltaNetChunkedPrefill = Self>>;
-
+pub trait DeltaNetChunkedPrefill<B: Backend>: Sized + Send + Sync {
     fn new(
-        context: &<Self::Backend as Backend>::Context,
+        context: &B::Context,
         outer_data_type: DataType,
         head_dim: u32,
         groups_per_head: u32,
-    ) -> Result<Option<Self>, <Self::Backend as Backend>::Error>;
+    ) -> Result<Option<Self>, B::Error>;
 
     fn should_use(
         &self,
@@ -36,15 +34,13 @@ pub trait DeltaNetChunkedPrefill: Sized + Send + Sync {
 
     fn encode(
         &self,
-        args: DeltaNetChunkedPrefillArgs<'_, Self::Backend>,
-        command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<(), <Self::Backend as Backend>::Error>;
+        args: DeltaNetChunkedPrefillArgs<'_, B>,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<(), B::Error>;
 }
 
 #[cfg(any(backend = "webgpu", backend = "cpu"))]
-impl<B: Backend<Kernels: Kernels<DeltaNetChunkedPrefill = Unsupported<B>>>> DeltaNetChunkedPrefill for Unsupported<B> {
-    type Backend = B;
-
+impl<B: Backend> DeltaNetChunkedPrefill<B> for Unsupported<B> {
     fn new(
         _context: &B::Context,
         _outer_data_type: DataType,
@@ -64,7 +60,7 @@ impl<B: Backend<Kernels: Kernels<DeltaNetChunkedPrefill = Unsupported<B>>>> Delt
     fn encode(
         &self,
         _args: DeltaNetChunkedPrefillArgs<'_, B>,
-        _command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        _command_buffer: &mut Encoder<B>,
     ) -> Result<(), B::Error> {
         match self.never {}
     }

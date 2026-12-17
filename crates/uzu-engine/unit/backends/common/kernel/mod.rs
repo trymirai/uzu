@@ -9,6 +9,7 @@ mod gdn;
 mod linearize_tree_test;
 mod logit_transform_test;
 mod matmul;
+mod moe_test;
 mod ngram_injection_test;
 mod normalization_test;
 mod pooling;

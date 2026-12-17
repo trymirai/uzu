@@ -60,9 +60,7 @@ pub(super) async fn ensure_session(
     let date_time_tool_enabled = resolve_tool_enabled(date_time_tool_enabled, model_size);
     let chart_tool_enabled = resolve_tool_enabled(chart_tool_enabled, model_size);
     let engine = engine().await?;
-    if model.is_downloadable()
-        && !matches!(engine.ready_download_state(&model).await?.phase, uzu::storage::DownloadPhase::Downloaded {})
-    {
+    if model.is_downloadable() && !engine.download_state(&model).await?.is_downloaded() {
         return Err(AppError::msg("Model is not downloaded"));
     }
     let mut guard = state.session.lock().await;

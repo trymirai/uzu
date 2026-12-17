@@ -66,13 +66,11 @@ fn render_section(
     let items: Vec<ListItem> = section_models
         .iter()
         .map(|(id, model_with_state)| match &model_with_state.state.phase {
-            DownloadPhase::Initializing {} => ListItem::new(format!("{} (Checking…)", id)),
             DownloadPhase::Downloaded {} => ListItem::new(format!("✓ {}", id)),
-            DownloadPhase::NotDownloaded {} => {
-                let size_mb = model_with_state.state.total_bytes as f64 / 1_000_000.0;
-                ListItem::new(format!("{} ({:.1} MB)", id, size_mb))
+            _ => match model_with_state.state.total_bytes {
+                Some(total_bytes) => ListItem::new(format!("{} ({:.1} MB)", id, total_bytes as f64 / 1_000_000.0)),
+                None => ListItem::new(id.clone()),
             },
-            _ => ListItem::new(id.clone()),
         })
         .collect();
 
@@ -164,20 +162,17 @@ fn render_downloading_model(
     let bytes_info = format!(
         "({:.1}/{:.1} MB - {:.1}%)",
         state.downloaded_bytes as f64 / 1_000_000.0,
-        state.total_bytes as f64 / 1_000_000.0,
+        state.total_bytes.unwrap_or(0) as f64 / 1_000_000.0,
         progress * 100.0
     );
     let (info, gauge_color, selected_border) = match &state.phase {
-        DownloadPhase::Initializing {} => (" [CHECKING]".to_string(), Color::Gray, Color::White),
         DownloadPhase::Downloading {} => (format!(" {bytes_info}"), Color::Cyan, Color::Blue),
-        DownloadPhase::Paused {} => (format!(" [PAUSED] {bytes_info}"), Color::Yellow, Color::Yellow),
-        DownloadPhase::Locked {
-            manager_id,
-        } => (format!(" [LOCKED BY {manager_id}] {bytes_info}"), Color::Yellow, Color::Yellow),
+        DownloadPhase::NotDownloaded {} => (format!(" [PAUSED] {bytes_info}"), Color::Yellow, Color::Yellow),
+        DownloadPhase::Waiting {} => (format!(" [WAITING] {bytes_info}"), Color::Yellow, Color::Yellow),
         DownloadPhase::Error {
             message,
         } => (format!(" [ERROR: {message}]"), Color::Red, Color::Red),
-        DownloadPhase::NotDownloaded {} | DownloadPhase::Downloaded {} => (String::new(), Color::Gray, Color::White),
+        DownloadPhase::Downloaded {} => (String::new(), Color::Gray, Color::White),
     };
     let available_width = area.width.saturating_sub(2) as usize;
     let name = truncate_name_for_label(id, &info, available_width, is_selected);
@@ -222,8 +217,12 @@ fn render_help(
     let helpers = app.get_helpers(models);
     let help_text = helpers.join("  |  ");
 
+    let title = match app.registry_status() {
+        Some(status) => format!("Help · {status}"),
+        None => "Help".to_string(),
+    };
     let help = Paragraph::new(help_text)
-        .block(Block::default().borders(Borders::ALL).title("Help"))
+        .block(Block::default().borders(Borders::ALL).title(title))
         .style(Style::default().fg(Color::Gray));
 
     frame.render_widget(help, area);

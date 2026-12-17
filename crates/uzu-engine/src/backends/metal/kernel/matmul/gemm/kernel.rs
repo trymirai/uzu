@@ -1,13 +1,19 @@
-use std::collections::{HashMap, hash_map::Entry};
+use std::sync::Arc;
 
 use crate::{
     backends::{
         common::{
             Backend, BufferMut, BufferRef, CommandBufferEncoding,
-            gpu_types::gemm::{GemmBPrologueKind, GemmDTransform},
-            kernel::matmul::{
-                Int8CodeLayout, MatmulA, MatmulArguments, MatmulB, MatmulOutput, MatmulShape, QuantParamsLayout,
-                QuantParamsStrides, QuantizedB,
+            gpu_types::{
+                gemm::{GemmBPrologueKind, GemmDTransform},
+                hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
+            },
+            kernel::{
+                kernel_cache::KernelCache,
+                matmul::{
+                    Int8CodeLayout, MatmulA, MatmulArguments, MatmulB, MatmulOutput, MatmulShape, QuantParamsLayout,
+                    QuantParamsStrides, QuantizedB,
+                },
             },
         },
         metal::{
@@ -23,7 +29,7 @@ use crate::{
             kernel::{
                 GemmMetalKernel, GemmSplitKReduceMetalKernel,
                 matmul::{
-                    MatmulMetalError, MatmulOutputWork,
+                    MatmulMetalError,
                     gemm::{
                         GemmEngine, GemmPlan,
                         selection::{GemmProblem, outer_block_k},
@@ -43,8 +49,8 @@ pub struct GemmKernel {
     input_data_type: DataType,
     output_data_type: DataType,
     trellis: TrellisGemm,
-    kernels: HashMap<(GemmSpecialization, DataType), GemmMetalKernel>,
-    split_k_reduce: HashMap<(GemmDTransform, DataType), GemmSplitKReduceMetalKernel>,
+    kernels: KernelCache<(GemmSpecialization, DataType), GemmMetalKernel>,
+    split_k_reduce: KernelCache<(GemmDTransform, DataType, bool), GemmSplitKReduceMetalKernel>,
 }
 
 impl GemmKernel {
@@ -62,62 +68,57 @@ impl GemmKernel {
             input_data_type,
             output_data_type,
             trellis: TrellisGemm::default(),
-            kernels: HashMap::new(),
-            split_k_reduce: HashMap::new(),
+            kernels: KernelCache::default(),
+            split_k_reduce: KernelCache::default(),
         }
     }
 
     fn get_or_create(
-        &mut self,
+        &self,
         context: &MetalContext,
         specialization: GemmSpecialization,
         output_data_type: DataType,
-    ) -> Result<&GemmMetalKernel, MetalError> {
-        match self.kernels.entry((specialization, output_data_type)) {
-            Entry::Occupied(entry) => Ok(entry.into_mut()),
-            Entry::Vacant(entry) => {
-                let kernel = GemmMetalKernel::new(
-                    context,
-                    self.input_data_type,
-                    self.weights_data_type,
-                    output_data_type,
-                    specialization.tiling,
-                    specialization.transpose_b,
-                    specialization.use_mxu,
-                    specialization.b_prologue,
-                    specialization.bits_per_b.unwrap_or(0),
-                    specialization.b_block_k.unwrap_or(0),
-                    specialization.a_prologue,
-                    specialization.a_group_size.unwrap_or(0),
-                    specialization.output_transform,
-                    specialization.alignment,
-                    specialization.signed_codes,
-                    specialization.gemm_b_layout,
-                    specialization.hoist_row_metadata,
-                )?;
-                Ok(entry.insert(kernel))
-            },
-        }
+    ) -> Result<Arc<GemmMetalKernel>, MetalError> {
+        self.kernels.get_or_try_insert((specialization, output_data_type), || {
+            GemmMetalKernel::new(
+                context,
+                self.input_data_type,
+                self.weights_data_type,
+                output_data_type,
+                specialization.tiling,
+                specialization.transpose_b,
+                specialization.use_mxu,
+                specialization.b_prologue,
+                specialization.bits_per_b.unwrap_or(0),
+                specialization.b_block_k.unwrap_or(0),
+                specialization.a_prologue,
+                specialization.a_group_size.unwrap_or(0),
+                specialization.output_transform,
+                specialization.alignment,
+                specialization.signed_codes,
+                specialization.gemm_b_layout,
+                specialization.hoist_row_metadata,
+                specialization.stage_rht,
+            )
+        })
     }
 
     fn get_or_create_split_k_reduce(
-        &mut self,
+        &self,
         context: &MetalContext,
         output_transform: GemmDTransform,
         partial_data_type: DataType,
-    ) -> Result<&GemmSplitKReduceMetalKernel, MetalError> {
-        match self.split_k_reduce.entry((output_transform, partial_data_type)) {
-            Entry::Occupied(entry) => Ok(entry.into_mut()),
-            Entry::Vacant(entry) => {
-                let kernel = GemmSplitKReduceMetalKernel::new(
-                    context,
-                    partial_data_type,
-                    self.output_data_type,
-                    output_transform,
-                )?;
-                Ok(entry.insert(kernel))
-            },
-        }
+        two_partitions: bool,
+    ) -> Result<Arc<GemmSplitKReduceMetalKernel>, MetalError> {
+        self.split_k_reduce.get_or_try_insert((output_transform, partial_data_type, two_partitions), || {
+            GemmSplitKReduceMetalKernel::new(
+                context,
+                partial_data_type,
+                self.output_data_type,
+                output_transform,
+                two_partitions,
+            )
+        })
     }
 
     fn problem(
@@ -125,7 +126,13 @@ impl GemmKernel {
         shape: MatmulShape,
         context: &MetalContext,
     ) -> GemmProblem {
-        GemmProblem::new(shape, self.weights_data_type, self.output_data_type, context.supports_mxu)
+        GemmProblem::new(
+            shape,
+            self.weights_data_type,
+            self.output_data_type,
+            context.supports_mxu,
+            context.gpu_core_count,
+        )
     }
 
     #[cfg(test)]
@@ -139,17 +146,16 @@ impl GemmKernel {
     }
 
     pub fn encode_plan(
-        &mut self,
+        &self,
         arguments: MatmulArguments<
             '_,
             Metal,
-            impl BufferRef<Backend = Metal>,
-            impl BufferRef<Backend = Metal>,
-            impl BufferMut<Backend = Metal>,
-            impl BufferRef<Backend = Metal>,
+            impl BufferRef<Metal>,
+            impl BufferRef<Metal>,
+            impl BufferMut<Metal>,
+            impl BufferRef<Metal>,
         >,
         plan: GemmPlan,
-        output_work: &MatmulOutputWork,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MatmulMetalError> {
         let shape = MatmulShape::from_arguments(&arguments);
@@ -166,16 +172,7 @@ impl GemmKernel {
             MatmulB::FullPrecision {
                 b: weights,
                 ..
-            } => self.encode_weights(
-                arguments.a,
-                weights,
-                None,
-                arguments.output,
-                shape,
-                plan,
-                output_work,
-                command_buffer,
-            ),
+            } => self.encode_weights(arguments.a, weights, None, arguments.output, shape, plan, command_buffer),
             MatmulB::Quantized(quantized) => self.encode_weights(
                 arguments.a,
                 quantized.codes,
@@ -183,7 +180,6 @@ impl GemmKernel {
                 arguments.output,
                 shape,
                 plan,
-                output_work,
                 command_buffer,
             ),
             MatmulB::Trellis {
@@ -197,15 +193,14 @@ impl GemmKernel {
         }
     }
 
-    fn encode_weights<WB: BufferRef<Backend = Metal>>(
-        &mut self,
-        a: MatmulA<impl BufferRef<Backend = Metal>>,
+    fn encode_weights<WB: BufferRef<Metal>>(
+        &self,
+        a: MatmulA<impl BufferRef<Metal>>,
         weights: WB,
-        quantized: Option<QuantizedB<WB>>,
-        output: MatmulOutput<'_, Metal, impl BufferMut<Backend = Metal>>,
+        quantized: Option<QuantizedB<Metal, WB>>,
+        output: MatmulOutput<'_, Metal, impl BufferMut<Metal>>,
         shape: MatmulShape,
         plan: GemmPlan,
-        output_work: &MatmulOutputWork,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MatmulMetalError> {
         let (m, n, k) = (shape.m, shape.n, shape.k);
@@ -220,12 +215,11 @@ impl GemmKernel {
         let soft_cap = d_transform.soft_cap;
         let rht_factors = d_transform.rht_factors;
         let output_transform = d_transform.mask();
-        let (output_bias, bias_after_rht, output_transform) =
-            if plan.split_k > 1 && rht_factors.is_some() && output_bias.is_some() {
-                (None, output_bias, output_transform.difference(GemmDTransform::BIAS))
-            } else {
-                (output_bias, None, output_transform)
-            };
+        if rht_factors.is_some() && !n.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE) {
+            return Err(MatmulMetalError::UnsupportedLayout {
+                path: "Gemm output RHT",
+            });
+        }
 
         let use_mxu = plan.engine == GemmEngine::Mxu;
         let gemm_b_layout = quantized.as_ref().map_or(GemmBLayout::RowMajor, |quantized| quantized.weights_layout);
@@ -328,12 +322,10 @@ impl GemmKernel {
                 plan,
                 output_transform,
                 output_bias,
+                rht_factors,
                 soft_cap,
                 command_buffer,
             )?;
-            if let Some(factors) = rht_factors {
-                output_work.apply(d.reborrow(), factors, bias_after_rht, m, n, command_buffer);
-            }
             return Ok(());
         }
 
@@ -408,13 +400,13 @@ impl GemmKernel {
     }
 
     fn encode_split_k(
-        &mut self,
-        a: MatmulA<impl BufferRef<Backend = Metal>>,
-        weights: impl BufferRef<Backend = Metal>,
-        scales: Option<impl BufferRef<Backend = Metal>>,
-        biases: Option<impl BufferRef<Backend = Metal>>,
-        zero_points: Option<impl BufferRef<Backend = Metal>>,
-        mut d: impl BufferMut<Backend = Metal>,
+        &self,
+        a: MatmulA<impl BufferRef<Metal>>,
+        weights: impl BufferRef<Metal>,
+        scales: Option<impl BufferRef<Metal>>,
+        biases: Option<impl BufferRef<Metal>>,
+        zero_points: Option<impl BufferRef<Metal>>,
+        mut d: impl BufferMut<Metal>,
         output_row_stride: u32,
         ab_scale: f32,
         scale_strides: QuantParamsStrides,
@@ -424,7 +416,8 @@ impl GemmKernel {
         gemm_b_layout: GemmBLayout,
         plan: GemmPlan,
         output_transform: GemmDTransform,
-        output_bias: Option<impl BufferRef<Backend = Metal>>,
+        output_bias: Option<impl BufferRef<Metal>>,
+        rht_factors: Option<&<Metal as Backend>::GlobalGpuBuffer>,
         soft_cap: Option<f32>,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MatmulMetalError> {
@@ -495,7 +488,7 @@ impl GemmKernel {
         )?;
 
         let elem = (m as usize) * (n as usize);
-        let partial_data_type = if a_int8.is_some() || tiling.is_small_batch_variant() {
+        let partial_data_type = if rht_factors.is_some() || a_int8.is_some() || tiling.is_small_batch_variant() {
             DataType::F32
         } else {
             self.output_data_type
@@ -528,8 +521,7 @@ impl GemmKernel {
 
         debug_assert_eq!(elem % 4, 0, "split-K reduce requires M*N divisible by 4");
         let group_count = ((elem as u32) / 4).div_ceil(256);
-        let reduce_transform =
-            output_transform.intersection(GemmDTransform::SCALE | GemmDTransform::BIAS | GemmDTransform::SOFT_CAP);
+        let reduce_transform = output_transform;
         let bias_arg = if reduce_transform.contains(GemmDTransform::BIAS) {
             output_bias
         } else {
@@ -540,12 +532,17 @@ impl GemmKernel {
         } else {
             None
         };
-        let reduce =
-            self.get_or_create_split_k_reduce(command_buffer.context(), reduce_transform, partial_data_type)?;
+        let reduce = self.get_or_create_split_k_reduce(
+            command_buffer.context(),
+            reduce_transform,
+            partial_data_type,
+            rht_factors.is_some() && split_k == 2,
+        )?;
         reduce.encode(
             &temp,
             d.reborrow(),
             bias_arg,
+            rht_factors,
             elem as u32,
             split_k,
             group_count,

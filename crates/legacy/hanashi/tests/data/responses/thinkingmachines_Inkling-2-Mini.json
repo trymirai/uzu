@@ -1,0 +1,66 @@
+[
+    {
+        "repo_id": "thinkingmachines/Inkling-2-Mini",
+        "parameters": {
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "Answer briefly."
+                },
+                {
+                    "role": "user",
+                    "content": "Hi"
+                }
+            ],
+            "tools": null,
+            "context": {}
+        },
+        "result": {
+            "prompt": "<|message_system|><|content_text|>Answer briefly.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hi<|end_message|>",
+            "completion": "<|message_model|><|content_thinking|> Think.\n<|end_message|><|message_model|><|content_text|> Hello.<|end_message|><|content_model_end_sampling|>"
+        },
+        "expectations": {
+            "reasoning": true,
+            "tool_call_names": []
+        }
+    },
+    {
+        "repo_id": "thinkingmachines/Inkling-2-Mini",
+        "parameters": {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Call echo."
+                }
+            ],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "echo",
+                        "description": "Return a string.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "text": {
+                                    "type": "string"
+                                }
+                            }
+                        }
+                    }
+                }
+            ],
+            "context": {}
+        },
+        "result": {
+            "prompt": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Return a string.\",\"name\":\"echo\",\"parameters\":{\"properties\":{\"text\":{\"type\":\"string\"}},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Call echo.<|end_message|>",
+            "completion": "<|message_model|>echo<|content_invoke_tool_json|>{\"name\":\"echo\",\"args\":{\"text\":\"<hi>\"}}<|end_message|><|content_model_end_sampling|>"
+        },
+        "expectations": {
+            "reasoning": false,
+            "tool_call_names": [
+                "echo"
+            ]
+        }
+    }
+]

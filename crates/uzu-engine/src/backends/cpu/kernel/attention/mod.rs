@@ -4,7 +4,6 @@ pub mod ancestor_attention;
 pub mod indexer_cache_update;
 pub mod kv_cache_update;
 pub mod prepare;
-pub mod stacked;
 
 mod compute;
 mod mask;
@@ -22,8 +21,7 @@ pub struct AttentionCpuKernel {
     config: AttentionKernelConfig,
 }
 
-impl AttentionKernel for AttentionCpuKernel {
-    type Backend = Cpu;
+impl AttentionKernel<Cpu> for AttentionCpuKernel {
     type Error = CpuError;
 
     fn new(
@@ -31,9 +29,6 @@ impl AttentionKernel for AttentionCpuKernel {
         config: AttentionKernelConfig,
     ) -> Result<Self, CpuError> {
         if config.sparse_compression_ratio.is_some() {
-            return Err(CpuError::NotSupported);
-        }
-        if config.token_logit_bias.is_some() && config.has_sinks {
             return Err(CpuError::NotSupported);
         }
         Ok(Self {
@@ -47,18 +42,12 @@ impl AttentionKernel for AttentionCpuKernel {
 
     fn encode(
         &self,
-        input: AttentionInput<
-            impl BufferRef<Backend = Cpu>,
-            impl BufferRef<Backend = Cpu>,
-            impl BufferRef<Backend = Cpu>,
-        >,
+        input: AttentionInput<impl BufferRef<Cpu>, impl BufferRef<Cpu>, impl BufferRef<Cpu>>,
         arguments: AttentionArguments<
-            '_,
-            Cpu,
-            impl BufferRef<Backend = Cpu>,
-            impl BufferRef<Backend = Cpu>,
-            impl BufferRef<Backend = Cpu>,
-            impl BufferRef<Backend = Cpu>,
+            impl BufferRef<Cpu>,
+            impl BufferRef<Cpu>,
+            impl BufferRef<Cpu>,
+            impl BufferRef<Cpu>,
         >,
         command_buffer: &mut CpuCommandBufferEncoding,
     ) -> Result<<Cpu as Backend>::ScratchBuffer, CpuError> {

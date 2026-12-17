@@ -124,11 +124,11 @@ impl MetalHeaps {
 
         while remaining > 0 {
             let descriptor = MTLHeapDescriptor::new();
-            descriptor.set_type(MTLHeapType::Placement);
-            descriptor.set_storage_mode(MTLStorageMode::Private);
+            descriptor.set_type(MTLHeapType::PLACEMENT);
+            descriptor.set_storage_mode(MTLStorageMode::PRIVATE);
             descriptor.set_size(self.pages_per_heap * self.page_size.in_bytes());
             descriptor.set_sparse_page_size(self.page_size);
-            descriptor.set_max_compatible_placement_sparse_page_size(self.page_size);
+            descriptor.set_max_compatible_placement_sparse_page_size(Some(self.page_size));
             let heap = self.device.new_heap_with_descriptor(&descriptor).ok_or(MetalError::CannotCreateHeap)?;
 
             self.peak_memory_usage.fetch_max(self.device.current_allocated_size(), atomic::Ordering::Relaxed);

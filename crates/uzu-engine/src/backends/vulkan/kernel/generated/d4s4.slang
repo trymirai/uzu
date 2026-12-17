@@ -1,3 +1,5 @@
+// Fixed layout of the D4S4 embedding format (lalamo's `LatticeSpec` with kind `d4`).
+
 static const uint VALUES_PER_CODE = 4;
 
 static const uint CODEBOOK_SIZE = 256;

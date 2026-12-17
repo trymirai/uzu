@@ -1,10 +1,12 @@
 #include <metal_stdlib>
 #include "../../activation/activations.h"
+#include "../../common/activation_quantization.h"
 #include "../../common/defines.h"
 #include "../../common/dsl.h"
 #include "../../common/thread_context.h"
 #include "../../generated/gdn_conv.h"
 #include "../../generated/trie.h"
+#include "../../hadamard_transform/hadamard_transform.h"
 #include "../../matmul/common/fragment.h"
 #include "../../matmul/common/simdgroup_fragment_ops.h"
 #include "../common/conv.h"
@@ -19,7 +21,7 @@ using uzu::gdn_conv::CONV_STATE_TAPS;
 
 #define HEAD_V_DIM 128u
 #define HEAD_K_DIM 128u
-#define VALUE_SIMDGROUPS 8u
+#define VALUE_SIMDGROUPS 16u
 #define SIMDGROUPS (1u + VALUE_SIMDGROUPS)
 #define VALUE_COLS (HEAD_V_DIM / VALUE_SIMDGROUPS)
 #define OUT_STRIDE (HEAD_V_DIM + 1u)
@@ -125,6 +127,9 @@ PUBLIC KERNEL(TreeVerify)(
     device T* v_out,
     device float* beta_out,
     device float* log_decay_out,
+    device int8_t* q_out OPTIONAL(hadamard_size != 0),
+    device float* scales_out OPTIONAL(hadamard_size != 0),
+    const device int32_t* rht_factors OPTIONAL(hadamard_size != 0),
     constant const float& norm_epsilon,
     constant const float& activation_alpha,
     constant const uint& tree_size,
@@ -133,6 +138,7 @@ PUBLIC KERNEL(TreeVerify)(
     constant const uint& head_v_dim,
     const bool has_bias SPECIALIZE,
     const ActivationType act_type SPECIALIZE,
+    const uint hadamard_size SPECIALIZE,
     threadgroup T q_tile[TOKENS * QK_STRIDE],
     threadgroup T k_tile[TOKENS * QK_STRIDE],
     threadgroup float a_tile[TOKENS * TOKENS],
@@ -176,20 +182,6 @@ PUBLIC KERNEL(TreeVerify)(
   const bool lane_valid = lane < tree_size;
   const TrieNode node = lane_valid ? trie[lane] : TrieNode{.trie_start = 1, .trie_end = 0, .parent = -1};
   const ConvAncestors ancestors(node.parent);
-
-  ValueFragment v_frag;
-  if (is_value_simdgroup) {
-    v_frag.map_coords(lane, [&](short value_col, short token, float) UZU_ALWAYS_INLINE {
-      const ConvRows rows = ancestors.input_rows(token);
-      if (token >= valid_tokens) {
-        return 0.0f;
-      }
-      const uint dv = dv_base + value_col;
-      const T value = conv.value(2 * key_dim + value_base + dv, rows);
-      v_out[value_base + token * value_dim + dv] = value;
-      return float(value);
-    });
-  }
 
   const uint key_col = lane * KEY_CHANNELS_PER_LANE;
   const uint key_channel = hk_idx * HEAD_K_DIM + key_col;
@@ -243,6 +235,20 @@ PUBLIC KERNEL(TreeVerify)(
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  ValueFragment v_frag;
+  if (is_value_simdgroup) {
+    v_frag.map_coords(lane, [&](short value_col, short token, float) UZU_ALWAYS_INLINE {
+      const ConvRows rows = ancestors.input_rows(token);
+      if (token >= valid_tokens) {
+        return 0.0f;
+      }
+      const uint dv = dv_base + value_col;
+      const T value = conv.value(2 * key_dim + value_base + dv, rows);
+      v_out[value_base + token * value_dim + dv] = value;
+      return float(value);
+    });
+  }
 
   ValueFragment kh0;
   ValueFragment qh0;
@@ -345,5 +351,24 @@ PUBLIC KERNEL(TreeVerify)(
       result[j] = static_cast<T>(values[j] * inv_rms * norm_weight[dv + j] * z_gate);
     }
     *reinterpret_cast<device ValueChannels*>(o + value_base + token * value_dim + dv) = result;
+    // ActivationTransform of the out projection input.
+    if (hadamard_size != 0) {
+      const float4 signed_values = float4(result) * float4(load_vec4(rht_factors + value_base + dv));
+      store_quantized_activation_vector(
+          hadamard::simdgroup_transform_vector(lane, signed_values, hadamard_size),
+          lane,
+          true,
+          value_base + dv,
+          value_dim,
+          token,
+          HEAD_V_DIM,
+          false,
+          false,
+          HEAD_V_DIM,
+          q_out,
+          scales_out,
+          nullptr
+      );
+    }
   }
 }

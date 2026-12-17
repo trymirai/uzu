@@ -10,8 +10,8 @@ use shoji::{traits::backend::chat_token::TokenStreamMetrics, types::session::vis
 
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, CommandBufferExecutable, Context, CpuBuffer,
-        DeviceCapabilities, GlobalBufferCpuGpu, GpuBuffer,
+        Backend, Buffer, BufferRef, CommandBufferEncoding, CommandBufferExecutable, Context, CpuBuffer,
+        DeviceCapabilities, Encoder, GlobalBufferCpuGpu, GpuBuffer, Pending,
         capture_matcher::{CAPTURE_MATCHER, CaptureMatcherSpan},
         gpu_types::trie::TrieNode as TrieNodeGpu,
         kernel::ContextRingUpdateKernel,
@@ -30,6 +30,7 @@ use crate::{
         state::LanguageModelState,
         stream::{LanguageModelInput, LanguageModelStreamError, LanguageModelStreamOptions},
     },
+    speculators::dflash_tfm::TreeDraft,
     trie,
     utils::{
         size_for_shape::size_for_shape,
@@ -60,9 +61,11 @@ enum GenerationJob<B: Backend> {
         batch_dim: BatchTopology<B>,
         input_token_ids: Option<B::GlobalGpuBuffer>,
         trie_cpu: Option<(Vec<TrieNodeGpu>, Vec<u32>)>,
+        tree_draft: Option<TreeDraft<B>>,
+        trie_seeds: Option<B::GlobalGpuBuffer>,
         hidden_features: Box<[B::ScratchBuffer]>,
         capture_span: Option<CaptureMatcherSpan>,
-        pendings: Box<[<<B as Backend>::CommandBuffer as CommandBuffer>::Pending]>,
+        pendings: Box<[Pending<B>]>,
     },
     Resolved(ResolvedJob<B>),
     Invalid,
@@ -126,6 +129,8 @@ impl<B: Backend> GenerationJob<B> {
                 batch_dim,
                 input_token_ids,
                 trie_cpu,
+                tree_draft,
+                trie_seeds,
                 hidden_features,
                 capture_span,
                 pendings,
@@ -134,6 +139,8 @@ impl<B: Backend> GenerationJob<B> {
                 for pending in pendings {
                     wait(pending, timestamps).await.map_err(LanguageModelStreamError::Backend)?;
                 }
+                drop(tree_draft);
+                drop(trie_seeds);
                 let gpu_tokens =
                     context.copyout::<u32>(&output_tokens_buffer).await.map_err(LanguageModelStreamError::Backend)?;
 
@@ -197,6 +204,70 @@ impl<B: Backend> ResolvedJob<B> {
     }
 }
 
+/// Plans chunk sizes for a text segment when on-disk n-gram embeddings are present.
+/// GPU prefill (~125 us/tok) is ~2.2x slower than NVMe n-gram reads (~55 us/tok at QD=64), so a
+/// geometric ramp hides each subsequent chunk's SSD fetch behind the preceding chunk's GPU pass
+/// while exposing only the small first chunk's read latency.
+fn plan_ngram_prefill_chunks(
+    total: usize,
+    max_batch: usize,
+) -> Vec<usize> {
+    const MIN_SPLIT: usize = 512;
+    const TWO_CHUNK_MAX: usize = 1600;
+    const FIRST_CHUNK: usize = 256;
+
+    if total <= MIN_SPLIT.min(max_batch) {
+        return vec![total];
+    }
+    if total <= TWO_CHUNK_MAX.min(max_batch + max_batch * 2 / 5) {
+        let second = (total * 5 / 7).min(max_batch);
+        return vec![total - second, second];
+    }
+
+    let mut chunks = Vec::new();
+    let mut remaining = total;
+    let mut target = FIRST_CHUNK.min(max_batch);
+    while remaining > 0 {
+        let next_cap = (target * 11 / 5).min(max_batch);
+        let take = if remaining <= target {
+            remaining
+        } else if remaining <= target + next_cap {
+            let second = (remaining * 11 / 16).min(max_batch);
+            remaining - second
+        } else if remaining <= max_batch * 2 && next_cap >= max_batch {
+            remaining / 2
+        } else {
+            target
+        };
+        chunks.push(take);
+        remaining -= take;
+        target = (take * 11 / 5).min(max_batch);
+    }
+    chunks
+}
+
+fn prefill_token_chunks(
+    tokens: &[u64],
+    max_batch: usize,
+    use_ngram_ramp: bool,
+) -> Vec<&[u64]> {
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    if !use_ngram_ramp {
+        return tokens.rchunks(max_batch).rev().collect();
+    }
+    let mut offset = 0;
+    plan_ngram_prefill_chunks(tokens.len(), max_batch)
+        .into_iter()
+        .map(|size| {
+            let chunk = &tokens[offset..offset + size];
+            offset += size;
+            chunk
+        })
+        .collect()
+}
+
 impl<'a, B: Backend> StreamEnqueuer<'a, B> {
     fn new(
         model: &'a LanguageModel<B>,
@@ -246,7 +317,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
     fn start_recording(
         &self,
         name: &str,
-    ) -> Result<<B::CommandBuffer as CommandBuffer>::Encoding, LanguageModelStreamError<B>> {
+    ) -> Result<Encoder<B>, LanguageModelStreamError<B>> {
         let command_buffer = self
             .model
             .engine
@@ -277,27 +348,34 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let _span = CpuSpan::start(self.options.timestamps.as_ref(), "prefill");
 
         // NOTE: this is required for attention correctness (hardcoded suffix
-        // 1024). This is really bad design, attention should be rewritten to
+        // capacity). This is really bad design, attention should be rewritten to
         // allow on-demand suffix length
         let batch_size = ATTENTION_SUFFIX_CAPACITY as usize;
+        let use_ngram_ramp = self.model.decoder.has_ngram_embeddings();
 
         let mut total_input_length = 0;
         let mut max_batch_length = 0;
         let mut number_of_batches = 0;
         for &part in input {
-            let part_length = match part {
-                LanguageModelInput::Tokens(tokens) => tokens.len(),
+            match part {
+                LanguageModelInput::Tokens(tokens) => {
+                    total_input_length += tokens.len();
+                    for chunk in prefill_token_chunks(tokens, batch_size, use_ngram_ramp) {
+                        max_batch_length = max_batch_length.max(chunk.len());
+                        number_of_batches += 1;
+                    }
+                },
                 LanguageModelInput::Image {
                     image,
                     ..
                 } => {
                     let vision = self.model.vision_model.as_ref().ok_or(VisionEncodeError::<B>::NoVisionEncoder)?;
-                    vision.image_token_count(image).map_err(VisionEncodeError::<B>::from)?
+                    let part_length = vision.image_token_count(image).map_err(VisionEncodeError::<B>::from)?;
+                    total_input_length += part_length;
+                    max_batch_length = max_batch_length.max(part_length.min(batch_size));
+                    number_of_batches += part_length.div_ceil(batch_size);
                 },
-            };
-            total_input_length += part_length;
-            max_batch_length = max_batch_length.max(part_length.min(batch_size));
-            number_of_batches += part_length.div_ceil(batch_size);
+            }
         }
 
         if total_input_length == 0 {
@@ -316,10 +394,10 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         };
 
         // Only the last nonempty text chunk supplies logits for sampling.
-        let final_start = (last_tokens.len() - 1) / batch_size * batch_size;
-        let (prefix_tokens, mut final_chunk) = last_tokens.split_at(final_start);
-        let new_context_length =
-            self.model_state.transformer_state.context_length() + (total_input_length - final_chunk.len()) as u32;
+        let mut last_chunks = prefill_token_chunks(last_tokens, batch_size, use_ngram_ramp);
+        let mut final_chunk = last_chunks.pop().expect("last_tokens is non-empty");
+        let prefill_end = self.model_state.transformer_state.context_length() + total_input_length as u32;
+        let new_context_length = prefill_end - final_chunk.len() as u32;
         self.model_state
             .transformer_state
             .prepare(new_context_length, max_batch_length as u32)
@@ -335,22 +413,33 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             number_of_batches
         ));
 
-        for part in prefill_parts.chain(once(LanguageModelInput::Tokens(prefix_tokens))) {
-            match part {
-                LanguageModelInput::Tokens(tokens) => {
-                    for chunk in tokens.chunks(batch_size) {
-                        Self::prefill_tokens(
-                            self.model,
-                            self.model_state,
-                            &self.options,
-                            self.context_ring.as_mut(),
-                            chunk,
-                            false,
-                            &mut command_buffer,
-                        )?;
-                        pendings.push(command_buffer.end_encoding().submit());
-                        command_buffer = self.start_recording("prefill")?;
-                    }
+        let prefix_steps = prefill_parts
+            .flat_map(|part| match part {
+                LanguageModelInput::Tokens(tokens) => prefill_token_chunks(tokens, batch_size, use_ngram_ramp)
+                    .into_iter()
+                    .map(LanguageModelInput::Tokens)
+                    .collect::<Vec<_>>(),
+                image => vec![image],
+            })
+            .chain(last_chunks.into_iter().map(LanguageModelInput::Tokens));
+
+        for step in prefix_steps {
+            match step {
+                LanguageModelInput::Tokens(chunk) => {
+                    Self::prefill_tokens(
+                        self.model,
+                        self.model_state,
+                        &self.options,
+                        self.context_ring.as_mut(),
+                        &self.allocation_pool,
+                        chunk,
+                        false,
+                        prefill_end,
+                        &mut command_buffer,
+                        &mut pendings,
+                    )?;
+                    pendings.push(command_buffer.end_encoding().submit());
+                    command_buffer = self.start_recording("prefill")?;
                 },
                 LanguageModelInput::Image {
                     image,
@@ -361,6 +450,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                     &self.options,
                     image,
                     pad_token_id,
+                    prefill_end,
                     &mut command_buffer,
                 )?,
             }
@@ -373,9 +463,12 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 self.model_state,
                 &self.options,
                 self.context_ring.as_mut(),
+                &self.allocation_pool,
                 prefix,
                 false,
+                prefill_end,
                 &mut command_buffer,
+                &mut pendings,
             )?;
             pendings.push(command_buffer.end_encoding().submit());
             command_buffer = self.start_recording("prefill")?;
@@ -387,9 +480,12 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             self.model_state,
             &self.options,
             self.context_ring.as_mut(),
+            &self.allocation_pool,
             final_chunk,
             true,
+            prefill_end,
             &mut command_buffer,
+            &mut pendings,
         )?;
         let batch_dim = BatchTopology::flat(final_chunk.len() as u32);
         let logits = decoder_output.logits.unwrap();
@@ -467,15 +563,19 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             batch_dim,
             input_token_ids: None,
             trie_cpu: None,
+            tree_draft: None,
+            trie_seeds: None,
             hidden_features: decoder_output.hidden_features,
             capture_span: None,
             pendings: pendings.into_boxed_slice(),
         })
     }
 
+    /// `target_accept_len`: `last_job`'s target accept, encoded behind the draft.
     pub async fn get_and_queue_pass(
         &mut self,
         mut last_job: GenerationJob<B>,
+        target_accept_len: Option<usize>,
     ) -> Result<(ResolvedJob<B>, GenerationJob<B>), LanguageModelStreamError<B>> {
         let mut capture_span = CAPTURE_MATCHER
             .capture::<B>(&self.model.engine.context, &format!("decode:{}", self.metrics.num_decode_forward_passes))?;
@@ -486,9 +586,11 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let mut pendings = Vec::new();
 
         // Speculator pass
-        let context_length = self.model_state.transformer_state.context_length();
+        let context_length =
+            self.model_state.transformer_state.context_length() + target_accept_len.unwrap_or(0) as u32;
         let mut cpu_token = None;
         let mut trie_cpu = None;
+        let mut tree_draft = None;
         let (batch_dim, token_ids, trie_seeds, mut speculator_pendings) = if self.propose_trie
             && let Some(speculator) = &self.model.speculator
             && let Some(shape) = speculator.make_shape(
@@ -516,6 +618,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 let token_buffer = &resolved.output_tokens_buffer;
 
                 let (accepted_indices, _) = resolved.accepted_indices_and_input_tokens.as_ref().unwrap();
+                cpu_token = Some(resolved.last_output_token().1);
 
                 let row = (*accepted_indices.last().unwrap()) as usize;
                 let norm_row_bytes = norm_buffer.size() / batch_dim.size() as usize;
@@ -526,7 +629,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 )
             };
 
-            let draft = speculator.encode_draft(
+            let mut draft = speculator.encode_draft(
                 self.model_state.speculator_state.as_mut().unwrap(),
                 target_output_token,
                 self.model.decoder.embedding(),
@@ -538,7 +641,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             command_buffer = self.start_recording(&format!("decode {round} (tree)"))?;
 
             let proposal = speculator.propose_tree(
-                draft,
+                &mut draft,
                 target_output_norm,
                 target_output_token,
                 self.model.decoder.embedding(),
@@ -548,6 +651,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 &mut command_buffer,
             )?;
 
+            tree_draft = Some(draft);
             let trie_pending = command_buffer.end_encoding().submit();
             command_buffer = self.start_recording(&format!("decode {round} (forward pass)"))?;
 
@@ -581,6 +685,14 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             (batch_dim, token_ids, None, None)
         };
 
+        if let (Some(accept_len), GenerationJob::Resolved(resolved)) = (target_accept_len, &last_job) {
+            let accepted_indices = &resolved.accepted_indices_and_input_tokens.as_ref().unwrap().0[..accept_len];
+            self.model_state
+                .transformer_state
+                .encode_accept(&resolved.batch_dim, accepted_indices, &mut command_buffer)
+                .map_err(LanguageModelStreamError::Backend)?;
+        }
+
         // Main (verifier) forward pass
         command_buffer.debug_point(&format!(
             "decode round {} at context {} suffix {}",
@@ -602,7 +714,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             &mut command_buffer,
         )?;
 
-        // Encode layers up to the ngram to overlap disk fetch.
+        // The layers before the n-gram get their own command buffer, so they run during
+        // the read, but we can still *encode* the rest while we're fetching rows.
         if self.model.decoder.has_pre_ngram_steps() {
             pass = self.model.decoder.encode_pre_ngram(
                 pass,
@@ -613,30 +726,54 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             pendings.push(command_buffer.end_encoding().submit());
             command_buffer = self.start_recording(&format!("decode {round} (n-gram layers)"))?;
         }
+        let decoder_output = self.model.decoder.finish(
+            pass,
+            &batch_dim,
+            &mut self.model_state.transformer_state,
+            &mut command_buffer,
+        )?;
         drop(encode_span);
 
+        let mut ngram_ahead = None;
         if self.model.decoder.has_ngram_embeddings()
-            && let Some(speculator_pendings) = speculator_pendings.take()
+            && let Some([draft_pending, trie_pending]) = speculator_pendings.take()
         {
             let wait_span = CpuSpan::start(self.options.timestamps.as_ref(), "wait for speculator");
-            for pending in speculator_pendings {
-                wait(pending, self.options.timestamps.as_ref()).await.map_err(LanguageModelStreamError::Backend)?;
+            wait(draft_pending, self.options.timestamps.as_ref()).await.map_err(LanguageModelStreamError::Backend)?;
+            // Read the guessed nodes' rows while the tree is built.
+            if let (Some(root), Some(draft)) = (cpu_token, &tree_draft)
+                && let Some((tokens, parents)) = draft
+                    .guess(&self.model.engine.context, root, batch_dim.size() as usize)
+                    .await
+                    .map_err(LanguageModelStreamError::Backend)?
+            {
+                ngram_ahead = Some(self.model.decoder.start_ngram_read(
+                    &mut self.model_state.transformer_state,
+                    &tokens,
+                    Some(&parents),
+                    None,
+                ));
             }
+            wait(trie_pending, self.options.timestamps.as_ref()).await.map_err(LanguageModelStreamError::Backend)?;
             drop(wait_span);
 
             let _copyout_span = CpuSpan::start(self.options.timestamps.as_ref(), "copyout trie");
             trie_cpu = Some(copyout_trie(&*self.model.engine.context, &batch_dim, &token_ids).await?);
         }
 
+        let mut ngram_read = None;
         if self.model.decoder.has_ngram_embeddings() {
             if let Some((nodes, tokens)) = &trie_cpu {
                 // trim padding rows
                 let real = nodes.iter().position(|node| node.trie_start == u32::MAX).unwrap_or(nodes.len());
                 let parents = nodes[..real].iter().map(|node| node.parent).collect::<Box<[_]>>();
-                self.model
-                    .decoder
-                    .prepare_ngram_rows(&mut self.model_state.transformer_state, &tokens[..real], Some(&parents))
-                    .map_err(LanguageModelStreamError::NGramEmbeddingRead)?;
+                let _read_span = CpuSpan::start(self.options.timestamps.as_ref(), "start n-gram read");
+                ngram_read = Some(self.model.decoder.start_ngram_read(
+                    &mut self.model_state.transformer_state,
+                    &tokens[..real],
+                    Some(&parents),
+                    ngram_ahead,
+                ));
             } else {
                 let token = match cpu_token {
                     Some(token) => token,
@@ -652,21 +789,23 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                             .1
                     },
                 };
-                self.model
-                    .decoder
-                    .prepare_ngram_rows(&mut self.model_state.transformer_state, &[token], None)
-                    .map_err(LanguageModelStreamError::NGramEmbeddingRead)?;
+                let _read_span = CpuSpan::start(self.options.timestamps.as_ref(), "start n-gram read");
+                ngram_read = Some(self.model.decoder.start_ngram_read(
+                    &mut self.model_state.transformer_state,
+                    &[token],
+                    None,
+                    None,
+                ));
             }
         }
 
-        let encode_span = CpuSpan::start(self.options.timestamps.as_ref(), "encode layers");
-        let decoder_output = self.model.decoder.finish(
-            pass,
-            &batch_dim,
-            &mut self.model_state.transformer_state,
-            &mut command_buffer,
-        )?;
-        drop(encode_span);
+        if let Some(read) = ngram_read {
+            let _wait_span = CpuSpan::start(self.options.timestamps.as_ref(), "wait for n-gram rows");
+            self.model
+                .decoder
+                .finish_ngram_read(&mut self.model_state.transformer_state, read)
+                .map_err(LanguageModelStreamError::NGramEmbeddingRead)?;
+        }
 
         if self.options.grammar.is_some() {
             pendings.push(command_buffer.end_encoding().submit());
@@ -730,8 +869,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
 
         let seeds = trie_seeds
             .as_ref()
-            .map(|seeds| seeds as &dyn GpuBuffer<Backend = B>)
-            .or_else(|| flat_seed.as_ref().map(|seed| seed as &dyn GpuBuffer<Backend = B>));
+            .map(|seeds| seeds as &dyn GpuBuffer<B>)
+            .or_else(|| flat_seed.as_ref().map(|seed| seed as &dyn GpuBuffer<B>));
 
         let output_tokens = self
             .model
@@ -765,8 +904,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 let speculator_state = self.model_state.speculator_state.as_mut().unwrap();
                 speculator.encode_accept(
                     speculator_state,
-                    decoder_output.hidden_features.as_ref().iter(),
+                    &decoder_output.hidden_features,
                     &(0..batch_dim.size()).collect::<Box<[u32]>>(),
+                    None,
                     &mut command_buffer,
                 )?;
             }
@@ -797,6 +937,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             batch_dim,
             input_token_ids: Some(token_ids),
             trie_cpu,
+            tree_draft,
+            trie_seeds,
             hidden_features: decoder_output.hidden_features,
             capture_span,
             pendings: pendings.into_boxed_slice(),
@@ -813,7 +955,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         &mut self,
         resolved: &mut ResolvedJob<B>,
         accept_len: usize,
-    ) -> Result<Option<<<B as Backend>::CommandBuffer as CommandBuffer>::Pending>, LanguageModelStreamError<B>> {
+        target: bool,
+    ) -> Result<Option<Pending<B>>, LanguageModelStreamError<B>> {
         let batch_dim = &resolved.batch_dim;
 
         if batch_dim.full_accept() {
@@ -827,16 +970,19 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let accepted_token_indices = &accepted_token_indices[..accept_len];
         let accepted_input_token_ids = &accepted_input_token_ids[..accept_len];
 
-        self.model_state
-            .transformer_state
-            .encode_accept(batch_dim, accepted_token_indices, &mut command_buffer)
-            .map_err(LanguageModelStreamError::Backend)?;
+        if target {
+            self.model_state
+                .transformer_state
+                .encode_accept(batch_dim, accepted_token_indices, &mut command_buffer)
+                .map_err(LanguageModelStreamError::Backend)?;
+        }
 
         if let Some(speculator) = self.model.speculator.as_ref() {
             speculator.encode_accept(
                 self.model_state.speculator_state.as_mut().unwrap(),
-                resolved.hidden_features.as_ref().iter(),
+                &resolved.hidden_features,
                 accepted_token_indices,
+                None,
                 &mut command_buffer,
             )?;
         }
@@ -870,37 +1016,58 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         model_state: &mut LanguageModelState<B>,
         options: &LanguageModelStreamOptions,
         context_ring: Option<&mut B::GlobalGpuBuffer>,
+        allocation_pool: &Arc<B::AllocationPool>,
         tokens: &[u64],
         sample: bool,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        prefill_end: u32,
+        command_buffer: &mut Encoder<B>,
+        pendings: &mut Vec<Pending<B>>,
     ) -> Result<(DecoderEncodeOutput<B>, B::ConstantBuffer), LanguageModelStreamError<B>> {
         let row_count = tokens.len() as u32;
         let tokens_u32 = tokens.iter().map(|&id| id as u32).collect::<Box<[_]>>();
 
-        if model.decoder.has_ngram_embeddings() {
-            // Prevous worked overlapped here.
-            // TODO(perf): we could also overlap the encoding if we do the thing of filling the
-            // buffer after encoding and dispatching an event
+        let encode_span = CpuSpan::start(options.timestamps.as_ref(), "encode layers");
+        let mut token_ids =
+            command_buffer.allocate_constant_from_slice(&tokens_u32).map_err(LanguageModelStreamError::Backend)?;
+        let batch_dim = BatchTopology::flat(row_count);
+        let output_range = sample.then(|| (row_count - 1..row_count).into());
+        let mut pass = model.decoder.begin(&token_ids, &batch_dim, output_range, command_buffer)?;
+
+        // Overlap first layer (this is mostly for chunk 0, later chunks are overllaped with entire earlier chunks)
+        if model.decoder.has_pre_ngram_steps() {
+            pass =
+                model.decoder.encode_pre_ngram(pass, &batch_dim, &mut model_state.transformer_state, command_buffer)?;
+            let next = model
+                .engine
+                .context
+                .create_command_buffer(Some("prefill (n-gram layers)"), Some(allocation_pool.clone()))
+                .map_err(LanguageModelStreamError::Backend)?;
+            let next = record(next, options.timestamps.as_ref());
+            drop(token_ids);
+            pendings.push(mem::replace(command_buffer, next).end_encoding().submit());
+            token_ids =
+                command_buffer.allocate_constant_from_slice(&tokens_u32).map_err(LanguageModelStreamError::Backend)?;
+        }
+        drop(encode_span);
+
+        let ngram_read = model.decoder.has_ngram_embeddings().then(|| {
+            let _read_span = CpuSpan::start(options.timestamps.as_ref(), "start n-gram read");
+            model.decoder.start_ngram_read(&mut model_state.transformer_state, &tokens_u32, None, None)
+        });
+
+        let encode_span = CpuSpan::start(options.timestamps.as_ref(), "encode layers");
+        let output = model.decoder.finish(pass, &batch_dim, &mut model_state.transformer_state, command_buffer)?;
+        drop(encode_span);
+
+        if let Some(read) = ngram_read {
+            let _wait_span = CpuSpan::start(options.timestamps.as_ref(), "wait for n-gram rows");
             model
                 .decoder
-                .prepare_ngram_rows(&mut model_state.transformer_state, &tokens_u32, None)
+                .finish_ngram_read(&mut model_state.transformer_state, read)
                 .map_err(LanguageModelStreamError::NGramEmbeddingRead)?;
         }
 
-        let encode_span = CpuSpan::start(options.timestamps.as_ref(), "encode layers");
-        let token_ids =
-            command_buffer.allocate_constant_from_slice(&tokens_u32).map_err(LanguageModelStreamError::Backend)?;
-        let batch_dim = BatchTopology::flat(row_count);
-        let output = model.decoder.encode(
-            &token_ids,
-            &batch_dim,
-            sample.then(|| (row_count - 1..row_count).into()),
-            &mut model_state.transformer_state,
-            command_buffer,
-        )?;
-        drop(encode_span);
-
-        Self::accept_prefill(model, model_state, &batch_dim, &output.hidden_features, command_buffer)?;
+        Self::accept_prefill(model, model_state, &batch_dim, &output.hidden_features, prefill_end, command_buffer)?;
         model_state.tokens.extend_from_slice(tokens);
 
         if !sample && let Some(length) = options.sampling_method.suffix_repetition_length() {
@@ -916,7 +1083,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         options: &LanguageModelStreamOptions,
         image: &VisionImage,
         pad_token_id: u64,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        prefill_end: u32,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), LanguageModelStreamError<B>> {
         let vision_model = model.vision_model.as_ref().ok_or(VisionEncodeError::<B>::NoVisionEncoder)?;
 
@@ -960,7 +1128,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 .map_err(DecoderError::from)?;
             drop(encode_span);
 
-            Self::accept_prefill(model, model_state, &batch_dim, &output.hidden_features, command_buffer)?;
+            Self::accept_prefill(model, model_state, &batch_dim, &output.hidden_features, prefill_end, command_buffer)?;
         }
         Ok(())
     }
@@ -970,7 +1138,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         model_state: &mut LanguageModelState<B>,
         batch_dim: &BatchTopology<B>,
         hidden_features: &[B::ScratchBuffer],
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        prefill_end: u32,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), LanguageModelStreamError<B>> {
         let rows = (0..batch_dim.size()).collect::<Box<[_]>>();
         model_state
@@ -980,8 +1149,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         if let Some(speculator) = model.speculator.as_ref() {
             speculator.encode_accept(
                 model_state.speculator_state.as_mut().unwrap(),
-                hidden_features.iter(),
+                hidden_features,
                 &rows,
+                Some(prefill_end),
                 command_buffer,
             )?;
         }
@@ -1049,7 +1219,7 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
             });
 
             if job.batch_dim().full_accept() && !context_full {
-                let (last_job, new_job) = self.submitter.get_and_queue_pass(job).await?;
+                let (last_job, new_job) = self.submitter.get_and_queue_pass(job, None).await?;
                 self.job = Some(new_job);
                 self.emitting = Some((last_job, 0));
             } else {
@@ -1057,14 +1227,17 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
                 self.emitting = Some((resolved, 0))
             }
         } else if let Some((mut queued, emitted_len)) = self.emitting.take() {
-            let accept_pending = self.submitter.encode_accept(&mut queued, emitted_len)?;
-
+            let target_accept_len = (!queued.batch_dim.full_accept()).then_some(emitted_len);
             let context_full = self.submitter.model_state.max_context_length.is_some_and(|max_context_length| {
-                self.submitter.model_state.transformer_state.context_length() >= max_context_length
+                self.submitter.model_state.transformer_state.context_length() + target_accept_len.unwrap_or(0) as u32
+                    >= max_context_length
             });
 
+            // Accepted behind the next draft, unless there is none.
+            let accept_pending = self.submitter.encode_accept(&mut queued, emitted_len, context_full)?;
+
             let queued_pass = if !context_full {
-                Some(self.submitter.get_and_queue_pass(GenerationJob::Resolved(queued)).await?)
+                Some(self.submitter.get_and_queue_pass(GenerationJob::Resolved(queued), target_accept_len).await?)
             } else {
                 None
             };
@@ -1098,7 +1271,7 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
         if let Some((mut last_resolved, emitted_len)) = self.emitting.take() {
             let output_len = last_resolved.output_tokens.len();
             let accept_len = output_len.min(emitted_len + 1);
-            let accept_pending = self.submitter.encode_accept(&mut last_resolved, accept_len)?;
+            let accept_pending = self.submitter.encode_accept(&mut last_resolved, accept_len, true)?;
             if let Some(pending) = accept_pending {
                 wait(pending, self.submitter.options.timestamps.as_ref())
                     .await
@@ -1116,7 +1289,8 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
                     Some(job) => (None, job),
                     None => {
                         self.submitter.propose_trie = false;
-                        let queued = self.submitter.get_and_queue_pass(GenerationJob::Resolved(last_resolved)).await;
+                        let queued =
+                            self.submitter.get_and_queue_pass(GenerationJob::Resolved(last_resolved), None).await;
                         self.submitter.propose_trie = true;
                         let (prev_resolved, next_job) = queued?;
                         (Some(prev_resolved), next_job)
@@ -1124,7 +1298,7 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
                 };
                 let mut next_resolved = self.submitter.resolve_take(next_job).await?;
                 drop(prev_resolved);
-                let accept_pending = self.submitter.encode_accept(&mut next_resolved, 1)?;
+                let accept_pending = self.submitter.encode_accept(&mut next_resolved, 1, true)?;
                 if let Some(pending) = accept_pending {
                     wait(pending, self.submitter.options.timestamps.as_ref())
                         .await

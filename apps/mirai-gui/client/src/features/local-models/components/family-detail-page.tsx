@@ -46,8 +46,7 @@ export function FamilyDetailPage({
   );
 
   const renderRow = (model: PlatformModel) => {
-    const state = modelStatesById[model.repoId];
-    const cardState = toModelCardState(state?.phase, state?.downloadedKbytes, state?.totalKbytes);
+    const cardState = toModelCardState(modelStatesById[model.repoId]);
     const isPaused = cardState.status === "paused";
 
     const card = (

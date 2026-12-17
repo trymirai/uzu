@@ -7,8 +7,8 @@ import definitions;
   uint seq_len,
   uint hidden_dim,
   uint batch_size,
-  [[Axis("hidden_dim", "16")]] uint dim_idx,
-  [[Axis("batch_size", "16")]] uint batch_idx,
+  [[Axis("hidden_dim", "32")]] uint dim_idx,
+  [[Axis("batch_size", "8")]] uint batch_idx,
 ) {
   float sum = 0.0;
   for (uint seq_idx = 0; seq_idx < seq_len; seq_idx++) {

@@ -34,6 +34,10 @@ impl CliApplication {
         }
     }
 
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
     pub async fn run_with_model(
         &self,
         model: Option<String>,

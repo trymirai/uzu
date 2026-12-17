@@ -16,9 +16,6 @@ function HomePage() {
   const models = useModelsStore((s) => s.models);
   const modelPhasesById = useModelsStore((s) => s.modelPhasesById);
   const initialized = useModelsStore((s) => s.initialized);
-  const catalogComplete = useModelsStore((s) => s.catalogComplete);
-  const catalogRefreshing = useModelsStore((s) => s.catalogRefreshing);
-  const error = useModelsStore((s) => s.error);
 
   if (platformInfo.isWeb) return <Navigate to="/chats" replace />;
 
@@ -29,16 +26,8 @@ function HomePage() {
     return <Navigate to="/chat/$chatId" params={{ chatId }} search={{ isNew: true }} replace />;
   }
 
-  const checkingModels =
-    !initialized ||
-    (!error &&
-      ((!catalogComplete && catalogRefreshing) ||
-        models.some((model) => {
-          const phase = modelPhasesById[model.repoId];
-          return phase === undefined || phase === modelDownloadPhases.initializing;
-        })));
-
-  if (checkingModels) {
+  // The first fetch settles with every model's state, or with the reason there are none.
+  if (!initialized) {
     return (
       <div className="flex h-full items-center justify-center">
         <Loader text="Checking available models…" />

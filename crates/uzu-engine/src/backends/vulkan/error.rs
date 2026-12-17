@@ -14,9 +14,7 @@ pub enum Error {
     #[error(transparent)]
     Buffer(#[from] VkBufferError),
     #[error(transparent)]
-    Pipeline(#[from] VkPipelineError),
-    #[error(transparent)]
-    CommandBuffer(#[from] VkCommandBufferError),
+    Vulkan(#[from] vk::Result),
     #[error(transparent)]
     Kernel(#[from] VkKernelError),
     #[error(transparent)]
@@ -27,7 +25,7 @@ pub enum Error {
 pub enum VkBufferError {
     #[error("cannot allocate a buffer: {0}")]
     Allocation(#[source] vk::Result),
-    #[error("a buffer of {size} bytes does not fit in memory{}", .available.map(|available| format!(" ({available} bytes available)")).unwrap_or_default())]
+    #[error("a buffer of {size} bytes does not fit in memory{}", .available.map(|a| format!(" ({a} bytes available)")).unwrap_or_default())]
     DoesNotFit {
         size: u64,
         available: Option<u64>,
@@ -39,52 +37,33 @@ pub enum VkBufferError {
         size: u64,
         limit: u64,
     },
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[error("cannot read the available system memory: {0}")]
     SystemMemory(#[source] std::io::Error),
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum VkCommandBufferError {
-    #[error("the completion thread stopped before the command buffer completed")]
-    Wait,
-    #[error("a GPU timestamp lies before the host clock's range")]
-    TimestampRange,
-    #[error(transparent)]
-    Vulkan(#[from] vk::Result),
-}
-
-#[derive(Debug, thiserror::Error)]
 pub enum VkContextError {
-    #[error("cannot spawn the completion thread: {0}")]
-    CompletionThreadSpawn(#[source] std::io::Error),
-
     #[error("cannot create the Vulkan device: {0}")]
     DeviceCreate(#[source] vk::Result),
-
     #[error("cannot load the Vulkan library: {0}")]
     EntryLoad(#[source] ash::LoadingError),
-
     #[error("cannot create the Vulkan instance: {0}")]
     InstanceCreate(#[source] vk::Result),
-
     #[error("cannot create the memory allocator: {0}")]
     MemoryAllocatorCreate(#[source] vk::Result),
-
     #[error("cannot enumerate Vulkan devices: {0}")]
     DeviceEnumeration(#[source] vk::Result),
-
     #[error("cannot enumerate Vulkan layers or instance extensions: {0}")]
     InstanceEnumeration(#[source] vk::Result),
-
     #[error("cannot create the debug messenger: {0}")]
     DebugMessengerCreate(#[source] vk::Result),
-
+    #[error("cannot spawn the Vulkan completion thread: {0}")]
+    WaiterThreadSpawn(#[source] std::io::Error),
     #[error("the Vulkan driver reports no devices")]
     NoDevice,
-
     #[error("no Vulkan device can run the backend: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
     NoSuitableDevice(Box<[VkDeviceRejection]>),
-
     #[error("the Vulkan validation layer is not installed")]
     ValidationNotSupported,
 }
@@ -125,14 +104,6 @@ pub enum VkMissingCapability {
         required: u32,
         actual: u32,
     },
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum VkPipelineError {
-    #[error("compute pipelines cannot require subgroups of {0} invocations on this device")]
-    SubgroupSize(u32),
-    #[error(transparent)]
-    Vulkan(#[from] vk::Result),
 }
 
 #[derive(Debug, thiserror::Error)]

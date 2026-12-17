@@ -94,6 +94,7 @@ METAL_FUNC void attention_matrix_simd(
     const device bfloat* gate,
     uint gate_row_stride,
     const device bfloat* sinks,
+    uint sink_row_stride,
     const constant uzu::attention::AttnParams& params,
     uint query_tiles,
     uint num_splits,
@@ -195,6 +196,16 @@ METAL_FUNC void attention_matrix_simd(
   const uint2 split_blocks = visible.split(total, split, num_splits);
   const uint oldest_visible =
       window.oldest_visible(prefix_length, is_trie && is_sliding_window ? trie[query_position].height : query_position);
+  const RelativeBias relative_bias = has_relative_bias
+                                         ? RelativeBias::make(
+                                               relative_logits,
+                                               relative_extent,
+                                               num_kv_heads * params.gqa_factor,
+                                               kv_head_index * params.gqa_factor + query_row / params.q_len,
+                                               query_position,
+                                               prefix_length
+                                           )
+                                         : RelativeBias{};
   Output output;
   output.clear();
   float running_max = -INFINITY;
@@ -280,37 +291,12 @@ METAL_FUNC void attention_matrix_simd(
     scores.map_coords(lane, [&](short, short col, float score) {
       return score * chunk_key_scales[chunk_offset + col];
     });
-    if (has_relative_bias) {
-      const uint q_head = kv_head_index * params.gqa_factor + query_row / params.q_len;
-      // The frame `window` masks in.
-      const uint logical_query =
-          prefix_length + (is_trie && is_sliding_window ? trie[query_position].height : query_position);
-      scores.map_coords(lane, [&](short, short col, float score) {
-        const uint key = key_base + uint(col);
-        // Later keys are masked below.
-        if (key >= params.k_len) {
-          return score;
-        }
-        uint key_position = position_of_key(key, params.k_len, prefix_length, ring_offset);
-        if (is_trie && is_sliding_window && key >= prefix_length) {
-          key_position = prefix_length + trie[key - prefix_length].height;
-        }
-        return score + relative_bias(
-                           relative_logits,
-                           relative_extent,
-                           query_position,
-                           q_head,
-                           num_kv_heads * params.gqa_factor,
-                           logical_query,
-                           key_position
-                       ) * M_LOG2E_F;
-      });
-    }
-    if (IS_SPARSE || is_sliding_window || key_base + BK > prefix_length) {
+    if (IS_SPARSE || has_relative_bias || is_sliding_window || key_base + BK > prefix_length) {
       scores.for_each_lane([&](ushort, ushort lane_col, thread float& score) {
         const uint col = lane_col / Ops::THREAD_ELEMENT_COLS * Ops::FRAGMENT_COLS + uint(position.x) +
                          lane_col % Ops::THREAD_ELEMENT_COLS;
         bool visible;
+        float bias = 0.0f;
         if constexpr (IS_SPARSE) {
           visible = chunk_rows[chunk_offset + col] >= 0;
         } else {
@@ -326,8 +312,9 @@ METAL_FUNC void attention_matrix_simd(
           }
           visible = window.sees(oldest_visible, key_position) &&
                     (!(is_trie && is_causal) || seeing_rows.contains(query_position));
+          bias = has_relative_bias ? relative_bias.at(key_position) : 0.0f;
         }
-        score = visible ? score : -INFINITY;
+        score = visible ? score + bias : -INFINITY;
       });
     }
     float block_max;
@@ -367,46 +354,44 @@ METAL_FUNC void attention_matrix_simd(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  if constexpr (SLICES == 1) {
-    if (!IS_SPARSE && !is_split) {
-      threadgroup bfloat* tile_values = reinterpret_cast<threadgroup bfloat*>(kv_tile);
-      threadgroup float2* tile_stats = reinterpret_cast<threadgroup float2*>(row_masks);
-      output.store(lane, tile_values + band * Ops::FRAGMENT_ROWS * HEAD_DIM, int(HEAD_DIM));
-      if (position.x == 0) {
-        tile_stats[band * Ops::FRAGMENT_ROWS + position.y] = float2(running_max, denominator);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      constexpr ushort VALUES_PER_LANE = HEAD_DIM / METAL_SIMD_SIZE;
-      for (uint row = simdgroup; row < BLOCK_ROWS; row += NUM_SIMDGROUPS) {
-        const uint grouped_row = tile_first + row;
-        if (grouped_row >= grouped_rows) {
-          continue;
-        }
-        const float2 stats = tile_stats[row];
-        float rotated[VALUES_PER_LANE];
-        METAL_PRAGMA_UNROLL
-        for (ushort value_index = 0; value_index < VALUES_PER_LANE; ++value_index) {
-          rotated[value_index] = float(tile_values[row * HEAD_DIM + value_index * METAL_SIMD_SIZE + lane]);
-        }
-        store_output_row<bfloat, HEAD_DIM>(
-            lane,
-            rotated,
-            stats.x,
-            stats.y,
-            sinks,
-            0u,
-            has_sinks,
-            output_rows,
-            gate,
-            params,
-            kv_head_index,
-            grouped_row,
-            gate_row_stride,
-            has_gate
-        );
-      }
-      return;
+  if (!is_split) {
+    threadgroup bfloat* tile_values = reinterpret_cast<threadgroup bfloat*>(kv_tile);
+    threadgroup float2* tile_stats = reinterpret_cast<threadgroup float2*>(row_masks);
+    output.store(lane, tile_values + band * Ops::FRAGMENT_ROWS * HEAD_DIM + channel_base, int(HEAD_DIM));
+    if (slice == 0 && position.x == 0) {
+      tile_stats[band * Ops::FRAGMENT_ROWS + position.y] = float2(running_max, denominator);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr ushort VALUES_PER_LANE = HEAD_DIM / METAL_SIMD_SIZE;
+    for (uint row = simdgroup; row < BLOCK_ROWS; row += NUM_SIMDGROUPS) {
+      const uint grouped_row = (IS_SPARSE ? query_tile : tile_first) + row * query_row_step;
+      if (grouped_row >= grouped_rows) {
+        continue;
+      }
+      const float2 stats = tile_stats[row];
+      float rotated[VALUES_PER_LANE];
+      METAL_PRAGMA_UNROLL
+      for (ushort value_index = 0; value_index < VALUES_PER_LANE; ++value_index) {
+        rotated[value_index] = float(tile_values[row * HEAD_DIM + value_index * METAL_SIMD_SIZE + lane]);
+      }
+      store_output_row<bfloat, HEAD_DIM>(
+          lane,
+          rotated,
+          stats.x,
+          stats.y,
+          sinks,
+          sink_row_stride,
+          has_sinks,
+          output_rows,
+          gate,
+          params,
+          kv_head_index,
+          grouped_row,
+          gate_row_stride,
+          has_gate
+      );
+    }
+    return;
   }
   const uint partial_row = (split * num_kv_heads + kv_head_index) * query_tiles * BLOCK_ROWS + row_base;
   output.store(lane, partial_values + size_t(partial_row) * HEAD_DIM + channel_base, int(query_row_step * HEAD_DIM));

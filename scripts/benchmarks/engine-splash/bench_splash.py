@@ -114,7 +114,8 @@ class SplashEngine(InferenceEngine):
             fix_mistral_regex=True,
         )
         validate_tokenizer(self.tokenizer, family.chat_format)
-        chat_templates = ChatTemplates(self.tokenizer)
+        chat_templates = ChatTemplates(self.tokenizer, opens_own_message=family.chat_format.opens_own_message)
+        grammar_table = ConstraintFactory.table(self.tokenizer, family.chat_format, assembly.vocabulary(root))
         self._command = [str(paths.BINARY), "serve-native", str(root), "auto", "auto"]
         try:
             self.runtime = MultiplexedRuntime(
@@ -141,7 +142,7 @@ class SplashEngine(InferenceEngine):
                 self.backend,
                 config.model,
                 1800.0,
-                constraint_factory=ConstraintFactory(self.tokenizer, served),
+                constraint_factory=ConstraintFactory(grammar_table, served),
                 chat_templates=chat_templates,
                 chat_format=family.chat_format,
                 thinking_codec=ThinkingCodec(),

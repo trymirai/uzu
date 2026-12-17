@@ -24,7 +24,7 @@ use crate::{
 #[uzu_bench]
 fn bench_gemm(c: &mut Criterion) {
     let context = crate::tests::util::shared_metal_context();
-    let mut kernel = <<Metal as Backend>::Kernels as Kernels>::MatmulKernel::new(
+    let kernel = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
         &context,
         bf16::data_type(),
         bf16::data_type(),

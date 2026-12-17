@@ -1,14 +1,99 @@
 import definitions;
+import common.workgroup_reduction;
 import attention.attention;
 import generated.kv_layout;
 import generated.weaver;
 
+static const uint ATTENTION_THREADS = 1024;
 static const uint ANCESTOR_ATTENTION_QUERY = 0;
 static const uint ANCESTOR_ATTENTION_KEY = 1;
 static const uint ANCESTOR_ATTENTION_VALUE = 2;
 
+groupshared float attention_outputs[ATTENTION_THREADS];
+groupshared float attention_max[SIMD_SIZE];
+groupshared float attention_normalizer[SIMD_SIZE];
+groupshared float attention_numerators[ATTENTION_DIMS * SIMD_SIZE];
 groupshared float ancestor_codes[3 * ATTENTION_DIMS * SIMD_SIZE];
 groupshared float ancestor_scales[3];
+
+interface IAttentionKeys {
+  float query(uint j);
+  float query_scale();
+  float key(uint key, uint j);
+  float key_scale(uint key);
+  float value(uint key, uint j);
+  float value_scale(uint key);
+}
+
+float2 attention_single_query<Keys : IAttentionKeys>(
+  Keys source,
+  uint head_dim,
+  uint sequence_length,
+  float scale
+) {
+  let invocation = subgroup_invocation();
+  let group = invocation / SIMD_SIZE;
+  let lane = invocation % SIMD_SIZE;
+  let dims = head_dim / SIMD_SIZE;
+  let first = lane * dims;
+  float query[ATTENTION_DIMS];
+  float accumulators[ATTENTION_DIMS];
+  for (uint a = 0; a < dims; a++) {
+    query[a] = source.query(first + a);
+    accumulators[a] = 0.0;
+  }
+  let query_scale = scale * source.query_scale();
+  var max_score = NEGATIVE_INFINITY;
+  var normalizer = 0.0;
+
+  let rounds = sequence_length / SIMD_SIZE + (sequence_length % SIMD_SIZE != 0 ? 1u : 0u);
+  for (uint round_index = 0; round_index < rounds; round_index++) {
+    let base = round_index * SIMD_SIZE;
+    let key = base + group;
+    let used = key < sequence_length;
+    var partial = 0.0;
+    if (used) {
+      for (uint a = 0; a < dims; a++) {
+        partial += query[a] * source.key(key, first + a);
+      }
+    }
+    let dot = segment_reduce<Sum<float>, ATTENTION_THREADS>(partial, SIMD_SIZE);
+    if (used) {
+      let score = dot * query_scale * source.key_scale(key);
+      let next = max(max_score, score);
+      let factor = exp(max_score - next);
+      let weight = exp(score - next);
+      max_score = next;
+      normalizer = normalizer * factor + weight;
+      let value_weight = weight * source.value_scale(key);
+      for (uint a = 0; a < dims; a++) {
+        accumulators[a] = accumulators[a] * factor + value_weight * source.value(key, first + a);
+      }
+    }
+  }
+  if (lane == 0) {
+    attention_max[group] = max_score;
+    attention_normalizer[group] = normalizer;
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  let entry = attention_max[lane];
+  let largest = segment_reduce<Max<float>, ATTENTION_THREADS>(entry, SIMD_SIZE);
+  let factor = entry == NEGATIVE_INFINITY ? 0.0 : exp(entry - largest);
+  let denominator = segment_reduce<Sum<float>, ATTENTION_THREADS>(attention_normalizer[lane] * factor, SIMD_SIZE);
+  for (uint a = 0; a < dims; a++) {
+    attention_outputs[lane * SIMD_SIZE + group] = accumulators[a];
+    GroupMemoryBarrierWithGroupSync();
+    let numerator =
+        segment_reduce<Sum<float>, ATTENTION_THREADS>(attention_outputs[group * SIMD_SIZE + lane] * factor, SIMD_SIZE);
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0) {
+      attention_numerators[group * dims + a] = numerator;
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+  return float2(largest, denominator);
+}
 
 struct AncestorKeys : IAttentionKeys {
   Ptr<int8_t, Access.Read> prefix_k_codes;
@@ -182,7 +267,7 @@ func AncestorAttention(
 
   float values[ATTENTION_DIMS];
   for (uint a = 0; a < dims; a++) {
-    values[a] = attention_numerator(first + a) / statistics.y;
+    values[a] = attention_numerators[first + a] / statistics.y;
   }
   attention_unrotate<ATTENTION_THREADS>(values, dims, lane);
   if (group == 0) {

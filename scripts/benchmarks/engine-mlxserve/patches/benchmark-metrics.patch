@@ -32,3 +32,17 @@ diff --git a/src/engines/mlx/transformer.zig b/src/engines/mlx/transformer.zig
      config: ModelConfig,
      cache: KVCache,
      s: mlx.mlx_stream,
+diff --git a/src/host/chat/effort.zig b/src/host/chat/effort.zig
+index e259229..14a790f 100644
+--- a/src/host/chat/effort.zig
++++ b/src/host/chat/effort.zig
+@@ -20,3 +20,3 @@ pub fn isQwen38EffortTemplate(tpl: []const u8) bool {
+ /// Qwen4's effort vocabulary (xhigh|high|low|off): its accepted list spells 'off', Qwen3.8's never does.
+-fn isQwen4EffortTemplate(tpl: []const u8) bool {
++pub fn isQwen4EffortTemplate(tpl: []const u8) bool {
+     return std.mem.indexOf(u8, tpl, "'xhigh'") != null and std.mem.indexOf(u8, tpl, "'off'") != null and !isKolibriEffortTemplate(tpl);
+@@ -26,3 +26,3 @@ fn isQwen4EffortTemplate(tpl: []const u8) bool {
+ /// thinking-on and on any other word beside thinking-off; an absent effort keeps its default, high.
+-fn qwen4EffortFor(effort: ?[]const u8, enable_thinking: bool) []const u8 {
++pub fn qwen4EffortFor(effort: ?[]const u8, enable_thinking: bool) []const u8 {
+     if (!enable_thinking) return "off";

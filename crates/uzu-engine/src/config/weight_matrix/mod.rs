@@ -4,6 +4,8 @@ pub mod d4s4_spec;
 pub mod full_precision_spec;
 pub mod hybrid_spec;
 pub mod int_spec;
+pub mod interleaved_rows_spec;
+pub mod microfloat_spec;
 pub mod mlx_spec;
 pub mod output_stack;
 pub mod qtip_gaussian;
@@ -19,10 +21,13 @@ pub enum Layout {
     full_precision_spec::FullPrecisionSpec,
     hybrid_spec::HybridSpec,
     int_spec::IntSpec,
+    interleaved_rows_spec::InterleavedRowsSpec,
     mlx_spec::MLXSpec,
+    microfloat_spec::MicrofloatSpec,
     d4s4_spec::D4S4Spec,
     d4s4_spec::LatticeSpec,
     qtip_gaussian::QtipGaussianSpec,
+    qtip_gaussian::QtipGaussianExpertsSpec,
     output_stack::OutputStackSpec
 )]
 pub struct WeightMatrixSpec;

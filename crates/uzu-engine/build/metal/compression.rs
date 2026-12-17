@@ -1,7 +1,6 @@
 use std::ptr::null_mut;
 
-const COMPRESSION_LZFSE: i32 = 0x801;
-const LZFSE_MAX_OVERHEAD: usize = 12;
+const COMPRESSION_LZMESH: i32 = 0xE05;
 
 #[link(name = "compression")]
 unsafe extern "C" {
@@ -18,7 +17,7 @@ unsafe extern "C" {
 type SizeHeader = u32;
 
 pub fn compress(src: &[u8]) -> Vec<u8> {
-    let max_output_body_size = src.len() + LZFSE_MAX_OVERHEAD;
+    let max_output_body_size = src.len() + src.len().max(64);
     let mut output = Vec::with_capacity(size_of::<SizeHeader>() + max_output_body_size);
     output.extend((src.len() as SizeHeader).to_le_bytes());
 
@@ -29,7 +28,7 @@ pub fn compress(src: &[u8]) -> Vec<u8> {
             src.as_ptr(),
             src.len(),
             null_mut(),
-            COMPRESSION_LZFSE,
+            COMPRESSION_LZMESH,
         );
         assert!(output_body_size != 0, "compression failed");
         output.set_len(size_of::<SizeHeader>() + output_body_size);

@@ -15,7 +15,7 @@ async function main() {
     let engineConfig = EngineConfig.create();
     let engine = await Engine.create(engineConfig);
 
-    let model = await engine.modelByRepoId('trymirai/d3-flash-M');
+    let model = await engine.model('trymirai/d3-flash-M');
     if (!model) {
         throw new Error('Model not found');
     }

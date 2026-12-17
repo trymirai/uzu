@@ -414,7 +414,7 @@ impl<B: Backend, T: DataTypeRepr + Float> QuantBuffers<B, T> {
     pub fn matmul_b<'a>(
         &'a self,
         input: &QuantInput<T>,
-    ) -> MatmulB<&'a B::GlobalGpuBuffer> {
+    ) -> MatmulB<B, &'a B::GlobalGpuBuffer> {
         quant_b_variant(
             &self.w,
             &self.scales,
@@ -442,15 +442,15 @@ fn activations<B: Backend, T: DataTypeRepr + Float>(
     )
 }
 
-fn quant_b_variant<TB: BufferRef, T: DataTypeRepr + Float>(
+fn quant_b_variant<B: Backend, TB: BufferRef<B>, T: DataTypeRepr + Float>(
     w: TB,
     scales: TB,
     zero_points: Option<TB>,
     biases: Option<TB>,
     params_layout: QuantParamsLayout,
-    weights_layout: WeightsLayout<TB::Backend>,
+    weights_layout: WeightsLayout<B>,
     input: &QuantInput<T>,
-) -> MatmulB<TB> {
+) -> MatmulB<B, TB> {
     let params = QuantParams::new(params_layout, input.n, input.group_count());
     let correction = match input.quant_method {
         QuantizationMethod::ScaleBias => QuantizedCorrection::Biases(biases.expect("bias buffer")),
@@ -532,7 +532,7 @@ pub fn quant_arguments<'a, B: Backend, T: DataTypeRepr + Float>(
 
 pub fn production_quant_input<B: Backend, T: DataTypeRepr + Float>(
     context: &B::Context,
-    matmul: &<B::Kernels as Kernels>::MatmulKernel,
+    matmul: &<B::Kernels as Kernels<B>>::MatmulKernel,
     input: QuantInput<T>,
 ) -> (QuantInput<T>, ActivationFormat, QuantBuffers<B, T>) {
     let mut input = match input.mode {
@@ -571,16 +571,30 @@ pub fn run_quant_cpu<T: DataTypeRepr + Float>(input: &QuantInput<T>) -> Vec<T> {
     run_quant_with(&*context, &mut buffers, input)
 }
 
+pub fn run_quant_cpu_fp32_output(input: &QuantInput<bf16>) -> Vec<bf16> {
+    let context = block_on(<Cpu as Backend>::Context::new()).expect("Cpu context");
+    let mut buffers = QuantBuffers::<Cpu, bf16>::allocate(&context, input);
+    buffers.y = create_buffer::<Cpu, f32>(&context, input.m as usize * input.n as usize);
+    run_quant_with_output::<Cpu, bf16, f32>(&context, &mut buffers, input).into_iter().map(bf16::from_f32).collect()
+}
+
 pub fn run_quant_with<B: Backend, T: DataTypeRepr + Float>(
     context: &B::Context,
     buffers: &mut QuantBuffers<B, T>,
     input: &QuantInput<T>,
 ) -> Vec<T> {
-    let mut matmul =
-        <B::Kernels as Kernels>::MatmulKernel::new(context, T::data_type(), T::data_type(), T::data_type())
-            .expect("MatmulKernel");
+    run_quant_with_output::<B, T, T>(context, buffers, input)
+}
+
+fn run_quant_with_output<B: Backend, T: DataTypeRepr + Float, O: DataTypeRepr>(
+    context: &B::Context,
+    buffers: &mut QuantBuffers<B, T>,
+    input: &QuantInput<T>,
+) -> Vec<O> {
+    let matmul = <B::Kernels as Kernels<B>>::MatmulKernel::new(context, T::data_type(), T::data_type(), O::data_type())
+        .expect("MatmulKernel");
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     matmul.encode(quant_arguments(buffers, input), &mut command_buffer).expect("encode quant");
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
-    buffer_to_vec::<B, T>(context, &buffers.y)
+    buffer_to_vec::<B, O>(context, &buffers.y)
 }

@@ -1,7 +1,7 @@
 import definitions;
 import common.activation;
 import generated.activation_type;
-import generated.delta_net;
+import generated.constants;
 import generated.gdn_conv;
 import generated.trie;
 
@@ -74,7 +74,7 @@ float tree_verify_dot(uint left, uint right, bool left_is_query) {
 [[Variants("T", "bf16")]]
 [[Variants("TOKENS", "8, 16")]]
 [[Kernel]] [[Public]]
-[[Precondition("encode", "tree_size <= TOKENS && head_v_dim == crate::backends::vulkan::gpu_types::delta_net::DELTA_NET_HEAD_K_DIM")]]
+[[Precondition("encode", "tree_size <= TOKENS && head_v_dim == crate::backends::vulkan::gpu_types::constants::DELTA_NET_HEAD_K_DIM")]]
 [[Precondition("encode", "num_k_heads != 0 && num_v_heads.is_multiple_of(num_k_heads)")]]
 func TreeVerify<T: IStorageFloat, let TOKENS: uint>(
   Ptr<T, Access.Read> in_proj,
@@ -91,6 +91,9 @@ func TreeVerify<T: IStorageFloat, let TOKENS: uint>(
   Ptr<T, Access.ReadWrite> v_out,
   Ptr<float, Access.ReadWrite> beta_out,
   Ptr<float, Access.ReadWrite> log_decay_out,
+  [[Optional("hadamard_size != 0")]] Ptr<int8_t, Access.ReadWrite> q_out,
+  [[Optional("hadamard_size != 0")]] Ptr<float, Access.ReadWrite> scales_out,
+  [[Optional("hadamard_size != 0")]] Ptr<int, Access.Read> rht_factors,
   float norm_epsilon,
   float activation_alpha,
   uint tree_size,
@@ -101,6 +104,7 @@ func TreeVerify<T: IStorageFloat, let TOKENS: uint>(
   [[Threads("256")]] uint thread_idx,
   [[Specialize]] bool has_bias,
   [[Specialize]] ActivationType act_type,
+  [[Specialize]] uint hadamard_size,
 ) {
   static_assert(TREE_VERIFY_THREADS == 256, "Threads(256)");
   static_assert(TOKENS <= TREE_VERIFY_MAX_TOKENS && TREE_VERIFY_THREADS == 2 * TREE_VERIFY_HEAD_DIM, "tile shape");

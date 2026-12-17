@@ -31,7 +31,7 @@ fn prepare_cache<B: Backend>(
     let mut command = context.create_command_buffer(None, None).unwrap();
     let mut kv = KVCache::<B>::allocate_scratch(layout, KEYS, &mut command).unwrap();
     let input = create_buffer_with_data::<B, bf16>(context, rows);
-    let prepare = <B::Kernels as Kernels>::AttentionPrepareKernel::new(
+    let prepare = <B::Kernels as Kernels<B>>::AttentionPrepareKernel::new(
         context,
         DataType::BF16,
         HEAD_DIM,
@@ -46,6 +46,15 @@ fn prepare_cache<B: Backend>(
         false,
         0,
         false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        None,
+        None,
     )
     .unwrap();
     prepare.encode(
@@ -71,8 +80,10 @@ fn prepare_cache<B: Backend>(
         0,
         ROW_WIDTH as u32,
         KEYS,
-        0,
         None,
+        None,
+        None::<&B::GlobalGpuBuffer>,
+        None::<&mut B::GlobalGpuBuffer>,
         None::<&B::GlobalGpuBuffer>,
         None::<&mut B::GlobalGpuBuffer>,
         &mut command,
@@ -98,7 +109,7 @@ fn check_kv_copy<B: Backend>(keys_only: bool) {
         );
     }
     let expected = prepare_cache::<B>(&context, layout, &rows);
-    let kernel = <B::Kernels as Kernels>::KVCacheUpdateKernel::new(
+    let kernel = <B::Kernels as Kernels<B>>::KVCacheUpdateKernel::new(
         &context,
         HEAD_DIM,
         NUM_HEADS,
@@ -159,7 +170,7 @@ fn test_indexer_cache_update() {
         let mut rope: Vec<u32> = (0..(DRAFT_ROWS as u32 + RATIO - 1) * 3).collect();
         let mut rope_coordinates = create_buffer_with_data::<B, u32>(&context, &rope);
         let kernel =
-            <<B as Backend>::Kernels as Kernels>::IndexerCacheUpdateKernel::new(&context, DIM as u32, RATIO, true)
+            <<B as Backend>::Kernels as Kernels<B>>::IndexerCacheUpdateKernel::new(&context, DIM as u32, RATIO, true)
                 .unwrap();
         let accepted = [0, 2, 3, 5, 7, 8, 10];
         let mut command = context.create_command_buffer(None, None).unwrap();

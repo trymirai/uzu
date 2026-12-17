@@ -1,5 +1,6 @@
 mod dense;
 mod gate_act_mul;
+mod moe;
 mod ungated;
 
 use derive_more::Debug;
@@ -7,12 +8,15 @@ use thiserror::Error;
 pub use ungated::{UngatedMlp, UngatedMlpNewError};
 
 use crate::{
-    backends::common::{Backend, CommandBuffer},
+    backends::common::{Backend, Encoder},
     config::mlp::AnyMLPConfig,
     data_type::DataType,
     encodable_block::{
         linear::{InputRhtParameters, LinearEncodeError},
-        mlp::dense::{DenseMlp, DenseMlpNewError},
+        mlp::{
+            dense::{DenseMlp, DenseMlpNewError},
+            moe::{MoeMlp, MoeMlpNewError},
+        },
     },
     safetensors::ParameterTree,
 };
@@ -30,7 +34,7 @@ pub trait Mlp<B: Backend>: Send + Sync {
         &self,
         input: B::ScratchBuffer,
         batch_dim: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, MlpEncodeError<B>>;
 }
 
@@ -38,8 +42,8 @@ pub trait Mlp<B: Backend>: Send + Sync {
 pub enum MlpBlockNewError<B: Backend> {
     #[error("Dense MLP error: {0}")]
     Dense(#[from] DenseMlpNewError<B>),
-    #[error("Mixture of experts is not supported")]
-    UnsupportedMixtureOfExperts,
+    #[error("Moe MLP error: {0}")]
+    Moe(#[from] MoeMlpNewError<B>),
 }
 
 impl<B: Backend> dyn Mlp<B> {
@@ -53,13 +57,20 @@ impl<B: Backend> dyn Mlp<B> {
     ) -> Result<(Box<dyn Mlp<B>>, Option<InputRhtParameters<B>>), MlpBlockNewError<B>> {
         match config {
             AnyMLPConfig::DenseMLPConfig(config) => {
-                let (dense, up_input_hadamard_factors) =
+                let (dense, input_hadamard_factors) =
                     DenseMlp::new(model_dimension, hidden_dimension, data_type, config, parameter_tree, context)
                         .await?;
 
-                Ok((Box::new(dense), up_input_hadamard_factors))
+                Ok((Box::new(dense), input_hadamard_factors))
             },
-            AnyMLPConfig::MixtureOfExpertsConfig(_) => Err(MlpBlockNewError::UnsupportedMixtureOfExperts),
+            AnyMLPConfig::MixtureOfExpertsConfig(config) => {
+                assert_eq!(data_type, DataType::BF16);
+
+                let (moe, input_hadamard_factors) =
+                    MoeMlp::new(model_dimension, config, parameter_tree, context).await?;
+
+                Ok((Box::new(moe), input_hadamard_factors))
+            },
         }
     }
 }

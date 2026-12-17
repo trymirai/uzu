@@ -1,16 +1,11 @@
-mod api;
 mod backend;
-mod fetch_models;
-mod hugging_face;
-mod hugging_face_file;
-mod hugging_face_lfs;
-mod hugging_face_model;
+mod device;
+mod mode;
 mod registry;
-mod types;
+mod request;
+mod response;
 
-pub use api::HUGGING_FACE_URL;
 pub use backend::Backend;
-pub use fetch_models::CatalogDevice;
-pub(crate) use fetch_models::memory_total;
-pub use hugging_face::HuggingFace;
-pub use registry::Registry;
+pub use device::CatalogDevice;
+pub use mode::{OfflineReason, RegistryMode};
+pub use registry::{REGISTRY_URL, Registry};

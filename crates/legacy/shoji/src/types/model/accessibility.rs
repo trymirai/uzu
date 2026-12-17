@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::types::{basic::Repository, model::ModelSource};
+use crate::types::model::ModelSource;
 
 #[bindings::export(Enumeration)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -11,7 +11,5 @@ pub enum ModelAccessibility {
         #[serde(rename = "reference")]
         source: ModelSource,
     },
-    Remote {
-        repository: Option<Repository>,
-    },
+    Remote {},
 }

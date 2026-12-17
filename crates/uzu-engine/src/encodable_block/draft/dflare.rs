@@ -1,6 +1,9 @@
+use half::bf16;
+
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels, kernel::TapMixKernel,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu, Kernels,
+        kernel::TapMixKernel,
     },
     config::{
         dflare::DFlareDraftConfig,
@@ -21,12 +24,13 @@ struct LayerContext<B: Backend> {
     tap_weights: B::GlobalGpuBuffer,
     norm: Normalization<B>,
     key_value_projection: Box<dyn Linear<B>>,
+    key_value_dim: u32,
     key_norm_scales: Option<B::GlobalGpuBuffer>,
 }
 
 pub struct DFlare<B: Backend> {
     layer_contexts: Box<[LayerContext<B>]>,
-    tap_mix: <B::Kernels as Kernels>::TapMixKernel,
+    tap_mix: <B::Kernels as Kernels<B>>::TapMixKernel,
     mask_embedding: B::GlobalGpuBuffer,
     model_dim: u32,
     tap_count: u32,
@@ -45,17 +49,18 @@ impl<B: Backend> DFlare<B> {
         let mut layer_contexts = Vec::with_capacity(config.layer_configs.len());
         for (layer_config, index) in config.layer_configs.iter().zip(0u32..) {
             let AnyTokenMixerConfig::AttentionConfig(attention_config) = &layer_config.mixer.body_config else {
-                return Err(DraftNewError::InvalidAttentionConfig("DFlare layers must use attention mixers"));
+                return Err(DraftNewError::InvalidConfig("draft layers must use attention mixers"));
             };
             if !matches!(
                 &attention_config.key_norm_config,
                 Some(HeadNormConfig::Normalization(key_norm_config)) if *key_norm_config == config.context_norm_config
             ) {
-                return Err(DraftNewError::InvalidAttentionConfig(
+                return Err(DraftNewError::InvalidConfig(
                     "DFlare layer key norms must match the context norm, which normalizes the context keys",
                 ));
             }
             let context_tree = contexts_tree.subtree(&index.to_string());
+            let key_value_dim = 2 * attention_config.num_groups * attention_config.head_dim;
             layer_contexts.push(LayerContext {
                 tap_weights: context_tree
                     .read_buffer("tap_weights", &[tap_count, config.model_dim], DataType::F32)
@@ -73,13 +78,14 @@ impl<B: Backend> DFlare<B> {
                 .await?,
                 key_value_projection: <dyn Linear<B>>::new(
                     config.model_dim,
-                    2 * attention_config.num_groups * attention_config.head_dim,
+                    key_value_dim,
                     data_type,
                     false,
                     &context_tree.subtree("key_value_projection"),
                     context,
                 )
                 .await?,
+                key_value_dim,
                 key_norm_scales: if config.context_norm_config.has_scale {
                     Some(
                         context_tree
@@ -93,53 +99,57 @@ impl<B: Backend> DFlare<B> {
             });
         }
 
+        let mask_embedding = parameter_tree.read_slice::<f32>("mask_embedding", &[config.model_dim]).await?;
+        let mut mask_embedding_buffer = context
+            .create_buffer_cpu_gpu(size_for_shape(&[config.model_dim], data_type))
+            .map_err(DraftNewError::Backend)?;
+        mask_embedding_buffer.copyin(&mask_embedding.iter().copied().map(bf16::from_f32).collect::<Box<[_]>>());
+
         Ok(Self {
             layer_contexts: layer_contexts.into_boxed_slice(),
-            tap_mix: <B::Kernels as Kernels>::TapMixKernel::new(context, data_type).map_err(DraftNewError::Backend)?,
-            mask_embedding: parameter_tree.read_buffer("mask_embedding", &[config.model_dim], data_type).await?,
+            tap_mix: <B::Kernels as Kernels<B>>::TapMixKernel::new(context, data_type)
+                .map_err(DraftNewError::Backend)?,
+            mask_embedding: mask_embedding_buffer.handoff().map_err(DraftNewError::Backend)?,
             model_dim: config.model_dim,
             tap_count,
             data_type,
         })
     }
 
-    pub fn encode_layer_key_values(
+    pub fn encode_key_values(
         &self,
-        packed_target_features: B::ScratchBuffer,
+        layer_index: usize,
+        packed_target_features: &B::ScratchBuffer,
         num_tokens: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<Vec<(B::ScratchBuffer, Option<&B::GlobalGpuBuffer>)>, DraftEncodeError<B>> {
-        self.layer_contexts
-            .iter()
-            .map(|layer_context| {
-                let mut mixed = command_buffer
-                    .allocate_scratch_for_shape(&[num_tokens, self.model_dim], DataType::F32)
-                    .map_err(DraftEncodeError::Backend)?;
-                self.tap_mix.encode(
-                    &packed_target_features,
-                    &layer_context.tap_weights,
-                    &mut mixed,
-                    self.tap_count,
-                    self.model_dim,
-                    num_tokens * self.model_dim / 4,
-                    command_buffer,
-                );
-                let normalized = layer_context
-                    .norm
-                    .encode(&mixed, 0, num_tokens, None::<&mut B::ScratchBuffer>, command_buffer)
-                    .map_err(DraftEncodeError::Backend)?;
-                let key_value = layer_context.key_value_projection.encode(normalized, num_tokens, command_buffer)?;
-                Ok((key_value, layer_context.key_norm_scales.as_ref()))
-            })
-            .collect()
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<(B::ScratchBuffer, u32, Option<&B::GlobalGpuBuffer>), DraftEncodeError<B>> {
+        let layer_context = &self.layer_contexts[layer_index];
+        let mut mixed = command_buffer
+            .allocate_scratch_for_shape(&[num_tokens, self.model_dim], DataType::F32)
+            .map_err(DraftEncodeError::Backend)?;
+        self.tap_mix.encode(
+            packed_target_features,
+            &layer_context.tap_weights,
+            &mut mixed,
+            self.tap_count,
+            self.model_dim,
+            num_tokens * self.model_dim / 4,
+            command_buffer,
+        );
+        let normalized = layer_context
+            .norm
+            .encode(&mixed, 0, num_tokens, None::<&mut B::ScratchBuffer>, command_buffer)
+            .map_err(DraftEncodeError::Backend)?;
+        let key_value = layer_context.key_value_projection.encode(normalized, num_tokens, command_buffer)?;
+        Ok((key_value, layer_context.key_value_dim, layer_context.key_norm_scales.as_ref()))
     }
 
     pub fn encode_block_embeddings(
         &self,
         target_embedding: &Embedding<B>,
-        target_output_token: impl BufferRef<Backend = B>,
+        target_output_token: impl BufferRef<B>,
         batch_size: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, DraftEncodeError<B>> {
         let row_bytes = size_for_shape(&[self.model_dim], self.data_type);
         let root_embedding = target_embedding.encode_lookup(target_output_token, 1, command_buffer)?;

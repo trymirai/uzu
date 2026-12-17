@@ -1,15 +1,61 @@
+diff --git a/sdk/c/exports.txt b/sdk/c/exports.txt
+index ff56863..b1566a1 100644
+--- a/sdk/c/exports.txt
++++ b/sdk/c/exports.txt
+@@ -1,6 +1,7 @@
+ _kapitsa_abi_version
+ _kapitsa_engine_create
+ _kapitsa_engine_destroy
++_kapitsa_render_prompt
+ _kapitsa_request_create
+ _kapitsa_generate
+ _kapitsa_request_cancel
 diff --git a/sdk/c/kapitsa.cpp b/sdk/c/kapitsa.cpp
-index 2fefb12..6817d19 100644
+index 2fefb12..9d896fd 100644
 --- a/sdk/c/kapitsa.cpp
 +++ b/sdk/c/kapitsa.cpp
-@@ -117,7 +117,9 @@ kapitsa_status kapitsa_generate(kapitsa_request* r, kapitsa_delta_callback callb
+@@ -79,6 +79,19 @@ kapitsa_status kapitsa_engine_create(const char* json, kapitsa_engine** out, cha
+   } catch (const std::exception& e) { return fail(error, KAPITSA_ERROR, e.what());
+   } catch (...) { return fail(error, KAPITSA_ERROR, "unknown native exception"); }
+ }
++kapitsa_status kapitsa_render_prompt(kapitsa_engine* engine, const char* json, char** prompt, char** error) {
++  if (prompt) *prompt = nullptr;
++  if (error) *error = nullptr;
++  if (!engine || !json || !prompt || !error) return fail(error, KAPITSA_INVALID_ARGUMENT, "null argument");
++  try {
++    auto& e = *engine->state->engine;
++    auto request = kapitsa_sdk::request(ni::ojson::parse(json), e.request_defaults());
++    *prompt = copy(e.render(request));
++    return KAPITSA_OK;
++  } catch (const std::runtime_error& e) { return fail(error, KAPITSA_INVALID_ARGUMENT, e.what()); }
++  catch (const std::exception& e) { return fail(error, KAPITSA_ERROR, e.what()); }
++  catch (...) { return fail(error, KAPITSA_ERROR, "unknown native exception"); }
++}
+ void kapitsa_engine_destroy(kapitsa_engine* engine) { delete engine; }
+ kapitsa_status kapitsa_request_create(kapitsa_engine* engine, const char* json, kapitsa_request** out, char** error) {
+   if (out) *out = nullptr;
+@@ -117,7 +130,9 @@ kapitsa_status kapitsa_generate(kapitsa_request* r, kapitsa_delta_callback callb
        {"tool_calls", kapitsa_sdk::calls(response.tool_calls)}, {"finish_reason", response.finish_reason},
        {"error", response.error}, {"prompt_tokens", response.prompt_tokens},
        {"cached_tokens", response.cached_tokens}, {"completion_tokens", response.completion_tokens},
 -      {"prefill_ms", response.prefill_ms}, {"decode_ms", response.decode_ms}}));
 +      {"prefill_ms", response.prefill_ms}, {"decode_ms", response.decode_ms},
-+      {"thinking_level", response.thinking_level}, {"kflash_source", response.kflash_source},
++      {"kflash_source", response.kflash_source},
 +      {"kflash_cycles", response.kflash_cycles}}));
      if (response.finish_reason == "error")
        return fail(error, response.busy ? KAPITSA_BUSY : response.invalid_request ? KAPITSA_INVALID_ARGUMENT : KAPITSA_ERROR,
                    response.error.c_str());
+diff --git a/sdk/c/kapitsa.h b/sdk/c/kapitsa.h
+index 83a771e..a3bfbc1 100644
+--- a/sdk/c/kapitsa.h
++++ b/sdk/c/kapitsa.h
+@@ -41,6 +41,9 @@ KAPITSA_API uint32_t kapitsa_abi_version(void);
+  * They are initialized on entry. Never pass a stale handle. */
+ KAPITSA_API kapitsa_status kapitsa_engine_create(const char* options_json,
+                                                 kapitsa_engine** out, char** error);
++/* Render the prompt without advancing a slot or running inference. */
++KAPITSA_API kapitsa_status kapitsa_render_prompt(kapitsa_engine* engine, const char* request_json,
++                                                char** prompt, char** error);
+ /* Existing requests retain the engine, even after this handle is released.
+  * Destroy must not race a request_create on the same handle. */
+ KAPITSA_API void kapitsa_engine_destroy(kapitsa_engine* engine);

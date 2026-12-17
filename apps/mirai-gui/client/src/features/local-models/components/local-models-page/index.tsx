@@ -33,7 +33,7 @@ export function LocalModelsPage() {
   const { handleDownload, handlePause, handleResume, handleCancel } = useDownloadManager();
 
   const [selectedFamilyId, setSelectedFamilyId] = useState<string | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
+  const [retrying, setRetrying] = useState(false);
 
   // Which way the last move went, so the new level slides in from that side. Null on first load:
   // the page just appears.
@@ -50,11 +50,8 @@ export function LocalModelsPage() {
   const models = useModelsStore((s) => s.models);
   const loadingModels = useModelsStore((s) => s.loading);
   const modelsInitialized = useModelsStore((s) => s.initialized);
-  const catalogComplete = useModelsStore((s) => s.catalogComplete);
-  const catalogRefreshing = useModelsStore((s) => s.catalogRefreshing);
   const modelsError = useModelsStore((s) => s.error);
   const fetchModels = useModelsStore((s) => s.fetchModels);
-  const refreshModels = useModelsStore((s) => s.refreshModels);
   const modelPhasesById = useModelsStore((s) => s.modelPhasesById);
   const installedAtById = useModelsStore((s) => s.installedAtById);
 
@@ -92,16 +89,15 @@ export function LocalModelsPage() {
     [createNewChat, navigate],
   );
 
-  const handleRefresh = useCallback(async () => {
+  // The engine has no catalog after a failed fetch, and fetching again is what makes it try for one.
+  const handleRetry = useCallback(async () => {
     try {
-      setRefreshing(true);
-      await refreshModels();
+      setRetrying(true);
+      await fetchModels();
     } finally {
-      setRefreshing(false);
+      setRetrying(false);
     }
-  }, [refreshModels]);
-
-  const incompleteCatalog = modelsInitialized && !catalogComplete && !catalogRefreshing;
+  }, [fetchModels]);
 
   if (models.length === 0 && (loadingModels || !modelsInitialized)) {
     return (
@@ -169,40 +165,34 @@ export function LocalModelsPage() {
                 className={`follows-window px-5 pt-4 pb-8 w-full max-w-[calc(var(--chat-width)+2.5rem)] mx-auto ${levelAnimation ?? ""}`}
               >
                 {!selectedFamily && models.length > 0 ? <LocalModelsHero /> : null}
-                {(modelsError || incompleteCatalog) && (
+                {modelsError && (
                   <div className="my-4">
                     <div className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 p-3 dark:border-red-800 dark:bg-red-900/20">
                       <div className="mt-[6px] h-2 w-2 rounded-full bg-red-500" />
                       <div className="flex-1">
-                        <div className="text-sm text-red-700 dark:text-red-300">
-                          {models.length > 0 ? "Some models could not be loaded" : "Could not load models"}
-                        </div>
-                        {modelsError && (
-                          <div className="mt-1 break-all text-xs text-red-700/80 dark:text-red-300/80">
-                            {modelsError}
-                          </div>
-                        )}
+                        <div className="text-sm text-red-700 dark:text-red-300">Could not load models</div>
+                        <div className="mt-1 break-all text-xs text-red-700/80 dark:text-red-300/80">{modelsError}</div>
                       </div>
                       <div className="shrink-0">
                         <Button
                           icon={<RefreshCcw size={16} />}
                           kind="secondary"
                           size="sm"
-                          loading={refreshing || catalogRefreshing}
-                          disabled={refreshing || catalogRefreshing}
-                          onClick={handleRefresh}
+                          loading={retrying}
+                          disabled={retrying}
+                          onClick={handleRetry}
                         >
-                          {refreshing || catalogRefreshing ? "Retrying…" : "Retry"}
+                          {retrying ? "Retrying…" : "Retry"}
                         </Button>
                       </div>
                     </div>
                   </div>
                 )}
                 {models.length === 0 ? (
-                  modelsError || incompleteCatalog ? null : (
+                  modelsError ? null : (
                     <div className="flex min-h-[320px] items-center justify-center">
                       <span className={`${TEXT_14} text-text-muted`} style={TEXT_14_STYLE}>
-                        {catalogRefreshing ? "Loading models…" : "No models available for this device"}
+                        No models available for this device
                       </span>
                     </div>
                   )

@@ -43,14 +43,12 @@ impl IndexerMetalKernel {
                 PrepareDraftBlocksMetalKernel::new(context, true)?,
             ],
             scorers: [scorer(false)?, scorer(true)?],
-            top_k: RadixTopKSmallMetalKernel::new(context, DataType::F16, false, false)?,
+            top_k: RadixTopKSmallMetalKernel::new(context, DataType::F16, false, false, false, false)?,
         })
     }
 }
 
-impl IndexerKernel for IndexerMetalKernel {
-    type Backend = Metal;
-
+impl IndexerKernel<Metal> for IndexerMetalKernel {
     fn is_supported(_context: &MetalContext) -> bool {
         true
     }
@@ -66,10 +64,10 @@ impl IndexerKernel for IndexerMetalKernel {
 
     fn prepare_draft_blocks(
         &self,
-        trie: Option<impl BufferRef<Backend = Metal>>,
+        trie: Option<impl BufferRef<Metal>>,
         rows: u32,
         prefix: u32,
-        block_token_rows: impl BufferMut<Backend = Metal>,
+        block_token_rows: impl BufferMut<Metal>,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) {
         self.prepare_draft[usize::from(trie.is_some())].encode(
@@ -84,16 +82,16 @@ impl IndexerKernel for IndexerMetalKernel {
 
     fn select_blocks(
         &self,
-        query_codes: impl BufferRef<Backend = Metal>,
-        query_scales: impl BufferRef<Backend = Metal>,
-        key_codes: impl BufferRef<Backend = Metal>,
-        key_scales: impl BufferRef<Backend = Metal>,
+        query_codes: impl BufferRef<Metal>,
+        query_scales: impl BufferRef<Metal>,
+        key_codes: impl BufferRef<Metal>,
+        key_scales: impl BufferRef<Metal>,
         rows: u32,
         prefix_len: u32,
         cached_block_row: u32,
         candidates: u32,
-        selected: KeyBlocks<impl BufferMut<Backend = Metal>>,
-        trie: Option<impl BufferRef<Backend = Metal>>,
+        selected: KeyBlocks<impl BufferMut<Metal>>,
+        trie: Option<impl BufferRef<Metal>>,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
         let blocks = selected.blocks_per_query;
@@ -127,6 +125,9 @@ impl IndexerKernel for IndexerMetalKernel {
             rows,
             candidates,
             blocks,
+            None::<&mut <Metal as Backend>::ScratchBuffer>,
+            None::<&<Metal as Backend>::ScratchBuffer>,
+            1,
             command_buffer,
         );
         Ok(())

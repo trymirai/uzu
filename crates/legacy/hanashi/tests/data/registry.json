@@ -158,5 +158,14 @@
                 "name": "qwen3.5"
             }
         ]
+    },
+    {
+        "repo_id": "thinkingmachines/Inkling-2-Mini",
+        "encodings": [
+            {
+                "type": "hanashi",
+                "name": "inkling-2-mini"
+            }
+        ]
     }
 ]

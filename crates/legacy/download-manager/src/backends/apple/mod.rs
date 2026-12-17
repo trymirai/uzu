@@ -6,6 +6,7 @@ mod apple_event_sink;
 mod apple_session_delegate;
 mod apple_session_delegate_ivars;
 mod apple_task_description;
+mod boot_session;
 mod resume_data;
 
 pub use apple_active_task::AppleActiveTask;
@@ -16,4 +17,5 @@ pub use apple_event_sink::AppleEventSink;
 pub use apple_session_delegate::AppleSessionDelegate;
 pub use apple_session_delegate_ivars::AppleSessionDelegateIvars;
 pub use apple_task_description::AppleTaskDescription;
+pub use boot_session::boot_session;
 pub use resume_data::ResumeData;

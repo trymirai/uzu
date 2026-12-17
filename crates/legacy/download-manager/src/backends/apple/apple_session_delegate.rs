@@ -1,4 +1,7 @@
-use std::{path::PathBuf, sync::PoisonError};
+use std::{
+    path::{Path, PathBuf},
+    sync::PoisonError,
+};
 
 use objc2::{
     ClassType, DefinedClass, define_class, msg_send,
@@ -94,11 +97,7 @@ define_class!(
             if let Some(parent) = sink.destination.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let moved = std::fs::rename(&temporary_path, &sink.destination).or_else(|_| {
-                std::fs::copy(&temporary_path, &sink.destination)?;
-                let _ = std::fs::remove_file(&temporary_path);
-                Ok::<(), std::io::Error>(())
-            });
+            let moved = place_download(&temporary_path, &sink.destination);
             let event = match moved {
                 Ok(()) => BackendEvent::Completed {
                     generation: sink.generation,
@@ -156,6 +155,26 @@ define_class!(
         }
     }
 );
+
+/// Gives a finished download its destination name, once its content would survive a power
+/// loss: a file under that name is taken to be complete from then on.
+fn place_download(
+    temporary_path: &Path,
+    destination: &Path,
+) -> std::io::Result<()> {
+    let flush = |path: &Path| std::fs::File::open(path)?.sync_all();
+    flush(temporary_path)?;
+    if std::fs::rename(temporary_path, destination).is_ok() {
+        return Ok(());
+    }
+    // The destination is on another volume. The copy only takes the name when it is whole.
+    let incoming = PathBuf::from(format!("{}.incoming", destination.display()));
+    std::fs::copy(temporary_path, &incoming)?;
+    flush(&incoming)?;
+    std::fs::rename(&incoming, destination)?;
+    let _ = std::fs::remove_file(temporary_path);
+    Ok(())
+}
 
 impl AppleSessionDelegate {
     pub fn new(event_registry: AppleEventRegistry) -> Retained<Self> {

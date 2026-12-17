@@ -1,7 +1,7 @@
 import type { PlatformClient } from "./platform-client";
 import type { ChatService } from "./services/chat";
 import { runLlmStream, type RunEvent, type RunTransport } from "./services/chat/run-stream";
-import type { DownloadEvent, ModelsService } from "./services/models";
+import type { DownloadStateUpdate, ModelsService } from "./services/models";
 import type { SessionLoadingPayload, SessionService, SessionStatePayload } from "./services/session";
 import { ChatNotFoundError, type ChatData, type StorageService } from "./services/storage";
 import { webDialogs } from "./services/dialogs/web";
@@ -9,7 +9,7 @@ import { webSettings } from "./services/settings/web";
 import { webSystem } from "./services/system/web";
 import { webSystemUi } from "./services/system-ui/web";
 import { webUpdater } from "./services/updater/web";
-import type { EngineModel } from "@/types/model-manager";
+import type { EngineModel, ModelDownloadState } from "@/types/model-manager";
 import type { LlmRunParams, SessionOutputStats, TranscriptItem } from "@/types/llm-stream";
 
 /*
@@ -152,80 +152,72 @@ const MODELS: DemoModel[] = [
   },
 ];
 
-type Download = { completed: number; paused: boolean; seq: number };
+type Download = { completed: number; running: boolean; seq: number };
 const downloads = new Map<string, Download>();
-const downloadListeners = new Set<(event: DownloadEvent) => void>();
+const downloadListeners = new Set<(update: DownloadStateUpdate) => void>();
 const catalogListeners = new Set<() => void>();
-const emitDownload = (event: DownloadEvent) => downloadListeners.forEach((listener) => listener(event));
 
-const engineModel = ({ bytes, downloaded, ...model }: DemoModel): EngineModel => {
-  const download = downloads.get(model.identifier);
-  const completed = downloaded ? bytes : (download?.completed ?? 0);
-  const phase = downloaded ? "Downloaded" : !download ? "NotDownloaded" : download.paused ? "Paused" : "Downloading";
+const downloadState = ({ identifier, bytes, downloaded }: DemoModel): ModelDownloadState => {
+  const download = downloads.get(identifier);
   return {
-    ...model,
-    repoId: model.identifier,
-    state: {
-      phase,
-      totalKbytes: bytes / 1024,
-      downloadedKbytes: completed / 1024,
-      seq: download?.seq ?? 0,
-    },
+    phase: downloaded ? "downloaded" : download?.running ? "downloading" : "notDownloaded",
+    totalBytes: bytes,
+    downloadedBytes: downloaded ? bytes : (download?.completed ?? 0),
+    seq: download?.seq ?? 0,
   };
 };
 
-const runDownload = async (identifier: string) => {
-  const model = MODELS.find((m) => m.identifier === identifier);
-  const download = downloads.get(identifier);
-  if (!model || !download) return;
-  // About eight seconds whatever the size, in uneven steps like a real connection.
-  while (!download.paused && download.completed < model.bytes) {
-    await sleep(120);
-    if (download.paused || downloads.get(identifier) !== download) return;
-    download.completed = Math.min(model.bytes, download.completed + (model.bytes / 66) * (0.6 + Math.random() * 0.8));
-    download.seq += 1;
-    emitDownload({
-      identifier,
-      seq: download.seq,
-      kind: "progress",
-      completedBytes: download.completed,
-      totalBytes: model.bytes,
-    });
-  }
-  if (download.completed < model.bytes) return;
-  model.downloaded = true;
+const engineModel = (model: DemoModel): EngineModel => ({ ...model, state: downloadState(model) });
+
+/** Tells listeners where the model stands now, as the engine does after every change. */
+const publish = (model: DemoModel, download: Download) => {
   download.seq += 1;
-  emitDownload({ identifier, seq: download.seq, kind: "done" });
-  catalogListeners.forEach((listener) => listener());
+  const update = { identifier: model.identifier, state: { ...downloadState(model), seq: download.seq } };
+  downloadListeners.forEach((listener) => listener(update));
+};
+
+const runDownload = async (model: DemoModel, download: Download) => {
+  // About eight seconds whatever the size, in uneven steps like a real connection.
+  while (download.running && download.completed < model.bytes) {
+    await sleep(120);
+    if (!download.running || downloads.get(model.identifier) !== download) return;
+    download.completed = Math.min(model.bytes, download.completed + (model.bytes / 66) * (0.6 + Math.random() * 0.8));
+    if (download.completed >= model.bytes) {
+      download.running = false;
+      model.downloaded = true;
+    }
+    publish(model, download);
+  }
 };
 
 const demoModels: ModelsService = {
-  getModels: async () => ({ models: MODELS.map(engineModel), complete: true, refreshing: false }),
-  refreshModels: async () => {},
+  getModels: async () => MODELS.map(engineModel),
   startDownload: async (identifier) => {
+    const model = MODELS.find((m) => m.identifier === identifier);
+    if (!model || model.downloaded) return;
     const previous = downloads.get(identifier);
-    const download = { completed: previous?.completed ?? 0, paused: false, seq: (previous?.seq ?? 0) + 1 };
+    if (previous?.running) return;
+    const download = { completed: previous?.completed ?? 0, running: true, seq: previous?.seq ?? 0 };
     downloads.set(identifier, download);
-    emitDownload({ identifier, seq: download.seq, kind: "resumed" });
-    void runDownload(identifier);
+    publish(model, download);
+    void runDownload(model, download);
   },
-  pauseDownload: async (identifier) => {
+  stopDownload: async (identifier) => {
+    const model = MODELS.find((m) => m.identifier === identifier);
     const download = downloads.get(identifier);
-    if (!download) return;
-    download.paused = true;
-    download.seq += 1;
-    emitDownload({ identifier, seq: download.seq, kind: "paused" });
+    if (!model || !download?.running) return;
+    download.running = false;
+    publish(model, download);
   },
-  resumeDownload: (identifier) => demoModels.startDownload(identifier),
   deleteModel: async (identifier) => {
     const model = MODELS.find((m) => m.identifier === identifier);
-    if (model) model.downloaded = false;
-    const seq = (downloads.get(identifier)?.seq ?? 0) + 1;
-    downloads.delete(identifier);
-    emitDownload({ identifier, seq, kind: "deleted" });
-    catalogListeners.forEach((listener) => listener());
+    if (!model) return;
+    const download = { completed: 0, running: false, seq: downloads.get(identifier)?.seq ?? 0 };
+    downloads.set(identifier, download);
+    model.downloaded = false;
+    publish(model, download);
   },
-  onDownloadEvent: (listener) => {
+  onDownloadState: (listener) => {
     downloadListeners.add(listener);
     return () => downloadListeners.delete(listener);
   },

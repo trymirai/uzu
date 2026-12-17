@@ -2127,131 +2127,6 @@ public func FfiConverterTypeFeature_lift(_ buf: RustBuffer) throws -> Feature {
 }
 
 
-public struct File: Equatable, Hashable, Codable {
-    public var url: String
-    public var name: String
-    public var size: Int64
-    public var hashes: [Hash]
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(url: String, name: String, size: Int64, hashes: [Hash]) {
-        self.url = url
-        self.name = name
-        self.size = size
-        self.hashes = hashes
-    }
-
-    
-public func crc32c() -> String?  {
-    return try!  FfiConverterOptionString.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_shoji_fn_method_file_crc32c(
-            FfiConverterTypeFile_lower(self),uniffiCallStatus
-    )
-})
-}
-    
-
-    
-}
-
-#if compiler(>=6)
-extension File: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeFile: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> File {
-        return
-            try File(
-                url: FfiConverterString.read(from: &buf), 
-                name: FfiConverterString.read(from: &buf), 
-                size: FfiConverterInt64.read(from: &buf), 
-                hashes: FfiConverterSequenceTypeHash.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: File, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.url, into: &buf)
-        FfiConverterString.write(value.name, into: &buf)
-        FfiConverterInt64.write(value.size, into: &buf)
-        FfiConverterSequenceTypeHash.write(value.hashes, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFile_lift(_ buf: RustBuffer) throws -> File {
-    return try FfiConverterTypeFile.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-@Sendable public func FfiConverterTypeFile_lower(_ value: File) -> RustBuffer {
-    return FfiConverterTypeFile.lower(value)
-}
-
-
-public struct Hash: Equatable, Hashable, Codable {
-    public var method: HashMethod
-    public var value: String
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(method: HashMethod, value: String) {
-        self.method = method
-        self.value = value
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension Hash: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeHash: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Hash {
-        return
-            try Hash(
-                method: FfiConverterTypeHashMethod.read(from: &buf), 
-                value: FfiConverterString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: Hash, into buf: inout [UInt8]) {
-        FfiConverterTypeHashMethod.write(value.method, into: &buf)
-        FfiConverterString.write(value.value, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeHash_lift(_ buf: RustBuffer) throws -> Hash {
-    return try FfiConverterTypeHash.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-@Sendable public func FfiConverterTypeHash_lower(_ value: Hash) -> RustBuffer {
-    return FfiConverterTypeHash.lower(value)
-}
-
-
 public struct Image: Equatable, Hashable, Codable {
     public var id: String
     public var url: String
@@ -2414,24 +2289,6 @@ public struct Model: Equatable, Hashable, Codable {
     }
 
     
-public func cacheIdentifier() -> String  {
-    return try!  FfiConverterString.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_shoji_fn_method_model_cache_identifier(
-            FfiConverterTypeModel_lower(self),uniffiCallStatus
-    )
-})
-}
-    
-public func checkpointVersion() -> String?  {
-    return try!  FfiConverterOptionString.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_shoji_fn_method_model_checkpoint_version(
-            FfiConverterTypeModel_lower(self),uniffiCallStatus
-    )
-})
-}
-    
 public func filesystemPath() -> String?  {
     return try!  FfiConverterOptionString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -2535,15 +2392,6 @@ public func name() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_shoji_fn_method_model_name(
-            FfiConverterTypeModel_lower(self),uniffiCallStatus
-    )
-})
-}
-    
-public func repoIds() -> [String]  {
-    return try!  FfiConverterSequenceString.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_shoji_fn_method_model_repo_ids(
             FfiConverterTypeModel_lower(self),uniffiCallStatus
     )
 })
@@ -3106,64 +2954,6 @@ public func FfiConverterTypePcmBatch_lift(_ buf: RustBuffer) throws -> PcmBatch 
 #endif
 @Sendable public func FfiConverterTypePcmBatch_lower(_ value: PcmBatch) -> RustBuffer {
     return FfiConverterTypePcmBatch.lower(value)
-}
-
-
-public struct Repository: Equatable, Hashable, Codable {
-    public var identifier: String
-    public var commitHash: String?
-    public var paths: [String]?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(identifier: String, commitHash: String?, paths: [String]?) {
-        self.identifier = identifier
-        self.commitHash = commitHash
-        self.paths = paths
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension Repository: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeRepository: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Repository {
-        return
-            try Repository(
-                identifier: FfiConverterString.read(from: &buf), 
-                commitHash: FfiConverterOptionString.read(from: &buf), 
-                paths: FfiConverterOptionSequenceString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: Repository, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.identifier, into: &buf)
-        FfiConverterOptionString.write(value.commitHash, into: &buf)
-        FfiConverterOptionSequenceString.write(value.paths, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeRepository_lift(_ buf: RustBuffer) throws -> Repository {
-    return try FfiConverterTypeRepository.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-@Sendable public func FfiConverterTypeRepository_lower(_ value: Repository) -> RustBuffer {
-    return FfiConverterTypeRepository.lower(value)
 }
 
 
@@ -4858,79 +4648,6 @@ public func FfiConverterTypeGrammar_lift(_ buf: RustBuffer) throws -> Grammar {
 
 
 
-public enum HashMethod: Equatable, Hashable, Codable {
-    
-    case crc32c
-    case sha256
-    case gitBlobSha1
-
-
-
-
-
-}
-
-#if compiler(>=6)
-extension HashMethod: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeHashMethod: FfiConverterRustBuffer {
-    typealias SwiftType = HashMethod
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> HashMethod {
-        let variant: Int32 = try readInt(&buf)
-        switch variant {
-        
-        case 1: return .crc32c
-        
-        case 2: return .sha256
-        
-        case 3: return .gitBlobSha1
-        
-        default: throw UniffiInternalError.unexpectedEnumCase
-        }
-    }
-
-    public static func write(_ value: HashMethod, into buf: inout [UInt8]) {
-        switch value {
-        
-        
-        case .crc32c:
-            writeInt(&buf, Int32(1))
-        
-        
-        case .sha256:
-            writeInt(&buf, Int32(2))
-        
-        
-        case .gitBlobSha1:
-            writeInt(&buf, Int32(3))
-        
-        }
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeHashMethod_lift(_ buf: RustBuffer) throws -> HashMethod {
-    return try FfiConverterTypeHashMethod.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-@Sendable public func FfiConverterTypeHashMethod_lower(_ value: HashMethod) -> RustBuffer {
-    return FfiConverterTypeHashMethod.lower(value)
-}
-
-
-
-
 public enum ImageFormat: Equatable, Hashable, Codable {
     
     case png
@@ -5074,8 +4791,7 @@ public enum ModelAccessibility: Equatable, Hashable, Codable {
     
     case onDevice(source: ModelSource
     )
-    case remote(repository: Repository?
-    )
+    case remote
 
 
 
@@ -5100,8 +4816,7 @@ public struct FfiConverterTypeModelAccessibility: FfiConverterRustBuffer {
         case 1: return .onDevice(source: try FfiConverterTypeModelSource.read(from: &buf)
         )
         
-        case 2: return .remote(repository: try FfiConverterOptionTypeRepository.read(from: &buf)
-        )
+        case 2: return .remote
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -5116,10 +4831,9 @@ public struct FfiConverterTypeModelAccessibility: FfiConverterRustBuffer {
             FfiConverterTypeModelSource.write(source, into: &buf)
             
         
-        case let .remote(repository):
+        case .remote:
             writeInt(&buf, Int32(2))
-            FfiConverterOptionTypeRepository.write(repository, into: &buf)
-            
+        
         }
     }
 }
@@ -5144,7 +4858,10 @@ public func FfiConverterTypeModelAccessibility_lift(_ buf: RustBuffer) throws ->
 
 public enum ModelSource: Equatable, Hashable, Codable {
     
-    case registry(toolchainVersion: String, repository: Repository?, sourceRepository: Repository?, files: [File]
+    /**
+     * The Hugging Face repository named by the model identifier, at this commit.
+     */
+    case registry(commitHash: String
     )
     case filesystem(path: String
     )
@@ -5169,7 +4886,7 @@ public struct FfiConverterTypeModelSource: FfiConverterRustBuffer {
         let variant: Int32 = try readInt(&buf)
         switch variant {
         
-        case 1: return .registry(toolchainVersion: try FfiConverterString.read(from: &buf), repository: try FfiConverterOptionTypeRepository.read(from: &buf), sourceRepository: try FfiConverterOptionTypeRepository.read(from: &buf), files: try FfiConverterSequenceTypeFile.read(from: &buf)
+        case 1: return .registry(commitHash: try FfiConverterString.read(from: &buf)
         )
         
         case 2: return .filesystem(path: try FfiConverterString.read(from: &buf)
@@ -5183,12 +4900,9 @@ public struct FfiConverterTypeModelSource: FfiConverterRustBuffer {
         switch value {
         
         
-        case let .registry(toolchainVersion,repository,sourceRepository,files):
+        case let .registry(commitHash):
             writeInt(&buf, Int32(1))
-            FfiConverterString.write(toolchainVersion, into: &buf)
-            FfiConverterOptionTypeRepository.write(repository, into: &buf)
-            FfiConverterOptionTypeRepository.write(sourceRepository, into: &buf)
-            FfiConverterSequenceTypeFile.write(files, into: &buf)
+            FfiConverterString.write(commitHash, into: &buf)
             
         
         case let .filesystem(path):
@@ -6106,30 +5820,6 @@ fileprivate struct FfiConverterOptionTypeModelQuantization: FfiConverterRustBuff
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterOptionTypeRepository: FfiConverterRustBuffer {
-    typealias SwiftType = Repository?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeRepository.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeRepository.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterOptionTypeValue: FfiConverterRustBuffer {
     typealias SwiftType = Value?
 
@@ -6274,30 +5964,6 @@ fileprivate struct FfiConverterOptionTypeReplyEnergy: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterOptionSequenceString: FfiConverterRustBuffer {
-    typealias SwiftType = [String]?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterSequenceString.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterSequenceString.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterSequenceUInt32: FfiConverterRustBuffer {
     typealias SwiftType = [UInt32]
 
@@ -6415,56 +6081,6 @@ fileprivate struct FfiConverterSequenceTypeDecisionResult: FfiConverterRustBuffe
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeDecisionResult.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterSequenceTypeFile: FfiConverterRustBuffer {
-    typealias SwiftType = [File]
-
-    public static func write(_ value: [File], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeFile.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [File] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [File]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeFile.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterSequenceTypeHash: FfiConverterRustBuffer {
-    typealias SwiftType = [Hash]
-
-    public static func write(_ value: [Hash], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeHash.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [Hash] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [Hash]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeHash.read(from: &buf))
         }
         return seq
     }

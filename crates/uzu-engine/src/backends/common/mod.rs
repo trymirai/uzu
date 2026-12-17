@@ -13,11 +13,12 @@ pub use backend::Backend;
 pub use buffer::{
     Buffer, CpuBuffer, GpuBuffer,
     global::{GlobalBufferCpuGpu, GlobalGpuBuffer},
-    reference::{BufferMut, BufferRef},
+    reference::{BufferMut, BufferRef, Subbuffer},
     sparse::SparseBuffer,
 };
 pub use command_buffer::{
     CommandBuffer, CommandBufferCompleted, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending,
+    Encoder, Pending,
 };
 pub use context::Context;
 pub use device_capabilities::DeviceCapabilities;

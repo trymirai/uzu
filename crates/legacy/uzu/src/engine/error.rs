@@ -14,6 +14,11 @@ pub enum EngineError {
     UnableToCreateBackend {},
     #[error("Backend not found")]
     BackendNotFound {},
+    #[error("Ambiguous model reference `{reference}`: {message}")]
+    AmbiguousModel {
+        reference: String,
+        message: String,
+    },
     #[error(transparent)]
     ChatSession(#[from] nagare::chat::ChatSessionError),
     #[cfg(not(target_family = "wasm"))]

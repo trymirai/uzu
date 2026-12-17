@@ -1,408 +1,394 @@
 use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    sync::Arc,
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError},
 };
 
-use download_manager::{DestinationLock, DownloadManager, DownloadState, DownloadTask, DownloadTaskRequest};
-use kiban::{fs, rt::RuntimeHandle};
-use shoji::types::{
-    basic::File,
-    model::{Model, ModelAccessibility, ModelIdentifier, ModelSource},
+use download_manager::DownloadManager;
+use futures::future::join_all;
+use kiban::{
+    fs::{FileLock, FileLockMode, asyn as fs},
+    rt::RuntimeHandle,
 };
-use tokio::sync::{
-    Mutex as TokioMutex,
-    broadcast::{Sender as TokioBroadcastSender, channel as tokio_broadcast_channel},
-};
+use shoji::types::model::{Checkpoint, Model, ModelIdentifier};
+use tokio::sync::{broadcast, watch};
 use tokio_stream::wrappers::BroadcastStream;
+use tokio_util::sync::CancellationToken;
 
-use crate::{
-    helpers::same_origin,
-    storage::{
-        Config, StorageError,
-        model_tasks::{ModelTask, ModelTasks},
-    },
+use super::{
+    Config, DownloadPhase, DownloadState, StorageError, download,
+    entry::{Entry, Operation, OperationKind, Outcome, Revision},
+    hub::Hub,
+    layout::Layout,
+    manifest::Manifest,
+    record::Record,
 };
 
+/// Models downloaded from the hub and kept under `<base>/models`.
 pub struct Storage {
-    config: Config,
-    download_manager: Option<Arc<DownloadManager>>,
-    tasks: TokioMutex<ModelTasks>,
-    refresh_lock: TokioMutex<()>,
-    events: TokioBroadcastSender<(ModelIdentifier, DownloadState)>,
+    shared: Arc<Shared>,
+}
+
+pub(super) struct Shared {
+    pub hub: Hub,
+    pub transfers: DownloadManager,
+    models_path: PathBuf,
+    /// A commit never changes, so its file list is asked for once.
+    manifests: Mutex<HashMap<Revision, Arc<Manifest>>>,
+    /// Revisions the hub would not list when their state was read. Reading a state is frequent
+    /// and must stay quick, so it does not ask again; a download does.
+    unlisted: Mutex<HashSet<Revision>>,
+    entries: Mutex<HashMap<Revision, Arc<Entry>>>,
+    events: broadcast::Sender<(ModelIdentifier, DownloadState)>,
 }
 
 impl Storage {
-    pub async fn new(
+    pub fn new(
         runtime_handle: RuntimeHandle,
         config: Config,
     ) -> Result<Self, StorageError> {
-        let download_manager = if let Some(path) = &config.base_path {
-            fs::asyn::create_dir_all(path).await.map_err(|_| StorageError::UnableToCreateDirectory {
-                path: path.display().to_string(),
+        let hub =
+            Hub::new(&config.huggingface_url, config.huggingface_api_key).map_err(|message| StorageError::Io {
+                message,
             })?;
-            Some(Arc::new(DownloadManager::new(config.download_manager_type, runtime_handle)))
-        } else {
-            None
-        };
-        let (events, _) = tokio_broadcast_channel(256);
+        let models_path = config.base_path.join("models");
+        remove_legacy_models(models_path.join("mirai"));
         Ok(Self {
-            download_manager,
-            config,
-            tasks: TokioMutex::new(ModelTasks::new()),
-            refresh_lock: TokioMutex::new(()),
-            events,
+            shared: Arc::new(Shared {
+                hub,
+                transfers: DownloadManager::new(config.download_manager_type, runtime_handle),
+                models_path,
+                manifests: Mutex::default(),
+                unlisted: Mutex::default(),
+                entries: Mutex::default(),
+                events: broadcast::channel(256).0,
+            }),
         })
     }
 
-    pub fn cache_model_path(
-        &self,
-        model: &Model,
-    ) -> Option<PathBuf> {
-        let checkpoint_version = model.checkpoint_version()?;
-        let id = model.cache_identifier();
-        if !single_component(&id) || !single_component(&checkpoint_version) {
-            return None;
-        }
-        Some(self.models_path()?.join(id).join(checkpoint_version))
+    /// The state of every model this storage has been asked about, as it changes.
+    pub fn subscribe(&self) -> BroadcastStream<(ModelIdentifier, DownloadState)> {
+        BroadcastStream::new(self.shared.events.subscribe())
     }
 
-    pub async fn refresh(
+    /// What is on disk for the model, or what the operation running on it reports.
+    pub async fn state(
         &self,
-        models: &[Model],
-        complete: bool,
+        model: &Model,
+    ) -> Result<DownloadState, StorageError> {
+        let entry = self.shared.entry(model).await?;
+        if entry.running().is_none() {
+            entry.publish_if_idle(self.shared.idle_state(&entry).await);
+        }
+        Ok(entry.state())
+    }
+
+    /// The model's state now and whenever it changes.
+    pub async fn watch(
+        &self,
+        model: &Model,
+    ) -> Result<watch::Receiver<DownloadState>, StorageError> {
+        Ok(self.shared.entry(model).await?.watch())
+    }
+
+    /// Starts downloading the model, or continues where an earlier attempt stopped.
+    pub async fn start(
+        &self,
+        model: &Model,
     ) -> Result<(), StorageError> {
-        let Some(manager) = &self.download_manager else {
-            return Ok(());
-        };
-        let _refresh = self.refresh_lock.lock().await;
-        let mut requests = HashMap::new();
-        for model in models {
-            let ModelAccessibility::OnDevice {
-                source: ModelSource::Registry {
-                    files,
-                    ..
-                },
-            } = &model.accessibility
-            else {
-                continue;
-            };
-            let total_bytes = files.iter().map(|file| file.size.max(0)).fold(0_i64, i64::saturating_add);
-            requests.entry(model.identifier.clone()).or_insert_with(|| (self.request(model, files), total_bytes));
-        }
-        let mut tasks = self.tasks.lock().await;
-        let mut keep_paths: Vec<PathBuf> = requests
-            .values()
-            .filter_map(|(request, _)| request.as_ref().ok().map(|request| request.destination.clone()))
-            .collect();
-        let can_clean = complete && !keep_paths.is_empty();
-        keep_paths.extend(
-            tasks
-                .values()
-                .filter(|task| task.state().phase.is_in_progress())
-                .filter_map(|task| task.request.as_ref().ok().map(|request| request.destination.clone())),
-        );
-        if complete {
-            tasks.retain(|identifier, _| requests.contains_key(identifier));
-        }
-        for (identifier, (mut request, total_bytes)) in requests {
-            if tasks.get(&identifier).is_some_and(|task| task.request == request) {
-                continue;
-            }
-            if let Ok(group) = &request
-                && let Err(error) = self.prepare_checkpoint(&group.destination, false).await
-            {
-                request = Err(error);
-            }
-            let previous = tasks.remove(&identifier);
-            tasks.insert(
-                identifier.clone(),
-                Arc::new(ModelTask::new(
-                    identifier,
-                    request,
-                    total_bytes,
-                    Arc::clone(manager),
-                    self.events.clone(),
-                    previous,
-                )),
-            );
-        }
-        drop(tasks);
-        if can_clean {
-            self.remove_obsolete_checkpoints(&keep_paths).await;
-        }
+        self.begin(model, OperationKind::Download).await.map(drop)
+    }
+
+    /// Downloads the model and returns once it is in place.
+    pub async fn download(
+        &self,
+        model: &Model,
+    ) -> Result<(), StorageError> {
+        finished(self.begin(model, OperationKind::Download).await?).await
+    }
+
+    /// Stops whatever is being done to the model. Downloaded data is kept.
+    pub async fn stop(
+        &self,
+        model: &Model,
+    ) -> Result<(), StorageError> {
+        let entry = self.shared.entry(model).await?;
+        let _control = entry.control.lock().await;
+        entry.stop().await;
         Ok(())
     }
 
-    async fn remove_obsolete_checkpoints(
-        &self,
-        keep_paths: &[PathBuf],
-    ) {
-        let Some(root) = self.models_path() else {
-            return;
-        };
-        let Some(base) = self.config.base_path.as_ref() else {
-            return;
-        };
-        if check_managed_path(base, &root).await.is_err() {
-            return;
-        }
-        for model_path in fs::asyn::read_dir(root).await.unwrap_or_default() {
-            if !fs::asyn::is_dir_no_follow(&model_path).await {
-                continue;
-            }
-            for path in fs::asyn::read_dir(&model_path).await.unwrap_or_default() {
-                if keep_paths.contains(&path)
-                    || !fs::asyn::is_dir_no_follow(&path).await
-                    || !fs::asyn::is_file(path.join(MANAGED_CHECKPOINT)).await
-                    || DestinationLock::held_within(&path).await
-                {
-                    continue;
-                }
-                if let Err(error) = fs::asyn::remove_dir_all(&path).await {
-                    tracing::warn!(?error, path = %path.display(), "failed to remove obsolete checkpoint");
-                }
-            }
-        }
+    /// Stops whatever is being done to any model, and returns once every download has saved what
+    /// it fetched and let go of its files.
+    pub async fn stop_all(&self) {
+        let entries = self.shared.entries().values().cloned().collect::<Vec<_>>();
+        join_all(entries.iter().map(|entry| async {
+            let _control = entry.control.lock().await;
+            entry.stop().await;
+        }))
+        .await;
     }
 
-    pub fn subscribe(&self) -> BroadcastStream<(ModelIdentifier, DownloadState)> {
-        BroadcastStream::new(self.events.subscribe())
-    }
-
-    pub async fn state(
-        &self,
-        identifier: &ModelIdentifier,
-    ) -> Result<DownloadState, StorageError> {
-        Ok(self.entry(identifier).await?.state())
-    }
-
-    pub async fn ready_state(
-        &self,
-        identifier: &ModelIdentifier,
-    ) -> Result<DownloadState, StorageError> {
-        Ok(self.model(identifier).await?.state())
-    }
-
-    pub async fn refresh_state(
-        &self,
-        identifier: &ModelIdentifier,
-    ) -> Result<DownloadState, StorageError> {
-        let _refresh = self.refresh_lock.lock().await;
-        {
-            let mut tasks = self.tasks.lock().await;
-            let task = tasks.get(identifier).ok_or_else(|| StorageError::ModelNotFound {
-                identifier: identifier.clone(),
-            })?;
-            if !task.state().is_in_progress() {
-                if let Ok(request) = &task.request {
-                    self.prepare_checkpoint(&request.destination, false).await?;
-                }
-                if let Ok(native) = task.ready().await {
-                    native.pause().await?;
-                }
-                let replacement = Arc::new(ModelTask::new(
-                    identifier.clone(),
-                    task.request.clone(),
-                    task.state().total_bytes,
-                    Arc::clone(self.manager()?),
-                    self.events.clone(),
-                    Some(Arc::clone(task)),
-                ));
-                tasks.insert(identifier.clone(), replacement);
-            }
-        }
-        self.ready_state(identifier).await
-    }
-
-    pub async fn states(&self) -> HashMap<ModelIdentifier, DownloadState> {
-        self.tasks.lock().await.iter().map(|(identifier, task)| (identifier.clone(), task.state())).collect()
-    }
-
-    pub async fn download(
-        &self,
-        identifier: &ModelIdentifier,
-    ) -> Result<(), StorageError> {
-        {
-            let mut tasks = self.tasks.lock().await;
-            if let Some(task) = tasks.get(identifier)
-                && task.failed()
-            {
-                if let Ok(request) = &task.request {
-                    self.prepare_checkpoint(&request.destination, false).await?;
-                }
-                let replacement = Arc::new(ModelTask::new(
-                    identifier.clone(),
-                    task.request.clone(),
-                    task.state().total_bytes,
-                    Arc::clone(self.manager()?),
-                    self.events.clone(),
-                    Some(Arc::clone(task)),
-                ));
-                tasks.insert(identifier.clone(), replacement);
-            }
-        }
-        let task = self.model(identifier).await?;
-        self.prepare_checkpoint(&task.request().destination, true).await?;
-        Ok(task.download().await?)
-    }
-
-    pub async fn pause(
-        &self,
-        identifier: &ModelIdentifier,
-    ) -> Result<(), StorageError> {
-        Ok(self.model(identifier).await?.pause().await?)
-    }
-
+    /// Removes the model's files, once nothing else is using them.
     pub async fn delete(
         &self,
-        identifier: &ModelIdentifier,
+        model: &Model,
     ) -> Result<(), StorageError> {
-        let task = self.model(identifier).await?;
-        self.prepare_checkpoint(&task.request().destination, false).await?;
-        Ok(task.delete().await?)
+        finished(self.begin(model, OperationKind::Delete).await?).await
     }
 
-    async fn model(
+    /// The downloaded model, kept in place for as long as the returned checkpoint is alive.
+    pub async fn checkout(
         &self,
-        identifier: &ModelIdentifier,
-    ) -> Result<Arc<DownloadTask>, StorageError> {
-        self.entry(identifier).await?.ready().await
+        model: &Model,
+    ) -> Result<Checkpoint, StorageError> {
+        let entry = self.shared.entry(model).await?;
+        let not_downloaded = || StorageError::NotDownloaded {
+            identifier: model.identifier.clone(),
+        };
+        // Asked before locking, so that a model that is not there does not wait for whoever is fetching it.
+        if !entry.is_downloaded().await {
+            return Err(not_downloaded());
+        }
+        let lock = FileLock::acquire(&entry.layout.lock, FileLockMode::Shared).await?;
+        if !entry.is_downloaded().await {
+            return Err(not_downloaded());
+        }
+        Ok(Checkpoint::held(entry.layout.checkout.clone(), lock))
+    }
+
+    /// [`checkout`](Self::checkout) that gives up instead of waiting for another user of the model.
+    pub async fn try_checkout(
+        &self,
+        model: &Model,
+    ) -> Option<Checkpoint> {
+        let entry = self.shared.entry(model).await.ok()?;
+        if !entry.is_downloaded().await {
+            return None;
+        }
+        let lock = FileLock::try_acquire_with(&entry.layout.lock, FileLockMode::Shared).await.ok()??;
+        entry.is_downloaded().await.then(|| Checkpoint::held(entry.layout.checkout.clone(), lock))
+    }
+
+    async fn begin(
+        &self,
+        model: &Model,
+        kind: OperationKind,
+    ) -> Result<Outcome, StorageError> {
+        let entry = self.shared.entry(model).await?;
+        let _control = entry.control.lock().await;
+        if let Some((running, outcome)) = entry.running()
+            && running == kind
+        {
+            return Ok(outcome);
+        }
+        entry.stop().await;
+        if kind == OperationKind::Download && entry.is_downloaded().await {
+            entry.publish_if_idle(self.shared.idle_state(&entry).await);
+            return Ok(watch::channel(Some(Ok(()))).1);
+        }
+        Ok(Shared::run(&self.shared, &entry, kind))
+    }
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        for entry in self.shared.entries().values() {
+            entry.cancel();
+        }
+    }
+}
+
+impl Shared {
+    /// The file list of a revision: from the record of a checkout that is at it, else from the hub.
+    pub async fn manifest(
+        &self,
+        revision: &Revision,
+        record: Option<&Record>,
+    ) -> Result<Arc<Manifest>, StorageError> {
+        if let Some(manifest) = self.known_manifest(revision, record) {
+            return Ok(manifest);
+        }
+        let manifest = self.hub.manifest(&revision.repository, &revision.commit).await.map_err(|message| {
+            StorageError::UnableToListFiles {
+                identifier: revision.repository.clone(),
+                message,
+            }
+        })?;
+        Ok(self.manifests().entry(revision.clone()).or_insert_with(|| Arc::new(manifest)).clone())
+    }
+
+    /// The file list of a revision, when no request is needed for it.
+    fn known_manifest(
+        &self,
+        revision: &Revision,
+        record: Option<&Record>,
+    ) -> Option<Arc<Manifest>> {
+        let mut manifests = self.manifests();
+        if let Some(manifest) = manifests.get(revision) {
+            return Some(manifest.clone());
+        }
+        let record = record.filter(|record| record.manifest.commit == revision.commit)?;
+        Some(manifests.entry(revision.clone()).or_insert_with(|| Arc::new(record.manifest.clone())).clone())
     }
 
     async fn entry(
         &self,
-        identifier: &ModelIdentifier,
-    ) -> Result<Arc<ModelTask>, StorageError> {
-        self.manager()?;
-        self.tasks.lock().await.get(identifier).cloned().ok_or_else(|| StorageError::ModelNotFound {
-            identifier: identifier.clone(),
-        })
-    }
-
-    async fn prepare_checkpoint(
-        &self,
-        path: &Path,
-        create: bool,
-    ) -> Result<(), StorageError> {
-        let base = self.config.base_path.as_ref().ok_or(StorageError::Disabled {})?;
-        check_managed_path(base, path).await?;
-        if create {
-            fs::asyn::create_dir_all(path).await.map_err(|_| StorageError::UnableToCreateDirectory {
-                path: path.display().to_string(),
-            })?;
-        } else if !fs::asyn::is_dir_no_follow(path).await {
-            return Ok(());
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            // Reconciliation opens lock and resume files as well as the catalog's destination files.
-            let mut directories = vec![path.to_path_buf()];
-            while let Some(dir) = directories.pop() {
-                for entry in fs::asyn::read_dir(dir).await.map_err(storage_io)? {
-                    let metadata = tokio::fs::symlink_metadata(&entry).await.map_err(storage_io)?;
-                    if metadata.is_symlink() {
-                        return Err(link_error(&entry));
-                    }
-                    if metadata.is_dir() {
-                        directories.push(entry);
-                    }
-                }
-            }
-        }
-        mark_managed(path).await
-    }
-
-    fn manager(&self) -> Result<&Arc<DownloadManager>, StorageError> {
-        self.download_manager.as_ref().ok_or(StorageError::Disabled {})
-    }
-
-    fn models_path(&self) -> Option<PathBuf> {
-        Some(self.config.base_path.as_ref()?.join("models").join("mirai"))
-    }
-
-    fn request(
-        &self,
         model: &Model,
-        files: &[File],
-    ) -> Result<DownloadTaskRequest, StorageError> {
-        let cache_path = self.cache_model_path(model).ok_or_else(|| StorageError::UnsupportedModel {
-            identifier: model.identifier.clone(),
-        })?;
-        if files.iter().any(|file| {
-            file.name.contains(['\\', ':'])
-                || file.name.split('/').any(|s| !single_component(s) || s == MANAGED_CHECKPOINT)
-        }) {
-            return Err(StorageError::UnsupportedModel {
+    ) -> Result<Arc<Entry>, StorageError> {
+        let revision = Revision::of(model)?;
+        if let Some(entry) = self.entries().get(&revision) {
+            return Ok(entry.clone());
+        }
+        let layout =
+            Layout::new(&self.models_path, &revision.repository).ok_or_else(|| StorageError::UnsupportedModel {
                 identifier: model.identifier.clone(),
-            });
-        }
-        let subrequests = files
-            .iter()
-            .map(|file| {
-                // Other origins reject a foreign bearer token: the Mirai CDN answers 401 to one.
-                let bearer_token = self
-                    .config
-                    .huggingface_api_key
-                    .clone()
-                    .filter(|_| same_origin(&file.url, &self.config.huggingface_url));
-                DownloadTaskRequest::file()
-                    .destination(&file.name)
-                    .source_url(&file.url)
-                    .maybe_bearer_token(bearer_token)
-                    .maybe_expected_bytes(u64::try_from(file.size).ok())
-                    .build()
-            })
-            .collect();
-        Ok(DownloadTaskRequest::group().destination(cache_path).subrequests(subrequests).build())
+            })?;
+        let state = self.disk_state(&revision, &layout).await;
+        let entry = Arc::new(Entry::new(revision.clone(), layout, state, self.events.clone()));
+        Ok(self.entries().entry(revision).or_insert(entry).clone())
     }
-}
 
-const MANAGED_CHECKPOINT: &str = ".mirai-managed";
-
-fn single_component(value: &str) -> bool {
-    Path::new(value).file_name().is_some_and(|name| name == value)
-}
-
-async fn mark_managed(path: &Path) -> Result<(), StorageError> {
-    match fs::asyn::write_with_sync_all(path.join(MANAGED_CHECKPOINT), []).await {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(storage_io(error)),
-    }
-}
-
-fn storage_io(error: std::io::Error) -> StorageError {
-    StorageError::DownloadManager {
-        message: error.to_string(),
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn link_error(path: &Path) -> StorageError {
-    StorageError::DownloadManager {
-        message: format!("Symbolic link in managed model storage: {}", path.display()),
-    }
-}
-
-async fn check_managed_path(
-    base: &Path,
-    path: &Path,
-) -> Result<(), StorageError> {
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let mut current = base.to_path_buf();
-        for component in path.strip_prefix(base).expect("managed path was built under the configured root") {
-            current.push(component);
-            match tokio::fs::symlink_metadata(&current).await {
-                Ok(metadata) if metadata.is_symlink() => return Err(link_error(&current)),
-                Ok(_) => {},
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                Err(error) => return Err(storage_io(error)),
+    fn run(
+        shared: &Arc<Self>,
+        entry: &Arc<Entry>,
+        kind: OperationKind,
+    ) -> Outcome {
+        let cancel = CancellationToken::new();
+        let (finish, outcome) = watch::channel(None);
+        entry.run(|| {
+            if kind == OperationKind::Download {
+                entry.publish_phase(DownloadPhase::Downloading {});
             }
+            kiban::rt::spawn({
+                let (shared, entry, cancel) = (shared.clone(), entry.clone(), cancel.clone());
+                async move {
+                    let result = match kind {
+                        OperationKind::Download => download::download(&shared, &entry, &cancel).await,
+                        OperationKind::Delete => download::delete(&entry, &cancel).await,
+                    };
+                    match &result {
+                        Ok(()) | Err(StorageError::Stopped {}) => {},
+                        Err(error) => {
+                            tracing::warn!(%error, model = %entry.revision.repository, ?kind, "model operation failed");
+                            entry.fail(error.to_string());
+                        },
+                    }
+                    entry.publish(shared.idle_state(&entry).await);
+                    finish.send_replace(Some(result));
+                }
+            });
+            Operation {
+                kind,
+                cancel,
+                outcome: outcome.clone(),
+            }
+        });
+        outcome
+    }
+
+    /// The state of an entry nothing is being done to: what is on disk, and how the last attempt ended.
+    async fn idle_state(
+        &self,
+        entry: &Entry,
+    ) -> DownloadState {
+        let state = self.disk_state(&entry.revision, &entry.layout).await;
+        match entry.last_failure() {
+            Some(message) if !state.is_downloaded() => DownloadState {
+                phase: DownloadPhase::Error {
+                    message,
+                },
+                ..state
+            },
+            _ => state,
         }
     }
-    #[cfg(target_family = "wasm")]
-    let _ = (base, path);
-    Ok(())
+
+    /// How much of a revision is on disk. This reads the record and never changes anything.
+    async fn disk_state(
+        &self,
+        revision: &Revision,
+        layout: &Layout,
+    ) -> DownloadState {
+        let record = Record::read(layout).await;
+        let manifest = match self.known_manifest(revision, record.as_ref()) {
+            Some(manifest) => Some(manifest),
+            None if self.unlisted().contains(revision) => None,
+            None => match self.manifest(revision, None).await {
+                Ok(manifest) => Some(manifest),
+                Err(error) => {
+                    tracing::warn!(%error, "model size unknown");
+                    self.unlisted().insert(revision.clone());
+                    None
+                },
+            },
+        };
+        let Some(manifest) = manifest else {
+            return DownloadState {
+                total_bytes: None,
+                downloaded_bytes: 0,
+                phase: DownloadPhase::NotDownloaded {},
+            };
+        };
+        let is_downloaded =
+            record.as_ref().is_some_and(|record| record.manifest.commit == revision.commit && record.is_complete());
+        // A checkout at another commit already has the files that did not change between the two.
+        let reachable = Record::retargeted((*manifest).clone(), record.as_ref());
+        let mut downloaded_bytes = reachable.downloaded_bytes();
+        for file in reachable.missing() {
+            let partial = layout.partial_file(&file.hash);
+            let fetched = match fs::file_length(&partial).await {
+                Ok(length) => length,
+                Err(_) => self.transfers.resume_progress(&partial).await,
+            };
+            downloaded_bytes += fetched.min(file.size);
+        }
+        DownloadState {
+            total_bytes: Some(manifest.total_bytes() as i64),
+            downloaded_bytes: downloaded_bytes as i64,
+            phase: if is_downloaded {
+                DownloadPhase::Downloaded {}
+            } else {
+                DownloadPhase::NotDownloaded {}
+            },
+        }
+    }
+
+    fn manifests(&self) -> std::sync::MutexGuard<'_, HashMap<Revision, Arc<Manifest>>> {
+        self.manifests.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn unlisted(&self) -> std::sync::MutexGuard<'_, HashSet<Revision>> {
+        self.unlisted.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<Revision, Arc<Entry>>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Entry {
+    async fn is_downloaded(&self) -> bool {
+        Record::read(&self.layout)
+            .await
+            .is_some_and(|record| record.manifest.commit == self.revision.commit && record.is_complete())
+    }
+}
+
+async fn finished(mut outcome: Outcome) -> Result<(), StorageError> {
+    match outcome.wait_for(Option::is_some).await {
+        Ok(result) => result.clone().unwrap_or(Err(StorageError::Stopped {})),
+        Err(_) => Err(StorageError::Stopped {}),
+    }
+}
+
+/// Earlier versions kept checkouts under `models/mirai/<model>/<commit>`. Nothing reads them anymore.
+fn remove_legacy_models(path: PathBuf) {
+    kiban::rt::spawn(async move {
+        if fs::is_dir_no_follow(&path).await
+            && let Err(error) = fs::remove_dir_all(&path).await
+        {
+            tracing::warn!(%error, path = %path.display(), "unable to remove models stored by an earlier version");
+        }
+    });
 }

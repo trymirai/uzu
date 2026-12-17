@@ -41,7 +41,7 @@ fn get_output<T: DataTypeRepr + Float, B: Backend>(
     let context = block_on(B::Context::new()).expect("Failed to create Context");
 
     let has_bias = input.b.is_some();
-    let kernel = <<B as Backend>::Kernels as Kernels>::ShortConvDecodeKernel::new(
+    let kernel = <<B as Backend>::Kernels as Kernels<B>>::ShortConvDecodeKernel::new(
         &context,
         T::data_type(),
         DataType::F32,

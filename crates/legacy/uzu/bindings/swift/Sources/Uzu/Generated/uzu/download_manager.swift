@@ -487,62 +487,6 @@ fileprivate final class UniffiHandleMap<T>: @unchecked Sendable {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterInt64: FfiConverterPrimitive {
-    typealias FfiType = Int64
-    typealias SwiftType = Int64
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Int64 {
-        return try lift(readInt(&buf))
-    }
-
-    public static func write(_ value: Int64, into buf: inout [UInt8]) {
-        writeInt(&buf, lower(value))
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterFloat: FfiConverterPrimitive {
-    typealias FfiType = Float
-    typealias SwiftType = Float
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Float {
-        return try lift(readFloat(&buf))
-    }
-
-    public static func write(_ value: Float, into buf: inout [UInt8]) {
-        writeFloat(&buf, lower(value))
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterBool : FfiConverter {
-    typealias FfiType = Int8
-    typealias SwiftType = Bool
-
-    public static func lift(_ value: Int8) throws -> Bool {
-        return value != 0
-    }
-
-    public static func lower(_ value: Bool) -> Int8 {
-        return value ? 1 : 0
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Bool {
-        return try lift(readInt(&buf))
-    }
-
-    public static func write(_ value: Bool, into buf: inout [UInt8]) {
-        writeInt(&buf, lower(value))
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterString: FfiConverter {
     typealias SwiftType = String
     typealias FfiType = RustBuffer
@@ -587,113 +531,20 @@ fileprivate struct FfiConverterString: FfiConverter {
 }
 
 
-public struct DownloadState: Equatable, Hashable, Codable {
-    public var totalBytes: Int64
-    public var downloadedBytes: Int64
-    public var phase: DownloadPhase
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(totalBytes: Int64, downloadedBytes: Int64, phase: DownloadPhase) {
-        self.totalBytes = totalBytes
-        self.downloadedBytes = downloadedBytes
-        self.phase = phase
-    }
-
-    
-public func canDelete() -> Bool  {
-    return try!  FfiConverterBool.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_download_manager_fn_method_downloadstate_can_delete(
-            FfiConverterTypeDownloadState_lower(self),uniffiCallStatus
-    )
-})
-}
-    
-public func canPause() -> Bool  {
-    return try!  FfiConverterBool.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_download_manager_fn_method_downloadstate_can_pause(
-            FfiConverterTypeDownloadState_lower(self),uniffiCallStatus
-    )
-})
-}
-    
-public func isInProgress() -> Bool  {
-    return try!  FfiConverterBool.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_download_manager_fn_method_downloadstate_is_in_progress(
-            FfiConverterTypeDownloadState_lower(self),uniffiCallStatus
-    )
-})
-}
-    
-public func name() -> String  {
-    return try!  FfiConverterString.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_download_manager_fn_method_downloadstate_name(
-            FfiConverterTypeDownloadState_lower(self),uniffiCallStatus
-    )
-})
-}
-    
-public func progress() -> Float  {
-    return try!  FfiConverterFloat.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_download_manager_fn_method_downloadstate_progress(
-            FfiConverterTypeDownloadState_lower(self),uniffiCallStatus
-    )
-})
-}
-    
-
-    
-}
-
-#if compiler(>=6)
-extension DownloadState: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeDownloadState: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DownloadState {
-        return
-            try DownloadState(
-                totalBytes: FfiConverterInt64.read(from: &buf), 
-                downloadedBytes: FfiConverterInt64.read(from: &buf), 
-                phase: FfiConverterTypeDownloadPhase.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: DownloadState, into buf: inout [UInt8]) {
-        FfiConverterInt64.write(value.totalBytes, into: &buf)
-        FfiConverterInt64.write(value.downloadedBytes, into: &buf)
-        FfiConverterTypeDownloadPhase.write(value.phase, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeDownloadState_lift(_ buf: RustBuffer) throws -> DownloadState {
-    return try FfiConverterTypeDownloadState.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-@Sendable public func FfiConverterTypeDownloadState_lower(_ value: DownloadState) -> RustBuffer {
-    return FfiConverterTypeDownloadState.lower(value)
-}
-
-
 
 public enum DownloadManagerType: Equatable, Hashable, Codable {
     
+    /**
+     * URLSession. In an app it keeps downloading while the app is not running. It can only be
+     * continued from where it was paused: a download that ends any other way, as when the
+     * process exits, starts over. Downloads that carry a bearer token start over after a pause
+     * as well, see `AppleActiveTask::pause`.
+     */
     case native
+    /**
+     * Downloads in this process, into a partial file that it flushes every few seconds and
+     * that the next download continues from, however this one ended.
+     */
     case universal
 
 
@@ -752,113 +603,6 @@ public func FfiConverterTypeDownloadManagerType_lift(_ buf: RustBuffer) throws -
 #endif
 @Sendable public func FfiConverterTypeDownloadManagerType_lower(_ value: DownloadManagerType) -> RustBuffer {
     return FfiConverterTypeDownloadManagerType.lower(value)
-}
-
-
-
-
-public enum DownloadPhase: Equatable, Hashable, Codable {
-    
-    case notDownloaded
-    case downloading
-    case paused
-    case downloaded
-    case locked(managerId: String
-    )
-    case error(message: String
-    )
-    case initializing
-
-
-
-
-
-}
-
-#if compiler(>=6)
-extension DownloadPhase: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeDownloadPhase: FfiConverterRustBuffer {
-    typealias SwiftType = DownloadPhase
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DownloadPhase {
-        let variant: Int32 = try readInt(&buf)
-        switch variant {
-        
-        case 1: return .notDownloaded
-        
-        case 2: return .downloading
-        
-        case 3: return .paused
-        
-        case 4: return .downloaded
-        
-        case 5: return .locked(managerId: try FfiConverterString.read(from: &buf)
-        )
-        
-        case 6: return .error(message: try FfiConverterString.read(from: &buf)
-        )
-        
-        case 7: return .initializing
-        
-        default: throw UniffiInternalError.unexpectedEnumCase
-        }
-    }
-
-    public static func write(_ value: DownloadPhase, into buf: inout [UInt8]) {
-        switch value {
-        
-        
-        case .notDownloaded:
-            writeInt(&buf, Int32(1))
-        
-        
-        case .downloading:
-            writeInt(&buf, Int32(2))
-        
-        
-        case .paused:
-            writeInt(&buf, Int32(3))
-        
-        
-        case .downloaded:
-            writeInt(&buf, Int32(4))
-        
-        
-        case let .locked(managerId):
-            writeInt(&buf, Int32(5))
-            FfiConverterString.write(managerId, into: &buf)
-            
-        
-        case let .error(message):
-            writeInt(&buf, Int32(6))
-            FfiConverterString.write(message, into: &buf)
-            
-        
-        case .initializing:
-            writeInt(&buf, Int32(7))
-        
-        }
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeDownloadPhase_lift(_ buf: RustBuffer) throws -> DownloadPhase {
-    return try FfiConverterTypeDownloadPhase.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-@Sendable public func FfiConverterTypeDownloadPhase_lower(_ value: DownloadPhase) -> RustBuffer {
-    return FfiConverterTypeDownloadPhase.lower(value)
 }
 
 

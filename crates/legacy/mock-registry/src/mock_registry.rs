@@ -1,147 +1,223 @@
-use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use bytesize::ByteSize;
-use serde_json::json;
-use shoji::types::{
-    basic::{File, Hash, HashMethod},
-    model::Model,
-};
-use wiremock::{
-    Mock, MockServer, ResponseTemplate,
-    matchers::{method, path},
-};
+use std::{sync::Arc, time::Duration};
+
+use http::StatusCode;
+use serde_json::{Value, json};
+use sha1::{Digest, Sha1};
+use sha2::Sha256;
 
 use crate::{
-    Behavior, Error, Result, ServedFile, bytes,
-    file_server::{FileServer, FileServerTask},
-    model,
+    Behavior, Request, Result,
+    server::{Route, Server},
 };
 
-const FILES: &[(&str, ByteSize)] = &[
-    ("config.json", ByteSize::b(55_559)),
-    ("tokenizer.json", ByteSize::b(17_209_920)),
-    ("model.safetensors", ByteSize::mib(32)),
-    ("traces.safetensors", ByteSize::b(31_050_840)),
-];
-const DEFAULT_MODEL_IDENTIFIER: &str = "mock/MockModel-1B";
+const CATALOG_PATH: &str = "/registry/fetch/models";
+const LFS_EXTENSION: &str = ".safetensors";
 
+/// A model the catalog lists: a hub repository pinned to a commit for one toolchain.
+#[derive(Clone, Debug)]
+pub struct CatalogEntry {
+    pub repository: String,
+    pub commit: String,
+    pub toolchain_version: String,
+}
+
+/// The Mirai catalog and the Hugging Face hub it points at, on one loopback port.
+/// Dropping it closes the port, which clients see as the network being unreachable.
 pub struct MockRegistry {
-    server: MockServer,
-    _file_server_task: FileServerTask,
-    pub models: Box<[Model]>,
-    pub files: Box<[ServedFile]>,
+    server: Server,
 }
 
 impl MockRegistry {
     pub async fn start() -> Result<Self> {
-        Self::start_with(Behavior::empty()).await
-    }
-
-    pub async fn start_with(behavior: Behavior) -> Result<Self> {
-        let server = MockServer::start().await;
-        let file_server = FileServer::bind().await?;
-        let files = build_files(&file_server.base_url)?;
-        let models = [model::mock_model(DEFAULT_MODEL_IDENTIFIER, &files)].into();
-        let file_server_task = file_server.serve(files.clone(), behavior);
         let registry = Self {
-            server,
-            _file_server_task: file_server_task,
-            models,
-            files,
+            server: Server::start(Behavior::empty()).await?,
         };
-        registry.mount_listing_route().await?;
+        registry.list(&[]);
         Ok(registry)
     }
 
-    pub fn file(
+    /// The base URL of the catalog API.
+    pub fn registry_url(&self) -> String {
+        format!("{}/registry", self.server.url)
+    }
+
+    /// The base URL of the hub.
+    pub fn hub_url(&self) -> String {
+        self.server.url.clone()
+    }
+
+    /// Adds a commit holding exactly `files` to a hub repository and returns its hash.
+    /// Files named `*.safetensors` are stored the way the hub stores large files.
+    pub fn publish(
         &self,
-        name: &str,
-    ) -> Result<&ServedFile> {
-        self.files.iter().find(|served_file| served_file.file.name == name).ok_or_else(|| Error::FileNotFound {
-            name: name.to_string(),
-        })
-    }
-
-    async fn mount_listing_route(&self) -> Result<()> {
-        Mock::given(method("POST"))
-            .and(path("/fetch/models"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(listing_response(&self.models)?))
-            .mount(&self.server)
-            .await;
-        Ok(())
-    }
-}
-
-fn build_files(base_url: &str) -> Result<Box<[ServedFile]>> {
-    FILES
-        .iter()
-        .map(|(name, size)| {
-            let file_size = size.as_u64();
-            let byte_count = usize::try_from(file_size).map_err(|_| Error::FileSizeOutOfRange {
-                name: (*name).to_string(),
-                size: *size,
-                target_type: "usize",
-            })?;
-            let shoji_file_size = i64::try_from(file_size).map_err(|_| Error::FileSizeOutOfRange {
-                name: (*name).to_string(),
-                size: *size,
-                target_type: "i64",
-            })?;
-            let bytes = bytes::generate(name, byte_count);
-            let crc32c = BASE64_STANDARD.encode(crc32c::crc32c(&bytes).to_be_bytes());
-            Ok(ServedFile {
-                file: File {
-                    url: format!("{}/{}", base_url.trim_end_matches('/'), name),
-                    name: (*name).to_string(),
-                    size: shoji_file_size,
-                    hashes: vec![Hash {
-                        method: HashMethod::CRC32C,
-                        value: crc32c,
-                    }],
-                },
-                bytes,
+        repository: &str,
+        files: &[(&str, &[u8])],
+    ) -> String {
+        let mut commit = Sha1::new();
+        commit.update(repository.as_bytes());
+        let siblings = files
+            .iter()
+            .map(|(name, bytes)| {
+                commit.update(name.as_bytes());
+                commit.update(bytes);
+                if name.ends_with(LFS_EXTENSION) {
+                    json!({
+                        "rfilename": name,
+                        "size": bytes.len(),
+                        "blobId": git_blob_sha1(b"large file pointer"),
+                        "lfs": { "sha256": hex(&Sha256::digest(bytes)), "size": bytes.len(), "pointerSize": 134 },
+                    })
+                } else {
+                    json!({ "rfilename": name, "size": bytes.len(), "blobId": git_blob_sha1(bytes) })
+                }
             })
-        })
-        .collect()
+            .collect::<Vec<_>>();
+        let commit = hex(&commit.finalize());
+        self.document(
+            &format!("/api/models/{repository}/revision/{commit}"),
+            StatusCode::OK,
+            &json!({ "id": repository, "sha": commit, "siblings": siblings }),
+        );
+        for (name, bytes) in files {
+            self.server.route(
+                &Self::file_path(repository, &commit, name),
+                Route::File {
+                    bytes: Arc::from(*bytes),
+                },
+            );
+        }
+        commit
+    }
+
+    /// Makes the catalog list exactly `entries`.
+    pub fn list(
+        &self,
+        entries: &[CatalogEntry],
+    ) {
+        self.respond_to_catalog(StatusCode::OK, &catalog(entries).to_string(), Duration::ZERO);
+    }
+
+    /// Makes the catalog answer with an arbitrary response after `delay`.
+    pub fn respond_to_catalog(
+        &self,
+        status: StatusCode,
+        body: &str,
+        delay: Duration,
+    ) {
+        self.server.route(
+            CATALOG_PATH,
+            Route::Document {
+                status,
+                body: Arc::from(body.as_bytes()),
+                delay,
+            },
+        );
+    }
+
+    /// Applies transfer faults to every file download that starts from now on.
+    pub fn set_behavior(
+        &self,
+        behavior: Behavior,
+    ) {
+        self.server.set_behavior(behavior);
+    }
+
+    pub fn catalog_requests(&self) -> Vec<Request> {
+        self.requests_to(CATALOG_PATH)
+    }
+
+    pub fn commit_requests(
+        &self,
+        repository: &str,
+        commit: &str,
+    ) -> Vec<Request> {
+        self.requests_to(&format!("/api/models/{repository}/revision/{commit}"))
+    }
+
+    pub fn file_requests(
+        &self,
+        repository: &str,
+        commit: &str,
+        name: &str,
+    ) -> Vec<Request> {
+        self.requests_to(&Self::file_path(repository, commit, name))
+    }
+
+    fn requests_to(
+        &self,
+        path: &str,
+    ) -> Vec<Request> {
+        self.server.requests().into_iter().filter(|request| request.path == path).collect()
+    }
+
+    fn document(
+        &self,
+        path: &str,
+        status: StatusCode,
+        body: &Value,
+    ) {
+        self.server.route(
+            path,
+            Route::Document {
+                status,
+                body: Arc::from(body.to_string().as_bytes()),
+                delay: Duration::ZERO,
+            },
+        );
+    }
+
+    fn file_path(
+        repository: &str,
+        commit: &str,
+        name: &str,
+    ) -> String {
+        format!("/{repository}/resolve/{commit}/{name}")
+    }
 }
 
-fn listing_response(models: &[Model]) -> Result<serde_json::Value> {
-    let models_json = models
+fn catalog(entries: &[CatalogEntry]) -> Value {
+    let models = entries
         .iter()
-        .map(|model| {
-            let registry = &model.registry;
-            let backend = model.backends.first().ok_or(Error::MissingBackend)?;
-            Ok(json!({
-                "id": model.identifier,
-                "registry": {
-                    "id": registry.identifier,
-                    "metadata_id": registry.metadata.identifier,
-                },
-                "backends": [{
-                    "id": backend.identifier,
-                    "version": backend.version,
-                    "metadata_id": backend.metadata.identifier,
-                }],
+        .map(|entry| {
+            let name = entry.repository.rsplit('/').next().unwrap_or(&entry.repository).to_lowercase();
+            json!({
+                "id": format!("mock:{name}"),
+                "registry": { "id": "mirai", "metadata_id": "registry" },
+                "backends": [{ "id": "uzu", "version": entry.toolchain_version, "metadata_id": "backend" }],
                 "family": null,
                 "properties": null,
                 "quantization": null,
-                "specializations": [],
-                "accessibility": model.accessibility,
-            }))
+                "specializations": [{ "type": "chat", "supports_vision": false }],
+                "accessibility": {
+                    "type": "local",
+                    "reference": {
+                        "type": "mirai",
+                        "toolchain_version": entry.toolchain_version,
+                        "repository": { "identifier": entry.repository, "commit_hash": entry.commit },
+                        "source_repository": { "identifier": entry.repository, "commit_hash": null },
+                        "files": [],
+                    },
+                },
+                "encodings": [],
+            })
         })
-        .collect::<Result<Vec<_>>>()?;
-    let metadatas = models
-        .iter()
-        .map(|model| {
-            let backend = model.backends.first().ok_or(Error::MissingBackend)?;
-            Ok([json!(model.registry.metadata), json!(backend.metadata)])
-        })
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
         .collect::<Vec<_>>();
+    json!({
+        "models": models,
+        "metadatas": [
+            { "id": "registry", "name": "Mirai", "icons": [] },
+            { "id": "backend", "name": "Uzu Engine", "icons": [] },
+        ],
+    })
+}
 
-    Ok(json!({
-        "models": models_json,
-        "metadatas": metadatas,
-    }))
+fn git_blob_sha1(bytes: &[u8]) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(format!("blob {}\0", bytes.len()));
+    hasher.update(bytes);
+    hex(&hasher.finalize())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

@@ -18,7 +18,7 @@ pub const KEY_OPENROUTER_API_KEY: &str = "OPENROUTER_API_KEY";
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct EngineConfig {
-    /// Directory for managed downloads and registry.json. None disables managed storage and automatic catalog discovery.
+    /// Directory for managed downloads and the saved catalog. None disables managed storage and automatic catalog discovery.
     #[serde(default = "default_base_path")]
     pub base_path: Option<String>,
     #[serde(default = "enabled")]

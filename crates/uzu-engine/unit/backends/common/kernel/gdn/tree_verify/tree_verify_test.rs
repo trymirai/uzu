@@ -11,7 +11,11 @@ use crate::{
                 gdn_conv::{CONV_KERNEL_SIZE, CONV_STATE_TAPS},
                 trie::TrieNode,
             },
-            kernel::{ConvStateAdvanceKernel, DeltaNetConvUpdateKernel, DeltaNetUpdateKernel, TreeVerifyKernel},
+            kernel::{
+                ActivationFormat, ActivationQuantization, ActivationTransform, DeltaNetConvUpdateKernel,
+                DeltaNetUpdateKernel, TreeVerifyKernel, delta_net_tree_verify::DeltaNetTreeVerify,
+                matmul::Int8CodeLayout,
+            },
         },
         cpu::Cpu,
     },
@@ -31,6 +35,7 @@ const DIM: usize = 128;
 const KEY_DIM: usize = K_HEADS * DIM;
 const VALUE_DIM: usize = V_HEADS * DIM;
 const CONV_DIM: usize = 2 * KEY_DIM + VALUE_DIM;
+const HADAMARD_SIZE: u32 = 32;
 const PROJ_DIM: usize = CONV_DIM + VALUE_DIM + 2 * V_HEADS;
 
 fn wave<T: Float>(
@@ -79,7 +84,7 @@ fn verify<B: Backend>(
 ) -> [Vec<f32>; 5] {
     let n = nodes.len();
     let context = create_context::<B>();
-    let kernel = <B::Kernels as Kernels>::TreeVerifyKernel::new(
+    let kernel = <B::Kernels as Kernels<B>>::TreeVerifyKernel::new(
         &context,
         DataType::BF16,
         if n <= 8 {
@@ -89,6 +94,7 @@ fn verify<B: Backend>(
         },
         has_bias,
         act,
+        HADAMARD_SIZE,
     )
     .unwrap();
     let buffer = |values: Vec<f32>| create_buffer_with_data::<B, f32>(&context, &values);
@@ -104,6 +110,12 @@ fn verify<B: Backend>(
     let [mut o, mut k, mut v] =
         [VALUE_DIM, KEY_DIM, VALUE_DIM].map(|width| create_buffer::<B, bf16>(&context, n * width));
     let [mut beta, mut decay] = [(); 2].map(|()| create_buffer::<B, f32>(&context, n * V_HEADS));
+    let [mut codes, mut expected_codes] = [(); 2].map(|()| create_buffer::<B, i8>(&context, n * VALUE_DIM));
+    let [mut scales, mut expected_scales] = [(); 2].map(|()| create_buffer::<B, f32>(&context, n * V_HEADS));
+    let signs = create_buffer_with_data::<B, i32>(
+        &context,
+        &(0..VALUE_DIM as i32).map(|i| 1 - 2 * (i % 3 % 2)).collect::<Vec<_>>(),
+    );
 
     let mut cmd = context.create_command_buffer(None, None).unwrap();
     kernel.encode(
@@ -121,6 +133,9 @@ fn verify<B: Backend>(
         &mut v,
         &mut beta,
         &mut decay,
+        Some(&mut codes),
+        Some(&mut scales),
+        Some(&signs),
         1e-6,
         1.0,
         n as u32,
@@ -129,16 +144,34 @@ fn verify<B: Backend>(
         DIM as u32,
         &mut cmd,
     );
+    let quantization =
+        ActivationQuantization::new(DIM as u32, DIM as u32, false, Int8CodeLayout::for_right_bits(8).unwrap()).unwrap();
+    ActivationTransform::<B>::quantize(&context, DataType::BF16, HADAMARD_SIZE, ActivationFormat::Int8(quantization))
+        .unwrap()
+        .encode_quantize(
+            &o,
+            &mut expected_codes,
+            &mut expected_scales,
+            None::<&mut B::GlobalGpuBuffer>,
+            Some(&signs),
+            n as u32,
+            VALUE_DIM as u32,
+            &mut cmd,
+        );
     submit_command_buffer(cmd);
+    if <<B::Kernels as Kernels<B>>::DeltaNetTreeVerify as DeltaNetTreeVerify<B>>::writes_out_input() {
+        assert_eq!(buffer_to_vec::<B, i8>(&context, &codes), buffer_to_vec::<B, i8>(&context, &expected_codes));
+        assert_eq!(buffer_to_vec::<B, f32>(&context, &scales), buffer_to_vec::<B, f32>(&context, &expected_scales));
+    }
     let [o, k, v] =
         [o, k, v].map(|buf| buffer_to_vec::<B, bf16>(&context, &buf).into_iter().map(f32::from).collect::<Vec<_>>());
 
     let is_chain = nodes.last().is_some_and(|node| node.height as usize + 1 == n);
     if is_chain && n > 1 {
         let conv_update =
-            <B::Kernels as Kernels>::DeltaNetConvUpdateKernel::new(&context, DataType::BF16, has_bias).unwrap();
+            <B::Kernels as Kernels<B>>::DeltaNetConvUpdateKernel::new(&context, DataType::BF16, has_bias).unwrap();
         let update =
-            <B::Kernels as Kernels>::DeltaNetUpdateKernel::new(&context, DataType::BF16, DIM as u32, act).unwrap();
+            <B::Kernels as Kernels<B>>::DeltaNetUpdateKernel::new(&context, DataType::BF16, DIM as u32, act).unwrap();
         let mut flat = create_buffer::<B, bf16>(&context, n * VALUE_DIM);
         let [projection_bytes, value_bytes] = [PROJ_DIM, VALUE_DIM].map(|dim| dim * size_of::<bf16>());
         let mut cmd = context.create_command_buffer(None, None).unwrap();
@@ -200,32 +233,6 @@ fn test_tree_verify() {
                 let message = format!("{} {name} n={n} branching={branching} {act:?}", B::NAME);
                 assert_eq_float(cpu, gpu, 1.6e-2, &message);
             }
-        });
-    }
-}
-
-fn advance_conv_state<B: Backend>(path: &[u32]) -> Vec<f32> {
-    let context = create_context::<B>();
-    let kernel = <B::Kernels as Kernels>::ConvStateAdvanceKernel::new(&context, DataType::BF16).unwrap();
-    let rows = wave::<bf16>(9 * PROJ_DIM, 0.031, 1.5, -0.1);
-    let initial_state = wave::<f32>(CONV_DIM * CONV_STATE_TAPS as usize, 0.29, 0.8, 0.1);
-    let in_proj = create_buffer_with_data::<B, _>(&context, &rows);
-    let accepted = create_buffer_with_data::<B, _>(&context, path);
-    let mut state = create_buffer_with_data::<B, _>(&context, &initial_state);
-    let mut cmd = context.create_command_buffer(None, None).unwrap();
-    kernel.encode(&in_proj, &accepted, &mut state, path.len() as u32, PROJ_DIM as u32, CONV_DIM as u32, &mut cmd);
-    submit_command_buffer(cmd);
-    buffer_to_vec::<B, f32>(&context, &state)
-}
-
-#[uzu_test]
-fn test_conv_state_advance() {
-    let path = [0, 2, 4, 6, 8];
-    for len in 1..=path.len() {
-        let prefix = &path[..len];
-        let cpu = advance_conv_state::<Cpu>(prefix);
-        for_each_non_cpu_backend!(|B| {
-            assert_eq!(cpu, advance_conv_state::<B>(prefix), "{} accept {prefix:?}", B::NAME);
         });
     }
 }

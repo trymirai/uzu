@@ -2,13 +2,45 @@
 #include "../../common/defines.h"
 #include "../../common/dsl.h"
 #include "../../common/thread_context.h"
+#include "../../generated/gdn_conv.h"
 
 using namespace metal;
 
-// Advances committed GDN state serially along the accepted path.
+using uzu::gdn_conv::CONV_STATE_TAPS;
+
+// Commits both GDN states (recurrent and conv) for the accepted path.
 #define STATE_ADVANCE_THREADS 128
 #define DV_PER_SIMDGROUP 4
 #define STATE_ADVANCE_DV_GROUPS 8
+
+// Keeps the latest raw inputs after accept.
+template <typename T>
+METAL_FUNC void advance_conv_state(
+    device const T* in_proj,
+    device const uint* accepted_indices,
+    device float* conv_state,
+    const uint accepted_len,
+    const uint total_proj_dim,
+    const uint conv_dim,
+    const uint first_channel,
+    const uint channel_stride
+) {
+  for (uint channel = first_channel; channel < conv_dim; channel += channel_stride) {
+    float old_state[CONV_STATE_TAPS];
+    METAL_PRAGMA_UNROLL
+    for (uint tap = 0; tap < CONV_STATE_TAPS; ++tap) {
+      old_state[tap] = conv_state[channel * CONV_STATE_TAPS + tap];
+    }
+    METAL_PRAGMA_UNROLL
+    for (uint tap = 0; tap < CONV_STATE_TAPS; ++tap) {
+      const uint position = accepted_len + tap;
+      conv_state[channel * CONV_STATE_TAPS + tap] =
+          position < CONV_STATE_TAPS
+              ? old_state[position]
+              : float(in_proj[accepted_indices[position - CONV_STATE_TAPS] * total_proj_dim + channel]);
+    }
+  }
+}
 
 template <typename T, uint HEAD_K_DIM>
 VARIANTS(T, float, bfloat)
@@ -26,7 +58,13 @@ PUBLIC KERNEL(StateAdvance)(
     device const uint* accepted_indices,
     // [num_v_heads, HEAD_K_DIM, HEAD_K_DIM], input/output
     device float* state,
+    // [tree_size, total_proj_dim]
+    device const T* in_proj,
+    // [conv_dim, CONV_STATE_TAPS], input/output
+    device float* conv_state,
     constant const uint& accepted_len,
+    constant const uint& total_proj_dim,
+    constant const uint& conv_dim,
     const uint num_v_heads SPECIALIZE,
     const uint num_k_heads SPECIALIZE,
     const ThreadContext thread_context,
@@ -82,4 +120,15 @@ PUBLIC KERNEL(StateAdvance)(
   *reinterpret_cast<device float4*>(state_tile + 1 * HEAD_K_DIM) = state_rows[1];
   *reinterpret_cast<device float4*>(state_tile + 2 * HEAD_K_DIM) = state_rows[2];
   *reinterpret_cast<device float4*>(state_tile + 3 * HEAD_K_DIM) = state_rows[3];
+
+  advance_conv_state(
+      in_proj,
+      accepted_indices,
+      conv_state,
+      accepted_len,
+      total_proj_dim,
+      conv_dim,
+      (hv_idx * STATE_ADVANCE_DV_GROUPS + dv_group_idx) * STATE_ADVANCE_THREADS + thread_idx,
+      num_v_heads * STATE_ADVANCE_DV_GROUPS * STATE_ADVANCE_THREADS
+  );
 }

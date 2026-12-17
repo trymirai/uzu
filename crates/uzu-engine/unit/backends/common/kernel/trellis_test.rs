@@ -47,7 +47,7 @@ fn run<B: Backend>(
 ) -> (Vec<i8>, Vec<f32>, Vec<f32>) {
     let context = block_on(B::Context::new()).expect("context");
     let transform =
-        <B::Kernels as Kernels>::TrellisTransformKernel::new(context.as_ref(), columns).expect("trellis transform");
+        <B::Kernels as Kernels<B>>::TrellisTransformKernel::new(context.as_ref(), columns).expect("trellis transform");
     let mut command_buffer = context.create_command_buffer(None, None).expect("command buffer");
     // kept alive until the command buffer has run: the CPU backend reads them at submit time
     let input = create_buffer_with_data::<B, bf16>(context.as_ref(), input);

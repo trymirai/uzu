@@ -2,6 +2,7 @@ import common.workgroup_reduction;
 
 public struct WeaverRank : IReduction {
   public typealias Value = uint4;
+  public static uint4 identity() { return uint4(0, 0xffffffffu, 0xffffffffu, 0xffffffffu); }
   public static uint4 combine(uint4 a, uint4 b) {
     return b.x > a.x || (b.x == a.x && (b.y < a.y ||
         (b.y == a.y && (b.z < a.z || (b.z == a.z && b.w < a.w))))) ? b : a;
@@ -18,6 +19,7 @@ public struct WeaverRank : IReduction {
 
 public struct Argmax : IReduction {
   public typealias Value = uint2;
+  public static uint2 identity() { return uint2(0, 0xffffffffu); }
   public static uint2 combine(uint2 a, uint2 b) {
     return b.x > a.x || (b.x == a.x && b.y < a.y) ? b : a;
   }

@@ -7,9 +7,12 @@ generate_immutable_records = true
 
 [bindings.kotlin.rename]
 "EngineError.TokioError.message" = "reason"
+"EngineError.AmbiguousModel.message" = "reason"
 "EngineError.ModelConfig.message" = "reason"
 "PlayerError.RodioError.message" = "reason"
 "PlayerError.InvalidPcmBatch.message" = "reason"
 "RegistryError.UnableToCreate.message" = "reason"
 "RegistryError.UnableToGetModels.message" = "reason"
-"StorageError.DownloadManager.message" = "reason"
+"StorageError.UnableToListFiles.message" = "reason"
+"StorageError.DownloadFailed.message" = "reason"
+"StorageError.Io.message" = "reason"

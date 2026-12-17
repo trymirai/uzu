@@ -23,7 +23,7 @@ fn mix<B: Backend>(
     tap_weights: &[f32],
 ) -> Vec<f32> {
     let context = block_on(B::Context::new()).unwrap();
-    let kernel = <B::Kernels as Kernels>::TapMixKernel::new(&context, DataType::BF16).unwrap();
+    let kernel = <B::Kernels as Kernels<B>>::TapMixKernel::new(&context, DataType::BF16).unwrap();
     let taps = create_buffer_with_data::<B, bf16>(&context, taps);
     let tap_weights = create_buffer_with_data::<B, f32>(&context, tap_weights);
     let mut output = create_buffer::<B, f32>(&context, ROWS * MODEL_DIM);

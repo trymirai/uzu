@@ -1,4 +1,4 @@
-#[cfg(backend = "metal")]
+#[cfg(any(backend = "metal", backend = "vulkan"))]
 mod chunked_bench;
 mod chunked_test;
 mod conv_pack_test;

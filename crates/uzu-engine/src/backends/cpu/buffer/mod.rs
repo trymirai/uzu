@@ -11,7 +11,7 @@ use crate::{
 pub mod dense;
 pub mod sparse;
 
-pub(super) trait CpuBufferExt: GpuBuffer<Backend = Cpu> {
+pub(super) trait CpuBufferExt: GpuBuffer<Cpu> {
     fn cpu_address(&self) -> NonNull<c_void> {
         if let Some(buffer) = downcast_ref::<<Cpu as Backend>::GlobalGpuBuffer>(self) {
             buffer.cpu_ptr()
@@ -25,4 +25,4 @@ pub(super) trait CpuBufferExt: GpuBuffer<Backend = Cpu> {
     }
 }
 
-impl<T: GpuBuffer<Backend = Cpu> + ?Sized> CpuBufferExt for T {}
+impl<T: GpuBuffer<Cpu> + ?Sized> CpuBufferExt for T {}

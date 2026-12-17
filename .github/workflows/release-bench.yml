@@ -1,9 +1,18 @@
 name: "Release benchmark"
 
 on:
-  release:
-    types:
-      - published
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref to benchmark"
+        type: string
+      arguments:
+        description: "What benchman measures"
+        type: string
+      tag:
+        description: "Name the results are saved under"
+        type: string
+        required: true
   workflow_dispatch:
     inputs:
       arguments:
@@ -29,6 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
@@ -39,7 +49,7 @@ jobs:
           ARGUMENTS: >-
             ${{ inputs.arguments ||
             '-h macs-fleet/bench-* -e uzu -m * -d oneoff/london-summary^+3 spec:mirai-mixture-fast^3 --filter-ram' }}
-          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          TAG: ${{ inputs.tag }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           PREFECT_API_URL: ${{ vars.PREFECT_API_URL }}
           PREFECT_BASIC_CREDENTIAL: ${{ secrets.PREFECT_API_KEY }}

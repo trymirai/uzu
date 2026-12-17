@@ -25,7 +25,6 @@ async fn test_engine_chat() {
     for model in models {
         let identifier = model.identifier.clone();
         let name = model.name();
-        let repo_ids = model.repo_ids();
         let registry_identifier = model.registry.identifier.clone();
         let backend_identifiers = model.backends.iter().map(|backend| backend.identifier.clone()).collect::<Vec<_>>();
         let family_vendor_identifier = model.family.as_ref().map(|family| family.vendor.identifier.clone());
@@ -34,10 +33,9 @@ async fn test_engine_chat() {
         let quantization_vendor_identifier =
             model.quantization.as_ref().map(|quantization| quantization.vendor.identifier.clone());
         let quantization_identifier = model.quantization.as_ref().map(|quantization| quantization.identifier.clone());
-        let download_phase = engine.downloader(&model).state().await.map(|state| state.phase);
+        let download_phase = engine.download_state(&model).await.map(|state| state.phase);
         println!("identifier: {}", identifier);
         println!("name: {}", name);
-        println!("repo_ids: {:?}", repo_ids);
         println!("registry_identifier: {}", registry_identifier);
         println!("backend_identifiers: {:?}", backend_identifiers);
         println!("family_vendor_identifier: {:?}", family_vendor_identifier);

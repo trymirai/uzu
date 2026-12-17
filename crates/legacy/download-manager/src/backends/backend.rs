@@ -141,16 +141,21 @@ pub trait Backend: Send + Sync {
         &self,
         config: &DownloadConfig,
     ) -> Result<(), BackendError> {
-        let mut result = Ok(());
-        for path in [&config.resume_artifact_path, &config.destination] {
-            if let Err(error) = fs::asyn::remove_file(path).await
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                result = result.and(Err(error.into()));
-            }
-        }
-        result
+        Ok(remove_download_files(config).await?)
     }
+}
+
+/// Removes the destination and the resume artifact, trying both.
+pub async fn remove_download_files(config: &DownloadConfig) -> std::io::Result<()> {
+    let mut result = Ok(());
+    for path in [&config.resume_artifact_path, &config.destination] {
+        if let Err(error) = fs::asyn::remove_file(path).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            result = result.and(Err(error));
+        }
+    }
+    result
 }
 
 #[cfg(test)]

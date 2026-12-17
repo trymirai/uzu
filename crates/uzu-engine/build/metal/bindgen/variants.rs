@@ -5,13 +5,16 @@ use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::{Ident, Type};
 
-use super::super::ast::MetalKernelInfo;
-use crate::common::{gpu_type_paths::GpuTypePaths, kernel::KernelParameterType};
+use crate::{
+    common::{gpu_type_paths::GpuTypePaths, kernel::KernelParameterType},
+    metal::{ast::MetalKernelInfo, enum_path_rewrite::rewrite_for_rust},
+};
 
 pub struct VariantBind {
     pub parameter_name: Ident,
     pub field_name: Ident,
     parsed_type: Option<Type>,
+    pub initializer: Option<TokenStream>,
 }
 
 pub fn parse(
@@ -34,20 +37,38 @@ pub fn parse(
                 parameter_name,
                 field_name,
                 parsed_type,
+                initializer: variant
+                    .initializer
+                    .as_deref()
+                    .map(|expr| rewrite_for_rust(gpu_type_paths, expr))
+                    .transpose()?,
             })
         })
         .collect()
 }
 
 impl VariantBind {
-    pub fn constructor_argument(&self) -> TokenStream {
-        let parameter_name = &self.parameter_name;
+    fn rust_type(&self) -> TokenStream {
         match &self.parsed_type {
-            None => quote! { #[allow(non_snake_case)] #parameter_name: crate::data_type::DataType },
-            Some(parsed_type) => {
-                quote! { #[allow(non_snake_case)] #parameter_name: #parsed_type }
-            },
+            Some(ty) => quote! { #ty },
+            None => quote! { crate::data_type::DataType },
         }
+    }
+
+    pub fn constructor_argument(&self) -> Option<TokenStream> {
+        if self.initializer.is_some() {
+            return None;
+        }
+        let name = &self.parameter_name;
+        let ty = self.rust_type();
+        Some(quote! { #[allow(non_snake_case)] #name: #ty })
+    }
+
+    pub fn initialize(&self) -> Option<TokenStream> {
+        let expr = self.initializer.as_ref()?;
+        let name = &self.parameter_name;
+        let ty = self.rust_type();
+        Some(quote! { #[allow(non_snake_case)] let #name: #ty = #expr; })
     }
 
     pub fn kernel_format(&self) -> TokenStream {

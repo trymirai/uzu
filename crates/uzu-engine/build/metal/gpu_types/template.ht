@@ -1,5 +1,5 @@
 // Auto-generated from gpu_types/{module_name} - do not edit manually
-#pragma once
+{file_docs}#pragma once
 
 #include <metal_stdlib>
 using namespace metal;

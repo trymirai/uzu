@@ -54,7 +54,7 @@ fn get_input<T: DataTypeRepr + Float>(
 fn get_output<B: Backend, T: DataTypeRepr + Float>(input: &Input<T>) -> Vec<f32> {
     let context = block_on(B::Context::new()).expect("Failed to create Context");
     let kernel =
-        <<B as Backend>::Kernels as Kernels>::DeltaNetConvPackKernel::new(&context, T::data_type(), KERNEL_SIZE)
+        <<B as Backend>::Kernels as Kernels<B>>::DeltaNetConvPackKernel::new(&context, T::data_type(), KERNEL_SIZE)
             .expect("Failed to create DeltaNetConvPackKernel");
 
     let num_tiles = input.suffix_len.div_ceil(input.tile_tokens);

@@ -6,7 +6,8 @@ use tokio::sync::{oneshot::channel as tokio_oneshot_channel, watch::channel as t
 use crate::{
     backends::{
         ActiveTask, Backend, BackendError, BackendEventSender, DownloadGeneration,
-        universal::{UniversalActiveTask, UniversalStream},
+        backend::remove_download_files,
+        universal::{UniversalActiveTask, UniversalStream, resume_point},
     },
     file_download::DownloadConfig,
 };
@@ -54,7 +55,15 @@ impl Backend for UniversalBackend {
         &self,
         resume_artifact_path: &Path,
     ) -> u64 {
-        fs::asyn::file_length(resume_artifact_path).await.unwrap_or(0)
+        resume_point::read(resume_artifact_path).await
+    }
+
+    async fn remove_files(
+        &self,
+        config: &DownloadConfig,
+    ) -> Result<(), BackendError> {
+        let removed = remove_download_files(config).await;
+        Ok(removed.and(resume_point::remove(&config.resume_artifact_path).await)?)
     }
 
     async fn has_pending_task(

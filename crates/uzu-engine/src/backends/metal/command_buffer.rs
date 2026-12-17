@@ -7,9 +7,9 @@ use std::{
 
 use futures::channel::mpsc;
 use metal::{
-    MTL4ArgumentTable, MTL4ArgumentTableDescriptor, MTL4CommandAllocator, MTL4CommandBuffer, MTL4CommandBufferExt,
-    MTL4CommandEncoder, MTL4CommandEncoderExt, MTL4CommandQueue, MTL4CommandQueueExt, MTL4CommitFeedback,
-    MTL4CommitFeedbackExt, MTL4CommitFeedbackHandler, MTL4CommitOptions, MTL4ComputeCommandEncoder,
+    MTL4ArgumentTable, MTL4ArgumentTableDescriptor, MTL4CommandAllocator, MTL4CommandAllocatorExt, MTL4CommandBuffer,
+    MTL4CommandBufferExt, MTL4CommandEncoder, MTL4CommandEncoderExt, MTL4CommandQueue, MTL4CommandQueueExt,
+    MTL4CommitFeedback, MTL4CommitFeedbackExt, MTL4CommitFeedbackHandler, MTL4CommitOptions, MTL4ComputeCommandEncoder,
     MTL4VisibilityOptions, MTLDeviceExt, MTLStages,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
@@ -32,9 +32,7 @@ use crate::backends::{
 
 pub struct MetalCommandBuffer;
 
-impl CommandBuffer for MetalCommandBuffer {
-    type Backend = Metal;
-
+impl CommandBuffer<Metal> for MetalCommandBuffer {
     type Encoding = MetalCommandBufferEncoding;
     type Executable = MetalCommandBufferExecutable;
     type Pending = MetalCommandBufferPending;
@@ -76,13 +74,13 @@ impl MetalCommandBufferEncoding {
         };
 
         let command_buffer = context.device.new_mtl4_command_buffer().ok_or(MetalError::CannotCreateCommandBuffer)?;
-        command_buffer.begin_command_buffer_with_allocator(&command_allocator);
+        command_buffer.begin_command_buffer(&command_allocator);
         command_buffer.set_label(name);
 
         let compute_encoder = command_buffer.compute_command_encoder().unwrap();
-        ProtocolObject::<dyn MTL4CommandEncoder>::set_label(compute_encoder.as_ref(), name);
+        compute_encoder.set_label(name);
 
-        compute_encoder.barrier_after_queue_stages_before_stages_visibility_options(
+        compute_encoder.barrier_after_queue_stages_before_stages(
             MTLStages::Dispatch | MTLStages::ResourceState,
             MTLStages::Dispatch,
             MTL4VisibilityOptions::Device,
@@ -124,7 +122,7 @@ impl MetalCommandBufferEncoding {
         if accesses.iter().any(|access| {
             self.writes.overlaps(&access.range.into()) || (access.write && self.reads.overlaps(&access.range.into()))
         }) {
-            self.compute_encoder.barrier_after_encoder_stages_before_encoder_stages_visibility_options(
+            self.compute_encoder.barrier_after_encoder_stages_before_encoder_stages(
                 MTLStages::Dispatch,
                 MTLStages::Dispatch,
                 MTL4VisibilityOptions::Device,
@@ -143,9 +141,7 @@ impl MetalCommandBufferEncoding {
     }
 }
 
-impl CommandBufferEncoding for MetalCommandBufferEncoding {
-    type CommandBuffer = MetalCommandBuffer;
-
+impl CommandBufferEncoding<Metal> for MetalCommandBufferEncoding {
     fn context(&self) -> &MetalContext {
         &self.context
     }
@@ -167,8 +163,8 @@ impl CommandBufferEncoding for MetalCommandBufferEncoding {
 
     fn encode_copy(
         &mut self,
-        src: impl BufferRef<Backend = Metal>,
-        dst: impl BufferMut<Backend = Metal>,
+        src: impl BufferRef<Metal>,
+        dst: impl BufferMut<Metal>,
     ) {
         let size = src.size();
         assert_eq!(size, dst.size());
@@ -193,7 +189,7 @@ impl CommandBufferEncoding for MetalCommandBufferEncoding {
 
     fn encode_fill(
         &mut self,
-        dst: impl BufferMut<Backend = Metal>,
+        dst: impl BufferMut<Metal>,
         value: u8,
     ) {
         let (buffer, range) = dst.as_ref().parts();
@@ -210,7 +206,7 @@ impl CommandBufferEncoding for MetalCommandBufferEncoding {
         &mut self,
         name: &str,
     ) -> MetalDebugGroupSpan<'_> {
-        ProtocolObject::<dyn MTL4CommandEncoder>::push_debug_group(self.compute_encoder.as_ref(), name);
+        self.compute_encoder.push_debug_group(name);
         if let Some(timestamps) = &mut self.timestamps {
             timestamps.start(name, &self.context.device, &self.compute_encoder);
         }
@@ -223,7 +219,7 @@ impl CommandBufferEncoding for MetalCommandBufferEncoding {
         &mut self,
         name: &str,
     ) {
-        ProtocolObject::<dyn MTL4CommandEncoder>::insert_debug_signpost(self.compute_encoder.as_ref(), name);
+        self.compute_encoder.insert_debug_signpost(name);
     }
 
     fn with_timestamps(mut self) -> Self {
@@ -235,7 +231,7 @@ impl CommandBufferEncoding for MetalCommandBufferEncoding {
         self
     }
 
-    fn end_encoding(mut self) -> <Self::CommandBuffer as CommandBuffer>::Executable {
+    fn end_encoding(mut self) -> <<Metal as Backend>::CommandBuffer as CommandBuffer<Metal>>::Executable {
         if self.label.is_some()
             && let Some(timestamps) = &mut self.timestamps
         {
@@ -258,7 +254,7 @@ impl CommandBufferEncoding for MetalCommandBufferEncoding {
 
 impl Drop for MetalCommandBufferEncoding {
     fn drop(&mut self) {
-        self.compute_encoder.barrier_after_stages_before_queue_stages_visibility_options(
+        self.compute_encoder.barrier_after_stages_before_queue_stages(
             MTLStages::Dispatch,
             MTLStages::Dispatch | MTLStages::ResourceState,
             MTL4VisibilityOptions::Device,
@@ -305,17 +301,15 @@ pub struct MetalCommandBufferExecutable {
     timestamps: Option<MetalTimestampRecorder>,
 }
 
-impl CommandBufferExecutable for MetalCommandBufferExecutable {
-    type CommandBuffer = MetalCommandBuffer;
-
+impl CommandBufferExecutable<Metal> for MetalCommandBufferExecutable {
     fn submit(self) -> MetalCommandBufferPending {
         let mut sparse_state_locked = self.context.sparse_state.lock();
         if sparse_state_locked.did_ops {
             sparse_state_locked.did_ops = false;
             sparse_state_locked.event_value += 1;
             let value = sparse_state_locked.event_value;
-            self.context.sparse_queue.signal_event_value(&self.context.sparse_event, value);
-            self.context.command_queue.wait_for_event_value(&self.context.sparse_event, value);
+            self.context.sparse_queue.signal_event(&self.context.sparse_event, value);
+            self.context.command_queue.wait_for_event(&self.context.sparse_event, value);
         }
         drop(sparse_state_locked);
 
@@ -356,9 +350,7 @@ pub struct MetalCommandBufferPending {
     receiver: mpsc::UnboundedReceiver<Result<(Duration, Box<[TimestampSpan]>), MetalError>>,
 }
 
-impl CommandBufferPending for MetalCommandBufferPending {
-    type CommandBuffer = MetalCommandBuffer;
-
+impl CommandBufferPending<Metal> for MetalCommandBufferPending {
     async fn wait_until_completed(mut self) -> Result<MetalCommandBufferCompleted, MetalError> {
         let start = std::time::Instant::now();
         let (gpu_execution_time, timestamps) = loop {
@@ -383,9 +375,7 @@ pub struct MetalCommandBufferCompleted {
     timestamps: Box<[TimestampSpan]>,
 }
 
-impl CommandBufferCompleted for MetalCommandBufferCompleted {
-    type CommandBuffer = MetalCommandBuffer;
-
+impl CommandBufferCompleted<Metal> for MetalCommandBufferCompleted {
     fn gpu_execution_time(&self) -> Option<Duration> {
         Some(self.gpu_execution_time)
     }

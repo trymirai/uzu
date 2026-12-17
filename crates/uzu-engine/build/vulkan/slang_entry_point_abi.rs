@@ -7,13 +7,12 @@ use shader_slang::{
     reflection::{EntryPoint, Shader},
 };
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct SlangEntryPointAbi {
     pub name: String,
     pub group_size: [u32; 3],
     pub block_size: usize,
     pub fields: Vec<SlangFieldAbi>,
-    pub specialization_ids: Vec<(String, u32)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -29,31 +28,43 @@ pub struct SlangPointeeAbi {
     pub name: String,
     pub stride: usize,
     pub alignment: usize,
-    pub fields: Vec<SlangStructFieldAbi>,
-}
-
-#[derive(Debug, PartialEq)]
-pub struct SlangStructFieldAbi {
-    pub name: String,
-    pub offset: usize,
-    pub size: usize,
-    pub scalar: ScalarType,
-    pub array: Option<(usize, usize)>,
 }
 
 pub struct SlangEntryPointVariant {
     pub types: Vec<String>,
     pub abi: SlangEntryPointAbi,
     pub spirv: String,
-    pub native_bf16: Option<(SlangEntryPointAbi, String)>,
+    pub native_bf16: Option<String>,
+}
+
+pub fn specialization_ids(
+    program: &Shader,
+    declared: &BTreeMap<String, ScalarType>,
+) -> anyhow::Result<BTreeMap<String, u32>> {
+    let mut ids = BTreeMap::new();
+    for parameter in program.parameters() {
+        let name = parameter.name().context("Slang global parameter has no name")?;
+        let layout = parameter.type_layout().context("Slang global parameter has no layout")?;
+        let wire = declared
+            .get(name)
+            .with_context(|| format!("global '{name}' is not a specialization of a kernel in this module"))?;
+        let mut categories = layout.categories();
+        ensure!(
+            matches!((categories.next(), categories.next()), (Some(ParameterCategory::SpecializationConstant), None))
+                && layout.scalar_type() == Some(*wire),
+            "global '{name}' is not a {wire:?} specialization constant"
+        );
+        let id = u32::try_from(parameter.offset(ParameterCategory::SpecializationConstant))?;
+        ensure!(
+            ids.insert(name.to_owned(), id).is_none(),
+            "global '{name}' is linked as more than one specialization constant"
+        );
+    }
+    Ok(ids)
 }
 
 impl SlangEntryPointAbi {
-    pub fn from_reflection(
-        program: &Shader,
-        entry_point: &EntryPoint,
-        declared: &BTreeMap<String, ScalarType>,
-    ) -> anyhow::Result<Self> {
+    pub fn from_reflection(entry_point: &EntryPoint) -> anyhow::Result<Self> {
         let name = entry_point.name().context("Slang entry point has no name")?.to_owned();
         let block = entry_point.type_layout().context("Slang entry point has no layout")?;
         let block_size = if block.categories().any(|category| matches!(category, ParameterCategory::PushConstantBuffer))
@@ -71,10 +82,11 @@ impl SlangEntryPointAbi {
         for parameter in entry_point.parameters() {
             let parameter_name = parameter.name().context("Slang entry point parameter has no name")?;
             let layout = parameter.type_layout().context("Slang entry point parameter has no layout")?;
-            match layout.categories().collect::<Vec<_>>().as_slice() {
-                [] if parameter.semantic_name().is_some() => continue,
-                [ParameterCategory::Uniform] => {},
-                categories => bail!("'{name}': parameter '{parameter_name}' has unsupported categories {categories:?}"),
+            let mut categories = layout.categories();
+            match (categories.next(), categories.next()) {
+                (None, None) if parameter.semantic_name().is_some() => continue,
+                (Some(ParameterCategory::Uniform), None) => {},
+                _ => bail!("'{name}': parameter '{parameter_name}' has unsupported categories"),
             }
             let described = match layout.kind() {
                 TypeKind::Pointer => Some(layout.element_type_layout().context("pointer has no pointee layout")?),
@@ -82,54 +94,21 @@ impl SlangEntryPointAbi {
                 TypeKind::Scalar | TypeKind::Enum => None,
                 kind => bail!("'{name}': parameter '{parameter_name}' has unsupported kind {kind:?}"),
             };
-            let described = match described {
-                Some(pointee) => {
+            let described = described
+                .map(|pointee| {
                     let stride = pointee.stride(ParameterCategory::Uniform);
                     let alignment = usize::try_from(pointee.alignment(ParameterCategory::Uniform))?;
                     ensure!(
                         alignment > 0 && stride > 0 && stride.is_multiple_of(alignment),
                         "'{name}': pointee of '{parameter_name}' has stride {stride} and alignment {alignment}"
                     );
-                    let fields = pointee
-                        .fields()
-                        .map(|field| {
-                            let field_name = field.name().context("pointee field has no name")?.to_owned();
-                            let layout = field.type_layout().context("pointee field has no layout")?;
-                            let (element, array) = match layout.kind() {
-                                TypeKind::Scalar => (layout, None),
-                                TypeKind::Array => {
-                                    let element =
-                                        layout.element_type_layout().context("array has no element layout")?;
-                                    let count = layout.element_count().context("array has no element count")?;
-                                    (element, Some((count, layout.element_stride(ParameterCategory::Uniform))))
-                                },
-                                kind => bail!(
-                                    "'{name}': field '{field_name}' of '{parameter_name}' has unsupported kind {kind:?}"
-                                ),
-                            };
-                            ensure!(
-                                matches!(element.kind(), TypeKind::Scalar),
-                                "'{name}': field '{field_name}' of '{parameter_name}' is not of scalars"
-                            );
-                            Ok(SlangStructFieldAbi {
-                                name: field_name,
-                                offset: field.offset(ParameterCategory::Uniform),
-                                size: layout.size(ParameterCategory::Uniform),
-                                scalar: element.scalar_type().context("scalar has no type")?,
-                                array,
-                            })
-                        })
-                        .collect::<anyhow::Result<_>>()?;
-                    let name = pointee.name().context("pointee has no name")?.to_owned();
-                    Some(SlangPointeeAbi {
-                        name,
+                    Ok(SlangPointeeAbi {
+                        name: pointee.name().context("pointee has no name")?.to_owned(),
                         stride,
                         alignment,
-                        fields,
                     })
-                },
-                None => None,
-            };
+                })
+                .transpose()?;
             fields.push(SlangFieldAbi {
                 name: parameter_name.to_owned(),
                 offset: parameter.offset(ParameterCategory::Uniform),
@@ -144,38 +123,12 @@ impl SlangEntryPointAbi {
         }
         ensure!(end <= block_size && block_size.is_multiple_of(4), "'{name}': block of {block_size} bytes holds {end}");
 
-        let specialization_ids = program
-            .parameters()
-            .map(|parameter| {
-                let parameter_name = parameter.name().context("Slang global parameter has no name")?;
-                let layout = parameter.type_layout().context("Slang global parameter has no layout")?;
-                let wire = declared.get(parameter_name).with_context(|| {
-                    format!("'{name}': global '{parameter_name}' is not a specialization of a kernel in this module")
-                })?;
-                ensure!(
-                    matches!(
-                        layout.categories().collect::<Vec<_>>().as_slice(),
-                        [ParameterCategory::SpecializationConstant]
-                    ) && layout.scalar_type() == Some(*wire),
-                    "'{name}': global '{parameter_name}' is not a {wire:?} specialization constant"
-                );
-                Ok((
-                    parameter_name.to_owned(),
-                    u32::try_from(parameter.offset(ParameterCategory::SpecializationConstant))?,
-                ))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        if let Some(global) = specialization_ids.iter().map(|(global, _)| global).duplicates().next() {
-            bail!("'{name}': global '{global}' is linked as more than one specialization constant");
-        }
-
         let [x, y, z] = entry_point.compute_thread_group_size();
         Ok(Self {
             name,
             group_size: [u32::try_from(x)?, u32::try_from(y)?, u32::try_from(z)?],
             block_size,
             fields,
-            specialization_ids,
         })
     }
 }

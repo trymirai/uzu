@@ -3,7 +3,7 @@ import common.workgroup_reduction;
 import confidence_head.head;
 import generated.confidence_head;
 
-static const uint TREE_ATTENTION_THREADS = 32;
+static const uint TREE_ATTENTION_THREADS = 64;
 
 groupshared float tree_attention_weights[TREE_ROWS_MAX];
 
@@ -15,11 +15,11 @@ func ConfidenceHeadTreeAttention(
   Ptr<bf16, Access.ReadWrite> output,
   uint rows,
   [[Groups("rows * num_heads")]] uint index,
-  [[Threads("32")]] uint lane,
+  [[Threads("64")]] uint lane,
   [[Specialize]] uint num_heads,
   [[Specialize]] uint head_dim,
 ) {
-  static_assert(TREE_ATTENTION_THREADS == 32, "Threads(32)");
+  static_assert(TREE_ATTENTION_THREADS == 64, "Threads(64)");
   let query = index / num_heads;
   let head = index % num_heads;
   let width = num_heads * head_dim;

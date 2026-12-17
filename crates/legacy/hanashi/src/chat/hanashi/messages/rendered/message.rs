@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
-use shoji::types::session::chat::{ChatContentBlockType, ChatMessage as OriginalMessage, ChatRole};
+use shoji::types::session::chat::{ChatContentBlock, ChatContentBlockType, ChatMessage as OriginalMessage, ChatRole};
 
 use crate::chat::hanashi::messages::{
     Error,
@@ -113,6 +113,31 @@ impl Message {
                     role: role.clone(),
                     field: field_name.clone(),
                 });
+            }
+        }
+
+        if canonical_config.openai_tool_messages {
+            let mut results = original_message.content.iter().filter_map(|block| match block {
+                ChatContentBlock::ToolCallResult {
+                    identifier,
+                    name,
+                    ..
+                } => Some((identifier, name)),
+                _ => None,
+            });
+            if let Some((identifier, name)) = results.next() {
+                if results.next().is_some() {
+                    return Err(Error::MultipleNotAllowed {
+                        role: role.clone(),
+                        block_type: ChatContentBlockType::ToolCallResult,
+                    });
+                }
+                if let Some(name) = name {
+                    message.insert("name".into(), Value::String(name.clone()));
+                }
+                if let Some(id) = identifier {
+                    message.insert("tool_call_id".into(), Value::String(id.clone()));
+                }
             }
         }
 

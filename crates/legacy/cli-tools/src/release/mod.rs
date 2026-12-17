@@ -1,5 +1,4 @@
 mod binaries;
-mod platform;
 mod version;
 
 use std::{cmp::Ordering, fs, path::Path};
@@ -57,7 +56,6 @@ pub fn run_release(
 
     fs::create_dir_all(release_path)?;
 
-    platform::stage_platform(&paths, &platforms, release_path)?;
     binaries::stage_binaries(&paths, &platforms, release_path)?;
 
     for language in platforms.languages.keys() {

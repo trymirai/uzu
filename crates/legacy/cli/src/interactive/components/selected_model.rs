@@ -43,19 +43,21 @@ pub fn SelectedModel(
                 return;
             }
             let identifier = model.identifier.clone();
-            let downloader = engine.downloader(&model);
+            let Ok(downloader) = engine.downloader(&model) else {
+                return;
+            };
 
             let mut stream = engine.storage_subscribe();
 
             let mut was_downloaded = false;
-            if let Some(initial) = downloader.state().await {
-                was_downloaded = matches!(initial.phase, DownloadPhase::Downloaded {});
+            if let Ok(initial) = downloader.state().await {
+                was_downloaded = initial.is_downloaded();
                 if let Some(model_state) = state.write().model_state.as_mut() {
                     model_state.download_state = initial;
                 }
             }
 
-            if downloader.resume().await.is_err() {
+            if downloader.start().await.is_err() {
                 return;
             }
 
@@ -109,25 +111,23 @@ pub fn SelectedModel(
                 if has_session {
                     return;
                 }
-                let downloader = engine.downloader(&model);
-                let Some(current) = downloader.state().await else {
+                let Ok(downloader) = engine.downloader(&model) else {
+                    return;
+                };
+                let Ok(current) = downloader.state().await else {
                     return;
                 };
                 match current.phase {
-                    DownloadPhase::Downloading {} => {
-                        let _ = downloader.pause().await;
+                    DownloadPhase::Downloading {} | DownloadPhase::Waiting {} => {
+                        let _ = downloader.stop().await;
                     },
-                    DownloadPhase::Paused {}
-                    | DownloadPhase::NotDownloaded {}
-                    | DownloadPhase::Locked {
-                        ..
-                    }
+                    DownloadPhase::NotDownloaded {}
                     | DownloadPhase::Error {
                         ..
                     } => {
-                        let _ = downloader.resume().await;
+                        let _ = downloader.start().await;
                     },
-                    DownloadPhase::Initializing {} | DownloadPhase::Downloaded {} => {},
+                    DownloadPhase::Downloaded {} => {},
                 }
             }
         }
@@ -170,9 +170,8 @@ pub fn SelectedModel(
             let percent = (download_state.progress() * 100.0).round() as u32;
             let status = match &download_state.phase {
                 DownloadPhase::Downloading {} => format!("{percent}%"),
-                DownloadPhase::Locked {
-                    ..
-                } => format!("Locked {percent}%"),
+                DownloadPhase::Waiting {} => "Waiting for another engine to release the model".to_string(),
+                DownloadPhase::NotDownloaded {} if download_state.is_paused() => format!("Paused {percent}%"),
                 DownloadPhase::Downloaded {} => model
                     .specializations
                     .iter()
@@ -188,7 +187,7 @@ pub fn SelectedModel(
             let progress_size = format!(
                 "{:.2}/{:.2} GB",
                 download_state.downloaded_bytes as f64 / 1_000_000_000.0,
-                download_state.total_bytes as f64 / 1_000_000_000.0,
+                download_state.total_bytes.unwrap_or(0) as f64 / 1_000_000_000.0,
             );
             let padding = theme.padding();
             let padding_wide = theme.padding_wide();

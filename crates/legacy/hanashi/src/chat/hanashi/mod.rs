@@ -54,6 +54,13 @@ impl HanashiEncodingImpl {
         self.tokenizer.token_to_id(self.config.tokens.image_pad_token.as_deref()?)
     }
 
+    pub fn ordered_messages<'a>(
+        &self,
+        messages: &'a [ChatMessage],
+    ) -> Vec<&'a ChatMessage> {
+        self.renderer.ordered_messages(messages)
+    }
+
     pub fn new(
         config: HanashiConfig,
         tokenizer: Arc<Tokenizer>,
@@ -112,16 +119,23 @@ impl EncodingTrait for HanashiEncodingImpl {
         }
         self.state.messages.extend(messages.clone());
 
-        let text = self.render_messages(&messages, true)?;
-        let text_encoding = self.tokenizer.encode(text, false).map_err(|_| Error::UnableToEncodeText)?;
-        tracing::debug!("Encoded tokens: {:?}", text_encoding.get_ids());
-        for token_id in text_encoding.get_ids() {
+        let (text, sentinel) = self.render_messages(&messages, true, None)?;
+        let token_ids = self.tokenize_rendered(&text, sentinel.as_deref())?;
+        tracing::debug!("Encoded tokens: {:?}", token_ids);
+        let has_preamble = self.config.rendering.jinja.preamble_control_key.is_some();
+        for token_id in &token_ids {
             let token = self.resolve_token(*token_id, true)?;
-            self.push_token_to_parser(&token, true)?;
+            if has_preamble {
+                self.push_token_to_parser(&token, true)?;
+            }
             self.state.tokens.push(token);
         }
 
-        if self.state.messages.last().is_some_and(|message| message.role != (ChatRole::Tool {})) {
+        if !has_preamble {
+            self.parser.reset();
+            self.validator.validate_next(&ChatRole::Assistant {})?;
+            self.state.messages.push(ChatMessage::assistant());
+        } else if self.state.messages.last().is_some_and(|message| message.role != (ChatRole::Tool {})) {
             // Parse from the generation prompt's open frame. Re-parsing history
             // can reinterpret literal markup as tool results or merge assistant
             // turns, so it must not determine the boundary of the new reply.
@@ -193,10 +207,19 @@ impl HanashiEncodingImpl {
         &mut self,
         messages: &[ChatMessage],
         add_preamble: bool,
-    ) -> Result<String, Error> {
+        forced_sentinel: Option<&str>,
+    ) -> Result<(String, Option<String>), Error> {
         let bos_token = self.config.tokens.bos_token_id.and_then(|token_id| self.resolve_token(token_id, false).ok());
         let eos_token = self.config.tokens.eos_token_id.and_then(|token_id| self.resolve_token(token_id, false).ok());
-        Ok(self.renderer.render(messages, add_preamble, bos_token, eos_token, None)?)
+        Ok(self.renderer.render_escaping(
+            messages,
+            add_preamble,
+            bos_token,
+            eos_token,
+            None,
+            self.config.tokens.image_pad_token.as_deref(),
+            forced_sentinel,
+        )?)
     }
 
     pub fn tokenize(
@@ -205,6 +228,50 @@ impl HanashiEncodingImpl {
     ) -> Result<Vec<TokenId>, Error> {
         let encoding = self.tokenizer.encode(text, false).map_err(|_| Error::UnableToEncodeText)?;
         Ok(encoding.get_ids().to_vec())
+    }
+
+    fn tokenize_rendered(
+        &self,
+        text: &str,
+        sentinel: Option<&str>,
+    ) -> Result<Vec<TokenId>, Error> {
+        let (Some(sentinel), Some(pad)) = (sentinel, self.config.tokens.image_pad_token.as_deref()) else {
+            return self.tokenize(text);
+        };
+        if !text.contains(sentinel) {
+            return self.tokenize(text);
+        }
+        let literal_ids = self.tokenize_literal(pad)?;
+        let mut ids = Vec::new();
+        for (index, piece) in text.split(sentinel).enumerate() {
+            if index > 0 {
+                ids.extend_from_slice(&literal_ids);
+            }
+            if !piece.is_empty() {
+                ids.extend(self.tokenize(piece)?);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Tokenizes a special-token string as ordinary text by splitting it across a UTF-8 char
+    /// boundary so the tokenizer cannot match the added special token.
+    fn tokenize_literal(
+        &self,
+        literal: &str,
+    ) -> Result<Vec<TokenId>, Error> {
+        let mid = literal.len() / 2;
+        let split = literal
+            .char_indices()
+            .map(|(index, _)| index)
+            .filter(|&index| index > 0 && index < literal.len())
+            .min_by_key(|&index| index.abs_diff(mid));
+        let Some(split) = split else {
+            return self.tokenize(literal);
+        };
+        let mut ids = self.tokenize(&literal[..split])?;
+        ids.extend(self.tokenize(&literal[split..])?);
+        Ok(ids)
     }
 
     fn push_token_to_parser(
@@ -268,10 +335,12 @@ impl HanashiEncodingImpl {
     fn message_from_sections(
         sections: Vec<StreamedSection>,
         role: ChatRole,
+        preserve_whitespace: bool,
     ) -> ChatMessage {
         ChatMessage::from(StreamedMessage {
             role,
             content: Some(StreamedContent::Sections(sections)),
+            preserve_whitespace,
         })
     }
 
@@ -306,16 +375,24 @@ impl HanashiEncodingImpl {
                                 value: Some(serde_json::Value::Object(_))
                             }
                         ) {
-                            let message = Self::message_from_sections(std::mem::take(&mut pending), role.clone());
+                            let message = Self::message_from_sections(
+                                std::mem::take(&mut pending),
+                                role.clone(),
+                                msg.preserve_whitespace,
+                            );
                             if !message.content.is_empty() {
                                 streamed_messages.push(message);
                             }
-                            streamed_messages.push(Self::message_from_sections(vec![section], ChatRole::Tool {}));
+                            streamed_messages.push(Self::message_from_sections(
+                                vec![section],
+                                ChatRole::Tool {},
+                                msg.preserve_whitespace,
+                            ));
                         } else {
                             pending.push(section);
                         }
                     }
-                    let message = Self::message_from_sections(pending, role.clone());
+                    let message = Self::message_from_sections(pending, role.clone(), msg.preserve_whitespace);
                     if !message.content.is_empty() {
                         streamed_messages.push(message);
                     }
@@ -324,6 +401,7 @@ impl HanashiEncodingImpl {
                     let mut message = ChatMessage::from(StreamedMessage {
                         role: role.clone(),
                         content,
+                        preserve_whitespace: msg.preserve_whitespace,
                     });
                     if !message.content.is_empty()
                         && message.content.iter().all(|block| matches!(block, ChatContentBlock::ToolCallResult { .. }))

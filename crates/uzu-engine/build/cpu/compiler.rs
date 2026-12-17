@@ -389,10 +389,10 @@ impl CpuCompiler {
                 let mut ty = match &argument.ty {
                     KernelArgumentType::Buffer(access) => match access {
                         KernelBufferAccess::Read => {
-                            quote! { impl crate::backends::common::BufferRef<Backend = crate::backends::cpu::Cpu> }
+                            quote! { impl crate::backends::common::BufferRef<crate::backends::cpu::Cpu> }
                         },
                         KernelBufferAccess::ReadWrite => {
-                            quote! { impl crate::backends::common::BufferMut<Backend = crate::backends::cpu::Cpu> }
+                            quote! { impl crate::backends::common::BufferMut<crate::backends::cpu::Cpu> }
                         },
                     },
                     KernelArgumentType::Value(ty) => {
@@ -566,7 +566,7 @@ impl CpuCompiler {
         };
 
         encode_args_defs
-            .push(quote! { command_buffer: &mut <<crate::backends::cpu::Cpu as crate::backends::common::Backend>::CommandBuffer as crate::backends::common::CommandBuffer>::Encoding });
+            .push(quote! { command_buffer: &mut crate::backends::common::Encoder<crate::backends::cpu::Cpu> });
 
         let specialization_validation = function_arguments.iter().filter_map(|argument| {
             if !matches!(argument.ty, FunctionArgumentType::Specialization(_)) {
@@ -586,9 +586,7 @@ impl CpuCompiler {
             }
 
             #[allow(clippy::style, clippy::complexity, clippy::perf)]
-            impl crate::backends::common::kernel::#trait_ident for #struct_ident {
-                type Backend = crate::backends::cpu::Cpu;
-
+            impl crate::backends::common::kernel::#trait_ident<crate::backends::cpu::Cpu> for #struct_ident {
                 fn new(#[allow(unused)] context: &crate::backends::cpu::context::CpuContext #(, #parameter_args)*) -> Result<Self, crate::backends::cpu::error::CpuError> {
                     #(#specialization_validation)*
                     Ok(Self {

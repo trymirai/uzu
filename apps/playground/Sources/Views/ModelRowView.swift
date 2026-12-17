@@ -51,7 +51,7 @@ struct ModelRowView: View, Equatable {
                 }
             }
 
-            if state.isInProgress() || state.phase == .paused {
+            if state.isInProgress() || state.isPaused() {
                 let progress = min(max(state.progress(), 0.0), 1.0)
                 VStack(alignment: .leading, spacing: 4) {
                     ProgressView(value: progress)
@@ -85,7 +85,7 @@ struct ModelRowView: View, Equatable {
         let statusFont = Font.monoHeading14
         switch state.phase {
         case .notDownloaded:
-            Text("not installed")
+            Text(state.isPaused() ? "paused" : "not installed")
                 .font(statusFont)
                 .foregroundColor(MiraiAsset.secondary.swiftUIColor)
         case .downloading:
@@ -96,20 +96,12 @@ struct ModelRowView: View, Equatable {
             Text("installed")
                 .font(statusFont)
                 .foregroundColor(MiraiAsset.secondary.swiftUIColor)
-        case .paused:
-            Text("paused")
-                .font(statusFont)
-                .foregroundColor(MiraiAsset.secondary.swiftUIColor)
         case .error:
             Text("error")
                 .font(statusFont)
                 .foregroundColor(.red)
-        case .locked:
-            Text("installing elsewhere…")
-                .font(statusFont)
-                .foregroundColor(MiraiAsset.secondary.swiftUIColor)
-        case .initializing:
-            Text("initializing…")
+        case .waiting:
+            Text("in use by another app…")
                 .font(statusFont)
                 .foregroundColor(MiraiAsset.secondary.swiftUIColor)
         }
@@ -132,12 +124,16 @@ struct ModelRowView: View, Equatable {
     // MARK: - Downloaded bytes info
 
     private var bytesInfo: String? {
+        // The size is unknown until the engine has listed the model's files.
+        guard let totalBytes = state.totalBytes else { return nil }
         switch state.phase {
-        case .downloading, .paused, .locked:
-            return "\(formatBytes(state.downloadedBytes)) / \(formatBytes(state.totalBytes))"
+        case .downloading, .waiting:
+            return "\(formatBytes(state.downloadedBytes)) / \(formatBytes(totalBytes))"
         case .notDownloaded:
-            return formatBytes(state.totalBytes)
-        default:
+            return state.isPaused()
+                ? "\(formatBytes(state.downloadedBytes)) / \(formatBytes(totalBytes))"
+                : formatBytes(totalBytes)
+        case .downloaded, .error:
             return nil
         }
     }

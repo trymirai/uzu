@@ -1,9 +1,9 @@
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding,
+        Backend, Buffer, BufferRef, CommandBufferEncoding, Encoder,
         kernel::{GatedActMul, GatedActMulSettings, Kernels, TensorAddScaleKernel},
     },
-    config::{activation::AnyActivation, stream_op::per_layer_embedding_injection::PerLayerEmbeddingInjectionConfig},
+    config::stream_op::per_layer_embedding_injection::PerLayerEmbeddingInjectionConfig,
     data_type::DataType,
     encodable_block::{
         linear::Linear,
@@ -18,8 +18,7 @@ pub struct PerLayerEmbeddingInjection<B: Backend> {
     projection: Box<dyn Linear<B>>,
     norm: Normalization<B>,
     gate_act_mul: GatedActMul<B>,
-    residual_add: <B::Kernels as Kernels>::TensorAddScaleKernel,
-    activation: AnyActivation,
+    residual_add: <B::Kernels as Kernels<B>>::TensorAddScaleKernel,
     model_dim: u32,
     ple_dim: u32,
     layer_index: u32,
@@ -66,9 +65,10 @@ impl<B: Backend> PerLayerEmbeddingInjection<B> {
             activation_alpha: (activation_alpha != 1.0).then_some(activation_alpha),
             ..Default::default()
         };
-        let gate_act_mul = GatedActMul::full_precision(context, data_type, false, None, settings)
-            .map_err(StreamOpNewError::Backend)?;
-        let residual_add = <B::Kernels as Kernels>::TensorAddScaleKernel::new(context, data_type, true, true)
+        let gate_act_mul =
+            GatedActMul::full_precision(context, data_type, false, None, config.activation.act_type(), settings)
+                .map_err(StreamOpNewError::Backend)?;
+        let residual_add = <B::Kernels as Kernels<B>>::TensorAddScaleKernel::new(context, data_type, true, true)
             .map_err(StreamOpNewError::Backend)?;
 
         Ok(Self {
@@ -77,7 +77,6 @@ impl<B: Backend> PerLayerEmbeddingInjection<B> {
             norm,
             gate_act_mul,
             residual_add,
-            activation: config.activation.clone(),
             model_dim,
             ple_dim: config.ple_dim,
             layer_index,
@@ -89,9 +88,9 @@ impl<B: Backend> PerLayerEmbeddingInjection<B> {
     pub fn encode(
         &self,
         mut stream: B::ScratchBuffer,
-        per_layer_inputs: impl BufferRef<Backend = B>,
+        per_layer_inputs: impl BufferRef<B>,
         row_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, StreamOpEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("per layer embedding injection");
 
@@ -111,7 +110,6 @@ impl<B: Backend> PerLayerEmbeddingInjection<B> {
             row_count,
             self.layer_index * self.ple_dim,
             self.num_layers * self.ple_dim,
-            self.activation.act_type(),
             command_buffer,
         );
 

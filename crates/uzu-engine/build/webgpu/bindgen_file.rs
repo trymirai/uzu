@@ -197,7 +197,7 @@ fn bindgen_kernel(
                         KernelBufferAccess::ReadWrite => quote! { BufferMut },
                     };
                     (
-                        quote! { impl crate::backends::common::#buffer_arg_type<Backend = crate::backends::webgpu::WebGPU> },
+                        quote! { impl crate::backends::common::#buffer_arg_type<crate::backends::webgpu::WebGPU> },
                         quote! { (&wgpu::Buffer, usize, usize) },
                         Some(quote! { { let (buffer, range) = #argument_name.parts(); binding_parts(buffer, range) } }),
                     )
@@ -797,14 +797,10 @@ fn bindgen_kernel(
         })
     }
 
-    let (public_trait_impl, public_type_backend, private_pub) = if kernel.public {
-        (
-            quote! { crate::backends::common::kernel::#kernel_trait_name for },
-            quote! { type Backend = crate::backends::webgpu::WebGPU; },
-            quote! {},
-        )
+    let (public_trait_impl, private_pub) = if kernel.public {
+        (quote! { crate::backends::common::kernel::#kernel_trait_name<crate::backends::webgpu::WebGPU> for }, quote! {})
     } else {
-        (quote! {}, quote! {}, quote! { pub })
+        (quote! {}, quote! { pub })
     };
 
     Ok(quote! {
@@ -821,8 +817,6 @@ fn bindgen_kernel(
         pub struct #kernel_struct_name(Box<dyn #wrapper_trait_name>);
 
         impl #public_trait_impl #kernel_struct_name {
-            #public_type_backend
-
             #private_pub fn new(
                 #[allow(unused)] context: &crate::backends::webgpu::context::WebGPUContext,
                 #(#kernel_new_arguments_definitions ,)*

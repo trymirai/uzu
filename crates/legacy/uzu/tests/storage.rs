@@ -1,469 +1,537 @@
 #![cfg(not(target_family = "wasm"))]
 
-mod common;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use std::{sync::Arc, time::Duration};
-
-use download_manager::{DestinationLock, LockOwner};
 use kiban::rt::RuntimeHandle;
-use mock_registry::{Behavior, MockRegistry, artifact_path};
-use rstest::rstest;
+use mock_registry::{Behavior, MockRegistry};
+use serde_json::Value;
 use tokio::time::timeout;
-use tokio_stream::{StreamExt, wrappers::BroadcastStream};
-use uuid::Uuid;
 use uzu::{
-    engine::Downloader,
-    registry::mirai::HUGGING_FACE_URL,
-    storage::{DownloadManagerType, DownloadPhase, DownloadState, Storage, StorageError},
-    types::{
-        basic::{File, Repository},
-        model::{Model, ModelAccessibility, ModelIdentifier, ModelSource},
-    },
-};
-use wiremock::{
-    Mock, MockServer, ResponseTemplate,
-    matchers::{header, header_exists, method, path},
+    storage::{Config, DownloadManagerType, DownloadPhase, DownloadState, Storage, StorageError},
+    types::model::{Checkpoint, Model, ModelAccessibility, ModelSource, ModelSpecialization},
 };
 
-use crate::common::TestStorage;
+const REPOSITORY: &str = "mock/Tiny-1B";
+const CONFIG: &[u8] = b"{\"layers\": 1}";
+const TOKENIZER: &[u8] = b"{\"vocabulary\": []}";
 
-const HELLO: &[u8] = b"hello\n";
-const REVISION: &str = "f5dec40ceb1d8c4b15f049bf5e185dd7be2cc150";
-
-#[rstest]
-#[case::universal(DownloadManagerType::Universal)]
-#[cfg_attr(target_vendor = "apple", case::native(DownloadManagerType::Native))]
-#[tokio::test(flavor = "multi_thread")]
-async fn model_lifecycle(#[case] kind: DownloadManagerType) -> Result<(), Box<dyn std::error::Error>> {
-    let registry = MockRegistry::start_with(Behavior::THROTTLED).await?;
-    let model = registry.models.first().ok_or("mock registry must include a model")?;
-    let test_storage =
-        TestStorage::new(RuntimeHandle::current(), vec![model.clone()], kind, HUGGING_FACE_URL, None).await?;
-    let storage = &test_storage.storage;
-    let identifier = model.identifier.clone();
-    let cache_path = storage.cache_model_path(model).ok_or("model must have a cache path")?;
-    let mut events = storage.subscribe();
-    let total_bytes = storage.state(&identifier).await?.total_bytes;
-
-    storage.download(&identifier).await?;
-    let downloading = wait_for(storage, &identifier, &mut events, |state| {
-        state.total_bytes > 0 && state.downloaded_bytes >= state.total_bytes / 4
-    })
-    .await;
-    assert!(matches!(downloading.phase, DownloadPhase::Downloading {}), "got {:?}", downloading.phase);
-
-    storage.pause(&identifier).await?;
-    let paused =
-        wait_for(storage, &identifier, &mut events, |state| matches!(state.phase, DownloadPhase::Paused {})).await;
-    assert!(paused.downloaded_bytes >= total_bytes / 4);
-
-    storage.download(&identifier).await?;
-    let downloaded =
-        wait_for(storage, &identifier, &mut events, |state| matches!(state.phase, DownloadPhase::Downloaded {})).await;
-    assert_eq!(downloaded.downloaded_bytes, total_bytes);
-    for served in registry.files.iter() {
-        let destination = cache_path.join(&served.file.name);
-        assert_eq!(tokio::fs::read(&destination).await?, served.bytes.to_vec());
-        assert!(!artifact_path(&destination, "checksum").exists());
-    }
-
-    storage.delete(&identifier).await?;
-    let deleted = storage.state(&identifier).await?;
-    assert!(matches!(deleted.phase, DownloadPhase::NotDownloaded {}));
-    assert_eq!(deleted.downloaded_bytes, 0);
-    for served in registry.files.iter() {
-        let destination = cache_path.join(&served.file.name);
-        assert!(!destination.exists());
-        assert!(!artifact_path(&destination, "checksum").exists());
-    }
-
-    let served = registry.files.first().ok_or("mock registry must include files")?;
-    let destination = cache_path.join(&served.file.name);
-    tokio::fs::create_dir_all(&cache_path).await?;
-    tokio::fs::write(&destination, served.bytes.as_ref()).await?;
-    let _lock = DestinationLock::acquire(
-        &destination,
-        &LockOwner {
-            manager_id: "foreign-manager".to_string(),
-            instance_id: Uuid::new_v4(),
-        },
-    )
-    .await?;
-    let refused = storage.delete(&identifier).await.expect_err("delete must be refused while locked");
-    assert!(matches!(refused, StorageError::Locked {}), "unexpected error: {refused}");
-    assert!(destination.exists());
-
-    let mut changed = model.clone();
-    if let ModelAccessibility::OnDevice {
-        source: ModelSource::Registry {
-            files,
-            ..
-        },
-    } = &mut changed.accessibility
-    {
-        files.truncate(1);
-    }
-    storage.refresh(&[changed.clone()], false).await?;
-    assert_eq!(storage.ready_state(&identifier).await?.total_bytes, served.file.size);
-    storage.refresh(&[model.clone(), changed.clone()], false).await?;
-    assert_eq!(storage.ready_state(&identifier).await?.total_bytes, total_bytes);
-    storage.refresh(&[changed, model.clone()], false).await?;
-    assert_eq!(storage.ready_state(&identifier).await?.total_bytes, served.file.size);
-    Ok(())
+fn weights() -> Vec<u8> {
+    (0..4 * 1024 * 1024).map(|index| (index % 251) as u8).collect()
 }
 
-#[rstest]
-#[case::universal(DownloadManagerType::Universal)]
-#[cfg_attr(target_vendor = "apple", case::native(DownloadManagerType::Native))]
-#[tokio::test(flavor = "multi_thread")]
-async fn downloader_streams(#[case] kind: DownloadManagerType) -> Result<(), Box<dyn std::error::Error>> {
-    let registry = MockRegistry::start_with(Behavior::THROTTLED).await?;
-    let model = registry.models.first().ok_or("mock registry must include a model")?;
-    let test_storage =
-        TestStorage::new(RuntimeHandle::current(), vec![model.clone()], kind, HUGGING_FACE_URL, None).await?;
-    let storage = Arc::clone(&test_storage.storage);
-    let identifier = model.identifier.clone();
-    let downloader = Downloader::new(identifier.clone(), Arc::clone(&storage));
-    let mut events = storage.subscribe();
-
-    downloader.resume().await?;
-    let progress = downloader.progress().await?;
-    wait_for(&storage, &identifier, &mut events, |state| matches!(state.phase, DownloadPhase::Downloading {})).await;
-    downloader.pause().await?;
-    timeout(Duration::from_secs(10), async { while progress.next().await.is_some() {} }).await?;
-    let paused =
-        wait_for(&storage, &identifier, &mut events, |state| matches!(state.phase, DownloadPhase::Paused {})).await;
-    assert!(!paused.is_in_progress());
-    assert!(!paused.can_pause());
-
-    downloader.resume().await?;
-    let progress = downloader.progress().await?;
-    let last = timeout(Duration::from_secs(30), async {
-        let mut last = None;
-        while let Some(state) = progress.next().await {
-            last = Some(state);
-        }
-        last
-    })
-    .await?;
-    assert!(matches!(last.map(|state| state.phase), Some(DownloadPhase::Downloaded {})));
-    assert!(downloader.progress().await?.next().await.is_none());
-    Ok(())
-}
-
-#[rstest]
-#[case::universal(DownloadManagerType::Universal)]
-#[cfg_attr(target_vendor = "apple", case::native(DownloadManagerType::Native))]
-#[tokio::test(flavor = "multi_thread")]
-async fn hugging_face_model(#[case] kind: DownloadManagerType) -> Result<(), Box<dyn std::error::Error>> {
-    let hugging_face = MockServer::start().await;
-    let route = format!("/trymirai/model/resolve/{REVISION}/model.safetensors");
-    Mock::given(method("GET"))
-        .and(path(route.clone()))
-        .and(header("authorization", "Bearer hf_test"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(HELLO))
-        .mount(&hugging_face)
-        .await;
-    // Like the Mirai CDN, this origin rejects any bearer token, so its file must download anonymously.
-    let cdn = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/config.json"))
-        .and(header_exists("authorization"))
-        .respond_with(ResponseTemplate::new(401))
-        .with_priority(1)
-        .mount(&cdn)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/config.json"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(HELLO))
-        .mount(&cdn)
-        .await;
-    let files = vec![
-        File {
-            url: format!("{}/config.json", cdn.uri()),
-            name: "config.json".to_string(),
-            size: HELLO.len() as i64,
-            hashes: vec![],
-        },
-        File {
-            url: format!("{}{route}", hugging_face.uri()),
-            name: "model.safetensors".to_string(),
-            size: HELLO.len() as i64,
-            hashes: vec![],
-        },
-    ];
-    let model = Model::external(
-        "pinned".to_string(),
+fn model(commit: &str) -> Model {
+    Model::external(
+        REPOSITORY.to_string(),
         "mirai".to_string(),
         "Mirai".to_string(),
         "uzu".to_string(),
         "Uzu".to_string(),
         "1".to_string(),
-        vec![],
+        vec![ModelSpecialization::Chat {
+            supports_vision: false,
+        }],
         ModelAccessibility::OnDevice {
             source: ModelSource::Registry {
-                toolchain_version: "1".to_string(),
-                repository: Some(Repository {
-                    identifier: "trymirai/model".to_string(),
-                    commit_hash: Some(REVISION.to_string()),
-                    paths: None,
-                }),
-                source_repository: None,
-                files,
+                commit_hash: commit.to_string(),
             },
         },
         None,
-    );
-    let test_storage =
-        TestStorage::new(RuntimeHandle::current(), vec![model.clone()], kind, &hugging_face.uri(), Some("hf_test"))
-            .await?;
-    let storage = &test_storage.storage;
-    let cache_path = storage.cache_model_path(&model).ok_or("model must have a cache path")?;
-    assert_eq!(cache_path.file_name().and_then(|name| name.to_str()), Some(REVISION));
-    let mut events = storage.subscribe();
+    )
+}
 
-    storage.download(&model.identifier).await?;
-    let state = wait_for(storage, &model.identifier, &mut events, |state| {
-        matches!(state.phase, DownloadPhase::Downloaded {} | DownloadPhase::Error { .. })
-    })
-    .await;
-    assert!(matches!(state.phase, DownloadPhase::Downloaded {}), "got {:?}", state.phase);
-    for name in ["config.json", "model.safetensors"] {
-        let destination = cache_path.join(name);
-        assert_eq!(tokio::fs::read(&destination).await?, HELLO);
-        assert!(!artifact_path(&destination, "checksum").exists());
-    }
-    Ok(())
+/// A storage over `base`. Two of them stand for two engines, in one process or in two.
+fn storage(
+    base: &Path,
+    hub_url: String,
+) -> Storage {
+    let config = Config {
+        base_path: base.to_path_buf(),
+        download_manager_type: DownloadManagerType::Universal,
+        huggingface_url: hub_url,
+        huggingface_api_key: None,
+    };
+    Storage::new(RuntimeHandle::current(), config).unwrap()
+}
+
+fn checkout(base: &Path) -> PathBuf {
+    base.join("models").join("mock--Tiny-1B")
+}
+
+fn record(base: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(base.join("models").join("mock--Tiny-1B.json")).unwrap()).unwrap()
 }
 
 async fn wait_for(
     storage: &Storage,
-    identifier: &ModelIdentifier,
-    events: &mut BroadcastStream<(ModelIdentifier, DownloadState)>,
-    mut is_expected: impl FnMut(&DownloadState) -> bool,
+    model: &Model,
+    mut expected: impl FnMut(&DownloadState) -> bool,
 ) -> DownloadState {
-    timeout(Duration::from_secs(30), async {
-        let state = storage.state(identifier).await.expect("model state must exist");
-        if is_expected(&state) {
-            return state;
-        }
-        while let Some(result) = events.next().await {
-            let (event_identifier, state) = result.expect("storage event stream must not lag");
-            if &event_identifier == identifier && is_expected(&state) {
-                return state;
+    let mut states = storage.watch(model).await.unwrap();
+    timeout(Duration::from_secs(30), states.wait_for(|state| expected(state)))
+        .await
+        .expect("timed out waiting for the download state")
+        .unwrap()
+        .clone()
+}
+
+fn files(directory: &Path) -> Vec<String> {
+    fn visit(
+        root: &Path,
+        directory: &Path,
+        found: &mut Vec<String>,
+    ) {
+        for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+            if entry.path().is_dir() {
+                visit(root, &entry.path(), found);
+            } else {
+                found.push(entry.path().strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"));
             }
         }
-        panic!("storage event stream ended before the expected state");
+    }
+    let mut found = Vec::new();
+    visit(directory, directory, &mut found);
+    found.sort();
+    found
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_lays_the_repository_out_next_to_its_record() {
+    let hub = MockRegistry::start().await.unwrap();
+    let weights = weights();
+    let commit = hub.publish(
+        REPOSITORY,
+        &[("config.json", CONFIG), ("assets/notes.txt", b"notes"), ("model.safetensors", &weights)],
+    );
+    let base = tempfile::tempdir().unwrap();
+    let storage = storage(base.path(), hub.hub_url());
+    let model = model(&commit);
+    let total_bytes = (CONFIG.len() + b"notes".len() + weights.len()) as i64;
+
+    assert_eq!(
+        storage.state(&model).await.unwrap(),
+        DownloadState {
+            total_bytes: Some(total_bytes),
+            downloaded_bytes: 0,
+            phase: DownloadPhase::NotDownloaded {},
+        }
+    );
+    assert!(matches!(storage.checkout(&model).await, Err(StorageError::NotDownloaded { .. })));
+    assert!(!base.path().join("models").exists(), "looking at a model must not write anything");
+
+    storage.download(&model).await.unwrap();
+
+    assert_eq!(
+        storage.state(&model).await.unwrap(),
+        DownloadState {
+            total_bytes: Some(total_bytes),
+            downloaded_bytes: total_bytes,
+            phase: DownloadPhase::Downloaded {},
+        }
+    );
+    assert_eq!(files(&checkout(base.path())), ["assets/notes.txt", "config.json", "model.safetensors"]);
+    assert_eq!(std::fs::read(checkout(base.path()).join("model.safetensors")).unwrap(), weights);
+    assert_eq!(std::fs::read(checkout(base.path()).join("assets").join("notes.txt")).unwrap(), b"notes");
+    let record = record(base.path());
+    assert_eq!(record["commit"], commit.as_str());
+    assert_eq!(record["downloaded"], serde_json::json!(["assets/notes.txt", "config.json", "model.safetensors"]));
+    let mut stored = std::fs::read_dir(base.path().join("models"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    stored.sort();
+    assert_eq!(stored, ["mock--Tiny-1B", "mock--Tiny-1B.json", "mock--Tiny-1B.lock"]);
+
+    let checkpoint: Checkpoint = storage.checkout(&model).await.unwrap();
+    assert_eq!(checkpoint.path(), checkout(base.path()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopped_download_continues_from_what_it_fetched() {
+    let hub = MockRegistry::start().await.unwrap();
+    let weights = weights();
+    let commit = hub.publish(REPOSITORY, &[("config.json", CONFIG), ("model.safetensors", &weights)]);
+    let base = tempfile::tempdir().unwrap();
+    let model = model(&commit);
+
+    hub.set_behavior(Behavior::THROTTLED);
+    let first = storage(base.path(), hub.hub_url());
+    first.start(&model).await.unwrap();
+    wait_for(&first, &model, |state| state.downloaded_bytes > CONFIG.len() as i64).await;
+    first.stop(&model).await.unwrap();
+    let stopped = first.state(&model).await.unwrap();
+    assert_eq!(stopped.phase, DownloadPhase::NotDownloaded {});
+    assert!(stopped.downloaded_bytes > CONFIG.len() as i64 && stopped.downloaded_bytes < stopped.total_bytes.unwrap());
+    assert_eq!(files(&checkout(base.path())), ["config.json"], "only finished files enter the checkout");
+    drop(first);
+
+    // A later run of the engine picks the download up.
+    hub.set_behavior(Behavior::empty());
+    let second = storage(base.path(), hub.hub_url());
+    assert_eq!(second.state(&model).await.unwrap(), stopped);
+    second.download(&model).await.unwrap();
+
+    assert_eq!(std::fs::read(checkout(base.path()).join("model.safetensors")).unwrap(), weights);
+    assert_eq!(hub.file_requests(REPOSITORY, &commit, "config.json").len(), 1);
+    let weight_requests = hub.file_requests(REPOSITORY, &commit, "model.safetensors");
+    assert_eq!(weight_requests.len(), 2);
+    assert_eq!(weight_requests[0].range, None);
+    assert!(weight_requests[1].range.is_some(), "the second attempt must ask only for the missing bytes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_commit_fetches_only_the_files_that_changed() {
+    let hub = MockRegistry::start().await.unwrap();
+    let weights = weights();
+    let old_commit = hub.publish(
+        REPOSITORY,
+        &[
+            ("config.json", CONFIG),
+            ("old/notes.txt", b"notes"),
+            ("tokenizer.json", TOKENIZER),
+            ("model.safetensors", &weights),
+        ],
+    );
+    let new_commit = hub.publish(
+        REPOSITORY,
+        &[("config.json", b"{\"layers\": 2}"), ("tokenizer.json", TOKENIZER), ("model.safetensors", &weights)],
+    );
+    let base = tempfile::tempdir().unwrap();
+    let (old, new) = (model(&old_commit), model(&new_commit));
+
+    let old_engine = storage(base.path(), hub.hub_url());
+    old_engine.download(&old).await.unwrap();
+
+    let new_engine = storage(base.path(), hub.hub_url());
+    let unchanged_bytes = (TOKENIZER.len() + weights.len()) as i64;
+    assert_eq!(
+        new_engine.state(&new).await.unwrap(),
+        DownloadState {
+            total_bytes: Some(unchanged_bytes + b"{\"layers\": 2}".len() as i64),
+            downloaded_bytes: unchanged_bytes,
+            phase: DownloadPhase::NotDownloaded {},
+        }
+    );
+    assert!(old_engine.state(&old).await.unwrap().is_downloaded(), "looking at a model must not change it");
+
+    new_engine.download(&new).await.unwrap();
+
+    assert_eq!(hub.file_requests(REPOSITORY, &new_commit, "config.json").len(), 1);
+    assert_eq!(hub.file_requests(REPOSITORY, &new_commit, "tokenizer.json").len(), 0);
+    assert_eq!(hub.file_requests(REPOSITORY, &new_commit, "model.safetensors").len(), 0);
+    assert_eq!(files(&checkout(base.path())), ["config.json", "model.safetensors", "tokenizer.json"]);
+    assert_eq!(std::fs::read(checkout(base.path()).join("config.json")).unwrap(), b"{\"layers\": 2}");
+    assert_eq!(record(base.path())["commit"], new_commit.as_str());
+
+    // The checkout holds one commit: the old engine has lost its model and says so.
+    assert_eq!(old_engine.state(&old).await.unwrap().phase, DownloadPhase::NotDownloaded {});
+    assert!(matches!(old_engine.checkout(&old).await, Err(StorageError::NotDownloaded { .. })));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn loaded_model_makes_another_commit_wait() {
+    let hub = MockRegistry::start().await.unwrap();
+    let old_commit = hub.publish(REPOSITORY, &[("config.json", CONFIG), ("tokenizer.json", TOKENIZER)]);
+    let new_commit = hub.publish(REPOSITORY, &[("config.json", b"{}"), ("tokenizer.json", TOKENIZER)]);
+    let base = tempfile::tempdir().unwrap();
+    let (old, new) = (model(&old_commit), model(&new_commit));
+
+    let old_engine = storage(base.path(), hub.hub_url());
+    old_engine.download(&old).await.unwrap();
+    let loaded = old_engine.checkout(&old).await.unwrap();
+    let also_loaded = old_engine.checkout(&old).await.unwrap();
+
+    let new_engine = storage(base.path(), hub.hub_url());
+    new_engine.start(&new).await.unwrap();
+    wait_for(&new_engine, &new, |state| state.phase == DownloadPhase::Waiting {}).await;
+    drop(also_loaded);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(new_engine.state(&new).await.unwrap().phase, DownloadPhase::Waiting {});
+    assert_eq!(std::fs::read(loaded.path().join("config.json")).unwrap(), CONFIG, "a loaded model stays intact");
+    assert!(old_engine.state(&old).await.unwrap().is_downloaded());
+
+    drop(loaded);
+    wait_for(&new_engine, &new, DownloadState::is_downloaded).await;
+    assert_eq!(std::fs::read(checkout(base.path()).join("config.json")).unwrap(), b"{}");
+    assert!(matches!(old_engine.checkout(&old).await, Err(StorageError::NotDownloaded { .. })));
+
+    // And the other way around: the old engine takes the checkout back once the new one lets go.
+    let loaded = new_engine.checkout(&new).await.unwrap();
+    old_engine.start(&old).await.unwrap();
+    wait_for(&old_engine, &old, |state| state.phase == DownloadPhase::Waiting {}).await;
+    old_engine.stop(&old).await.unwrap();
+    assert_eq!(old_engine.state(&old).await.unwrap().phase, DownloadPhase::NotDownloaded {});
+    assert_eq!(std::fs::read(loaded.path().join("config.json")).unwrap(), b"{}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn engines_wanting_the_same_commit_download_it_once() {
+    let hub = MockRegistry::start().await.unwrap();
+    let weights = weights();
+    let commit = hub.publish(REPOSITORY, &[("config.json", CONFIG), ("model.safetensors", &weights)]);
+    let base = tempfile::tempdir().unwrap();
+    let model = model(&commit);
+    hub.set_behavior(Behavior::THROTTLED);
+
+    let (first, second) = (storage(base.path(), hub.hub_url()), storage(base.path(), hub.hub_url()));
+    first.start(&model).await.unwrap();
+    wait_for(&first, &model, |state| state.downloaded_bytes > CONFIG.len() as i64).await;
+    second.start(&model).await.unwrap();
+    wait_for(&second, &model, |state| state.phase == DownloadPhase::Waiting {}).await;
+
+    wait_for(&first, &model, DownloadState::is_downloaded).await;
+    wait_for(&second, &model, DownloadState::is_downloaded).await;
+    assert_eq!(hub.file_requests(REPOSITORY, &commit, "model.safetensors").len(), 1);
+    assert_eq!(hub.commit_requests(REPOSITORY, &commit).len(), 1, "the record already lists the commit's files");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_waits_for_the_model_to_be_released() {
+    let hub = MockRegistry::start().await.unwrap();
+    let commit = hub.publish(REPOSITORY, &[("config.json", CONFIG), ("nested/tokenizer.json", TOKENIZER)]);
+    let base = tempfile::tempdir().unwrap();
+    let storage = std::sync::Arc::new(storage(base.path(), hub.hub_url()));
+    let model = model(&commit);
+    storage.download(&model).await.unwrap();
+
+    let loaded = storage.checkout(&model).await.unwrap();
+    let deletion = tokio::spawn({
+        let (storage, model) = (storage.clone(), model.clone());
+        async move { storage.delete(&model).await }
+    });
+    wait_for(&storage, &model, |state| state.phase == DownloadPhase::Waiting {}).await;
+    assert!(!deletion.is_finished());
+    assert_eq!(files(&checkout(base.path())), ["config.json", "nested/tokenizer.json"]);
+
+    drop(loaded);
+    timeout(Duration::from_secs(30), deletion).await.unwrap().unwrap().unwrap();
+    assert_eq!(
+        storage.state(&model).await.unwrap(),
+        DownloadState {
+            total_bytes: Some((CONFIG.len() + TOKENIZER.len()) as i64),
+            downloaded_bytes: 0,
+            phase: DownloadPhase::NotDownloaded {},
+        }
+    );
+    let left = files(&base.path().join("models"));
+    assert_eq!(left, ["mock--Tiny-1B.lock"], "only the lock, which is never removed, may remain");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cut_short_download_never_enters_the_checkout() {
+    let hub = MockRegistry::start().await.unwrap();
+    let commit = hub.publish(REPOSITORY, &[("config.json", CONFIG), ("model.safetensors", b"weights")]);
+    let base = tempfile::tempdir().unwrap();
+    let storage = storage(base.path(), hub.hub_url());
+    let model = model(&commit);
+
+    hub.set_behavior(Behavior::TRUNCATE_BODY);
+    let error = storage.download(&model).await.unwrap_err();
+    assert!(matches!(&error, StorageError::DownloadFailed { .. }), "{error}");
+    let state = storage.state(&model).await.unwrap();
+    assert!(matches!(state.phase, DownloadPhase::Error { .. }), "{state:?}");
+    assert_eq!(files(&checkout(base.path())), Vec::<String>::new());
+    assert!(matches!(storage.checkout(&model).await, Err(StorageError::NotDownloaded { .. })));
+
+    hub.set_behavior(Behavior::empty());
+    storage.download(&model).await.unwrap();
+    assert!(storage.state(&model).await.unwrap().is_downloaded());
+    assert_eq!(std::fs::read(checkout(base.path()).join("model.safetensors")).unwrap(), b"weights");
+}
+
+/// A power loss can leave a partial file as long as it was with something else at its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn download_continues_only_from_what_reached_the_disk() {
+    let hub = MockRegistry::start().await.unwrap();
+    let weights = weights();
+    let commit = hub.publish(REPOSITORY, &[("model.safetensors", &weights)]);
+    let base = tempfile::tempdir().unwrap();
+    let model = model(&commit);
+
+    hub.set_behavior(Behavior::THROTTLED);
+    let first = storage(base.path(), hub.hub_url());
+    first.start(&model).await.unwrap();
+    wait_for(&first, &model, |state| state.downloaded_bytes > 0).await;
+    first.stop(&model).await.unwrap();
+    drop(first);
+
+    let partial = std::fs::read_dir(base.path().join("models").join("mock--Tiny-1B.partial"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "part"))
+        .expect("the stopped download keeps its partial file");
+    let mut written = std::fs::read(&partial).unwrap();
+    let flushed = written.len() / 2;
+    written[flushed..].fill(0);
+    std::fs::write(&partial, &written).unwrap();
+    std::fs::write(format!("{}.synced", partial.display()), flushed.to_string()).unwrap();
+
+    hub.set_behavior(Behavior::empty());
+    let second = storage(base.path(), hub.hub_url());
+    assert_eq!(second.state(&model).await.unwrap().downloaded_bytes, flushed as i64);
+    second.download(&model).await.unwrap();
+
+    assert_eq!(std::fs::read(checkout(base.path()).join("model.safetensors")).unwrap(), weights);
+    let requests = hub.file_requests(REPOSITORY, &commit, "model.safetensors");
+    assert_eq!(requests.last().unwrap().range, Some(format!("bytes={flushed}-")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_everything_saves_every_download() {
+    let hub = MockRegistry::start().await.unwrap();
+    let weights = weights();
+    let commit = hub.publish(REPOSITORY, &[("model.safetensors", &weights)]);
+    let base = tempfile::tempdir().unwrap();
+    let storage = storage(base.path(), hub.hub_url());
+    let model = model(&commit);
+
+    hub.set_behavior(Behavior::THROTTLED);
+    storage.start(&model).await.unwrap();
+    wait_for(&storage, &model, |state| state.downloaded_bytes > 0).await;
+    storage.stop_all().await;
+
+    let stopped = storage.state(&model).await.unwrap();
+    assert_eq!(stopped.phase, DownloadPhase::NotDownloaded {});
+    let partial = std::fs::read_dir(base.path().join("models").join("mock--Tiny-1B.partial"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "part"))
+        .expect("the stopped download keeps its partial file");
+    let written = std::fs::read(&partial).unwrap();
+    assert!(!written.is_empty());
+    assert_eq!(written, weights[..written.len()]);
+    assert_eq!(std::fs::read_to_string(format!("{}.synced", partial.display())).unwrap(), written.len().to_string());
+    assert_eq!(stopped.downloaded_bytes, written.len() as i64);
+    storage.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn engine_that_goes_away_leaves_its_download_to_the_next() {
+    let hub = MockRegistry::start().await.unwrap();
+    let weights = weights();
+    let commit = hub.publish(REPOSITORY, &[("config.json", CONFIG), ("model.safetensors", &weights)]);
+    let base = tempfile::tempdir().unwrap();
+    let model = model(&commit);
+
+    hub.set_behavior(Behavior::THROTTLED);
+    let first = storage(base.path(), hub.hub_url());
+    first.start(&model).await.unwrap();
+    wait_for(&first, &model, |state| state.downloaded_bytes > CONFIG.len() as i64).await;
+    drop(first);
+
+    hub.set_behavior(Behavior::empty());
+    let second = storage(base.path(), hub.hub_url());
+    timeout(Duration::from_secs(30), second.download(&model)).await.unwrap().unwrap();
+    assert_eq!(std::fs::read(checkout(base.path()).join("model.safetensors")).unwrap(), weights);
+    assert_eq!(hub.file_requests(REPOSITORY, &commit, "config.json").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn downloaded_model_needs_no_network() {
+    let hub = MockRegistry::start().await.unwrap();
+    let downloaded_commit = hub.publish(REPOSITORY, &[("config.json", CONFIG)]);
+    let other_commit = hub.publish(REPOSITORY, &[("config.json", b"{}")]);
+    let hub_url = hub.hub_url();
+    let base = tempfile::tempdir().unwrap();
+    storage(base.path(), hub_url.clone()).download(&model(&downloaded_commit)).await.unwrap();
+    drop(hub);
+
+    let offline = storage(base.path(), hub_url);
+    assert!(offline.state(&model(&downloaded_commit)).await.unwrap().is_downloaded());
+    offline.download(&model(&downloaded_commit)).await.unwrap();
+    offline.checkout(&model(&downloaded_commit)).await.unwrap();
+
+    // Nothing is known about a commit that was never fetched, and asking does not disturb the one on disk.
+    let other = model(&other_commit);
+    assert_eq!(
+        offline.state(&other).await.unwrap(),
+        DownloadState {
+            total_bytes: None,
+            downloaded_bytes: 0,
+            phase: DownloadPhase::NotDownloaded {},
+        }
+    );
+    assert!(matches!(offline.download(&other).await, Err(StorageError::UnableToListFiles { .. })));
+    assert!(matches!(offline.state(&other).await.unwrap().phase, DownloadPhase::Error { .. }));
+    assert!(offline.state(&model(&downloaded_commit)).await.unwrap().is_downloaded());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_a_state_asks_the_hub_once_and_a_download_asks_again() {
+    let hub = MockRegistry::start().await.unwrap();
+    let commit = "0".repeat(40);
+    let base = tempfile::tempdir().unwrap();
+    let storage = storage(base.path(), hub.hub_url());
+    let model = model(&commit);
+
+    // The hub does not know the commit: the model's size stays unknown, without asking over and over.
+    for _ in 0..3 {
+        assert_eq!(storage.state(&model).await.unwrap().total_bytes, None);
+    }
+    assert_eq!(hub.commit_requests(REPOSITORY, &commit).len(), 1);
+
+    assert!(matches!(storage.download(&model).await, Err(StorageError::UnableToListFiles { .. })));
+    assert_eq!(hub.commit_requests(REPOSITORY, &commit).len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_files_are_noticed_and_fetched_again() {
+    let hub = MockRegistry::start().await.unwrap();
+    let commit = hub.publish(REPOSITORY, &[("config.json", CONFIG), ("tokenizer.json", TOKENIZER)]);
+    let base = tempfile::tempdir().unwrap();
+    let storage = storage(base.path(), hub.hub_url());
+    let model = model(&commit);
+    storage.download(&model).await.unwrap();
+
+    // The record says the file is there and the directory does not: the directory is right.
+    std::fs::remove_file(checkout(base.path()).join("tokenizer.json")).unwrap();
+    let state = storage.state(&model).await.unwrap();
+    assert_eq!((state.phase, state.downloaded_bytes), (DownloadPhase::NotDownloaded {}, CONFIG.len() as i64));
+    assert!(matches!(storage.checkout(&model).await, Err(StorageError::NotDownloaded { .. })));
+    storage.download(&model).await.unwrap();
+    assert_eq!(files(&checkout(base.path())), ["config.json", "tokenizer.json"]);
+    assert_eq!(hub.file_requests(REPOSITORY, &commit, "config.json").len(), 1);
+    assert_eq!(hub.file_requests(REPOSITORY, &commit, "tokenizer.json").len(), 2);
+
+    // Someone tidied up by hand: without its record a directory vouches for nothing.
+    std::fs::write(checkout(base.path()).join("stray.bin"), b"stray").unwrap();
+    std::fs::remove_file(base.path().join("models").join("mock--Tiny-1B.json")).unwrap();
+    assert_eq!(storage.state(&model).await.unwrap().phase, DownloadPhase::NotDownloaded {});
+    storage.download(&model).await.unwrap();
+    assert_eq!(files(&checkout(base.path())), ["config.json", "tokenizer.json"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn models_of_earlier_versions_are_removed() {
+    let hub = MockRegistry::start().await.unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let legacy = base.path().join("models").join("mirai");
+    let checkpoint = legacy.join("alibaba-qwen3.5-0.8b-mirai-mirai-m-4").join("0".repeat(40));
+    std::fs::create_dir_all(&checkpoint).unwrap();
+    std::fs::write(checkpoint.join("model.safetensors"), b"weights").unwrap();
+
+    let _storage = storage(base.path(), hub.hub_url());
+
+    timeout(Duration::from_secs(30), async {
+        while legacy.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     })
     .await
-    .expect("timed out waiting for storage state")
+    .expect("the legacy models directory must be removed");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn malformed_model_does_not_hide_a_cached_model() -> Result<(), Box<dyn std::error::Error>> {
-    let test_storage =
-        TestStorage::new(RuntimeHandle::current(), vec![], DownloadManagerType::Universal, HUGGING_FACE_URL, None)
-            .await?;
-    let storage = &test_storage.storage;
-    let healthy = catalog_model("healthy", &[("model.bin", HELLO.len() as i64)]);
-    let cache_path = storage.cache_model_path(&healthy).unwrap();
-    tokio::fs::create_dir_all(&cache_path).await?;
-    tokio::fs::write(cache_path.join("model.bin"), HELLO).await?;
+async fn only_pinned_repositories_are_stored() {
+    let hub = MockRegistry::start().await.unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let storage = storage(base.path(), hub.hub_url());
 
-    // Two incompatible requests for the same file make only this model uninitializable.
-    let malformed = catalog_model("broken", &[("model.bin", 1), ("model.bin", 2)]);
-    timeout(Duration::from_secs(2), storage.refresh(&[malformed.clone(), healthy.clone()], true)).await??;
-    let healthy_state = timeout(Duration::from_secs(2), storage.ready_state(&healthy.identifier)).await??;
-    assert_eq!(healthy_state.phase, DownloadPhase::Downloaded {});
-    assert_eq!(healthy_state.downloaded_bytes, HELLO.len() as i64);
-    let error = timeout(Duration::from_secs(2), storage.ready_state(&malformed.identifier))
-        .await?
-        .expect_err("conflicting files must fail initialization");
-    assert!(error.to_string().contains("conflicting download config"), "unexpected error: {error}");
-    assert!(matches!(storage.state(&malformed.identifier).await?.phase, DownloadPhase::Error { .. }));
-    assert_eq!(storage.states().await.len(), 2);
-
-    let repaired = catalog_model("broken", &[("model.bin", 1)]);
-    storage.refresh(std::slice::from_ref(&repaired), false).await?;
-    let repaired_state = timeout(Duration::from_secs(2), storage.ready_state(&repaired.identifier)).await??;
-    assert_eq!(repaired_state.phase, DownloadPhase::NotDownloaded {});
-    assert_eq!(storage.state(&healthy.identifier).await?, healthy_state);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn partial_catalog_keeps_existing_models_and_complete_catalog_removes_obsolete_files()
--> Result<(), Box<dyn std::error::Error>> {
-    let test_storage =
-        TestStorage::new(RuntimeHandle::current(), vec![], DownloadManagerType::Universal, HUGGING_FACE_URL, None)
-            .await?;
-    let storage = &test_storage.storage;
-    let cached = catalog_model("cached", &[("model.bin", HELLO.len() as i64)]);
-    let cache_path = storage.cache_model_path(&cached).unwrap();
-    let destination = cache_path.join("model.bin");
-    tokio::fs::create_dir_all(&cache_path).await?;
-    tokio::fs::write(&destination, HELLO).await?;
-    storage.refresh(std::slice::from_ref(&cached), true).await?;
-    let cached_state = timeout(Duration::from_secs(2), storage.ready_state(&cached.identifier)).await??;
-    assert_eq!(cached_state.phase, DownloadPhase::Downloaded {});
-
-    let caller_dir = cache_path.parent().unwrap().join("caller-checkpoint");
-    tokio::fs::create_dir(&caller_dir).await?;
-    let caller_file = caller_dir.join("model.bin");
-    tokio::fs::write(&caller_file, HELLO).await?;
-    let added = catalog_model("added", &[("model.bin", 3)]);
-    storage.refresh(std::slice::from_ref(&added), false).await?;
-    assert_eq!(storage.state(&cached.identifier).await?, cached_state);
-    assert_eq!(storage.states().await.len(), 2);
-    let added_state = timeout(Duration::from_secs(2), storage.ready_state(&added.identifier)).await??;
-    assert_eq!(added_state.phase, DownloadPhase::NotDownloaded {});
-    storage.refresh(&[], false).await?;
-    assert_eq!(storage.state(&cached.identifier).await?, cached_state);
-    assert_eq!(storage.state(&added.identifier).await?, added_state);
-
-    storage.refresh(&[added], true).await?;
-    assert!(storage.state(&cached.identifier).await.is_err());
-    assert_eq!(storage.states().await.len(), 1);
-    assert!(!destination.exists(), "a complete catalog must clean obsolete model files");
-    assert_eq!(tokio::fs::read(caller_file).await?, HELLO);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn checkpoint_cleanup_waits_for_complete_catalog_and_skips_locked_downloads()
--> Result<(), Box<dyn std::error::Error>> {
-    let test_storage =
-        TestStorage::new(RuntimeHandle::current(), vec![], DownloadManagerType::Universal, HUGGING_FACE_URL, None)
-            .await?;
-    let storage = &test_storage.storage;
-    let old = catalog_model("revised", &[("model.bin", HELLO.len() as i64)]);
-    let old_path = storage.cache_model_path(&old).unwrap();
-    tokio::fs::create_dir_all(&old_path).await?;
-    tokio::fs::write(old_path.join("model.bin"), HELLO).await?;
-    storage.refresh(std::slice::from_ref(&old), true).await?;
-    assert_eq!(storage.ready_state(&old.identifier).await?.phase, DownloadPhase::Downloaded {});
-
-    let mut current = old.clone();
-    if let ModelAccessibility::OnDevice {
-        source: ModelSource::Registry {
-            toolchain_version,
-            ..
-        },
-    } = &mut current.accessibility
-    {
-        *toolchain_version = "2".into();
-    }
-    let current_path = storage.cache_model_path(&current).unwrap();
-    tokio::fs::create_dir_all(&current_path).await?;
-    tokio::fs::write(current_path.join("model.bin"), HELLO).await?;
-    let lock = DestinationLock::acquire(
-        &old_path.join("model.bin"),
-        &LockOwner {
-            manager_id: "active-downloader".into(),
-            instance_id: Uuid::new_v4(),
-        },
-    )
-    .await?;
-
-    storage.refresh(std::slice::from_ref(&current), true).await?;
-    assert_eq!(tokio::fs::read(old_path.join("model.bin")).await?, HELLO);
-    assert_eq!(storage.ready_state(&current.identifier).await?.phase, DownloadPhase::Downloaded {});
-    drop(lock);
-    storage.refresh(std::slice::from_ref(&current), false).await?;
-    assert!(old_path.exists(), "partial discovery must not remove checkpoints");
-    storage.refresh(&[], true).await?;
-    assert!(old_path.exists(), "an empty catalog must not erase the cache");
-    #[cfg(unix)]
-    {
-        let link = old_path.join("linked-checkpoint");
-        std::os::unix::fs::symlink(&old_path, &link)?;
-        timeout(Duration::from_secs(2), storage.refresh(std::slice::from_ref(&current), true)).await??;
-        assert!(old_path.exists(), "cleanup must not traverse linked checkpoint contents");
-        tokio::fs::remove_file(link).await?;
-    }
-    storage.refresh(std::slice::from_ref(&current), true).await?;
-    assert!(!old_path.exists());
-    assert_eq!(tokio::fs::read(current_path.join("model.bin")).await?, HELLO);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn changed_file_list_replaces_live_task_without_conflicting_with_it() -> Result<(), Box<dyn std::error::Error>> {
-    let test_storage =
-        TestStorage::new(RuntimeHandle::current(), vec![], DownloadManagerType::Universal, HUGGING_FACE_URL, None)
-            .await?;
-    let storage = &test_storage.storage;
-    let full = catalog_model("changing", &[("model.bin", HELLO.len() as i64), ("config.json", 2)]);
-    let reduced = catalog_model("changing", &[("model.bin", HELLO.len() as i64)]);
-    let cache_path = storage.cache_model_path(&full).unwrap();
-    tokio::fs::create_dir_all(&cache_path).await?;
-    tokio::fs::write(cache_path.join("model.bin"), HELLO).await?;
-    tokio::fs::write(cache_path.join("config.json"), b"{}").await?;
-
-    for index in 0..20 {
-        let (model, expected_bytes) = if index % 2 == 0 {
-            (&full, HELLO.len() + 2)
-        } else {
-            (&reduced, HELLO.len())
-        };
-        storage.refresh(std::slice::from_ref(model), false).await?;
-        let state = timeout(Duration::from_secs(2), storage.ready_state(&model.identifier)).await??;
-        assert_eq!(state.phase, DownloadPhase::Downloaded {}, "replacement {index}");
-        assert_eq!(state.total_bytes, expected_bytes as i64);
-        assert_eq!(state.downloaded_bytes, expected_bytes as i64);
-    }
-    assert_eq!(tokio::fs::read(cache_path.join("config.json")).await?, b"{}");
-    Ok(())
-}
-
-fn catalog_model(
-    identifier: &str,
-    files: &[(&str, i64)],
-) -> Model {
-    Model::external(
-        identifier.to_string(),
-        "test".to_string(),
-        "Test".to_string(),
-        "uzu".to_string(),
-        "Uzu".to_string(),
-        "1".to_string(),
-        vec![],
-        ModelAccessibility::OnDevice {
-            source: ModelSource::Registry {
-                toolchain_version: "1".to_string(),
-                repository: None,
-                source_repository: None,
-                files: files
-                    .iter()
-                    .map(|(name, size)| File {
-                        url: format!("https://example.invalid/{identifier}/{name}"),
-                        name: (*name).to_string(),
-                        size: *size,
-                        hashes: vec![],
-                    })
-                    .collect(),
-            },
-        },
-        None,
-    )
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn recovery_refuses_a_checkpoint_linked_to_a_caller_directory() -> Result<(), Box<dyn std::error::Error>> {
-    let storage =
-        TestStorage::new(RuntimeHandle::current(), vec![], DownloadManagerType::Universal, HUGGING_FACE_URL, None)
-            .await?;
-    let model = catalog_model("linked", &[("model.bin", 1)]);
-    let path = storage.storage.cache_model_path(&model).unwrap();
-    let caller = tempfile::tempdir()?;
-    let caller_file = caller.path().join("model.bin");
-    std::fs::write(&caller_file, HELLO)?;
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    std::os::unix::fs::symlink(caller.path(), path)?;
-    storage.storage.refresh(std::slice::from_ref(&model), true).await?;
-    assert!(storage.storage.ready_state(&model.identifier).await.is_err());
-    assert_eq!(std::fs::read(caller_file)?, HELLO);
-    assert_eq!(std::fs::read_dir(caller.path())?.count(), 1);
-    Ok(())
+    let mut unpinned = model("main");
+    assert!(matches!(storage.state(&unpinned).await, Err(StorageError::UnsupportedModel { .. })));
+    unpinned.identifier = "../escape".to_string();
+    unpinned.accessibility = model(&"0".repeat(40)).accessibility;
+    assert!(matches!(storage.state(&unpinned).await, Err(StorageError::UnsupportedModel { .. })));
 }

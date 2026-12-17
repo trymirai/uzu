@@ -21,10 +21,11 @@ enum ModelStore {
             let repository = url.lastPathComponent.trimmingPrefix("models--")
             models.append(model(String(repository.replacing("--", with: "/")), url))
         }
-        for vendor in contents(caches.appending(path: "mirai/models")) {
-            for url in contents(vendor) {
-                models.append(model(url.lastPathComponent, url))
-            }
+        // uzu keeps a repository as the directory `org--name`. Its siblings `org--name.json`,
+        // `org--name.lock` and `org--name.partial` record and guard what the directory holds.
+        for url in contents(caches.appending(path: "mirai/models"))
+        where url.hasDirectoryPath && url.pathExtension != "partial" {
+            models.append(model(url.lastPathComponent.replacing("--", with: "/"), url))
         }
         for url in contents(URL.documentsDirectory.appending(path: "models")) {
             models.append(model("models/\(url.lastPathComponent)", url))
@@ -35,6 +36,13 @@ enum ModelStore {
     static func delete(path: String) throws {
         guard list().contains(where: { $0.path == path }) else {
             throw Failure.notCached(path)
+        }
+        // A uzu repository goes together with its record and its unfinished downloads. The
+        // record goes first: without it the engine counts on nothing in the directory.
+        if (path as NSString).deletingLastPathComponent.hasSuffix("mirai/models") {
+            for sibling in ["json", "partial"] {
+                try? FileManager.default.removeItem(atPath: "\(path).\(sibling)")
+            }
         }
         try FileManager.default.removeItem(atPath: path)
     }

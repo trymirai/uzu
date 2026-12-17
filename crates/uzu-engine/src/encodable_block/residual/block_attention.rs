@@ -1,7 +1,7 @@
 use super::{ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput, encode_pre_norm};
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
+        Backend, Buffer, BufferMut, BufferRef, CommandBufferEncoding, Encoder, Kernels,
         gpu_types::attention_residual::ATTN_RES_MAX_SOURCES,
         kernel::{AttnResMessageGateKernel, AttnResReadKernel, TensorAddScaleKernel},
     },
@@ -36,9 +36,9 @@ struct MessageGates<B: Backend> {
     rms_norm: Normalization<B>,
     hidden_projections: Box<[Box<dyn Linear<B>>]>,
     gates: Box<[MessageGate<B>]>,
-    read: <B::Kernels as Kernels>::AttnResReadKernel,
-    message_read: <B::Kernels as Kernels>::AttnResReadKernel,
-    gate: <B::Kernels as Kernels>::AttnResMessageGateKernel,
+    read: <B::Kernels as Kernels<B>>::AttnResReadKernel,
+    message_read: <B::Kernels as Kernels<B>>::AttnResReadKernel,
+    gate: <B::Kernels as Kernels<B>>::AttnResMessageGateKernel,
 }
 
 impl<B: Backend> MessageGates<B> {
@@ -115,11 +115,11 @@ impl<B: Backend> MessageGates<B> {
             rms_norm,
             hidden_projections: hidden_projections.into_boxed_slice(),
             gates: gates.into_boxed_slice(),
-            read: <B::Kernels as Kernels>::AttnResReadKernel::new(context, data_type, read_data_type, query_count)
+            read: <B::Kernels as Kernels<B>>::AttnResReadKernel::new(context, data_type, read_data_type, query_count)
                 .map_err(ResidualNewError::Backend)?,
-            message_read: <B::Kernels as Kernels>::AttnResReadKernel::new(context, data_type, read_data_type, 1)
+            message_read: <B::Kernels as Kernels<B>>::AttnResReadKernel::new(context, data_type, read_data_type, 1)
                 .map_err(ResidualNewError::Backend)?,
-            gate: <B::Kernels as Kernels>::AttnResMessageGateKernel::new(context, read_data_type, data_type)
+            gate: <B::Kernels as Kernels<B>>::AttnResMessageGateKernel::new(context, read_data_type, data_type)
                 .map_err(ResidualNewError::Backend)?,
         })
     }
@@ -130,7 +130,7 @@ impl<B: Backend> MessageGates<B> {
         input_count: u32,
         previous_pass: &B::ScratchBuffer,
         row_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, ResidualEncodeError<B>> {
         let read_size = row_count as usize * self.model_dim as usize * self.read_data_type.size_in_bytes();
         let slot_size = row_count as usize * self.model_dim as usize * self.data_type.size_in_bytes();
@@ -218,8 +218,8 @@ pub struct BlockAttnResConnection<B: Backend> {
     reads: BlockAttnResReads<B>,
     starts_block: bool,
     message_gates: Option<MessageGates<B>>,
-    read: <B::Kernels as Kernels>::AttnResReadKernel,
-    add: <B::Kernels as Kernels>::TensorAddScaleKernel,
+    read: <B::Kernels as Kernels<B>>::AttnResReadKernel,
+    add: <B::Kernels as Kernels<B>>::TensorAddScaleKernel,
 }
 
 impl<B: Backend> BlockAttnResConnection<B> {
@@ -232,7 +232,10 @@ impl<B: Backend> BlockAttnResConnection<B> {
         context: &B::Context,
     ) -> Result<Self, ResidualNewError<B>> {
         if data_type != DataType::BF16 {
-            return Err(ResidualNewError::UnsupportedBlockAttentionDataType(data_type));
+            return Err(ResidualNewError::UnsupportedDataType {
+                residual: "Block attention",
+                data_type,
+            });
         }
         let (reads, starts_block, message_gate_config, gate_count, shares_hidden_projection) = match connection_config {
             AnyConnectionConfig::AttnResReadConfig(read_config) => (
@@ -305,9 +308,9 @@ impl<B: Backend> BlockAttnResConnection<B> {
             reads,
             starts_block,
             message_gates,
-            read: <B::Kernels as Kernels>::AttnResReadKernel::new(context, data_type, data_type, query_count)
+            read: <B::Kernels as Kernels<B>>::AttnResReadKernel::new(context, data_type, data_type, query_count)
                 .map_err(ResidualNewError::Backend)?,
-            add: <B::Kernels as Kernels>::TensorAddScaleKernel::new(context, data_type, true, true)
+            add: <B::Kernels as Kernels<B>>::TensorAddScaleKernel::new(context, data_type, true, true)
                 .map_err(ResidualNewError::Backend)?,
         })
     }
@@ -317,11 +320,8 @@ impl<B: Backend> BlockAttnResConnection<B> {
         stream: ResidualStream<B>,
         row_count: u32,
         pre_norm: Option<&Normalization<B>>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-        sublayer_body: impl FnOnce(
-            SublayerInput<B>,
-            &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-        ) -> Result<B::ScratchBuffer, E>,
+        command_buffer: &mut Encoder<B>,
+        sublayer_body: impl FnOnce(SublayerInput<B>, &mut Encoder<B>) -> Result<B::ScratchBuffer, E>,
     ) -> Result<ResidualStream<B>, E> {
         let ResidualStream::AttentionBlocks {
             mut blocks,
@@ -428,7 +428,7 @@ pub struct BlockAttnResHead<B: Backend> {
     source_capacity: u32,
     /// `[model_dim]`, already scaled.
     scaled_output_query: B::GlobalGpuBuffer,
-    read: <B::Kernels as Kernels>::AttnResReadKernel,
+    read: <B::Kernels as Kernels<B>>::AttnResReadKernel,
 }
 
 impl<B: Backend> BlockAttnResHead<B> {
@@ -441,7 +441,10 @@ impl<B: Backend> BlockAttnResHead<B> {
         context: &B::Context,
     ) -> Result<Self, ResidualNewError<B>> {
         if data_type != DataType::BF16 {
-            return Err(ResidualNewError::UnsupportedBlockAttentionDataType(data_type));
+            return Err(ResidualNewError::UnsupportedDataType {
+                residual: "Block attention",
+                data_type,
+            });
         }
         if block_source_capacity > ATTN_RES_MAX_SOURCES {
             return Err(ResidualNewError::TooManyBlockAttentionSources {
@@ -454,7 +457,7 @@ impl<B: Backend> BlockAttnResHead<B> {
             epsilon: config.epsilon,
             source_capacity: block_source_capacity,
             scaled_output_query: parameter_tree.read_buffer("scaled_output_query", &[model_dim], DataType::F32).await?,
-            read: <B::Kernels as Kernels>::AttnResReadKernel::new(context, data_type, data_type, 1)
+            read: <B::Kernels as Kernels<B>>::AttnResReadKernel::new(context, data_type, data_type, 1)
                 .map_err(ResidualNewError::Backend)?,
         })
     }
@@ -463,7 +466,7 @@ impl<B: Backend> BlockAttnResHead<B> {
         &self,
         embeddings: B::ScratchBuffer,
         row_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<ResidualStream<B>, B::Error> {
         // `[source_capacity, row_count, model_dim]`, starting with the embeddings as the running sum.
         let slot_size = row_count as usize * self.model_dim as usize * self.data_type.size_in_bytes();
@@ -496,7 +499,7 @@ impl<B: Backend> BlockAttnResHead<B> {
     pub(super) fn restart_loop(
         &self,
         stream: &mut ResidualStream<B>,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<(), B::Error> {
         let ResidualStream::AttentionBlocks {
             blocks,
@@ -523,7 +526,7 @@ impl<B: Backend> BlockAttnResHead<B> {
         stream: &ResidualStream<B>,
         row_offset: u32,
         row_count: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, ResidualEncodeError<B>> {
         let ResidualStream::AttentionBlocks {
             blocks,

@@ -1,7 +1,5 @@
-use std::range::Range;
-
 use crate::{
-    backends::common::{Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding},
+    backends::common::{Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder},
     config::{dflash::DFlashDraftConfig, token_mixer::AnyTokenMixerConfig},
     data_type::DataType,
     encodable_block::{
@@ -11,15 +9,13 @@ use crate::{
         normalization::{Normalization, ShortcutMode},
     },
     safetensors::ParameterTree,
-    utils::size_for_shape::size_for_shape,
 };
 
 pub struct DFlash<B: Backend> {
     target_feature_projection: Box<dyn Linear<B>>,
     projected_feature_norm: Normalization<B>,
     state_kv_projection: Box<dyn Linear<B>>,
-    layer_kv_bytes: usize,
-    num_layers: usize,
+    layer_kv_dim: u32,
     mask_token_id: u32,
 }
 
@@ -30,6 +26,17 @@ impl<B: Backend> DFlash<B> {
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, DraftNewError<B>> {
+        let mut layer_kv_dims = config.layer_configs.iter().map(|layer| match &layer.mixer.body_config {
+            AnyTokenMixerConfig::AttentionConfig(attention) => Ok(2 * attention.num_groups * attention.head_dim),
+            _ => Err(DraftNewError::InvalidConfig("draft layers must use attention mixers")),
+        });
+        let layer_kv_dim =
+            layer_kv_dims.next().ok_or(DraftNewError::InvalidConfig("at least one draft layer is required"))??;
+        for dim in layer_kv_dims {
+            if dim? != layer_kv_dim {
+                return Err(DraftNewError::InvalidConfig("DFlash draft layers must have KV caches of the same width"));
+            }
+        }
         let target_feature_projection = <dyn Linear<B>>::new(
             config.model_dim * config.target_layer_ids.len() as u32,
             config.model_dim,
@@ -50,15 +57,9 @@ impl<B: Backend> DFlash<B> {
             context,
         )
         .await?;
-        let first_layer_config = config.layer_configs.first().expect("DFlash draft model must have at least one layer");
-        let AnyTokenMixerConfig::AttentionConfig(attention_config) = &first_layer_config.mixer.body_config else {
-            return Err(DraftNewError::InvalidAttentionConfig("DFlash layers must use attention mixers"));
-        };
-        let layer_kv_dim = 2 * attention_config.num_groups * attention_config.head_dim;
-        let num_layers = config.layer_configs.len();
         let state_kv_projection = <dyn Linear<B>>::new(
             config.model_dim,
-            num_layers as u32 * layer_kv_dim,
+            config.layer_configs.len() as u32 * layer_kv_dim,
             data_type,
             false,
             &parameter_tree.subtree("state_kv_projection"),
@@ -70,50 +71,36 @@ impl<B: Backend> DFlash<B> {
             target_feature_projection,
             projected_feature_norm,
             state_kv_projection,
-            layer_kv_bytes: size_for_shape(&[layer_kv_dim], data_type),
-            num_layers,
+            layer_kv_dim,
             mask_token_id: config.mask_token_id as u32,
         })
     }
 
-    pub fn encode_layer_key_values(
+    pub fn layer_kv_dim(&self) -> u32 {
+        self.layer_kv_dim
+    }
+
+    pub fn encode_key_values(
         &self,
         packed_target_features: B::ScratchBuffer,
         num_tokens: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<Vec<(B::ScratchBuffer, Option<&B::GlobalGpuBuffer>)>, DraftEncodeError<B>> {
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<B::ScratchBuffer, DraftEncodeError<B>> {
         let projected_features =
             self.target_feature_projection.encode(packed_target_features, num_tokens, command_buffer)?;
         let normalized_features = self
             .projected_feature_norm
             .encode(&projected_features, 0, num_tokens, None::<&mut B::ScratchBuffer>, command_buffer)
             .map_err(DraftEncodeError::Backend)?;
-        let projected_kv = self.state_kv_projection.encode(normalized_features, num_tokens, command_buffer)?;
-        let kv_chunk = |chunk_index: usize| {
-            Range::from(chunk_index * self.layer_kv_bytes..(chunk_index + 1) * self.layer_kv_bytes)
-        };
-        (0..self.num_layers)
-            .map(|layer_index| {
-                let mut key_value = command_buffer
-                    .allocate_scratch(num_tokens as usize * self.layer_kv_bytes)
-                    .map_err(DraftEncodeError::Backend)?;
-                for token_index in 0..num_tokens as usize {
-                    command_buffer.encode_copy(
-                        projected_kv.subrange(kv_chunk(token_index * self.num_layers + layer_index)),
-                        key_value.subrange_mut(kv_chunk(token_index)),
-                    );
-                }
-                Ok((key_value, None))
-            })
-            .collect()
+        Ok(self.state_kv_projection.encode(normalized_features, num_tokens, command_buffer)?)
     }
 
     pub fn encode_block_embeddings(
         &self,
         target_embedding: &Embedding<B>,
-        target_output_token: impl BufferRef<Backend = B>,
+        target_output_token: impl BufferRef<B>,
         batch_size: u32,
-        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, DraftEncodeError<B>> {
         let mut token_ids = command_buffer
             .allocate_constant_from_slice(&vec![self.mask_token_id; batch_size as usize])
