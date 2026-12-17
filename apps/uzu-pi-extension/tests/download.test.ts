@@ -93,6 +93,9 @@ function fixture() {
       await remove();
       state = at(0, new DownloadPhaseNotDownloaded());
     },
+    async verify() {
+      throw new Error("unused");
+    },
     async progress() {
       throw new Error("unused");
     },

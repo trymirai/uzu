@@ -1,9 +1,13 @@
 #include <metal_stdlib>
 #include "../common/dsl.h"
+#include "../common/thread_context.h"
 #include "../generated/attention.h"
 #include "rotated_output.h"
 
 using namespace metal;
+
+#define SIMDGROUPS_PER_GROUP 4
+#define ROWS_SHARED_BY_SIMDGROUPS 512
 
 template <typename T, uint BD>
 VARIANTS(T, bfloat, float)
@@ -24,75 +28,100 @@ KERNEL(AttentionMatrixCombine)(
     const constant uint& sink_row_stride OPTIONAL(has_sinks),
     const bool has_gate SPECIALIZE,
     const bool has_sinks SPECIALIZE,
-    threadgroup float rotation[2 * BD],
-    const uint grouped_row_idx GROUPS(grouped_rows),
+    threadgroup float row_partials[SIMDGROUPS_PER_GROUP * BD + SIMDGROUPS_PER_GROUP],
+    const uint grouped_row_group GROUPS(
+        grouped_rows.div_ceil(if grouped_rows < ROWS_SHARED_BY_SIMDGROUPS { 1 } else { SIMDGROUPS_PER_GROUP })
+    ),
+    const ThreadContext thread_context,
     const uint kv_head_idx GROUPS(kv_heads),
-    const uint column THREADS(BD)
+    const uint thread_index THREADS(SIMDGROUPS_PER_GROUP * METAL_SIMD_SIZE)
 ) {
-  const size_t row = size_t(kv_head_idx) * padded_rows + grouped_row_idx;
+  // fill the GPU
+  const ushort simdgroups_per_row = grouped_rows < ROWS_SHARED_BY_SIMDGROUPS ? SIMDGROUPS_PER_GROUP : 1;
+  const ushort simdgroup = thread_context.simdgroup_index;
+  const ushort lane = thread_context.simd_lane_id;
+  const uint grouped_row_idx =
+      grouped_row_group * (SIMDGROUPS_PER_GROUP / simdgroups_per_row) + simdgroup / simdgroups_per_row;
+  if (grouped_row_idx >= grouped_rows) {
+    return;
+  }
+  const uint row = kv_head_idx * padded_rows + grouped_row_idx;
   const uint split_rows = kv_heads * padded_rows;
   const uint q_head_idx = kv_head_idx * params.gqa_factor + grouped_row_idx / params.q_len;
-  const device float* row_maxs = partial_maxs + row;
-  const device float* row_sums = partial_sums + row;
-  const device bfloat* row_values = partials + row * BD + column;
 
-  float numerator = 0.0f;
+  constexpr ushort VALUES_PER_LANE = BD / METAL_SIMD_SIZE;
+  constexpr ushort SPLITS_LOADED_TOGETHER = METAL_SIMD_SIZE / VALUES_PER_LANE;
+  float rotated[VALUES_PER_LANE] = {};
   float denominator = 0.0f;
-  constexpr uint SIMDGROUPS = BD / METAL_SIMD_SIZE;
   const float sink =
       has_sinks ? float(sinks[grouped_row_idx % params.q_len * sink_row_stride + q_head_idx]) * M_LOG2E_F : -INFINITY;
   float global_max = sink;
-  for (uint s = column; s < num_splits; s += BD) {
-    if (row_sums[s * split_rows] > 0.0f) {
-      global_max = metal::max(global_max, row_maxs[s * split_rows]);
+  for (uint split = lane; split < num_splits; split += METAL_SIMD_SIZE) {
+    const uint split_row = split * split_rows + row;
+    if (partial_sums[split_row] > 0.0f) {
+      global_max = metal::max(global_max, partial_maxs[split_row]);
     }
   }
   global_max = simd_max(global_max);
-  if (column % METAL_SIMD_SIZE == 0) {
-    rotation[column / METAL_SIMD_SIZE] = global_max;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  global_max = rotation[0];
-  for (uint simdgroup = 1; simdgroup < SIMDGROUPS; ++simdgroup) {
-    global_max = metal::max(global_max, rotation[simdgroup]);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  threadgroup float* split_weights = rotation;
-  threadgroup float* split_denominators = rotation + BD;
-  for (uint chunk_start = 0; chunk_start < num_splits; chunk_start += BD) {
-    const uint split = chunk_start + column;
-    float weight = 0.0f;
-    float scaled_denominator = 0.0f;
-    if (split < num_splits && row_sums[split * split_rows] > 0.0f) {
-      weight = fast::exp2(row_maxs[split * split_rows] - global_max);
-      scaled_denominator = weight * row_sums[split * split_rows];
+  const uint simdgroup_split_stride = simdgroups_per_row * split_rows * BD;
+  for (uint first_split = simdgroup % simdgroups_per_row; first_split < num_splits;
+       first_split += METAL_SIMD_SIZE * simdgroups_per_row) {
+    const uint lane_split = first_split + lane * simdgroups_per_row;
+    const uint lane_split_row = lane_split * split_rows + row;
+    const bool has_keys = lane_split < num_splits && partial_sums[lane_split_row] > 0.0f;
+    const float weight = has_keys ? fast::exp2(partial_maxs[lane_split_row] - global_max) : 0.0f;
+    const float scaled_sum = has_keys ? weight * partial_sums[lane_split_row] : 0.0f;
+    const uint chunk_splits = metal::min(
+        (num_splits - first_split + simdgroups_per_row - 1) >> ctz(simdgroups_per_row),
+        uint(METAL_SIMD_SIZE)
+    );
+    const device bfloat* first_split_values = partials + (first_split * split_rows + row) * BD + lane;
+    // unrolled by hand: the compiler won't unroll it
+    for (uint i = 0; i < chunk_splits; i += SPLITS_LOADED_TOGETHER) {
+      float values[SPLITS_LOADED_TOGETHER][VALUES_PER_LANE];
+      METAL_PRAGMA_UNROLL
+      for (ushort offset = 0; offset < SPLITS_LOADED_TOGETHER; ++offset) {
+        // lanes past the chunk: weight 0, load clamped
+        const device bfloat* split_values =
+            first_split_values + metal::min(i + offset, chunk_splits - 1) * simdgroup_split_stride;
+        METAL_PRAGMA_UNROLL
+        for (ushort value_index = 0; value_index < VALUES_PER_LANE; ++value_index) {
+          values[offset][value_index] = float(split_values[value_index * METAL_SIMD_SIZE]);
+        }
+      }
+      METAL_PRAGMA_UNROLL
+      for (ushort offset = 0; offset < SPLITS_LOADED_TOGETHER; ++offset) {
+        const float split_weight = simd_broadcast(weight, i + offset);
+        denominator += simd_broadcast(scaled_sum, i + offset);
+        METAL_PRAGMA_UNROLL
+        for (ushort value_index = 0; value_index < VALUES_PER_LANE; ++value_index) {
+          rotated[value_index] += split_weight * values[offset][value_index];
+        }
+      }
     }
-    split_weights[column] = weight;
-    split_denominators[column] = scaled_denominator;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint chunk_size = metal::min(num_splits - chunk_start, uint(BD));
-    _Pragma("clang loop unroll_count(8)") for (uint i = 0; i < chunk_size; ++i) {
-      const float split_weight = split_weights[i];
-      denominator += split_denominators[i];
-      numerator += split_weight * float(row_values[size_t(chunk_start + i) * split_rows * BD]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  rotation[column] = numerator;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (column >= METAL_SIMD_SIZE) {
-    return;
-  }
-  constexpr ushort VALUES_PER_LANE = BD / METAL_SIMD_SIZE;
-  float rotated[VALUES_PER_LANE];
-  METAL_PRAGMA_UNROLL
-  for (ushort value_index = 0; value_index < VALUES_PER_LANE; ++value_index) {
-    rotated[value_index] = rotation[value_index * METAL_SIMD_SIZE + column];
+  if (simdgroups_per_row > 1) {
+    METAL_PRAGMA_UNROLL
+    for (ushort value_index = 0; value_index < VALUES_PER_LANE; ++value_index) {
+      row_partials[simdgroup * BD + value_index * METAL_SIMD_SIZE + lane] = rotated[value_index];
+    }
+    row_partials[SIMDGROUPS_PER_GROUP * BD + simdgroup] = denominator;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simdgroup != 0) {
+      return;
+    }
+    for (ushort other = 1; other < simdgroups_per_row; ++other) {
+      METAL_PRAGMA_UNROLL
+      for (ushort value_index = 0; value_index < VALUES_PER_LANE; ++value_index) {
+        rotated[value_index] += row_partials[other * BD + value_index * METAL_SIMD_SIZE + lane];
+      }
+      denominator += row_partials[SIMDGROUPS_PER_GROUP * BD + other];
+    }
   }
   store_output_row<T, BD>(
-      ushort(column),
+      lane,
       rotated,
       global_max,
       denominator,

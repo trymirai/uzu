@@ -52,7 +52,7 @@ use crate::{
 
 type SharedRegistry = Arc<dyn Registry<Error = RegistryError>>;
 
-#[bindings::export(Class)]
+#[mirai_bindings::export(Class)]
 #[derive(Clone)]
 pub struct Engine {
     /// Each starts listing its models when it is added, and answers from the listing it got.
@@ -94,6 +94,21 @@ impl Engine {
         let mut mirai = None;
         let mut storage = None;
         if let Some(managed_path) = managed_path {
+            // The storage comes first: it refuses a directory in a format this engine does not
+            // know, and then nothing else may touch the directory either.
+            let models = Arc::new(
+                Storage::new(
+                    runtime_handle,
+                    StorageConfig {
+                        base_path: managed_path.clone(),
+                        mode: config.storage_mode,
+                        download_manager_type: config.download_manager_type,
+                        huggingface_url: hugging_face_url.to_string(),
+                        huggingface_api_key: config.huggingface_api_key.map(BearerToken::from),
+                    },
+                )
+                .await?,
+            );
             let registry = Arc::new(
                 MiraiRegistry::builder()
                     .maybe_api_key(config.mirai_api_key)
@@ -101,21 +116,24 @@ impl Engine {
                         identifier: uzu_backend_identifier.clone(),
                         version: uzu_backend_version.clone(),
                     })
-                    .cache_path(managed_path.clone())
+                    .cache_path(managed_path)
                     .registry_url(registry_url)
                     .build()?,
             );
             registries.push(registry.clone());
+            kiban::rt::spawn({
+                let (registry, models) = (registry.clone(), Arc::downgrade(&models));
+                async move {
+                    // Only a catalog says which of the stored models this engine has a use for.
+                    if let Ok(listed) = registry.models().await
+                        && let Some(models) = models.upgrade()
+                    {
+                        models.retain(&listed).await;
+                    }
+                }
+            });
             mirai = Some(registry);
-            storage = Some(Arc::new(Storage::new(
-                runtime_handle,
-                StorageConfig {
-                    base_path: managed_path,
-                    download_manager_type: config.download_manager_type,
-                    huggingface_url: hugging_face_url.to_string(),
-                    huggingface_api_key: config.huggingface_api_key.map(BearerToken::from),
-                },
-            )?));
+            storage = Some(models);
         }
 
         if let Some(local_path) = config.local_path.filter(|_| discover_catalogs) {
@@ -185,18 +203,18 @@ impl Engine {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl Engine {
-    #[bindings::export(Method(Factory))]
+    #[mirai_bindings::export(Method(Factory))]
     pub async fn create(config: EngineConfig) -> Result<Self, EngineError> {
         Self::new(config).await
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl Engine {
     /// Registers a callback that runs whenever the download state of a model changes.
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn register_callback(
         &self,
         callback: &EngineCallback,
@@ -232,9 +250,9 @@ impl Engine {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl Engine {
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn remove_registry(
         &self,
         registry_identifier: String,
@@ -243,7 +261,7 @@ impl Engine {
         Ok(())
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn remove_backend(
         &self,
         identifier: String,
@@ -252,13 +270,13 @@ impl Engine {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl Engine {
     /// Whether the Mirai catalog came from the registry server or from the copy saved by an
     /// earlier run, and why. `None` when the engine does not use the Mirai registry.
     /// Fails when the server gave no catalog and there is no saved copy to use instead; asking
     /// again then tries again.
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub async fn registry_mode(&self) -> Result<Option<RegistryMode>, EngineError> {
         match &self.mirai {
             Some(registry) => Ok(Some(registry.mode().await?)),
@@ -269,7 +287,7 @@ impl Engine {
     /// The models of every registry. A registry that failed to list its models contributes none;
     /// when every registry failed, so does this. Calling this again asks the registries that
     /// failed once more, and only those.
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub async fn models(&self) -> Result<Vec<Model>, EngineError> {
         let registries = self.registries.lock().await.clone();
         let listings = join_all(registries.iter().map(|registry| registry.models())).await;
@@ -285,47 +303,47 @@ impl Engine {
         Ok(models)
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub async fn models_on_device(&self) -> Result<Vec<Model>, EngineError> {
         Ok(self.models().await?.into_iter().filter(|model| model.is_on_device()).collect())
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub async fn models_remote(&self) -> Result<Vec<Model>, EngineError> {
         Ok(self.models().await?.into_iter().filter(|model| model.is_remote()).collect())
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub async fn models_downloadable(&self) -> Result<Vec<Model>, EngineError> {
         Ok(self.models().await?.into_iter().filter(|model| model.is_downloadable()).collect())
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub async fn models_for_chat(&self) -> Result<Vec<Model>, EngineError> {
         Ok(self.models().await?.into_iter().filter(|model| model.is_chat_capable()).collect())
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub async fn models_for_classification(&self) -> Result<Vec<Model>, EngineError> {
         Ok(self.models().await?.into_iter().filter(|model| model.is_classification_capable()).collect())
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub async fn models_for_text_to_speech(&self) -> Result<Vec<Model>, EngineError> {
         Ok(self.models().await?.into_iter().filter(|model| model.is_text_to_speech_capable()).collect())
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub async fn models_for_translation(&self) -> Result<Vec<Model>, EngineError> {
         Ok(self.models().await?.into_iter().filter(|model| model.is_translation_capable()).collect())
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub async fn models_for_speculation(&self) -> Result<Vec<Model>, EngineError> {
         Ok(self.models().await?.into_iter().filter(|model| model.is_speculation_capable()).collect())
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub async fn model_registries(&self) -> Result<Vec<ModelRegistry>, EngineError> {
         let registries: Vec<_> = self
             .models()
@@ -338,7 +356,7 @@ impl Engine {
         Ok(registries)
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub async fn model_vendors(&self) -> Result<Vec<ModelVendor>, EngineError> {
         let vendors: Vec<_> = self
             .model_families()
@@ -351,7 +369,7 @@ impl Engine {
         Ok(vendors)
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn models_by_vendor(
         &self,
         vendor_identifier: String,
@@ -366,7 +384,7 @@ impl Engine {
             .collect())
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub async fn model_families(&self) -> Result<Vec<ModelFamily>, EngineError> {
         let families: Vec<_> = self
             .models()
@@ -379,7 +397,7 @@ impl Engine {
         Ok(families)
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn models_by_family(
         &self,
         family_identifier: String,
@@ -393,10 +411,10 @@ impl Engine {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl Engine {
     /// The model a registry lists under this identifier, such as `trymirai/Qwen3.5-0.8B-M`.
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn model(
         &self,
         identifier: String,
@@ -405,7 +423,7 @@ impl Engine {
     }
 
     /// Resolves what a person typed: a model identifier or a model directory.
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn resolve_model(
         &self,
         reference: String,
@@ -427,7 +445,7 @@ impl Engine {
     }
 
     /// The model in the directory at `path`, which the caller keeps in place while using it.
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn model_by_path(
         &self,
         path: String,
@@ -442,10 +460,10 @@ impl Engine {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl Engine {
     /// Controls the copy of a downloadable model on this device.
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn downloader(
         &self,
         model: &Model,
@@ -461,7 +479,7 @@ impl Engine {
 
     /// Makes sure the model is being downloaded and follows it until it is ready or the download
     /// stops. Models that need no download yield nothing.
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn download(
         &self,
         model: &Model,
@@ -475,7 +493,7 @@ impl Engine {
         Ok(progress)
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn download_state(
         &self,
         model: &Model,
@@ -487,7 +505,7 @@ impl Engine {
     /// what it fetched. A process that exits while a download runs should wait for this first:
     /// a download that is cut off continues from the last point it happened to save, which on
     /// [`DownloadManagerType::Native`](crate::storage::DownloadManagerType) is its beginning.
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn stop_downloads(&self) {
         if let Some(storage) = &self.storage {
             storage.stop_all().await;
@@ -495,7 +513,7 @@ impl Engine {
     }
 
     /// The download state of every downloadable model the registries list.
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub async fn download_states(&self) -> Result<HashMap<ModelIdentifier, DownloadState>, EngineError> {
         let Some(storage) = &self.storage else {
             return Ok(HashMap::new());
@@ -506,9 +524,9 @@ impl Engine {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl Engine {
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn chat(
         &self,
         model: Model,
@@ -518,7 +536,7 @@ impl Engine {
         self.chat_with_instance(&instance).await
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn chat_instance(
         &self,
         model: Model,
@@ -529,7 +547,7 @@ impl Engine {
         Ok(ChatInstance::new(backend, config, model, checkpoint).await?)
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn chat_with_instance(
         &self,
         instance: &ChatInstance,
@@ -539,7 +557,7 @@ impl Engine {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn classification(
         &self,
         model: Model,
@@ -549,7 +567,7 @@ impl Engine {
         Ok(ClassificationSession::new(backend, model, checkpoint).await?)
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn decision(
         &self,
         model: Model,
@@ -560,7 +578,7 @@ impl Engine {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn text_to_speech(
         &self,
         model: Model,

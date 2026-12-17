@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding,
         kernel::{
             Kernels,
             matmul::{
@@ -84,9 +84,9 @@ impl<B: Backend> LinearMatmul<B> {
         }
 
         let matrix =
-            WeightMatrix::load(None, output_dim, input_dim, weights_data_type, spec, Layout::OutputInput, weights_tree)
+            WeightMatrix::load(output_dim, input_dim, weights_data_type, spec, Layout::OutputInput, weights_tree)
                 .await?;
-        if output_hadamard_factors.is_some() && matrix.matmul_b().quantized().is_none() {
+        if output_hadamard_factors.is_some() && !matches!(matrix.operand, MatmulB::Affine { .. }) {
             return Err(LinearMatmulError::UnsupportedConfiguration(
                 "fused output-hadamard factors require quantized weights".into(),
             ));
@@ -118,12 +118,12 @@ impl<B: Backend> LinearMatmul<B> {
         &mut self,
         context: &B::Context,
     ) -> Result<ActivationFormat, B::Error> {
-        let shape = self.matmul_shape(1, ActivationFormat::Bf16);
+        let shape = self.shape(1, self.output_dim);
         self.matrix.optimize_weights_layout(|weights| self.kernel.optimize_weights_layout(&shape, weights, context))?;
         // Recompute in case `signed_codes` are updated.
-        let shape = self.matmul_shape(1, ActivationFormat::Bf16);
+        let shape = self.shape(1, self.output_dim);
         self.prepared_activation_format =
-            self.kernel.activation_preparation(&shape, self.matmul_b().weights_layout(), context);
+            self.kernel.activation_preparation(&shape, self.matrix.operand.weights_layout(), context);
         Ok(self.prepared_activation_format)
     }
 
@@ -136,7 +136,7 @@ impl<B: Backend> LinearMatmul<B> {
         column_count: u32,
         row_stride: u32,
         gather: Option<MatmulGather<impl BufferRef<B>>>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), LinearEncodeError<B>> {
         let element = self.output_data_type.size_in_bytes();
         let first_byte = column as usize * element;
@@ -156,16 +156,13 @@ impl<B: Backend> LinearMatmul<B> {
         output_dim: u32,
         gather: Option<MatmulGather<impl BufferRef<B>>>,
         output: MatmulOutput<'_, B, impl BufferMut<B>>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), LinearEncodeError<B>> {
-        if self.matmul_b().is_trellis() && !matches!(a, MatmulA::Trellis { .. }) {
-            return Err(LinearEncodeError::UnsupportedInput("Trellis weights require Kronecker-prepared input"));
-        }
         self.kernel
             .encode(
                 MatmulArguments {
                     a,
-                    b: self.matmul_b(),
+                    b: self.matrix.operand.as_ref(),
                     b_leading_dimension: None,
                     b_transpose: true,
                     output,
@@ -179,32 +176,22 @@ impl<B: Backend> LinearMatmul<B> {
             .map_err(LinearEncodeError::Matmul)
     }
 
-    fn matmul_shape(
+    fn shape(
         &self,
-        batch_dim: u32,
-        a: ActivationFormat,
+        batch: u32,
+        rows: u32,
     ) -> MatmulShape {
-        let b = self.matmul_b();
         MatmulShape {
-            m: batch_dim,
-            n: self.output_dim,
+            m: batch,
+            n: rows,
             k: self.input_dim,
+            a: ActivationFormat::Bf16,
+            b: self.matrix.operand.format(),
             b_transpose: true,
             b_leading_dimension: None,
-            b_prologue: b.b_prologue(),
-            b_is_trellis: b.is_trellis(),
-            b_bits: b.bits_per_b(),
-            b_group_size: b.group_size(),
-            signed_codes: b.signed_codes(),
-            a,
             gathered: false,
-            params_layout: b.quant_params_layout(),
             d_transform: self.d_ops().mask(),
         }
-    }
-
-    fn matmul_b(&self) -> MatmulB<B, &B::GlobalGpuBuffer> {
-        self.matrix.matmul_b()
     }
 
     fn d_ops(&self) -> MatmulDOps<'_, B> {
@@ -229,7 +216,7 @@ impl<B: Backend> Linear<B> for LinearMatmul<B> {
         &self,
         input: LinearInput<B>,
         batch_dim: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, LinearEncodeError<B>> {
         let mut output = command_buffer
             .allocate_scratch_for_shape(&[batch_dim, self.output_dim], self.output_data_type)
@@ -251,11 +238,9 @@ impl<B: Backend> Linear<B> for LinearMatmul<B> {
         output_dim: Option<u32>,
         context: &B::Context,
     ) -> ActivationFormat {
-        let mut shape = self.matmul_shape(batch_dim, ActivationFormat::Bf16);
-        shape.n = output_dim.unwrap_or(self.output_dim);
         self.kernel.select_activation_format(
-            &shape,
-            self.matmul_b().weights_layout(),
+            &self.shape(batch_dim, output_dim.unwrap_or(self.output_dim)),
+            self.matrix.operand.weights_layout(),
             self.prepared_activation_format,
             context,
         )

@@ -5,8 +5,9 @@ use crate::{
     backends::{
         Backend,
         common::{
-            CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu, Kernels,
-            gpu_types::vision::CHANNELS, kernel::VisionPatchifyKernel,
+            CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
+            gpu_types::vision::{AlphaBackground, ENCODER_IMAGE_CHANNELS, PixelLayout},
+            kernel::{VisionImagePreprocessKernel, VisionPatchifyKernel, vision_resize::ResizeTable},
         },
     },
     config::vision::VisionConfig,
@@ -20,7 +21,7 @@ use crate::{
         vision::{
             head_padding::linear_rows_count,
             layer::{VisionLayer, VisionLayerEncodeError, VisionLayerNewError},
-            patch_grid::{VisionImageError, patch_grid},
+            patch_grid::{VisionImageError, patch_grid, pixel_layout},
             position_embedding::{VisionPositionEmbedding, VisionPositionEmbeddingNewError},
         },
     },
@@ -72,15 +73,23 @@ pub enum VisionEncodeError<B: Backend> {
 
 pub struct VisionEncodedImage<B: Backend> {
     pub embeddings: B::ScratchBuffer,
-    /// Image tokens
     pub grid: CellGrid,
 }
+
+/// Background behind transparent pixels: the default configuration for qwen models, other models could use other values
+const ALPHA_BACKGROUND: AlphaBackground = AlphaBackground {
+    cell_size: 0,
+    light: [u8::MAX as u32; 3],
+    dark: [u8::MAX as u32; 3],
+};
 
 pub struct VisionModel<B: Backend> {
     pub config: VisionConfig,
     data_type: DataType,
     image_mean: B::GlobalGpuBuffer,
     image_std: B::GlobalGpuBuffer,
+    image_preprocess_rgb: <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel,
+    image_preprocess_rgba: <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel,
     patchify: <B::Kernels as Kernels<B>>::VisionPatchifyKernel,
     patch_emb: Box<dyn Linear<B>>,
     pos_emb: VisionPositionEmbedding<B>,
@@ -102,7 +111,7 @@ impl<B: Backend> VisionModel<B> {
         };
 
         // The patchify kernels take RGB pixels
-        if config.encoder_config.in_channels != CHANNELS {
+        if config.encoder_config.in_channels != ENCODER_IMAGE_CHANNELS {
             return Err(VisionLoadError::UnsupportedInChannels(config.encoder_config.in_channels));
         }
 
@@ -113,6 +122,14 @@ impl<B: Backend> VisionModel<B> {
                 decoder_model_dim,
             });
         }
+
+        let solid_background = ALPHA_BACKGROUND.cell_size == 0;
+        let image_preprocess_rgb =
+            <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(context, PixelLayout::RGB, solid_background)
+                .map_err(VisionLoadError::Backend)?;
+        let image_preprocess_rgba =
+            <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(context, PixelLayout::RGBA, solid_background)
+                .map_err(VisionLoadError::Backend)?;
 
         let patchify = <B::Kernels as Kernels<B>>::VisionPatchifyKernel::new(context, data_type)
             .map_err(VisionLoadError::Backend)?;
@@ -191,6 +208,8 @@ impl<B: Backend> VisionModel<B> {
             data_type,
             image_mean,
             image_std,
+            image_preprocess_rgb,
+            image_preprocess_rgba,
             patchify,
             patch_emb,
             pos_emb,
@@ -203,49 +222,56 @@ impl<B: Backend> VisionModel<B> {
     pub fn encode(
         &self,
         image: &VisionImage,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<VisionEncodedImage<B>, VisionEncodeError<B>> {
-        let grid = self.patch_grid(image)?;
-        let encoder_config = &self.config.encoder_config;
-        let patch_size = encoder_config.patch_size;
-        let rows = grid.cell_count();
-        let patch_dim = encoder_config.in_channels * encoder_config.temporal_patch_size * patch_size * patch_size;
-
         let command_buffer = &mut *command_buffer.debug_group("vision encode");
 
-        let pixels = command_buffer.allocate_constant_from_slice(&image.pixels).map_err(VisionEncodeError::Backend)?;
+        // preprocess
+        let grid = self.patch_grid(image)?;
+        let patch_size = self.config.encoder_config.patch_size;
+        let width = grid.width * patch_size;
+        let height = grid.height * patch_size;
+        let pixels = self.preprocess(command_buffer, image, width, height)?;
+
+        // patchify
+        let rows = grid.cell_count();
         let linear_rows = linear_rows_count(rows);
+        let patch_dim = self.config.encoder_config.in_channels
+            * self.config.encoder_config.temporal_patch_size
+            * patch_size
+            * patch_size;
         let mut patches = command_buffer
             .allocate_scratch_for_shape(&[linear_rows, patch_dim], self.data_type)
             .map_err(VisionEncodeError::Backend)?;
         command_buffer.encode_fill(&mut patches, 0);
-
         self.patchify.encode(
             &pixels,
             &mut patches,
             &self.image_mean,
             &self.image_std,
-            image.width,
+            width,
             patch_size,
             grid.merge_size,
-            encoder_config.temporal_patch_size,
-            rows * patch_dim,
+            self.config.encoder_config.temporal_patch_size,
+            rows,
             command_buffer,
         );
 
+        // embeddings
         let mut stream = self.patch_emb.encode(patches, linear_rows, command_buffer)?;
         self.pos_emb.encode(&mut stream, grid, command_buffer);
 
+        // layers
         let batch_dim = BatchTopology::image(grid, 0..rows);
         for layer in self.layers.iter() {
             stream = layer.encode(stream, &batch_dim, command_buffer)?;
         }
 
+        // merger
         let normalized = self
             .merger_norm
             .encode(&stream, 0, rows, None::<&mut B::ScratchBuffer>, command_buffer)
             .map_err(VisionEncodeError::Backend)?;
-
         let token_grid = grid.merged();
         let embeddings = self.merger_mlp.encode(normalized, token_grid.cell_count(), command_buffer)?;
 
@@ -260,6 +286,53 @@ impl<B: Backend> VisionModel<B> {
         image: &VisionImage,
     ) -> Result<usize, VisionImageError> {
         Ok(self.patch_grid(image)?.merged().cell_count() as usize)
+    }
+
+    fn preprocess(
+        &self,
+        command_buffer: &mut B::Encoder,
+        image: &VisionImage,
+        width: u32,
+        height: u32,
+    ) -> Result<B::ScratchBuffer, VisionEncodeError<B>> {
+        let source = command_buffer.allocate_constant_from_slice(&image.pixels).map_err(VisionEncodeError::Backend)?;
+        let mut pixels = command_buffer
+            .allocate_scratch((width * height * ENCODER_IMAGE_CHANNELS) as usize)
+            .map_err(VisionEncodeError::Backend)?;
+
+        let x_table = ResizeTable::new(image.width, width);
+        let y_table = ResizeTable::new(image.height, height);
+        let x_windows =
+            command_buffer.allocate_constant_from_slice(&x_table.windows).map_err(VisionEncodeError::Backend)?;
+        let x_weights =
+            command_buffer.allocate_constant_from_slice(&x_table.weights).map_err(VisionEncodeError::Backend)?;
+        let y_windows =
+            command_buffer.allocate_constant_from_slice(&y_table.windows).map_err(VisionEncodeError::Backend)?;
+        let y_weights =
+            command_buffer.allocate_constant_from_slice(&y_table.weights).map_err(VisionEncodeError::Backend)?;
+
+        let image_preprocess = match pixel_layout(image.layout) {
+            PixelLayout::RGB => &self.image_preprocess_rgb,
+            PixelLayout::RGBA => &self.image_preprocess_rgba,
+        };
+        image_preprocess.encode(
+            &source,
+            image.width,
+            image.height,
+            &mut pixels,
+            width,
+            height,
+            ALPHA_BACKGROUND,
+            &x_windows,
+            &x_weights,
+            x_table.window_capacity,
+            &y_windows,
+            &y_weights,
+            y_table.window_capacity,
+            command_buffer,
+        );
+
+        Ok(pixels)
     }
 
     fn patch_grid(
@@ -282,7 +355,7 @@ impl<B: Backend> VisionModel<B> {
 
 fn channel_buffer<B: Backend>(
     context: &B::Context,
-    values: &[f32; CHANNELS as usize],
+    values: &[f32; ENCODER_IMAGE_CHANNELS as usize],
 ) -> Result<B::GlobalGpuBuffer, B::Error> {
     let mut buffer = context.create_buffer_cpu_gpu(size_of_val(values))?;
     buffer.copyin(values);

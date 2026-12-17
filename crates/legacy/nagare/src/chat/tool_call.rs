@@ -333,7 +333,7 @@ fn json_candidate_name(raw: &str) -> Option<String> {
 }
 
 /// Converts model tool-call candidates into append-only JSON argument fragments.
-#[bindings::export(Class)]
+#[mirai_bindings::export(Class)]
 #[derive(Clone)]
 pub struct ToolCallArgumentStream {
     state: Arc<Mutex<ArgumentState>>,
@@ -348,7 +348,7 @@ struct ArgumentState {
     finished: bool,
 }
 
-#[bindings::export(Structure(Class))]
+#[mirai_bindings::export(Structure(Class))]
 #[derive(Debug, Clone)]
 pub struct ToolCallArgumentDelta {
     pub name: String,
@@ -364,9 +364,9 @@ impl ToolCallArgumentStream {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl ToolCallArgumentStream {
-    #[bindings::export(Method(Factory))]
+    #[mirai_bindings::export(Method(Factory))]
     pub fn create(tools: Vec<ToolNamespace>) -> Self {
         let functions = tools.iter().flat_map(|namespace| &namespace.tools).filter_map(|tool| match tool {
             ToolDescription::Function {
@@ -376,7 +376,7 @@ impl ToolCallArgumentStream {
         Self::new(ToolParameterTypes::from_parameters(functions))
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn update(
         &self,
         raw: String,
@@ -413,7 +413,7 @@ impl ToolCallArgumentStream {
         })
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn finish(
         &self,
         call: ToolCall,

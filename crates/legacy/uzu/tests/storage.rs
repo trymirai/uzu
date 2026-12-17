@@ -1,6 +1,7 @@
 #![cfg(not(target_family = "wasm"))]
 
 use std::{
+    io::Write,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -10,7 +11,10 @@ use mock_registry::{Behavior, MockRegistry};
 use serde_json::Value;
 use tokio::time::timeout;
 use uzu::{
-    storage::{Config, DownloadManagerType, DownloadPhase, DownloadState, Storage, StorageError},
+    storage::{
+        Config, DownloadManagerType, DownloadPhase, DownloadState, FORMAT_VERSION, RETENTION, Storage, StorageError,
+        StorageMode,
+    },
     types::model::{Checkpoint, Model, ModelAccessibility, ModelSource, ModelSpecialization},
 };
 
@@ -43,17 +47,27 @@ fn model(commit: &str) -> Model {
 }
 
 /// A storage over `base`. Two of them stand for two engines, in one process or in two.
-fn storage(
+async fn storage_in(
+    mode: StorageMode,
     base: &Path,
     hub_url: String,
-) -> Storage {
+) -> Result<Storage, StorageError> {
     let config = Config {
         base_path: base.to_path_buf(),
+        mode,
         download_manager_type: DownloadManagerType::Universal,
         huggingface_url: hub_url,
         huggingface_api_key: None,
     };
-    Storage::new(RuntimeHandle::current(), config).unwrap()
+    Storage::new(RuntimeHandle::current(), config).await
+}
+
+/// A storage that keeps one checkout per repository, in `models/`.
+async fn storage(
+    base: &Path,
+    hub_url: String,
+) -> Storage {
+    storage_in(StorageMode::InPlace, base, hub_url).await.unwrap()
 }
 
 fn checkout(base: &Path) -> PathBuf {
@@ -106,7 +120,7 @@ async fn download_lays_the_repository_out_next_to_its_record() {
         &[("config.json", CONFIG), ("assets/notes.txt", b"notes"), ("model.safetensors", &weights)],
     );
     let base = tempfile::tempdir().unwrap();
-    let storage = storage(base.path(), hub.hub_url());
+    let storage = storage(base.path(), hub.hub_url()).await;
     let model = model(&commit);
     let total_bytes = (CONFIG.len() + b"notes".len() + weights.len()) as i64;
 
@@ -157,7 +171,7 @@ async fn stopped_download_continues_from_what_it_fetched() {
     let model = model(&commit);
 
     hub.set_behavior(Behavior::THROTTLED);
-    let first = storage(base.path(), hub.hub_url());
+    let first = storage(base.path(), hub.hub_url()).await;
     first.start(&model).await.unwrap();
     wait_for(&first, &model, |state| state.downloaded_bytes > CONFIG.len() as i64).await;
     first.stop(&model).await.unwrap();
@@ -169,7 +183,7 @@ async fn stopped_download_continues_from_what_it_fetched() {
 
     // A later run of the engine picks the download up.
     hub.set_behavior(Behavior::empty());
-    let second = storage(base.path(), hub.hub_url());
+    let second = storage(base.path(), hub.hub_url()).await;
     assert_eq!(second.state(&model).await.unwrap(), stopped);
     second.download(&model).await.unwrap();
 
@@ -201,10 +215,10 @@ async fn new_commit_fetches_only_the_files_that_changed() {
     let base = tempfile::tempdir().unwrap();
     let (old, new) = (model(&old_commit), model(&new_commit));
 
-    let old_engine = storage(base.path(), hub.hub_url());
+    let old_engine = storage(base.path(), hub.hub_url()).await;
     old_engine.download(&old).await.unwrap();
 
-    let new_engine = storage(base.path(), hub.hub_url());
+    let new_engine = storage(base.path(), hub.hub_url()).await;
     let unchanged_bytes = (TOKENIZER.len() + weights.len()) as i64;
     assert_eq!(
         new_engine.state(&new).await.unwrap(),
@@ -238,12 +252,12 @@ async fn loaded_model_makes_another_commit_wait() {
     let base = tempfile::tempdir().unwrap();
     let (old, new) = (model(&old_commit), model(&new_commit));
 
-    let old_engine = storage(base.path(), hub.hub_url());
+    let old_engine = storage(base.path(), hub.hub_url()).await;
     old_engine.download(&old).await.unwrap();
     let loaded = old_engine.checkout(&old).await.unwrap();
     let also_loaded = old_engine.checkout(&old).await.unwrap();
 
-    let new_engine = storage(base.path(), hub.hub_url());
+    let new_engine = storage(base.path(), hub.hub_url()).await;
     new_engine.start(&new).await.unwrap();
     wait_for(&new_engine, &new, |state| state.phase == DownloadPhase::Waiting {}).await;
     drop(also_loaded);
@@ -275,7 +289,7 @@ async fn engines_wanting_the_same_commit_download_it_once() {
     let model = model(&commit);
     hub.set_behavior(Behavior::THROTTLED);
 
-    let (first, second) = (storage(base.path(), hub.hub_url()), storage(base.path(), hub.hub_url()));
+    let (first, second) = (storage(base.path(), hub.hub_url()).await, storage(base.path(), hub.hub_url()).await);
     first.start(&model).await.unwrap();
     wait_for(&first, &model, |state| state.downloaded_bytes > CONFIG.len() as i64).await;
     second.start(&model).await.unwrap();
@@ -292,7 +306,7 @@ async fn delete_waits_for_the_model_to_be_released() {
     let hub = MockRegistry::start().await.unwrap();
     let commit = hub.publish(REPOSITORY, &[("config.json", CONFIG), ("nested/tokenizer.json", TOKENIZER)]);
     let base = tempfile::tempdir().unwrap();
-    let storage = std::sync::Arc::new(storage(base.path(), hub.hub_url()));
+    let storage = std::sync::Arc::new(storage(base.path(), hub.hub_url()).await);
     let model = model(&commit);
     storage.download(&model).await.unwrap();
 
@@ -324,7 +338,7 @@ async fn cut_short_download_never_enters_the_checkout() {
     let hub = MockRegistry::start().await.unwrap();
     let commit = hub.publish(REPOSITORY, &[("config.json", CONFIG), ("model.safetensors", b"weights")]);
     let base = tempfile::tempdir().unwrap();
-    let storage = storage(base.path(), hub.hub_url());
+    let storage = storage(base.path(), hub.hub_url()).await;
     let model = model(&commit);
 
     hub.set_behavior(Behavior::TRUNCATE_BODY);
@@ -351,7 +365,7 @@ async fn download_continues_only_from_what_reached_the_disk() {
     let model = model(&commit);
 
     hub.set_behavior(Behavior::THROTTLED);
-    let first = storage(base.path(), hub.hub_url());
+    let first = storage(base.path(), hub.hub_url()).await;
     first.start(&model).await.unwrap();
     wait_for(&first, &model, |state| state.downloaded_bytes > 0).await;
     first.stop(&model).await.unwrap();
@@ -369,7 +383,7 @@ async fn download_continues_only_from_what_reached_the_disk() {
     std::fs::write(format!("{}.synced", partial.display()), flushed.to_string()).unwrap();
 
     hub.set_behavior(Behavior::empty());
-    let second = storage(base.path(), hub.hub_url());
+    let second = storage(base.path(), hub.hub_url()).await;
     assert_eq!(second.state(&model).await.unwrap().downloaded_bytes, flushed as i64);
     second.download(&model).await.unwrap();
 
@@ -384,7 +398,7 @@ async fn stopping_everything_saves_every_download() {
     let weights = weights();
     let commit = hub.publish(REPOSITORY, &[("model.safetensors", &weights)]);
     let base = tempfile::tempdir().unwrap();
-    let storage = storage(base.path(), hub.hub_url());
+    let storage = storage(base.path(), hub.hub_url()).await;
     let model = model(&commit);
 
     hub.set_behavior(Behavior::THROTTLED);
@@ -416,13 +430,13 @@ async fn engine_that_goes_away_leaves_its_download_to_the_next() {
     let model = model(&commit);
 
     hub.set_behavior(Behavior::THROTTLED);
-    let first = storage(base.path(), hub.hub_url());
+    let first = storage(base.path(), hub.hub_url()).await;
     first.start(&model).await.unwrap();
     wait_for(&first, &model, |state| state.downloaded_bytes > CONFIG.len() as i64).await;
     drop(first);
 
     hub.set_behavior(Behavior::empty());
-    let second = storage(base.path(), hub.hub_url());
+    let second = storage(base.path(), hub.hub_url()).await;
     timeout(Duration::from_secs(30), second.download(&model)).await.unwrap().unwrap();
     assert_eq!(std::fs::read(checkout(base.path()).join("model.safetensors")).unwrap(), weights);
     assert_eq!(hub.file_requests(REPOSITORY, &commit, "config.json").len(), 1);
@@ -435,10 +449,10 @@ async fn downloaded_model_needs_no_network() {
     let other_commit = hub.publish(REPOSITORY, &[("config.json", b"{}")]);
     let hub_url = hub.hub_url();
     let base = tempfile::tempdir().unwrap();
-    storage(base.path(), hub_url.clone()).download(&model(&downloaded_commit)).await.unwrap();
+    storage(base.path(), hub_url.clone()).await.download(&model(&downloaded_commit)).await.unwrap();
     drop(hub);
 
-    let offline = storage(base.path(), hub_url);
+    let offline = storage(base.path(), hub_url).await;
     assert!(offline.state(&model(&downloaded_commit)).await.unwrap().is_downloaded());
     offline.download(&model(&downloaded_commit)).await.unwrap();
     offline.checkout(&model(&downloaded_commit)).await.unwrap();
@@ -463,7 +477,7 @@ async fn reading_a_state_asks_the_hub_once_and_a_download_asks_again() {
     let hub = MockRegistry::start().await.unwrap();
     let commit = "0".repeat(40);
     let base = tempfile::tempdir().unwrap();
-    let storage = storage(base.path(), hub.hub_url());
+    let storage = storage(base.path(), hub.hub_url()).await;
     let model = model(&commit);
 
     // The hub does not know the commit: the model's size stays unknown, without asking over and over.
@@ -481,7 +495,7 @@ async fn missing_files_are_noticed_and_fetched_again() {
     let hub = MockRegistry::start().await.unwrap();
     let commit = hub.publish(REPOSITORY, &[("config.json", CONFIG), ("tokenizer.json", TOKENIZER)]);
     let base = tempfile::tempdir().unwrap();
-    let storage = storage(base.path(), hub.hub_url());
+    let storage = storage(base.path(), hub.hub_url()).await;
     let model = model(&commit);
     storage.download(&model).await.unwrap();
 
@@ -512,7 +526,7 @@ async fn models_of_earlier_versions_are_removed() {
     std::fs::create_dir_all(&checkpoint).unwrap();
     std::fs::write(checkpoint.join("model.safetensors"), b"weights").unwrap();
 
-    let _storage = storage(base.path(), hub.hub_url());
+    let _storage = storage(base.path(), hub.hub_url()).await;
 
     timeout(Duration::from_secs(30), async {
         while legacy.exists() {
@@ -527,11 +541,510 @@ async fn models_of_earlier_versions_are_removed() {
 async fn only_pinned_repositories_are_stored() {
     let hub = MockRegistry::start().await.unwrap();
     let base = tempfile::tempdir().unwrap();
-    let storage = storage(base.path(), hub.hub_url());
+    let storage = storage(base.path(), hub.hub_url()).await;
 
     let mut unpinned = model("main");
     assert!(matches!(storage.state(&unpinned).await, Err(StorageError::UnsupportedModel { .. })));
     unpinned.identifier = "../escape".to_string();
     unpinned.accessibility = model(&"0".repeat(40)).accessibility;
     assert!(matches!(storage.state(&unpinned).await, Err(StorageError::UnsupportedModel { .. })));
+}
+
+/// A storage that keeps a checkout per commit, in `store/`.
+async fn store(
+    base: &Path,
+    hub_url: String,
+) -> Storage {
+    storage_in(StorageMode::ContentAddressed, base, hub_url).await.unwrap()
+}
+
+fn stored_checkout(
+    base: &Path,
+    commit: &str,
+) -> PathBuf {
+    base.join("store").join("commits").join("mock--Tiny-1B").join(commit)
+}
+
+fn stored_record(
+    base: &Path,
+    commit: &str,
+) -> PathBuf {
+    stored_checkout(base, commit).with_extension("json")
+}
+
+fn blobs(base: &Path) -> Vec<String> {
+    files(&base.join("store").join("blobs"))
+}
+
+/// Makes the checkout look as if it was last used longer ago than an unwanted commit is kept for.
+fn forget(record: &Path) {
+    let long_ago = std::time::SystemTime::now() - RETENTION - Duration::from_secs(60 * 60);
+    std::fs::OpenOptions::new().write(true).open(record).unwrap().set_modified(long_ago).unwrap();
+}
+
+/// Two commits of the repository that differ in their configuration only.
+fn publish_two_commits(
+    hub: &MockRegistry,
+    weights: &[u8],
+) -> (Model, Model) {
+    let old = hub.publish(
+        REPOSITORY,
+        &[("config.json", CONFIG), ("nested/tokenizer.json", TOKENIZER), ("model.safetensors", weights)],
+    );
+    let new = hub.publish(
+        REPOSITORY,
+        &[("config.json", b"{\"layers\": 2}"), ("nested/tokenizer.json", TOKENIZER), ("model.safetensors", weights)],
+    );
+    (model(&old), model(&new))
+}
+
+fn commit(model: &Model) -> &str {
+    match &model.accessibility {
+        ModelAccessibility::OnDevice {
+            source: ModelSource::Registry {
+                commit_hash,
+            },
+        } => commit_hash,
+        accessibility => panic!("not a model of the registry: {accessibility:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn store_keeps_every_commit_and_shared_content_once() {
+    let hub = MockRegistry::start().await.unwrap();
+    let weights = weights();
+    let (old, new) = publish_two_commits(&hub, &weights);
+    let base = tempfile::tempdir().unwrap();
+    let unchanged_bytes = (TOKENIZER.len() + weights.len()) as i64;
+
+    let old_engine = store(base.path(), hub.hub_url()).await;
+    old_engine.download(&old).await.unwrap();
+    let loaded = old_engine.checkout(&old).await.unwrap();
+    assert_eq!(loaded.path(), stored_checkout(base.path(), commit(&old)));
+
+    let new_engine = store(base.path(), hub.hub_url()).await;
+    assert_eq!(
+        new_engine.state(&new).await.unwrap(),
+        DownloadState {
+            total_bytes: Some(unchanged_bytes + b"{\"layers\": 2}".len() as i64),
+            downloaded_bytes: 0,
+            phase: DownloadPhase::NotDownloaded {},
+        },
+        "nobody started a download of the new commit: what it shares with others does not make it a paused one"
+    );
+    // The loaded commit is not in the way: the new one has a checkout of its own.
+    timeout(Duration::from_secs(30), new_engine.download(&new)).await.unwrap().unwrap();
+
+    assert_eq!(hub.file_requests(REPOSITORY, commit(&new), "config.json").len(), 1);
+    assert_eq!(hub.file_requests(REPOSITORY, commit(&new), "nested/tokenizer.json").len(), 0);
+    assert_eq!(hub.file_requests(REPOSITORY, commit(&new), "model.safetensors").len(), 0);
+    assert!(old_engine.state(&old).await.unwrap().is_downloaded(), "the old engine keeps its model");
+    let also_loaded = new_engine.checkout(&new).await.unwrap();
+    let listed = ["config.json", "model.safetensors", "nested/tokenizer.json"];
+    assert_eq!(files(loaded.path()), listed);
+    assert_eq!(files(also_loaded.path()), listed);
+    assert_eq!(std::fs::read(loaded.path().join("config.json")).unwrap(), CONFIG);
+    assert_eq!(std::fs::read(also_loaded.path().join("config.json")).unwrap(), b"{\"layers\": 2}");
+    assert_eq!(std::fs::read(also_loaded.path().join("model.safetensors")).unwrap(), weights);
+
+    assert_eq!(blobs(base.path()).len(), 4, "two configurations, one tokenizer and one set of weights");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let inode = |checkout: &Path| std::fs::metadata(checkout.join("model.safetensors")).unwrap().ino();
+        assert_eq!(inode(loaded.path()), inode(also_loaded.path()), "the weights are on disk once");
+    }
+    for file in listed {
+        let permissions = std::fs::metadata(loaded.path().join(file)).unwrap().permissions();
+        assert!(permissions.readonly(), "{file} is shared between checkouts and must not be written to");
+    }
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(stored_record(base.path(), commit(&new))).unwrap()).unwrap();
+    assert_eq!(record["commit"], commit(&new));
+    assert!(!base.path().join("models").exists(), "a store keeps nothing in place");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_stored_commit_keeps_what_other_commits_use() {
+    let hub = MockRegistry::start().await.unwrap();
+    let weights = weights();
+    let (old, new) = publish_two_commits(&hub, &weights);
+    let base = tempfile::tempdir().unwrap();
+    let storage = store(base.path(), hub.hub_url()).await;
+    storage.download(&old).await.unwrap();
+    storage.download(&new).await.unwrap();
+
+    storage.delete(&old).await.unwrap();
+
+    assert_eq!(
+        storage.state(&old).await.unwrap(),
+        DownloadState {
+            total_bytes: Some((CONFIG.len() + TOKENIZER.len() + weights.len()) as i64),
+            downloaded_bytes: 0,
+            phase: DownloadPhase::NotDownloaded {},
+        },
+        "a deleted model is not a paused download, whatever other commits keep on disk"
+    );
+    storage.download(&old).await.unwrap();
+    assert_eq!(hub.file_requests(REPOSITORY, commit(&old), "config.json").len(), 2);
+    assert_eq!(
+        hub.file_requests(REPOSITORY, commit(&old), "model.safetensors").len(),
+        1,
+        "but it is not fetched again"
+    );
+    storage.delete(&old).await.unwrap();
+    assert_eq!(blobs(base.path()).len(), 3, "the old configuration is gone and nothing else");
+    assert_eq!(
+        files(&base.path().join("store").join("commits")).len(),
+        5,
+        "the new commit: its files, record and lock"
+    );
+    let loaded = storage.checkout(&new).await.unwrap();
+    assert_eq!(std::fs::read(loaded.path().join("model.safetensors")).unwrap(), weights);
+    drop(loaded);
+
+    storage.delete(&new).await.unwrap();
+    assert_eq!(files(&base.path().join("store").join("commits")), Vec::<String>::new());
+    assert_eq!(blobs(base.path()), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn engines_fetching_the_same_content_fetch_it_once() {
+    let hub = MockRegistry::start().await.unwrap();
+    let weights = weights();
+    let (old, new) = publish_two_commits(&hub, &weights);
+    let base = tempfile::tempdir().unwrap();
+    hub.set_behavior(Behavior::THROTTLED);
+
+    let (first, second) = (store(base.path(), hub.hub_url()).await, store(base.path(), hub.hub_url()).await);
+    first.start(&old).await.unwrap();
+    wait_for(&first, &old, |state| state.downloaded_bytes > (CONFIG.len() + TOKENIZER.len()) as i64).await;
+    second.start(&new).await.unwrap();
+    wait_for(&second, &new, |state| state.phase == DownloadPhase::Waiting {}).await;
+
+    wait_for(&first, &old, DownloadState::is_downloaded).await;
+    wait_for(&second, &new, DownloadState::is_downloaded).await;
+    assert_eq!(hub.file_requests(REPOSITORY, commit(&old), "model.safetensors").len(), 1);
+    assert_eq!(hub.file_requests(REPOSITORY, commit(&new), "model.safetensors").len(), 0);
+    assert_eq!(std::fs::read(stored_checkout(base.path(), commit(&new)).join("model.safetensors")).unwrap(), weights);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopped_download_into_a_store_continues_from_what_it_fetched() {
+    let hub = MockRegistry::start().await.unwrap();
+    let weights = weights();
+    let commit = hub.publish(REPOSITORY, &[("config.json", CONFIG), ("model.safetensors", &weights)]);
+    let base = tempfile::tempdir().unwrap();
+    let model = model(&commit);
+
+    hub.set_behavior(Behavior::THROTTLED);
+    let first = store(base.path(), hub.hub_url()).await;
+    first.start(&model).await.unwrap();
+    wait_for(&first, &model, |state| state.downloaded_bytes > CONFIG.len() as i64).await;
+    first.stop(&model).await.unwrap();
+    let stopped = first.state(&model).await.unwrap();
+    assert_eq!(stopped.phase, DownloadPhase::NotDownloaded {});
+    assert!(stopped.downloaded_bytes > CONFIG.len() as i64 && stopped.downloaded_bytes < stopped.total_bytes.unwrap());
+    assert_eq!(files(&stored_checkout(base.path(), &commit)), ["config.json"], "only whole files enter a checkout");
+    drop(first);
+
+    hub.set_behavior(Behavior::empty());
+    let second = store(base.path(), hub.hub_url()).await;
+    assert_eq!(second.state(&model).await.unwrap(), stopped);
+    second.download(&model).await.unwrap();
+
+    assert_eq!(std::fs::read(stored_checkout(base.path(), &commit).join("model.safetensors")).unwrap(), weights);
+    let weight_requests = hub.file_requests(REPOSITORY, &commit, "model.safetensors");
+    assert_eq!(weight_requests.len(), 2);
+    assert!(weight_requests[1].range.is_some(), "the second attempt must ask only for the missing bytes");
+    assert_eq!(blobs(base.path()).len(), 2, "nothing of the transfer is left next to the content");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unwanted_commits_leave_a_store_once_unused_for_long() {
+    let hub = MockRegistry::start().await.unwrap();
+    let weights = weights();
+    let (old, new) = publish_two_commits(&hub, &weights);
+    let base = tempfile::tempdir().unwrap();
+    let old_record = stored_record(base.path(), commit(&old));
+    let old_engine = store(base.path(), hub.hub_url()).await;
+    old_engine.download(&old).await.unwrap();
+    let new_engine = store(base.path(), hub.hub_url()).await;
+    new_engine.download(&new).await.unwrap();
+
+    // An engine with another catalog used the old commit a moment ago.
+    new_engine.retain(std::slice::from_ref(&new)).await;
+    assert!(old_engine.state(&old).await.unwrap().is_downloaded());
+
+    // A commit that is loaded is in use, however long ago it was loaded.
+    let loaded = old_engine.checkout(&old).await.unwrap();
+    forget(&old_record);
+    new_engine.retain(std::slice::from_ref(&new)).await;
+    assert_eq!(std::fs::read(loaded.path().join("config.json")).unwrap(), CONFIG);
+    assert!(old_engine.state(&old).await.unwrap().is_downloaded());
+    drop(loaded);
+
+    // Loading a commit is a use of it.
+    drop(old_engine.checkout(&old).await.unwrap());
+    new_engine.retain(std::slice::from_ref(&new)).await;
+    assert!(old_engine.state(&old).await.unwrap().is_downloaded());
+
+    // An engine that lists a commit has a use for it, whether or not it loads it.
+    forget(&old_record);
+    old_engine.retain(std::slice::from_ref(&old)).await;
+    new_engine.retain(std::slice::from_ref(&new)).await;
+    assert!(old_engine.state(&old).await.unwrap().is_downloaded());
+
+    // The commits an engine lists itself stay for as long as it lists them.
+    forget(&old_record);
+    forget(&stored_record(base.path(), commit(&new)));
+    new_engine.retain(std::slice::from_ref(&new)).await;
+    assert_eq!(old_engine.state(&old).await.unwrap().phase, DownloadPhase::NotDownloaded {});
+    assert!(matches!(old_engine.checkout(&old).await, Err(StorageError::NotDownloaded { .. })));
+    assert!(new_engine.state(&new).await.unwrap().is_downloaded());
+    assert_eq!(
+        files(&base.path().join("store").join("commits")).len(),
+        5,
+        "the new commit: its files, record and lock"
+    );
+    assert_eq!(blobs(base.path()).len(), 3);
+    assert_eq!(std::fs::read(stored_checkout(base.path(), commit(&new)).join("model.safetensors")).unwrap(), weights);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn store_and_models_kept_in_place_do_not_know_of_each_other() {
+    let hub = MockRegistry::start().await.unwrap();
+    let commit = hub.publish(REPOSITORY, &[("config.json", CONFIG), ("tokenizer.json", TOKENIZER)]);
+    let base = tempfile::tempdir().unwrap();
+    let model = model(&commit);
+    let in_place = storage(base.path(), hub.hub_url()).await;
+    in_place.download(&model).await.unwrap();
+
+    let stored = store(base.path(), hub.hub_url()).await;
+    assert_eq!(stored.state(&model).await.unwrap().downloaded_bytes, 0);
+    stored.download(&model).await.unwrap();
+    stored.retain(&[]).await;
+    stored.delete(&model).await.unwrap();
+
+    assert!(in_place.state(&model).await.unwrap().is_downloaded());
+    assert_eq!(files(&checkout(base.path())), ["config.json", "tokenizer.json"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn directory_names_its_format_and_another_format_is_refused() {
+    let hub = MockRegistry::start().await.unwrap();
+    let commit = hub.publish(REPOSITORY, &[("config.json", CONFIG)]);
+    let base = tempfile::tempdir().unwrap();
+    let version = base.path().join("version");
+
+    // A directory from before formats were named is in a format that this one only adds to.
+    std::fs::create_dir_all(base.path().join("models")).unwrap();
+    let storage = storage(base.path(), hub.hub_url()).await;
+    assert_eq!(std::fs::read_to_string(&version).unwrap(), FORMAT_VERSION.to_string());
+    storage.download(&model(&commit)).await.unwrap();
+    drop(storage);
+
+    for (mode, found) in
+        [(StorageMode::InPlace, (FORMAT_VERSION + 1).to_string()), (StorageMode::ContentAddressed, "new".to_string())]
+    {
+        std::fs::write(&version, format!("{found}\n")).unwrap();
+        let before = files(base.path());
+        let Err(error) = storage_in(mode, base.path(), hub.hub_url()).await else {
+            panic!("a directory in format {found} was used");
+        };
+        assert_eq!(
+            error,
+            StorageError::UnsupportedFormat {
+                path: base.path().to_string_lossy().into_owned(),
+                found: found.clone(),
+                supported: FORMAT_VERSION,
+            }
+        );
+        assert_eq!(files(base.path()), before, "a directory that is refused is left as it is");
+        assert_eq!(std::fs::read_to_string(&version).unwrap(), format!("{found}\n"));
+    }
+}
+
+/// Changes a file of a checkout without changing its size, as a failing disk would.
+fn corrupt(path: &Path) {
+    let mut contents = std::fs::read(path).unwrap();
+    let last = contents.len() - 1;
+    contents[last] ^= 0xff;
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(path, permissions).unwrap();
+    std::fs::OpenOptions::new().write(true).open(path).unwrap().write_all(&contents).unwrap();
+}
+
+/// Cuts a file of a checkout short or makes it longer, as an interrupted write would.
+fn resize(
+    path: &Path,
+    size: u64,
+) {
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(path, permissions).unwrap();
+    std::fs::OpenOptions::new().write(true).open(path).unwrap().set_len(size).unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn verifying_drops_the_files_that_are_not_what_was_listed(
+    #[values(StorageMode::InPlace, StorageMode::ContentAddressed)] mode: StorageMode
+) {
+    let hub = MockRegistry::start().await.unwrap();
+    let weights = weights();
+    let commit = hub.publish(
+        REPOSITORY,
+        &[("config.json", CONFIG), ("tokenizer.json", TOKENIZER), ("model.safetensors", &weights)],
+    );
+    let base = tempfile::tempdir().unwrap();
+    let storage = storage_in(mode, base.path(), hub.hub_url()).await.unwrap();
+    let model = model(&commit);
+    storage.download(&model).await.unwrap();
+
+    // Reading the files shares the model with whoever has it loaded.
+    let loaded = storage.checkout(&model).await.unwrap();
+    let verified = timeout(Duration::from_secs(30), storage.verify(&model)).await.unwrap().unwrap();
+    assert_eq!(verified, Vec::<String>::new());
+    let checkout = loaded.path().to_path_buf();
+    drop(loaded);
+
+    // One file of each kind of hash the hub lists.
+    corrupt(&checkout.join("config.json"));
+    corrupt(&checkout.join("model.safetensors"));
+    assert!(storage.state(&model).await.unwrap().is_downloaded(), "nothing but a verification reads the files");
+
+    assert_eq!(storage.verify(&model).await.unwrap(), ["config.json", "model.safetensors"]);
+    assert_eq!(
+        storage.state(&model).await.unwrap(),
+        DownloadState {
+            total_bytes: Some((CONFIG.len() + TOKENIZER.len() + weights.len()) as i64),
+            downloaded_bytes: TOKENIZER.len() as i64,
+            phase: DownloadPhase::NotDownloaded {},
+        }
+    );
+    assert_eq!(files(&checkout), ["tokenizer.json"]);
+    assert!(matches!(storage.checkout(&model).await, Err(StorageError::NotDownloaded { .. })));
+
+    storage.download(&model).await.unwrap();
+    assert_eq!(std::fs::read(checkout.join("model.safetensors")).unwrap(), weights);
+    assert_eq!(std::fs::read(checkout.join("config.json")).unwrap(), CONFIG);
+    assert_eq!(hub.file_requests(REPOSITORY, &commit, "model.safetensors").len(), 2);
+    assert_eq!(hub.file_requests(REPOSITORY, &commit, "tokenizer.json").len(), 1);
+    assert_eq!(storage.verify(&model).await.unwrap(), Vec::<String>::new());
+
+    // A file that lost its end is noticed without a verification, but is only removed by one.
+    resize(&checkout.join("model.safetensors"), weights.len() as u64 - 1);
+    assert_eq!(storage.state(&model).await.unwrap().phase, DownloadPhase::NotDownloaded {});
+    assert_eq!(storage.verify(&model).await.unwrap(), ["model.safetensors"]);
+    assert_eq!(files(&checkout), ["config.json", "tokenizer.json"]);
+    storage.download(&model).await.unwrap();
+    assert_eq!(std::fs::read(checkout.join("model.safetensors")).unwrap(), weights);
+    assert_eq!(hub.file_requests(REPOSITORY, &commit, "model.safetensors").len(), 3);
+
+    // And without one, a download replaces it all the same.
+    resize(&checkout.join("model.safetensors"), weights.len() as u64 + 1);
+    storage.download(&model).await.unwrap();
+    assert!(storage.state(&model).await.unwrap().is_downloaded());
+    assert_eq!(std::fs::read(checkout.join("model.safetensors")).unwrap(), weights);
+    assert_eq!(storage.verify(&model).await.unwrap(), Vec::<String>::new());
+}
+
+/// Makes the directory one from before directories named their format.
+fn forget_format(base: &Path) {
+    std::fs::remove_file(base.join("version")).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn store_takes_over_the_models_an_earlier_format_kept_in_place() {
+    let hub = MockRegistry::start().await.unwrap();
+    let weights = weights();
+    let (old, new) = publish_two_commits(&hub, &weights);
+    let base = tempfile::tempdir().unwrap();
+    let earlier = storage(base.path(), hub.hub_url()).await;
+    earlier.download(&old).await.unwrap();
+    drop(earlier);
+    forget_format(base.path());
+    let requests = |model: &Model| {
+        ["config.json", "nested/tokenizer.json", "model.safetensors"]
+            .map(|file| hub.file_requests(REPOSITORY, commit(model), file).len())
+    };
+    assert_eq!(requests(&old), [1, 1, 1]);
+
+    let stored = store(base.path(), hub.hub_url()).await;
+
+    assert_eq!(std::fs::read_to_string(base.path().join("version")).unwrap(), FORMAT_VERSION.to_string());
+    assert!(stored.state(&old).await.unwrap().is_downloaded(), "the model is there without a download");
+    let loaded = stored.checkout(&old).await.unwrap();
+    assert_eq!(loaded.path(), stored_checkout(base.path(), commit(&old)));
+    assert_eq!(files(loaded.path()), ["config.json", "model.safetensors", "nested/tokenizer.json"]);
+    assert_eq!(std::fs::read(loaded.path().join("model.safetensors")).unwrap(), weights);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let inode = |checkout: &Path| std::fs::metadata(checkout.join("model.safetensors")).unwrap().ino();
+        assert_eq!(inode(loaded.path()), inode(&checkout(base.path())), "nothing was copied");
+    }
+    drop(loaded);
+
+    // What the two commits share is not fetched for the new one.
+    stored.download(&new).await.unwrap();
+    assert_eq!(requests(&old), [1, 1, 1]);
+    assert_eq!(requests(&new), [1, 0, 0]);
+
+    // An engine of the earlier format still finds its model where it kept it, however long it
+    // stays away, and may do with it what it did.
+    forget(&base.path().join("models").join("mock--Tiny-1B.json"));
+    stored.retain(&[]).await;
+    let earlier = storage(base.path(), hub.hub_url()).await;
+    assert!(earlier.state(&old).await.unwrap().is_downloaded());
+    assert_eq!(std::fs::read(checkout(base.path()).join("config.json")).unwrap(), CONFIG);
+    earlier.download(&new).await.unwrap();
+    assert_eq!(std::fs::read(checkout(base.path()).join("config.json")).unwrap(), b"{\"layers\": 2}");
+    earlier.delete(&new).await.unwrap();
+    assert!(stored.state(&old).await.unwrap().is_downloaded());
+    assert!(stored.state(&new).await.unwrap().is_downloaded());
+    assert_eq!(std::fs::read(stored_checkout(base.path(), commit(&old)).join("config.json")).unwrap(), CONFIG);
+    assert_eq!(stored.verify(&old).await.unwrap(), Vec::<String>::new());
+    assert_eq!(stored.verify(&new).await.unwrap(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn store_takes_over_what_an_unfinished_download_in_place_has() {
+    let hub = MockRegistry::start().await.unwrap();
+    let weights = weights();
+    let commit = hub.publish(REPOSITORY, &[("config.json", CONFIG), ("model.safetensors", &weights)]);
+    let base = tempfile::tempdir().unwrap();
+    let model = model(&commit);
+    hub.set_behavior(Behavior::THROTTLED);
+    let earlier = storage(base.path(), hub.hub_url()).await;
+    earlier.start(&model).await.unwrap();
+    wait_for(&earlier, &model, |state| state.downloaded_bytes > CONFIG.len() as i64).await;
+    earlier.stop(&model).await.unwrap();
+    drop(earlier);
+    forget_format(base.path());
+    hub.set_behavior(Behavior::empty());
+
+    let stored = store(base.path(), hub.hub_url()).await;
+
+    let state = stored.state(&model).await.unwrap();
+    assert_eq!((state.phase, state.downloaded_bytes), (DownloadPhase::NotDownloaded {}, CONFIG.len() as i64));
+    stored.download(&model).await.unwrap();
+    assert_eq!(hub.file_requests(REPOSITORY, &commit, "config.json").len(), 1);
+    assert_eq!(std::fs::read(stored_checkout(base.path(), &commit).join("model.safetensors")).unwrap(), weights);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn engines_that_start_together_agree_on_the_format() {
+    let hub = MockRegistry::start().await.unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let both = tokio::join!(
+        storage_in(StorageMode::ContentAddressed, base.path(), hub.hub_url()),
+        storage_in(StorageMode::InPlace, base.path(), hub.hub_url()),
+    );
+    assert!(both.0.is_ok() && both.1.is_ok());
+    assert_eq!(std::fs::read_to_string(base.path().join("version")).unwrap(), FORMAT_VERSION.to_string());
 }

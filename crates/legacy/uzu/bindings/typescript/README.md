@@ -44,7 +44,7 @@ We designed our quantization format with the goal of maximising decode performan
 Add the dependency:
 
 ```bash
-pnpm add @trymirai/uzu@0.7.14
+pnpm add @trymirai/uzu@0.7.16
 ```
 
 Run the code below:

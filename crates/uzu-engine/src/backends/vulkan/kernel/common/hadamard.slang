@@ -2,6 +2,10 @@ import definitions;
 import common.workgroup_reduction;
 import generated.hadamard_order;
 
+public float hadamard_sign(Ptr<uint, Access.Read> words, uint index) {
+  return asfloat(0x3f800000u | ((words[index / 32] >> (index % 32)) << 31));
+}
+
 public float hadamard_butterflies(float value, uint lanes) {
   var transformed = value;
   for (uint stride = 1; stride < lanes; stride <<= 1) {

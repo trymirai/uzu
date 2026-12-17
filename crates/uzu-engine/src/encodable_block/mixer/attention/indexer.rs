@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBufferEncoding, Context, Encoder, Kernels,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Context, Kernels,
         gpu_types::{
             qkv_norm::{QKVL2Op, QKVNormParams},
             rope::RoPEKind,
@@ -118,7 +118,7 @@ impl<B: Backend> Indexer<B> {
         rope: &RoPE<B>,
         topology: &BatchTopology<B>,
         cache: KVCacheState,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<Option<KeyBlocks<B::ScratchBuffer>>, B::Error> {
         let prefix = cache.prefix_len();
         let rope = rope.arguments(topology.kind(), cache);
@@ -257,7 +257,7 @@ impl<B: Backend> IndexerCache<B> {
         &mut self,
         prefix: u32,
         accepted: &[u32],
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) {
         if !accepted.is_empty() {
             self.accept.encode(

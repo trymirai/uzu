@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu,
         GpuBuffer,
         kernel::{Kernels, SeparableCausalConvKernel, StatefulCausalConvKernel},
     },
@@ -80,7 +80,7 @@ impl<B: Backend> SeparableCausalConv<B> {
         coefficient_row_stride: u32,
         coefficient_column_offset: u32,
         sequence_length: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let mut output =
             command_buffer.allocate_scratch_for_shape(&[sequence_length, self.model_dim], self.data_type)?;
@@ -168,7 +168,7 @@ impl<B: Backend> StatefulCausalConv<B> {
         output: impl BufferMut<B>,
         output_row_stride: u32,
         row_count: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error> {
         let mut empty_tail;
         let tail: &mut dyn GpuBuffer<B> = match tail {

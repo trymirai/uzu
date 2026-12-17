@@ -1,11 +1,10 @@
 use futures::executor::block_on;
 use num_traits::Float;
 
-use super::Shape;
 use crate::{
     backends::{
         common::{
-            Backend, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context, Encoder,
+            Backend, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
             kernel::{
                 Kernels,
                 matmul::{MatmulA, MatmulArguments, MatmulB, MatmulDOps, MatmulKernel, MatmulOutput},
@@ -14,7 +13,10 @@ use crate::{
         cpu::Cpu,
     },
     data_type::DataTypeRepr,
-    tests::helpers::{buffer_to_vec, create_buffer_with_data},
+    tests::{
+        helpers::{buffer_to_vec, create_buffer_with_data, create_sign_buffer},
+        matmul::Shape,
+    },
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -118,7 +120,7 @@ pub fn run<B: Backend, T: DataTypeRepr + Float>(
             &'a mut B::GlobalGpuBuffer,
             &'a B::GlobalGpuBuffer,
         >,
-        &mut Encoder<B>,
+        &mut B::Encoder,
     ),
 ) -> Vec<T> {
     let Shape {
@@ -130,7 +132,7 @@ pub fn run<B: Backend, T: DataTypeRepr + Float>(
     let a_buffer = create_buffer_with_data::<B, T>(context, &input.a);
     let mut d_buffer =
         context.create_buffer_gpu(m as usize * n as usize * std::mem::size_of::<T>()).expect("create d buffer");
-    let rht_buffer = input.rht_factors.as_ref().map(|factors| create_buffer_with_data::<B, i32>(context, factors));
+    let rht_buffer = input.rht_factors.as_ref().map(|factors| create_sign_buffer::<B>(context, factors));
     let bias_buffer = input.bias.as_ref().map(|bias| create_buffer_with_data::<B, T>(context, bias));
 
     let d_transform = MatmulDOps::<'_, B> {

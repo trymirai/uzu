@@ -31,15 +31,17 @@ using namespace uzu::vision;
 //    row 0:  aR bR eR fR aR bR eR fR │ aG … aG … │ aB … aB …
 //            └─ frame0 ─┘└─ frame1 ─┘
 //
-// @param pixels                — input image [height, width, CHANNELS]
-// @param patches               — result patches [rows, CHANNELS * temporal_patch_size * patch_size * patch_size]
-// @param image_mean            — mean for image normalization [CHANNELS], each value for each channel
-// @param image_std             — std dev for image normalization [CHANNELS], each value for each channel
+// @param pixels                — input image [height, width, ENCODER_IMAGE_CHANNELS]
+// @param patches               — result patches
+//                                [rows, ENCODER_IMAGE_CHANNELS * temporal_patch_size * patch_size * patch_size]
+// @param image_mean            — mean for image normalization [ENCODER_IMAGE_CHANNELS], each value for each channel
+// @param image_std             — std dev for image normalization [ENCODER_IMAGE_CHANNELS],
+//                                each value for each channel
 // @param width                 — image width
 // @param patch_size            — patch side size
 // @param merge_size            — block side size for merger (how many patches merge in 1 token)
 // @param temporal_patch_size   — frames count per patch
-// @param length                — number of elements in patches (rows * patch_dim), one thread per element
+// @param rows                  — number of patch rows; grid is [patch_dim, rows], one thread per element
 template <typename T>
 VARIANTS(T, bfloat)
 PUBLIC KERNEL(VisionPatchify)(
@@ -51,13 +53,13 @@ PUBLIC KERNEL(VisionPatchify)(
     constant uint& patch_size,
     constant uint& merge_size,
     constant uint& temporal_patch_size,
-    constant uint& length,
-    const uint output_index AXIS(length, 256)
+    constant uint& rows,
+    const uint patch_col AXIS(3 * temporal_patch_size * patch_size * patch_size, 256),
+    const uint patch_row AXIS(rows, 1)
 ) {
+  static_assert(ENCODER_IMAGE_CHANNELS == 3, "ENCODER_IMAGE_CHANNELS must match the dispatch expression");
   const uint patch_area = patch_size * patch_size;
-  const uint patch_dim = CHANNELS * temporal_patch_size * patch_area;
-  const uint patch_row = output_index / patch_dim;
-  const uint patch_col = output_index % patch_dim;
+  const uint patch_dim = ENCODER_IMAGE_CHANNELS * temporal_patch_size * patch_area;
 
   const uint channel = patch_col / (temporal_patch_size * patch_area);
   const uint y_in_patch = (patch_col % patch_area) / patch_size;
@@ -68,8 +70,8 @@ PUBLIC KERNEL(VisionPatchify)(
   const uint y = patch_position.y * patch_size + y_in_patch;
   const uint x = patch_position.x * patch_size + x_in_patch;
 
-  const uint pixel_idx = (y * width + x) * CHANNELS + channel;
+  const uint pixel_idx = (y * width + x) * ENCODER_IMAGE_CHANNELS + channel;
   const float pixel = static_cast<float>(pixels[pixel_idx]) / MAX_CHANNEL_VALUE;
   const float normalized_pixel = (pixel - image_mean[channel]) / image_std[channel];
-  patches[output_index] = static_cast<T>(normalized_pixel);
+  patches[patch_row * patch_dim + patch_col] = static_cast<T>(normalized_pixel);
 }

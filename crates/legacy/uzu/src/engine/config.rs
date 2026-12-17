@@ -2,7 +2,7 @@ use std::env;
 
 use serde::{Deserialize, Serialize};
 
-use crate::storage::DownloadManagerType;
+use crate::storage::{DownloadManagerType, StorageMode};
 
 pub const KEY_MIRAI_API_KEY: &str = "MIRAI_API_KEY";
 pub const KEY_LOCAL_PATH: &str = "LOCAL_PATH";
@@ -14,7 +14,7 @@ pub const KEY_XAI_API_KEY: &str = "XAI_API_KEY";
 pub const KEY_BASETEN_API_KEY: &str = "BASETEN_API_KEY";
 pub const KEY_OPENROUTER_API_KEY: &str = "OPENROUTER_API_KEY";
 
-#[bindings::export(Structure(Class))]
+#[mirai_bindings::export(Structure(Class))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct EngineConfig {
@@ -38,6 +38,9 @@ pub struct EngineConfig {
     pub allow_lmstudio_usage: bool,
     #[serde(default)]
     pub download_manager_type: DownloadManagerType,
+    /// How managed downloads are kept under the base path.
+    #[serde(default)]
+    pub storage_mode: StorageMode,
 }
 
 fn enabled() -> bool {
@@ -66,18 +69,19 @@ impl Default for EngineConfig {
             allow_ollama_usage: false,
             allow_lmstudio_usage: false,
             download_manager_type: DownloadManagerType::default(),
+            storage_mode: StorageMode::default(),
         }
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl EngineConfig {
-    #[bindings::export(Method(Factory))]
+    #[mirai_bindings::export(Method(Factory))]
     pub fn create() -> Self {
         Self::default()
     }
 
-    #[bindings::export(Method(Factory))]
+    #[mirai_bindings::export(Method(Factory))]
     pub fn from_env() -> Self {
         Self {
             mirai_api_key: env::var(KEY_MIRAI_API_KEY).ok(),
@@ -94,9 +98,9 @@ impl EngineConfig {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl EngineConfig {
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_base_path(
         &self,
         base_path: Option<String>,
@@ -107,7 +111,7 @@ impl EngineConfig {
         }
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_use_mirai_registry(
         &self,
         use_mirai_registry: bool,
@@ -118,7 +122,7 @@ impl EngineConfig {
         }
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_measure_energy(
         &self,
         measure_energy: bool,
@@ -129,7 +133,7 @@ impl EngineConfig {
         }
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_mirai_api_key(
         &self,
         mirai_api_key: String,
@@ -140,7 +144,7 @@ impl EngineConfig {
         }
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_local_path(
         &self,
         local_path: String,
@@ -151,7 +155,7 @@ impl EngineConfig {
         }
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_huggingface_api_key(
         &self,
         huggingface_api_key: String,
@@ -162,7 +166,7 @@ impl EngineConfig {
         }
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_openai_api_key(
         &self,
         openai_api_key: String,
@@ -173,7 +177,7 @@ impl EngineConfig {
         }
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_anthropic_api_key(
         &self,
         anthropic_api_key: String,
@@ -184,7 +188,7 @@ impl EngineConfig {
         }
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_gemini_api_key(
         &self,
         gemini_api_key: String,
@@ -195,7 +199,7 @@ impl EngineConfig {
         }
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_xai_api_key(
         &self,
         xai_api_key: String,
@@ -206,7 +210,7 @@ impl EngineConfig {
         }
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_baseten_api_key(
         &self,
         baseten_api_key: String,
@@ -217,7 +221,7 @@ impl EngineConfig {
         }
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_openrouter_api_key(
         &self,
         openrouter_api_key: String,
@@ -228,7 +232,7 @@ impl EngineConfig {
         }
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_allow_ollama_usage(
         &self,
         allow_ollama_usage: bool,
@@ -239,7 +243,7 @@ impl EngineConfig {
         }
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_allow_lmstudio_usage(
         &self,
         allow_lmstudio_usage: bool,
@@ -250,13 +254,24 @@ impl EngineConfig {
         }
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_download_manager_type(
         &self,
         download_manager_type: DownloadManagerType,
     ) -> Self {
         Self {
             download_manager_type,
+            ..self.clone()
+        }
+    }
+
+    #[mirai_bindings::export(Method)]
+    pub fn with_storage_mode(
+        &self,
+        storage_mode: StorageMode,
+    ) -> Self {
+        Self {
+            storage_mode,
             ..self.clone()
         }
     }

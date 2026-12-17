@@ -18,7 +18,6 @@ pub use buffer::{
 };
 pub use command_buffer::{
     CommandBuffer, CommandBufferCompleted, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending,
-    Encoder, Pending,
 };
 pub use context::Context;
 pub use device_capabilities::DeviceCapabilities;

@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, Encoder, Kernels,
+        Backend, BufferMut, BufferRef, Kernels,
         gpu_types::confidence_head::{ConfidenceHeadParams, POOL_INPUTS},
         kernel::ConfidenceHeadNodesKernel,
     },
@@ -60,7 +60,7 @@ impl<B: Backend> Nodes<B> {
         node_inputs: impl BufferMut<B>,
         params: ConfidenceHeadParams,
         rows: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) {
         self.kernel.encode(
             residual_logits,

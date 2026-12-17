@@ -63,7 +63,7 @@ pub enum MatmulA<T> {
         group_sums: Option<T>,
         quantization: ActivationQuantization,
     },
-    Trellis {
+    OpenTrellis {
         values: T,
         column_group_sums: T,
         scales: T,
@@ -107,11 +107,11 @@ impl<T> MatmulA<T> {
                 group_sums: group_sums.as_ref(),
                 quantization: *quantization,
             },
-            Self::Trellis {
+            Self::OpenTrellis {
                 values,
                 column_group_sums,
                 scales,
-            } => MatmulA::Trellis {
+            } => MatmulA::OpenTrellis {
                 values,
                 column_group_sums,
                 scales,

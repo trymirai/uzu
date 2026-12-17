@@ -3,6 +3,7 @@
 #include <metal_stdlib>
 #include "../common/defines.h"
 #include "../common/thread_context.h"
+#include "../common/vector_access.h"
 #include "../generated/hadamard_order.h"
 
 using namespace metal;
@@ -13,25 +14,27 @@ static_assert(
     "Hadamard transform block size must match the Metal SIMD width"
 );
 
-template <typename T>
-static METAL_FUNC vec<T, 4> load_vec4(const device T* source) {
-  return *reinterpret_cast<const device packed_vec<T, 4>*>(source);
-}
-
-template <typename T>
-static METAL_FUNC vec<T, 4> load_vec4(const threadgroup T* source) {
-  return *reinterpret_cast<const threadgroup packed_vec<T, 4>*>(source);
-}
-
-template <typename T, typename SourceT>
-static METAL_FUNC void store_vec4(device T* destination, const vec<SourceT, 4> source) {
-  *reinterpret_cast<device packed_vec<T, 4>*>(destination) = vec<T, 4>(source);
-}
-
 // Preprocessor form: host codegen expands it inside GROUPS(...) expressions, which cannot see constexprs.
 #define HADAMARD_VECTOR_SIZE 4
 
 namespace hadamard {
+
+static METAL_FUNC float apply_sign(float value, const device uint* words, uint index) {
+  const uint mask = (words[index / 32] >> (index % 32)) << 31;
+  return as_type<float>(as_type<uint>(value) ^ mask);
+}
+
+static METAL_FUNC float4 apply_signs(float4 values, const device uint* words, uint first) {
+  const uint bits = words[first / 32] >> (first % 32);
+  return select(values, -values, (uint4(bits) & uint4(1, 2, 4, 8)) != 0);
+}
+
+static METAL_FUNC bfloat4 apply_signs(bfloat4 values, const device uint* words, uint first) {
+  const uint bits = (words[first / 32] >> (first % 32)) & 15u;
+  // Scatter bits 0..3 to the sign bits of two pairs of bfloat values.
+  const uint2 mask = (bits * uint2(0x40008000u, 0x10002000u)) & 0x80008000u;
+  return as_type<bfloat4>(as_type<uint2>(values) ^ mask);
+}
 
 /// Normalized Walsh-Hadamard transform of `VALUES_PER_LANE` values in each of `LANES` lanes.
 template <ushort VALUES_PER_LANE, ushort LANES, ushort LANE_MASK = LANES - 1>
@@ -84,6 +87,8 @@ static METAL_FUNC float4 simdgroup_transform_vector(ushort lane_index, float4 la
   thread float* values = reinterpret_cast<thread float*>(&lane_values);
   if (hadamard_size == METAL_SIMD_SIZE * VECTOR_SIZE) {
     simdgroup_transform<VECTOR_SIZE, METAL_SIMD_SIZE>(lane_index, values);
+  } else if (hadamard_size == 64) {
+    simdgroup_transform<VECTOR_SIZE, 64 / VECTOR_SIZE>(lane_index, values);
   } else {
     simdgroup_transform<VECTOR_SIZE, LANES_PER_BLOCK>(lane_index, values);
   }

@@ -1,5 +1,6 @@
 #pragma once
 #include <metal_stdlib>
+#include "defines.h"
 
 // Apple GPU per-load / per-store device cache-control intrinsics.
 // Supports arithmetic scalars and vectors up to 16 bytes; each call lowers to one native load/store.
@@ -33,8 +34,6 @@ constant constexpr bool is_cache_control_v =
 template <typename T, int N>
 constant constexpr bool is_cache_control_v<T __attribute__((ext_vector_type(N)))> =
     is_cache_control_v<T> && (N == 2 || N == 3 || N == 4 || N == 8 || N == 16) && sizeof(T) * N <= 16;
-
-constant constexpr int MTL_GPU_FAMILY_APPLE9 = 1009;
 
 template <CachePolicy Policy, typename T, metal::enable_if_t<is_cache_control_v<T>, int> = 0>
 T load_cache_control_agx3(const device T* p) __attribute__((pure));

@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder, Kernels,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Kernels,
         gpu_types::{activation_transform::ActivationTransformOp, hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE},
         kernel::{
             ActivationTransformKernel,
@@ -18,7 +18,7 @@ fn assert_row_width(element_count: u32) {
 }
 
 pub const MAX_HADAMARD_BLOCK_SIZE: u32 = 128;
-pub const SUPPORTED_HADAMARD_BLOCK_SIZES: [u32; 2] = [HADAMARD_TRANSFORM_BLOCK_SIZE, MAX_HADAMARD_BLOCK_SIZE];
+pub const SUPPORTED_HADAMARD_BLOCK_SIZES: [u32; 3] = [HADAMARD_TRANSFORM_BLOCK_SIZE, 64, MAX_HADAMARD_BLOCK_SIZE];
 pub const ACTIVATION_SCALE_GROUP_SIZE: u32 = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +42,18 @@ impl ActivationQuantization {
             sum_group_size: emit_group_sums.then_some(weight_group_size),
             code_layout,
         })
+    }
+
+    pub fn per_row(width: u32) -> Option<Self> {
+        ((512..=32_768).contains(&width) && width.is_multiple_of(512)).then_some(Self {
+            scale_group_size: width,
+            sum_group_size: Some(width),
+            code_layout: Int8CodeLayout::Sequential,
+        })
+    }
+
+    pub const fn is_per_row(self) -> bool {
+        self.scale_group_size > ACTIVATION_SCALE_GROUP_SIZE
     }
 
     pub const fn scale_group_size(self) -> u32 {
@@ -86,7 +98,7 @@ impl<B: Backend> ActivationTransform<B> {
                 block_k,
                 bits,
             } => (false, HADAMARD_TRANSFORM_BLOCK_SIZE, block_k, bits),
-            ActivationFormat::Bf16 | ActivationFormat::Trellis => {
+            ActivationFormat::Bf16 | ActivationFormat::OpenTrellis => {
                 (false, HADAMARD_TRANSFORM_BLOCK_SIZE, HADAMARD_TRANSFORM_BLOCK_SIZE, 0)
             },
         };
@@ -158,7 +170,7 @@ impl<B: Backend> ActivationTransform<B> {
             ActivationFormat::PackedHalf {
                 ..
             } => ActivationTransformOp::PackHalf,
-            ActivationFormat::Bf16 | ActivationFormat::Trellis => unreachable!(),
+            ActivationFormat::Bf16 | ActivationFormat::OpenTrellis => unreachable!(),
         };
         Self::new(context, data_type, None, op, hadamard_size, false, quantization)
     }
@@ -169,7 +181,7 @@ impl<B: Backend> ActivationTransform<B> {
         rht_factors: Option<impl BufferRef<B>>,
         batch_dim: u32,
         input_dim: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<MatmulA<B::ScratchBuffer>, B::Error> {
         if let ActivationFormat::PackedHalf {
             block_k,
@@ -230,7 +242,7 @@ impl<B: Backend> ActivationTransform<B> {
         rht_factors: Option<impl BufferRef<B>>,
         batch_size: u32,
         element_count: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) {
         assert!(self.format == ActivationFormat::Bf16 && !self.in_place && !self.has_bias);
         assert_row_width(element_count);
@@ -244,6 +256,7 @@ impl<B: Backend> ActivationTransform<B> {
             rht_factors,
             batch_size,
             element_count,
+            element_count,
             None::<&mut B::ScratchBuffer>,
             command_buffer,
         );
@@ -256,8 +269,22 @@ impl<B: Backend> ActivationTransform<B> {
         bias: Option<&B::GlobalGpuBuffer>,
         batch_size: u32,
         element_count: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) {
+        self.encode_fp_strided(data, rht_factors, bias, batch_size, element_count, element_count, command_buffer);
+    }
+
+    pub fn encode_fp_strided(
+        &self,
+        data: impl BufferMut<B>,
+        rht_factors: Option<impl BufferRef<B>>,
+        bias: Option<&B::GlobalGpuBuffer>,
+        batch_size: u32,
+        element_count: u32,
+        row_stride: u32,
+        command_buffer: &mut B::Encoder,
+    ) {
+        assert!(row_stride >= element_count);
         assert!(self.format == ActivationFormat::Bf16 && self.in_place && self.has_bias == bias.is_some());
         assert_row_width(element_count);
         self.kernel.encode(
@@ -270,6 +297,7 @@ impl<B: Backend> ActivationTransform<B> {
             rht_factors,
             batch_size,
             element_count,
+            row_stride,
             None::<&mut B::ScratchBuffer>,
             command_buffer,
         );
@@ -284,12 +312,15 @@ impl<B: Backend> ActivationTransform<B> {
         rht_factors: Option<impl BufferRef<B>>,
         batch_size: u32,
         element_count: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) {
         let ActivationFormat::Int8(quantization) = self.format else {
             panic!("quantized activation transform required")
         };
         assert_row_width(element_count);
+        if quantization.is_per_row() {
+            assert_eq!(element_count, quantization.scale_group_size());
+        }
         assert!(
             element_count.is_multiple_of(quantization.scale_group_size()),
             "quantized activation row ({element_count}) must be a multiple of scale group ({})",
@@ -308,6 +339,7 @@ impl<B: Backend> ActivationTransform<B> {
             rht_factors,
             batch_size,
             element_count,
+            element_count,
             None::<&mut B::ScratchBuffer>,
             command_buffer,
         );
@@ -320,7 +352,7 @@ impl<B: Backend> ActivationTransform<B> {
         rht_factors: Option<impl BufferRef<B>>,
         batch_size: u32,
         element_count: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) {
         assert!(matches!(self.format, ActivationFormat::PackedHalf { .. }) && batch_size <= 8);
         assert_row_width(element_count);
@@ -333,6 +365,7 @@ impl<B: Backend> ActivationTransform<B> {
             None::<&mut B::ScratchBuffer>,
             rht_factors,
             batch_size,
+            element_count,
             element_count,
             Some(output),
             command_buffer,

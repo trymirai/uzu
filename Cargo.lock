@@ -644,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "backend-remote"
-version = "0.7.14"
+version = "0.7.16"
 dependencies = [
  "async-openai",
  "futures",
@@ -698,7 +698,7 @@ checksum = "3a8241f3ebb85c056b509d4327ad0358fbbba6ffb340bf388f26350aeda225b1"
 
 [[package]]
 name = "benchmarks-uzu"
-version = "0.7.14"
+version = "0.7.16"
 dependencies = [
  "anyhow",
  "bindgen",
@@ -739,36 +739,6 @@ dependencies = [
  "rustc-hash 2.1.3",
  "shlex 1.3.0",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "bindings"
-version = "0.7.14"
-dependencies = [
- "convert_case 0.12.0",
- "heck 0.5.0",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "bindings-types"
-version = "0.7.14"
-dependencies = [
- "bindings",
- "inventory",
- "js-sys",
- "napi",
- "napi-build",
- "napi-derive",
- "pyo3",
- "pyo3-async-runtimes",
- "pyo3-build-config",
- "pyo3-stub-gen",
- "uniffi",
- "wasm-bindgen",
- "wasm-bindgen-test",
 ]
 
 [[package]]
@@ -1356,7 +1326,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "cli"
-version = "0.7.14"
+version = "0.7.16"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1398,7 +1368,7 @@ dependencies = [
 
 [[package]]
 name = "cli-tools"
-version = "0.7.14"
+version = "0.7.16"
 dependencies = [
  "anyhow",
  "clap",
@@ -2280,17 +2250,15 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "download-manager"
-version = "0.7.14"
+version = "0.7.16"
 dependencies = [
  "async-trait",
- "bindings",
- "bindings-types",
  "block2",
  "bon",
  "futures-util",
- "inventory",
  "kiban",
  "libc",
+ "mirai-bindings",
  "mock-registry",
  "napi",
  "napi-build",
@@ -3393,7 +3361,7 @@ dependencies = [
 
 [[package]]
 name = "hanashi"
-version = "0.7.14"
+version = "0.7.16"
 dependencies = [
  "indexmap 2.14.2",
  "jiff",
@@ -4245,7 +4213,7 @@ dependencies = [
 
 [[package]]
 name = "json-transform"
-version = "0.7.14"
+version = "0.7.16"
 dependencies = [
  "fancy-regex 0.19.2",
  "indexmap 2.14.2",
@@ -4327,7 +4295,7 @@ dependencies = [
 
 [[package]]
 name = "kanka"
-version = "0.7.14"
+version = "0.7.16"
 dependencies = [
  "libc",
  "obfstr",
@@ -4347,7 +4315,7 @@ dependencies = [
 
 [[package]]
 name = "keisoku"
-version = "0.7.14"
+version = "0.7.16"
 dependencies = [
  "bitflags 2.13.2",
  "kanka",
@@ -4390,7 +4358,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kiban"
-version = "0.7.14"
+version = "0.7.16"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -4794,16 +4762,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "minicov"
-version = "0.3.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4869b6a491569605d66d3952bcdf03df789e5b536e5f0cf7758a7f08a55ae24d"
-dependencies = [
- "cc",
- "walkdir",
-]
-
-[[package]]
 name = "minijinja"
 version = "3.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4867,8 +4825,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "mirai-bindings"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "679cdcbc2b25802a482cec4bd635f266e9116288b81301185c9d1d5e9aa8256e"
+dependencies = [
+ "inventory",
+ "js-sys",
+ "mirai-bindings-macros",
+ "napi",
+ "pyo3",
+ "pyo3-stub-gen",
+ "uniffi",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "mirai-bindings-macros"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b223b4b40659e09067e928507e0883b66dabb2f07413fb13e3a8da2eab327e5a"
+dependencies = [
+ "convert_case 0.12.0",
+ "heck 0.5.0",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "mirai-gui"
-version = "0.7.14"
+version = "0.7.16"
 dependencies = [
  "block2",
  "dirs",
@@ -4898,7 +4885,7 @@ dependencies = [
 
 [[package]]
 name = "mock-registry"
-version = "0.7.14"
+version = "0.7.16"
 dependencies = [
  "bitflags 2.13.2",
  "bytesize",
@@ -5064,19 +5051,17 @@ dependencies = [
 
 [[package]]
 name = "nagare"
-version = "0.7.14"
+version = "0.7.16"
 dependencies = [
  "async-trait",
- "bindings",
- "bindings-types",
  "blake3",
  "bon",
  "futures",
  "hanashi",
  "indexmap 2.14.2",
- "inventory",
  "keisoku",
  "kiban",
+ "mirai-bindings",
  "nagare-macros",
  "napi",
  "napi-build",
@@ -5103,7 +5088,7 @@ dependencies = [
 
 [[package]]
 name = "nagare-macros"
-version = "0.7.14"
+version = "0.7.16"
 dependencies = [
  "proc-macro-crate 3.5.0",
  "proc-macro2",
@@ -8093,14 +8078,12 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "shoji"
-version = "0.7.14"
+version = "0.7.16"
 dependencies = [
- "bindings",
- "bindings-types",
  "futures",
  "hound",
  "indexmap 2.14.2",
- "inventory",
+ "mirai-bindings",
  "napi",
  "napi-build",
  "napi-derive",
@@ -9313,7 +9296,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "token-stream-parser"
-version = "0.7.14"
+version = "0.7.16"
 dependencies = [
  "indexmap 2.14.2",
  "json-transform",
@@ -10129,12 +10112,10 @@ dependencies = [
 
 [[package]]
 name = "uzu"
-version = "0.7.14"
+version = "0.7.16"
 dependencies = [
  "async-openai",
  "backend-remote",
- "bindings",
- "bindings-types",
  "bon",
  "dirs",
  "dotenvy",
@@ -10147,9 +10128,9 @@ dependencies = [
  "image",
  "indexmap 2.14.2",
  "indicatif",
- "inventory",
  "jni 0.22.4",
  "kiban",
+ "mirai-bindings",
  "mock-registry",
  "nagare",
  "napi",
@@ -10174,6 +10155,8 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "sha1",
+ "sha2",
  "shoji",
  "sysinfo",
  "tempfile",
@@ -10196,7 +10179,7 @@ dependencies = [
 
 [[package]]
 name = "uzu-engine"
-version = "0.7.14"
+version = "0.7.16"
 dependencies = [
  "anyhow",
  "ash",
@@ -10264,7 +10247,7 @@ dependencies = [
 
 [[package]]
 name = "uzu-engine-macros"
-version = "0.7.14"
+version = "0.7.16"
 dependencies = [
  "quote",
  "syn 3.0.10",
@@ -10444,44 +10427,6 @@ checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
 ]
-
-[[package]]
-name = "wasm-bindgen-test"
-version = "0.3.80"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b4913c0ade07e01ab574b20d2741538f070efa12cb7a1a1e2d5df6ea41cf522"
-dependencies = [
- "cast",
- "js-sys",
- "libm",
- "minicov",
- "nu-ansi-term",
- "num-traits",
- "oorandom",
- "serde",
- "serde_json",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wasm-bindgen-test-macro",
- "wasm-bindgen-test-shared",
-]
-
-[[package]]
-name = "wasm-bindgen-test-macro"
-version = "0.3.80"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "238071aa4c5b268e57d21018621a2e2403c29dd11c55dbdf790ed47fdb9241c0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "wasm-bindgen-test-shared"
-version = "0.2.130"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ab365ce29ba0232367502b2894556ae77a9c214d33dbf453fdba7f586905918"
 
 [[package]]
 name = "wasm-streams"

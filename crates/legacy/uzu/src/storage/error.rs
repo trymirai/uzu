@@ -1,6 +1,6 @@
 use shoji::types::model::ModelIdentifier;
 
-#[bindings::export(Error)]
+#[mirai_bindings::export(Error)]
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum StorageError {
@@ -29,6 +29,14 @@ pub enum StorageError {
     },
     #[error("Stopped before finishing")]
     Stopped {},
+    #[error("The cache at {path} is in format {found}; this version of uzu works with format {supported}")]
+    UnsupportedFormat {
+        path: String,
+        found: String,
+        supported: u32,
+    },
+    #[error("Content-addressed storage needs hard links, which this platform does not have")]
+    UnsupportedMode {},
 }
 
 impl From<std::io::Error> for StorageError {

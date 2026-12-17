@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::basic::{Grammar, SamplingMethod, SamplingPolicy, SamplingSeed};
 
-#[bindings::export(Structure(Class))]
+#[mirai_bindings::export(Structure(Class))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ChatReplyConfig {
     pub token_limit: Option<u32>,
@@ -15,17 +15,17 @@ pub struct ChatReplyConfig {
     pub sampling_seed: SamplingSeed,
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl ChatReplyConfig {
-    #[bindings::export(Method(Factory))]
+    #[mirai_bindings::export(Method(Factory))]
     pub fn create() -> Self {
         Self::default()
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl ChatReplyConfig {
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_token_limit(
         &self,
         token_limit: Option<u32>,
@@ -36,7 +36,7 @@ impl ChatReplyConfig {
         }
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_sampling_policy(
         &self,
         sampling_policy: SamplingPolicy,
@@ -47,7 +47,7 @@ impl ChatReplyConfig {
         }
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_sampling_method(
         &self,
         sampling_method: SamplingMethod,
@@ -60,7 +60,7 @@ impl ChatReplyConfig {
         }
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_tool_turn_limit(
         &self,
         tool_turn_limit: Option<u32>,
@@ -71,7 +71,7 @@ impl ChatReplyConfig {
         }
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_grammar(
         &self,
         grammar: Option<Grammar>,
@@ -82,7 +82,7 @@ impl ChatReplyConfig {
         }
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_sampling_seed(
         &self,
         sampling_seed: SamplingSeed,

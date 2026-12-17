@@ -2,7 +2,10 @@ use half::{bf16, f16};
 use num_traits::Float;
 use uzu_engine_macros::kernel;
 
-use crate::{backends::cpu::kernel::activation_transform::hadamard_transform, data_type::DataTypeRepr};
+use crate::{
+    backends::cpu::kernel::activation_transform::{apply_signs, hadamard_transform},
+    data_type::DataTypeRepr,
+};
 
 #[kernel(Normalization)]
 #[variants(InputT, f32, f16, bf16)]
@@ -20,12 +23,11 @@ pub fn normalization<
     #[optional(has_biases)] biases: Option<*const AffineT>,
     output: *mut OutputT,
     #[optional(copy_to_shortcut)] shortcut: Option<*mut InputT>,
-    #[optional(use_hadamard)] hadamard_factors: Option<*const i32>,
+    #[optional(use_hadamard)] hadamard_factors: Option<*const u32>,
     batch_size: u32,
     element_count: u32,
     epsilon: f32,
     scale_offset: f32,
-    mixture_size: u32,
     #[specialize] in_place: bool,
     #[specialize] subtract_mean: bool,
     #[specialize] full_layer: bool,
@@ -57,7 +59,6 @@ pub fn normalization<
 
     for batch in 0..(batch_size as usize) {
         let batch_offset = batch * element_count;
-        let affine_offset = (batch % mixture_size as usize) * element_count;
 
         // Compute mean / rms_inv (+ residual add or copy to shortcut)
         let mut sum = AccumT::zero();
@@ -95,7 +96,7 @@ pub fn normalization<
             };
             let mut normalized: AccumT = (input_val - mean) * rms_inv;
             if has_scales {
-                let scale_val = unsafe { AccumT::from(*scales.unwrap().add(affine_offset + i)).unwrap() };
+                let scale_val = unsafe { AccumT::from(*scales.unwrap().add(i)).unwrap() };
                 let scale_with_offset = scale_val + scale_offset;
                 normalized = if full_layer {
                     normalized * scale_with_offset
@@ -108,18 +109,19 @@ pub fn normalization<
                 normalized = AccumT::from(OutputT::from(normalized).unwrap()).unwrap();
             }
             if has_biases {
-                normalized = normalized + unsafe { AccumT::from(*biases.unwrap().add(affine_offset + i)).unwrap() };
+                normalized = normalized + unsafe { AccumT::from(*biases.unwrap().add(i)).unwrap() };
             }
             row[i] = normalized;
         }
 
         // Input RHT like the Metal kernel: apply the factors, then transform each block
         if let Some(factors) = hadamard_factors {
+            let factors = unsafe { std::slice::from_raw_parts(factors, element_count / 32) };
             for block_start in (0..element_count).step_by(hadamard_size as usize) {
                 for (lane, value) in block.iter_mut().enumerate() {
-                    let factor = unsafe { *factors.add(block_start + lane) } as f32;
-                    *value = row[block_start + lane].to_f32().unwrap() * factor;
+                    *value = row[block_start + lane].to_f32().unwrap();
                 }
+                apply_signs(&mut block, &factors[block_start / 32..]);
                 hadamard_transform(&mut block);
                 for (lane, &value) in block.iter().enumerate() {
                     row[block_start + lane] = AccumT::from(value).unwrap();

@@ -2,12 +2,11 @@
 #include "../common/defines.h"
 #include "../common/dsl.h"
 #include "../common/thread_context.h"
-#include "../common/threadgroup_reduce.h"
 #include "../hadamard_transform/hadamard_transform.h"
 
 using namespace metal;
 
-#define BLOCK_SIZE 1024
+#define BLOCK_SIZE (METAL_SIMD_SIZE * METAL_SIMD_SIZE)
 
 UZU_CONST uint VALUES_PER_THREAD = 4;
 static_assert(VALUES_PER_THREAD == hadamard::VECTOR_SIZE, "rotation needs 4 values per lane");
@@ -25,12 +24,11 @@ PUBLIC KERNEL(Normalization)(
     const device AffineT* biases OPTIONAL(has_biases),
     device OutputT* output,
     device InputT* shortcut OPTIONAL(copy_to_shortcut),
-    const device int32_t* hadamard_factors OPTIONAL(use_hadamard),
+    const device uint* hadamard_factors OPTIONAL(use_hadamard),
     constant uint& batch_size,
     constant uint& element_count,
     constant float& epsilon,
     constant float& scale_offset,
-    constant uint& mixture_size,
     const bool in_place SPECIALIZE,
     const bool subtract_mean SPECIALIZE,
     const bool full_layer SPECIALIZE,
@@ -41,6 +39,7 @@ PUBLIC KERNEL(Normalization)(
     const bool has_biases SPECIALIZE,
     const bool has_scales SPECIALIZE,
     threadgroup AccumT shared_sum[METAL_SIMD_SIZE],
+    threadgroup AccumT shared_squares[METAL_SIMD_SIZE],
     const ThreadContext thread_context,
     const uint batch_idx GROUPS(batch_size),
     const uint thread_in_row THREADS(BLOCK_SIZE)
@@ -50,7 +49,6 @@ PUBLIC KERNEL(Normalization)(
   }
 
   const uint batch_offset = batch_idx * element_count;
-  const uint affine_offset = (batch_idx % mixture_size) * element_count;
   input += batch_offset;
   output += batch_offset;
   if (copy_to_shortcut) {
@@ -84,22 +82,23 @@ PUBLIC KERNEL(Normalization)(
   }
 
   // Step 2 - threads reduce their partial sums / sums of squares
-  AccumT total_sum;
-  if (subtract_mean) {
-    total_sum =
-        threadgroup_cooperative_reduce<SimdReduceSum<AccumT>, BLOCK_SIZE>(thread_sum, shared_sum, thread_context);
+  const uint lane = thread_context.simd_lane_id;
+  const uint group = thread_context.simdgroup_index;
+  const AccumT squares = simd_sum(thread_sum_of_squares);
+  if (lane == 0) {
+    shared_squares[group] = squares;
   }
-  AccumT total_sum_of_squares = threadgroup_cooperative_reduce<SimdReduceSum<AccumT>, BLOCK_SIZE>(
-      thread_sum_of_squares,
-      shared_sum,
-      thread_context
-  );
+  if (subtract_mean) {
+    const AccumT sum = simd_sum(thread_sum);
+    if (lane == 0) {
+      shared_sum[group] = sum;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // And calculate mean/var/rms_inv from it
-  AccumT mean = static_cast<AccumT>(0.0f);
-  if (subtract_mean) {
-    mean = total_sum / static_cast<AccumT>(element_count);
-  }
+  const AccumT total_sum_of_squares = simd_sum(shared_squares[lane]);
+  const AccumT mean = subtract_mean ? simd_sum(shared_sum[lane]) / static_cast<AccumT>(element_count) : 0.0f;
 
   AccumT var = total_sum_of_squares / static_cast<AccumT>(element_count) - mean * mean;
 
@@ -117,12 +116,12 @@ PUBLIC KERNEL(Normalization)(
       vec<InputT, VALUES_PER_THREAD> xs = residual_add ? load_vec4(shortcut + first) : load_vec4(input + first);
       METAL_PRAGMA_UNROLL
       for (uint k = 0; k < VALUES_PER_THREAD; ++k) {
-        const uint affine_index = affine_offset + first + k;
+        const uint index = first + k;
         AccumT normalized = (static_cast<AccumT>(xs[k]) - mean) * rms_inv;
         // If full_layer, normalize and scale in AccumT, cast to OutputT at the end
         // If not, cast to OutputT after normalize, scale in OutputT
         if (has_scales) {
-          AccumT scale = static_cast<AccumT>(scales[affine_index]) + static_cast<AccumT>(scale_offset);
+          AccumT scale = static_cast<AccumT>(scales[index]) + static_cast<AccumT>(scale_offset);
           normalized = full_layer ? normalized * scale
                                   : static_cast<AccumT>(static_cast<OutputT>(normalized) * static_cast<OutputT>(scale));
         }
@@ -130,13 +129,13 @@ PUBLIC KERNEL(Normalization)(
           normalized = static_cast<AccumT>(static_cast<OutputT>(normalized));
         }
         if (has_biases) {
-          normalized += static_cast<AccumT>(biases[affine_index]);
+          normalized += static_cast<AccumT>(biases[index]);
         }
         values[k] = normalized;
         outs[k] = static_cast<OutputT>(normalized);
       }
       if (use_hadamard) {
-        values *= float4(load_vec4(hadamard_factors + first));
+        values = hadamard::apply_signs(values, hadamard_factors, first);
       }
     }
     if (use_hadamard) {

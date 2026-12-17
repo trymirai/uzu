@@ -145,13 +145,6 @@ jobs:
             ${{ matrix.features && format('--features {0}', join(matrix.features, ',')) || '' }} \
             ${{ matrix.crates && format('-p {0}', join(matrix.crates, ' -p ')) || '' }}
 
-      # Test the layer that converts values between JavaScript and Rust in the wasm build
-      - name: Run wasm tests
-        if: ${{ matrix.target == 'wasm32-unknown-unknown' }}
-        env:
-          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
-        run: cargo +stable test --target wasm32-unknown-unknown -p bindings-types --features bindings-wasm --tests
-
       - name: Check working tree
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: git diff --exit-code
@@ -327,7 +320,12 @@ jobs:
           java-version: '27'
 
       - name: Build the engine and its bindings
+        env:
+          # nightly-2026-12-18 fails to compile jni 0.22.4.
+          RUSTUP_TOOLCHAIN: nightly-2026-12-17
         run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
+          rustc -Vv
           cargo tools install kotlin
           cargo tools build kotlin --targets android
 

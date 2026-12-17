@@ -1,7 +1,7 @@
 use hound::{SampleFormat, WavSpec, WavWriter};
 use serde::{Deserialize, Serialize};
 
-#[bindings::export(Error)]
+#[mirai_bindings::export(Error)]
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum PcmBatchError {
@@ -11,7 +11,7 @@ pub enum PcmBatchError {
     },
 }
 
-#[bindings::export(Structure(Class))]
+#[mirai_bindings::export(Structure(Class))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PcmBatch {
     pub samples: Vec<f64>,
@@ -26,19 +26,19 @@ impl PcmBatch {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl PcmBatch {
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn batch_size(&self) -> u32 {
         self.lengths.len() as u32
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn total_frames(&self) -> u32 {
         self.lengths.iter().sum::<_>()
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn duration(&self) -> f64 {
         if self.sample_rate == 0 {
             return 0.0;
@@ -47,9 +47,9 @@ impl PcmBatch {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl PcmBatch {
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn save_as_wav(
         &self,
         path: String,

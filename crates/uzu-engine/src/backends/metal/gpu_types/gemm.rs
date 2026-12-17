@@ -37,6 +37,11 @@ pub enum GemmTiling {
     Tile8x32x128_Simdgroups1x2x4,
     Tile16x32x32_Simdgroups2x1,
     Tile8x32x64_Simdgroups1x1x4,
+    Tile16x32x128_Simdgroups1x2x2,
+    Tile16x16x256_Simdgroups1x1x4,
+    Tile64x32x256_Simdgroups1x2,
+    Tile64x16x256_Simdgroups1x1x4,
+    Tile64x32x128_Simdgroups1x2x2,
 }
 
 pub const MXU_SIMDGROUP_BLOCK_K: u32 = 32;
@@ -53,6 +58,11 @@ impl GemmTiling {
             Self::Tile16x32x256_Simdgroups1x1x4 => 16,
             Self::Tile16x128x256_Simdgroups1x4 => 16,
             Self::Tile32x64x256_Simdgroups2x2 => 32,
+            Self::Tile16x32x128_Simdgroups1x2x2 => 16,
+            Self::Tile16x16x256_Simdgroups1x1x4 => 16,
+            Self::Tile64x32x256_Simdgroups1x2
+            | Self::Tile64x16x256_Simdgroups1x1x4
+            | Self::Tile64x32x128_Simdgroups1x2x2 => 64,
             Self::Tile64x32x256_Simdgroups4x1 => 64,
             Self::Tile64x64x256_Simdgroups2x2 => 64,
             Self::Tile128x128x256_Simdgroups4x4 => 128,
@@ -73,6 +83,10 @@ impl GemmTiling {
             Self::Tile16x32x256_Simdgroups1x1x4 => 32,
             Self::Tile16x128x256_Simdgroups1x4 => 128,
             Self::Tile32x64x256_Simdgroups2x2 => 64,
+            Self::Tile16x32x128_Simdgroups1x2x2 => 32,
+            Self::Tile16x16x256_Simdgroups1x1x4 => 16,
+            Self::Tile64x32x256_Simdgroups1x2 | Self::Tile64x32x128_Simdgroups1x2x2 => 32,
+            Self::Tile64x16x256_Simdgroups1x1x4 => 16,
             Self::Tile64x32x256_Simdgroups4x1 => 32,
             Self::Tile64x64x256_Simdgroups2x2 => 64,
             Self::Tile128x128x256_Simdgroups4x4 => 128,
@@ -93,6 +107,10 @@ impl GemmTiling {
             Self::Tile16x32x256_Simdgroups1x1x4 => 256,
             Self::Tile16x128x256_Simdgroups1x4 => 256,
             Self::Tile32x64x256_Simdgroups2x2 => 256,
+            Self::Tile16x32x128_Simdgroups1x2x2 => 128,
+            Self::Tile16x16x256_Simdgroups1x1x4 => 256,
+            Self::Tile64x32x256_Simdgroups1x2 | Self::Tile64x16x256_Simdgroups1x1x4 => 256,
+            Self::Tile64x32x128_Simdgroups1x2x2 => 128,
             Self::Tile64x32x256_Simdgroups4x1 => 256,
             Self::Tile64x64x256_Simdgroups2x2 => 256,
             Self::Tile128x128x256_Simdgroups4x4 => 256,
@@ -112,6 +130,11 @@ impl GemmTiling {
             Self::Tile16x32x256_Simdgroups1x1x4 => 1,
             Self::Tile16x128x256_Simdgroups1x4 => 1,
             Self::Tile32x64x256_Simdgroups2x2 => 2,
+            Self::Tile16x32x128_Simdgroups1x2x2 => 1,
+            Self::Tile16x16x256_Simdgroups1x1x4 => 1,
+            Self::Tile64x32x256_Simdgroups1x2
+            | Self::Tile64x16x256_Simdgroups1x1x4
+            | Self::Tile64x32x128_Simdgroups1x2x2 => 1,
             Self::Tile64x32x256_Simdgroups4x1 => 4,
             Self::Tile64x64x256_Simdgroups2x2 => 2,
             Self::Tile128x128x256_Simdgroups4x4 => 4,
@@ -132,6 +155,9 @@ impl GemmTiling {
             Self::Tile16x32x256_Simdgroups1x1x4 => 1,
             Self::Tile16x128x256_Simdgroups1x4 => 4,
             Self::Tile32x64x256_Simdgroups2x2 => 2,
+            Self::Tile16x32x128_Simdgroups1x2x2 => 2,
+            Self::Tile16x16x256_Simdgroups1x1x4 | Self::Tile64x16x256_Simdgroups1x1x4 => 1,
+            Self::Tile64x32x256_Simdgroups1x2 | Self::Tile64x32x128_Simdgroups1x2x2 => 2,
             Self::Tile64x32x256_Simdgroups4x1 => 1,
             Self::Tile64x64x256_Simdgroups2x2 => 2,
             Self::Tile128x128x256_Simdgroups4x4 => 4,
@@ -142,7 +168,10 @@ impl GemmTiling {
 
     pub const fn simdgroups_k(self) -> u32 {
         match self {
-            Self::Tile16x32x256_Simdgroups1x1x4
+            Self::Tile16x32x128_Simdgroups1x2x2 | Self::Tile64x32x128_Simdgroups1x2x2 => 2,
+            Self::Tile16x16x256_Simdgroups1x1x4
+            | Self::Tile64x16x256_Simdgroups1x1x4
+            | Self::Tile16x32x256_Simdgroups1x1x4
             | Self::Tile8x32x64_Simdgroups1x2x4
             | Self::Tile8x32x64_Simdgroups1x1x4
             | Self::Tile8x32x128_Simdgroups1x2x4 => 4,
@@ -157,6 +186,11 @@ impl GemmTiling {
                 | Self::Tile16x32x256_Simdgroups1x1x4
                 | Self::Tile16x128x256_Simdgroups1x4
                 | Self::Tile32x64x256_Simdgroups2x2
+                | Self::Tile16x32x128_Simdgroups1x2x2
+                | Self::Tile16x16x256_Simdgroups1x1x4
+                | Self::Tile64x32x256_Simdgroups1x2
+                | Self::Tile64x16x256_Simdgroups1x1x4
+                | Self::Tile64x32x128_Simdgroups1x2x2
                 | Self::Tile64x32x256_Simdgroups4x1
                 | Self::Tile64x64x256_Simdgroups2x2
                 | Self::Tile128x128x256_Simdgroups4x4

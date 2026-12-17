@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../common/unpack.h"
 #include "../matmul/common/fragment.h"
 #include "../matmul/common/simdgroup_fragment_ops.h"
 #include "kv_layout.h"
@@ -65,7 +66,7 @@ METAL_FUNC void stage_int8_tile(
         for (ushort chunk = 0; chunk < 4; ++chunk) {
           *reinterpret_cast<threadgroup half4*>(
               tile + vector / VECTORS_PER_ROW * ROW_STRIDE + vector % VECTORS_PER_ROW * 16 + chunk * 4
-          ) = half4(as_type<char4>(words[g][chunk]));
+          ) = unpack_word_i8_to_f16(words[g][chunk]);
         }
       }
     }

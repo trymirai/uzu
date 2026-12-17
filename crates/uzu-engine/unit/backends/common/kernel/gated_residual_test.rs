@@ -1,15 +1,17 @@
+#[cfg(backend = "metal")]
+use futures::executor::block_on;
 use half::bf16;
+#[cfg(backend = "metal")]
+use proptest::prelude::*;
+#[cfg(backend = "metal")]
+use rand::{RngExt, SeedableRng, rngs::SmallRng};
 use uzu_engine_macros::uzu_test;
 
 use crate::{
     backends::common::{
-        Backend, Context, Encoder, Kernels,
-        kernel::{
-            GatedResidualExpandKernel, GatedResidualLowRankActivationKernel, GatedResidualMixKernel,
-            GatedResidualUpdateKernel,
-        },
+        Backend, Context, Kernels,
+        kernel::{GatedResidualExpandKernel, GatedResidualWriteKernel},
     },
-    data_type::DataType,
     tests::{
         assert::assert_eq_float,
         helpers::{
@@ -18,201 +20,454 @@ use crate::{
         },
     },
 };
+#[cfg(backend = "metal")]
+use crate::{
+    backends::{
+        common::{
+            CommandBufferEncoding,
+            gpu_types::gated_residual::{GatedResidualReadWeights, GatedResidualWeightsFormat},
+            kernel::gated_residual::{GatedResidualPendingWrite, GatedResidualReadKernel},
+        },
+        cpu::Cpu,
+        metal::Metal,
+    },
+    data_type::DataType,
+};
 
-const ROWS: usize = 3;
-const STREAM_COUNT: usize = 4;
-const MODEL_DIM: usize = 40;
-const LOW_RANK_DIM: usize = 24;
-const EPSILON: f32 = 2e-2;
+#[cfg(backend = "metal")]
+const QWEN4_NORM_EPSILON: f32 = 1e-6;
+#[cfg(backend = "metal")]
+const QWEN4_NORM_SCALE_OFFSET: f32 = 1.0;
 
-fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
+#[cfg(backend = "metal")]
+struct ReadCaseData {
+    model_dim: u32,
+    stream_count: u32,
+    low_rank_dim: u32,
+    batch_dim: u32,
+    format: GatedResidualWeightsFormat,
+    has_write_gate: bool,
+    has_output_rht: bool,
+    stream: Vec<bf16>,
+    prev_write_gates: Option<Vec<f32>>,
+    prev_update: Option<Vec<bf16>>,
+    norm_scales: Vec<f32>,
+    down_weights: Vec<u8>,
+    down_scales: Option<Vec<bf16>>,
+    down_input_signs: Option<Vec<u32>>,
+    down_output_signs: Option<Vec<u32>>,
+    up_weights: Vec<u8>,
+    up_scales: Option<Vec<bf16>>,
+    up_input_signs: Option<Vec<u32>>,
+    up_output_signs: Option<Vec<u32>>,
+    write_weights: Option<Vec<bf16>>,
+    output_rht_signs: Option<Vec<u32>>,
 }
 
-fn values(
-    count: usize,
-    seed: usize,
-) -> Vec<bf16> {
-    (0..count).map(|index| bf16::from_f32(((index * 37 + seed * 11) % 97) as f32 * 0.04 - 1.9)).collect()
-}
+#[cfg(backend = "metal")]
+impl ReadCaseData {
+    fn random(
+        seed: u64,
+        model_dim: u32,
+        stream_count: u32,
+        low_rank_dim: u32,
+        batch_dim: u32,
+        format: GatedResidualWeightsFormat,
+        has_pending_write: bool,
+        has_write_gate: bool,
+        has_output_rht: bool,
+    ) -> Self {
+        let mut rng = SmallRng::seed_from_u64(seed);
+        let stream_dim = (stream_count * model_dim) as usize;
+        let low_rank = low_rank_dim as usize;
 
-fn run<B: Backend>(
-    context: &B::Context,
-    encode: impl FnOnce(&mut Encoder<B>),
-) {
-    let mut command_buffer = context.create_command_buffer(None, None).expect("Failed to create command buffer");
-    encode(&mut command_buffer);
-    submit_command_buffer(command_buffer);
+        let stream: Vec<bf16> =
+            (0..batch_dim as usize * stream_dim).map(|_| bf16::from_f32(rng.random_range(-2.0f32..2.0))).collect();
+        let prev_write_gates = has_pending_write
+            .then(|| (0..batch_dim as usize * stream_count as usize).map(|_| rng.random_range(0.0f32..2.0)).collect());
+        let prev_update = has_pending_write.then(|| {
+            (0..batch_dim as usize * model_dim as usize)
+                .map(|_| bf16::from_f32(rng.random_range(-1.0f32..1.0)))
+                .collect()
+        });
+        let norm_scales: Vec<f32> = (0..stream_dim).map(|_| rng.random_range(-0.3f32..0.3)).collect();
+
+        let random_signs =
+            |rng: &mut SmallRng, len: usize| -> Vec<u32> { (0..len / 32).map(|_| rng.random()).collect() };
+
+        let (
+            down_weights,
+            down_scales,
+            down_input_signs,
+            down_output_signs,
+            up_weights,
+            up_scales,
+            up_input_signs,
+            up_output_signs,
+        ) = match format {
+            GatedResidualWeightsFormat::Bf16 => {
+                let down_bf16: Vec<bf16> =
+                    (0..low_rank * stream_dim).map(|_| bf16::from_f32(rng.random_range(-0.04f32..0.04))).collect();
+                let up_bf16: Vec<bf16> =
+                    (0..stream_dim * low_rank).map(|_| bf16::from_f32(rng.random_range(-0.15f32..0.15))).collect();
+                let to_bytes = |v: Vec<bf16>| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+                (to_bytes(down_bf16), None, None, None, to_bytes(up_bf16), None, None, None)
+            },
+            GatedResidualWeightsFormat::Int8H32 => {
+                let down_w: Vec<u8> = (0..low_rank * stream_dim).map(|_| rng.random_range(1u8..=255)).collect();
+                let down_s: Vec<bf16> = (0..stream_dim.div_ceil(64) * low_rank)
+                    .map(|_| bf16::from_f32(rng.random_range(1e-4f32..5e-4)))
+                    .collect();
+                let down_in = random_signs(&mut rng, stream_dim);
+                let down_out = random_signs(&mut rng, low_rank);
+
+                let up_w: Vec<u8> = (0..stream_dim * low_rank).map(|_| rng.random_range(1u8..=255)).collect();
+                let up_s: Vec<bf16> = (0..low_rank.div_ceil(64) * stream_dim)
+                    .map(|_| bf16::from_f32(rng.random_range(5e-4f32..2e-3)))
+                    .collect();
+                let up_in = random_signs(&mut rng, low_rank);
+                let up_out = random_signs(&mut rng, stream_dim);
+                (down_w, Some(down_s), Some(down_in), Some(down_out), up_w, Some(up_s), Some(up_in), Some(up_out))
+            },
+        };
+
+        let write_weights = has_write_gate.then(|| {
+            (0..stream_count as usize * stream_dim).map(|_| bf16::from_f32(rng.random_range(-0.04f32..0.04))).collect()
+        });
+        let output_rht_signs = has_output_rht.then(|| random_signs(&mut rng, model_dim as usize));
+
+        Self {
+            model_dim,
+            stream_count,
+            low_rank_dim,
+            batch_dim,
+            format,
+            has_write_gate,
+            has_output_rht,
+            stream,
+            prev_write_gates,
+            prev_update,
+            norm_scales,
+            down_weights,
+            down_scales,
+            down_input_signs,
+            down_output_signs,
+            up_weights,
+            up_scales,
+            up_input_signs,
+            up_output_signs,
+            write_weights,
+            output_rht_signs,
+        }
+    }
+
+    fn run<B: Backend>(&self) -> (Vec<bf16>, Vec<bf16>, Option<Vec<f32>>) {
+        let context = create_context::<B>();
+        let kernel = <<B as Backend>::Kernels as Kernels<B>>::GatedResidualReadKernel::new(
+            &context,
+            self.model_dim,
+            self.stream_count,
+            self.low_rank_dim,
+            QWEN4_NORM_EPSILON,
+            QWEN4_NORM_SCALE_OFFSET,
+            self.has_write_gate,
+            self.has_output_rht,
+            self.format,
+        )
+        .expect("Failed to create GatedResidualReadKernel");
+
+        let norm_scales = create_buffer_with_data::<B, f32>(&context, &self.norm_scales);
+        let mut down_weights = create_buffer_with_data::<B, u8>(&context, &self.down_weights);
+        let down_scales = self.down_scales.as_deref().map(|v| create_buffer_with_data::<B, bf16>(&context, v));
+        let down_input_signs = self.down_input_signs.as_deref().map(|v| create_buffer_with_data::<B, u32>(&context, v));
+        let down_output_signs =
+            self.down_output_signs.as_deref().map(|v| create_buffer_with_data::<B, u32>(&context, v));
+        let mut up_weights = create_buffer_with_data::<B, u8>(&context, &self.up_weights);
+        let up_scales = self.up_scales.as_deref().map(|v| create_buffer_with_data::<B, bf16>(&context, v));
+        let up_input_signs = self.up_input_signs.as_deref().map(|v| create_buffer_with_data::<B, u32>(&context, v));
+        let up_output_signs = self.up_output_signs.as_deref().map(|v| create_buffer_with_data::<B, u32>(&context, v));
+        let write_weights = self.write_weights.as_deref().map(|v| create_buffer_with_data::<B, bf16>(&context, v));
+        let output_rht_signs = self.output_rht_signs.as_deref().map(|v| create_buffer_with_data::<B, u32>(&context, v));
+
+        block_on(kernel.prepare_weights(&mut down_weights, &mut up_weights, &context))
+            .expect("Failed to prepare GatedResidualRead weights");
+
+        let weights = GatedResidualReadWeights {
+            norm_scales: &norm_scales,
+            down_weights: &down_weights,
+            down_scales: down_scales.as_ref(),
+            down_input_signs: down_input_signs.as_ref(),
+            down_output_signs: down_output_signs.as_ref(),
+            up_weights: &up_weights,
+            up_scales: up_scales.as_ref(),
+            up_input_signs: up_input_signs.as_ref(),
+            up_output_signs: up_output_signs.as_ref(),
+            write_weights: write_weights.as_ref(),
+            output_rht_signs: output_rht_signs.as_ref(),
+        };
+
+        let mut stream_global = create_buffer_with_data::<B, bf16>(&context, &self.stream);
+        let prev_gates_global =
+            self.prev_write_gates.as_deref().map(|v| create_buffer_with_data::<B, f32>(&context, v));
+        let prev_upd_global = self.prev_update.as_deref().map(|v| create_buffer_with_data::<B, bf16>(&context, v));
+        let mut output_global = create_buffer::<B, bf16>(&context, (self.batch_dim * self.model_dim) as usize);
+        let mut gates_global = self
+            .has_write_gate
+            .then(|| create_buffer::<B, f32>(&context, (self.batch_dim * self.stream_count) as usize));
+
+        let mut cb = context.create_command_buffer(None, None).expect("Failed to create command buffer");
+        let mut stream_scratch = cb
+            .allocate_scratch_for_shape(&[self.batch_dim, self.stream_count, self.model_dim], DataType::BF16)
+            .expect("allocate stream");
+        cb.encode_copy(&stream_global, &mut stream_scratch);
+        let mut output_scratch =
+            cb.allocate_scratch_for_shape(&[self.batch_dim, self.model_dim], DataType::BF16).expect("allocate output");
+        let mut gates_scratch = self
+            .has_write_gate
+            .then(|| cb.allocate_scratch_for_shape(&[self.batch_dim, self.stream_count], DataType::F32).unwrap());
+
+        let pending = match (prev_gates_global.as_ref(), prev_upd_global.as_ref()) {
+            (Some(write_gates), Some(update)) => Some(GatedResidualPendingWrite {
+                write_gates,
+                update,
+            }),
+            _ => None,
+        };
+        kernel
+            .encode(
+                &mut stream_scratch,
+                pending,
+                self.batch_dim,
+                weights,
+                &mut output_scratch,
+                gates_scratch.as_mut(),
+                &mut cb,
+            )
+            .expect("encode GatedResidualRead");
+        cb.encode_copy(&stream_scratch, &mut stream_global);
+        cb.encode_copy(&output_scratch, &mut output_global);
+        if let (Some(src), Some(dst)) = (gates_scratch.as_ref(), gates_global.as_mut()) {
+            cb.encode_copy(src, dst);
+        }
+        submit_command_buffer::<B, _>(cb);
+
+        let updated_stream = buffer_to_vec::<B, bf16>(&context, &stream_global);
+        let out = buffer_to_vec::<B, bf16>(&context, &output_global);
+        let gates = gates_global.as_ref().map(|buf| buffer_to_vec::<B, f32>(&context, buf));
+        (updated_stream, out, gates)
+    }
 }
 
 #[uzu_test]
 fn test_gated_residual_expand_bf16() {
-    let input = values(ROWS * MODEL_DIM, 0);
-    let expected: Vec<bf16> = (0..ROWS * STREAM_COUNT * MODEL_DIM)
-        .map(|position| input[(position / (STREAM_COUNT * MODEL_DIM)) * MODEL_DIM + position % MODEL_DIM])
+    let batch_dim = 3u32;
+    let model_dim = 64u32;
+    let stream_count = 4u32;
+
+    let input: Vec<bf16> =
+        (0..(batch_dim * model_dim)).map(|i| bf16::from_f32(((i * 37) % 101) as f32 * 0.02 - 1.0)).collect();
+    let expected: Vec<bf16> = input
+        .chunks_exact(model_dim as usize)
+        .flat_map(|row| std::iter::repeat_n(row, stream_count as usize).flatten().copied())
         .collect();
 
     for_each_backend!(|B| {
         let context = create_context::<B>();
-        let kernel = <<B as Backend>::Kernels as Kernels<B>>::GatedResidualExpandKernel::new(&context, DataType::BF16)
-            .expect("Failed to create GatedResidualExpandKernel");
+        let kernel =
+            <<B as Backend>::Kernels as Kernels<B>>::GatedResidualExpandKernel::new(&context, model_dim, stream_count)
+                .expect("Failed to create GatedResidualExpandKernel");
+
         let input_buffer = create_buffer_with_data::<B, bf16>(&context, &input);
         let mut output_buffer = create_buffer::<B, bf16>(&context, expected.len());
-        run::<B>(&context, |command_buffer| {
-            kernel.encode(
-                &input_buffer,
-                &mut output_buffer,
-                MODEL_DIM as u32,
-                STREAM_COUNT as u32,
-                expected.len() as u32,
-                command_buffer,
-            )
-        });
+
+        let mut command_buffer = context.create_command_buffer(None, None).expect("Failed to create command buffer");
+        kernel.encode(&input_buffer, &mut output_buffer, batch_dim, &mut command_buffer);
+        submit_command_buffer::<B, _>(command_buffer);
+
         let actual = buffer_to_vec::<B, bf16>(&context, &output_buffer);
-        assert_eq!(actual, expected);
-    });
-}
-
-#[uzu_test]
-fn test_gated_residual_low_rank_activation_bf16() {
-    let input = values(ROWS * LOW_RANK_DIM, 6);
-    let expected: Vec<bf16> = input
-        .iter()
-        .map(|value| {
-            let x = value.to_f32() / STREAM_COUNT as f32;
-            bf16::from_f32(x * sigmoid(x))
-        })
-        .collect();
-
-    for_each_backend!(|B| {
-        let context = create_context::<B>();
-        let kernel = <<B as Backend>::Kernels as Kernels<B>>::GatedResidualLowRankActivationKernel::new(
-            &context,
-            DataType::BF16,
-        )
-        .expect("Failed to create GatedResidualLowRankActivationKernel");
-        let mut values_buffer = create_buffer_with_data::<B, bf16>(&context, &input);
-        run::<B>(&context, |command_buffer| {
-            kernel.encode(&mut values_buffer, STREAM_COUNT as u32, input.len() as u32, command_buffer)
-        });
-        let actual = buffer_to_vec::<B, bf16>(&context, &values_buffer);
-        assert_eq_float(&expected, &actual, EPSILON, std::any::type_name::<B>());
-    });
-}
-
-fn test_mix(
-    model_dim: usize,
-    hadamard_size: usize,
-) {
-    let streams = values(ROWS * STREAM_COUNT * model_dim, 1);
-    let logits = values(ROWS * STREAM_COUNT * model_dim, 2);
-    let signs =
-        (hadamard_size != 0).then(|| [-1, -1, -1, 1, 1, 1, 1].into_iter().cycle().take(model_dim).collect::<Vec<_>>());
-    let length = ROWS * model_dim - usize::from(hadamard_size == 0);
-    let mixed: Vec<f32> = (0..length)
-        .map(|position| {
-            let (row, channel) = (position / model_dim, position % model_dim);
-            let sum: f32 = (0..STREAM_COUNT)
-                .map(|stream| {
-                    let index = (row * STREAM_COUNT + stream) * model_dim + channel;
-                    sigmoid(logits[index].to_f32()) * streams[index].to_f32()
-                })
-                .sum();
-            sum / STREAM_COUNT as f32
-        })
-        .collect();
-    let expected: Vec<bf16> = (0..mixed.len())
-        .map(|position| {
-            let Some(signs) = &signs else {
-                return bf16::from_f32(mixed[position]);
-            };
-            let lane = position % hadamard_size;
-            let start = position - lane;
-            let sum = (0..hadamard_size)
-                .map(|j| {
-                    let parity = (lane & j).count_ones() as usize % 2;
-                    mixed[start + j] * (signs[(start + j) % model_dim] * [1, -1][parity]) as f32
-                })
-                .sum::<f32>();
-            bf16::from_f32(sum / (hadamard_size as f32).sqrt())
-        })
-        .collect();
-
-    for_each_backend!(|B| {
-        let context = create_context::<B>();
-        let kernel = <<B as Backend>::Kernels as Kernels<B>>::GatedResidualMixKernel::new(
-            &context,
-            DataType::BF16,
-            hadamard_size as u32,
-        )
-        .expect("Failed to create GatedResidualMixKernel");
-        let streams_buffer = create_buffer_with_data::<B, bf16>(&context, &streams);
-        let logits_buffer = create_buffer_with_data::<B, bf16>(&context, &logits);
-        let signs_buffer = signs.as_ref().map(|signs| create_buffer_with_data::<B, i32>(&context, signs));
-        let mut output_buffer = create_buffer::<B, bf16>(&context, expected.len());
-        run::<B>(&context, |command_buffer| {
-            kernel.encode(
-                &streams_buffer,
-                &logits_buffer,
-                signs_buffer.as_ref(),
-                &mut output_buffer,
-                model_dim as u32,
-                STREAM_COUNT as u32,
-                expected.len() as u32,
-                command_buffer,
-            )
-        });
-        let actual = buffer_to_vec::<B, bf16>(&context, &output_buffer);
-        let message = format!(
-            "GatedResidualMix hadamard_size={hadamard_size} failed with backend={}",
-            std::any::type_name::<B>()
+        assert_eq_float(
+            &expected,
+            &actual,
+            0.0,
+            &format!("GatedResidualExpand failed on {}", std::any::type_name::<B>()),
         );
-        assert_eq_float(&expected, &actual, EPSILON, &message);
     });
 }
 
 #[uzu_test]
-fn test_gated_residual_update_bf16() {
-    let streams = values(ROWS * STREAM_COUNT * MODEL_DIM, 3);
-    let injection_logits = values(ROWS * STREAM_COUNT, 4);
-    let update = values(ROWS * MODEL_DIM, 5);
-    let expected: Vec<bf16> = (0..ROWS * STREAM_COUNT * MODEL_DIM)
-        .map(|position| {
-            let row_stream = position / MODEL_DIM;
-            let (row, channel) = (row_stream / STREAM_COUNT, position % MODEL_DIM);
-            let weight = 2.0 * sigmoid(injection_logits[row_stream].to_f32() / STREAM_COUNT as f32);
-            bf16::from_f32(streams[position].to_f32() + weight * update[row * MODEL_DIM + channel].to_f32())
-        })
+fn test_gated_residual_write_bf16() {
+    let batch_dim = 3u32;
+    let model_dim = 64u32;
+    let stream_count = 4u32;
+
+    let stream: Vec<bf16> = (0..(batch_dim * stream_count * model_dim))
+        .map(|i| bf16::from_f32(((i * 19) % 83) as f32 * 0.03 - 1.2))
         .collect();
+    let write_gates: Vec<f32> = (0..(batch_dim * stream_count)).map(|i| ((i * 29) % 41) as f32 * 0.05).collect();
+    let update: Vec<bf16> =
+        (0..(batch_dim * model_dim)).map(|i| bf16::from_f32(((i * 43) % 71) as f32 * 0.02 - 0.7)).collect();
+
+    let mut expected = stream.clone();
+    for row in 0..batch_dim as usize {
+        for s in 0..stream_count as usize {
+            let row_stream = row * stream_count as usize + s;
+            let gate = write_gates[row_stream];
+            for ch in 0..model_dim as usize {
+                let idx = row_stream * model_dim as usize + ch;
+                expected[idx] =
+                    bf16::from_f32(stream[idx].to_f32() + gate * update[row * model_dim as usize + ch].to_f32());
+            }
+        }
+    }
 
     for_each_backend!(|B| {
         let context = create_context::<B>();
-        let kernel = <<B as Backend>::Kernels as Kernels<B>>::GatedResidualUpdateKernel::new(&context, DataType::BF16)
-            .expect("Failed to create GatedResidualUpdateKernel");
-        let streams_buffer = create_buffer_with_data::<B, bf16>(&context, &streams);
-        let injection_buffer = create_buffer_with_data::<B, bf16>(&context, &injection_logits);
+        let kernel =
+            <<B as Backend>::Kernels as Kernels<B>>::GatedResidualWriteKernel::new(&context, model_dim, stream_count)
+                .expect("Failed to create GatedResidualWriteKernel");
+
+        let mut stream_buffer = create_buffer_with_data::<B, bf16>(&context, &stream);
+        let gates_buffer = create_buffer_with_data::<B, f32>(&context, &write_gates);
         let update_buffer = create_buffer_with_data::<B, bf16>(&context, &update);
-        let mut output_buffer = create_buffer::<B, bf16>(&context, expected.len());
-        run::<B>(&context, |command_buffer| {
-            kernel.encode(
-                &streams_buffer,
-                &injection_buffer,
-                &update_buffer,
-                &mut output_buffer,
-                MODEL_DIM as u32,
-                STREAM_COUNT as u32,
-                expected.len() as u32,
-                command_buffer,
-            )
-        });
-        let actual = buffer_to_vec::<B, bf16>(&context, &output_buffer);
-        assert_eq_float(&expected, &actual, EPSILON, std::any::type_name::<B>());
+
+        let mut command_buffer = context.create_command_buffer(None, None).expect("Failed to create command buffer");
+        kernel.encode(&mut stream_buffer, &gates_buffer, &update_buffer, batch_dim, &mut command_buffer);
+        submit_command_buffer::<B, _>(command_buffer);
+
+        let actual = buffer_to_vec::<B, bf16>(&context, &stream_buffer);
+        assert_eq_float(
+            &expected,
+            &actual,
+            1e-2,
+            &format!("GatedResidualWrite failed on {}", std::any::type_name::<B>()),
+        );
     });
 }
 
+#[cfg(backend = "metal")]
 #[uzu_test]
-fn test_gated_residual_mix_bf16() {
-    test_mix(MODEL_DIM, 0);
-    test_mix(96, 32);
-    test_mix(384, 128);
+fn test_gated_residual_read_qwen4_proptest() {
+    const MODEL_DIM: u32 = 2048;
+    const STREAM_COUNT: u32 = 4;
+    const LOW_RANK_DIM: u32 = 256;
+    let strategy = (
+        any::<u64>(),
+        prop_oneof![1u32..=8, 9u32..=32, 33u32..=128],
+        prop_oneof![Just(GatedResidualWeightsFormat::Bf16), Just(GatedResidualWeightsFormat::Int8H32)],
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+    );
+    proptest!(ProptestConfig::with_cases(8), |(
+        (seed, batch_dim, format, has_pending_write, has_write_gate, has_output_rht) in strategy
+    )| {
+        let case = ReadCaseData::random(
+            seed,
+            MODEL_DIM,
+            STREAM_COUNT,
+            LOW_RANK_DIM,
+            batch_dim,
+            format,
+            has_pending_write,
+            has_write_gate,
+            has_output_rht,
+        );
+        let (expected_stream, expected_out, expected_gates) = case.run::<Cpu>();
+        let (actual_stream, actual_out, actual_gates) = case.run::<Metal>();
+
+        assert_eq_float(
+            &expected_stream,
+            &actual_stream,
+            1e-2,
+            &format!("stream mismatch batch={batch_dim} format={format:?} pending={has_pending_write}"),
+        );
+        let max_abs = expected_out.iter().map(|v| v.to_f32().abs()).fold(1.0f32, f32::max);
+        assert_eq_float(
+            &expected_out,
+            &actual_out,
+            0.02 * max_abs,
+            &format!("output mismatch batch={batch_dim} format={format:?} pending={has_pending_write} rht={has_output_rht}"),
+        );
+        if let (Some(exp_g), Some(act_g)) = (expected_gates, actual_gates) {
+            let g_abs = exp_g.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+            assert_eq_float(
+                &exp_g,
+                &act_g,
+                0.02 * g_abs,
+                &format!("write_gates mismatch batch={batch_dim} format={format:?} pending={has_pending_write}"),
+            );
+        }
+    });
+}
+
+#[cfg(backend = "metal")]
+#[uzu_test]
+fn test_gated_residual_read_large_batch_and_fallback_shapes() {
+    // Covers staged down_large (batch_dim > 512), fused pending writes, and non-2048 / non-fast_up fallback paths.
+    let cases = [
+        (0x101u64, 2048u32, 4u32, 256u32, 520u32, GatedResidualWeightsFormat::Int8H32, true, true, true),
+        (0x102u64, 2048u32, 4u32, 256u32, 520u32, GatedResidualWeightsFormat::Bf16, false, false, false),
+        (0x103u64, 256u32, 2u32, 128u32, 5u32, GatedResidualWeightsFormat::Int8H32, true, true, true),
+        (0x104u64, 256u32, 6u32, 128u32, 12u32, GatedResidualWeightsFormat::Int8H32, true, true, false),
+        (0x105u64, 256u32, 2u32, 128u32, 40u32, GatedResidualWeightsFormat::Bf16, true, true, true),
+        // Explicitly cover W8A8 Le16 fast_up + fused pending write and Bf16 Le16/Le32 multi-ch_blk fallback.
+        (0x106u64, 2048u32, 4u32, 256u32, 16u32, GatedResidualWeightsFormat::Int8H32, true, true, true),
+        (0x107u64, 2048u32, 4u32, 256u32, 12u32, GatedResidualWeightsFormat::Bf16, true, true, false),
+        (0x108u64, 2048u32, 4u32, 256u32, 20u32, GatedResidualWeightsFormat::Bf16, true, true, true),
+    ];
+    for (
+        seed,
+        model_dim,
+        stream_count,
+        low_rank_dim,
+        batch_dim,
+        format,
+        has_pending_write,
+        has_write_gate,
+        has_output_rht,
+    ) in cases
+    {
+        let case = ReadCaseData::random(
+            seed,
+            model_dim,
+            stream_count,
+            low_rank_dim,
+            batch_dim,
+            format,
+            has_pending_write,
+            has_write_gate,
+            has_output_rht,
+        );
+        let (expected_stream, expected_out, expected_gates) = case.run::<Cpu>();
+        let (actual_stream, actual_out, actual_gates) = case.run::<Metal>();
+
+        assert_eq_float(
+            &expected_stream,
+            &actual_stream,
+            1e-2,
+            &format!(
+                "stream mismatch dims=({model_dim},{stream_count},{low_rank_dim}) batch={batch_dim} format={format:?}"
+            ),
+        );
+        let max_abs = expected_out.iter().map(|v| v.to_f32().abs()).fold(1.0f32, f32::max);
+        assert_eq_float(
+            &expected_out,
+            &actual_out,
+            0.02 * max_abs,
+            &format!(
+                "output mismatch dims=({model_dim},{stream_count},{low_rank_dim}) batch={batch_dim} format={format:?}"
+            ),
+        );
+        if let (Some(exp_g), Some(act_g)) = (expected_gates, actual_gates) {
+            let g_abs = exp_g.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+            assert_eq_float(
+                &exp_g,
+                &act_g,
+                0.02 * g_abs,
+                &format!(
+                    "write_gates mismatch dims=({model_dim},{stream_count},{low_rank_dim}) batch={batch_dim} format={format:?}"
+                ),
+            );
+        }
+    }
 }

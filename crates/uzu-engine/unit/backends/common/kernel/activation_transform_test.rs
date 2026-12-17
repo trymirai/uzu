@@ -1,4 +1,4 @@
-use std::fmt::Debug;
+use std::{array::from_fn, fmt::Debug};
 
 use futures::executor::block_on;
 use half::bf16;
@@ -8,13 +8,16 @@ use uzu_engine_macros::uzu_test;
 use crate::{
     backends::{
         common::{
-            Backend, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
+            Backend, BufferMut, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
             gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE as BLOCK_SIZE, kernel::ActivationTransform,
         },
         cpu::Cpu,
     },
     data_type::DataTypeRepr,
-    tests::helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, for_each_backend},
+    tests::helpers::{
+        buffer_to_vec, create_buffer, create_buffer_with_data, create_context, create_sign_buffer, for_each_backend,
+        submit_command_buffer,
+    },
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -46,7 +49,7 @@ fn run<T: DataTypeRepr + Float + Debug, B: Backend>(
     let hadamard_size = match order {
         TransformOrder::Input(size) | TransformOrder::Output(size) => size,
     };
-    let factors = (hadamard_size != 0).then(|| create_buffer_with_data::<B, i32>(context.as_ref(), factors));
+    let factors = (hadamard_size != 0).then(|| create_sign_buffer::<B>(context.as_ref(), factors));
     let batch_count = (data.len() / channel_count) as u32;
     let mut command_buffer = context.create_command_buffer(None, None).expect("command buffer");
     if in_place {
@@ -83,9 +86,11 @@ fn check<T: DataTypeRepr + Float + Debug>(tolerance: f64) {
         (TransformOrder::Output(0), true),
         (TransformOrder::Input(BLOCK_SIZE), false),
         (TransformOrder::Input(BLOCK_SIZE), true),
+        (TransformOrder::Input(64), true),
         (TransformOrder::Input(128), true),
         (TransformOrder::Output(BLOCK_SIZE), false),
         (TransformOrder::Output(BLOCK_SIZE), true),
+        (TransformOrder::Output(64), true),
         (TransformOrder::Output(128), true),
     ] {
         for (batch_count, channel_count) in [(1, 128), (4, 256), (2, 2048)] {
@@ -137,6 +142,54 @@ fn input_and_output_rht_bf16() {
 }
 
 #[uzu_test]
+fn output_rht_rotates_only_the_selected_columns() {
+    let mut data = [[bf16::ZERO; 320]; 3];
+    let mut expected = data;
+    let signs: [i32; 128] = from_fn(|i| {
+        if i % 3 == 0 {
+            -1
+        } else {
+            1
+        }
+    });
+    for (token, (row, target)) in data.iter_mut().zip(&mut expected).enumerate() {
+        let x = (1 << token) as f32;
+        row[0] = bf16::from_f32(x);
+        row[192] = row[0];
+        row[128..192].fill(bf16::ONE);
+        target[128..192].fill(bf16::ONE);
+        for i in 0..128 {
+            target[i] = bf16::from_f32(x * signs[i] as f32 / 128f32.sqrt());
+            target[192 + i] = -target[i];
+        }
+    }
+    for_each_backend!(|B| {
+        let context = create_context::<B>();
+        let kernel = ActivationTransform::<B>::output_rht(&context, bf16::data_type(), None, 128, true).unwrap();
+        let mut output = create_buffer_with_data::<B, _>(&context, data.as_flattened());
+        let words = [0x49249249u32, 0x92492492, 0x24924924, 0x49249249];
+        let factors = [words, words.map(|w| !w)].map(|w| create_buffer_with_data::<B, _>(&context, &w));
+        let mut cb = context.create_command_buffer(None, None).unwrap();
+        for (start, factor) in [0, 192].into_iter().zip(&factors) {
+            kernel.encode_fp_strided(
+                (&mut output).subrange_mut(start * size_of::<bf16>()..),
+                Some(factor),
+                None,
+                3,
+                128,
+                320,
+                &mut cb,
+            );
+        }
+        submit_command_buffer(cb);
+        let actual = buffer_to_vec::<B, bf16>(&context, &output);
+        for (i, (value, target)) in actual.iter().zip(expected.as_flattened()).enumerate() {
+            assert_eq!(value, target, "token {}, column {}", i / 320, i % 320);
+        }
+    });
+}
+
+#[uzu_test]
 fn output_rht_fused_bias_matches_separate_mixed_dtype() {
     for_each_backend!(|B| {
         let context = block_on(<B as Backend>::Context::new()).expect("context");
@@ -159,7 +212,7 @@ fn output_rht_fused_bias_matches_separate_mixed_dtype() {
             .collect();
         let mut fused = create_buffer_with_data::<B, bf16>(context.as_ref(), &data);
         let bias = create_buffer_with_data::<B, f32>(context.as_ref(), &bias_data);
-        let factors = create_buffer_with_data::<B, i32>(context.as_ref(), &factors_data);
+        let factors = create_sign_buffer::<B>(context.as_ref(), &factors_data);
 
         let mut command_buffer = context.create_command_buffer(None, None).expect("command buffer");
         ActivationTransform::<B>::output_rht(
@@ -182,11 +235,11 @@ mod quantize {
     use rand::{RngExt, SeedableRng, rngs::SmallRng};
     use uzu_engine_macros::uzu_test;
 
-    use super::BLOCK_SIZE;
     use crate::{
         backends::{
             common::{
                 Backend, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
+                gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE as BLOCK_SIZE,
                 kernel::{
                     ActivationFormat, ActivationQuantization, ActivationTransform,
                     matmul::{Int8CodeLayout, MatmulA},
@@ -195,7 +248,7 @@ mod quantize {
             cpu::Cpu,
         },
         data_type::DataType,
-        tests::helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, for_each_backend},
+        tests::helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, create_sign_buffer, for_each_backend},
     };
 
     fn run<B: Backend>(
@@ -211,7 +264,7 @@ mod quantize {
     ) -> (Vec<i8>, Vec<f32>, Option<Vec<i32>>) {
         let context = block_on(B::Context::new()).expect("context");
         let input = create_buffer_with_data::<B, f32>(context.as_ref(), input_data);
-        let factors = (hadamard_size != 0).then(|| create_buffer_with_data::<B, i32>(context.as_ref(), factors_data));
+        let factors = (hadamard_size != 0).then(|| create_sign_buffer::<B>(context.as_ref(), factors_data));
         let kernel = ActivationTransform::<B>::quantize(
             context.as_ref(),
             DataType::F32,

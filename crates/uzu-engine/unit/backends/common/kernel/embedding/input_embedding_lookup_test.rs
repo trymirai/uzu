@@ -24,8 +24,8 @@ use crate::{
     tests::{
         assert::assert_eq_float,
         helpers::{
-            buffer_to_vec, create_buffer, create_buffer_with_data, for_each_backend, for_each_non_cpu_backend,
-            submit_command_buffer,
+            buffer_to_vec, create_buffer, create_buffer_with_data, create_sign_buffer, for_each_backend,
+            for_each_non_cpu_backend, submit_command_buffer,
         },
     },
 };
@@ -100,7 +100,7 @@ fn lookup<B: Backend, T: DataTypeRepr + Float>(
                 }
             })
             .collect();
-        Some(create_buffer_with_data::<B, i32>(context, &signs))
+        Some(create_sign_buffer::<B>(context, &signs))
     } else {
         None
     };

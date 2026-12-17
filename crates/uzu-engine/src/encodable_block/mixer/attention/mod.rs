@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBufferEncoding, Encoder, GpuBuffer, Kernels,
+        Backend, BufferRef, CommandBufferEncoding, GpuBuffer, Kernels,
         gpu_types::{
             qkv_norm::{QKVL2Op, QKVNormParams},
             rope::RoPEKind,
@@ -386,7 +386,7 @@ impl<B: Backend> Attention<B> {
         hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
         mut state: Option<MaybeMut<AttentionState<B>>>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, AttentionEncodeError<B>> {
         let suffix_length = batch_dim.size();
         let projections = match (&self.stacked, hidden) {
@@ -475,7 +475,6 @@ impl<B: Backend> Attention<B> {
                         batch_dim.kind(),
                         suffix_length,
                         trie,
-                        self.qkv_norm_scales[1].as_ref(),
                         command_buffer,
                     );
                     (self.sinks.as_ref().map(|sinks| (sinks as &dyn GpuBuffer<B>).subrange(..)), None)
@@ -498,7 +497,6 @@ impl<B: Backend> Attention<B> {
                             batch_dim.kind(),
                             suffix_length,
                             None,
-                            self.qkv_norm_scales[1].as_ref(),
                             command_buffer,
                         );
                     }
@@ -519,7 +517,6 @@ impl<B: Backend> Attention<B> {
                         batch_dim.kind(),
                         suffix_length,
                         None,
-                        self.qkv_norm_scales[1].as_ref(),
                         command_buffer,
                     );
                     (
@@ -566,9 +563,8 @@ impl<B: Backend> Attention<B> {
         key_value: impl BufferRef<B>,
         row_stride: u32,
         batch_dim: u32,
-        key_norm_scales: Option<&B::GlobalGpuBuffer>,
         state: &mut AttentionState<B>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error> {
         assert!(self.stacked.is_none(), "projected key/values bypass the key/value convolutions");
         let cache = state.cache();
@@ -585,7 +581,6 @@ impl<B: Backend> Attention<B> {
             batch_dim.kind(),
             batch_dim.size(),
             None,
-            key_norm_scales.or(self.qkv_norm_scales[1].as_ref()),
             command_buffer,
         );
         state.encode_accept(&batch_dim, &(0..batch_dim.size()).collect::<Box<[u32]>>(), command_buffer)?;
@@ -604,8 +599,7 @@ impl<B: Backend> Attention<B> {
         batch_kind: &BatchKind<B>,
         suffix_length: u32,
         trie: Option<&B::GlobalGpuBuffer>,
-        key_norm_scales: Option<&B::GlobalGpuBuffer>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) {
         assert_eq!(kv.layout, self.kernel.kv_layout(), "shared KV layout mismatch");
         let rope = self.rope.as_ref().map(|rope| rope.arguments(batch_kind, cache));
@@ -637,7 +631,7 @@ impl<B: Backend> Attention<B> {
             v_scales,
             rope.as_ref().map(|rope| rope.inverse_frequencies),
             self.qkv_norm_scales[0].as_ref().filter(|_| has_queries),
-            key_norm_scales,
+            self.qkv_norm_scales[1].as_ref(),
             self.qkv_norm_scales[2].as_ref(),
             None::<&B::GlobalGpuBuffer>,
             None::<&mut B::GlobalGpuBuffer>,
@@ -684,7 +678,7 @@ impl<B: Backend> Mixer<B> for Attention<B> {
         hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
         state: Option<MaybeMut<dyn MixerState<B>>>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("attention");
 

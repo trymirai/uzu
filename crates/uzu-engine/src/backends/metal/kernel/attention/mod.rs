@@ -358,9 +358,10 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
                     .take_while(|split| ((split + 1) * params.nk / num_splits) * kv_layout::TILE_KEYS <= params.q_off)
                     .count() as u32
             });
+            // Start the small masked tail first so it doesn't finish last.
             for (kernel, trie, split_base, split_count) in [
-                (prefix.unwrap_or(kernel), None, 0, prefix_splits),
                 (kernel, trie, prefix_splits, num_splits - prefix_splits),
+                (prefix.unwrap_or(kernel), None, 0, prefix_splits),
             ] {
                 if split_count == 0 {
                     continue;

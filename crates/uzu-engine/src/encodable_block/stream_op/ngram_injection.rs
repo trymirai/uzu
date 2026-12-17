@@ -2,7 +2,7 @@ use std::mem;
 
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferRef, CommandBufferEncoding, Context, CpuBuffer, Encoder, Kernels,
+        Backend, Buffer, BufferRef, CommandBufferEncoding, Context, CpuBuffer, Kernels,
         gpu_types::{
             embedding::EmbeddingTableKind, quantization::QuantizationMode, quantization_method::QuantizationMethod,
         },
@@ -28,6 +28,7 @@ use crate::{
         batch_topology::BatchTopology,
         embedding_table_disk::{EmbeddingTableDisk, SharedFiles},
         linear::Linear,
+        signs::load_legacy_signs,
         stream_op::{StreamOpEncodeError, StreamOpNewError},
     },
     safetensors::ParameterTree,
@@ -65,7 +66,7 @@ impl<B: Backend> NGramInjectionState<B> {
     pub fn encode_accept(
         &mut self,
         accepted_indices: &[u32],
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error> {
         let pending_tokens = mem::take(&mut self.pending_tokens);
         self.pending_rows = None;
@@ -289,7 +290,7 @@ impl<B: Backend> NGramInjection<B> {
                     )
                     .map_err(StreamOpNewError::Backend)?,
                     output_signs: if hadamard_size != 0 {
-                        Some(ngram_tree.read_buffer("incoherence_signs.output_signs", &[row_dim], DataType::I32).await?)
+                        Some(load_legacy_signs(&ngram_tree, "incoherence_signs.output_signs", row_dim, context).await?)
                     } else {
                         None
                     },
@@ -465,7 +466,7 @@ impl<B: Backend> NGramInjection<B> {
         mut stream: B::ScratchBuffer,
         batch_dim: &BatchTopology<B>,
         state: &mut NGramInjectionState<B>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, StreamOpEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("n-gram injection");
 

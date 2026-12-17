@@ -1,43 +1,27 @@
-use derive_more::Display;
 use uzu_engine_macros::gpu_type;
 
 use crate::backends::{
-    common::{BufferMut, GpuBuffer},
-    metal::Metal,
+    common::{BufferMut, GpuBuffer, gpu_types::moe::MoeExpertFormat},
+    metal::{Metal, gpu_types::matmul::MetalMatmul},
 };
 
-#[repr(C)]
-#[derive(Debug, Display, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MoeMatmul {
-    Simd,
-    SimdMat8x8x8,
-    Mxu16x16x16,
-    Mxu8x16x16,
-}
-
-impl MoeMatmul {
-    pub fn is_mxu(self) -> bool {
-        matches!(self, Self::Mxu16x16x16 | Self::Mxu8x16x16)
-    }
-
+impl MetalMatmul {
     pub fn tgm_floats(
         self,
         batch_dim: u32,
-        model_dim: u32,
-        hidden_dim: u32,
-        trellis: bool,
+        format: MoeExpertFormat,
     ) -> u32 {
         let max_rows = match self {
             Self::Mxu16x16x16 | Self::Mxu8x16x16 => 32,
             Self::SimdMat8x8x8 => 16,
             Self::Simd => 4,
         };
-        let proj = batch_dim.clamp(4, max_rows) * 64;
-        if trellis {
-            proj.max((model_dim.max(hidden_dim) / 32).min(32) * 32)
+        let stride = if format == MoeExpertFormat::MiraiS {
+            128
         } else {
-            proj
-        }
+            64
+        };
+        batch_dim.clamp(4, max_rows) * stride
     }
 
     pub fn router_token_tiles(
@@ -68,10 +52,20 @@ impl MoeMatmul {
 
     pub fn staged_gate_up_tgm_floats(
         self,
+        format: MoeExpertFormat,
         grouped: bool,
         int8_mxu: bool,
     ) -> u32 {
-        if !grouped {
+        if format == MoeExpertFormat::MiraiS {
+            // Stores up + gate as bfloat (256 bfloat = 128 floats per token) to stay <= 16 KiB (4 TGs/core on M5).
+            if !grouped {
+                128
+            } else if self.is_mxu() {
+                32 * 128
+            } else {
+                16 * 128
+            }
+        } else if !grouped {
             64
         } else if int8_mxu {
             32 * 128
@@ -89,6 +83,37 @@ impl MoeMatmul {
         gpu_core_count: u32,
     ) -> u32 {
         let workers_per_core = if grouped && int8_mxu && gpu_core_count >= 20 {
+            8
+        } else {
+            4
+        };
+        workers_per_core * gpu_core_count
+    }
+
+    pub fn staged_down_tgm_floats(
+        self,
+        format: MoeExpertFormat,
+        grouped: bool,
+    ) -> u32 {
+        if format != MoeExpertFormat::MiraiS {
+            1
+        } else if !grouped {
+            128
+        } else if self.is_mxu() {
+            32 * 128
+        } else {
+            16 * 128
+        }
+    }
+
+    pub fn staged_down_workers(
+        self,
+        format: MoeExpertFormat,
+        grouped: bool,
+        gpu_core_count: u32,
+    ) -> u32 {
+        let workers_per_core = if format == MoeExpertFormat::MiraiS && grouped && self.is_mxu() && gpu_core_count >= 20
+        {
             8
         } else {
             4
@@ -113,10 +138,12 @@ pub struct MoeScratch<'a, S: GpuBuffer<Metal>, ExpertIds: BufferMut<Metal>> {
     pub expert_scores: &'a mut S,
     #[buffer(coherent, type = bf16)]
     pub hidden_output: &'a mut S,
-    #[buffer(coherent, type = bf16)]
+    #[buffer(coherent, type = u8)]
     pub rotated_input: Option<&'a mut S>,
     #[buffer(coherent, type = f32)]
-    pub rotated_input_sums: Option<&'a mut S>,
+    pub input_scales: Option<&'a mut S>,
     #[buffer(coherent, type = f32)]
-    pub hidden_sums: Option<&'a mut S>,
+    pub hidden_scales: Option<&'a mut S>,
+    #[buffer(coherent, type = bf16)]
+    pub up_gate_tmp: Option<&'a mut S>,
 }

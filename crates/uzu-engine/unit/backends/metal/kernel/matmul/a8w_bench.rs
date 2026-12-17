@@ -7,7 +7,7 @@ use uzu_engine_macros::uzu_bench;
 use crate::{
     backends::{
         common::{
-            Backend, BufferMut, CommandBufferEncoding, Encoder,
+            Backend, BufferMut, CommandBuffer, CommandBufferEncoding,
             gpu_types::{
                 hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE, quantization::QuantizationMode,
                 quantization_method::QuantizationMethod,
@@ -16,8 +16,8 @@ use crate::{
                 ActivationFormat, ActivationQuantization, ActivationTransform, Kernels,
                 activation_transform::ACTIVATION_SCALE_GROUP_SIZE,
                 matmul::{
-                    Int8CodeLayout, MatmulA, MatmulArguments, MatmulB, MatmulDOps, MatmulKernel, MatmulOutput,
-                    QuantParams, QuantParamsLayout, QuantizedB, QuantizedCorrection,
+                    AffineOffset, AffineQuantization, Int8CodeLayout, MatmulA, MatmulArguments, MatmulB, MatmulDOps,
+                    MatmulKernel, MatmulOutput, QuantParams, QuantParamsLayout,
                 },
             },
         },
@@ -25,7 +25,7 @@ use crate::{
     },
     data_type::DataType,
     tests::{
-        helpers::{create_buffer, create_buffer_with_data},
+        helpers::{create_buffer, create_buffer_with_data, create_sign_buffer},
         matmul::{QuantInput, iter_encode_loop_named, qwen3_layer_shapes, transpose_metadata},
         util::{shared_metal_context, type_short_name},
     },
@@ -98,7 +98,7 @@ impl BenchmarkData {
                 }
             })
             .collect();
-        let rht_factors = create_buffer_with_data::<Metal, i32>(context, &rht);
+        let rht_factors = create_sign_buffer::<Metal>(context, &rht);
 
         let groups = k / group_size;
         Self {
@@ -136,16 +136,18 @@ impl BenchmarkData {
     > {
         MatmulArguments {
             a: MatmulA::full_precision(&self.a_working),
-            b: MatmulB::Quantized(QuantizedB {
+            b: MatmulB::Affine {
                 codes: &self.unsigned_weights,
-                scales: &self.weight_scales,
-                correction: QuantizedCorrection::Symmetric,
-                params: QuantParams::new(QuantParamsLayout::OutputGroup, self.n, self.k.div_ceil(self.group_size)),
-                mode: self.mode,
-                group_size: self.group_size,
-                signed_codes: false,
+                quantization: AffineQuantization {
+                    scales: &self.weight_scales,
+                    offset: AffineOffset::Symmetric,
+                    params: QuantParams::new(QuantParamsLayout::OutputGroup, self.n, self.k.div_ceil(self.group_size)),
+                    mode: self.mode,
+                    group_size: self.group_size,
+                    signed_codes: false,
+                },
                 weights_layout: GemmBLayout::RowMajor,
-            }),
+            },
             b_leading_dimension: None,
             b_transpose: true,
             output: MatmulOutput::new(output, MatmulDOps::none()),
@@ -164,7 +166,7 @@ fn encode_step(
     prepare: &ActivationTransform<Metal>,
     hadamard: &ActivationTransform<Metal>,
     matmul: &MetalMatmul,
-    command_buffer: &mut Encoder<Metal>,
+    command_buffer: &mut <<Metal as Backend>::CommandBuffer as CommandBuffer<Metal>>::Encoding,
 ) {
     match path {
         BenchPath::A8GemmMxu => {
@@ -194,16 +196,22 @@ fn encode_step(
                     group_sums: None,
                     quantization,
                 },
-                b: MatmulB::Quantized(QuantizedB {
+                b: MatmulB::Affine {
                     codes: &data.a8_weights,
-                    scales: &data.group_major_weight_scales,
-                    correction: QuantizedCorrection::Symmetric,
-                    params: QuantParams::new(QuantParamsLayout::GroupOutput, data.n, data.k.div_ceil(data.group_size)),
-                    mode: data.mode,
-                    group_size: data.group_size,
-                    signed_codes: !matches!(data.mode, QuantizationMode::U4),
+                    quantization: AffineQuantization {
+                        scales: &data.group_major_weight_scales,
+                        offset: AffineOffset::Symmetric,
+                        params: QuantParams::new(
+                            QuantParamsLayout::GroupOutput,
+                            data.n,
+                            data.k.div_ceil(data.group_size),
+                        ),
+                        mode: data.mode,
+                        group_size: data.group_size,
+                        signed_codes: !matches!(data.mode, QuantizationMode::U4),
+                    },
                     weights_layout: GemmBLayout::RowMajor,
-                }),
+                },
                 b_leading_dimension: None,
                 b_transpose: true,
                 output: MatmulOutput::new(output, MatmulDOps::none()),

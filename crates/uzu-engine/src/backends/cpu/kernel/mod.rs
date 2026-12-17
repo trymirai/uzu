@@ -26,6 +26,7 @@ mod short_conv;
 mod tap_mix;
 mod tensor_add_bias;
 mod tensor_add_scale;
+mod trellis_tail_biting;
 mod vision;
 mod weaver;
 
@@ -40,6 +41,7 @@ impl Kernels<Cpu> for CpuKernels {
     type DeltaNetChunkedPrefill = Unsupported<Cpu>;
     type DeltaNetTreeVerify = Unsupported<Cpu>;
     type MatmulKernel = matmul::MatmulCpuKernel;
+    type GatedResidualReadKernel = gated_residual::gated_residual_read::CpuGatedResidualReadKernel;
     type MoeKernel = moe::CpuMoeKernel;
     type RadixTopKSmall = radix_top_k_small::CpuRadixTopKSmall;
 }

@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBufferEncoding, Encoder,
+        Backend, BufferRef, CommandBufferEncoding,
         kernel::{ActivationTransform, matmul::MatmulA},
     },
     config::{
@@ -105,7 +105,7 @@ impl<B: Backend> StreamOpStates<B> {
     pub fn encode_accept(
         &mut self,
         accepted_indices: &[u32],
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error> {
         for state in self.prologue.iter_mut().chain(self.epilogue.iter_mut()).flatten() {
             state.encode_accept(accepted_indices, command_buffer)?;
@@ -199,7 +199,7 @@ impl<B: Backend> TransformerLayerConv<B> {
         &self,
         input: impl BufferRef<B>,
         sequence_length: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(B::ScratchBuffer, B::ScratchBuffer), TransformerLayerError<B>> {
         let coefficients = self.kernel_projection.encode_input(
             MatmulA::full_precision(input.subrange(..)),
@@ -229,7 +229,7 @@ impl<B: Backend> TransformerLayerConv<B> {
         input: impl BufferRef<B>,
         coefficients: impl BufferRef<B>,
         sequence_length: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, B::Error> {
         self.post_conv.encode(
             input,
@@ -354,9 +354,9 @@ impl<B: Backend> Sublayer<B> {
         &self,
         stream: ResidualStream<B>,
         row_count: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
         tail: Option<&mut B::GlobalGpuBuffer>,
-        body: impl FnOnce(SublayerInput<B>, &mut Encoder<B>) -> Result<B::ScratchBuffer, TransformerLayerError<B>>,
+        body: impl FnOnce(SublayerInput<B>, &mut B::Encoder) -> Result<B::ScratchBuffer, TransformerLayerError<B>>,
     ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
         self.connection.encode(stream, row_count, self.pre_norm.as_ref(), command_buffer, |input, command_buffer| {
             let mut hidden = if let Some(conv) = &self.conv {
@@ -580,7 +580,7 @@ impl<B: Backend> TransformerLayer<B> {
         per_layer_inputs: Option<impl BufferRef<B>>,
         batch_dim: &BatchTopology<B>,
         state: Option<(MaybeMut<LayerState<B>>, Option<&mut StreamOpStates<B>>)>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
         let row_count = batch_dim.size();
 
@@ -666,7 +666,7 @@ impl<B: Backend> LayerState<B> {
         &mut self,
         batch_dim: &BatchTopology<B>,
         accepted_indices: &[u32],
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error> {
         self.mixer.encode_accept(batch_dim, accepted_indices, command_buffer)?;
         if self.output_conv_tails.iter().any(Option::is_some) {

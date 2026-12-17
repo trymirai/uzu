@@ -1,11 +1,9 @@
 #pragma once
 
 #include <metal_stdlib>
+#include "defines.h"
 
 using namespace metal;
-
-// SIMD-group yielding is available starting with Apple11.
-constant constexpr int MTL_GPU_FAMILY_APPLE11 = 1011;
 
 // Grid waits require all producer threadgroups to make progress while consumers are resident.
 // Publish after the producing lanes have made their writes visible to the publishing lane.

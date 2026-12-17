@@ -1,7 +1,7 @@
 use crate::{
     backends::common::{
         Backend, BufferMut, BufferRef, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
-        Encoder, Kernels,
+        Kernels,
         gpu_types::{
             confidence_head::{
                 CHILDREN_MAX, ConfidenceHeadParams, EDGE_HIDDEN_MAX, MODEL_MAX, POOL_FEATURES, POOL_HIDDEN_MAX,
@@ -152,7 +152,7 @@ impl<B: Backend> ConfidenceHead<B> {
         vocab_size: u32,
         round_rows: u32,
         noise_scale: f32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<ConfidenceHeadStep<B>, ConfidenceHeadError<B>> {
         let params = ConfidenceHeadParams {
             candidates,
@@ -223,7 +223,7 @@ impl<B: Backend> ConfidenceHead<B> {
         step: &mut ConfidenceHeadStep<B>,
         node_metadata: impl BufferRef<B>,
         node_valid: impl BufferRef<B>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) {
         command_buffer.encode_copy(node_metadata, &mut step.round_metadata);
         command_buffer.encode_copy(node_valid, &mut step.round_valid);
@@ -239,7 +239,7 @@ impl<B: Backend> ConfidenceHead<B> {
         frontier: impl BufferMut<B>,
         rows: u32,
         final_round: bool,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) {
         self.nodes.encode(
             residual_logits,
@@ -286,7 +286,7 @@ impl<B: Backend> ConfidenceHead<B> {
         mut frontier: impl BufferMut<B>,
         slot_ancestors: impl BufferRef<B>,
         ancestor_stride: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), ConfidenceHeadError<B>> {
         let Some(tree_attention) = &self.tree_attention else {
             return Ok(());
