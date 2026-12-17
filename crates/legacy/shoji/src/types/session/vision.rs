@@ -1,3 +1,4 @@
+#[derive(Clone, Copy)]
 pub enum VisionPixelLayout {
     RGB,
     RGBA,

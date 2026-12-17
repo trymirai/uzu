@@ -21,7 +21,7 @@ pub enum VisionImageError {
         patch_size: u32,
         merge_size: u32,
     },
-    #[error("Image dimensions {width}x{height} must both be positive")]
+    #[error("Image dimensions {width}x{height} are too small: a side is 0 or becomes 0 when scaled")]
     InvalidDimensions {
         width: u32,
         height: u32,
@@ -66,7 +66,7 @@ pub(super) fn patch_grid(
 
     let source_pixels = image.width.checked_mul(image.height).ok_or(VisionImageError::ImageTooLarge)?;
     let source_bytes =
-        source_pixels.checked_mul(pixel_layout(&image.layout).pixel_size()).ok_or(VisionImageError::ImageTooLarge)?;
+        source_pixels.checked_mul(pixel_layout(image.layout).pixel_size()).ok_or(VisionImageError::ImageTooLarge)?;
     if image.pixels.len() != source_bytes as usize {
         return Err(VisionImageError::PixelLength {
             actual: image.pixels.len(),
@@ -77,8 +77,8 @@ pub(super) fn patch_grid(
     let (width, height) = target_size(image.width, image.height, block_size, min_pixels, max_pixels)?;
     if width == 0 || height == 0 {
         return Err(VisionImageError::InvalidDimensions {
-            width,
-            height,
+            width: image.width,
+            height: image.height,
         });
     }
 
@@ -100,7 +100,7 @@ pub(super) fn patch_grid(
     Ok(CellGrid::new(width / patch_size, height / patch_size, merge_size))
 }
 
-pub(super) fn pixel_layout(layout: &VisionPixelLayout) -> PixelLayout {
+pub(super) fn pixel_layout(layout: VisionPixelLayout) -> PixelLayout {
     match layout {
         VisionPixelLayout::RGB => PixelLayout::RGB,
         VisionPixelLayout::RGBA => PixelLayout::RGBA,

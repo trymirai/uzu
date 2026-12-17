@@ -28,7 +28,14 @@ fn vision_image_validation() {
     // Sides round to multiples of the block size
     assert_eq!(grid(6, 4, 96, 2, 2).unwrap(), CellGrid::new(4, 2, 2));
     assert_eq!(grid(3, 4, 48, 2, 2).unwrap(), CellGrid::new(2, 2, 2));
-    assert!(matches!(grid(200, 1, 800, 2, 2), Err(VisionImageError::InvalidDimensions { .. })));
+    // The height rounds to 0, and the error reports the source size
+    assert!(matches!(
+        grid(200, 1, 800, 2, 2),
+        Err(VisionImageError::InvalidDimensions {
+            width: 200,
+            height: 1
+        })
+    ));
     assert!(matches!(grid(201, 1, 804, 2, 2), Err(VisionImageError::AspectRatio { .. })));
     // The area is scaled into the pixel range
     assert_eq!(grid_in_pixel_range(8, 4, 128, 2, 2, 32, 32).unwrap(), CellGrid::new(4, 2, 2));
