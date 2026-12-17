@@ -263,10 +263,9 @@ fn compare<T: DataTypeRepr + num_traits::Float + std::fmt::Display>(
     });
 }
 
-#[uzu_test]
-fn attention_windows_sinks_and_head_dims() {
+fn branching_nodes() -> Vec<TrieNode> {
     // (trie_start, trie_end, height, parent)
-    let nodes: &[TrieNode] = bytemuck::cast_slice::<[u32; 4], TrieNode>(&[
+    bytemuck::cast_slice::<[u32; 4], TrieNode>(&[
         [0, 7, 0, u32::MAX],
         [1, 3, 1, 0],
         [2, 2, 2, 1],
@@ -275,7 +274,13 @@ fn attention_windows_sinks_and_head_dims() {
         [5, 6, 2, 4],
         [6, 6, 3, 5],
         [7, 7, 2, 4],
-    ]);
+    ])
+    .to_vec()
+}
+
+#[uzu_test]
+fn attention_windows_sinks_and_head_dims() {
+    let nodes = &branching_nodes();
     for dim in [64, 128, 256, 512] {
         for (causal, ring, window, prefix, scale) in [
             (true, false, None, 37, None),
@@ -508,6 +513,17 @@ fn attention_token_logit_bias() {
                     );
                     compare::<bf16>(config, cache, &flat_nodes(suffix), false, &label);
                 }
+                let config = token_bias_config(head_dim, num_groups, num_q_heads, ring, window, relative_extent);
+                let cache = if ring {
+                    ring_cache(prefix, 11)
+                } else {
+                    KVCacheState::new(prefix, None)
+                };
+                let label = format!(
+                    "token bias tree D{head_dim} G{num_groups} Q{num_q_heads} ring={ring} window={window:?} \
+                     prefix={prefix} extent={relative_extent}"
+                );
+                compare::<bf16>(config, cache, &branching_nodes(), true, &label);
             }
         }
     }

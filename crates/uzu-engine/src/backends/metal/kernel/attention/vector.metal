@@ -76,6 +76,7 @@ KERNEL(AttentionVector)(
   METAL_PRAGMA_UNROLL
   for (uint q = 0; q < QUERIES; ++q) {
     q_position[q] = (row + q) % params.q_len;
+    const uint query_height = is_trie ? trie[q_position[q]].height : q_position[q];
     if (has_relative_bias) {
       relative_biases[q] = RelativeBias::make(
           relative_logits,
@@ -83,11 +84,10 @@ KERNEL(AttentionVector)(
           num_kv_heads * params.gqa_factor,
           (row + q) / params.q_len,
           q_position[q],
-          prefix_length
+          prefix_length + query_height
       );
     }
-    oldest_visible[q] =
-        window.oldest_visible(prefix_length, is_trie && is_sliding_window ? trie[q_position[q]].height : q_position[q]);
+    oldest_visible[q] = window.oldest_visible(prefix_length, query_height);
     query_scale[q] = float(query_scales[row + q]) * params.scale * M_LOG2E_F;
     maximum[q] = -INFINITY;
     denominator[q] = 0.0f;
@@ -134,9 +134,7 @@ KERNEL(AttentionVector)(
       if (is_trie && key >= prefix_length && key < params.k_len) {
         const auto node = trie[key - prefix_length];
         seeing_rows[i] = RowRange::make(node.trie_start, node.trie_end);
-        if (is_sliding_window) {
-          key_positions[i] = prefix_length + node.height;
-        }
+        key_positions[i] = prefix_length + node.height;
       }
     }
     float4 probabilities[QUERIES];
