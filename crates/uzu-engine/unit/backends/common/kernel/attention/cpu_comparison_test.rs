@@ -463,23 +463,24 @@ fn run_qsa_indexer<B: Backend>(nodes: &[TrieNode]) {
         }
     }
 
-    // Exact positive/negative dot selection and sentinel preservation.
+    // Ranking overwrites the last skipped list, preserving the retained lists on its right.
     let codes = create_buffer_with_data::<B, i8>(&context, &[vec![1; 128], vec![-1; 128]].concat().repeat(6));
     let scales = create_buffer_with_data::<B, bf16>(&context, &[bf16::ONE; 12]);
-    let mut selected = create_buffer_with_data::<B, i32>(&context, &[-123; 12]);
+    let mut selected = create_buffer::<B, i32>(&context, 16);
     let mut command = context.create_command_buffer(None, None).unwrap();
+    indexer.prepare_draft_blocks(None::<&B::ConstantBuffer>, 4, 14, &mut selected, &mut command);
     indexer
         .select_blocks(
             &codes,
             &scales,
             &codes,
             &scales,
-            2,
+            0..2,
             16,
             8,
             4,
             KeyBlocks {
-                query_blocks: &mut selected,
+                query_blocks: (&mut selected).subrange_mut(4 * size_of::<i32>()..),
                 blocks_per_query: 2,
             },
             None::<&B::ConstantBuffer>,
@@ -488,14 +489,15 @@ fn run_qsa_indexer<B: Backend>(nodes: &[TrieNode]) {
         .unwrap();
     submit_command_buffer(command);
     let mut selected_vec = buffer_to_vec::<B, i32>(&context, &selected);
-    selected_vec[..4].as_chunks_mut::<2>().0.iter_mut().for_each(|ids| ids.sort_unstable());
-    assert_eq!(&selected_vec[..4], &[0, 2, 1, 3]);
-    assert_eq!(&selected_vec[4..], &[-123; 8]);
+    selected_vec[4..8].as_chunks_mut::<2>().0.iter_mut().for_each(|ids| ids.sort_unstable());
+    assert_eq!(&selected_vec[..4], &[11, 12, 13, 14]);
+    assert_eq!(&selected_vec[4..8], &[0, 2, 1, 3]);
+    assert_eq!(&selected_vec[8..], &[13, 14, 15, 16, 14, 15, 16, 17]);
 
     // Multi-row, multi-block-group (>32 keys) flat and trie selection.
     let mut rng = SmallRng::seed_from_u64(19);
-    for (is_trie, rows, prefix, cached_row, budget) in
-        [(false, 11u32, 135u32, 12u32, 7u32), (true, 8u32, 6u32, 4u32, 2u32)]
+    for (is_trie, first, rows, prefix, cached_row, budget) in
+        [(false, 0, 11u32, 135u32, 12u32, 7u32), (false, 3, 11, 135, 12, 7), (true, 0, 8, 6, 4, 2)]
     {
         let cached = prefix / ratio;
         let suffix_candidates = if is_trie {
@@ -555,7 +557,7 @@ fn run_qsa_indexer<B: Backend>(nodes: &[TrieNode]) {
         let qs_buf = create_buffer_with_data::<B, bf16>(&context, &qs);
         let k_buf = create_buffer_with_data::<B, i8>(&context, &k);
         let ks_buf = create_buffer_with_data::<B, bf16>(&context, &ks);
-        let mut actual_ids = create_buffer::<B, i32>(&context, (rows * budget) as usize);
+        let mut actual_ids = create_buffer::<B, i32>(&context, ((rows - first) * budget) as usize);
         let mut command = context.create_command_buffer(None, None).unwrap();
         indexer
             .select_blocks(
@@ -563,7 +565,7 @@ fn run_qsa_indexer<B: Backend>(nodes: &[TrieNode]) {
                 &qs_buf,
                 &k_buf,
                 &ks_buf,
-                rows,
+                first..rows,
                 prefix,
                 cached_row,
                 candidates,
@@ -580,7 +582,7 @@ fn run_qsa_indexer<B: Backend>(nodes: &[TrieNode]) {
         got.as_chunks_mut::<1>().0.chunks_mut(budget as usize).for_each(|row| {
             row.sort_unstable_by_key(|c| c[0]);
         });
-        assert_eq!(got, expected_ids, "select_blocks trie={is_trie} rows={rows}");
+        assert_eq!(got, expected_ids[(first * budget) as usize..], "select_blocks trie={is_trie} rows={rows}");
     }
 }
 

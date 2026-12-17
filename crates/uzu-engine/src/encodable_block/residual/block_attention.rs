@@ -315,7 +315,7 @@ impl<B: Backend> BlockAttnResConnection<B> {
         row_count: u32,
         pre_norm: Option<&Normalization<B>>,
         command_buffer: &mut Encoder<B>,
-        sublayer_body: impl FnOnce(SublayerInput<B>, &mut Encoder<B>) -> Result<B::ScratchBuffer, E>,
+        sublayer_body: impl FnOnce(SublayerInput<B>, &mut Encoder<B>) -> Result<Option<B::ScratchBuffer>, E>,
     ) -> Result<ResidualStream<B>, E> {
         let ResidualStream::AttentionBlocks {
             mut blocks,
@@ -399,7 +399,7 @@ impl<B: Backend> BlockAttnResConnection<B> {
             count => unreachable!("expected 1 or 3 inputs, got {count}"),
         };
 
-        let update = sublayer_body(input, command_buffer)?;
+        let update = sublayer_body(input, command_buffer)?.expect("block attention requires all outputs");
 
         if self.starts_block {
             blocks_len += 1;

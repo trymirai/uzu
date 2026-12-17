@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, CommandBufferEncoding, Context, Encoder, GpuBuffer, Kernels,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Context, Encoder, GpuBuffer, Kernels,
         gpu_types::gdn_conv::{CONV_KERNEL_SIZE, CONV_STATE_TAPS},
         kernel::{
             DeltaNetConvPackKernel, DeltaNetConvScanKernel, DeltaNetConvUpdateKernel, DeltaNetNormGateKernel,
@@ -443,8 +443,9 @@ impl<B: Backend> DeltaNet<B> {
         &self,
         hidden: B::ScratchBuffer,
         batch_dim: &BatchTopology<B>,
+        suffix_tokens: u32,
         command_buffer: &mut Encoder<B>,
-    ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
+    ) -> Result<Option<B::ScratchBuffer>, MixerEncodeError<B>> {
         assert!(batch_dim.is_flat(), "stateless delta net requires sequential token order");
 
         let mut conv_state = command_buffer
@@ -459,7 +460,7 @@ impl<B: Backend> DeltaNet<B> {
 
         let in_projected = self.in_projection.encode(hidden, batch_dim.size(), command_buffer)?;
 
-        self.encode_flat(in_projected, batch_dim.size(), &mut conv_state, &mut ssm_state, command_buffer)
+        self.encode_flat(in_projected, batch_dim.size(), &mut conv_state, &mut ssm_state, suffix_tokens, command_buffer)
     }
 
     fn encode_flat(
@@ -468,8 +469,11 @@ impl<B: Backend> DeltaNet<B> {
         suffix_length: u32,
         conv_state: &mut dyn GpuBuffer<B>,
         ssm_state: &mut dyn GpuBuffer<B>,
+        output_tokens: u32,
         command_buffer: &mut Encoder<B>,
-    ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
+    ) -> Result<Option<B::ScratchBuffer>, MixerEncodeError<B>> {
+        let skipped = suffix_length - output_tokens;
+        let offset = size_for_shape(&[skipped, self.value_dim], self.outer_data_type);
         let mut delta_output = command_buffer
             .allocate_scratch_for_shape(&[suffix_length, self.value_dim], self.outer_data_type)
             .map_err(MixerEncodeError::Backend)?;
@@ -594,9 +598,15 @@ impl<B: Backend> DeltaNet<B> {
                     command_buffer,
                 );
             }
+        }
+        if output_tokens == 0 {
+            return Ok(None);
+        }
+        if suffix_length > 1 {
+            let input_offset = size_for_shape(&[skipped, self.total_proj_dim], self.outer_data_type);
             self.delta_net_norm_gate.encode(
-                &mut delta_output,
-                &in_projected,
+                (&mut delta_output).subrange_mut(offset..),
+                (&in_projected).subrange(input_offset..),
                 &self.norm_weight,
                 self.num_heads,
                 self.value_head_dim,
@@ -605,12 +615,16 @@ impl<B: Backend> DeltaNet<B> {
                 self.total_proj_dim,
                 self.norm_epsilon,
                 self.output_gate_alpha,
-                suffix_length,
+                output_tokens,
                 command_buffer,
             );
         }
 
-        Ok(self.out_projection.encode(delta_output, suffix_length, command_buffer)?)
+        let input = MatmulA::FullPrecision {
+            values: delta_output,
+            offset,
+        };
+        Ok(Some(self.out_projection.encode_input(input, output_tokens, command_buffer)?))
     }
 }
 
@@ -659,8 +673,9 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
         hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
         state: Option<MaybeMut<dyn MixerState<B>>>,
+        suffix_tokens: u32,
         command_buffer: &mut Encoder<B>,
-    ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
+    ) -> Result<Option<B::ScratchBuffer>, MixerEncodeError<B>> {
         let SublayerInput::Single(hidden) = hidden else {
             // Rejected in `TransformerLayer::new`.
             unreachable!()
@@ -668,7 +683,7 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
 
         let command_buffer = &mut *command_buffer.debug_group("delta net");
         let Some(state) = state else {
-            return self.encode_stateless(hidden, batch_dim, command_buffer);
+            return self.encode_stateless(hidden, batch_dim, suffix_tokens, command_buffer);
         };
 
         let state = state.downcast::<DeltaNetState<B>>().expect("incorrect type of delta net state");
@@ -688,7 +703,7 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
 
         if !batch_dim.full_accept() {
             let output = self.encode_tree_verify(in_projected, batch_dim, state, command_buffer)?;
-            return Ok(output);
+            return Ok((suffix_tokens > 0).then_some(output));
         }
 
         let output = self.encode_flat(
@@ -696,6 +711,7 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
             batch_dim.size(),
             &mut state.conv_state,
             &mut state.ssm_state,
+            suffix_tokens,
             command_buffer,
         )?;
 

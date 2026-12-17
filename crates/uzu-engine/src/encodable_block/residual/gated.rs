@@ -220,36 +220,49 @@ impl<B: Backend> GatedResidualConnection<B> {
         &self,
         stream: B::ScratchBuffer,
         row_count: u32,
+        output_rows: u32,
         pre_norm: Option<&Normalization<B>>,
         command_buffer: &mut Encoder<B>,
-        sublayer_body: impl FnOnce(SublayerInput<B>, &mut Encoder<B>) -> Result<B::ScratchBuffer, E>,
+        sublayer_body: impl FnOnce(SublayerInput<B>, &mut Encoder<B>) -> Result<Option<B::ScratchBuffer>, E>,
     ) -> Result<B::ScratchBuffer, E> {
         let (normalized, low_rank) = self.reader.encode_down(&stream, 0, row_count, command_buffer)?;
-        let injection_logits = self
-            .injection
-            .encode_input(
-                MatmulA::full_precision(&normalized),
-                row_count,
-                OutputRows::<&B::ScratchBuffer>::Prefix(self.reader.stream_count),
-                command_buffer,
-            )
-            .map_err(ResidualEncodeError::LinearEncode)?;
+        let skipped = (row_count - output_rows) as usize;
+        let injection_logits = if output_rows == 0 {
+            None
+        } else {
+            let offset = normalized.size() / row_count as usize * skipped;
+            let logits = self
+                .injection
+                .encode_input(
+                    MatmulA::full_precision(normalized.subrange(offset..)),
+                    output_rows,
+                    OutputRows::<&B::ScratchBuffer>::Prefix(self.reader.stream_count),
+                    command_buffer,
+                )
+                .map_err(ResidualEncodeError::LinearEncode)?;
+            Some(logits)
+        };
         let mixed = self.reader.encode_mix(normalized, low_rank, row_count, command_buffer)?;
 
         let input = encode_pre_norm(pre_norm, MaybeOwned::Owned(mixed), row_count, command_buffer)?;
         let update = sublayer_body(SublayerInput::Single(input), command_buffer)?;
+        let Some((injection_logits, update)) = injection_logits.zip(update) else {
+            debug_assert_eq!(output_rows, 0);
+            return Ok(stream);
+        };
 
-        let mut output = command_buffer.allocate_scratch(stream.size()).map_err(ResidualEncodeError::Backend)?;
+        let suffix = stream.subrange(stream.size() / row_count as usize * skipped..);
+        let mut output = command_buffer.allocate_scratch(suffix.size()).map_err(ResidualEncodeError::Backend)?;
         let model_dim = self.reader.model_dim;
         let stream_count = self.reader.stream_count;
         self.update.encode(
-            &stream,
+            suffix,
             &injection_logits,
             &update,
             &mut output,
             model_dim,
             stream_count,
-            row_count * stream_count * model_dim,
+            output_rows * stream_count * model_dim,
             command_buffer,
         );
         Ok(output)
@@ -310,7 +323,7 @@ impl<B: Backend> GatedResidualHead<B> {
     /// Averages the parallel residual paths for each token.
     pub(super) fn average_residuals(
         &self,
-        residuals: &B::ScratchBuffer,
+        residuals: impl BufferRef<B>,
         row_count: u32,
         command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, B::Error> {

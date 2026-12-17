@@ -22,6 +22,21 @@ use crate::{
     safetensors::ParameterTree,
 };
 
+pub struct RankedBlocks<B: Backend> {
+    buffer: B::ScratchBuffer,
+    block_ids_offset: usize,
+    blocks_per_query: u32,
+}
+
+impl<B: Backend> RankedBlocks<B> {
+    pub fn as_key_blocks(&self) -> KeyBlocks<impl BufferRef<B> + '_> {
+        KeyBlocks {
+            query_blocks: (&self.buffer).subrange(self.block_ids_offset..),
+            blocks_per_query: self.blocks_per_query,
+        }
+    }
+}
+
 pub struct Indexer<B: Backend> {
     pub config: SparseAttentionIndexerConfig,
     norm_params: QKVNormParams,
@@ -108,32 +123,38 @@ impl<B: Backend> Indexer<B> {
         projected_row_stride: u32,
         rope: &RoPE<B>,
         topology: &BatchTopology<B>,
+        output_rows: u32,
         cache: KVCacheState,
         command_buffer: &mut Encoder<B>,
-    ) -> Result<Option<KeyBlocks<B::ScratchBuffer>>, B::Error> {
+    ) -> Result<Option<RankedBlocks<B>>, B::Error> {
         let prefix = cache.prefix_len();
         let rope = rope.arguments(topology.kind(), cache);
         let block_budget = self.config.token_budget / self.config.compression_ratio;
         let suffix = topology.size();
         assert!(suffix <= ATTENTION_SUFFIX_CAPACITY);
-        let requires_block_ranking = (prefix + suffix) / self.config.compression_ratio > block_budget;
+        let requires_block_ranking =
+            output_rows > 0 && (prefix + suffix) / self.config.compression_ratio > block_budget;
         let query_heads = if requires_block_ranking {
             self.config.num_heads
         } else {
             0
         };
         let block_ids_bytes = if requires_block_ranking {
-            (suffix * block_budget) as usize * size_of::<i32>()
+            (output_rows * block_budget) as usize * size_of::<i32>()
         } else {
             0
         };
-        let draft_rows_bytes = (suffix * self.config.compression_ratio) as usize * size_of::<i32>();
-        let mut query_blocks = command_buffer.allocate_scratch(block_ids_bytes + draft_rows_bytes)?;
+        // Reuse skipped member lists for block IDs after preparation.
+        let member_bytes = self.config.compression_ratio as usize * size_of::<i32>();
+        let skipped_bytes = (suffix - output_rows) as usize * member_bytes;
+        let members_offset = block_ids_bytes.saturating_sub(skipped_bytes);
+        let block_ids_offset = skipped_bytes.saturating_sub(block_ids_bytes);
+        let mut query_blocks = command_buffer.allocate_scratch(members_offset + suffix as usize * member_bytes)?;
         self.kernel.prepare_draft_blocks(
             topology.nodes(),
             suffix,
             prefix,
-            (&mut query_blocks).subrange_mut(block_ids_bytes..),
+            (&mut query_blocks).subrange_mut(members_offset..),
             command_buffer,
         );
         let query_rows = suffix * query_heads;
@@ -158,7 +179,7 @@ impl<B: Backend> Indexer<B> {
             self.query_norm_scales.as_ref().filter(|_| requires_block_ranking),
             self.key_norm_scales.as_ref(),
             None::<&B::GlobalGpuBuffer>,
-            Some((&query_blocks).subrange(block_ids_bytes..)),
+            Some((&query_blocks).subrange(members_offset..)),
             Some(&mut keys.unpooled_keys),
             self.norm_params,
             query_heads,
@@ -189,19 +210,20 @@ impl<B: Backend> Indexer<B> {
             &query_scales,
             &keys.block_codes,
             &keys.block_scales,
-            suffix,
+            suffix - output_rows..suffix,
             prefix,
             ATTENTION_SUFFIX_CAPACITY,
             candidates,
             KeyBlocks {
-                query_blocks: &mut query_blocks,
+                query_blocks: (&mut query_blocks).subrange_mut(block_ids_offset..),
                 blocks_per_query: block_budget,
             },
             topology.nodes(),
             command_buffer,
         )?;
-        Ok(Some(KeyBlocks {
-            query_blocks,
+        Ok(Some(RankedBlocks {
+            buffer: query_blocks,
+            block_ids_offset,
             blocks_per_query: block_budget,
         }))
     }

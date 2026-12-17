@@ -22,6 +22,7 @@ use crate::{
         decoder::{DecoderEncodeOutput, DecoderError},
         mixer::attention::ATTENTION_SUFFIX_CAPACITY,
         sampling::SamplingMethod,
+        transformer::{HiddenFeatures, RequiredOutputs},
         vision::model::VisionEncodeError,
     },
     engine::language_model::{
@@ -63,7 +64,7 @@ enum GenerationJob<B: Backend> {
         trie_cpu: Option<(Vec<TrieNodeGpu>, Vec<u32>)>,
         tree_draft: Option<TreeDraft<B>>,
         trie_seeds: Option<B::GlobalGpuBuffer>,
-        hidden_features: Box<[B::ScratchBuffer]>,
+        hidden_features: HiddenFeatures<B>,
         capture_span: Option<CaptureMatcherSpan>,
         pendings: Box<[Pending<B>]>,
     },
@@ -76,7 +77,7 @@ struct ResolvedJob<B: Backend> {
     output_norm_buffer: Option<B::ScratchBuffer>,
     output_tokens_buffer: B::GlobalGpuBuffer,
     batch_dim: BatchTopology<B>,
-    hidden_features: Box<[B::ScratchBuffer]>,
+    hidden_features: HiddenFeatures<B>,
     accepted_indices_and_input_tokens: Option<(Box<[u32]>, Box<[u64]>)>,
     capture_span: Option<CaptureMatcherSpan>,
 }
@@ -710,7 +711,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let mut pass = self.model.decoder.begin(
             &token_ids,
             &batch_dim,
-            Some((0..batch_dim.size()).into()),
+            RequiredOutputs::all(batch_dim.size()),
             &mut command_buffer,
         )?;
 
@@ -895,21 +896,14 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         self.metrics.num_tokens_proposed += batch_dim.size() as usize;
 
         if batch_dim.full_accept() {
-            self.model_state
-                .transformer_state
-                .encode_accept(&batch_dim, &(0..batch_dim.size()).collect::<Box<[u32]>>(), &mut command_buffer)
-                .map_err(LanguageModelStreamError::Backend)?;
-
-            if let Some(speculator) = self.model.speculator.as_ref() {
-                let speculator_state = self.model_state.speculator_state.as_mut().unwrap();
-                speculator.encode_accept(
-                    speculator_state,
-                    &decoder_output.hidden_features,
-                    &(0..batch_dim.size()).collect::<Box<[u32]>>(),
-                    None,
-                    &mut command_buffer,
-                )?;
-            }
+            Self::encode_accept(
+                self.model,
+                self.model_state,
+                Some(&batch_dim),
+                &decoder_output.hidden_features,
+                &batch_dim.all_indices(),
+                &mut command_buffer,
+            )?;
 
             if let Some(suffix_repetition_length) = self.options.sampling_method.suffix_repetition_length() {
                 self.model.context_ring_update.encode(
@@ -952,6 +946,31 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
     }
 
     fn encode_accept(
+        model: &LanguageModel<B>,
+        model_state: &mut LanguageModelState<B>,
+        target_batch: Option<&BatchTopology<B>>,
+        hidden_features: &HiddenFeatures<B>,
+        accepted_indices: &[u32],
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<(), LanguageModelStreamError<B>> {
+        if let Some(batch) = target_batch {
+            model_state
+                .transformer_state
+                .encode_accept(batch, accepted_indices, command_buffer)
+                .map_err(LanguageModelStreamError::Backend)?;
+        }
+        if let Some(speculator) = model.speculator.as_ref() {
+            speculator.encode_accept(
+                model_state.speculator_state.as_mut().unwrap(),
+                hidden_features,
+                accepted_indices,
+                command_buffer,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn submit_accept(
         &mut self,
         resolved: &mut ResolvedJob<B>,
         accept_len: usize,
@@ -970,22 +989,14 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let accepted_token_indices = &accepted_token_indices[..accept_len];
         let accepted_input_token_ids = &accepted_input_token_ids[..accept_len];
 
-        if target {
-            self.model_state
-                .transformer_state
-                .encode_accept(batch_dim, accepted_token_indices, &mut command_buffer)
-                .map_err(LanguageModelStreamError::Backend)?;
-        }
-
-        if let Some(speculator) = self.model.speculator.as_ref() {
-            speculator.encode_accept(
-                self.model_state.speculator_state.as_mut().unwrap(),
-                &resolved.hidden_features,
-                accepted_token_indices,
-                None,
-                &mut command_buffer,
-            )?;
-        }
+        Self::encode_accept(
+            self.model,
+            self.model_state,
+            target.then_some(batch_dim),
+            &resolved.hidden_features,
+            accepted_token_indices,
+            &mut command_buffer,
+        )?;
 
         if let Some(suffix_repetition_length) = self.options.sampling_method.suffix_repetition_length() {
             // TODO: This can be provided by a `verify_trie` kernel.
@@ -1011,6 +1022,25 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         Ok(Some(pending))
     }
 
+    fn prefill_outputs(
+        model: &LanguageModel<B>,
+        state: &LanguageModelState<B>,
+        rows: u32,
+        prefill_end: u32,
+        sample: bool,
+    ) -> RequiredOutputs {
+        let mut outputs = if sample {
+            RequiredOutputs::last_logits()
+        } else {
+            RequiredOutputs::cache_only()
+        };
+        if let Some(speculator) = &model.speculator {
+            let start = state.transformer_state.context_length();
+            outputs.hidden_feature_tokens = speculator.required_hidden_tokens(start..start + rows, prefill_end);
+        }
+        outputs
+    }
+
     fn prefill_tokens(
         model: &LanguageModel<B>,
         model_state: &mut LanguageModelState<B>,
@@ -1030,8 +1060,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let mut token_ids =
             command_buffer.allocate_constant_from_slice(&tokens_u32).map_err(LanguageModelStreamError::Backend)?;
         let batch_dim = BatchTopology::flat(row_count);
-        let output_range = sample.then(|| (row_count - 1..row_count).into());
-        let mut pass = model.decoder.begin(&token_ids, &batch_dim, output_range, command_buffer)?;
+        let outputs = Self::prefill_outputs(model, model_state, row_count, prefill_end, sample);
+        let mut pass = model.decoder.begin(&token_ids, &batch_dim, outputs, command_buffer)?;
 
         // Overlap first layer (this is mostly for chunk 0, later chunks are overllaped with entire earlier chunks)
         if model.decoder.has_pre_ngram_steps() {
@@ -1067,7 +1097,14 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 .map_err(LanguageModelStreamError::NGramEmbeddingRead)?;
         }
 
-        Self::accept_prefill(model, model_state, &batch_dim, &output.hidden_features, prefill_end, command_buffer)?;
+        Self::encode_accept(
+            model,
+            model_state,
+            Some(&batch_dim),
+            &output.hidden_features,
+            &batch_dim.all_indices(),
+            command_buffer,
+        )?;
         model_state.tokens.extend_from_slice(tokens);
 
         if !sample && let Some(length) = options.sampling_method.suffix_repetition_length() {
@@ -1114,6 +1151,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 &mut embedded,
             );
             let batch_dim = BatchTopology::image(image.grid, start..start + length);
+            let outputs = Self::prefill_outputs(model, model_state, length, prefill_end, false);
             let output = model
                 .decoder
                 .transformer()
@@ -1121,37 +1159,19 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                     embedded,
                     None::<&B::ScratchBuffer>,
                     &batch_dim,
-                    None,
+                    outputs,
                     Some(&mut model_state.transformer_state),
                     command_buffer,
                 )
                 .map_err(DecoderError::from)?;
             drop(encode_span);
 
-            Self::accept_prefill(model, model_state, &batch_dim, &output.hidden_features, prefill_end, command_buffer)?;
-        }
-        Ok(())
-    }
-
-    fn accept_prefill(
-        model: &LanguageModel<B>,
-        model_state: &mut LanguageModelState<B>,
-        batch_dim: &BatchTopology<B>,
-        hidden_features: &[B::ScratchBuffer],
-        prefill_end: u32,
-        command_buffer: &mut Encoder<B>,
-    ) -> Result<(), LanguageModelStreamError<B>> {
-        let rows = (0..batch_dim.size()).collect::<Box<[_]>>();
-        model_state
-            .transformer_state
-            .encode_accept(batch_dim, &rows, command_buffer)
-            .map_err(LanguageModelStreamError::Backend)?;
-        if let Some(speculator) = model.speculator.as_ref() {
-            speculator.encode_accept(
-                model_state.speculator_state.as_mut().unwrap(),
-                hidden_features,
-                &rows,
-                Some(prefill_end),
+            Self::encode_accept(
+                model,
+                model_state,
+                Some(&batch_dim),
+                &output.hidden_features,
+                &batch_dim.all_indices(),
                 command_buffer,
             )?;
         }
@@ -1234,7 +1254,7 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
             });
 
             // Accepted behind the next draft, unless there is none.
-            let accept_pending = self.submitter.encode_accept(&mut queued, emitted_len, context_full)?;
+            let accept_pending = self.submitter.submit_accept(&mut queued, emitted_len, context_full)?;
 
             let queued_pass = if !context_full {
                 Some(self.submitter.get_and_queue_pass(GenerationJob::Resolved(queued), target_accept_len).await?)
@@ -1271,7 +1291,7 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
         if let Some((mut last_resolved, emitted_len)) = self.emitting.take() {
             let output_len = last_resolved.output_tokens.len();
             let accept_len = output_len.min(emitted_len + 1);
-            let accept_pending = self.submitter.encode_accept(&mut last_resolved, accept_len, true)?;
+            let accept_pending = self.submitter.submit_accept(&mut last_resolved, accept_len, true)?;
             if let Some(pending) = accept_pending {
                 wait(pending, self.submitter.options.timestamps.as_ref())
                     .await
@@ -1298,7 +1318,7 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
                 };
                 let mut next_resolved = self.submitter.resolve_take(next_job).await?;
                 drop(prev_resolved);
-                let accept_pending = self.submitter.encode_accept(&mut next_resolved, 1, true)?;
+                let accept_pending = self.submitter.submit_accept(&mut next_resolved, 1, true)?;
                 if let Some(pending) = accept_pending {
                     wait(pending, self.submitter.options.timestamps.as_ref())
                         .await

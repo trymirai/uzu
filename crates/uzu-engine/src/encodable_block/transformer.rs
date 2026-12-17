@@ -89,6 +89,18 @@ pub enum ScheduleError {
 }
 
 impl LayerSchedule {
+    fn step_count(
+        &self,
+        outputs: RequiredOutputs,
+    ) -> usize {
+        let capture_readout = self.has_readout_hiddens && outputs.hidden_feature_tokens > 0;
+        if outputs.logit_tokens > 0 || capture_readout {
+            self.cache_steps.len() + self.readout_steps.len()
+        } else {
+            self.cache_steps.len()
+        }
+    }
+
     fn new(
         transformer_config: &TransformerConfig,
         hidden_feature_layer_indices: Option<&[u32]>,
@@ -281,22 +293,64 @@ pub struct TransformerState<B: Backend> {
     context_length: u32,
 }
 
+pub struct HiddenFeatures<B: Backend> {
+    pub layers: Box<[B::ScratchBuffer]>,
+    pub tokens: Range<u32>,
+}
+
+impl<B: Backend> HiddenFeatures<B> {
+    pub fn row(
+        &self,
+        token: u32,
+    ) -> u32 {
+        assert!(self.tokens.contains(&token), "token outside captured range");
+        token - self.tokens.start
+    }
+}
+
 pub struct TransformerEncodeOutput<B: Backend> {
     pub output: Option<B::ScratchBuffer>,
-    pub hidden_features: Box<[B::ScratchBuffer]>,
+    pub hidden_features: HiddenFeatures<B>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct RequiredOutputs {
+    pub logit_tokens: u32,
+    pub hidden_feature_tokens: u32,
+}
+
+impl RequiredOutputs {
+    pub fn cache_only() -> Self {
+        Self::default()
+    }
+
+    pub fn last_logits() -> Self {
+        Self {
+            logit_tokens: 1,
+            ..Self::cache_only()
+        }
+    }
+
+    pub fn all(tokens: u32) -> Self {
+        Self {
+            logit_tokens: tokens,
+            hidden_feature_tokens: tokens,
+        }
+    }
 }
 
 /// See [`Transformer::begin`].
 pub struct TransformerPass<B: Backend> {
     stream: ResidualStream<B>,
     hidden_features: Vec<B::ScratchBuffer>,
-    output_range: Option<Range<u32>>,
+    outputs: RequiredOutputs,
+    stream_rows: u32,
     next_step: usize,
 }
 
 impl<B: Backend> TransformerPass<B> {
-    pub fn output_range(&self) -> Option<Range<u32>> {
-        self.output_range
+    pub fn logit_tokens(&self) -> u32 {
+        self.outputs.logit_tokens
     }
 }
 
@@ -528,11 +582,11 @@ impl<B: Backend> Transformer<B> {
         input: B::ScratchBuffer,
         per_layer_inputs: Option<impl BufferRef<B>>,
         batch_dim: &BatchTopology<B>,
-        output_range: Option<Range<u32>>,
+        outputs: RequiredOutputs,
         state: Option<&mut TransformerState<B>>,
         command_buffer: &mut Encoder<B>,
     ) -> Result<TransformerEncodeOutput<B>, TransformerEncodeError<B>> {
-        let pass = self.begin(input, batch_dim, output_range, command_buffer)?;
+        let pass = self.begin(input, batch_dim, outputs, command_buffer)?;
         self.finish(pass, per_layer_inputs, batch_dim, state, command_buffer)
     }
 
@@ -541,9 +595,12 @@ impl<B: Backend> Transformer<B> {
         &self,
         input: B::ScratchBuffer,
         batch_dim: &BatchTopology<B>,
-        output_range: Option<Range<u32>>,
+        outputs: RequiredOutputs,
         command_buffer: &mut Encoder<B>,
     ) -> Result<TransformerPass<B>, TransformerEncodeError<B>> {
+        assert!(outputs.logit_tokens <= batch_dim.size(), "requested logits exceed batch size");
+        assert!(outputs.hidden_feature_tokens <= batch_dim.size(), "requested hidden features exceed batch size");
+
         let stream = self
             .residual_head
             .expand(input, batch_dim.size(), command_buffer)
@@ -552,7 +609,8 @@ impl<B: Backend> Transformer<B> {
         Ok(TransformerPass {
             stream,
             hidden_features: Vec::with_capacity(self.schedule.hidden_capture_count as usize),
-            output_range,
+            outputs,
+            stream_rows: batch_dim.size(),
             next_step: 0,
         })
     }
@@ -590,15 +648,12 @@ impl<B: Backend> Transformer<B> {
         let TransformerPass {
             mut stream,
             mut hidden_features,
-            output_range,
+            outputs,
+            mut stream_rows,
             next_step,
         } = pass;
-        let readout_step_count = if self.schedule.has_readout_hiddens || output_range.is_some() {
-            self.schedule.readout_steps.len()
-        } else {
-            0
-        };
-        let until = usize::min(until, self.schedule.cache_steps.len() + readout_step_count);
+        let total_steps = self.schedule.step_count(outputs);
+        let until = until.min(total_steps);
         assert!(until >= next_step, "transformer steps {until}..{next_step} were already encoded");
 
         let cache_step_count = self.schedule.cache_steps.len();
@@ -625,12 +680,24 @@ impl<B: Backend> Transformer<B> {
             });
 
             let layer = &self.layers[step.layer.0 as usize];
-            stream = layer.encode(stream, per_layer_inputs, batch_dim, layer_state, command_buffer)?;
+            let feature_tokens = if step.captures_hidden {
+                outputs.hidden_feature_tokens
+            } else {
+                0
+            };
+            let is_final = step_index + 1 == total_steps;
+            let requested_rows = if is_final && matches!(layer_state, Some((MaybeMut::Mut(_), _))) {
+                outputs.logit_tokens.max(feature_tokens)
+            } else {
+                batch_dim.size()
+            };
+            (stream, stream_rows) =
+                layer.encode(stream, per_layer_inputs, batch_dim, layer_state, requested_rows, command_buffer)?;
 
-            if step.captures_hidden {
+            if feature_tokens > 0 {
                 let feature = self
                     .residual_head
-                    .capture_hidden_feature(&stream, batch_dim.size(), command_buffer)
+                    .capture_hidden_feature(&stream, stream_rows, feature_tokens, command_buffer)
                     .map_err(TransformerEncodeError::Backend)?;
                 hidden_features.push(feature);
             }
@@ -648,12 +715,13 @@ impl<B: Backend> Transformer<B> {
             });
 
             let layer = &self.layers[step.layer.0 as usize];
-            stream = layer.encode(stream, per_layer_inputs, batch_dim, layer_state, command_buffer)?;
+            (stream, stream_rows) =
+                layer.encode(stream, per_layer_inputs, batch_dim, layer_state, batch_dim.size(), command_buffer)?;
 
-            if step.captures_hidden {
+            if step.captures_hidden && outputs.hidden_feature_tokens > 0 {
                 let feature = self
                     .residual_head
-                    .capture_hidden_feature(&stream, batch_dim.size(), command_buffer)
+                    .capture_hidden_feature(&stream, stream_rows, outputs.hidden_feature_tokens, command_buffer)
                     .map_err(TransformerEncodeError::Backend)?;
                 hidden_features.push(feature);
             }
@@ -662,7 +730,8 @@ impl<B: Backend> Transformer<B> {
         Ok(TransformerPass {
             stream,
             hidden_features,
-            output_range,
+            outputs,
+            stream_rows,
             next_step: until,
         })
     }
@@ -679,33 +748,44 @@ impl<B: Backend> Transformer<B> {
         let TransformerPass {
             stream,
             hidden_features,
-            output_range,
+            outputs,
+            stream_rows,
             ..
         } = self.encode_steps(pass, usize::MAX, per_layer_inputs, batch_dim, state, command_buffer)?;
 
-        debug_assert_eq!(hidden_features.len(), self.schedule.hidden_capture_count as usize);
-        let hidden_features = hidden_features.into_boxed_slice();
+        debug_assert!(
+            outputs.hidden_feature_tokens == 0 || hidden_features.len() == self.schedule.hidden_capture_count as usize
+        );
+        let token_count = if hidden_features.is_empty() {
+            0
+        } else {
+            outputs.hidden_feature_tokens
+        };
+        let hidden_features = HiddenFeatures {
+            tokens: (batch_dim.size() - token_count..batch_dim.size()).into(),
+            layers: hidden_features.into_boxed_slice(),
+        };
 
-        let Some(output_range) = output_range else {
+        let output_row_count = outputs.logit_tokens;
+        if output_row_count == 0 {
             return Ok(TransformerEncodeOutput {
                 output: None,
                 hidden_features,
             });
-        };
+        }
 
-        let output_row_count = output_range.end - output_range.start;
-        let (hidden, row_offset) =
-            match self.residual_head.readout(&stream, output_range.start, output_row_count, command_buffer)? {
-                Some(hidden) => (hidden, 0),
-                None => (stream.into_single().unwrap(), output_range.start),
-            };
+        let start = stream_rows - output_row_count;
+        let (hidden, row_offset) = match self.residual_head.readout(&stream, start, output_row_count, command_buffer)? {
+            Some(hidden) => (hidden, 0),
+            None => (stream.into_single().unwrap(), start),
+        };
         let output = match &self.output_norm {
             Some(output_norm) => output_norm
                 .encode(&hidden, row_offset, output_row_count, None::<&mut B::ScratchBuffer>, command_buffer)
                 .map_err(TransformerEncodeError::Backend)?,
             None if row_offset == 0 => hidden,
             None => {
-                let row_size = hidden.size() / batch_dim.size() as usize;
+                let row_size = hidden.size() / stream_rows as usize;
                 let rows = row_offset as usize * row_size..(row_offset + output_row_count) as usize * row_size;
                 let mut output =
                     command_buffer.allocate_scratch(rows.end - rows.start).map_err(TransformerEncodeError::Backend)?;

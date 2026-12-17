@@ -83,6 +83,10 @@ impl<B: Backend> BatchTopology<B> {
         }
     }
 
+    pub fn all_indices(&self) -> Box<[u32]> {
+        (0..self.size).collect()
+    }
+
     pub fn full_accept(&self) -> bool {
         !matches!(self.kind, BatchKind::Trie { .. })
     }

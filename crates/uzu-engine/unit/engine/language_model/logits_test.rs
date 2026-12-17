@@ -22,7 +22,7 @@ use crate::{
         cpu::Cpu,
     },
     data_type::DataType,
-    encodable_block::{batch_topology::BatchTopology, decoder::DecoderError},
+    encodable_block::{batch_topology::BatchTopology, decoder::DecoderError, transformer::RequiredOutputs},
     engine::{Engine, language_model::EngineLoadLanguageModelError},
     tests::{helpers::for_each_non_cpu_backend, path::get_test_model_path},
     utils::size_for_shape::size_for_shape,
@@ -71,7 +71,7 @@ fn logits<B: Backend>(
         let token_ids = command_buffer.allocate_constant_from_slice(chunk).map_err(LogitsError::Backend)?;
         let topology = BatchTopology::flat(rows);
 
-        let pass = model.decoder.begin(&token_ids, &topology, Some((0..rows).into()), &mut command_buffer)?;
+        let pass = model.decoder.begin(&token_ids, &topology, RequiredOutputs::all(rows), &mut command_buffer)?;
         let output = model.decoder.finish(pass, &topology, &mut state, &mut command_buffer)?;
 
         state

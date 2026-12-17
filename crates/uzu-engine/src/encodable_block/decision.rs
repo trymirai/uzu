@@ -9,7 +9,7 @@ use crate::{
         batch_topology::BatchTopology,
         embedding_table::{EmbeddingTable, EmbeddingTableError},
         linear::{Linear, LinearEncodeError, LinearMatmul, LinearMatmulError},
-        transformer::{Transformer, TransformerEncodeError, TransformerNewError},
+        transformer::{RequiredOutputs, Transformer, TransformerEncodeError, TransformerNewError},
     },
     safetensors::{ParameterLoaderError, ParameterTree},
 };
@@ -125,7 +125,7 @@ impl<B: Backend> Decision<B> {
                 embedded,
                 None::<&B::ScratchBuffer>,
                 &batch_topology,
-                Some((token_count - 1..token_count).into()),
+                RequiredOutputs::last_logits(),
                 None,
                 command_buffer,
             )?
