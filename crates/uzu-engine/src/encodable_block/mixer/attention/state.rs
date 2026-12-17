@@ -272,11 +272,8 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
             );
         }
 
-        if self.conv.is_some() {
-            assert!(
-                accepted_indices.iter().copied().eq(0..batch_dim.size()),
-                "key/value convolutions only accept a whole suffix"
-            );
+        for tail in self.conv.iter_mut().flat_map(|conv| &mut conv.tails) {
+            tail.encode_accept(batch_dim, accepted_indices, command_buffer);
         }
 
         Ok(())

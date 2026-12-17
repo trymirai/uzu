@@ -16,7 +16,7 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
-        convolution::{ConvolutionNewError, SeparableCausalConv, StatefulCausalConv},
+        convolution::{CausalConvState, ConvolutionNewError, SeparableCausalConv, StatefulCausalConv},
         embedding_table_disk::SharedFiles,
         linear::{
             InputAccess, InputPreparationMode, InputRhtParameters, LinearBlockError, LinearEncodeError, OutputBasis,
@@ -116,7 +116,7 @@ impl<B: Backend> StreamOpStates<B> {
 
 pub struct LayerState<B: Backend> {
     mixer: Box<dyn MixerState<B>>,
-    output_conv_tails: [Option<B::GlobalGpuBuffer>; 2],
+    output_conv_states: [Option<CausalConvState<B>>; 2],
 }
 
 pub struct TransformerLayer<B: Backend> {
@@ -353,11 +353,12 @@ impl<B: Backend> Sublayer<B> {
     fn encode(
         &self,
         stream: ResidualStream<B>,
-        row_count: u32,
+        batch_dim: &BatchTopology<B>,
         command_buffer: &mut B::Encoder,
-        tail: Option<&mut B::GlobalGpuBuffer>,
+        output_conv_state: Option<&mut CausalConvState<B>>,
         body: impl FnOnce(SublayerInput<B>, &mut B::Encoder) -> Result<B::ScratchBuffer, TransformerLayerError<B>>,
     ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
+        let row_count = batch_dim.size();
         self.connection.encode(stream, row_count, self.pre_norm.as_ref(), command_buffer, |input, command_buffer| {
             let mut hidden = if let Some(conv) = &self.conv {
                 let SublayerInput::Single(hidden) = input else {
@@ -382,10 +383,10 @@ impl<B: Backend> Sublayer<B> {
                         &hidden,
                         output_conv.channels(),
                         None::<(&B::ScratchBuffer, u32)>,
-                        tail,
+                        output_conv_state,
                         &mut output,
                         output_conv.channels(),
-                        row_count,
+                        batch_dim,
                         command_buffer,
                     )
                     .map_err(TransformerLayerError::Backend)?;
@@ -402,15 +403,11 @@ impl<B: Backend> Sublayer<B> {
         })
     }
 
-    fn create_output_conv_tail(
+    fn create_output_conv_state(
         &self,
         context: &<B as Backend>::Context,
-    ) -> Result<Option<B::GlobalGpuBuffer>, B::Error> {
-        let Some(conv) = &self.output_conv else {
-            return Ok(None);
-        };
-
-        Ok(Some(conv.create_tail(context)?))
+    ) -> Result<Option<CausalConvState<B>>, B::Error> {
+        self.output_conv.as_ref().map(|conv| conv.create_state(context)).transpose()
     }
 }
 
@@ -594,33 +591,37 @@ impl<B: Backend> TransformerLayer<B> {
             stream = op.encode(stream, batch_dim, per_layer_inputs, op_state, command_buffer)?;
         }
 
-        let (mixer_state, mixer_tail, mlp_tail) = match state {
+        let (mixer_state, mixer_conv_state, mlp_conv_state) = match state {
             Some(MaybeMut::Mut(LayerState {
                 mixer,
-                output_conv_tails: [mixer_tail, mlp_tail],
+                output_conv_states: [mixer_conv_state, mlp_conv_state],
             })) => {
-                assert_eq!(mixer_tail.is_some(), self.mixer_sublayer.output_conv.is_some());
-                assert_eq!(mlp_tail.is_some(), self.mlp_sublayer.output_conv.is_some());
+                assert_eq!(mixer_conv_state.is_some(), self.mixer_sublayer.output_conv.is_some());
+                assert_eq!(mlp_conv_state.is_some(), self.mlp_sublayer.output_conv.is_some());
 
-                (Some(MaybeMut::Mut(mixer.as_mut())), mixer_tail.as_mut(), mlp_tail.as_mut())
+                (Some(MaybeMut::Mut(mixer.as_mut())), mixer_conv_state.as_mut(), mlp_conv_state.as_mut())
             },
             Some(MaybeMut::Const(state)) => (Some(MaybeMut::Const(state.mixer.as_ref())), None, None),
             None => (None, None, None),
         };
 
+        stream = self.mixer_sublayer.encode(
+            stream,
+            batch_dim,
+            command_buffer,
+            mixer_conv_state,
+            |hidden, command_buffer| Ok(self.mixer.encode(hidden, batch_dim, mixer_state, command_buffer)?),
+        )?;
+
         stream =
-            self.mixer_sublayer.encode(stream, row_count, command_buffer, mixer_tail, |hidden, command_buffer| {
-                Ok(self.mixer.encode(hidden, batch_dim, mixer_state, command_buffer)?)
+            self.mlp_sublayer.encode(stream, batch_dim, command_buffer, mlp_conv_state, |hidden, command_buffer| {
+                let SublayerInput::Single(hidden) = hidden else {
+                    // Rejected in `TransformerLayer::new`.
+                    unreachable!()
+                };
+
+                Ok(self.mlp.encode(hidden, row_count, command_buffer)?)
             })?;
-
-        stream = self.mlp_sublayer.encode(stream, row_count, command_buffer, mlp_tail, |hidden, command_buffer| {
-            let SublayerInput::Single(hidden) = hidden else {
-                // Rejected in `TransformerLayer::new`.
-                unreachable!()
-            };
-
-            Ok(self.mlp.encode(hidden, row_count, command_buffer)?)
-        })?;
 
         for (index, op) in self.epilogue.iter().enumerate() {
             let op_state = stream_op_states.as_deref_mut().and_then(|states| states.epilogue[index].as_mut());
@@ -637,9 +638,9 @@ impl<B: Backend> TransformerLayer<B> {
     ) -> Result<LayerState<B>, B::Error> {
         Ok(LayerState {
             mixer: self.mixer.create_empty_state(max_context_length, context)?,
-            output_conv_tails: [
-                self.mixer_sublayer.create_output_conv_tail(context)?,
-                self.mlp_sublayer.create_output_conv_tail(context)?,
+            output_conv_states: [
+                self.mixer_sublayer.create_output_conv_state(context)?,
+                self.mlp_sublayer.create_output_conv_state(context)?,
             ],
         })
     }
@@ -669,11 +670,8 @@ impl<B: Backend> LayerState<B> {
         command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error> {
         self.mixer.encode_accept(batch_dim, accepted_indices, command_buffer)?;
-        if self.output_conv_tails.iter().any(Option::is_some) {
-            assert!(
-                accepted_indices.iter().copied().eq(0..batch_dim.size()),
-                "output convolutions only accept a whole suffix"
-            );
+        for state in self.output_conv_states.iter_mut().flatten() {
+            state.encode_accept(batch_dim, accepted_indices, command_buffer);
         }
 
         Ok(())
