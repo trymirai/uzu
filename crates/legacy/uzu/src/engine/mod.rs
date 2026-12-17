@@ -94,6 +94,21 @@ impl Engine {
         let mut mirai = None;
         let mut storage = None;
         if let Some(managed_path) = managed_path {
+            // The storage comes first: it refuses a directory in a format this engine does not
+            // know, and then nothing else may touch the directory either.
+            let models = Arc::new(
+                Storage::new(
+                    runtime_handle,
+                    StorageConfig {
+                        base_path: managed_path.clone(),
+                        mode: config.storage_mode,
+                        download_manager_type: config.download_manager_type,
+                        huggingface_url: hugging_face_url.to_string(),
+                        huggingface_api_key: config.huggingface_api_key.map(BearerToken::from),
+                    },
+                )
+                .await?,
+            );
             let registry = Arc::new(
                 MiraiRegistry::builder()
                     .maybe_api_key(config.mirai_api_key)
@@ -101,21 +116,24 @@ impl Engine {
                         identifier: uzu_backend_identifier.clone(),
                         version: uzu_backend_version.clone(),
                     })
-                    .cache_path(managed_path.clone())
+                    .cache_path(managed_path)
                     .registry_url(registry_url)
                     .build()?,
             );
             registries.push(registry.clone());
+            kiban::rt::spawn({
+                let (registry, models) = (registry.clone(), Arc::downgrade(&models));
+                async move {
+                    // Only a catalog says which of the stored models this engine has a use for.
+                    if let Ok(listed) = registry.models().await
+                        && let Some(models) = models.upgrade()
+                    {
+                        models.retain(&listed).await;
+                    }
+                }
+            });
             mirai = Some(registry);
-            storage = Some(Arc::new(Storage::new(
-                runtime_handle,
-                StorageConfig {
-                    base_path: managed_path,
-                    download_manager_type: config.download_manager_type,
-                    huggingface_url: hugging_face_url.to_string(),
-                    huggingface_api_key: config.huggingface_api_key.map(BearerToken::from),
-                },
-            )?));
+            storage = Some(models);
         }
 
         if let Some(local_path) = config.local_path.filter(|_| discover_catalogs) {

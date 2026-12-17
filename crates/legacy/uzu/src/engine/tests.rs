@@ -13,7 +13,7 @@ use shoji::types::session::chat::ChatConfig;
 use super::*;
 use crate::{
     registry::mirai::OfflineReason,
-    storage::{DownloadManagerType, DownloadPhase},
+    storage::{DownloadManagerType, DownloadPhase, FORMAT_VERSION, RETENTION, StorageMode},
 };
 
 const REPOSITORY: &str = "mock/Tiny-1B";
@@ -94,7 +94,7 @@ async fn model_is_downloaded_then_available_offline() {
     assert!(online.download(&model).await.unwrap().next().await.is_none(), "nothing is left to follow");
     assert!(online.download_states().await.unwrap()[REPOSITORY].is_downloaded());
     assert!(changes.load(Ordering::SeqCst) > 0);
-    assert!(base.path().join("models").join("mock--Tiny-1B").join("model.safetensors").is_file());
+    assert!(online.checkpoint(&model).await.unwrap().path().join("model.safetensors").is_file());
     drop(online);
     drop(server);
 
@@ -135,4 +135,65 @@ async fn engine_without_managed_storage_has_no_catalog_and_no_downloads() {
     assert_eq!(engine.models().await.unwrap(), []);
     assert_eq!(engine.registry_mode().await.unwrap(), None);
     assert!(engine.download_states().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn engine_drops_a_commit_its_catalog_moved_on_from_once_unused_for_long() {
+    let (server, old_commit) = server_with_model().await;
+    let base = tempfile::tempdir().unwrap();
+    let config = |base: &Path| {
+        EngineConfig::default()
+            .with_base_path(Some(base.to_string_lossy().into_owned()))
+            .with_download_manager_type(DownloadManagerType::Universal)
+            .with_storage_mode(StorageMode::ContentAddressed)
+    };
+    let urls = (server.registry_url(), server.hub_url());
+    let old_engine = Engine::new_with_endpoints(config(base.path()), &urls.0, &urls.1).await.unwrap();
+    let old = old_engine.model(REPOSITORY.to_string()).await.unwrap().unwrap();
+    old_engine.downloader(&old).unwrap().download().await.unwrap();
+    let old_checkout = old_engine.checkpoint(&old).await.unwrap().path().to_path_buf();
+    assert!(old_checkout.ends_with(&old_commit));
+
+    let new_commit =
+        server.publish(REPOSITORY, &[("config.json", b"{\"layers\": 2}"), ("model.safetensors", b"weights")]);
+    server.list(&[CatalogEntry {
+        repository: REPOSITORY.to_string(),
+        commit: new_commit,
+        toolchain_version: Engine::toolchain_version(),
+    }]);
+    let new_engine = Engine::new_with_endpoints(config(base.path()), &urls.0, &urls.1).await.unwrap();
+    let new = new_engine.model(REPOSITORY.to_string()).await.unwrap().unwrap();
+    assert_eq!(new_engine.download_state(&new).await.unwrap().phase, DownloadPhase::NotDownloaded {});
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(old_checkout.is_dir(), "the engine that lists the old commit used it a moment ago");
+
+    let long_ago = std::time::SystemTime::now() - RETENTION - Duration::from_secs(60 * 60);
+    let record = std::fs::OpenOptions::new().write(true).open(old_checkout.with_extension("json")).unwrap();
+    record.set_modified(long_ago).unwrap();
+    drop(new_engine);
+    let _new_engine = Engine::new_with_endpoints(config(base.path()), &urls.0, &urls.1).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while old_checkout.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the commit nothing lists or uses anymore must be removed");
+    assert_eq!(old_engine.download_state(&old).await.unwrap().phase, DownloadPhase::NotDownloaded {});
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn engine_refuses_a_directory_in_a_format_it_does_not_know() {
+    let (server, _) = server_with_model().await;
+    let base = tempfile::tempdir().unwrap();
+    std::fs::write(base.path().join("version"), (FORMAT_VERSION + 1).to_string()).unwrap();
+
+    let config = EngineConfig::default().with_base_path(Some(base.path().to_string_lossy().into_owned()));
+    let Err(error) = Engine::new_with_endpoints(config, &server.registry_url(), &server.hub_url()).await else {
+        panic!("the engine used a directory in a format from its future");
+    };
+
+    assert!(matches!(error, EngineError::Storage(StorageError::UnsupportedFormat { .. })), "{error}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!base.path().join("registry.json").exists(), "a directory that is refused is left as it is");
 }

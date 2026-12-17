@@ -267,16 +267,23 @@ def resolve(model: str, staging: Path) -> list[tuple[Path, str]]:
     if path.is_dir():
         return [(shutil.copytree(path, staging / path.name), f"Documents/models/{path.name}")]
 
-    # uzu keeps a repository as a directory of its files and, next to it, the record of which
-    # commit they are and which of them have arrived. The engine only uses the two together.
+    # uzu keeps a checkout as a directory of a commit's files and, next to it, the record of which
+    # commit they are and which of them have arrived. The engine only uses the two together. On
+    # this Mac a repository has a checkout per commit, the one used last being the likeliest to be
+    # the commit the app wants, and possibly one that an older uzu left. On the device it has one.
     name = model.replace("/", "--")
-    checkout = MAC_CACHE / "mirai" / "models" / name
-    record = checkout.with_name(f"{name}.json")
-    if record.is_file() and checkout.is_dir():
-        contents = json.loads(record.read_text())
-        if set(contents["downloaded"]) == {file["path"] for file in contents["files"]}:
-            models = f"{PHONE_CACHE}/mirai/models"
-            return [(checkout, f"{models}/{name}"), (record, f"{models}/{record.name}")]
+    stored = sorted(
+        (MAC_CACHE / "mirai" / "store" / "commits" / name).glob("*.json"),
+        key=lambda record: record.stat().st_mtime,
+        reverse=True,
+    )
+    for record in [*stored, MAC_CACHE / "mirai" / "models" / f"{name}.json"]:
+        checkout = record.with_suffix("")
+        if record.is_file() and checkout.is_dir():
+            contents = json.loads(record.read_text())
+            if set(contents["downloaded"]) == {file["path"] for file in contents["files"]}:
+                models = f"{PHONE_CACHE}/mirai/models"
+                return [(checkout, f"{models}/{name}"), (record, f"{models}/{name}.json")]
 
     hub = Path(HF_HUB_CACHE) / f"models--{name}"
     if hub.is_dir():

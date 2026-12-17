@@ -58,6 +58,10 @@ enum Commands {
     Storage {
         #[arg(long, value_enum, default_value_t = storage::DownloadManagerCliType::default())]
         download_manager: storage::DownloadManagerCliType,
+        /// Instead of managing downloads, read every downloaded model and remove the files
+        /// that are not what was downloaded.
+        #[arg(long)]
+        verify: bool,
     },
 }
 
@@ -100,7 +104,12 @@ async fn run(cli: Cli) -> Result<()> {
             .await?
         },
         Some(Commands::Storage {
+            verify: true,
+            ..
+        }) => storage::run_verify().await?,
+        Some(Commands::Storage {
             download_manager,
+            verify: false,
         }) => storage::run(download_manager).await?,
         None => match cli.message {
             Some(message) => {

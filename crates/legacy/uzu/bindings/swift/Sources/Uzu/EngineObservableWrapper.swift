@@ -1,35 +1,27 @@
-import Observation
 import Foundation
+import Observation
 import uzuFFI
 
-public final class EngineObservableWrapper: @unchecked Sendable, ObservableObject {
+@MainActor
+public final class EngineObservableWrapper: ObservableObject {
     @Published public private(set) var engine: Engine?
     @Published public private(set) var models: [Model] = []
     @Published public private(set) var downloadStates: [String: DownloadState] = [:]
-    
+
     public init(config: EngineConfig) {
         Task { [weak self] in
-            do {
-                let engine = try await Engine.create(config: config)
-                try await engine.registerCallback(callback: .create { [weak self] in
-                    self?.updateState()
-                })
-                await MainActor.run { [weak self] in
-                    self?.engine = engine
-                    self?.updateState()
-                }
-            } catch {}
+            guard let engine = try? await Engine.create(config: config) else { return }
+            try? await engine.registerCallback(callback: .create { [weak self] in
+                Task { await self?.updateState() }
+            })
+            self?.engine = engine
+            await self?.updateState()
         }
     }
-    
-    func updateState() {
-        Task.detached { [weak self] in
-            let models = try await self?.engine?.models() ?? []
-            let downloadStates = try await self?.engine?.downloadStates() ?? [:]
-            DispatchQueue.main.async { [weak self] in
-                self?.models = models
-                self?.downloadStates = downloadStates
-            }
-        }
+
+    func updateState() async {
+        guard let engine else { return }
+        models = (try? await engine.models()) ?? []
+        downloadStates = (try? await engine.downloadStates()) ?? [:]
     }
 }

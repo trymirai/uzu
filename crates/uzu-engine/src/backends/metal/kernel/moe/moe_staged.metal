@@ -422,6 +422,7 @@ METAL_FUNC void project_nax_int8_32x32_l1(
           cache_l2 ? load_cache_control<CachePolicy::BypassL1>(reinterpret_cast<const device uint4*>(r_tile) + lane)
                    : load_cache_control<CachePolicy::BypassL1L2>(reinterpret_cast<const device uint4*>(r_tile) + lane);
 
+      float4 zp4 = unpack_zp4(*reinterpret_cast<const device ushort*>(zp_ptr + r * 8u));
       I32x8 prod[PANELS];
       {
         uint b0_lo = words.x & 0x0F0F0F0Fu;
@@ -449,7 +450,6 @@ METAL_FUNC void project_nax_int8_32x32_l1(
             prod[p] = igemm16x16x16<true, false>(uint2(a0[p].w, a1[p].w), uint2(b0_hi, b1_hi), prod[p]);
         }
         float4 w_scale = float4(*reinterpret_cast<const device bfloat4*>(sc_ptr + r * 16u));
-        float4 zp4 = unpack_zp4(*reinterpret_cast<const device ushort*>(zp_ptr + r * 8u));
         UZU_UNROLL(full)
         for (uint p = 0; p < PANELS; ++p) {
           float2 sa0 = q_scales[(base_in[p][0] >> 2u) + g];
