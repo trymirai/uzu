@@ -10174,6 +10174,8 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "sha1",
+ "sha2",
  "shoji",
  "sysinfo",
  "tempfile",
