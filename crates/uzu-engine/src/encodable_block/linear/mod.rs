@@ -11,7 +11,7 @@ pub use output_stack::{OutputRows, OutputStack, RowPositions, RowPositionsError}
 
 use crate::{
     backends::common::{
-        Backend, Encoder, Kernels,
+        Backend, Kernels,
         kernel::{
             ActivationFormat,
             matmul::{MatmulA, MatmulKernel},
@@ -37,7 +37,7 @@ pub trait Linear<B: Backend>: Send + Sync {
         &self,
         input: B::ScratchBuffer,
         batch_dim: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, LinearEncodeError<B>> {
         self.encode_input(MatmulA::full_precision(input), batch_dim, command_buffer)
     }
@@ -46,7 +46,7 @@ pub trait Linear<B: Backend>: Send + Sync {
         &self,
         input: LinearInput<B>,
         batch_dim: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, LinearEncodeError<B>>;
 
     fn select_activation_format(

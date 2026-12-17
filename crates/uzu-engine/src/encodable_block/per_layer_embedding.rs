@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBufferEncoding, Encoder,
+        Backend, BufferRef, CommandBufferEncoding,
         kernel::{Kernels, TensorAddScaleKernel},
     },
     config::per_layer_embedding::PLEModelConfig,
@@ -112,7 +112,7 @@ impl<B: Backend> PerLayerEmbedding<B> {
         token_ids: impl BufferRef<B>,
         inner_features: impl BufferRef<B>,
         batch_dim: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, PerLayerEmbeddingError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("per layer embedding");
 

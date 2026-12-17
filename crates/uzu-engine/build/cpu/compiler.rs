@@ -565,8 +565,9 @@ impl CpuCompiler {
             make_encode(quote! {})
         };
 
-        encode_args_defs
-            .push(quote! { command_buffer: &mut crate::backends::common::Encoder<crate::backends::cpu::Cpu> });
+        encode_args_defs.push(
+            quote! { command_buffer: &mut <<crate::backends::cpu::Cpu as crate::backends::common::Backend>::CommandBuffer as crate::backends::common::CommandBuffer<crate::backends::cpu::Cpu>>::Encoding },
+        );
 
         let specialization_validation = function_arguments.iter().filter_map(|argument| {
             if !matches!(argument.ty, FunctionArgumentType::Specialization(_)) {
