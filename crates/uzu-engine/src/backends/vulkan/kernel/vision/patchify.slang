@@ -12,9 +12,9 @@ import vision.patch_grid;
   uint patch_size,
   uint merge_size,
   uint temporal_patch_size,
-  uint length,
+  uint rows,
   [[Axis("3 * temporal_patch_size * patch_size * patch_size", "64")]] uint col,
-  [[Axis("length / (3 * temporal_patch_size * patch_size * patch_size)", "4")]] uint patch_row,
+  [[Axis("rows", "4")]] uint patch_row,
 ) {
   static_assert(ENCODER_IMAGE_CHANNELS == 3, "ENCODER_IMAGE_CHANNELS must match the dispatch expression");
   let patch_area = patch_size * patch_size;

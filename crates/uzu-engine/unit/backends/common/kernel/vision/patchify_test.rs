@@ -21,7 +21,7 @@ fn check_patchify<B: Backend>() {
     let stds = create_buffer_with_data::<B, _>(&ctx, &std);
     let mut patches = create_buffer::<B, bf16>(&ctx, 192);
     let patchify = <B::Kernels as Kernels<B>>::VisionPatchifyKernel::new(&ctx, DataType::BF16).unwrap();
-    patchify.encode(&rgb, &mut patches, &means, &stds, 8, 2, 2, 2, 192, &mut commands);
+    patchify.encode(&rgb, &mut patches, &means, &stds, 8, 2, 2, 2, 8, &mut commands);
     submit_command_buffer(commands);
 
     let patch_order = [(0, 0), (1, 0), (0, 1), (1, 1), (2, 0), (3, 0), (2, 1), (3, 1)];

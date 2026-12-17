@@ -245,7 +245,7 @@ impl<B: Backend> VisionModel<B> {
             patch_size,
             grid.merge_size,
             self.config.encoder_config.temporal_patch_size,
-            rows * patch_dim,
+            rows,
             command_buffer,
         );
 
