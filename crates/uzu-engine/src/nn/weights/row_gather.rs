@@ -9,7 +9,7 @@ pub trait RowGather {
     fn gather_rows<Indices>(
         &self,
         indices: Indices,
-    ) -> RowGatherExpr<'_, Self, Indices> {
+    ) -> RowGatherExpr<&Self, Indices> {
         RowGatherExpr {
             weights: self,
             indices,
@@ -18,8 +18,8 @@ pub trait RowGather {
 }
 
 // TODO: Maybe we should have some kind of `Op` trait to reduce boilerplate and make generics less gnarly.
-pub struct RowGatherExpr<'a, W: ?Sized, Indices> {
-    pub(in crate::nn) weights: &'a W,
+pub struct RowGatherExpr<W, Indices> {
+    pub(in crate::nn) weights: W,
     pub(in crate::nn) indices: Indices,
 }
 

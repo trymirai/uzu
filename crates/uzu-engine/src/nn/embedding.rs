@@ -26,7 +26,7 @@ pub struct Embedding<Buf> {
 pub struct Logits<Buf>(Buf);
 
 pub struct Untied<B: Backend> {
-    lookup: Stack<DynQuantMatrix<B::GlobalGpuBuffer, RowGatherExec<B>>, B::GlobalGpuBuffer, Fused>,
+    lookup: Stack<B, DynQuantMatrix<B, RowGatherExec<B>>, Fused>,
     // XXX: todo!()
     readout: (),
 }
