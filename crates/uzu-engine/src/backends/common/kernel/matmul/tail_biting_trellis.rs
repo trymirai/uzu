@@ -52,26 +52,6 @@ pub struct TailBitingTrellisCodeSpec {
 }
 
 impl TailBitingTrellisCodeSpec {
-    const fn new(
-        l: u32,
-        coarse_bits: u32,
-        fine_bits: u32,
-        one_multiply: bool,
-        coarse_scale: u32,
-        fine_scale: u32,
-        centre256: u32,
-    ) -> Self {
-        Self {
-            l,
-            coarse_bits,
-            fine_bits,
-            one_multiply,
-            coarse_scale,
-            fine_scale,
-            centre256,
-        }
-    }
-
     pub const fn coarse_words(self) -> u32 {
         2 * self.coarse_bits
     }
@@ -95,18 +75,26 @@ impl TailBitingTrellisCode {
     ];
 
     pub const fn spec(self) -> TailBitingTrellisCodeSpec {
-        const SPECS: [TailBitingTrellisCodeSpec; 9] = [
-            TailBitingTrellisCodeSpec::new(24, 4, 0, false, 0, 0, 32347),
-            TailBitingTrellisCodeSpec::new(24, 6, 0, false, 0, 0, 32347),
-            TailBitingTrellisCodeSpec::new(32, 8, 0, false, 0, 0, 32347),
-            TailBitingTrellisCodeSpec::new(32, 10, 0, false, 0, 0, 32347),
-            TailBitingTrellisCodeSpec::new(32, 12, 0, false, 0, 0, 32347),
-            TailBitingTrellisCodeSpec::new(24, 6, 2, true, 1, 4, 5376),
-            TailBitingTrellisCodeSpec::new(32, 8, 2, false, 1, 4, 7296),
-            TailBitingTrellisCodeSpec::new(32, 8, 3, false, 4, 7, 29312),
-            TailBitingTrellisCodeSpec::new(32, 8, 4, false, 4, 3, 28800),
-        ];
-        SPECS[self as usize]
+        let (l, coarse_bits, fine_bits, one_multiply, coarse_scale, fine_scale, centre256) = match self {
+            Self::Bits1 => (24, 4, 0, false, 0, 0, 32347),
+            Self::Bits1p5 => (24, 6, 0, false, 0, 0, 32347),
+            Self::Bits2 => (32, 8, 0, false, 0, 0, 32347),
+            Self::Bits2p5 => (32, 10, 0, false, 0, 0, 32347),
+            Self::Bits3 => (32, 12, 0, false, 0, 0, 32347),
+            Self::Bits3p5 => (24, 6, 2, true, 1, 4, 5376),
+            Self::Bits4 => (32, 8, 2, false, 1, 4, 7296),
+            Self::Bits5 => (32, 8, 3, false, 4, 7, 29312),
+            Self::Bits6 => (32, 8, 4, false, 4, 3, 28800),
+        };
+        TailBitingTrellisCodeSpec {
+            l,
+            coarse_bits,
+            fine_bits,
+            one_multiply,
+            coarse_scale,
+            fine_scale,
+            centre256,
+        }
     }
 
     pub const fn matrix_words(
@@ -119,11 +107,7 @@ impl TailBitingTrellisCode {
 }
 
 pub const GEMV_MAX_ROWS: u32 = 8;
-pub const OUTPUT_BLOCK: u32 = 128;
-
-pub fn input_block(columns: u32) -> u32 {
-    columns.isolate_lowest_one().min(4096)
-}
+pub const HADAMARD_BLOCK: u32 = 128;
 
 #[derive(Clone, Copy)]
 pub struct TailBitingTrellisMatrix<T> {
@@ -155,6 +139,7 @@ pub trait TailBitingTrellisKernel<B: Backend>: Sized + Send + Sync {
         matrix: TailBitingTrellisMatrix<impl BufferRef<B>>,
         rotated: impl BufferRef<B>,
         sums: impl BufferRef<B>,
+        output_signs: impl BufferRef<B>,
         output: impl BufferMut<B>,
         rows: u32,
         row_stride: u32,
@@ -203,6 +188,7 @@ impl<B: Backend> TailBitingTrellisKernel<B> for Unsupported<B> {
         _matrix: TailBitingTrellisMatrix<impl BufferRef<B>>,
         _rotated: impl BufferRef<B>,
         _sums: impl BufferRef<B>,
+        _output_signs: impl BufferRef<B>,
         _output: impl BufferMut<B>,
         _rows: u32,
         _row_stride: u32,

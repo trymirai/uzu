@@ -484,6 +484,7 @@ impl MoeKernel<Cpu> for CpuMoeKernel {
                 );
 
                 let rotated = input_signs.map(|signs| kronecker_rotate(&x, signs));
+                let tail_biting_rotated = tail_biting_signs.map(|[signs, ..]| rotate_input(&x, signs));
                 let mut accum = vec![0.0f32; model_dim];
                 for (expert, score) in active {
                     let (local_expert, (up, down)) = if expert < num_shared {
@@ -491,14 +492,16 @@ impl MoeKernel<Cpu> for CpuMoeKernel {
                     } else {
                         (expert - num_shared, &routed)
                     };
-                    if let Some([input_signs, up_signs, down_input_signs, down_output_signs]) = tail_biting_signs {
+                    if let (Some([_, up_signs, down_input_signs, down_output_signs]), Some(rotated)) =
+                        (tail_biting_signs, &tail_biting_rotated)
+                    {
                         let (up_weights, down_weights) = &*trellis_experts.entry(expert).or_insert_with(|| {
                             (
                                 up.decode_tail_biting_trellis(local_expert, up_out_dim, model_dim),
                                 down.decode_tail_biting_trellis(local_expert, model_dim, hidden_dim),
                             )
                         });
-                        let mut up_gate = matvec(up_weights, &rotate_input(&x, input_signs));
+                        let mut up_gate = matvec(up_weights, rotated);
                         rotate_output(&mut up_gate, sign_row(up_signs, expert, up_out_dim));
                         let hidden: Vec<f32> = (0..hidden_dim)
                             .map(|h| {
@@ -506,8 +509,10 @@ impl MoeKernel<Cpu> for CpuMoeKernel {
                                     .to_f32()
                             })
                             .collect();
-                        let down_signs = sign_row(down_input_signs, expert, hidden_dim);
-                        let mut down = matvec(down_weights, &rotate_input(&hidden, down_signs));
+                        let mut down = matvec(
+                            down_weights,
+                            &rotate_input(&hidden, sign_row(down_input_signs, expert, hidden_dim)),
+                        );
                         rotate_output(&mut down, sign_row(down_output_signs, expert, model_dim));
                         for (dst, &val) in accum.iter_mut().zip(down.iter()) {
                             *dst += score * val;

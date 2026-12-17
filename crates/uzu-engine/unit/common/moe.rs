@@ -1,8 +1,12 @@
-use half::bf16;
+use half::{bf16, f16};
 use rand::{RngExt, rngs::SmallRng};
 
 use crate::{
-    backends::common::{Backend, gpu_types::moe::MoeExpertFormat, kernel::matmul::TrellisFormat},
+    backends::common::{
+        Backend,
+        gpu_types::moe::MoeExpertFormat,
+        kernel::matmul::{TrellisFormat, tail_biting_trellis::TailBitingTrellisCode},
+    },
     tests::helpers::create_buffer_with_data,
 };
 
@@ -76,6 +80,33 @@ impl ProjectionParameters {
                 scales: bytemuck::cast_slice(&row_scales).to_vec(),
                 zero_points: Some(bytemuck::cast_slice(&table).to_vec()),
                 global_scales: None,
+            },
+        )
+    }
+
+    // `load_tail_biting_projection`'s layout; any word stream is a valid tail-biting trellis matrix.
+    pub fn tail_biting_projection(
+        rng: &mut SmallRng,
+        experts: usize,
+        rows: usize,
+        cols: usize,
+        code_scale: f32,
+        code: impl Fn(usize) -> usize,
+    ) -> (Vec<u8>, Self) {
+        let mut table = Vec::with_capacity(2 * experts);
+        let mut words = 0u32;
+        for expert in 0..experts {
+            let code = TailBitingTrellisCode::ALL[code(expert)];
+            table.extend([words, code as u32]);
+            words += code.matrix_words(rows as u32, cols as u32) as u32;
+        }
+        let row_scales: Vec<f16> = (0..experts * rows).map(|_| f16::from_f32(rng.random_range(0.5f32..1.5))).collect();
+        (
+            (0..4 * words).map(|_| rng.random()).collect(),
+            Self {
+                scales: bytemuck::cast_slice(&row_scales).to_vec(),
+                zero_points: Some(bytemuck::cast_slice(&table).to_vec()),
+                global_scales: Some((0..experts).map(|_| rng.random_range(0.5f32..1.5) * code_scale).collect()),
             },
         )
     }

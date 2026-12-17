@@ -6,7 +6,7 @@ use crate::backends::common::{
     },
 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MoeExpertActivation {
     pub act_type: ActivationType,
     pub alpha: f32,

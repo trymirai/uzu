@@ -5,7 +5,7 @@ use crate::{
         common::{
             BufferMut, BufferRef,
             kernel::matmul::tail_biting_trellis::{
-                OUTPUT_BLOCK, TailBitingTrellisCode, TailBitingTrellisKernel, TailBitingTrellisMatrix, input_block,
+                HADAMARD_BLOCK, TailBitingTrellisCode, TailBitingTrellisKernel, TailBitingTrellisMatrix,
             },
         },
         cpu::{
@@ -119,7 +119,7 @@ pub(crate) fn rotate_input(
     signs: &[u32],
 ) -> Vec<f32> {
     let mut values: Vec<f32> = x.iter().enumerate().map(|(c, &v)| v * sign(signs, c)).collect();
-    values.chunks_exact_mut(input_block(x.len() as u32) as usize).for_each(hadamard_transform);
+    values.as_chunks_mut::<{ HADAMARD_BLOCK as usize }>().0.iter_mut().for_each(|block| hadamard_transform(block));
     values.iter_mut().for_each(|v| *v = bf16::from_f32(*v).to_f32());
     values
 }
@@ -128,21 +128,18 @@ pub(crate) fn rotate_output(
     y: &mut [f32],
     signs: &[u32],
 ) {
-    y.as_chunks_mut::<{ OUTPUT_BLOCK as usize }>().0.iter_mut().for_each(|block| hadamard_transform(block));
+    y.as_chunks_mut::<{ HADAMARD_BLOCK as usize }>().0.iter_mut().for_each(|block| hadamard_transform(block));
     y.iter_mut().enumerate().for_each(|(c, v)| *v *= sign(signs, c));
 }
 
-unsafe fn decode_ptrs(
-    code: TailBitingTrellisCode,
-    codes: SendPtr<u32>,
-    row_scales: SendPtr<f16>,
-    code_scale: f32,
-    rows: u32,
-    columns: u32,
-) -> Vec<f32> {
-    let codes = unsafe { std::slice::from_raw_parts(codes.as_ptr(), code.matrix_words(rows, columns) as usize) };
-    let row_scales = unsafe { std::slice::from_raw_parts(row_scales.as_ptr(), rows as usize) };
-    decode_matrix(code, codes, row_scales, code_scale, rows, columns)
+fn decoder(matrix: TailBitingTrellisMatrix<impl BufferRef<Cpu>>) -> Box<dyn FnOnce() -> Vec<f32> + Send> {
+    let (codes, row_scales) = (read::<u32>(matrix.codes), read::<f16>(matrix.row_scales));
+    let (code, code_scale, rows, columns) = (matrix.code, matrix.code_scale, matrix.rows, matrix.columns);
+    Box::new(move || {
+        let codes = unsafe { std::slice::from_raw_parts(codes.as_ptr(), code.matrix_words(rows, columns) as usize) };
+        let row_scales = unsafe { std::slice::from_raw_parts(row_scales.as_ptr(), rows as usize) };
+        decode_matrix(code, codes, row_scales, code_scale, rows, columns)
+    })
 }
 
 pub struct CpuTailBitingTrellisKernel;
@@ -183,24 +180,34 @@ impl TailBitingTrellisKernel<Cpu> for CpuTailBitingTrellisKernel {
         matrix: TailBitingTrellisMatrix<impl BufferRef<Cpu>>,
         rotated: impl BufferRef<Cpu>,
         _sums: impl BufferRef<Cpu>,
+        output_signs: impl BufferRef<Cpu>,
         output: impl BufferMut<Cpu>,
         rows: u32,
         row_stride: u32,
         command_buffer: &mut CpuCommandBufferEncoding,
     ) -> Result<(), CpuError> {
-        let (codes, row_scales) = (read::<u32>(matrix.codes), read::<f16>(matrix.row_scales));
-        let (code, code_scale, out_rows, cols) = (matrix.code, matrix.code_scale, matrix.rows, matrix.columns);
-        let (rotated, output) = (read::<bf16>(rotated), write::<bf16>(output));
+        let (output_rows, columns) = (matrix.rows as usize, matrix.columns as usize);
+        let weights = decoder(matrix);
+        let (rotated, signs, output) = (read::<bf16>(rotated), read::<u32>(output_signs), write::<bf16>(output));
         let (rows, row_stride) = (rows as usize, row_stride as usize);
         command_buffer.push_command(move || {
-            let weights = unsafe { decode_ptrs(code, codes, row_scales, code_scale, out_rows, cols) };
-            let (out_rows, cols) = (out_rows as usize, cols as usize);
-            let rotated = unsafe { std::slice::from_raw_parts(rotated.as_ptr(), rows * cols) };
-            let output = unsafe { std::slice::from_raw_parts_mut(output.as_ptr(), (rows - 1) * row_stride + out_rows) };
-            for (row, x) in rotated.chunks_exact(cols).enumerate() {
-                for (n, w) in weights.chunks_exact(cols).enumerate() {
-                    let dot: f32 = w.iter().zip(x).map(|(w, x)| w * x.to_f32()).sum();
-                    output[row * row_stride + n] = bf16::from_f32(dot);
+            let weights = weights();
+            let rotated = unsafe { std::slice::from_raw_parts(rotated.as_ptr(), rows * columns) };
+            let signs = unsafe { std::slice::from_raw_parts(signs.as_ptr(), output_rows / 32) };
+            let output =
+                unsafe { std::slice::from_raw_parts_mut(output.as_ptr(), (rows - 1) * row_stride + output_rows) };
+            for (row, x) in rotated.chunks_exact(columns).enumerate() {
+                // The product rounds to bf16 before the rotation, as a GPU rotating it in place sees it.
+                let mut y: Vec<f32> = weights
+                    .chunks_exact(columns)
+                    .map(|weights| {
+                        let dot: f32 = weights.iter().zip(x).map(|(weight, value)| weight * value.to_f32()).sum();
+                        bf16::from_f32(dot).to_f32()
+                    })
+                    .collect();
+                rotate_output(&mut y, signs);
+                for (dst, &v) in output[row * row_stride..][..output_rows].iter_mut().zip(&y) {
+                    *dst = bf16::from_f32(v);
                 }
             }
         });
@@ -213,11 +220,10 @@ impl TailBitingTrellisKernel<Cpu> for CpuTailBitingTrellisKernel {
         weights: impl BufferMut<Cpu>,
         command_buffer: &mut CpuCommandBufferEncoding,
     ) -> Result<(), CpuError> {
-        let (codes, row_scales) = (read::<u32>(matrix.codes), read::<f16>(matrix.row_scales));
-        let (code, code_scale, rows, cols) = (matrix.code, matrix.code_scale, matrix.rows, matrix.columns);
+        let decode = decoder(matrix);
         let target = write::<bf16>(weights);
         command_buffer.push_command(move || {
-            let values = unsafe { decode_ptrs(code, codes, row_scales, code_scale, rows, cols) };
+            let values = decode();
             let target = unsafe { std::slice::from_raw_parts_mut(target.as_ptr(), values.len()) };
             for (dst, &v) in target.iter_mut().zip(&values) {
                 *dst = bf16::from_f32(v);
@@ -236,7 +242,7 @@ impl TailBitingTrellisKernel<Cpu> for CpuTailBitingTrellisKernel {
         command_buffer: &mut CpuCommandBufferEncoding,
     ) -> Result<(), CpuError> {
         let (rows, columns, row_stride) = (rows as usize, columns as usize, row_stride as usize);
-        assert!(columns.is_multiple_of(OUTPUT_BLOCK as usize));
+        assert!(columns.is_multiple_of(HADAMARD_BLOCK as usize));
         let (values, signs) = (write::<bf16>(values), read::<u32>(signs));
         command_buffer.push_command(move || {
             let values = unsafe { std::slice::from_raw_parts_mut(values.as_ptr(), (rows - 1) * row_stride + columns) };

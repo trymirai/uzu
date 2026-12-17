@@ -1,28 +1,22 @@
-#[cfg(backend = "metal")]
-use futures::executor::block_on;
-#[cfg(backend = "metal")]
-use half::bf16;
-use half::f16;
+use half::{bf16, f16};
 use uzu_engine_macros::uzu_test;
 
-use crate::{
-    backends::{
-        common::kernel::matmul::tail_biting_trellis::TailBitingTrellisCode,
-        cpu::kernel::matmul::tail_biting_trellis::{decode_matrix, decode_tile},
-    },
-    config::weight_matrix::{AnyWeightMatrixSpec, tail_biting_trellis_spec::TailBitingTrellisSpec},
-};
 #[cfg(backend = "metal")]
+use crate::backends::metal::Metal;
 use crate::{
     backends::{
         common::{
-            Backend, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context, Kernels,
-            kernel::matmul::tail_biting_trellis::{TailBitingTrellisKernel, TailBitingTrellisMatrix},
+            Backend, Context, Kernels,
+            kernel::matmul::tail_biting_trellis::{
+                HADAMARD_BLOCK, TailBitingTrellisCode, TailBitingTrellisKernel, TailBitingTrellisMatrix,
+            },
         },
-        cpu::Cpu,
-        metal::Metal,
+        cpu::{
+            Cpu,
+            kernel::matmul::tail_biting_trellis::{decode_matrix, decode_tile},
+        },
     },
-    tests::helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, create_context},
+    tests::helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, create_context, submit_command_buffer},
 };
 
 const REFERENCE_VECTORS: [(TailBitingTrellisCode, u32, u32, [u32; 4]); 9] = [
@@ -74,122 +68,196 @@ fn tail_biting_trellis_reference_vectors() {
     }
 }
 
-#[uzu_test]
-fn tail_biting_trellis_spec_reads_from_hybrid_spec() {
-    let hybrid = |input_block: u32, bits_per_weight: &str| {
-        format!(
-            r#"{{"type": "HybridSpec", "adapter_spec": null, "quantization_spec": {{"type": "TailBitingTrellisSpec",
-            "bits_per_weight": {bits_per_weight}, "code_scales": [1, 1, 1, 1, 1, 1, 1, 1, 1]}},
-            "incoherence_spec": {{"type": "PackedHadamardSpec", "block_size": {input_block},
-            "processing_mode": "input_output", "output_block_size": 128}}}}"#
-        )
-    };
-    let all_codes = "[1, 1.5, 2, 2.5, 3.0, 3.5, 4, 5, 6.0]";
-    let spec: AnyWeightMatrixSpec = serde_json::from_str(&hybrid(512, all_codes)).unwrap();
-    let (trellis, hadamard) = TailBitingTrellisSpec::from_hybrid(&spec).unwrap();
-    assert_eq!(*trellis.bits_per_weight, TailBitingTrellisCode::ALL);
-    assert!(trellis.validate(hadamard, 9, 256, 512).is_ok());
-    assert!(trellis.validate(hadamard, 9, 0, 512).is_err());
-    assert!(trellis.validate(hadamard, 9, 256, 1024).is_err());
-    assert!(serde_json::from_str::<AnyWeightMatrixSpec>(&hybrid(512, "[2.25]")).is_err());
+fn hadamard(values: &mut [f64]) {
+    let mut stride = 1;
+    while stride < values.len() {
+        for start in (0..values.len()).step_by(2 * stride) {
+            for index in start..start + stride {
+                let (low, high) = (values[index], values[index + stride]);
+                values[index] = low + high;
+                values[index + stride] = low - high;
+            }
+        }
+        stride *= 2;
+    }
+    let normalization = 1.0 / (values.len() as f64).sqrt();
+    values.iter_mut().for_each(|value| *value *= normalization);
 }
 
-#[cfg(backend = "metal")]
-struct Case<'a> {
+fn sign(
+    signs: &[u32],
+    index: usize,
+) -> f64 {
+    [1.0, -1.0][((signs[index / 32] >> (index % 32)) & 1) as usize]
+}
+
+struct Case {
     code: TailBitingTrellisCode,
     rows: u32,
     columns: u32,
-    codes: &'a [u32],
-    row_scales: &'a [f16],
-    input_signs: &'a [u32],
-    output_signs: &'a [u32],
+    codes: Vec<u32>,
+    row_scales: Vec<f16>,
+    input_signs: Vec<u32>,
+    output_signs: Vec<u32>,
+    code_scale: f32,
 }
 
-#[cfg(backend = "metal")]
-fn run_linear<B: Backend>(
-    context: &B::Context,
-    kernel: &<B::Kernels as Kernels<B>>::TailBitingTrellisKernel,
-    case: &Case<'_>,
-    input: &[bf16],
-    batch: u32,
-) -> (Vec<f32>, Vec<bf16>) {
-    let codes = create_buffer_with_data::<B, u32>(context, case.codes);
-    let row_scales = create_buffer_with_data::<B, f16>(context, case.row_scales);
-    let input_signs = create_buffer_with_data::<B, u32>(context, case.input_signs);
-    let output_signs = create_buffer_with_data::<B, u32>(context, case.output_signs);
-    let input = create_buffer_with_data::<B, bf16>(context, input);
-    let mut rotated = create_buffer::<B, bf16>(context, (batch * case.columns) as usize);
-    let mut sums = create_buffer::<B, f32>(context, (batch * case.columns / 32) as usize);
-    let mut output = create_buffer::<B, bf16>(context, (batch * case.rows) as usize);
-    let mut decoded = create_buffer::<B, bf16>(context, (case.rows * case.columns) as usize);
-    let mut cb = context.create_command_buffer(None, None).unwrap();
-    let matrix = TailBitingTrellisMatrix {
-        codes: &codes,
-        row_scales: &row_scales,
-        code: case.code,
-        code_scale: 1.0 / 64.0,
-        rows: case.rows,
-        columns: case.columns,
-    };
-    kernel.encode_rotate_input(&input, &input_signs, &mut rotated, &mut sums, batch, case.columns, &mut cb).unwrap();
-    kernel.encode_gemv(matrix, &rotated, &sums, &mut output, batch, case.rows, &mut cb).unwrap();
-    kernel.encode_rotate_output(&mut output, &output_signs, batch, case.rows, case.rows, &mut cb).unwrap();
-    kernel.encode_decode(matrix, &mut decoded, &mut cb).unwrap();
-    block_on(cb.end_encoding().submit().wait_until_completed()).unwrap();
-    (
-        buffer_to_vec::<B, bf16>(context, &output).iter().map(|v| v.to_f32()).collect(),
-        buffer_to_vec::<B, bf16>(context, &decoded),
-    )
+impl Case {
+    fn new(
+        code: TailBitingTrellisCode,
+        rows: u32,
+        columns: u32,
+        seed: u32,
+    ) -> Self {
+        let words = code.matrix_words(rows, columns) as usize;
+        let noise = xorshift_words(seed, words + rows as usize + (columns + rows) as usize / 32);
+        let (codes, rest) = noise.split_at(words);
+        let (row_scales, signs) = rest.split_at(rows as usize);
+        let (input_signs, output_signs) = signs.split_at(columns as usize / 32);
+        Self {
+            code,
+            rows,
+            columns,
+            codes: codes.to_vec(),
+            row_scales: row_scales.iter().map(|word| f16::from_f32(0.5 + (word % 1024) as f32 / 2048.0)).collect(),
+            input_signs: input_signs.to_vec(),
+            output_signs: output_signs.to_vec(),
+            code_scale: 1.0 / 64.0,
+        }
+    }
+
+    // `W x = s_out * H_out(W~ H_in(s_in * x))` in f64.
+    fn reference(
+        &self,
+        input: &[bf16],
+    ) -> Vec<f64> {
+        let columns = self.columns as usize;
+        let weights = decode_matrix(self.code, &self.codes, &self.row_scales, self.code_scale, self.rows, self.columns);
+        let mut output = Vec::new();
+        for x in input.chunks_exact(columns) {
+            let mut rotated: Vec<f64> = x
+                .iter()
+                .enumerate()
+                .map(|(index, value)| f64::from(value.to_f32()) * sign(&self.input_signs, index))
+                .collect();
+            rotated.as_chunks_mut::<{ HADAMARD_BLOCK as usize }>().0.iter_mut().for_each(|block| hadamard(block));
+            let mut y: Vec<f64> = weights
+                .chunks_exact(columns)
+                .map(|row| row.iter().zip(&rotated).map(|(weight, value)| f64::from(*weight) * value).sum())
+                .collect();
+            y.as_chunks_mut::<{ HADAMARD_BLOCK as usize }>().0.iter_mut().for_each(|block| hadamard(block));
+            output.extend(y.iter().enumerate().map(|(index, value)| value * sign(&self.output_signs, index)));
+        }
+        output
+    }
+
+    fn matrix<T>(
+        &self,
+        codes: T,
+        row_scales: T,
+    ) -> TailBitingTrellisMatrix<T> {
+        TailBitingTrellisMatrix {
+            codes,
+            row_scales,
+            code: self.code,
+            code_scale: self.code_scale,
+            rows: self.rows,
+            columns: self.columns,
+        }
+    }
+
+    fn run<B: Backend>(
+        &self,
+        context: &B::Context,
+        kernel: &<B::Kernels as Kernels<B>>::TailBitingTrellisKernel,
+        input: &[bf16],
+        batch: u32,
+    ) -> Vec<f32> {
+        let codes = create_buffer_with_data::<B, u32>(context, &self.codes);
+        let row_scales = create_buffer_with_data::<B, f16>(context, &self.row_scales);
+        let input_signs = create_buffer_with_data::<B, u32>(context, &self.input_signs);
+        let output_signs = create_buffer_with_data::<B, u32>(context, &self.output_signs);
+        let input = create_buffer_with_data::<B, bf16>(context, input);
+        let mut rotated = create_buffer::<B, bf16>(context, (batch * self.columns) as usize);
+        let mut sums = create_buffer::<B, f32>(context, (batch * self.columns / 32) as usize);
+        let mut output = create_buffer::<B, bf16>(context, (batch * self.rows) as usize);
+        let mut command_buffer = context.create_command_buffer(None, None).unwrap();
+        kernel
+            .encode_rotate_input(
+                &input,
+                &input_signs,
+                &mut rotated,
+                &mut sums,
+                batch,
+                self.columns,
+                &mut command_buffer,
+            )
+            .unwrap();
+        let matrix = self.matrix(&codes, &row_scales);
+        kernel
+            .encode_gemv(matrix, &rotated, &sums, &output_signs, &mut output, batch, self.rows, &mut command_buffer)
+            .unwrap();
+        submit_command_buffer(command_buffer);
+        buffer_to_vec::<B, bf16>(context, &output).iter().map(|value| value.to_f32()).collect()
+    }
+
+    #[cfg(backend = "metal")]
+    fn decode<B: Backend>(
+        &self,
+        context: &B::Context,
+        kernel: &<B::Kernels as Kernels<B>>::TailBitingTrellisKernel,
+    ) -> Vec<bf16> {
+        let codes = create_buffer_with_data::<B, u32>(context, &self.codes);
+        let row_scales = create_buffer_with_data::<B, f16>(context, &self.row_scales);
+        let mut weights = create_buffer::<B, bf16>(context, (self.rows * self.columns) as usize);
+        let mut command_buffer = context.create_command_buffer(None, None).unwrap();
+        kernel.encode_decode(self.matrix(&codes, &row_scales), &mut weights, &mut command_buffer).unwrap();
+        submit_command_buffer(command_buffer);
+        buffer_to_vec::<B, bf16>(context, &weights)
+    }
 }
 
-#[cfg(backend = "metal")]
+// bf16 rounds the rotated input, the product and the rotated output.
+fn assert_close(
+    actual: &[f32],
+    expected: &[f64],
+    label: &str,
+) {
+    let scale = expected.iter().map(|value| value.abs()).fold(0.0, f64::max);
+    for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+        assert!((f64::from(actual) - expected).abs() <= 2e-2 * scale, "{label}: [{index}] {actual} vs {expected}");
+    }
+}
+
 #[uzu_test]
-fn tail_biting_trellis_metal_matches_cpu() {
+fn tail_biting_trellis_linear_steps_match_the_format() {
     let cpu = create_context::<Cpu>();
     let cpu_kernel = <<Cpu as Backend>::Kernels as Kernels<Cpu>>::TailBitingTrellisKernel::new(&cpu).unwrap();
+    #[cfg(backend = "metal")]
     let metal = create_context::<Metal>();
+    #[cfg(backend = "metal")]
     let metal_kernel = <<Metal as Backend>::Kernels as Kernels<Metal>>::TailBitingTrellisKernel::new(&metal).unwrap();
-
-    // K = 512 hits the 32-lane GEMV, K = 1152 hits the 8-lane GEMV (with a 128 input block).
+    // K = 512 and 2048 reach the 32-lane GEMV, K = 1152 the eight-lane one (with a 128 input block).
     for (index, code) in TailBitingTrellisCode::ALL.into_iter().enumerate() {
-        for (rows, columns) in [(256u32, 512u32), (128, 1152)] {
-            let words = code.matrix_words(rows, columns) as usize;
-            let noise = xorshift_words(
-                0x9E37_79B9 ^ (index as u32 * 7919 + columns),
-                words + rows as usize + (columns + rows) as usize / 32,
-            );
-            let (codes, rest) = noise.split_at(words);
-            let (raw_scales, signs) = rest.split_at(rows as usize);
-            let (input_signs, output_signs) = signs.split_at(columns as usize / 32);
-            let row_scales: Vec<f16> =
-                raw_scales.iter().map(|w| f16::from_f32(0.5 + (w % 1024) as f32 / 2048.0)).collect();
-            let case = Case {
-                code,
-                rows,
-                columns,
-                codes,
-                row_scales: &row_scales,
-                input_signs,
-                output_signs,
-            };
-            for batch in [1u32, 2, 4, 8] {
+        for (rows, columns) in [(256, 512), (128, 2048), (256, 1152)] {
+            let case = Case::new(code, rows, columns, 0x9E37_79B9 ^ (index as u32 * 7919 + columns));
+            for batch in [1u32, 2, 3, 4, 8] {
                 let input: Vec<bf16> = xorshift_words(columns + batch, (batch * columns) as usize)
                     .iter()
-                    .map(|w| bf16::from_f32((*w % 2001) as f32 / 1000.0 - 1.0))
+                    .map(|word| bf16::from_f32((*word % 2001) as f32 / 1000.0 - 1.0))
                     .collect();
-                let (cpu_out, cpu_dec) = run_linear::<Cpu>(&cpu, &cpu_kernel, &case, &input, batch);
-                let (metal_out, metal_dec) = run_linear::<Metal>(&metal, &metal_kernel, &case, &input, batch);
-                let scale = cpu_out.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
-                for (i, (&actual, &expected)) in metal_out.iter().zip(&cpu_out).enumerate() {
-                    assert!(
-                        (actual - expected).abs() <= 2e-2 * scale,
-                        "{code:?} {rows}x{columns} M={batch} [{i}] {actual} vs {expected}"
-                    );
-                }
-                if batch == 1 {
-                    assert_eq!(metal_dec, cpu_dec, "{code:?} {rows}x{columns} decode");
-                }
+                let expected = case.reference(&input);
+                let label = format!("{code:?} {rows}x{columns} M={batch}");
+                assert_close(&case.run::<Cpu>(&cpu, &cpu_kernel, &input, batch), &expected, &label);
+                #[cfg(backend = "metal")]
+                assert_close(&case.run::<Metal>(&metal, &metal_kernel, &input, batch), &expected, &label);
             }
+            #[cfg(backend = "metal")]
+            assert_eq!(
+                case.decode::<Metal>(&metal, &metal_kernel),
+                case.decode::<Cpu>(&cpu, &cpu_kernel),
+                "{code:?} decode"
+            );
         }
     }
 }

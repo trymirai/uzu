@@ -31,7 +31,6 @@ pub struct MetalMoeKernel {
 }
 
 enum MoeEngine {
-    /// MiraiM, MiraiS and Nvfp4 experts.
     Packed {
         mega: Option<MoeMega>,
         staged: MoeStaged,
