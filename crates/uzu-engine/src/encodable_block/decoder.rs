@@ -163,6 +163,10 @@ impl<B: Backend> Decoder<B> {
         self.transformer.max_context_length()
     }
 
+    pub fn requires_context_length(&self) -> bool {
+        self.transformer.requires_context_length()
+    }
+
     pub fn prefill_cache_skips_trailing_layers(&self) -> bool {
         self.transformer.prefill_cache_skips_trailing_layers()
     }

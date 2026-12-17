@@ -65,6 +65,8 @@ pub trait Mixer<B: Backend>: Any + Send + Sync {
 
     fn max_context_length(&self) -> Option<u32>;
 
+    fn requires_context_length(&self) -> bool;
+
     fn create_empty_state(
         &self,
         max_context_length: Option<u32>,

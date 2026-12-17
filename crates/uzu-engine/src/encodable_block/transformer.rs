@@ -494,6 +494,10 @@ impl<B: Backend> Transformer<B> {
             .fold(None, |a, b| a.and_then(|a| Some(a.min(b?))).or(a).or(b))
     }
 
+    pub fn requires_context_length(&self) -> bool {
+        self.layers.iter().any(|layer| layer.mixer.requires_context_length())
+    }
+
     pub fn prefill_cache_skips_trailing_layers(&self) -> bool {
         !self.schedule.readout_steps.is_empty()
     }

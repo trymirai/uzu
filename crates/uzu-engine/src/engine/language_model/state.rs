@@ -37,6 +37,8 @@ pub enum LanguageModelCreateEmptyStateError<B: Backend> {
         requested: u32,
         limit: u32,
     },
+    #[error("The model has full attention without RoPE, so it needs an explicit context length")]
+    ContextLengthRequired,
 }
 
 impl<B: Backend> LanguageModel<B> {
@@ -60,6 +62,9 @@ impl<B: Backend> LanguageModel<B> {
         } else {
             requested_context_length
         };
+        if max_context_length.is_none() && self.decoder.requires_context_length() {
+            return Err(LanguageModelCreateEmptyStateError::ContextLengthRequired);
+        }
         let tokens = Vec::new();
 
         let prng = PRng::new(sampling_seed);
