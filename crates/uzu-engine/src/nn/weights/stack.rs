@@ -48,16 +48,16 @@ use crate::{
 /// ```
 ///
 /// The actual weights stored are the stacked ones.
-pub struct Stack<W: HasBackend, K> {
+pub struct Stack<PartK: HasBackend, RowPositionsK = Fused> {
     // TODO: The convention is that each stack part has weights encoded with
     // different parameters (because it would be stupid to store the same kind
     // of thing twice), but this is not enforced anywhere yet.
-    parts: Box<[W]>,
+    parts: Box<[DynQuantMatrix<PartK>]>,
 
     /// Mapping from reference rows to stacked rows.
-    row_positions: Option<RowPositions<W::GlobalGpuBuffer, K>>,
+    row_positions: Option<RowPositions<PartK::GlobalGpuBuffer, RowPositionsK>>,
 
-    rotation: Option<HadamardRotation<W::GlobalGpuBuffer>>,
+    rotation: Option<HadamardRotation<PartK::GlobalGpuBuffer>>,
 
     // TODO: Arguably, this should be an encode-time parameter. The problem
     // really is that we need to specialize the kernel when compiling it. So
@@ -85,10 +85,7 @@ pub struct StackIds<'a, Indices, Buf> {
     rotation: Option<&'a HadamardRotation<Buf>>,
 }
 
-impl<W, K> DecompressClaim for Stack<W, K>
-where
-    W: DecompressClaim + HasBackend,
-{
+impl<PartK: HasBackend, RowPositionsK> DecompressClaim for Stack<PartK, RowPositionsK> {
     fn decompressed_dim(&self) -> MatrixDim {
         let rows = self.parts.iter().map(|part| part.decompress().rows()).sum();
         let columns = self.parts[0].decompress().columns();
@@ -104,7 +101,7 @@ where
     }
 }
 
-impl<B, Ids> Encode<B> for RowGather<&Decompress<&Stack<DynQuantMatrix<RowGatherExec<B>>, Fused>>, Ids>
+impl<B, Ids> Encode<B> for RowGather<&Decompress<&Stack<RowGatherExec<B>>>, Ids>
 where
     B: Backend,
     Ids: BufferRef<B>,
