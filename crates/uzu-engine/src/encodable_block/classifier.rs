@@ -78,6 +78,7 @@ impl<B: Backend> Classifier<B> {
             None,
             &config.transformer_config,
             None,
+            false,
             &parameter_tree.subtree("transformer"),
             context,
         )

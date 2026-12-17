@@ -96,6 +96,7 @@ impl<B: Backend> Engine<B> {
             &config.decoder_config,
             resolved_speculator.as_ref().map(|spec| spec.tree_budget()),
             resolved_speculator.as_ref().map(|spec| spec.hidden_feature_indices()),
+            resolved_speculator.as_ref().is_some_and(|spec| spec.captures_output()),
             &weight_loader.tree().subtree("decoder"),
             self.context.as_ref(),
         )
