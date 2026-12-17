@@ -2,7 +2,7 @@ use std::env;
 
 use serde::{Deserialize, Serialize};
 
-use crate::storage::DownloadManagerType;
+use crate::storage::{DownloadManagerType, StorageMode};
 
 pub const KEY_MIRAI_API_KEY: &str = "MIRAI_API_KEY";
 pub const KEY_LOCAL_PATH: &str = "LOCAL_PATH";
@@ -38,6 +38,9 @@ pub struct EngineConfig {
     pub allow_lmstudio_usage: bool,
     #[serde(default)]
     pub download_manager_type: DownloadManagerType,
+    /// How managed downloads are kept under the base path.
+    #[serde(default)]
+    pub storage_mode: StorageMode,
 }
 
 fn enabled() -> bool {
@@ -66,6 +69,7 @@ impl Default for EngineConfig {
             allow_ollama_usage: false,
             allow_lmstudio_usage: false,
             download_manager_type: DownloadManagerType::default(),
+            storage_mode: StorageMode::default(),
         }
     }
 }
@@ -257,6 +261,17 @@ impl EngineConfig {
     ) -> Self {
         Self {
             download_manager_type,
+            ..self.clone()
+        }
+    }
+
+    #[bindings::export(Method)]
+    pub fn with_storage_mode(
+        &self,
+        storage_mode: StorageMode,
+    ) -> Self {
+        Self {
+            storage_mode,
             ..self.clone()
         }
     }

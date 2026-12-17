@@ -146,6 +146,18 @@ KERNEL(DeltaNetChunkedOutputAndState)(
         fragment_mma(output_acc, query_frag, state_frag);
       }
 
+      const device T* value_input_tile =
+          in_proj + (token_base + token_tile_base) * total_proj_dim + 2 * key_dim + hv_idx * head_v_dim + value_base;
+      // Load the BF16 V tile ahead of the row scales. A full FP32 tile adds register spills.
+      constexpr bool LOAD_VALUE_FRAGMENT = USE_MXU && metal::is_same_v<T, bfloat>;
+      Fragment<T, TOKEN_FRAGMENTS, VALUE_FRAGMENTS, Ops> values;
+      if constexpr (LOAD_VALUE_FRAGMENT) {
+        values.load_from(
+            lane,
+            chunk_source(fragment_source(value_input_tile, int(total_proj_dim)), valid_token_rows, VT)
+        );
+      }
+
       float row_k_scale[TOKEN_ROW_SLOTS];
       METAL_PRAGMA_UNROLL
       for (ushort slot = 0; slot < TOKEN_ROW_SLOTS; ++slot) {
@@ -158,15 +170,25 @@ KERNEL(DeltaNetChunkedOutputAndState)(
         row_q_scale[slot] = scales.z;
       }
 
-      const device T* value_input_tile =
-          in_proj + (token_base + token_tile_base) * total_proj_dim + 2 * key_dim + hv_idx * head_v_dim + value_base;
-      residual_acc.map_coords(lane, [&](short row, short col, float state_projection) {
-        if (uint(row) >= valid_token_rows) {
-          return 0.0f;
-        }
-        const float value_input = float(value_input_tile[uint(row) * total_proj_dim + uint(col)]);
-        return row_beta[row / ROW_STRIDE] * (value_input - row_k_scale[row / ROW_STRIDE] * state_projection);
-      });
+      if constexpr (LOAD_VALUE_FRAGMENT) {
+        TokenValueFragment::zip_for_each_coord(
+            lane,
+            [&](short row, short, thread float& sum, thread T& value) {
+              const ushort slot = row / ROW_STRIDE;
+              sum = uint(row) < valid_token_rows ? row_beta[slot] * (float(value) - row_k_scale[slot] * sum) : 0.0f;
+            },
+            residual_acc,
+            values
+        );
+      } else {
+        residual_acc.map_coords(lane, [&](short row, short col, float state_projection) {
+          if (uint(row) >= valid_token_rows) {
+            return 0.0f;
+          }
+          const float value_input = float(value_input_tile[uint(row) * total_proj_dim + uint(col)]);
+          return row_beta[row / ROW_STRIDE] * (value_input - row_k_scale[row / ROW_STRIDE] * state_projection);
+        });
+      }
       residual_acc.store(lane, residual_new_value_tile + token_tile_base * VT, int(VT));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    io,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -16,23 +17,38 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Config, DownloadPhase, DownloadState, StorageError, download,
+    Config, DownloadPhase, DownloadState, StorageError, StorageMode,
+    directory::Directory,
+    download,
     entry::{Entry, Operation, OperationKind, Outcome, Revision},
     hub::Hub,
+    in_place,
     layout::Layout,
     manifest::Manifest,
     record::Record,
+    store::Store,
+    verify,
 };
 
-/// Models downloaded from the hub and kept under `<base>/models`.
+/// Models downloaded from the hub and kept under the base directory.
 pub struct Storage {
     shared: Arc<Shared>,
+}
+
+/// Where the checkouts are, which is what the [`StorageMode`] decides.
+enum Checkouts {
+    /// One per repository, in a models directory.
+    InPlace(PathBuf),
+    /// One per commit, in a store.
+    Stored(Store),
 }
 
 pub(super) struct Shared {
     pub hub: Hub,
     pub transfers: DownloadManager,
-    models_path: PathBuf,
+    /// Kept by everything that uses what is in the directory, for as long as it does.
+    directory: Arc<Directory>,
+    checkouts: Checkouts,
     /// A commit never changes, so its file list is asked for once.
     manifests: Mutex<HashMap<Revision, Arc<Manifest>>>,
     /// Revisions the hub would not list when their state was read. Reading a state is frequent
@@ -43,21 +59,40 @@ pub(super) struct Shared {
 }
 
 impl Storage {
-    pub fn new(
+    /// Claims the base directory, which has to be in a format this engine can use.
+    pub async fn new(
         runtime_handle: RuntimeHandle,
         config: Config,
     ) -> Result<Self, StorageError> {
+        if cfg!(target_family = "wasm") && config.mode == StorageMode::ContentAddressed {
+            return Err(StorageError::UnsupportedMode {});
+        }
         let hub =
             Hub::new(&config.huggingface_url, config.huggingface_api_key).map_err(|message| StorageError::Io {
                 message,
             })?;
-        let models_path = config.base_path.join("models");
+        let mode = config.mode;
+        let directory = Directory::open(config.base_path, async |path: &Path| {
+            // Format 0 keeps every model in place. An engine that keeps models in a store finds
+            // them there from now on, and engines of that format still find them where they were.
+            if mode == StorageMode::ContentAddressed {
+                in_place::adopt(&path.join("models"), &Store::new(&path.join("store"))).await;
+            }
+        })
+        .await?;
+        let directory = Arc::new(directory);
+        let models_path = directory.path().join("models");
         remove_legacy_models(models_path.join("mirai"));
+        let checkouts = match config.mode {
+            StorageMode::InPlace => Checkouts::InPlace(models_path),
+            StorageMode::ContentAddressed => Checkouts::Stored(Store::new(&directory.path().join("store"))),
+        };
         Ok(Self {
             shared: Arc::new(Shared {
                 hub,
                 transfers: DownloadManager::new(config.download_manager_type, runtime_handle),
-                models_path,
+                directory,
+                checkouts,
                 manifests: Mutex::default(),
                 unlisted: Mutex::default(),
                 entries: Mutex::default(),
@@ -129,7 +164,7 @@ impl Storage {
         .await;
     }
 
-    /// Removes the model's files, once nothing else is using them.
+    /// Removes the model's checkout, once nothing else is using it.
     pub async fn delete(
         &self,
         model: &Model,
@@ -150,11 +185,12 @@ impl Storage {
         if !entry.is_downloaded().await {
             return Err(not_downloaded());
         }
+        let _store = self.shared.enter_store().await?;
         let lock = FileLock::acquire(&entry.layout.lock, FileLockMode::Shared).await?;
         if !entry.is_downloaded().await {
             return Err(not_downloaded());
         }
-        Ok(Checkpoint::held(entry.layout.checkout.clone(), lock))
+        Ok(self.shared.checkpoint(&entry, lock).await)
     }
 
     /// [`checkout`](Self::checkout) that gives up instead of waiting for another user of the model.
@@ -166,8 +202,53 @@ impl Storage {
         if !entry.is_downloaded().await {
             return None;
         }
+        let _store = match &self.shared.checkouts {
+            Checkouts::InPlace(_) => None,
+            Checkouts::Stored(store) => Some(store.try_enter().await.ok()??),
+        };
         let lock = FileLock::try_acquire_with(&entry.layout.lock, FileLockMode::Shared).await.ok()??;
-        entry.is_downloaded().await.then(|| Checkpoint::held(entry.layout.checkout.clone(), lock))
+        if !entry.is_downloaded().await {
+            return None;
+        }
+        Some(self.shared.checkpoint(&entry, lock).await)
+    }
+
+    /// Reads every file of the model's checkout and compares it with the hash the hub listed
+    /// it with. Files that do not match leave the checkout, and their paths are returned: the
+    /// model is then no longer downloaded, and a download fetches those files again.
+    pub async fn verify(
+        &self,
+        model: &Model,
+    ) -> Result<Vec<String>, StorageError> {
+        let entry = self.shared.entry(model).await?;
+        let discarded = verify::verify(&self.shared, &entry).await?;
+        if !discarded.is_empty() {
+            entry.publish_if_idle(self.shared.idle_state(&entry).await);
+        }
+        Ok(discarded)
+    }
+
+    /// Tells a store which models the engine lists. Listing a model is a use of its checkout,
+    /// whether or not the engine ever loads it.
+    ///
+    /// The store then drops the checkouts that nothing has used for [`RETENTION`](super::RETENTION):
+    /// commits that only other engines list, once those engines have stopped coming back.
+    pub async fn retain(
+        &self,
+        listed: &[Model],
+    ) {
+        let Checkouts::Stored(store) = &self.shared.checkouts else {
+            return;
+        };
+        let listed = listed.iter().filter_map(|model| store.layout(&Revision::of(model).ok()?));
+        let listed = listed.collect::<Vec<_>>();
+        for layout in &listed {
+            store.mark_used(layout).await;
+        }
+        let listed = listed.into_iter().map(|layout| layout.record).collect::<HashSet<_>>();
+        if let Err(error) = store.prune(Some(&listed)).await {
+            tracing::warn!(%error, "unable to remove unused models");
+        }
     }
 
     async fn begin(
@@ -240,10 +321,9 @@ impl Shared {
         if let Some(entry) = self.entries().get(&revision) {
             return Ok(entry.clone());
         }
-        let layout =
-            Layout::new(&self.models_path, &revision.repository).ok_or_else(|| StorageError::UnsupportedModel {
-                identifier: model.identifier.clone(),
-            })?;
+        let layout = self.layout(&revision).ok_or_else(|| StorageError::UnsupportedModel {
+            identifier: model.identifier.clone(),
+        })?;
         let state = self.disk_state(&revision, &layout).await;
         let entry = Arc::new(Entry::new(revision.clone(), layout, state, self.events.clone()));
         Ok(self.entries().entry(revision).or_insert(entry).clone())
@@ -265,8 +345,9 @@ impl Shared {
                 async move {
                     let result = match kind {
                         OperationKind::Download => download::download(&shared, &entry, &cancel).await,
-                        OperationKind::Delete => download::delete(&entry, &cancel).await,
+                        OperationKind::Delete => download::delete(&shared, &entry, &cancel).await,
                     };
+                    shared.tidy().await;
                     match &result {
                         Ok(()) | Err(StorageError::Stopped {}) => {},
                         Err(error) => {
@@ -335,11 +416,13 @@ impl Shared {
         // A checkout at another commit already has the files that did not change between the two.
         let reachable = Record::retargeted((*manifest).clone(), record.as_ref());
         let mut downloaded_bytes = reachable.downloaded_bytes();
-        for file in reachable.missing() {
-            let partial = layout.partial_file(&file.hash);
-            let fetched = match fs::file_length(&partial).await {
+        // Content counts for a checkout that a download was started for, which is what a record
+        // says. Without one, content that is there is another checkout's or nobody's.
+        for file in reachable.missing().filter(|_| record.is_some()) {
+            let content = layout.content_file(&file.hash);
+            let fetched = match fs::file_length(&content).await {
                 Ok(length) => length,
-                Err(_) => self.transfers.resume_progress(&partial).await,
+                Err(_) => self.transfers.resume_progress(&content).await,
             };
             downloaded_bytes += fetched.min(file.size);
         }
@@ -351,6 +434,47 @@ impl Shared {
             } else {
                 DownloadPhase::NotDownloaded {}
             },
+        }
+    }
+
+    /// Where the checkout of a revision is. `None` for a repository that cannot be stored.
+    fn layout(
+        &self,
+        revision: &Revision,
+    ) -> Option<Layout> {
+        match &self.checkouts {
+            Checkouts::InPlace(models_path) => Layout::in_place(models_path, &revision.repository),
+            Checkouts::Stored(store) => store.layout(revision),
+        }
+    }
+
+    /// Keeps a store from being pruned for as long as the returned lock is alive. Whoever takes
+    /// a lock inside a store, or adds to one, holds this while it does.
+    pub async fn enter_store(&self) -> io::Result<Option<FileLock>> {
+        match &self.checkouts {
+            Checkouts::InPlace(_) => Ok(None),
+            Checkouts::Stored(store) => store.enter().await.map(Some),
+        }
+    }
+
+    /// The entry's checkout, kept in place by `lock` for as long as the checkpoint is alive.
+    async fn checkpoint(
+        &self,
+        entry: &Entry,
+        lock: FileLock,
+    ) -> Checkpoint {
+        if let Checkouts::Stored(store) = &self.checkouts {
+            store.mark_used(&entry.layout).await;
+        }
+        Checkpoint::held(entry.layout.checkout.clone(), (lock, self.directory.clone()))
+    }
+
+    /// Removes from a store what an operation that ended left nothing to account for.
+    async fn tidy(&self) {
+        if let Checkouts::Stored(store) = &self.checkouts
+            && let Err(error) = store.prune(None).await
+        {
+            tracing::warn!(%error, "unable to remove unused content");
         }
     }
 
