@@ -623,6 +623,10 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
         None
     }
 
+    fn requires_context_length(&self) -> bool {
+        false
+    }
+
     fn create_empty_state(
         &self,
         _max_context_length: Option<u32>,

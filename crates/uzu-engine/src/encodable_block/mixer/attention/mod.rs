@@ -671,6 +671,10 @@ impl<B: Backend> Mixer<B> for Attention<B> {
         self.rope.as_ref().map(|rope| rope.max_sequence_length)
     }
 
+    fn requires_context_length(&self) -> bool {
+        self.rope.is_none() && self.ring_capacity.is_none()
+    }
+
     fn create_empty_state(
         &self,
         max_context_length: Option<u32>,
