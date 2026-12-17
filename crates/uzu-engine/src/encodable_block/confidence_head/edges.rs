@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, Encoder, Kernels,
+        Backend, BufferMut, BufferRef, Kernels,
         gpu_types::confidence_head::{ConfidenceHeadParams, SLOT_NUMBERS},
         kernel::ConfidenceHeadEdgesKernel,
     },
@@ -91,7 +91,7 @@ impl<B: Backend> Edges<B> {
         params: ConfidenceHeadParams,
         groups: u32,
         stage_only: bool,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) {
         let refine = node_shifts.is_some();
         let kernel = if refine {

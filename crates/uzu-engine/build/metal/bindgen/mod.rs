@@ -48,7 +48,7 @@ pub fn bindgen(
     let encode_arguments: Vec<_> =
         argument_emissions.iter().filter_map(|argument| argument.encode_argument()).collect();
     let command_buffer_argument = quote! {
-        command_buffer: &mut crate::backends::common::Encoder<crate::backends::metal::Metal>
+        command_buffer: &mut <<crate::backends::metal::Metal as crate::backends::common::Backend>::CommandBuffer as crate::backends::common::CommandBuffer<crate::backends::metal::Metal>>::Encoding
     };
     let encode_argument_definitions = encode_arguments
         .iter()

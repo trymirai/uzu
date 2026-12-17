@@ -6,7 +6,7 @@ use crate::{
     backends::{
         Backend,
         common::{
-            CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu, Kernels,
+            CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
             gpu_types::{
                 activation_type::ActivationType,
                 hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
@@ -599,7 +599,7 @@ impl<B: Backend> Mlp<B> for MoeMlp<B> {
         &self,
         input: B::ScratchBuffer,
         batch_dim: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, MlpEncodeError<B>> {
         let mut output = command_buffer
             .allocate_scratch_for_shape(&[batch_dim, self.model_dim], DataType::BF16)

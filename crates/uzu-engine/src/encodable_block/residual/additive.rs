@@ -1,6 +1,6 @@
 use super::{ResidualEncodeError, SublayerInput, encode_pre_norm};
 use crate::{
-    backends::common::{Backend, Buffer, CommandBufferEncoding, Encoder, Kernels, kernel::TensorAddScaleKernel},
+    backends::common::{Backend, Buffer, CommandBufferEncoding, Kernels, kernel::TensorAddScaleKernel},
     data_type::DataType,
     encodable_block::normalization::Normalization,
     utils::maybe_owned::MaybeOwned,
@@ -28,8 +28,8 @@ impl<B: Backend> AdditiveResidualConnection<B> {
         stream: B::ScratchBuffer,
         row_count: u32,
         pre_norm: Option<&Normalization<B>>,
-        command_buffer: &mut Encoder<B>,
-        sublayer_body: impl FnOnce(SublayerInput<B>, &mut Encoder<B>) -> Result<B::ScratchBuffer, E>,
+        command_buffer: &mut B::Encoder,
+        sublayer_body: impl FnOnce(SublayerInput<B>, &mut B::Encoder) -> Result<B::ScratchBuffer, E>,
     ) -> Result<B::ScratchBuffer, E> {
         let input = encode_pre_norm(pre_norm, MaybeOwned::Borrowed(&stream), row_count, command_buffer)?;
         let update = sublayer_body(SublayerInput::Single(input), command_buffer)?;

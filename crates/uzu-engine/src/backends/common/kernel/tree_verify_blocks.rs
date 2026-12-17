@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, CommandBufferEncoding, Encoder, Kernels,
+        Backend, CommandBufferEncoding, Kernels,
         kernel::{
             TreeVerifyKernel,
             delta_net_tree_verify::{DeltaNetTreeVerify, GDN_MAX_TREE_SIZE},
@@ -48,7 +48,7 @@ impl<B: Backend> DeltaNetTreeVerify<B> for TreeVerifyBlocks<B> {
     fn encode(
         &self,
         arguments: TreeVerifyEncodeArguments<'_, B>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let kernel = if arguments.tree_size <= 8 {
             &self.up_to_8
