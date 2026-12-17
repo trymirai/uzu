@@ -1,7 +1,5 @@
 import SwiftUI
 
-/// Enough Markdown for chat answers: paragraphs, headings, bullet and numbered lists,
-/// fenced code and inline styles. Parses on every update, so it streams as it arrives.
 struct MarkdownText: View {
     let source: String
 
@@ -48,8 +46,6 @@ struct MarkdownText: View {
             .background(Color.controlFill, in: .rect(cornerRadius: 14))
         }
     }
-
-    // MARK: - Parsing
 
     enum Block {
         case paragraph(String)
@@ -116,7 +112,6 @@ struct MarkdownText: View {
                 paragraph.append(line)
             }
         }
-        // An unclosed fence while streaming still shows as code.
         if let open = code { blocks.append(.code(open.joined(separator: "\n"))) }
         flushParagraph()
         flushList()

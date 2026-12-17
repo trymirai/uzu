@@ -1,6 +1,5 @@
 import SwiftUI
 
-/// The vendor's mark from the model registry, or its initial when the app doesn't carry one.
 struct VendorIcon: View {
     let vendor: String
     var size: CGFloat = 18

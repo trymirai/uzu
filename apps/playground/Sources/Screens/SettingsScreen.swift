@@ -5,7 +5,6 @@ import SwiftUI
     import FirebaseCrashlytics
 #endif
 
-/// The top level only says where things are: a share card, then one row per page.
 struct SettingsScreen: View {
     let store: StoreOf<Settings>
 
@@ -54,7 +53,6 @@ struct SettingsScreen: View {
     }
 }
 
-/// The one ask on the page, as ChatGPT puts its plan up top: tell a friend.
 private struct ShareCard: View {
     let action: () -> Void
 
@@ -88,8 +86,6 @@ private struct ShareCard: View {
     }
 }
 
-// MARK: - Chats
-
 struct ChatSettingsScreen: View {
     let store: StoreOf<Settings>
     @State private var confirmingDelete = false
@@ -122,8 +118,6 @@ struct ChatSettingsScreen: View {
         .sensoryFeedback(.success, trigger: store.conversations.isEmpty) { old, new in !old && new }
     }
 }
-
-// MARK: - Privacy
 
 struct PrivacyScreen: View {
     var body: some View {
@@ -164,9 +158,6 @@ struct PrivacyScreen: View {
     }
 }
 
-// MARK: - Developer
-
-/// The demo engine and the tools for recording the app.
 struct DeveloperScreen: View {
     let store: StoreOf<Settings>
     @State private var confirmingSamples = false
@@ -217,7 +208,6 @@ struct DeveloperScreen: View {
 }
 
 enum AppSettings {
-    /// The simulator can't run real models usefully, so it starts in demo mode.
     static var demoEngineDefault: Bool {
         #if targetEnvironment(simulator)
             true

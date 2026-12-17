@@ -1,10 +1,6 @@
 import Foundation
 
-/// A stand-in engine with the same shape as uzu, for the simulator and for showing the app.
-/// Models download in about eight seconds, and every answer runs through the real stages:
-/// a model load, reading the prompt, thinking, then the answer word by word.
 actor DemoBackend: EngineBackend {
-    /// The model the demo opens on: it thinks, so new questions show their reasoning.
     static let defaultModelID = "Qwen/Qwen3.5-9B"
 
     private static let gb: Int64 = 1_073_741_824
@@ -73,7 +69,6 @@ actor DemoBackend: EngineBackend {
         while let info = downloads[id], info.phase == .downloading, info.downloadedBytes < info.totalBytes {
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled, var current = downloads[id], current.phase == .downloading else { return }
-            // Uneven steps, like a real connection.
             let step = Double(current.totalBytes) / 66 * Double.random(in: 0.6...1.4)
             current.downloadedBytes = min(current.totalBytes, current.downloadedBytes + Int64(step))
             downloads[id] = current
@@ -110,7 +105,6 @@ actor DemoBackend: EngineBackend {
         guard downloads[id]?.phase == .downloaded, let model = catalog.first(where: { $0.id == id }) else {
             throw EngineError.modelUnavailable
         }
-        // Loading weights into memory.
         try await Task.sleep(for: .milliseconds(900))
         return DemoChatSession(model: model)
     }
@@ -131,7 +125,6 @@ private final class DemoChatSession: ChatBackendSession {
         return AsyncThrowingStream { continuation in
             let task = Task {
                 let started = Date()
-                // Reading the prompt.
                 try? await Task.sleep(for: .milliseconds(600 + min(900, prompt.count * 6)))
                 var reasoning: String? = nil
                 if thinks {
@@ -252,8 +245,6 @@ private struct DemoScript {
 }
 
 extension DemoScript {
-    /// Answers for the requests the demo's voice input "hears" (VoiceRecorder.samples), so a
-    /// dictated question gets a real-looking think and answer. Checked before the general scripts.
     fileprivate static func voiceScript(_ lower: String) -> DemoScript? {
         if lower.contains("porto") {
             return DemoScript(
@@ -366,7 +357,6 @@ extension DemoScript {
 }
 
 private extension String {
-    /// Words with their trailing whitespace, so streaming keeps line breaks.
     var words: [String] {
         var result: [String] = []
         var current = ""

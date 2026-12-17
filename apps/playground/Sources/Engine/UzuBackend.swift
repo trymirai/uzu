@@ -5,7 +5,6 @@ import Uzu
     import os
 #endif
 
-/// The real engine: models download from the Mirai registry and run on this device with uzu.
 actor UzuBackend: EngineBackend {
     private var engine: Engine?
     private var modelsByID: [String: Uzu.Model] = [:]

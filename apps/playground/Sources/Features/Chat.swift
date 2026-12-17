@@ -1,7 +1,6 @@
 import ComposableArchitecture
 import Foundation
 
-/// Every chat on the device, the open one, and the reply being written.
 @Reducer
 struct Chat {
     @ObservableState
@@ -12,16 +11,13 @@ struct Chat {
         @Shared(.engine) var engine
         @Shared(.selectedModelID) var selectedModelID
         @SharedReader(.thinkingEnabled) var thinkingEnabled
-        /// The system prompt for the next new chat, set before its first message.
         var pendingSystemPrompt: String?
-        /// Bumps on every send, for haptics and scrolling.
         var sendCount = 0
         var thinkingStarted: Date?
 
         var current: Conversation? { currentID.flatMap { conversations[id: $0] } }
         var isGenerating: Bool { generation != nil }
 
-        /// The open chat's system prompt, or the next new chat's.
         var systemPrompt: String? { current.map(\.systemPrompt) ?? pendingSystemPrompt }
     }
 
@@ -209,7 +205,6 @@ struct Chat {
         .cancellable(id: CancelID.reply, cancelInFlight: true)
     }
 
-    /// Ends the reply; one that hadn't written anything yet goes.
     private func stop(_ state: inout State) -> Effect<Action> {
         if let generation = state.generation {
             state.$conversations.withLock { conversations in
@@ -229,7 +224,6 @@ struct Chat {
 }
 
 extension IdentifiedArrayOf<Conversation> {
-    /// Changes a chat and moves it to the top, as the most recent.
     fileprivate mutating func update(_ id: UUID, at date: Date, _ change: (inout Conversation) -> Void) {
         guard var conversation = self[id: id] else { return }
         change(&conversation)

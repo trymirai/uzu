@@ -1,16 +1,8 @@
 import SwiftUI
 
-/*
- * Petting uzu on the new-chat screen, as on the Mac: tap the cat or stroke across its head and it
- * goes happy (^ ^ eyes), leans after your finger, a heart floats up from each
- * stroke, and the line under the title purrs instead. It settles back shortly after you stop.
- */
-
-/// The petting state the new-chat screen reads: whether uzu is being petted, and what it says.
 @MainActor
 @Observable
 final class CatPetting {
-    /// What uzu says while petted, in place of the second line.
     static let lines = [
         "Prrr… that's the spot",
         "Mrrp. Right behind the ears",
@@ -22,7 +14,6 @@ final class CatPetting {
         "Prrr… I could get used to this",
     ]
 
-    /// Petting lasts this long after the last stroke; a heart lives this long.
     static let hold: Duration = .milliseconds(750)
     static let heartLife: Duration = .milliseconds(1100)
 
@@ -35,11 +26,8 @@ final class CatPetting {
 
     private(set) var isPetting = false
     private(set) var hearts: [Heart] = []
-    /// Where the finger is across the cat, -1…1, while it strokes.
     private(set) var lean: CGFloat = 0
-    /// Where the finger is across the cat, -1…1, while it's down (a tap holds it a moment), for the ears.
     private(set) var touch: CGFloat?
-    /// Bumps once per stroke, for the haptic.
     private(set) var strokes = 0
 
     private var lineIndex = -1
@@ -50,10 +38,8 @@ final class CatPetting {
 
     var line: String? { isPetting && lineIndex >= 0 ? Self.lines[lineIndex] : nil }
 
-    /// One stroke or tap at `x` along a cat `width` wide.
     func pet(at x: CGFloat, width: CGFloat) {
         if !isPetting {
-            // A new line each round, never the same as the last.
             var next = Int.random(in: 0..<Self.lines.count)
             if next == lineIndex { next = (next + 1) % Self.lines.count }
             lineIndex = next
@@ -72,7 +58,6 @@ final class CatPetting {
 
         nextHeart += 1
         let id = nextHeart
-        // Varied drift and size without randomness, so neighbours never match.
         let heart = Heart(
             id: id,
             x: min(width - 16, max(16, x)),
@@ -101,8 +86,6 @@ final class CatPetting {
 }
 
 extension View {
-    /// Makes a cat pettable: taps and strokes feed `petting`, hearts rise over it, and it leans and
-    /// purrs while petted. A double tap still reaches anything underneath (the bird game).
     func pettable(_ petting: CatPetting) -> some View {
         modifier(Pettable(petting: petting))
     }
@@ -113,16 +96,13 @@ private struct Pettable: ViewModifier {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var width: CGFloat = 0
-    /// The current stroke: which way it's going and where that started.
     @State private var stroke: (x: CGFloat, direction: CGFloat, from: CGFloat)?
 
-    /// A stroke counts each time the finger has travelled this far in one direction.
     private static let reach: CGFloat = 24
 
     func body(content: Content) -> some View {
         let lean = reduceMotion ? 0 : petting.lean
         content
-        // Leans after the finger from the bottom of the face, like a head on a neck.
         .rotationEffect(.degrees(lean * 5), anchor: UnitPoint(x: 0.5, y: 0.9))
         .offset(x: lean * 2)
         .animation(.spring(duration: 0.3, bounce: 0.3), value: lean)
@@ -166,11 +146,9 @@ private struct Pettable: ViewModifier {
     }
 }
 
-/// One heart: rises from the cat's head with a soft pop, drifts a little, blurs away.
 private struct FloatingHeart: View {
     let heart: CatPetting.Heart
     let reduceMotion: Bool
-    /// Flips on appear: the keyframes play once from the first frame.
     @State private var launched = false
 
     private struct Frame {
@@ -192,7 +170,6 @@ private struct FloatingHeart: View {
                     .opacity(frame.opacity)
                     .offset(x: frame.x, y: frame.y)
             } keyframes: { _ in
-                // Reduce Motion: no travel, just a soft fade.
                 let pop = reduceMotion ? 0.0 : 0.24
                 let rest = reduceMotion ? 0.7 : 0.86
                 KeyframeTrack(\.y) {
@@ -221,7 +198,6 @@ private struct FloatingHeart: View {
     }
 }
 
-/// The Mac heart, from its 24 pt drawing.
 private struct HeartShape: Shape {
     func path(in rect: CGRect) -> Path {
         let s = min(rect.width, rect.height) / 24

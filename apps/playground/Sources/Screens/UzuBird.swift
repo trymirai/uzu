@@ -1,18 +1,10 @@
 import ComposableArchitecture
 import SwiftUI
 
-/*
- * Uzu bird: the Mac app's tiny flappy game, for passing a long think, adapted to the phone.
- * The cat is the bird and the pipes are drawn like its brackets. The way in is hidden: a double
- * tap on a cat. Full screen; a touch anywhere flaps, on touch-down, so it never feels late.
- */
-
-/// Whether the game is open, held above the chat so it survives the reply finishing underneath.
 @MainActor
 @Observable
 final class UzuBirdHost {
     var isOpen = false
-    /// Opened while a reply was being written: offer the way back once it lands.
     var waitingForAnswer = false
 
     func open(whileGenerating: Bool) {
@@ -21,14 +13,12 @@ final class UzuBirdHost {
     }
 }
 
-/// A cat that opens the game on a double tap.
 struct BirdTrigger: ViewModifier {
     @Environment(UzuBirdHost.self) private var bird
     @SharedReader(.generation) private var generation
 
     func body(content: Content) -> some View {
         content
-            // Small avatars get a finger-sized target.
             .contentShape(Rectangle().inset(by: -11))
             .onTapGesture(count: 2) { bird.open(whileGenerating: generation != nil) }
     }
@@ -38,13 +28,9 @@ extension View {
     func opensUzuBird() -> some View { modifier(BirdTrigger()) }
 }
 
-// MARK: - The game
-
 @MainActor
 @Observable
 final class BirdGame {
-    /// `ready` only covers the full-screen cover sliding up: pipes are already in place, and the
-    /// run starts by itself, already on its way up, as on the Mac.
     enum Phase { case ready, playing, over }
 
     struct Pipe {
@@ -54,11 +40,11 @@ final class BirdGame {
     }
 
     static let cat: CGFloat = 56
-    static let hit: CGFloat = 30  // forgiving hitbox inside the drawing
-    static let line: CGFloat = 4  // pipe stroke, close to the cat's own weight at this size
-    static let gravity: CGFloat = 1500  // pt/s²
-    static let flapSpeed: CGFloat = -440  // pt/s
-    static let speed: CGFloat = 150  // pt/s
+    static let hit: CGFloat = 30
+    static let line: CGFloat = 4
+    static let gravity: CGFloat = 1500
+    static let flapSpeed: CGFloat = -440
+    static let speed: CGFloat = 150
     static let pipeWidth: CGFloat = 60
     static let gap: CGFloat = 190
     static let spacing: CGFloat = 240
@@ -69,11 +55,9 @@ final class BirdGame {
     private(set) var vy: CGFloat = 0
     private(set) var pipes: [Pipe] = []
     private(set) var flappedAt: CFTimeInterval = 0
-    /// Bumps per flap, for haptics.
     private(set) var flaps = 0
 
     @ObservationIgnored var field = CGSize(width: 400, height: 800)
-    /// Keeps pipe gaps clear of the close button above and the score below.
     @ObservationIgnored var insets = EdgeInsets()
     @ObservationIgnored private var link: CADisplayLink?
     @ObservationIgnored private var lastTime: CFTimeInterval?
@@ -89,7 +73,6 @@ final class BirdGame {
         y = size.height * 0.45 - Self.cat / 2
         vy = 0
         score = 0
-        // The first pipe is already on screen, about two seconds away.
         pipes = [newPipe(at: size.width * 0.95), newPipe(at: size.width * 0.95 + Self.spacing)]
         phase = .ready
     }
@@ -101,7 +84,6 @@ final class BirdGame {
         flap()
     }
 
-    /// A touch: flaps (and starts the run if it hasn't yet).
     func flap() {
         switch phase {
         case .ready:
@@ -173,7 +155,6 @@ final class BirdGame {
     }
 }
 
-/// CADisplayLink holds its target strongly; this keeps it from holding the game.
 private final class Ticker: NSObject {
     weak var game: BirdGame?
 
@@ -203,7 +184,6 @@ struct UzuBirdView: View {
 
                 field
                     .contentShape(.rect)
-                    // Flap on touch-down, not on release.
                     .gesture(
                         DragGesture(minimumDistance: 0)
                             .onChanged { _ in
@@ -215,8 +195,6 @@ struct UzuBirdView: View {
                     )
                     .ignoresSafeArea()
 
-                // The score and close button sit inside the safe area on every edge; the system
-                // places them, so a bar on a side or the Dynamic Island never covers them.
                 chrome
                     .padding(.horizontal, 16)
 
@@ -225,15 +203,11 @@ struct UzuBirdView: View {
                         .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
             }
-            // The run is laid out for the field it starts in. When the screen changes under it
-            // (the Duo folding or unfolding), it starts over on the new field rather than flying
-            // through pipes placed for the old one.
             .onChange(of: Playfield(screen), initial: true) { _, playfield in
                 game.prepare(in: playfield.size, insets: playfield.insets)
             }
         }
         .task {
-            // Starts once the cover has finished sliding up.
             try? await Task.sleep(for: .seconds(0.45))
             game.start()
         }
@@ -248,7 +222,6 @@ struct UzuBirdView: View {
         .onDisappear { game.stop() }
     }
 
-    /// The whole screen the field covers, and how far its top and bottom reach under bars.
     private struct Playfield: Equatable {
         let size: CGSize
         let insets: EdgeInsets
@@ -261,8 +234,6 @@ struct UzuBirdView: View {
             insets = EdgeInsets(top: safe.top + 44, leading: 0, bottom: safe.bottom + 72, trailing: 0)
         }
     }
-
-    // MARK: - Field
 
     private var field: some View {
         ZStack(alignment: .topLeading) {
@@ -286,7 +257,6 @@ struct UzuBirdView: View {
         .accessibilityAddTraits(.allowsDirectInteraction)
     }
 
-    /// Flying, the cat holds still and is pleased on each flap; a crash brings the dazed face.
     private var catMood: UzuCat.Mood {
         switch game.phase {
         case .ready: .idle
@@ -295,7 +265,6 @@ struct UzuBirdView: View {
         }
     }
 
-    /// A pipe drawn like the cat's bracket: three sides, the open side off screen.
     private func bracket(x: CGFloat, from top: CGFloat, to bottom: CGFloat, opensUp: Bool) -> Path {
         let w = BirdGame.pipeWidth
         let r: CGFloat = 16
@@ -316,10 +285,6 @@ struct UzuBirdView: View {
         return path
     }
 
-    // MARK: - Chrome
-
-    /// Close (and the way back to an answer) up top, beside the Dynamic Island; the score at the
-    /// bottom, where nothing covers it.
     private var chrome: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {

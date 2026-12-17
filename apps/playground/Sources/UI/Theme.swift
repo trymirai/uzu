@@ -6,7 +6,6 @@ import SwiftUI
     import AppKit
 #endif
 
-/// Colours from the Mac app's theme (apps/mirai-gui/client/src/styles/theme.css), light and dark.
 extension Color {
     static let surface = Color("Background")
     static let sidebar = Color("Sidebar")
@@ -22,15 +21,11 @@ extension Color {
 }
 
 enum Motion {
-    /// Press feedback: on the finger landing, short and ease-out.
     static let press = Animation.easeOut(duration: 0.12)
-    /// Drawer, rows and state swaps: a critically damped spring, so nothing bounces.
     static let settle = Animation.spring(duration: 0.34, bounce: 0)
-    /// Small reveals (thinking text, stats).
     static let reveal = Animation.easeOut(duration: 0.2)
 }
 
-/// Scales to 0.96 the moment a finger lands; fades instead when Reduce Motion is on.
 struct PressableStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -47,17 +42,12 @@ extension ButtonStyle where Self == PressableStyle {
     static var pressable: PressableStyle { PressableStyle() }
 }
 
-/// The app's interface icons: outlined, 2 pt round strokes on a 24 pt grid, matching the Mac app.
-/// Each is a template SVG in Assets.xcassets/Icons named after its raw value.
 enum AppIcon: String {
-    // Places
     case models, chats, settings, privacy, developer
-    // Actions
     case newChat = "new-chat"
     case search, copy, retry, rename, export, share, trash, clear, close, download, eject, pause
     case plus, voice, camera, photos, files, think
     case systemPrompt = "system-prompt"
-    // Signs
     case check, info, document, external, more
     case arrowUp = "arrow-up"
     case arrowDown = "arrow-down"
@@ -68,7 +58,6 @@ enum AppIcon: String {
 
 #if os(iOS)
     extension Image {
-        /// Menus don't tint custom icons for destructive actions, so this one comes red already.
         static func destructive(_ icon: AppIcon) -> Image {
             let image = UIImage(named: icon.name) ?? UIImage()
             return Image(uiImage: image.withTintColor(.systemRed, renderingMode: .alwaysOriginal))
@@ -76,13 +65,10 @@ enum AppIcon: String {
     }
 #endif
 
-/// The one primary action on a surface: a light glass pill with dark text (inverted in light mode),
-/// so the label always contrasts with its fill.
 struct PrimaryGlassLabel: View {
     let title: String
     var icon: AppIcon?
     var height: CGFloat = 44
-    /// A set width, for stacked buttons that should match.
     var width: CGFloat?
 
     var body: some View {
@@ -100,7 +86,6 @@ struct PrimaryGlassLabel: View {
     }
 }
 
-/// A secondary action on glass: a circle with an icon, or a capsule with a label.
 struct GlassLabel: View {
     var title: String?
     var icon: AppIcon?
@@ -145,7 +130,6 @@ extension Label where Title == Text, Icon == Image {
     }
 }
 
-/// A small icon control with a 44 pt hit area around a smaller glyph.
 struct IconButton: View {
     let icon: AppIcon
     let label: String

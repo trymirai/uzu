@@ -1,35 +1,24 @@
 import SwiftUI
 
-/// The uzu cat from the Mac app: rounded brackets with set-in ears and two pill eyes,
-/// drawn on the same 160-unit grid (apps/mirai-gui/client/src/components/uzu-cat).
-/// Its eyes say what the engine is doing.
 struct UzuCat: View {
     enum Mood: Equatable {
         case idle
-        /// Looking down at the composer; 0 is the start of the line, 1 the end.
         case watching(Double)
         case loading
         case reading
         case thinking
         case writing
         case sleeping
-        /// "Stays on device": the brackets close into an iPhone, it blinks at you, then opens back up.
         case onDevice
-        /// The launch: a beat, then the Mac cat's happy smile (eyes to soft v's), then back.
         case hello
-        /// The happy v-eyes, held: the bird game's pleased flap.
         case happy
-        /// The eyes turned into a page of text (the Mac's writing look), held still: reasoning, opened.
         case lines
     }
 
     var mood: Mood = .idle
     var size: CGFloat = 112
-    /// Off for avatars on finished answers: a still cat costs nothing to draw.
     var animated = true
     var color: Color = .textPrimary
-    /// Being petted: both ears fold back, the one nearer the finger further. `touch` is where the
-    /// finger is across the head, -1…1, while it's down.
     var petted = false
     var touch: CGFloat? = nil
 
@@ -49,15 +38,12 @@ struct UzuCat: View {
         .accessibilityHidden(true)
     }
 
-    // MARK: - Drawing
-
-    /// The Mac face's FAVOURITE settings, in viewBox units.
     private enum Rest {
-        static let spread: CGFloat = 50  // spine to centre
-        static let height: CGFloat = 64  // bracket height, stroke included
+        static let spread: CGFloat = 50
+        static let height: CGFloat = 64
         static let eyeHeight: CGFloat = 38
         static let eyeWidth: CGFloat = 20.5
-        static let eyeOffset: CGFloat = 15  // eye centre to face centre
+        static let eyeOffset: CGFloat = 15
         static let earInset: CGFloat = 10.97
         static let earBase: CGFloat = 21.56
         static let earRise: CGFloat = 21.4
@@ -66,7 +52,6 @@ struct UzuCat: View {
         static let earCorner: CGFloat = 2
     }
 
-    /// The iPhone the face closes into (face.tsx PHONE): narrower, taller, eyes at 60%.
     private enum Phone {
         static let spread: CGFloat = 30
         static let height: CGFloat = 100
@@ -75,16 +60,13 @@ struct UzuCat: View {
 
     private static func draw(_ face: Face, in context: inout GraphicsContext, size: CGFloat) {
         let unit = 160 / size
-        // Small sizes keep every line at least ~1.4 pt, as the Mac's forSize() does.
         let weight = size >= 96 ? 5 : max(5, 1.4 * unit)
         let ink = GraphicsContext.Shading.foreground
 
-        // Device morph (face.tsx withDevice), eased with smoothstep.
         let s = face.phone * face.phone * (3 - 2 * face.phone)
         let spread = lerp(Rest.spread, Phone.spread, s)
         let height = lerp(Rest.height, Phone.height, s)
         let eyeScale = lerp(1, Phone.eyes, s)
-        // Ears keep their size; on a phone narrower than their span they move in together.
         let span = Rest.earInset + Rest.earBase
         let room = min(1, (Phone.spread - max(weight * 1.2, 4)) / span)
         let fit = lerp(1, room, s)
@@ -106,7 +88,6 @@ struct UzuCat: View {
             let bottom = 80 + height / 2 - weight / 2
             let foot = x + inward * inset
             let inner = foot + inward * base
-            // Ear flicks lean the tip outward about the middle of the ear's base.
             let rest = CGPoint(x: foot + inward * Rest.earTip * base, y: top - Rest.earRise)
             let pivot = CGPoint(x: (foot + inner) / 2, y: top)
             let lean = side * (side < 0 ? face.earLeft : face.earRight) * .pi / 180
@@ -150,14 +131,10 @@ struct UzuCat: View {
         }
     }
 
-    /// The Mac's writing look, as one still page: lines of words spanning bracket to bracket, the
-    /// last line of the paragraph running short. Small sizes get two thick lines instead of three.
     private static func drawLines(
         spread: CGFloat, eye: CGFloat, weight: CGFloat, openness: CGFloat, small: Bool,
         in context: inout GraphicsContext, ink: GraphicsContext.Shading
     ) {
-        // Clear of the brackets on every side: the block sits in the middle, its lines as heavy as
-        // the bracket strokes so the icon reads as one drawing.
         let x0 = 80 - spread + weight * 2.6
         let width = (80 + spread - weight * 2.6) - x0
         let gap = max(2, eye * (small ? 0.14 : 0.08))
@@ -165,9 +142,7 @@ struct UzuCat: View {
         let pitch = small ? eye * 0.5 : eye * 0.32
         let rowCount: CGFloat = small ? 2 : 3
         let top = 80 - pitch * (rowCount - 1) / 2 - thickness / 2
-        // Each word as a share of the line; a short line's shares add up to about half.
         let rows: [[CGFloat]] = small ? [[0.58, 0.42], [0.5]] : [[0.3, 0.45, 0.25], [0.4, 0.6], [0.3, 0.2]]
-        // A blink squeezes the lines like lids.
         let height = max(thickness * openness, 1)
         for (row, words) in rows.enumerated() {
             let total = words.reduce(0, +)
@@ -183,9 +158,6 @@ struct UzuCat: View {
         }
     }
 
-    /// The Mac face's happy eye (face.tsx, happyShape "vee"): the pill's six outline points slide
-    /// to a v of the same width. The shape is drawn inset by half a round stroke `k` and stroked
-    /// with round joins, so it stays rounded all the way: a pill at 0, a soft v at 1.
     private static func drawHappyEye(
         _ e: CGRect, happy: CGFloat, eyeHeight: CGFloat, weight: CGFloat,
         in context: inout GraphicsContext, ink: GraphicsContext.Shading
@@ -218,7 +190,6 @@ struct UzuCat: View {
         context.stroke(path, with: ink, style: StrokeStyle(lineWidth: k, lineCap: .round, lineJoin: .round))
     }
 
-    /// A polyline with each inner corner rounded, the radius held back so it never overruns a segment.
     private static func roundedPolyline(_ points: [CGPoint], radii: [CGFloat]) -> Path {
         var path = Path()
         guard let first = points.first else { return path }
@@ -253,18 +224,13 @@ struct Face {
     var leftSquash: CGFloat = 1
     var rightSquash: CGFloat = 1
     var breathe: CGFloat = 1
-    /// 0 is the face, 1 a closed iPhone outline.
     var phone: CGFloat = 0
-    /// 0 pill eyes, 1 the happy v's.
     var happy: CGFloat = 0
-    /// Lines of text in place of the eyes.
     var text = false
-    /// Each ear's outward lean in degrees, for flicks.
     var earLeft: CGFloat = 0
     var earRight: CGFloat = 0
 }
 
-/// Eases the face toward what the mood wants, so changing state never snaps.
 private final class FaceTracker {
     private var gaze = CGPoint.zero
     private var openness: CGFloat = 1
@@ -274,19 +240,15 @@ private final class FaceTracker {
     private var started: Date?
     private var startedMood: UzuCat.Mood?
     private let seed = Double.random(in: 0...10)
-    // Eyes swap to lines (and back) behind a blink, as on the Mac.
     private var lookText = false
     private var swapAt: Date?
     private var lidAt: Date?
-    // Idle: now and then a quick look to one side, held a moment, then back.
     private var glance: CGFloat = 0
     private var glanceUntil: Date?
     private var nextGlance: Date?
-    // Ear flicks: one ear at a time, every few seconds; sometimes the other answers.
     private var flickLeft: Date?
     private var flickRight: Date?
     private var nextFlick: Date?
-    // Petting: how far each ear is folded back, in degrees, eased toward its target.
     private var foldLeft: CGFloat = 0
     private var foldRight: CGFloat = 0
 
@@ -313,7 +275,6 @@ private final class FaceTracker {
         last = date
         var want = target.gaze
         if mood == .idle {
-            // Mostly looking at you; every few seconds a glance left or right.
             if nextGlance == nil { nextGlance = date + .random(in: 2...4) }
             if let at = nextGlance, date >= at {
                 glance = Bool.random() ? 0.75 : -0.75
@@ -326,7 +287,6 @@ private final class FaceTracker {
             }
             want = CGPoint(x: glance, y: 0)
         }
-        // Glances are quick, like a real look; everything else eases.
         let follow = 1 - exp(-dt * (mood == .idle ? 18 : 9))
         gaze.x += (want.x - gaze.x) * follow
         gaze.y += (want.y - gaze.y) * follow
@@ -335,7 +295,6 @@ private final class FaceTracker {
         let wantOpen: CGFloat = mood == .sleeping ? 0.13 : 1
         openness += (wantOpen - openness) * (1 - exp(-dt * 5))
 
-        // Smiles from 0.25 s to 1.0 s of the hello; each morph takes about 0.2 s.
         let wantHappy: CGFloat = mood == .happy || (mood == .hello && since > 0.25 && since < 1.0) ? 1 : 0
         happy += (wantHappy - happy) * (1 - exp(-dt * 16))
 
@@ -347,7 +306,6 @@ private final class FaceTracker {
         case .hello, .happy:
             break
         case .onDevice:
-            // One trusting blink once it's a phone, one when it's back to the face.
             let k = since.truncatingRemainder(dividingBy: Self.deviceLoop)
             for at in [1.9, 4.9] where k >= at && k < at + 0.16 {
                 face.openness *= 1 - 0.9 * sin(.pi * (k - at) / 0.16)
@@ -391,8 +349,6 @@ private final class FaceTracker {
         default:
             break
         }
-        // Petted, both ears fold back, pleased; the one under the finger folds further. They
-        // settle back on a softer rate than they fold, like a cat easing up.
         let wantLeft: CGFloat = petted ? 30 + 18 * max(0, -(touch ?? 0)) : 0
         let wantRight: CGFloat = petted ? 30 + 18 * max(0, touch ?? 0) : 0
         foldLeft += (wantLeft - foldLeft) * (1 - exp(-dt * (wantLeft > foldLeft ? 18 : 8)))
@@ -404,7 +360,6 @@ private final class FaceTracker {
 
     static let deviceLoop = 5.6
 
-    /// A lid: 100 ms closing, 50 ms shut, 220 ms opening; 0 open, 1 shut.
     private static func lid(_ since: Double) -> CGFloat {
         switch since {
         case ..<0: 0
@@ -415,7 +370,6 @@ private final class FaceTracker {
         }
     }
 
-    /// An ear flick: 60 ms out, 140 ms back; 0 at rest, 1 fully out.
     private static func flick(_ since: Double?) -> CGFloat {
         guard let since, since >= 0, since <= 0.2 else { return 0 }
         if since < 0.06 { return CGFloat(since / 0.06) }
@@ -426,14 +380,12 @@ private final class FaceTracker {
     private static func target(for mood: UzuCat.Mood, t: Double, since: Double) -> (gaze: CGPoint, phone: CGFloat) {
         switch mood {
         case .idle, .lines:
-            // Idle looks straight at you; its glances are scheduled in face(for:).
             (.zero, 0)
         case .watching(let progress):
             (CGPoint(x: -0.6 + 1.2 * min(max(progress, 0), 1), y: 0.6), 0)
         case .loading:
             (.zero, 0)
         case .reading:
-            // Left to right along a line, then back to the start of the next.
             (CGPoint(x: (t * 0.9).truncatingRemainder(dividingBy: 1) * 1.4 - 0.7, y: 0.45), 0)
         case .thinking:
             (CGPoint(x: 0.5 * sin(t * 0.8), y: -0.75), 0)
@@ -444,10 +396,8 @@ private final class FaceTracker {
         case .happy:
             (.zero, 0)
         case .hello:
-            // Glances up as it smiles, as if saying hi.
             (CGPoint(x: 0, y: since > 0.25 && since < 1.0 ? -0.25 : 0), 0)
         case .onDevice:
-            // Face for a beat, an iPhone for about three seconds, then the face again.
             {
                 let k = since.truncatingRemainder(dividingBy: deviceLoop)
                 let isPhone = k > 0.6 && k < 3.6
@@ -458,8 +408,6 @@ private final class FaceTracker {
 }
 
 extension UzuCat {
-    /// The Mac cat's happy hop: up a little as it smiles, landing with a small squash. Plays once
-    /// each time `trigger` changes; callers skip it under Reduce Motion.
     func catHop(trigger: Int, height: CGFloat = 14) -> some View {
         keyframeAnimator(initialValue: CatHop(), trigger: trigger) { cat, hop in
             cat
@@ -483,7 +431,6 @@ extension UzuCat {
     }
 }
 
-/// One frame of the cat's hop.
 private struct CatHop {
     var lift: CGFloat = 0
     var squash: CGFloat = 1

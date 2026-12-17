@@ -1,9 +1,6 @@
 import Foundation
 
-/// A believable chat history for demos and screen recordings: everyday uses, a file attachment,
-/// a long think, code, and a few models. Loaded from Settings; it replaces what's there.
 enum SampleChats {
-    /// Every sample answer comes from the thinking model, so each shows its "Thought for".
     private static let qwen = "Qwen/Qwen3.5-9B"
 
     static func make(now: Date = .now) -> [Conversation] {

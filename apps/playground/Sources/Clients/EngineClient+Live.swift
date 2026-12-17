@@ -4,7 +4,6 @@ import Foundation
 extension EngineClient: DependencyKey {
     static let liveValue = Self.live(demo: nil)
 
-    /// The engine host; `demo` pins the backend (previews), otherwise each `start` picks it.
     static func live(demo: Bool?) -> Self {
         let host = EngineHost()
         return Self(
@@ -37,7 +36,6 @@ extension EngineClient: DependencyKey {
     }
 }
 
-/// The running backend and the one session loaded from it.
 private actor EngineHost {
     private(set) var backend: (any EngineBackend)?
     private var loaded: (id: String, session: any ChatBackendSession)?

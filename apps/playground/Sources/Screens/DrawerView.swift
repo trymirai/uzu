@@ -1,8 +1,6 @@
 import ComposableArchitecture
 import SwiftUI
 
-/// The chat list, laid out as Notes lays out its notes: a large title, Models, Settings and About at the top, and
-/// Search and New Chat at the bottom.
 struct DrawerView: View {
     let store: StoreOf<AppFeature>
 
@@ -50,7 +48,6 @@ struct DrawerView: View {
             .visibilityPriority(.high)
         }
         .background(Color.sidebar.ignoresSafeArea())
-        // Search is a page of its own, so the keyboard never squeezes the drawer.
         .sheet(isPresented: $searching) {
             ChatSearchSheet(onSelect: open)
         }
@@ -71,8 +68,6 @@ struct DrawerView: View {
     private func open(_ id: UUID) {
         store.send(.chat(.chatOpened(id)), animation: Motion.settle)
     }
-
-    // MARK: - Chats
 
     private func chatRow(_ conversation: Conversation) -> some View {
         let selected = conversation.id == chats.currentID

@@ -9,8 +9,6 @@ import UniformTypeIdentifiers
     import UIKit
 #endif
 
-/// The floating glass composer: attached files and text on top; attach, model and Thinking on the
-/// left; dictate, send or stop on the right.
 struct Composer: View {
     @Binding var draft: String
     @Binding var attachments: [Attachment]
@@ -49,8 +47,6 @@ struct Composer: View {
 
     private var recording: Bool { voice.isActive }
 
-    /// How a control swaps for another in the same spot: a deep scale, a fade and a whisper of
-    /// blur on the settle spring. Reduce Motion gets the fade alone.
     private var swap: AnyTransition { reduceMotion ? .opacity : .swap }
 
     var body: some View {
@@ -75,9 +71,6 @@ struct Composer: View {
         }
     }
 
-    /// Recording happens inside the composer, not in a bar that replaces it: the field becomes the
-    /// waveform, + becomes cancel and the mic becomes done, each in its own spot. Nothing changes
-    /// size, so the glass and everything above it stay still.
     private var composerContent: some View {
         VStack(alignment: .leading, spacing: 0) {
             if !attachments.isEmpty {
@@ -132,9 +125,6 @@ struct Composer: View {
         }
     }
 
-    // MARK: - Voice
-
-    /// The live waveform where the text goes, with its timer; "Transcribing…" once it's done.
     private var voiceRow: some View {
         HStack(spacing: 12) {
             ZStack {
@@ -207,7 +197,6 @@ struct Composer: View {
     private func startRecording() {
         focused.wrappedValue = false
         voice.start()
-        // The demo speaks one request, about five seconds long, then stops by itself.
         Task {
             try? await Task.sleep(for: .seconds(VoiceRecorder.demoLength))
             if voice.state == .recording { await finishRecording() }
@@ -220,8 +209,6 @@ struct Composer: View {
             draft = draft.isEmpty ? text : draft + " " + text
         }
     }
-
-    // MARK: - Attachments
 
     private var attachMenu: some View {
         Menu {
@@ -326,8 +313,6 @@ struct Composer: View {
         }
     }
 
-    // MARK: - Model
-
     @ViewBuilder
     private var modelMenu: some View {
         if engine.installedModels.isEmpty {
@@ -394,9 +379,6 @@ struct Composer: View {
             .contentShape(.rect)
     }
 
-    // MARK: - Dictate / send / stop
-
-    /// Dictate while there's nothing to send; send once there is; stop while a reply runs.
     @ViewBuilder
     private var trailingButton: some View {
         if dictation.isActive {
@@ -410,7 +392,6 @@ struct Composer: View {
 
     private var micButton: some View {
         Button {
-            // The demo fakes voice end to end; the real engine dictates on the device.
             if engine.isDemo {
                 startRecording()
             } else {
@@ -431,7 +412,6 @@ struct Composer: View {
 
     private var listeningButton: some View {
         Button { dictation.stop() } label: {
-            // Same white circle as the mic, with the stop square: tap to finish.
             RoundedRectangle(cornerRadius: 3, style: .continuous)
                 .fill(Color.surface)
                 .frame(width: 11, height: 11)
@@ -482,8 +462,6 @@ struct Composer: View {
     }
 }
 
-/// A control stepping back while recording: it fades, softens and shrinks a touch, but keeps
-/// its place so nothing around it moves.
 private struct Recede: ViewModifier {
     let active: Bool
     let reduceMotion: Bool
@@ -507,18 +485,15 @@ private struct SwapEffect: ViewModifier {
 }
 
 private extension AnyTransition {
-    /// Icon swap: from 0.3 scale, transparent and 3 pt blurred, to rest.
     static var swap: AnyTransition {
         .modifier(active: SwapEffect(scale: 0.3, blur: 3, opacity: 0), identity: SwapEffect(scale: 1, blur: 0, opacity: 1))
     }
 
-    /// Larger content: a gentler scale, so a whole row doesn't shrink to a dot.
     static var recede: AnyTransition {
         .modifier(active: SwapEffect(scale: 0.96, blur: 4, opacity: 0), identity: SwapEffect(scale: 1, blur: 0, opacity: 1))
     }
 }
 
-/// The live input level as bars, newest on the right, scrolling left as you speak.
 private struct VoiceWaveform: View {
     let levels: [CGFloat]
 
@@ -543,7 +518,6 @@ private struct VoiceWaveform: View {
     }
 }
 
-/// A soft light sweeping across text, for work in progress.
 private struct Shimmer: ViewModifier {
     let active: Bool
 
@@ -787,9 +761,6 @@ struct AttachmentImage: View {
         }
     }
 
-    // Capture sessions block while they start, so the session lives on its own serial queue,
-    // which is also this actor's executor. The preview layer reads the session on the main actor;
-    // AVFoundation synchronises that internally, but the type isn't marked Sendable.
     private actor ChatCapture {
         nonisolated(unsafe) let session = AVCaptureSession()
         private let output = AVCapturePhotoOutput()

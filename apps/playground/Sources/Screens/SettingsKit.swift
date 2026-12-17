@@ -1,6 +1,5 @@
 import SwiftUI
 
-/// One line of a settings list: an icon, a title, and what it's set to now. The list adds the chevron.
 struct SettingsRow: View {
     let title: String
     let icon: AppIcon
@@ -29,7 +28,6 @@ struct SettingsRow: View {
     }
 }
 
-/// A centred cat, a title and a line or two: the top of a page that explains something.
 struct SettingsHero: View {
     let mood: UzuCat.Mood
     let title: String
@@ -53,7 +51,6 @@ struct SettingsHero: View {
     }
 }
 
-/// The X that closes a sheet, top left, as in the system apps.
 struct CloseButton: View {
     @Environment(\.dismiss) private var dismiss
 
@@ -63,12 +60,10 @@ struct CloseButton: View {
 }
 
 extension View {
-    /// Rows on a soft fill, the same as the model list, instead of the system's white cards.
     func settingsRows() -> some View {
         listRowBackground(Color.controlFill.opacity(0.5))
     }
 
-    /// The page around a settings list: our background, and a small centred title.
     func settingsPage(_ title: String) -> some View {
         scrollContentBackground(.hidden)
             .background(Color.surface)

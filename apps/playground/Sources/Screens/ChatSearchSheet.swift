@@ -1,9 +1,6 @@
 import ComposableArchitecture
 import SwiftUI
 
-/// Search on its own page: the title and close button stay put, the field sits above the keyboard,
-/// which stays up for as long as the sheet is open. Every chat shows until you type, then the chats
-/// that match with one line of where. Picking one opens it and closes the sheet.
 struct ChatSearchSheet: View {
     let onSelect: (UUID) -> Void
 
@@ -33,8 +30,6 @@ struct ChatSearchSheet: View {
         NavigationStack {
             Group {
                 if results.isEmpty {
-                    // A plain view keeps to the space above the field and keyboard, so this sits in
-                    // the middle of what's visible.
                     Group {
                         if trimmed.isEmpty {
                             ContentUnavailableView("No chats yet", image: AppIcon.chats.name)
@@ -68,7 +63,6 @@ struct ChatSearchSheet: View {
         }
         .defaultFocus($focused, true)
         .onAppear { focused = true }
-        // The keyboard belongs to this sheet: if anything takes focus away, give it back.
         .onChange(of: focused) { _, isFocused in
             if !isFocused { focused = true }
         }
@@ -128,7 +122,6 @@ struct ChatSearchSheet: View {
         .listRowInsets(EdgeInsets(top: 2, leading: 20, bottom: 2, trailing: 20))
     }
 
-    /// The match in the title, set in semibold.
     private func highlighted(_ text: String) -> AttributedString {
         var string = AttributedString(text)
         if !trimmed.isEmpty, let range = string.range(of: trimmed, options: .caseInsensitive) {
@@ -137,8 +130,6 @@ struct ChatSearchSheet: View {
         return string
     }
 
-    /// One line of a message, starting a few words before the match, with the match in the primary
-    /// colour. Markdown marks and line breaks are flattened first.
     private static func snippet(of text: String, around query: String) -> AttributedString? {
         let flat = text
             .replacingOccurrences(of: "**", with: "")
@@ -147,7 +138,6 @@ struct ChatSearchSheet: View {
             .joined(separator: " ")
         guard let match = flat.range(of: query, options: .caseInsensitive) else { return nil }
         var start = flat.index(match.lowerBound, offsetBy: -24, limitedBy: flat.startIndex) ?? flat.startIndex
-        // Begin on a whole word, never mid-word or on stray punctuation.
         if start != flat.startIndex, let space = flat[start..<match.lowerBound].firstIndex(of: " ") {
             start = flat.index(after: space)
         }

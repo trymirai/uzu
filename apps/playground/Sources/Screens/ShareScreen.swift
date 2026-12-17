@@ -1,9 +1,6 @@
 import SwiftUI
 
-/// Tell a friend: the cat runs through its moods from the design system, and one button shares
-/// the link. Tapping the cat moves it on to the next mood.
 struct ShareScreen: View {
-    /// Where the link goes. Swap in the App Store page once uzu is listed.
     static let link = URL(string: "https://trymirai.com")!
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -11,7 +8,6 @@ struct ShareScreen: View {
     @State private var copied = false
     @State private var hops = 0
 
-    /// Hello, the happy v-eyes, the iPhone it lives in, then a plain blink, and round again.
     private static let moods: [(mood: UzuCat.Mood, seconds: Double)] = [
         (.hello, 1.6), (.happy, 1.4), (.onDevice, 3.0), (.idle, 2.0),
     ]
@@ -37,7 +33,6 @@ struct ShareScreen: View {
                 Text("Share uzu")
                     .font(.title.weight(.semibold))
                     .foregroundStyle(Color.textPrimary)
-                // Two lines, broken where the sense breaks.
                 Text("Private AI that runs on your iPhone.\nNothing you type leaves it.")
                     .font(.body)
                     .foregroundStyle(Color.textMuted)
@@ -77,7 +72,6 @@ struct ShareScreen: View {
         #endif
         .task(id: step) {
             guard !reduceMotion else { return }
-            // Hops when it turns happy.
             if mood == .happy { hops += 1 }
             try? await Task.sleep(for: .seconds(Self.moods[step % Self.moods.count].seconds))
             guard !Task.isCancelled else { return }

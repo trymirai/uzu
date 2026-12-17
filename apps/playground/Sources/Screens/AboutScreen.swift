@@ -1,7 +1,5 @@
 import SwiftUI
 
-/// Who makes uzu, and where to find them: the Mac app's About, on iPhone.
-/// Pushed from Settings, or in its own sheet from the sidebar.
 struct AboutScreen: View {
     private static let connect: [Link] = [
         Link("Website", "https://trymirai.com/"),
@@ -29,7 +27,6 @@ struct AboutScreen: View {
             Section {
                 VStack(spacing: 12) {
                     UzuCat(mood: .hello, size: SplashView.catSize)
-                    // The Mac app's line in full.
                     Text("Built by a small, senior team building the full on-device stack to achieve realtime local intelligence.")
                         .font(.body.weight(.medium))
                         .foregroundStyle(Color.textPrimary)
@@ -85,7 +82,6 @@ struct AboutScreen: View {
     }
 }
 
-/// About on its own, for the sidebar's button.
 struct AboutSheet: View {
     var body: some View {
         NavigationStack {
@@ -98,7 +94,6 @@ struct AboutSheet: View {
     }
 }
 
-/// A row that leaves the app: Safari or Mail, marked with the arrow out.
 struct ExternalRow: View {
     let title: String
     let url: String

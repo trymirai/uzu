@@ -9,7 +9,6 @@ struct ChatScreen: View {
     @Environment(SplashAnchor.self) private var splashAnchor
     @Environment(\.horizontalSizeClass) private var sizeClass
 
-    /// More room at the chat's sides on a wide screen, so it doesn't run up against the sidebar.
     private var wideMargin: CGFloat { sizeClass == .regular ? 16 : 0 }
 
     @State private var petting = CatPetting()
@@ -23,7 +22,6 @@ struct ChatScreen: View {
     #endif
     @State private var position = ScrollPosition(edge: .bottom)
     @State private var atBottom = true
-    /// The reader's finger is on the list: don't pull it to the bottom under them.
     @State private var scrolling = false
     @State private var editingSystemPrompt = false
     @State private var renaming = false
@@ -39,16 +37,11 @@ struct ChatScreen: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // Under the keyboard too: its rounded top corners show what's behind them.
         .background(Color.surface.ignoresSafeArea())
-        // A bar, not an inset: the chat scrolling under the composer gets the same soft, blurred
-        // edge as under the title.
         .safeAreaBar(edge: .bottom, spacing: 0) {
             VStack(spacing: 10) {
                 composer
                     .frame(maxWidth: 760)
-                    // Floats above the composer instead of taking room in the inset: if it took
-                    // room, showing it would move the end of the chat away and keep it showing.
                     .overlay(alignment: .topTrailing) {
                         if !atBottom && store.current != nil {
                             scrollToBottomButton
@@ -123,8 +116,6 @@ struct ChatScreen: View {
         }
     }
 
-    // MARK: - Chat menu
-
     @ViewBuilder private var chatMenuContent: some View {
         let conversation = store.current
         Section {
@@ -191,8 +182,6 @@ struct ChatScreen: View {
         store.send(.sendTapped(text: text, attachments: files))
     }
 
-    // MARK: - Messages
-
     private func messages(_ conversation: Conversation) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 20) {
@@ -225,24 +214,18 @@ struct ChatScreen: View {
             scrolling = phase == .interacting || phase == .decelerating
         }
         .onScrollGeometryChange(for: ScrollEnd.self) { geometry in
-            // How far the end of the chat is below the composer: 0 when scrolled to the bottom.
-            // visibleRect spans the whole scroll view, under the bars too; the composer covers its bottom.
             let visibleEnd = geometry.visibleRect.maxY - geometry.contentInsets.bottom
             return ScrollEnd(
                 distance: geometry.contentSize.height - visibleEnd,
                 height: geometry.contentSize.height,
                 visibleHeight: visibleEnd - geometry.visibleRect.minY)
         } action: { old, new in
-            // Follow the reply as it streams, the action row it gains at the end, and the keyboard
-            // or a taller composer covering the end, unless the reader has scrolled up.
             if old.distance <= ScrollEnd.slack, new.height > old.height || new.visibleHeight < old.visibleHeight, !scrolling {
                 position.scrollTo(edge: .bottom)
                 return
             }
             atBottom = new.distance <= ScrollEnd.slack
         }
-        // The bars settle after the first layout and leave the list parked past its end:
-        // put it back on the last line.
         .task(id: conversation.id) {
             try? await Task.sleep(for: .milliseconds(150))
             position.scrollTo(edge: .bottom)
@@ -266,13 +249,10 @@ struct ChatScreen: View {
         .accessibilityLabel("Scroll to the latest message")
     }
 
-    // MARK: - New chat
-
     private var emptyState: some View {
         VStack(spacing: 0) {
             Spacer()
             UzuCat(mood: catMood, size: SplashView.catSize, petted: petting.isPetting, touch: petting.touch)
-                // Petted here; the game stays on the small cats in the chat.
                 .pettable(petting)
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
                     guard splashAnchor.isActive, frame.minY >= 0 else { return }
@@ -281,9 +261,7 @@ struct ChatScreen: View {
             Text(emptyTitle)
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(Color.textPrimary)
-                // The cat's frame already has room under its brackets.
                 .padding(.top, 6)
-            // While petted, uzu purrs here instead.
             Text(petting.line ?? emptySubtitle)
                 .contentTransition(.opacity)
                 .animation(.easeOut(duration: 0.2), value: petting.line)
@@ -326,9 +304,7 @@ struct ChatScreen: View {
     }
 }
 
-/// Where the end of the chat sits relative to the bottom of the visible list.
 private struct ScrollEnd: Equatable {
-    /// Within this of the end still counts as at the bottom.
     static let slack: CGFloat = 32
     var distance: CGFloat
     var height: CGFloat

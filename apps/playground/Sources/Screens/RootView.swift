@@ -1,14 +1,10 @@
 import ComposableArchitecture
 import SwiftUI
 
-/// The chat list and the chat, as Notes has its list and notes. On an iPhone and the Duo's outer
-/// screen the chat sits on top of the list, with Back to it; opened up (the Duo, an iPad) the two
-/// stand side by side. One view tree, so unfolding mid-sentence keeps the draft and the scroll.
 struct RootView: View {
     @Bindable var store: StoreOf<AppFeature>
     @State private var showsSplash = true
     @Environment(\.scenePhase) private var scenePhase
-    /// Set when the app goes to the background, so coming back from the Home Screen plays the splash.
     @State private var wasBackgrounded = false
     @State private var splashPlaying = true
     @State private var splashRun = 0
@@ -33,13 +29,9 @@ struct RootView: View {
                     .transition(.opacity)
             }
         }
-        // Every open from the Home Screen gets the launch animation, not only a cold start.
-        // The reader keeps their place: the splash plays over whatever they had open.
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .background:
-                // Cover the app now, before the system takes its snapshot, so reopening starts on
-                // the splash instead of flashing the chat first.
                 guard !bird.isOpen else { return }
                 wasBackgrounded = true
                 var instant = Transaction()
@@ -49,7 +41,6 @@ struct RootView: View {
                     splashPlaying = false
                     showsSplash = false
                 }
-                // A fresh splash view (its cat hidden), and no hide timer while away.
                 withTransaction(instant) { showsSplash = true }
                 splashRun += 1
             case .active where wasBackgrounded:
@@ -61,7 +52,6 @@ struct RootView: View {
             }
         }
         .task(id: splashRun) {
-            // The turn-in, the smile and hop, then out of the way.
             guard splashPlaying else { return }
             try? await Task.sleep(for: .seconds(reduceMotion ? 0.8 : 1.5))
             guard !Task.isCancelled else { return }
@@ -86,7 +76,6 @@ struct RootView: View {
         .onChange(of: store.launchReplays) { replayLaunch() }
     }
 
-    /// Plays the launch animation again once the Settings sheet has gone.
     private func replayLaunch() {
         Task {
             try? await Task.sleep(for: .seconds(0.45))
@@ -98,8 +87,6 @@ struct RootView: View {
 }
 
 #if os(iOS)
-    /// Paints the hosting controller's view with our background as soon as it joins the window,
-    /// before the first frame, so launch never flashes the system's own black or white.
     private struct SystemBackground: UIViewRepresentable {
         func makeUIView(context: Context) -> UIView { Painter() }
         func updateUIView(_ view: UIView, context: Context) {}

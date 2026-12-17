@@ -1,7 +1,6 @@
 import ComposableArchitecture
 import Foundation
 
-/// The app's view of the engine: the catalog, downloads, and which model is in memory.
 struct EngineState: Equatable, Sendable {
     var models: [CatalogModel] = []
     var downloads: [String: DownloadInfo] = [:]
@@ -17,7 +16,6 @@ struct EngineState: Equatable, Sendable {
         models.first { $0.id == id }
     }
 
-    /// Families in catalog order, each with its models.
     var families: [(name: String, vendor: String, models: [CatalogModel])] {
         var order: [String] = []
         var grouped: [String: [CatalogModel]] = [:]
@@ -29,7 +27,6 @@ struct EngineState: Equatable, Sendable {
     }
 }
 
-/// The reply being written; one at a time across all chats.
 struct Generation: Equatable, Sendable {
     enum Phase: Equatable, Sendable {
         case loadingModel
@@ -44,14 +41,12 @@ struct Generation: Equatable, Sendable {
 }
 
 extension SharedKey where Self == FileStorageKey<IdentifiedArrayOf<Conversation>>.Default {
-    /// Every chat on the device, most recent first.
     static var conversations: Self {
         Self[.fileStorage(.chatsFile), default: []]
     }
 }
 
 extension SharedKey where Self == InMemoryKey<UUID?>.Default {
-    /// The open chat; nil is a new chat that has no messages yet.
     static var currentChatID: Self { Self[.inMemory("currentChatID"), default: nil] }
 }
 
@@ -73,7 +68,6 @@ extension SharedKey where Self == AppStorageKey<Bool>.Default {
 }
 
 extension URL {
-    /// Chats stay unreadable while the iPhone is locked; files written in the folder take its class.
     fileprivate static let chatsFile: URL = {
         let folder = URL.applicationSupportDirectory.appending(path: "Chats", directoryHint: .isDirectory)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

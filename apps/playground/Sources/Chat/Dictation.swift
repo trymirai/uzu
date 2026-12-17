@@ -2,16 +2,12 @@ import AVFoundation
 import Observation
 import Speech
 
-/// Voice to text for the composer, recognised on the device only: nothing leaves the iPhone,
-/// which is the whole point of the app. Where on-device recognition isn't available it says so
-/// instead of quietly falling back to a server.
 @MainActor
 @Observable
 final class Dictation {
     enum State { case idle, starting, listening }
 
     private(set) var state = State.idle
-    /// Why dictation couldn't start, for an alert.
     var problem: String?
 
     @ObservationIgnored private let engine = AVAudioEngine()
@@ -22,7 +18,6 @@ final class Dictation {
 
     var isActive: Bool { state != .idle }
 
-    /// Starts listening and calls `onText` with the whole transcript so far, as it grows.
     func start(onText: @escaping @MainActor (String) -> Void) async {
         guard state == .idle else { return }
         state = .starting
@@ -71,14 +66,11 @@ final class Dictation {
         }
     }
 
-    /// Stops listening; the transcript so far stays where it was put.
     func stop() {
         guard state != .idle else { return }
         if engine.isRunning { engine.stop() }
         engine.inputNode.removeTap(onBus: 0)
         request?.endAudio()
-        // Cancel rather than finish: the partial results are already in the draft, and a late final
-        // result must not refill a message that has just been sent.
         task?.cancel()
         feeding?.cancel()
         listening?.cancel()
@@ -95,9 +87,6 @@ final class Dictation {
         state = .idle
         problem = message
     }
-
-    // The audio tap and the recogniser call back off the main thread, so their callbacks are made
-    // outside the main actor and only feed streams the main actor reads.
 
     private nonisolated static func speechAuthorized() async -> Bool {
         await withCheckedContinuation { continuation in

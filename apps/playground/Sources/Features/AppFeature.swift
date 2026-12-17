@@ -9,9 +9,7 @@ struct AppFeature {
         var path = StackState<Models.State>()
         @Presents var settings: Settings.State?
         var showsAbout = false
-        /// Launch on the chat; the chat list is one step back.
         var compactColumn = NavigationSplitViewColumn.detail
-        /// Bumps to play the launch animation again (Settings).
         var launchReplays = 0
         @Shared(.engine) var engine
         @Shared(.demoEngine) var demoEngine
@@ -42,7 +40,6 @@ struct AppFeature {
         Reduce { state, action in
             switch action {
             case .task:
-                // In demo mode, once: a sample chat history to record with.
                 if state.demoEngine, !state.demoSeeded {
                     state.$demoSeeded.withLock { $0 = true }
                     return .merge(.send(.chat(.samplesRequested)), start(&state))
@@ -110,8 +107,6 @@ struct AppFeature {
         .ifLet(\.$settings, action: \.settings) { Settings() }
     }
 
-    /// Starts the engine the settings ask for; the demo opens on its thinking model, thinking on,
-    /// whatever was picked last time, so every answer shows its "Thought for".
     private func start(_ state: inout State) -> Effect<Action> {
         let demo = state.demoEngine
         state.$engine.withLock { $0.isDemo = demo }

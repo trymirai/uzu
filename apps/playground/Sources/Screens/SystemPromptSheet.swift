@@ -1,6 +1,5 @@
 import SwiftUI
 
-/// Instructions the model follows for the open chat (or the next new one).
 struct SystemPromptSheet: View {
     @State var prompt: String
     let onSave: (String) -> Void
@@ -41,7 +40,6 @@ struct SystemPromptSheet: View {
                     }
                 }
             }
-            // Here the keyboard is the point of opening the sheet.
             .onAppear { focused = true }
         }
         .presentationDetents([.medium, .large])

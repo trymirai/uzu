@@ -50,10 +50,8 @@ struct UserBubble: View {
 
 struct AssistantMessage: View {
     let message: StoredMessage
-    /// The live phase when this is the reply being generated, otherwise nil.
     let phase: Generation.Phase?
     let modelName: String?
-    /// Writes it again: nil keeps the model, an id switches to that one.
     let onRetry: (String?) -> Void
     let onManageModels: () -> Void
 
@@ -90,29 +88,22 @@ struct AssistantMessage: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // MARK: - Header: the cat, and what it is doing
-
     private var doneThinking: Bool {
         message.reasoning != nil && (phase == nil || phase == .writing)
     }
 
     private var header: some View {
         HStack(spacing: 8) {
-            // Done thinking: the cat steps back to the same grey as "Thought for" beside it.
             UzuCat(
-                // With the reasoning open, its eyes turn into lines of text.
                 mood: doneThinking && showsReasoning ? .lines : phase.map(UzuCat.Mood.init) ?? .idle,
                 size: 28, animated: isLive,
                 color: doneThinking ? (showsReasoning ? Color.textSecondary : Color.textMuted) : Color.textPrimary)
                 .opensUzuBird()
             if let status {
                 if doneThinking {
-                    // Plain text, no badge: tap to open the reasoning card below.
                     Button {
                         withAnimation(Motion.reveal) { showsReasoning.toggle() }
                     } label: {
-                        // One line, at its own width: the chat is briefly narrow while the
-                        // sidebar opens or closes, and wrapping made the row jump to two lines.
                         Text(status)
                             .font(.subheadline)
                             .foregroundStyle(showsReasoning ? Color.textSecondary : Color.textMuted)
@@ -149,8 +140,6 @@ struct AssistantMessage: View {
         }
     }
 
-    // MARK: - Footer: copy, retry, speed
-
     private var footer: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 0) {
@@ -174,7 +163,6 @@ struct AssistantMessage: View {
                     .accessibilityHint("Shows how the reply ran on this device")
                 }
             }
-            // The copy glyph's left edge lines up with the cat's bracket above it.
             .padding(.leading, -10)
 
             if showsStats, let stats = message.stats {
@@ -184,8 +172,6 @@ struct AssistantMessage: View {
         }
     }
 
-    /// As on the Mac: the downloaded models to write it again with, the one that wrote it checked,
-    /// and a way to get more. A tap opens it, as in ChatGPT, since a phone has no hover.
     private var retryMenu: some View {
         Menu {
             Section("Try again with") {
@@ -226,7 +212,6 @@ struct AssistantMessage: View {
     }
 }
 
-/// How the reply ran: on-device numbers, in a quiet two-column grid.
 private struct StatsGrid: View {
     let stats: ReplyStats
     let modelName: String?
@@ -255,9 +240,6 @@ private struct StatsGrid: View {
     }
 }
 
-/// A small capsule that opens a detail card below it ("Thought for 1.2 s", "42 tok/s").
-/// On/off shows in the fill and text colour only, so the label never shifts.
-/// Muted text that opens a detail card, like "Thought for".
 private struct TextToggle<Label: View>: View {
     let isOn: Bool
     let action: () -> Void
@@ -279,7 +261,6 @@ private struct TextToggle<Label: View>: View {
 }
 
 private extension View {
-    /// The quiet card a pill opens: the reasoning, or the run stats.
     func detailCard() -> some View {
         padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -293,7 +274,6 @@ private extension AnyTransition {
     }
 }
 
-/// Muted text with a soft highlight sweeping across it while `active`.
 struct ShimmerText: View {
     let text: String
     let active: Bool

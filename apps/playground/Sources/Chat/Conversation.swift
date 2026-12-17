@@ -26,10 +26,8 @@ struct Conversation: Codable, Identifiable, Hashable {
     var title: String
     var messages: [StoredMessage] = []
     var updatedAt = Date.now
-    /// Instructions the model follows for this chat.
     var systemPrompt: String?
 
-    /// The whole chat as Markdown, for sharing.
     var markdown: String {
         var lines = ["# \(title)", ""]
         if let systemPrompt { lines += ["> System prompt: \(systemPrompt)", ""] }
@@ -44,8 +42,6 @@ struct Conversation: Codable, Identifiable, Hashable {
 }
 
 extension Conversation {
-    /// The first line of the first message. Views truncate it to the room they have; the cap only
-    /// keeps a pasted wall of text out of the store.
     static func title(for text: String) -> String {
         let line = text.split(whereSeparator: \.isNewline).first.map(String.init) ?? text
         guard line.count > 120 else { return line }
@@ -54,8 +50,6 @@ extension Conversation {
         return atWord.trimmingCharacters(in: .whitespaces) + "…"
     }
 
-    /// What the model reads: every message without an error, attached files first, each fenced
-    /// and named, then the text.
     var turns: [ChatTurn] {
         messages.compactMap { message in
             guard message.error == nil else { return nil }

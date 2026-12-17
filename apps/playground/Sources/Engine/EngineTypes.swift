@@ -1,6 +1,5 @@
 import Foundation
 
-/// A chat model the app can offer, independent of which backend serves it.
 struct CatalogModel: Identifiable, Hashable, Sendable {
     let id: String
     let name: String
@@ -12,7 +11,6 @@ struct CatalogModel: Identifiable, Hashable, Sendable {
     let canDisableThinking: Bool
     var supportsVision = false
 
-    /// "LFM2.5 1.2B Instruct" reads as "1.2B Instruct" under an "LFM2.5" header.
     var shortName: String {
         let trimmed = name.replacingOccurrences(of: family, with: "").trimmingCharacters(in: .whitespaces)
         return trimmed.isEmpty ? name : trimmed
@@ -78,7 +76,6 @@ protocol ChatBackendSession: Sendable {
 }
 
 protocol EngineBackend: Actor {
-    /// Starts the engine and streams every catalog or download change.
     func snapshots() -> AsyncStream<EngineSnapshot>
     func download(_ id: String) async
     func pause(_ id: String) async

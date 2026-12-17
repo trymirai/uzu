@@ -1,7 +1,6 @@
 import ComposableArchitecture
 import Foundation
 
-/// The catalog: downloads, deleting, and picking the model to chat with.
 @Reducer
 struct Models {
     @ObservableState
@@ -42,7 +41,6 @@ struct Models {
             case let .modelTapped(id):
                 guard state.engine.downloads[id]?.phase == .downloaded else { return .none }
                 state.$selectedModelID.withLock { $0 = id }
-                // Picking a model means chatting with it: the check shows, then a chat opens.
                 return .run { send in
                     try await clock.sleep(for: .milliseconds(200))
                     await send(.delegate(.chatRequested))

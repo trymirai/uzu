@@ -1,21 +1,15 @@
 import Foundation
 import Observation
 
-/// Voice input as the composer shows it: recording with a live level meter, then a short
-/// transcribing beat, then text. For now the demo fakes it end to end: speech-like levels while
-/// "recording" and a sample request as the transcript, so the flow can be seen and recorded.
 @MainActor
 @Observable
 final class VoiceRecorder {
     enum State: Equatable { case idle, recording, transcribing }
 
-    /// How many level samples are kept: enough to fill the widest waveform.
     static let sampleCount = 64
-    /// One new level this often, scrolling the waveform left.
     static let tick: Duration = .milliseconds(70)
 
     private(set) var state = State.idle
-    /// Recent input levels, 0…1, oldest first.
     private(set) var levels = [CGFloat](repeating: 0, count: sampleCount)
     private(set) var startedAt: Date?
 
@@ -24,7 +18,6 @@ final class VoiceRecorder {
 
     var isActive: Bool { state != .idle }
 
-    /// What the demo "hears": ordinary requests, the kind people dictate.
     private static let samples = [
         "Plan a relaxed weekend in Porto with good coffee and a day by the sea",
         "Give me the pros and cons of working from home in three short bullet points each",
@@ -42,7 +35,6 @@ final class VoiceRecorder {
         meter = Task { [weak self] in await self?.runMeter() }
     }
 
-    /// Throws the recording away.
     func cancel() {
         meter?.cancel()
         meter = nil
@@ -50,7 +42,6 @@ final class VoiceRecorder {
         startedAt = nil
     }
 
-    /// Stops recording and hands back the transcript after a short transcribing beat.
     func finish() async -> String? {
         guard state == .recording else { return nil }
         meter?.cancel()
@@ -66,11 +57,8 @@ final class VoiceRecorder {
         return Self.samples[next]
     }
 
-    /// How long the demo "speaks" its request before the recording ends by itself.
     static let demoLength: TimeInterval = 5
 
-    /// Speech-like levels: bursts of syllables with short pauses between phrases, then quiet as
-    /// the sentence ends.
     private func runMeter() async {
         var talking = true
         var phraseEnds = Date.now.addingTimeInterval(.random(in: 1.2...1.8))

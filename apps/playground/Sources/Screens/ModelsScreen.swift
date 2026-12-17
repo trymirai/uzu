@@ -1,13 +1,10 @@
 import ComposableArchitecture
 import SwiftUI
 
-/// What's on this iPhone first; everything else one level down, a page per model family.
-/// A downloaded row picks the chat model, swipe to delete.
 struct ModelsScreen: View {
     let store: StoreOf<Models>
     @State private var pendingDelete: CatalogModel?
 
-    /// Downloaded, downloading or stuck: anything that has started to live here.
     private var onDevice: [CatalogModel] {
         store.engine.models.filter { (store.engine.downloads[$0.id]?.phase ?? .notDownloaded) != .notDownloaded }
     }
@@ -18,7 +15,6 @@ struct ModelsScreen: View {
 
     var body: some View {
         List {
-            // The cat whose brackets close into an iPhone: models run here, on this phone.
             Section {
                 UzuCat(mood: .onDevice, size: SplashView.catSize)
                     .frame(maxWidth: .infinity)
@@ -65,14 +61,12 @@ struct ModelsScreen: View {
                     }
                 }
             } header: {
-                // A clear break from the storage footer above.
                 Text("Explore")
                     .padding(.top, 16)
             }
             .settingsRows()
         }
         .listStyle(.insetGrouped)
-        // The cat sits close under the title, not after a grouped list's usual top gap.
         .contentMargins(.top, 0, for: .scrollContent)
         .settingsPage("Models")
         .overlay {
@@ -84,7 +78,6 @@ struct ModelsScreen: View {
     }
 }
 
-/// One family's sizes, each with Get, the download ring, or the pick.
 struct ModelFamilyScreen: View {
     let store: StoreOf<Models>
     let familyName: String
@@ -141,11 +134,8 @@ private struct ModelRow: View {
     let model: CatalogModel
     let download: DownloadInfo?
     let isSelected: Bool
-    /// The full name ("LFM2.5 1.2B Instruct"), never just the size: on its own, "1.2B Instruct"
-    /// doesn't say which model it is.
     var showsFamily = false
     let onDelete: () -> Void
-
 
     private var phase: DownloadInfo.Phase { download?.phase ?? .notDownloaded }
     private var isDownloaded: Bool { phase == .downloaded }
@@ -251,7 +241,6 @@ private struct ModelRow: View {
     }
 }
 
-/// The App Store's download ring: a track, the progress arc, and pause/resume in the middle.
 private struct ProgressRing: View {
     let progress: Double
     let paused: Bool
