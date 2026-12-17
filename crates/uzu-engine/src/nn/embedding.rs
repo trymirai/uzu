@@ -9,8 +9,8 @@ use crate::{
         Encode, Fresh, Fused,
         weights::{
             DynQuantMatrix, Stack,
-            quant::Decompress,
-            row_gather::{RowGather, RowGatherExec},
+            quant::DecompressClaim,
+            row_gather::{RowGatherClaim, RowGatherExec},
         },
     },
 };
@@ -26,7 +26,7 @@ pub struct Embedding<Buf> {
 pub struct Logits<Buf>(Buf);
 
 pub struct Untied<B: Backend> {
-    lookup: Stack<B, DynQuantMatrix<B, RowGatherExec<B>>, Fused>,
+    lookup: Stack<DynQuantMatrix<RowGatherExec<B>>, Fused>,
     // XXX: todo!()
     readout: (),
 }

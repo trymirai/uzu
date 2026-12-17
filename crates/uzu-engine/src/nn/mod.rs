@@ -1,7 +1,7 @@
 //! Components of an LLM.
 //!
-//! In general, for each operation in an LLM there is a trait, an "expression struct" and an
-//! "execution struct" (e.g., [`RowGather`], [`RowGatherExpr`] and [`RowGatherExec`]). The trait
+//! In general, for each operation in an LLM there is a "claim trait", an "expression struct" and an
+//! "execution struct" (e.g., [`RowGatherClaim`], [`RowGather`] and [`RowGatherExec`]). The trait
 //! is a *claim* that an operation makes sense for a given type. The trait also provides a method
 //! to construct the associated expression struct. The trait itself does not have to provide an
 //! implementation/proof. Instead, that is provided by an impl of [`Encode`] for the relevant
@@ -22,7 +22,7 @@
 //! high level of abstraction.
 //!
 //! [`RowGather`]: weights::row_gather::RowGather
-//! [`RowGatherExpr`]: weights::row_gather::RowGatherExpr
+//! [`RowGatherClaim`]: weights::row_gather::RowGatherClaim
 //! [`RowGatherExec`]: weights::row_gather::RowGatherExec
 
 use crate::backends::{Backend, common::Encoder};
