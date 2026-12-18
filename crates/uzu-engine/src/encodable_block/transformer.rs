@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{Backend, Buffer, BufferRef, CommandBufferEncoding, Encoder},
-    config::transformer::TransformerConfig,
+    config::{residual::AnyResidualConfig, transformer::TransformerConfig},
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
@@ -399,11 +399,22 @@ impl<B: Backend> Transformer<B> {
         output_norm_hadamard_factors: Option<Arc<B::GlobalGpuBuffer>>,
         transformer_config: &TransformerConfig,
         hidden_feature_layer_indices: Option<&[u32]>,
-        captures_output: bool,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, TransformerNewError<B>> {
         let residual_config = transformer_config.residual_config.clone();
+
+        let step_count =
+            transformer_config.layer_order.as_deref().map_or(transformer_config.layer_configs.len(), <[u32]>::len)
+                as u32;
+        let (hidden_feature_layer_indices, captures_output) = match hidden_feature_layer_indices {
+            Some([layers @ .., last])
+                if *last == step_count - 1 && matches!(residual_config, AnyResidualConfig::BlockAttnResConfig(_)) =>
+            {
+                (Some(layers), true)
+            },
+            indices => (indices, false),
+        };
 
         let num_layers = transformer_config.layer_configs.len() as u32;
         let mut layers = Vec::with_capacity(num_layers as usize);

@@ -169,15 +169,8 @@ impl ResolvedDFlashTfmSpeculator {
     pub fn hidden_feature_indices(&self) -> &[u32] {
         match &self.config {
             AnySpeculatorConfig::DFlashSpeculatorConfig(config) => &config.draft_config.target_layer_ids,
-            AnySpeculatorConfig::DFlareSpeculatorConfig(config) => {
-                let (_, layers) = config.draft_config.target_layer_ids.split_last().expect("validated in resolve");
-                layers
-            },
+            AnySpeculatorConfig::DFlareSpeculatorConfig(config) => &config.draft_config.target_layer_ids,
         }
-    }
-
-    pub fn captures_output(&self) -> bool {
-        matches!(self.config, AnySpeculatorConfig::DFlareSpeculatorConfig(_))
     }
 
     pub fn tree_budget(&self) -> u32 {
