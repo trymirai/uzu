@@ -38,12 +38,9 @@ pub use timestamp_span::{TimestampSource, TimestampSpan};
 /// ```
 ///
 /// Notice the repetition? And that it wouldn't make sense to use different backends for each.
-/// If you want to make callsites nicer (at the cost of a wordier definition site) you can use
-/// [`HasBackend`] to instead write:
+/// If you want to make callsites nicer you can use [`HasBackend`] to instead write:
 ///
 /// ```rust
-/// use HasBackendExt;
-///
 /// struct Wrapper<W: HasBackend> {
 ///    base_weights: W,
 ///    extra_data: W::GlobalGpuBuffer,
@@ -66,8 +63,10 @@ impl<B: Backend> HasBackend for B {
 /// Extension trait that adds aliases for `<T::Backend as Backend>::*` to [`HasBackend`].
 pub trait HasBackendExt {
     type GlobalGpuBuffer;
+    type ScratchBuffer;
 }
 
 impl<T: HasBackend> HasBackendExt for T {
     type GlobalGpuBuffer = <T::Backend as Backend>::GlobalGpuBuffer;
+    type ScratchBuffer = <T::Backend as Backend>::ScratchBuffer;
 }

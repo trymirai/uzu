@@ -14,7 +14,7 @@
 //! one ultra dynamic struct if we just want to support it for completeness but we don't need to
 //! hyper-optimize it.
 
-use crate::backends::{Backend, common::Encoder};
+use crate::backends::Backend;
 
 mod qwen4;
 
@@ -40,7 +40,7 @@ pub trait Model<B: Backend> {
         &self,
         input: &[Token],
         state: &mut Self::State,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> impl Future<Output = Result<Token, B::Error>> + Send;
 
     /// Speculate tokens and generate multiple tokens in one pass, to better use up memory bandwith. I.e., specdec.
@@ -50,6 +50,15 @@ pub trait Model<B: Backend> {
         speculator: &mut Self::Speculator,
         state: &mut Self::State,
     ) -> impl Future<Output = Box<[Token]>> + Send;
+
+    /// Indicates that the callee should start discarding state immediately, because we intend to
+    /// send non-matching tokens (generally because a turn has ended).
+    fn trim_state(
+        &self,
+        state: &mut Self::State,
+    ) -> Result<(), B::Error> {
+        Ok(())
+    }
 }
 
 pub struct Session<B: Backend, M: Model<B>> {
@@ -61,7 +70,7 @@ impl<B: Backend, M: Model<B>> Session<B, M> {
     pub async fn generate(
         &mut self,
         input: &[Token],
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<Token, B::Error> {
         self.model.generate(input, &mut self.state, command_buffer).await
     }
@@ -69,7 +78,7 @@ impl<B: Backend, M: Model<B>> Session<B, M> {
     pub async fn gen_speculative(
         &mut self,
         input: &[Token],
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<Token, B::Error> {
         todo!()
     }

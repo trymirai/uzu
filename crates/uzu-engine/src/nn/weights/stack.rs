@@ -1,18 +1,17 @@
 use crate::{
     backends::{
         Backend,
-        common::{
-            BufferMut, BufferRef, CommandBufferEncoding, Encoder, HasBackend, kernel::InputEmbeddingLookupKernel,
-        },
+        common::{BufferMut, BufferRef, HasBackend, kernel::InputEmbeddingLookupKernel},
     },
     data_type::DataType,
     nn::{
-        Encode, Fresh, Fused,
-        embedding::Embedding,
+        Encode,
+        algebra::{Matrix, OrIdentity, Product},
+        row_gather::{RowGather, RowGatherExec},
+        vectors::{Shape, Vectors},
         weights::{
-            DynQuantMatrix, FullPrecision, Matrix, MatrixDim,
-            quant::{Affine, Correction, Decompress, DecompressClaim, HadamardRotation, Lattice},
-            row_gather::{RowGather, RowGatherClaim, RowGatherExec},
+            FullPrecision,
+            quant::{Affine, Correction, Hadamard, Lattice},
         },
     },
 };
@@ -48,16 +47,14 @@ use crate::{
 /// ```
 ///
 /// The actual weights stored are the stacked ones.
-pub struct Stack<PartK: HasBackend, RowPositionsK = Fused> {
+pub struct Stack<PartW: HasBackend, RowPositions = PartW::GlobalGpuBuffer> {
     // TODO: The convention is that each stack part has weights encoded with
     // different parameters (because it would be stupid to store the same kind
     // of thing twice), but this is not enforced anywhere yet.
-    parts: Box<[DynQuantMatrix<PartK>]>,
+    pub(in crate::nn) parts: Box<[PartW]>,
 
     /// Mapping from reference rows to stacked rows.
-    row_positions: Option<RowPositions<PartK::GlobalGpuBuffer, RowPositionsK>>,
-
-    rotation: Option<HadamardRotation<PartK::GlobalGpuBuffer>>,
+    pub(in crate::nn) row_positions: Option<RowPositions>,
 
     // TODO: Arguably, this should be an encode-time parameter. The problem
     // really is that we need to specialize the kernel when compiling it. So
@@ -67,88 +64,44 @@ pub struct Stack<PartK: HasBackend, RowPositionsK = Fused> {
     //
     // My ideal solution would be to do a dry run or something like that to find out
     // exactly what we will need and store exactly that.
-    output_dtype: DataType,
+    pub(in crate::nn) output_dtype: DataType,
 }
 
-struct RowPositions<Buf, K> {
-    indices: Buf,
-    #[expect(dead_code, reason = "this will be used if we have unfused row lookups")]
-    kernel: K,
-}
+impl<PartW: HasBackend + Vectors, RowPositions> Vectors for Stack<PartW, RowPositions> {
+    fn shape(&self) -> Shape {
+        let len = self.parts.iter().map(|part| part.len()).sum();
+        let width = self.parts[0].width();
 
-/// Token ids as one part of a [`Stack`] sees them.
-pub struct StackIds<'a, Indices, Buf> {
-    indices: Indices,
-    row_positions: Option<&'a Buf>,
-    stack_rows: u32,
-    first_row: u32,
-    rotation: Option<&'a HadamardRotation<Buf>>,
-}
-
-impl<PartK: HasBackend, RowPositionsK> DecompressClaim for Stack<PartK, RowPositionsK> {
-    fn decompressed_dim(&self) -> MatrixDim {
-        let rows = self.parts.iter().map(|part| part.decompress().rows()).sum();
-        let columns = self.parts[0].decompress().columns();
-
-        // Paranoia check
+        // Paranoid check
         if cfg!(debug_assertions) {
             for part in &self.parts[1..] {
-                assert_eq!(part.decompress().columns(), columns)
+                assert_eq!(part.width(), width)
             }
         }
 
-        (rows, columns).into()
-    }
-}
-
-impl<B, Ids> Encode<B> for RowGather<&Decompress<&Stack<RowGatherExec<B>>>, Ids>
-where
-    B: Backend,
-    Ids: BufferRef<B>,
-{
-    type Output = Embedding<B::ScratchBuffer>;
-
-    fn encode_expr(
-        self,
-        _: Fresh,
-        command_buffer: &mut Encoder<B>,
-    ) -> Result<Self::Output, B::Error> {
-        let RowGather {
-            weights: &Decompress(stack),
-            indices,
-        } = self;
-
-        let batch = (indices.size() / size_of::<u32>()) as u32;
-        // Every part has the same columns; checked when the stack is loaded.
-        let columns = stack.parts[0].decompressed_dim().columns;
-        let mut out = command_buffer.allocate_scratch_for_shape(&[batch, columns], stack.output_dtype)?;
-
-        let row_positions = stack.row_positions.as_ref().map(|positions| &positions.indices);
-        let stack_rows: u32 = stack.parts.iter().map(|m| m.decompress().rows()).sum();
-        // Each part only writes the ids that fall in its rows; the last part also zero-fills ids past the stack.
-        let mut first_row = 0;
-        for part in &stack.parts {
-            let ids = StackIds {
-                indices,
-                row_positions,
-                stack_rows,
-                first_row,
-                rotation: stack.rotation.as_ref(),
-            };
-            part.decompress().gather_rows(ids).encode_expr(&mut out, command_buffer)?;
-            first_row += part.decompress().rows();
+        Shape {
+            len,
+            width,
         }
-
-        Ok(Embedding {
-            data: out,
-            model_dim: stack.decompress().columns(),
-            len: batch,
-        })
     }
 }
 
-impl<B, Ids, Out> Encode<B, Out>
-    for RowGather<&Decompress<&DynQuantMatrix<RowGatherExec<B>>>, StackIds<'_, Ids, B::GlobalGpuBuffer>>
+impl<PartW: HasBackend + Matrix, RowPositions> Matrix for Stack<PartW, RowPositions> {}
+
+pub struct StackIndices<'a, B: HasBackend, Ids> {
+    pub(in crate::nn) row_positions: Option<&'a B::GlobalGpuBuffer>,
+    pub(in crate::nn) indices: Ids,
+
+    /// The first stack index that we care about. This, plus the number of rows
+    /// in the part matrix, gives the range that this stack part owns.
+    pub(in crate::nn) first_stack_row: u32,
+
+    /// Number of rows in the stack. This is to check for out-of-bounds.
+    // TODO: I feel like this should not be a thing. We should never pass oob indices, right???
+    pub(in crate::nn) stack_rows: u32,
+}
+
+impl<B, Ids, Out> Encode<B, RowGatherExec<B>, Out> for RowGather<&FullPrecision<B>, StackIndices<'_, B, Ids>>
 where
     B: Backend,
     Ids: BufferRef<B>,
@@ -159,35 +112,8 @@ where
     fn encode_expr(
         self,
         out: Out,
-        command_buffer: &mut Encoder<B>,
-    ) -> Result<Self::Output, B::Error> {
-        let RowGather {
-            weights: &Decompress(part),
-            indices: ids,
-        } = self;
-
-        match part {
-            DynQuantMatrix::FullPrecision(weights) => weights.gather_rows(ids).encode_expr(out, command_buffer),
-            DynQuantMatrix::Affine(weights) => weights.decompress().gather_rows(ids).encode_expr(out, command_buffer),
-            DynQuantMatrix::Lattice(weights) => weights.decompress().gather_rows(ids).encode_expr(out, command_buffer),
-            // TODO: return `Unsupported` once `Encode` has an error type for it.
-            DynQuantMatrix::Trellis(_) => unimplemented!("no lookup kernel reads trellis codes"),
-        }
-    }
-}
-
-impl<B: Backend, Ids, Out> Encode<B, Out>
-    for RowGather<&FullPrecision<RowGatherExec<B>>, StackIds<'_, Ids, B::GlobalGpuBuffer>>
-where
-    Ids: BufferRef<B>,
-    Out: BufferMut<B>,
-{
-    type Output = ();
-
-    fn encode_expr(
-        self,
-        out: Out,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
+        kernel: &RowGatherExec<B>,
     ) -> Result<Self::Output, B::Error> {
         let RowGather {
             weights,
@@ -195,7 +121,7 @@ where
         } = self;
 
         let none = None::<&B::GlobalGpuBuffer>;
-        weights.kernel.0.encode(
+        kernel.0.encode(
             indices.indices,
             indices.row_positions,
             &weights.data,
@@ -208,10 +134,10 @@ where
             none,
             out,
             (indices.indices.size() / size_of::<u32>()) as u32,
-            weights.rows,
-            indices.first_row,
+            weights.rows(),
+            indices.first_stack_row,
             indices.stack_rows,
-            weights.columns,
+            weights.columns(),
             1.0,
             command_buffer,
         );
@@ -219,56 +145,8 @@ where
     }
 }
 
-impl<B: Backend, Ids, Out> Encode<B, Out>
-    for RowGather<&Decompress<&Affine<RowGatherExec<B>>>, StackIds<'_, Ids, B::GlobalGpuBuffer>>
-where
-    Ids: BufferRef<B>,
-    Out: BufferMut<B>,
-{
-    type Output = ();
-
-    fn encode_expr(
-        self,
-        out: Out,
-        command_buffer: &mut Encoder<B>,
-    ) -> Result<Self::Output, B::Error> {
-        let RowGather {
-            weights: &Decompress(weights),
-            indices,
-        } = self;
-
-        let (zero_points, biases) = match &weights.correction {
-            Correction::Symmetric => (None, None),
-            Correction::ZeroPoints(zero_points) => (Some(zero_points), None),
-            Correction::Biases(biases) => (None, Some(biases)),
-        };
-        let none = None::<&B::GlobalGpuBuffer>;
-        weights.kernel.0.encode(
-            indices.indices,
-            indices.row_positions,
-            &weights.codes,
-            Some(&weights.scales),
-            zero_points,
-            biases,
-            indices.rotation.map(|rotation| &rotation.signs),
-            none,
-            none,
-            none,
-            out,
-            (indices.indices.size() / size_of::<u32>()) as u32,
-            weights.rows,
-            indices.first_row,
-            indices.stack_rows,
-            weights.columns,
-            1.0,
-            command_buffer,
-        );
-        Ok(())
-    }
-}
-
-impl<B, Ids, Out> Encode<B, Out>
-    for RowGather<&Decompress<&Lattice<RowGatherExec<B>>>, StackIds<'_, Ids, B::GlobalGpuBuffer>>
+impl<B, Ids, Out> Encode<B, RowGatherExec<B>, Out>
+    for RowGather<&Product<Affine<B>, OrIdentity<Hadamard<B>>>, StackIndices<'_, B, Ids>>
 where
     B: Backend,
     Ids: BufferRef<B>,
@@ -279,31 +157,89 @@ where
     fn encode_expr(
         self,
         out: Out,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
+        kernel: &RowGatherExec<B>,
     ) -> Result<Self::Output, B::Error> {
         let RowGather {
-            weights: &Decompress(weights),
+            weights,
             indices,
         } = self;
 
+        let (weights, rotation) = weights.split();
+        let rotation = rotation.as_non_id();
+
+        let (zero_points, biases) = match &weights.correction {
+            Correction::Symmetric => (None, None),
+            Correction::ZeroPoints(zero_points) => (Some(zero_points), None),
+            Correction::Biases(biases) => (None, Some(biases)),
+        };
         let none = None::<&B::GlobalGpuBuffer>;
-        weights.kernel.0.encode(
+        kernel.0.encode(
+            indices.indices,
+            indices.row_positions,
+            &weights.codes,
+            Some(&weights.scales),
+            zero_points,
+            biases,
+            rotation.map(|rotation| &rotation.signs),
+            none,
+            none,
+            none,
+            out,
+            (indices.indices.size() / size_of::<u32>()) as u32,
+            weights.rows(),
+            indices.first_stack_row,
+            indices.stack_rows,
+            weights.width(),
+            1.0,
+            command_buffer,
+        );
+        Ok(())
+    }
+}
+
+// TODO: use rotation aliases here?
+impl<B, Ids, Out> Encode<B, RowGatherExec<B>, Out>
+    for RowGather<&Product<Lattice<B>, OrIdentity<Hadamard<B>>>, StackIndices<'_, B, Ids>>
+where
+    B: Backend,
+    Ids: BufferRef<B>,
+    Out: BufferMut<B>,
+{
+    type Output = ();
+
+    fn encode_expr(
+        self,
+        out: Out,
+        command_buffer: &mut B::Encoder,
+        kernel: &RowGatherExec<B>,
+    ) -> Result<Self::Output, B::Error> {
+        let RowGather {
+            weights,
+            indices,
+        } = self;
+
+        let (weights, rotation) = weights.split();
+        let rotation = rotation.as_non_id();
+
+        let none = None::<&B::GlobalGpuBuffer>;
+        kernel.0.encode(
             indices.indices,
             indices.row_positions,
             &weights.codes,
             Some(&weights.row_scales),
             none,
             none,
-            indices.rotation.map(|rotation| &rotation.signs),
+            rotation.map(|rotation| &rotation.signs),
             Some(&weights.ladder_indices),
             Some(&weights.ladder),
             Some(&weights.codebook),
             out,
             (indices.indices.size() / size_of::<u32>()) as u32,
-            weights.rows,
-            indices.first_row,
+            weights.rows(),
+            indices.first_stack_row,
             indices.stack_rows,
-            weights.columns,
+            weights.columns(),
             1.0,
             command_buffer,
         );
