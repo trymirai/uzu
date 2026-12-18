@@ -154,6 +154,9 @@ pub fn tree_verify<T: DataTypeRepr + Float, const TOKENS: u32>(
         o,
         in_proj,
         norm_weight,
+        None,
+        None,
+        None,
         num_v_heads as u32,
         head_v_dim as u32,
         (num_v_heads * head_v_dim) as u32,
@@ -163,5 +166,6 @@ pub fn tree_verify<T: DataTypeRepr + Float, const TOKENS: u32>(
         activation_alpha,
         tree_size as u32,
         act_type,
+        0,
     );
 }

@@ -12,6 +12,9 @@ func DeltaNetNormGate<T: IStorageFloat>(
   Ptr<T, Access.ReadWrite> in_out,
   Ptr<T, Access.Read> in_proj,
   Ptr<float, Access.Read> norm_weight,
+  [[Optional("hadamard_size != 0")]] Ptr<int8_t, Access.ReadWrite> q_out,
+  [[Optional("hadamard_size != 0")]] Ptr<float, Access.ReadWrite> scales_out,
+  [[Optional("hadamard_size != 0")]] Ptr<int, Access.Read> rht_factors,
   uint num_v_heads,
   uint head_v_dim,
   uint value_dim,
@@ -24,6 +27,7 @@ func DeltaNetNormGate<T: IStorageFloat>(
   [[Groups("suffix_len")]] uint token_group,
   [[Threads("128")]] uint tid,
   [[Specialize]] ActivationType act_type,
+  [[Specialize]] uint hadamard_size,
 ) {
   static_assert(DELTA_NET_NORM_GATE_THREADS == 128, "Threads(128)");
   let base = token_group * value_dim + head_group * head_v_dim;
