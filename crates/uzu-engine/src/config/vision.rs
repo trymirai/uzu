@@ -1,7 +1,7 @@
 use uzu_engine_macros::uzu_config;
 
 use crate::{
-    backends::common::gpu_types::vision::CHANNELS,
+    backends::common::gpu_types::vision::ENCODER_IMAGE_CHANNELS,
     config::{
         linear::LinearConfig, mlp::ungated_mlp::UngatedMLPConfig, normalization::NormalizationConfig,
         token_mixer::attention::AttentionConfig,
@@ -50,8 +50,8 @@ pub struct VisionEncoderConfig {
 pub struct ImagePreprocessingConfig {
     pub min_pixels: u32,
     pub max_pixels: u32,
-    pub image_mean: [f32; CHANNELS as usize],
-    pub image_std: [f32; CHANNELS as usize],
+    pub image_mean: [f32; ENCODER_IMAGE_CHANNELS as usize],
+    pub image_std: [f32; ENCODER_IMAGE_CHANNELS as usize],
 }
 
 #[uzu_config]
