@@ -65,7 +65,6 @@ impl<B: Backend> Decision<B> {
             None,
             &config.decoder_config.transformer_config,
             None,
-            false,
             &parameter_tree.subtree("transformer"),
             context,
         )
