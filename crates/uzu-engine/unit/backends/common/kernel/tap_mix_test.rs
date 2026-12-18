@@ -28,15 +28,7 @@ fn mix<B: Backend>(
     let tap_weights = create_buffer_with_data::<B, f32>(&context, tap_weights);
     let mut output = create_buffer::<B, f32>(&context, ROWS * MODEL_DIM);
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
-    kernel.encode(
-        &taps,
-        &tap_weights,
-        &mut output,
-        TAPS as u32,
-        MODEL_DIM as u32,
-        (ROWS * MODEL_DIM / 4) as u32,
-        &mut command_buffer,
-    );
+    kernel.encode(&taps, &tap_weights, &mut output, TAPS as u32, MODEL_DIM as u32, ROWS as u32, &mut command_buffer);
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
     buffer_to_vec::<B, f32>(&context, &output)
 }

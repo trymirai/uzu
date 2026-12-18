@@ -8,8 +8,9 @@ import definitions;
   RWStructuredBuffer<float> output,
   uint32_t tap_count,
   uint32_t model_dim,
-  uint32_t vector_count,
-  [[Axis("vector_count", "256")]] uint32_t position,
+  uint32_t row_count,
+  [[Axis("row_count", "1")]] uint32_t row,
+  [[Axis("model_dim", "256")]] uint32_t channel,
 ) {
   // TODO
 }

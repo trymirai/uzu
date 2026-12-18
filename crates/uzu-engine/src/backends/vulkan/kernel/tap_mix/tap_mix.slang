@@ -7,18 +7,13 @@ import definitions;
   Ptr<float, Access.ReadWrite> output,
   uint tap_count,
   uint model_dim,
-  uint vector_count,
-  [[Axis("vector_count", "256")]] uint position,
+  uint row_count,
+  [[Axis("row_count", "1")]] uint row,
+  [[Axis("model_dim", "256")]] uint channel,
 ) {
-  let vectors_per_row = model_dim / 4;
-  let row = position / vectors_per_row;
-  let channel = (position % vectors_per_row) * 4;
-  for (uint lane = 0; lane < 4; ++lane) {
-    var sum = 0.0;
-    for (uint tap = 0; tap < tap_count; ++tap) {
-      sum += taps[(row * tap_count + tap) * model_dim + channel + lane].toFloat()
-        * tap_weights[tap * model_dim + channel + lane];
-    }
-    output[position * 4 + lane] = sum;
+  var sum = 0.0;
+  for (uint tap = 0; tap < tap_count; ++tap) {
+    sum += taps[(row * tap_count + tap) * model_dim + channel].toFloat() * tap_weights[tap * model_dim + channel];
   }
+  output[row * model_dim + channel] = sum;
 }
