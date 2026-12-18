@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage() { echo 'usage: urun --on <host> -- <cmd> [args...]' >&2; exit 2; }
+usage() { echo 'usage: urun (--on <host> | --fleet <mac>) -- <cmd> [args...]' >&2; exit 2; }
 die()   { echo "urun: $*" >&2; exit 1; }
 quote() { printf '%q ' "$@"; }
 
-[[ $# -ge 4 && $1 == --on && -n $2 && $3 == -- ]] || usage
-host=$2; shift 3
+[[ $# -ge 4 && ( $1 == --on || $1 == --fleet ) && -n $2 && $3 == -- ]] || usage
+mode=$1; host=$2; shift 3
 set -- env "$@"
 
 root=$(jj root 2>/dev/null || git rev-parse --show-toplevel) || die 'not in a jj/git repo'
@@ -24,8 +24,15 @@ if [[ -n ${DIRENV_FILE:-} ]]; then
   set -- direnv exec . "$@"
 fi
 
-rsync -a --delete-after --mkpath -h --info=progress2 \
-  --filter=':- .gitignore' --exclude=.git --exclude=.jj --exclude=.direnv \
-  "$root/" "$host:$rel/" || { s=$?; (( s == 24 )) || exit "$s"; }
+sync=(-h --info=progress2
+  --filter=':- .gitignore' --exclude=.git --exclude=.jj --exclude=.direnv "$root/")
+remote="${prefix}cd $(quote "$rel${cwd#"$root"}") && exec $(quote "$@")"
 
-ssh -t "$host" "${prefix}cd $(quote "$rel${cwd#"$root"}") && exec $(quote "$@")"
+if [[ $mode == --fleet ]]; then
+  command -v hub >/dev/null || die '--fleet requires the Mirai Hub CLI on PATH. Install it and run hub login.'
+  exec hub fleet exec "$host" --rsync -a --delete-after \
+    --rsync-path="mkdir -p -- $(quote "$rel") && rsync" "${sync[@]}" "$rel/" -- bash -c "$remote"
+fi
+
+rsync -a --delete-after --mkpath "${sync[@]}" "$host:$rel/" || { s=$?; (( s == 24 )) || exit "$s"; }
+ssh -t "$host" "$remote"
