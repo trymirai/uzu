@@ -1,8 +1,11 @@
 #include "../common/threadgroup_reduce.h"
 #include "../common/thread_context.h"
 #include "../common/defines.h"
+#include "../common/integral_constant.h"
 #include "../common/dsl.h"
 #include "../common/logit.h"
+#include "../common/mega.h"
+#include "../generated/sampling.h"
 
 #include "../rng.h"
 
@@ -14,9 +17,12 @@
 
 #define MAX_ITERS 64
 
+using namespace uzu::sampling;
+
 // NOTE: top_k + top_p combination is not exactly matching lalamo ("parallel" here, should be top-k then top-p)
-template <typename T>
+template <typename T, uint THREADGROUPS_PER_ROW>
 VARIANTS(T, float, bfloat)
+VARIANTS(THREADGROUPS_PER_ROW, 1, 4)
 PUBLIC KERNEL(UnifiedSampling) (
   const device T* logits,
   device uint32_t* output,
@@ -28,6 +34,7 @@ PUBLIC KERNEL(UnifiedSampling) (
   const constant float& min_p OPTIONAL(has_min_p),
   const constant uint32_t& vocab_size,
   const constant uint32_t& batch_size,
+  device uint32_t* sync_scratch OPTIONAL(THREADGROUPS_PER_ROW > 1),
   const bool is_stochastic SPECIALIZE,
   const bool has_bitmask SPECIALIZE,
   const bool has_temperature SPECIALIZE,
@@ -36,9 +43,12 @@ PUBLIC KERNEL(UnifiedSampling) (
   const bool has_min_p SPECIALIZE,
   threadgroup Logit shared[THREADGROUP_SIZE_IN_SIMDS],
   const ThreadContext thread_context,
-  uint batch_idx GROUPS(batch_size),
-  uint thread_idx THREADS(THREADGROUP_SIZE)
+  uint group_idx GROUPS(batch_size * THREADGROUPS_PER_ROW),
+  uint thread_idx THREADS(THREADGROUP_SIZE / THREADGROUPS_PER_ROW)
 ) {
+  const uint batch_idx = group_idx / THREADGROUPS_PER_ROW;
+  const uint split = group_idx % THREADGROUPS_PER_ROW;
+  thread_idx += split * (THREADGROUP_SIZE / THREADGROUPS_PER_ROW);
   logits += vocab_size * batch_idx;
   output += batch_idx;
   uint64_t rng_seed, rng_offset;
@@ -93,6 +103,30 @@ PUBLIC KERNEL(UnifiedSampling) (
 
     thread_post_gumbel_logit_max = logit > thread_post_gumbel_logit_max ? logit : thread_post_gumbel_logit_max;
   }
+  if constexpr (THREADGROUPS_PER_ROW > 1) {
+    device uint32_t* row_scratch = sync_scratch + ROW_SYNC_SCRATCH_WORDS * batch_idx;
+    coherent(device) device Logit* partials =
+        reinterpret_cast<coherent(device) device Logit*>(row_scratch + ROW_ARRIVAL_COUNTER_WORDS);
+    const uint simdgroup = thread_context.simdgroup_index;
+    const uint lane = thread_context.simd_lane_id;
+    const Logit partial = SimdReduceMaxLogit::simd_reduce(thread_post_gumbel_logit_max);
+    if (lane == 0) {
+      const uint partial_index = split * (THREADGROUP_SIZE_IN_SIMDS / THREADGROUPS_PER_ROW) + simdgroup;
+      partials[partial_index].value = partial.value;
+      partials[partial_index].index = partial.index;
+    }
+
+    threadgroup_barrier(mem_flags::mem_device);
+    if (simdgroup == 0 && last_producer((device atomic_uint*)row_scratch, THREADGROUPS_PER_ROW, lane)) {
+      const Logit row_partial = {partials[lane].value, partials[lane].index};
+      const Logit winner = SimdReduceMaxLogit::simd_reduce(row_partial);
+      if (lane == 0) {
+        *output = winner.index;
+      }
+    }
+    return;
+  }
+
   float pre_filter_logit_max;
   if (has_top_p || has_min_p) {
     pre_filter_logit_max = threadgroup_cooperative_reduce<SimdReduceMax<float>, THREADGROUP_SIZE>(
@@ -118,7 +152,9 @@ PUBLIC KERNEL(UnifiedSampling) (
       thread_context
   );
   if (!has_top_k && !has_top_p && !has_min_p) {
-    *output = candidate_logit_post_gumbel.index;
+    if (thread_idx == 0) {
+      *output = candidate_logit_post_gumbel.index;
+    }
     return;
   }
 
@@ -201,7 +237,9 @@ PUBLIC KERNEL(UnifiedSampling) (
     }
 
     if (filters_passed || iteration == MAX_ITERS - 1) {
-      *output = candidate_logit_post_gumbel.index;
+      if (thread_idx == 0) {
+        *output = candidate_logit_post_gumbel.index;
+      }
       return;
     }
 

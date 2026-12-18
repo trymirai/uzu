@@ -114,8 +114,9 @@ void unified_sampling_sweep<T : IStorageFloat>(
 }
 
 [[Variants("T", "float, bf16")]]
+[[Variants("THREADGROUPS_PER_ROW", "1")]]
 [[Kernel]] [[Public]] [[Precondition("encode", "vocab_size > 0")]]
-func UnifiedSampling<T : IStorageFloat>(
+func UnifiedSampling<T : IStorageFloat, let THREADGROUPS_PER_ROW : uint>(
   Ptr<T, Access.Read> logits,
   Ptr<uint, Access.ReadWrite> output,
   [[Optional("is_stochastic")]] Ptr<uint, Access.Read> seeds,
@@ -126,6 +127,7 @@ func UnifiedSampling<T : IStorageFloat>(
   [[Optional("has_min_p")]] float min_p,
   uint vocab_size,
   uint batch_size,
+  [[Optional("THREADGROUPS_PER_ROW > 1")]] Ptr<uint, Access.ReadWrite> sync_scratch,
   [[Specialize]] bool is_stochastic,
   [[Specialize]] bool has_bitmask,
   [[Specialize]] bool has_temperature,

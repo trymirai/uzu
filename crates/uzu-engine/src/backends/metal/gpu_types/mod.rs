@@ -5,4 +5,5 @@ pub mod gemm;
 pub mod kv_layout;
 pub mod matmul;
 pub mod moe;
+pub mod sampling;
 pub mod weaver;

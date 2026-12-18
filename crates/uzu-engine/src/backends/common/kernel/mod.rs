@@ -18,6 +18,7 @@ pub mod radix_top_k_small;
 #[cfg(any(backend = "metal", backend = "vulkan"))]
 pub mod tree_verify_blocks;
 mod trellis;
+pub mod unified_sampling;
 pub mod vision_resize;
 
 pub use activation_transform::{ActivationQuantization, ActivationTransform};
@@ -38,6 +39,7 @@ pub trait Kernels<B: Backend>: Sized {
     type MatmulKernel: matmul::MatmulKernel<B>;
     type MoeKernel: moe::MoeKernel<B>;
     type RadixTopKSmall: radix_top_k_small::RadixTopKSmall<B>;
+    type UnifiedSampling: unified_sampling::UnifiedSampling<B>;
 }
 
 #[cfg(any(backend = "webgpu", backend = "cpu", backend = "vulkan"))]

@@ -1,5 +1,8 @@
 use crate::backends::{
-    common::{Kernels, kernel::tree_verify_blocks::TreeVerifyBlocks},
+    common::{
+        Kernels,
+        kernel::{tree_verify_blocks::TreeVerifyBlocks, unified_sampling::UnifiedSamplingKernels},
+    },
     vulkan::{
         Vulkan,
         kernel::{
@@ -25,4 +28,5 @@ impl Kernels<Vulkan> for VulkanKernels {
     type MatmulKernel = VkMatmulKernel;
     type MoeKernel = VkMoeKernel;
     type RadixTopKSmall = VkRadixTopKSmall;
+    type UnifiedSampling = UnifiedSamplingKernels<Vulkan>;
 }

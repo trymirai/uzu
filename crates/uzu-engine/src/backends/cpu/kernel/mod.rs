@@ -1,5 +1,8 @@
 use crate::backends::{
-    common::{Kernels, kernel::Unsupported},
+    common::{
+        Kernels,
+        kernel::{Unsupported, unified_sampling::UnifiedSamplingKernels},
+    },
     cpu::Cpu,
 };
 
@@ -41,4 +44,5 @@ impl Kernels<Cpu> for CpuKernels {
     type MatmulKernel = matmul::MatmulCpuKernel;
     type MoeKernel = moe::CpuMoeKernel;
     type RadixTopKSmall = radix_top_k_small::CpuRadixTopKSmall;
+    type UnifiedSampling = UnifiedSamplingKernels<Cpu>;
 }
