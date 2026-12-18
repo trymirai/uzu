@@ -327,7 +327,12 @@ jobs:
           java-version: '27'
 
       - name: Build the engine and its bindings
+        env:
+          # nightly-2026-12-18 fails to compile jni 0.22.4.
+          RUSTUP_TOOLCHAIN: nightly-2026-12-17
         run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
+          rustc -Vv
           cargo tools install kotlin
           cargo tools build kotlin --targets android
 
