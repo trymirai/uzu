@@ -1,5 +1,5 @@
 use crate::{
-    backends::common::{Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder},
+    backends::common::{Backend, BufferMut, BufferRef, CommandBufferEncoding},
     config::{dflash::DFlashDraftConfig, token_mixer::AnyTokenMixerConfig},
     data_type::DataType,
     encodable_block::{
@@ -80,7 +80,7 @@ impl<B: Backend> DFlash<B> {
         &self,
         packed_target_features: B::ScratchBuffer,
         num_tokens: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, DraftEncodeError<B>> {
         let projected_features =
             self.target_feature_projection.encode(packed_target_features, num_tokens, command_buffer)?;
@@ -96,7 +96,7 @@ impl<B: Backend> DFlash<B> {
         target_embedding: &Embedding<B>,
         target_output_token: impl BufferRef<B>,
         batch_size: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, DraftEncodeError<B>> {
         let mut token_ids = command_buffer
             .allocate_constant_from_slice(&vec![self.mask_token_id; batch_size as usize])

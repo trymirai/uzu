@@ -90,8 +90,10 @@ public float relative_bias(
   uint key_position
 ) {
   let distance = query_position - key_position;
-  return distance < relative_extent ? relative_logits[(token * num_heads + head) * relative_extent + distance].toFloat()
-                                    : 0.0;
+  if (distance >= relative_extent) {
+    return 0.0;
+  }
+  return relative_logits[(token * num_heads + head) * relative_extent + distance].toFloat();
 }
 public struct SparseKeys {
   Ptr<int, Access.Read> selected_blocks;

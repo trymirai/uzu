@@ -2,7 +2,7 @@ use half::bf16;
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu, Kernels,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
         kernel::TapMixKernel,
     },
     config::{
@@ -124,7 +124,7 @@ impl<B: Backend> DFlare<B> {
         layer_index: usize,
         packed_target_features: &B::ScratchBuffer,
         num_tokens: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(B::ScratchBuffer, u32, Option<&B::GlobalGpuBuffer>), DraftEncodeError<B>> {
         let layer_context = &self.layer_contexts[layer_index];
         let mut mixed = command_buffer
@@ -152,7 +152,7 @@ impl<B: Backend> DFlare<B> {
         target_embedding: &Embedding<B>,
         target_output_token: impl BufferRef<B>,
         batch_size: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, DraftEncodeError<B>> {
         let row_bytes = size_for_shape(&[self.model_dim], self.data_type);
         let root_embedding = target_embedding.encode_lookup(target_output_token, 1, command_buffer)?;

@@ -524,7 +524,7 @@ impl<B: Backend> BlockAttnResHead<B> {
     pub fn capture_partial(
         &self,
         stream: &ResidualStream<B>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let ResidualStream::AttentionBlocks {
             blocks,

@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder, GpuBuffer, Subbuffer, kernel::matmul::MatmulA,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, GpuBuffer, Subbuffer, kernel::matmul::MatmulA,
     },
     config::token_mixer::attention::{AttentionConfig, ProjectionLayout, RelativeBiasConfig, StackedProjectionConfig},
     data_type::DataType,
@@ -160,7 +160,7 @@ impl<B: Backend> StackedProjection<B> {
         query_projection: &dyn Linear<B>,
         hidden: SublayerInput<B>,
         row_count: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<StackedProjections<B>, AttentionEncodeError<B>> {
         let Some([key_projection, value_projection]) = &self.key_value_projections else {
             let (hidden, row_count, key_value_rows) = match hidden {
@@ -202,7 +202,7 @@ impl<B: Backend> StackedProjection<B> {
         projections: &StackedProjections<B>,
         mut state: Option<&mut [CausalConvState<B>; 2]>,
         batch_dim: &BatchTopology<B>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let row_count = batch_dim.size();
         let element_size = self.data_type.size_in_bytes();
