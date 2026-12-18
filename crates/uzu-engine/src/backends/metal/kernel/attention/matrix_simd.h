@@ -310,7 +310,7 @@ METAL_FUNC void attention_matrix_simd(
           }
           visible = window.sees(oldest_visible, key_position) &&
                     (!(is_trie && is_causal) || seeing_rows.contains(query_position));
-          bias = has_relative_bias ? relative_bias.at(key_position) : 0.0f;
+          bias = relative_bias.at(key_position);
         }
         score = visible ? score + bias : -INFINITY;
       });
