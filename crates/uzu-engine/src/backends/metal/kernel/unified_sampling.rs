@@ -43,7 +43,7 @@ impl UnifiedSampling<Metal> for MetalUnifiedSampling {
             && top_k.is_none()
             && top_p.is_none()
             && min_p.is_none()
-            && rows <= context.gpu_core_count / 2;
+            && rows <= context.gpu_core_count;
 
         let mut sync_scratch = splits
             .then(|| {
