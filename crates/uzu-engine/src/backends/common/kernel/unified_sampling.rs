@@ -67,13 +67,12 @@ impl<B: Backend> UnifiedSamplingKernels<B> {
         min_p: Option<f32>,
         vocab_size: u32,
         rows: u32,
-        threadgroups_per_row: u32,
-        sync_scratch_words_per_row: u32,
+        split: Option<(u32, &mut B::ConstantBuffer)>,
         command_buffer: &mut Encoder<B>,
     ) -> Result<(), B::Error> {
         let is_stochastic = seeds.is_some();
         let key = UnifiedSamplingKey {
-            threadgroups_per_row,
+            threadgroups_per_row: split.as_ref().map_or(1, |(threadgroups, _)| *threadgroups),
             is_stochastic,
             has_bitmask: bitmask.is_some(),
             has_temperature: temperature.is_some(),
@@ -102,13 +101,6 @@ impl<B: Backend> UnifiedSamplingKernels<B> {
             },
         };
 
-        let mut sync_scratch = (threadgroups_per_row > 1)
-            .then(|| {
-                command_buffer
-                    .allocate_constant_from_slice(&vec![0u32; rows as usize * sync_scratch_words_per_row as usize])
-            })
-            .transpose()?;
-
         kernel.encode(
             logits,
             output,
@@ -120,7 +112,7 @@ impl<B: Backend> UnifiedSamplingKernels<B> {
             min_p,
             vocab_size,
             rows,
-            sync_scratch.as_mut(),
+            split.map(|(_, sync_scratch)| sync_scratch),
             command_buffer,
         );
         Ok(())
@@ -160,8 +152,7 @@ impl<B: Backend> UnifiedSampling<B> for UnifiedSamplingKernels<B> {
             min_p,
             vocab_size,
             rows,
-            1,
-            0,
+            None,
             command_buffer,
         )
     }
