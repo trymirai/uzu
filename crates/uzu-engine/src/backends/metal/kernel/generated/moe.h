@@ -40,10 +40,10 @@ typedef struct {
   const device uint8_t* _Nullable shared_down_scales;
   const device uint8_t* _Nullable shared_down_zero_points;
   const device float* _Nullable shared_down_global_scales;
-  const device int32_t* _Nullable up_output_signs;
-  const device int32_t* _Nullable down_input_signs;
-  const device int32_t* _Nullable down_output_signs;
-  const device int32_t* _Nullable input_signs;
+  const device uint32_t* _Nullable up_output_signs;
+  const device uint32_t* _Nullable down_input_signs;
+  const device uint32_t* _Nullable down_output_signs;
+  const device uint32_t* _Nullable input_signs;
   const device float* _Nullable codebooks;
 } MoeWeights;
 

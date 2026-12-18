@@ -21,7 +21,7 @@ KERNEL(GemvMxuTiled)(
     device bfloat* d,
     const device bfloat* output_bias
         OPTIONAL(output_transform.contains(GemmDTransform::BIAS)),
-    const device int32_t* hadamard_factors
+    const device uint* hadamard_factors
         OPTIONAL(output_transform.contains(GemmDTransform::RHT)),
     const constant uint& in_vec_size,
     const constant uint& out_vec_size,
@@ -158,7 +158,7 @@ KERNEL(GemvMxuTiled)(
     const uint first_row = block * HADAMARD_TRANSFORM_BLOCK_SIZE + lane_column;
     const float4 rotated = hadamard::simdgroup_transform_vector(ushort(lane), values, HADAMARD_TRANSFORM_BLOCK_SIZE);
     if (lane < hadamard::LANES_PER_BLOCK) {
-      float4 result = rotated * float4(load_vec4(hadamard_factors + first_row));
+      float4 result = hadamard::apply_signs(rotated, hadamard_factors, first_row);
       if (output_transform.contains(GemmDTransform::BIAS)) {
         result += float4(load_vec4(output_bias + first_row));
       }

@@ -1,7 +1,9 @@
 import definitions;
+import generated.trellis_tail_biting;
+import matmul.common.trellis_tail_biting;
 import matmul.common.matmul;
 import matmul.common.loader;
-import generated.trellis;
+import generated.trellis_open;
 import matmul.common.int8_operands;
 import generated.gemm;
 import generated.quantization;
@@ -31,6 +33,8 @@ public struct GemmStorageB<T> : IThreadgroupStorage<T> {
 [[Variants("A", "float, bf16")]]
 [[Variants("B", "float, bf16")]]
 [[Variants("D", "float, bf16")]]
+[[Variants("TAIL_BITING", "false, true")]]
+[[Constraint("!TAIL_BITING || (A == `bf16` && B == `float` && D == `bf16`)")]]
 [[Kernel]]
 [[Precondition("new", "!tiling.is_tensor() && NUM_SIMDGROUPS == tiling.simdgroups()")]]
 [[Precondition("new", "alignment < 8")]]
@@ -41,7 +45,7 @@ public struct GemmStorageB<T> : IThreadgroupStorage<T> {
 [[Precondition("encode", "(alignment & 1) == 0 || args.m.is_multiple_of(tiling.block_m())")]]
 [[Precondition("encode", "(alignment & 2) == 0 || args.n.is_multiple_of(tiling.block_n())")]]
 [[Precondition("encode", "(alignment & 4) == 0 || args.k.is_multiple_of(tiling.block_k())")]]
-public func Gemm<A: IStorageFloat, B: IStorageFloat, D: IStorageFloat>(
+public func Gemm<A: IStorageFloat, B: IStorageFloat, D: IStorageFloat, let TAIL_BITING: bool>(
   Ptr<uint, Access.Read> b,
   [[Optional("b_prologue != GemmBPrologueKind::FullPrecision")]] Ptr<B, Access.Read> scales,
   [[Optional("b_prologue == GemmBPrologueKind::ScaleBiasDequant")]] Ptr<B, Access.Read> biases,
@@ -49,6 +53,8 @@ public func Gemm<A: IStorageFloat, B: IStorageFloat, D: IStorageFloat>(
   Ptr<A, Access.Read> a,
   Ptr<D, Access.ReadWrite> d,
   [[Optional("has_bias")]] Ptr<B, Access.Read> bias,
+  [[Optional("TAIL_BITING")]] Ptr<half, Access.Read> row_scales,
+  [[Optional("TAIL_BITING")]] TailBitingParams tail_params,
   GemmArgs args,
   [[Groups("args.n.div_ceil(tiling.block_n())")]] uint column_tile,
   [[Groups("args.m.div_ceil(tiling.block_m())")]] uint row_tile,
@@ -61,6 +67,8 @@ public func Gemm<A: IStorageFloat, B: IStorageFloat, D: IStorageFloat>(
   [[Specialize]] QuantizationMode quantization_mode,
   [[Specialize]] bool signed_codes,
   [[Specialize]] uint group_size,
+  [[Specialize]] uint coarse_bits,
+  [[Specialize]] uint fine_bits,
   [[Specialize]] GemmTiling tiling,
   [[Specialize]] uint alignment,
   [[Specialize]] uint NUM_SIMDGROUPS,
@@ -71,7 +79,12 @@ public func Gemm<A: IStorageFloat, B: IStorageFloat, D: IStorageFloat>(
   DenseOperand<A> left = { a, args.k };
   let params = gemm_params(args, has_scale, has_bias, has_soft_cap, false, alignment);
   let position = uint2(column_tile, row_tile);
-  if (b_prologue == GemmBPrologueKind.FullPrecision) {
+  if (TAIL_BITING) {
+    TailBitingRight<B> right = { { b, row_scales, tail_params, args.k, coarse_bits, fine_bits } };
+    gemm_simdgroup<A, B, D, TailBitingRight<B>, GemmStorageA<A>, GemmStorageB<B>>(
+      tiling, left, right, d, bias, params, position, thread_context
+    );
+  } else if (b_prologue == GemmBPrologueKind.FullPrecision) {
     FullPrecisionRight<B> right = { { Ptr<B, Access.Read>(b), args.k } };
     gemm_simdgroup<A, B, D, FullPrecisionRight<B>, GemmStorageA<A>, GemmStorageB<B>>(
       tiling, left, right, d, bias, params, position, thread_context
@@ -302,11 +315,11 @@ void gemm_int8<let MMA_K : int, S : IInt8Shared<MMA_K>, B : IStorageFloat, D : I
   uint splits,
   uint split_index,
   GemmBLayout b_layout,
-  Ptr<int, Access.Read> rht_factors,
+  Ptr<uint, Access.Read> rht_factors,
   bool has_rht,
   Ptr<float, Access.Read> row_scales,
   Ptr<float, Access.Read> column_group_sums,
-  TrellisCodebook codebook,
+  OpenTrellisCodebook codebook,
   uint row_bytes,
   uint vector_width,
   uint transition_bits,
@@ -401,10 +414,10 @@ public func GemmInt8<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool, let 
   Ptr<D, Access.ReadWrite> d,
   [[Optional("has_bias")]] Ptr<B, Access.Read> bias,
   [[Optional("split_phase != 0")]] Ptr<uint, Access.ReadWrite> partials,
-  [[Optional("has_rht")]] Ptr<int, Access.Read> rht_factors,
+  [[Optional("has_rht")]] Ptr<uint, Access.Read> rht_factors,
   [[Optional("TRELLIS")]] Ptr<float, Access.Read> row_scales,
   [[Optional("TRELLIS")]] Ptr<float, Access.Read> column_group_sums,
-  [[Optional("TRELLIS")]] TrellisCodebook codebook,
+  [[Optional("TRELLIS")]] OpenTrellisCodebook codebook,
   [[Optional("TRELLIS")]] uint row_bytes,
   GemmArgs args,
   [[Groups("args.n.div_ceil(if k_slices > 1 { 32 } else { 64 })")]] uint column_tile,

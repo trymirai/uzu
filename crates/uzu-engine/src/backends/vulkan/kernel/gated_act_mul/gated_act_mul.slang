@@ -22,7 +22,7 @@ func GatedActMul<T: IStorageFloat>(
   [[Optional("ops == GatedActMulOp::Quantize || ops == GatedActMulOp::QuantizeWithGroupSums")]]
   Ptr<float, Access.ReadWrite> scales_out,
   [[Optional("ops == GatedActMulOp::QuantizeWithGroupSums")]] Ptr<int, Access.ReadWrite> group_sums_out,
-  [[Optional("use_hadamard")]] Ptr<int, Access.Read> hadamard_factors,
+  [[Optional("use_hadamard")]] Ptr<uint, Access.Read> hadamard_factors,
   uint gated_dim,
   uint batch_dim,
   uint value_offset,
@@ -74,7 +74,7 @@ func GatedActMul<T: IStorageFloat>(
     }
     result = T.fromFloat(value.toFloat() * activated.toFloat()).toFloat();
     if (use_hadamard) {
-      result = result * float(hadamard_factors[column]);
+      result = result * hadamard_sign(hadamard_factors, column);
     }
   }
   if (use_hadamard) {

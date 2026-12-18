@@ -11,10 +11,10 @@ use crate::{
                 activation_type::ActivationType,
                 hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
                 moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
-                trellis::TrellisCodebook,
+                trellis_open::OpenTrellisCodebook,
             },
             kernel::{
-                matmul::TrellisFormat,
+                matmul::OpenTrellisLayout,
                 moe::{MoeExpertActivation, MoeKernel},
             },
         },
@@ -40,6 +40,7 @@ use crate::{
     encodable_block::{
         linear::InputRhtParameters,
         mlp::{Mlp, MlpEncodeError},
+        signs::{pack_signs, sign_buffer},
         weight_matrix::WeightMatrixError,
     },
     safetensors::{ParameterLoaderError, ParameterTree},
@@ -148,15 +149,6 @@ fn trellis_experts_spec(spec: &AnyWeightMatrixSpec) -> Option<&QtipGaussianExper
     }
 }
 
-fn upload_i32_slice<B: Backend>(
-    context: &B::Context,
-    values: &[i32],
-) -> Result<B::GlobalGpuBuffer, MoeMlpNewError<B>> {
-    let mut staging = context.create_buffer_cpu_gpu(size_of_val(values)).map_err(MoeMlpNewError::Backend)?;
-    staging.copyin(values);
-    staging.handoff().map_err(MoeMlpNewError::Backend)
-}
-
 fn check_common_rows<B: Backend>(
     rows: &[i32],
     row_len: usize,
@@ -224,7 +216,7 @@ async fn load_trellis_projection<B: Backend>(
     rows: u32,
     cols: u32,
     common_signs: &mut Option<Box<[i32]>>,
-    common_codebook: &mut Option<TrellisCodebook>,
+    common_codebook: &mut Option<OpenTrellisCodebook>,
     context: &B::Context,
     name: &str,
 ) -> Result<ExpertProjection<B>, MoeMlpNewError<B>> {
@@ -257,7 +249,7 @@ async fn load_trellis_projection<B: Backend>(
     let mut offset = 0u32;
     for &transition_bits in transition_bits {
         experts.extend([offset, transition_bits]);
-        let format = TrellisFormat {
+        let format = OpenTrellisLayout {
             vector_width: 2,
             transition_bits,
             restart_columns: None,
@@ -291,7 +283,7 @@ struct CommonExpertSigns {
     down_input: Option<Box<[i32]>>,
     down_output: Option<Box<[i32]>>,
     trellis_input: Option<Box<[i32]>>,
-    codebooks: [Option<TrellisCodebook>; 2],
+    codebooks: [Option<OpenTrellisCodebook>; 2],
 }
 
 async fn load_experts<B: Backend>(
@@ -520,21 +512,18 @@ impl<B: Backend> MoeMlp<B> {
         } else {
             None
         };
-        let fused_input_rht = input_signs
-            .map(|signs| upload_i32_slice::<B>(context, signs).map(|buffer| InputRhtParameters::h32(Arc::new(buffer))))
-            .transpose()?;
-        let up_output_signs =
-            common_signs.up_output.as_deref().map(|s| upload_i32_slice::<B>(context, s)).transpose()?;
-        let down_input_signs =
-            common_signs.down_input.as_deref().map(|s| upload_i32_slice::<B>(context, s)).transpose()?;
-        let down_output_signs =
-            common_signs.down_output.as_deref().map(|s| upload_i32_slice::<B>(context, s)).transpose()?;
-        let trellis_input_signs =
-            common_signs.trellis_input.as_deref().map(|s| upload_i32_slice::<B>(context, s)).transpose()?;
+        let upload = |signs: &[i32]| sign_buffer::<B>(context, &pack_signs(signs)).map_err(MoeMlpNewError::Backend);
+        let fused_input_rht =
+            input_signs.map(upload).transpose()?.map(|buffer| InputRhtParameters::h32(Arc::new(buffer)));
+        let up_output_signs = common_signs.up_output.as_deref().map(upload).transpose()?;
+        let down_input_signs = common_signs.down_input.as_deref().map(upload).transpose()?;
+        let down_output_signs = common_signs.down_output.as_deref().map(upload).transpose()?;
+        let trellis_input_signs = common_signs.trellis_input.as_deref().map(upload).transpose()?;
         let codebooks = match common_signs.codebooks {
             [Some(up), Some(down)] => {
-                let mut staging =
-                    context.create_buffer_cpu_gpu(2 * size_of::<TrellisCodebook>()).map_err(MoeMlpNewError::Backend)?;
+                let mut staging = context
+                    .create_buffer_cpu_gpu(2 * size_of::<OpenTrellisCodebook>())
+                    .map_err(MoeMlpNewError::Backend)?;
                 staging.copyin(bytemuck::cast_slice::<_, f32>(&[up, down]));
                 Some(staging.handoff().map_err(MoeMlpNewError::Backend)?)
             },

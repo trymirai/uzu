@@ -56,7 +56,7 @@ VARIANTS(T, bfloat)
 PUBLIC KERNEL(GatedResidualMix)(
     const device T* streams,
     const device T* logits,
-    const device int* rht_factors OPTIONAL(hadamard_size != 0),
+    const device uint* rht_factors OPTIONAL(hadamard_size != 0),
     device T* output,
     constant uint& model_dim,
     constant uint& stream_count,
@@ -73,8 +73,11 @@ PUBLIC KERNEL(GatedResidualMix)(
     output[first] = T(mix_gated_streams<float>(streams, logits, row_offset, model_dim, stream_count));
     return;
   }
-  const float4 mixed = mix_gated_streams<float4>(streams, logits, row_offset, model_dim, stream_count) *
-                       float4(load_vec4(rht_factors + channel));
+  const float4 mixed = hadamard::apply_signs(
+      mix_gated_streams<float4>(streams, logits, row_offset, model_dim, stream_count),
+      rht_factors,
+      channel
+  );
   store_vec4(output + first, hadamard::simdgroup_transform_vector(position % METAL_SIMD_SIZE, mixed, hadamard_size));
 }
 

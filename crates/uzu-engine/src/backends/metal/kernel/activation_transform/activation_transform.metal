@@ -29,9 +29,10 @@ PUBLIC KERNEL(ActivationTransform)(
     device int8_t* q_out OPTIONAL(QUANTIZED),
     device float* scales_out OPTIONAL(QUANTIZED),
     device int32_t* group_sums_out OPTIONAL(EMITS_GROUP_SUMS),
-    const device int32_t* rht_factors OPTIONAL(hadamard_size != 0),
+    const device uint* rht_factors OPTIONAL(hadamard_size != 0),
     constant uint& batch_size,
     constant uint& element_count,
+    constant uint& row_stride,
     device uint* packed_half_out OPTIONAL(PACKED_HALF),
     const ActivationTransformOp ops SPECIALIZE,
     const uint hadamard_size SPECIALIZE,
@@ -41,7 +42,9 @@ PUBLIC KERNEL(ActivationTransform)(
     const uint sum_group_size SPECIALIZE,
     const uint weight_bits SPECIALIZE,
     const bool has_bias SPECIALIZE,
-    uint activation_tile_index GROUPS(element_count.div_ceil(TILE_ELEMENTS)),
+    threadgroup float maxima[NUM_SIMDGROUPS],
+    threadgroup int sums[NUM_SIMDGROUPS],
+    uint activation_tile_index GROUPS(element_count.div_ceil(activation_scale_group_size.max(TILE_ELEMENTS))),
     uint batch_index GROUPS(batch_size),
     uint thread_index THREADS(NUM_THREADS),
     const ThreadContext thread_context
@@ -50,30 +53,85 @@ PUBLIC KERNEL(ActivationTransform)(
     input = reinterpret_cast<const device T*>(fp_out);
   }
 
-  const bool input_rht = ops != ActivationTransformOp::OutputRht;
   const ushort lane_index = thread_context.simd_lane_id;
-  const uint first_index = activation_tile_index * TILE_ELEMENTS + thread_index * hadamard::VECTOR_SIZE;
-  const bool in_bounds = first_index < element_count;
-  const uint element_index = batch_index * element_count + first_index;
+  const auto transform = [&](uint first) {
+    const auto x = load_vec4(input + batch_index * row_stride + first);
+    if (hadamard_size == 0)
+      return float4(x);
+    if (ops == ActivationTransformOp::OutputRht) {
+      const float4 values = hadamard::simdgroup_transform_vector(lane_index, float4(x), hadamard_size);
+      return float4(hadamard::apply_signs(vec<T, 4>(values), rht_factors, first));
+    }
+    const float4 values = PACKED_HALF ? hadamard::apply_signs(float4(x), rht_factors, first)
+                                      : float4(hadamard::apply_signs(x, rht_factors, first));
+    return hadamard::simdgroup_transform_vector(lane_index, values, hadamard_size);
+  };
 
-  float4 values = 0.0f;
-  int4 factors = 0;
-  if (in_bounds) {
-    values = float4(load_vec4(input + element_index));
-    if (hadamard_size != 0) {
-      factors = load_vec4(rht_factors + first_index);
-      if (input_rht) {
-        values *= float4(factors);
+  const uint start = thread_index * hadamard::VECTOR_SIZE;
+  if (activation_scale_group_size > METAL_SIMD_SIZE * hadamard::VECTOR_SIZE) {
+    constexpr uint TILE = TILE_ELEMENTS;
+    const uint tiles = activation_scale_group_size / TILE;
+    float scale;
+    int sum = 0;
+    if (activation_scale_group_size <= 4096) {
+      float4 row[4096 / TILE];
+      float4 peak = 0;
+      for (uint i = 0; i < tiles; ++i) {
+        row[i] = transform(start + i * TILE_ELEMENTS);
+        peak = max(peak, abs(row[i]));
+      }
+      const float maximum = reduce_activation_quantization_row_maximum<NUM_SIMDGROUPS>(
+          max(max(peak.x, peak.y), max(peak.z, peak.w)),
+          maxima,
+          thread_context
+      );
+      scale = isfinite(maximum) && maximum > 0.0f ? maximum / ACTIVATION_QUANT_INT8_MAX : 1.0f;
+      for (uint i = 0; i < tiles; ++i) {
+        const char4 q = quantize_activation_int8(row[i], scale);
+        sum += int(q.x) + q.y + q.z + q.w;
+        *reinterpret_cast<device packed_char4*>(
+            q_out + size_t(batch_index) * element_count + start + i * TILE_ELEMENTS
+        ) = packed_char4(q);
+      }
+    } else {
+      float4 peak = 0;
+      for (uint i = 0; i < tiles; ++i) {
+        peak = max(peak, abs(transform(start + i * TILE_ELEMENTS)));
+      }
+      const float maximum = reduce_activation_quantization_row_maximum<NUM_SIMDGROUPS>(
+          max(max(peak.x, peak.y), max(peak.z, peak.w)),
+          maxima,
+          thread_context
+      );
+      scale = isfinite(maximum) && maximum > 0.0f ? maximum / ACTIVATION_QUANT_INT8_MAX : 1.0f;
+      for (uint i = 0; i < tiles; ++i) {
+        const char4 q = quantize_activation_int8(transform(start + i * TILE_ELEMENTS), scale);
+        sum += int(q.x) + q.y + q.z + q.w;
+        *reinterpret_cast<device packed_char4*>(
+            q_out + size_t(batch_index) * element_count + start + i * TILE_ELEMENTS
+        ) = packed_char4(q);
       }
     }
-  }
-  if (hadamard_size != 0) {
-    values = hadamard::simdgroup_transform_vector(lane_index, values, hadamard_size);
-    if (!input_rht) {
-      values *= float4(factors);
+    const int partial = simd_sum(sum);
+    if (lane_index == 0) {
+      sums[thread_context.simdgroup_index] = partial;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (thread_index == 0) {
+      int total = 0;
+      for (uint i = 0; i < NUM_SIMDGROUPS; ++i) {
+        total += sums[i];
+      }
+      scales_out[batch_index] = scale;
+      group_sums_out[batch_index] = total;
+    }
+    return;
   }
 
+  const uint first_index = activation_tile_index * TILE_ELEMENTS + start;
+  const bool in_bounds = first_index < element_count;
+  const uint element_index = batch_index * row_stride + first_index;
+  float4 values = in_bounds ? transform(first_index) : float4(0);
   if (!QUANTIZED && !PACKED_HALF) {
     if (in_bounds) {
       if (has_bias) {

@@ -8,7 +8,7 @@ use crate::{
             d4s4, embedding::EmbeddingTableKind, quantization::QuantizationMode,
             quantization_method::QuantizationMethod,
         },
-        cpu::kernel::activation_transform::hadamard_transform,
+        cpu::kernel::activation_transform::{apply_signs, hadamard_transform},
     },
     data_type::DataTypeRepr,
 };
@@ -22,7 +22,7 @@ pub fn input_embedding_lookup<T: DataTypeRepr + Float>(
     #[optional(table_kind != EmbeddingTableKind::Dense)] scales: Option<*const T>,
     #[optional(quantization_method == QuantizationMethod::ScaleZeroPoint)] zero_points: Option<*const u8>,
     #[optional(quantization_method == QuantizationMethod::ScaleBias)] biases: Option<*const T>,
-    #[optional(hadamard_size != 0)] hadamard_factors: Option<*const i32>,
+    #[optional(hadamard_size != 0)] hadamard_factors: Option<*const u32>,
     #[optional(table_kind == EmbeddingTableKind::D4S4)] ladder_indices: Option<*const u8>,
     #[optional(table_kind == EmbeddingTableKind::D4S4)] ladder: Option<*const f16>,
     #[optional(table_kind == EmbeddingTableKind::D4S4)] codebook: Option<*const i8>,
@@ -142,6 +142,7 @@ pub fn input_embedding_lookup<T: DataTypeRepr + Float>(
             }
         };
         if let Some(signs) = hadamard_signs {
+            let signs = unsafe { std::slice::from_raw_parts(signs, dim / 32) };
             let block_size = hadamard_size as usize;
             let mut scratch = [0.0f32; 128];
             let decoded_block = &mut scratch[..block_size];
@@ -151,9 +152,9 @@ pub fn input_embedding_lookup<T: DataTypeRepr + Float>(
                     *decoded_value = decode_weight(first_column + column_in_block);
                 }
                 hadamard_transform(decoded_block);
-                for (column_in_block, output_value) in output_block.iter_mut().enumerate() {
-                    let sign = unsafe { *signs.add(first_column + column_in_block) } as f32;
-                    *output_value = T::from(decoded_block[column_in_block] * sign).unwrap();
+                apply_signs(decoded_block, &signs[first_column / 32..]);
+                for (output_value, &value) in output_block.iter_mut().zip(decoded_block.iter()) {
+                    *output_value = T::from(value).unwrap();
                 }
             }
         } else {

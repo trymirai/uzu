@@ -19,7 +19,7 @@ struct GemvOperands {
   const device AT* a;
   device DT* d;
   const device BT* output_bias;
-  const device int32_t* hadamard_factors;
+  const device uint* hadamard_factors;
   const device uint* gather_indices;
 };
 

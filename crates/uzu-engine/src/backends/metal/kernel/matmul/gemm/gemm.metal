@@ -152,7 +152,7 @@ KERNEL(Gemm)(
         OPTIONAL(B_PROLOGUE == GemmBPrologueKind::ScaleZeroPointDequant),
     const device BT* output_bias
         OPTIONAL(output_transform.contains(GemmDTransform::BIAS)),
-    const device int32_t* rht_factors
+    const device uint* rht_factors
         OPTIONAL(output_transform.contains(GemmDTransform::RHT)),
     const constant float& soft_cap
         OPTIONAL(output_transform.contains(GemmDTransform::SOFT_CAP)),

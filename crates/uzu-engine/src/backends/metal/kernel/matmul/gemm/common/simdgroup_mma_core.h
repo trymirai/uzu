@@ -147,7 +147,7 @@ struct SimdgroupMmaCore {
       const bool needs_scale,
       const device RightElementType* bias_block,
       const bool needs_bias,
-      const device int32_t* rht_factors_block,
+      const device uint* rht_factors_block,
       const bool needs_rht,
       threadgroup float* rht_stage,
       const thread ThreadContext& thread_context
@@ -196,7 +196,7 @@ struct SimdgroupMmaCore {
       GemmAlignment alignment,
       GemmDTransform output_transform,
       const device RightElementType* output_bias,
-      const device int32_t* rht_factors,
+      const device uint* rht_factors,
       threadgroup LeftElementType* a_shared,
       threadgroup RightElementType* b_shared,
       threadgroup float* rht_stage,
@@ -239,7 +239,7 @@ struct SimdgroupMmaCore {
     const bool needs_bias = output_transform.contains(GemmDTransform::BIAS);
     const bool needs_rht = output_transform.contains(GemmDTransform::RHT);
     const device RightElementType* bias_block = output_bias + block_col;
-    const device int32_t* rht_factors_block = rht_factors + block_col;
+    const device uint* rht_factors_block = rht_factors + block_col / 32;
 
     const bool all_aligned = ((alignment.contains(GemmAlignment::M)) || (tile_block_rows == THREADGROUP_BLOCK_M)) &&
                              ((alignment.contains(GemmAlignment::N)) || (tile_block_cols == THREADGROUP_BLOCK_N)) &&

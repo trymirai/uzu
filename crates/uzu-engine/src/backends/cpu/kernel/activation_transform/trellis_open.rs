@@ -1,25 +1,30 @@
 use half::bf16;
 use uzu_engine_macros::kernel;
 
-use super::{hadamard_transform, min_max_symmetric_divisor, quantize_symmetric_i8};
-use crate::backends::common::{gpu_types::trellis::COLUMN_GROUP_COUNT, kernel::mixing_dimension};
+use crate::backends::{
+    common::{gpu_types::trellis_open::COLUMN_GROUP_COUNT, kernel::mixing_dimension},
+    cpu::kernel::activation_transform::{
+        apply_signs, hadamard_transform, min_max_symmetric_divisor, quantize_symmetric_i8,
+    },
+};
 
 fn rotate_token(
     input: &[bf16],
-    rht_factors: &[i32],
+    rht_factors: &[u32],
     mixing: &[f32],
     mixing_dimension: usize,
 ) -> Vec<f32> {
     let columns = input.len();
     let hadamard_size = columns / mixing_dimension;
+    let mut signed: Vec<_> = input.iter().map(|v| v.to_f32()).collect();
+    apply_signs(&mut signed, rht_factors);
     let mut rotated = vec![0.0f32; columns];
     for output_mixing_index in 0..mixing_dimension {
         let mut hadamard_values: Vec<f32> = (0..hadamard_size)
             .map(|hadamard_index| {
                 (0..mixing_dimension).fold(0.0f32, |accumulated, mixing_index| {
                     let column = hadamard_index * mixing_dimension + mixing_index;
-                    (input[column].to_f32() * rht_factors[column] as f32)
-                        .mul_add(mixing[output_mixing_index * mixing_dimension + mixing_index], accumulated)
+                    signed[column].mul_add(mixing[output_mixing_index * mixing_dimension + mixing_index], accumulated)
                 })
             })
             .collect();
@@ -31,10 +36,10 @@ fn rotate_token(
     rotated
 }
 
-#[kernel(TrellisTransform)]
-pub fn trellis_transform(
+#[kernel(OpenTrellisTransform)]
+pub fn open_trellis_transform(
     input: *const bf16,
-    rht_factors: *const i32,
+    rht_factors: *const u32,
     mixing: *const f32,
     activations: *mut i8,
     column_group_sums: *mut f32,
@@ -44,7 +49,7 @@ pub fn trellis_transform(
 ) {
     let columns = dimension as usize;
     let mixing_dimension = mixing_dimension(dimension) as usize;
-    let rht_factors = unsafe { std::slice::from_raw_parts(rht_factors, columns) };
+    let rht_factors = unsafe { std::slice::from_raw_parts(rht_factors, columns / 32) };
     let mixing = unsafe { std::slice::from_raw_parts(mixing, mixing_dimension * mixing_dimension) };
 
     for token in 0..batch as usize {

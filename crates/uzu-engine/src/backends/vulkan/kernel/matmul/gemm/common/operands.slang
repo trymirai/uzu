@@ -1,4 +1,5 @@
 import definitions;
+import matmul.common.trellis_tail_biting;
 import matmul.common.matmul;
 import matmul.common.loader;
 
@@ -38,6 +39,59 @@ public struct FullPrecisionRight<B : IStorageFloat> : IRightOperand<B> {
       threadgroup_threads,
       thread_context
     );
+  }
+}
+
+public struct TailBitingRight<B : IStorageFloat> : IRightOperand<B> {
+  public TailBitingWeights weights;
+  public typealias Loader = TailBitingLoader<B>;
+
+  public Loader make_loader(
+    uint block_col,
+    int block_n,
+    int block_k,
+    int shared_stride_b,
+    int threadgroup_threads,
+    ThreadContext thread_context,
+  ) {
+    Loader loader = { weights, block_col, 0, block_n, block_k, shared_stride_b, threadgroup_threads,
+                      int(thread_context.thread_index) };
+    return loader;
+  }
+}
+
+public struct TailBitingLoader<B : IStorageFloat> : IThreadgroupLoader<B> {
+  public TailBitingWeights weights;
+  public uint row;
+  public uint column;
+  public int rows;
+  public int columns;
+  public int stride;
+  public int threads;
+  public int tid;
+
+  [mutating]
+  public void load_unsafe<S : IThreadgroupStorage<B>>() {
+    load_safe<S>(int2(columns, rows));
+  }
+
+  [mutating]
+  public void load_safe<S : IThreadgroupStorage<B>>(int2 valid) {
+    for (int i = tid; i < rows * columns / 4; i += threads) {
+      let r = i / (columns / 4);
+      let c = i * 4 % columns;
+      float4 w = 0;
+      if (r < valid.y && c < valid.x)
+        w = weights.load(row + uint(r), column + uint(c));
+      [ForceUnroll]
+      for (int j = 0; j < 4; ++j)
+        S.write(uint(r * stride + c + j), B.fromFloat(w[j]));
+    }
+  }
+
+  [mutating]
+  public void next() {
+    column += uint(columns);
   }
 }
 

@@ -17,7 +17,10 @@ use crate::{
     data_type::{DataType, DataTypeRepr},
     tests::{
         assert::assert_eq_float,
-        helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, for_each_backend, for_each_non_cpu_backend},
+        helpers::{
+            buffer_to_vec, create_buffer, create_buffer_with_data, create_sign_buffer, for_each_backend,
+            for_each_non_cpu_backend,
+        },
     },
 };
 
@@ -57,7 +60,7 @@ fn get_output<
 
     let input_buffer = create_buffer_with_data::<B, InputT>(&context, input);
     let scales_buffer = scales.map(|scales| create_buffer_with_data::<B, AffineT>(&context, scales));
-    let hadamard_factors_buffer = rht.map(|(factors, _)| create_buffer_with_data::<B, i32>(&context, factors));
+    let hadamard_factors_buffer = rht.map(|(factors, _)| create_sign_buffer::<B>(&context, factors));
     let mut output_buffer = create_buffer_with_data::<B, OutputT>(&context, &vec![OutputT::zero(); input.len()]);
 
     let mut command_buffer = context.create_command_buffer(None, None).expect("Failed to create command buffer");
@@ -178,7 +181,7 @@ fn test_hadamard_block<T: DataTypeRepr + Float + Debug + Display>(
     let input_rht = ActivationTransform::<Cpu>::input_rht(context.as_ref(), T::data_type(), hadamard_size, false)
         .expect("Failed to create ActivationTransform");
     let plain_buffer = create_buffer_with_data::<Cpu, T>(&context, &plain);
-    let hadamard_factors_buffer = create_buffer_with_data::<Cpu, i32>(&context, &hadamard_factors);
+    let hadamard_factors_buffer = create_sign_buffer::<Cpu>(&context, &hadamard_factors);
     let mut expected_buffer = create_buffer::<Cpu, T>(&context, plain.len());
     let mut command_buffer = context.create_command_buffer(None, None).expect("Failed to create command buffer");
     input_rht.encode_fp(

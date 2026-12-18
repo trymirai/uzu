@@ -5,7 +5,7 @@ use uzu_engine_macros::kernel;
 use crate::{
     backends::{
         common::kernel::activation_transform::MAX_HADAMARD_BLOCK_SIZE,
-        cpu::kernel::activation_transform::hadamard_transform,
+        cpu::kernel::activation_transform::{apply_signs, hadamard_transform},
     },
     data_type::DataTypeRepr,
 };
@@ -52,7 +52,7 @@ pub fn gated_residual_low_rank_activation<T: DataTypeRepr + Float>(
 pub fn gated_residual_mix<T: DataTypeRepr + Float>(
     streams: *const T,
     logits: *const T,
-    #[optional(hadamard_size != 0)] rht_factors: Option<*const i32>,
+    #[optional(hadamard_size != 0)] rht_factors: Option<*const u32>,
     output: *mut T,
     model_dim: u32,
     stream_count: u32,
@@ -82,6 +82,7 @@ pub fn gated_residual_mix<T: DataTypeRepr + Float>(
         return;
     };
 
+    let factors = unsafe { std::slice::from_raw_parts(factors, model_dim / 32) };
     let hadamard_size = hadamard_size as usize;
     assert!(model_dim > 0 && model_dim.is_multiple_of(hadamard_size));
     assert!(length.is_multiple_of(hadamard_size));
@@ -91,8 +92,9 @@ pub fn gated_residual_mix<T: DataTypeRepr + Float>(
         let channel = position % model_dim;
         let offset = position / model_dim * row_stride + channel;
         for (lane, value) in block.iter_mut().enumerate() {
-            *value = mix(offset + lane) * unsafe { *factors.add(channel + lane) } as f32;
+            *value = mix(offset + lane);
         }
+        apply_signs(block, &factors[channel / 32..]);
         hadamard_transform(block);
         for (lane, value) in block.iter().enumerate() {
             unsafe { *output.add(position + lane) = T::from(*value).unwrap() };

@@ -23,8 +23,8 @@ use crate::{
     tests::{
         assert::{assert_eq_float, assert_parity},
         helpers::{
-            buffer_to_vec, create_buffer, create_buffer_with_data, create_context, for_each_non_cpu_backend,
-            submit_command_buffer,
+            buffer_to_vec, create_buffer, create_buffer_with_data, create_context, create_sign_buffer,
+            for_each_non_cpu_backend, submit_command_buffer,
         },
     },
 };
@@ -112,10 +112,8 @@ fn verify<B: Backend>(
     let [mut beta, mut decay] = [(); 2].map(|()| create_buffer::<B, f32>(&context, n * V_HEADS));
     let [mut codes, mut expected_codes] = [(); 2].map(|()| create_buffer::<B, i8>(&context, n * VALUE_DIM));
     let [mut scales, mut expected_scales] = [(); 2].map(|()| create_buffer::<B, f32>(&context, n * V_HEADS));
-    let signs = create_buffer_with_data::<B, i32>(
-        &context,
-        &(0..VALUE_DIM as i32).map(|i| 1 - 2 * (i % 3 % 2)).collect::<Vec<_>>(),
-    );
+    let signs =
+        create_sign_buffer::<B>(&context, &(0..VALUE_DIM as i32).map(|i| 1 - 2 * (i % 3 % 2)).collect::<Vec<_>>());
 
     let mut cmd = context.create_command_buffer(None, None).unwrap();
     kernel.encode(

@@ -1,4 +1,3 @@
-//! Trellis matmul operands and the CPU comparison, shared by the trellis matmul tests.
 use std::ops::Range;
 
 use half::bf16;
@@ -8,9 +7,10 @@ use crate::{
     backends::{
         common::{
             Backend, Context, Kernels,
-            gpu_types::trellis::TrellisCodebook,
+            gpu_types::trellis_open::OpenTrellisCodebook,
             kernel::matmul::{
-                MatmulA, MatmulArguments, MatmulB, MatmulDOps, MatmulGather, MatmulKernel, MatmulOutput, TrellisFormat,
+                MatmulA, MatmulArguments, MatmulB, MatmulDOps, MatmulGather, MatmulKernel, MatmulOutput,
+                OpenTrellisEncoding, OpenTrellisLayout, TrellisEncoding,
             },
         },
         cpu::Cpu,
@@ -22,43 +22,43 @@ use crate::{
     },
 };
 
-pub const V4_T8: TrellisFormat = TrellisFormat {
+pub const V4_T8: OpenTrellisLayout = OpenTrellisLayout {
     vector_width: 4,
     transition_bits: 8,
     restart_columns: Some(64),
 };
-pub const V2_T6: TrellisFormat = TrellisFormat {
+pub const V2_T6: OpenTrellisLayout = OpenTrellisLayout {
     vector_width: 2,
     transition_bits: 6,
     restart_columns: None,
 };
-pub const V2_T4: TrellisFormat = TrellisFormat {
+pub const V2_T4: OpenTrellisLayout = OpenTrellisLayout {
     vector_width: 2,
     transition_bits: 4,
     restart_columns: None,
 };
-pub const V4_T6: TrellisFormat = TrellisFormat {
+pub const V4_T6: OpenTrellisLayout = OpenTrellisLayout {
     vector_width: 4,
     transition_bits: 6,
     restart_columns: Some(64),
 };
-pub const V4_T7: TrellisFormat = TrellisFormat {
+pub const V4_T7: OpenTrellisLayout = OpenTrellisLayout {
     vector_width: 4,
     transition_bits: 7,
     restart_columns: Some(64),
 };
-pub const V4_T6_R40: TrellisFormat = TrellisFormat {
+pub const V4_T6_R40: OpenTrellisLayout = OpenTrellisLayout {
     vector_width: 4,
     transition_bits: 6,
     restart_columns: Some(40),
 };
-pub const V4_T8_NO_RESTART: TrellisFormat = TrellisFormat {
+pub const V4_T8_NO_RESTART: OpenTrellisLayout = OpenTrellisLayout {
     vector_width: 4,
     transition_bits: 8,
     restart_columns: None,
 };
 
-const CODEBOOK: TrellisCodebook = TrellisCodebook {
+const CODEBOOK: OpenTrellisCodebook = OpenTrellisCodebook {
     scale: 0.0123,
     offsets: [0.3, -0.25, 0.125, -0.0625],
 };
@@ -66,8 +66,8 @@ const PADDING: usize = 24;
 const SENTINEL: u16 = 0x7F7F;
 const RELATIVE_TOLERANCE: f64 = 1e-2;
 /// Host-side operands. Every backend uploads the same values, so the CPU reference sees exactly the GPU inputs.
-pub struct TrellisOperands {
-    format: TrellisFormat,
+pub struct OpenTrellisOperands {
+    format: OpenTrellisLayout,
     m: usize,
     n: usize,
     k: usize,
@@ -79,7 +79,7 @@ pub struct TrellisOperands {
     gather: Option<(Vec<u32>, Range<u32>)>,
 }
 
-pub struct TrellisBuffers<B: Backend> {
+pub struct OpenTrellisBuffers<B: Backend> {
     activations: B::GlobalGpuBuffer,
     group_sums: B::GlobalGpuBuffer,
     activation_scales: B::GlobalGpuBuffer,
@@ -89,11 +89,11 @@ pub struct TrellisBuffers<B: Backend> {
     pub output: B::GlobalGpuBuffer,
 }
 
-impl TrellisOperands {
+impl OpenTrellisOperands {
     /// With `gathered_rows`, the weights hold only that window of rows and every output element gathers a random row
     /// from in and around it.
     pub fn new(
-        format: TrellisFormat,
+        format: OpenTrellisLayout,
         dimensions: (usize, usize, usize),
         gathered_rows: Option<Range<u32>>,
     ) -> Self {
@@ -145,8 +145,8 @@ impl TrellisOperands {
     pub fn allocate<B: Backend>(
         &self,
         context: &B::Context,
-    ) -> TrellisBuffers<B> {
-        TrellisBuffers {
+    ) -> OpenTrellisBuffers<B> {
+        OpenTrellisBuffers {
             activations: create_buffer_with_data::<B, i8>(context, &self.activations),
             group_sums: create_buffer_with_data::<B, f32>(context, &self.group_sums),
             activation_scales: create_buffer_with_data::<B, f32>(context, &self.activation_scales),
@@ -165,7 +165,7 @@ impl TrellisOperands {
 
     pub fn arguments<'a, B: Backend>(
         &self,
-        buffers: &'a mut TrellisBuffers<B>,
+        buffers: &'a mut OpenTrellisBuffers<B>,
     ) -> MatmulArguments<
         'a,
         B,
@@ -174,7 +174,7 @@ impl TrellisOperands {
         &'a mut B::GlobalGpuBuffer,
         &'a B::GlobalGpuBuffer,
     > {
-        let TrellisBuffers {
+        let OpenTrellisBuffers {
             activations,
             group_sums,
             activation_scales,
@@ -184,7 +184,7 @@ impl TrellisOperands {
             output,
         } = buffers;
         MatmulArguments {
-            a: MatmulA::Trellis {
+            a: MatmulA::OpenTrellis {
                 values: &*activations,
                 column_group_sums: &*group_sums,
                 scales: &*activation_scales,
@@ -192,8 +192,10 @@ impl TrellisOperands {
             b: MatmulB::Trellis {
                 codes: &*codes,
                 row_scales: &*row_scales,
-                codebook: CODEBOOK,
-                format: self.format,
+                encoding: TrellisEncoding::Open(OpenTrellisEncoding {
+                    layout: self.format,
+                    codebook: CODEBOOK,
+                }),
             },
             b_leading_dimension: None,
             b_transpose: true,
@@ -216,7 +218,7 @@ impl TrellisOperands {
 
 pub fn run_backend<B: Backend>(
     context: &B::Context,
-    operands: &TrellisOperands,
+    operands: &OpenTrellisOperands,
 ) -> Vec<bf16> {
     let mut buffers = operands.allocate::<B>(context);
     let matmul = <B::Kernels as Kernels<B>>::MatmulKernel::new(context, DataType::BF16, DataType::BF16, DataType::BF16)
@@ -227,7 +229,7 @@ pub fn run_backend<B: Backend>(
     buffer_to_vec::<B, bf16>(context, &buffers.output)
 }
 
-pub fn run_cpu(operands: &TrellisOperands) -> Vec<bf16> {
+pub fn run_cpu(operands: &OpenTrellisOperands) -> Vec<bf16> {
     run_backend::<Cpu>(&create_context::<Cpu>(), operands)
 }
 

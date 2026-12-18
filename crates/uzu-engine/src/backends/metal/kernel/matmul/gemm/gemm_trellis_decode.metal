@@ -1,106 +1,126 @@
 #include "../../common/dsl.h"
-#include "../../generated/trellis.h"
 #include "../common/quant_unpack.h"
-#include "common/quantized/trellis.h"
+#include "common/trellis.h"
 
 using namespace metal;
 using namespace uzu::gemm;
-using uzu::trellis::TrellisCodebook;
+using uzu::trellis_open::OpenTrellisCodebook;
+using uzu::trellis_tail_biting::TailBitingParams;
 
-#define SIMDGROUPS 8
-#define ROWS_PER_SIMDGROUP 4
-
-UZU_CONST uint ROWS_PER_THREADGROUP = ROWS_PER_SIMDGROUP * SIMDGROUPS;
-UZU_CONST uint MAX_BATCH = TRELLIS_DECODE_MAX_BATCH;
-
-// Pre-M5 batch 1..8. Lane partials are exact integers in float, so the cross-lane sum is an int simd_sum.
+template <bool TAIL_BITING>
+VARIANTS(TAIL_BITING, false, true)
 KERNEL(GemmTrellisDecode)(
     const device uint8_t* activations,
-    const device float4* column_group_sums,
-    const device float* activation_scales,
+    const device float4* column_group_sums OPTIONAL(!TAIL_BITING),
+    const device float* activation_scales OPTIONAL(!TAIL_BITING),
     const device uint8_t* codes,
-    const device float* row_scales,
-    const constant TrellisCodebook& codebook,
+    const device uint8_t* row_scales,
+    const constant OpenTrellisCodebook& codebook OPTIONAL(!TAIL_BITING),
+    const constant TailBitingParams& tail_params OPTIONAL(TAIL_BITING),
+    const device uint* gather_indices OPTIONAL(gathered),
+    const constant uint& gather_first_row OPTIONAL(gathered),
+    const constant uint& gather_row_count OPTIONAL(gathered),
     device bfloat* output,
+    const constant uint& m,
     const constant uint& k,
     const constant uint& n,
     const constant uint& output_stride,
-    const uint batch SPECIALIZE,
+    const uint panel_size SPECIALIZE,
+    const bool full_tile SPECIALIZE,
+    const bool gathered SPECIALIZE,
     const uint vector_width SPECIALIZE,
     const uint transition_bits SPECIALIZE,
     const uint restart_columns SPECIALIZE,
-    const uint row_block GROUPS(n.div_ceil(ROWS_PER_SIMDGROUP* SIMDGROUPS)),
+    const uint coarse_bits SPECIALIZE,
+    const uint fine_bits SPECIALIZE,
+    const uint panel GROUPS(m.div_ceil(panel_size)),
+    const uint row_block GROUPS(n.div_ceil(16)),
     const uint lane THREADS(METAL_SIMD_SIZE),
-    const uint simdgroup THREADS(SIMDGROUPS)
+    const uint simdgroup THREADS(4)
 ) {
-  const trellis::GemmTrellisFormat format{vector_width, transition_bits, restart_columns};
-  const uint row_bytes = trellis::row_bytes(format, k);
-  const uint first_row = row_block * ROWS_PER_THREADGROUP + simdgroup * ROWS_PER_SIMDGROUP;
-  // Rows past n re-read the last row.
-  uint row_offsets[ROWS_PER_SIMDGROUP];
-  if (batch <= 2) {
-    METAL_PRAGMA_UNROLL
-    for (uint row = 0; row < ROWS_PER_SIMDGROUP; ++row) {
-      row_offsets[row] = min(first_row + row, n - 1) * row_bytes;
-    }
-  }
-  float sums[MAX_BATCH][ROWS_PER_SIMDGROUP] = {};
-
-  for (uint column = lane * trellis::LANE_COLUMNS; column < k; column += METAL_SIMD_SIZE * trellis::LANE_COLUMNS) {
-    uint4 words[ROWS_PER_SIMDGROUP];
-    METAL_PRAGMA_UNROLL
-    for (uint row = 0; row < ROWS_PER_SIMDGROUP; ++row) {
-      words[row] = trellis::decode_biased_weight_quad(
-          format,
-          codes,
-          batch <= 2 ? row_offsets[row] : min(first_row + row, n - 1) * row_bytes,
-          column,
-          k
-      );
-    }
-    uint4 inputs[MAX_BATCH];
-    METAL_PRAGMA_UNROLL
-    for (uint token = 0; token < MAX_BATCH; ++token) {
-      if (token < batch) {
-        inputs[token] = *reinterpret_cast<const device uint4*>(activations + size_t(token) * k + column);
-      }
-    }
-    METAL_PRAGMA_UNROLL
-    for (uint quad = 0; quad < 4; ++quad) {
-      float4 weights[ROWS_PER_SIMDGROUP];
-      METAL_PRAGMA_UNROLL
-      for (uint row = 0; row < ROWS_PER_SIMDGROUP; ++row) {
-        weights[row] = bytes_to_float(words[row][quad], float(trellis::WEIGHT_BIAS));
-      }
-      METAL_PRAGMA_UNROLL
-      for (uint token = 0; token < MAX_BATCH; ++token) {
-        if (token < batch) {
-          const float4 input = int8_to_float(inputs[token][quad]);
-          METAL_PRAGMA_UNROLL
-          for (uint row = 0; row < ROWS_PER_SIMDGROUP; ++row) {
-            METAL_PRAGMA_UNROLL
-            for (uint lane_column = 0; lane_column < 4; ++lane_column) {
-              sums[token][row] = fma(weights[row][lane_column], input[lane_column], sums[token][row]);
-            }
-          }
-        }
-      }
-    }
-  }
-
-  const float4 offsets = float4(codebook.offsets[0], codebook.offsets[1], codebook.offsets[2], codebook.offsets[3]);
+  using Decoder = trellis::Decoder<TAIL_BITING>;
+  using Epilogue = trellis::Epilogue<TAIL_BITING>;
+  constexpr uint LANES = TAIL_BITING ? 8 : METAL_SIMD_SIZE;
+  constexpr uint ROWS = TAIL_BITING ? 1 : 4;
+  constexpr uint TOKENS = TAIL_BITING ? 4 : TRELLIS_DECODE_MAX_BATCH;
+  const Decoder decoder{
+      codes,
+      row_scales,
+      &tail_params,
+      {vector_width, transition_bits, restart_columns},
+      coarse_bits,
+      fine_bits,
+      k
+  };
+  const Epilogue epilogue{&codebook, column_group_sums, activation_scales, row_scales};
+  const uint first_row = row_block * 16 + simdgroup * 4 + lane / LANES;
+  const uint first_token = panel * panel_size;
+  const uint count = full_tile || !TAIL_BITING ? panel_size : min(panel_size, m - first_token);
+  if (!full_tile && first_row >= n)
+    return;
+  uint rows[ROWS];
+  bool live[ROWS];
   METAL_PRAGMA_UNROLL
-  for (uint token = 0; token < MAX_BATCH; ++token) {
-    if (token < batch) {
-      const float offsets_dot = dot(column_group_sums[token], offsets);
+  for (uint r = 0; r < ROWS; ++r) {
+    const uint output_row = first_row + r;
+    live[r] = full_tile || output_row < n;
+    // A gathered output reads weight row gather_indices[token * n + output_row] - gather_first_row and is left
+    // untouched when that row is outside the gathered window.
+    const uint row = gathered && live[r] ? gather_indices[first_token * n + output_row] - gather_first_row : output_row;
+    live[r] = live[r] && (!gathered || row < gather_row_count);
+    rows[r] = live[r] ? row : 0;
+  }
+  float sums[TOKENS][ROWS] = {};
+#pragma clang loop unroll_count(TAIL_BITING ? 2 : 1)
+  for (uint column = (lane % LANES) * Decoder::COLUMNS; column < k; column += LANES * Decoder::COLUMNS) {
+    typename Decoder::Window windows[ROWS];
+    METAL_PRAGMA_UNROLL
+    for (uint r = 0; r < ROWS; ++r) {
+      windows[r] = decoder.template load<false>(rows[r], column);
+    }
+    METAL_PRAGMA_UNROLL
+    for (uint q = 0; q < Decoder::COLUMNS / 4; ++q) {
       METAL_PRAGMA_UNROLL
-      for (uint row = 0; row < ROWS_PER_SIMDGROUP; ++row) {
-        const float level_dot = float(simd_sum(int(sums[token][row])));
-        if (lane == 0 && first_row + row < n) {
-          output[token * output_stride + first_row + row] = bfloat(
-              (level_dot * codebook.scale + offsets_dot) * row_scales[first_row + row] * activation_scales[token]
-          );
+      for (uint i = 0; i < TOKENS; ++i) {
+        if (i >= count)
+          continue;
+        const uint offset = (first_token + i) * k + column + 4 * q;
+        float4 x;
+        if constexpr (TAIL_BITING) {
+          x = float4(reinterpret_cast<const device packed_vec<bfloat, 4>*>(activations)[offset / 4]);
+        } else {
+          x = int8_to_float(*reinterpret_cast<const device uint*>(activations + offset));
         }
+        METAL_PRAGMA_UNROLL
+        for (uint r = 0; r < ROWS; ++r) {
+          const float4 w = Decoder::template quad<true>(windows[r], q);
+          sums[i][r] += dot(w, x);
+        }
+      }
+    }
+  }
+  METAL_PRAGMA_UNROLL
+  for (uint i = 0; i < TOKENS; ++i) {
+    if (i >= count)
+      continue;
+    METAL_PRAGMA_UNROLL
+    for (uint r = 0; r < ROWS; ++r) {
+      typename Epilogue::Sum sum;
+      if constexpr (TAIL_BITING) {
+        sum = sums[i][r];
+        for (uint step = LANES / 2; step > 0; step /= 2)
+          sum += simd_shuffle_xor(sum, step);
+      } else {
+        // Lane partials are exact integers in float, so the cross-lane sum is an int simd_sum.
+        sum = simd_sum(int(sums[i][r]));
+      }
+      const uint token = first_token + i;
+      if (lane % LANES == 0 && live[r]) {
+        float value = epilogue.template finish<false>(sum, token, rows[r]);
+        if constexpr (TAIL_BITING) {
+          value *= tail_params.code_scale * float(reinterpret_cast<const device half*>(row_scales)[rows[r]]);
+        }
+        output[token * output_stride + first_row + r] = bfloat(value);
       }
     }
   }
