@@ -244,11 +244,11 @@ func AttentionPrepare<ElementT : IStorageFloat>(
   attention_rotate<64>(values, dims, lane);
   int codes[ATTENTION_DIMS];
   let scale = attention_quantize<64>(values, dims, codes);
-  let log_scale = has_log_scaling && is_query
-    ? 1.0 + log_scaling_alpha * log(max(
-        float(log_scaling_position_offset + token_height + 1) / float(log_scaling_position_floor), 1.0
-      ))
-    : 1.0;
+  var log_scale = 1.0;
+  if (has_log_scaling && is_query) {
+    let position = float(log_scaling_position_offset + token_height + 1);
+    log_scale += log_scaling_alpha * log(max(position / float(log_scaling_position_floor), 1.0));
+  }
 
   if (active) {
     if (is_query) {

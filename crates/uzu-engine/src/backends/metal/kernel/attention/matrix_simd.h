@@ -196,16 +196,17 @@ METAL_FUNC void attention_matrix_simd(
   const uint2 split_blocks = visible.split(total, split, num_splits);
   const uint query_height = is_trie ? trie[query_position].height : query_position;
   const uint oldest_visible = window.oldest_visible(prefix_length, query_height);
-  const RelativeBias relative_bias = has_relative_bias
-                                         ? RelativeBias::make(
-                                               relative_logits,
-                                               relative_extent,
-                                               num_kv_heads * params.gqa_factor,
-                                               kv_head_index * params.gqa_factor + query_row / params.q_len,
-                                               query_position,
-                                               prefix_length + query_height
-                                           )
-                                         : RelativeBias{};
+  RelativeBias relative_bias = {};
+  if (has_relative_bias) {
+    relative_bias = RelativeBias::make(
+        relative_logits,
+        relative_extent,
+        num_kv_heads * params.gqa_factor,
+        kv_head_index * params.gqa_factor + query_row / params.q_len,
+        query_position,
+        prefix_length + query_height
+    );
+  }
   Output output;
   output.clear();
   float running_max = -INFINITY;

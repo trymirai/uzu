@@ -268,14 +268,11 @@ PUBLIC KERNEL(AttentionPrepare)(
       v_codes[shape.v_code_index(key, kv_head, channel)] = uchar(codes[value_index] + kv_layout::V_CODE_BIAS);
     }
   }
-  const float log_scale =
-      has_log_scaling && is_query
-          ? 1.0f + log_scaling_alpha * precise::log(
-                                           max(float(log_scaling_position_offset + token_height + 1u) /
-                                                   float(log_scaling_position_floor),
-                                               1.0f)
-                                       )
-          : 1.0f;
+  float log_scale = 1.0f;
+  if (has_log_scaling && is_query) {
+    const float position = float(log_scaling_position_offset + token_height + 1u);
+    log_scale += log_scaling_alpha * precise::log(max(position / float(log_scaling_position_floor), 1.0f));
+  }
   if (lane_index == 0) {
     (is_query ? q_scales : is_key ? k_scales : v_scales)[scale_index] = bfloat(float(scale) * log_scale);
   }
