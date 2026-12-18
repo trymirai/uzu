@@ -7,14 +7,15 @@ import definitions;
   uint32_t src_width,
   uint32_t src_height,
   RWStructuredBuffer<T> patches,
-  uint32_t patches_length,
+  uint32_t rows,
   StructuredBuffer<float> image_mean,
   StructuredBuffer<float> image_std,
   uint32_t patch_size,
   uint32_t merge_size,
   uint32_t temporal_patch_size,
   [[Specialize]] bool pad_pixels,
-  [[Axis("patches_length", "256")]] uint32_t output_index,
+  [[Axis("3 * temporal_patch_size * patch_size * patch_size", "256")]] uint32_t patch_col,
+  [[Axis("rows", "1")]] uint32_t patch_row,
 ) {
   // TODO
 }

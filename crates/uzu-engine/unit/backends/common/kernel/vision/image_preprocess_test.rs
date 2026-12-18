@@ -34,7 +34,9 @@ fn check_image_preprocess<B: Backend>(
     let x_weights = create_buffer_with_data::<B, _>(&ctx, &x_table.weights);
     let y_windows = create_buffer_with_data::<B, _>(&ctx, &y_table.windows);
     let y_weights = create_buffer_with_data::<B, _>(&ctx, &y_table.weights);
-    let kernel = <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(&ctx, layout).unwrap();
+    let kernel =
+        <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(&ctx, layout, alpha_background.cell_size == 0)
+            .unwrap();
     kernel.encode(
         &source,
         src_width,

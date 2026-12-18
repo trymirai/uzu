@@ -8,13 +8,15 @@ using namespace uzu::vision;
 // Threads of a threadgroup: it makes this many target pixels of one row and sums this many source columns at a time
 #define VISION_IMAGE_PREPROCESS_THREADS 256
 
-// Source pixel (source_x, source_y) blended over the alpha background
+// Source pixel (source_x, source_y) blended over the alpha background: its light color when solid_background, else its
+// checkerboard
 METAL_FUNC float3 source_color(
     const device uchar* src_pixels,
     uint src_width,
     uint source_x,
     uint source_y,
     PixelLayout src_layout,
+    bool solid_background,
     const constant AlphaBackground& alpha_background
 ) {
   const device uchar* pixel_ptr = src_pixels + (source_y * src_width + source_x) * pixel_size(src_layout);
@@ -25,7 +27,9 @@ METAL_FUNC float3 source_color(
   );
   if (src_layout == PixelLayout::RGBA) {
     const uchar alpha = get_channel(pixel_ptr, src_layout, ColorChannel::Alpha);
-    const uchar3 background = background_alpha(source_x, source_y, alpha_background);
+    const constant uint* light = alpha_background.light;
+    const uchar3 background = solid_background ? uchar3(light[0], light[1], light[2])
+                                               : background_alpha(source_x, source_y, alpha_background);
     color = blend_alpha(color, alpha, background);
   }
   return float3(color);
@@ -53,6 +57,8 @@ METAL_FUNC float3 source_color(
 // @param x_window_capacity  — length of the longest window along x
 // @param y_windows, y_weights, y_window_capacity — the same for rows
 // @param src_layout         — source image layout of pixels
+// @param solid_background   — alpha_background.cell_size == 0: every transparent pixel is blended over its light
+//                             color, with no per-pixel checkerboard lookup
 // @param column_sums        — vertical sums of one chunk of source columns
 // @param strip, y           — VISION_IMAGE_PREPROCESS_THREADS target pixels of row y, one threadgroup each
 // @param lane               — thread of the threadgroup: one column sum per chunk, then one target pixel
@@ -71,6 +77,7 @@ PUBLIC KERNEL(VisionImagePreprocess)(
     const device float* y_weights,
     constant uint& y_window_capacity,
     const PixelLayout src_layout SPECIALIZE,
+    const bool solid_background SPECIALIZE,
     threadgroup float3 column_sums[VISION_IMAGE_PREPROCESS_THREADS],
     const uint strip GROUPS(dst_width.div_ceil(VISION_IMAGE_PREPROCESS_THREADS)),
     const uint y GROUPS(dst_height),
@@ -97,8 +104,9 @@ PUBLIC KERNEL(VisionImagePreprocess)(
     if (column_x < columns_end) {
       float3 column = float3(0.0f);
       for (uint source_y = first_y; source_y < end_y; ++source_y) {
-        column += source_color(src_pixels, src_width, column_x, source_y, src_layout, alpha_background) *
-                  weights_y[source_y - first_y];
+        column +=
+            source_color(src_pixels, src_width, column_x, source_y, src_layout, solid_background, alpha_background) *
+            weights_y[source_y - first_y];
       }
       column_sums[lane] = column;
     }

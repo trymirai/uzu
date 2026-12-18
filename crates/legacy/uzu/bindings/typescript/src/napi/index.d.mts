@@ -968,6 +968,12 @@ export declare class Downloader {
   stop(): Promise<void>
   /** Removes the model from this device, waiting for sessions and other engines using it to let go. */
   delete(): Promise<void>
+  /**
+   * Reads the model's files and compares them with the hashes they were listed with, which
+   * nothing does otherwise. Files that do not match are removed and their paths returned:
+   * the model is then no longer downloaded, and a download fetches those files again.
+   */
+  verify(): Promise<Array<string>>
   /** The states the model goes through until the work in progress on it ends. */
   progress(): Promise<DownloaderStream>
 }
@@ -1116,7 +1122,9 @@ export declare class EngineConfig {
   allowOllamaUsage: boolean
   allowLmstudioUsage: boolean
   downloadManagerType: DownloadManagerType
-  constructor(basePath: string | null | undefined, useMiraiRegistry: boolean, measureEnergy: boolean, miraiApiKey: string | null | undefined, localPath: string | null | undefined, huggingfaceApiKey: string | null | undefined, openaiApiKey: string | null | undefined, anthropicApiKey: string | null | undefined, geminiApiKey: string | null | undefined, xaiApiKey: string | null | undefined, basetenApiKey: string | null | undefined, openrouterApiKey: string | null | undefined, allowOllamaUsage: boolean, allowLmstudioUsage: boolean, downloadManagerType: DownloadManagerType)
+  /** How managed downloads are kept under the base path. */
+  storageMode: StorageMode
+  constructor(basePath: string | null | undefined, useMiraiRegistry: boolean, measureEnergy: boolean, miraiApiKey: string | null | undefined, localPath: string | null | undefined, huggingfaceApiKey: string | null | undefined, openaiApiKey: string | null | undefined, anthropicApiKey: string | null | undefined, geminiApiKey: string | null | undefined, xaiApiKey: string | null | undefined, basetenApiKey: string | null | undefined, openrouterApiKey: string | null | undefined, allowOllamaUsage: boolean, allowLmstudioUsage: boolean, downloadManagerType: DownloadManagerType, storageMode: StorageMode)
 
   static create(): EngineConfig
   static from_env(): EngineConfig
@@ -1135,6 +1143,7 @@ export declare class EngineConfig {
   withAllowOllamaUsage(allowOllamaUsage: boolean): EngineConfig
   withAllowLmstudioUsage(allowLmstudioUsage: boolean): EngineConfig
   withDownloadManagerType(downloadManagerType: DownloadManagerType): EngineConfig
+  withStorageMode(storageMode: StorageMode): EngineConfig
 }
 
 export declare class OfflineReasonFailed {
@@ -1198,3 +1207,21 @@ export type StorageError =
   | { type: 'DownloadFailed'; message: string }
   | { type: 'Io'; message: string }
   | { type: 'Stopped' }
+  | { type: 'UnsupportedFormat'; path: string; found: string; supported: number }
+  | { type: 'UnsupportedMode' }
+
+/** How downloaded models are kept on disk. */
+export declare enum StorageMode {
+  /**
+   * One checkout per repository under `models/`, brought from commit to commit in place.
+   * Engines that want different commits of a repository take turns at its checkout, and
+   * each takes the other's model away.
+   */
+  InPlace = 'InPlace',
+  /**
+   * A checkout per commit under `store/`, made of links to content that the checkouts share.
+   * Engines that want different commits each keep theirs, and a file the commits have in
+   * common is on disk once. Needs a file system with hard links.
+   */
+  ContentAddressed = 'ContentAddressed',
+}

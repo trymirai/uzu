@@ -53,7 +53,7 @@ fn check_patchify<B: Backend>() {
     let stds = create_buffer_with_data::<B, _>(&ctx, &IMAGE_STD);
     let mut patches = create_buffer::<B, bf16>(&ctx, PATCH_COUNT * PATCH_DIM);
     let patchify = <B::Kernels as Kernels<B>>::VisionPatchifyKernel::new(&ctx, DataType::BF16, false).unwrap();
-    patchify.encode(&rgb, 8, 12, &mut patches, (PATCH_COUNT * PATCH_DIM) as u32, &means, &stds, 2, 2, 2, &mut commands);
+    patchify.encode(&rgb, 8, 12, &mut patches, PATCH_COUNT as u32, &means, &stds, 2, 2, 2, &mut commands);
     submit_command_buffer(commands);
 
     assert_eq!(buffer_to_vec::<B, bf16>(&ctx, &patches), expected_patches(&pixels, 8, 12, 2));
@@ -78,7 +78,7 @@ fn check_patchify_padding<B: Backend>(frames: usize) {
         WIDTH as u32,
         HEIGHT as u32,
         &mut patches,
-        patches_length as u32,
+        PATCH_COUNT as u32,
         &means,
         &stds,
         2,

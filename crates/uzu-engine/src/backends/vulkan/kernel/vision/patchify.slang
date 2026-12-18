@@ -8,7 +8,7 @@ import vision.patch_grid;
   uint src_width,
   uint src_height,
   Ptr<T, Access.ReadWrite> patches,
-  uint patches_length,
+  uint rows,
   Ptr<float, Access.Read> image_mean,
   Ptr<float, Access.Read> image_std,
   uint patch_size,
@@ -16,7 +16,7 @@ import vision.patch_grid;
   uint temporal_patch_size,
   [[Specialize]] bool pad_pixels,
   [[Axis("3 * temporal_patch_size * patch_size * patch_size", "64")]] uint col,
-  [[Axis("patches_length / (3 * temporal_patch_size * patch_size * patch_size)", "4")]] uint patch_row,
+  [[Axis("rows", "4")]] uint patch_row,
 ) {
   static_assert(ENCODER_IMAGE_CHANNELS == 3, "ENCODER_IMAGE_CHANNELS must match the dispatch expression");
   let patch_area = patch_size * patch_size;

@@ -148,11 +148,12 @@ impl<B: Backend> VisionModel<B> {
             },
         };
 
+        let solid_background = alpha_background.cell_size == 0;
         let image_preprocess_rgb =
-            <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(context, PixelLayout::RGB)
+            <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(context, PixelLayout::RGB, solid_background)
                 .map_err(VisionLoadError::Backend)?;
         let image_preprocess_rgba =
-            <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(context, PixelLayout::RGBA)
+            <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(context, PixelLayout::RGBA, solid_background)
                 .map_err(VisionLoadError::Backend)?;
 
         let patchify = <B::Kernels as Kernels<B>>::VisionPatchifyKernel::new(context, data_type, pad_pixels)
@@ -310,7 +311,7 @@ impl<B: Backend> VisionModel<B> {
             width,
             height,
             &mut patches,
-            patch_rows * patch_dim,
+            patch_rows,
             &self.image_mean,
             &self.image_std,
             patch_size,

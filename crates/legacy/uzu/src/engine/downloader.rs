@@ -58,6 +58,14 @@ impl Downloader {
         Ok(self.storage.delete(&self.model).await?)
     }
 
+    /// Reads the model's files and compares them with the hashes they were listed with, which
+    /// nothing does otherwise. Files that do not match are removed and their paths returned:
+    /// the model is then no longer downloaded, and a download fetches those files again.
+    #[bindings::export(Method)]
+    pub async fn verify(&self) -> Result<Vec<String>, EngineError> {
+        Ok(self.storage.verify(&self.model).await?)
+    }
+
     /// The states the model goes through until the work in progress on it ends.
     #[bindings::export(Method)]
     pub async fn progress(&self) -> Result<DownloaderStream, EngineError> {

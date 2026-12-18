@@ -17,6 +17,7 @@ import generated.vision;
   StructuredBuffer<float> y_weights,
   uint32_t y_window_capacity,
   [[Specialize]] PixelLayout src_layout,
+  [[Specialize]] bool solid_background,
   [[Axis("dst_width", "64")]] uint32_t x,
   [[Axis("dst_height", "1")]] uint32_t y,
 ) {
