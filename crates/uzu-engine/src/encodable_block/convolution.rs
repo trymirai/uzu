@@ -128,7 +128,7 @@ impl<B: Backend> CausalConvState<B> {
 }
 
 pub struct StatefulCausalConv<B: Backend> {
-    channels: u32,
+    pub channels: u32,
     kernel_size: u32,
     weights: B::GlobalGpuBuffer,
     biases: Option<B::GlobalGpuBuffer>,
@@ -176,10 +176,6 @@ impl<B: Backend> StatefulCausalConv<B> {
             conv: conv(false)?,
             conv_trie: conv(true)?,
         })
-    }
-
-    pub fn channels(&self) -> u32 {
-        self.channels
     }
 
     pub fn create_state(

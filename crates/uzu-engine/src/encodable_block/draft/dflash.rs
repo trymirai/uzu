@@ -15,7 +15,7 @@ pub struct DFlash<B: Backend> {
     target_feature_projection: Box<dyn Linear<B>>,
     projected_feature_norm: Normalization<B>,
     state_kv_projection: Box<dyn Linear<B>>,
-    layer_kv_dim: u32,
+    pub layer_kv_dim: u32,
     mask_token_id: u32,
 }
 
@@ -74,10 +74,6 @@ impl<B: Backend> DFlash<B> {
             layer_kv_dim,
             mask_token_id: config.mask_token_id as u32,
         })
-    }
-
-    pub fn layer_kv_dim(&self) -> u32 {
-        self.layer_kv_dim
     }
 
     pub fn encode_key_values(

@@ -268,7 +268,7 @@ impl<B: Backend> DraftModel<B> {
         // Prefill rows that end before the draft attention window of the prefill's end are never read.
         if prefill_end.zip(self.attention_window).is_some_and(|(end, window)| context_length + window <= end) {
             for layer_state in state.layer_states.iter_mut() {
-                (layer_state.mixer_mut() as &mut dyn Any)
+                (layer_state.mixer.as_mut() as &mut dyn Any)
                     .downcast_mut::<AttentionState<B>>()
                     .expect("draft layer states must be attention states")
                     .skip(num_tokens);
@@ -283,13 +283,13 @@ impl<B: Backend> DraftModel<B> {
 
         // Map every cache before advancing any layer's accepted prefix.
         for layer_state in state.layer_states.iter_mut() {
-            layer_state.prepare(state.context_length, num_tokens).map_err(DraftEncodeError::Backend)?;
+            layer_state.mixer.prepare(state.context_length, num_tokens).map_err(DraftEncodeError::Backend)?;
         }
         let layers = self.layers.iter().zip(state.layer_states.iter_mut()).enumerate();
         match &self.variant {
             DraftVariant::DFlash(dflash) => {
                 let projected_kv = dflash.encode_key_values(packed_features, num_tokens, command_buffer)?;
-                let layer_kv_dim = dflash.layer_kv_dim();
+                let layer_kv_dim = dflash.layer_kv_dim;
                 let layer_kv_bytes = size_for_shape(&[layer_kv_dim], self.data_type);
                 let kv_row_stride = self.layers.len() as u32 * layer_kv_dim;
                 for (layer_index, (layer, layer_state)) in layers {
@@ -337,7 +337,7 @@ impl<B: Backend> DraftModel<B> {
         let attention = (layer.mixer.as_ref() as &dyn Any)
             .downcast_ref::<Attention<B>>()
             .expect("draft layers must use attention mixers");
-        let attention_state = (layer_state.mixer_mut() as &mut dyn Any)
+        let attention_state = (layer_state.mixer.as_mut() as &mut dyn Any)
             .downcast_mut::<AttentionState<B>>()
             .expect("draft layer states must be attention states");
         attention
@@ -433,7 +433,7 @@ impl<B: Backend> DraftModel<B> {
         let mut stream = ResidualStream::Single(block_embeddings);
         for (layer_index, (layer, layer_state)) in self.layers.iter().zip(state.layer_states.iter_mut()).enumerate() {
             let command_buffer = &mut *command_buffer.debug_group(&format!("layer {layer_index}"));
-            layer_state.prepare(state.context_length, batch_size).map_err(DraftEncodeError::Backend)?;
+            layer_state.mixer.prepare(state.context_length, batch_size).map_err(DraftEncodeError::Backend)?;
             stream = layer.encode(
                 stream,
                 None::<&B::ScratchBuffer>,

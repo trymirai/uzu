@@ -1,7 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder, GpuBuffer, Subbuffer,
-        kernel::{attention::TokenLogitBiasConfig, matmul::MatmulA},
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder, GpuBuffer, Subbuffer, kernel::matmul::MatmulA,
     },
     config::token_mixer::attention::{AttentionConfig, ProjectionLayout, RelativeBiasConfig, StackedProjectionConfig},
     data_type::DataType,
@@ -24,15 +23,14 @@ struct KeyValueSource {
 
 pub struct StackedProjection<B: Backend> {
     data_type: DataType,
-    key_value_dim: u32,
-    query_stack_dim: u32,
+    pub key_value_dim: u32,
     pub relative_offset: u32,
     sink_offset: u32,
     pub relative_bias: RelativeBiasConfig,
     pub relative_profiles: B::GlobalGpuBuffer,
     key_value_projections: Option<[OutputStack<B>; 2]>,
     key_value_sources: [KeyValueSource; 2],
-    convs: [StatefulCausalConv<B>; 2],
+    pub convs: [StatefulCausalConv<B>; 2],
 }
 
 pub struct StackedProjections<B: Backend> {
@@ -98,9 +96,8 @@ impl<B: Backend> StackedProjection<B> {
             ProjectionLayout::GroupedWithConvTaps => {
                 let projection_dim = key_value_dim + config.num_groups * kernel_size;
                 let projections_tree = parameter_tree.subtree("key_value_projections");
-                let mut projections = Vec::with_capacity(2);
-                for index in 0..2 {
-                    let projection_tree = projections_tree.subtree(&index.to_string());
+                let load = async |index: &str| -> Result<OutputStack<B>, AttentionNewError<B>> {
+                    let projection_tree = projections_tree.subtree(index);
                     let weights_tree = projection_tree.subtree("weights");
                     let (projection, _) = OutputStack::load(
                         hidden_dim,
@@ -117,34 +114,30 @@ impl<B: Backend> StackedProjection<B> {
                         context,
                     )
                     .await?;
-                    projections.push(projection);
-                }
+                    Ok(projection)
+                };
                 let source = KeyValueSource {
                     row_stride: projection_dim,
                     states_offset: 0,
                     taps_offset: Some(key_value_dim),
                 };
-                let projections: [_; 2] = projections.try_into().unwrap_or_else(|_| unreachable!());
-                (Some(projections), [source, source])
+                (Some([load("0").await?, load("1").await?]), [source, source])
             },
         };
 
-        let mut convs = Vec::with_capacity(2);
-        for name in ["key_conv", "value_conv"] {
-            convs.push(
-                StatefulCausalConv::new(
-                    key_value_dim,
-                    kernel_size,
-                    key_value_projections.is_some().then_some(config.head_dim),
-                    data_type,
-                    stacked_config.key_value_conv_config.conv_config.has_biases,
-                    &parameter_tree.subtree(name),
-                    context,
-                )
-                .await?,
-            );
-        }
-        let convs: [_; 2] = convs.try_into().unwrap_or_else(|_| unreachable!());
+        let conv = async |name| {
+            StatefulCausalConv::new(
+                key_value_dim,
+                kernel_size,
+                key_value_projections.is_some().then_some(config.head_dim),
+                data_type,
+                stacked_config.key_value_conv_config.conv_config.has_biases,
+                &parameter_tree.subtree(name),
+                context,
+            )
+            .await
+        };
+        let convs = [conv("key_conv").await?, conv("value_conv").await?];
 
         let relative_profiles = parameter_tree
             .read_buffer("relative_profiles", &[relative_channels, relative_extent], DataType::F32)
@@ -152,7 +145,6 @@ impl<B: Backend> StackedProjection<B> {
         Ok(Self {
             data_type,
             key_value_dim,
-            query_stack_dim,
             relative_offset,
             sink_offset,
             relative_bias: relative_config.clone(),
@@ -161,17 +153,6 @@ impl<B: Backend> StackedProjection<B> {
             key_value_sources,
             convs,
         })
-    }
-
-    pub fn token_logit_bias_config(&self) -> TokenLogitBiasConfig {
-        TokenLogitBiasConfig {
-            sink_row_stride: self.query_stack_dim,
-            relative_extent: self.relative_bias.extent,
-        }
-    }
-
-    pub fn key_value_dim(&self) -> u32 {
-        self.key_value_dim
     }
 
     pub fn project(
@@ -219,7 +200,7 @@ impl<B: Backend> StackedProjection<B> {
     pub fn encode_key_values(
         &self,
         projections: &StackedProjections<B>,
-        mut state: Option<&mut KeyValueConvState<B>>,
+        mut state: Option<&mut [CausalConvState<B>; 2]>,
         batch_dim: &BatchTopology<B>,
         command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, B::Error> {
@@ -238,7 +219,7 @@ impl<B: Backend> StackedProjection<B> {
                 input.subrange(offset(source.states_offset)..),
                 source.row_stride,
                 source.taps_offset.map(|taps| (input.subrange(offset(taps)..), source.row_stride)),
-                state.as_deref_mut().map(|state| &mut state.tails[index]),
+                state.as_deref_mut().map(|state| &mut state[index]),
                 (&mut key_values).subrange_mut(index * self.key_value_dim as usize * element_size..),
                 output_row_stride,
                 batch_dim,
@@ -253,21 +234,5 @@ impl<B: Backend> StackedProjection<B> {
         projections: &'a StackedProjections<B>,
     ) -> Subbuffer<'a, dyn GpuBuffer<B>, false> {
         (&projections.query as &dyn GpuBuffer<B>).subrange(self.sink_offset as usize * self.data_type.size_in_bytes()..)
-    }
-}
-
-pub struct KeyValueConvState<B: Backend> {
-    pub tails: [CausalConvState<B>; 2],
-}
-
-impl<B: Backend> KeyValueConvState<B> {
-    pub fn new(
-        stacked: &StackedProjection<B>,
-        context: &B::Context,
-    ) -> Result<Self, B::Error> {
-        let [key_conv, value_conv] = &stacked.convs;
-        Ok(Self {
-            tails: [key_conv.create_state(context)?, value_conv.create_state(context)?],
-        })
     }
 }

@@ -115,7 +115,7 @@ impl<B: Backend> StreamOpStates<B> {
 }
 
 pub struct LayerState<B: Backend> {
-    mixer: Box<dyn MixerState<B>>,
+    pub mixer: Box<dyn MixerState<B>>,
     output_conv_states: [Option<CausalConvState<B>>; 2],
 }
 
@@ -381,11 +381,11 @@ impl<B: Backend> Sublayer<B> {
                 output_conv
                     .encode(
                         &hidden,
-                        output_conv.channels(),
+                        output_conv.channels,
                         None::<(&B::ScratchBuffer, u32)>,
                         output_conv_state,
                         &mut output,
-                        output_conv.channels(),
+                        output_conv.channels,
                         batch_dim,
                         command_buffer,
                     )
@@ -401,13 +401,6 @@ impl<B: Backend> Sublayer<B> {
 
             Ok(hidden)
         })
-    }
-
-    fn create_output_conv_state(
-        &self,
-        context: &<B as Backend>::Context,
-    ) -> Result<Option<CausalConvState<B>>, B::Error> {
-        self.output_conv.as_ref().map(|conv| conv.create_state(context)).transpose()
     }
 }
 
@@ -639,26 +632,14 @@ impl<B: Backend> TransformerLayer<B> {
         Ok(LayerState {
             mixer: self.mixer.create_empty_state(max_context_length, context)?,
             output_conv_states: [
-                self.mixer_sublayer.create_output_conv_state(context)?,
-                self.mlp_sublayer.create_output_conv_state(context)?,
+                self.mixer_sublayer.output_conv.as_ref().map(|conv| conv.create_state(context)).transpose()?,
+                self.mlp_sublayer.output_conv.as_ref().map(|conv| conv.create_state(context)).transpose()?,
             ],
         })
     }
 }
 
 impl<B: Backend> LayerState<B> {
-    pub fn prepare(
-        &mut self,
-        context_length: u32,
-        suffix_length: u32,
-    ) -> Result<(), B::Error> {
-        self.mixer.prepare(context_length, suffix_length)
-    }
-
-    pub fn mixer_mut(&mut self) -> &mut dyn MixerState<B> {
-        self.mixer.as_mut()
-    }
-
     pub fn encode_accept(
         &mut self,
         batch_dim: &BatchTopology<B>,
