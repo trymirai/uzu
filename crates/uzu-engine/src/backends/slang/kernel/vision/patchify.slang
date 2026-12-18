@@ -11,8 +11,9 @@ import definitions;
   uint32_t patch_size,
   uint32_t merge_size,
   uint32_t temporal_patch_size,
-  uint32_t length,
-  [[Axis("length", "256")]] uint32_t output_index,
+  uint32_t rows,
+  [[Axis("3 * temporal_patch_size * patch_size * patch_size", "256")]] uint32_t patch_col,
+  [[Axis("rows", "1")]] uint32_t patch_row,
 ) {
   // TODO
 }

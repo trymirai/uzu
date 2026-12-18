@@ -1,5 +1,22 @@
 // Color channels of a vision encoder input image (RGB)
-static const uint CHANNELS = 3;
+static const uint ENCODER_IMAGE_CHANNELS = 3;
 
-// Maximum value of an 8-bit color channel
-static const float MAX_CHANNEL_VALUE = 255.0;
+static const uint MAX_CHANNEL_VALUE = 255;
+
+struct AlphaBackground {
+  uint cell_size;
+  uint light[3];
+  uint dark[3];
+};
+
+enum ColorChannel : uint32_t {
+  Red = 0,
+  Green = 1,
+  Blue = 2,
+  Alpha = 3,
+};
+
+enum PixelLayout : uint32_t {
+  RGB = 0,
+  RGBA = 1,
+};

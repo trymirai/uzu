@@ -19,6 +19,7 @@ pub mod radix_top_k_small;
 pub mod tree_verify_blocks;
 mod trellis;
 pub mod unified_sampling;
+pub mod vision_resize;
 
 pub use activation_transform::{ActivationQuantization, ActivationTransform};
 pub use attention::{AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig};

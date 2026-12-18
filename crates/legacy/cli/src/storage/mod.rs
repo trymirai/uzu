@@ -103,3 +103,36 @@ async fn run_app<B: ratatui::backend::Backend>(
 
     Ok(())
 }
+
+/// Verifies every model that has files on disk, one line per model.
+pub(crate) async fn run_verify() -> Result<()> {
+    use std::io::Write;
+
+    dotenvy::dotenv().ok();
+    let engine = Engine::new(EngineConfig::from_env()).await?;
+    if let Some(status) = crate::common::registry_status::registry_status(&engine).await {
+        eprintln!("{status}");
+    }
+    let mut damaged = 0;
+    for model in engine.models_downloadable().await? {
+        let downloader = engine.downloader(&model)?;
+        if downloader.state().await?.downloaded_bytes == 0 {
+            continue;
+        }
+        print!("{} ... ", model.identifier);
+        io::stdout().flush()?;
+        let removed = downloader.verify().await?;
+        if removed.is_empty() {
+            println!("ok");
+        } else {
+            damaged += 1;
+            println!("removed {}", removed.join(", "));
+        }
+    }
+    if damaged > 0 {
+        anyhow::bail!(
+            "{damaged} models had files that were not what was downloaded. Download them again to restore them."
+        );
+    }
+    Ok(())
+}

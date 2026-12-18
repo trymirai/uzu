@@ -63,17 +63,7 @@ impl Record {
     /// A recorded file counts only while it is there at its size: the record may have reached the
     /// disk when the file's place in the directory did not, and a person may have removed the file.
     pub async fn read(layout: &Layout) -> Option<Self> {
-        let contents = match fs::read(&layout.record).await {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
-            Err(error) => {
-                tracing::warn!(%error, path = %layout.record.display(), "unable to read checkout record");
-                return None;
-            },
-        };
-        let mut record: Self = serde_json::from_slice(&contents)
-            .inspect_err(|error| tracing::warn!(%error, path = %layout.record.display(), "invalid checkout record"))
-            .ok()?;
+        let mut record = Self::read_as_written(layout).await?;
         for file in &record.manifest.files {
             if record.downloaded.contains(&file.path)
                 && fs::file_length(layout.file(&file.path)).await.ok() != Some(file.size)
@@ -82,6 +72,22 @@ impl Record {
             }
         }
         Some(record)
+    }
+
+    /// The record of the checkout at `layout` as it was written, whatever has become of the
+    /// files it says have arrived.
+    pub async fn read_as_written(layout: &Layout) -> Option<Self> {
+        let contents = match fs::read(&layout.record).await {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+            Err(error) => {
+                tracing::warn!(%error, path = %layout.record.display(), "unable to read checkout record");
+                return None;
+            },
+        };
+        serde_json::from_slice(&contents)
+            .inspect_err(|error| tracing::warn!(%error, path = %layout.record.display(), "invalid checkout record"))
+            .ok()
     }
 
     /// Replaces the record of the checkout at `layout` in one step, and returns once the new one

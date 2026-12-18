@@ -54,6 +54,47 @@ pub async fn file_modified(path: impl AsRef<Path>) -> Result<SystemTime, io::Err
     tokio::fs::metadata(path.as_ref()).await?.modified()
 }
 
+/// Makes now the time the file was last modified at, leaving its contents alone.
+pub async fn touch(path: impl AsRef<Path>) -> Result<(), io::Error> {
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = path;
+        Err(io::Error::new(io::ErrorKind::Unsupported, "OPFS keeps no modification time that can be set"))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let path = path.as_ref().to_path_buf();
+        crate::rt::run_blocking(move || {
+            std::fs::OpenOptions::new().write(true).open(path)?.set_modified(std::time::SystemTime::now())
+        })
+        .await
+    }
+}
+
+/// Takes away everyone's permission to write to the file, under any name the file has.
+///
+/// The file can still be removed. On Windows that is the standard library's doing: its
+/// `remove_file` and `remove_dir_all` delete a name of a read-only file without touching the
+/// attribute, which the file's other names keep.
+pub async fn set_read_only(path: impl AsRef<Path>) -> Result<(), io::Error> {
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = path;
+        Err(io::Error::new(io::ErrorKind::Unsupported, "OPFS has no file permissions"))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let mut permissions = tokio::fs::metadata(path.as_ref()).await?.permissions();
+        if permissions.readonly() {
+            return Ok(());
+        }
+        permissions.set_readonly(true);
+        tokio::fs::set_permissions(path.as_ref(), permissions).await
+    }
+}
+
 pub async fn hard_link(
     original: impl AsRef<Path>,
     link: impl AsRef<Path>,
