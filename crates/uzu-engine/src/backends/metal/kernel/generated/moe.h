@@ -7,8 +7,7 @@ using namespace metal;
 namespace uzu::moe {
 enum class MoeExpertFormat : uint32_t {
   MiraiM = 0,
-  MiraiS = 1,
-  Nvfp4 = 2,
+  Nvfp4 = 1,
 };
 
 enum class MoeRoutingMode : uint32_t {
@@ -43,8 +42,6 @@ typedef struct {
   const device uint32_t* _Nullable up_output_signs;
   const device uint32_t* _Nullable down_input_signs;
   const device uint32_t* _Nullable down_output_signs;
-  const device uint32_t* _Nullable input_signs;
-  const device float* _Nullable codebooks;
 } MoeWeights;
 
 enum class MoeMatmul : uint32_t {
@@ -62,8 +59,5 @@ typedef struct {
   coherent(device) device uint32_t* _Nonnull expert_ids;
   coherent(device) device float* _Nonnull expert_scores;
   coherent(device) device bfloat* _Nonnull hidden_output;
-  coherent(device) device bfloat* _Nullable rotated_input;
-  coherent(device) device float* _Nullable rotated_input_sums;
-  coherent(device) device float* _Nullable hidden_sums;
 } MoeScratch;
 } // namespace uzu::moe

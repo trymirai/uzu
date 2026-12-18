@@ -20,7 +20,7 @@ use crate::{
     utils::{dispatch_dtype::dispatch_dtype, pointers::SendPtr},
 };
 
-pub enum WeightData {
+pub(super) enum WeightData {
     FullPrecision {
         ptr: SendPtr<u8>,
         leading_dimension: usize,

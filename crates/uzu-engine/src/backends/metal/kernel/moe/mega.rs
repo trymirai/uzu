@@ -33,9 +33,8 @@ fn arrival_words(
     batch_dim: usize,
     model_dim: usize,
     num_active_experts: usize,
-    trellis: bool,
 ) -> usize {
-    // BatchSync occupies eight 64-byte slots after the router counters.
+    // BatchSync occupies six 64-byte slots after the router counters.
     let chunk_counters = if (2..=8).contains(&batch_dim) {
         batch_dim * num_active_experts
     } else {
@@ -46,8 +45,8 @@ fn arrival_words(
     } else {
         batch_dim.div_ceil(16)
     };
-    let batched = (router_lines + 8) * 16 + chunk_counters;
-    let single = (3 + num_active_experts) * 16 + model_dim / 32 + usize::from(trellis);
+    let batched = (router_lines + 6) * 16 + chunk_counters;
+    let single = (3 + num_active_experts) * 16 + model_dim / 32;
     batched.max(single)
 }
 
@@ -119,7 +118,7 @@ impl MoeMega {
             shape.num_routed_total_experts,
             &mut cb,
         );
-        let (packed_routed, packed_shared) = if context.supports_mxu && shape.expert_format != MoeExpertFormat::MiraiS {
+        let (packed_routed, packed_shared) = if context.supports_mxu {
             let prepare = MoePrepareExpertsMetalKernel::new(context, shape.expert_format == MoeExpertFormat::MiraiM)?;
             let mut packed_routed_up = context.create_buffer_gpu(routed_up.size())?;
             let mut packed_routed_down = context.create_buffer_gpu(routed_down.size())?;
@@ -203,10 +202,9 @@ impl MoeMega {
             let router_parts = shape.router_parts(context, batch_dim, matmul);
             (matmul, router_parts)
         };
-        let trellis = shape.expert_format == MoeExpertFormat::MiraiS;
         // Even a sparse verifier batch can select the same expert for several rows.
         let mxu = matches!(matmul, MoeMatmul::Mxu16x16x16 | MoeMatmul::Mxu8x16x16);
-        let group_routes = batch_dim > 4 || (batch_dim > 1 && (mxu || trellis || pairs > routed / 8));
+        let group_routes = batch_dim > 4 || (batch_dim > 1 && (mxu || pairs > routed / 8));
 
         // The kernel counts and waits from its first instruction, so what it counts in is zeroed here: the expert
         // counts, the logits that the parts of a split router add up, and the arrival counters.
@@ -217,8 +215,7 @@ impl MoeMega {
         } else {
             0
         };
-        let arrival_words =
-            arrival_words(batch_dim as usize, shape.model_dim as usize, num_active_experts as usize, trellis);
+        let arrival_words = arrival_words(batch_dim as usize, shape.model_dim as usize, num_active_experts as usize);
         let mut counters =
             command_buffer.allocate_constant((count_words + split_logit_words + arrival_words) * size_of::<u32>())?;
         counters.as_slice_mut::<u32>().fill(0);
@@ -239,12 +236,6 @@ impl MoeMega {
                 command_buffer.allocate_scratch_for_shape(&[shape.num_routed_total_experts, batch_dim], DataType::U32)
             })
             .transpose()?;
-        let mut trellis_scratch = |shape: &[u32], data_type| {
-            trellis.then(|| command_buffer.allocate_scratch_for_shape(shape, data_type)).transpose()
-        };
-        let mut rotated_input = trellis_scratch(&[batch_dim, shape.model_dim], DataType::BF16)?;
-        let mut rotated_input_sums = trellis_scratch(&[batch_dim, 4], DataType::F32)?;
-        let mut hidden_sums = trellis_scratch(&[batch_dim, num_active_experts, 4], DataType::F32)?;
 
         let activation = shape.activation;
         let (gate_min, gate_max) = activation.gate_clipping.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
@@ -255,7 +246,6 @@ impl MoeMega {
             Entry::Vacant(entry) => entry.insert(MoeMegaMetalKernel::new(
                 command_buffer.context(),
                 matmul,
-                trellis,
                 batch_dim,
                 shape.model_dim,
                 shape.hidden_dim,
@@ -289,9 +279,6 @@ impl MoeMega {
             expert_ids: intermediates.expert_ids,
             expert_scores: &mut intermediates.expert_scores,
             hidden_output: &mut intermediates.hidden_output,
-            rotated_input: rotated_input.as_mut(),
-            rotated_input_sums: rotated_input_sums.as_mut(),
-            hidden_sums: hidden_sums.as_mut(),
         };
 
         kernel.encode(input, weights, scratch, &mut counters, output, command_buffer);

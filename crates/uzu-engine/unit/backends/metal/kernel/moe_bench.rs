@@ -23,7 +23,7 @@ use crate::{
     tests::{
         helpers::{create_buffer_with_data, create_sign_buffer},
         measurement::FlopsAndBytes,
-        moe::{ProjectionBuffers, ProjectionParameters, trellis_codebooks},
+        moe::{ProjectionBuffers, ProjectionParameters},
         util::shared_metal_context,
     },
 };
@@ -44,7 +44,6 @@ struct MoeShape {
     weight_scale: f32,
     activation: MoeExpertActivation,
     expert_format: MoeExpertFormat,
-    trellis_bits: Option<u32>,
 }
 
 const QWEN4_M_SHAPE: MoeShape = MoeShape {
@@ -60,21 +59,6 @@ const QWEN4_M_SHAPE: MoeShape = MoeShape {
     weight_scale: 1.0,
     activation: MoeExpertActivation::SWIGLU,
     expert_format: MoeExpertFormat::MiraiM,
-    trellis_bits: None,
-};
-
-const QWEN4_S_T4_SHAPE: MoeShape = MoeShape {
-    name: "Qwen4-35B-A3B-S-T4",
-    expert_format: MoeExpertFormat::MiraiS,
-    trellis_bits: Some(4),
-    ..QWEN4_M_SHAPE
-};
-
-const QWEN4_S_T7_SHAPE: MoeShape = MoeShape {
-    name: "Qwen4-35B-A3B-S-T7",
-    expert_format: MoeExpertFormat::MiraiS,
-    trellis_bits: Some(7),
-    ..QWEN4_M_SHAPE
 };
 
 const INKLING_SHAPE: MoeShape = MoeShape {
@@ -89,7 +73,6 @@ const INKLING_SHAPE: MoeShape = MoeShape {
     routing_mode: MoeRoutingMode::SigmoidBiasGating,
     weight_scale: 8.0,
     expert_format: MoeExpertFormat::Nvfp4,
-    trellis_bits: None,
     activation: MoeExpertActivation {
         gate_soft_cap: Some(4.0),
         up_soft_cap: Some(25.0),
@@ -110,7 +93,6 @@ const QWEN38_FLASH_NEXT_SHAPE: MoeShape = MoeShape {
     weight_scale: 1.0,
     activation: MoeExpertActivation::SWIGLU,
     expert_format: MoeExpertFormat::MiraiM,
-    trellis_bits: None,
 };
 
 #[derive(Clone, Copy)]
@@ -216,7 +198,7 @@ fn rand_signs(
 
 #[uzu_bench(measurement = FlopsAndBytes)]
 fn bench_moe(c: &mut Criterion<FlopsAndBytes>) {
-    for shape in [&QWEN4_M_SHAPE, &QWEN4_S_T4_SHAPE, &QWEN4_S_T7_SHAPE, &INKLING_SHAPE, &QWEN38_FLASH_NEXT_SHAPE] {
+    for shape in [&QWEN4_M_SHAPE, &INKLING_SHAPE, &QWEN38_FLASH_NEXT_SHAPE] {
         bench_moe_shape(c, shape);
     }
 }
@@ -225,7 +207,6 @@ fn bench_moe_shape(
     c: &mut Criterion<FlopsAndBytes>,
     shape: &MoeShape,
 ) {
-    let trellis_bits = shape.trellis_bits;
     let context = shared_metal_context();
     let model_dim = shape.model_dim as usize;
     let hidden_dim = shape.hidden_dim as usize;
@@ -244,29 +225,24 @@ fn bench_moe_shape(
         has_expert_bias.then(|| (0..num_routed).map(|_| rng.random_range(-1e-3f32..1e-3f32)).collect::<Vec<_>>());
     let gate_w = has_shared_gate.then(|| rand_bf16(&mut rng, model_dim, 1.0 / 64.0));
     let expert_format = shape.expert_format;
-    let shared_trellis_bits = trellis_bits.map(|_| 10);
-    let mut projection = |experts, rows, cols, trellis_bits: Option<u32>| match trellis_bits {
-        Some(bits) => ProjectionParameters::trellis_projection(&mut rng, experts, rows, cols, 1.0 / 64.0, |_| bits),
-        None => (
+    let mut projection = |experts, rows, cols| {
+        (
             rand_u8(&mut rng, experts * rows * (cols / 2)),
             ProjectionParameters::random(&mut rng, expert_format, experts, rows, cols),
-        ),
+        )
     };
-    let (routed_up_w, routed_up_params) = projection(num_routed, up_n, model_dim, trellis_bits);
-    let (routed_down_w, routed_down_params) = projection(num_routed, model_dim, hidden_dim, trellis_bits);
-    let (shared_up_w, shared_up_params) =
-        (num_shared > 0).then(|| projection(num_shared, up_n, model_dim, shared_trellis_bits)).unzip();
+    let (routed_up_w, routed_up_params) = projection(num_routed, up_n, model_dim);
+    let (routed_down_w, routed_down_params) = projection(num_routed, model_dim, hidden_dim);
+    let (shared_up_w, shared_up_params) = (num_shared > 0).then(|| projection(num_shared, up_n, model_dim)).unzip();
     let (shared_down_w, shared_down_params) =
-        (num_shared > 0).then(|| projection(num_shared, model_dim, hidden_dim, shared_trellis_bits)).unzip();
-    let mirai_m = expert_format == MoeExpertFormat::MiraiM;
-    let trellis = expert_format == MoeExpertFormat::MiraiS;
-    let expert_signs =
-        |rng: &mut SmallRng, n, used: bool| used.then(|| create_sign_buffer::<Metal>(&context, &rand_signs(rng, n)));
-    let gpu_up_signs = expert_signs(&mut rng, up_n, mirai_m);
-    let gpu_down_in_signs = expert_signs(&mut rng, hidden_dim, mirai_m || trellis);
-    let gpu_down_out_signs = expert_signs(&mut rng, model_dim, mirai_m);
-    let gpu_input_signs = expert_signs(&mut rng, model_dim, trellis);
-    let gpu_codebooks = trellis.then(|| create_buffer_with_data::<Metal, _>(&context, &trellis_codebooks()));
+        (num_shared > 0).then(|| projection(num_shared, model_dim, hidden_dim)).unzip();
+    let mut expert_signs = |n| {
+        (expert_format == MoeExpertFormat::MiraiM)
+            .then(|| create_sign_buffer::<Metal>(&context, &rand_signs(&mut rng, n)))
+    };
+    let gpu_up_signs = expert_signs(up_n);
+    let gpu_down_in_signs = expert_signs(hidden_dim);
+    let gpu_down_out_signs = expert_signs(model_dim);
 
     struct WeightsSet {
         router: Buffer,
@@ -374,8 +350,6 @@ fn bench_moe_shape(
         up_output_signs: gpu_up_signs.as_ref(),
         down_input_signs: gpu_down_in_signs.as_ref(),
         down_output_signs: gpu_down_out_signs.as_ref(),
-        input_signs: gpu_input_signs.as_ref(),
-        codebooks: gpu_codebooks.as_ref(),
     };
 
     let group_name = format!("Metal/Kernel/Moe/{}", shape.name);

@@ -1,6 +1,6 @@
 mod error;
 mod kernel;
-pub mod reference;
+mod reference;
 mod trellis_tail_biting;
 
 pub use error::MatmulCpuError;

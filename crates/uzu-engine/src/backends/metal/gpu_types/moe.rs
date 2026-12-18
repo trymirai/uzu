@@ -23,21 +23,13 @@ impl MoeMatmul {
     pub fn tgm_floats(
         self,
         batch_dim: u32,
-        model_dim: u32,
-        hidden_dim: u32,
-        trellis: bool,
     ) -> u32 {
         let max_rows = match self {
             Self::Mxu16x16x16 | Self::Mxu8x16x16 => 32,
             Self::SimdMat8x8x8 => 16,
             Self::Simd => 4,
         };
-        let proj = batch_dim.clamp(4, max_rows) * 64;
-        if trellis {
-            proj.max((model_dim.max(hidden_dim) / 32).min(32) * 32)
-        } else {
-            proj
-        }
+        batch_dim.clamp(4, max_rows) * 64
     }
 
     pub fn router_token_tiles(
@@ -113,10 +105,4 @@ pub struct MoeScratch<'a, S: GpuBuffer<Metal>, ExpertIds: BufferMut<Metal>> {
     pub expert_scores: &'a mut S,
     #[buffer(coherent, type = bf16)]
     pub hidden_output: &'a mut S,
-    #[buffer(coherent, type = bf16)]
-    pub rotated_input: Option<&'a mut S>,
-    #[buffer(coherent, type = f32)]
-    pub rotated_input_sums: Option<&'a mut S>,
-    #[buffer(coherent, type = f32)]
-    pub hidden_sums: Option<&'a mut S>,
 }
