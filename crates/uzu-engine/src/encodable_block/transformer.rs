@@ -319,7 +319,7 @@ impl<B: Backend> TransformerState<B> {
         suffix_length: u32,
     ) -> Result<(), B::Error> {
         for state in &mut self.states {
-            state.prepare(context_length, suffix_length)?;
+            state.mixer.prepare(context_length, suffix_length)?;
         }
 
         Ok(())

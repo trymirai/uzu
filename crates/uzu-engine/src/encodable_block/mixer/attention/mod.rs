@@ -10,7 +10,7 @@ use crate::{
         },
         kernel::{
             AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, AttentionPrepareKernel,
-            attention::KeyBlocks,
+            attention::{KeyBlocks, TokenLogitBiasConfig},
         },
     },
     config::{
@@ -315,7 +315,10 @@ impl<B: Backend> Attention<B> {
                 scale: config.scale,
                 data_type,
                 sparse_compression_ratio: indexer.as_ref().map(|indexer| indexer.config.compression_ratio),
-                token_logit_bias: stacked.as_ref().map(StackedProjection::token_logit_bias_config),
+                token_logit_bias: stacked.as_ref().map(|stacked| TokenLogitBiasConfig {
+                    sink_row_stride: projection_dim,
+                    relative_extent: stacked.relative_bias.extent,
+                }),
             },
         )
         .map_err(AttentionNewError::Kernel)?;
@@ -492,7 +495,7 @@ impl<B: Backend> Attention<B> {
                         self.prepare(
                             prepare_kv_only,
                             &key_values,
-                            2 * stacked.key_value_dim(),
+                            2 * stacked.key_value_dim,
                             None,
                             None,
                             &mut MaybeMut::Mut(&mut **kv),

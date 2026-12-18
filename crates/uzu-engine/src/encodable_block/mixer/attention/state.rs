@@ -8,9 +8,10 @@ use crate::{
     },
     encodable_block::{
         batch_topology::BatchTopology,
+        convolution::CausalConvState,
         mixer::{
             Mixer, MixerState,
-            attention::{Attention, indexer::IndexerCache, stacked::KeyValueConvState},
+            attention::{Attention, indexer::IndexerCache},
         },
     },
 };
@@ -123,7 +124,7 @@ pub struct AttentionState<B: Backend> {
     pub indexer: Option<IndexerCache<B>>,
     cache: KVCacheState,
     pub kv: KVCache<B>,
-    pub conv: Option<KeyValueConvState<B>>,
+    pub conv: Option<[CausalConvState<B>; 2]>,
     kv_cache_update: <B::Kernels as Kernels<B>>::KVCacheUpdateKernel,
 }
 
@@ -190,7 +191,14 @@ impl<B: Backend> AttentionState<B> {
             false,
         )?;
 
-        let conv = attention.stacked.as_ref().map(|stacked| KeyValueConvState::new(stacked, context)).transpose()?;
+        let conv = attention
+            .stacked
+            .as_ref()
+            .map(|stacked| -> Result<_, B::Error> {
+                let [key_conv, value_conv] = &stacked.convs;
+                Ok([key_conv.create_state(context)?, value_conv.create_state(context)?])
+            })
+            .transpose()?;
 
         Ok(Self {
             indexer: if let Some(indexer) = &attention.indexer {
@@ -272,7 +280,7 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
             );
         }
 
-        for tail in self.conv.iter_mut().flat_map(|conv| &mut conv.tails) {
+        for tail in self.conv.iter_mut().flatten() {
             tail.encode_accept(batch_dim, accepted_indices, command_buffer);
         }
 

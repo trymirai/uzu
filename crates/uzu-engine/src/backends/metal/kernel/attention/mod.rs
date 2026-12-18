@@ -51,9 +51,10 @@ impl AttentionMetalKernel {
         use_mxu: bool,
     ) -> Result<Self, MetalError> {
         let has_token_logit_bias = config.token_logit_bias.is_some();
-        if has_token_logit_bias && config.sparse_compression_ratio.is_some() {
-            return Err(MetalError::CannotCreateFunction("token logit bias excludes sparsity".to_string()));
-        }
+        assert!(
+            !has_token_logit_bias || config.sparse_compression_ratio.is_none(),
+            "token logit bias with sparse attention"
+        );
         let slices = (config.head_dim
             / if use_mxu {
                 kv_layout::SLICE_DIMS
