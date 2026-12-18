@@ -151,8 +151,7 @@ KERNEL(AttentionVector)(
         const bool visible = window.sees(oldest_visible[q], key_positions[i]) &&
                              (!(is_trie && is_causal) || seeing_rows[i].contains(q_position[q]));
         const size_t scale_index = shape.scale_index(key, kv_head);
-        scores[q][i] = visible ? scores[q][i] * query_scale[q] * float(key_scales[scale_index]) +
-                                     (has_relative_bias ? relative_biases[q].at(key_positions[i]) : 0.0f)
+        scores[q][i] = visible ? scores[q][i] * query_scale[q] * float(key_scales[scale_index]) + relative_biases[q].at(key_positions[i])
                                : -INFINITY;
         value_scale[i] = visible ? float(value_scales[scale_index]) : 0.0f;
       }
