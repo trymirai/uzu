@@ -1,13 +1,11 @@
-#[cfg(any(backend = "metal", backend = "vulkan", backend = "cpu"))]
 use std::collections::{HashMap, hash_map::Entry};
 
-#[cfg(any(backend = "metal", backend = "vulkan", backend = "cpu"))]
 use parking_lot::Mutex;
 
-#[cfg(any(backend = "metal", backend = "vulkan", backend = "cpu"))]
-use crate::backends::common::{CommandBufferEncoding, Kernels, kernel::UnifiedSamplingKernel};
 use crate::{
-    backends::common::{Backend, BufferMut, BufferRef, Encoder},
+    backends::common::{
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder, Kernels, kernel::UnifiedSamplingKernel,
+    },
     data_type::DataType,
 };
 
@@ -33,7 +31,6 @@ pub trait UnifiedSampling<B: Backend>: Sized + Send + Sync {
     ) -> Result<(), B::Error>;
 }
 
-#[cfg(any(backend = "metal", backend = "vulkan", backend = "cpu"))]
 #[derive(PartialEq, Eq, Hash)]
 struct UnifiedSamplingKey {
     threadgroups_per_row: u32,
@@ -45,13 +42,11 @@ struct UnifiedSamplingKey {
     has_min_p: bool,
 }
 
-#[cfg(any(backend = "metal", backend = "vulkan", backend = "cpu"))]
 pub struct UnifiedSamplingKernels<B: Backend> {
     data_type: DataType,
     kernels: Mutex<HashMap<UnifiedSamplingKey, <B::Kernels as Kernels<B>>::UnifiedSamplingKernel>>,
 }
 
-#[cfg(any(backend = "metal", backend = "vulkan", backend = "cpu"))]
 impl<B: Backend> UnifiedSamplingKernels<B> {
     pub fn new(data_type: DataType) -> Self {
         Self {
@@ -60,7 +55,7 @@ impl<B: Backend> UnifiedSamplingKernels<B> {
         }
     }
 
-    pub fn encode(
+    pub fn encode_split(
         &self,
         logits: impl BufferRef<B>,
         output: impl BufferMut<B>,
@@ -129,5 +124,45 @@ impl<B: Backend> UnifiedSamplingKernels<B> {
             command_buffer,
         );
         Ok(())
+    }
+}
+
+impl<B: Backend> UnifiedSampling<B> for UnifiedSamplingKernels<B> {
+    fn new(
+        _context: &B::Context,
+        data_type: DataType,
+    ) -> Result<Self, B::Error> {
+        Ok(Self::new(data_type))
+    }
+
+    fn encode(
+        &self,
+        logits: impl BufferRef<B>,
+        output: impl BufferMut<B>,
+        seeds: Option<impl BufferRef<B>>,
+        bitmask: Option<impl BufferRef<B>>,
+        temperature: Option<f32>,
+        top_k: Option<u32>,
+        top_p: Option<f32>,
+        min_p: Option<f32>,
+        vocab_size: u32,
+        rows: u32,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<(), B::Error> {
+        self.encode_split(
+            logits,
+            output,
+            seeds,
+            bitmask,
+            temperature,
+            top_k,
+            top_p,
+            min_p,
+            vocab_size,
+            rows,
+            1,
+            0,
+            command_buffer,
+        )
     }
 }

@@ -9,7 +9,7 @@ use crate::{
                 matmul::{MatmulArguments, MatmulKernel},
                 moe::{MoeExpertActivation, MoeKernel},
                 radix_top_k_small::RadixTopKSmall,
-                unified_sampling::UnifiedSampling,
+                unified_sampling::UnifiedSamplingKernels,
             },
         },
         webgpu::{
@@ -31,7 +31,7 @@ impl Kernels<WebGPU> for WebGPUKernels {
     type MatmulKernel = Unsupported<WebGPU>;
     type MoeKernel = Unsupported<WebGPU>;
     type RadixTopKSmall = Unsupported<WebGPU>;
-    type UnifiedSampling = Unsupported<WebGPU>;
+    type UnifiedSampling = UnifiedSamplingKernels<WebGPU>;
 }
 
 impl AttentionKernel<WebGPU> for Unsupported<WebGPU> {
@@ -137,32 +137,6 @@ impl RadixTopKSmall<WebGPU> for Unsupported<WebGPU> {
         _columns: u32,
         _k: u32,
         _sorted: bool,
-        _command_buffer: &mut WebGPUCommandBufferEncoding,
-    ) -> Result<(), WebGPUError> {
-        Err(WebGPUError::NotSupported)
-    }
-}
-
-impl UnifiedSampling<WebGPU> for Unsupported<WebGPU> {
-    fn new(
-        _context: &WebGPUContext,
-        _data_type: DataType,
-    ) -> Result<Self, WebGPUError> {
-        Err(WebGPUError::NotSupported)
-    }
-
-    fn encode(
-        &self,
-        _logits: impl BufferRef<WebGPU>,
-        _output: impl BufferMut<WebGPU>,
-        _seeds: Option<impl BufferRef<WebGPU>>,
-        _bitmask: Option<impl BufferRef<WebGPU>>,
-        _temperature: Option<f32>,
-        _top_k: Option<u32>,
-        _top_p: Option<f32>,
-        _min_p: Option<f32>,
-        _vocab_size: u32,
-        _rows: u32,
         _command_buffer: &mut WebGPUCommandBufferEncoding,
     ) -> Result<(), WebGPUError> {
         Err(WebGPUError::NotSupported)

@@ -53,7 +53,7 @@ impl UnifiedSampling<Metal> for MetalUnifiedSampling {
         } else {
             1
         };
-        self.0.encode(
+        self.0.encode_split(
             logits,
             output,
             seeds,

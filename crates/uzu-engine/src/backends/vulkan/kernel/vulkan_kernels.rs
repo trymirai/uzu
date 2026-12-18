@@ -1,10 +1,13 @@
 use crate::backends::{
-    common::{Kernels, kernel::tree_verify_blocks::TreeVerifyBlocks},
+    common::{
+        Kernels,
+        kernel::{tree_verify_blocks::TreeVerifyBlocks, unified_sampling::UnifiedSamplingKernels},
+    },
     vulkan::{
         Vulkan,
         kernel::{
             VkAttentionKernel, VkDeltaNetChunkedPrefill, VkDeltaNetUpdateKernel, VkIndexerKernel, VkLinearizeChain,
-            VkLinearizeTree, VkMatmulKernel, VkMoeKernel, VkRadixTopKSmall, VkUnifiedSampling,
+            VkLinearizeTree, VkMatmulKernel, VkMoeKernel, VkRadixTopKSmall,
         },
     },
 };
@@ -25,5 +28,5 @@ impl Kernels<Vulkan> for VulkanKernels {
     type MatmulKernel = VkMatmulKernel;
     type MoeKernel = VkMoeKernel;
     type RadixTopKSmall = VkRadixTopKSmall;
-    type UnifiedSampling = VkUnifiedSampling;
+    type UnifiedSampling = UnifiedSamplingKernels<Vulkan>;
 }
