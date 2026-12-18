@@ -25,15 +25,14 @@ pub struct Sampling<B: Backend> {
 
 impl<B: Backend> Sampling<B> {
     pub fn new(
-        context: &B::Context,
         vocab_size: u32,
         data_type: DataType,
-    ) -> Result<Self, B::Error> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             vocab_size,
             data_type,
-            unified_sampling: <B::Kernels as Kernels<B>>::UnifiedSampling::new(context, data_type)?,
-        })
+            unified_sampling: <B::Kernels as Kernels<B>>::UnifiedSampling::new(data_type),
+        }
     }
 }
 

@@ -22,7 +22,7 @@ import definitions;
   [[Specialize]] bool has_top_p,
   [[Specialize]] bool has_min_p,
   ThreadContext thread_context,
-  [[Groups("batch_size")]] uint32_t group_idx,
+  [[Groups("batch_size")]] uint32_t batch_idx,
   [[Threads("1024")]] uint32_t thread_idx,
 ) {
   // TODO

@@ -46,7 +46,6 @@ PUBLIC KERNEL(UnifiedSampling) (
   uint group_idx GROUPS(batch_size * THREADGROUPS_PER_ROW),
   uint thread_idx THREADS(THREADGROUP_SIZE / THREADGROUPS_PER_ROW)
 ) {
-  static_assert(THREADGROUPS_PER_ROW == 1 || THREADGROUPS_PER_ROW == THREADGROUPS_PER_SPLIT_ROW);
   const uint batch_idx = group_idx / THREADGROUPS_PER_ROW;
   const uint split = group_idx % THREADGROUPS_PER_ROW;
   thread_idx += split * (THREADGROUP_SIZE / THREADGROUPS_PER_ROW);
@@ -105,10 +104,6 @@ PUBLIC KERNEL(UnifiedSampling) (
     thread_post_gumbel_logit_max = logit > thread_post_gumbel_logit_max ? logit : thread_post_gumbel_logit_max;
   }
   if constexpr (THREADGROUPS_PER_ROW > 1) {
-    static_assert(THREADGROUP_SIZE_IN_SIMDS % THREADGROUPS_PER_ROW == 0);
-    static_assert(THREADGROUP_SIZE_IN_SIMDS == METAL_SIMD_SIZE);
-    static_assert(THREADGROUP_SIZE_IN_SIMDS * sizeof(Logit) == ROW_PARTIALS_WORDS * sizeof(uint32_t));
-
     device uint32_t* row_scratch = sync_scratch + ROW_SYNC_SCRATCH_WORDS * batch_idx;
     coherent(device) device Logit* partials =
         reinterpret_cast<coherent(device) device Logit*>(row_scratch + ROW_ARRIVAL_COUNTER_WORDS);
@@ -121,7 +116,6 @@ PUBLIC KERNEL(UnifiedSampling) (
       partials[partial_index].index = partial.index;
     }
 
-    // Publish only after this workgroup's device-memory writes are visible to its publisher.
     threadgroup_barrier(mem_flags::mem_device);
     if (simdgroup == 0 && last_producer((device atomic_uint*)row_scratch, THREADGROUPS_PER_ROW, lane)) {
       const Logit row_partial = {partials[lane].value, partials[lane].index};

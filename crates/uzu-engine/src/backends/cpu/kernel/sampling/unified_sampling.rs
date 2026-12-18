@@ -12,7 +12,7 @@ use crate::{
 // NOTE: top_k + top_p combination is not exactly matching lalamo ("parallel" here, should be top-k then top-p)
 #[kernel(UnifiedSampling)]
 #[variants(T, f32, bf16)]
-#[variants(THREADGROUPS_PER_ROW, 1, 4)]
+#[variants(THREADGROUPS_PER_ROW, 1)]
 pub fn unified_sampling<T: DataTypeRepr + Float, const THREADGROUPS_PER_ROW: u32>(
     logits: *const T,
     output: *mut u32,

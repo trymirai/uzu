@@ -7,7 +7,6 @@ use crate::{
         metal::{
             Metal,
             command_buffer::MetalCommandBufferEncoding,
-            context::MetalContext,
             error::MetalError,
             gpu_types::sampling::{ROW_SYNC_SCRATCH_WORDS, THREADGROUPS_PER_SPLIT_ROW},
         },
@@ -18,11 +17,8 @@ use crate::{
 pub struct MetalUnifiedSampling(UnifiedSamplingKernels<Metal>);
 
 impl UnifiedSampling<Metal> for MetalUnifiedSampling {
-    fn new(
-        _context: &MetalContext,
-        data_type: DataType,
-    ) -> Result<Self, MetalError> {
-        Ok(Self(UnifiedSamplingKernels::new(data_type)))
+    fn new(data_type: DataType) -> Self {
+        Self(UnifiedSamplingKernels::new(data_type))
     }
 
     fn encode(

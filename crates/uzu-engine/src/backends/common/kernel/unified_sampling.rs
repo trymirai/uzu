@@ -10,10 +10,7 @@ use crate::{
 };
 
 pub trait UnifiedSampling<B: Backend>: Sized + Send + Sync {
-    fn new(
-        context: &B::Context,
-        data_type: DataType,
-    ) -> Result<Self, B::Error>;
+    fn new(data_type: DataType) -> Self;
 
     fn encode(
         &self,
@@ -48,13 +45,6 @@ pub struct UnifiedSamplingKernels<B: Backend> {
 }
 
 impl<B: Backend> UnifiedSamplingKernels<B> {
-    pub fn new(data_type: DataType) -> Self {
-        Self {
-            data_type,
-            kernels: Mutex::new(HashMap::new()),
-        }
-    }
-
     pub fn encode_split(
         &self,
         logits: impl BufferRef<B>,
@@ -120,11 +110,11 @@ impl<B: Backend> UnifiedSamplingKernels<B> {
 }
 
 impl<B: Backend> UnifiedSampling<B> for UnifiedSamplingKernels<B> {
-    fn new(
-        _context: &B::Context,
-        data_type: DataType,
-    ) -> Result<Self, B::Error> {
-        Ok(Self::new(data_type))
+    fn new(data_type: DataType) -> Self {
+        Self {
+            data_type,
+            kernels: Mutex::new(HashMap::new()),
+        }
     }
 
     fn encode(
