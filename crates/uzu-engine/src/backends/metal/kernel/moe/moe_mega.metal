@@ -28,6 +28,10 @@ struct MoeShape {
 
   METAL_FUNC uint num_active() const { return num_shared + num_routed_active; }
   METAL_FUNC uint hidden_blocks() const { return hidden_dim / 32u; }
+  METAL_FUNC uint hidden_ready_blocks() const {
+    return expert_format == MoeExpertFormat::MiraiS ? (hidden_dim / 128u) : (hidden_dim / 32u);
+  }
+  METAL_FUNC uint down_block_width() const { return expert_format == MoeExpertFormat::MiraiS ? 128u : 32u; }
 };
 
 struct RouterSchedule {
@@ -37,6 +41,8 @@ struct RouterSchedule {
 struct MoeCtx {
   const device uint4* input_pkts;
   const constant uzu::moe::MoeWeights* w;
+  const device MoeTailBitingExpert* tb_up;
+  const device MoeTailBitingExpert* tb_down;
   device atomic_float* logits;
   device atomic_uint* arrivals;
   device atomic_uint* expert_counts;
@@ -45,6 +51,10 @@ struct MoeCtx {
   coherent(device) device uint* expert_ids;
   coherent(device) device float* expert_scores;
   coherent(device) device bfloat* hidden_output;
+  coherent(device) device uchar* rotated_input;
+  coherent(device) device float2* input_scales;
+  coherent(device) device float2* hidden_scales;
+  coherent(device) device bfloat* up_gate_tmp;
   device atomic_float* down_accum;
   device bfloat* output;
   threadgroup float* tgm;
@@ -54,12 +64,26 @@ struct MoeCtx {
     return reinterpret_cast<const device uint4*>(w->router_weights);
   }
 
+  METAL_FUNC const coherent(device) device uint4* expert_input_pkts() const {
+    return sh.expert_format == MoeExpertFormat::MiraiS
+               ? reinterpret_cast<const coherent(device) device uint4*>(rotated_input)
+               : reinterpret_cast<const coherent(device) device uint4*>(input_pkts);
+  }
+
   METAL_FUNC ExpertSlice up_expert(uint e) const {
     return expert_projection<true>(*w, e, sh.num_shared, sh.model_dim, 2 * sh.hidden_dim, sh.expert_format);
   }
 
   METAL_FUNC ExpertSlice down_expert(uint e) const {
     return expert_projection<false>(*w, e, sh.num_shared, sh.hidden_dim, sh.model_dim, sh.expert_format);
+  }
+
+  METAL_FUNC TailBitingSlice up_tail_biting(uint e) const {
+    return tail_biting_projection<true>(*w, tb_up, e, sh.num_shared, sh.model_dim, 2 * sh.hidden_dim);
+  }
+
+  METAL_FUNC TailBitingSlice down_tail_biting(uint e) const {
+    return tail_biting_projection<false>(*w, tb_down, e, sh.num_shared, sh.hidden_dim, sh.model_dim);
   }
 
   METAL_FUNC device atomic_uint* active_expert_count() const { return expert_counts + sh.num_routed; }
@@ -507,8 +531,12 @@ METAL_FUNC void project_tiled_simd(
 template <MoeMatmul MATMUL, typename Projection>
 METAL_FUNC void project_expert_block(WorkChunk w, Projection projection) {
   // One row uses the dot product. Multiple rows share a weight tile on the matrix unit.
+  if (projection.ctx.sh.batch == 1u && !is_mxu(MATMUL)) {
+    projection.dot({w.token_slot(projection.ctx.grouped_pairs, 0)});
+    return;
+  }
   if constexpr (MATMUL == MoeMatmul::Mxu16x16x16) {
-    if (projection.ctx.sh.batch <= 4 && w.chunk_m == 1) {
+    if (projection.ctx.sh.expert_format != MoeExpertFormat::MiraiS && projection.ctx.sh.batch <= 4 && w.chunk_m == 1) {
       projection.dot({w.token_slot(projection.ctx.grouped_pairs, 0)});
       return;
     }
@@ -540,9 +568,82 @@ METAL_FUNC void project_expert_block(WorkChunk w, Projection projection) {
     } else {
       projection.dot({a});
     }
-    if (Projection::uses_shared_output && i + 2 < w.chunk_m)
+    if ((Projection::uses_shared_output || projection.ctx.sh.expert_format == MoeExpertFormat::MiraiS) &&
+        i + 2 < w.chunk_m)
       threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+}
+
+template <bool INT8>
+METAL_FUNC void rotate_mirai_s_input(MoeCtx ctx, uint workers, uint simdgroups, uint worker, uint sg, uint lane) {
+  const uint groups_per_row = ctx.sh.model_dim / 128u;
+  const uint total = ctx.sh.batch * groups_per_row;
+  const device bfloat* src = reinterpret_cast<const device bfloat*>(ctx.input_pkts);
+  for (uint idx = worker * simdgroups + sg; idx < total; idx += workers * simdgroups) {
+    const uint token = idx / groups_per_row;
+    const uint col = (idx % groups_per_row) * 128u + lane * 4u;
+    const size_t base = size_t(token) * ctx.sh.model_dim + col;
+    float4 v =
+        hadamard::apply_signs(float4(*reinterpret_cast<const device bfloat4*>(src + base)), ctx.w->up_input_signs, col);
+    v = hadamard::simdgroup_transform_vector(ushort(lane), v, 128u);
+    if constexpr (INT8) {
+      const auto qg = quantize_simd_group<4u>(v);
+      *reinterpret_cast<coherent(device) device vec<int8_t, 4>*>(
+          reinterpret_cast<coherent(device) device int8_t*>(ctx.rotated_input) + base
+      ) = qg.q;
+      if (lane == 0u)
+        ctx.input_scales[idx] = qg.scale;
+    } else {
+      *reinterpret_cast<coherent(device) device bfloat4*>(
+          reinterpret_cast<coherent(device) device bfloat*>(ctx.rotated_input) + base
+      ) = bfloat4(v);
+    }
+  }
+}
+
+// Finalizes a 128-col H128 block once all 4 32-col GateUp strips for (chunk, h_block/128) have written up_gate_tmp.
+// Returns true on the winning threadgroup (the 4th strip), which has populated hidden_output for this 128-col block.
+template <bool INT8>
+METAL_FUNC bool finish_mirai_s_gate_up(MoeCtx ctx, WorkChunk w, uint expert, uint h_block, uint sg, uint lane) {
+  const MoeShape sh = ctx.sh;
+  uint2 p0 = w.token_slot(ctx.grouped_pairs, 0u);
+  uint chunk_id = p0.x * sh.num_active() + p0.y;
+  uint h128_idx = h_block / 128u;
+  uint h128_blocks = sh.hidden_dim / 128u;
+  device atomic_uint* h128_base_arr =
+      sh.batch == 1u
+          ? (ctx.arrivals + (4u + sh.num_active()) * 16u + sh.model_dim / 32u)
+          : (ctx.arrivals + sh.batch * 16u + sizeof(BatchSync) / sizeof(atomic_uint) + sh.batch * sh.num_active());
+  device atomic_uint* h128_arr = h128_base_arr + chunk_id * h128_blocks + h128_idx;
+
+  threadgroup_barrier(mem_flags::mem_device);
+  threadgroup uint* won = reinterpret_cast<threadgroup uint*>(ctx.tgm);
+  if (sg == 0u && lane == 0u) {
+    *won = atomic_fetch_add_explicit(h128_arr, 1u, memory_order_acq_rel, mem_flags::mem_device) + 1u == 4u ? 1u : 0u;
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  if (!*won)
+    return false;
+
+  uint col = h128_idx * 128u + lane * 4u;
+  auto hidden_i8 = reinterpret_cast<coherent(device) device int8_t*>(ctx.hidden_output);
+  for (uint t = sg; t < w.chunk_m; t += 4u) {
+    uint2 pair = w.token_slot(ctx.grouped_pairs, t);
+    size_t row = size_t(pair.x) * sh.num_active() + pair.y;
+    auto src = ctx.up_gate_tmp + row * (2u * sh.hidden_dim) + col;
+    float4 u = float4(*reinterpret_cast<const coherent(device) device bfloat4*>(src));
+    float4 g = float4(*reinterpret_cast<const coherent(device) device bfloat4*>(src + sh.hidden_dim));
+    float4 h = activate_hidden_mirai_s_f32(u, g, sh.activation, *ctx.w, expert, sh.hidden_dim, col, lane);
+    if constexpr (INT8) {
+      const auto qg = quantize_simd_group<4u>(h);
+      *reinterpret_cast<coherent(device) device vec<int8_t, 4>*>(hidden_i8 + row * sh.hidden_dim + col) = qg.q;
+      if (lane == 0u)
+        ctx.hidden_scales[row * h128_blocks + h128_idx] = qg.scale;
+    } else {
+      *reinterpret_cast<coherent(device) device bfloat4*>(ctx.hidden_output + row * sh.hidden_dim + col) = bfloat4(h);
+    }
+  }
+  return true;
 }
 
 struct GateUpBlock {
@@ -552,9 +653,13 @@ struct GateUpBlock {
 
   METAL_FUNC uint first_row() const { return (sg / 2) * ctx.sh.hidden_dim + h_block + (sg % 2) * 16; }
 
+  METAL_FUNC coherent(device) device bfloat* up_gate_dst(uint2 pair, uint row_offset) const {
+    return ctx.up_gate_tmp + (size_t(pair.x) * ctx.sh.num_active() + pair.y) * (2u * ctx.sh.hidden_dim) + row_offset;
+  }
+
   METAL_FUNC void activate(uint i, uint2 pair) const {
-    auto up = ctx.tgm + i * 64 + lane;
     size_t row = size_t(pair.x) * ctx.sh.num_active() + pair.y;
+    auto up = ctx.tgm + i * 64 + lane;
     ctx.hidden_output[row * ctx.sh.hidden_dim + h_block + lane] = activate_hidden(
         up[0],
         up[32],
@@ -570,8 +675,21 @@ struct GateUpBlock {
   template <uint M>
   METAL_FUNC void dot(const thread uint2 (&pairs)[M]) const {
     uint row_start = first_row();
+    if (ctx.sh.expert_format == MoeExpertFormat::MiraiS) {
+      TailBitingSlice mat = ctx.up_tail_biting(expert);
+      project_mirai_s_dot<M, 1u>(
+          mat,
+          ctx.expert_input_pkts(),
+          pairs,
+          row_start,
+          false,
+          lane,
+          [](uint2 p) { return p.x; },
+          [&](uint t, uint col, float v) { *up_gate_dst(pairs[t], row_start + col) = bfloat(v); }
+      );
+      return;
+    }
     threadgroup float* tgm_dst = ctx.tgm + sg * 16;
-
     ExpertSlice mat = ctx.up_expert(expert);
     auto emit = [&](uint t, uint row, float v) { tgm_dst[t * 64 + row - row_start] = v; };
     if (ctx.sh.tiled_weights) {
@@ -588,12 +706,32 @@ struct GateUpBlock {
 
   template <uint PANELS>
   METAL_FUNC void matrix(WorkChunk w) const {
+    uint row_start = first_row();
+    if (ctx.sh.expert_format == MoeExpertFormat::MiraiS) {
+      project_mirai_s_nax_int8<PANELS, false, 1u>(
+          ctx.grouped_pairs,
+          w,
+          ctx.up_tail_biting(expert),
+          ctx.expert_input_pkts(),
+          ctx.input_scales,
+          row_start,
+          false,
+          lane,
+          [](uint2 pair) { return pair.x; },
+          [&](uint i, uint col, float4 vals) {
+            *reinterpret_cast<coherent(device) device bfloat4*>(
+                up_gate_dst(w.token_slot(ctx.grouped_pairs, i), row_start + col)
+            ) = bfloat4(vals);
+          }
+      );
+      return;
+    }
     project_nax<PANELS>(
         ctx.grouped_pairs,
         w,
         ctx.up_expert(expert),
         ctx.input_pkts,
-        first_row(),
+        row_start,
         lane,
         [](uint2 pair) { return pair.x; },
         [&](uint i, uint col, float4 vals) {
@@ -610,12 +748,32 @@ struct GateUpBlock {
   }
 
   METAL_FUNC void matrix_narrow(WorkChunk w) const {
+    uint row_start = first_row();
+    if (ctx.sh.expert_format == MoeExpertFormat::MiraiS) {
+      project_mirai_s_nax_int8<1, true, 1u>(
+          ctx.grouped_pairs,
+          w,
+          ctx.up_tail_biting(expert),
+          ctx.expert_input_pkts(),
+          ctx.input_scales,
+          row_start,
+          false,
+          lane,
+          [](uint2 pair) { return pair.x; },
+          [&](uint i, uint col, float4 vals) {
+            *reinterpret_cast<coherent(device) device bfloat4*>(
+                up_gate_dst(w.token_slot(ctx.grouped_pairs, i), row_start + col)
+            ) = bfloat4(vals);
+          }
+      );
+      return;
+    }
     project_nax_narrow(
         ctx,
         w,
         ctx.up_expert(expert),
         ctx.input_pkts,
-        first_row(),
+        row_start,
         lane,
         [](uint2 pair) { return pair.x; },
         [&](uint i, uint col, float4 vals) {
@@ -632,14 +790,32 @@ struct GateUpBlock {
   }
 
   METAL_FUNC void matrix_simd8(WorkChunk w) const {
+    uint row_start = first_row();
     for (uint tok0 = 0; tok0 < w.chunk_m; tok0 += 16) {
       uint tok_count = min(16u, w.chunk_m - tok0);
+      if (ctx.sh.expert_format == MoeExpertFormat::MiraiS) {
+        project_mirai_s_simd<1u>(
+            ctx.grouped_pairs,
+            w,
+            ctx.up_tail_biting(expert),
+            ctx.expert_input_pkts(),
+            row_start,
+            tok0,
+            tok_count,
+            lane,
+            [](uint2 pair) { return pair.x; },
+            [&](uint t_rel, uint col, float v) {
+              *up_gate_dst(w.token_slot(ctx.grouped_pairs, tok0 + t_rel), row_start + col) = bfloat(v);
+            }
+        );
+        continue;
+      }
       project_simd8(
           ctx.grouped_pairs,
           w,
           ctx.up_expert(expert),
           ctx.input_pkts,
-          first_row(),
+          row_start,
           tok0,
           tok_count,
           lane,
@@ -677,8 +853,8 @@ METAL_FUNC void read_ahead(
 ) {
   const MoeShape sh = ctx.sh;
   const bool biased = sh.routing_mode != MoeRoutingMode::Softmax && sh.routing_mode != MoeRoutingMode::Sigmoid;
-  // Only the tiled/MXU path is known to find a weight it loaded past the caches in the system cache afterwards.
-  const bool shared = TILED_READ_AHEAD && sh.num_shared > 0;
+  // Only the 4-bit tiled/MXU path has a fixed 512-byte-block shared weight layout for read-ahead.
+  const bool shared = TILED_READ_AHEAD && sh.num_shared > 0 && sh.expert_format != MoeExpertFormat::MiraiS;
   if (!biased && !shared)
     return;
 
@@ -801,13 +977,49 @@ METAL_FUNC void finish_down_output_block(MoeCtx ctx, float v, size_t idx, uint c
 
 struct DownBlock {
   MoeCtx ctx;
-  uint expert, row_start, row_count, lane;
+  uint expert, row_start, row_count, sg, lane;
   static constant constexpr bool uses_shared_output = false;
+
+  METAL_FUNC void emit_mirai_s_down(uint2 pair, uint t_rel) const {
+    const device uint* down_out_signs = ctx.w->down_output_signs + size_t(expert) * (ctx.sh.model_dim / 32u);
+    uint col = row_start + lane * 4u;
+    float4 v = *reinterpret_cast<threadgroup float4*>(ctx.tgm + t_rel * 128u + lane * 4u);
+    v = hadamard::simdgroup_transform_vector(ushort(lane), v, 128u);
+    v = hadamard::apply_signs(v, down_out_signs, col);
+    v *= ctx.expert_scores[size_t(pair.x) * ctx.sh.num_active() + pair.y];
+    auto dst = ctx.down_accum + size_t(pair.x) * ctx.sh.model_dim + col;
+    UZU_UNROLL(full)
+    for (uint j = 0; j < 4u; ++j)
+      atomic_fetch_add_explicit(dst + j, v[j], memory_order_relaxed);
+  }
+
+  METAL_FUNC void finish_mirai_s_down(WorkChunk w, uint tok0, uint tok_count) const {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint t = sg; t < tok_count; t += 4u)
+      emit_mirai_s_down(w.token_slot(ctx.grouped_pairs, tok0 + t), t);
+  }
 
   template <uint M>
   METAL_FUNC void dot(const thread uint2 (&pairs)[M]) const {
     if (row_start >= ctx.sh.model_dim)
       return;
+    if (ctx.sh.expert_format == MoeExpertFormat::MiraiS) {
+      auto hidden_row = [&](uint2 pair) { return pair.x * ctx.sh.num_active() + pair.y; };
+      project_mirai_s_dot<M>(
+          ctx.down_tail_biting(expert),
+          ctx.hidden_pkts(),
+          pairs,
+          row_start + sg * 32u,
+          false,
+          lane,
+          hidden_row,
+          [&](uint t, uint col, float v) { ctx.tgm[t * 128u + sg * 32u + col] = v; }
+      );
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg < M)
+        emit_mirai_s_down(pairs[sg], sg);
+      return;
+    }
     ExpertSlice mat = ctx.down_expert(expert);
     float scores[M];
     UZU_UNROLL(full)
@@ -832,6 +1044,24 @@ struct DownBlock {
     if (row_start >= ctx.sh.model_dim)
       return;
     auto hidden_row = [&](uint2 pair) { return pair.x * ctx.sh.num_active() + pair.y; };
+    if (ctx.sh.expert_format == MoeExpertFormat::MiraiS) {
+      project_mirai_s_nax_int8<PANELS, false>(
+          ctx.grouped_pairs,
+          w,
+          ctx.down_tail_biting(expert),
+          ctx.hidden_pkts(),
+          ctx.hidden_scales,
+          row_start + sg * 32u,
+          false,
+          lane,
+          hidden_row,
+          [&](uint i, uint col, float4 vals) {
+            *reinterpret_cast<threadgroup float4*>(ctx.tgm + i * 128u + sg * 32u + col) = vals;
+          }
+      );
+      finish_mirai_s_down(w, 0u, w.chunk_m);
+      return;
+    }
     project_nax<PANELS>(
         ctx.grouped_pairs,
         w,
@@ -856,6 +1086,24 @@ struct DownBlock {
     if (row_start >= ctx.sh.model_dim)
       return;
     auto hidden_row = [&](uint2 pair) { return pair.x * ctx.sh.num_active() + pair.y; };
+    if (ctx.sh.expert_format == MoeExpertFormat::MiraiS) {
+      project_mirai_s_nax_int8<1, true>(
+          ctx.grouped_pairs,
+          w,
+          ctx.down_tail_biting(expert),
+          ctx.hidden_pkts(),
+          ctx.hidden_scales,
+          row_start + sg * 32u,
+          false,
+          lane,
+          hidden_row,
+          [&](uint i, uint col, float4 vals) {
+            *reinterpret_cast<threadgroup float4*>(ctx.tgm + i * 128u + sg * 32u + col) = vals;
+          }
+      );
+      finish_mirai_s_down(w, 0u, w.chunk_m);
+      return;
+    }
     project_nax_narrow(
         ctx,
         w,
@@ -882,6 +1130,24 @@ struct DownBlock {
     auto hidden_row = [&](uint2 pair) { return pair.x * ctx.sh.num_active() + pair.y; };
     for (uint tok0 = 0; tok0 < w.chunk_m; tok0 += 16) {
       uint tok_count = min(16u, w.chunk_m - tok0);
+      if (ctx.sh.expert_format == MoeExpertFormat::MiraiS) {
+        project_mirai_s_simd(
+            ctx.grouped_pairs,
+            w,
+            ctx.down_tail_biting(expert),
+            ctx.hidden_pkts(),
+            row_start + sg * 32u,
+            tok0,
+            tok_count,
+            lane,
+            hidden_row,
+            [&](uint t_rel, uint col, float v) { ctx.tgm[t_rel * 128u + sg * 32u + col] = v; }
+        );
+        finish_mirai_s_down(w, tok0, tok_count);
+        if (tok0 + 16 < w.chunk_m)
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+        continue;
+      }
       project_simd8(
           ctx.grouped_pairs,
           w,
@@ -906,10 +1172,81 @@ struct DownBlock {
 
 template <MoeMatmul MATMUL>
 METAL_FUNC void down_resident_block(MoeCtx ctx, uint expert, uint slot, uint block, uint sg, uint lane) {
+  float score = ctx.expert_scores[slot];
+  if (ctx.sh.expert_format == MoeExpertFormat::MiraiS) {
+    uint base = block * 128u;
+    TailBitingSlice mat = ctx.down_tail_biting(expert);
+    auto out = ctx.tgm + sg * 32u;
+    WorkChunk single{slot, block, slot, 1, false};
+    if constexpr (MATMUL == MoeMatmul::Mxu8x16x16) {
+      project_mirai_s_nax_int8<1, true>(
+          ctx.grouped_pairs,
+          single,
+          mat,
+          ctx.hidden_pkts(),
+          ctx.hidden_scales,
+          base + sg * 32u,
+          false,
+          lane,
+          [&](uint2 pair) { return pair.y; },
+          [&](uint, uint col, float4 v) { *reinterpret_cast<threadgroup float4*>(out + col) = v; }
+      );
+    } else if constexpr (MATMUL == MoeMatmul::Mxu16x16x16) {
+      project_mirai_s_nax_int8<1, false>(
+          ctx.grouped_pairs,
+          single,
+          mat,
+          ctx.hidden_pkts(),
+          ctx.hidden_scales,
+          base + sg * 32u,
+          false,
+          lane,
+          [&](uint2 pair) { return pair.y; },
+          [&](uint, uint col, float4 v) { *reinterpret_cast<threadgroup float4*>(out + col) = v; }
+      );
+    } else {
+      uint2 pairs[1] = {uint2(0, slot)};
+      project_mirai_s_dot<1u>(
+          mat,
+          ctx.hidden_pkts(),
+          pairs,
+          base + sg * 32u,
+          false,
+          lane,
+          [](uint2 p) { return p.y; },
+          [&](uint, uint col, float v) { out[col] = v; }
+      );
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      uint col = base + lane * 4u;
+      float4 v = *reinterpret_cast<threadgroup float4*>(ctx.tgm + lane * 4u);
+      v = hadamard::simdgroup_transform_vector(ushort(lane), v, 128u);
+      v = hadamard::apply_signs(v, ctx.w->down_output_signs + size_t(expert) * (ctx.sh.model_dim / 32u), col);
+      v *= score;
+      auto dst = ctx.down_accum + size_t(slot) * ctx.sh.model_dim + col;
+      UZU_UNROLL(full)
+      for (uint j = 0; j < 4u; ++j)
+        atomic_store_explicit(dst + j, v[j], memory_order_relaxed);
+      simdgroup_barrier(mem_flags::mem_device);
+      if (last_producer(ctx.arrivals + (4 + ctx.sh.num_active()) * 16 + block, ctx.sh.num_active(), lane)) {
+        float4 sum = 0.0f;
+        UZU_UNROLL(16)
+        for (uint s = 0; s < ctx.sh.num_active(); ++s) {
+          auto src = ctx.down_accum + size_t(s) * ctx.sh.model_dim + col;
+          UZU_UNROLL(full)
+          for (uint j = 0; j < 4u; ++j)
+            sum[j] += atomic_load_explicit(src + j, memory_order_relaxed);
+        }
+        *reinterpret_cast<device bfloat4*>(ctx.output + col) = bfloat4(sum);
+      }
+    }
+    return;
+  }
+
   ExpertSlice mat = ctx.down_expert(expert);
   uint base = block * 32;
   auto out = ctx.tgm + sg * 32;
-  float score = ctx.expert_scores[slot];
   if constexpr (MATMUL == MoeMatmul::Mxu8x16x16) {
     WorkChunk single{slot, block, slot, 1, false};
     project_nax_narrow<2>(
@@ -950,7 +1287,7 @@ METAL_FUNC void down_resident_block(MoeCtx ctx, uint expert, uint slot, uint blo
   // zeroed and the sum does not depend on the order of arrival.
   atomic_store_explicit(ctx.down_accum + slot * mat.out_dim + base + lane, out[lane], memory_order_relaxed);
   simdgroup_barrier(mem_flags::mem_device);
-  if (last_producer(ctx.arrivals + (3 + ctx.sh.num_active()) * 16 + block, ctx.sh.num_active(), lane)) {
+  if (last_producer(ctx.arrivals + (4 + ctx.sh.num_active()) * 16 + block, ctx.sh.num_active(), lane)) {
     float sum = 0;
     UZU_UNROLL(16)
     for (uint s = 0; s < ctx.sh.num_active(); ++s)
@@ -960,7 +1297,8 @@ METAL_FUNC void down_resident_block(MoeCtx ctx, uint expert, uint slot, uint blo
 }
 
 // The batched down projection adds into one accumulator row per token. Every threadgroup clears its share when the
-// kernel starts, long before the first addition, which waits for all of them.
+// kernel starts (and rotates MiraiS input in the same pass), long before the first consumer waits for it.
+template <bool INT8>
 METAL_FUNC void clear_down_accum(
     MoeCtx ctx,
     device BatchSync& sync,
@@ -973,6 +1311,8 @@ METAL_FUNC void clear_down_accum(
   uint blocks = ctx.sh.batch * (ctx.sh.model_dim / 32u);
   for (uint block = worker * simdgroups + sg; block < blocks; block += workers * simdgroups)
     atomic_store_explicit(ctx.down_accum + size_t(block) * 32 + lane, 0.0f, memory_order_relaxed);
+  if (ctx.sh.expert_format == MoeExpertFormat::MiraiS)
+    rotate_mirai_s_input<INT8>(ctx, workers, simdgroups, worker, sg, lane);
   threadgroup_barrier(mem_flags::mem_device);
   if (sg == 0 && lane == 0)
     grid_publish(&sync.accum_cleared);
@@ -990,31 +1330,47 @@ METAL_FUNC void run_down_projection(
 ) {
   const MoeShape sh = ctx.sh;
   grid_wait(&sync.accum_cleared, workers, sg, lane);
-  // DownBlock does not use threadgroup memory, so SIMDgroups steal 16-row tiles independently without TG barriers.
-  uint n_tiles = div_ceil(sh.model_dim, 16u);
-  uint chunks = sh.num_shared + ctx.routed_chunks();
-  uint end = chunks * n_tiles;
-  uint total_sgs = workers * simdgroups;
-  uint sg_id = worker * simdgroups + sg;
-  uint step = clamp(end / (total_sgs * 8u), 1u, min(n_tiles, 4u));
+  const bool tg_work = sh.expert_format == MoeExpertFormat::MiraiS;
+  const uint block_rows = tg_work ? 128u : 16u;
+  const uint n_tiles = div_ceil(sh.model_dim, block_rows);
+  const uint chunks = sh.num_shared + ctx.routed_chunks();
+  const uint end = chunks * n_tiles;
+  const uint work_units = tg_work ? workers : workers * simdgroups;
+  const uint work_id = tg_work ? worker : worker * simdgroups + sg;
+  const uint step =
+      tg_work ? (end >= workers * 32u ? min(n_tiles, 4u) : 1u) : clamp(end / (work_units * 8u), 1u, min(n_tiles, 4u));
   device atomic_uint* ready = nullptr;
   for_each_work(
       0,
       end,
-      total_sgs,
-      sg_id,
+      work_units,
+      work_id,
       step,
-      [&] { return steal_simd_work(&sync.down_queue, step, lane); },
-      [&](uint b, bool) {
+      [&] {
+        return tg_work ? steal_threadgroup_work(
+                             &sync.down_queue,
+                             reinterpret_cast<threadgroup uint*>(ctx.tgm),
+                             step,
+                             sg,
+                             lane
+                         )
+                       : steal_simd_work(&sync.down_queue, step, lane);
+      },
+      [&](uint b, bool first) {
+        if (tg_work && !first)
+          threadgroup_barrier(mem_flags::mem_threadgroup);
         WorkChunk w = decode_work_chunk(b, n_tiles, ctx);
         if (sh.batch <= 8) {
           auto count = hidden_blocks_done(ctx, w);
           if (count != ready) {
-            simd_wait(count, sh.hidden_blocks(), lane);
+            if (tg_work)
+              grid_wait(count, sh.hidden_ready_blocks(), sg, lane);
+            else
+              simd_wait(count, sh.hidden_ready_blocks(), lane);
             ready = count;
           }
         }
-        project_expert_block<MATMUL>(w, DownBlock{ctx, w.expert, w.block_idx * 16u, 16, lane});
+        project_expert_block<MATMUL>(w, DownBlock{ctx, w.expert, w.block_idx * block_rows, block_rows, sg, lane});
       }
   );
 
@@ -1035,22 +1391,36 @@ METAL_FUNC void decode_token(MoeCtx ctx, uint workers, uint simdgroups, uint wor
   const MoeShape sh = ctx.sh;
   uint active = sh.num_active();
   uint hidden_blocks = sh.hidden_blocks();
+  device atomic_uint* input_ready = ctx.arrivals + (3 + active) * 16;
+  const uint rotate_producers = min(workers, div_ceil(sh.model_dim / 128u, simdgroups));
+  if (sh.expert_format == MoeExpertFormat::MiraiS && worker < rotate_producers) {
+    rotate_mirai_s_input<is_mxu(MATMUL)>(ctx, rotate_producers, simdgroups, worker, simdgroup, lane);
+    threadgroup_barrier(mem_flags::mem_device);
+    if (simdgroup == 0 && lane == 0)
+      grid_publish(input_ready);
+  }
+
   uint shared_up = sh.num_shared * hidden_blocks;
   uint early_shared = (sh.num_shared > 0 && workers >= 2u * shared_up) ? shared_up : 0u;
   uint route_cap = workers - early_shared;
   uint route_workers = min(route_cap, div_ceil(sh.num_routed, 4u) + (sh.has_shared_gate ? 1u : 0u));
   auto project_up = [&](uint slot, uint expert, uint h_block) {
-    WorkChunk single{slot, 0, slot, 1, false};
+    WorkChunk single{slot, h_block / 32u, slot, 1, false};
     project_expert_block<MATMUL>(single, GateUpBlock{ctx, expert, h_block, simdgroup, lane});
-    if (simdgroup == 0) {
-      simdgroup_barrier(mem_flags::mem_device);
-      if (lane == 0)
+    bool ready_to_publish = true;
+    if (sh.expert_format == MoeExpertFormat::MiraiS)
+      ready_to_publish = finish_mirai_s_gate_up<is_mxu(MATMUL)>(ctx, single, expert, h_block, simdgroup, lane);
+    if (ready_to_publish) {
+      threadgroup_barrier(mem_flags::mem_device);
+      if (simdgroup == 0 && lane == 0)
         grid_publish(ctx.arrivals + (2 + slot) * 16);
     }
-    // Keep SIMDgroups 1-3 from overwriting ctx.tgm before SIMDgroup 0 finishes GateUpBlock::activate.
+    // Keep SIMDgroups 1-3 from overwriting ctx.tgm before SIMDgroup 0 finishes GateUpBlock::activate / won flag.
     threadgroup_barrier(mem_flags::mem_threadgroup);
   };
   if (worker >= route_cap) {
+    if (sh.expert_format == MoeExpertFormat::MiraiS)
+      grid_wait(input_ready, rotate_producers, simdgroup, lane);
     uint b = worker - route_cap;
     uint slot = b / hidden_blocks;
     project_up(slot, slot, (b % hidden_blocks) * 32u);
@@ -1071,6 +1441,8 @@ METAL_FUNC void decode_token(MoeCtx ctx, uint workers, uint simdgroups, uint wor
     route_small_batch(ctx, ctx.arrivals + 16, route_cap, worker, simdgroup, lane);
   }
   grid_wait(ctx.arrivals + 16, 1, simdgroup, lane);
+  if (sh.expert_format == MoeExpertFormat::MiraiS)
+    grid_wait(input_ready, rotate_producers, simdgroup, lane);
 
   uint total_up = active * hidden_blocks;
   uint routed_up = total_up - early_shared;
@@ -1081,24 +1453,40 @@ METAL_FUNC void decode_token(MoeCtx ctx, uint workers, uint simdgroups, uint wor
   }
 
   // The threadgroups that run out of up blocks first take the first slots, whose up blocks finish first.
+  const bool tg_down = sh.expert_format == MoeExpertFormat::MiraiS;
   uint down_worker = (worker + workers - routed_up % workers) % workers;
-  uint total_sgs = workers * simdgroups;
-  uint model_blocks = sh.model_dim / 32u;
+  uint down_units = tg_down ? workers : workers * simdgroups;
+  uint down_id = tg_down ? down_worker : down_worker * simdgroups + simdgroup;
+  uint model_blocks = sh.model_dim / sh.down_block_width();
   uint total_down = active * model_blocks;
-  uint down_step = total_down > total_sgs * 2u ? 2u : 1u;
+  uint down_step = total_down > down_units * 2u ? 2u : 1u;
   device atomic_uint* down_queue = ctx.arrivals + (2 + active) * 16;
   uint ready_slot = ~0u;
   for_each_work(
       0,
       total_down,
-      total_sgs,
-      down_worker * simdgroups + simdgroup,
+      down_units,
+      down_id,
       down_step,
-      [&] { return steal_simd_work(down_queue, down_step, lane); },
-      [&](uint d, bool) {
+      [&] {
+        return tg_down ? steal_threadgroup_work(
+                             down_queue,
+                             reinterpret_cast<threadgroup uint*>(ctx.tgm),
+                             down_step,
+                             simdgroup,
+                             lane
+                         )
+                       : steal_simd_work(down_queue, down_step, lane);
+      },
+      [&](uint d, bool first) {
+        if (tg_down && !first)
+          threadgroup_barrier(mem_flags::mem_threadgroup);
         uint slot = d / model_blocks;
         if (slot != ready_slot) {
-          simd_wait(ctx.arrivals + (2 + slot) * 16, hidden_blocks, lane);
+          if (tg_down)
+            grid_wait(ctx.arrivals + (2 + slot) * 16, sh.hidden_ready_blocks(), simdgroup, lane);
+          else
+            simd_wait(ctx.arrivals + (2 + slot) * 16, sh.hidden_ready_blocks(), lane);
           ready_slot = slot;
         }
         uint block = (d % model_blocks + slot * 7u) % model_blocks;
@@ -1108,8 +1496,8 @@ METAL_FUNC void decode_token(MoeCtx ctx, uint workers, uint simdgroups, uint wor
 }
 
 // `router_weights` are packed in 256-column stripes.
-// Expert projections use MiraiM (affine U4 + H32) or Nvfp4 (16-weight scale groups).
-// MXU devices read the 16-row weight tiles produced by MoePrepareExperts.
+// Expert projections use MiraiM (affine U4 + H32), MiraiS (tail-biting trellis + H128), or Nvfp4 (16-weight scale
+// groups). MXU devices read the 16-row weight tiles produced by MoePrepareExperts for MiraiM/Nvfp4.
 template <uzu::moe::MoeMatmul MATMUL>
 VARIANTS(
     MATMUL,
@@ -1122,6 +1510,8 @@ PERSISTENT
 KERNEL(MoeMega)(
     const device bfloat* input,
     const constant uzu::moe::MoeWeights& weights,
+    const device MoeTailBitingExpert* tb_up OPTIONAL(expert_format == MoeExpertFormat::MiraiS),
+    const device MoeTailBitingExpert* tb_down OPTIONAL(expert_format == MoeExpertFormat::MiraiS),
     const constant uzu::moe::MoeScratch& scratch,
     device atomic_uint* counters,
     device bfloat* output,
@@ -1150,7 +1540,7 @@ KERNEL(MoeMega)(
     const bool group_routes SPECIALIZE,
     const uint router_parts SPECIALIZE,
     const bool tiled_weights AUTOSPECIALIZE(context.supports_mxu),
-    threadgroup float* tgm THREADGROUP(MATMUL.tgm_floats(batch_dim)),
+    threadgroup float* tgm THREADGROUP(MATMUL.tgm_floats(batch_dim, expert_format)),
     uint worker GROUPS(workers),
     uint lane THREADS(METAL_SIMD_SIZE),
     uint simdgroup THREADS(MOE_SIMDGROUPS)
@@ -1164,6 +1554,8 @@ KERNEL(MoeMega)(
   MoeCtx ctx{
       reinterpret_cast<const device uint4*>(input),
       &weights,
+      tb_up,
+      tb_down,
       router_parts > 1 ? reinterpret_cast<device atomic_float*>(counters + count_words) : scratch.logits,
       arrivals,
       counters,
@@ -1172,6 +1564,10 @@ KERNEL(MoeMega)(
       scratch.expert_ids,
       scratch.expert_scores,
       scratch.hidden_output,
+      scratch.rotated_input,
+      reinterpret_cast<coherent(device) device float2*>(scratch.input_scales),
+      reinterpret_cast<coherent(device) device float2*>(scratch.hidden_scales),
+      scratch.up_gate_tmp,
       scratch.down_accum,
       output,
       tgm,
@@ -1214,7 +1610,7 @@ KERNEL(MoeMega)(
                                 : div_ceil(row_tiles, 4u) * token_tiles;
   RouterSchedule rs{workers, row_tiles, token_tiles, tiles, router_parts};
   auto& sync = *reinterpret_cast<device BatchSync*>(arrivals + (router_side == 1 ? batch_dim : token_tiles) * 16);
-  clear_down_accum(ctx, sync, workers, MOE_SIMDGROUPS, worker, simdgroup, lane);
+  clear_down_accum<is_mxu(MATMUL)>(ctx, sync, workers, MOE_SIMDGROUPS, worker, simdgroup, lane);
   uint free_begin = tiles * router_parts;
   uint activators = router_side == 1 ? 0u : min(workers, div_ceil(batch_dim, MOE_SIMDGROUPS));
   uint free_end = workers - activators;
@@ -1224,14 +1620,20 @@ KERNEL(MoeMega)(
   bool project_shared = router_side > 1 || (MATMUL == MoeMatmul::Mxu16x16x16 && idle >= shared_blocks);
   uint shared_done = project_shared ? min(idle, shared_blocks) : 0u;
   auto gate_up = [&](WorkChunk w) {
-    project_expert_block<MATMUL>(w, GateUpBlock{ctx, w.expert, w.block_idx * 32, simdgroup, lane});
-    if (batch_dim <= 8) {
+    uint h_block = w.block_idx * 32u;
+    project_expert_block<MATMUL>(w, GateUpBlock{ctx, w.expert, h_block, simdgroup, lane});
+    bool ready_to_publish = true;
+    if (expert_format == MoeExpertFormat::MiraiS)
+      ready_to_publish = finish_mirai_s_gate_up<is_mxu(MATMUL)>(ctx, w, w.expert, h_block, simdgroup, lane);
+    if (batch_dim <= 8 && ready_to_publish) {
       threadgroup_barrier(mem_flags::mem_device);
       if (simdgroup == 0 && lane == 0)
         grid_publish(hidden_blocks_done(ctx, w));
     }
   };
   if (worker >= free_begin && worker < free_begin + shared_done) {
+    if (expert_format == MoeExpertFormat::MiraiS)
+      grid_wait(&sync.accum_cleared, workers, simdgroup, lane);
     WorkChunk w = decode_shared_work(worker - free_begin, ctx.sh.hidden_blocks(), batch_dim);
     gate_up(w);
   } else {
@@ -1254,6 +1656,8 @@ KERNEL(MoeMega)(
     }
   }
   grid_wait(&sync.pairs_ready, batch_dim, simdgroup, lane);
+  if (expert_format == MoeExpertFormat::MiraiS)
+    grid_wait(&sync.accum_cleared, workers, simdgroup, lane);
 
   for_each_expert_block(
       ctx,

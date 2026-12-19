@@ -13,7 +13,7 @@ use crate::{
         cpu::{
             Cpu,
             buffer::CpuBufferExt,
-            kernel::matmul::{MatmulCpuError, trellis_tail_biting},
+            kernel::{matmul::MatmulCpuError, trellis_tail_biting},
         },
     },
     data_type::DataType,
