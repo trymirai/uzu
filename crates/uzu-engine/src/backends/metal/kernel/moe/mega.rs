@@ -27,8 +27,9 @@ use crate::{
 
 #[derive(Default)]
 pub(super) struct MoeMega {
-    /// Keyed by batch size and the mode of the tree rule (0 off, 1 applied, 2 counted only).
-    kernels: Mutex<HashMap<(u32, u32), MoeMegaMetalKernel>>,
+    /// Keyed by batch size, the mode of the tree rule (0 off, 1 applied, 2 counted only) and its form (logarithmic gains,
+    /// mass floor).
+    kernels: Mutex<HashMap<(u32, u32, (bool, bool)), MoeMegaMetalKernel>>,
 }
 
 fn arrival_words(
@@ -210,6 +211,10 @@ impl MoeMega {
             Some(tree_set) if tree_set.parameters.apply => 1,
             Some(_) => 2,
         };
+        // The rule's form is compiled into the kernel: (logarithmic gains, mass floor).
+        let tree_set_form = tree_set
+            .as_ref()
+            .map_or((false, false), |tree_set| (tree_set.parameters.log_gain, tree_set.parameters.mass_floor > 0.0));
         let routed = shape.num_routed_total_experts as usize;
         let pairs = batch_dim as usize * shape.num_routed_active_experts as usize;
         let (matmul, router_parts) = {
@@ -293,7 +298,7 @@ impl MoeMega {
         let (gate_min, gate_max) = activation.gate_clipping.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
         let (up_min, up_max) = activation.up_clipping.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
         let mut kernels = self.kernels.lock();
-        let kernel = match kernels.entry((batch_dim, tree_set_mode)) {
+        let kernel = match kernels.entry((batch_dim, tree_set_mode, tree_set_form)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(MoeMegaMetalKernel::new(
                 command_buffer.context(),
@@ -322,6 +327,8 @@ impl MoeMega {
                 group_routes,
                 router_parts,
                 tree_set_mode,
+                tree_set_form.0,
+                tree_set_form.1,
             )?),
         };
         let scratch = MoeScratch {
@@ -377,7 +384,6 @@ impl MoeMega {
             parameters.map(|parameters| parameters.mass_floor),
             parameters.map(|parameters| parameters.min_size.unwrap_or(shape.num_routed_active_experts)),
             parameters.map(|parameters| parameters.max_set),
-            parameters.map(|parameters| u32::from(parameters.log_gain)),
             command_buffer,
         );
 
