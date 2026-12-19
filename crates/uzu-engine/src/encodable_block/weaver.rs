@@ -400,6 +400,7 @@ impl<B: Backend> Weaver<B> {
                         sinks: None,
                         cache,
                         gate: None::<&B::ConstantBuffer>,
+                        relative_logits: None::<&B::ConstantBuffer>,
                     },
                     command_buffer,
                 )

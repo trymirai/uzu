@@ -77,10 +77,12 @@ func AttentionPrepare<ElementT : IStorageFloat>(
     uint kv_token_offset,
     uint input_row_stride,
     uint suffix_length,
-    uint query_rows,
     [[Optional("pool_keys")]] uint prefix_tokens,
+    [[Optional("has_log_scaling")]] uint log_scaling_position_offset,
     [[Optional("has_trie")]] Ptr<TrieNode, Access.Read> trie,
     [[Optional("pool_keys && (rope_kind == RoPEKind::ContiguousGrid || rope_kind == RoPEKind::InterleavedGrid)")]] Ptr<uint, Access.ReadWrite> raw_rope_coordinates,
+    [[Optional("has_relative_bias")]] Ptr<float, Access.Read> relative_profiles,
+    [[Optional("has_relative_bias")]] Ptr<bf16, Access.ReadWrite> relative_logits,
     [[Groups("suffix_length")]] uint token,
     [[Groups("(num_q_heads + num_kv_heads * (if pool_keys { 1 } else { 2 })).div_ceil(2)")]] uint head_pair,
     [[Threads("64")]] uint tid,
@@ -96,6 +98,15 @@ func AttentionPrepare<ElementT : IStorageFloat>(
     [[Specialize]] bool pool_keys,
     [[Specialize]] uint compression_ratio,
     [[Specialize]] bool has_trie,
+    [[Specialize]] bool has_relative_bias,
+    [[Specialize]] [[Optional("has_relative_bias")]] uint relative_channels,
+    [[Specialize]] [[Optional("has_relative_bias")]] uint relative_extent,
+    [[Specialize]] [[Optional("has_relative_bias")]] uint relative_offset,
+    [[Specialize]] [[Optional("has_relative_bias")]] float relative_clip_threshold,
+    [[Specialize]] [[Optional("has_relative_bias")]] float relative_clip_epsilon,
+    [[Specialize]] bool has_log_scaling,
+    [[Specialize]] [[Optional("has_log_scaling")]] float log_scaling_alpha,
+    [[Specialize]] [[Optional("has_log_scaling")]] uint log_scaling_position_floor,
 ) {
   static_assert(SIMD_SIZE == 32, "logical 32-lane segments inside Threads(64)");
   let invocation = subgroup_invocation();
@@ -233,16 +244,20 @@ func AttentionPrepare<ElementT : IStorageFloat>(
   attention_rotate<64>(values, dims, lane);
   int codes[ATTENTION_DIMS];
   let scale = attention_quantize<64>(values, dims, codes);
+  var log_scale = 1.0;
+  if (has_log_scaling && is_query) {
+    let position = float(log_scaling_position_offset + token_height + 1);
+    log_scale += log_scaling_alpha * log(max(position / float(log_scaling_position_floor), 1.0));
+  }
 
   if (active) {
     if (is_query) {
-      let gqa_factor = num_q_heads / num_kv_heads;
-      let query_row = head / gqa_factor * query_rows + head % gqa_factor * suffix_length + token;
+      let query_row = head * suffix_length + token;
       for (uint a = 0; a < dims; a++) {
         q_codes[query_row * HEAD_DIM + first + a] = int8_t(codes[a]);
       }
       if (lane == 0) {
-        q_scales[query_row] = scale;
+        q_scales[query_row] = bf16.fromFloat(scale.toFloat() * log_scale);
       }
     } else {
       let kv_row = (kv_token_offset + token) * num_kv_heads + head - num_q_heads - (is_key ? 0 : num_kv_heads);
@@ -260,6 +275,32 @@ func AttentionPrepare<ElementT : IStorageFloat>(
         if (lane == 0) {
           v_scales[kv_row] = scale;
         }
+      }
+    }
+  }
+  if (has_relative_bias) {
+    let states = token * input_row_stride + relative_offset + head * relative_channels;
+    var squares = 0.0;
+    if (is_query) {
+      for (uint channel = lane; channel < relative_channels; channel += SIMD_SIZE) {
+        let state = qkvg[states + channel].toFloat();
+        squares = fma(state, state, squares);
+      }
+    }
+    let norm = sqrt(segment_reduce<Sum<float>, 64>(squares, SIMD_SIZE));
+    if (is_query) {
+      let factor = min(relative_clip_threshold / (norm + relative_clip_epsilon), 1.0) * log_scale;
+      let logits = (token * num_q_heads + head) * relative_extent;
+      for (uint distance = lane; distance < relative_extent; distance += SIMD_SIZE) {
+        var logit = 0.0;
+        for (uint channel = 0; channel < relative_channels; channel++) {
+          logit = fma(
+            qkvg[states + channel].toFloat() * factor,
+            relative_profiles[channel * relative_extent + distance],
+            logit
+          );
+        }
+        relative_logits[logits + distance] = bf16.fromFloat(logit);
       }
     }
   }

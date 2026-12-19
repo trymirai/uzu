@@ -116,6 +116,32 @@ struct VisibleKeyBlocks {
   }
 };
 
+struct RelativeBias {
+  const device bfloat* logits;
+  uint query_position;
+  uint extent;
+
+  METAL_FUNC static RelativeBias make(
+      const device bfloat* relative_logits,
+      uint relative_extent,
+      uint num_q_heads,
+      uint q_head,
+      uint query_index,
+      uint query_position
+  ) {
+    return {
+        relative_logits + (size_t(query_index) * num_q_heads + q_head) * relative_extent,
+        query_position,
+        relative_extent
+    };
+  }
+
+  METAL_FUNC float at(uint key_position) const thread {
+    const uint distance = query_position - key_position;
+    return distance < extent ? float(logits[distance]) * M_LOG2E_F : 0.0f;
+  }
+};
+
 // The incomplete block is always attended independently of top-k.
 struct PartialBlock {
   const device int* token_rows;
