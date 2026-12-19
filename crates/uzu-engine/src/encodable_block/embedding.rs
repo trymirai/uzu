@@ -304,7 +304,7 @@ impl<B: Backend> Embedding<B> {
                         values: input_buffer,
                         offset: 0,
                     },
-                    b: matrix.matmul_b(),
+                    b: matrix.operand.as_ref(),
                     b_leading_dimension: None,
                     b_transpose: true,
                     output: MatmulOutput::new(&mut output, MatmulDOps::none()),

@@ -93,7 +93,7 @@ func TreeVerify<T: IStorageFloat, let TOKENS: uint>(
   Ptr<float, Access.ReadWrite> log_decay_out,
   [[Optional("hadamard_size != 0")]] Ptr<int8_t, Access.ReadWrite> q_out,
   [[Optional("hadamard_size != 0")]] Ptr<float, Access.ReadWrite> scales_out,
-  [[Optional("hadamard_size != 0")]] Ptr<int, Access.Read> rht_factors,
+  [[Optional("hadamard_size != 0")]] Ptr<uint, Access.Read> rht_factors,
   float norm_epsilon,
   float activation_alpha,
   uint tree_size,

@@ -5,17 +5,13 @@ import generated.gemm;
 import generated.quantization;
 import generated.quantization_method;
 
-public interface IMatmulOperand {
-  public float value(uint row, uint inner);
+public interface IGemvWeights {
+  public float accumulate<T : IStorageFloat>(Ptr<T, Access.Read> x, uint row, uint lane, uint lanes);
 }
 
-public struct DenseOperand<T : IStorageFloat> : IMatmulOperand {
+public struct DenseOperand<T : IStorageFloat> {
   public Ptr<T, Access.Read> values;
   public uint k;
-
-  public float value(uint row, uint inner) {
-    return values[row * k + inner].toFloat();
-  }
 }
 
 public struct WeightGroup {
@@ -24,7 +20,7 @@ public struct WeightGroup {
   public uint zero_point;
 }
 
-public struct QuantizedWeights<B : IStorageFloat> : IMatmulOperand {
+public struct QuantizedWeights<B : IStorageFloat> : IGemvWeights {
   public Ptr<uint8_t, Access.Read> codes;
   public Ptr<B, Access.Read> scales;
   public Ptr<B, Access.Read> biases;
@@ -71,6 +67,13 @@ public struct QuantizedWeights<B : IStorageFloat> : IMatmulOperand {
       metadata.zero_point = bits == 4 ? read_nibble(zero_points, offset) : uint(zero_points[offset]);
     }
     return metadata;
+  }
+
+  public float accumulate<T : IStorageFloat>(Ptr<T, Access.Read> x, uint row, uint lane, uint lanes) {
+    var sum = 0.0;
+    for (uint j = lane; j < k; j += lanes)
+      sum = fma(x[j].toFloat(), value(row, j), sum);
+    return sum;
   }
 
   public float value(uint row, uint inner) {

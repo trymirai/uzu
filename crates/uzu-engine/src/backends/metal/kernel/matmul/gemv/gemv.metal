@@ -90,7 +90,7 @@ KERNEL(Gemv)(
     device DT* d,
     const device BT* output_bias
         OPTIONAL(output_transform.contains(GemmDTransform::BIAS)),
-    const device int32_t* hadamard_factors
+    const device uint* hadamard_factors
         OPTIONAL(output_transform.contains(GemmDTransform::RHT)),
     const device uint* gather_indices OPTIONAL(gathered),
     const constant uint& in_vec_size,

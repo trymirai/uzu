@@ -54,6 +54,11 @@ enum class GemmTiling : uint32_t {
   Tile8x32x128_Simdgroups1x2x4 = 12,
   Tile16x32x32_Simdgroups2x1 = 13,
   Tile8x32x64_Simdgroups1x1x4 = 14,
+  Tile16x32x128_Simdgroups1x2x2 = 15,
+  Tile16x16x256_Simdgroups1x1x4 = 16,
+  Tile64x32x256_Simdgroups1x2 = 17,
+  Tile64x16x256_Simdgroups1x1x4 = 18,
+  Tile64x32x128_Simdgroups1x2x2 = 19,
 };
 
 static constant constexpr uint32_t MXU_SIMDGROUP_BLOCK_K = 32;

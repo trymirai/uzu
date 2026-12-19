@@ -10,7 +10,7 @@ static METAL_FUNC void apply_output_random_hadamard_transform(
     Source source,
     uint source_stride,
     device T* output_block,
-    const device int32_t* rht_factors_block,
+    const device uint* rht_factors_block,
     const device BiasT* bias_block,
     bool apply_bias,
     ushort tile_block_rows,
@@ -33,7 +33,7 @@ static METAL_FUNC void apply_output_random_hadamard_transform(
       const float4 values = active ? float4(load_vec4(source_row + column)) : 0.0f;
       const float4 rotated = hadamard::simdgroup_transform_vector(simd_lane, values, HADAMARD_TRANSFORM_BLOCK_SIZE);
       if (active) {
-        float4 result = rotated * float4(load_vec4(rht_factors_block + column));
+        float4 result = hadamard::apply_signs(rotated, rht_factors_block, column);
         if (apply_bias) {
           result += float4(load_vec4(bias_block + column));
         }

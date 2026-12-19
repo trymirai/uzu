@@ -49,7 +49,7 @@ fn run(
         create_buffer::<Metal, u32>(context, packed_half_bytes(input.k, input.group_size, 4) / size_of::<u32>());
     let mut command_buffer = context.create_command_buffer(None, None).expect("command buffer");
     if packed {
-        let factors = create_buffer_with_data::<Metal, i32>(context, &vec![1; input.k as usize]);
+        let factors = create_buffer_with_data::<Metal, u32>(context, &vec![0; input.k as usize / 32]);
         ActivationTransform::<Metal>::quantize(context, DataType::BF16, BLOCK_SIZE, format)
             .expect("pack")
             .encode_pack_half(

@@ -9,10 +9,10 @@ use crate::{
             gpu_types::{
                 hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
                 moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
-                trellis::TrellisCodebook,
+                trellis_open::OpenTrellisCodebook,
             },
             kernel::{
-                matmul::TrellisFormat,
+                matmul::OpenTrellisLayout,
                 moe::{MoeExpertActivation, MoeKernel},
             },
         },
@@ -22,7 +22,10 @@ use crate::{
             command_buffer::CpuCommandBufferEncoding,
             context::CpuContext,
             error::CpuError,
-            kernel::{activation_transform::hadamard_transform, matmul::reference::WeightData},
+            kernel::{
+                activation_transform::{apply_signs, hadamard_transform},
+                matmul::reference::WeightData,
+            },
         },
     },
     utils::pointers::{SendPtr, SendPtrMut},
@@ -55,17 +58,21 @@ fn expert_activation(
 
 fn hadamard32_in_place(values: &mut [f32]) {
     for block in values.as_chunks_mut::<32>().0 {
-        super::activation_transform::hadamard_transform(block);
+        hadamard_transform(block);
     }
 }
 
 fn kronecker_rotate(
     values: &[f32],
-    signs: &[i32],
+    signs: &[u32],
 ) -> Vec<f32> {
-    let mut rotated: Vec<f32> = values.iter().zip(signs).map(|(&v, &s)| v * s as f32).collect();
+    let mut rotated = values.to_vec();
+    apply_signs(&mut rotated, signs);
     hadamard_transform(&mut rotated);
-    rotated.iter().map(|&v| bf16::from_f32(v).to_f32()).collect()
+    for value in &mut rotated {
+        *value = bf16::from_f32(*value).to_f32();
+    }
+    rotated
 }
 
 fn matvec(
@@ -136,14 +143,14 @@ impl ExpertProjection {
         expert: usize,
         rows: usize,
         cols: usize,
-        codebook: TrellisCodebook,
+        codebook: OpenTrellisCodebook,
     ) -> Vec<f32> {
         let [offset, transition_bits] = unsafe { *self.zero_points.unwrap().as_ptr().cast::<[u32; 2]>().add(expert) };
-        WeightData::Trellis {
+        WeightData::OpenTrellis {
             codes: SendPtr(self.weights.as_ptr().wrapping_add(offset as usize)),
             row_scales: SendPtr(self.scales.as_ptr().cast::<f32>().wrapping_add(expert * rows)),
             rows,
-            format: TrellisFormat {
+            format: OpenTrellisLayout {
                 vector_width: 2,
                 transition_bits,
                 restart_columns: None,
@@ -401,11 +408,11 @@ impl MoeKernel<Cpu> for CpuMoeKernel {
                 },
             )
         });
-        let up_output_signs = weights.up_output_signs.map(buffer_ptr::<i32>);
-        let down_input_signs = weights.down_input_signs.map(buffer_ptr::<i32>);
-        let down_output_signs = weights.down_output_signs.map(buffer_ptr::<i32>);
-        let input_signs = weights.input_signs.map(buffer_ptr::<i32>);
-        let codebooks = weights.codebooks.map(buffer_ptr::<[TrellisCodebook; 2]>);
+        let up_output_signs = weights.up_output_signs.map(buffer_ptr::<u32>);
+        let down_input_signs = weights.down_input_signs.map(buffer_ptr::<u32>);
+        let down_output_signs = weights.down_output_signs.map(buffer_ptr::<u32>);
+        let input_signs = weights.input_signs.map(buffer_ptr::<u32>);
+        let codebooks = weights.codebooks.map(buffer_ptr::<[OpenTrellisCodebook; 2]>);
         command_buffer.push_command(move || {
             let up_out_dim = 2 * hidden_dim;
 
@@ -415,8 +422,9 @@ impl MoeKernel<Cpu> for CpuMoeKernel {
             let router_bias = router_bias_ptr.map(|p| unsafe { std::slice::from_raw_parts(p.as_ptr(), num_routed) });
             let expert_bias = expert_bias_ptr.map(|p| unsafe { std::slice::from_raw_parts(p.as_ptr(), num_routed) });
             let gate = gate_ptr.map(|p| unsafe { std::slice::from_raw_parts(p.as_ptr(), model_dim) });
-            let signs =
-                |ptr: Option<SendPtr<i32>>, dim| ptr.map(|p| unsafe { std::slice::from_raw_parts(p.as_ptr(), dim) });
+            let signs = |ptr: Option<SendPtr<u32>>, dim: usize| {
+                ptr.map(|p| unsafe { std::slice::from_raw_parts(p.as_ptr(), dim / 32) })
+            };
             let up_signs = signs(up_output_signs, up_out_dim);
             let down_in_signs = signs(down_input_signs, hidden_dim);
             let down_out_signs = signs(down_output_signs, model_dim);
@@ -461,17 +469,13 @@ impl MoeKernel<Cpu> for CpuMoeKernel {
                     };
                     if mirai_m {
                         hadamard32_in_place(&mut up_gate);
-                        for (v, &sign) in up_gate.iter_mut().zip(up_signs.unwrap()) {
-                            *v *= sign as f32;
-                        }
+                        apply_signs(&mut up_gate, up_signs.unwrap());
                     }
                     let mut hidden: Vec<f32> = (0..hidden_dim)
                         .map(|h| expert_activation(up_gate[h], up_gate[hidden_dim + h], activation))
                         .collect();
                     if mirai_m {
-                        for (v, &sign) in hidden.iter_mut().zip(down_in_signs.unwrap()) {
-                            *v *= sign as f32;
-                        }
+                        apply_signs(&mut hidden, down_in_signs.unwrap());
                         hadamard32_in_place(&mut hidden);
                     } else {
                         for v in &mut hidden {
@@ -491,9 +495,7 @@ impl MoeKernel<Cpu> for CpuMoeKernel {
 
                 if mirai_m {
                     hadamard32_in_place(&mut accum);
-                    for (v, &sign) in accum.iter_mut().zip(down_out_signs.unwrap()) {
-                        *v *= sign as f32;
-                    }
+                    apply_signs(&mut accum, down_out_signs.unwrap());
                 }
                 let dst = &mut output[token * model_dim..(token + 1) * model_dim];
                 for (out, value) in dst.iter_mut().zip(accum) {

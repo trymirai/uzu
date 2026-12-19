@@ -20,9 +20,10 @@ func ActivationTransform<T: IStorageFloat, BiasT: IStorageFloat>(
   [[Optional("ops == ActivationTransformOp::Quantize || ops == ActivationTransformOp::QuantizeWithGroupSums")]]
   Ptr<float, Access.ReadWrite> scales_out,
   [[Optional("ops == ActivationTransformOp::QuantizeWithGroupSums")]] Ptr<int, Access.ReadWrite> group_sums_out,
-  [[Optional("hadamard_size != 0")]] Ptr<int, Access.Read> rht_factors,
+  [[Optional("hadamard_size != 0")]] Ptr<uint, Access.Read> rht_factors,
   uint batch_size,
   uint element_count,
+  uint row_stride,
   [[Optional("ops == ActivationTransformOp::PackHalf")]] Ptr<uint, Access.ReadWrite> packed_half_out,
   [[Groups("element_count.div_ceil(128)")]] uint tile,
   [[Groups("batch_size")]] uint batch,
@@ -39,23 +40,23 @@ func ActivationTransform<T: IStorageFloat, BiasT: IStorageFloat>(
   static_assert(ACTIVATION_QUANTIZATION_TILE == 128, "one tile per workgroup");
   let column = tile * ACTIVATION_QUANTIZATION_TILE + subgroup_invocation();
   let active = column < element_count;
-  let index = batch * element_count + column;
+  let index = batch * row_stride + column;
   let input_rht = ops != ActivationTransformOp.OutputRht;
   float value = 0.0;
-  int factor = 0;
+  float factor = 0.0;
   if (active) {
     value = in_place_load(input, fp_out, index, in_place);
     if (hadamard_size != 0) {
-      factor = rht_factors[column];
+      factor = hadamard_sign(rht_factors, column);
       if (input_rht) {
-        value = value * float(factor);
+        value = value * factor;
       }
     }
   }
   if (hadamard_size != 0) {
     value = hadamard_transform<ACTIVATION_QUANTIZATION_TILE>(value, hadamard_size, hadamard_size);
     if (active && !input_rht) {
-      value = value * float(factor);
+      value = value * factor;
     }
   }
   if (ops == ActivationTransformOp.InputRht || ops == ActivationTransformOp.OutputRht) {

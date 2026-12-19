@@ -30,7 +30,7 @@ import common.hadamard;
 [[Kernel]] [[Public]] func GatedResidualMix<T: IStorageFloat>(
   Ptr<T, Access.Read> streams,
   Ptr<T, Access.Read> logits,
-  [[Optional("hadamard_size != 0")]] Ptr<int, Access.Read> rht_factors,
+  [[Optional("hadamard_size != 0")]] Ptr<uint, Access.Read> rht_factors,
   Ptr<T, Access.ReadWrite> output,
   uint model_dim,
   uint stream_count,
@@ -58,7 +58,7 @@ import common.hadamard;
     }
     value = sum / float(stream_count);
     if (hadamard_size != 0) {
-      value = value * float(rht_factors[channel]);
+      value = value * hadamard_sign(rht_factors, channel);
     }
   }
   if (hadamard_size != 0) {

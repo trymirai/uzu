@@ -6,15 +6,8 @@ use thiserror::Error;
 use crate::{
     backends::common::{
         Backend, BufferMut, BufferRef, Encoder, Kernels,
-        gpu_types::{
-            d4s4, embedding::EmbeddingTableKind, hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
-            quantization_method::QuantizationMethod,
-        },
-        kernel::{
-            InputEmbeddingLookupKernel,
-            activation_transform::SUPPORTED_HADAMARD_BLOCK_SIZES,
-            matmul::{MatmulB, QuantizedCorrection},
-        },
+        gpu_types::{d4s4, embedding::EmbeddingTableKind, hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE},
+        kernel::{InputEmbeddingLookupKernel, activation_transform::SUPPORTED_HADAMARD_BLOCK_SIZES, matmul::MatmulB},
     },
     config::weight_matrix::{
         AnyWeightMatrixSpec, Layout,
@@ -24,6 +17,7 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         linear::{RowPositions, RowPositionsError},
+        signs::load_legacy_signs,
         weight_matrix::{WeightMatrix, WeightMatrixError},
     },
     safetensors::{ParameterLoaderError, ParameterTree},
@@ -215,9 +209,7 @@ impl<B: Backend> EmbeddingTable<B> {
                     && embedding_dim.is_multiple_of(block_size) =>
                 {
                     let factors = Arc::new(
-                        part_tree
-                            .read_buffer("incoherence_signs.output_signs", &[embedding_dim], DataType::I32)
-                            .await?,
+                        load_legacy_signs(part_tree, "incoherence_signs.output_signs", embedding_dim, context).await?,
                     );
                     pending.push(PendingPart {
                         rows: range,
@@ -234,7 +226,7 @@ impl<B: Backend> EmbeddingTable<B> {
                 },
                 AnyWeightMatrixSpec::D4S4Spec(spec) if rotation.is_none() => {
                     let factors =
-                        part_tree.read_buffer("output_hadamard_factors", &[embedding_dim], DataType::I32).await?;
+                        load_legacy_signs(part_tree, "output_hadamard_factors", embedding_dim, context).await?;
                     rotation = Some((HADAMARD_TRANSFORM_BLOCK_SIZE, Arc::new(factors)));
                     Storage::D4S4(load_d4s4(part_tree, rows, embedding_dim, data_type, spec.layout).await?)
                 },
@@ -242,8 +234,7 @@ impl<B: Backend> EmbeddingTable<B> {
                     Storage::D4S4(load_d4s4(part_tree, rows, embedding_dim, data_type, spec.layout).await?)
                 },
                 spec => Storage::Matrix(Arc::new(
-                    WeightMatrix::load(None, embedding_dim, rows, data_type, spec, Layout::InputOutput, part_tree)
-                        .await?,
+                    WeightMatrix::load(embedding_dim, rows, data_type, spec, Layout::InputOutput, part_tree).await?,
                 )),
             };
             built.push((storage, range, rotation));
@@ -252,8 +243,11 @@ impl<B: Backend> EmbeddingTable<B> {
         for (storage, range, rotation) in built {
             let (table_kind, quantization) = match &storage {
                 Storage::D4S4(_) => (EmbeddingTableKind::D4S4, None),
-                Storage::Matrix(matrix) => match matrix.matmul_b() {
-                    MatmulB::Quantized(quantized) => (EmbeddingTableKind::Quantized, Some(quantized)),
+                Storage::Matrix(matrix) => match &matrix.operand {
+                    MatmulB::Affine {
+                        quantization,
+                        ..
+                    } => (EmbeddingTableKind::Quantized, Some(quantization)),
                     _ if rotation.is_some() => {
                         return Err(EmbeddingTableError::UnsupportedConfiguration(
                             "output-Hadamard factors require a quantized table".into(),
@@ -262,13 +256,9 @@ impl<B: Backend> EmbeddingTable<B> {
                     _ => (EmbeddingTableKind::Dense, None),
                 },
             };
-            let group_size = quantization.as_ref().map(|quantized| quantized.group_size);
-            let mode = quantization.as_ref().map(|quantized| quantized.mode);
-            let method = quantization.as_ref().map(|quantized| match quantized.correction {
-                QuantizedCorrection::Symmetric => QuantizationMethod::ScaleSymmetric,
-                QuantizedCorrection::Biases(_) => QuantizationMethod::ScaleBias,
-                QuantizedCorrection::ZeroPoints(_) => QuantizationMethod::ScaleZeroPoint,
-            });
+            let group_size = quantization.map(|q| q.group_size);
+            let mode = quantization.map(|q| q.mode);
+            let method = quantization.map(|q| q.offset.method());
             let hadamard_size = rotation.as_ref().map_or(0, |(size, _)| *size);
             let lookup = LookupKernel::<B>::new(
                 context,
@@ -308,12 +298,31 @@ impl<B: Backend> EmbeddingTable<B> {
         // Each row is written by exactly one part: only the last part zero-fills ids beyond the table.
         for part in &self.parts {
             let bindings = match &part.storage {
-                Storage::Matrix(matrix) => LookupBindings {
-                    values: matrix.values(),
-                    scales: matrix.scales(),
-                    zero_points: matrix.zero_points(),
-                    biases: matrix.biases(),
-                    d4s4: None,
+                Storage::Matrix(matrix) => match matrix.operand.as_ref() {
+                    MatmulB::FullPrecision {
+                        values,
+                        ..
+                    } => LookupBindings {
+                        values,
+                        scales: None,
+                        zero_points: None,
+                        biases: None,
+                        d4s4: None,
+                    },
+                    MatmulB::Affine {
+                        codes,
+                        quantization,
+                        ..
+                    } => LookupBindings {
+                        values: codes,
+                        scales: Some(quantization.scales),
+                        zero_points: quantization.offset.zero_points(),
+                        biases: quantization.offset.biases(),
+                        d4s4: None,
+                    },
+                    MatmulB::Trellis {
+                        ..
+                    } => unreachable!("embedding tables require InputOutput layout"),
                 },
                 Storage::D4S4(table) => LookupBindings {
                     values: &table.codes,

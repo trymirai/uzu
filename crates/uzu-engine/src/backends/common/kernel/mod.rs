@@ -17,7 +17,7 @@ pub mod moe;
 pub mod radix_top_k_small;
 #[cfg(any(backend = "metal", backend = "vulkan"))]
 pub mod tree_verify_blocks;
-mod trellis;
+mod trellis_open;
 pub mod vision_resize;
 
 pub use activation_transform::{ActivationQuantization, ActivationTransform};
@@ -25,7 +25,7 @@ pub use attention::{AttentionArguments, AttentionInput, AttentionKernel, Attenti
 pub use gated_act_mul::{GatedActMul, GatedActMulSettings};
 pub use matmul::ActivationFormat;
 
-pub use crate::backends::common::kernel::trellis::mixing_dimension;
+pub use crate::backends::common::kernel::trellis_open::mixing_dimension;
 
 include!(concat!(env!("OUT_DIR"), "/traits.rs"));
 

@@ -36,7 +36,7 @@ pub fn tree_verify<T: DataTypeRepr + Float, const TOKENS: u32>(
     log_decay_out: *mut f32,
     #[optional(hadamard_size != 0)] q_out: Option<*mut i8>,
     #[optional(hadamard_size != 0)] scales_out: Option<*mut f32>,
-    #[optional(hadamard_size != 0)] rht_factors: Option<*const i32>,
+    #[optional(hadamard_size != 0)] rht_factors: Option<*const u32>,
     norm_epsilon: f32,
     activation_alpha: f32,
     tree_size: u32,

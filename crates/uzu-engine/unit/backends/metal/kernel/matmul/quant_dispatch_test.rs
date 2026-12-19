@@ -38,7 +38,7 @@ use crate::{
     data_type::{DataType, DataTypeRepr},
     tests::{
         assert::assert_parity,
-        helpers::{buffer_to_vec, create_buffer, create_buffer_with_data},
+        helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, create_sign_buffer},
         matmul::{
             QuantBuffers, QuantInput,
             quant::{run_quant_cpu, run_quant_cpu_fp32_output},
@@ -832,7 +832,7 @@ fn run_packed_half_pipeline(
     let context = block_on(MetalContext::new()).expect("Metal context");
     let mut buffers = QuantBuffers::<Metal, bf16>::allocate(&context, &input);
     let source_buffer = create_buffer_with_data::<Metal, bf16>(&context, &source);
-    let factors_buffer = create_buffer_with_data::<Metal, i32>(&context, &factors);
+    let factors_buffer = create_sign_buffer::<Metal>(&context, &factors);
     let mut reference_a = create_buffer::<Metal, bf16>(&context, (batch * k) as usize);
     let gemm = GemmKernel::new(DataType::BF16, DataType::BF16, DataType::BF16);
     let mut packed = create_buffer::<Metal, u32>(&context, packed_half_bytes(k, group_size, bits) / size_of::<u32>());

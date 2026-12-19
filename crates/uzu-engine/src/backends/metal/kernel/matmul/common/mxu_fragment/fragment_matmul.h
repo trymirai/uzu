@@ -157,3 +157,29 @@ METAL_FUNC static void fragment_mma(
 ) {
   fragment_matmul<MatmulMode::multiply_accumulate, transpose_left, transpose_right>(output, left, right);
 }
+
+template <class OutputFragment, class LeftFragment, class RightFragment>
+METAL_FUNC static void nax_mma(thread OutputFragment& output, thread LeftFragment& left, thread RightFragment& right) {
+  static_assert(RELAXED && !LeftFragment::MMA_TRANSPOSE && RightFragment::MMA_TRANSPOSE);
+  static_assert(LeftFragment::COL_FRAGMENTS == RightFragment::COL_FRAGMENTS);
+  static_assert(LeftFragment::ROW_FRAGMENTS == OutputFragment::ROW_FRAGMENTS);
+  static_assert(RightFragment::ROW_FRAGMENTS == OutputFragment::COL_FRAGMENTS);
+  METAL_PRAGMA_UNROLL
+  for (ushort m = 0; m < OutputFragment::ROW_FRAGMENTS; ++m) {
+    METAL_PRAGMA_UNROLL
+    for (ushort n = 0; n < OutputFragment::COL_FRAGMENTS; ++n) {
+      auto& dot = output.fragment_at(m, n);
+      METAL_PRAGMA_UNROLL
+      for (ushort k = 0; k < LeftFragment::COL_FRAGMENTS; ++k) {
+        const auto a = left.fragment_at(m, k);
+        const auto b = right.fragment_at(n, k);
+        if constexpr (is_same_v<typename LeftFragment::ElementType, int8_t>) {
+          static_assert(is_same_v<typename RightFragment::ElementType, uint8_t>);
+          dot = igemm16x16x16<true, false>(as_type<uint2>(a), as_type<uint2>(b), dot);
+        } else {
+          dot = fgemm16x16x16(a, b, dot);
+        }
+      }
+    }
+  }
+}

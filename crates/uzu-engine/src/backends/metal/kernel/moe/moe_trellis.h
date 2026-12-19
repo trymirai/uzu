@@ -1,10 +1,12 @@
 #pragma once
 
-#include "../generated/trellis.h"
-#include "../matmul/gemm/common/quantized/trellis.h"
+#include "../generated/trellis_open.h"
+#include "../matmul/gemm/common/quantized/trellis_open.h"
 #include "moe_common.h"
 
 using namespace metal;
+using uzu::trellis_open::OpenTrellisCodebook;
+namespace open_trellis = uzu::gemm::trellis::open;
 
 // Trellis biased weights (0..111) shifted by +128 fit exactly in BF16 via `| 0x43004300u`.
 constant constexpr float TRELLIS_MXU_LEVEL_OFFSET = 128.0f;
@@ -56,13 +58,13 @@ struct TrellisSlice {
       uint s6 = ((raw.x >> 24u) | (raw.y << 8u)) & 0xFFFFu;
       uint s5 = ((raw.x >> 20u) | (raw.y << 12u)) & 0xFFFFu;
       uint s4 = (raw.x >> 16u) & 0xFFFFu;
-      return uint2(uzu::gemm::trellis::state_pair_weights(s7, s6), uzu::gemm::trellis::state_pair_weights(s5, s4));
+      return uint2(open_trellis::state_pair_weights(s7, s6), open_trellis::state_pair_weights(s5, s4));
     }
     uint s3 = (raw.x >> 12u) & 0xFFFFu;
     uint s2 = (raw.x >> 8u) & 0xFFFFu;
     uint s1 = (raw.x >> 4u) & 0xFFFFu;
     uint s0 = raw.x & 0xFFFFu;
-    return uint2(uzu::gemm::trellis::state_pair_weights(s3, s2), uzu::gemm::trellis::state_pair_weights(s1, s0));
+    return uint2(open_trellis::state_pair_weights(s3, s2), open_trellis::state_pair_weights(s1, s0));
   }
 
   // Extract up to 86-bit window for any T in [3, 10] via clamped 32-bit aligned loads (zero overread, branchless
@@ -84,27 +86,27 @@ struct TrellisSlice {
       uint s6 = ((raw.y >> 28u) | (raw.z << 4u)) & 0xFFFFu;
       uint s5 = ((raw.y >> 18u) | (raw.z << 14u)) & 0xFFFFu;
       uint s4 = (raw.y >> 8u) & 0xFFFFu;
-      return uint2(uzu::gemm::trellis::state_pair_weights(s7, s6), uzu::gemm::trellis::state_pair_weights(s5, s4));
+      return uint2(open_trellis::state_pair_weights(s7, s6), open_trellis::state_pair_weights(s5, s4));
     }
     uint s3 = ((raw.x >> 30u) | (raw.y << 2u)) & 0xFFFFu;
     uint s2 = ((raw.x >> 20u) | (raw.y << 12u)) & 0xFFFFu;
     uint s1 = (raw.x >> 10u) & 0xFFFFu;
     uint s0 = raw.x & 0xFFFFu;
-    return uint2(uzu::gemm::trellis::state_pair_weights(s3, s2), uzu::gemm::trellis::state_pair_weights(s1, s0));
+    return uint2(open_trellis::state_pair_weights(s3, s2), open_trellis::state_pair_weights(s1, s0));
   }
 
   METAL_FUNC uint2 decode_general_half(uint3 raw, uint half_idx) const {
     const uint T = transition_bits;
-    auto st = [&](uint bit) -> uint { return uzu::gemm::trellis::state_field(raw.x, raw.y, raw.z, bit); };
+    auto st = [&](uint bit) -> uint { return open_trellis::state_field(raw.x, raw.y, raw.z, bit); };
     if (half_idx == 0u) {
       return uint2(
-          uzu::gemm::trellis::state_pair_weights(st(7u * T), st(6u * T)),
-          uzu::gemm::trellis::state_pair_weights(st(5u * T), st(4u * T))
+          open_trellis::state_pair_weights(st(7u * T), st(6u * T)),
+          open_trellis::state_pair_weights(st(5u * T), st(4u * T))
       );
     }
     return uint2(
-        uzu::gemm::trellis::state_pair_weights(st(3u * T), st(2u * T)),
-        uzu::gemm::trellis::state_pair_weights(st(1u * T), st(0u))
+        open_trellis::state_pair_weights(st(3u * T), st(2u * T)),
+        open_trellis::state_pair_weights(st(1u * T), st(0u))
     );
   }
 
@@ -176,7 +178,7 @@ METAL_FUNC TrellisSlice trellis_projection(
       pick(w.shared_up_zero_points, w.routed_up_zero_points, w.shared_down_zero_points, w.routed_down_zero_points);
   uint local = shared ? expert : expert - num_shared;
   uint2 blob = reinterpret_cast<const device uint2*>(meta)[local];
-  const device auto& codebook = reinterpret_cast<const device uzu::trellis::TrellisCodebook*>(w.codebooks)[down];
+  const device auto& codebook = reinterpret_cast<const device OpenTrellisCodebook*>(w.codebooks)[down];
   float4 offsets = float4(codebook.offsets[0], codebook.offsets[1], codebook.offsets[2], codebook.offsets[3]);
   uint T = blob.y;
   uint r_bytes = (16u + (in_dim / 2u - 1u) * T + 7u) >> 3u;
@@ -186,7 +188,7 @@ METAL_FUNC TrellisSlice trellis_projection(
       reinterpret_cast<const device float*>(scales) + size_t(local) * out_dim,
       reinterpret_cast<const coherent(device) device float4*>(column_sums),
       codebook.scale,
-      offsets / codebook.scale - float(uzu::gemm::trellis::WEIGHT_BIAS),
+      offsets / codebook.scale - float(open_trellis::WEIGHT_BIAS),
       T,
       in_dim,
       r_bytes,
@@ -202,7 +204,7 @@ METAL_FUNC TrellisSlice trellis_projection(
 template <typename InPtr, typename OutPtr, typename SumsPtr>
 METAL_FUNC void trellis_rotate_row_4sg(
     InPtr in,
-    const device int* signs,
+    const device uint* signs,
     OutPtr out,
     SumsPtr sums,
     threadgroup float* tgm,
@@ -221,9 +223,9 @@ METAL_FUNC void trellis_rotate_row_4sg(
       threadgroup_barrier(mem_flags::mem_threadgroup);
     // Pass 1: per-32-element WHT (plus H_2 across halves when dim == 2048) into XOR-swizzled TGM[sub][32].
     for (uint b = sg; b < sub; b += 4u) {
-      float v = float(in[b * 32u + lane]) * float(signs[b * 32u + lane]);
+      float v = hadamard::apply_sign(float(in[b * 32u + lane]), signs, b * 32u + lane);
       if (halves == 2u) {
-        float v2 = float(in[(b + 32u) * 32u + lane]) * float(signs[(b + 32u) * 32u + lane]);
+        float v2 = hadamard::apply_sign(float(in[(b + 32u) * 32u + lane]), signs, (b + 32u) * 32u + lane);
         v = h == 0u ? (v + v2) : (v - v2);
       }
       hadamard::simdgroup_transform<1, 32>(ushort(lane), &v);

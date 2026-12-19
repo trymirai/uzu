@@ -9,7 +9,7 @@ pub const MAX_HADAMARD_SIZE: u32 = 4096;
 #[repr(C)]
 #[derive(Copy, NoUninit)]
 #[uzu_config]
-pub struct TrellisCodebook {
+pub struct OpenTrellisCodebook {
     pub scale: f32,
     pub offsets: [f32; 4],
 }
