@@ -195,10 +195,10 @@ pub trait MoeKernel<B: Backend>: Sized + Send + Sync {
     /// value of row n inside S, 0 while it holds fewer; ties to the smaller index), where `g(x, K) = x`, or with
     /// `log_gain` `ln(1 + x / max(K, 1e-3))`: a row worth the logarithm of what it keeps, so a share lost
     /// costs more the more the row has lost already. Before each addition S stops if it holds `max_set` experts, or if
-    /// it holds `min_size`, the best gain is below `threshold` and `sum_n w[n] * K[n] >= mass_floor * sum_n w[n]` (the
-    /// floor capped at what the rows keep with all their own experts, so a floor of 1 ends at the union of the
-    /// weighted rows' own top-k whatever the rounding). Every row routes to its top-k inside S, to all of S when S
-    /// holds fewer; mixing weights are the softmax over the selected logits.
+    /// it holds `min_size`, the best gain is below `threshold` and either `sum_n w[n] * K[n] >= mass_floor * sum_n w[n]`
+    /// or no expert adds to any weighted row any more (a floor of 1 stops only so: at the union of the weighted rows'
+    /// own top-k, whatever the rounding). Every row routes to its top-k inside S, to all of S when S holds fewer;
+    /// mixing weights are the softmax over the selected logits.
     ///
     /// Backends and batches without the rule route every row by itself.
     fn encode_tree_set(

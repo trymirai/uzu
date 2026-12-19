@@ -286,20 +286,18 @@ fn route_token(
 /// its first expert's gain is large but finite.
 pub(crate) const TREE_SET_KEPT_FLOOR: f32 = 1e-3;
 
-/// `ln(1 + x)` for `x >= 0` as the tree rule's Metal kernel computes it: a series below 1/16, where `1 + x` would lose the low
-/// bits of `x`, and the plain logarithm above (series error below `x^7 / 7`, under 1e-8 of the result).
+/// `ln(1 + x)` for `x >= 0` as the tree rule's Metal kernel computes it: one logarithm of `1 + x`. For small `x` the
+/// error is about one float32 step of 1 in absolute terms, below the rounding of the sums of such terms the greedy
+/// compares.
 pub(crate) fn tree_set_log1p(x: f32) -> f32 {
-    if x < 0.0625 {
-        x * (1.0 - x * (0.5 - x * (1.0 / 3.0 - x * (0.25 - x * (0.2 - x * (1.0 / 6.0))))))
-    } else {
-        (1.0 + x).ln()
-    }
+    (1.0 + x).ln()
 }
 
 /// The set of the tree expert rule (see [`MoeKernel::encode_tree_set`]) for the routed logits of each row (softmax
-/// routing), computed in the order of the Metal kernel: values relative to each row's own top-k, every sum taken over
-/// the rows (or a row's k kept values, ascending) in order in f32, the logarithm as [`tree_set_log1p`], ties to the
-/// smaller expert. Returns the membership of each expert and the set size.
+/// routing), computed in the order of the Metal kernel: values relative to each row's own top-k, every gain summed over
+/// the rows in order in f32, what a row keeps and the weighted kept mass grown by each addition's rise and linear gain,
+/// the logarithm as [`tree_set_log1p`], ties to the smaller expert. Returns the membership of each expert and the set
+/// size.
 pub(crate) fn tree_set_choice(
     logits: &[Vec<f32>],
     node_weights: &[f32],
@@ -322,60 +320,60 @@ pub(crate) fn tree_set_choice(
     let min_size = parameters.min_size.map_or(k, |size| size as usize);
     let max_set = (parameters.max_set as usize).min(experts);
     let total: f32 = node_weights.iter().sum();
-    // The floor is capped at what the rows keep with all their own experts (their k largest values summed ascending, as
-    // the kept share below), so a floor of 1 ends at the union of the weighted rows' own top-k whatever the rounding.
-    let full: f32 = values
-        .iter()
-        .zip(node_weights)
-        .map(|(row, weight)| {
-            let mut own = row.clone();
-            own.sort_by(|a, b| b.total_cmp(a));
-            weight * own[..k].iter().rev().sum::<f32>()
-        })
-        .fold(0.0, |sum, term| sum + term);
-    let target = (parameters.mass_floor * total).min(full);
+    // A floor of 1 is no target at all: the set grows until no expert adds to any weighted row, which is the union of
+    // the weighted rows' own top-k whatever the rounding of their sums.
+    let target = if parameters.mass_floor >= 1.0 {
+        f32::INFINITY
+    } else {
+        parameters.mass_floor * total
+    };
     let mut taken = vec![false; experts];
-    // Each row's k largest values inside the set, ascending (the first is the row's threshold), and their sum.
+    // Each row's k largest values inside the set, ascending (the first is the row's threshold), and what it keeps: their
+    // sum, grown by each addition's rise. The weighted kept mass grows by each addition's linear gain.
     let mut largest = vec![vec![0.0f32; k]; logits.len()];
     let mut inverse_kept = vec![1.0 / TREE_SET_KEPT_FLOOR; logits.len()];
+    let mut kept = vec![0.0f32; logits.len()];
     let mut covered = 0.0f32;
     let mut size = 0;
     while size < max_set {
-        let mut best: Option<(f32, usize)> = None;
+        let mut best: Option<(f32, f32, usize)> = None;
         for expert in (0..experts).filter(|&e| !taken[e]) {
             let mut gain = 0.0f32;
-            for (((row, weight), kept), inverse) in values.iter().zip(node_weights).zip(&largest).zip(&inverse_kept) {
-                let rise = (row[expert] - kept[0]).max(0.0);
+            let mut linear = 0.0f32;
+            for (((row, weight), largest), inverse) in values.iter().zip(node_weights).zip(&largest).zip(&inverse_kept)
+            {
+                let rise = (row[expert] - largest[0]).max(0.0);
                 gain += weight
                     * if parameters.log_gain {
                         tree_set_log1p(rise * inverse)
                     } else {
                         rise
                     };
+                linear += weight * rise;
             }
-            if best.is_none_or(|(best_gain, _)| gain > best_gain) {
-                best = Some((gain, expert));
+            if best.is_none_or(|(best_gain, _, _)| gain > best_gain) {
+                best = Some((gain, linear, expert));
             }
         }
-        let Some((gain, expert)) = best else {
+        let Some((gain, linear, expert)) = best else {
             break;
         };
-        if size >= min_size && gain < parameters.threshold && covered >= target {
+        // A best gain of zero adds nothing to any weighted row: the floor cannot be reached by growing any further.
+        if size >= min_size && gain < parameters.threshold && (covered >= target || gain <= 0.0) {
             break;
         }
         taken[expert] = true;
         size += 1;
-        covered = 0.0;
-        for (((row, kept), inverse), weight) in values.iter().zip(&mut largest).zip(&mut inverse_kept).zip(node_weights)
-        {
+        covered += linear;
+        for (((row, largest), kept), inverse) in values.iter().zip(&mut largest).zip(&mut kept).zip(&mut inverse_kept) {
             let value = row[expert];
-            if value > kept[0] {
-                kept[0] = value;
-                kept.sort_by(f32::total_cmp);
+            let rise = (value - largest[0]).max(0.0);
+            if value > largest[0] {
+                largest[0] = value;
+                largest.sort_by(f32::total_cmp);
             }
-            let sum: f32 = kept.iter().sum();
-            *inverse = 1.0 / sum.max(TREE_SET_KEPT_FLOOR);
-            covered += weight * sum;
+            *kept += rise;
+            *inverse = 1.0 / kept.max(TREE_SET_KEPT_FLOOR);
         }
     }
     (taken, size)

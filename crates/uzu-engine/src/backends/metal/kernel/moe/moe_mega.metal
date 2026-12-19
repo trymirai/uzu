@@ -245,11 +245,12 @@ METAL_FUNC void write_shared_gate_scores(MoeCtx ctx, uint token, uint lane) {
 // it holds fewer) and g(x, K) = x, or with `log_gain` ln(1 + x / max(K, TREE_SET_KEPT_FLOOR)): a node worth the
 // logarithm of what it keeps, so a share lost costs more the more the node has lost already. Ties go to the smaller
 // expert index. Before each addition S stops if it holds `max_set` experts, or if it holds `min_size`, the best gain is
-// below `threshold` and the nodes keep `mass_floor` of their weighted mixtures, sum_n w[n] K[n] >= mass_floor
-// sum_n w[n]; the floor is capped at what the nodes keep with all their own experts, the same sum over their own
-// values, so a floor of 1 ends at the union of the weighted nodes' own top-k whatever the rounding. The threshold rule
-// is min_size k, no floor, linear gains; the mass-floor rule is min_size 1, no threshold, logarithmic gains. Every sum
-// runs over the nodes (or a node's kept values, ascending) in order, in float32, as in the CPU reference.
+// below `threshold` and either the nodes keep `mass_floor` of their weighted mixtures, sum_n w[n] K[n] >= mass_floor
+// sum_n w[n], or no expert adds to any weighted node any more (a floor of 1 stops only so: at the union of the weighted
+// nodes' own top-k, whatever the rounding of their sums). The threshold rule is min_size k, no floor, linear gains; the
+// mass-floor rule is min_size 1, no threshold, logarithmic gains. Every sum runs over the nodes (or a node's kept
+// values, ascending) in order, in float32, as in the CPU reference; K[n] and sum_n w[n] K[n] grow by each addition's
+// rise and linear gain.
 //
 // Each thread owns two experts and keeps their values at every node in registers; a step costs two threadgroup
 // barriers: one to find the winner, one to publish the nodes' updated thresholds and kept shares. The rows' own top-k
@@ -279,11 +280,10 @@ constant constexpr float TREE_SET_KEPT_FLOOR = 1e-3f;
 // system (M5 Pro, batch 8: +1.6 us against +2.0 us with every threadgroup and +3.0 us with every fourth).
 constant constexpr uint TREE_SET_PREFETCH_STRIDE = 2;
 
-// ln(1 + x) for x >= 0 as the CPU reference computes it (`tree_set_log1p`): a series below 1/16, where 1 + x would lose
-// the low bits of x, and the plain logarithm above.
+// ln(1 + x) for x >= 0 as the CPU reference computes it (`tree_set_log1p`): one logarithm of 1 + x. For small x its
+// error is about one float32 step of 1 in absolute terms, not relative ones; the greedy compares sums of such terms of
+// order 0.1-1, where 1e-7 is below the rounding of the sum itself.
 METAL_FUNC float tree_set_log1p(float x) {
-  if (x < 0.0625f)
-    return x * (1.0f - x * (0.5f - x * (1.0f / 3.0f - x * (0.25f - x * (0.2f - x * (1.0f / 6.0f))))));
   return log(1.0f + x);
 }
 
@@ -291,7 +291,8 @@ struct TreeSet {
   const device float* node_weights;
   // Summed over passes: set size, union of the rows' own top-k, distinct experts the rows were routed to, passes.
   device atomic_uint* stats;
-  // Per dispatch: [0] slots taken (zeroed), [32..] announced experts in slot order (`TREE_SET_UNWRITTEN` until written).
+  // Per dispatch: [0] slots taken (zeroed), [32..] announced experts in slot order (`TREE_SET_UNWRITTEN` until
+  // written).
   device atomic_uint* scratch;
   float threshold;
   float mass_floor;
@@ -325,23 +326,21 @@ METAL_FUNC void route_tree_set(MoeCtx ctx, device BatchSync& sync, RouterSchedul
   const MoeShape sh = ctx.sh;
   const uint N = sh.batch;
   const uint k = sh.num_routed_active;
-  // Threadgroup memory: 34 N + 29 words, within the kernel's 64 * max(N, 4).
+  // Threadgroup memory: 25 N + 32 words, within the kernel's 64 * max(N, 4).
   threadgroup float* norm = ctx.tgm;
   threadgroup float* weight = norm + N;
   threadgroup float* theta = weight + N;
-  threadgroup float* kept_share = theta + N;
-  threadgroup float* inverse_kept = kept_share + N;
+  threadgroup float* inverse_kept = theta + N;
   threadgroup float* stand_in = inverse_kept + N;
   threadgroup float* candidates = stand_in + N;
   threadgroup float* own_logits = candidates + MOE_SIMDGROUPS * N;
   threadgroup uint* own_ids = reinterpret_cast<threadgroup uint*>(own_logits + K * N);
-  threadgroup float* own_values = reinterpret_cast<threadgroup float*>(own_ids + K * N);
-  threadgroup float* best_gains = own_values + K * N;
-  threadgroup uint* best_experts = reinterpret_cast<threadgroup uint*>(best_gains + MOE_SIMDGROUPS);
+  threadgroup float* best_gains = reinterpret_cast<threadgroup float*>(own_ids + K * N);
+  threadgroup float* best_linear_gains = best_gains + MOE_SIMDGROUPS;
+  threadgroup uint* best_experts = reinterpret_cast<threadgroup uint*>(best_linear_gains + MOE_SIMDGROUPS);
   threadgroup uint* mask = best_experts + MOE_SIMDGROUPS;
   threadgroup uint* owned_counts = mask + 2 * MOE_SIMDGROUPS;
-  threadgroup float* floor_mass = reinterpret_cast<threadgroup float*>(owned_counts + MOE_SIMDGROUPS);
-  threadgroup atomic_uint* announced = reinterpret_cast<threadgroup atomic_uint*>(floor_mass + 1);
+  threadgroup atomic_uint* announced = reinterpret_cast<threadgroup atomic_uint*>(owned_counts + MOE_SIMDGROUPS);
   const uint tid = sg * 32 + lane;
 
   if (tid < 2 * MOE_SIMDGROUPS)
@@ -435,71 +434,32 @@ METAL_FUNC void route_tree_set(MoeCtx ctx, device BatchSync& sync, RouterSchedul
       total += w;
       need0 += mine0 ? w * (v0[n] - stand_in[n]) : 0.0f;
       need1 += mine1 ? w * (v1[n] - stand_in[n]) : 0.0f;
-      // The node's own values by rank, the very floats the greedy will insert (for the cap below).
-      if (ts.floor) {
-        UZU_UNROLL(full)
-        for (uint rank = 0; rank < K; ++rank) {
-          if (rank < k && mine0 && own_ids[n * K + rank] == e0)
-            own_values[n * K + rank] = v0[n];
-          if (rank < k && mine1 && own_ids[n * K + rank] == e1)
-            own_values[n * K + rank] = v1[n];
-        }
-      }
     }
   }
-  if (ts.floor)
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  // The weighted mass the set must cover: the floor's share of the weights, capped at what the nodes keep with all
-  // their own experts (each node's own values summed ascending, bit for bit its kept share once they are all in S).
-  if (sg == 0) {
-    if (ts.floor) {
-      if (lane < N) {
-        float own_sum = 0.0f;
-        UZU_UNROLL(full)
-        for (uint i = 0; i < K; ++i) {
-          uint rank = K - 1 - i;
-          if (rank < k)
-            own_sum += own_values[lane * K + rank];
-        }
-        kept_share[lane] = own_sum;
-      }
-      simdgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (lane == 0) {
-      float full = 0.0f;
-      if (ts.floor) {
-        for (uint n = 0; n < N; ++n)
-          full += weight[n] * kept_share[n];
-      }
-      *floor_mass = ts.floor ? min(ts.mass_floor * total, full) : 0.0f;
-    }
-    // From here on kept_share[n] is what node n keeps inside S: nothing yet.
-    if (ts.floor) {
-      simdgroup_barrier(mem_flags::mem_threadgroup);
-      if (lane < N)
-        kept_share[lane] = 0.0f;
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float target = *floor_mass;
+  // The weighted mass the set must cover; a floor of 1 is no target at all: the set grows until no expert adds to any
+  // weighted node, which is the union of the weighted nodes' own top-k, whatever the rounding of their sums.
+  const float target = !ts.floor ? 0.0f : ts.mass_floor >= 1.0f ? INFINITY : ts.mass_floor * total;
   if (ts.apply && ts.floor) {
-    if (present0 && need0 > total - target)
+    if (present0 && need0 > 0.0f && need0 > total - target)
       ts.announce(announced, e0);
-    if (present1 && need1 > total - target)
+    if (present1 && need1 > 0.0f && need1 > total - target)
       ts.announce(announced, e1);
   }
 
-  // Thread n < N keeps node n's k largest values inside S, in ascending order; theta[n] is the first.
+  // Thread n < N keeps node n's k largest values inside S, in ascending order (theta[n] is the first), and their sum.
   float largest[K];
+  float node_kept = 0.0f;
   UZU_UNROLL(full)
   for (uint i = 0; i < K; ++i)
     largest[i] = 0.0f;
   bool taken0 = !present0, taken1 = !present1;
   uint size = 0;
   const uint max_set = min(ts.max_set, sh.num_routed);
-  // Every thread computes the same kept mass, best gain and `size`, so all of them leave at the same step.
+  // Every thread keeps the same weighted kept mass and computes the same best gain and `size`, so all of them leave at
+  // the same step.
+  float kept_mass = 0.0f;
   while (size < max_set) {
-    float gain0 = 0.0f, gain1 = 0.0f;
+    float gain0 = 0.0f, gain1 = 0.0f, linear0 = 0.0f, linear1 = 0.0f;
     UZU_UNROLL(full)
     for (uint n = 0; n < R; ++n) {
       if (n < N) {
@@ -507,6 +467,8 @@ METAL_FUNC void route_tree_set(MoeCtx ctx, device BatchSync& sync, RouterSchedul
         float rise0 = max(v0[n] - cut, 0.0f), rise1 = max(v1[n] - cut, 0.0f);
         gain0 += w * (ts.log_gain ? tree_set_log1p(rise0 * inverse) : rise0);
         gain1 += w * (ts.log_gain ? tree_set_log1p(rise1 * inverse) : rise1);
+        linear0 += w * rise0;
+        linear1 += w * rise1;
       }
     }
     gain0 = taken0 ? -1.0f : gain0;
@@ -523,6 +485,7 @@ METAL_FUNC void route_tree_set(MoeCtx ctx, device BatchSync& sync, RouterSchedul
           candidates[sg * N + n] = second ? v1[n] : v0[n];
       }
       best_gains[sg] = group_gain;
+      best_linear_gains[sg] = second ? linear1 : linear0;
       best_experts[sg] = group_expert;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -537,24 +500,21 @@ METAL_FUNC void route_tree_set(MoeCtx ctx, device BatchSync& sync, RouterSchedul
       best_expert = better ? other_expert : best_expert;
       best_group = better ? g : best_group;
     }
-    // The weighted kept mass, summed over the nodes in order by every thread (no extra synchronization on the way).
-    float kept_mass = 0.0f;
-    if (ts.floor) {
-      for (uint n = 0; n < N; ++n)
-        kept_mass += weight[n] * kept_share[n];
-    }
-    if (size >= ts.min_size && best_gain < ts.threshold && kept_mass >= target)
+    // A best gain of zero adds nothing to any weighted node: the floor cannot be reached by growing any further.
+    if (size >= ts.min_size && best_gain < ts.threshold && (kept_mass >= target || best_gain <= 0.0f))
       break;
     taken0 = taken0 || e0 == best_expert;
     taken1 = taken1 || e1 == best_expert;
     if (ts.apply && (e0 == best_expert || e1 == best_expert))
       ts.announce(announced, best_expert);
     ++size;
+    // The kept mass grows by the linear gain of the expert added: each node keeps its rise.
+    kept_mass += ts.floor ? best_linear_gains[best_group] : 0.0f;
     if (sg == 0) {
       if (lane < N) {
         float value = candidates[best_group * N + lane];
+        float rise = max(value - largest[0], 0.0f);
         // Dropping the smallest of an ascending list and inserting `value`: r[i] = max(b[i], min(b[i + 1], value)).
-        float kept = 0.0f;
         UZU_UNROLL(full)
         for (uint i = 0; i < K; ++i) {
           if (i < k) {
@@ -562,18 +522,10 @@ METAL_FUNC void route_tree_set(MoeCtx ctx, device BatchSync& sync, RouterSchedul
             largest[i] = max(largest[i], min(next, value));
           }
         }
-        if (ts.floor || ts.log_gain) {
-          UZU_UNROLL(full)
-          for (uint i = 0; i < K; ++i) {
-            if (i < k)
-              kept += largest[i];
-          }
-        }
         theta[lane] = largest[0];
-        if (ts.floor)
-          kept_share[lane] = kept;
+        node_kept += rise;
         if (ts.log_gain)
-          inverse_kept[lane] = 1.0f / max(kept, TREE_SET_KEPT_FLOOR);
+          inverse_kept[lane] = 1.0f / max(node_kept, TREE_SET_KEPT_FLOOR);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

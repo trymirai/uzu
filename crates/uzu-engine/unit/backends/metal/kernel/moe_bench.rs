@@ -253,6 +253,50 @@ fn bench_moe_tree_set(c: &mut Criterion<FlopsAndBytes>) {
         variant("measure-floor0.9", MoeTreeSetParameters::mass_floor(0.9, false)),
         variant("apply-floor0.9", MoeTreeSetParameters::mass_floor(0.9, true)),
         variant("apply-floor0.7", MoeTreeSetParameters::mass_floor(0.7, true)),
+        // Sets of a fixed size (a threshold of 0 never stops S): the pass time against the set size.
+        variant("apply-steps8", MoeTreeSetParameters::thresholds(0.0, 8, true)),
+        variant("apply-steps12", MoeTreeSetParameters::thresholds(0.0, 12, true)),
+        variant("apply-steps16", MoeTreeSetParameters::thresholds(0.0, 16, true)),
+        variant("apply-floor0.8", MoeTreeSetParameters::mass_floor(0.8, true)),
+        variant("apply-floor0.95", MoeTreeSetParameters::mass_floor(0.95, true)),
+        // The mass-floor rule's parts: the floor with linear gains, and logarithmic gains without a floor.
+        variant(
+            "measure-floor0.9-linear",
+            MoeTreeSetParameters {
+                log_gain: false,
+                ..MoeTreeSetParameters::mass_floor(0.9, false)
+            },
+        ),
+        variant(
+            "measure-steps8-log",
+            MoeTreeSetParameters {
+                log_gain: true,
+                ..MoeTreeSetParameters::thresholds(f32::INFINITY, 64, false)
+            },
+        ),
+        // One step with linear gains (against measure-floor0: one step with logarithmic ones), and sets of 8 with
+        // each part of the mass-floor rule alone (against apply-steps8).
+        variant(
+            "measure-steps1",
+            MoeTreeSetParameters {
+                min_size: Some(1),
+                ..MoeTreeSetParameters::thresholds(f32::INFINITY, 64, false)
+            },
+        ),
+        variant(
+            "apply-steps8-log",
+            MoeTreeSetParameters {
+                log_gain: true,
+                ..MoeTreeSetParameters::thresholds(0.0, 8, true)
+            },
+        ),
+        variant(
+            "apply-floor0.9-linear",
+            MoeTreeSetParameters {
+                log_gain: false,
+                ..MoeTreeSetParameters::mass_floor(0.9, true)
+            },
+        ),
     ] {
         bench_moe_shape(c, &QWEN4_M_SHAPE, Some(variant));
     }
@@ -597,6 +641,17 @@ fn bench_moe_shape(
                 total
             });
         });
+        // The rule's own counts over every dispatch above (the dispatches have all completed).
+        if tree_set_parameters.is_some() {
+            let stats = tree_set_stats.as_slice::<u32>();
+            let dispatches = f64::from(stats[3].max(1));
+            eprintln!(
+                "{bench_name}: mean set {:.2}, own union {:.2}, routed experts read {:.2}",
+                f64::from(stats[0]) / dispatches,
+                f64::from(stats[1]) / dispatches,
+                expert_bytes_per_batch as f64 / routed_avg_bytes as f64,
+            );
+        }
     }
     group.finish();
 }
