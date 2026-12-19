@@ -6,7 +6,7 @@ use crate::{
                 hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
                 moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
             },
-            kernel::moe::{MoeExpertActivation, MoeKernel},
+            kernel::moe::{MoeExpertActivation, MoeExpertConfig, MoeKernel},
         },
         vulkan::{
             Error, VkCommandBufferEncoding, VkContext, Vulkan,
@@ -52,16 +52,22 @@ impl MoeKernel<Vulkan> for VkMoeKernel {
         context: &VkContext,
         model_dim: u32,
         hidden_dim: u32,
-        num_shared_experts: u32,
-        num_routed_total_experts: u32,
+        shared_experts: &[MoeExpertConfig],
+        routed_experts: &[MoeExpertConfig],
         num_routed_active_experts: u32,
         has_shared_gate: bool,
         has_router_bias: bool,
         routing_mode: MoeRoutingMode,
         weight_scale: f32,
         activation: MoeExpertActivation,
-        expert_format: MoeExpertFormat,
     ) -> Result<Self, Error> {
+        let expert_format =
+            MoeExpertConfig::uniform_format(shared_experts, routed_experts).ok_or(Error::NotSupported)?;
+        if expert_format == MoeExpertFormat::MiraiS {
+            return Err(Error::NotSupported);
+        }
+        let num_shared_experts = shared_experts.len() as u32;
+        let num_routed_total_experts = routed_experts.len() as u32;
         assert!(model_dim.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE));
         assert!(hidden_dim.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE));
         assert!((1..=1024).contains(&num_routed_total_experts));

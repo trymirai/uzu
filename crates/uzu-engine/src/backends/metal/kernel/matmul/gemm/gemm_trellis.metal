@@ -204,7 +204,7 @@ KERNEL(GemmTrellis)(
       const uint first_k = k_offset + slice * trellis::K_STEP + 4 * position.x;
       constexpr uint STRIDE = trellis::K_STEP * K_SLICES;
       struct Panel {
-        trellis::tail_biting::Pair rows[TILES_N];
+        uzu::trellis_tail_biting::Pair rows[TILES_N];
       };
       const auto load = [&](uint k) {
         Panel panel;
@@ -213,7 +213,7 @@ KERNEL(GemmTrellis)(
           const uint row = row_base + 16 * frag;
           const uint live = alignment.contains(GemmAlignment::N) ? row : min(row, params->N - 1);
           const auto path = decoder.tile(live, k);
-          panel.rows[frag] = trellis::tail_biting::Pair::load(path, position.y, fine_bits);
+          panel.rows[frag] = uzu::trellis_tail_biting::Pair::load(path, position.y, fine_bits);
         }
         return panel;
       };
