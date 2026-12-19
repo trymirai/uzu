@@ -13,7 +13,10 @@ use crate::{
                 activation_type::ActivationType,
                 moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
             },
-            kernel::moe::{MoeExpertActivation, MoeKernel},
+            kernel::{
+                matmul::TailBitingEncoding,
+                moe::{MoeExpertActivation, MoeExpertConfig, MoeKernel, MoeProjectionConfig},
+            },
         },
         cpu::Cpu,
     },
@@ -23,7 +26,7 @@ use crate::{
             buffer_to_vec, create_buffer, create_buffer_with_data, create_context, create_sign_buffer,
             for_each_non_cpu_backend, submit_command_buffer,
         },
-        moe::{ProjectionParameters, trellis_codebooks},
+        moe::ProjectionParameters,
         proptest::{ComparableTestResults, TestContextes, for_each_context},
     },
 };
@@ -92,10 +95,12 @@ struct MoeTestData {
     gate: Option<Vec<bf16>>,
     routed: ExpertData,
     shared: Option<ExpertData>,
+    routed_experts: Box<[MoeExpertConfig]>,
+    shared_experts: Box<[MoeExpertConfig]>,
+    up_input_signs: Vec<i32>,
     up_output_signs: Vec<i32>,
     down_input_signs: Vec<i32>,
     down_output_signs: Vec<i32>,
-    input_signs: Option<Vec<i32>>,
 }
 
 fn rand_bf16(
@@ -130,39 +135,43 @@ fn rand_signs(
 
 fn generate_experts(
     rng: &mut SmallRng,
-    num_experts: usize,
-    format: MoeExpertFormat,
+    experts: &[MoeExpertConfig],
     model_dim: usize,
     hidden_dim: usize,
-    shared: bool,
 ) -> ExpertData {
     let up_n = 2 * hidden_dim;
-    if format == MoeExpertFormat::MiraiS {
-        let bits = |offset: usize| {
-            move |expert: usize| {
-                if shared {
-                    10
-                } else {
-                    3 + ((expert + offset) % 8) as u32
-                }
+    let num_experts = experts.len();
+    match MoeExpertConfig::uniform_format(&[], experts).unwrap() {
+        format @ (MoeExpertFormat::MiraiM | MoeExpertFormat::Nvfp4) => ExpertData {
+            up_weights: rand_u8(rng, num_experts * up_n * (model_dim / 2)),
+            up_params: ProjectionParameters::random(rng, format, num_experts, up_n, model_dim),
+            down_weights: rand_u8(rng, num_experts * model_dim * (hidden_dim / 2)),
+            down_params: ProjectionParameters::random(rng, format, num_experts, model_dim, hidden_dim),
+        },
+        MoeExpertFormat::MiraiS => {
+            let tb_up: Vec<TailBitingEncoding> = experts
+                .iter()
+                .map(|e| match e.up {
+                    MoeProjectionConfig::MiraiS(enc) => enc,
+                    _ => unreachable!(),
+                })
+                .collect();
+            let tb_down: Vec<TailBitingEncoding> = experts
+                .iter()
+                .map(|e| match e.down {
+                    MoeProjectionConfig::MiraiS(enc) => enc,
+                    _ => unreachable!(),
+                })
+                .collect();
+            let (up_weights, up_params) = ProjectionParameters::mirai_s(rng, up_n, model_dim, &tb_up);
+            let (down_weights, down_params) = ProjectionParameters::mirai_s(rng, model_dim, hidden_dim, &tb_down);
+            ExpertData {
+                up_weights,
+                up_params,
+                down_weights,
+                down_params,
             }
-        };
-        let (up_weights, up_params) =
-            ProjectionParameters::trellis_projection(rng, num_experts, up_n, model_dim, 0.02, bits(0));
-        let (down_weights, down_params) =
-            ProjectionParameters::trellis_projection(rng, num_experts, model_dim, hidden_dim, 0.1, bits(3));
-        return ExpertData {
-            up_weights,
-            up_params,
-            down_weights,
-            down_params,
-        };
-    }
-    ExpertData {
-        up_weights: rand_u8(rng, num_experts * up_n * (model_dim / 2)),
-        up_params: ProjectionParameters::random(rng, format, num_experts, up_n, model_dim),
-        down_weights: rand_u8(rng, num_experts * model_dim * (hidden_dim / 2)),
-        down_params: ProjectionParameters::random(rng, format, num_experts, model_dim, hidden_dim),
+        },
     }
 }
 
@@ -173,6 +182,42 @@ fn generate_data(case: &MoeCase) -> MoeTestData {
     let hidden_dim = case.hidden_dim as usize;
     let num_shared = case.num_shared_experts as usize;
     let num_routed = case.num_routed_total_experts as usize;
+    let mirai_s = case.expert_format == MoeExpertFormat::MiraiS;
+    let sign_rows = if mirai_s {
+        num_shared + num_routed
+    } else {
+        1
+    };
+    let (shared_experts, routed_experts): (Box<[MoeExpertConfig]>, Box<[MoeExpertConfig]>) = match case.expert_format {
+        MoeExpertFormat::MiraiM => (
+            vec![MoeExpertConfig::MIRAI_M; num_shared].into_boxed_slice(),
+            vec![MoeExpertConfig::MIRAI_M; num_routed].into_boxed_slice(),
+        ),
+        MoeExpertFormat::MiraiS => {
+            const RATES: [f32; 9] = [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0];
+            let shared = (0..num_shared)
+                .map(|_| {
+                    MoeExpertConfig::mirai_s(
+                        TailBitingEncoding::new(5.0, 0.033).unwrap(),
+                        TailBitingEncoding::new(5.0, 0.033).unwrap(),
+                    )
+                })
+                .collect();
+            let routed = (0..num_routed)
+                .map(|e| {
+                    MoeExpertConfig::mirai_s(
+                        TailBitingEncoding::new(RATES[e % RATES.len()], 0.025).unwrap(),
+                        TailBitingEncoding::new(RATES[(e + 4) % RATES.len()], 0.025).unwrap(),
+                    )
+                })
+                .collect();
+            (shared, routed)
+        },
+        MoeExpertFormat::Nvfp4 => (
+            vec![MoeExpertConfig::NVFP4; num_shared].into_boxed_slice(),
+            vec![MoeExpertConfig::NVFP4; num_routed].into_boxed_slice(),
+        ),
+    };
 
     let router_weights = rand_bf16(&mut rng, num_routed * model_dim, 1.0 / 64.0);
     let router_bias = case.has_router_bias.then(|| rand_bf16(&mut rng, num_routed, 1.0 / 16.0));
@@ -189,13 +234,14 @@ fn generate_data(case: &MoeCase) -> MoeTestData {
         router_bias,
         expert_bias,
         gate,
-        routed: generate_experts(&mut rng, num_routed, case.expert_format, model_dim, hidden_dim, false),
-        shared: (num_shared > 0)
-            .then(|| generate_experts(&mut rng, num_shared, case.expert_format, model_dim, hidden_dim, true)),
-        up_output_signs: rand_signs(&mut rng, 2 * hidden_dim),
-        down_input_signs: rand_signs(&mut rng, hidden_dim),
-        down_output_signs: rand_signs(&mut rng, model_dim),
-        input_signs: (case.expert_format == MoeExpertFormat::MiraiS).then(|| rand_signs(&mut rng, model_dim)),
+        routed: generate_experts(&mut rng, &routed_experts, model_dim, hidden_dim),
+        shared: (num_shared > 0).then(|| generate_experts(&mut rng, &shared_experts, model_dim, hidden_dim)),
+        routed_experts,
+        shared_experts,
+        up_input_signs: rand_signs(&mut rng, model_dim),
+        up_output_signs: rand_signs(&mut rng, sign_rows * 2 * hidden_dim),
+        down_input_signs: rand_signs(&mut rng, sign_rows * hidden_dim),
+        down_output_signs: rand_signs(&mut rng, sign_rows * model_dim),
     }
 }
 
@@ -208,18 +254,16 @@ fn run_moe_backend<B: Backend>(
         context,
         case.model_dim,
         case.hidden_dim,
-        case.num_shared_experts,
-        case.num_routed_total_experts,
+        &data.shared_experts,
+        &data.routed_experts,
         case.num_routed_active_experts,
         case.has_shared_gate,
         case.has_router_bias,
         case.routing_mode,
         case.weight_scale,
         case.activation,
-        case.expert_format,
     )
     .map_err(|e| TestCaseError::fail(format!("MoeKernel::new failed: {e}")))?;
-
     let mut router_weights = create_buffer_with_data::<B, _>(context, &data.router_weights);
     let router_bias = data.router_bias.as_ref().map(|b| create_buffer_with_data::<B, _>(context, b));
     let expert_bias = data.expert_bias.as_ref().map(|b| create_buffer_with_data::<B, _>(context, b));
@@ -238,13 +282,12 @@ fn run_moe_backend<B: Backend>(
             s.down_params.upload::<B>(context),
         )
     });
-    let nvfp4 = case.expert_format == MoeExpertFormat::Nvfp4;
+    let up_input_signs = create_sign_buffer::<B>(context, &data.up_input_signs);
     let up_output_signs = create_sign_buffer::<B>(context, &data.up_output_signs);
     let down_input_signs = create_sign_buffer::<B>(context, &data.down_input_signs);
     let down_output_signs = create_sign_buffer::<B>(context, &data.down_output_signs);
-    let mirai_m = case.expert_format == MoeExpertFormat::MiraiM;
-    let input_signs = data.input_signs.as_ref().map(|signs| create_sign_buffer::<B>(context, signs));
-    let codebooks = input_signs.is_some().then(|| create_buffer_with_data::<B, _>(context, &trellis_codebooks()));
+    let has_signs = matches!(case.expert_format, MoeExpertFormat::MiraiM | MoeExpertFormat::MiraiS);
+    let mirai_s = case.expert_format == MoeExpertFormat::MiraiS;
 
     let (shared_up_mut, shared_down_mut) = match shared.as_mut() {
         Some(s) => (Some(&mut s.0), Some(&mut s.2)),
@@ -293,11 +336,10 @@ fn run_moe_backend<B: Backend>(
         shared_down_scales: shared.as_ref().map(|s| &s.3.scales),
         shared_down_zero_points: shared.as_ref().and_then(|s| s.3.zero_points.as_ref()),
         shared_down_global_scales: shared.as_ref().and_then(|s| s.3.global_scales.as_ref()),
-        up_output_signs: mirai_m.then_some(&up_output_signs),
-        down_input_signs: (!nvfp4).then_some(&down_input_signs),
-        down_output_signs: mirai_m.then_some(&down_output_signs),
-        input_signs: input_signs.as_ref(),
-        codebooks: codebooks.as_ref(),
+        up_input_signs: mirai_s.then_some(&up_input_signs),
+        up_output_signs: has_signs.then_some(&up_output_signs),
+        down_input_signs: has_signs.then_some(&down_input_signs),
+        down_output_signs: has_signs.then_some(&down_output_signs),
     };
     // The kernel must not depend on what an earlier dispatch left in the scratch memory it gets back from the pool.
     for input in [&scratch_decoy, &scratch_in] {
@@ -369,6 +411,56 @@ fn test_moe_shapes(
             seed: 1000 + idx as u64,
         };
         check_case(&contextes, &case).unwrap();
+    }
+}
+
+#[uzu_test]
+fn test_moe_mirai_s() {
+    let contexts = TestContextes::new();
+    for batch_dim in [1, 2, 3, 8, 16, 17, 32, 33, 67] {
+        let case = MoeCase {
+            model_dim: 384,
+            hidden_dim: 256,
+            num_shared_experts: 0,
+            num_routed_total_experts: 9,
+            num_routed_active_experts: 4,
+            has_shared_gate: false,
+            has_router_bias: false,
+            routing_mode: MoeRoutingMode::Softmax,
+            weight_scale: 1.0,
+            expert_format: MoeExpertFormat::MiraiS,
+            activation: MoeExpertActivation::SWIGLU,
+            batch_dim,
+            seed: 5100 + u64::from(batch_dim),
+        };
+        check_case(&contexts, &case).unwrap();
+        check_case(
+            &contexts,
+            &MoeCase {
+                num_shared_experts: 1,
+                has_shared_gate: true,
+                ..case
+            },
+        )
+        .unwrap();
+    }
+    for batch_dim in [1, 17, 65] {
+        let case = MoeCase {
+            model_dim: 2048,
+            hidden_dim: 512,
+            num_shared_experts: 1,
+            num_routed_total_experts: 32,
+            num_routed_active_experts: 8,
+            has_shared_gate: true,
+            has_router_bias: false,
+            routing_mode: MoeRoutingMode::Softmax,
+            weight_scale: 1.0,
+            expert_format: MoeExpertFormat::MiraiS,
+            activation: MoeExpertActivation::SWIGLU,
+            batch_dim,
+            seed: 6200 + u64::from(batch_dim),
+        };
+        check_case(&contexts, &case).unwrap();
     }
 }
 
@@ -637,6 +729,187 @@ fn moe_case() -> impl Strategy<Value = MoeCase> {
 }
 
 #[uzu_test]
+fn test_moe_mirai_s_cpu_reference() {
+    // Verify CpuMoeKernel::MiraiS against an independent reference using MatmulKernel<Cpu> (Lalamo-verified).
+    let cpu = create_context::<Cpu>();
+    let case = MoeCase {
+        model_dim: 256,
+        hidden_dim: 128,
+        num_shared_experts: 1,
+        num_routed_total_experts: 6,
+        num_routed_active_experts: 3,
+        has_shared_gate: true,
+        has_router_bias: false,
+        routing_mode: MoeRoutingMode::Softmax,
+        weight_scale: 1.0,
+        activation: MoeExpertActivation::SWIGLU,
+        expert_format: MoeExpertFormat::MiraiS,
+        batch_dim: 3,
+        seed: 4242,
+    };
+    let data = generate_data(&case);
+    let actual = run_moe_backend::<Cpu>(&cpu, &case, &data).unwrap();
+
+    use crate::backends::common::kernel::matmul::{
+        MatmulA, MatmulArguments, MatmulB, MatmulDOps, MatmulGather, MatmulKernel, MatmulOutput, TrellisEncoding,
+    };
+    let matmul = <<Cpu as Backend>::Kernels as Kernels<Cpu>>::MatmulKernel::new(
+        &cpu,
+        DataType::BF16,
+        DataType::BF16,
+        DataType::BF16,
+    )
+    .unwrap();
+    let m = case.model_dim as usize;
+    let h = case.hidden_dim as usize;
+    let up_n = 2 * h;
+    let num_shared = case.num_shared_experts as usize;
+    let num_routed = case.num_routed_total_experts as usize;
+
+    let h128 = |v: &mut [f32]| {
+        for chunk in v.as_chunks_mut::<128>().0 {
+            let mut stride = 1;
+            while stride < 128 {
+                for start in (0..128).step_by(2 * stride) {
+                    for i in start..start + stride {
+                        let (a, b) = (chunk[i], chunk[i + stride]);
+                        chunk[i] = a + b;
+                        chunk[i + stride] = a - b;
+                    }
+                }
+                stride *= 2;
+            }
+            let norm = 1.0 / 128.0_f32.sqrt();
+            for x in chunk {
+                *x *= norm;
+            }
+        }
+    };
+    let mul_signs = |v: &mut [f32], signs: &[i32]| {
+        for (x, &s) in v.iter_mut().zip(signs) {
+            *x *= s as f32;
+        }
+    };
+    let project_expert = |x: &[f32], expert_data: &ExpertData, shared: bool, is_up: bool, local_e: usize| -> Vec<f32> {
+        let configs = if shared {
+            &*data.shared_experts
+        } else {
+            &*data.routed_experts
+        };
+        let (rows, cols, raw_codes, raw_scales) = if is_up {
+            (up_n, m, &expert_data.up_weights, &expert_data.up_params.scales)
+        } else {
+            (m, h, &expert_data.down_weights, &expert_data.down_params.scales)
+        };
+        let encoding = |c: &MoeExpertConfig| match if is_up {
+            c.up
+        } else {
+            c.down
+        } {
+            MoeProjectionConfig::MiraiS(enc) => enc,
+            _ => unreachable!(),
+        };
+        let mut word_offset = 0usize;
+        for cfg in &configs[..local_e] {
+            word_offset += encoding(cfg).layout.code_words(rows as u32, cols as u32) as usize;
+        }
+        let enc = encoding(&configs[local_e]);
+        let words = enc.layout.code_words(rows as u32, cols as u32) as usize;
+        let all_codes: &[u32] = bytemuck::cast_slice(raw_codes);
+        let all_scales: &[half::f16] = bytemuck::cast_slice(raw_scales);
+        let a_bf16: Vec<bf16> = x.iter().map(|&v| bf16::from_f32(v)).collect();
+        let a_buf = create_buffer_with_data::<Cpu, _>(&cpu, &a_bf16);
+        let codes_buf = create_buffer_with_data::<Cpu, _>(&cpu, &all_codes[word_offset..word_offset + words]);
+        let scales_buf = create_buffer_with_data::<Cpu, _>(&cpu, &all_scales[local_e * rows..(local_e + 1) * rows]);
+        let mut out_buf = create_buffer::<Cpu, bf16>(&cpu, rows);
+        let mut cb = cpu.create_command_buffer(None, None).unwrap();
+        matmul
+            .encode(
+                MatmulArguments {
+                    a: MatmulA::full_precision(&a_buf),
+                    b: MatmulB::Trellis {
+                        codes: &codes_buf,
+                        row_scales: &scales_buf,
+                        encoding: TrellisEncoding::TailBiting(enc),
+                    },
+                    b_leading_dimension: None,
+                    b_transpose: true,
+                    output: MatmulOutput::new(&mut out_buf, MatmulDOps::none()),
+                    gather: None::<MatmulGather<&<Cpu as Backend>::GlobalGpuBuffer>>,
+                    m: 1,
+                    n: rows as u32,
+                    k: cols as u32,
+                },
+                &mut cb,
+            )
+            .unwrap();
+        submit_command_buffer(cb);
+        buffer_to_vec::<Cpu, bf16>(&cpu, &out_buf).into_iter().map(bf16::to_f32).collect()
+    };
+
+    for token in 0..case.batch_dim as usize {
+        let x: Vec<f32> = data.input[token * m..(token + 1) * m].iter().map(|v| v.to_f32()).collect();
+        let logits: Vec<f32> = data
+            .router_weights
+            .chunks_exact(m)
+            .map(|row| x.iter().zip(row).map(|(&xv, w)| xv * w.to_f32()).sum())
+            .collect();
+        let shared_dot: f32 = x.iter().zip(data.gate.as_ref().unwrap()).map(|(&xv, w)| xv * w.to_f32()).sum();
+        let shared_score = 1.0 / (1.0 + (-shared_dot).exp());
+        let mut ranked: Vec<usize> = (0..num_routed).collect();
+        ranked.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+        let winners = &ranked[..case.num_routed_active_experts as usize];
+        let max_l = logits[winners[0]];
+        let exps: Vec<f32> = winners.iter().map(|&e| (logits[e] - max_l).exp()).collect();
+        let exp_sum: f32 = exps.iter().sum();
+        let mut active = vec![(0usize, shared_score)];
+        for (&e, w) in winners.iter().zip(exps) {
+            active.push((num_shared + e, w / exp_sum));
+        }
+
+        let mut x_rot = x.clone();
+        mul_signs(&mut x_rot, &data.up_input_signs);
+        h128(&mut x_rot);
+
+        let mut expected = vec![0.0f32; m];
+        for (expert, score) in active {
+            let (ed, is_shared, local_e) = if expert < num_shared {
+                (data.shared.as_ref().unwrap(), true, expert)
+            } else {
+                (&data.routed, false, expert - num_shared)
+            };
+            let mut up_gate = project_expert(&x_rot, ed, is_shared, true, local_e);
+            h128(&mut up_gate);
+            mul_signs(&mut up_gate, &data.up_output_signs[expert * up_n..(expert + 1) * up_n]);
+            let mut hidden: Vec<f32> = (0..h)
+                .map(|i| {
+                    let g = up_gate[h + i];
+                    up_gate[i] * (g / (1.0 + (-g).exp()))
+                })
+                .collect();
+            mul_signs(&mut hidden, &data.down_input_signs[expert * h..(expert + 1) * h]);
+            h128(&mut hidden);
+            let mut down = project_expert(&hidden, ed, is_shared, false, local_e);
+            h128(&mut down);
+            mul_signs(&mut down, &data.down_output_signs[expert * m..(expert + 1) * m]);
+            for (dst, val) in expected.iter_mut().zip(down) {
+                *dst += score * val;
+            }
+        }
+
+        let got = &actual.0[token * m..(token + 1) * m];
+        for (i, (&g, &e)) in got.iter().zip(&expected).enumerate() {
+            let diff = (g.to_f32() - e).abs();
+            assert!(
+                diff <= 2e-3 + 2e-2 * e.abs(),
+                "token {token} col {i}: got {} expected {e} (diff {diff})",
+                g.to_f32()
+            );
+        }
+    }
+}
+
+#[uzu_test]
 fn test_moe_prop() {
     let contextes = TestContextes::new();
     let cases = std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
@@ -644,46 +917,4 @@ fn test_moe_prop() {
     proptest!(ProptestConfig::with_cases(cases), |(case in moe_case())| {
         check_case(&contextes, &case)?;
     });
-}
-
-/// Checked against the CPU reference within 2% of each token's largest output.
-#[uzu_test]
-fn test_moe_mirai_s() {
-    for_each_non_cpu_backend!(|B| check_mirai_s::<B>());
-}
-
-fn check_mirai_s<B: Backend>() {
-    let contextes = TestContextes::new();
-    let context = create_context::<B>();
-    for (idx, batch_dim) in [1, 2, 4, 5, 8, 16, 64, 512].into_iter().enumerate() {
-        let case = MoeCase {
-            model_dim: 2048,
-            hidden_dim: 512,
-            num_shared_experts: 1,
-            num_routed_total_experts: 256,
-            num_routed_active_experts: 8,
-            has_shared_gate: true,
-            has_router_bias: false,
-            routing_mode: MoeRoutingMode::Softmax,
-            weight_scale: 1.0,
-            activation: MoeExpertActivation::SWIGLU,
-            expert_format: MoeExpertFormat::MiraiS,
-            batch_dim,
-            seed: 3000 + idx as u64,
-        };
-        let data = generate_data(&case);
-        let cpu = run_moe_backend::<Cpu>(contextes.cpu.as_ref(), &case, &data).unwrap();
-        let actual = run_moe_backend::<B>(&context, &case, &data).unwrap();
-        for (token, (got, expected)) in
-            actual.0.as_chunks::<2048>().0.iter().zip(cpu.0.as_chunks::<2048>().0).enumerate()
-        {
-            let limit = 2e-2 * expected.iter().map(|v| v.to_f32().abs()).fold(0.0, f32::max);
-            for (column, (g, e)) in got.iter().zip(expected).enumerate() {
-                assert!(
-                    (g.to_f32() - e.to_f32()).abs() <= limit,
-                    "batch {batch_dim} token {token} column {column}: {g} vs {e}, limit {limit}"
-                );
-            }
-        }
-    }
 }

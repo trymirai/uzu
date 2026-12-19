@@ -25,6 +25,7 @@ mod sampling;
 mod short_conv;
 mod tensor_add_bias;
 mod tensor_add_scale;
+mod trellis_tail_biting;
 mod vision;
 mod weaver;
 
