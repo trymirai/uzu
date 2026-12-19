@@ -1,6 +1,14 @@
+struct MoeTailBitingExpert {
+  uint code_offset_words;
+  uint bits;
+  float center;
+  float code_scale;
+};
+
 enum MoeExpertFormat : uint32_t {
   MiraiM = 0,
-  Nvfp4 = 1,
+  MiraiS = 1,
+  Nvfp4 = 2,
 };
 
 enum MoeRoutingMode : uint32_t {

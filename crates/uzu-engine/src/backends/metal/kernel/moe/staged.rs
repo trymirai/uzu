@@ -12,8 +12,8 @@ use crate::{
             gpu_types::moe::MoeMatmul,
             kernel::{
                 MoeDownMetalKernel, MoeGateUpMetalKernel, MoeGroupExpertsMetalKernel, MoeOutputMetalKernel,
-                MoeQuantizeInputMetalKernel, MoeRouterLogitsMetalKernel, MoeSelectExpertsMetalKernel,
-                moe::{MoeIntermediates, MoeShape, ScratchBuffer},
+                MoePrepareInputMetalKernel, MoeRouterLogitsMetalKernel, MoeSelectExpertsMetalKernel,
+                moe::{GlobalGpuBuffer, MoeIntermediates, MoeShape, ScratchBuffer},
             },
         },
     },
@@ -31,6 +31,7 @@ impl Projections {
         input: &ScratchBuffer,
         input_scales: Option<&ScratchBuffer>,
         weights: MoeWeights<'_, Metal>,
+        tail_biting: Option<&(GlobalGpuBuffer, GlobalGpuBuffer)>,
         routes: impl BufferRef<Metal>,
         chunks: Option<&ScratchBuffer>,
         mut sync: impl BufferMut<Metal>,
@@ -44,6 +45,7 @@ impl Projections {
         self.gate_up.encode(
             input,
             weights,
+            tail_biting.map(|(up, _)| up),
             routes,
             chunks,
             sync.reborrow(),
@@ -56,6 +58,7 @@ impl Projections {
         self.down.encode(
             &*hidden_output,
             weights,
+            tail_biting.map(|(_, down)| down),
             routes,
             chunks,
             sync.reborrow(),
@@ -70,11 +73,13 @@ impl Projections {
 
 pub(super) struct MoeStaged {
     chunk_size: u32,
+    int8_mxu: bool,
     logits: MoeRouterLogitsMetalKernel,
     select_direct: Option<MoeSelectExpertsMetalKernel>,
     select_grouped: MoeSelectExpertsMetalKernel,
     group: MoeGroupExpertsMetalKernel,
-    quantize_in: Option<MoeQuantizeInputMetalKernel>,
+    prepare_in_grouped: Option<MoePrepareInputMetalKernel>,
+    prepare_in_direct: Option<MoePrepareInputMetalKernel>,
     direct: Option<Projections>,
     grouped: Projections,
     finish: MoeOutputMetalKernel,
@@ -104,9 +109,11 @@ impl MoeStaged {
             MoeMatmul::SimdMat8x8x8
         };
         let int8_mxu = matmul.is_mxu()
-            && format == MoeExpertFormat::MiraiM
-            && model.is_multiple_of(64)
-            && hidden.is_multiple_of(64);
+            && match format {
+                MoeExpertFormat::MiraiM => model.is_multiple_of(64) && hidden.is_multiple_of(64),
+                MoeExpertFormat::MiraiS => true,
+                MoeExpertFormat::Nvfp4 => false,
+            };
         let chunk_size = if matmul.is_mxu() {
             32
         } else {
@@ -140,7 +147,13 @@ impl MoeStaged {
                 )?,
             })
         };
-        let quantize_in = int8_mxu.then(|| MoeQuantizeInputMetalKernel::new(context, model)).transpose()?;
+        let needs_prepare = format == MoeExpertFormat::MiraiS || int8_mxu;
+        let prepare_in_grouped = needs_prepare
+            .then(|| MoePrepareInputMetalKernel::new(context, model, format, int8_mxu, true))
+            .transpose()?;
+        let prepare_in_direct = (needs_prepare && needs_direct)
+            .then(|| MoePrepareInputMetalKernel::new(context, model, format, int8_mxu, false))
+            .transpose()?;
         let select = |record_routes| {
             MoeSelectExpertsMetalKernel::new(
                 context,
@@ -156,11 +169,13 @@ impl MoeStaged {
         };
         Ok(Self {
             chunk_size,
+            int8_mxu,
             logits: MoeRouterLogitsMetalKernel::new(context, matmul, model, routed, shape.has_router_bias)?,
             select_direct: needs_direct.then(|| select(false)).transpose()?,
             select_grouped: select(true)?,
             group: MoeGroupExpertsMetalKernel::new(context, shared, routed, chunk_size)?,
-            quantize_in,
+            prepare_in_grouped,
+            prepare_in_direct,
             direct: needs_direct.then(|| projections(false)).transpose()?,
             grouped: projections(true)?,
             finish: MoeOutputMetalKernel::new(context, model, format)?,
@@ -172,6 +187,7 @@ impl MoeStaged {
         shape: &MoeShape,
         input: &ScratchBuffer,
         weights: MoeWeights<'_, Metal>,
+        tail_biting: Option<&(GlobalGpuBuffer, GlobalGpuBuffer)>,
         output: &mut ScratchBuffer,
         batch: u32,
         mut intermediates: MoeIntermediates<impl BufferMut<Metal>>,
@@ -228,16 +244,44 @@ impl MoeStaged {
 
         let mut accum = cb.allocate_scratch_for_shape(&[batch, rows_per_token, shape.model_dim], DataType::F32)?;
 
-        let (mut quantized, mut input_scales, mut hidden_scales);
-        let (input, input_scales, hidden_scales) = if let Some(quantize) = &self.quantize_in {
-            quantized = cb.allocate_scratch_for_shape(&[batch, shape.model_dim], DataType::I8)?;
-            input_scales = cb.allocate_scratch_for_shape(&[batch, (shape.model_dim / 64) * 2], DataType::F32)?;
-            // (hidden_dim / 64) float2 (scale, -a_sum) pairs per active expert row.
-            hidden_scales = cb.allocate_scratch_for_shape(&[batch, active, shape.hidden_dim / 32], DataType::F32)?;
-            quantize.encode(input, &mut quantized, &mut input_scales, &mut accum, batch, cb);
-            (&quantized, Some(&input_scales), Some(&mut hidden_scales))
+        let (mut prepared, mut input_scales, mut hidden_scales);
+        let prepare_in = if grouped {
+            self.prepare_in_grouped.as_ref()
         } else {
-            (input, None, None)
+            self.prepare_in_direct.as_ref()
+        };
+        let (input, input_scales, hidden_scales, accum_zeroed) = if let Some(prepare) = prepare_in {
+            let group_size = if shape.expert_format == MoeExpertFormat::MiraiS {
+                128
+            } else {
+                64
+            };
+            let (in_dtype, scales_pair) = if self.int8_mxu {
+                input_scales =
+                    cb.allocate_scratch_for_shape(&[batch, (shape.model_dim / group_size) * 2], DataType::F32)?;
+                hidden_scales = cb
+                    .allocate_scratch_for_shape(&[batch, active, (shape.hidden_dim / group_size) * 2], DataType::F32)?;
+                (DataType::I8, Some((&mut input_scales, &mut hidden_scales)))
+            } else {
+                (DataType::BF16, None)
+            };
+            prepared = cb.allocate_scratch_for_shape(&[batch, shape.model_dim], in_dtype)?;
+            let (mut in_sc, hid_sc) = match scales_pair {
+                Some((i, h)) => (Some(i), Some(h)),
+                None => (None, None),
+            };
+            prepare.encode(
+                input,
+                weights.up_input_signs,
+                &mut prepared,
+                in_sc.as_deref_mut(),
+                grouped.then_some(&mut accum),
+                batch,
+                cb,
+            );
+            (&prepared, in_sc.map(|s| &*s), hid_sc, grouped)
+        } else {
+            (input, None, None, false)
         };
 
         if grouped {
@@ -246,13 +290,14 @@ impl MoeStaged {
             let max_chunks = nonempty + (pairs - nonempty) / self.chunk_size as usize;
             let mut chunks = cb.allocate_scratch(max_chunks.max(1) * 3 * size_of::<u32>())?;
             self.group.encode(&mut chunks, &mut sync, batch, cb);
-            if self.quantize_in.is_none() {
+            if !accum_zeroed {
                 cb.encode_fill(&mut accum, 0);
             }
             self.grouped.encode(
                 input,
                 input_scales,
                 weights,
+                tail_biting,
                 routes.as_ref().unwrap(),
                 Some(&chunks),
                 &mut sync,
@@ -268,6 +313,7 @@ impl MoeStaged {
                 input,
                 input_scales,
                 weights,
+                tail_biting,
                 intermediates.expert_ids.as_ref(),
                 None,
                 &mut sync,

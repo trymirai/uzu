@@ -2,12 +2,12 @@ use crate::{
     backends::{
         common::{
             Backend, BufferMut, BufferRef, CommandBufferEncoding, Kernels,
-            gpu_types::moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
+            gpu_types::moe::{MoeRoutingMode, MoeWeights},
             kernel::{
                 AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, Unsupported,
                 kv_layout::KVLayout,
                 matmul::{MatmulArguments, MatmulKernel},
-                moe::{MoeExpertActivation, MoeKernel},
+                moe::{MoeExpertActivation, MoeExpertConfig, MoeKernel},
                 radix_top_k_small::RadixTopKSmall,
             },
         },
@@ -96,15 +96,14 @@ impl MoeKernel<WebGPU> for Unsupported<WebGPU> {
         _context: &WebGPUContext,
         _model_dim: u32,
         _hidden_dim: u32,
-        _num_shared_experts: u32,
-        _num_routed_total_experts: u32,
+        _shared_experts: &[MoeExpertConfig],
+        _routed_experts: &[MoeExpertConfig],
         _num_routed_active_experts: u32,
         _has_shared_gate: bool,
         _has_router_bias: bool,
         _routing_mode: MoeRoutingMode,
         _weight_scale: f32,
         _activation: MoeExpertActivation,
-        _expert_format: MoeExpertFormat,
     ) -> Result<Self, WebGPUError> {
         Err(WebGPUError::NotSupported)
     }
