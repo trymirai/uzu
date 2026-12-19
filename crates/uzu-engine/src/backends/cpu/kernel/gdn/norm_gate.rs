@@ -19,6 +19,9 @@ pub fn delta_net_norm_gate<T: DataTypeRepr + Float>(
     in_out: *mut T,
     in_proj: *const T,
     norm_weight: *const f32,
+    #[optional(hadamard_size != 0)] q_out: Option<*mut i8>,
+    #[optional(hadamard_size != 0)] scales_out: Option<*mut f32>,
+    #[optional(hadamard_size != 0)] rht_factors: Option<*const i32>,
     num_v_heads: u32,
     head_v_dim: u32,
     value_dim: u32,
@@ -28,7 +31,10 @@ pub fn delta_net_norm_gate<T: DataTypeRepr + Float>(
     activation_alpha: f32,
     suffix_len: u32,
     #[specialize] act_type: ActivationType,
+    #[specialize] hadamard_size: u32,
 ) {
+    let _ = (q_out, scales_out, rht_factors);
+    debug_assert_eq!(hadamard_size, 0);
     let in_out_ptr = in_out as *const T;
     let num_v_heads = num_v_heads as usize;
     let head_v_dim = head_v_dim as usize;
