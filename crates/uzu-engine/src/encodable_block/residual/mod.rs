@@ -11,7 +11,7 @@ use self::{
 };
 use crate::{
     backends::common::{
-        Backend, Buffer, CommandBufferEncoding, Encoder, gpu_types::attention_residual::ATTN_RES_MAX_SOURCES,
+        Backend, Buffer, BufferRef, CommandBufferEncoding, Encoder, gpu_types::attention_residual::ATTN_RES_MAX_SOURCES,
     },
     config::residual::{AnyConnectionConfig, AnyResidualConfig},
     data_type::DataType,
@@ -89,6 +89,10 @@ pub enum ResidualConnection<B: Backend> {
 }
 
 impl<B: Backend> ResidualConnection<B> {
+    pub fn supports_partial_output(&self) -> bool {
+        matches!(self, Self::Additive(_) | Self::Gated(_))
+    }
+
     pub async fn new(
         config: &AnyResidualConfig,
         connection_config: Option<&AnyConnectionConfig>,
@@ -117,14 +121,16 @@ impl<B: Backend> ResidualConnection<B> {
         &self,
         stream: ResidualStream<B>,
         row_count: u32,
+        output_rows: u32,
         pre_norm: Option<&Normalization<B>>,
         command_buffer: &mut Encoder<B>,
-        body: impl FnOnce(SublayerInput<B>, &mut Encoder<B>) -> Result<B::ScratchBuffer, E>,
+        body: impl FnOnce(SublayerInput<B>, &mut Encoder<B>) -> Result<Option<B::ScratchBuffer>, E>,
     ) -> Result<ResidualStream<B>, E> {
         Ok(match self {
             Self::Additive(connection) => ResidualStream::Single(connection.encode(
                 stream.into_single().unwrap(),
                 row_count,
+                output_rows,
                 pre_norm,
                 command_buffer,
                 body,
@@ -132,6 +138,7 @@ impl<B: Backend> ResidualConnection<B> {
             Self::Gated(connection) => ResidualStream::Single(connection.encode(
                 stream.into_single().unwrap(),
                 row_count,
+                output_rows,
                 pre_norm,
                 command_buffer,
                 body,
@@ -243,19 +250,21 @@ impl<B: Backend> ResidualHead<B> {
     pub fn capture_hidden_feature(
         &self,
         stream: &ResidualStream<B>,
-        row_count: u32,
+        stream_rows: u32,
+        rows: u32,
         command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, B::Error> {
-        match (self, stream) {
-            (Self::Additive, ResidualStream::Single(stream)) => {
-                let mut copy = command_buffer.allocate_scratch(stream.size())?;
-                command_buffer.encode_copy(stream, &mut copy);
+        let stream = stream.as_single().expect("feature capture requires a single buffer");
+        let offset = stream.size() / stream_rows as usize * (stream_rows - rows) as usize;
+        let suffix = stream.subrange(offset..);
+        match self {
+            Self::Additive => {
+                let mut copy = command_buffer.allocate_scratch(suffix.size())?;
+                command_buffer.encode_copy(suffix, &mut copy);
                 Ok(copy)
             },
-            (Self::Gated(head), ResidualStream::Single(stream)) => {
-                head.average_residuals(stream, row_count, command_buffer)
-            },
-            _ => unreachable!("hidden feature capture requires an additive or gated residual stream"),
+            Self::Gated(head) => head.average_residuals(suffix, rows, command_buffer),
+            Self::BlockAttention(_) => unreachable!(),
         }
     }
 

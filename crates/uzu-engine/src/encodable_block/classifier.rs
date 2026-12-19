@@ -10,7 +10,7 @@ use crate::{
         embedding::{Embedding, EmbeddingError},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         prediction_head::{PredictionHead, PredictionHeadError},
-        transformer::{Transformer, TransformerEncodeError, TransformerNewError},
+        transformer::{RequiredOutputs, Transformer, TransformerEncodeError, TransformerNewError},
     },
     safetensors::ParameterTree,
 };
@@ -140,7 +140,7 @@ impl<B: Backend> Classifier<B> {
                 hidden,
                 None::<&B::ScratchBuffer>,
                 &batch_topology,
-                Some((0..batch_dim).into()),
+                RequiredOutputs::all(batch_dim),
                 None,
                 command_buffer,
             )?

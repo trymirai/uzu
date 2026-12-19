@@ -45,6 +45,25 @@ impl KVCacheState {
         self.rope_position
     }
 
+    pub fn prepare_queries(
+        mut self,
+        input_tokens: u32,
+        output_tokens: u32,
+    ) -> (u32, Self) {
+        assert!(output_tokens <= input_tokens);
+        let query_tokens = match self.ring_capacity {
+            _ if output_tokens == 0 => 0,
+            Some(_) => input_tokens,
+            None => {
+                let skipped = input_tokens - output_tokens;
+                self.context_length += skipped;
+                self.rope_position += skipped;
+                output_tokens
+            },
+        };
+        (query_tokens, self)
+    }
+
     pub fn prefix_len(self) -> u32 {
         self.required_prefix_len(self.context_length)
     }

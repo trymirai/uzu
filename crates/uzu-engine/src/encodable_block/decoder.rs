@@ -1,5 +1,3 @@
-use std::range::Range;
-
 use derive_more::Debug;
 use thiserror::Error;
 
@@ -14,7 +12,8 @@ use crate::{
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         per_layer_embedding::{PerLayerEmbedding, PerLayerEmbeddingError},
         transformer::{
-            NGramRead, Transformer, TransformerEncodeError, TransformerNewError, TransformerPass, TransformerState,
+            HiddenFeatures, NGramRead, RequiredOutputs, Transformer, TransformerEncodeError, TransformerNewError,
+            TransformerPass, TransformerState,
         },
         transformer_layer::TransformerLayerError,
     },
@@ -46,7 +45,7 @@ pub struct Decoder<B: Backend> {
 
 pub struct DecoderEncodeOutput<B: Backend> {
     pub logits: Option<B::ScratchBuffer>,
-    pub hidden_features: Box<[B::ScratchBuffer]>,
+    pub hidden_features: HiddenFeatures<B>,
     pub final_hidden: Option<B::ScratchBuffer>,
 }
 
@@ -183,7 +182,7 @@ impl<B: Backend> Decoder<B> {
         &self,
         token_ids: impl BufferRef<B>,
         batch_dim: &BatchTopology<B>,
-        output_range: Option<Range<u32>>,
+        outputs: RequiredOutputs,
         command_buffer: &mut Encoder<B>,
     ) -> Result<DecoderPass<B>, DecoderError<B>> {
         let embedded = self.embedding.encode_lookup(token_ids, batch_dim.size(), command_buffer)?;
@@ -201,7 +200,7 @@ impl<B: Backend> Decoder<B> {
             None
         };
 
-        let transformer = self.transformer.begin(embedded, batch_dim, output_range, command_buffer)?;
+        let transformer = self.transformer.begin(embedded, batch_dim, outputs, command_buffer)?;
 
         Ok(DecoderPass {
             transformer,
@@ -246,15 +245,15 @@ impl<B: Backend> Decoder<B> {
             transformer,
             per_layer_inputs,
         } = pass;
-        let output_range = transformer.output_range();
+        let logit_tokens = transformer.logit_tokens();
         let transformer_output =
             self.transformer.finish(transformer, per_layer_inputs.as_ref(), batch_dim, Some(state), command_buffer)?;
 
-        let logits = if let Some(output_range) = output_range {
-            let output = transformer_output.output.as_ref().expect("decoder output range requires transformer output");
+        let logits = if logit_tokens > 0 {
+            let output = transformer_output.output.as_ref().expect("requested logits require transformer output");
             Some(self.embedding.encode_readout(
                 output,
-                output_range.end - output_range.start,
+                logit_tokens,
                 self.embedding.vocab_size(),
                 None::<&B::ScratchBuffer>,
                 true,

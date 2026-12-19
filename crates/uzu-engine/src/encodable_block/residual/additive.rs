@@ -1,6 +1,8 @@
 use super::{ResidualEncodeError, SublayerInput, encode_pre_norm};
 use crate::{
-    backends::common::{Backend, Buffer, CommandBufferEncoding, Encoder, Kernels, kernel::TensorAddScaleKernel},
+    backends::common::{
+        Backend, Buffer, BufferRef, CommandBufferEncoding, Encoder, Kernels, kernel::TensorAddScaleKernel,
+    },
     data_type::DataType,
     encodable_block::normalization::Normalization,
     utils::maybe_owned::MaybeOwned,
@@ -27,18 +29,22 @@ impl<B: Backend> AdditiveResidualConnection<B> {
         &self,
         stream: B::ScratchBuffer,
         row_count: u32,
+        output_rows: u32,
         pre_norm: Option<&Normalization<B>>,
         command_buffer: &mut Encoder<B>,
-        sublayer_body: impl FnOnce(SublayerInput<B>, &mut Encoder<B>) -> Result<B::ScratchBuffer, E>,
+        sublayer_body: impl FnOnce(SublayerInput<B>, &mut Encoder<B>) -> Result<Option<B::ScratchBuffer>, E>,
     ) -> Result<B::ScratchBuffer, E> {
         let input = encode_pre_norm(pre_norm, MaybeOwned::Borrowed(&stream), row_count, command_buffer)?;
-        let update = sublayer_body(SublayerInput::Single(input), command_buffer)?;
+        let Some(update) = sublayer_body(SublayerInput::Single(input), command_buffer)? else {
+            return Ok(stream);
+        };
 
-        let mut output = command_buffer.allocate_scratch(stream.size()).map_err(ResidualEncodeError::Backend)?;
+        let suffix = stream.subrange(stream.size() / row_count as usize * (row_count - output_rows) as usize..);
+        let mut output = command_buffer.allocate_scratch(suffix.size()).map_err(ResidualEncodeError::Backend)?;
 
         // TODO(perf): we can defer this add to compute fused with the next layer's pre-norm.
-        let elements = row_count * self.model_dim;
-        self.residual_add.encode(Some(&stream), Some(&update), &mut output, elements, elements, 1.0, command_buffer);
+        let elements = output_rows * self.model_dim;
+        self.residual_add.encode(Some(suffix), Some(&update), &mut output, elements, elements, 1.0, command_buffer);
         Ok(output)
     }
 }

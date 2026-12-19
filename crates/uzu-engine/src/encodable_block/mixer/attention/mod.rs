@@ -10,7 +10,7 @@ use crate::{
         },
         kernel::{
             AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, AttentionPrepareKernel,
-            attention::KeyBlocks,
+            matmul::MatmulA,
         },
     },
     config::{
@@ -299,13 +299,28 @@ impl<B: Backend> Attention<B> {
         })
     }
 
+    fn allocate_queries(
+        &self,
+        query_rows: u32,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<Option<(B::ScratchBuffer, B::ScratchBuffer)>, B::Error> {
+        if query_rows == 0 {
+            return Ok(None);
+        }
+        let count = self.num_q_heads as usize * query_rows as usize;
+        let codes = command_buffer.allocate_scratch(count * self.head_dim as usize)?;
+        let scales = command_buffer.allocate_scratch(count * DataType::BF16.size_in_bytes())?;
+        Ok(Some((codes, scales)))
+    }
+
     fn attend(
         &self,
         hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
-        mut state: Option<MaybeMut<AttentionState<B>>>,
+        state: Option<MaybeMut<AttentionState<B>>>,
+        suffix_tokens: u32,
         command_buffer: &mut Encoder<B>,
-    ) -> Result<B::ScratchBuffer, AttentionEncodeError<B>> {
+    ) -> Result<Option<B::ScratchBuffer>, AttentionEncodeError<B>> {
         let qkvg = match hidden {
             SublayerInput::Single(hidden) => self.projection.encode(hidden, batch_dim.size(), command_buffer)?,
             #[expect(unused_variables)]
@@ -316,34 +331,37 @@ impl<B: Backend> Attention<B> {
             } => todo!("separate QKV projections"),
         };
 
-        let gate = self.has_gate.then(|| {
-            qkvg.subrange(
-                (self.projection_dim - self.num_q_heads * self.head_dim) as usize * self.data_type.size_in_bytes()..,
-            )
-        });
-
+        let (query_rows, query_cache);
         let attention_output = {
-            // Allocated before the indexer so they can't alias the block scores RadixTopK still reads (a false barrier).
-            let query_count = self.num_q_heads as usize * batch_dim.size() as usize;
-            let mut queries = command_buffer
-                .allocate_scratch(query_count * self.head_dim as usize)
-                .map_err(AttentionEncodeError::Backend)?;
-            let mut query_scales = command_buffer
-                .allocate_scratch(query_count * DataType::BF16.size_in_bytes())
-                .map_err(AttentionEncodeError::Backend)?;
-            let key_blocks = if let Some(indexer) = &self.indexer {
-                let Some(MaybeMut::Mut(state)) = state.as_mut() else {
-                    panic!("sparse attention requires mutable state");
-                };
-                let cache = state.cache();
+            let mut scratch_kv;
+            let (mut kv, cache, indexer_state) = match state {
+                Some(MaybeMut::Mut(state)) => {
+                    let cache = state.cache();
+                    (MaybeMut::Mut(&mut state.kv), cache, state.indexer.as_mut())
+                },
+                Some(MaybeMut::Const(state)) => (MaybeMut::Const(&state.kv), state.cache(), None),
+                None => {
+                    assert!(self.num_kv_heads.is_some(), "stateless query-only attention");
+                    assert!(batch_dim.is_flat(), "stateless attention doesn't support trie");
+                    scratch_kv = KVCache::allocate_scratch(self.kernel.kv_layout(), batch_dim.size(), command_buffer)
+                        .map_err(AttentionEncodeError::Backend)?;
+                    (MaybeMut::Mut(&mut scratch_kv), KVCacheState::new(0, self.ring_capacity), None)
+                },
+            };
+
+            (query_rows, query_cache) = cache.prepare_queries(batch_dim.size(), suffix_tokens);
+            // Allocate before the indexer to avoid aliasing scores still read by RadixTopK.
+            let queries = self.allocate_queries(query_rows, command_buffer).map_err(AttentionEncodeError::Backend)?;
+            let ranked_blocks = if let Some(indexer) = &self.indexer {
                 let indexer_offset = ((self.num_q_heads + 2 * self.num_groups) * self.head_dim) as usize;
                 indexer
                     .encode(
-                        state.indexer.as_mut().expect("missing indexer state"),
+                        indexer_state.expect("sparse attention requires mutable indexer state"),
                         qkvg.subrange(indexer_offset * self.data_type.size_in_bytes()..),
                         self.projection_dim,
                         self.rope.as_ref().unwrap(),
                         batch_dim,
+                        query_rows,
                         cache,
                         command_buffer,
                     )
@@ -351,31 +369,40 @@ impl<B: Backend> Attention<B> {
             } else {
                 None
             };
-            let mut scratch_kv;
-            let (mut kv, cache) = match state {
-                Some(MaybeMut::Mut(state)) => {
-                    let cache = state.cache();
-                    (MaybeMut::Mut(&mut state.kv), cache)
-                },
-                Some(MaybeMut::Const(state)) => (MaybeMut::Const(&state.kv), state.cache()),
-                None => {
-                    assert!(self.num_kv_heads.is_some(), "stateless query-only attention");
-                    assert!(batch_dim.is_flat(), "stateless attention doesn't support trie");
-                    scratch_kv = KVCache::allocate_scratch(self.kernel.kv_layout(), batch_dim.size(), command_buffer)
-                        .map_err(AttentionEncodeError::Backend)?;
-                    (MaybeMut::Mut(&mut scratch_kv), KVCacheState::new(0, self.ring_capacity))
-                },
+            let skipped = batch_dim.size() - query_rows;
+            if skipped > 0 {
+                let query_bytes = (self.num_q_heads * self.head_dim) as usize * self.data_type.size_in_bytes();
+                self.prepare(
+                    qkvg.subrange(query_bytes..),
+                    self.projection_dim,
+                    None,
+                    &mut kv,
+                    cache,
+                    batch_dim.kind(),
+                    skipped,
+                    None,
+                    command_buffer,
+                );
+            }
+            let Some((mut queries, mut query_scales)) = queries else {
+                return Ok(None);
             };
 
+            let byte_offset = skipped as usize * self.projection_dim as usize * self.data_type.size_in_bytes();
+            let suffix = qkvg.subrange(byte_offset..);
+            let gate = self.has_gate.then(|| {
+                let gate_offset = (self.projection_dim - self.num_q_heads * self.head_dim) as usize;
+                suffix.subrange(gate_offset * self.data_type.size_in_bytes()..)
+            });
             let trie = batch_dim.nodes();
             self.prepare(
-                &qkvg,
+                suffix,
                 self.projection_dim,
                 Some((&mut queries, &mut query_scales)),
                 &mut kv,
-                cache,
+                query_cache,
                 batch_dim.kind(),
-                batch_dim.size(),
+                query_rows,
                 trie,
                 command_buffer,
             );
@@ -391,14 +418,11 @@ impl<B: Backend> Attention<B> {
                 .encode(
                     input,
                     AttentionArguments {
-                        suffix_length: batch_dim.size(),
+                        suffix_length: query_rows,
                         trie,
-                        key_blocks: key_blocks.as_ref().map(|blocks| KeyBlocks {
-                            query_blocks: &blocks.query_blocks,
-                            blocks_per_query: blocks.blocks_per_query,
-                        }),
+                        key_blocks: ranked_blocks.as_ref().map(|blocks| blocks.as_key_blocks()),
                         sinks: self.sinks.as_ref(),
-                        cache,
+                        cache: query_cache,
                         gate,
                     },
                     command_buffer,
@@ -406,7 +430,14 @@ impl<B: Backend> Attention<B> {
                 .map_err(AttentionEncodeError::Kernel)?
         };
 
-        Ok(self.out_projection.encode(attention_output, batch_dim.size(), command_buffer)?)
+        let offset = (query_rows - suffix_tokens) as usize
+            * (self.num_q_heads * self.head_dim) as usize
+            * self.data_type.size_in_bytes();
+        let input = MatmulA::FullPrecision {
+            values: attention_output,
+            offset,
+        };
+        Ok(Some(self.out_projection.encode_input(input, suffix_tokens, command_buffer)?))
     }
 
     /// Appends `batch_dim` rows of projected keys and values, `row_stride` elements apart.
@@ -516,14 +547,13 @@ impl<B: Backend> Mixer<B> for Attention<B> {
         hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
         state: Option<MaybeMut<dyn MixerState<B>>>,
+        suffix_tokens: u32,
         command_buffer: &mut Encoder<B>,
-    ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
+    ) -> Result<Option<B::ScratchBuffer>, MixerEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("attention");
 
         let state =
             state.map(|state| state.downcast::<AttentionState<B>>().expect("incorrect type of attention state"));
-        let output = self.attend(hidden, batch_dim, state, command_buffer)?;
-
-        Ok(output)
+        Ok(self.attend(hidden, batch_dim, state, suffix_tokens, command_buffer)?)
     }
 }

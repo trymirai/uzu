@@ -170,7 +170,10 @@ impl<B: Backend> VisionLayer<B> {
             .encode(&stream, 0, linear_rows, None::<&mut B::ScratchBuffer>, command_buffer)
             .map_err(VisionLayerEncodeError::Backend)?;
 
-        let attention = self.attention.encode(SublayerInput::Single(hidden), batch_dim, None, command_buffer)?;
+        let attention = self
+            .attention
+            .encode(SublayerInput::Single(hidden), batch_dim, None, row_count, command_buffer)?
+            .expect("full vision attention output");
 
         self.residual_add.encode(
             None::<&B::ScratchBuffer>,

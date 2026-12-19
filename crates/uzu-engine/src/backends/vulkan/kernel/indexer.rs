@@ -71,7 +71,7 @@ impl IndexerKernel<Vulkan> for VkIndexerKernel {
         query_scales: impl BufferRef<Vulkan>,
         key_codes: impl BufferRef<Vulkan>,
         key_scales: impl BufferRef<Vulkan>,
-        rows: u32,
+        query_suffix: std::ops::Range<u32>,
         prefix_len: u32,
         cached_block_row: u32,
         candidates: u32,
@@ -79,6 +79,7 @@ impl IndexerKernel<Vulkan> for VkIndexerKernel {
         trie: Option<impl BufferRef<Vulkan>>,
         command_buffer: &mut VkCommandBufferEncoding,
     ) -> Result<(), Error> {
+        let rows = query_suffix.end - query_suffix.start;
         let blocks = selected.blocks_per_query;
         assert!(rows > 0 && blocks > 0 && blocks <= candidates && blocks <= MAX_K);
         let mut scores = command_buffer.allocate_scratch_for_shape(&[rows, candidates], DataType::BF16)?;
@@ -88,9 +89,9 @@ impl IndexerKernel<Vulkan> for VkIndexerKernel {
             key_codes,
             key_scales,
             &mut scores,
-            0,
+            query_suffix.start,
             rows,
-            rows,
+            query_suffix.end,
             prefix_len,
             cached_block_row,
             candidates,
