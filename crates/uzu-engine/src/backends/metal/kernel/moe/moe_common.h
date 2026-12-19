@@ -443,18 +443,20 @@ struct MoeRouter {
   float weight_scale;
   const device float* expert_bias;
 
+  // `allowed`, when given, holds one bit per expert (bit `e % 32` of word `e / 32`): the others are never selected.
   template <uint REGS, typename RecordFn>
   METAL_FUNC void route_token_reg(
       device atomic_float* routed_logits,
       bool bias_gating,
       uint lane,
-      RecordFn record_winner
+      RecordFn record_winner,
+      const threadgroup uint* allowed = nullptr
   ) const {
     float held[REGS];
     UZU_UNROLL(full)
     for (uint i = 0; i < REGS; ++i) {
       uint e = i * 32 + lane;
-      bool present = e < num_routed;
+      bool present = e < num_routed && (allowed == nullptr || ((allowed[i] >> lane) & 1u) != 0u);
       float score = present ? atomic_load_explicit(routed_logits + e, memory_order_relaxed) : -INFINITY;
       if (present && mode != MoeRoutingMode::Softmax) {
         score = sigmoid(score);
@@ -478,13 +480,15 @@ struct MoeRouter {
   }
 
   // <=512 experts stay in registers (8 regs for <=256, 16 for <=512); larger routers scan L2 in-place.
+  // `allowed` (see `route_token_reg`) is only supported with <= 256 routed experts.
   template <typename RecordPair>
   METAL_FUNC void select(
       device atomic_float* routed_logits,
       coherent(device) device uint* ids,
       coherent(device) device float* scores,
       uint lane,
-      RecordPair record_pair
+      RecordPair record_pair,
+      const threadgroup uint* allowed = nullptr
   ) const {
     const bool bias_gating = mode == MoeRoutingMode::SigmoidBiasGating || mode == MoeRoutingMode::SigmoidBiasBoth;
 
@@ -501,7 +505,9 @@ struct MoeRouter {
     float max_score = -INFINITY;
     float weight_sum = 0.0f;
     auto record_winner = [&](uint rank, Logit winner) {
-      if (mode == MoeRoutingMode::SigmoidBiasGating) {
+      // With `allowed`, a rank past the allowed experts has no winner: `Logit::LOWEST`, whose index is no expert.
+      const bool live = winner.index < num_routed;
+      if (mode == MoeRoutingMode::SigmoidBiasGating && live) {
         float logit = lane == 0 ? atomic_load_explicit(routed_logits + winner.index, memory_order_relaxed) : 0.0f;
         winner.value = sigmoid(simd_broadcast_first(logit));
       }
@@ -514,17 +520,21 @@ struct MoeRouter {
       }
       if (rank == 0)
         max_score = winner.value;
-      if (lane == 0) {
+      if (lane == 0 && live) {
         ids[num_shared + rank] = num_shared + winner.index;
         float weight = to_weight(winner.index, winner.value, max_score);
         scores[num_shared + rank] = weight;
         weight_sum += weight;
         record_pair(num_shared + rank, winner.index);
+      } else if (lane == 0) {
+        // Not dispatched: the slot names the first winner with weight zero, so `ids` holds only allowed experts.
+        ids[num_shared + rank] = ids[num_shared];
+        scores[num_shared + rank] = 0.0f;
       }
     };
 
     if (num_routed <= 256) {
-      route_token_reg<8>(routed_logits, bias_gating, lane, record_winner);
+      route_token_reg<8>(routed_logits, bias_gating, lane, record_winner, allowed);
     } else if (num_routed <= 512) {
       route_token_reg<16>(routed_logits, bias_gating, lane, record_winner);
     } else {
@@ -549,12 +559,17 @@ struct MoeRouter {
 
     if (num_routed_active <= 32) {
       float top_score = simd_broadcast_first(winner_key);
-      float weight = lane < num_routed_active ? to_weight(winner_id, winner_key, top_score) : 0.0f;
+      uint first = simd_broadcast_first(winner_id);
+      // A slot with no allowed expert left (a tree set smaller than the selection) is not dispatched: it names the
+      // first winner with weight zero, so `ids` holds only allowed experts, and the others' weights sum as usual.
+      bool live = lane < num_routed_active && winner_id < num_routed;
+      float weight = live ? to_weight(winner_id, winner_key, top_score) : 0.0f;
       float denom = simd_sum(weight) + (mode == MoeRoutingMode::Softmax ? 0.0f : 1e-6f);
       if (lane < num_routed_active) {
-        ids[num_shared + lane] = num_shared + winner_id;
-        scores[num_shared + lane] = (weight / denom) * weight_scale;
-        record_pair(num_shared + lane, winner_id);
+        ids[num_shared + lane] = num_shared + (live ? winner_id : first);
+        scores[num_shared + lane] = live ? (weight / denom) * weight_scale : 0.0f;
+        if (live)
+          record_pair(num_shared + lane, winner_id);
       }
     } else {
       simdgroup_barrier(mem_flags::mem_device);

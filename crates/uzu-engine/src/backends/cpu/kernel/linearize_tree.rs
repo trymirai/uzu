@@ -119,6 +119,7 @@ pub fn linearize_tree(
     nodes: *mut TrieNode,
     token_ids: *mut u32,
     #[optional(with_seeds)] seeds: Option<*mut u64>,
+    #[optional(with_node_weights)] node_weights: Option<*mut f32>,
     stack: *mut u32,
     tree_slot_count: u32,
     frontier_capacity: u32,
@@ -126,10 +127,12 @@ pub fn linearize_tree(
     prng_seed: u64,
     root_position: u32,
     #[specialize] with_seeds: bool,
+    #[specialize] with_node_weights: bool,
     #[specialize] slots_per_thread: u32,
 ) {
     let _ = slots_per_thread;
     let seeds = with_seeds.then_some(seeds).flatten();
+    let node_weights = with_node_weights.then_some(node_weights).flatten();
     let tree_slots = tree_slot_count as usize;
     let frontier_slots = frontier_capacity as usize;
     let total_slots = tree_slots + frontier_slots;
@@ -233,6 +236,18 @@ pub fn linearize_tree(
     unsafe {
         emit_node(nodes, token_ids, seeds, 0, -1, slot_token(0), slot_depth(0), prng_seed, root_position);
     }
+    // A node is accepted with the product of the edge probabilities on its path.
+    let weigh = |flat: usize, slot: usize| {
+        if let Some(node_weights) = node_weights {
+            let weight = if slot == 0 {
+                1.0
+            } else {
+                (scores[slot] - scores[0]).exp()
+            };
+            unsafe { *node_weights.add(flat) = weight };
+        }
+    };
+    weigh(0, 0);
     let mut emitted = 1usize;
 
     unsafe {
@@ -278,6 +293,7 @@ pub fn linearize_tree(
                     root_position,
                 );
             }
+            weigh(flat, child);
             emitted += 1;
             unsafe {
                 *dfs_stack.add(stack_depth * 3) = child as u32;
@@ -295,5 +311,8 @@ pub fn linearize_tree(
 
     for i in emitted..budget {
         unsafe { pad_node(nodes, token_ids, seeds, i) };
+        if let Some(node_weights) = node_weights {
+            unsafe { *node_weights.add(i) = 0.0 };
+        }
     }
 }

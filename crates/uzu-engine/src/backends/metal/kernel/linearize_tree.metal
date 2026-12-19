@@ -148,12 +148,15 @@ linearize_range(uint slot, uint kept, threadgroup const ushort* selected, thread
   return uint2(before, before + descendants - 1);
 }
 
+// With `with_node_weights`, `node_weights[flat]` is the probability that the node is accepted: the product of the edge
+// probabilities on its path, 1 at the root and 0 at padding rows.
 PUBLIC KERNEL(LinearizeTree)(
     const device uint* packed_tree,
     const device uint* frontier,
     device TrieNode* nodes,
     device uint* token_ids,
     device uint64_t* seeds OPTIONAL(with_seeds),
+    device float* node_weights OPTIONAL(with_node_weights),
     device uint* stack,
     constant const uint& tree_slot_count,
     constant const uint& frontier_capacity,
@@ -161,6 +164,7 @@ PUBLIC KERNEL(LinearizeTree)(
     constant const uint64_t& prng_seed,
     constant const uint& root_position,
     const bool with_seeds SPECIALIZE,
+    const bool with_node_weights SPECIALIZE,
     const uint slots_per_thread SPECIALIZE,
     threadgroup ushort parent_slots[LINEARIZE_MAX_SLOTS],
     threadgroup ushort selected_slots[LINEARIZE_MAX_SLOTS],
@@ -259,6 +263,9 @@ PUBLIC KERNEL(LinearizeTree)(
     linearize_emit(out, with_seeds, range.x, -1, token, depth, prng_seed, root_position);
     nodes[range.x].trie_end = range.y;
     flat_slots[slot] = ushort(range.x);
+    if (with_node_weights) {
+      node_weights[range.x] = slot == 0 ? 1.0f : exp(scores[item] - root_score);
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   METAL_PRAGMA_UNROLL
@@ -272,5 +279,8 @@ PUBLIC KERNEL(LinearizeTree)(
   }
   for (uint flat = kept + tid; flat < budget; flat += LINEARIZE_THREADGROUP_SIZE) {
     linearize_pad(out, with_seeds, flat);
+    if (with_node_weights) {
+      node_weights[flat] = 0.0f;
+    }
   }
 }

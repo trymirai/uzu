@@ -23,6 +23,7 @@ import generated.trie;
   RWStructuredBuffer<TrieNode> nodes,
   RWStructuredBuffer<uint32_t> token_ids,
   [[Optional("with_seeds")]] RWStructuredBuffer<uint64_t> seeds,
+  [[Optional("with_node_weights")]] RWStructuredBuffer<float> node_weights,
   RWStructuredBuffer<uint32_t> stack,
   uint32_t tree_slot_count,
   uint32_t frontier_capacity,
@@ -30,6 +31,7 @@ import generated.trie;
   uint64_t prng_seed,
   uint32_t root_position,
   [[Specialize]] bool with_seeds,
+  [[Specialize]] bool with_node_weights,
   [[Specialize]] uint32_t slots_per_thread,
   [[Threads("(8 * 32)")]] uint32_t tid,
 ) {

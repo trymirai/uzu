@@ -195,7 +195,7 @@ METAL_FUNC void record_routed_pair(MoeCtx ctx, uint token, uint slot, uint exper
   }
 }
 
-METAL_FUNC void route_token(MoeCtx ctx, uint token, uint lane) {
+METAL_FUNC void route_token(MoeCtx ctx, uint token, uint lane, const threadgroup uint* allowed = nullptr) {
   auto ids = ctx.expert_ids + token * ctx.sh.num_active();
   auto scores = ctx.expert_scores + token * ctx.sh.num_active();
   if (ctx.sh.num_shared > 0 && !ctx.sh.has_shared_gate) {
@@ -213,9 +213,465 @@ METAL_FUNC void route_token(MoeCtx ctx, uint token, uint lane) {
       ctx.sh.weight_scale,
       ctx.w->expert_bias
   };
-  router.select(ctx.logits + token * ctx.sh.num_routed, ids, scores, lane, [&](uint slot, uint expert) {
-    record_routed_pair(ctx, token, slot, expert);
-  });
+  router.select(
+      ctx.logits + token * ctx.sh.num_routed,
+      ids,
+      scores,
+      lane,
+      [&](uint slot, uint expert) { record_routed_pair(ctx, token, slot, expert); },
+      allowed
+  );
+}
+
+METAL_FUNC void write_shared_gate_scores(MoeCtx ctx, uint token, uint lane) {
+  float shared_score = sigmoid(shared_gate_logit(ctx, token, lane));
+  auto ids = ctx.expert_ids + token * ctx.sh.num_active();
+  auto scores = ctx.expert_scores + token * ctx.sh.num_active();
+  SPECIALIZED_STRIDED_FOR(uint, s, lane, 32u, ctx.sh.num_shared) {
+    ids[s] = s;
+    scores[s] = shared_score;
+  }
+}
+
+// The expert rule for verifying a speculation tree: the rows of the batch are tree nodes, `node_weights[n]` is the
+// probability that node n is accepted (1 at the root, 0 at padding rows). One threadgroup chooses a single set S of
+// routed experts for the whole batch, and every row then routes to its top-k inside S (to all of S when S holds fewer
+// than k), so the pass reads only the experts of S.
+//
+// The value of expert e at node n is its softmax weight relative to the node's own top-k, v[n][e] = exp(s[n][e] - L[n])
+// with L[n] = log of the sum of exp(s[n][j]) over the node's own top-k, and what node n keeps, K[n], is the sum of its
+// k largest values inside S. S grows greedily from empty: each step adds the expert with the largest gain
+// sum_n w[n] g(max(v[n][e] - theta[n], 0), K[n]), where theta[n] is the k-th largest value of node n inside S (0 while
+// it holds fewer) and g(x, K) = x, or with `log_gain` ln(1 + x / max(K, TREE_SET_KEPT_FLOOR)): a node worth the
+// logarithm of what it keeps, so a share lost costs more the more the node has lost already. Ties go to the smaller
+// expert index. Before each addition S stops if it holds `max_set` experts, or if it holds `min_size`, the best gain is
+// below `threshold` and the nodes keep `mass_floor` of their weighted mixtures, sum_n w[n] K[n] >= mass_floor
+// sum_n w[n]; the floor is capped at what the nodes keep with all their own experts, the same sum over their own
+// values, so a floor of 1 ends at the union of the weighted nodes' own top-k whatever the rounding. The threshold rule
+// is min_size k, no floor, linear gains; the mass-floor rule is min_size 1, no threshold, logarithmic gains. Every sum
+// runs over the nodes (or a node's kept values, ascending) in order, in float32, as in the CPU reference.
+//
+// Each thread owns two experts and keeps their values at every node in registers; a step costs two threadgroup
+// barriers: one to find the winner, one to publish the nodes' updated thresholds and kept shares. The rows' own top-k
+// found while normalizing are kept, so a row whose own experts all stay in S is routed without another search.
+//
+// Choosing the set takes the time the other threadgroups would spend waiting for the routes with the memory bus idle.
+// Instead they read, into the system cache, the gate-up weights of experts announced in `scratch`
+// (`prefetch_tree_set`), so the choice runs while bytes that must be read anyway are read. Experts certain to end in S
+// are announced before the greedy set starts, by either of two bounds (a cap that stops S first only wastes a read):
+// - S stops only on a gain below the threshold. An own expert of node n with value v and v - v' >= tau / w[n] (with
+//   logarithmic gains exp(tau / w[n]) - 1), v' the node's largest value outside its own top-k, cannot be left out:
+//   leaving it out needs k experts above v - tau / w[n] (resp. its log counterpart) in S, and only its k - 1 other own
+//   experts can be;
+// - S stops only at the floor. Without expert e, a node n with e among its own top-k keeps at most
+//   1 - (v[n][e] - v'[n]) (v'[n] is its best stand-in), so S holds e whenever
+//   sum_{n: e own} w[n] (v[n][e] - v'[n]) > (1 - mass_floor) sum_n w[n].
+// The greedy announces the rest as it takes them. When only counting, the rows' own experts are announced, as the
+// routes read them. Another threadgroup writes the shared expert's gate scores.
+constant constexpr uint TREE_SET_MAX_ROWS = 16;
+constant constexpr uint TREE_SET_MAX_K = 8;
+constant constexpr uint TREE_SET_MAX_PICKS = 128;
+constant constexpr uint TREE_SET_UNWRITTEN = 0xffffffffu;
+// The least kept share the gain divides by (`TREE_SET_KEPT_FLOOR` in Rust): a node that keeps nothing yet counts as
+// keeping this much, so its first expert's gain is large but finite.
+constant constexpr float TREE_SET_KEPT_FLOOR = 1e-3f;
+// One threadgroup in this many reads the announced experts ahead: every second one leaves the rule room in the memory
+// system (M5 Pro, batch 8: +1.6 us against +2.0 us with every threadgroup and +3.0 us with every fourth).
+constant constexpr uint TREE_SET_PREFETCH_STRIDE = 2;
+
+// ln(1 + x) for x >= 0 as the CPU reference computes it (`tree_set_log1p`): a series below 1/16, where 1 + x would lose
+// the low bits of x, and the plain logarithm above.
+METAL_FUNC float tree_set_log1p(float x) {
+  if (x < 0.0625f)
+    return x * (1.0f - x * (0.5f - x * (1.0f / 3.0f - x * (0.25f - x * (0.2f - x * (1.0f / 6.0f))))));
+  return log(1.0f + x);
+}
+
+struct TreeSet {
+  const device float* node_weights;
+  // Summed over passes: set size, union of the rows' own top-k, distinct experts the rows were routed to, passes.
+  device atomic_uint* stats;
+  // Per dispatch: [0] slots taken (zeroed), [32..] announced experts in slot order (`TREE_SET_UNWRITTEN` until written).
+  device atomic_uint* scratch;
+  float threshold;
+  float mass_floor;
+  uint min_size;
+  uint max_set;
+  bool log_gain;
+  bool apply;
+
+  METAL_FUNC device atomic_uint* taken_slots() const { return scratch; }
+  METAL_FUNC device atomic_uint* picks() const { return scratch + 32; }
+
+  // Announces `expert` once per dispatch; `announced` is the rule threadgroup's bit per expert.
+  METAL_FUNC void announce(threadgroup atomic_uint* announced, uint expert) const {
+    uint bit = 1u << (expert % 32);
+    if ((atomic_fetch_or_explicit(announced + expert / 32, bit, memory_order_relaxed) & bit) != 0)
+      return;
+    uint slot = atomic_fetch_add_explicit(taken_slots(), 1u, memory_order_relaxed);
+    if (slot < TREE_SET_MAX_PICKS)
+      atomic_store_explicit(picks() + slot, expert, memory_order_relaxed);
+  }
+};
+
+METAL_FUNC void route_tree_set(MoeCtx ctx, device BatchSync& sync, RouterSchedule rs, TreeSet ts, uint sg, uint lane) {
+  static_assert(MOE_SIMDGROUPS * 32 * 2 >= 256, "two experts per thread cover 256 routed experts");
+  static_assert(TREE_SET_MAX_ROWS <= 32, "the nodes' threads are lanes of SIMD group 0");
+  constexpr uint R = TREE_SET_MAX_ROWS;
+  constexpr uint K = TREE_SET_MAX_K;
+  constexpr uint NONE = 0xffffffffu;
+  const MoeShape sh = ctx.sh;
+  const uint N = sh.batch;
+  const uint k = sh.num_routed_active;
+  // Threadgroup memory: 34 N + 30 words, within the kernel's 64 * max(N, 4).
+  threadgroup float* norm = ctx.tgm;
+  threadgroup float* weight = norm + N;
+  threadgroup float* theta = weight + N;
+  threadgroup float* kept_share = theta + N;
+  threadgroup float* inverse_kept = kept_share + N;
+  threadgroup float* stand_in = inverse_kept + N;
+  threadgroup float* candidates = stand_in + N;
+  threadgroup float* own_logits = candidates + MOE_SIMDGROUPS * N;
+  threadgroup uint* own_ids = reinterpret_cast<threadgroup uint*>(own_logits + K * N);
+  threadgroup float* own_values = reinterpret_cast<threadgroup float*>(own_ids + K * N);
+  threadgroup float* best_gains = own_values + K * N;
+  threadgroup uint* best_experts = reinterpret_cast<threadgroup uint*>(best_gains + MOE_SIMDGROUPS);
+  threadgroup uint* mask = best_experts + MOE_SIMDGROUPS;
+  threadgroup uint* owned_counts = mask + 2 * MOE_SIMDGROUPS;
+  threadgroup float* covered = reinterpret_cast<threadgroup float*>(owned_counts + MOE_SIMDGROUPS);
+  threadgroup float* floor_mass = covered + 1;
+  threadgroup atomic_uint* announced = reinterpret_cast<threadgroup atomic_uint*>(floor_mass + 1);
+  const uint tid = sg * 32 + lane;
+
+  if (tid < 2 * MOE_SIMDGROUPS)
+    atomic_store_explicit(announced + tid, 0u, memory_order_relaxed);
+  if (sg == 0 && lane == 0) {
+    uint expected = rs.row_tiles * rs.k_splits;
+    for (uint tile = 0; tile < rs.token_tiles; ++tile) {
+      while (atomic_load_explicit(ctx.arrivals + tile * 16, memory_order_relaxed) != expected) {
+      }
+    }
+    atomic_thread_fence(mem_flags::mem_device, memory_order_acquire, thread_scope_device);
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+  // Per node: its own top-k (ids and logits, by rank), L[n] and the value of its best expert outside them.
+  for (uint n = sg; n < N; n += MOE_SIMDGROUPS) {
+    device atomic_float* logits = ctx.logits + n * sh.num_routed;
+    float held[8];
+    UZU_UNROLL(full)
+    for (uint i = 0; i < 8; ++i) {
+      uint e = i * 32 + lane;
+      held[i] = e < sh.num_routed ? atomic_load_explicit(logits + e, memory_order_relaxed) : -INFINITY;
+    }
+    float top = -INFINITY, sum = 0.0f, outside = -INFINITY;
+    uint own = 0;
+    float own_logit = -INFINITY;
+    // Ranks 0 .. k - 1 are the node's own experts (lane `rank` keeps one); rank k is its best expert outside them.
+    for (uint rank = 0; rank <= k; ++rank) {
+      Logit best = Logit::LOWEST;
+      UZU_UNROLL(full)
+      for (uint i = 0; i < 8; ++i)
+        best = held[i] > best.value ? Logit{held[i], i * 32 + lane} : best;
+      Logit winner = SimdReduceMaxLogit::simd_reduce(best);
+      if (rank == k) {
+        outside = winner.value;
+        break;
+      }
+      UZU_UNROLL(full)
+      for (uint i = 0; i < 8; ++i)
+        held[i] = i * 32 + lane == winner.index ? -INFINITY : held[i];
+      top = rank == 0 ? winner.value : top;
+      sum += exp(winner.value - top);
+      own = lane == rank ? winner.index : own;
+      own_logit = lane == rank ? winner.value : own_logit;
+    }
+    float log_norm = top + log(sum);
+    if (lane < k) {
+      own_ids[n * K + lane] = own;
+      own_logits[n * K + lane] = own_logit;
+      // Counting only: the routes read every own expert. Choosing: the own experts the threshold keeps in S.
+      float node_weight = ts.node_weights[n];
+      float slack = ts.threshold / node_weight;
+      slack = ts.log_gain ? exp(slack) - 1.0f : slack;
+      bool certain = node_weight > 0.0f && exp(own_logit - log_norm) - exp(outside - log_norm) >= slack;
+      if (!ts.apply || certain)
+        ts.announce(announced, own);
+    }
+    if (lane == 0) {
+      norm[n] = log_norm;
+      stand_in[n] = exp(outside - log_norm);
+    }
+  }
+  if (tid < N) {
+    weight[tid] = ts.node_weights[tid];
+    theta[tid] = 0.0f;
+    inverse_kept[tid] = 1.0f / TREE_SET_KEPT_FLOOR;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint e0 = tid, e1 = tid + MOE_SIMDGROUPS * 32;
+  const bool present0 = e0 < sh.num_routed, present1 = e1 < sh.num_routed;
+  float v0[R], v1[R];
+  bool own0 = false, own1 = false;
+  // The nodes' summed weight and, per expert, the least the nodes lose without it (see the comment of the rule).
+  float total = 0.0f, need0 = 0.0f, need1 = 0.0f;
+  UZU_UNROLL(full)
+  for (uint n = 0; n < R; ++n) {
+    v0[n] = 0.0f;
+    v1[n] = 0.0f;
+    if (n < N) {
+      device atomic_float* logits = ctx.logits + n * sh.num_routed;
+      float s0 = present0 ? atomic_load_explicit(logits + e0, memory_order_relaxed) : -INFINITY;
+      float s1 = present1 ? atomic_load_explicit(logits + e1, memory_order_relaxed) : -INFINITY;
+      v0[n] = exp(s0 - norm[n]);
+      v1[n] = exp(s1 - norm[n]);
+      float kth = own_logits[n * K + k - 1];
+      bool mine0 = present0 && s0 >= kth, mine1 = present1 && s1 >= kth;
+      own0 = own0 || mine0;
+      own1 = own1 || mine1;
+      float w = weight[n];
+      total += w;
+      need0 += mine0 ? w * (v0[n] - stand_in[n]) : 0.0f;
+      need1 += mine1 ? w * (v1[n] - stand_in[n]) : 0.0f;
+      // The node's own values by rank, the very floats the greedy will insert (for the cap below).
+      UZU_UNROLL(full)
+      for (uint rank = 0; rank < K; ++rank) {
+        if (rank < k && mine0 && own_ids[n * K + rank] == e0)
+          own_values[n * K + rank] = v0[n];
+        if (rank < k && mine1 && own_ids[n * K + rank] == e1)
+          own_values[n * K + rank] = v1[n];
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  // The weighted mass the set must cover: the floor's share of the weights, capped at what the nodes keep with all
+  // their own experts (each node's own values summed ascending, bit for bit its kept share once they are all in S).
+  if (sg == 0) {
+    if (lane < N) {
+      float own_sum = 0.0f;
+      UZU_UNROLL(full)
+      for (uint i = 0; i < K; ++i) {
+        uint rank = K - 1 - i;
+        if (rank < k)
+          own_sum += own_values[lane * K + rank];
+      }
+      kept_share[lane] = own_sum;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) {
+      float full = 0.0f;
+      for (uint n = 0; n < N; ++n)
+        full += weight[n] * kept_share[n];
+      *floor_mass = min(ts.mass_floor * total, full);
+      *covered = 0.0f;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float target = *floor_mass;
+  if (ts.apply) {
+    if (present0 && need0 > total - target)
+      ts.announce(announced, e0);
+    if (present1 && need1 > total - target)
+      ts.announce(announced, e1);
+  }
+
+  // Thread n < N keeps node n's k largest values inside S, in ascending order; theta[n] is the first.
+  float largest[K];
+  UZU_UNROLL(full)
+  for (uint i = 0; i < K; ++i)
+    largest[i] = 0.0f;
+  bool taken0 = !present0, taken1 = !present1;
+  uint size = 0;
+  const uint max_set = min(ts.max_set, sh.num_routed);
+  // Every thread reads the same `covered`, best gain and `size`, so all of them leave at the same step.
+  while (size < max_set) {
+    float gain0 = 0.0f, gain1 = 0.0f;
+    UZU_UNROLL(full)
+    for (uint n = 0; n < R; ++n) {
+      if (n < N) {
+        float w = weight[n], cut = theta[n], inverse = inverse_kept[n];
+        float rise0 = max(v0[n] - cut, 0.0f), rise1 = max(v1[n] - cut, 0.0f);
+        gain0 += w * (ts.log_gain ? tree_set_log1p(rise0 * inverse) : rise0);
+        gain1 += w * (ts.log_gain ? tree_set_log1p(rise1 * inverse) : rise1);
+      }
+    }
+    gain0 = taken0 ? -1.0f : gain0;
+    gain1 = taken1 ? -1.0f : gain1;
+    bool second = gain1 > gain0;
+    float gain = second ? gain1 : gain0;
+    uint expert = second ? e1 : e0;
+    float group_gain = simd_max(gain);
+    uint group_expert = simd_min(gain == group_gain ? expert : NONE);
+    if (expert == group_expert) {
+      UZU_UNROLL(full)
+      for (uint n = 0; n < R; ++n) {
+        if (n < N)
+          candidates[sg * N + n] = second ? v1[n] : v0[n];
+      }
+      best_gains[sg] = group_gain;
+      best_experts[sg] = group_expert;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float best_gain = best_gains[0];
+    uint best_expert = best_experts[0], best_group = 0;
+    UZU_UNROLL(full)
+    for (uint g = 1; g < MOE_SIMDGROUPS; ++g) {
+      float other_gain = best_gains[g];
+      uint other_expert = best_experts[g];
+      bool better = other_gain > best_gain || (other_gain == best_gain && other_expert < best_expert);
+      best_gain = better ? other_gain : best_gain;
+      best_expert = better ? other_expert : best_expert;
+      best_group = better ? g : best_group;
+    }
+    if (size >= ts.min_size && best_gain < ts.threshold && *covered >= target)
+      break;
+    taken0 = taken0 || e0 == best_expert;
+    taken1 = taken1 || e1 == best_expert;
+    if (ts.apply && (e0 == best_expert || e1 == best_expert))
+      ts.announce(announced, best_expert);
+    ++size;
+    if (sg == 0) {
+      if (lane < N) {
+        float value = candidates[best_group * N + lane];
+        // Dropping the smallest of an ascending list and inserting `value`: r[i] = max(b[i], min(b[i + 1], value)).
+        float kept = 0.0f;
+        UZU_UNROLL(full)
+        for (uint i = 0; i < K; ++i) {
+          if (i < k) {
+            float next = i + 1 < k ? largest[i + 1] : INFINITY;
+            largest[i] = max(largest[i], min(next, value));
+          }
+        }
+        UZU_UNROLL(full)
+        for (uint i = 0; i < K; ++i) {
+          if (i < k)
+            kept += largest[i];
+        }
+        theta[lane] = largest[0];
+        kept_share[lane] = kept;
+        inverse_kept[lane] = 1.0f / max(kept, TREE_SET_KEPT_FLOOR);
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      if (lane == 0) {
+        float weighted = 0.0f;
+        for (uint n = 0; n < N; ++n)
+          weighted += weight[n] * kept_share[n];
+        *covered = weighted;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  uint in0 = simd_or(present0 && taken0 ? 1u << lane : 0u);
+  uint in1 = simd_or(present1 && taken1 ? 1u << lane : 0u);
+  uint owned = simd_sum(uint(own0) + uint(own1));
+  if (lane == 0) {
+    mask[sg] = in0;
+    mask[MOE_SIMDGROUPS + sg] = in1;
+    owned_counts[sg] = owned;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint n = sg; n < N; n += MOE_SIMDGROUPS) {
+    // A row keeps its own top-k when all of it is in S (always when only counting).
+    uint own = lane < k ? own_ids[n * K + lane] : 0u;
+    bool kept = !ts.apply || simd_all(lane >= k || ((mask[own / 32] >> (own % 32)) & 1u) != 0u);
+    if (kept) {
+      auto ids = ctx.expert_ids + n * sh.num_active();
+      auto scores = ctx.expert_scores + n * sh.num_active();
+      if (sh.num_shared > 0 && !sh.has_shared_gate) {
+        SPECIALIZED_STRIDED_FOR(uint, s, lane, 32u, sh.num_shared) {
+          ids[s] = s;
+          scores[s] = 1.0f;
+        }
+      }
+      // The softmax weights of the own top-k, as `MoeRouter::select` computes them.
+      float top = own_logits[n * K];
+      float exp_weight = lane < k ? exp(own_logits[n * K + lane] - top) : 0.0f;
+      float denom = simd_sum(exp_weight);
+      if (lane < k) {
+        ids[sh.num_shared + lane] = sh.num_shared + own;
+        scores[sh.num_shared + lane] = (exp_weight / denom) * sh.weight_scale;
+        record_routed_pair(ctx, n, sh.num_shared + lane, own);
+      }
+    } else {
+      route_token(ctx, n, lane, mask);
+    }
+    simdgroup_barrier(mem_flags::mem_device);
+    if (lane == 0)
+      grid_publish(&sync.pairs_ready);
+  }
+
+  threadgroup_barrier(mem_flags::mem_device);
+  if (tid == 0) {
+    uint owned_total = 0;
+    UZU_UNROLL(full)
+    for (uint g = 0; g < MOE_SIMDGROUPS; ++g)
+      owned_total += owned_counts[g];
+    uint routed = sh.group_routes ? atomic_load_explicit(ctx.active_expert_count(), memory_order_relaxed) : 0u;
+    atomic_fetch_add_explicit(ts.stats + 0, size, memory_order_relaxed);
+    atomic_fetch_add_explicit(ts.stats + 1, owned_total, memory_order_relaxed);
+    atomic_fetch_add_explicit(ts.stats + 2, routed, memory_order_relaxed);
+    atomic_fetch_add_explicit(ts.stats + 3, 1u, memory_order_relaxed);
+  }
+}
+
+// Until the routes are published (`routes_ready` reaches `routes_expected`), a SIMD group with nothing else to do
+// reads its share of the gate-up weights of each expert `route_tree_set` announced, bypassing its own caches so that
+// the system cache keeps them for the projections. Slots are read in order; one not yet written is polled again.
+METAL_FUNC void prefetch_tree_set(
+    MoeCtx ctx,
+    TreeSet ts,
+    device atomic_uint* routes_ready,
+    uint routes_expected,
+    uint prefetcher,
+    uint prefetchers,
+    uint sg,
+    uint lane
+) {
+  const MoeShape sh = ctx.sh;
+  const uint up_rows = 2 * sh.hidden_dim;
+  uint done = 0;
+  uint4 kept = uint4(0);
+  // One expert at a time, checking for the routes before each: once they are out, the projections need the bus.
+  while (true) {
+    uint2 state = lane == 0 ? uint2(
+                                  atomic_load_explicit(routes_ready, memory_order_relaxed),
+                                  done < TREE_SET_MAX_PICKS
+                                      ? atomic_load_explicit(ts.picks() + done, memory_order_relaxed)
+                                      : TREE_SET_UNWRITTEN
+                              )
+                            : uint2(0);
+    if (simd_broadcast_first(state.x) >= routes_expected)
+      break;
+    uint expert = simd_broadcast_first(state.y);
+    if (expert == TREE_SET_UNWRITTEN)
+      continue;
+    // The expert's gate-up weights: 4-bit rows, or tail-biting trellis codes (as `tail_biting_projection`). The routed
+    // experts' codes lie back to back, so an expert's run ends where the next one's begins; the last expert's end is
+    // not recorded and it is not read ahead. Packets start at the 16-byte boundary at or before the run.
+    const device uint4* weights;
+    uint packets;
+    if (sh.expert_format == MoeExpertFormat::MiraiS) {
+      if (expert + 1 >= sh.num_routed) {
+        ++done;
+        continue;
+      }
+      uint begin = ctx.tb_up[sh.num_shared + expert].code_offset_words & ~3u;
+      uint end = ctx.tb_up[sh.num_shared + expert + 1].code_offset_words;
+      weights = reinterpret_cast<const device uint4*>(ctx.w->routed_up_weights) + begin / 4u;
+      packets = (end - begin) / 4u;
+    } else {
+      weights = reinterpret_cast<const device uint4*>(ctx.up_expert(sh.num_shared + expert).w);
+      packets = up_rows * (sh.model_dim / 2) / 16u;
+    }
+    for (uint block = prefetcher; block < packets / 32u; block += prefetchers)
+      kept ^= load_cache_control<CachePolicy::BypassL1L2>(weights + block * 32 + lane);
+    ++done;
+  }
+  // A load whose value is never stored is not issued.
+  ctx.tgm[sg * 32 + lane] = as_type<float>(kept.x ^ kept.y ^ kept.z ^ kept.w);
 }
 
 template <uint SIDE>
@@ -225,7 +681,9 @@ METAL_FUNC void route_matrix_batch(
     RouterSchedule rs,
     uint worker,
     uint sg,
-    uint lane
+    uint lane,
+    bool tree_set,
+    TreeSet ts
 ) {
   MoeShape sh = ctx.sh;
   uint panels = sh.batch > SIDE ? 2u : 1u;
@@ -282,6 +740,21 @@ METAL_FUNC void route_matrix_batch(
     simdgroup_barrier(mem_flags::mem_device);
     if (lane == 0)
       grid_publish(ctx.arrivals + tok_tile * 16);
+  }
+
+  if (tree_set) {
+    // The last worker would route the first group of rows; under the rule it routes all of them. The one before it
+    // writes the shared expert's gate scores of all rows and counts as one more producer of `pairs_ready`.
+    if (worker == rs.workers - 1) {
+      route_tree_set(ctx, sync, rs, ts, sg, lane);
+    } else if (worker == rs.workers - 2 && sh.has_shared_gate) {
+      for (uint token = sg; token < sh.batch; token += MOE_SIMDGROUPS)
+        write_shared_gate_scores(ctx, token, lane);
+      threadgroup_barrier(mem_flags::mem_device);
+      if (sg == 0 && lane == 0)
+        grid_publish(&sync.pairs_ready);
+    }
+    return;
   }
 
   uint groups = div_ceil(sh.batch, 4u), groups_per_tile = panels * SIDE / 4;
@@ -1515,6 +1988,14 @@ KERNEL(MoeMega)(
     const constant uzu::moe::MoeScratch& scratch,
     device atomic_uint* counters,
     device bfloat* output,
+    const device float* tree_node_weights OPTIONAL(tree_set != 0),
+    device atomic_uint* tree_set_stats OPTIONAL(tree_set != 0),
+    device atomic_uint* tree_set_scratch OPTIONAL(tree_set != 0),
+    const constant float& tree_set_threshold OPTIONAL(tree_set != 0),
+    const constant float& tree_set_mass_floor OPTIONAL(tree_set != 0),
+    const constant uint& tree_set_min_size OPTIONAL(tree_set != 0),
+    const constant uint& tree_set_max OPTIONAL(tree_set != 0),
+    const constant uint& tree_set_log_gain OPTIONAL(tree_set != 0),
     const uint batch_dim SPECIALIZE,
     const uint model_dim SPECIALIZE,
     const uint hidden_dim SPECIALIZE,
@@ -1539,6 +2020,8 @@ KERNEL(MoeMega)(
     const uint workers AUTOSPECIALIZE(4 * context.gpu_core_count),
     const bool group_routes SPECIALIZE,
     const uint router_parts SPECIALIZE,
+    // The tree expert rule (`route_tree_set`): 0 off, 1 applied, 2 computed and counted without changing the routes.
+    const uint tree_set SPECIALIZE,
     const bool tiled_weights AUTOSPECIALIZE(context.supports_mxu),
     threadgroup float* tgm THREADGROUP(MATMUL.tgm_floats(batch_dim, expert_format)),
     uint worker GROUPS(workers),
@@ -1631,6 +2114,19 @@ KERNEL(MoeMega)(
         grid_publish(hidden_blocks_done(ctx, w));
     }
   };
+  TreeSet ts{};
+  if (tree_set != 0)
+    ts = TreeSet{
+        tree_node_weights,
+        tree_set_stats,
+        tree_set_scratch,
+        tree_set_threshold,
+        tree_set_mass_floor,
+        tree_set_min_size,
+        tree_set_max,
+        tree_set_log_gain != 0,
+        tree_set == 1
+    };
   if (worker >= free_begin && worker < free_begin + shared_done) {
     if (expert_format == MoeExpertFormat::MiraiS)
       grid_wait(&sync.accum_cleared, workers, simdgroup, lane);
@@ -1652,10 +2148,22 @@ KERNEL(MoeMega)(
         );
       route_small_batch(ctx, &sync.pairs_ready, workers, worker, simdgroup, lane);
     } else {
-      route_matrix_batch<MATRIX_SIDE>(ctx, sync, rs, worker, simdgroup, lane);
+      route_matrix_batch<MATRIX_SIDE>(ctx, sync, rs, worker, simdgroup, lane, tree_set != 0, ts);
     }
   }
-  grid_wait(&sync.pairs_ready, batch_dim, simdgroup, lane);
+  const uint routes_expected = batch_dim + (tree_set != 0 && has_shared_gate ? 1u : 0u);
+  if (tree_set != 0 && worker != workers - 1 && worker % TREE_SET_PREFETCH_STRIDE == 0)
+    prefetch_tree_set(
+        ctx,
+        ts,
+        &sync.pairs_ready,
+        routes_expected,
+        (worker / TREE_SET_PREFETCH_STRIDE) * MOE_SIMDGROUPS + simdgroup,
+        ((workers - 2) / TREE_SET_PREFETCH_STRIDE + 1) * MOE_SIMDGROUPS,
+        simdgroup,
+        lane
+    );
+  grid_wait(&sync.pairs_ready, routes_expected, simdgroup, lane);
   if (expert_format == MoeExpertFormat::MiraiS)
     grid_wait(&sync.accum_cleared, workers, simdgroup, lane);
 

@@ -279,6 +279,13 @@ impl<B: Backend> Decoder<B> {
         self.transformer.has_pre_ngram_steps()
     }
 
+    pub fn tree_set_stats(
+        &self,
+        context: &B::Context,
+    ) -> Vec<Option<[u32; 4]>> {
+        self.transformer.tree_set_stats(context)
+    }
+
     pub fn start_ngram_read<'a>(
         &'a self,
         state: &mut TransformerState<B>,

@@ -565,6 +565,14 @@ impl<B: Backend> Transformer<B> {
         self.schedule.first_ngram_step.is_some_and(|step| step > 0)
     }
 
+    /// The tree expert rule's counters of each layer (see [`crate::encodable_block::mlp::Mlp::tree_set_stats`]).
+    pub fn tree_set_stats(
+        &self,
+        context: &B::Context,
+    ) -> Vec<Option<[u32; 4]>> {
+        self.layers.iter().map(|layer| layer.mlp.tree_set_stats(context)).collect()
+    }
+
     /// Encodes layers that don't need [`Self::prepare_ngram_rows`].
     pub fn encode_pre_ngram(
         &self,

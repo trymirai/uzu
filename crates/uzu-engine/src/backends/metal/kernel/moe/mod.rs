@@ -11,7 +11,7 @@ use crate::{
             },
             kernel::{
                 activation_transform::MAX_HADAMARD_BLOCK_SIZE,
-                moe::{MoeExpertActivation, MoeExpertConfig, MoeKernel, MoeProjectionConfig},
+                moe::{MoeExpertActivation, MoeExpertConfig, MoeKernel, MoeProjectionConfig, MoeTreeSet},
             },
         },
         metal::{
@@ -233,6 +233,35 @@ impl MoeKernel<Metal> for MetalMoeKernel {
             command_buffer.allocate_scratch_for_shape(&self.shape.routing_shape(batch_dim), DataType::U32)?;
         self.encode_inner(input, weights, output, batch_dim, &mut expert_ids, command_buffer)
     }
+
+    fn encode_tree_set(
+        &self,
+        input: &ScratchBuffer,
+        weights: MoeWeights<'_, Metal>,
+        output: &mut ScratchBuffer,
+        batch_dim: u32,
+        tree_set: Option<MoeTreeSet<'_, Metal>>,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<(), MetalError> {
+        let mut expert_ids =
+            command_buffer.allocate_scratch_for_shape(&self.shape.routing_shape(batch_dim), DataType::U32)?;
+        self.encode_routed(input, weights, output, batch_dim, &mut expert_ids, tree_set, command_buffer)
+    }
+}
+
+impl MoeShape {
+    /// Whether the tree rule can run in the single-dispatch kernel for this batch: it routes the batch with the matrix
+    /// router (more than 4 rows), keeps each row's values in registers (at most 16 rows), covers the experts with two
+    /// per thread (at most 256), keeps each row's top-k in registers (k at most 8) and defines values by softmax.
+    fn supports_tree_set(
+        &self,
+        batch_dim: u32,
+    ) -> bool {
+        (5..=16).contains(&batch_dim)
+            && self.num_routed_total_experts <= 256
+            && self.num_routed_active_experts <= 8
+            && self.routing_mode == MoeRoutingMode::Softmax
+    }
 }
 
 impl MetalMoeKernel {
@@ -243,6 +272,19 @@ impl MetalMoeKernel {
         output: &mut ScratchBuffer,
         batch_dim: u32,
         expert_ids: impl BufferMut<Metal>,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<(), MetalError> {
+        self.encode_routed(input, weights, output, batch_dim, expert_ids, None, command_buffer)
+    }
+
+    pub(crate) fn encode_routed(
+        &self,
+        input: &ScratchBuffer,
+        weights: MoeWeights<'_, Metal>,
+        output: &mut ScratchBuffer,
+        batch_dim: u32,
+        expert_ids: impl BufferMut<Metal>,
+        tree_set: Option<MoeTreeSet<'_, Metal>>,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
         let routing_shape @ [_, num_active_experts] = self.shape.routing_shape(batch_dim);
@@ -257,6 +299,7 @@ impl MetalMoeKernel {
         if let Some(mega) = &self.mega
             && batch_dim <= MEGA_MAX_BATCH
         {
+            let tree_set = tree_set.filter(|_| self.shape.supports_tree_set(batch_dim));
             mega.encode(
                 &self.shape,
                 input,
@@ -265,6 +308,7 @@ impl MetalMoeKernel {
                 output,
                 batch_dim,
                 intermediates,
+                tree_set,
                 command_buffer,
             )
         } else {
