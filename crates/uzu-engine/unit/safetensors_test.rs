@@ -29,9 +29,14 @@ fn open(path: &Path) -> Result<(), ParameterLoaderError<Cpu>> {
 
 #[uzu_test]
 fn header_larger_than_the_limit_is_refused_before_it_is_allocated() {
-    // A size no allocation could satisfy: reading it as the length of a buffer would abort.
+    // A size no buffer can have: without the limit, allocating it fails outright.
     let path = write_file("header-huge", u64::MAX, b"{}");
-    assert!(matches!(open(&path), Err(ParameterLoaderError::HeaderTooLarge { size: u64::MAX })));
+    assert!(matches!(
+        open(&path),
+        Err(ParameterLoaderError::HeaderTooLarge {
+            size: u64::MAX
+        })
+    ));
 
     let path = write_file("header-over-limit", MAX_HEADER_SIZE + 1, b"{}");
     assert!(matches!(
