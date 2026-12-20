@@ -1,8 +1,8 @@
 {
   "trymirai/Qwen3.5-4B-L": {
     "model": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Quality",
-    "revision": "a8751cb77ff566ac0eed7620dc9662f581232b84",
-    "model_size": 4576426393,
+    "revision": "c3662190f4d1a2f2d5d1b46b7ccdeff8b4cddf83",
+    "model_size": 5243508469,
     "specdec": true,
     "sampling": {
       "temp": 0.6,
@@ -23,8 +23,8 @@
   },
   "trymirai/Qwen3.5-4B-M": {
     "model": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed",
-    "revision": "550153beba237bb1f2f6ccba31ccedfe48ff78ec",
-    "model_size": 2567456768,
+    "revision": "046b20bad5384ccc5284d3eff3fde68d13ff2eae",
+    "model_size": 3234536770,
     "specdec": true,
     "sampling": {
       "temp": 0.6,
@@ -67,8 +67,8 @@
   },
   "trymirai/Qwen3.5-9B-M": {
     "model": "Youssofal/Qwen3.5-9B-MTPLX-Optimized-Speed-FP16",
-    "revision": "abd7bc62f89eb42f363ca97fa37f1c14952e668e",
-    "model_size": 7783301181,
+    "revision": "fcbd4f27b2d3d0d3d663358715e266cccb922d7e",
+    "model_size": 8695467609,
     "specdec": true,
     "sampling": {
       "temp": 0.6,
@@ -111,8 +111,8 @@
   },
   "trymirai/Qwen3.6-27B-M": {
     "model": "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed-V2",
-    "revision": "908ec14b70acf69c1755be85478aad1843b18ba9",
-    "model_size": 19887455621,
+    "revision": "daad97cdf9240e308fa52431a0972036fa662029",
+    "model_size": 20808943860,
     "specdec": true,
     "sampling": {
       "temp": 1.0,

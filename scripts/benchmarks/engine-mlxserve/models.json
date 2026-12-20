@@ -89,8 +89,8 @@
   },
   "trymirai/Qwen4-35B-A3B-M": {
     "model": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
-    "revision": "1818a053e7a73515b84be7661dd628c4db7e375f",
-    "model_size": 35221034290,
+    "revision": "b2ba2a33a33b9885ec2795ad418bcf54735499d1",
+    "model_size": 35221034500,
     "specdec": true,
     "sampling": {
       "temp": 1.0,

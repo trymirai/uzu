@@ -22,9 +22,8 @@ Each selection has its own hosts, engines, models, datasets, seed and `--filter-
 
 **Hosts** (`-h`, default `local`):
 
-- `local`: this Mac, as `local-nix` where there is Nix and as `local-direct` elsewhere.
-- `local-nix`: this Mac, building the engine with Nix from the same source a worker would get.
-- `local-direct`: this Mac, building the engine in the checkout with its `build.sh` and running it with its `run.sh`.
+- `local` builds the engine in this checkout with its `build.sh` and runs it with its `run.sh`.
+- `local-nix` builds the engine on this Mac with Nix from the same source a worker would get.
 - `POOL/QUEUE`: a queue of a work pool of the fleet. The run is a Prefect flow run; the source is shipped there and the worker builds the engine with Nix.
 - `POOL/PATTERN`, like `macs-fleet/bench-*`: every matching queue that an online worker serves.
 - `!HOST` leaves out what it names or matches: `-h 'macs-fleet/bench-*' '!macs-fleet/bench-m2'`.
