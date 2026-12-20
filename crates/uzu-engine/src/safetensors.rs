@@ -16,10 +16,19 @@ use crate::{
     utils::{file::File, size_for_shape::size_for_shape, strict_serde::DeserializeStrictOwned},
 };
 
+/// The largest header the loader reads, the limit the `safetensors` crate has too. The size
+/// comes from the file, so without a limit a corrupt or hostile file could make the loader
+/// allocate any amount of memory, and abort the process when the allocation fails.
+pub const MAX_HEADER_SIZE: u64 = 100_000_000;
+
 #[derive(Debug, Error)]
 pub enum ParameterLoaderError<B: Backend> {
     #[error("IO error: {0}")]
     IO(#[from] std::io::Error),
+    #[error("Safetensors header of {size} bytes is larger than the limit of {MAX_HEADER_SIZE} bytes")]
+    HeaderTooLarge {
+        size: u64,
+    },
     #[error("Unable to deserialize safetensors header JSON: {0}")]
     HeaderDeserialization(#[from] serde_json::Error),
     #[error("Key {0:?} not found")]
@@ -100,6 +109,11 @@ impl<'a, B: Backend> ParameterLoader<'a, B> {
         let mut header_size = [0; 8];
         file.read_exact_at(&mut header_size, 0).await?;
         let header_size = u64::from_le_bytes(header_size);
+        if header_size > MAX_HEADER_SIZE {
+            return Err(ParameterLoaderError::HeaderTooLarge {
+                size: header_size,
+            });
+        }
         let mut header = vec![0; header_size as usize];
         file.read_exact_at(&mut header, 8).await?;
         let header: Header = serde_json::from_slice(&header)?;
@@ -262,3 +276,7 @@ impl<B: Backend> ParameterTree<'_, B> {
         })
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../unit/safetensors_test.rs"]
+mod tests;
