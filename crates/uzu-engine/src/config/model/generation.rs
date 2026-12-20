@@ -9,12 +9,16 @@ pub struct GenerationConfig {
     pub top_k: Option<u32>,
     pub top_p: Option<f32>,
     pub min_p: Option<f32>,
-    pub banned_tokens: Option<Unsupported>,
+    pub banned_tokens: Option<Box<[u64]>>,
     pub repetition_penalty: Option<f32>,
     pub presence_penalty: Option<Unsupported>,
     pub frequency_penalty: Option<Unsupported>,
     pub suffix_repetition_length: Option<u32>,
 }
+
+#[cfg(test)]
+#[path = "../../../unit/config/model/generation_test.rs"]
+mod tests;
 
 impl GenerationConfig {
     pub fn default_sampling_method(&self) -> SamplingMethod {

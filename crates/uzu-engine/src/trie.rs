@@ -69,6 +69,25 @@ pub fn fill_bitmasks(
     any_non_full
 }
 
+/// Clears the bit of every banned token in each `vocab_size`-wide row of `bitmasks`, so sampling never picks one.
+/// Token ids outside the vocabulary are ignored. Returns whether any bit was cleared.
+pub fn ban_tokens(
+    bitmasks: &mut [u32],
+    vocab_size: usize,
+    banned_tokens: &[u64],
+) -> bool {
+    let vocab_size_in_u32s = vocab_size.div_ceil(DataType::U32.size_in_bits());
+    let bits = DataType::U32.size_in_bits();
+    let mut any_banned = false;
+    for bitmask in bitmasks.chunks_exact_mut(vocab_size_in_u32s) {
+        for &token_id in banned_tokens.iter().filter(|&&token_id| (token_id as usize) < vocab_size) {
+            bitmask[token_id as usize / bits] &= !(1 << (token_id as usize % bits));
+            any_banned = true;
+        }
+    }
+    any_banned
+}
+
 pub fn accept(
     nodes: &[GpuTrieNode],
     output_tokens: &[u64],

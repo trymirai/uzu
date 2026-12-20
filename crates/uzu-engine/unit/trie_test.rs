@@ -4,7 +4,7 @@ use uzu_engine_macros::uzu_test;
 use crate::{
     backends::common::gpu_types::trie::TrieNode as GpuTrieNode,
     engine::language_model::grammar::{Grammar, GrammarConfig},
-    trie::fill_bitmasks,
+    trie::{ban_tokens, fill_bitmasks},
 };
 
 fn linearized_tree(
@@ -112,4 +112,24 @@ fn fill_bitmasks_leaves_masks_full_before_trigger() {
     assert!(!fill_bitmasks(&nodes, &token_ids, &mut masks, 9, &mut grammar));
 
     assert_eq!(masks, vec![u32::MAX; 3]);
+}
+
+#[uzu_test]
+fn ban_tokens_clears_only_the_banned_bits_in_every_row() {
+    // two rows of a 40-token vocabulary: two u32 words each
+    let mut masks = vec![u32::MAX, u32::MAX >> 24, u32::MAX, u32::MAX >> 24];
+    assert!(ban_tokens(&mut masks, 40, &[3, 33]));
+    assert_eq!(masks, vec![!(1 << 3), (u32::MAX >> 24) & !(1 << 1), !(1 << 3), (u32::MAX >> 24) & !(1 << 1)]);
+
+    let mut constrained = vec![1 << 3 | 1 << 5, 0];
+    assert!(ban_tokens(&mut constrained, 40, &[3]));
+    assert_eq!(constrained, vec![1 << 5, 0]); // a token the grammar already forbids stays forbidden
+}
+
+#[uzu_test]
+fn ban_tokens_ignores_ids_outside_the_vocabulary() {
+    let mut masks = vec![u32::MAX, u32::MAX];
+    assert!(!ban_tokens(&mut masks, 40, &[40, 248044]));
+    assert!(!ban_tokens(&mut masks, 40, &[]));
+    assert_eq!(masks, vec![u32::MAX, u32::MAX]);
 }

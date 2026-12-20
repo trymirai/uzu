@@ -503,18 +503,25 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             None
         };
 
-        let bitmask = if let Some(grammar) = self.options.grammar.as_mut() {
+        let model = self.model;
+        let banned_tokens = model.generation_config().banned_tokens.as_deref().unwrap_or_default();
+        let bitmask = if self.options.grammar.is_some() || !banned_tokens.is_empty() {
             let mut bitmask = command_buffer
                 .allocate_constant(
                     self.model.vocab_size.div_ceil(DataType::U32.size_in_bits()) * DataType::U32.size_in_bytes(),
                 )
                 .map_err(LanguageModelStreamError::Backend)?;
 
-            if grammar.next_bitmask(bitmask.as_slice_mut()) {
-                Some(bitmask)
-            } else {
-                None
-            }
+            let constrained = match self.options.grammar.as_mut() {
+                Some(grammar) => grammar.next_bitmask(bitmask.as_slice_mut()),
+                None => {
+                    bitmask.as_slice_mut().fill(u32::MAX);
+                    false
+                },
+            };
+            let banned = trie::ban_tokens(bitmask.as_slice_mut(), self.model.vocab_size, banned_tokens);
+
+            (constrained || banned).then_some(bitmask)
         } else {
             None
         };
@@ -817,7 +824,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 .await?;
         }
 
-        let bitmask = if let Some(grammar) = self.options.grammar.as_mut() {
+        let model = self.model;
+        let banned_tokens = model.generation_config().banned_tokens.as_deref().unwrap_or_default();
+        let bitmask = if self.options.grammar.is_some() || !banned_tokens.is_empty() {
             let mut bitmask = command_buffer
                 .allocate_constant(
                     self.model.vocab_size.div_ceil(DataType::U32.size_in_bits())
@@ -844,12 +853,31 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 let (trie_nodes, trie_tokens) = trie_cpu.as_ref().unwrap();
                 let trie_tokens = trie_tokens.iter().map(|&t| t as u64).collect::<Box<[_]>>();
 
-                trie::fill_bitmasks(trie_nodes, &trie_tokens, bitmask.as_slice_mut(), self.model.vocab_size, grammar)
+                match self.options.grammar.as_mut() {
+                    Some(grammar) => trie::fill_bitmasks(
+                        trie_nodes,
+                        &trie_tokens,
+                        bitmask.as_slice_mut(),
+                        self.model.vocab_size,
+                        grammar,
+                    ),
+                    None => {
+                        bitmask.as_slice_mut().fill(u32::MAX);
+                        false
+                    },
+                }
             } else {
-                grammar.next_bitmask(bitmask.as_slice_mut())
+                match self.options.grammar.as_mut() {
+                    Some(grammar) => grammar.next_bitmask(bitmask.as_slice_mut()),
+                    None => {
+                        bitmask.as_slice_mut().fill(u32::MAX);
+                        false
+                    },
+                }
             };
+            let banned = trie::ban_tokens(bitmask.as_slice_mut(), self.model.vocab_size, banned_tokens);
 
-            was_filled.then_some(bitmask)
+            (was_filled || banned).then_some(bitmask)
         } else {
             None
         };
