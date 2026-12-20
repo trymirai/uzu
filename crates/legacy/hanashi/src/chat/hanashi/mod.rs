@@ -310,7 +310,7 @@ impl HanashiEncodingImpl {
                         ..
                     } = &field.config
                     {
-                        if !allowed_values.len() == 1 {
+                        if allowed_values.len() != 1 {
                             continue;
                         }
                         if let Some(expected_value) =
