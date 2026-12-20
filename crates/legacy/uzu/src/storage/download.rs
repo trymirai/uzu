@@ -146,6 +146,7 @@ async fn sweep(
 ///
 /// The transfer gives content its name only once all of it has reached the disk, so content
 /// found under that name, by this run or a later one, of this checkout or another, is whole.
+/// Whether it is what the hub listed is checked here, by its hash, before it takes its place.
 async fn fetch(
     shared: &Shared,
     entry: &Entry,
@@ -205,6 +206,13 @@ async fn fetch(
     }
     drop(changes);
     drop(transfer);
+
+    // The transfer checks the size only. Content that is not what the hub listed must not
+    // enter the checkout, nor stay under the hash's name, where other checkouts would link to it.
+    if !file.hash.matches(&content).await? {
+        if_present(fs::remove_file(&content).await)?;
+        return Err(failed(&format!("the content does not have the hash the hub listed, {}", file.hash.hex())));
+    }
 
     Ok(entry.layout.place(file).await?)
 }

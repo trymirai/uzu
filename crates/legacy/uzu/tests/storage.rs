@@ -355,6 +355,45 @@ async fn cut_short_download_never_enters_the_checkout() {
     assert_eq!(std::fs::read(checkout(base.path()).join("model.safetensors")).unwrap(), b"weights");
 }
 
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn content_without_the_listed_hash_never_enters_the_checkout(
+    #[values(StorageMode::InPlace, StorageMode::ContentAddressed)] mode: StorageMode
+) {
+    let hub = MockRegistry::start().await.unwrap();
+    let commit = hub.publish(REPOSITORY, &[("config.json", CONFIG), ("model.safetensors", b"weights")]);
+    let base = tempfile::tempdir().unwrap();
+    let storage = storage_in(mode, base.path(), hub.hub_url()).await.unwrap();
+    let model = model(&commit);
+    let checkout = match mode {
+        StorageMode::InPlace => checkout(base.path()),
+        StorageMode::ContentAddressed => stored_checkout(base.path(), &commit),
+    };
+
+    // The body keeps the listed size: only the hash tells it apart.
+    hub.set_behavior(Behavior::CORRUPT_BODY);
+    let error = storage.download(&model).await.unwrap_err();
+    assert!(matches!(&error, StorageError::DownloadFailed { .. }), "{error}");
+    assert!(error.to_string().contains("hash"), "{error}");
+    let state = storage.state(&model).await.unwrap();
+    assert!(matches!(state.phase, DownloadPhase::Error { .. }), "{state:?}");
+    assert_eq!(files(&checkout), Vec::<String>::new());
+    assert!(matches!(storage.checkout(&model).await, Err(StorageError::NotDownloaded { .. })));
+    if mode == StorageMode::ContentAddressed {
+        // Content is stored under its bare hash, next to locks and transfer bookkeeping that
+        // have an extension: none of it may be left for another checkout to link to.
+        let content = blobs(base.path()).into_iter().filter(|name| !name.contains('.')).collect::<Vec<_>>();
+        assert_eq!(content, Vec::<String>::new());
+    }
+
+    hub.set_behavior(Behavior::empty());
+    storage.download(&model).await.unwrap();
+    assert!(storage.state(&model).await.unwrap().is_downloaded());
+    assert_eq!(std::fs::read(checkout.join("model.safetensors")).unwrap(), b"weights");
+    assert_eq!(std::fs::read(checkout.join("config.json")).unwrap(), CONFIG);
+    assert_eq!(storage.verify(&model).await.unwrap(), Vec::<String>::new());
+}
+
 /// A power loss can leave a partial file as long as it was with something else at its end.
 #[tokio::test(flavor = "multi_thread")]
 async fn download_continues_only_from_what_reached_the_disk() {
