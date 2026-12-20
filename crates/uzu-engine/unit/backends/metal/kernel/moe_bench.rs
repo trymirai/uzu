@@ -228,15 +228,17 @@ fn tree_node_weights(batch: usize) -> Vec<f32> {
 }
 
 /// `Metal/Kernel/MoeTreeSet/<model>/<variant>/<batch>`: the MoE layer of a tree verification pass without the rule,
-/// with the set chosen and counted but the routes kept (`measure`: the cost of choosing) and with it applied, for both
-/// rules. A threshold of 0 grows the set to its cap and an infinite one stops at k experts; a floor of 0 stops at the
-/// first expert and a floor of 1 at the union of the nodes' own top-k (about 28 experts at 8 nodes). `measure` variants
-/// at these ends separate the cost of a greedy step from the fixed cost of the rule.
+/// with the set chosen and counted but the routes kept (`measure`: the cost of choosing) and with it applied. A floor of
+/// 0 stops at the first expert and a floor of 1 at the union of the nodes' own top-k (about 28 experts at 8 nodes):
+/// `measure` at these ends separates the cost of a greedy step from the fixed cost of the rule.
 #[uzu_bench(measurement = FlopsAndBytes)]
 fn bench_moe_tree_set(c: &mut Criterion<FlopsAndBytes>) {
-    let variant = |name, parameters| TreeSetVariant {
+    let variant = |name, mass_floor, apply| TreeSetVariant {
         name,
-        parameters: Some(parameters),
+        parameters: Some(MoeTreeSetParameters {
+            mass_floor,
+            apply,
+        }),
     };
     let off = || TreeSetVariant {
         name: "off",
@@ -244,69 +246,17 @@ fn bench_moe_tree_set(c: &mut Criterion<FlopsAndBytes>) {
     };
     for variant in [
         off(),
-        variant("measure-steps8", MoeTreeSetParameters::thresholds(f32::INFINITY, 64, false)),
-        variant("measure-steps24", MoeTreeSetParameters::thresholds(0.0, 24, false)),
-        variant("measure-0.01", MoeTreeSetParameters::thresholds(0.01, 64, false)),
-        variant("apply-0.01", MoeTreeSetParameters::thresholds(0.01, 64, true)),
-        variant("measure-floor0", MoeTreeSetParameters::mass_floor(0.0, false)),
-        variant("measure-floor1", MoeTreeSetParameters::mass_floor(1.0, false)),
-        variant("measure-floor0.9", MoeTreeSetParameters::mass_floor(0.9, false)),
-        variant("apply-floor0.9", MoeTreeSetParameters::mass_floor(0.9, true)),
-        variant("apply-floor0.7", MoeTreeSetParameters::mass_floor(0.7, true)),
-        // Sets of a fixed size (a threshold of 0 never stops S): the pass time against the set size.
-        variant("apply-steps8", MoeTreeSetParameters::thresholds(0.0, 8, true)),
-        variant("apply-steps12", MoeTreeSetParameters::thresholds(0.0, 12, true)),
-        variant("apply-steps16", MoeTreeSetParameters::thresholds(0.0, 16, true)),
-        variant("apply-floor0.8", MoeTreeSetParameters::mass_floor(0.8, true)),
-        variant("apply-floor0.95", MoeTreeSetParameters::mass_floor(0.95, true)),
-        // The mass-floor rule's parts: the floor with linear gains, and logarithmic gains without a floor.
-        variant(
-            "measure-floor0.9-linear",
-            MoeTreeSetParameters {
-                log_gain: false,
-                ..MoeTreeSetParameters::mass_floor(0.9, false)
-            },
-        ),
-        variant(
-            "measure-steps8-log",
-            MoeTreeSetParameters {
-                log_gain: true,
-                ..MoeTreeSetParameters::thresholds(f32::INFINITY, 64, false)
-            },
-        ),
-        // One step with linear gains (against measure-floor0: one step with logarithmic ones), and sets of 8 with
-        // each part of the mass-floor rule alone (against apply-steps8).
-        variant(
-            "measure-steps1",
-            MoeTreeSetParameters {
-                min_size: Some(1),
-                ..MoeTreeSetParameters::thresholds(f32::INFINITY, 64, false)
-            },
-        ),
-        variant(
-            "apply-steps8-log",
-            MoeTreeSetParameters {
-                log_gain: true,
-                ..MoeTreeSetParameters::thresholds(0.0, 8, true)
-            },
-        ),
-        variant(
-            "apply-floor0.9-linear",
-            MoeTreeSetParameters {
-                log_gain: false,
-                ..MoeTreeSetParameters::mass_floor(0.9, true)
-            },
-        ),
+        variant("measure-floor0", 0.0, false),
+        variant("measure-floor1", 1.0, false),
+        variant("measure-floor0.9", 0.9, false),
+        variant("apply-floor0.7", 0.7, true),
+        variant("apply-floor0.8", 0.8, true),
+        variant("apply-floor0.9", 0.9, true),
+        variant("apply-floor0.95", 0.95, true),
     ] {
         bench_moe_shape(c, &QWEN4_M_SHAPE, Some(variant));
     }
-    for variant in [
-        off(),
-        variant("measure-0.01", MoeTreeSetParameters::thresholds(0.01, 64, false)),
-        variant("apply-0.01", MoeTreeSetParameters::thresholds(0.01, 64, true)),
-        variant("measure-floor0.9", MoeTreeSetParameters::mass_floor(0.9, false)),
-        variant("apply-floor0.9", MoeTreeSetParameters::mass_floor(0.9, true)),
-    ] {
+    for variant in [off(), variant("measure-floor0.9", 0.9, false), variant("apply-floor0.9", 0.9, true)] {
         bench_moe_shape(c, &QWEN4_S_SHAPE, Some(variant));
     }
 }

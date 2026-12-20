@@ -1032,13 +1032,19 @@ fn tree_set_results(
     }))
 }
 
-/// Both rules at several points: the threshold rule (cap 64, and a zero threshold that grows the set to a cap of 20)
-/// and the mass-floor rule from a half to all of the mixtures.
+fn tree_set_parameters(
+    mass_floor: f32,
+    apply: bool,
+) -> MoeTreeSetParameters {
+    MoeTreeSetParameters {
+        mass_floor,
+        apply,
+    }
+}
+
+/// The rule from a half to all of the mixtures.
 fn tree_set_points() -> Vec<MoeTreeSetParameters> {
-    let thresholds = [(0.0025f32, 64u32), (0.01, 64), (0.05, 64), (0.0, 20)]
-        .map(|(threshold, max_set)| MoeTreeSetParameters::thresholds(threshold, max_set, true));
-    let floors = [0.5f32, 0.8, 0.95, 1.0].map(|floor| MoeTreeSetParameters::mass_floor(floor, true));
-    thresholds.into_iter().chain(floors).collect()
+    [0.5f32, 0.7, 0.8, 0.9, 0.95, 1.0].into_iter().map(|floor| tree_set_parameters(floor, true)).collect()
 }
 
 /// Under the tree rule the Metal kernel chooses the same sets as the CPU reference (equal counters) and computes the
@@ -1054,12 +1060,9 @@ fn test_moe_tree_set_matches_cpu() {
             let [size, _, routed, passes] = results.cpu.stats[..] else {
                 unreachable!()
             };
-            // Rows route inside the set, which holds at least one expert per pass and never more than the cap.
+            // Rows route inside the set, which holds at least one expert per pass.
             assert_eq!(passes, 2, "two dispatches");
-            assert!(
-                routed <= size && size >= 2 && size <= 2 * parameters.max_set.min(256),
-                "batch {batch_dim} {parameters:?}: set {size}, routed {routed}"
-            );
+            assert!(routed <= size && size >= 2, "batch {batch_dim} {parameters:?}: set {size}, routed {routed}");
             results.compare_results().unwrap();
         }
     }
@@ -1074,7 +1077,7 @@ fn test_moe_tree_set_smaller_than_the_selection_matches_cpu() {
         let (case, data) = qwen4_tree_case(batch_dim, 2300 + index as u64);
         let weights = tree_weights(batch_dim, 3300 + index as u64);
         for mass_floor in [0.0f32, 0.2] {
-            let parameters = MoeTreeSetParameters::mass_floor(mass_floor, true);
+            let parameters = tree_set_parameters(mass_floor, true);
             let results = tree_set_results(&contextes, &case, &data, &weights, parameters).unwrap();
             let [size, _, routed, passes] = results.cpu.stats[..] else {
                 unreachable!()
@@ -1088,7 +1091,7 @@ fn test_moe_tree_set_smaller_than_the_selection_matches_cpu() {
     }
 }
 
-/// Counted but not applied, either rule leaves every row its own top-k: the output equals the plain kernel's up to the
+/// Counted but not applied, the rule leaves every row its own top-k: the output equals the plain kernel's up to the
 /// order of the float atomics that accumulate the down projection (it depends on scheduling, so bitwise equality is not
 /// guaranteed even between two plain dispatches). Rows of bf16 outputs differ by at most about one bf16 step (2^-8
 /// relative) of the largest value; another route would change them by the order of the values themselves.
@@ -1096,8 +1099,7 @@ fn test_moe_tree_set_smaller_than_the_selection_matches_cpu() {
 fn test_moe_tree_set_measure_keeps_routes() {
     let (case, data) = qwen4_tree_case(8, 2100);
     let weights = tree_weights(8, 3100);
-    for parameters in [MoeTreeSetParameters::thresholds(0.01, 64, false), MoeTreeSetParameters::mass_floor(0.7, false)]
-    {
+    for parameters in [tree_set_parameters(0.7, false), tree_set_parameters(1.0, false)] {
         for_each_non_cpu_backend!(|B| {
             let context = create_context::<B>();
             let plain = run_moe_backend::<B>(&context, &case, &data).unwrap();
@@ -1114,19 +1116,15 @@ fn test_moe_tree_set_measure_keeps_routes() {
     }
 }
 
-/// Both rules with tail-biting trellis experts (Mirai S 2.0): same sets as the CPU reference, same outputs.
+/// The rule with tail-biting trellis experts (Mirai S 2.0): same sets as the CPU reference, same outputs.
 #[uzu_test]
 fn test_moe_tree_set_matches_cpu_mirai_s() {
     let contextes = TestContextes::new();
     for (index, batch_dim) in [5u32, 8].into_iter().enumerate() {
         let (case, data) = qwen4_tree_case_with(batch_dim, 2200 + index as u64, MoeExpertFormat::MiraiS);
         let weights = tree_weights(batch_dim, 3200 + index as u64);
-        for parameters in [
-            MoeTreeSetParameters::thresholds(0.0025, 64, true),
-            MoeTreeSetParameters::thresholds(0.01, 64, true),
-            MoeTreeSetParameters::mass_floor(0.5, true),
-            MoeTreeSetParameters::mass_floor(0.9, true),
-        ] {
+        for mass_floor in [0.5f32, 0.7, 0.9, 1.0] {
+            let parameters = tree_set_parameters(mass_floor, true);
             tree_set_results(&contextes, &case, &data, &weights, parameters).unwrap().compare_results().unwrap();
         }
     }

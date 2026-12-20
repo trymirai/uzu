@@ -27,9 +27,8 @@ use crate::{
 
 #[derive(Default)]
 pub(super) struct MoeMega {
-    /// Keyed by batch size, the mode of the tree rule (0 off, 1 applied, 2 counted only) and its form (logarithmic gains,
-    /// mass floor).
-    kernels: Mutex<HashMap<(u32, u32, (bool, bool)), MoeMegaMetalKernel>>,
+    /// Keyed by batch size and the mode of the tree rule (0 off, 1 applied, 2 counted only).
+    kernels: Mutex<HashMap<(u32, u32), MoeMegaMetalKernel>>,
 }
 
 fn arrival_words(
@@ -211,10 +210,6 @@ impl MoeMega {
             Some(tree_set) if tree_set.parameters.apply => 1,
             Some(_) => 2,
         };
-        // The rule's form is compiled into the kernel: (logarithmic gains, mass floor).
-        let tree_set_form = tree_set
-            .as_ref()
-            .map_or((false, false), |tree_set| (tree_set.parameters.log_gain, tree_set.parameters.mass_floor > 0.0));
         let routed = shape.num_routed_total_experts as usize;
         let pairs = batch_dim as usize * shape.num_routed_active_experts as usize;
         let (matmul, router_parts) = {
@@ -298,7 +293,7 @@ impl MoeMega {
         let (gate_min, gate_max) = activation.gate_clipping.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
         let (up_min, up_max) = activation.up_clipping.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
         let mut kernels = self.kernels.lock();
-        let kernel = match kernels.entry((batch_dim, tree_set_mode, tree_set_form)) {
+        let kernel = match kernels.entry((batch_dim, tree_set_mode)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(MoeMegaMetalKernel::new(
                 command_buffer.context(),
@@ -327,8 +322,6 @@ impl MoeMega {
                 group_routes,
                 router_parts,
                 tree_set_mode,
-                tree_set_form.0,
-                tree_set_form.1,
             )?),
         };
         let scratch = MoeScratch {
@@ -356,7 +349,7 @@ impl MoeMega {
                 Ok(scratch)
             })
             .transpose()?;
-        let (node_weights, stats, parameters) = match tree_set {
+        let (node_weights, stats, mass_floor) = match tree_set {
             Some(MoeTreeSet {
                 node_weights,
                 stats,
@@ -365,7 +358,7 @@ impl MoeMega {
                 assert!(node_weights.size() >= batch_dim as usize * size_of::<f32>());
                 assert!(stats.size() >= 4 * size_of::<u32>());
                 assert!((0.0..=1.0).contains(&parameters.mass_floor), "mass_floor {}", parameters.mass_floor);
-                (Some(node_weights), Some(stats), Some(parameters))
+                (Some(node_weights), Some(stats), Some(parameters.mass_floor))
             },
             None => (None, None, None),
         };
@@ -380,10 +373,7 @@ impl MoeMega {
             node_weights,
             stats,
             tree_set_scratch.as_mut(),
-            parameters.map(|parameters| parameters.threshold),
-            parameters.map(|parameters| parameters.mass_floor),
-            parameters.map(|parameters| parameters.min_size.unwrap_or(shape.num_routed_active_experts)),
-            parameters.map(|parameters| parameters.max_set),
+            mass_floor,
             command_buffer,
         );
 

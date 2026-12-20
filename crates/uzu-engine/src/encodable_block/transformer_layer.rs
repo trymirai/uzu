@@ -480,7 +480,7 @@ impl<B: Backend> TransformerLayer<B> {
             mlp,
             mlp_sublayer,
             epilogue,
-            tree_set: MoeSmoothingConfig::from_env().and_then(|config| config.layer(layer_index, num_layers)),
+            tree_set: MoeSmoothingConfig::from_env().map(MoeSmoothingConfig::parameters),
         })
     }
 

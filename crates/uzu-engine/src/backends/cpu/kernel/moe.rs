@@ -13,10 +13,7 @@ use crate::{
             kernel::{
                 activation_transform::MAX_HADAMARD_BLOCK_SIZE,
                 matmul::TailBitingEncoding,
-                moe::{
-                    MoeExpertActivation, MoeExpertConfig, MoeKernel, MoeProjectionConfig, MoeTreeSet,
-                    MoeTreeSetParameters,
-                },
+                moe::{MoeExpertActivation, MoeExpertConfig, MoeKernel, MoeProjectionConfig, MoeTreeSet},
             },
         },
         cpu::{
@@ -302,7 +299,7 @@ pub(crate) fn tree_set_choice(
     logits: &[Vec<f32>],
     node_weights: &[f32],
     num_routed_active: usize,
-    parameters: MoeTreeSetParameters,
+    mass_floor: f32,
 ) -> (Vec<bool>, usize) {
     let k = num_routed_active;
     let experts = logits.first().map_or(0, Vec::len);
@@ -317,15 +314,13 @@ pub(crate) fn tree_set_choice(
             row.iter().map(|&s| (s - norm).exp()).collect()
         })
         .collect();
-    let min_size = parameters.min_size.map_or(k, |size| size as usize);
-    let max_set = (parameters.max_set as usize).min(experts);
     let total: f32 = node_weights.iter().sum();
     // A floor of 1 is no target at all: the set grows until no expert adds to any weighted row, which is the union of
     // the weighted rows' own top-k whatever the rounding of their sums.
-    let target = if parameters.mass_floor >= 1.0 {
+    let target = if mass_floor >= 1.0 {
         f32::INFINITY
     } else {
-        parameters.mass_floor * total
+        mass_floor * total
     };
     let mut taken = vec![false; experts];
     // Each row's k largest values inside the set, ascending (the first is the row's threshold), and what it keeps: their
@@ -335,7 +330,7 @@ pub(crate) fn tree_set_choice(
     let mut kept = vec![0.0f32; logits.len()];
     let mut covered = 0.0f32;
     let mut size = 0;
-    while size < max_set {
+    while size < experts {
         let mut best: Option<(f32, f32, usize)> = None;
         for expert in (0..experts).filter(|&e| !taken[e]) {
             let mut gain = 0.0f32;
@@ -343,12 +338,7 @@ pub(crate) fn tree_set_choice(
             for (((row, weight), largest), inverse) in values.iter().zip(node_weights).zip(&largest).zip(&inverse_kept)
             {
                 let rise = (row[expert] - largest[0]).max(0.0);
-                gain += weight
-                    * if parameters.log_gain {
-                        tree_set_log1p(rise * inverse)
-                    } else {
-                        rise
-                    };
+                gain += weight * tree_set_log1p(rise * inverse);
                 linear += weight * rise;
             }
             if best.is_none_or(|(best_gain, _, _)| gain > best_gain) {
@@ -359,7 +349,7 @@ pub(crate) fn tree_set_choice(
             break;
         };
         // A best gain of zero adds nothing to any weighted row: the floor cannot be reached by growing any further.
-        if size >= min_size && gain < parameters.threshold && (covered >= target || gain <= 0.0) {
+        if size > 0 && (covered >= target || gain <= 0.0) {
             break;
         }
         taken[expert] = true;
@@ -612,7 +602,7 @@ impl MoeKernel<Cpu> for CpuMoeKernel {
             let logits: Vec<Vec<f32>> = rows.iter().map(|x| router_logits(x, router_w, router_bias)).collect();
             let allowed = tree_set.map(|(node_weights, stats, parameters)| {
                 let node_weights = unsafe { std::slice::from_raw_parts(node_weights.as_ptr(), batch_dim) };
-                let (taken, size) = tree_set_choice(&logits, node_weights, num_routed_active, parameters);
+                let (taken, size) = tree_set_choice(&logits, node_weights, num_routed_active, parameters.mass_floor);
                 let own = |expert: usize| {
                     logits
                         .iter()
