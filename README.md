@@ -163,6 +163,36 @@ Compared to the TypeSafe API, the server is text only: `state`, `instructions`, 
 </blockquote>
 </details>
 
+<details>
+<summary><b>Local models</b></summary>
+<blockquote>
+
+A model you exported with [lalamo](https://github.com/trymirai/lalamo) runs from its directory. Pass the directory to `--model`, in chat or in `mirai server`:
+
+```bash
+mirai --model ~/models/gemma-4-e4b-it
+```
+
+To list such models next to the downloaded ones, set `LOCAL_PATH` to a directory that holds one directory per model. Each model is named after its directory:
+
+```bash
+export LOCAL_PATH=~/models
+mirai --model gemma-4-e4b-it
+```
+
+A chat model also needs an `encoding.json` in its directory, naming its chat format. Downloaded models get theirs from the Mirai catalog instead. For Gemma 4:
+
+```json
+{"type": "hanashi", "name": "gemma-4"}
+```
+
+The known names are `functiongemma`, `gemma-3`, `gemma-4`, `gpt-oss`, `inkling-2-mini`, `lfm2`, `lfm2.5-instruct`, `lfm2.5-thinking`, `llama-3.2`, `muse-glimmer`, `qwen3`, `qwen3-instruct`, `qwen3-thinking`, `qwen3.5`, `qwen3.6`, `qwen3.8`, and `qwen4`. When the file is missing or names another format, loading the model fails with an error that lists them.
+
+Keep these directories outside `~/.cache/mirai`, which belongs to the downloads.
+
+</blockquote>
+</details>
+
 ## SDK
 
 

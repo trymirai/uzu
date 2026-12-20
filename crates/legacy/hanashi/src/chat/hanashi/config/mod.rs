@@ -67,6 +67,16 @@ pub enum HanashiConfig {
 }
 
 impl HanashiConfig {
+    /// The names an encoding can give instead of a whole configuration, such as `gemma-4` in
+    /// `{"type": "hanashi", "name": "gemma-4"}`: those of the bundled configurations.
+    pub fn bundled_names() -> Vec<&'static str> {
+        bundled::BUNDLED_CONFIG_MAPPINGS
+            .iter()
+            .map(|(name, ..)| *name)
+            .filter(|name| serde_json::from_value::<Self>(serde_json::json!({ "name": name })).is_ok())
+            .collect()
+    }
+
     pub fn default_reasoning_effort(&self) -> Result<Option<ReasoningEffort>, Error> {
         Ok(self.resolve()?.rendering.default_reasoning_effort())
     }

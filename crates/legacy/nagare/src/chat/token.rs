@@ -1,9 +1,12 @@
-use std::{pin::Pin, sync::Arc, time::Duration};
+use std::{path::Path, pin::Pin, sync::Arc, time::Duration};
 
 use futures::{Stream, StreamExt, stream};
 use hanashi::{
     Encoding as EncodingTrait,
-    chat::{Encoding, EncodingConfig, hanashi::HanashiEncodingImpl},
+    chat::{
+        Encoding, EncodingConfig,
+        hanashi::{HanashiEncodingImpl, config::HanashiConfig},
+    },
 };
 use kiban::time::Instant;
 use shoji::{
@@ -20,7 +23,7 @@ use shoji::{
     },
     types::{
         basic::{SamplingParameters, Token, TokenId},
-        model::{Checkpoint, Model},
+        model::{Checkpoint, Model, ModelAccessibility, ModelSource},
         session::chat::{
             ChatConfig, ChatContentBlock, ChatMessage, ChatReplyConfig, ChatReplyFinishReason,
             ChatReplySpeculatorStats, ChatReplyStats, ReplyEnergy,
@@ -103,7 +106,7 @@ impl Session {
                     message: format!("can not create harmony encoding: {err}"),
                 }),
             None => Err(ChatSessionError::Loading {
-                message: "can not get encoding config".to_string(),
+                message: missing_encoding_message(model),
             }),
         }?;
         let instance = match encoding.image_pad_token_id() {
@@ -625,9 +628,70 @@ fn calculate_rate(
     Some((tokens - 1) as f64 / duration.as_secs_f64())
 }
 
+/// Why a model has no chat format, and what to do about it. A model in a directory gets its format
+/// from an `encoding.json` there, which a converted checkpoint does not come with: the file is left
+/// out when it is missing and when it names no known format, so the two read the same here.
+fn missing_encoding_message(model: &Model) -> String {
+    match &model.accessibility {
+        ModelAccessibility::OnDevice {
+            source: ModelSource::Filesystem {
+                path,
+            },
+        } => format!(
+            "can not get encoding config: {} is missing or names no known chat format. \
+             Add one that names the model's format, such as {{\"type\": \"hanashi\", \"name\": \"gemma-4\"}}. \
+             Known names: {}",
+            Path::new(path).join("encoding.json").display(),
+            HanashiConfig::bundled_names().join(", "),
+        ),
+        _ => format!(
+            "can not get encoding config: the catalog lists no chat format for {} that this version supports",
+            model.identifier,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn model(accessibility: ModelAccessibility) -> Model {
+        Model::external(
+            "Gemma-4-E4B".to_string(),
+            "local".to_string(),
+            "Local".to_string(),
+            "uzu".to_string(),
+            "Uzu".to_string(),
+            "1".to_string(),
+            vec![],
+            accessibility,
+            None,
+        )
+    }
+
+    #[test]
+    fn missing_encoding_of_a_model_in_a_directory_names_the_file_and_the_formats() {
+        let message = missing_encoding_message(&model(ModelAccessibility::OnDevice {
+            source: ModelSource::Filesystem {
+                path: "/models/Gemma-4-E4B".to_string(),
+            },
+        }));
+        let file = Path::new("/models/Gemma-4-E4B").join("encoding.json");
+        assert!(message.contains(&file.display().to_string()), "{message}");
+        assert!(message.contains(r#"{"type": "hanashi", "name": "gemma-4"}"#), "{message}");
+        assert!(message.contains("qwen4"), "{message}");
+    }
+
+    #[test]
+    fn missing_encoding_of_a_catalog_model_does_not_ask_for_a_file() {
+        let message = missing_encoding_message(&model(ModelAccessibility::OnDevice {
+            source: ModelSource::Registry {
+                commit_hash: "0".repeat(40),
+            },
+        }));
+        assert!(message.contains("Gemma-4-E4B"), "{message}");
+        assert!(!message.contains("encoding.json"), "{message}");
+    }
 
     #[test]
     fn suffix_image_pads_require_uncached_image_blocks() {
