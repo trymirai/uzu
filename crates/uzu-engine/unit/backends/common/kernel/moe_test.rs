@@ -1091,6 +1091,24 @@ fn test_moe_tree_set_smaller_than_the_selection_matches_cpu() {
     }
 }
 
+/// Experts in pairs with the same router row: every logit, hence every value, comes twice, so the experts a node keeps
+/// tie and the kernel routes such rows by a search inside the set rather than from the greedy's lists of kept experts.
+/// The sets and outputs still equal the CPU reference's (ties go to the smaller index in both).
+#[uzu_test]
+fn test_moe_tree_set_tied_experts_match_cpu() {
+    let contextes = TestContextes::new();
+    let (case, mut data) = qwen4_tree_case(8, 2400);
+    let model_dim = case.model_dim as usize;
+    for pair in 0..case.num_routed_total_experts as usize / 2 {
+        let (first, second) = data.router_weights.split_at_mut((2 * pair + 1) * model_dim);
+        second[..model_dim].copy_from_slice(&first[2 * pair * model_dim..]);
+    }
+    let weights = tree_weights(8, 3400);
+    for parameters in tree_set_points() {
+        tree_set_results(&contextes, &case, &data, &weights, parameters).unwrap().compare_results().unwrap();
+    }
+}
+
 /// Counted but not applied, the rule leaves every row its own top-k: the output equals the plain kernel's up to the
 /// order of the float atomics that accumulate the down projection (it depends on scheduling, so bitwise equality is not
 /// guaranteed even between two plain dispatches). Rows of bf16 outputs differ by at most about one bf16 step (2^-8

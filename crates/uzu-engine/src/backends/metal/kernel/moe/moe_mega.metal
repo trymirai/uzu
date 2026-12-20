@@ -251,7 +251,9 @@ METAL_FUNC void write_shared_gate_scores(MoeCtx ctx, uint token, uint lane) {
 //
 // Each thread owns two experts and keeps their values at every node in registers; a step costs two threadgroup
 // barriers: one to find the winner, one to publish the nodes' updated thresholds and kept shares. The rows' own top-k
-// found while normalizing are kept, so a row whose own experts all stay in S is routed without another search.
+// found while normalizing are kept, so a row whose own experts all stay in S is routed without another search; the
+// other rows take the experts the greedy tracked for their node, and search inside S only when equal values leave the
+// order of those experts open.
 //
 // Choosing the set takes the time the other threadgroups would spend waiting for the routes with the memory bus idle.
 // Instead they read, into the system cache, the gate-up weights of experts announced in `scratch`
@@ -313,7 +315,7 @@ METAL_FUNC void route_tree_set(MoeCtx ctx, device BatchSync& sync, RouterSchedul
   const MoeShape sh = ctx.sh;
   const uint N = sh.batch;
   const uint k = sh.num_routed_active;
-  // Threadgroup memory: 25 N + 32 words, within the kernel's 64 * max(N, 4).
+  // Threadgroup memory: 34 N + 32 words, within the kernel's 64 * max(N, 4).
   threadgroup float* norm = ctx.tgm;
   threadgroup float* weight = norm + N;
   threadgroup float* theta = weight + N;
@@ -328,6 +330,9 @@ METAL_FUNC void route_tree_set(MoeCtx ctx, device BatchSync& sync, RouterSchedul
   threadgroup uint* mask = best_experts + MOE_SIMDGROUPS;
   threadgroup uint* owned_counts = mask + 2 * MOE_SIMDGROUPS;
   threadgroup atomic_uint* announced = reinterpret_cast<threadgroup atomic_uint*>(owned_counts + MOE_SIMDGROUPS);
+  // Per node, the experts of its k largest values inside S (ascending) and whether they are ambiguous (see below).
+  threadgroup uint* route_ids = reinterpret_cast<threadgroup uint*>(announced + 2 * MOE_SIMDGROUPS);
+  threadgroup uint* route_tied = route_ids + K * N;
   const uint tid = sg * 32 + lane;
 
   if (tid < 2 * MOE_SIMDGROUPS)
@@ -429,12 +434,18 @@ METAL_FUNC void route_tree_set(MoeCtx ctx, device BatchSync& sync, RouterSchedul
       ts.announce(announced, e1);
   }
 
-  // Thread n < N keeps node n's k largest values inside S, in ascending order (theta[n] is the first), and their sum.
+  // Thread n < N keeps node n's k largest values inside S, in ascending order (theta[n] is the first), their experts
+  // and their sum. A value equal to one already kept, or zero, leaves the order of the node's experts by score
+  // undecided by the values: the node is marked and its row is routed by a search inside S instead.
   float largest[K];
+  uint largest_ids[K];
+  bool node_tied = false;
   float node_kept = 0.0f;
   UZU_UNROLL(full)
-  for (uint i = 0; i < K; ++i)
+  for (uint i = 0; i < K; ++i) {
     largest[i] = 0.0f;
+    largest_ids[i] = NONE;
+  }
   bool taken0 = !present0, taken1 = !present1;
   uint size = 0;
   // Every thread keeps the same weighted kept mass and computes the same best gain and `size`, so all of them leave at
@@ -496,14 +507,19 @@ METAL_FUNC void route_tree_set(MoeCtx ctx, device BatchSync& sync, RouterSchedul
       if (lane < N) {
         float value = candidates[best_group * N + lane];
         float rise = max(value - largest[0], 0.0f);
+        bool tied = value == 0.0f;
         // Dropping the smallest of an ascending list and inserting `value`: r[i] = max(b[i], min(b[i + 1], value)).
         UZU_UNROLL(full)
         for (uint i = 0; i < K; ++i) {
           if (i < k) {
             float next = i + 1 < k ? largest[i + 1] : INFINITY;
+            uint next_id = i + 1 < k ? largest_ids[i + 1] : NONE;
+            tied = tied || value == largest[i];
+            largest_ids[i] = value <= largest[i] ? largest_ids[i] : value < next ? best_expert : next_id;
             largest[i] = max(largest[i], min(next, value));
           }
         }
+        node_tied = node_tied || tied;
         theta[lane] = largest[0];
         node_kept += rise;
         inverse_kept[lane] = 1.0f / max(node_kept, TREE_SET_KEPT_FLOOR);
@@ -512,6 +528,14 @@ METAL_FUNC void route_tree_set(MoeCtx ctx, device BatchSync& sync, RouterSchedul
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
+  if (sg == 0 && lane < N) {
+    UZU_UNROLL(full)
+    for (uint i = 0; i < K; ++i) {
+      if (i < k)
+        route_ids[lane * K + i] = largest_ids[i];
+    }
+    route_tied[lane] = node_tied ? 1u : 0u;
+  }
   uint in0 = simd_or(present0 && taken0 ? 1u << lane : 0u);
   uint in1 = simd_or(present1 && taken1 ? 1u << lane : 0u);
   uint owned = simd_sum(uint(own0) + uint(own1));
@@ -545,7 +569,37 @@ METAL_FUNC void route_tree_set(MoeCtx ctx, device BatchSync& sync, RouterSchedul
         record_routed_pair(ctx, n, sh.num_shared + lane, own);
       }
     } else {
-      route_token(ctx, n, lane, mask);
+      // Rank r of the row inside S is the node's tracked expert at position k - 1 - r (fewer when S holds fewer
+      // than k); its key and weight as `MoeRouter::select` computes them from the row's logits.
+      const uint live_ranks = min(k, size);
+      uint expert = lane < live_ranks ? route_ids[n * K + k - 1 - lane] : NONE;
+      bool live = lane < live_ranks;
+      bool fallback = route_tied[n] != 0u || sh.routing_mode != MoeRoutingMode::Softmax ||
+                      simd_any(live && expert >= sh.num_routed);
+      if (fallback) {
+        route_token(ctx, n, lane, mask);
+      } else {
+        auto ids = ctx.expert_ids + n * sh.num_active();
+        auto scores = ctx.expert_scores + n * sh.num_active();
+        if (sh.num_shared > 0 && !sh.has_shared_gate) {
+          SPECIALIZED_STRIDED_FOR(uint, s, lane, 32u, sh.num_shared) {
+            ids[s] = s;
+            scores[s] = 1.0f;
+          }
+        }
+        float key =
+            live ? atomic_load_explicit(ctx.logits + n * sh.num_routed + expert, memory_order_relaxed) : -INFINITY;
+        float top_score = simd_broadcast_first(key);
+        uint first = simd_broadcast_first(expert);
+        float weight = live ? exp(key - top_score) : 0.0f;
+        float denom = simd_sum(weight);
+        if (lane < k) {
+          ids[sh.num_shared + lane] = sh.num_shared + (live ? expert : first);
+          scores[sh.num_shared + lane] = live ? (weight / denom) * sh.weight_scale : 0.0f;
+          if (live)
+            record_routed_pair(ctx, n, sh.num_shared + lane, expert);
+        }
+      }
     }
     simdgroup_barrier(mem_flags::mem_device);
     if (lane == 0)
