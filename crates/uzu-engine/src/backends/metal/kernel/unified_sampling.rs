@@ -8,7 +8,7 @@ use crate::{
             Metal,
             command_buffer::MetalCommandBufferEncoding,
             error::MetalError,
-            gpu_types::sampling::{ROW_SYNC_SCRATCH_WORDS, THREADGROUPS_PER_SPLIT_ROW},
+            gpu_types::sampling::{MAX_THREADGROUPS_PER_ROW, ROW_SYNC_SCRATCH_WORDS},
         },
     },
     data_type::DataType,
@@ -37,13 +37,14 @@ impl UnifiedSampling<Metal> for MetalUnifiedSampling {
     ) -> Result<(), MetalError> {
         let context = &command_buffer.context;
         // Split only on M3+ to avoid cross-workgroup stalls on M1/M2.
-        //TODO: split filtered ones
         let splits = context.supports_dynamic_caching
-            && seeds.is_some()
             && top_k.is_none()
             && top_p.is_none()
             && min_p.is_none()
             && rows <= context.gpu_core_count;
+        // Four per core came from sweeping split counts on 10-, 20- and 40-core GPUs.
+        let threadgroups_per_row =
+            (4 * context.gpu_core_count / rows.max(1)).next_power_of_two().min(MAX_THREADGROUPS_PER_ROW);
 
         let mut sync_scratch = splits
             .then(|| {
@@ -63,7 +64,7 @@ impl UnifiedSampling<Metal> for MetalUnifiedSampling {
             min_p,
             vocab_size,
             rows,
-            sync_scratch.as_mut().map(|scratch| (THREADGROUPS_PER_SPLIT_ROW, scratch)),
+            sync_scratch.as_mut().map(|scratch| (threadgroups_per_row, scratch)),
             command_buffer,
         )
     }
