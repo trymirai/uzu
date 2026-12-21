@@ -9,11 +9,13 @@ pub fn kv_cache_update(
     #[optional(!keys_only)] in_place_v_scales: Option<*mut bf16>,
     copies: &[crate::backends::common::gpu_types::kv_cache_update::Copy],
     copy_count: u32,
+    copies_per_group: u32,
     #[specialize] head_dim: u32,
     #[specialize] num_kv_heads: u32,
     #[specialize] backend_opaque_layout: u32,
     #[specialize] keys_only: bool,
 ) {
+    let _ = copies_per_group;
     assert_eq!(backend_opaque_layout, 0);
     assert_eq!(in_place_v_codes.is_some(), !keys_only);
     let row_width = (num_kv_heads * head_dim) as usize;
