@@ -1,10 +1,10 @@
 use derive_more::Display;
 
 use crate::backends::common::{
-    gpu_types::gemm::{GemmBPrologueKind, GemmDTransform},
+    gpu_types::{gemm::GemmDTransform, quantization_method::QuantizationMethod},
     kernel::{
         ActivationQuantization,
-        matmul::{ActivationFormat, Int8CodeLayout, MatmulShape, QuantParamsLayout},
+        matmul::{ActivationFormat, AffineFormat, Int8CodeLayout, MatmulShape, QuantParamsLayout, WeightFormat},
     },
 };
 
@@ -129,16 +129,11 @@ pub fn matmul_shape(
         m,
         n,
         k,
+        a: ActivationFormat::Bf16,
+        b: WeightFormat::FullPrecision,
         b_transpose: true,
         b_leading_dimension: None,
-        b_prologue: GemmBPrologueKind::FullPrecision,
-        b_is_trellis: false,
-        b_bits: None,
-        b_group_size: None,
-        signed_codes: false,
-        a: ActivationFormat::Bf16,
         gathered: false,
-        params_layout: Some(QuantParamsLayout::OutputGroup),
         d_transform: GemmDTransform::empty(),
     }
 }
@@ -151,15 +146,17 @@ pub fn quantized_matmul_shape(
     group: u32,
 ) -> MatmulShape {
     MatmulShape {
-        b_prologue: if bits == 8 {
-            GemmBPrologueKind::ScaleSymmetricDequant
-        } else {
-            GemmBPrologueKind::ScaleZeroPointDequant
-        },
-        b_bits: Some(bits),
-        b_group_size: Some(group),
-        signed_codes: bits == 8,
-        params_layout: Some(QuantParamsLayout::GroupOutput),
+        b: WeightFormat::Affine(AffineFormat {
+            method: if bits == 8 {
+                QuantizationMethod::ScaleSymmetric
+            } else {
+                QuantizationMethod::ScaleZeroPoint
+            },
+            bits,
+            group_size: group,
+            signed_codes: bits == 8,
+            params_layout: QuantParamsLayout::GroupOutput,
+        }),
         ..matmul_shape(m, n, k)
     }
 }

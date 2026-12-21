@@ -56,7 +56,7 @@ struct Epilogue {
             HADAMARD_TRANSFORM_BLOCK_SIZE
         );
         if (active) {
-          float4 result = rotated * float4(load_vec4(ops.hadamard_factors + global_row));
+          float4 result = hadamard::apply_signs(rotated, ops.hadamard_factors, global_row);
           if (params.output_transform.contains(GemmDTransform::BIAS)) {
             result += float4(load_vec4(ops.output_bias + global_row));
           }

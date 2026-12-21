@@ -4,13 +4,15 @@
 //! features to choices. Eligibility, fallbacks, and legality stay in
 //! `selection.rs`.
 
-use super::{GemmEngine, GemmPlan};
 use crate::backends::{
     common::{
-        gpu_types::gemm::{GemmBPrologueKind, GemmDTransform},
-        kernel::matmul::MatmulShape,
+        gpu_types::{gemm::GemmDTransform, quantization_method::QuantizationMethod},
+        kernel::matmul::{MatmulShape, TrellisLayout, WeightFormat},
     },
-    metal::gpu_types::gemm::GemmTiling,
+    metal::{
+        gpu_types::gemm::GemmTiling,
+        kernel::matmul::gemm::{GemmEngine, GemmPlan},
+    },
 };
 
 const MXU_DEFAULT_TILE: GemmTiling = GemmTiling::Tile64x64x256_Simdgroups2x2;
@@ -35,12 +37,12 @@ const SIMDGROUP_QUANT_WIDE_BLOCK_M: u32 = 64;
 const W2_TILE16_MAX_M: u32 = 64;
 
 const SPLIT_K_TARGET_TILES_FP: u32 = 512;
-pub(super) const SPLIT_K_TARGET_TILES_A8: u32 = 256;
-pub(super) const SPLIT_K_TARGET_TILES_TRELLIS_SIMDGROUP: u32 = 384;
-pub(super) const SPLIT_K_TARGET_TILES_TRELLIS_TILE16: u32 = 768;
-pub(super) const SPLIT_K_TARGET_TILES_A8_TILE16X32: u32 = 4 * SPLIT_K_TARGET_TILES_A8;
+const SPLIT_K_TARGET_TILES_A8: u32 = 256;
+const SPLIT_K_TARGET_TILES_TRELLIS_SIMDGROUP: u32 = 384;
+const SPLIT_K_TARGET_TILES_TRELLIS_TILE16: u32 = 768;
+const SPLIT_K_TARGET_TILES_A8_TILE16X32: u32 = 4 * SPLIT_K_TARGET_TILES_A8;
 const SPLIT_K_TARGET_TILES_A8_TILE16X32_K_SPLIT: u32 = SPLIT_K_TARGET_TILES_A8 / 2;
-pub(super) const SPLIT_K_TARGET_TILES_A8_TILE32_W4: u32 = 512;
+const SPLIT_K_TARGET_TILES_A8_TILE32_W4: u32 = 512;
 const SPLIT_K_TARGET_TILES_A8_TILE32_W8: u32 = 1024;
 
 fn bucket(
@@ -50,7 +52,7 @@ fn bucket(
     bucket_maxes.partition_point(|&max| value > max)
 }
 
-pub(super) fn mxu_mn_tile(
+pub fn mxu_mn_tile(
     is_a_int8: bool,
     m: u32,
     n: u32,
@@ -66,21 +68,21 @@ pub(super) fn mxu_mn_tile(
     }
 }
 
-pub(super) fn mxu_int8_gemm_tile(
+pub fn mxu_int8_gemm_tile(
     m: u32,
     n: u32,
-    weight_bits: Option<u32>,
+    weight_bits: u32,
 ) -> GemmTiling {
     match mxu_mn_tile(true, m, n) {
         GemmTiling::Tile128x128x256_Simdgroups4x4 => MXU_DEFAULT_TILE,
         GemmTiling::Tile16x32x256_Simdgroups1x1 => GemmTiling::Tile16x32x256_Simdgroups1x1x4,
         tiling @ GemmTiling::Tile64x32x256_Simdgroups4x1 => tiling,
-        _ if weight_bits == Some(2) && m <= W2_TILE16_MAX_M => GemmTiling::Tile16x32x256_Simdgroups1x1x4,
+        _ if weight_bits == 2 && m <= W2_TILE16_MAX_M => GemmTiling::Tile16x32x256_Simdgroups1x1x4,
         tiling => tiling,
     }
 }
 
-pub(super) fn mxu_fp_tile(
+pub fn mxu_fp_tile(
     m: u32,
     n: u32,
     k: u32,
@@ -116,7 +118,7 @@ pub(super) fn mxu_fp_tile(
     GemmTiling::Tile32x64x256_Simdgroups2x2
 }
 
-pub(super) fn simdgroup_quant_tile(m: u32) -> GemmTiling {
+pub fn simdgroup_quant_tile(m: u32) -> GemmTiling {
     if m <= SIMDGROUP_QUANT_NARROW_TILE_M_MAX {
         GemmTiling::Tile8x32x32_Simdgroups1x1
     } else if (1..=SIMDGROUP_QUANT_WIDE_BLOCK_M / 2).contains(&(m % SIMDGROUP_QUANT_WIDE_BLOCK_M)) {
@@ -127,28 +129,85 @@ pub(super) fn simdgroup_quant_tile(m: u32) -> GemmTiling {
     }
 }
 
-pub(super) fn split_k_target_tiles(
-    is_a_int8: bool,
-    tiling: GemmTiling,
-    b_bits: Option<u32>,
-    m: u32,
-) -> u32 {
-    match (is_a_int8, tiling, b_bits) {
-        (true, GemmTiling::Tile32x64x256_Simdgroups2x2, Some(4)) => SPLIT_K_TARGET_TILES_A8_TILE32_W4,
-        // One row block: the split-K reduce costs more than it saves.
-        (true, GemmTiling::Tile32x64x256_Simdgroups2x2, Some(8)) if m <= tiling.block_m() => 1,
-        (true, GemmTiling::Tile32x64x256_Simdgroups2x2, _) => SPLIT_K_TARGET_TILES_A8_TILE32_W8,
-        (true, GemmTiling::Tile16x32x256_Simdgroups1x1, Some(2)) => SPLIT_K_TARGET_TILES_A8_TILE16X32,
-        // W2 K slices are short; split-K's reduce costs more than it saves.
-        (true, GemmTiling::Tile16x32x256_Simdgroups1x1x4, Some(2)) => 1,
-        (true, GemmTiling::Tile16x32x256_Simdgroups1x1x4, Some(4)) => SPLIT_K_TARGET_TILES_A8,
-        (true, GemmTiling::Tile16x32x256_Simdgroups1x1x4, _) => SPLIT_K_TARGET_TILES_A8_TILE16X32_K_SPLIT,
-        (true, _, _) => SPLIT_K_TARGET_TILES_A8,
-        (false, _, _) => SPLIT_K_TARGET_TILES_FP,
+pub fn trellis_tile(
+    shape: MatmulShape,
+    layout: TrellisLayout,
+    engine: GemmEngine,
+    gpu_core_count: u32,
+) -> (GemmTiling, u32) {
+    let (m, n, k) = (shape.m, shape.n, shape.k);
+    match (layout, engine) {
+        (TrellisLayout::TailBiting(_), GemmEngine::Simdgroup) => (simdgroup_quant_tile(m), SPLIT_K_TARGET_TILES_FP),
+        (TrellisLayout::TailBiting(_), GemmEngine::Mxu) if shape.a_is_quantized() => {
+            let tiles = m.div_ceil(64).saturating_mul(n.div_ceil(32));
+            let tiling = if tiles < 3 * gpu_core_count && k.is_multiple_of(256) {
+                GemmTiling::Tile64x16x256_Simdgroups1x1x4
+            } else if (m <= 64 || tiles < 6 * gpu_core_count) && k.is_multiple_of(128) {
+                GemmTiling::Tile64x32x128_Simdgroups1x2x2
+            } else {
+                GemmTiling::Tile64x32x256_Simdgroups1x2
+            };
+            (tiling, 1)
+        },
+        (TrellisLayout::TailBiting(_), GemmEngine::Mxu) if m <= 16 && n.div_ceil(32) >= 8 * gpu_core_count => {
+            (GemmTiling::Tile16x32x256_Simdgroups1x1, 1)
+        },
+        (TrellisLayout::TailBiting(_), GemmEngine::Mxu)
+            if m <= 16 && k.is_multiple_of(256) && n.div_ceil(16) < 6 * gpu_core_count =>
+        {
+            (GemmTiling::Tile16x16x256_Simdgroups1x1x4, 1)
+        },
+        (TrellisLayout::TailBiting(_), GemmEngine::Mxu) if m <= 16 && k.is_multiple_of(128) => {
+            (GemmTiling::Tile16x32x128_Simdgroups1x2x2, 1)
+        },
+        (TrellisLayout::TailBiting(_), GemmEngine::Mxu) if m <= 16 => {
+            (GemmTiling::Tile16x32x256_Simdgroups1x1, SPLIT_K_TARGET_TILES_FP)
+        },
+        (TrellisLayout::TailBiting(_), GemmEngine::Mxu) => (MXU_DEFAULT_TILE, SPLIT_K_TARGET_TILES_FP),
+        (TrellisLayout::Open(_), GemmEngine::Simdgroup) if m <= 16 => {
+            (GemmTiling::Tile16x32x32_Simdgroups2x1, SPLIT_K_TARGET_TILES_TRELLIS_TILE16)
+        },
+        (TrellisLayout::Open(_), GemmEngine::Simdgroup) => {
+            (simdgroup_quant_tile(m), SPLIT_K_TARGET_TILES_TRELLIS_SIMDGROUP)
+        },
+        // The M16 wide finalist favored a 32x64 tile and a 256-workgroup target.
+        (TrellisLayout::Open(_), GemmEngine::Mxu) if m == 16 && n >= 4096 && (2048..=5120).contains(&k) => {
+            (GemmTiling::Tile32x64x256_Simdgroups2x2, SPLIT_K_TARGET_TILES_A8)
+        },
+        (TrellisLayout::Open(_), GemmEngine::Mxu) => match mxu_mn_tile(true, m, n) {
+            tile @ GemmTiling::Tile16x32x256_Simdgroups1x1 => (tile, SPLIT_K_TARGET_TILES_A8_TILE16X32),
+            GemmTiling::Tile32x64x256_Simdgroups2x2 => (MXU_DEFAULT_TILE, SPLIT_K_TARGET_TILES_A8_TILE32_W4),
+            tile @ GemmTiling::Tile128x128x256_Simdgroups4x4 => (tile, SPLIT_K_TARGET_TILES_A8),
+            _ => (MXU_DEFAULT_TILE, SPLIT_K_TARGET_TILES_A8),
+        },
     }
 }
 
-pub(super) fn stage_rht(
+pub fn split_k_target_tiles(
+    shape: MatmulShape,
+    tiling: GemmTiling,
+) -> u32 {
+    if !shape.a_is_quantized() {
+        return SPLIT_K_TARGET_TILES_FP;
+    }
+    let WeightFormat::Affine(q) = shape.b else {
+        return SPLIT_K_TARGET_TILES_A8;
+    };
+    match (tiling, q.bits) {
+        (GemmTiling::Tile32x64x256_Simdgroups2x2, 4) => SPLIT_K_TARGET_TILES_A8_TILE32_W4,
+        // One row block: the split-K reduce costs more than it saves.
+        (GemmTiling::Tile32x64x256_Simdgroups2x2, 8) if shape.m <= tiling.block_m() => 1,
+        (GemmTiling::Tile32x64x256_Simdgroups2x2, _) => SPLIT_K_TARGET_TILES_A8_TILE32_W8,
+        (GemmTiling::Tile16x32x256_Simdgroups1x1, 2) => SPLIT_K_TARGET_TILES_A8_TILE16X32,
+        // W2 K slices are short; split-K's reduce costs more than it saves.
+        (GemmTiling::Tile16x32x256_Simdgroups1x1x4, 2) => 1,
+        (GemmTiling::Tile16x32x256_Simdgroups1x1x4, 4) => SPLIT_K_TARGET_TILES_A8,
+        (GemmTiling::Tile16x32x256_Simdgroups1x1x4, _) => SPLIT_K_TARGET_TILES_A8_TILE16X32_K_SPLIT,
+        _ => SPLIT_K_TARGET_TILES_A8,
+    }
+}
+
+pub fn stage_rht(
     plan: GemmPlan,
     shape: MatmulShape,
     transform: GemmDTransform,
@@ -164,11 +223,14 @@ pub(super) fn stage_rht(
     }
 
     let tiles = shape.m.div_ceil(plan.tiling.block_m()).saturating_mul(shape.n.div_ceil(plan.tiling.block_n()));
-    match (shape.b_bits, shape.b_prologue) {
-        (Some(2), _) => tiles >= 1024,
-        (Some(4), GemmBPrologueKind::ScaleZeroPointDequant) => shape.m >= 128 && shape.n >= 16_384,
-        (Some(8), _) if (33..64).contains(&shape.m) && shape.n >= 32_768 => true,
-        (Some(8), GemmBPrologueKind::ScaleSymmetricDequant) if shape.b_group_size == Some(64) => {
+    let WeightFormat::Affine(q) = shape.b else {
+        return false;
+    };
+    match (q.bits, q.method) {
+        (2, _) => tiles >= 1024,
+        (4, QuantizationMethod::ScaleZeroPoint) => shape.m >= 128 && shape.n >= 16_384,
+        (8, _) if (33..64).contains(&shape.m) && shape.n >= 32_768 => true,
+        (8, QuantizationMethod::ScaleSymmetric) if q.group_size == 64 => {
             tiles > 4 && (shape.m >= 64 || (shape.m > 32 && shape.n >= 12_288))
         },
         _ => false,

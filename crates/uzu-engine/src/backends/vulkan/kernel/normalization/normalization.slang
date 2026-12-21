@@ -22,7 +22,7 @@ func Normalization<
   [[Optional("has_biases")]] Ptr<AffineT, Access.Read> biases,
   Ptr<OutputT, Access.ReadWrite> output,
   [[Optional("copy_to_shortcut")]] Ptr<InputT, Access.ReadWrite> shortcut,
-  [[Optional("use_hadamard")]] Ptr<int, Access.Read> hadamard_factors,
+  [[Optional("use_hadamard")]] Ptr<uint, Access.Read> hadamard_factors,
   uint batch_size,
   uint element_count,
   float epsilon,
@@ -94,7 +94,7 @@ func Normalization<
       }
     }
     if (use_hadamard) {
-      let factored = active ? value * float(hadamard_factors[i]) : 0.0;
+      let factored = active ? value * hadamard_sign(hadamard_factors, i) : 0.0;
       value = hadamard_transform<NORMALIZATION_THREADS>(factored, hadamard_size, hadamard_size);
     }
     if (active) {

@@ -89,7 +89,7 @@ impl<B: Backend> GatedActMul<B> {
                 block_k,
                 bits,
             } => (GatedActMulOp::PackHalf, false, HADAMARD_TRANSFORM_BLOCK_SIZE, block_k, bits),
-            ActivationFormat::Bf16 | ActivationFormat::Trellis => {
+            ActivationFormat::Bf16 | ActivationFormat::OpenTrellis => {
                 (GatedActMulOp::FullPrecision, false, HADAMARD_TRANSFORM_BLOCK_SIZE, HADAMARD_TRANSFORM_BLOCK_SIZE, 0)
             },
         };

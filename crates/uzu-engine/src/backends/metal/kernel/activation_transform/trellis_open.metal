@@ -3,10 +3,11 @@
 #include "../common/defines.h"
 #include "../common/dsl.h"
 #include "../common/thread_context.h"
-#include "../generated/trellis.h"
+#include "../generated/trellis_open.h"
+#include "../hadamard_transform/hadamard_transform.h"
 
 using namespace metal;
-namespace trellis = uzu::trellis;
+using namespace uzu::trellis_open;
 
 #define THREADS_PER_THREADGROUP 512
 
@@ -26,10 +27,6 @@ static METAL_FUNC uint bank_conflict_free_offset(uint hadamard_index) {
 static METAL_FUNC uint hadamard_index_before_transpose(ushort lane, ushort simdgroup, uint value_index) {
   return METAL_SIMD_SIZE * (simdgroup + SIMDGROUPS_PER_THREADGROUP * value_index) + lane;
 }
-
-using trellis::MAX_DIMENSION;
-using trellis::MAX_HADAMARD_SIZE;
-using trellis::MIN_HADAMARD_SIZE;
 
 UZU_CONST uint MAX_COLUMNS_PER_PASS = 4;
 UZU_CONST uint MAX_MIXING_DIMENSION = MAX_DIMENSION / MIN_HADAMARD_SIZE;
@@ -172,9 +169,9 @@ static METAL_FUNC void rotate_columns(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-PUBLIC KERNEL(TrellisTransform)(
+PUBLIC KERNEL(OpenTrellisTransform)(
     device const bfloat* input,
-    device const int32_t* rht_factors,
+    device const uint* rht_factors,
     device const float* mixing,
     device int8_t* activations,
     device float4* column_group_sums,
@@ -204,11 +201,10 @@ PUBLIC KERNEL(TrellisTransform)(
     const uint hadamard_index = hadamard_index_before_transpose(lane, simdgroup, value_index);
     const uint first_column = hadamard_index * layout.mixing_dimension;
     const device bfloat* token_input = input + token * dimension + first_column;
-    const device int32_t* token_factors = rht_factors + first_column;
     METAL_PRAGMA_UNROLL
     for (uint mixing_index = 0; mixing_index < layout.mixing_dimension; ++mixing_index) {
       sign_flipped_input[value_index * layout.mixing_dimension + mixing_index] =
-          float(token_input[mixing_index]) * float(token_factors[mixing_index]);
+          hadamard::apply_sign(float(token_input[mixing_index]), rht_factors, first_column + mixing_index);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -253,7 +249,7 @@ PUBLIC KERNEL(TrellisTransform)(
   );
   const float scale = (isfinite(maximum) && maximum > 0.0f) ? precise::divide(maximum, 127.0f) : 1.0f;
 
-  int local_column_group_sums[trellis::COLUMN_GROUP_COUNT] = {};
+  int local_column_group_sums[COLUMN_GROUP_COUNT] = {};
   METAL_PRAGMA_UNROLL
   for (uint value_index = 0; value_index < layout.values_per_thread; ++value_index) {
     const uint first_column =
@@ -265,24 +261,24 @@ PUBLIC KERNEL(TrellisTransform)(
           quantize_activation_int8(rotated[mixing_index * layout.values_per_thread + value_index], scale);
       token_activations[mixing_index] = quantized;
       METAL_PRAGMA_UNROLL
-      for (uint column_group_index = 0; column_group_index < trellis::COLUMN_GROUP_COUNT; ++column_group_index) {
+      for (uint column_group_index = 0; column_group_index < COLUMN_GROUP_COUNT; ++column_group_index) {
         local_column_group_sums[column_group_index] +=
-            ((first_column + mixing_index) % trellis::COLUMN_GROUP_COUNT) == column_group_index ? int(quantized) : 0;
+            ((first_column + mixing_index) % COLUMN_GROUP_COUNT) == column_group_index ? int(quantized) : 0;
       }
     }
   }
   METAL_PRAGMA_UNROLL
-  for (uint column_group_index = 0; column_group_index < trellis::COLUMN_GROUP_COUNT; ++column_group_index) {
+  for (uint column_group_index = 0; column_group_index < COLUMN_GROUP_COUNT; ++column_group_index) {
     const int simdgroup_sum = simd_sum(local_column_group_sums[column_group_index]);
     if (lane == 0) {
-      scratch[trellis::COLUMN_GROUP_COUNT * simdgroup + column_group_index] = float(simdgroup_sum);
+      scratch[COLUMN_GROUP_COUNT * simdgroup + column_group_index] = float(simdgroup_sum);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (thread_index == 0) {
     float4 token_column_group_sums = float4(0.0f);
     for (uint source_simdgroup = 0; source_simdgroup < SIMDGROUPS_PER_THREADGROUP; ++source_simdgroup) {
-      const uint first_group_sum_index = trellis::COLUMN_GROUP_COUNT * source_simdgroup;
+      const uint first_group_sum_index = COLUMN_GROUP_COUNT * source_simdgroup;
       token_column_group_sums += float4(
           scratch[first_group_sum_index],
           scratch[first_group_sum_index + 1],

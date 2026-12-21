@@ -1,13 +1,13 @@
 import definitions;
-import generated.trellis;
+import generated.trellis_open;
 import matmul.common.matmul;
 
 // Decoded levels are -54..57; the stored byte is level + 54, so the int8 dot is centered by this zero point.
-public static const uint TRELLIS_LEVEL_BIAS = 54;
+public static const uint OPEN_TRELLIS_LEVEL_BIAS = 54;
 
-// Trellis scales apply to the projection in TrellisOperands.output, so a weight group only centers the levels.
-public WeightGroup trellis_group() {
-  return { 1.0, 0.0, TRELLIS_LEVEL_BIAS };
+// Trellis scales apply to the projection in OpenTrellisOperands.output, so a weight group only centers the levels.
+public WeightGroup open_trellis_group() {
+  return { 1.0, 0.0, OPEN_TRELLIS_LEVEL_BIAS };
 }
 
 uint state_field(uint word0, uint word1, uint word2, uint first_bit) {
@@ -48,12 +48,12 @@ uint state_pair_weights(uint first_state, uint second_state) {
 }
 
 // Codes of one row, each block's bits reversed (tape 2): state i is the LE 16-bit field at bit B - 16 - i * T.
-public struct TrellisOperands {
+public struct OpenTrellisOperands {
   public Ptr<uint8_t, Access.Read> codes;
   public Ptr<float, Access.Read> row_scales;
   public Ptr<float, Access.Read> token_scales;
   public Ptr<float, Access.Read> column_group_sums;
-  public TrellisCodebook codebook;
+  public OpenTrellisCodebook codebook;
   public uint vector_width;
   public uint transition_bits;
   public uint restart_columns;

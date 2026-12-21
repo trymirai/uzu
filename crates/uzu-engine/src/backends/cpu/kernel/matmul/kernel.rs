@@ -4,8 +4,10 @@ use crate::{
             Backend, BufferMut, BufferRef, CpuBuffer, Kernels,
             gpu_types::{hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE, quantization::QuantizationMode},
             kernel::{
-                ActivationTransform, TensorAddBiasKernel,
-                matmul::{Int8CodeLayout, MatmulA, MatmulArguments, MatmulKernel, MatmulOutput},
+                ActivationQuantization, ActivationTransform, TensorAddBiasKernel,
+                matmul::{
+                    Int8CodeLayout, MatmulA, MatmulArguments, MatmulB, MatmulKernel, MatmulOutput, TrellisEncoding,
+                },
             },
         },
         cpu::{
@@ -143,31 +145,59 @@ impl MatmulKernel<Cpu> for MatmulCpuKernel {
             MatmulA::Int8Symmetric {
                 values,
                 scales,
-                group_sums: _,
+                group_sums,
                 quantization,
             } => {
                 let a_group_size = quantization.scale_group_size();
                 let code_layout = quantization.code_layout();
-                let compatible = matches!(a_group_size, 32 | 64 | 128)
-                    && k.is_multiple_of(a_group_size)
-                    && b.quantized().is_some_and(|quantized| {
-                        matches!(quantized.mode, QuantizationMode::U2 | QuantizationMode::U4 | QuantizationMode::U8)
-                            && (quantized.params.is_per_row() || matches!(quantized.group_size, 32 | 64 | 128))
-                    });
+                let compatible = match &b {
+                    MatmulB::Affine {
+                        quantization: q,
+                        ..
+                    } => {
+                        matches!(a_group_size, 32 | 64 | 128)
+                            && k.is_multiple_of(a_group_size)
+                            && matches!(q.mode, QuantizationMode::U2 | QuantizationMode::U4 | QuantizationMode::U8)
+                            && (q.params.is_per_row() || matches!(q.group_size, 32 | 64 | 128))
+                    },
+                    MatmulB::Trellis {
+                        encoding: TrellisEncoding::TailBiting(t),
+                        ..
+                    } => {
+                        group_sums.is_some()
+                            && t.layout.fine_bits != 0
+                            && Some(quantization) == ActivationQuantization::per_row(k)
+                    },
+                    _ => false,
+                };
                 if !compatible {
                     return Err(MatmulCpuError::IncompatibleA {
                         path: "CpuMatmul",
-                        reason: "symmetric int8 activations require a supported 32/64/128 activation and weight group",
+                        reason: "symmetric int8 activations require compatible quantized or tail-biting weights",
                     });
                 }
                 int8_a_data(values, scales, a_group_size as usize, code_layout)
             },
             // Trellis activations carry one scale per row, so the whole K row is one group.
-            MatmulA::Trellis {
+            MatmulA::OpenTrellis {
                 values,
                 scales,
                 ..
-            } => int8_a_data(values, scales, k_u, Int8CodeLayout::Sequential),
+            } => {
+                if !matches!(
+                    b,
+                    MatmulB::Trellis {
+                        encoding: TrellisEncoding::Open(_),
+                        ..
+                    }
+                ) {
+                    return Err(MatmulCpuError::IncompatibleA {
+                        path: "CpuMatmul",
+                        reason: "Kronecker-prepared input requires open trellis weights",
+                    });
+                }
+                int8_a_data(values, scales, k_u, Int8CodeLayout::Sequential)
+            },
             MatmulA::PackedHalf {
                 ..
             } => {
@@ -188,7 +218,8 @@ impl MatmulKernel<Cpu> for MatmulCpuKernel {
         let (d_buffer, d_range) = d.reborrow().parts();
         let d_ptr = SendPtrMut(d_buffer.cpu_address().as_ptr().cast::<u8>().wrapping_byte_add(d_range.start));
 
-        let weight_data = WeightData::from_b(b, b_leading_dimension, b_transpose, k_u, n_u)?;
+        let weight_rows = gather.filter(|_| b_transpose).map_or(n, |g| g.row_count) as usize;
+        let weight_data = WeightData::from_b(b, b_leading_dimension, b_transpose, k_u, weight_rows)?;
 
         let weights_data_type = self.weights_data_type;
         let input_data_type = self.input_data_type;
@@ -242,7 +273,10 @@ impl MatmulKernel<Cpu> for MatmulCpuKernel {
                                     };
                                     load(ptr.as_ptr(), weights_data_type, index)
                                 },
-                                WeightData::Trellis {
+                                WeightData::OpenTrellis {
+                                    ..
+                                }
+                                | WeightData::TailBiting {
                                     ..
                                 } => trellis_weights[b_col * k_u + inner],
                                 WeightData::Quantized {

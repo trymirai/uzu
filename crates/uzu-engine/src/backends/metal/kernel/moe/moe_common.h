@@ -224,12 +224,12 @@ METAL_FUNC float activate_hidden_f32(
   if (format == MoeExpertFormat::MiraiM) {
     hadamard::simdgroup_transform<1, 32>(ushort(lane), &u);
     hadamard::simdgroup_transform<1, 32>(ushort(lane), &g);
-    u *= float(w.up_output_signs[col]);
-    g *= float(w.up_output_signs[hidden_dim + col]);
+    u = hadamard::apply_sign(u, w.up_output_signs, col);
+    g = hadamard::apply_sign(g, w.up_output_signs, hidden_dim + col);
   }
   float h = activation.apply(u, g);
   if (format == MoeExpertFormat::MiraiM) {
-    h *= float(w.down_input_signs[col]);
+    h = hadamard::apply_sign(h, w.down_input_signs, col);
     hadamard::simdgroup_transform<1, 32>(ushort(lane), &h);
   }
   return h;
@@ -248,10 +248,10 @@ METAL_FUNC bfloat activate_hidden(
   return bfloat(activate_hidden_f32(u, g, activation, format, w, hidden_dim, col, lane));
 }
 
-METAL_FUNC bfloat down_output(float v, MoeExpertFormat format, const device int* signs, uint col, uint lane) {
+METAL_FUNC bfloat down_output(float v, MoeExpertFormat format, const device uint* signs, uint col, uint lane) {
   if (format == MoeExpertFormat::MiraiM) {
     hadamard::simdgroup_transform<1, 32>(ushort(lane), &v);
-    v *= float(signs[col]);
+    v = hadamard::apply_sign(v, signs, col);
   }
   return bfloat(v);
 }

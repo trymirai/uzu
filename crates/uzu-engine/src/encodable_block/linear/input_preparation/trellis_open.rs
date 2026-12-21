@@ -1,27 +1,28 @@
-use std::{mem::size_of_val, sync::Arc};
-
-use bytemuck::{AnyBitPattern, NoUninit};
+use std::sync::Arc;
 
 use crate::{
     backends::common::{
         Backend, BufferRef, CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu, Kernels,
-        gpu_types::trellis::{COLUMN_GROUP_COUNT, MAX_DIMENSION, MAX_HADAMARD_SIZE, MIN_HADAMARD_SIZE},
-        kernel::{TrellisTransformKernel, matmul::MatmulA, mixing_dimension},
+        gpu_types::trellis_open::{COLUMN_GROUP_COUNT, MAX_DIMENSION, MAX_HADAMARD_SIZE, MIN_HADAMARD_SIZE},
+        kernel::{OpenTrellisTransformKernel, matmul::MatmulA, mixing_dimension},
     },
     config::weight_matrix::AnyWeightMatrixSpec,
     data_type::DataType,
-    encodable_block::linear::{LinearBlockError, LinearInput},
+    encodable_block::{
+        linear::{LinearBlockError, LinearInput},
+        signs::{read_legacy_signs, sign_buffer},
+    },
     safetensors::ParameterTree,
 };
 
-pub struct TrellisPreparation<B: Backend> {
-    kernel: <B::Kernels as Kernels<B>>::TrellisTransformKernel,
+pub struct OpenTrellisPreparation<B: Backend> {
+    kernel: <B::Kernels as Kernels<B>>::OpenTrellisTransformKernel,
     signs: B::GlobalGpuBuffer,
     orthogonal_factor: B::GlobalGpuBuffer,
     input_dimension: u32,
 }
 
-impl<B: Backend> TrellisPreparation<B> {
+impl<B: Backend> OpenTrellisPreparation<B> {
     pub async fn load(
         input_dimension: u32,
         weights_data_type: DataType,
@@ -30,7 +31,7 @@ impl<B: Backend> TrellisPreparation<B> {
         has_biases: bool,
         spec: &AnyWeightMatrixSpec,
         weights_tree: &ParameterTree<'_, B>,
-        loaded: &mut Vec<(Arc<Self>, Box<[i32]>, Box<[f32]>)>,
+        loaded: &mut Vec<(Arc<Self>, Box<[u32]>, Box<[f32]>)>,
         context: &B::Context,
     ) -> Result<Arc<Self>, LinearBlockError<B>> {
         if has_biases {
@@ -55,9 +56,9 @@ impl<B: Backend> TrellisPreparation<B> {
             spec => matches!(spec, AnyWeightMatrixSpec::QtipGaussianSpec(_)),
         };
         if !trellis_weights {
-            return Err(LinearBlockError::UnsupportedConfiguration("expected Trellis weights".into()));
+            return Err(LinearBlockError::UnsupportedConfiguration("expected open trellis weights".into()));
         }
-        let signs = weights_tree.read_slice::<i32>("incoherence_signs.signs", &[input_dimension]).await?;
+        let signs = read_legacy_signs(weights_tree, "incoherence_signs.signs", input_dimension).await?;
         let mixing_dimension = mixing_dimension(input_dimension);
         let orthogonal_factor = weights_tree
             .read_slice::<f32>("incoherence_signs.orthogonal_factor", &[mixing_dimension, mixing_dimension])
@@ -68,11 +69,15 @@ impl<B: Backend> TrellisPreparation<B> {
         {
             return Ok(Arc::clone(preparation));
         }
+        let mut factor = context
+            .create_buffer_cpu_gpu(size_of_val(orthogonal_factor.as_ref()))
+            .map_err(LinearBlockError::Backend)?;
+        factor.copyin(&orthogonal_factor);
         let preparation = Arc::new(Self {
-            kernel: <B::Kernels as Kernels<B>>::TrellisTransformKernel::new(context, input_dimension)
+            kernel: <B::Kernels as Kernels<B>>::OpenTrellisTransformKernel::new(context, input_dimension)
                 .map_err(LinearBlockError::Backend)?,
-            signs: upload::<B>(&signs, context).map_err(LinearBlockError::Backend)?,
-            orthogonal_factor: upload::<B>(&orthogonal_factor, context).map_err(LinearBlockError::Backend)?,
+            signs: sign_buffer::<B>(context, &signs).map_err(LinearBlockError::Backend)?,
+            orthogonal_factor: factor.handoff().map_err(LinearBlockError::Backend)?,
             input_dimension,
         });
         loaded.push((Arc::clone(&preparation), signs, orthogonal_factor));
@@ -99,19 +104,10 @@ impl<B: Backend> TrellisPreparation<B> {
             batch_dim,
             command_buffer,
         );
-        Ok(MatmulA::Trellis {
+        Ok(MatmulA::OpenTrellis {
             values,
             column_group_sums,
             scales,
         })
     }
-}
-
-fn upload<B: Backend>(
-    values: &[impl NoUninit + AnyBitPattern],
-    context: &B::Context,
-) -> Result<B::GlobalGpuBuffer, B::Error> {
-    let mut buffer = context.create_buffer_cpu_gpu(size_of_val(values))?;
-    buffer.copyin(values);
-    buffer.handoff()
 }

@@ -3,7 +3,7 @@ import common.activation_quantization;
 import common.hadamard;
 import generated.hadamard_order;
 import matmul.common.matmul;
-import matmul.common.trellis;
+import matmul.common.trellis_open;
 
 public uint biased_activations(inout uint words[8]) {
   var sum = 0u;
@@ -87,10 +87,10 @@ public void gemv_int8_words(Ptr<uint8_t, Access.Read> source, uint start, uint c
 // compile-time parameter, so each kernel variant compiles only its own path.
 public struct Int8Weights<B : IStorageFloat, let TRELLIS : bool> {
   public QuantizedWeights<B> quantized;
-  public TrellisOperands trellis;
+  public OpenTrellisOperands trellis;
 
   public WeightGroup metadata(uint row, uint group) {
-    return TRELLIS ? trellis_group() : quantized.metadata(row, group);
+    return TRELLIS ? open_trellis_group() : quantized.metadata(row, group);
   }
 
   // Codes of columns column..column+31 of a row as signed int8 words, centered on their group's zero point.

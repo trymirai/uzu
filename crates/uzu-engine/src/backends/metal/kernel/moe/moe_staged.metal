@@ -36,7 +36,7 @@ METAL_FUNC float4 unpack_zp4(ushort zp2) {
 
 KERNEL(MoeTrellisRotate)(
     const device bfloat* input,
-    const device int* signs,
+    const device uint* signs,
     device bfloat* output,
     device float* sums,
     const uint dim SPECIALIZE,
@@ -60,7 +60,7 @@ KERNEL(MoeTrellisRotate)(
 
 KERNEL(MoeTrellisRotateInPlace)(
     device bfloat* data,
-    const device int* signs,
+    const device uint* signs,
     device float* sums,
     const uint dim SPECIALIZE,
     const constant uint& row_count,

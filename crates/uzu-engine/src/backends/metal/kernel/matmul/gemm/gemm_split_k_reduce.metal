@@ -16,7 +16,7 @@ KERNEL(GemmSplitKReduce)(
     device T* output,
     const device bfloat* output_bias
         OPTIONAL(output_transform.contains(GemmDTransform::BIAS)),
-    const device int32_t* rht_factors OPTIONAL(output_transform.contains(GemmDTransform::RHT)),
+    const device uint* rht_factors OPTIONAL(output_transform.contains(GemmDTransform::RHT)),
     const constant uint& element_count,
     const constant uint& partition_count,
     const constant uint& threadgroup_count,
@@ -70,7 +70,7 @@ KERNEL(GemmSplitKReduce)(
   if (output_transform.contains(GemmDTransform::RHT)) {
     accumulator =
         hadamard::simdgroup_transform_vector(thread_context.simd_lane_id, accumulator, HADAMARD_TRANSFORM_BLOCK_SIZE);
-    accumulator *= float4(load_vec4(rht_factors + column));
+    accumulator = hadamard::apply_signs(accumulator, rht_factors, column);
   }
   if (output_transform.contains(GemmDTransform::BIAS) && output_transform.contains(GemmDTransform::RHT)) {
     accumulator += float4(load_vec4(output_bias + column));

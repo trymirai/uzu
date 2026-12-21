@@ -3,7 +3,7 @@ use futures::executor::block_on;
 use crate::backends::{
     common::{
         Backend, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
-        kernel::matmul::{MatmulShape, QuantParamsLayout},
+        kernel::matmul::MatmulShape,
     },
     metal::{
         Metal,
@@ -36,7 +36,6 @@ pub fn prepare(
 ) -> Result<bool, MetalError> {
     let eligible = !context.supports_mxu
         && kernel.is_all_bf16()
-        && shape.params_layout == Some(QuantParamsLayout::GroupOutput)
         && shape.n.is_multiple_of(INTERLEAVED_ROWS_STRIP_ROWS)
         && small_batch_format(*shape, GemmBLayout::InterleavedRows).is_some();
     let row_words = shape.k * CODE_BITS / u32::BITS;

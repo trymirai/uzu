@@ -10,9 +10,10 @@ use crate::{
     backends::{
         common::{
             Backend, Kernels,
-            gpu_types::trellis::TrellisCodebook,
+            gpu_types::trellis_open::OpenTrellisCodebook,
             kernel::matmul::{
-                MatmulA, MatmulArguments, MatmulB, MatmulDOps, MatmulGather, MatmulKernel, MatmulOutput, TrellisFormat,
+                MatmulA, MatmulArguments, MatmulB, MatmulDOps, MatmulGather, MatmulKernel, MatmulOutput,
+                OpenTrellisEncoding, OpenTrellisLayout, TrellisEncoding,
             },
         },
         metal::{Metal, context::MetalContext},
@@ -35,14 +36,16 @@ const VOCABULARY_SIZE: usize = 248_320;
 const MODEL_DIMENSION: usize = 4096;
 const CANDIDATE_COUNT: usize = 512;
 const STEP_NODE_COUNTS: [usize; 2] = [1, 4];
-const FORMAT: TrellisFormat = TrellisFormat {
-    vector_width: 4,
-    transition_bits: 7,
-    restart_columns: Some(64),
-};
-const CODEBOOK: TrellisCodebook = TrellisCodebook {
-    scale: 0.052_037_477,
-    offsets: [-0.082_059_78, -0.077_588_536, -0.078_143_574, -0.081_098_95],
+const ENCODING: OpenTrellisEncoding = OpenTrellisEncoding {
+    layout: OpenTrellisLayout {
+        vector_width: 4,
+        transition_bits: 7,
+        restart_columns: Some(64),
+    },
+    codebook: OpenTrellisCodebook {
+        scale: 0.052_037_477,
+        offsets: [-0.082_059_78, -0.077_588_536, -0.078_143_574, -0.081_098_95],
+    },
 };
 
 // The data follows the gather inputs sampled from a "Tell me about London" generation with that model.
@@ -132,10 +135,10 @@ impl StepBuffers {
 }
 
 #[uzu_bench]
-fn bench_trellis_gather(c: &mut Criterion) {
+fn bench_open_trellis_gather(c: &mut Criterion) {
     let context = shared_metal_context();
     let mut rng = SmallRng::seed_from_u64(42);
-    let row_bytes = FORMAT.code_row_bytes(MODEL_DIMENSION as u32) as usize;
+    let row_bytes = ENCODING.layout.code_row_bytes(MODEL_DIMENSION as u32) as usize;
     let mut codes = vec![0u8; VOCABULARY_SIZE * row_bytes];
     rng.fill(&mut codes[..]);
     let codes = create_buffer_with_data::<Metal, u8>(&context, &codes);
@@ -161,7 +164,7 @@ fn bench_trellis_gather(c: &mut Criterion) {
             iter_encode_loop::<Metal, _>(&context, bencher, |command_buffer| {
                 let step = steps.next_mut();
                 let arguments = MatmulArguments {
-                    a: MatmulA::Trellis {
+                    a: MatmulA::OpenTrellis {
                         values: &step.activations,
                         column_group_sums: &step.column_group_sums,
                         scales: &step.activation_scales,
@@ -169,8 +172,7 @@ fn bench_trellis_gather(c: &mut Criterion) {
                     b: MatmulB::Trellis {
                         codes: &codes,
                         row_scales: &row_scales,
-                        codebook: CODEBOOK,
-                        format: FORMAT,
+                        encoding: TrellisEncoding::Open(ENCODING),
                     },
                     b_leading_dimension: None,
                     b_transpose: true,
