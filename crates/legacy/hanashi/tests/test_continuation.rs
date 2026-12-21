@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use hanashi::{
     Encoding as _,
-    chat::hanashi::{HanashiEncodingImpl, config::HanashiConfig},
+    chat::{
+        Completion,
+        hanashi::{HanashiEncodingImpl, config::HanashiConfig},
+    },
 };
 use shoji::types::{
     basic::{ReasoningEffort, ToolDescription, ToolFunction, ToolNamespace, Value},
@@ -17,6 +20,14 @@ fn encoding(config: HanashiConfig) -> HanashiEncodingImpl {
 fn encoding_with_eos(
     config: HanashiConfig,
     eos: &str,
+) -> HanashiEncodingImpl {
+    custom_encoding(config, eos, |_| {})
+}
+
+fn custom_encoding(
+    config: HanashiConfig,
+    eos: &str,
+    customize: impl FnOnce(&mut Tokenizer),
 ) -> HanashiEncodingImpl {
     let mut config = config.resolve().unwrap();
     let mut alphabet: Vec<_> = ByteLevel::alphabet().into_iter().collect();
@@ -40,6 +51,8 @@ fn encoding_with_eos(
     if let Some(image_pad) = &config.tokens.image_pad_token {
         markers.push(image_pad.clone());
     }
+    customize(&mut tokenizer);
+    markers.retain(|marker| tokenizer.token_to_id(marker).is_none());
     tokenizer.add_special_tokens(&markers.into_iter().map(|value| AddedToken::from(value, true)).collect::<Vec<_>>());
     config.tokens.bos_token_id = tokenizer.token_to_id("<bos>");
     config.tokens.eos_token_id = tokenizer.token_to_id(eos);
@@ -678,4 +691,547 @@ fn literal_image_pad_token_in_text_never_emits_image_pad_token_id() {
     encoding.reset().unwrap();
     encoding.encode(messages).unwrap();
     assert_eq!(encoding.state().tokens.iter().filter(|token| token.id == pad_id).count(), 1);
+}
+
+fn user(text: &str) -> ChatMessage {
+    ChatMessage::user().with_text(text.into())
+}
+
+#[test]
+fn completed_turn_cannot_silently_rewrite_the_original_prompt() {
+    for config in [HanashiConfig::Lfm25Instruct, HanashiConfig::Lfm25Thinking] {
+        let mut live = encoding(config.clone());
+        let mut h = vec![
+            user("Start"),
+            ChatMessage::assistant().with_text("<think>old</think>visible".into()),
+            user("Continue"),
+        ];
+        live.encode(h.clone()).unwrap();
+        assert!(live.state().text().contains("<think>old"));
+        decode(&mut live, "OK<|im_end|>");
+        h.push(live.state().messages.last().unwrap().clone());
+        h.push(user("Next"));
+        assert!(!canonical_text(config, h.clone()).contains("<think>old"));
+        let before = live.state().clone();
+        assert!(live.try_append(&h).unwrap().is_none());
+        assert_eq!(*live.state(), before);
+    }
+}
+
+#[test]
+fn completed_call_requires_the_original_payload_and_bound_result() {
+    let mut live = encoding(HanashiConfig::Qwen4);
+    let mut h = history();
+    live.encode(h.clone()).unwrap();
+    decode(&mut live, &(tool_call("files") + "<|im_end|>"));
+    add_tool_result(&live, &mut h, "files");
+    let before = live.state().clone();
+    let mut changed = h.clone();
+    let ChatContentBlock::ToolCallResult {
+        identifier,
+        ..
+    } = &mut changed[4].content[0]
+    else {
+        unreachable!()
+    };
+    *identifier = Some("wrong".into());
+    assert!(live.try_append(&changed).unwrap().is_none());
+    let mut changed = h.clone();
+    let ChatContentBlock::ToolCall {
+        value,
+    } = &mut changed[3].content[0]
+    else {
+        unreachable!()
+    };
+    value.arguments = serde_json::json!({"options":"files "}).into();
+    assert!(live.try_append(&changed).unwrap().is_none());
+    assert_eq!(*live.state(), before);
+    assert!(live.try_append(&h).unwrap().is_some());
+}
+
+#[test]
+fn shared_tool_frame_reuses_only_exact_complete_call_boundaries() {
+    for (tail, split, accept) in [
+        ("", false, true),
+        ("<start_function_response>", false, true),
+        ("", true, false),
+        ("<start_function_response>", true, false),
+        ("<start_function_response>partial", false, false),
+        ("<start_function_response><start_function_call>", false, false),
+    ] {
+        let mut live = encoding(HanashiConfig::FunctionGemma);
+        let mut h = history();
+        h.remove(0);
+        h[0] = ChatMessage::developer()
+            .with_text("You are a model that can do function calling with the following functions".into())
+            .with_block(h[0].content[0].clone());
+        live.encode(h.clone()).unwrap();
+        let out = format!("<start_function_call>call:inspect{{}}<end_function_call>{tail}");
+        if split {
+            decode(&mut live, &out);
+        } else {
+            live.decode(live.tokenize(&out).unwrap()).unwrap();
+        }
+        let sampled = live.state().clone();
+        let mut call = sampled.messages.last().unwrap().tool_calls().remove(0);
+        call.identifier = Some("id".into());
+        h.push(ChatMessage::assistant().with_tool_call(call));
+        h.push(ChatMessage::tool().with_block(ChatContentBlock::ToolCallResult {
+            identifier: Some("id".into()),
+            name: Some("inspect".into()),
+            value: serde_json::json!("done").into(),
+        }));
+        let mut wrong = h.clone();
+        let ChatContentBlock::ToolCallResult {
+            name,
+            ..
+        } = &mut wrong[3].content[0]
+        else {
+            unreachable!()
+        };
+        *name = Some("other".into());
+        assert!(live.try_append(&wrong).unwrap().is_none());
+        assert_eq!(*live.state(), sampled);
+        let suffix = live.try_append(&h).unwrap();
+        assert_eq!(suffix.is_some(), accept, "{tail:?} split={split}");
+        if accept {
+            assert!(live.state().tokens.starts_with(&sampled.tokens));
+            assert_eq!(live.state().text().matches("<start_function_response>").count(), 1);
+            assert!(live.state().text().ends_with("<end_function_response>"));
+            decode(&mut live, "Done<end_of_turn>");
+            assert_eq!(live.state().messages.last().unwrap().text().as_deref(), Some("Done"));
+        } else {
+            assert_eq!(*live.state(), sampled);
+        }
+    }
+}
+
+fn follow_up(live: &HanashiEncodingImpl) -> Vec<ChatMessage> {
+    let mut h = live.state().messages.clone();
+    h.push(user("Next"));
+    h
+}
+
+#[test]
+fn output_limit_compares_each_content_field_after_its_header() {
+    for (config, sample, close) in [
+        (HanashiConfig::Qwen4, "\nthought\n</think>OK\n\n", "<|im_end|>"),
+        (HanashiConfig::Qwen35, "thought\n</think>\nOK\n\n", "<|im_end|>"),
+        (HanashiConfig::Qwen38, "thought\n</think>\nOK\n\n", "<|im_end|>"),
+        (HanashiConfig::GptOss, "<|channel|>final<|message|>OK", "<|end|>"),
+        (HanashiConfig::MuseGlimmer, " to=user<|message|>OK", "<|eot|>"),
+    ] {
+        let mut live = encoding(config.clone());
+        live.encode(vec![user("Hello")]).unwrap();
+        decode(&mut live, sample);
+        let h = follow_up(&live);
+        let before = live.state().clone();
+        assert!(live.try_append(&h).unwrap().is_none());
+        let suffix = live.try_append_after(&h, Completion::Length).unwrap().unwrap_or_else(|| panic!("{config:?}"));
+        assert_eq!(suffix[0], live.tokenize(close).unwrap()[0]);
+        assert!(live.state().tokens.starts_with(&before.tokens));
+        assert_eq!(&live.state().messages[..h.len()], h);
+        assert_eq!(live.state().messages.last().unwrap().text(), None);
+    }
+}
+
+#[test]
+fn identical_final_text_cannot_hide_a_changed_header_or_inner_close() {
+    for (config, sample, old, new) in [
+        (
+            HanashiConfig::GptOss,
+            "<|channel|>final<|message|>OK",
+            "<|channel|>final<|message|>",
+            "<|channel|>analysis<|message|>",
+        ),
+        (
+            HanashiConfig::MuseGlimmer,
+            " to=user<|message|>OK",
+            "message.get('recipient') or 'user'",
+            "message.get('recipient') or 'other'",
+        ),
+        (
+            HanashiConfig::MuseGlimmer,
+            " to=self<|message|>why<|eom|><|start|>assistant to=user<|message|>OK",
+            "message['reasoning_content'] + '<|eom|>'",
+            "message['reasoning_content'] + '<|eot|>'",
+        ),
+    ] {
+        let mut config = config.resolve().unwrap();
+        let template = &mut config.rendering.jinja.template;
+        assert!(template.contains(old));
+        *template = template.replace(old, new);
+        let mut live = encoding(HanashiConfig::Custom {
+            config,
+        });
+        live.encode(vec![user("Hello")]).unwrap();
+        decode(&mut live, sample);
+        let before = live.state().clone();
+        assert_eq!(before.messages.last().unwrap().text().as_deref(), Some("OK"));
+        assert!(live.try_append_after(&follow_up(&live), Completion::Length).unwrap().is_none(), "{new}");
+        assert_eq!(*live.state(), before);
+    }
+}
+
+#[test]
+fn truncated_turn_rejects_unverified_content_without_mutation() {
+    for (config, sample) in [
+        (HanashiConfig::Qwen4, "unfinished"),
+        (HanashiConfig::Qwen4, "</think>OK"),
+        (HanashiConfig::Qwen4, "thought</think>"),
+        (HanashiConfig::Qwen4, "thought</think>OK<tool_call>partial"),
+        (HanashiConfig::Qwen4, "thought</think>OK<eos>"),
+        (HanashiConfig::Qwen4, "thought</think>OK<|im_end|>"),
+        (HanashiConfig::Qwen4, "thought</think>OK<|im_end|><|im_start|>assistant\nextra"),
+        (HanashiConfig::Qwen36, "thought\n</think>\nOK"),
+        (HanashiConfig::Lfm25Thinking, "<think>secret</think>OK"),
+        (HanashiConfig::Gemma3, "   "),
+        (HanashiConfig::MuseGlimmer, " to=commentary<|message|>OK"),
+        (
+            HanashiConfig::GptOss,
+            "<|channel|>analysis<|message|>secret<|end|><|start|>assistant<|channel|>final<|message|>OK",
+        ),
+    ] {
+        let mut live = encoding(config.clone());
+        live.encode(vec![user("Hello")]).unwrap();
+        decode(&mut live, sample);
+        let before = live.state().clone();
+        assert!(
+            live.try_append_after(&follow_up(&live), Completion::Length).unwrap().is_none(),
+            "{config:?} {sample:?}"
+        );
+        assert_eq!(*live.state(), before);
+    }
+}
+
+#[test]
+fn client_edits_and_extra_messages_are_never_whitespace_normalized() {
+    let mut live = encoding(HanashiConfig::Qwen4);
+    live.encode(vec![user("Hello")]).unwrap();
+    decode(&mut live, "thought</think>OK\n\n");
+    let h = follow_up(&live);
+    let before = live.state().clone();
+    for edit in 0..5 {
+        let mut changed = h.clone();
+        match edit {
+            0 => changed[0] = user("Changed"),
+            1 => changed[1] = ChatMessage::assistant().with_reasoning("thought".into()).with_text("OK ".into()),
+            2 => changed[1] = ChatMessage::assistant().with_reasoning("other".into()).with_text("OK".into()),
+            3 => changed.push(user("Extra")),
+            _ => {
+                changed[0].metadata.values.insert("new".into(), serde_json::json!(true).into());
+            },
+        }
+        assert!(live.try_append_after(&changed, Completion::Length).unwrap().is_none());
+        assert_eq!(*live.state(), before);
+    }
+    assert!(live.try_append_after(&h, Completion::Length).unwrap().is_some());
+}
+
+#[test]
+fn incomplete_utf8_or_failed_suffix_decode_cannot_damage_the_live_session() {
+    let mut live = encoding(HanashiConfig::Qwen4);
+    live.encode(history()).unwrap();
+    decode(&mut live, "OK");
+    live.decode(vec![live.tokenize("🦀").unwrap()[0]]).unwrap();
+    assert!(live.try_append_after(&follow_up(&live), Completion::Length).unwrap().is_none());
+
+    for (from, to) in [("\n<|im_end|>", "<|im_end|>"), ("\n<|im_end|>", "\n<|im_end|>!")] {
+        let mut live = custom_encoding(HanashiConfig::Qwen4, "<eos>", |tok| {
+            tok.with_decoder(Some(tokenizers::decoders::sequence::Sequence::new(vec![
+                ByteLevel::new(false, false, false).into(),
+                tokenizers::normalizers::replace::Replace::new(from, to).unwrap().into(),
+            ])));
+        });
+        live.encode(history()).unwrap();
+        decode(&mut live, "OK\n");
+        let before = live.state().clone();
+        let h = follow_up(&live);
+        assert!(live.try_append_after(&h, Completion::Length).unwrap().is_none());
+        assert_eq!(*live.state(), before);
+        live.reset().unwrap();
+        live.encode(h).unwrap();
+    }
+}
+
+#[test]
+fn normalized_tools_preserve_actual_sample_start_for_the_next_truncation() {
+    for config in [HanashiConfig::Qwen4, HanashiConfig::Qwen35, HanashiConfig::Qwen38, HanashiConfig::Qwen36] {
+        let mut live = encoding(config.clone());
+        let mut h = history();
+        live.encode(h.clone()).unwrap();
+        for _ in 0..2 {
+            let options = r#"{"a": 1, "b": 2}"#;
+            decode(&mut live, &(tool_call(options) + "  <|im_end|>"));
+            add_tool_result(&live, &mut h, options);
+            assert!(live.try_append(&h).unwrap().is_some());
+        }
+        let mut full = encoding(config.clone());
+        full.encode(h.clone()).unwrap();
+        assert!(live.state().tokens.len() > full.state().tokens.len());
+        decode(&mut live, "OK\n\n");
+        h = follow_up(&live);
+        let before = live.state().clone();
+        let result = live.try_append_after(&h, Completion::Length).unwrap();
+        assert_eq!(result.is_some(), config != HanashiConfig::Qwen36, "{config:?}");
+        assert!(live.state().tokens.starts_with(&before.tokens));
+    }
+}
+
+#[test]
+fn inkling_does_not_replay_prompt_tokens_into_the_next_reply() {
+    let mut live = encoding_with_eos(HanashiConfig::Inkling2Mini, "<|content_model_end_sampling|>");
+    live.encode(vec![user("Hello")]).unwrap();
+    decode(&mut live, "<|content_text|>FIRST<|end_message|><|content_model_end_sampling|>");
+    assert!(live.try_append(&follow_up(&live)).unwrap().is_some());
+    assert_eq!(live.state().messages.last().unwrap().text(), None);
+    decode(&mut live, "<|content_text|>SECOND<|end_message|><|content_model_end_sampling|>");
+    assert_eq!(live.state().messages.last().unwrap().text().as_deref(), Some("SECOND"));
+}
+
+#[test]
+fn a_pending_non_special_marker_invalidates_reuse_even_after_terminal_flush() {
+    let mut live = custom_encoding(HanashiConfig::Qwen4, "<eos>", |tok| {
+        tok.add_tokens(&[AddedToken::from("<tool_call>", false)]);
+    });
+    live.encode(history()).unwrap();
+    decode(&mut live, "OK<tool_");
+    assert!(live.try_append_after(&follow_up(&live), Completion::Length).unwrap().is_none());
+    assert!(live.flush().unwrap());
+    assert!(live.try_append_after(&follow_up(&live), Completion::Length).unwrap().is_none());
+}
+
+#[test]
+fn rewritten_render_context_and_injected_assistant_frame_cannot_select_a_cut() {
+    for modification in ["date", "extra", "payload", "duplicate close", "prefilled reply"] {
+        let mut cfg = HanashiConfig::Qwen4.resolve().unwrap();
+        let template = &mut cfg.rendering.jinja.template;
+        match modification {
+            "date" => template.insert_str(0, "{{ '2026-12-22' if messages|length > 1 else '2026-12-21' }}"),
+            "prefilled reply" => template.push_str("{%- if messages|length > 1 -%}injected{%- endif -%}"),
+            "duplicate close" => {
+                *template = template.replace(
+                    "{%- for message in messages -%}",
+                    concat!(
+                        "{%- for message in messages -%}",
+                        "{%- if loop.last and not loop.first -%}",
+                        "{{ '<|im_end|>\\n' }}{%- endif -%}"
+                    ),
+                )
+            },
+            "extra" => {
+                *template = template.replace(
+                    "{%- for message in messages -%}",
+                    concat!(
+                        "{%- for message in messages -%}",
+                        "{%- if loop.last and not loop.first -%}",
+                        "{{ '<|im_start|>assistant\\ninjected<|im_end|>\\n' }}{%- endif -%}"
+                    ),
+                )
+            },
+            _ => {
+                *template = template.replace(
+                    "render_content(message.content | default([])) | trim -}}",
+                    "render_content(message.content | default([])) | trim | replace('answer', 'changed') -}}",
+                )
+            },
+        }
+        let config = HanashiConfig::Custom {
+            config: cfg,
+        };
+        let mut live = encoding(config.clone());
+        live.encode(vec![user("Hello")]).unwrap();
+        decode(&mut live, "thought</think>answer");
+        let h = follow_up(&live);
+        let rendered = canonical_text(config, h.clone());
+        assert!(rendered.contains(match modification {
+            "date" => "2026-12-22",
+            "extra" | "prefilled reply" => "injected",
+            "duplicate close" => "<|im_end|>\n<|im_end|>",
+            _ => "changed",
+        }));
+        let before = live.state().clone();
+        assert!(live.try_append_after(&h, Completion::Length).unwrap().is_none(), "{modification}");
+        assert_eq!(*live.state(), before);
+    }
+}
+
+#[test]
+fn tool_argument_equivalence_does_not_hide_duplicate_keys_or_repaired_json() {
+    for raw in [
+        r#"{"options":"files","options":"files"}"#,
+        r#"{"options":"files",}"#,
+        r#"{"__uzu_unparsed_arguments":"files"}"#,
+    ] {
+        let mut live = encoding(HanashiConfig::Qwen4);
+        let mut h = history();
+        live.encode(h.clone()).unwrap();
+        decode(&mut live, &(tool_call("files") + "<|im_end|>"));
+        add_tool_result(&live, &mut h, "files");
+        let ChatContentBlock::ToolCall {
+            value,
+        } = &mut h[3].content[0]
+        else {
+            unreachable!()
+        };
+        value.arguments.json = raw.into();
+        let before = live.state().clone();
+        assert!(!matches!(live.try_append(&h), Ok(Some(_))));
+        assert_eq!(*live.state(), before);
+    }
+}
+
+#[test]
+fn matching_tool_arguments_cannot_hide_a_dropped_thought() {
+    let mut config = HanashiConfig::Qwen4.resolve().unwrap();
+    let template = &mut config.rendering.jinja.template;
+    *template = template.replace("message.reasoning_content | default('') | trim", "''");
+    let config = HanashiConfig::Custom {
+        config,
+    };
+    let mut live = encoding(config.clone());
+    let mut h = history();
+    h[0] = ChatMessage::system().with_reasoning_effort(ReasoningEffort::High);
+    live.encode(h.clone()).unwrap();
+    decode(&mut live, &("check first</think>".to_string() + &tool_call("files") + "<|im_end|>"));
+    add_tool_result(&live, &mut h, "files");
+    assert_eq!(h[3].reasoning().as_deref(), Some("check first"));
+    assert!(!canonical_text(config, h.clone()).contains("check first"));
+    let before = live.state().clone();
+    assert!(live.try_append(&h).unwrap().is_none());
+    assert_eq!(*live.state(), before);
+}
+
+#[test]
+fn incomplete_and_implicitly_closed_reasoning_cannot_authorize_a_tool_continuation() {
+    let mut live = encoding(HanashiConfig::Qwen4);
+    let mut h = history();
+    h[0] = ChatMessage::system().with_reasoning_effort(ReasoningEffort::High);
+    live.encode(h.clone()).unwrap();
+    decode(&mut live, &("reasoning without an end".to_string() + &tool_call("files") + "<|im_end|>"));
+    add_tool_result(&live, &mut h, "files");
+    let before = live.state().clone();
+    assert!(live.try_append(&h).unwrap().is_none());
+    assert_eq!(*live.state(), before);
+}
+
+#[test]
+fn exact_fields_preserve_significant_whitespace_and_literal_tool_markup() {
+    let mut live = encoding(HanashiConfig::MuseGlimmer);
+    live.encode(vec![user("Hello")]).unwrap();
+    decode(&mut live, " to=self<|message|>indent  \n<|eom|><|start|>assistant to=user<|message|>OK");
+    let h = follow_up(&live);
+    assert_eq!(h[1].reasoning().as_deref(), Some("indent  \n"));
+    let mut changed = h.clone();
+    changed[1] = ChatMessage::assistant().with_reasoning("indent".into()).with_text("OK".into());
+    assert!(live.try_append_after(&changed, Completion::Length).unwrap().is_none());
+    assert!(live.try_append_after(&h, Completion::Length).unwrap().is_some());
+
+    let mut live = encoding(HanashiConfig::Qwen4);
+    live.encode(history()).unwrap();
+    decode(&mut live, "OK\n\n");
+    let mut h = follow_up(&live);
+    *h.last_mut().unwrap() = user("Explain <tool_response>literal</tool_response> markup");
+    live.try_append_after(&h, Completion::Length).unwrap().unwrap();
+    decode(&mut live, "new reply");
+    assert_eq!(&live.state().messages[..h.len()], h);
+    assert_eq!(live.state().messages.last().unwrap().text().as_deref(), Some("new reply"));
+}
+
+#[test]
+fn calls_must_keep_their_order_and_distinct_result_bindings() {
+    let mut live = encoding(HanashiConfig::Qwen4);
+    let mut h = history();
+    live.encode(h.clone()).unwrap();
+    decode(&mut live, &(tool_call("one") + &tool_call("two") + "<|im_end|>"));
+    let mut assistant = live.state().messages.last().unwrap().clone();
+    for (block, id) in assistant.content.iter_mut().zip(["id1", "id2"]) {
+        let ChatContentBlock::ToolCall {
+            value,
+        } = block
+        else {
+            unreachable!()
+        };
+        value.identifier = Some(id.into());
+    }
+    h.push(assistant);
+    for id in ["id1", "id2"] {
+        h.push(ChatMessage::tool().with_block(ChatContentBlock::ToolCallResult {
+            identifier: Some(id.into()),
+            name: Some("inspect".into()),
+            value: serde_json::json!(id).into(),
+        }));
+    }
+    let mut changed = h.clone();
+    changed[3].content.swap(0, 1);
+    assert!(live.try_append(&changed).unwrap().is_none());
+    let mut duplicate = h.clone();
+    duplicate[5] = duplicate[4].clone();
+    assert!(live.try_append(&duplicate).unwrap().is_none());
+    assert!(live.try_append(&h).unwrap().is_some());
+}
+
+#[test]
+fn qwen_parameter_order_can_change_but_original_string_contents_must_survive() {
+    let mut live = encoding(HanashiConfig::Qwen4);
+    let mut h = history();
+    live.encode(h.clone()).unwrap();
+    decode(
+        &mut live,
+        concat!(
+            "<tool_call>\n<function=inspect>\n<parameter=z>\n  text  \n</parameter>\n",
+            "<parameter=a>\n[1, 2]\n</parameter>\n</function>\n</tool_call>  <|im_end|>"
+        ),
+    );
+    let mut assistant = live.state().messages.last().unwrap().clone();
+    let ChatContentBlock::ToolCall {
+        value,
+    } = &mut assistant.content[0]
+    else {
+        unreachable!()
+    };
+    value.arguments.json = r#"{"a":"[1, 2]", "z":"  text  "}"#.into();
+    value.identifier = Some("id".into());
+    h.push(assistant);
+    h.push(ChatMessage::tool().with_block(ChatContentBlock::ToolCallResult {
+        identifier: Some("id".into()),
+        name: Some("inspect".into()),
+        value: serde_json::json!("ok").into(),
+    }));
+    let mut changed = h.clone();
+    let ChatContentBlock::ToolCall {
+        value,
+    } = &mut changed[3].content[0]
+    else {
+        unreachable!()
+    };
+    value.arguments.json = r#"{"a":[1,2],"z":"  text  "}"#.into();
+    assert!(live.try_append(&changed).unwrap().is_none());
+    let prefix = live.state().tokens.clone();
+    live.try_append(&h).unwrap().unwrap();
+    assert!(live.state().tokens.starts_with(&prefix));
+}
+
+#[test]
+fn nested_shared_tool_boundary_requires_a_stop_and_a_real_call_close() {
+    for tail in ["<start_function_call>call:inspect{}", "<start_function_call>call:inspect{}<end_function_call>"] {
+        let mut live = encoding(HanashiConfig::FunctionGemma);
+        let mut h = history();
+        h.remove(0);
+        h[0] = ChatMessage::developer()
+            .with_text("You are a model that can do function calling with the following functions".into())
+            .with_block(h[0].content[0].clone());
+        live.encode(h.clone()).unwrap();
+        live.decode(live.tokenize(tail).unwrap()).unwrap();
+        h.push(live.state().messages.last().unwrap().clone());
+        h.push(ChatMessage::tool().with_block(ChatContentBlock::ToolCallResult {
+            identifier: None,
+            name: Some("inspect".into()),
+            value: serde_json::json!("done").into(),
+        }));
+        assert!(live.try_append_after(&h, Completion::Length).unwrap().is_none());
+        if !tail.ends_with("<end_function_call>") {
+            assert!(live.try_append(&h).unwrap().is_none());
+        }
+    }
 }

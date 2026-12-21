@@ -3,7 +3,7 @@ use std::{pin::Pin, sync::Arc, time::Duration};
 use futures::{Stream, StreamExt, stream};
 use hanashi::{
     Encoding as EncodingTrait,
-    chat::{Encoding, EncodingConfig, hanashi::HanashiEncodingImpl},
+    chat::{Completion, Encoding, EncodingConfig, hanashi::HanashiEncodingImpl},
 };
 use kiban::time::Instant;
 use shoji::{
@@ -39,6 +39,15 @@ use crate::{
     util::helpers::error_stream,
 };
 
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PrefixState {
+    Empty,
+    Invalid,
+    Ready(Completion),
+}
+
 pub struct Session {
     instance: Arc<dyn ChatTokenBackendInstance>,
     state: Box<dyn State>,
@@ -47,9 +56,9 @@ pub struct Session {
     stop_token_ids: Box<[u64]>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     energy_recorder: EnergyRecorder,
-    prefix_valid: bool,
+    prefix: PrefixState,
     cached_image_ids: Vec<ImageHash>,
-    image_extra_tokens: usize,
+    image_extra_tokens: Option<usize>,
     // Declared last: the model files stay in place until everything reading them is gone.
     _checkpoint: Option<Checkpoint>,
 }
@@ -123,20 +132,24 @@ impl Session {
             stop_token_ids,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             energy_recorder: EnergyRecorder::new(_measure_energy),
-            prefix_valid: true,
+            prefix: PrefixState::Empty,
             cached_image_ids: Vec::new(),
-            image_extra_tokens: 0,
+            image_extra_tokens: Some(0),
             _checkpoint: checkpoint,
         })
     }
 
     pub async fn reset(&mut self) -> Result<(), ChatSessionError> {
-        self.prefix_valid = false;
+        self.invalidate_prefix();
         self.encoding.reset().map_err(ChatSessionError::backend)?;
         self.state_reset().await?;
         self.cached_image_ids.clear();
-        self.prefix_valid = true;
+        self.prefix = PrefixState::Empty;
         Ok(())
+    }
+
+    pub(super) fn invalidate_prefix(&mut self) {
+        self.prefix = PrefixState::Invalid;
     }
 
     pub async fn stream<'a>(
@@ -147,14 +160,16 @@ impl Session {
     ) -> Pin<Box<dyn Stream<Item = Result<Output, ChatSessionError>> + Send + 'a>> {
         let time_start = Instant::now();
 
-        if !self.prefix_valid
+        if self.prefix == PrefixState::Invalid
             && let Err(error) = self.reset().await
         {
             return error_stream(error);
         }
 
-        self.prefix_valid = false;
-        let cached_tokens_input = match self.prepare_input(input).await {
+        // Consume readiness before doing anything fallible. Dropping an unfinished
+        // stream never publishes a prefix, even if some tokens were decoded.
+        let prior = std::mem::replace(&mut self.prefix, PrefixState::Invalid);
+        let cached_tokens_input = match self.prepare_input(input, prior).await {
             Ok(cached_tokens) => cached_tokens,
             Err(error) => return error_stream(error),
         };
@@ -178,7 +193,9 @@ impl Session {
             config: config.clone(),
             cancel_token,
             encoding: &mut self.encoding,
-            prefix_valid: &mut self.prefix_valid,
+            prefix: &mut self.prefix,
+            flushed_partial: false,
+            input_has_images: !self.input.images.is_empty(),
             output_tokens_start,
             max_context_length: self.instance.max_context_length(),
             stop_token_ids: self.stop_token_ids.clone(),
@@ -199,45 +216,64 @@ impl Session {
             metrics: stream.metrics(),
         };
 
-        stream::unfold(
-            (stream, stream_state, false, false),
-            move |(mut inner, mut state, terminated, tail_done)| async move {
-                if tail_done {
-                    return None;
-                }
+        stream::unfold((stream, stream_state, false), move |(mut inner, mut state, done)| async move {
+            if done {
+                return None;
+            }
 
-                while let Some(event) = inner.next().await {
-                    if terminated && event.is_ok() {
-                        continue;
+            let event = tokio::select! {
+                biased;
+                // A buffered token must not be decoded or charged after cancellation.
+                _ = state.cancel_token.cancelled() => {
+                    let result = drain(&mut inner, CLEANUP_TIMEOUT).await
+                        .and_then(|()| Self::render_output(&mut state, Some(ChatReplyFinishReason::Cancelled)));
+                    return Some((result, (inner, state, true)));
+                },
+                event = inner.next() => event,
+            };
+            let Some(event) = event else {
+                let reason = state.cancel_token.is_cancelled().then_some(ChatReplyFinishReason::Cancelled);
+                let output = if reason.is_some() {
+                    Self::render_output(&mut state, reason)
+                } else {
+                    match state.encoding.flush() {
+                        Ok(false) => return None,
+                        Ok(true) => Self::render_output(&mut state, None),
+                        Err(error) => Err(ChatSessionError::backend(error)),
                     }
-                    state.metrics = inner.metrics();
-                    state.memory_usage = instance.peak_memory_usage();
-                    let token_generated = matches!(&event, Ok(StreamOutput::Token(_)));
-                    let output = Self::build_output(event, &mut state);
-                    if output.is_err() {
-                        *state.prefix_valid = false;
-                    } else if token_generated {
-                        *state.prefix_valid = true;
-                    }
-                    let terminated = terminated || matches!(&output, Ok(out) if out.finish_reason.is_some());
-                    if terminated {
-                        state.cancel_token.cancel();
-                    }
-                    return Some((output, (inner, state, terminated, false)));
-                }
+                };
+                return Some((output, (inner, state, true)));
+            };
 
-                match state.encoding.flush() {
-                    Err(error) => Some((Err(ChatSessionError::backend(error)), (inner, state, true, true))),
-                    Ok(flushed) if !terminated && (flushed || state.cancel_token.is_cancelled()) => {
-                        let finish_reason =
-                            state.cancel_token.is_cancelled().then_some(ChatReplyFinishReason::Cancelled);
-                        let output = Self::render_output(&mut state, finish_reason);
-                        Some((output, (inner, state, true, true)))
-                    },
-                    _ => None,
+            state.metrics = inner.metrics();
+            state.memory_usage = instance.peak_memory_usage();
+            let committed = matches!(
+                event,
+                Ok(StreamOutput::Token {
+                    prefix_committed: true,
+                    ..
+                })
+            );
+            let mut output = Self::build_output(event, &mut state);
+            let done = !matches!(&output, Ok(out) if out.finish_reason.is_none());
+            if done {
+                if committed {
+                    if let Ok(out) = &output {
+                        state.confirm(out);
+                    }
+                } else {
+                    // send_input stops polling on the first terminal output. Finish
+                    // cleanup here while we still own the child and the state lock.
+                    state.cancel_token.cancel();
+                    if let Err(error) = drain(&mut inner, CLEANUP_TIMEOUT).await
+                        && output.is_ok()
+                    {
+                        output = Err(error);
+                    }
                 }
-            },
-        )
+            }
+            Some((output, (inner, state, done)))
+        })
         .boxed()
     }
 
@@ -247,69 +283,74 @@ impl Session {
 
     async fn state_reset(&mut self) -> Result<(), ChatSessionError> {
         self.state = self.instance.state().await.map_err(ChatSessionError::from)?;
-        self.image_extra_tokens = 0;
+        self.image_extra_tokens = Some(0);
         Ok(())
     }
 
     async fn prepare_input(
         &mut self,
         messages: &[ChatMessage],
+        prior: PrefixState,
     ) -> Result<usize, ChatSessionError> {
-        // Every image renders to the same tokens, so the cached prefix is reusable only if its images are the same too
         let ordered = self.encoding.ordered_messages(messages);
-        let image_hashes = if self.encoding.image_pad_token_id().is_some() {
+        let pad = self.encoding.image_pad_token_id().map(u64::from);
+        let hashes = if pad.is_some() {
             get_image_hashes(&ordered)
         } else {
             Vec::new()
         };
-        let cached_images_match = image_hashes.starts_with(&self.cached_image_ids);
+        let images: Vec<_> = ordered.iter().flat_map(|message| get_msg_images(message)).collect();
+        let completion = match prior {
+            PrefixState::Ready(reason) if hashes.starts_with(&self.cached_image_ids) => Some(reason),
+            _ => None,
+        };
+        let cached = self.encoding.state().tokens.len();
+        let ids = |tokens: &[Token]| tokens.iter().map(|t| u64::from(t.id)).collect::<Vec<_>>();
+        let input = self
+            .encoding
+            .encode_next(messages, completion, |plan| {
+                let new_images = images.iter().copied().skip(self.cached_image_ids.len());
+                let candidate = Self::attach_images(pad, new_images, ids(plan.suffix())).ok()?;
+                let mut known = self.image_extra_tokens.is_some();
+                let mut new_extra = 0usize;
+                for image in &candidate.images {
+                    match self.instance.image_token_count(image) {
+                        Some(count) => new_extra = new_extra.checked_add(count.checked_sub(1)?)?,
+                        None => known = false,
+                    }
+                }
+                // Only an identical completed input can delegate unknown sizes
+                // to the engine. Invalid counts and overflows always fail.
+                if !known && !(completion == Some(Completion::Stop) && plan.exact_prefix()) {
+                    return None;
+                }
+                fits_context(
+                    cached,
+                    plan.suffix().len(),
+                    plan.canonical_len(),
+                    self.image_extra_tokens.unwrap_or(0),
+                    new_extra,
+                    self.instance.max_context_length(),
+                )
+                .then_some(candidate)
+            })
+            .map_err(ChatSessionError::backend)?;
 
-        let pad = self.encoding.image_pad_token_id().map(u64::from);
-
-        let all_images: Vec<&[u8]> = ordered.iter().flat_map(|message| get_msg_images(message)).collect();
-        let suffix_images = all_images.iter().copied().skip(self.cached_image_ids.len());
-        let cached = self.encoding.state().tokens.clone();
-        if cached_images_match
-            && let Some(suffix) = self.encoding.try_append(messages).map_err(ChatSessionError::backend)?
-        {
-            self.input = Self::attach_images(pad, suffix_images, suffix.into_iter().map(u64::from).collect())?;
-            self.cached_image_ids = image_hashes;
-            return Ok(cached.len());
+        self.cached_image_ids = hashes;
+        if let Some(input) = input {
+            self.input = input;
+            return Ok(cached);
         }
-
-        let rendered_ids = self.build_tokens_input(messages)?;
-        let cached_ids: Vec<_> = cached.iter().map(|token| u64::from(token.id)).collect();
-        if cached_images_match && rendered_ids.starts_with(&cached_ids) {
-            self.input = Self::attach_images(pad, suffix_images, rendered_ids[cached_ids.len()..].to_vec())?;
-            self.cached_image_ids = image_hashes;
-            return Ok(cached_ids.len());
-        }
-
-        self.state_reset().await?;
-        if cached_images_match {
-            let cached_text: String = cached.iter().map(|token| token.value.as_str()).collect();
-            let rendered_text = self.encoding.state().text();
-            tracing::warn!(
-                "Reprefill: {}",
-                describe_reprefill(&cached, &self.encoding.state().tokens, &cached_text, &rendered_text)
+        self.input = Self::attach_images(pad, images.into_iter(), ids(&self.encoding.state().tokens))?;
+        if matches!(prior, PrefixState::Ready(_)) {
+            tracing::debug!(
+                cached,
+                prefill = self.input.tokens.len(),
+                "Incompatible chat prefix, prefilling full prompt"
             );
-        } else {
-            tracing::warn!("Reprefill: an image in the cached prompt changed");
+            self.state_reset().await?;
         }
-
-        self.input = Self::attach_images(pad, all_images.into_iter(), rendered_ids)?;
-        self.cached_image_ids = image_hashes;
         Ok(0)
-    }
-
-    fn build_tokens_input(
-        &mut self,
-        all_messages: &[ChatMessage],
-    ) -> Result<Vec<u64>, ChatSessionError> {
-        self.encoding.reset().map_err(ChatSessionError::backend)?;
-        self.encoding.encode(all_messages.to_vec()).map_err(ChatSessionError::backend)?;
-        let all_tokens = self.encoding.state().tokens.iter().map(|token| token.id as u64).collect::<Vec<u64>>();
-        Ok(all_tokens)
     }
 
     fn attach_images<'a>(
@@ -352,7 +393,10 @@ impl Session {
 
         match result {
             StreamOutput::LimitReached => Self::render_output(state, Some(ChatReplyFinishReason::Length)),
-            StreamOutput::Token(token) => {
+            StreamOutput::Token {
+                id: token,
+                ..
+            } => {
                 if state.total_tokens_output == 0 {
                     state.time_first_token = Some(now);
                     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -379,7 +423,7 @@ impl Session {
     ) -> Result<Output, ChatSessionError> {
         let have_finish_reason = finish_reason.is_some();
         if have_finish_reason {
-            state.encoding.flush().map_err(ChatSessionError::backend)?;
+            state.flushed_partial = state.encoding.flush().map_err(ChatSessionError::backend)?;
         }
         let stats = state.get_stats(have_finish_reason)?;
         let Some(message) = state.encoding.state().messages.last() else {
@@ -438,57 +482,62 @@ impl Session {
     }
 }
 
-fn describe_reprefill(
-    cached: &[Token],
-    rendered: &[Token],
-    cached_text: &str,
-    rendered_text: &str,
-) -> String {
-    let text_difference = cached_text.bytes().zip(rendered_text.bytes()).take_while(|(a, b)| a == b).count();
-    let token_difference = cached.iter().zip(rendered).take_while(|(a, b)| a.id == b.id).count();
-    let reason = if rendered_text.starts_with(cached_text) {
-        "rendered token IDs changed"
-    } else if cached_text.starts_with(rendered_text) {
-        "rendered prompt is shorter than cached text"
-    } else {
-        "rendered text changed"
+async fn drain(
+    inner: &mut (impl Stream<Item = Result<StreamOutput, Error>> + Unpin),
+    budget: Duration,
+) -> Result<(), ChatSessionError> {
+    let start = Instant::now();
+    let timer = kiban::rt::MakeSendFuture::new(kiban::time::sleep(budget));
+    tokio::pin!(timer);
+    let timeout = || ChatSessionError::backend("Timed out closing token stream");
+    loop {
+        // A stream of immediately ready events must not starve the timer.
+        if start.elapsed() >= budget {
+            return Err(timeout());
+        }
+        tokio::select! {
+            _ = &mut timer => return Err(timeout()),
+            event = inner.next() => match event {
+                Some(Ok(_)) => continue,
+                Some(Err(error)) => return Err(error.into()),
+                None => return Ok(()),
+            }
+        }
+    }
+}
+
+// Encoder lengths already include one placeholder per image. Count only
+// additional physical positions, on both sides of the comparison.
+fn fits_context(
+    cached: usize,
+    suffix: usize,
+    canonical: usize,
+    cached_extra: usize,
+    new_extra: usize,
+    limit: Option<usize>,
+) -> bool {
+    let Some(retained) = cached.checked_add(suffix) else {
+        return false;
     };
-    let token_difference_description = if token_difference == cached.len() && token_difference == rendered.len() {
-        "none (token IDs match)".to_string()
-    } else {
-        let describe = |token: Option<&Token>| {
-            token.map_or_else(|| "<end>".to_string(), |token| format!("{} ({:?})", token.id, token.value))
-        };
-        format!(
-            "{token_difference} (0-based), cached={}, rendered={}",
-            describe(cached.get(token_difference)),
-            describe(rendered.get(token_difference)),
-        )
+    let Some(extra) = cached_extra.checked_add(new_extra) else {
+        return false;
     };
-    let context = |label: &str, tokens: &[Token]| {
-        let start = token_difference.saturating_sub(3);
-        let end = (token_difference + 4).min(tokens.len());
-        let window: Vec<_> = tokens[start..end].iter().map(|token| (token.id, token.value.as_str())).collect();
-        format!("{label}[{start}..{end}]={window:?}")
+    let Some(combined) = retained.checked_add(extra) else {
+        return false;
     };
-    format!(
-        "{reason}; discarding {} cached tokens, prefilling {} tokens; \
-         first_text_difference_byte={text_difference} (0-based), cached_bytes={}, rendered_bytes={}; \
-         first_token_difference={token_difference_description}; {}; {}",
-        cached.len(),
-        rendered.len(),
-        cached_text.len(),
-        rendered_text.len(),
-        context("cached_tokens", cached),
-        context("rendered_tokens", rendered),
-    )
+    let Some(canonical_positions) = canonical.checked_add(extra) else {
+        return false;
+    };
+    limit.is_none_or(|limit| combined < limit || (combined == limit && canonical_positions >= limit))
 }
 
 struct StreamingState<'a> {
     config: ChatReplyConfig,
     cancel_token: CancellationToken,
     encoding: &'a mut Encoding,
-    prefix_valid: &'a mut bool,
+    prefix: &'a mut PrefixState,
+    flushed_partial: bool,
+    input_has_images: bool,
     output_tokens_start: usize,
     max_context_length: Option<usize>,
     stop_token_ids: Box<[u64]>,
@@ -502,8 +551,8 @@ struct StreamingState<'a> {
     input_energy: Option<ReplyEnergy>,
     total_tokens_input: usize,
     cached_tokens_input: usize,
-    cached_image_extra_tokens: usize,
-    image_extra_tokens: &'a mut usize,
+    cached_image_extra_tokens: Option<usize>,
+    image_extra_tokens: &'a mut Option<usize>,
     total_tokens_output: usize,
     memory_usage: Option<usize>,
     metrics: Option<TokenStreamMetrics>,
@@ -511,7 +560,7 @@ struct StreamingState<'a> {
 
 impl Drop for StreamingState<'_> {
     fn drop(&mut self) {
-        *self.image_extra_tokens = self.cached_image_extra_tokens + self.input_image_extra_tokens();
+        *self.image_extra_tokens = self.total_image_extra();
 
         // Emit once per generated message, including streams stopped early.
         tracing::debug!(
@@ -522,16 +571,49 @@ impl Drop for StreamingState<'_> {
 }
 
 impl StreamingState<'_> {
-    fn input_image_extra_tokens(&self) -> usize {
-        self.metrics.as_ref().map_or(0, |metrics| metrics.num_tokens_prefilled.saturating_sub(self.total_tokens_input))
+    fn input_image_extra_tokens(&self) -> Option<usize> {
+        if !self.input_has_images {
+            return Some(0);
+        }
+        self.metrics.as_ref()?.num_tokens_prefilled.checked_sub(self.total_tokens_input)
+    }
+
+    fn total_image_extra(&self) -> Option<usize> {
+        self.cached_image_extra_tokens?.checked_add(self.input_image_extra_tokens()?)
+    }
+
+    fn context_full(&self) -> bool {
+        self.max_context_length.is_some_and(|limit| {
+            self.encoding.state().tokens.len().saturating_add(self.total_image_extra().unwrap_or(0)) >= limit
+        })
+    }
+
+    fn confirm(
+        &mut self,
+        output: &Output,
+    ) {
+        if self.flushed_partial
+            || self.cancel_token.is_cancelled()
+            || self.context_full()
+            || (self.max_context_length.is_some() && self.total_image_extra().is_none())
+        {
+            return;
+        }
+        *self.prefix = match output.finish_reason {
+            Some(ChatReplyFinishReason::Stop | ChatReplyFinishReason::ToolCalls) => {
+                PrefixState::Ready(Completion::Stop)
+            },
+            Some(ChatReplyFinishReason::Length) if self.config.token_limit.is_some_and(|limit| limit > 0) => {
+                PrefixState::Ready(Completion::Length)
+            },
+            _ => PrefixState::Invalid,
+        };
     }
 
     fn get_finish_reason(
         &self,
         token: u64,
     ) -> Option<ChatReplyFinishReason> {
-        let tokens_count =
-            self.encoding.state().tokens.len() + self.cached_image_extra_tokens + self.input_image_extra_tokens();
         if self.cancel_token.is_cancelled() {
             Some(ChatReplyFinishReason::Cancelled)
         } else if self.stop_token_ids.contains(&token) {
@@ -540,9 +622,7 @@ impl StreamingState<'_> {
             && self.total_tokens_output >= token_limit as usize
         {
             Some(ChatReplyFinishReason::Length)
-        } else if let Some(length) = self.max_context_length
-            && tokens_count >= length
-        {
+        } else if self.context_full() {
             Some(ChatReplyFinishReason::ContextLimitReached)
         } else {
             None
@@ -554,8 +634,8 @@ impl StreamingState<'_> {
         last_stat: bool,
     ) -> Result<ChatReplyStats, ChatSessionError> {
         let speculator_stats = self.metrics.as_ref().and_then(speculator_stats);
-        let tokens_input = self.total_tokens_input + self.input_image_extra_tokens();
-        let tokens_input_cached = self.cached_tokens_input + self.cached_image_extra_tokens;
+        let tokens_input = self.total_tokens_input + self.input_image_extra_tokens().unwrap_or(0);
+        let tokens_input_cached = self.cached_tokens_input + self.cached_image_extra_tokens.unwrap_or(0);
 
         let total_duration = self.time_last_token.unwrap_or(Instant::now()).duration_since(self.time_start);
         let ttft_duration =
@@ -664,3 +744,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod prefix_tests;

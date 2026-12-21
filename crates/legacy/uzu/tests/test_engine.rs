@@ -203,3 +203,128 @@ async fn test_engine_text_to_speech() {
     let path = dirs::home_dir().unwrap().join("Desktop").join("output.wav").to_string_lossy().to_string();
     result.pcm_batch.save_as_wav(path).unwrap();
 }
+
+// Exercise the actual close/accept path as well as the scripted Nagare tests.
+// Constrain the output so the test does not depend on instruction following.
+#[test_tag::tag(heavy)]
+#[tokio::test]
+async fn chat_reuses_a_committed_length_limited_reply() {
+    use uzu::types::{basic::Grammar, session::chat::ChatReplyFinishReason};
+    let engine = Engine::new(EngineConfig::default()).await.unwrap();
+    let model = engine.model("trymirai/Qwen3.5-0.8B-M".into()).await.unwrap().unwrap();
+    let download = engine.download(&model).await.unwrap();
+    while download.next().await.is_some() {}
+    let session = engine.chat(model, ChatConfig::default()).await.unwrap();
+    let config = ChatReplyConfig::default().with_sampling_method(SamplingMethod::Greedy {});
+    let first = session
+        .reply(
+            vec![
+                ChatMessage::system().with_reasoning_effort(ReasoningEffort::Disabled),
+                ChatMessage::user().with_text("Print X".into()),
+            ],
+            config
+                .with_grammar(Some(Grammar::Regex {
+                    pattern: r"X\n\n".into(),
+                }))
+                .with_token_limit(Some(2)),
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(first.finish_reason, Some(ChatReplyFinishReason::Length));
+    assert_eq!(first.stats.tokens_count_output, Some(2));
+    assert_eq!(first.message.text().as_deref(), Some("X"));
+    let next = session
+        .reply(
+            vec![ChatMessage::user().with_text("Print Y".into())],
+            config
+                .with_grammar(Some(Grammar::Regex {
+                    pattern: "Y".into(),
+                }))
+                .with_token_limit(Some(8)),
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(next.finish_reason, Some(ChatReplyFinishReason::Stop));
+    assert_eq!(next.message.text().as_deref(), Some("Y"));
+    assert_eq!(next.stats.tokens_count_input_cached, Some(first.stats.tokens_count_input.unwrap() + 2));
+}
+
+// Stop polling on the terminal token, then compare the next greedy tokens to
+// a fresh replay of exactly the same IDs, including the sampled whitespace.
+#[test_tag::tag(heavy)]
+#[tokio::test]
+async fn speculative_continuation_matches_exact_token_replay() {
+    use futures::StreamExt;
+    use tokio_util::sync::CancellationToken;
+    use uzu::{
+        session::chat::ChatInstanceKind,
+        traits::{
+            State,
+            backend::chat_token::{Instance, StreamConfig, StreamInput, TokenStreamOutput},
+        },
+    };
+
+    async fn generate(
+        instance: &dyn Instance,
+        state: &mut dyn State,
+        tokens: Vec<u64>,
+    ) -> Vec<u64> {
+        let input = StreamInput {
+            tokens,
+            ..Default::default()
+        };
+        let config = StreamConfig {
+            reply: ChatReplyConfig::default().with_sampling_method(SamplingMethod::Greedy {}).with_token_limit(Some(2)),
+            grammar_trigger: None,
+        };
+        let mut stream = instance.stream(&input, state, config, CancellationToken::new());
+        let mut reply = vec![];
+        for terminal in [false, true] {
+            let TokenStreamOutput::Token {
+                id,
+                prefix_committed,
+            } = stream.next().await.unwrap().unwrap()
+            else {
+                panic!("expected a sampled token");
+            };
+            assert_eq!(prefix_committed, terminal);
+            reply.push(id);
+        }
+        let metrics = stream.metrics().unwrap();
+        assert_eq!(metrics.num_tokens_returned, 2);
+        assert!(metrics.num_tokens_proposed > metrics.num_prefill_forward_passes + metrics.num_decode_forward_passes);
+        reply
+    }
+
+    let engine = Engine::new(EngineConfig::default()).await.unwrap();
+    let model = engine.model("trymirai/Qwen3.5-9B-M".into()).await.unwrap().unwrap();
+    let download = engine.download(&model).await.unwrap();
+    while download.next().await.is_some() {}
+    let shared = engine.chat_instance(model, ChatConfig::default()).await.unwrap();
+    let ChatInstanceKind::Token(instance) = shared.kind() else {
+        panic!("expected token backend")
+    };
+    let instance = instance.as_ref();
+    let ids = |text: &str| {
+        instance.tokenizer().encode(text, false).unwrap().get_ids().iter().copied().map(u64::from).collect::<Vec<_>>()
+    };
+    let mut prefix = ids(&format!(
+        "<|im_start|>user\nRepeat X on separate lines.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n{}",
+        "X\n\n".repeat(24)
+    ));
+    let suffix = ids(
+        "<|im_end|>\n<|im_start|>user\nCount from 1 to 20.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n1, 2, 3,",
+    );
+    let mut state = instance.state().await.unwrap();
+    let sampled = generate(instance, state.as_mut(), prefix.clone()).await;
+    let reused = generate(instance, state.as_mut(), suffix.clone()).await;
+    drop(state);
+    prefix.extend(sampled);
+    prefix.extend(suffix);
+    let mut fresh = instance.state().await.unwrap();
+    assert_eq!(reused, generate(instance, fresh.as_mut(), prefix).await);
+}

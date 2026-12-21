@@ -12,7 +12,12 @@ use crate::{
 
 pub enum TokenStreamOutput {
     LimitReached, // This should be just end of stream
-    Token(u64),
+    Token {
+        id: u64,
+        /// True only on the last token, after the backend has accepted the
+        /// entire emitted prefix and completed any speculative work.
+        prefix_committed: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -69,6 +74,15 @@ pub trait Instance:
         image_pad_token_id: u64,
     ) -> Result<Box<dyn Instance>, Error> {
         Err(format!("Backend does not support image pad token {image_pad_token_id}").into())
+    }
+
+    /// Physical positions for one image, including its placeholder. Backends
+    /// without an exact preflight leave this unknown.
+    fn image_token_count(
+        &self,
+        _image: &StreamImage,
+    ) -> Option<usize> {
+        None
     }
 
     fn tokenizer(&self) -> Arc<Tokenizer>;

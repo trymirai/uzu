@@ -31,6 +31,7 @@ impl HanashiEncodingImpl {
         }
         self.parser.flush_extraction();
         self.update_messages_from_parser_state()?;
+        self.flushed_partial = true;
         Ok(true)
     }
 
@@ -61,7 +62,7 @@ impl HanashiEncodingImpl {
                 Some((true, id)) => {
                     self.pending_framing_tokens.clear();
                     // Normalize the parser view only; State.tokens retains the sampled IDs.
-                    let marker = self.resolve_token(id, false)?;
+                    let marker = self.resolve_marker(id)?;
                     return self.push_token_to_parser(&marker, true);
                 },
                 Some((false, _)) => {

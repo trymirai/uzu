@@ -68,9 +68,13 @@ impl BackendInstance for FunctionGemma {
         self.prompts.lock().unwrap().push(prompt);
         let tokens = self.tokenizer.encode(output, false).unwrap().get_ids().to_vec();
         cached.extend(&tokens);
-        Box::pin(NoMetricsStream::new(futures::stream::iter(
-            tokens.into_iter().map(|id| Ok(StreamOutput::Token(u64::from(id)))),
-        )))
+        let stops = self.stop_token_ids().unwrap();
+        Box::pin(NoMetricsStream::new(futures::stream::iter(tokens.into_iter().map(move |id| {
+            Ok(StreamOutput::Token {
+                id: u64::from(id),
+                prefix_committed: stops.contains(&u64::from(id)),
+            })
+        }))))
     }
 
     fn peak_memory_usage(&self) -> Option<usize> {

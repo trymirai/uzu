@@ -162,7 +162,11 @@ impl UzuEngine {
             let Some(event) = stream.next().await else {
                 break;
             };
-            let TokenStreamOutput::Token(token) = event.map_err(anyhow::Error::msg)? else {
+            let TokenStreamOutput::Token {
+                id: token,
+                ..
+            } = event.map_err(anyhow::Error::msg)?
+            else {
                 break;
             };
 

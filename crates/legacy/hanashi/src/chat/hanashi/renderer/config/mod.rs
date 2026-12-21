@@ -18,6 +18,11 @@ use crate::chat::hanashi::messages::{
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RendererConfig {
     pub jinja: JinjaConfig,
+    /// Only templates that trim or insert separators may ignore edge whitespace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trim_continuation_text: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trim_continuation_reasoning: bool,
     pub canonization: CanonicalConfig,
     pub rendering: IndexMap<ChatRole, RenderedConfig>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

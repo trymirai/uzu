@@ -207,32 +207,29 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
             (Some(stream), 0, cancel_token.child_token()),
             move |(stream, mut tokens_generated, cancel_token)| async move {
                 let mut stream = stream?;
-                let (mut output, finished) = if cancel_token.is_cancelled() {
-                    (None, true)
-                } else if token_limit.is_some_and(|token_limit| tokens_generated >= token_limit) {
-                    (Some(Ok(TokenStreamOutput::LimitReached)), true)
+                let sample = if cancel_token.is_cancelled() || token_limit == Some(0) {
+                    Ok(None)
                 } else {
-                    match stream
+                    stream
                         .generate()
                         .await
                         .map_err(|error| ShojiBackendError::from(stream_error_to_backend_error(error)))
-                    {
-                        Ok(Some(token)) => {
-                            tokens_generated += 1;
-                            (Some(Ok(TokenStreamOutput::Token(token))), self.stop_token_ids.contains(&(token as i32)))
-                        },
-                        Ok(None) => (None, true),
-                        Err(error) => (Some(Err(error)), true),
-                    }
                 };
-                if finished {
-                    cancel_token.cancel();
-                    if let Err(error) = stream.close().await
-                        && !matches!(&output, Some(Err(_)))
-                    {
-                        output = Some(Err(stream_error_to_backend_error(error).into()));
-                    }
+                if matches!(sample, Ok(Some(_))) {
+                    tokens_generated += 1;
                 }
+                let output = finish_step(sample, tokens_generated, token_limit, &self.stop_token_ids, async {
+                    cancel_token.cancel();
+                    stream.close().await.map_err(|err| stream_error_to_backend_error(err).into())
+                })
+                .await;
+                let finished = !matches!(
+                    output,
+                    Some(Ok(TokenStreamOutput::Token {
+                        prefix_committed: false,
+                        ..
+                    }))
+                );
                 let metrics = stream.metrics().clone();
                 output
                     .map(|output| ((output, metrics), ((!finished).then_some(stream), tokens_generated, cancel_token)))
@@ -272,6 +269,14 @@ impl<B: Backend> ChatTokenBackendInstance for UzuChatTokenBackendInstance<B> {
         }))
     }
 
+    fn image_token_count(
+        &self,
+        image: &shoji::traits::backend::chat_token::StreamImage,
+    ) -> Option<usize> {
+        let decoded = crate::vision::decode_image(&image.bytes).ok()?;
+        self.model.image_token_count(&decoded)
+    }
+
     fn tokenizer(&self) -> Arc<Tokenizer> {
         self.model.tokenizer().clone()
     }
@@ -287,6 +292,38 @@ impl<B: Backend> ChatTokenBackendInstance for UzuChatTokenBackendInstance<B> {
     fn sampling_defaults(&self) -> SamplingParameters {
         self.sampling_defaults
     }
+}
+
+// The receiver can drop the stream as soon as it sees the Nth token.
+// Accept that token (and discard unreturned proposals) before exposing it.
+async fn finish_step(
+    sample: Result<Option<u64>, ShojiBackendError>,
+    generated: usize,
+    limit: Option<usize>,
+    stops: &[i32],
+    close: impl Future<Output = Result<(), ShojiBackendError>>,
+) -> Option<Result<TokenStreamOutput, ShojiBackendError>> {
+    let output = match sample {
+        Ok(Some(id)) => {
+            let prefix_committed = limit == Some(generated) || stops.contains(&(id as i32));
+            let event = TokenStreamOutput::Token {
+                id,
+                prefix_committed,
+            };
+            if !prefix_committed {
+                return Some(Ok(event));
+            }
+            Some(Ok(event))
+        },
+        Ok(None) => (limit == Some(0)).then_some(Ok(TokenStreamOutput::LimitReached)),
+        Err(error) => Some(Err(error)),
+    };
+    if let Err(error) = close.await
+        && !matches!(output, Some(Err(_)))
+    {
+        return Some(Err(error));
+    }
+    output
 }
 
 struct UzuChatTokenStream<S> {
@@ -322,5 +359,51 @@ where
 
     fn metrics(&self) -> Self::Metrics {
         Some(self.metrics.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_publish_a_terminal_token_after_closing_the_emitted_part_of_a_batch() {
+        for (limit, stops) in [(Some(2), vec![]), (None, vec![12]), (Some(2), vec![12])] {
+            let mut accepted = Vec::new();
+            let batch = [11, 12, 13, 14];
+            for (index, &id) in batch.iter().take(2).enumerate() {
+                let event = finish_step(Ok(Some(id)), index + 1, limit, &stops, async {
+                    tokio::task::yield_now().await;
+                    accepted.extend_from_slice(&batch[..=index]);
+                    Ok(())
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                let TokenStreamOutput::Token {
+                    id: emitted,
+                    prefix_committed,
+                } = event
+                else {
+                    panic!()
+                };
+                assert_eq!(emitted, id);
+                assert_eq!(prefix_committed, index == 1);
+                assert_eq!(accepted.is_empty(), index == 0);
+            }
+            assert_eq!(accepted, [11, 12]);
+        }
+    }
+
+    #[tokio::test]
+    async fn close_errors_replace_success_and_preserve_generation_errors() {
+        for sample in [Ok(Some(7)), Ok(None)] {
+            let event = finish_step(sample, 1, Some(1), &[], async { Err("close failed".into()) }).await;
+            assert!(matches!(event,Some(Err(e)) if e.to_string()=="close failed"));
+        }
+        let event = finish_step(Err("generation".into()), 0, None, &[], async { Err("cleanup".into()) }).await;
+        assert!(matches!(event,Some(Err(e)) if e.to_string()=="generation"));
+        let zero = finish_step(Ok(None), 0, Some(0), &[], async { Ok(()) }).await;
+        assert!(matches!(zero, Some(Ok(TokenStreamOutput::LimitReached))));
     }
 }

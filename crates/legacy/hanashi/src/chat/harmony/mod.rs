@@ -35,6 +35,7 @@ const CHANNEL_FINAL: &str = "final";
 const CHANNELS: [&str; 3] = [CHANNEL_ANALYSIS, CHANNEL_COMMENTARY, CHANNEL_FINAL];
 
 /// Ids of the harmony formatting tokens the decode-side header repair needs to recognize.
+#[derive(Clone)]
 struct SpecialTokens {
     start: TokenId,
     message: TokenId,
@@ -72,6 +73,18 @@ pub struct HarmonyEncodingImpl {
 }
 
 impl HarmonyEncodingImpl {
+    pub(super) fn empty_copy(&self) -> Result<Self, Error> {
+        Ok(Self {
+            capabilities: self.capabilities.clone(),
+            encoding: self.encoding.clone(),
+            parser: StreamableParser::new(self.encoding.clone(), None).map_err(|_| Error::UnableToLoadEncoding)?,
+            state: State::default(),
+            completion_message_start: 0,
+            special_tokens: self.special_tokens.clone(),
+            header_buffer: None,
+        })
+    }
+
     pub fn grammar_trigger(&self) -> Option<&str> {
         Some("<|channel|>final<|message|>")
     }

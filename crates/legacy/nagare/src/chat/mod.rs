@@ -346,6 +346,9 @@ impl ChatSession {
             }
         }
         drop(stream);
+        if interrupted && let Instance::Token(session) = &mut *instance {
+            session.invalidate_prefix();
+        }
         drop(instance);
 
         if !interrupted && let Some(stats) = latest_stats {

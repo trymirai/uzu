@@ -205,6 +205,14 @@ impl<B: Backend> LanguageModel<B> {
         &self.tokenizer
     }
 
+    /// Use the same patch grid as prefill when checking continuation capacity.
+    pub fn image_token_count(
+        &self,
+        image: &shoji::types::session::vision::VisionImage,
+    ) -> Option<usize> {
+        self.vision_model.as_ref()?.image_token_count(image).ok()
+    }
+
     pub fn vision_config(&self) -> Option<&VisionConfig> {
         self.vision_model.as_ref().map(|vision_model| &vision_model.config)
     }

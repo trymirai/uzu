@@ -10,7 +10,10 @@ pub use config::EncodingConfig;
 pub use context::TokenizerLocation;
 pub use error::Error;
 pub use hanashi::renderer::strftime_now;
-use shoji::types::{basic::TokenId, session::chat::ChatMessage};
+use shoji::types::{
+    basic::{Token, TokenId},
+    session::chat::ChatMessage,
+};
 pub use state::{State, SynchronizationError, SynchronizationResult};
 
 #[cfg(not(target_family = "wasm"))]
@@ -32,6 +35,35 @@ macro_rules! dispatch {
             Encoding::Harmony(inner) => inner.$method($($arg),*),
         }
     };
+}
+
+/// Why the backend committed the previous reply. An open parser by itself
+/// cannot distinguish an output limit from interrupted generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Completion {
+    Stop,
+    Length,
+}
+
+/// A verified splice, borrowed until the caller accepts or rejects it.
+pub struct AppendPlan<'a> {
+    cached: &'a [Token],
+    full: &'a [Token],
+    cut: usize,
+}
+
+impl AppendPlan<'_> {
+    pub fn suffix(&self) -> &[Token] {
+        &self.full[self.cut..]
+    }
+
+    pub fn canonical_len(&self) -> usize {
+        self.full.len()
+    }
+
+    pub fn exact_prefix(&self) -> bool {
+        self.cut == self.cached.len() && self.full.starts_with(self.cached)
+    }
 }
 
 pub enum Encoding {
@@ -61,6 +93,55 @@ impl Encoding {
             Self::Hanashi(inner) => inner.ordered_messages(messages),
             #[cfg(not(target_family = "wasm"))]
             Self::Harmony(_) => messages.iter().collect(),
+        }
+    }
+
+    /// Encode once. Prepare any image attachments and check capacity in
+    /// the callback. Returning None installs the same full encoding on a miss.
+    pub fn encode_next<T>(
+        &mut self,
+        messages: &[ChatMessage],
+        prior: Option<Completion>,
+        prepare: impl FnOnce(AppendPlan<'_>) -> Option<T>,
+    ) -> Result<Option<T>, Error> {
+        match self {
+            Self::Hanashi(live) => {
+                let (mut full, cut) = live.plan_append(messages, prior)?;
+                let input = cut.and_then(|cut| {
+                    let input = prepare(AppendPlan {
+                        cached: &live.state().tokens,
+                        full: &full.state().tokens,
+                        cut,
+                    })?;
+                    live.commit_append(&mut full, cut);
+                    Some(input)
+                });
+                *live = full;
+                Ok(input)
+            },
+            #[cfg(not(target_family = "wasm"))]
+            Self::Harmony(live) => {
+                let cached = &live.state().tokens;
+                let mut full = live.empty_copy()?;
+                full.encode(messages.to_vec())?;
+                let plan = AppendPlan {
+                    cached,
+                    full: &full.state().tokens,
+                    cut: cached.len(),
+                };
+                let input = if prior.is_some()
+                    && !cached.is_empty()
+                    && plan.exact_prefix()
+                    && !plan.suffix().is_empty()
+                    && messages.starts_with(&live.state().messages)
+                {
+                    prepare(plan)
+                } else {
+                    None
+                };
+                *live = full;
+                Ok(input)
+            },
         }
     }
 

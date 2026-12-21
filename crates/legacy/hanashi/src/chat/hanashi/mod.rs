@@ -18,13 +18,14 @@ use tokenizers::{Tokenizer, step_decode_stream};
 
 use self::{
     config::HanashiResolvedConfig,
+    continuation::{FrameStart, PromptRecord},
     messages::streamed::{Content as StreamedContent, Message as StreamedMessage, Section as StreamedSection},
     ordering::Validator,
 };
 use crate::{
     Encoding as EncodingTrait,
     chat::{
-        State, SynchronizationError, SynchronizationResult,
+        Completion, State, SynchronizationError, SynchronizationResult,
         hanashi::{config::HanashiConfig, messages::rendered::FieldConfig, renderer::Renderer, token::ToParserToken},
     },
 };
@@ -40,9 +41,9 @@ pub struct HanashiEncodingImpl {
     validator: Validator,
 
     state: State,
-    tokenizer_decode_ids: Vec<u32>,
-    tokenizer_decode_prefix: String,
-    tokenizer_decode_prefix_index: usize,
+    prompt: Option<PromptRecord>,
+    flushed_partial: bool,
+    decoder: DecoderWindow,
 }
 
 impl HanashiEncodingImpl {
@@ -80,9 +81,9 @@ impl HanashiEncodingImpl {
             renderer,
             validator,
             state: State::default(),
-            tokenizer_decode_ids: vec![],
-            tokenizer_decode_prefix: "".to_string(),
-            tokenizer_decode_prefix_index: 0,
+            prompt: None,
+            flushed_partial: false,
+            decoder: DecoderWindow::default(),
         })
     }
 }
@@ -103,9 +104,9 @@ impl EncodingTrait for HanashiEncodingImpl {
         self.pending_framing_tokens.clear();
         self.validator.reset();
         self.state = State::default();
-        self.tokenizer_decode_ids = vec![];
-        self.tokenizer_decode_prefix = "".to_string();
-        self.tokenizer_decode_prefix_index = 0;
+        self.prompt = None;
+        self.flushed_partial = false;
+        self.decoder = DecoderWindow::default();
         Ok(())
     }
 
@@ -113,23 +114,100 @@ impl EncodingTrait for HanashiEncodingImpl {
         &mut self,
         messages: Self::Input,
     ) -> Result<(), Self::Error> {
-        let messages = self.fill_default_content(&messages)?;
+        self.encode_prompt(&messages, None).map(|_| ())
+    }
+
+    fn decode(
+        &mut self,
+        token_ids: Self::Output,
+    ) -> Result<(), Self::Error> {
+        for token_id in &token_ids {
+            let token = self.decoder.resolve(&self.tokenizer, *token_id)?;
+            self.push_decoded_token(&token)?;
+            self.flushed_partial = false;
+            self.state.tokens.push(token);
+        }
+
+        self.parser.flush_extraction();
+        self.update_messages_from_parser_state()?;
+        Ok(())
+    }
+
+    fn supports_tool_calls(&self) -> bool {
+        self.capabilities.supports_tools
+    }
+
+    fn supports_multiple_tool_calls(&self) -> bool {
+        self.capabilities.supports_multiple_tool_calls
+    }
+}
+
+impl HanashiEncodingImpl {
+    fn encode_prompt(
+        &mut self,
+        messages: &[ChatMessage],
+        previous: Option<(&Self, Completion)>,
+    ) -> Result<Option<usize>, Error> {
+        let messages = self.fill_default_content(messages)?;
         for message in &messages {
             self.validator.validate_next(&message.role)?;
         }
         self.state.messages.extend(messages.clone());
 
-        let (text, sentinel) = self.render_messages(&messages, true, None)?;
+        let (text, sentinel) = self.render_messages(&messages, true)?;
+        #[cfg(test)]
+        continuation::tests::FULL_ENCODINGS.set(continuation::tests::FULL_ENCODINGS.get() + 1);
         let token_ids = self.tokenize_rendered(&text, sentinel.as_deref())?;
         tracing::debug!("Encoded tokens: {:?}", token_ids);
         let has_preamble = self.config.rendering.jinja.preamble_control_key.is_some();
-        for token_id in &token_ids {
-            let token = self.resolve_token(*token_id, true)?;
+        let pad = self.image_pad_token_id();
+        let mut pads = Vec::new();
+        let plain = self.restore_literals(text, sentinel.as_deref());
+        let mut offset = 0;
+        let mut round_trip = true;
+        let mut frames = Vec::new();
+        for token_id in token_ids {
+            let token = self.decoder.resolve(&self.tokenizer, token_id)?;
+            if Some(token.id) == pad {
+                pads.push(offset);
+            }
             if has_preamble {
                 self.push_token_to_parser(&token, true)?;
+                if token.is_special
+                    && self.config.parsing.reduction.groups.iter().any(|g| g.open_token() == Some(&token.value))
+                {
+                    let sections = &self.parser.reduction().state().sections;
+                    if let Some(section) = sections.len().checked_sub(1) {
+                        frames.push(FrameStart {
+                            byte: offset,
+                            token: self.state.tokens.len(),
+                            section,
+                        });
+                    }
+                }
             }
+            let end = offset + token.value.len();
+            round_trip &= plain.get(offset..end) == Some(token.value.as_str());
+            offset = end;
             self.state.tokens.push(token);
         }
+
+        // Capture the canonical prompt and inspect the previous turn while the
+        // parser still contains history. No second full tokenization or replay.
+        let opener =
+            frames.last().copied().filter(|start| start.section + 1 == self.parser.reduction().state().sections.len());
+        if round_trip && offset == plain.len() && self.decoder_clean() && (!has_preamble || opener.is_some()) {
+            self.prompt = Some(PromptRecord {
+                canonical: plain,
+                image_pad_offsets: pads,
+                input_messages: messages.len(),
+                sample_start: self.state.tokens.len(),
+                opener,
+            });
+        } else {
+            self.prompt = None;
+        }
+        let cut = previous.and_then(|(live, reason)| live.find_cut(self, reason, &frames));
 
         if !has_preamble {
             self.parser.reset();
@@ -153,6 +231,11 @@ impl EncodingTrait for HanashiEncodingImpl {
                 .cloned()
                 .collect();
             self.parser.reset();
+            if let Some(record) = &mut self.prompt
+                && let Some(start) = &mut record.opener
+            {
+                start.section = 0;
+            }
             for token in &prompt_tokens {
                 self.parser.push_bulk(token)?;
             }
@@ -175,42 +258,36 @@ impl EncodingTrait for HanashiEncodingImpl {
         self.parser.flush_extraction();
         self.update_messages_from_parser_state()?;
 
-        Ok(())
-    }
-
-    fn decode(
-        &mut self,
-        token_ids: Self::Output,
-    ) -> Result<(), Self::Error> {
-        for token_id in &token_ids {
-            let token = self.resolve_token(*token_id, true)?;
-            self.push_decoded_token(&token)?;
-            self.state.tokens.push(token);
+        // A shared model/tool frame can end with just the tool result. Keep
+        // its accepted ID, structured value and images instead of a parsed echo.
+        if self.state.messages.len() == messages.len()
+            && let (Some(input), Some(last)) = (messages.last(), self.state.messages.last_mut())
+            && matches!(input.role, ChatRole::Tool {})
+            && input.role == last.role
+        {
+            *last = input.clone();
         }
-
-        self.parser.flush_extraction();
-        self.update_messages_from_parser_state()?;
-        Ok(())
+        // Some templates expose their fixed separator as whitespace. The
+        // generation frame must otherwise be a single, empty assistant slot.
+        let after_user = matches!(messages.last(), Some(m) if matches!(m.role, ChatRole::User {}));
+        let fresh_reply = matches!(self.state.messages.get(messages.len()..), Some([reply])
+            if matches!(reply.role, ChatRole::Assistant {})
+                && reply.content.iter().all(|block|
+                    matches!(block, ChatContentBlock::Text { value } if value.trim().is_empty())));
+        if !self.state.messages.starts_with(&messages) || (after_user && !fresh_reply) {
+            self.prompt = None;
+            return Ok(None);
+        }
+        Ok(cut)
     }
 
-    fn supports_tool_calls(&self) -> bool {
-        self.capabilities.supports_tools
-    }
-
-    fn supports_multiple_tool_calls(&self) -> bool {
-        self.capabilities.supports_multiple_tool_calls
-    }
-}
-
-impl HanashiEncodingImpl {
     fn render_messages(
-        &mut self,
+        &self,
         messages: &[ChatMessage],
         add_preamble: bool,
-        forced_sentinel: Option<&str>,
     ) -> Result<(String, Option<String>), Error> {
-        let bos_token = self.config.tokens.bos_token_id.and_then(|token_id| self.resolve_token(token_id, false).ok());
-        let eos_token = self.config.tokens.eos_token_id.and_then(|token_id| self.resolve_token(token_id, false).ok());
+        let bos_token = self.config.tokens.bos_token_id.and_then(|id| self.resolve_marker(id).ok());
+        let eos_token = self.config.tokens.eos_token_id.and_then(|id| self.resolve_marker(id).ok());
         Ok(self.renderer.render_escaping(
             messages,
             add_preamble,
@@ -218,7 +295,7 @@ impl HanashiEncodingImpl {
             eos_token,
             None,
             self.config.tokens.image_pad_token.as_deref(),
-            forced_sentinel,
+            None,
         )?)
     }
 
@@ -422,26 +499,47 @@ impl HanashiEncodingImpl {
         Ok(())
     }
 
-    fn resolve_token(
-        &mut self,
-        token_id: TokenId,
-        from_stream: bool,
+    /// Template and framing markers never advance the stream's decoder.
+    fn resolve_marker(
+        &self,
+        id: TokenId,
     ) -> Result<Token, Error> {
-        let value = if from_stream {
-            step_decode_stream(
-                &self.tokenizer,
-                vec![token_id],
-                false,
-                &mut self.tokenizer_decode_ids,
-                &mut self.tokenizer_decode_prefix,
-                &mut self.tokenizer_decode_prefix_index,
-            )
-            .map_err(|_| Error::UnableToDecodeToken)?
-            .unwrap_or("".to_string())
-        } else {
-            self.tokenizer.decode(&[token_id], false).map_err(|_| Error::UnableToDecodeToken)?
-        };
+        let value = self.tokenizer.decode(&[id], false).map_err(|_| Error::UnableToDecodeToken)?;
         let is_special = self.tokenizer.get_added_vocabulary().is_special_token(&value);
+        Ok(Token {
+            id,
+            value,
+            is_special,
+        })
+    }
+}
+
+/// The tokenizer keeps just enough preceding IDs and decoded bytes to
+/// disambiguate the next token, including incomplete Unicode sequences.
+#[derive(Default, Clone, PartialEq)]
+struct DecoderWindow {
+    ids: Vec<TokenId>,
+    prefix: String,
+    prefix_index: usize,
+}
+
+impl DecoderWindow {
+    fn resolve(
+        &mut self,
+        tokenizer: &Tokenizer,
+        token_id: TokenId,
+    ) -> Result<Token, Error> {
+        let value = step_decode_stream(
+            tokenizer,
+            vec![token_id],
+            false,
+            &mut self.ids,
+            &mut self.prefix,
+            &mut self.prefix_index,
+        )
+        .map_err(|_| Error::UnableToDecodeToken)?
+        .unwrap_or_default();
+        let is_special = tokenizer.get_added_vocabulary().is_special_token(&value);
         Ok(Token {
             id: token_id,
             value,
