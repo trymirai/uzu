@@ -51,12 +51,11 @@ PUBLIC KERNEL(UnifiedSampling) (
   thread_idx += split * (THREADGROUP_SIZE / THREADGROUPS_PER_ROW);
   logits += vocab_size * batch_idx;
   output += batch_idx;
+  const uint num_blocks = div_ceil(vocab_size, THREADGROUP_SIZE * WORDS_PER_OFFSET);
   uint64_t rng_seed, rng_offset;
-  PhiloxState rng;
   if (is_stochastic) {
     rng_seed = seeds[batch_idx];
-    rng_offset = div_ceil(vocab_size, THREADGROUP_SIZE * WORDS_PER_OFFSET) * thread_idx;
-    philox_init(&rng, rng_seed, rng_offset);
+    rng_offset = num_blocks * thread_idx;
   }
   if (has_bitmask) {
     bitmask += div_ceil(vocab_size, BITS_IN_U32) * batch_idx;
@@ -70,38 +69,61 @@ PUBLIC KERNEL(UnifiedSampling) (
     log_min_p = log(min_p);
   }
 
+  // A block is the WORDS_PER_OFFSET logits of this thread that share one Philox call.
+  auto load_block = [&](thread Logit(&block_logits)[WORDS_PER_OFFSET], const uint block_idx) UZU_ALWAYS_INLINE {
+    METAL_PRAGMA_UNROLL
+    for (uint word = 0; word < WORDS_PER_OFFSET; word++) {
+      const uint logit_index = thread_idx + THREADGROUP_SIZE * (WORDS_PER_OFFSET * block_idx + word);
+      // Tail tokens load the last logit instead of branching; they become -INFINITY below.
+      const uint readable_index = min(logit_index, vocab_size - 1);
+      Logit logit = Logit::load(logits, readable_index);
+
+      if (has_bitmask) {
+        bool mask = (bitmask[readable_index / BITS_IN_U32] >> (readable_index % BITS_IN_U32)) & 0b1;
+        logit.value = mask ? logit.value : -INFINITY;
+      }
+
+      if (has_temperature) {
+        logit.value *= recip_temperature;
+      }
+
+      block_logits[word] = {.value = logit_index < vocab_size ? logit.value : -INFINITY, .index = logit_index};
+    }
+  };
+
   float thread_pre_filter_logit_max = -INFINITY;
   float thread_pre_filter_logit_norm = 0.0;
   Logit thread_post_gumbel_logit_max = Logit::LOWEST;
-  for (uint32_t logit_index = thread_idx; logit_index < vocab_size; logit_index += THREADGROUP_SIZE) {
-    Logit logit = Logit::load(logits, logit_index);
-
-    if (has_bitmask) {
-      bool mask = (bitmask[logit_index / BITS_IN_U32] >> (logit_index % BITS_IN_U32)) & 0b1;
-      logit.value = mask ? logit.value : -INFINITY;
-    }
-
-    if (has_temperature) {
-      logit.value *= recip_temperature;
-    }
-
-    if (has_top_p && logit.value != -INFINITY) {
-      float new_thread_pre_filter_logit_max = max(thread_pre_filter_logit_max, logit.value);
-
-      thread_pre_filter_logit_norm =
-          thread_pre_filter_logit_norm * exp(thread_pre_filter_logit_max - new_thread_pre_filter_logit_max) +
-          exp(logit.value - new_thread_pre_filter_logit_max);
-
-      thread_pre_filter_logit_max = new_thread_pre_filter_logit_max;
-    } else if (has_min_p) {
-      thread_pre_filter_logit_max = max(thread_pre_filter_logit_max, logit.value);
-    }
-
+  for (uint block_idx = 0; block_idx < num_blocks; block_idx++) {
+    Logit block_logits[WORDS_PER_OFFSET];
+    load_block(block_logits, block_idx);
+    PhiloxState rng;
     if (is_stochastic) {
-      logit.value += -log(-log(uniform_float(&rng)));
+      philox_init(&rng, rng_seed, rng_offset + block_idx);
     }
 
-    thread_post_gumbel_logit_max = logit > thread_post_gumbel_logit_max ? logit : thread_post_gumbel_logit_max;
+    METAL_PRAGMA_UNROLL
+    for (uint word = 0; word < WORDS_PER_OFFSET; word++) {
+      Logit logit = block_logits[word];
+
+      if (has_top_p && logit.value != -INFINITY) {
+        float new_thread_pre_filter_logit_max = max(thread_pre_filter_logit_max, logit.value);
+
+        thread_pre_filter_logit_norm =
+            thread_pre_filter_logit_norm * exp(thread_pre_filter_logit_max - new_thread_pre_filter_logit_max) +
+            exp(logit.value - new_thread_pre_filter_logit_max);
+
+        thread_pre_filter_logit_max = new_thread_pre_filter_logit_max;
+      } else if (has_min_p) {
+        thread_pre_filter_logit_max = max(thread_pre_filter_logit_max, logit.value);
+      }
+
+      if (is_stochastic) {
+        logit.value += -log(-log(uniform_float(&rng)));
+      }
+
+      thread_post_gumbel_logit_max = logit > thread_post_gumbel_logit_max ? logit : thread_post_gumbel_logit_max;
+    }
   }
   if constexpr (THREADGROUPS_PER_ROW > 1) {
     device uint32_t* row_scratch = sync_scratch + ROW_SYNC_SCRATCH_WORDS * batch_idx;
@@ -163,43 +185,40 @@ PUBLIC KERNEL(UnifiedSampling) (
     if (has_temperature) {
       candidate_logit_pre_filter.value *= recip_temperature;
     }
-    if (is_stochastic) {
-      philox_init(&rng, rng_seed, rng_offset);
-    }
 
     uint32_t thread_num_above_candidate = 0;
     float thread_mass_above_candidate = 0.0;
     Logit thread_next_candidate_logit_post_gumbel = Logit::LOWEST;
-    for (uint32_t logit_index = thread_idx; logit_index < vocab_size; logit_index += THREADGROUP_SIZE) {
-      Logit logit = Logit::load(logits, logit_index);
-
-      if (has_bitmask) {
-        bool mask = (bitmask[logit_index / BITS_IN_U32] >> (logit_index % BITS_IN_U32)) & 0b1;
-        logit.value = mask ? logit.value : -INFINITY;
-      }
-
-      if (has_temperature) {
-        logit.value *= recip_temperature;
-      }
-
-      bool above_current_pre_filter = logit > candidate_logit_pre_filter;
-
-      if (above_current_pre_filter) {
-        if (has_top_k) {
-          thread_num_above_candidate += 1;
-        }
-        if (has_top_p) {
-          thread_mass_above_candidate += exp(logit.value - pre_filter_logit_max) / pre_filter_logit_norm;
-        }
-      }
-
+    for (uint block_idx = 0; block_idx < num_blocks; block_idx++) {
+      Logit block_logits[WORDS_PER_OFFSET];
+      load_block(block_logits, block_idx);
+      PhiloxState rng;
       if (is_stochastic) {
-        logit.value += -log(-log(uniform_float(&rng)));
+        philox_init(&rng, rng_seed, rng_offset + block_idx);
       }
 
-      if (above_current_pre_filter) {
-        thread_next_candidate_logit_post_gumbel =
-            logit > thread_next_candidate_logit_post_gumbel ? logit : thread_next_candidate_logit_post_gumbel;
+      METAL_PRAGMA_UNROLL
+      for (uint word = 0; word < WORDS_PER_OFFSET; word++) {
+        Logit logit = block_logits[word];
+        bool above_current_pre_filter = logit > candidate_logit_pre_filter;
+
+        if (above_current_pre_filter) {
+          if (has_top_k) {
+            thread_num_above_candidate += 1;
+          }
+          if (has_top_p) {
+            thread_mass_above_candidate += exp(logit.value - pre_filter_logit_max) / pre_filter_logit_norm;
+          }
+        }
+
+        if (is_stochastic) {
+          logit.value += -log(-log(uniform_float(&rng)));
+        }
+
+        if (above_current_pre_filter) {
+          thread_next_candidate_logit_post_gumbel =
+              logit > thread_next_candidate_logit_post_gumbel ? logit : thread_next_candidate_logit_post_gumbel;
+        }
       }
     }
     uint32_t num_above_candidate;
