@@ -21,7 +21,7 @@ use crate::{
     config::weaver::WeaverConfig,
     data_type::DataType,
     encodable_block::{
-        confidence_head::{ConfidenceHead, ConfidenceHeadError, ConfidenceHeadStep},
+        confidence_head::{ConfidenceHead, ConfidenceHeadError, ConfidenceHeadRoundShape, ConfidenceHeadStep},
         embedding::{Embedding, EmbeddingError},
         linear::{Linear, LinearBlockError, LinearEncodeError, OutputBasis},
         mixer::attention::{KVCache, KVCacheState, rope::RoPE},
@@ -446,7 +446,8 @@ impl<B: Backend> Weaver<B> {
         let frontier_capacity = tree_slot_count * shape.expand_width;
 
         let fuse_select = shape.expand_per_round <= 4 && shape.prune_noise_scale.is_none() && head.is_none();
-        if batch_start_slot > 0 && !fuse_select {
+        // With a head, the previous round's head dispatch has already selected this round's nodes.
+        if batch_start_slot > 0 && !fuse_select && head.is_none() {
             self.frontier_select.encode(
                 None::<&B::ScratchBuffer>,
                 None::<&B::ScratchBuffer>,
@@ -477,9 +478,6 @@ impl<B: Backend> Weaver<B> {
                 None,
                 command_buffer,
             );
-        }
-        if let Some((head, step)) = head.as_mut() {
-            head.encode_rows(step, node_metadata.as_ref(), node_valid.as_ref(), command_buffer);
         }
         let batch_candidate_ids = if batch_start_slot == 0 {
             candidate_ids.subrange(..)
@@ -555,6 +553,41 @@ impl<B: Backend> Weaver<B> {
             command_buffer,
         )?;
         let next_batch_start = batch_start_slot + batch_node_count;
+        if let Some((head, step)) = head {
+            // The head's round dispatch runs the children pass, the head itself and the next round's frontier pass.
+            let round_shape = ConfidenceHeadRoundShape {
+                rows: batch_node_count,
+                children_from_pool: batch_start_slot == 0,
+                next_rows: if next_batch_start < tree_slot_count {
+                    shape.expand_per_round
+                } else {
+                    0
+                },
+                next_start_slot: next_batch_start,
+                ancestor_stride,
+                lookahead_count: shape.max_depth - 1,
+                candidate_depth_count: shape.dflash_depth - 1,
+                noise_scale: shape.noise_scale,
+            };
+            head.encode_round(
+                step,
+                round_shape,
+                &logit_residuals,
+                candidate_logits,
+                candidate_ids,
+                depth_seeds_buffer,
+                node_metadata,
+                node_valid,
+                node_token_ids,
+                node_ancestor_indices,
+                node_candidate_ids,
+                frontier,
+                packed_tree,
+                slot_ancestors,
+                command_buffer,
+            );
+            return Ok(());
+        }
         let fuse_next = fuse_select && next_batch_start < tree_slot_count;
         let select = if fuse_next {
             &self.expand_select
@@ -597,19 +630,6 @@ impl<B: Backend> Weaver<B> {
             shape.prune_noise_scale,
             command_buffer,
         );
-        if let Some((head, step)) = head {
-            head.encode_round(
-                step,
-                &logit_residuals,
-                candidate_logits,
-                candidate_ids,
-                packed_tree,
-                frontier,
-                batch_node_count,
-                command_buffer,
-            );
-        }
-
         Ok(())
     }
 

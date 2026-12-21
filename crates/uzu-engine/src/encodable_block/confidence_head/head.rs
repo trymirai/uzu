@@ -4,12 +4,12 @@ use crate::{
         CommandBufferPending, Context, Kernels,
         gpu_types::{
             confidence_head::{
-                CHILDREN_MAX, ConfidenceHeadParams, EDGE_HIDDEN_MAX, MODEL_MAX, POOL_FEATURES, POOL_HIDDEN_MAX,
-                SLOT_NUMBERS,
+                CHILDREN_MAX, ConfidenceHeadParams, ConfidenceHeadRoundParams, ConfidenceHeadRoundWeight,
+                EDGE_HIDDEN_MAX, MODEL_MAX, POOL_FEATURES, POOL_HIDDEN_MAX, SLOT_NUMBERS,
             },
             weaver::{CANDIDATES_MAX, MetadataIdx},
         },
-        kernel::ConfidenceHeadPoolsKernel,
+        kernel::{ConfidenceHeadPoolsWideKernel, ConfidenceHeadRefineKernel, ConfidenceHeadRoundKernel},
     },
     config::confidence_head::ConfidenceHeadConfig,
     data_type::DataType,
@@ -38,7 +38,21 @@ pub struct ConfidenceHeadStep<B: Backend> {
     row_slots: B::ScratchBuffer,
     round_metadata: B::ScratchBuffer,
     round_valid: B::ScratchBuffer,
+    arrivals: B::ScratchBuffer,
     params: ConfidenceHeadParams,
+}
+
+/// The shape of one weaver round of the head.
+#[derive(Clone, Copy, Debug)]
+pub struct ConfidenceHeadRoundShape {
+    pub rows: u32,
+    pub children_from_pool: bool,
+    pub next_rows: u32,
+    pub next_start_slot: u32,
+    pub ancestor_stride: u32,
+    pub lookahead_count: u32,
+    pub candidate_depth_count: u32,
+    pub noise_scale: f32,
 }
 
 pub struct ConfidenceHead<B: Backend> {
@@ -46,9 +60,12 @@ pub struct ConfidenceHead<B: Backend> {
     draft_norm: Normalization<B>,
     draft_projection: Box<dyn Linear<B>>,
     token_features: B::GlobalGpuBuffer,
-    pools: <B::Kernels as Kernels>::ConfidenceHeadPoolsKernel,
+    pools: <B::Kernels as Kernels>::ConfidenceHeadPoolsWideKernel,
     nodes: Nodes<B>,
     edges: Edges<B>,
+    round: <B::Kernels as Kernels>::ConfidenceHeadRoundKernel,
+    refine: <B::Kernels as Kernels>::ConfidenceHeadRefineKernel,
+    round_weights: B::GlobalGpuBuffer,
     tree_attention: Option<TreeAttention<B>>,
 }
 
@@ -120,6 +137,21 @@ impl<B: Backend> ConfidenceHead<B> {
             encode_token_features(&token_norm, &*token_projection, target_embedding, width, context).await?;
         let nodes = Nodes::new(config, parameter_tree, context).await?;
         let edges = Edges::new(config, parameter_tree, context).await?;
+        let round_weights = pack_round_weights(config, &nodes, &edges, context).await?;
+        let round = <B::Kernels as Kernels>::ConfidenceHeadRoundKernel::new(
+            context,
+            config.model_dim,
+            config.pool_hidden_dim,
+            config.edge_hidden_dim,
+        )
+        .map_err(ConfidenceHeadError::Backend)?;
+        let refine = <B::Kernels as Kernels>::ConfidenceHeadRefineKernel::new(
+            context,
+            config.model_dim,
+            config.pool_hidden_dim,
+            config.edge_hidden_dim,
+        )
+        .map_err(ConfidenceHeadError::Backend)?;
         let tree_attention = match &config.tree_attention_config {
             Some(tree_config) => {
                 Some(TreeAttention::new(config, tree_config, &parameter_tree.subtree("tree"), context).await?)
@@ -133,8 +165,11 @@ impl<B: Backend> ConfidenceHead<B> {
             token_features,
             nodes,
             edges,
+            round,
+            refine,
+            round_weights,
             tree_attention,
-            pools: <B::Kernels as Kernels>::ConfidenceHeadPoolsKernel::new(context)
+            pools: <B::Kernels as Kernels>::ConfidenceHeadPoolsWideKernel::new(context)
                 .map_err(ConfidenceHeadError::Backend)?,
         })
     }
@@ -189,13 +224,16 @@ impl<B: Backend> ConfidenceHead<B> {
         let mut row_slots = scratch(&[1 + entries], DataType::U32)?;
         let round_metadata = scratch(&[MetadataIdx::COUNT as u32, round_rows], DataType::U32)?;
         let round_valid = scratch(&[round_rows], DataType::U32)?;
-        command_buffer.encode_fill(&mut slot_rows, 0xff);
-        command_buffer.encode_fill(&mut row_slots, 0xff);
+        let mut arrivals = scratch(&[4], DataType::U32)?;
+        // also resets slot_rows, row_slots and arrivals
         self.pools.encode(
             candidate_logits,
             candidate_ids,
             depth_seeds,
             &mut pool_features,
+            &mut slot_rows,
+            &mut row_slots,
+            &mut arrivals,
             params,
             depths,
             noise_scale,
@@ -214,6 +252,7 @@ impl<B: Backend> ConfidenceHead<B> {
             row_slots,
             round_metadata,
             round_valid,
+            arrivals,
             params,
         })
     }
@@ -229,57 +268,77 @@ impl<B: Backend> ConfidenceHead<B> {
         command_buffer.encode_copy(node_valid, &mut step.round_valid);
     }
 
+    /// One weaver round: the children of the round's nodes, their edge scores and, when `shape.next_rows` is not
+    /// zero, the selection of the next round's nodes (the WeaverSelect children and frontier passes included).
     pub fn encode_round(
         &self,
         step: &mut ConfidenceHeadStep<B>,
+        shape: ConfidenceHeadRoundShape,
         residual_logits: impl BufferRef<Backend = B>,
         candidate_logits: impl BufferRef<Backend = B>,
         candidate_ids: impl BufferRef<Backend = B>,
-        packed_tree: impl BufferMut<Backend = B>,
+        depth_seeds: impl BufferRef<Backend = B>,
+        node_metadata: impl BufferMut<Backend = B>,
+        node_valid: impl BufferMut<Backend = B>,
+        node_token_ids: impl BufferMut<Backend = B>,
+        node_ancestor_indices: impl BufferMut<Backend = B>,
+        node_candidate_ids: impl BufferMut<Backend = B>,
         frontier: impl BufferMut<Backend = B>,
-        rows: u32,
+        packed_tree: impl BufferMut<Backend = B>,
+        slot_ancestors: impl BufferMut<Backend = B>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) {
-        self.nodes.encode(
+        let params = ConfidenceHeadRoundParams {
+            candidates: step.params.candidates,
+            children: step.params.children,
+            tree_slot_count: step.params.tree_slot_count,
+            vocab_size: step.params.vocab_size,
+            logit_cap: step.params.logit_cap,
+            epsilon: step.params.epsilon,
+            noise_scale: shape.noise_scale,
+            children_from_pool: u32::from(shape.children_from_pool),
+            next_rows: shape.next_rows,
+            next_start_slot: shape.next_start_slot,
+            ancestor_stride: shape.ancestor_stride,
+            lookahead_count: shape.lookahead_count,
+            candidate_depth_count: shape.candidate_depth_count,
+            probe: 0,
+        };
+        self.round.encode(
             residual_logits,
             candidate_logits,
+            candidate_ids,
+            depth_seeds,
             &step.pool_features,
-            &step.round_metadata,
-            &step.round_valid,
             &step.draft,
+            &self.token_features,
+            &self.round_weights,
+            node_metadata,
+            node_valid,
+            node_token_ids,
+            node_ancestor_indices,
+            node_candidate_ids,
+            frontier,
+            packed_tree,
+            slot_ancestors,
             &mut step.scores,
             &mut step.nodes,
             &mut step.node_inputs,
-            step.params,
-            rows,
-            command_buffer,
-        );
-        self.edges.encode(
-            Some(&step.round_metadata),
-            Some(&step.round_valid),
-            Some(candidate_ids),
-            Some(&step.pool_features),
             &mut step.slot_rows,
-            Some(&mut step.row_slots),
-            &step.nodes,
-            None::<&B::ScratchBuffer>,
-            None::<&B::ScratchBuffer>,
-            &self.token_features,
+            &mut step.row_slots,
             &mut step.child_numbers,
             &mut step.child_pools,
-            &step.scores,
-            frontier,
-            packed_tree,
-            Some(&mut step.child_inputs),
-            step.params,
-            rows,
+            &mut step.child_inputs,
+            &mut step.arrivals,
+            params,
+            shape.rows,
             command_buffer,
         );
     }
 
     pub fn encode_prune(
         &self,
-        mut step: ConfidenceHeadStep<B>,
+        step: ConfidenceHeadStep<B>,
         mut packed_tree: impl BufferMut<Backend = B>,
         mut frontier: impl BufferMut<Backend = B>,
         slot_ancestors: impl BufferRef<Backend = B>,
@@ -302,29 +361,49 @@ impl<B: Backend> ConfidenceHead<B> {
             1 + slots * step.params.children,
             command_buffer,
         )?;
-        self.edges.encode(
-            None::<&B::ScratchBuffer>,
-            None::<&B::ScratchBuffer>,
-            None::<&B::ScratchBuffer>,
-            None::<&B::ScratchBuffer>,
-            &mut step.slot_rows,
-            None::<&mut B::ScratchBuffer>,
+        self.refine.encode(
+            &step.slot_rows,
             &step.nodes,
-            Some(&node_shifts),
-            Some(&child_shifts),
+            &node_shifts,
+            &child_shifts,
             &self.token_features,
-            &mut step.child_numbers,
-            &mut step.child_pools,
+            &step.child_numbers,
+            &step.child_pools,
             &step.scores,
             frontier.reborrow(),
             packed_tree.reborrow(),
-            None::<&mut B::ScratchBuffer>,
+            &self.round_weights,
             step.params,
             slots,
             command_buffer,
         );
         Ok(())
     }
+}
+
+/// The parameters of Nodes and Edges packed in the order of ConfidenceHeadRoundWeight, for the round dispatch.
+async fn pack_round_weights<B: Backend>(
+    config: &ConfidenceHeadConfig,
+    nodes: &Nodes<B>,
+    edges: &Edges<B>,
+    context: &B::Context,
+) -> Result<B::GlobalGpuBuffer, ConfidenceHeadError<B>> {
+    let (width, pool, hidden) = (config.model_dim, config.pool_hidden_dim, config.edge_hidden_dim);
+    let element = DATA_TYPE.size_in_bytes();
+    let total = ConfidenceHeadRoundWeight::total(width, pool, hidden) as usize * element;
+    let mut packed = context.create_buffer_gpu(total).map_err(ConfidenceHeadError::Backend)?;
+    let mut command_buffer = context
+        .create_command_buffer(Some("confidence head round weights"), None)
+        .map_err(ConfidenceHeadError::Backend)?;
+    command_buffer.encode_fill(&mut packed, 0);
+    let sources = nodes.parameters().into_iter().chain(edges.parameters());
+    for (part, source) in ConfidenceHeadRoundWeight::ALL.into_iter().zip(sources) {
+        let start = part.offset(width, pool, hidden) as usize * element;
+        let size = part.size(width, pool, hidden) as usize * element;
+        command_buffer.encode_copy(source.subrange(..size), (&mut packed).subrange_mut(start..start + size));
+    }
+    command_buffer.end_encoding().submit().wait_until_completed().await.map_err(ConfidenceHeadError::Backend)?;
+    Ok(packed)
 }
 
 async fn encode_token_features<B: Backend>(

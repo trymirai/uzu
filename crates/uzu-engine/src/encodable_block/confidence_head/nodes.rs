@@ -47,6 +47,18 @@ impl<B: Backend> Nodes<B> {
         })
     }
 
+    /// The pool parameters in the order of the packed round weights.
+    pub fn parameters(&self) -> [&B::GlobalGpuBuffer; 6] {
+        [
+            &self.pool_entry_weights,
+            &self.pool_entry_biases,
+            &self.pool_hidden_weights,
+            &self.pool_hidden_biases,
+            &self.pool_out_weights,
+            &self.pool_out_biases,
+        ]
+    }
+
     pub fn encode(
         &self,
         residual_logits: impl BufferRef<Backend = B>,

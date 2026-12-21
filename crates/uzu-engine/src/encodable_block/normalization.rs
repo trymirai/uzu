@@ -137,6 +137,11 @@ impl<B: Backend> Normalization<B> {
         })
     }
 
+    /// (scales, biases, epsilon, scale offset) of the affine normalization, for kernels that fuse it.
+    pub fn affine(&self) -> (Option<&B::GlobalGpuBuffer>, Option<&B::GlobalGpuBuffer>, f32, f32) {
+        (self.scales.as_ref(), self.biases.as_ref(), self.epsilon, self.scale_offset.unwrap_or(0.0))
+    }
+
     pub fn encode(
         &self,
         input: impl BufferRef<Backend = B>,

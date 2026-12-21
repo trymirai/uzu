@@ -74,9 +74,22 @@ PUBLIC KERNEL(ConfidenceHeadTreeAttention)(
   const uint splits = METAL_SIMD_SIZE / quads;
   float4 value = 0.0f;
   const device bfloat* v = qkv + 2 * width + head * head_dim + 4 * group;
-  for (uint key = split; key < rows; key += splits) {
+  // four keys per iteration with independent accumulators, so that their value loads are in flight together
+  float4 value1 = 0.0f, value2 = 0.0f, value3 = 0.0f;
+  uint key = split;
+  for (; key + 3 * splits < rows; key += 4 * splits) {
+    value += memory.weights[key] * float4(*reinterpret_cast<const device bfloat4*>(v + key * 3 * width));
+    value1 += memory.weights[key + splits] *
+              float4(*reinterpret_cast<const device bfloat4*>(v + (key + splits) * 3 * width));
+    value2 += memory.weights[key + 2 * splits] *
+              float4(*reinterpret_cast<const device bfloat4*>(v + (key + 2 * splits) * 3 * width));
+    value3 += memory.weights[key + 3 * splits] *
+              float4(*reinterpret_cast<const device bfloat4*>(v + (key + 3 * splits) * 3 * width));
+  }
+  for (; key < rows; key += splits) {
     value += memory.weights[key] * float4(*reinterpret_cast<const device bfloat4*>(v + key * 3 * width));
   }
+  value = (value + value1) + (value2 + value3);
   for (uint offset = quads; offset < METAL_SIMD_SIZE; offset *= 2) {
     value += simd_shuffle_down(value, ushort(offset));
   }

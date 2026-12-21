@@ -6,7 +6,7 @@ mod tree_attention;
 
 use edges::Edges;
 pub use error::ConfidenceHeadError;
-pub use head::{ConfidenceHead, ConfidenceHeadStep};
+pub use head::{ConfidenceHead, ConfidenceHeadRoundShape, ConfidenceHeadStep};
 use nodes::Nodes;
 use tree_attention::TreeAttention;
 

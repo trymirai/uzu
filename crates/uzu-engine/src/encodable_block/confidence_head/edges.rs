@@ -68,6 +68,24 @@ impl<B: Backend> Edges<B> {
         })
     }
 
+    /// The edge parameters in the order of the packed round weights.
+    pub fn parameters(&self) -> [&B::GlobalGpuBuffer; 12] {
+        [
+            &self.slot_stats,
+            &self.input_norm,
+            &self.entry_weights,
+            &self.entry_biases,
+            &self.block_norm,
+            &self.up_weights,
+            &self.up_biases,
+            &self.down_weights,
+            &self.down_biases,
+            &self.final_norm,
+            &self.readout_weights,
+            &self.readout_biases,
+        ]
+    }
+
     pub fn encode(
         &self,
         node_metadata: Option<impl BufferRef<Backend = B>>,
