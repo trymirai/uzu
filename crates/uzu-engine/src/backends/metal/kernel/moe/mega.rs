@@ -14,7 +14,7 @@ use crate::{
             command_buffer::MetalCommandBufferEncoding,
             context::MetalContext,
             error::MetalError,
-            gpu_types::moe::{MoeMatmul, MoeScratch},
+            gpu_types::{matmul::MetalMatmul, moe::MoeScratch},
             kernel::{
                 MoeMegaMetalKernel, MoePrepareExpertsMetalKernel, MoePrepareRouterMetalKernel,
                 moe::{GlobalGpuBuffer, MoeIntermediates, MoeShape, ScratchBuffer},
@@ -62,18 +62,12 @@ impl MoeShape {
         &self,
         context: &MetalContext,
         batch_dim: u32,
-    ) -> MoeMatmul {
-        let matrix = if context.supports_mxu_narrow_tile_sizes {
-            MoeMatmul::Mxu8x16x16
-        } else if context.supports_mxu {
-            MoeMatmul::Mxu16x16x16
-        } else {
-            MoeMatmul::SimdMat8x8x8
-        };
+    ) -> MetalMatmul {
+        let matrix = MetalMatmul::best_for(context);
         if batch_dim > 4 || (context.supports_mxu && (batch_dim > 2 || self.expert_format == MoeExpertFormat::MiraiS)) {
             matrix
         } else {
-            MoeMatmul::Simd
+            MetalMatmul::Simd
         }
     }
 
@@ -82,9 +76,9 @@ impl MoeShape {
         &self,
         context: &MetalContext,
         batch_dim: u32,
-        matmul: MoeMatmul,
+        matmul: MetalMatmul,
     ) -> u32 {
-        if batch_dim == 1 || (batch_dim <= 4 && matmul != MoeMatmul::Mxu8x16x16) {
+        if batch_dim == 1 || (batch_dim <= 4 && matmul != MetalMatmul::Mxu8x16x16) {
             return 1;
         }
         let side = if matmul.is_mxu() {
@@ -211,7 +205,7 @@ impl MoeMega {
             (matmul, router_parts)
         };
         // Even a sparse verifier batch can select the same expert for several rows.
-        let mxu = matches!(matmul, MoeMatmul::Mxu16x16x16 | MoeMatmul::Mxu8x16x16);
+        let mxu = matmul.is_mxu();
         let group_routes = batch_dim > 4 || (batch_dim > 1 && (mxu || pairs > routed / 8));
 
         // The kernel counts and waits from its first instruction, so what it counts in is zeroed here: the expert

@@ -53,13 +53,6 @@ typedef struct {
   const device uint32_t* _Nullable down_output_signs;
 } MoeWeights;
 
-enum class MoeMatmul : uint32_t {
-  Simd = 0,
-  SimdMat8x8x8 = 1,
-  Mxu16x16x16 = 2,
-  Mxu8x16x16 = 3,
-};
-
 typedef struct {
   device atomic_float* _Nullable logits;
   device atomic_float* _Nonnull down_accum;

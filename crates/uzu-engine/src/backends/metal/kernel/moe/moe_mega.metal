@@ -1,22 +1,23 @@
 #include "../common/mega.h"
+#include "../generated/matmul.h"
 #include "moe_common.h"
 
 #define MOE_SIMDGROUPS 4
 
-using uzu::moe::MoeMatmul;
+using uzu::matmul::MetalMatmul;
 
-constexpr bool is_mxu(MoeMatmul matmul) {
+constexpr bool is_mxu(MetalMatmul matmul) {
   switch (matmul) {
-  case MoeMatmul::Mxu16x16x16:
-  case MoeMatmul::Mxu8x16x16:
+  case MetalMatmul::Mxu16x16x16:
+  case MetalMatmul::Mxu8x16x16:
     return true;
-  case MoeMatmul::Simd:
-  case MoeMatmul::SimdMat8x8x8:
+  case MetalMatmul::Simd:
+  case MetalMatmul::SimdMat8x8x8:
     return false;
   }
 }
 
-constexpr uint matrix_side(MoeMatmul matmul) { return is_mxu(matmul) ? 16u : 8u; }
+constexpr uint matrix_side(MetalMatmul matmul) { return is_mxu(matmul) ? 16u : 8u; }
 
 struct MoeShape {
   uint batch, model_dim, hidden_dim, num_shared, num_routed, num_routed_active;
@@ -528,20 +529,20 @@ METAL_FUNC void project_tiled_simd(
   }
 }
 
-template <MoeMatmul MATMUL, typename Projection>
+template <MetalMatmul MATMUL, typename Projection>
 METAL_FUNC void project_expert_block(WorkChunk w, Projection projection) {
   // One row uses the dot product. Multiple rows share a weight tile on the matrix unit.
   if (projection.ctx.sh.batch == 1u && !is_mxu(MATMUL)) {
     projection.dot({w.token_slot(projection.ctx.grouped_pairs, 0)});
     return;
   }
-  if constexpr (MATMUL == MoeMatmul::Mxu16x16x16) {
+  if constexpr (MATMUL == MetalMatmul::Mxu16x16x16) {
     if (projection.ctx.sh.expert_format != MoeExpertFormat::MiraiS && projection.ctx.sh.batch <= 4 && w.chunk_m == 1) {
       projection.dot({w.token_slot(projection.ctx.grouped_pairs, 0)});
       return;
     }
   }
-  if constexpr (MATMUL == MoeMatmul::Mxu8x16x16) {
+  if constexpr (MATMUL == MetalMatmul::Mxu8x16x16) {
     if (w.chunk_m <= 8) {
       projection.matrix_narrow(w);
       return;
@@ -554,7 +555,7 @@ METAL_FUNC void project_expert_block(WorkChunk w, Projection projection) {
       projection.template matrix<1>(w);
     return;
   }
-  if constexpr (MATMUL == MoeMatmul::SimdMat8x8x8) {
+  if constexpr (MATMUL == MetalMatmul::SimdMat8x8x8) {
     if (w.chunk_m > 4) {
       projection.matrix_simd8(w);
       return;
@@ -1170,7 +1171,7 @@ struct DownBlock {
   }
 };
 
-template <MoeMatmul MATMUL>
+template <MetalMatmul MATMUL>
 METAL_FUNC void down_resident_block(MoeCtx ctx, uint expert, uint slot, uint block, uint sg, uint lane) {
   float score = ctx.expert_scores[slot];
   if (ctx.sh.expert_format == MoeExpertFormat::MiraiS) {
@@ -1178,7 +1179,7 @@ METAL_FUNC void down_resident_block(MoeCtx ctx, uint expert, uint slot, uint blo
     TailBitingSlice mat = ctx.down_tail_biting(expert);
     auto out = ctx.tgm + sg * 32u;
     WorkChunk single{slot, block, slot, 1, false};
-    if constexpr (MATMUL == MoeMatmul::Mxu8x16x16) {
+    if constexpr (MATMUL == MetalMatmul::Mxu8x16x16) {
       project_mirai_s_nax_int8<1, true>(
           ctx.grouped_pairs,
           single,
@@ -1191,7 +1192,7 @@ METAL_FUNC void down_resident_block(MoeCtx ctx, uint expert, uint slot, uint blo
           [&](uint2 pair) { return pair.y; },
           [&](uint, uint col, float4 v) { *reinterpret_cast<threadgroup float4*>(out + col) = v; }
       );
-    } else if constexpr (MATMUL == MoeMatmul::Mxu16x16x16) {
+    } else if constexpr (MATMUL == MetalMatmul::Mxu16x16x16) {
       project_mirai_s_nax_int8<1, false>(
           ctx.grouped_pairs,
           single,
@@ -1247,7 +1248,7 @@ METAL_FUNC void down_resident_block(MoeCtx ctx, uint expert, uint slot, uint blo
   ExpertSlice mat = ctx.down_expert(expert);
   uint base = block * 32;
   auto out = ctx.tgm + sg * 32;
-  if constexpr (MATMUL == MoeMatmul::Mxu8x16x16) {
+  if constexpr (MATMUL == MetalMatmul::Mxu8x16x16) {
     WorkChunk single{slot, block, slot, 1, false};
     project_nax_narrow<2>(
         ctx,
@@ -1259,7 +1260,7 @@ METAL_FUNC void down_resident_block(MoeCtx ctx, uint expert, uint slot, uint blo
         [&](uint2 pair) { return pair.y; },
         [&](uint, uint col, float4 v) { *reinterpret_cast<threadgroup float4*>(out + col) = v * score; }
     );
-  } else if constexpr (MATMUL == MoeMatmul::Mxu16x16x16) {
+  } else if constexpr (MATMUL == MetalMatmul::Mxu16x16x16) {
     WorkChunk single{slot, block, slot, 1, false};
     for (uint r = 0; r < 32; r += 16)
       project_nax<1>(
@@ -1318,7 +1319,7 @@ METAL_FUNC void clear_down_accum(
     grid_publish(&sync.accum_cleared);
 }
 
-template <MoeMatmul MATMUL>
+template <MetalMatmul MATMUL>
 METAL_FUNC void run_down_projection(
     MoeCtx ctx,
     device BatchSync& sync,
@@ -1386,7 +1387,7 @@ METAL_FUNC void run_down_projection(
   }
 }
 
-template <MoeMatmul MATMUL>
+template <MetalMatmul MATMUL>
 METAL_FUNC void decode_token(MoeCtx ctx, uint workers, uint simdgroups, uint worker, uint simdgroup, uint lane) {
   const MoeShape sh = ctx.sh;
   uint active = sh.num_active();
@@ -1427,7 +1428,7 @@ METAL_FUNC void decode_token(MoeCtx ctx, uint workers, uint simdgroups, uint wor
   } else {
     uint readers = route_cap - route_workers;
     if (worker >= route_workers)
-      read_ahead<MATMUL != MoeMatmul::SimdMat8x8x8>(
+      read_ahead<MATMUL != MetalMatmul::SimdMat8x8x8>(
           ctx,
           ctx.arrivals,
           route_workers,
@@ -1498,13 +1499,13 @@ METAL_FUNC void decode_token(MoeCtx ctx, uint workers, uint simdgroups, uint wor
 // `router_weights` are packed in 256-column stripes.
 // Expert projections use MiraiM (affine U4 + H32), MiraiS (tail-biting trellis + H128), or Nvfp4 (16-weight scale
 // groups). MXU devices read the 16-row weight tiles produced by MoePrepareExperts for MiraiM/Nvfp4.
-template <uzu::moe::MoeMatmul MATMUL>
+template <uzu::matmul::MetalMatmul MATMUL>
 VARIANTS(
     MATMUL,
-    MoeMatmul::Simd,
-    MoeMatmul::SimdMat8x8x8,
-    MoeMatmul::Mxu16x16x16,
-    MoeMatmul::Mxu8x16x16
+    MetalMatmul::Simd,
+    MetalMatmul::SimdMat8x8x8,
+    MetalMatmul::Mxu16x16x16,
+    MetalMatmul::Mxu8x16x16
 )
 PERSISTENT
 KERNEL(MoeMega)(
@@ -1617,7 +1618,7 @@ KERNEL(MoeMega)(
   // The scalar router can overlap the entire shared gate/up projection when enough MXU threadgroups are idle.
   uint idle = free_end - min(free_begin, free_end);
   uint shared_blocks = num_shared_experts * ctx.sh.hidden_blocks();
-  bool project_shared = router_side > 1 || (MATMUL == MoeMatmul::Mxu16x16x16 && idle >= shared_blocks);
+  bool project_shared = router_side > 1 || (MATMUL == MetalMatmul::Mxu16x16x16 && idle >= shared_blocks);
   uint shared_done = project_shared ? min(idle, shared_blocks) : 0u;
   auto gate_up = [&](WorkChunk w) {
     uint h_block = w.block_idx * 32u;
@@ -1640,7 +1641,7 @@ KERNEL(MoeMega)(
     if (router_side == 1) {
       uint readers = workers - min(workers, free_begin);
       if (worker >= free_begin)
-        read_ahead<MATMUL != MoeMatmul::SimdMat8x8x8>(
+        read_ahead<MATMUL != MetalMatmul::SimdMat8x8x8>(
             ctx,
             arrivals,
             free_begin,

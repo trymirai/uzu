@@ -2,9 +2,13 @@ use crate::{
     backends::{
         common::{
             Backend, BufferMut, BufferRef, CommandBufferEncoding, Kernels,
-            gpu_types::moe::{MoeRoutingMode, MoeWeights},
+            gpu_types::{
+                gated_residual::{GatedResidualReadWeights, GatedResidualWeightsFormat},
+                moe::{MoeRoutingMode, MoeWeights},
+            },
             kernel::{
                 AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, Unsupported,
+                gated_residual::{GatedResidualPendingWrite, GatedResidualReadKernel},
                 kv_layout::KVLayout,
                 matmul::{MatmulArguments, MatmulKernel},
                 moe::{MoeExpertActivation, MoeExpertConfig, MoeKernel},
@@ -28,6 +32,7 @@ impl Kernels<WebGPU> for WebGPUKernels {
     type DeltaNetChunkedPrefill = Unsupported<WebGPU>;
     type DeltaNetTreeVerify = Unsupported<WebGPU>;
     type MatmulKernel = Unsupported<WebGPU>;
+    type GatedResidualReadKernel = Unsupported<WebGPU>;
     type MoeKernel = Unsupported<WebGPU>;
     type RadixTopKSmall = Unsupported<WebGPU>;
 }
@@ -114,6 +119,35 @@ impl MoeKernel<WebGPU> for Unsupported<WebGPU> {
         _weights: MoeWeights<'_, WebGPU>,
         _output: &mut <WebGPU as Backend>::ScratchBuffer,
         _batch_dim: u32,
+        _command_buffer: &mut WebGPUCommandBufferEncoding,
+    ) -> Result<(), WebGPUError> {
+        unreachable!()
+    }
+}
+
+impl GatedResidualReadKernel<WebGPU> for Unsupported<WebGPU> {
+    fn new(
+        _context: &WebGPUContext,
+        _model_dim: u32,
+        _stream_count: u32,
+        _low_rank_dim: u32,
+        _norm_epsilon: f32,
+        _norm_scale_offset: f32,
+        _has_write_gate: bool,
+        _has_output_rht: bool,
+        _weights_format: GatedResidualWeightsFormat,
+    ) -> Result<Self, WebGPUError> {
+        Err(WebGPUError::NotSupported)
+    }
+
+    fn encode(
+        &self,
+        _stream: impl BufferMut<WebGPU>,
+        _pending_write: Option<GatedResidualPendingWrite<impl BufferRef<WebGPU>, impl BufferRef<WebGPU>>>,
+        _batch_dim: u32,
+        _weights: GatedResidualReadWeights<'_, WebGPU>,
+        _output: &mut <WebGPU as Backend>::ScratchBuffer,
+        _write_gates: Option<&mut <WebGPU as Backend>::ScratchBuffer>,
         _command_buffer: &mut WebGPUCommandBufferEncoding,
     ) -> Result<(), WebGPUError> {
         unreachable!()
