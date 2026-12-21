@@ -245,7 +245,7 @@ impl<B: Backend> VisionModel<B> {
             &config.encoder_config.merger_mlp_config,
             &parameter_tree.subtree("merger_mlp"),
             merged_dim,
-            config.encoder_config.merger_hidden_dim,
+            merged_dim,
             config.encoder_config.output_dim,
             context,
         )

@@ -9,12 +9,6 @@ use crate::{
 };
 
 #[uzu_config]
-pub enum AxisOrder {
-    HeightWidth,
-    WidthHeight,
-}
-
-#[uzu_config]
 pub struct RgbColor {
     pub red: u32,
     pub green: u32,
@@ -33,8 +27,6 @@ pub struct VisionRoPEConfig {
     ty: monostate::MustBe!("VisionRoPEConfig"),
     pub base: f32,
     pub head_dim: u32,
-    pub axis_order: AxisOrder,
-    pub interleaved: bool,
     pub position_offset: u32,
 }
 
@@ -44,7 +36,6 @@ pub struct VisionLayerConfig {
     pub attention_config: AttentionConfig,
     pub pre_mlp_norm_config: NormalizationConfig,
     pub mlp_config: UngatedMLPConfig,
-    pub has_layer_scale: bool,
 }
 
 #[uzu_config]
@@ -57,7 +48,6 @@ pub struct VisionEncoderConfig {
     pub rope_config: VisionRoPEConfig,
     pub layer_configs: Box<[VisionLayerConfig]>,
     pub merger_norm_config: Option<NormalizationConfig>,
-    pub merger_hidden_dim: u32,
     pub merger_mlp_config: UngatedMLPConfig,
     pub in_channels: u32,
     pub temporal_patch_size: u32,
