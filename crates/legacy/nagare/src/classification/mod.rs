@@ -23,7 +23,7 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::util::helpers::model_reference;
 
-#[bindings::export(Enumeration)]
+#[mirai_bindings::export(Enumeration)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ClassificationSessionState {
     Idle,
@@ -38,7 +38,7 @@ struct InstanceHolder {
     _checkpoint: Option<Checkpoint>,
 }
 
-#[bindings::export(Class)]
+#[mirai_bindings::export(Class)]
 #[derive(Clone)]
 pub struct ClassificationSession {
     holder: Arc<Mutex<InstanceHolder>>,
@@ -88,14 +88,14 @@ impl ClassificationSession {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl ClassificationSession {
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub async fn state(&self) -> ClassificationSessionState {
         *self.state.lock().await
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn classify(
         &self,
         input: Vec<ClassificationMessage>,

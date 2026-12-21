@@ -20,39 +20,37 @@ bindings = [
     "bindings-wasm",
 ]
 bindings-uniffi = [
-    "bindings-types/bindings-uniffi",
+    "mirai-bindings/bindings-uniffi",
     "shoji/bindings-uniffi",
     "dep:async-trait",
     "dep:uniffi",
 ]
 bindings-napi = [
-    "bindings-types/bindings-napi",
+    "mirai-bindings/bindings-napi",
     "shoji/bindings-napi",
     "dep:napi",
     "dep:napi-derive",
     "dep:napi-build",
 ]
 bindings-pyo3 = [
-    "bindings-types/bindings-pyo3",
+    "mirai-bindings/bindings-pyo3",
     "shoji/bindings-pyo3",
     "dep:pyo3",
     "dep:pyo3-build-config",
     "dep:pyo3-async-runtimes",
     "dep:pyo3-stub-gen",
-    "dep:inventory",
 ]
 bindings-wasm = [
-    "bindings-types/bindings-wasm",
+    "mirai-bindings/bindings-wasm",
     "shoji/bindings-wasm",
     "dep:wasm-bindgen",
     "dep:wasm-bindgen-futures",
 ]
 
 [dependencies]
-bindings-types = { workspace = true, optional = true }
 bon.workspace = true
 kiban.workspace = true
-bindings.workspace = true
+mirai-bindings.workspace = true
 blake3.workspace = true
 nagare-macros.workspace = true
 shoji.workspace = true
@@ -75,7 +73,6 @@ napi-derive = { workspace = true, optional = true }
 pyo3 = { workspace = true, optional = true }
 pyo3-async-runtimes = { workspace = true, optional = true }
 pyo3-stub-gen = { workspace = true, optional = true }
-inventory = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
 wasm-bindgen-futures = { workspace = true, optional = true }
 

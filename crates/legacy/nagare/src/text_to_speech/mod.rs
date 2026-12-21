@@ -17,7 +17,7 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::util::helpers::model_reference;
 
-#[bindings::export(Enumeration)]
+#[mirai_bindings::export(Enumeration)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TextToSpeechSessionStreamChunk {
     Output {
@@ -28,16 +28,16 @@ pub enum TextToSpeechSessionStreamChunk {
     },
 }
 
-#[bindings::export(Class(Stream))]
+#[mirai_bindings::export(Class(Stream))]
 #[derive(Clone)]
 pub struct TextToSpeechSessionStream {
     receiver: Arc<Mutex<mpsc::UnboundedReceiver<Result<TextToSpeechOutput, TextToSpeechSessionError>>>>,
     cancel_token: CancelToken,
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl TextToSpeechSessionStream {
-    #[bindings::export(Method(StreamNext))]
+    #[mirai_bindings::export(Method(StreamNext))]
     pub async fn next(&self) -> Option<TextToSpeechSessionStreamChunk> {
         match self.receiver.lock().await.recv().await {
             Some(Ok(output)) => Some(TextToSpeechSessionStreamChunk::Output {
@@ -50,13 +50,13 @@ impl TextToSpeechSessionStream {
         }
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn cancel_token(&self) -> CancelToken {
         self.cancel_token.clone()
     }
 }
 
-#[bindings::export(Enumeration)]
+#[mirai_bindings::export(Enumeration)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TextToSpeechSessionState {
     Idle,
@@ -70,7 +70,7 @@ struct InstanceHolder {
     _checkpoint: Option<Checkpoint>,
 }
 
-#[bindings::export(Class)]
+#[mirai_bindings::export(Class)]
 #[derive(Clone)]
 pub struct TextToSpeechSession {
     holder: Arc<Mutex<InstanceHolder>>,
@@ -117,14 +117,14 @@ impl TextToSpeechSession {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl TextToSpeechSession {
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub async fn state(&self) -> TextToSpeechSessionState {
         *self.state.lock().await
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn synthesize(
         &self,
         input: String,
@@ -154,7 +154,7 @@ impl TextToSpeechSession {
         })
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn synthesize_stream(
         &self,
         input: String,

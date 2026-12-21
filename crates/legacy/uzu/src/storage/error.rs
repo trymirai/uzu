@@ -1,6 +1,6 @@
 use shoji::types::model::ModelIdentifier;
 
-#[bindings::export(Error)]
+#[mirai_bindings::export(Error)]
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum StorageError {

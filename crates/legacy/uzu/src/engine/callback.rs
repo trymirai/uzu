@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 pub type EngineCallbackType = Box<dyn Fn() + Send + Sync>;
 
-#[bindings::export(Class)]
+#[mirai_bindings::export(Class)]
 #[derive(Clone)]
 pub struct EngineCallback {
     callback: Arc<EngineCallbackType>,
@@ -20,9 +20,9 @@ impl EngineCallback {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl EngineCallback {
-    #[bindings::export(Method(FactoryWithCallback))]
+    #[mirai_bindings::export(Method(FactoryWithCallback))]
     pub fn create(callback: Box<dyn Fn() + Send + Sync>) -> Self {
         Self::new(callback)
     }

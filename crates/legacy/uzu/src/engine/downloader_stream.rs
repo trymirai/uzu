@@ -4,7 +4,7 @@ use crate::{helpers::SharedAccess, storage::DownloadState};
 
 /// The states of a model while work on it is in progress, ending with the state it settles in.
 /// A model nothing is being done to yields no states.
-#[bindings::export(Class(Stream))]
+#[mirai_bindings::export(Class(Stream))]
 #[derive(Clone)]
 pub struct DownloaderStream {
     states: SharedAccess<States>,
@@ -30,9 +30,9 @@ impl DownloaderStream {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl DownloaderStream {
-    #[bindings::export(Method(StreamNext))]
+    #[mirai_bindings::export(Method(StreamNext))]
     pub async fn next(&self) -> Option<DownloadState> {
         let mut states = self.states.lock().await;
         let (mut receiver, was_in_progress) = match std::mem::replace(&mut *states, States::Ended) {
