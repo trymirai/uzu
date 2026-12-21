@@ -62,13 +62,13 @@ pub struct MoeWeights<'a, B: Backend> {
     pub shared_down_zero_points: Option<&'a B::GlobalGpuBuffer>,
     #[buffer(type = f32)]
     pub shared_down_global_scales: Option<&'a B::GlobalGpuBuffer>,
-    #[buffer(type = i32)]
+    #[buffer(type = u32)]
     pub up_output_signs: Option<&'a B::GlobalGpuBuffer>,
-    #[buffer(type = i32)]
+    #[buffer(type = u32)]
     pub down_input_signs: Option<&'a B::GlobalGpuBuffer>,
-    #[buffer(type = i32)]
+    #[buffer(type = u32)]
     pub down_output_signs: Option<&'a B::GlobalGpuBuffer>,
-    #[buffer(type = i32)]
+    #[buffer(type = u32)]
     pub input_signs: Option<&'a B::GlobalGpuBuffer>,
     #[buffer(type = f32)]
     pub codebooks: Option<&'a B::GlobalGpuBuffer>,

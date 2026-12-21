@@ -20,7 +20,10 @@ use crate::{
     data_type::{DataType, DataTypeRepr},
     tests::{
         assert::assert_eq_float,
-        helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, for_each_backend, for_each_non_cpu_backend},
+        helpers::{
+            buffer_to_vec, create_buffer, create_buffer_with_data, create_sign_buffer, for_each_backend,
+            for_each_non_cpu_backend,
+        },
     },
 };
 
@@ -67,7 +70,7 @@ fn run_interleaved<T: DataTypeRepr + Float, B: Backend>(
     let fused_length = (input.batch_dim * 2 * input.gated_dim) as usize;
     let output_length = (input.batch_dim * input.gated_dim) as usize;
     let fused_up = create_buffer_with_data::<B, T>(&context, &input.fused_up[..fused_length]);
-    let hadamard_factors = create_buffer_with_data::<B, i32>(&context, &input.hadamard_factors);
+    let hadamard_factors = create_sign_buffer::<B>(&context, &input.hadamard_factors);
     let mut output = create_buffer::<B, T>(&context, output_length);
 
     let mut command_buffer = context.create_command_buffer(None, None).expect("create command buffer");
@@ -129,7 +132,7 @@ fn run_nibble_grouped_quantized<B: Backend>(
 ) -> (Vec<i8>, Vec<f32>) {
     let context = block_on(B::Context::new()).expect("create context");
     let act_operand = create_buffer_with_data::<B, bf16>(&context, &input.fused_up);
-    let factors = create_buffer_with_data::<B, i32>(&context, &input.hadamard_factors);
+    let factors = create_sign_buffer::<B>(&context, &input.hadamard_factors);
     let mut values = create_buffer::<B, i8>(&context, (input.batch_dim * input.gated_dim) as usize);
     let mut scales = create_buffer::<B, f32>(&context, (input.batch_dim * input.gated_dim / 128) as usize);
     let kernel = GatedActMul::<B>::quantized(

@@ -19,6 +19,6 @@ mod separable_causal_conv_test;
 mod short_conv;
 mod tensor_add_bias_test;
 mod tensor_add_scale_test;
-mod trellis_test;
-mod vision_test;
+mod trellis_open_test;
+mod vision;
 mod weaver;

@@ -2,7 +2,7 @@ use half::bf16;
 use rand::{RngExt, rngs::SmallRng};
 
 use crate::{
-    backends::common::{Backend, gpu_types::moe::MoeExpertFormat, kernel::matmul::TrellisFormat},
+    backends::common::{Backend, gpu_types::moe::MoeExpertFormat, kernel::matmul::OpenTrellisLayout},
     tests::helpers::create_buffer_with_data,
 };
 
@@ -58,7 +58,7 @@ impl ProjectionParameters {
         let mut table = Vec::with_capacity(2 * experts);
         let mut bytes = 0u32;
         for expert in 0..experts {
-            let format = TrellisFormat {
+            let format = OpenTrellisLayout {
                 vector_width: 2,
                 transition_bits: bits(expert),
                 restart_columns: None,

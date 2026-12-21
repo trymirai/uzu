@@ -12,7 +12,7 @@ import generated.quantization_method;
   [[Optional("table_kind != EmbeddingTableKind::Dense")]] StructuredBuffer<T> scales,
   [[Optional("table_kind == EmbeddingTableKind::Quantized && quantization_method == QuantizationMethod::ScaleZeroPoint")]] StructuredBuffer<uint8_t> zero_points,
   [[Optional("table_kind == EmbeddingTableKind::Quantized && quantization_method == QuantizationMethod::ScaleBias")]] StructuredBuffer<T> biases,
-  [[Optional("hadamard_size != 0")]] StructuredBuffer<int32_t> hadamard_factors,
+  [[Optional("hadamard_size != 0")]] StructuredBuffer<uint32_t> hadamard_factors,
   [[Optional("table_kind == EmbeddingTableKind::D4S4")]] StructuredBuffer<uint8_t> ladder_indices,
   [[Optional("table_kind == EmbeddingTableKind::D4S4")]] StructuredBuffer<half> ladder,
   [[Optional("table_kind == EmbeddingTableKind::D4S4")]] StructuredBuffer<vector<int8_t, 4>> codebook,

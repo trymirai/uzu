@@ -5,7 +5,7 @@ import common.workgroup_reduction;
 import generated.activation_type;
 import generated.constants;
 import generated.moe;
-import matmul.common.trellis;
+import matmul.common.trellis_open;
 
 static const uint MOE_THREADS = 256;
 static const uint MOE_MAX_ROUTED = 1024;
@@ -44,10 +44,10 @@ void atomic_add(Ptr<uint, Access.ReadWrite> values, uint index, float value) {
 
 // One output channel per invocation, rounded to bf16. MiraiM channels first undo the rotation of their 32-channel
 // block and apply their signs; `channel` must be in bounds for every invocation.
-bf16 down_output(float value, Ptr<int, Access.Read> down_output_signs, uint channel, MoeExpertFormat format) {
+bf16 down_output(float value, Ptr<uint, Access.Read> down_output_signs, uint channel, MoeExpertFormat format) {
   var result = value;
   if (format == MoeExpertFormat.MiraiM) {
-    result = hadamard_transform<MOE_THREADS>(result) * float(down_output_signs[channel]);
+    result = hadamard_transform<MOE_THREADS>(result) * hadamard_sign(down_output_signs, channel);
   }
   return bf16.fromFloat(result);
 }
@@ -217,7 +217,7 @@ struct Projection {
       let levels = biased_weights(final_fold(hash_without_final_fold((bits >> (start % 8)) & 0xFFFF)));
       [ForceUnroll]
       for (uint i = 0; i < 2; i++) {
-        let level = float(int((levels >> (8 * i)) & 0xFF) - int(TRELLIS_LEVEL_BIAS));
+        let level = float(int((levels >> (8 * i)) & 0xFF) - int(OPEN_TRELLIS_LEVEL_BIAS));
         chunk[state_index * 2 + i] = fma(scale, level, codebook[1 + (state_index * 2 + i) % 4]);
       }
     }
@@ -462,7 +462,7 @@ bool load_chunk(
 [[Precondition("encode", "dimension.is_power_of_two() && dimension <= 2048")]]
 func MoeRotate<T : IStorageFloat>(
   Ptr<T, Access.Read> input,
-  Ptr<int, Access.Read> signs,
+  Ptr<uint, Access.Read> signs,
   Ptr<T, Access.ReadWrite> output,
   uint rows,
   uint dimension,
@@ -471,7 +471,7 @@ func MoeRotate<T : IStorageFloat>(
 ) {
   typealias S = WorkgroupScratch<float, 2048>;
   for (uint i = tid; i < dimension; i += MOE_THREADS) {
-    S.data[i] = input[row * dimension + i].toFloat() * float(signs[i]);
+    S.data[i] = input[row * dimension + i].toFloat() * hadamard_sign(signs, i);
   }
   GroupMemoryBarrierWithGroupSync();
   for (uint stride = 1; stride < dimension; stride <<= 1) {
@@ -503,8 +503,8 @@ void up_gate<let TOKENS : uint>(
   Ptr<uint8_t, Access.Read> shared_scales,
   Ptr<uint8_t, Access.Read> shared_zero_points,
   Ptr<float, Access.Read> shared_global_scales,
-  Ptr<int, Access.Read> up_output_signs,
-  Ptr<int, Access.Read> down_input_signs,
+  Ptr<uint, Access.Read> up_output_signs,
+  Ptr<uint, Access.Read> down_input_signs,
   Ptr<float, Access.Read> codebooks,
   Ptr<float, Access.ReadWrite> hidden,
   uint model_dim,
@@ -566,7 +566,7 @@ void up_gate<let TOKENS : uint>(
       let valid = index < count * 64;
       let rotated = hadamard_transform<MOE_THREADS>(valid ? moe_rows[min(index, count * 64 - 1)] : 0.0);
       if (valid) {
-        moe_rows[index] = rotated * float(up_output_signs[(index % 64 < 32 ? 0 : hidden_dim) + hidden_block * 32 + index % 32]);
+        moe_rows[index] = rotated * hadamard_sign(up_output_signs, (index % 64 < 32 ? 0 : hidden_dim) + hidden_block * 32 + index % 32);
       }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -585,7 +585,7 @@ void up_gate<let TOKENS : uint>(
       let gate = clamp(moe_rows[token * 64 + 32 + index % 32], gate_min, gate_max);
       let activated = has_gate_soft_cap ? apply_soft_cap(gate, gate_soft_cap) * sigmoid(alpha * gate)
                                         : activate(gate, act_type, alpha);
-      value = format == MoeExpertFormat.MiraiM ? up * activated * float(down_input_signs[column])
+      value = format == MoeExpertFormat.MiraiM ? up * activated * hadamard_sign(down_input_signs, column)
                                                 : round_to<bf16>(up * activated);
     }
     if (format == MoeExpertFormat.MiraiM) {
@@ -610,8 +610,8 @@ func MoeUpGate(
   [[Optional("num_shared > 0")]] Ptr<uint8_t, Access.Read> shared_scales,
   [[Optional("num_shared > 0 && format != MoeExpertFormat::Nvfp4")]] Ptr<uint8_t, Access.Read> shared_zero_points,
   [[Optional("num_shared > 0 && format == MoeExpertFormat::Nvfp4")]] Ptr<float, Access.Read> shared_global_scales,
-  [[Optional("format == MoeExpertFormat::MiraiM")]] Ptr<int, Access.Read> up_output_signs,
-  [[Optional("format != MoeExpertFormat::Nvfp4")]] Ptr<int, Access.Read> down_input_signs,
+  [[Optional("format == MoeExpertFormat::MiraiM")]] Ptr<uint, Access.Read> up_output_signs,
+  [[Optional("format != MoeExpertFormat::Nvfp4")]] Ptr<uint, Access.Read> down_input_signs,
   [[Optional("format == MoeExpertFormat::MiraiS")]] Ptr<float, Access.Read> codebooks,
   Ptr<float, Access.ReadWrite> hidden,
   uint batch,
@@ -663,8 +663,8 @@ func MoeUpGateGrouped(
   [[Optional("num_shared > 0")]] Ptr<uint8_t, Access.Read> shared_scales,
   [[Optional("num_shared > 0 && format != MoeExpertFormat::Nvfp4")]] Ptr<uint8_t, Access.Read> shared_zero_points,
   [[Optional("num_shared > 0 && format == MoeExpertFormat::Nvfp4")]] Ptr<float, Access.Read> shared_global_scales,
-  [[Optional("format == MoeExpertFormat::MiraiM")]] Ptr<int, Access.Read> up_output_signs,
-  [[Optional("format != MoeExpertFormat::Nvfp4")]] Ptr<int, Access.Read> down_input_signs,
+  [[Optional("format == MoeExpertFormat::MiraiM")]] Ptr<uint, Access.Read> up_output_signs,
+  [[Optional("format != MoeExpertFormat::Nvfp4")]] Ptr<uint, Access.Read> down_input_signs,
   [[Optional("format == MoeExpertFormat::MiraiS")]] Ptr<float, Access.Read> codebooks,
   Ptr<float, Access.ReadWrite> hidden,
   uint max_chunks,
@@ -714,7 +714,7 @@ func MoeDown(
   [[Optional("num_shared > 0")]] Ptr<uint8_t, Access.Read> shared_scales,
   [[Optional("num_shared > 0 && format != MoeExpertFormat::Nvfp4")]] Ptr<uint8_t, Access.Read> shared_zero_points,
   [[Optional("num_shared > 0 && format == MoeExpertFormat::Nvfp4")]] Ptr<float, Access.Read> shared_global_scales,
-  [[Optional("format == MoeExpertFormat::MiraiM")]] Ptr<int, Access.Read> down_output_signs,
+  [[Optional("format == MoeExpertFormat::MiraiM")]] Ptr<uint, Access.Read> down_output_signs,
   [[Optional("format == MoeExpertFormat::MiraiS")]] Ptr<float, Access.Read> codebooks,
   Ptr<bf16, Access.ReadWrite> output,
   uint batch,
@@ -814,7 +814,7 @@ func MoeDownGrouped(
 [[Kernel]]
 func MoeOutput(
   Ptr<float, Access.Read> accumulators,
-  [[Optional("format == MoeExpertFormat::MiraiM")]] Ptr<int, Access.Read> down_output_signs,
+  [[Optional("format == MoeExpertFormat::MiraiM")]] Ptr<uint, Access.Read> down_output_signs,
   Ptr<bf16, Access.ReadWrite> output,
   uint batch,
   uint model_dim,

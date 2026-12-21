@@ -4,11 +4,11 @@ use rstest::rstest;
 use uzu_engine_macros::uzu_test;
 
 use crate::{
-    backends::common::{Backend, kernel::matmul::TrellisFormat},
+    backends::common::{Backend, kernel::matmul::OpenTrellisLayout},
     tests::{
         helpers::{create_context, for_each_non_cpu_backend},
-        matmul::trellis::{
-            TrellisOperands, V2_T4, V2_T6, V4_T6, V4_T6_R40, V4_T7, V4_T8, V4_T8_NO_RESTART, assert_matches_cpu,
+        matmul::trellis_open::{
+            OpenTrellisOperands, V2_T4, V2_T6, V4_T6, V4_T6_R40, V4_T7, V4_T8, V4_T8_NO_RESTART, assert_matches_cpu,
             run_backend, run_cpu,
         },
     },
@@ -37,17 +37,17 @@ const CASES: [(usize, usize, usize); 17] = [
 
 fn run_matmul<B: Backend>(
     context: &B::Context,
-    format: TrellisFormat,
+    format: OpenTrellisLayout,
     dimensions: (usize, usize, usize),
     gathered_rows: Option<Range<u32>>,
 ) {
-    let operands = TrellisOperands::new(format, dimensions, gathered_rows);
+    let operands = OpenTrellisOperands::new(format, dimensions, gathered_rows);
     let expected = run_cpu(&operands);
     let actual = run_backend::<B>(context, &operands);
     assert_matches_cpu(&format!("{format:?} {dimensions:?} {} vs cpu", std::any::type_name::<B>()), &expected, &actual);
 }
 
-fn run_shapes<B: Backend>(format: TrellisFormat) {
+fn run_shapes<B: Backend>(format: OpenTrellisLayout) {
     let context = create_context::<B>();
     // A projection's K is a whole number of restart blocks.
     let whole_blocks = |k: usize| k.is_multiple_of(format.restart_columns.unwrap_or(1) as usize);
@@ -72,9 +72,9 @@ fn run_shapes<B: Backend>(format: TrellisFormat) {
 #[case::v4_t7(V4_T7)]
 #[case::v4_t6_r40(V4_T6_R40)]
 #[case::v4_t8_no_restart(V4_T8_NO_RESTART)]
-#[case::v2_t1(TrellisFormat { transition_bits: 1, ..V2_T4 })]
-#[case::v4_t1(TrellisFormat { transition_bits: 1, ..V4_T8_NO_RESTART })]
-#[case::v4_t2(TrellisFormat { transition_bits: 2, ..V4_T8_NO_RESTART })]
-fn trellis_projection_matches_cpu_reference(#[case] format: TrellisFormat) {
+#[case::v2_t1(OpenTrellisLayout { transition_bits: 1, ..V2_T4 })]
+#[case::v4_t1(OpenTrellisLayout { transition_bits: 1, ..V4_T8_NO_RESTART })]
+#[case::v4_t2(OpenTrellisLayout { transition_bits: 2, ..V4_T8_NO_RESTART })]
+fn open_trellis_projection_matches_cpu_reference(#[case] format: OpenTrellisLayout) {
     for_each_non_cpu_backend!(|B| run_shapes::<B>(format));
 }

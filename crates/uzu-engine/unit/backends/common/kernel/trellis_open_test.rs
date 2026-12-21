@@ -8,12 +8,12 @@ use crate::{
     backends::{
         common::{
             Backend, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context, Kernels,
-            gpu_types::trellis::COLUMN_GROUP_COUNT,
-            kernel::{TrellisTransformKernel, mixing_dimension},
+            gpu_types::trellis_open::COLUMN_GROUP_COUNT,
+            kernel::{OpenTrellisTransformKernel, mixing_dimension},
         },
         cpu::Cpu,
     },
-    tests::helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, for_each_backend},
+    tests::helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, create_sign_buffer, for_each_backend},
 };
 
 const MIXING_ENTRY_BOUND: f32 = 0.6;
@@ -46,12 +46,12 @@ fn run<B: Backend>(
     input: &[bf16],
 ) -> (Vec<i8>, Vec<f32>, Vec<f32>) {
     let context = block_on(B::Context::new()).expect("context");
-    let transform =
-        <B::Kernels as Kernels<B>>::TrellisTransformKernel::new(context.as_ref(), columns).expect("trellis transform");
+    let transform = <B::Kernels as Kernels<B>>::OpenTrellisTransformKernel::new(context.as_ref(), columns)
+        .expect("trellis transform");
     let mut command_buffer = context.create_command_buffer(None, None).expect("command buffer");
     // kept alive until the command buffer has run: the CPU backend reads them at submit time
     let input = create_buffer_with_data::<B, bf16>(context.as_ref(), input);
-    let rht_factors = create_buffer_with_data::<B, i32>(context.as_ref(), rht_factors);
+    let rht_factors = create_sign_buffer::<B>(context.as_ref(), rht_factors);
     let mixing = create_buffer_with_data::<B, f32>(context.as_ref(), mixing);
     let mut activations = create_buffer::<B, i8>(context.as_ref(), (batch * columns) as usize);
     let mut column_group_sums = create_buffer::<B, f32>(context.as_ref(), COLUMN_GROUP_COUNT as usize * batch as usize);

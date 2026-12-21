@@ -5,13 +5,13 @@ use crate::{
     encodable_block::linear::LinearInput,
 };
 mod scalar;
-mod trellis;
+mod trellis_open;
 pub use scalar::{InputRhtParameters, ScalarPreparation};
-pub use trellis::TrellisPreparation;
+pub use trellis_open::OpenTrellisPreparation;
 
 pub enum InputPreparation<B: Backend> {
     Scalar(ScalarPreparation<B>),
-    Trellis(Arc<TrellisPreparation<B>>),
+    OpenTrellis(Arc<OpenTrellisPreparation<B>>),
 }
 
 impl<B: Backend> InputPreparation<B> {
@@ -22,7 +22,7 @@ impl<B: Backend> InputPreparation<B> {
     pub fn supports_owned_input(&self) -> bool {
         match self {
             Self::Scalar(preparation) => preparation.supports_owned_input(),
-            Self::Trellis(_) => true,
+            Self::OpenTrellis(_) => true,
         }
     }
 
@@ -32,7 +32,7 @@ impl<B: Backend> InputPreparation<B> {
         other: &Self,
     ) -> bool {
         match (self, other) {
-            (Self::Trellis(preparation), Self::Trellis(other)) => Arc::ptr_eq(preparation, other),
+            (Self::OpenTrellis(preparation), Self::OpenTrellis(other)) => Arc::ptr_eq(preparation, other),
             (Self::Scalar(_), Self::Scalar(_)) => true,
             _ => false,
         }
@@ -44,12 +44,12 @@ impl<B: Backend> InputPreparation<B> {
 
     pub fn select_format(
         &self,
-        trellis_format: ActivationFormat,
+        open_trellis_format: ActivationFormat,
         scalar_format: impl FnOnce() -> ActivationFormat,
     ) -> ActivationFormat {
         match self {
             Self::Scalar(_) => scalar_format(),
-            Self::Trellis(_) => trellis_format,
+            Self::OpenTrellis(_) => open_trellis_format,
         }
     }
 
@@ -62,7 +62,7 @@ impl<B: Backend> InputPreparation<B> {
     ) -> Result<Option<LinearInput<B>>, B::Error> {
         match self {
             Self::Scalar(preparation) => preparation.prepare(input, batch_dim, format, command_buffer),
-            Self::Trellis(preparation) => preparation.prepare(input, batch_dim, command_buffer).map(Some),
+            Self::OpenTrellis(preparation) => preparation.prepare(input, batch_dim, command_buffer).map(Some),
         }
     }
 
@@ -76,7 +76,9 @@ impl<B: Backend> InputPreparation<B> {
     ) -> Result<LinearInput<B>, B::Error> {
         match self {
             Self::Scalar(preparation) => preparation.prepare_owned(input, offset, batch_dim, format, command_buffer),
-            Self::Trellis(preparation) => preparation.prepare((&input).subrange(offset..), batch_dim, command_buffer),
+            Self::OpenTrellis(preparation) => {
+                preparation.prepare((&input).subrange(offset..), batch_dim, command_buffer)
+            },
         }
     }
 }

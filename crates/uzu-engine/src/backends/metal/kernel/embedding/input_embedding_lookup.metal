@@ -22,7 +22,7 @@ PUBLIC KERNEL(InputEmbeddingLookup)(
     const device T* scales OPTIONAL(table_kind != EmbeddingTableKind::Dense),
     const device uchar* zero_points OPTIONAL(table_kind == EmbeddingTableKind::Quantized && quantization_method == QuantizationMethod::ScaleZeroPoint),
     const device T* biases OPTIONAL(table_kind == EmbeddingTableKind::Quantized && quantization_method == QuantizationMethod::ScaleBias),
-    const device int* hadamard_factors OPTIONAL(hadamard_size != 0),
+    const device uint* hadamard_factors OPTIONAL(hadamard_size != 0),
     const device uchar* ladder_indices OPTIONAL(table_kind == EmbeddingTableKind::D4S4),
     const device half* ladder OPTIONAL(table_kind == EmbeddingTableKind::D4S4),
     const device char4* codebook OPTIONAL(table_kind == EmbeddingTableKind::D4S4),
@@ -107,12 +107,18 @@ PUBLIC KERNEL(InputEmbeddingLookup)(
   };
 
   if (hadamard_size != 0) {
-    float4 loaded(load(first_dim), load(first_dim + 1), load(first_dim + 2), load(first_dim + 3));
+    float4 loaded;
+    if (table_kind == EmbeddingTableKind::Dense) {
+      const device T* row = reinterpret_cast<const device T*>(values) + token_id * model_dim;
+      loaded = float4(load_vec4(row + first_dim) * T(input_scale));
+    } else {
+      loaded = float4(load(first_dim), load(first_dim + 1), load(first_dim + 2), load(first_dim + 3));
+    }
     if (table_kind == EmbeddingTableKind::Quantized && metal::is_same_v<T, bfloat>) {
       loaded = uzu::bfloat_to_float(bfloat4(loaded));
     }
     const float4 transformed = hadamard::simdgroup_transform_vector(dim_idx % METAL_SIMD_SIZE, loaded, hadamard_size);
-    store_vec4(output + output_idx, transformed * float4(load_vec4(hadamard_factors + first_dim)));
+    store_vec4(output + output_idx, hadamard::apply_signs(vec<T, 4>(transformed), hadamard_factors, first_dim));
     return;
   }
   output[output_idx] = T(load(dim_idx));

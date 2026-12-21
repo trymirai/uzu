@@ -246,6 +246,7 @@ impl<B: Backend> dyn Linear<B> {
             spec @ (AnyWeightMatrixSpec::FullPrecisionSpec(_)
             | AnyWeightMatrixSpec::MLXSpec(_)
             | AnyWeightMatrixSpec::IntSpec(_)
+            | AnyWeightMatrixSpec::TailBitingTrellisSpec(_)
             | AnyWeightMatrixSpec::OutputStackSpec(_)
             | AnyWeightMatrixSpec::HybridSpec(_)) => {
                 let (linear, preparation) = OutputStack::load(

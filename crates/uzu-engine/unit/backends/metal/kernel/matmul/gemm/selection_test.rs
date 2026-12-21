@@ -1,20 +1,33 @@
 use futures::executor::block_on;
 use uzu_engine_macros::uzu_test;
 
-use super::*;
 use crate::{
     backends::{
-        common::{Context, kernel::matmul::MatmulKernel},
-        metal::{context::MetalContext, kernel::matmul::MatmulMetalKernel},
+        common::{
+            Context,
+            gpu_types::quantization_method::QuantizationMethod,
+            kernel::matmul::{AffineFormat, MatmulKernel, MatmulShape, QuantParamsLayout, WeightFormat},
+        },
+        metal::{
+            context::MetalContext,
+            kernel::matmul::{
+                MatmulMetalKernel,
+                gemm::{GemmEngine, GemmPlanError, GemmProblem},
+            },
+        },
     },
+    data_type::DataType,
     tests::matmul::{a8_format, matmul_shape as shape, quantized_matmul_shape},
 };
 
 fn quant(mut shape: MatmulShape) -> MatmulShape {
-    shape.b_prologue = GemmBPrologueKind::ScaleSymmetricDequant;
-    shape.b_bits = Some(4);
-    shape.b_group_size = Some(64);
-    shape.signed_codes = true;
+    shape.b = WeightFormat::Affine(AffineFormat {
+        method: QuantizationMethod::ScaleSymmetric,
+        bits: 4,
+        group_size: 64,
+        signed_codes: true,
+        params_layout: QuantParamsLayout::OutputGroup,
+    });
     shape
 }
 
@@ -27,28 +40,26 @@ fn problem(
 
 #[uzu_test]
 fn illegal_layouts_fall_back() {
-    use GemmEngine::*;
-
     let mut invalid_layout = quant(shape(64, 4096, 4096));
     invalid_layout.b_transpose = false;
-    assert_eq!(problem(invalid_layout, DataType::BF16).select_plan().engine, Simdgroup);
+    assert_eq!(problem(invalid_layout, DataType::BF16).select_plan().engine, GemmEngine::Simdgroup);
     invalid_layout.a = a8_format();
-    assert_eq!(problem(invalid_layout, DataType::BF16).select_plan().engine, Mxu);
-    assert_eq!(problem(quant(shape(64, 4096, 4095)), DataType::BF16).select_plan().engine, Simdgroup);
+    assert_eq!(problem(invalid_layout, DataType::BF16).select_plan().engine, GemmEngine::Mxu);
+    assert_eq!(problem(quant(shape(64, 4096, 4095)), DataType::BF16).select_plan().engine, GemmEngine::Simdgroup);
 }
 
 #[uzu_test]
-fn forced_engine_errors_are_preserved() {
+fn rejects_unavailable_engine_and_invalid_layout() {
     let huge = shape(u32::MAX, u32::MAX, u32::MAX);
     assert_eq!(
-        GemmProblem::new(huge, DataType::BF16, DataType::BF16, false, 40).select_plan_for_engine(GemmEngine::Mxu),
+        GemmProblem::new(huge, DataType::BF16, DataType::BF16, false, 40).validate_engine(GemmEngine::Mxu),
         Err(GemmPlanError::MxuUnavailable)
     );
 
     let mut invalid_layout = quant(huge);
     invalid_layout.b_transpose = false;
     assert_eq!(
-        problem(invalid_layout, DataType::BF16).select_plan_for_engine(GemmEngine::Mxu),
+        problem(invalid_layout, DataType::BF16).validate_engine(GemmEngine::Mxu),
         Err(GemmPlanError::UnsupportedLayout("quantized weights require transposed contiguous B"))
     );
 }

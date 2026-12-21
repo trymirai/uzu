@@ -8,7 +8,7 @@ pub(super) const FP_K_BLOCK: u32 = 128;
 pub(super) const DEFAULT_RESULTS_PER_SIMDGROUP: u32 = 4;
 pub(super) const DEFAULT_NUM_SIMDGROUPS: u32 = 8;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GemvTile {
     /// SIMD groups launched in one threadgroup.
     pub(super) num_simdgroups: u32,

@@ -79,7 +79,7 @@ struct MxuMmaCore {
       GemmAlignment alignment,
       GemmDTransform output_transform,
       const device RightElementType* output_bias,
-      const device int32_t* rht_factors,
+      const device uint* rht_factors,
       bool stage_rht,
       threadgroup RightElementType* b_shared,
       threadgroup float* rht_stage,
@@ -190,10 +190,9 @@ struct MxuMmaCore {
           const short2 position = FragmentOps::get_position(lane);
           // Release each W2 stripe as it is transformed to avoid extra spills with output bias.
           const bool store_stripe = Right::BITS == 2 && apply_bias;
-          const auto* factors = rht_factors + block_col + tile_col_offset;
           const auto output_value = [&](float4 value, short column) {
-            const float4 sign = float4(load_vec4(factors + column));
-            return apply_bias ? fma(value, sign, float4(load_vec4(bias_simdgroup + column))) : value * sign;
+            value = hadamard::apply_signs(value, rht_factors, block_col + tile_col_offset + column);
+            return apply_bias ? value + float4(load_vec4(bias_simdgroup + column)) : value;
           };
           METAL_PRAGMA_UNROLL
           for (ushort row = 0; row < TILES_M; ++row) {
@@ -268,7 +267,7 @@ struct MxuMmaCore {
           tile_stage,
           uint(THREADGROUP_BLOCK_N),
           d + block_row * params->leading_dimension_d + block_col,
-          rht_factors + block_col,
+          rht_factors + block_col / 32,
           output_bias + block_col,
           apply_bias,
           ushort(min(int(THREADGROUP_BLOCK_M), int(params->M) - int(block_row))),

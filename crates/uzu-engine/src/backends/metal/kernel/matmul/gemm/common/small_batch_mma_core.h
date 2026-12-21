@@ -87,7 +87,7 @@ struct SmallBatchMmaCore {
       GemmDTransform output_transform,
       const constant float& soft_cap,
       const device RightElementType* output_bias,
-      const device int32_t* rht_factors,
+      const device uint* rht_factors,
       threadgroup RightElementType* scratch,
       threadgroup float* rht_stage,
       const thread ThreadContext& thread_context
@@ -172,7 +172,7 @@ struct SmallBatchMmaCore {
           rht_stage,
           THREADGROUP_BLOCK_N,
           tile_output,
-          rht_factors + tile_col_start,
+          rht_factors + tile_col_start / 32,
           tile_bias,
           output_transform.contains(GemmDTransform::BIAS),
           ushort(m_remaining),

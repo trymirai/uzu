@@ -22,7 +22,7 @@ import generated.trie;
   RWStructuredBuffer<float> log_decay_out,
   [[Optional("hadamard_size != 0")]] RWStructuredBuffer<int8_t> q_out,
   [[Optional("hadamard_size != 0")]] RWStructuredBuffer<float> scales_out,
-  [[Optional("hadamard_size != 0")]] StructuredBuffer<int32_t> rht_factors,
+  [[Optional("hadamard_size != 0")]] StructuredBuffer<uint32_t> rht_factors,
   float norm_epsilon,
   float activation_alpha,
   uint32_t tree_size,

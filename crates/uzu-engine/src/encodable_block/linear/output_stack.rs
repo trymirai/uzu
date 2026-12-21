@@ -2,10 +2,11 @@ use std::ops::Range;
 
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu, Kernels,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu, Kernels,
         gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
         kernel::{
             ActivationTransform, GatherVocabularyLogitsKernel, MapTokenIdsKernel,
+            activation_transform::SUPPORTED_HADAMARD_BLOCK_SIZES,
             matmul::{ActivationFormat, MatmulA, MatmulGather},
         },
     },
@@ -14,10 +15,13 @@ use crate::{
         hybrid_spec::{AnyIncoherenceProcessorSpec, HybridSpec, IncoherenceProcessingMode},
     },
     data_type::DataType,
-    encodable_block::linear::{
-        InputAccess, InputPreparationMode, InputRhtParameters, Linear, LinearBlockError, LinearEncodeError,
-        LinearInput, LinearInputPreparation, LinearMatmul, OutputBasis,
-        input_preparation::{InputPreparation, ScalarPreparation, TrellisPreparation},
+    encodable_block::{
+        linear::{
+            InputAccess, InputPreparationMode, InputRhtParameters, Linear, LinearBlockError, LinearEncodeError,
+            LinearInput, LinearInputPreparation, LinearMatmul, OutputBasis,
+            input_preparation::{InputPreparation, OpenTrellisPreparation, ScalarPreparation},
+        },
+        signs::load_legacy_signs,
     },
     safetensors::{ParameterLoaderError, ParameterTree},
 };
@@ -37,12 +41,62 @@ pub enum OutputRows<I> {
     },
 }
 
+struct OutputRotation<B: Backend> {
+    rows: Range<u32>,
+    transform: ActivationTransform<B>,
+    signs: B::GlobalGpuBuffer,
+    biases: Option<B::GlobalGpuBuffer>,
+}
+
+impl<B: Backend> OutputRotation<B> {
+    fn new(
+        rows: Range<u32>,
+        size: u32,
+        data_type: DataType,
+        signs: B::GlobalGpuBuffer,
+        biases: Option<(B::GlobalGpuBuffer, DataType)>,
+        context: &B::Context,
+    ) -> Result<Self, LinearBlockError<B>> {
+        let (biases, bias_data_type) = biases.unzip();
+        Ok(Self {
+            rows,
+            transform: ActivationTransform::output_rht(context, data_type, bias_data_type, size, true)
+                .map_err(LinearBlockError::Backend)?,
+            signs,
+            biases,
+        })
+    }
+
+    async fn load_packed(
+        rows: Range<u32>,
+        size: u32,
+        data_type: DataType,
+        bias_data_type: DataType,
+        tree: &ParameterTree<'_, B>,
+        bias_tree: Option<&ParameterTree<'_, B>>,
+        context: &B::Context,
+    ) -> Result<Self, LinearBlockError<B>> {
+        let channels = rows.end - rows.start;
+        if !SUPPORTED_HADAMARD_BLOCK_SIZES.contains(&size) || !channels.is_multiple_of(size) {
+            return Err(LinearBlockError::UnsupportedConfiguration(format!(
+                "Hadamard block size {size} for output dimension {channels}"
+            )));
+        }
+        let signs = tree.read_buffer("incoherence_signs.output_signs", &[channels / 32], DataType::U32).await?;
+        let biases = match bias_tree {
+            Some(tree) => Some((tree.read_buffer("biases", &[channels], bias_data_type).await?, bias_data_type)),
+            None => None,
+        };
+        Self::new(rows, size, data_type, signs, biases, context)
+    }
+}
+
 pub struct OutputStack<B: Backend> {
     parts: Box<[Part<B>]>,
     row_positions: Option<RowPositions<B>>,
     data_type: DataType,
     output_dim: u32,
-    output_rotation: Option<(ActivationTransform<B>, B::GlobalGpuBuffer)>,
+    output_rotations: Box<[OutputRotation<B>]>,
 }
 
 impl<B: Backend> OutputStack<B> {
@@ -82,7 +136,7 @@ impl<B: Backend> OutputStack<B> {
                 ..
             }) if processor.processing_mode == IncoherenceProcessingMode::Input => {
                 kronecker = Some(
-                    TrellisPreparation::load(
+                    OpenTrellisPreparation::load(
                         input_dim,
                         weights_data_type,
                         input_data_type,
@@ -117,13 +171,12 @@ impl<B: Backend> OutputStack<B> {
                     if keep_rotated {
                         tree.ignore("incoherence_signs.output_signs", &[output_dim], DataType::I32)?;
                     } else {
-                        output_factors = Some(
-                            tree.read_buffer("incoherence_signs.output_signs", &[output_dim], DataType::I32).await?,
-                        );
+                        output_factors =
+                            Some(load_legacy_signs(tree, "incoherence_signs.output_signs", output_dim, context).await?);
                     }
                 }
                 shared_rotation =
-                    Some(InputRhtParameters::load(input_dim, size, tree, &mut loaded_rotations, context).await?);
+                    Some(InputRhtParameters::load(input_dim, size, false, tree, &mut loaded_rotations, context).await?);
                 quantized_tree = Some(tree.subtree("quantized"));
                 *quantization_spec
             },
@@ -143,24 +196,18 @@ impl<B: Backend> OutputStack<B> {
         if stacked && bias_tree.is_some() {
             return Err(LinearBlockError::UnsupportedConfiguration("stacked linear biases".into()));
         }
-        let output_rotation = if stacked {
-            output_factors
-                .take()
-                .map(|signs| {
-                    ActivationTransform::output_rht(
-                        context,
-                        output_data_type,
-                        None,
-                        HADAMARD_TRANSFORM_BLOCK_SIZE,
-                        true,
-                    )
-                    .map(|kernel| (kernel, signs))
-                })
-                .transpose()
-                .map_err(LinearBlockError::Backend)?
-        } else {
-            None
-        };
+        let mut output_rotations = Vec::new();
+        if stacked && let Some(signs) = output_factors.take() {
+            output_rotations.push(OutputRotation::new(
+                0..output_dim,
+                HADAMARD_TRANSFORM_BLOCK_SIZE,
+                output_data_type,
+                signs,
+                None,
+                context,
+            )?);
+        }
+        let shared_output_rotation = !output_rotations.is_empty();
         let mode = if stacked {
             InputPreparationMode::InLinear
         } else {
@@ -171,13 +218,47 @@ impl<B: Backend> OutputStack<B> {
         for (index, (rows, spec)) in specs.into_iter().enumerate() {
             let part_tree = stacked.then(|| tree.subtree(&format!("parts.{index}")));
             let tree = part_tree.as_ref().unwrap_or(tree);
-            let (spec, hadamard_size, part_kronecker) = match spec {
+            let has_quantized_tree = matches!(spec, AnyWeightMatrixSpec::HybridSpec(_));
+            let mut part_bias_tree = bias_tree;
+            let (spec, hadamard, part_kronecker) = match spec {
+                AnyWeightMatrixSpec::HybridSpec(HybridSpec {
+                    quantization_spec,
+                    incoherence_spec: Some(AnyIncoherenceProcessorSpec::PackedHadamardSpec(p)),
+                    ..
+                }) => {
+                    if keep_rotated {
+                        return Err(LinearBlockError::UnsupportedConfiguration(
+                            "rotated output basis is not supported for packed Hadamard".into(),
+                        ));
+                    }
+                    if p.processing_mode != IncoherenceProcessingMode::Input {
+                        if row_positions.is_some() || shared_output_rotation {
+                            return Err(LinearBlockError::UnsupportedConfiguration(
+                                "part output rotation requires ordered rows without a shared output rotation".into(),
+                            ));
+                        }
+                        let rotation = OutputRotation::load_packed(
+                            rows.clone(),
+                            p.block_size,
+                            output_data_type,
+                            weights_data_type,
+                            tree,
+                            part_bias_tree.take(),
+                            context,
+                        )
+                        .await?;
+                        output_rotations.push(rotation);
+                    }
+                    let input =
+                        (p.processing_mode != IncoherenceProcessingMode::Output).then_some((p.block_size, true));
+                    (*quantization_spec, input, None)
+                },
                 AnyWeightMatrixSpec::HybridSpec(HybridSpec {
                     quantization_spec,
                     incoherence_spec: Some(AnyIncoherenceProcessorSpec::HadamardSpec(hadamard)),
                     ..
                 }) if hadamard.processing_mode == IncoherenceProcessingMode::Input => {
-                    (*quantization_spec, Some(hadamard.block_size), None)
+                    (*quantization_spec, Some((hadamard.block_size, false)), None)
                 },
                 AnyWeightMatrixSpec::HybridSpec(HybridSpec {
                     quantization_spec,
@@ -189,7 +270,7 @@ impl<B: Backend> OutputStack<B> {
                             "part Kronecker rotation cannot be combined with shared rotation".into(),
                         ));
                     }
-                    let preparation = TrellisPreparation::load(
+                    let preparation = OpenTrellisPreparation::load(
                         input_dim,
                         weights_data_type,
                         input_data_type,
@@ -205,20 +286,19 @@ impl<B: Backend> OutputStack<B> {
                 },
                 spec => (spec, None, None),
             };
-            let has_quantized_tree = hadamard_size.is_some() || part_kronecker.is_some();
             let kronecker = part_kronecker.or_else(|| kronecker.clone());
             if matches!(spec, AnyWeightMatrixSpec::QtipGaussianSpec(_)) && kronecker.is_none() {
                 return Err(LinearBlockError::UnsupportedConfiguration(
-                    "Trellis weights require Kronecker input preparation".into(),
+                    "Open trellis weights require Kronecker input preparation".into(),
                 ));
             }
-            let rotation = if let Some(size) = hadamard_size {
-                if shared_rotation.is_some() {
+            let rotation = if let Some((size, packed)) = hadamard {
+                if shared_rotation.is_some() || kronecker.is_some() {
                     return Err(LinearBlockError::UnsupportedConfiguration(
                         "part input Hadamard cannot be combined with shared rotation".into(),
                     ));
                 }
-                Some(InputRhtParameters::load(input_dim, size, tree, &mut loaded_rotations, context).await?)
+                Some(InputRhtParameters::load(input_dim, size, packed, tree, &mut loaded_rotations, context).await?)
             } else {
                 shared_rotation
             };
@@ -234,12 +314,15 @@ impl<B: Backend> OutputStack<B> {
                 spec,
                 output_factors.take(),
                 tree,
-                bias_tree,
+                part_bias_tree,
                 context,
             )
             .await?;
             let format = matrix.prepare_activation(context).map_err(LinearBlockError::Backend)?;
+            // The fused gated activation only reduces within a SIMD group.
+            let row_wide = matches!(format, ActivationFormat::Int8(q) if q.is_per_row());
             let use_external = rht.is_some()
+                && !row_wide
                 && matches!(mode,
                     InputPreparationMode::AllowExternal { allow_quantized_activations }
                         if allow_quantized_activations || format == ActivationFormat::Bf16);
@@ -258,7 +341,7 @@ impl<B: Backend> OutputStack<B> {
                 (rht, format)
             };
             let preparation = if let Some(trellis) = kronecker {
-                InputPreparation::Trellis(trellis)
+                InputPreparation::OpenTrellis(trellis)
             } else {
                 ScalarPreparation::new(
                     input_dim,
@@ -284,7 +367,7 @@ impl<B: Backend> OutputStack<B> {
                 row_positions,
                 data_type: output_data_type,
                 output_dim,
-                output_rotation,
+                output_rotations: output_rotations.into_boxed_slice(),
             },
             input_preparation,
         ))
@@ -299,7 +382,7 @@ impl<B: Backend> OutputStack<B> {
         rows: OutputRows<impl BufferRef<B>>,
         command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, LinearEncodeError<B>> {
-        if self.output_rotation.is_some() && !matches!(rows, OutputRows::Prefix(count) if count == self.output_dim) {
+        if !self.output_rotations.is_empty() && !matches!(rows, OutputRows::Prefix(count) if count == self.output_dim) {
             return Err(LinearEncodeError::UnsupportedInput("output rotation requires full, ordered output"));
         }
         let command_buffer = &mut *command_buffer.debug_group("linear projection");
@@ -378,7 +461,7 @@ impl<B: Backend> OutputStack<B> {
                 },
                 OutputRows::Prefix(_) => break,
             };
-            let format = part.preparation.select_format(ActivationFormat::Trellis, || {
+            let format = part.preparation.select_format(ActivationFormat::OpenTrellis, || {
                 if gather.is_none() && !part.preparation.is_identity() && matches!(input, MatmulA::FullPrecision { .. })
                 {
                     part.matrix.select_activation_format(batch_dim, Some(column_count), command_buffer.context())
@@ -445,8 +528,17 @@ impl<B: Backend> OutputStack<B> {
         batch_dim: u32,
         command_buffer: &mut Encoder<B>,
     ) {
-        if let Some((transform, signs)) = &self.output_rotation {
-            transform.encode_fp_in_place(output, Some(signs), None, batch_dim, self.output_dim, command_buffer);
+        for rotation in &self.output_rotations {
+            let offset = rotation.rows.start as usize * self.data_type.size_in_bytes();
+            rotation.transform.encode_fp_strided(
+                (&mut *output).subrange_mut(offset..),
+                Some(&rotation.signs),
+                rotation.biases.as_ref(),
+                batch_dim,
+                rotation.rows.end - rotation.rows.start,
+                self.output_dim,
+                command_buffer,
+            );
         }
     }
 }
@@ -468,7 +560,7 @@ impl<B: Backend> Linear<B> for OutputStack<B> {
                     values,
                     offset,
                 } if !part.preparation.is_identity() => {
-                    let format = part.preparation.select_format(ActivationFormat::Trellis, || {
+                    let format = part.preparation.select_format(ActivationFormat::OpenTrellis, || {
                         part.matrix.select_activation_format(batch_dim, None, command_buffer.context())
                     });
                     part.preparation

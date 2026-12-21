@@ -1,20 +1,215 @@
-use super::{QuantParams, QuantParamsLayout, WeightsLayout};
 use crate::{
     backends::common::{
-        Backend, BufferRef,
-        gpu_types::{gemm::GemmBPrologueKind, quantization::QuantizationMode, trellis::TrellisCodebook},
+        Backend,
+        gpu_types::{
+            quantization::QuantizationMode, quantization_method::QuantizationMethod, trellis_open::OpenTrellisCodebook,
+            trellis_tail_biting::TailBitingParams,
+        },
+        kernel::matmul::{AffineFormat, QuantParams, QuantParamsStrides, WeightFormat, WeightsLayout},
     },
     data_type::DataType,
 };
 
+pub enum MatmulB<B: Backend, T> {
+    FullPrecision {
+        values: T,
+        weights_layout: WeightsLayout<B>,
+    },
+    Affine {
+        codes: T,
+        quantization: AffineQuantization<T>,
+        weights_layout: WeightsLayout<B>,
+    },
+    Trellis {
+        codes: T,
+        row_scales: T,
+        encoding: TrellisEncoding,
+    },
+}
+
+impl<B: Backend, T> MatmulB<B, T> {
+    pub fn full_precision(values: T) -> Self {
+        Self::FullPrecision {
+            values,
+            weights_layout: Default::default(),
+        }
+    }
+
+    pub fn as_ref(&self) -> MatmulB<B, &T> {
+        match self {
+            Self::FullPrecision {
+                values,
+                weights_layout,
+            } => MatmulB::FullPrecision {
+                values,
+                weights_layout: *weights_layout,
+            },
+            Self::Affine {
+                codes,
+                quantization,
+                weights_layout,
+            } => MatmulB::Affine {
+                codes,
+                quantization: quantization.as_ref(),
+                weights_layout: *weights_layout,
+            },
+            Self::Trellis {
+                codes,
+                row_scales,
+                encoding,
+            } => MatmulB::Trellis {
+                codes,
+                row_scales,
+                encoding: *encoding,
+            },
+        }
+    }
+
+    pub fn format(&self) -> WeightFormat {
+        match self {
+            Self::FullPrecision {
+                ..
+            } => WeightFormat::FullPrecision,
+            Self::Affine {
+                quantization: q,
+                ..
+            } => WeightFormat::Affine(AffineFormat {
+                bits: q.bits(),
+                group_size: q.group_size,
+                signed_codes: q.signed_codes,
+                method: q.offset.method(),
+                params_layout: q.params.layout(),
+            }),
+            Self::Trellis {
+                encoding,
+                ..
+            } => WeightFormat::Trellis(encoding.layout()),
+        }
+    }
+
+    pub fn weights_layout(&self) -> WeightsLayout<B> {
+        match self {
+            Self::FullPrecision {
+                weights_layout,
+                ..
+            }
+            | Self::Affine {
+                weights_layout,
+                ..
+            } => *weights_layout,
+            Self::Trellis {
+                ..
+            } => Default::default(),
+        }
+    }
+}
+
+pub struct AffineQuantization<T> {
+    pub scales: T,
+    pub offset: AffineOffset<T>,
+    pub params: QuantParams,
+    pub mode: QuantizationMode,
+    pub group_size: u32,
+    pub signed_codes: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum AffineOffset<T> {
+    Symmetric,
+    Biases(T),
+    ZeroPoints(T),
+}
+
+impl<T> AffineOffset<T> {
+    pub fn method(&self) -> QuantizationMethod {
+        match self {
+            Self::Symmetric => QuantizationMethod::ScaleSymmetric,
+            Self::Biases(_) => QuantizationMethod::ScaleBias,
+            Self::ZeroPoints(_) => QuantizationMethod::ScaleZeroPoint,
+        }
+    }
+
+    fn as_ref(&self) -> AffineOffset<&T> {
+        match self {
+            Self::Symmetric => AffineOffset::Symmetric,
+            Self::Biases(biases) => AffineOffset::Biases(biases),
+            Self::ZeroPoints(zero_points) => AffineOffset::ZeroPoints(zero_points),
+        }
+    }
+
+    pub fn biases(self) -> Option<T> {
+        match self {
+            Self::Biases(biases) => Some(biases),
+            Self::Symmetric | Self::ZeroPoints(_) => None,
+        }
+    }
+
+    pub fn zero_points(self) -> Option<T> {
+        match self {
+            Self::ZeroPoints(zero_points) => Some(zero_points),
+            Self::Symmetric | Self::Biases(_) => None,
+        }
+    }
+}
+
+impl<T> AffineQuantization<T> {
+    fn as_ref(&self) -> AffineQuantization<&T> {
+        AffineQuantization {
+            scales: &self.scales,
+            offset: self.offset.as_ref(),
+            params: self.params,
+            mode: self.mode,
+            group_size: self.group_size,
+            signed_codes: self.signed_codes,
+        }
+    }
+
+    pub fn bits(&self) -> u32 {
+        DataType::from(self.mode).size_in_bits() as u32
+    }
+
+    pub fn zero_point_strides(&self) -> QuantParamsStrides {
+        self.params.zero_point_strides(self.mode)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum TrellisEncoding {
+    /// Each row or restart block stores its own 16-bit initial state.
+    Open(OpenTrellisEncoding),
+    /// The last transitions in a tile supply the starting state of the same tile.
+    TailBiting(TailBitingEncoding),
+}
+
+impl TrellisEncoding {
+    pub fn layout(self) -> TrellisLayout {
+        match self {
+            Self::Open(t) => TrellisLayout::Open(t.layout),
+            Self::TailBiting(t) => TrellisLayout::TailBiting(t.layout),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TrellisFormat {
+pub enum TrellisLayout {
+    Open(OpenTrellisLayout),
+    TailBiting(TailBitingLayout),
+}
+
+#[derive(Clone, Copy)]
+pub struct OpenTrellisEncoding {
+    pub layout: OpenTrellisLayout,
+    pub codebook: OpenTrellisCodebook,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OpenTrellisLayout {
     pub vector_width: u32,
     pub transition_bits: u32,
     pub restart_columns: Option<u32>,
 }
 
-impl TrellisFormat {
+impl OpenTrellisLayout {
     /// Bytes per code row: restart rows pad to 16 bytes, connected rows to a byte.
     pub fn code_row_bytes(
         self,
@@ -31,142 +226,59 @@ impl TrellisFormat {
     }
 }
 
-pub enum MatmulB<B: Backend, TB: BufferRef<B>> {
-    FullPrecision {
-        b: TB,
-        weights_layout: WeightsLayout<B>,
-    },
-    Quantized(QuantizedB<B, TB>),
-    Trellis {
-        codes: TB,
-        row_scales: TB,
-        codebook: TrellisCodebook,
-        format: TrellisFormat,
-    },
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TailBitingLayout {
+    pub coarse_bits: u32,
+    pub fine_bits: u32,
 }
 
-pub struct QuantizedB<B: Backend, TB: BufferRef<B>> {
-    pub codes: TB,
-    pub scales: TB,
-    pub correction: QuantizedCorrection<TB>,
-    pub params: QuantParams,
-    pub mode: QuantizationMode,
-    pub group_size: u32,
-    pub signed_codes: bool,
-    pub weights_layout: WeightsLayout<B>,
-}
-
-#[derive(Clone, Copy)]
-pub enum QuantizedCorrection<T> {
-    Symmetric,
-    Biases(T),
-    ZeroPoints(T),
-}
-
-impl<T> QuantizedCorrection<T> {
-    pub fn as_ref(&self) -> QuantizedCorrection<&T> {
-        match self {
-            Self::Symmetric => QuantizedCorrection::Symmetric,
-            Self::Biases(biases) => QuantizedCorrection::Biases(biases),
-            Self::ZeroPoints(zero_points) => QuantizedCorrection::ZeroPoints(zero_points),
-        }
+impl TailBitingLayout {
+    pub fn words_per_tile(self) -> u32 {
+        2 * self.coarse_bits + 8 * self.fine_bits
     }
 
-    pub fn biases(&self) -> Option<&T> {
-        match self {
-            Self::Biases(biases) => Some(biases),
-            Self::Symmetric | Self::ZeroPoints(_) => None,
-        }
-    }
-
-    pub fn zero_points(&self) -> Option<&T> {
-        match self {
-            Self::ZeroPoints(zero_points) => Some(zero_points),
-            Self::Symmetric | Self::Biases(_) => None,
-        }
+    pub fn code_words(
+        self,
+        rows: u32,
+        columns: u32,
+    ) -> u32 {
+        rows.div_ceil(16) * (columns / 16) * self.words_per_tile()
     }
 }
 
-impl<B: Backend, TB: BufferRef<B>> QuantizedB<B, TB> {
-    pub fn bits(&self) -> u32 {
-        DataType::from(self.mode).size_in_bits() as u32
-    }
-
-    pub fn prologue(&self) -> GemmBPrologueKind {
-        match self.correction {
-            QuantizedCorrection::Symmetric => GemmBPrologueKind::ScaleSymmetricDequant,
-            QuantizedCorrection::Biases(_) => GemmBPrologueKind::ScaleBiasDequant,
-            QuantizedCorrection::ZeroPoints(_) => GemmBPrologueKind::ScaleZeroPointDequant,
-        }
-    }
-
-    pub fn biases(&self) -> Option<TB> {
-        self.correction.biases().copied()
-    }
-
-    pub fn zero_points(&self) -> Option<TB> {
-        self.correction.zero_points().copied()
-    }
-
-    pub fn zero_point_strides(&self) -> super::QuantParamsStrides {
-        self.params.zero_point_strides(self.mode)
-    }
+/// A 16x16 tile has 64 circular transitions, each producing four adjacent weights.
+#[derive(Clone, Copy, Debug)]
+pub struct TailBitingEncoding {
+    pub layout: TailBitingLayout,
+    pub params: TailBitingParams,
 }
 
-impl<B: Backend, TB: BufferRef<B>> MatmulB<B, TB> {
-    pub fn full_precision(b: TB) -> Self {
-        Self::FullPrecision {
-            b,
-            weights_layout: Default::default(),
-        }
-    }
-
-    pub fn is_trellis(&self) -> bool {
-        matches!(self, Self::Trellis { .. })
-    }
-
-    pub fn quantized(&self) -> Option<&QuantizedB<B, TB>> {
-        match self {
-            Self::FullPrecision {
-                ..
-            }
-            | Self::Trellis {
-                ..
-            } => None,
-            Self::Quantized(quantized) => Some(quantized),
-        }
-    }
-
-    pub fn b_prologue(&self) -> GemmBPrologueKind {
-        self.quantized().map_or(GemmBPrologueKind::FullPrecision, QuantizedB::prologue)
-    }
-
-    pub fn bits_per_b(&self) -> Option<u32> {
-        self.quantized().map(QuantizedB::bits)
-    }
-
-    pub fn group_size(&self) -> Option<u32> {
-        self.quantized().map(|quantized| quantized.group_size)
-    }
-
-    pub fn signed_codes(&self) -> bool {
-        self.quantized().is_some_and(|quantized| quantized.signed_codes)
-    }
-
-    pub fn weights_layout(&self) -> WeightsLayout<B> {
-        match self {
-            Self::FullPrecision {
-                weights_layout,
-                ..
-            } => *weights_layout,
-            Self::Quantized(quantized) => quantized.weights_layout,
-            Self::Trellis {
-                ..
-            } => Default::default(),
-        }
-    }
-
-    pub fn quant_params_layout(&self) -> Option<QuantParamsLayout> {
-        self.quantized().map(|quantized| quantized.params.layout())
+impl TailBitingEncoding {
+    pub fn new(
+        bits: f32,
+        code_scale: f32,
+    ) -> Option<Self> {
+        let (coarse_bits, fine_bits, center) = match bits {
+            1.0 => (4, 0, 32347.0 / 256.0),
+            1.5 => (6, 0, 32347.0 / 256.0),
+            2.0 => (8, 0, 32347.0 / 256.0),
+            2.5 => (10, 0, 32347.0 / 256.0),
+            3.0 => (12, 0, 32347.0 / 256.0),
+            3.5 => (6, 2, 21.0),
+            4.0 => (8, 2, 28.5),
+            5.0 => (8, 3, 114.5),
+            6.0 => (8, 4, 112.5),
+            _ => return None,
+        };
+        Some(Self {
+            layout: TailBitingLayout {
+                coarse_bits,
+                fine_bits,
+            },
+            params: TailBitingParams {
+                center,
+                code_scale,
+            },
+        })
     }
 }

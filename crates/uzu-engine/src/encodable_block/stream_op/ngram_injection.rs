@@ -28,6 +28,7 @@ use crate::{
         batch_topology::BatchTopology,
         embedding_table_disk::{EmbeddingTableDisk, SharedFiles},
         linear::Linear,
+        signs::load_legacy_signs,
         stream_op::{StreamOpEncodeError, StreamOpNewError},
     },
     safetensors::ParameterTree,
@@ -289,7 +290,7 @@ impl<B: Backend> NGramInjection<B> {
                     )
                     .map_err(StreamOpNewError::Backend)?,
                     output_signs: if hadamard_size != 0 {
-                        Some(ngram_tree.read_buffer("incoherence_signs.output_signs", &[row_dim], DataType::I32).await?)
+                        Some(load_legacy_signs(&ngram_tree, "incoherence_signs.output_signs", row_dim, context).await?)
                     } else {
                         None
                     },

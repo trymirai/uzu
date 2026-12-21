@@ -2,7 +2,7 @@ import definitions;
 import common.activation_quantization;
 import common.hadamard;
 import common.workgroup_reduction;
-import generated.trellis;
+import generated.trellis_open;
 
 static const uint TRELLIS_THREADS = 128;
 static const uint TRELLIS_CAPACITY = TRELLIS_THREADS * 16;
@@ -61,7 +61,7 @@ void trellis_hadamard_transform<let H : uint, let VALUES : uint>(inout float val
 
 void trellis_row<let D : uint>(
   Ptr<bf16, Access.Read> input,
-  Ptr<int, Access.Read> rht_factors,
+  Ptr<uint, Access.Read> rht_factors,
   Ptr<float, Access.Read> mixing,
   Ptr<int8_t, Access.ReadWrite> activations,
   Ptr<float, Access.ReadWrite> column_group_sums,
@@ -88,7 +88,7 @@ void trellis_row<let D : uint>(
       values[k] = 0.0;
       if (o < M) {
         for (uint i = 0; i < M; i++) {
-          values[k] = fma(input[row + h * M + i].toFloat() * float(rht_factors[h * M + i]), mixing[o * M + i], values[k]);
+          values[k] = fma(input[row + h * M + i].toFloat() * hadamard_sign(rht_factors, h * M + i), mixing[o * M + i], values[k]);
         }
       }
     }
@@ -125,9 +125,9 @@ void trellis_row<let D : uint>(
 
 [[Kernel]] [[Public]]
 [[Precondition("new", "dimension == 2048 || dimension == 2560 || dimension == 3072 || dimension == 3584 || dimension == 4096 || dimension == 5120 || dimension == 6144 || dimension == 6656 || dimension == 7168 || dimension == 9216 || dimension == 10240 || dimension == 12288 || dimension == 14336 || dimension == 17408 || dimension == 18944 || dimension == 19968")]]
-func TrellisTransform(
+func OpenTrellisTransform(
   Ptr<bf16, Access.Read> input,
-  Ptr<int, Access.Read> rht_factors,
+  Ptr<uint, Access.Read> rht_factors,
   Ptr<float, Access.Read> mixing,
   Ptr<int8_t, Access.ReadWrite> activations,
   Ptr<float, Access.ReadWrite> column_group_sums,
