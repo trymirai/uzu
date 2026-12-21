@@ -1,5 +1,5 @@
 #include "../common/mega.h"
-#include "moe_trellis.h"
+#include "moe_common.h"
 
 // Unified non-persistent staged MoE kernels: pre-M3 (all batches) and M3+ prefill (b > 32).
 // Zero grid barriers or grid waits: stages communicate strictly across Metal dispatch boundaries.
@@ -21,12 +21,6 @@ struct StagedSync {
 };
 static_assert(sizeof(StagedSync) == 3 * 64);
 
-METAL_FUNC float sym_int8_scale(float max_abs) { return isfinite(max_abs) && max_abs > 0.0f ? max_abs / 127.0f : 1.0f; }
-
-METAL_FUNC int8_t quantize_sym_int8(float v, float scale) {
-  return static_cast<int8_t>(clamp(round(v / scale), -127.0f, 127.0f));
-}
-
 // Byte offset within a 64-byte group storing {slice0[cy], slice1[cy]} as four uint4 packets for 128-bit loads.
 METAL_FUNC uint interleave_u4_offset(uint c) { return ((c >> 3u) & 3u) * 16u + (c >> 5u) * 8u + (c & 7u); }
 
@@ -34,77 +28,121 @@ METAL_FUNC float4 unpack_zp4(ushort zp2) {
   return float4(float(zp2 & 15u), float((zp2 >> 4u) & 15u), float((zp2 >> 8u) & 15u), float(zp2 >> 12u));
 }
 
-KERNEL(MoeTrellisRotate)(
-    const device bfloat* input,
-    const device uint* signs,
-    device bfloat* output,
-    device float* sums,
-    const uint dim SPECIALIZE,
-    const constant uint& row_count,
-    threadgroup float* tgm THREADGROUP((dim / 32).min(32) * 32),
-    uint lane THREADS(METAL_SIMD_SIZE),
-    uint sg THREADS(4),
-    uint row GROUPS(row_count)
+template <uint N>
+METAL_FUNC void store_accum(
+    device atomic_float* accum,
+    bool grouped,
+    uint2 pair,
+    uint h_row,
+    uint model_dim,
+    uint col,
+    vec<float, N> v
 ) {
-  trellis_rotate_row_4sg(
-      input + size_t(row) * dim,
-      signs,
-      output + size_t(row) * dim,
-      sums + size_t(row) * 4u,
-      tgm,
-      dim,
-      sg,
-      lane
-  );
+  auto dst = accum + size_t(grouped ? pair.x : h_row) * model_dim + col;
+  UZU_UNROLL(full)
+  for (uint j = 0; j < N; ++j) {
+    if (grouped)
+      atomic_fetch_add_explicit(dst + j, v[j], memory_order_relaxed);
+    else
+      atomic_store_explicit(dst + j, v[j], memory_order_relaxed);
+  }
 }
 
-KERNEL(MoeTrellisRotateInPlace)(
-    device bfloat* data,
-    const device uint* signs,
-    device float* sums,
-    const uint dim SPECIALIZE,
-    const constant uint& row_count,
-    threadgroup float* tgm THREADGROUP((dim / 32).min(32) * 32),
-    uint lane THREADS(METAL_SIMD_SIZE),
-    uint sg THREADS(4),
-    uint row GROUPS(row_count)
-) {
-  device bfloat* ptr = data + size_t(row) * dim;
-  trellis_rotate_row_4sg(ptr, signs, ptr, sums + size_t(row) * 4u, tgm, dim, sg, lane);
-}
-
-// Quantize BF16 input to uint4-interleaved symmetric INT8 (G_A=64) and zero down_accum in one pass.
-KERNEL(MoeQuantizeInput)(
+template <uint PER_LANE>
+METAL_FUNC void prepare_input_group(
     const device bfloat* input,
-    device int8_t* quantized_input,
-    device float2* quantized_input_scales,
+    const device uint* up_input_signs,
+    device uchar* prepared_input,
+    device float2* input_scales,
     device float* accum,
-    const uint model_dim SPECIALIZE,
-    const constant uint& batch_dim,
-    uint lane THREADS(METAL_SIMD_SIZE),
-    uint sg THREADS(4),
-    uint tg GROUPS((batch_dim * (model_dim / 64)).div_ceil(4))
+    uint model_dim,
+    bool int8_mxu,
+    bool zero_accum,
+    uint batch_dim,
+    uint lane,
+    uint idx
 ) {
-  const uint groups_per_row = model_dim / 64u;
-  const uint idx = tg * 4u + sg;
+  constexpr uint GROUP_SIZE = METAL_SIMD_SIZE * PER_LANE;
+  const uint groups_per_row = model_dim / GROUP_SIZE;
   if (idx >= batch_dim * groups_per_row)
     return;
   const uint token = idx / groups_per_row;
   const uint g = idx % groups_per_row;
-  const uint c = lane * 2u;
-  const size_t base = size_t(token) * model_dim + g * 64u;
+  const uint c = lane * PER_LANE;
+  const uint col = g * GROUP_SIZE + c;
+  const size_t base = size_t(token) * model_dim + col;
 
-  *reinterpret_cast<device float2*>(accum + base + c) = float2(0.0f);
+  if (zero_accum)
+    *reinterpret_cast<device vec<float, PER_LANE>*>(accum + base) = vec<float, PER_LANE>(0.0f);
 
-  const bfloat2 pair = *reinterpret_cast<const device bfloat2*>(input + base + c);
-  float v0 = float(pair.x), v1 = float(pair.y);
-  float s = sym_int8_scale(simd_max(max(fabs(v0), fabs(v1))));
-  int8_t q0 = quantize_sym_int8(v0, s);
-  int8_t q1 = quantize_sym_int8(v1, s);
-  int a_sum = simd_sum(int(q0) + int(q1));
-  *reinterpret_cast<device char2*>(quantized_input + base + interleave_u4_offset(c)) = char2(q0, q1);
+  vec<float, PER_LANE> v = vec<float, PER_LANE>(*reinterpret_cast<const device vec<bfloat, PER_LANE>*>(input + base));
+  if constexpr (PER_LANE == 4u) {
+    v = hadamard::apply_signs(v, up_input_signs, col);
+    v = hadamard::simdgroup_transform_vector(ushort(lane), v, GROUP_SIZE);
+  }
+
+  if (!int8_mxu) {
+    *reinterpret_cast<device vec<bfloat, PER_LANE>*>(reinterpret_cast<device bfloat*>(prepared_input) + base) =
+        vec<bfloat, PER_LANE>(v);
+    return;
+  }
+
+  const auto qg = quantize_simd_group<PER_LANE>(v);
+  const size_t dst_off = PER_LANE == 2u ? (size_t(token) * model_dim + g * GROUP_SIZE + interleave_u4_offset(c)) : base;
+  *reinterpret_cast<device vec<int8_t, PER_LANE>*>(reinterpret_cast<device int8_t*>(prepared_input) + dst_off) = qg.q;
   if (lane == 0u)
-    quantized_input_scales[idx] = float2(s, -float(a_sum));
+    input_scales[idx] = qg.scale;
+}
+
+// Prepare input activations for GateUp (MiraiM: G_A=64 uint4-interleaved INT8; MiraiS: up_input_signs + H128 +
+// optional G_A=128 contiguous INT8 or BF16) and optionally zero down_accum in one pass.
+KERNEL(MoePrepareInput)(
+    const device bfloat* input,
+    const device uint* up_input_signs OPTIONAL(format == MoeExpertFormat::MiraiS),
+    device uchar* prepared_input,
+    device float2* input_scales OPTIONAL(int8_mxu),
+    device float* accum OPTIONAL(zero_accum),
+    const uint model_dim SPECIALIZE,
+    const uzu::moe::MoeExpertFormat format SPECIALIZE,
+    const bool int8_mxu SPECIALIZE,
+    const bool zero_accum SPECIALIZE,
+    const constant uint& batch_dim,
+    uint lane THREADS(METAL_SIMD_SIZE),
+    uint sg THREADS(4),
+    uint tg GROUPS(if format == MoeExpertFormat::MiraiS {
+      (batch_dim * (model_dim / 128)).div_ceil(4)
+    } else {(batch_dim * (model_dim / 64)).div_ceil(4)})
+) {
+  const uint idx = tg * 4u + sg;
+  if (format == MoeExpertFormat::MiraiS) {
+    prepare_input_group<4u>(
+        input,
+        up_input_signs,
+        prepared_input,
+        input_scales,
+        accum,
+        model_dim,
+        int8_mxu,
+        zero_accum,
+        batch_dim,
+        lane,
+        idx
+    );
+  } else {
+    prepare_input_group<2u>(
+        input,
+        up_input_signs,
+        prepared_input,
+        input_scales,
+        accum,
+        model_dim,
+        int8_mxu,
+        zero_accum,
+        batch_dim,
+        lane,
+        idx
+    );
+  }
 }
 
 template <uzu::moe::MoeMatmul MATMUL>
@@ -338,30 +376,6 @@ METAL_FUNC void project_panel(
   });
 }
 
-template <typename InputRow, typename Store>
-METAL_FUNC void project_trellis_panel(
-    WorkChunk w,
-    const device uint* routes,
-    TrellisSlice mat,
-    const device uint4* input,
-    uint row,
-    uint lane,
-    InputRow input_row,
-    Store store
-) {
-  if (w.chunk_m == 1) {
-    uint2 pairs[1] = {w.token_slot(routes, 0)};
-    project_trellis_simd<1>(mat, input, pairs, row, lane, input_row, [&](uint, uint r, float v) {
-      store(0u, r - row, v);
-    });
-  } else {
-    project_trellis_simd8(routes, w, mat, input, row, 0u, w.chunk_m, lane, input_row, [&](uint t, uint col, float2 v) {
-      store(t, col, v.x);
-      store(t, col + 1, v.y);
-    });
-  }
-}
-
 // L1-cached W4A8 NAX 32x32 projection (PANELS=1,2, R=2 -> 16 igemm16x16x16<true, false> per 64-col group) for
 // staged MiraiM prefill (64-aligned dims). Uses unsigned weight nibbles directly with igemm<true, false> and
 // FP32 zero-point correction (offloading integer ALU onto idle FP32 pipes) with plain L1-cached uint4 activations.
@@ -481,6 +495,37 @@ METAL_FUNC void project_nax_int8_32x32_l1(
   }
 }
 
+template <bool MXU, typename StageT, typename InputRow>
+METAL_FUNC void project_mirai_s_to_tgm(
+    uint batch_dim,
+    WorkChunk w,
+    const device uint* routes,
+    TailBitingSlice mat,
+    const device uint4* input,
+    const device float2* input_scales,
+    uint row0,
+    uint lane,
+    InputRow input_row,
+    threadgroup StageT* dst,
+    uint row_stride,
+    uint col_base
+) {
+  if constexpr (MXU) {
+    const bool cache_l2 = !w.grouped && batch_dim > 32u;
+    auto store = [&](uint i, uint col, float4 v) {
+      *reinterpret_cast<threadgroup vec<StageT, 4>*>(dst + i * row_stride + col_base + col) = vec<StageT, 4>(v);
+    };
+    if (w.chunk_m > 16u)
+      project_mirai_s_nax_int8<2, false>(routes, w, mat, input, input_scales, row0, cache_l2, lane, input_row, store);
+    else
+      project_mirai_s_nax_int8<1, false>(routes, w, mat, input, input_scales, row0, cache_l2, lane, input_row, store);
+  } else {
+    project_mirai_s_simd(routes, w, mat, input, row0, 0u, w.chunk_m, lane, input_row, [&](uint t, uint col, float v) {
+      dst[t * row_stride + col_base + col] = StageT(v);
+    });
+  }
+}
+
 // Non-persistent dynamic work-stealing GateUp: fixed `workers` TGs keep stack/TLB footprint tiny
 // and balance skewed routed chunks (<= 32 tokens each) across all cores with zero grid barriers.
 template <uzu::moe::MoeMatmul MATMUL>
@@ -488,11 +533,11 @@ VARIANTS(MATMUL, MoeMatmul::SimdMat8x8x8, MoeMatmul::Mxu16x16x16, MoeMatmul::Mxu
 KERNEL(MoeGateUp)(
     const device uint4* input,
     const constant uzu::moe::MoeWeights& weights,
+    const device MoeTailBitingExpert* tb_experts OPTIONAL(format == MoeExpertFormat::MiraiS),
     const device uint* routes,
     const device uint* chunks_raw OPTIONAL(grouped),
     device atomic_uint* sync_raw,
     const device float2* input_scales OPTIONAL(int8_mxu),
-    const device float* column_sums OPTIONAL(format == MoeExpertFormat::MiraiS),
     device bfloat* hidden,
     device float2* hidden_scales OPTIONAL(int8_mxu),
     const uint model_dim SPECIALIZE,
@@ -514,14 +559,15 @@ KERNEL(MoeGateUp)(
     const float up_soft_cap SPECIALIZE,
     const uint workers AUTOSPECIALIZE(MATMUL.staged_gate_up_workers(grouped, int8_mxu, context.gpu_core_count)),
     const constant uint& batch_dim,
-    threadgroup float* projection THREADGROUP(MATMUL.staged_gate_up_tgm_floats(grouped, int8_mxu)),
+    threadgroup float* projection THREADGROUP(MATMUL.staged_gate_up_tgm_floats(format, grouped, int8_mxu)),
     uint worker GROUPS(workers),
     uint lane THREADS(METAL_SIMD_SIZE),
     uint sg THREADS(4)
 ) {
   constexpr bool MXU = staged_is_mxu(MATMUL);
   constexpr uint CHUNK = MXU ? 32u : 16u;
-  const uint blocks = int8_mxu ? (hidden_dim / 64u) : (hidden_dim / 32u);
+  const uint blocks =
+      format == MoeExpertFormat::MiraiS ? (hidden_dim / 128u) : (int8_mxu ? (hidden_dim / 64u) : (hidden_dim / 32u));
   auto& sync = *reinterpret_cast<device StagedSync*>(sync_raw);
   const device StagedChunk* chunks = reinterpret_cast<const device StagedChunk*>(chunks_raw);
   uint total_chunks =
@@ -567,128 +613,135 @@ KERNEL(MoeGateUp)(
         WorkChunk w = decode_staged_chunk(b, blocks, routes, chunks, num_shared, num_active, batch_dim, CHUNK, grouped);
         uint block = w.block_idx;
 
-        if constexpr (MXU) {
-          if (int8_mxu) {
-            uint h_block = block * 64u;
-            uint sg_row0 = (sg & 1u) * hidden_dim + h_block + (sg >> 1u) * 32u;
-            ExpertSlice mat = expert_projection<true>(weights, w.expert, num_shared, model_dim, 2 * hidden_dim, format);
-            constexpr bool FUSED_FP = MATMUL == MoeMatmul::Mxu8x16x16;
-            auto store = [&](uint i, uint col, float4 v0, float4 v1) {
-              *reinterpret_cast<threadgroup float4*>(projection + i * 128u + sg * 32u + col) = v0;
-              *reinterpret_cast<threadgroup float4*>(projection + i * 128u + sg * 32u + 16u + col) = v1;
-            };
-            if (w.chunk_m > 16u) {
-              project_nax_int8_32x32_l1<2, FUSED_FP>(
-                  batch_dim,
-                  w,
-                  routes,
-                  mat,
-                  input,
-                  input_scales,
-                  sg_row0,
-                  lane,
-                  [](uint2 p) { return p.x; },
-                  store
-              );
+        if (format == MoeExpertFormat::MiraiS) {
+          TailBitingSlice mat =
+              tail_biting_projection<true>(weights, tb_experts, w.expert, num_shared, model_dim, 2u * hidden_dim);
+          uint up_row0 = block * 128u + sg * 32u;
+          threadgroup bfloat* proj_bf16 = reinterpret_cast<threadgroup bfloat*>(projection);
+          UZU_UNROLL(1)
+          for (uint part = 0; part < 2u; ++part) {
+            project_mirai_s_to_tgm<MXU>(
+                batch_dim,
+                w,
+                routes,
+                mat,
+                input,
+                input_scales,
+                part * hidden_dim + up_row0,
+                lane,
+                [](uint2 p) { return p.x; },
+                proj_bf16,
+                256u,
+                part * 128u + sg * 32u
+            );
+          }
+        } else {
+          ExpertSlice mat = expert_projection<true>(weights, w.expert, num_shared, model_dim, 2 * hidden_dim, format);
+          if constexpr (MXU) {
+            if (int8_mxu) {
+              uint sg_row0 = (sg & 1u) * hidden_dim + block * 64u + (sg >> 1u) * 32u;
+              constexpr bool FUSED_FP = MATMUL == MoeMatmul::Mxu8x16x16;
+              auto store = [&](uint i, uint col, float4 v0, float4 v1) {
+                *reinterpret_cast<threadgroup float4*>(projection + i * 128u + sg * 32u + col) = v0;
+                *reinterpret_cast<threadgroup float4*>(projection + i * 128u + sg * 32u + 16u + col) = v1;
+              };
+              if (w.chunk_m > 16u) {
+                project_nax_int8_32x32_l1<2, FUSED_FP>(
+                    batch_dim,
+                    w,
+                    routes,
+                    mat,
+                    input,
+                    input_scales,
+                    sg_row0,
+                    lane,
+                    [](uint2 p) { return p.x; },
+                    store
+                );
+              } else {
+                project_nax_int8_32x32_l1<1, FUSED_FP>(
+                    batch_dim,
+                    w,
+                    routes,
+                    mat,
+                    input,
+                    input_scales,
+                    sg_row0,
+                    lane,
+                    [](uint2 p) { return p.x; },
+                    store
+                );
+              }
             } else {
-              project_nax_int8_32x32_l1<1, FUSED_FP>(
-                  batch_dim,
-                  w,
-                  routes,
-                  mat,
-                  input,
-                  input_scales,
-                  sg_row0,
-                  lane,
-                  [](uint2 p) { return p.x; },
-                  store
-              );
+              uint row = (sg / 2u) * hidden_dim + block * 32u + (sg % 2u) * 16u;
+              auto store = [&](uint i, uint col, float4 vals) {
+                *reinterpret_cast<threadgroup float4*>(projection + i * 64u + sg * 16u + col) = vals;
+              };
+              if (w.chunk_m > 16u)
+                project_nax<2>(routes, w, mat, input, row, lane, [](uint2 p) { return p.x; }, store);
+              else
+                project_nax<1>(routes, w, mat, input, row, lane, [](uint2 p) { return p.x; }, store);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const uint hidden_groups = hidden_dim / 64u;
-            const uint dst_cy = (lane >> 3u) * 16u + (lane & 7u);
-            device int8_t* hidden_base = reinterpret_cast<device int8_t*>(hidden);
-            for (uint t = sg; t < w.chunk_m; t += 4u) {
-              uint2 pair = w.token_slot(routes, t);
-              threadgroup float* row_tgm = projection + t * 128u + lane;
-              float h0 = activate_hidden_f32(
-                  row_tgm[0],
-                  row_tgm[32],
-                  activation,
-                  MoeExpertFormat::MiraiM,
-                  weights,
-                  hidden_dim,
-                  h_block + lane,
-                  lane
-              );
-              float h1 = activate_hidden_f32(
-                  row_tgm[64],
-                  row_tgm[96],
-                  activation,
-                  MoeExpertFormat::MiraiM,
-                  weights,
-                  hidden_dim,
-                  h_block + 32u + lane,
-                  lane
-              );
-              float s = sym_int8_scale(simd_max(max(fabs(h0), fabs(h1))));
-              int8_t q0 = quantize_sym_int8(h0, s);
-              int8_t q1 = quantize_sym_int8(h1, s);
-              int h_sum = simd_sum(int(q0) + int(q1));
-              size_t row = size_t(pair.x) * num_active + pair.y;
-              device int8_t* dst = hidden_base + row * hidden_dim + h_block;
-              dst[dst_cy] = q0;
-              dst[dst_cy + 8u] = q1;
-              if (lane == 0u)
-                hidden_scales[row * hidden_groups + block] = float2(s, -float(h_sum));
-            }
-            return;
-          }
-
-          uint row = (sg / 2u) * hidden_dim + block * 32u + (sg % 2u) * 16u;
-          auto store = [&](uint i, uint col, float4 vals) {
-            *reinterpret_cast<threadgroup float4*>(projection + i * 64u + sg * 16u + col) = vals;
-          };
-          if (format == MoeExpertFormat::MiraiS) {
-            auto mat = trellis_projection(weights, w.expert, num_shared, model_dim, 2 * hidden_dim, false, column_sums);
-            if (w.chunk_m > 16u)
-              project_nax<2>(routes, w, mat, input, row, lane, [](uint2 p) { return p.x; }, store);
-            else
-              project_nax<1>(routes, w, mat, input, row, lane, [](uint2 p) { return p.x; }, store);
           } else {
-            auto mat = expert_projection<true>(weights, w.expert, num_shared, model_dim, 2 * hidden_dim, format);
-            if (w.chunk_m > 16u)
-              project_nax<2>(routes, w, mat, input, row, lane, [](uint2 p) { return p.x; }, store);
-            else
-              project_nax<1>(routes, w, mat, input, row, lane, [](uint2 p) { return p.x; }, store);
-          }
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-          for (uint t = sg; t < w.chunk_m; t += 4u) {
-            uint2 pair = w.token_slot(routes, t);
-            uint col = block * 32u + lane;
-            auto proj = projection + t * 64u + lane;
-            hidden[(size_t(pair.x) * num_active + pair.y) * hidden_dim + col] =
-                activate_hidden(proj[0], proj[32], activation, format, weights, hidden_dim, col, lane);
-          }
-          return;
-        }
-
-        if constexpr (!MXU) {
-          uint row = (sg / 2u) * hidden_dim + block * 32u + (sg % 2u) * 16u;
-          auto store = [&](uint t, uint col, float v) { projection[t * 64u + sg * 16u + col] = v; };
-          if (format == MoeExpertFormat::MiraiS) {
-            auto mat = trellis_projection(weights, w.expert, num_shared, model_dim, 2 * hidden_dim, false, column_sums);
-            project_trellis_panel(w, routes, mat, input, row, lane, [](uint2 p) { return p.x; }, store);
-          } else {
-            auto mat = expert_projection<true>(weights, w.expert, num_shared, model_dim, 2 * hidden_dim, format);
+            uint row = (sg / 2u) * hidden_dim + block * 32u + (sg % 2u) * 16u;
+            auto store = [&](uint t, uint col, float v) { projection[t * 64u + sg * 16u + col] = v; };
             project_panel(w, routes, mat, input, row, lane, [](uint2 p) { return p.x; }, store);
           }
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-          for (uint t = sg; t < w.chunk_m; t += 4u) {
-            uint2 pair = w.token_slot(routes, t);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device int8_t* hidden_i8 = reinterpret_cast<device int8_t*>(hidden);
+        for (uint t = sg; t < w.chunk_m; t += 4u) {
+          uint2 pair = w.token_slot(routes, t);
+          size_t h_row = size_t(pair.x) * num_active + pair.y;
+          if (format == MoeExpertFormat::MiraiS) {
+            uint col = block * 128u + lane * 4u;
+            threadgroup bfloat* row_tgm = reinterpret_cast<threadgroup bfloat*>(projection) + t * 256u;
+            float4 u = float4(*reinterpret_cast<threadgroup bfloat4*>(row_tgm + lane * 4u));
+            float4 g = float4(*reinterpret_cast<threadgroup bfloat4*>(row_tgm + 128u + lane * 4u));
+            float4 h = activate_hidden_mirai_s_f32(u, g, activation, weights, w.expert, hidden_dim, col, lane);
+            if (int8_mxu) {
+              const auto qg = quantize_simd_group<4u>(h);
+              *reinterpret_cast<device vec<int8_t, 4>*>(hidden_i8 + h_row * hidden_dim + col) = qg.q;
+              if (lane == 0u)
+                hidden_scales[h_row * blocks + block] = qg.scale;
+            } else {
+              *reinterpret_cast<device bfloat4*>(hidden + h_row * hidden_dim + col) = bfloat4(h);
+            }
+          } else if (MXU && int8_mxu) {
+            uint h_block = block * 64u;
+            threadgroup float* row_tgm = projection + t * 128u + lane;
+            float h0 = activate_hidden_f32(
+                row_tgm[0],
+                row_tgm[32],
+                activation,
+                MoeExpertFormat::MiraiM,
+                weights,
+                hidden_dim,
+                h_block + lane,
+                lane
+            );
+            float h1 = activate_hidden_f32(
+                row_tgm[64],
+                row_tgm[96],
+                activation,
+                MoeExpertFormat::MiraiM,
+                weights,
+                hidden_dim,
+                h_block + 32u + lane,
+                lane
+            );
+            const auto qg = quantize_simd_group<2u>(float2(h0, h1));
+            const uint dst_cy = (lane >> 3u) * 16u + (lane & 7u);
+            device int8_t* dst = hidden_i8 + h_row * hidden_dim + h_block;
+            dst[dst_cy] = qg.q.x;
+            dst[dst_cy + 8u] = qg.q.y;
+            if (lane == 0u)
+              hidden_scales[h_row * blocks + block] = qg.scale;
+          } else {
             uint col = block * 32u + lane;
             auto proj = projection + t * 64u + lane;
-            hidden[(size_t(pair.x) * num_active + pair.y) * hidden_dim + col] =
+            hidden[h_row * hidden_dim + col] =
                 activate_hidden(proj[0], proj[32], activation, format, weights, hidden_dim, col, lane);
           }
         }
@@ -696,18 +749,19 @@ KERNEL(MoeGateUp)(
   );
 }
 
-// Non-persistent SIMDgroup work-stealing Down: zero TGM, zero TG barriers, zero grid barriers.
+// Non-persistent dynamic work-stealing Down: SIMDgroup-stealing (0 TGM) for MiraiM/Nvfp4,
+// threadgroup-stealing (128-col H128 + per-expert signs in TGM) for MiraiS.
 template <uzu::moe::MoeMatmul MATMUL>
 VARIANTS(MATMUL, MoeMatmul::SimdMat8x8x8, MoeMatmul::Mxu16x16x16, MoeMatmul::Mxu8x16x16)
 KERNEL(MoeDown)(
     const device uint4* hidden,
     const constant uzu::moe::MoeWeights& weights,
+    const device MoeTailBitingExpert* tb_experts OPTIONAL(format == MoeExpertFormat::MiraiS),
     const device uint* routes,
     const device uint* chunks_raw OPTIONAL(grouped),
     device atomic_uint* sync_raw,
     const device float* expert_scores,
     const device float2* hidden_scales OPTIONAL(int8_mxu),
-    const device float* column_sums OPTIONAL(format == MoeExpertFormat::MiraiS),
     device atomic_float* accum,
     const uint model_dim SPECIALIZE,
     const uint hidden_dim SPECIALIZE,
@@ -716,135 +770,140 @@ KERNEL(MoeDown)(
     const uzu::moe::MoeExpertFormat format SPECIALIZE,
     const bool int8_mxu SPECIALIZE,
     const bool grouped SPECIALIZE,
-    const uint workers AUTOSPECIALIZE(4 * context.gpu_core_count),
+    const uint workers AUTOSPECIALIZE(MATMUL.staged_down_workers(format, grouped, context.gpu_core_count)),
     const constant uint& batch_dim,
+    threadgroup float* projection THREADGROUP(MATMUL.staged_down_tgm_floats(format, grouped)),
     uint worker GROUPS(workers),
     uint lane THREADS(METAL_SIMD_SIZE),
     uint sg THREADS(4)
 ) {
   constexpr bool MXU = staged_is_mxu(MATMUL);
   constexpr uint CHUNK = MXU ? 32u : 16u;
-  const uint tile_rows = int8_mxu ? 32u : 16u;
-  const uint n_tiles = div_ceil(model_dim, tile_rows);
   auto& sync = *reinterpret_cast<device StagedSync*>(sync_raw);
   const device StagedChunk* chunks = reinterpret_cast<const device StagedChunk*>(chunks_raw);
   uint total_chunks =
       grouped
           ? (num_shared * div_ceil(batch_dim, CHUNK) + atomic_load_explicit(&sync.chunk_count, memory_order_relaxed))
           : (batch_dim * num_active);
-  uint end = total_chunks * n_tiles;
+  const bool tg_work = format == MoeExpertFormat::MiraiS;
+  const uint block_rows = tg_work ? 128u : (int8_mxu ? 32u : 16u);
+  const uint n_blocks = div_ceil(model_dim, block_rows);
+  const uint end = total_chunks * n_blocks;
   if (end == 0)
     return;
-  uint total_sgs = workers * 4u;
-  uint sg_id = worker * 4u + sg;
-  uint step = clamp(end / (total_sgs * 8u), 1u, min(n_tiles, 4u));
+  const uint work_units = tg_work ? workers : workers * 4u;
+  const uint work_id = tg_work ? worker : worker * 4u + sg;
+  const uint step =
+      tg_work ? (end >= workers * 32u ? min(n_blocks, 4u) : 1u) : clamp(end / (work_units * 8u), 1u, min(n_blocks, 4u));
   auto hidden_row = [&](uint2 p) { return p.x * num_active + p.y; };
 
   for_each_work(
       0u,
       end,
-      total_sgs,
-      sg_id,
+      work_units,
+      work_id,
       step,
-      [&] { return steal_simd_work(&sync.down_queue, step, lane); },
-      [&](uint b, bool) {
+      [&] {
+        return tg_work ? steal_threadgroup_work(
+                             &sync.down_queue,
+                             reinterpret_cast<threadgroup uint*>(projection),
+                             step,
+                             sg,
+                             lane
+                         )
+                       : steal_simd_work(&sync.down_queue, step, lane);
+      },
+      [&](uint b, bool first) {
+        if (tg_work && !first)
+          threadgroup_barrier(mem_flags::mem_threadgroup);
         WorkChunk w =
-            decode_staged_chunk(b, n_tiles, routes, chunks, num_shared, num_active, batch_dim, CHUNK, grouped);
-        uint row = w.block_idx * tile_rows;
+            decode_staged_chunk(b, n_blocks, routes, chunks, num_shared, num_active, batch_dim, CHUNK, grouped);
+        uint row = w.block_idx * block_rows;
 
-        if constexpr (MXU) {
-          if (int8_mxu) {
-            ExpertSlice mat = expert_projection<false>(weights, w.expert, num_shared, hidden_dim, model_dim, format);
-            constexpr bool FUSED_FP = MATMUL == MoeMatmul::Mxu8x16x16;
-            auto store = [&](uint i, uint col, float4 v0, float4 v1) {
-              uint2 p = w.token_slot(routes, i);
-              float sc = expert_scores[hidden_row(p)];
-              auto dst = accum + size_t(p.x) * model_dim + row + col;
-              v0 *= sc;
-              v1 *= sc;
-              UZU_UNROLL(full)
-              for (uint j = 0; j < 4; ++j) {
-                atomic_fetch_add_explicit(dst + j, v0[j], memory_order_relaxed);
-                atomic_fetch_add_explicit(dst + 16 + j, v1[j], memory_order_relaxed);
+        if (format == MoeExpertFormat::MiraiS) {
+          TailBitingSlice mat =
+              tail_biting_projection<false>(weights, tb_experts, w.expert, num_shared, hidden_dim, model_dim);
+          project_mirai_s_to_tgm<MXU>(
+              batch_dim,
+              w,
+              routes,
+              mat,
+              hidden,
+              hidden_scales,
+              row + sg * 32u,
+              lane,
+              hidden_row,
+              projection,
+              128u,
+              sg * 32u
+          );
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          const device uint* down_out_signs = weights.down_output_signs + size_t(w.expert) * (model_dim / 32u);
+          for (uint t = sg; t < w.chunk_m; t += 4u) {
+            uint2 pair = w.token_slot(routes, t);
+            uint col = row + lane * 4u;
+            float4 v = *reinterpret_cast<threadgroup float4*>(projection + t * 128u + lane * 4u);
+            v = hadamard::simdgroup_transform_vector(ushort(lane), v, 128u);
+            v = hadamard::apply_signs(v, down_out_signs, col);
+            uint h_row = hidden_row(pair);
+            store_accum<4u>(accum, grouped, pair, h_row, model_dim, col, v * expert_scores[h_row]);
+          }
+        } else {
+          ExpertSlice mat = expert_projection<false>(weights, w.expert, num_shared, hidden_dim, model_dim, format);
+          if constexpr (MXU) {
+            if (int8_mxu) {
+              constexpr bool FUSED_FP = MATMUL == MoeMatmul::Mxu8x16x16;
+              auto store = [&](uint i, uint col, float4 v0, float4 v1) {
+                uint2 p = w.token_slot(routes, i);
+                uint h_row = hidden_row(p);
+                float sc = expert_scores[h_row];
+                store_accum<4u>(accum, grouped, p, h_row, model_dim, row + col, v0 * sc);
+                store_accum<4u>(accum, grouped, p, h_row, model_dim, row + 16u + col, v1 * sc);
+              };
+              if (w.chunk_m > 16u) {
+                project_nax_int8_32x32_l1<2, FUSED_FP>(
+                    batch_dim,
+                    w,
+                    routes,
+                    mat,
+                    hidden,
+                    hidden_scales,
+                    row,
+                    lane,
+                    hidden_row,
+                    store
+                );
+              } else {
+                project_nax_int8_32x32_l1<1, FUSED_FP>(
+                    batch_dim,
+                    w,
+                    routes,
+                    mat,
+                    hidden,
+                    hidden_scales,
+                    row,
+                    lane,
+                    hidden_row,
+                    store
+                );
               }
+            } else {
+              auto store = [&](uint i, uint col, float4 vals) {
+                uint2 p = w.token_slot(routes, i);
+                uint h_row = hidden_row(p);
+                store_accum<4u>(accum, grouped, p, h_row, model_dim, row + col, vals * expert_scores[h_row]);
+              };
+              if (w.chunk_m > 16u)
+                project_nax<2>(routes, w, mat, hidden, row, lane, hidden_row, store);
+              else
+                project_nax<1>(routes, w, mat, hidden, row, lane, hidden_row, store);
+            }
+          } else {
+            auto store = [&](uint t, uint col, float v) {
+              uint2 p = w.token_slot(routes, t);
+              uint h_row = hidden_row(p);
+              store_accum<1u>(accum, grouped, p, h_row, model_dim, row + col, v * expert_scores[h_row]);
             };
-            if (w.chunk_m > 16u) {
-              project_nax_int8_32x32_l1<2, FUSED_FP>(
-                  batch_dim,
-                  w,
-                  routes,
-                  mat,
-                  hidden,
-                  hidden_scales,
-                  row,
-                  lane,
-                  hidden_row,
-                  store
-              );
-            } else {
-              project_nax_int8_32x32_l1<1, FUSED_FP>(
-                  batch_dim,
-                  w,
-                  routes,
-                  mat,
-                  hidden,
-                  hidden_scales,
-                  row,
-                  lane,
-                  hidden_row,
-                  store
-              );
-            }
-            return;
-          }
-
-          auto store = [&](uint i, uint col, float4 vals) {
-            uint2 p = w.token_slot(routes, i);
-            vals *= expert_scores[hidden_row(p)];
-            auto dst = accum + size_t(p.x) * model_dim + row + col;
-            UZU_UNROLL(full)
-            for (uint j = 0; j < 4; ++j)
-              atomic_fetch_add_explicit(dst + j, vals[j], memory_order_relaxed);
-          };
-          if (format == MoeExpertFormat::MiraiS) {
-            auto mat = trellis_projection(weights, w.expert, num_shared, hidden_dim, model_dim, true, column_sums);
-            if (w.chunk_m > 16u)
-              project_nax<2>(routes, w, mat, hidden, row, lane, hidden_row, store);
-            else
-              project_nax<1>(routes, w, mat, hidden, row, lane, hidden_row, store);
-          } else {
-            auto mat = expert_projection<false>(weights, w.expert, num_shared, hidden_dim, model_dim, format);
-            if (w.chunk_m > 16u)
-              project_nax<2>(routes, w, mat, hidden, row, lane, hidden_row, store);
-            else
-              project_nax<1>(routes, w, mat, hidden, row, lane, hidden_row, store);
-          }
-          return;
-        }
-
-        if constexpr (!MXU) {
-          auto store = [&](uint t, uint col, float v) {
-            uint2 p = w.token_slot(routes, t);
-            float contribution = v * expert_scores[hidden_row(p)];
-            if (!grouped) {
-              atomic_store_explicit(
-                  accum + size_t(hidden_row(p)) * model_dim + row + col,
-                  contribution,
-                  memory_order_relaxed
-              );
-            } else {
-              atomic_fetch_add_explicit(
-                  accum + size_t(p.x) * model_dim + row + col,
-                  contribution,
-                  memory_order_relaxed
-              );
-            }
-          };
-          if (format == MoeExpertFormat::MiraiS) {
-            auto mat = trellis_projection(weights, w.expert, num_shared, hidden_dim, model_dim, true, column_sums);
-            project_trellis_panel(w, routes, mat, hidden, row, lane, hidden_row, store);
-          } else {
-            auto mat = expert_projection<false>(weights, w.expert, num_shared, hidden_dim, model_dim, format);
             project_panel(w, routes, mat, hidden, row, lane, hidden_row, store);
           }
         }

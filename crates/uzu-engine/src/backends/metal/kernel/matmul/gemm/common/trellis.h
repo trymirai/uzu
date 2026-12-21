@@ -1,8 +1,8 @@
 #pragma once
 
 #include "../../../generated/trellis_open.h"
+#include "../../../common/trellis_tail_biting.h"
 #include "quantized/trellis_open.h"
-#include "quantized/trellis_tail_biting.h"
 
 namespace uzu::gemm::trellis {
 
@@ -36,7 +36,7 @@ struct Decoder {
     if constexpr (TAIL_BITING) {
 #pragma clang fp reassociate(off)
       const uint step = row % 16 * 4 + column % 16 / 4;
-      const uint packed = tail_biting::levels(tile(row, column), step, coarse_bits, fine_bits);
+      const uint packed = uzu::trellis_tail_biting::levels(tile(row, column), step, coarse_bits, fine_bits);
       const float4 centered = float4(as_type<uchar4>(packed)) - tail->center;
       if constexpr (SCALE) {
         const float scale = reinterpret_cast<const device half*>(row_scales)[row];
