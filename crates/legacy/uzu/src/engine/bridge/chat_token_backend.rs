@@ -38,7 +38,8 @@ use crate::engine::bridge::{
     chat_token_state::UzuChatTokenBackendInstanceState,
     helpers::{
         decode_images, error_to_stream_output, get_grammar, get_max_context_length, get_sampling_method,
-        grammar_trigger_token_sequence, grammar_trigger_token_sequence_for_prompt, stream_error_to_backend_error,
+        grammar_trigger_token_sequence, grammar_trigger_token_sequence_for_prompt, prepare_image,
+        stream_error_to_backend_error,
     },
 };
 
@@ -273,8 +274,7 @@ impl<B: Backend> ChatTokenBackendInstance for UzuChatTokenBackendInstance<B> {
         &self,
         image: &shoji::traits::backend::chat_token::StreamImage,
     ) -> Option<usize> {
-        let decoded = crate::vision::decode_image(&image.bytes).ok()?;
-        self.model.image_token_count(&decoded)
+        prepare_image(image, |decoded| self.model.image_token_count(decoded)).ok().flatten()
     }
 
     fn tokenizer(&self) -> Arc<Tokenizer> {

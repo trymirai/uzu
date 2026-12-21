@@ -20,7 +20,7 @@ use shoji::types::{
 
 use crate::{
     Encoding as EncodingTrait,
-    chat::{State, TokenizerLocation},
+    chat::{Completion, State, TokenizerLocation},
 };
 
 const TOKEN_START: &str = "<|start|>";
@@ -73,6 +73,24 @@ pub struct HarmonyEncodingImpl {
 }
 
 impl HarmonyEncodingImpl {
+    pub(super) fn can_continue(
+        &self,
+        reason: Completion,
+    ) -> bool {
+        // Exact IDs alone also match unfinished headers and analysis. Preserve
+        // output-limited final answers only after the parser reached their body.
+        self.header_buffer.is_none()
+            && match reason {
+                Completion::Stop => self.state.tokens.last().is_some_and(|t| self.special_tokens.stop.contains(&t.id)),
+                Completion::Length => {
+                    self.parser.current_role() == Some(HarmonyRole::Assistant)
+                        && self.parser.current_channel().as_deref() == Some(CHANNEL_FINAL)
+                        && self.parser.current_recipient().is_none()
+                        && self.parser.current_content().is_ok_and(|s| !s.trim().is_empty())
+                },
+            }
+    }
+
     pub(super) fn empty_copy(&self) -> Result<Self, Error> {
         Ok(Self {
             capabilities: self.capabilities.clone(),

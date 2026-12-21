@@ -1,18 +1,20 @@
 mod frames;
-mod history;
 #[cfg(test)]
 #[path = "../../../unit/chat/hanashi/continuation.rs"]
-pub(super) mod tests;
+mod tests;
 
 use shoji::types::{
     basic::{Token, TokenId},
     session::chat::{ChatContentBlock, ChatMessage, ChatRole},
 };
 use token_stream_parser::{
-    Parser as _, ParserState as _, reduction::ReductionParserSection as Section, token_stream::TokenStreamParser,
+    Parser as _, ParserState as _,
+    reduction::{ReductionParserGroup as Group, ReductionParserSection as Section},
+    token_stream::TokenStreamParser,
 };
 
 use super::{Completion, Error, HanashiEncodingImpl, config::HanashiConfig, token::ToParserToken};
+use crate::chat::history;
 
 #[derive(Clone, Copy)]
 pub(super) struct FrameStart {
@@ -85,12 +87,18 @@ impl HanashiEncodingImpl {
     }
 
     fn empty_copy(&self) -> Result<Self, Error> {
-        Self::new(
+        let copy = Self::new(
             HanashiConfig::Custom {
                 config: self.config.clone(),
             },
             self.tokenizer.clone(),
-        )
+        )?;
+        #[cfg(test)]
+        let copy = Self {
+            full_encodings: self.full_encodings.clone(),
+            ..copy
+        };
+        Ok(copy)
     }
 
     pub(super) fn restore_literals(
@@ -104,7 +112,7 @@ impl HanashiEncodingImpl {
         }
     }
 
-    pub(super) fn decoder_clean(&self) -> bool {
+    pub(in crate::chat) fn decoder_clean(&self) -> bool {
         self.decoder.ids.len() == self.decoder.prefix_index
             && self.pending_framing_tokens.is_empty()
             && !self.flushed_partial
@@ -126,7 +134,7 @@ impl HanashiEncodingImpl {
             return false;
         }
         match reason {
-            Completion::Stop => self.state.tokens.last().is_some_and(|t| t.is_special),
+            Completion::Stop => self.valid_stop(),
             Completion::Length => {
                 self.prompt.as_ref().is_some_and(|p| p.opener.is_some())
                     && matches!(reply.content.as_slice(),
@@ -177,9 +185,9 @@ impl HanashiEncodingImpl {
         }
 
         if self.config.rendering.jinja.preamble_control_key.is_none() {
-            // Inkling has no generation frame. Rendering through EOS is enough;
-            // never replay the prompt through its reply parser.
-            if reason != Completion::Stop || Some(last.id) != self.config.tokens.eos_token_id {
+            // The no-preamble sample was checked before rendering. Locate EOS
+            // without replaying the prompt through Inkling's reply parser.
+            if reason != Completion::Stop {
                 return None;
             }
             let cut = full.cut_after_eos(&messages[..previous_len], last)?;
@@ -211,13 +219,74 @@ impl HanashiEncodingImpl {
             let frame = rendered.get(start.section)?;
             return (frame == last_group
                 && frames::closed_by(frame, last)
-                && (!reply.tool_calls().is_empty() || full.is_next_turn(frames, cached))
+                && (!reply.tool_calls().is_empty() || full.is_next_turn(frames, cached, &messages[previous_len..]))
                 && start.token + frame.tokens().len() == cached
                 && frames::complete(frame, &self.config.parsing.reduction.groups))
             .then_some(cached);
         };
 
         self.framed_cut(full, frames, record, reason)
+    }
+
+    fn valid_stop(&self) -> bool {
+        let Some((last, before)) = self.state.tokens.split_last() else {
+            return false;
+        };
+        if !last.is_special {
+            return false;
+        }
+        if self.config.rendering.jinja.preamble_control_key.is_some() {
+            // Framed stops are checked against the canonical close in find_cut.
+            return true;
+        }
+        Some(last.id) == self.config.tokens.eos_token_id
+            && self.prompt.as_ref().is_none_or(|p| {
+                before.get(p.sample_start..).is_some_and(|sampled| self.valid_sample_before_eos(sampled))
+            })
+    }
+
+    // Without a preamble, the reply parser ignores role markers and EOS.
+    // Permit the configured assistant marker only before a content group.
+    // In particular a sampled pad must never introduce an unbacked image.
+    fn valid_sample_before_eos(
+        &self,
+        sampled: &[Token],
+    ) -> bool {
+        let mut header = false;
+        let mut inside: Option<&[String]> = None;
+        let pad = self.image_pad_token_id();
+        for (index, token) in sampled.iter().enumerate() {
+            if Some(token.id) == pad || Some(token.id) == self.config.tokens.eos_token_id {
+                return false;
+            }
+            if !token.is_special {
+                continue;
+            }
+            if let Some(closes) = inside.take() {
+                if !closes.contains(&token.value) {
+                    return false;
+                }
+            } else if self.config.tokens.assistant_message_token.as_ref() == Some(&token.value) {
+                if header || (index > 0 && !sampled[index - 1].is_special) {
+                    return false;
+                }
+                header = true;
+            } else {
+                let Some(closes) = self.config.parsing.reduction.groups.iter().find_map(|g| match g {
+                    Group::Bounded {
+                        open_token,
+                        close_tokens,
+                        ..
+                    } if *open_token == token.value => Some(close_tokens),
+                    _ => None,
+                }) else {
+                    return false;
+                };
+                header = false;
+                inside = Some(closes);
+            }
+        }
+        !header && inside.is_none()
     }
 
     fn cut_after_eos(
@@ -292,7 +361,9 @@ impl HanashiEncodingImpl {
         if !frames::equivalent(live, canonical, reply, &self.config, reason, sampled) {
             return None;
         }
-        if reply.tool_calls().is_empty() && !full.is_next_turn(frames, index) {
+        if reply.tool_calls().is_empty()
+            && !full.is_next_turn(frames, index, &full.state.messages[self.state.messages.len()..])
+        {
             return None;
         }
         Some(cut)
@@ -302,28 +373,37 @@ impl HanashiEncodingImpl {
         &self,
         frames: &[FrameStart],
         after: usize,
+        added: &[ChatMessage],
     ) -> bool {
-        let [user, reply] = &frames[frames.partition_point(|f| f.token < after)..] else {
+        let Some((reply, inputs)) = frames[frames.partition_point(|f| f.token < after)..].split_last() else {
             return false;
         };
         let sections = &self.parser.reduction().state().sections;
         let roles = &self.config.rendering.rendering;
-        let role_matches = |frame: &FrameStart, role: ChatRole| {
-            roles.get(&role).is_some_and(|cfg| frames::role(&sections[frame.section]).as_deref() == Some(&cfg.role))
+        let role_matches = |frame: &FrameStart, role: &ChatRole| {
+            roles.get(role).is_some_and(|cfg| frames::role(&sections[frame.section]).as_deref() == Some(&cfg.role))
         };
-        // A second close outside a group is invisible to the reduction tree.
-        // Only a separator may intervene before the new user's opener.
-        self.state.tokens[after..user.token].iter().all(|t| !t.is_special && t.value.trim().is_empty())
-            && role_matches(user, ChatRole::User {})
-            && role_matches(reply, ChatRole::Assistant {})
-            && matches!(
-                &sections[user.section],
-                Section::Group {
-                    finished: true,
-                    close: Some(_),
-                    ..
-                }
-            )
+        // Each newly supplied message must explain one complete frame. An
+        // extra close outside a group can otherwise be invisible to the parser.
+        if inputs.len() != added.len() || !inputs.first().is_some_and(|f| self.only_separator(after, f.token)) {
+            return false;
+        }
+        for (frame, message) in inputs.iter().zip(added) {
+            let section = &sections[frame.section];
+            if !role_matches(frame, &message.role)
+                || !matches!(
+                    section,
+                    Section::Group {
+                        finished: true,
+                        close: Some(_),
+                        ..
+                    }
+                )
+            {
+                return false;
+            }
+        }
+        role_matches(reply, &ChatRole::Assistant {})
             && matches!(
                 &sections[reply.section],
                 Section::Group {
@@ -332,6 +412,17 @@ impl HanashiEncodingImpl {
                     ..
                 }
             )
+    }
+
+    fn only_separator(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> bool {
+        self.state
+            .tokens
+            .get(start..end)
+            .is_some_and(|tokens| tokens.iter().all(|t| !t.is_special && t.value.trim().is_empty()))
     }
 
     fn can_close(

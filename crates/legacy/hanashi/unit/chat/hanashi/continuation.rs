@@ -1,4 +1,4 @@
-use std::{cell::Cell, sync::Arc};
+use std::sync::{Arc, atomic::Ordering};
 
 use shoji::types::{basic::ReasoningEffort, session::chat::ChatMessage};
 use tokenizers::{
@@ -14,10 +14,6 @@ use crate::{
         hanashi::{HanashiEncodingImpl, config::HanashiConfig},
     },
 };
-
-thread_local! {
-    pub(crate) static FULL_ENCODINGS: Cell<usize> = const { Cell::new(0) };
-}
 
 fn encoding() -> HanashiEncodingImpl {
     let vocab: Vocab = ByteLevel::alphabet().into_iter().enumerate().map(|(i, c)| (c.to_string(), i as u32)).collect();
@@ -46,10 +42,11 @@ fn next(live: &HanashiEncodingImpl) -> Vec<ChatMessage> {
 
 #[test]
 fn initial_prefill_verified_append_and_edited_history_each_encode_once() {
-    let mut session = Encoding::Hanashi(encoding());
-    FULL_ENCODINGS.set(0);
+    let live = encoding();
+    let count_encodings = live.full_encodings.clone();
+    let mut session = Encoding::Hanashi(live);
     assert_eq!(session.encode_next(&initial(), None, |_| Some(())).unwrap(), None);
-    assert_eq!(FULL_ENCODINGS.get(), 1);
+    assert_eq!(count_encodings.load(Ordering::Relaxed), 1);
     for (edited, count) in [(false, 2), (true, 3)] {
         session.decode(session.tokenize("OK\n\n").unwrap()).unwrap();
         let mut h = session.state().messages.clone();
@@ -59,7 +56,7 @@ fn initial_prefill_verified_append_and_edited_history_each_encode_once() {
         h.push(ChatMessage::user().with_text("Next".into()));
         let reused = session.encode_next(&h, Some(Completion::Length), |_| Some(())).unwrap().is_some();
         assert_eq!(reused, !edited);
-        assert_eq!(FULL_ENCODINGS.get(), count);
+        assert_eq!(count_encodings.load(Ordering::Relaxed), count);
         assert!(session.state().messages.starts_with(&h));
     }
 }
@@ -76,11 +73,12 @@ fn missing_record_requires_an_exact_stop_or_a_fresh_prefill() {
         live.decode(live.tokenize(sample).unwrap()).unwrap();
         let h = next(&live);
         live.prompt = None;
+        let count_encodings = live.full_encodings.clone();
+        count_encodings.store(0, Ordering::Relaxed);
         let mut session = Encoding::Hanashi(live);
-        FULL_ENCODINGS.set(0);
         let reused = session.encode_next(&h, Some(completion), |_| Some(())).unwrap().is_some();
         assert_eq!(reused, expected);
-        assert_eq!(FULL_ENCODINGS.get(), 1);
+        assert_eq!(count_encodings.load(Ordering::Relaxed), 1);
         let Encoding::Hanashi(mut live) = session else {
             unreachable!()
         };
@@ -105,8 +103,9 @@ fn a_late_suffix_mismatch_or_capacity_rejection_preserves_the_full_fallback() {
     assert!(!live.verify_suffix(&candidate, cut).unwrap());
     assert_eq!(*live.state(), before);
 
+    let count_encodings = live.full_encodings.clone();
+    count_encodings.store(0, Ordering::Relaxed);
     let mut session = Encoding::Hanashi(live);
-    FULL_ENCODINGS.set(0);
     let mut attempts = 0;
     let reused = session
         .encode_next(&h, Some(Completion::Length), |_| {
@@ -117,7 +116,7 @@ fn a_late_suffix_mismatch_or_capacity_rejection_preserves_the_full_fallback() {
         .is_some();
     assert!(!reused);
     assert_eq!(attempts, 1);
-    assert_eq!(FULL_ENCODINGS.get(), 1);
+    assert_eq!(count_encodings.load(Ordering::Relaxed), 1);
     assert_eq!(*session.state(), expected);
 }
 
@@ -134,4 +133,29 @@ fn a_shifted_real_pad_or_changed_prior_prompt_is_rejected() {
     record.image_pad_offsets.clear();
     record.canonical.insert_str(0, "different date");
     assert!(live.try_append_after(&h, Completion::Length).unwrap().is_none());
+}
+
+#[test]
+fn typed_xml_parameters_compare_json_without_coercing_strings_or_duplicate_fields() {
+    use shoji::types::basic::ToolCall;
+
+    for value in [
+        serde_json::json!(23),
+        serde_json::json!(true),
+        serde_json::Value::Null,
+        serde_json::json!([1, 2]),
+        serde_json::json!({"nested":false}),
+    ] {
+        let call = ToolCall {
+            identifier: None,
+            name: "inspect".into(),
+            arguments: serde_json::json!({"arg":value}).into(),
+        };
+        let param = |s: &str| format!("<function=inspect><parameter=arg>{s}</parameter></function>");
+        let canonical = param(&value.to_string());
+        let sampled = param(&format!("\n{value}\n"));
+        assert!(super::frames::same_call(&sampled, &canonical, &call));
+        assert!(!super::frames::same_call(&param("0"), &canonical, &call));
+        assert!(!super::frames::same_call(&param(r#"{"nested":true,"nested":false}"#), &canonical, &call));
+    }
 }

@@ -737,23 +737,29 @@ fn json_values_equivalent(
 
 /// Clients may omit assistant reasoning when echoing a previous turn, keep the session's reasoning in that case.
 /// Tool call identifiers are assigned per turn and never rendered into tokens, so they are excluded from the comparison.
-/// All other content must match.
+/// The leading system effort can be updated separately before appending.
+/// Other content must match.
 fn messages_have_prefix(
     messages: &[ChatMessage],
     prefix: &[ChatMessage],
 ) -> bool {
     prefix.len() <= messages.len()
-        && prefix.iter().zip(messages).all(|(prefix_message, message)| {
+        && prefix.iter().zip(messages).enumerate().all(|(index, (prefix_message, message))| {
             let omitted_reasoning = matches!(message.role, ChatRole::Assistant {})
                 && !message.content.iter().any(|block| matches!(block, ChatContentBlock::Reasoning { .. }));
+            let system = index == 0 && matches!(message.role, ChatRole::System {});
+            let keep =
+                |block: &&ChatContentBlock| !(system && matches!(block, ChatContentBlock::ReasoningEffort { .. }));
             let prefix_content = prefix_message
                 .content
                 .iter()
+                .filter(keep)
                 .filter(|block| !omitted_reasoning || !matches!(block, ChatContentBlock::Reasoning { .. }));
+            let requested = message.content.iter().filter(keep);
             prefix_message.role == message.role
                 && prefix_message.metadata == message.metadata
-                && prefix_content.clone().count() == message.content.len()
-                && prefix_content.zip(&message.content).all(|(prefix_block, block)| match (prefix_block, block) {
+                && prefix_content.clone().count() == requested.clone().count()
+                && prefix_content.zip(requested).all(|(prefix_block, block)| match (prefix_block, block) {
                     (
                         ChatContentBlock::ToolCall {
                             value: prefix_call,
@@ -784,7 +790,10 @@ async fn prepare_input(
     if prefix_cache {
         let current = session.messages().await;
         if !current.is_empty() && messages.len() > current.len() && messages_have_prefix(&messages, &current) {
-            return Ok(messages.split_off(current.len()));
+            let effort = messages[0].reasoning_effort();
+            if current[0].reasoning_effort() == effort || session.update_system_effort(effort).await {
+                return Ok(messages.split_off(current.len()));
+            }
         }
     }
     session.reset().await?;

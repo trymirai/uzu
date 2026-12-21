@@ -1,4 +1,5 @@
 {
+    "trim_continuation_text": true,
     "grammar_trigger": "<|channel|>final<|message|>",
   "default_reasoning_effort": "medium",
     "jinja": {

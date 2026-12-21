@@ -180,9 +180,9 @@ struct Body<'a> {
     calls: Vec<&'a Section>,
 }
 
-fn body(frame: &Section) -> Option<Body<'_>> {
+fn body(parts: &[Section]) -> Option<Body<'_>> {
     let mut body = Body::default();
-    for part in content(frame)? {
+    for part in parts {
         match part {
             Section::Frame(Frame::Text(tokens)) if tokens.iter().all(|t| !t.is_special) => {
                 let value = tokens.iter().map(|t| t.value.as_str()).collect::<String>();
@@ -237,6 +237,92 @@ fn same_header(
         && text(&left[..left.len() - 1]) == text(&right[..right.len() - 1])
 }
 
+// FunctionGemma resumes the same model frame after a result. The prefix
+// through that result must be identical and wholly prefilled. Only the
+// remaining content belongs to the reply being compared.
+fn reply_parts<'a>(
+    live: &'a Section,
+    canonical: &'a Section,
+    sampled: Option<&[Token]>,
+) -> Option<(&'a [Section], &'a [Section])> {
+    let (a, b) = (content(live)?, content(canonical)?);
+    let Some(last) = a.iter().rposition(|s| named(s, "tool_call_result")) else {
+        return Some((a, b));
+    };
+    let (prefix, rest) = a.split_at(last + 1);
+    let close = edges(live)?.2;
+    let tail = rest.iter().flat_map(|part| part.tokens()).chain(close);
+    if !b.starts_with(prefix)
+        || !prefix.iter().any(|s| named(s, "tool_call"))
+        || !tail.flat_map(|t| t.value.bytes()).eq(sampled?.iter().flat_map(|t| t.value.bytes()))
+    {
+        return None;
+    }
+    Some((rest, &b[prefix.len()..]))
+}
+
+fn same_frame(
+    live: &Section,
+    canonical: &Section,
+    groups: &[Group],
+    missing_close: bool,
+) -> bool {
+    let (Some((name, Some(open), close)), Some((other, Some(start), end))) = (edges(live), edges(canonical)) else {
+        return false;
+    };
+    name == other
+        && open == start
+        && same_header(live, canonical)
+        && complete(canonical, groups)
+        && (missing_close || (close == end && complete(live, groups)))
+}
+
+fn same_reasoning(
+    live: Option<&Section>,
+    canonical: Option<&Section>,
+    stored: Option<&str>,
+    trim: bool,
+    sampled: &[Token],
+) -> bool {
+    let (Some(left), Some(right)) = (live, canonical) else {
+        return live.is_none() && canonical.is_none();
+    };
+    let Section::Group {
+        close: Some(end),
+        finished: true,
+        sections,
+        ..
+    } = left
+    else {
+        return false;
+    };
+    if edges(left) != edges(right) {
+        return false;
+    }
+    let value = text(sections);
+    let rendered = text(children(right).unwrap());
+    if !same_field(&value, &rendered, trim) {
+        return false;
+    }
+    match stored {
+        Some(stored) => same_field(&value, stored, trim),
+        // An empty wrapper may have been completed in the preamble.
+        None => value.trim().is_empty() && rendered.trim().is_empty() && !sampled.iter().any(|t| matches_token(t, end)),
+    }
+}
+
+fn same_calls(
+    live: &[&Section],
+    canonical: &[&Section],
+    tools: &[ToolCall],
+) -> bool {
+    live.len() == canonical.len()
+        && live.len() == tools.len()
+        && live.iter().zip(canonical).zip(tools).all(|((a, b), call)| {
+            edges(a) == edges(b) && same_call(&text(children(a).unwrap()), &text(children(b).unwrap()), call)
+        })
+}
+
 pub(super) fn equivalent(
     live: &[Section],
     canonical: &[Section],
@@ -246,117 +332,71 @@ pub(super) fn equivalent(
     sampled: &[Token],
 ) -> bool {
     let policy = &config.rendering;
-    let groups = &config.parsing.reduction.groups;
     let tools = reply.tool_calls();
-    let mut call_index = 0;
+    let reasoning = reply.reasoning();
+    let visible = reply.text();
     let mut thought = false;
     for (index, (a, b)) in live.iter().zip(canonical).enumerate() {
         let last = index + 1 == live.len();
-        let missing = last && reason == Completion::Length;
-        let (Some((name, open, close)), Some((other, start, end))) = (edges(a), edges(b)) else {
+        if !same_frame(a, b, &config.parsing.reduction.groups, last && reason == Completion::Length) {
+            return false;
+        }
+        let Some((left, right)) = reply_parts(a, b, (live.len() == 1).then_some(sampled)) else {
             return false;
         };
-        if name != other
-            || open != start
-            || open.is_none()
-            || !same_header(a, b)
-            || !complete(b, groups)
-            || (!missing && (close != end || !complete(a, groups)))
+        let (Some(x), Some(y)) = (body(left), body(right)) else {
+            return false;
+        };
+        if !same_reasoning(x.reasoning, y.reasoning, reasoning.as_deref(), policy.trim_continuation_reasoning, sampled)
         {
             return false;
         }
-        let (Some(x), Some(y)) = (body(a), body(b)) else {
-            return false;
-        };
-        match (x.reasoning, y.reasoning) {
-            (Some(l), Some(r)) => {
-                let Section::Group {
-                    close: Some(reasoning_end),
-                    finished: true,
-                    ..
-                } = l
-                else {
-                    return false;
-                };
-                if edges(l) != edges(r) {
-                    return false;
-                }
-                let left = text(children(l).unwrap());
-                let right = text(children(r).unwrap());
-                if !same_field(&left, &right, policy.trim_continuation_reasoning) {
-                    return false;
-                }
-                if let Some(stored) = reply.reasoning() {
-                    if thought || !same_field(&left, &stored, policy.trim_continuation_reasoning) {
-                        return false;
-                    }
-                    thought = true;
-                } else if !left.trim().is_empty()
-                    || !right.trim().is_empty()
-                    || sampled.iter().any(|t| matches_token(t, reasoning_end))
-                {
-                    // Only a wrapper already completed in the preamble can
-                    // have no corresponding stored reasoning block.
-                    return false;
-                }
-            },
-            (None, None) => {},
-            _ => return false,
-        }
-        if x.calls.len() != y.calls.len() {
-            return false;
-        }
-        for (l, r) in x.calls.iter().zip(y.calls) {
-            let Some(call) = tools.get(call_index) else {
-                return false;
-            };
-            if edges(l) != edges(r) || !same_call(&text(children(l).unwrap()), &text(children(r).unwrap()), call) {
+        if x.reasoning.is_some() && reasoning.is_some() {
+            if thought {
                 return false;
             }
-            call_index += 1;
+            thought = true;
         }
-        // Analysis and commentary may occupy entire earlier frames. Require
-        // exact bytes there, including significant reasoning whitespace.
         if !last {
-            if x.text != y.text {
+            // Analysis and commentary may occupy entire preceding frames.
+            if x.text != y.text || !x.calls.is_empty() || !y.calls.is_empty() {
                 return false;
             }
-            if reply.reasoning().as_deref() == Some(&x.text) {
+            if reasoning.as_deref() == Some(&x.text) {
+                if thought {
+                    return false;
+                }
                 thought = true;
-            } else if reply.text().as_deref() != Some(&x.text) && tools.is_empty() {
+            } else if visible.as_deref() != Some(&x.text) && tools.is_empty() {
                 return false;
             }
-        } else if !tools.is_empty() && x.calls.is_empty() {
-            // Formats with the call in the header (e.g. recipient channels)
-            // have no nested tool group. Only byte-identical payloads qualify.
+        } else if !tools.is_empty() && x.calls.is_empty() && y.calls.is_empty() {
+            // Recipient channels put the call in the header; require literal payloads.
             if x.text != y.text {
                 return false;
             }
-        } else {
-            let trim = policy.trim_continuation_text;
-            if !same_field(&x.text, &y.text, trim) || !same_field(&x.text, &reply.text().unwrap_or_default(), trim) {
-                return false;
-            }
+        } else if !same_calls(&x.calls, &y.calls, &tools)
+            || !same_field(&x.text, &y.text, policy.trim_continuation_text)
+            || !same_field(&x.text, visible.as_deref().unwrap_or_default(), policy.trim_continuation_text)
+        {
+            return false;
         }
     }
-    (call_index == tools.len() || call_index == 0) && thought == reply.reasoning().is_some()
+    thought == reasoning.is_some()
 }
 
-fn same_call(
+pub(super) fn same_call(
     a: &str,
     b: &str,
     call: &ToolCall,
 ) -> bool {
-    if a == b {
-        return true;
-    }
-    if history::arguments_match(a, b) {
-        return true;
+    if !a.trim_start().starts_with("<function=") {
+        return a == b || history::arguments_match(a, b);
     }
     // The parameter grammar permits one optional newline just inside either
     // delimiter. Check each original value; whitespace inside strings matters.
     [a, b].iter().all(|body| {
-        let Ok(serde_json::Value::Object(mut args)) = serde_json::from_str(&call.arguments.json) else {
+        let Some(serde_json::Value::Object(mut args)) = history::unique_json(&call.arguments.json) else {
             return false;
         };
         let Some(mut rest) =
@@ -374,8 +414,16 @@ fn same_call(
             };
             let value = value.strip_prefix('\n').unwrap_or(value);
             let value = value.strip_suffix('\n').unwrap_or(value);
-            if args.remove(key).and_then(|v| v.as_str().map(str::to_owned)).as_deref() != Some(value) {
+            let Some(expected) = args.remove(key) else {
                 return false;
+            };
+            // JSON-looking strings stay strings, even when the grammar
+            // decodes arrays and objects in other parameters.
+            match expected {
+                serde_json::Value::String(s) if s == value => {},
+                serde_json::Value::String(_) => return false,
+                typed if history::unique_json(value).as_ref() == Some(&typed) => {},
+                _ => return false,
             }
             rest = tail;
         }

@@ -28,7 +28,10 @@ use shoji::{
         backend::chat_message::{Output as BackendOutput, ToolCallState},
     },
     types::{
-        basic::{CancelToken, SamplingParameters, ToolCall, ToolDescription, ToolNamespace, Value, parse_lenient_json},
+        basic::{
+            CancelToken, ReasoningEffort, SamplingParameters, ToolCall, ToolDescription, ToolNamespace, Value,
+            parse_lenient_json,
+        },
         model::{Checkpoint, Model},
         session::chat::{
             ChatConfig, ChatContentBlock, ChatMessage, ChatReply, ChatReplyConfig, ChatReplyFinishReason,
@@ -189,6 +192,31 @@ impl ChatSession {
 
     pub async fn peak_memory_usage(&self) -> Option<usize> {
         self.instance.lock().await.peak_memory_usage()
+    }
+
+    /// Update only the system effort of an idle token session. The encoder
+    /// checks the new rendering against the accepted prompt on the next turn.
+    pub async fn update_system_effort(
+        &self,
+        effort: Option<ReasoningEffort>,
+    ) -> bool {
+        let state = self.state.lock().await;
+        if *state != ChatSessionState::Idle
+            || !matches!(&*self.instance.lock().await, Instance::Token(token) if token.completed_turn())
+        {
+            return false;
+        }
+        let mut messages = self.messages.lock().await;
+        let Some(system) = messages.first_mut().filter(|m| matches!(m.role, ChatRole::System {})) else {
+            return false;
+        };
+        system.content.retain(|b| !matches!(b, ChatContentBlock::ReasoningEffort { .. }));
+        if let Some(value) = effort {
+            system.content.push(ChatContentBlock::ReasoningEffort {
+                value,
+            });
+        }
+        true
     }
 
     pub async fn add_tool(

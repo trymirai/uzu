@@ -18,12 +18,18 @@ pub(super) fn compatible(
     let Some(accepted) = next.get(history.len()) else {
         return false;
     };
-    if !history.iter().zip(next).all(|(a, b)| a == b || (reason == Completion::Stop && only_effort_changed(a, b))) {
+    if !matches!(reply.role, ChatRole::Assistant {})
+        || !history.iter().zip(next).all(|(a, b)| a == b || (reason == Completion::Stop && only_effort_changed(a, b)))
+    {
         return false;
     }
     let added = &next[old.len()..];
     if !reply.content.iter().any(|b| matches!(b, Block::ToolCall { .. })) {
-        return reply == accepted && matches!(added, [m] if matches!(m.role, ChatRole::User {}));
+        // The full encoder validates role order. A length cut additionally
+        // requires a single user frame immediately after the missing close.
+        return reply == accepted
+            && added.last().is_some_and(|m| matches!(m.role, ChatRole::User {}))
+            && (reason == Completion::Stop || added.len() == 1);
     }
     // Extraction exposes an empty placeholder when sampling stops exactly
     // on a shared result opener. Nagare delivers just the completed calls.
@@ -123,11 +129,10 @@ fn only_effort_changed(
     matches!(a.role, ChatRole::System {})
         && a.role == b.role
         && a.metadata == b.metadata
-        && a.content.len() == b.content.len()
         && a.content
             .iter()
-            .zip(&b.content)
-            .all(|(x, y)| x == y || matches!((x, y), (Block::ReasoningEffort { .. }, Block::ReasoningEffort { .. })))
+            .filter(|x| !matches!(x, Block::ReasoningEffort { .. }))
+            .eq(b.content.iter().filter(|x| !matches!(x, Block::ReasoningEffort { .. })))
 }
 
 pub(super) fn arguments_match(
@@ -141,10 +146,12 @@ pub(super) fn arguments_match(
 }
 
 fn object(raw: &str) -> Option<serde_json::Value> {
+    let value = unique_json(raw)?;
+    (value.is_object() && value.get("__uzu_unparsed_arguments").is_none()).then_some(value)
+}
+
+pub(super) fn unique_json(raw: &str) -> Option<serde_json::Value> {
     let value = serde_json::from_str::<serde_json::Value>(raw).ok()?;
-    if !value.is_object() || value.get("__uzu_unparsed_arguments").is_some() {
-        return None;
-    }
     // JSON parsers generally keep just the last duplicate key. Every colon
     // outside a string must account for a distinct field in the parsed tree.
     let mut in_string = false;

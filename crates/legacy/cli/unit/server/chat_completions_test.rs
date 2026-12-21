@@ -744,3 +744,19 @@ fn overflow_text_without_the_variant_stays_a_backend_error() {
     assert_eq!(body["error"]["param"], serde_json::Value::Null);
     assert_eq!(body["error"]["message"], "Context overflow");
 }
+
+#[test]
+fn prefix_match_allows_only_system_effort_changes_alongside_omitted_reasoning() {
+    let plain = ChatMessage::system().with_text("instructions".into());
+    let enabled = plain.with_reasoning_effort(ReasoningEffort::High);
+    let disabled = plain.with_reasoning_effort(ReasoningEffort::Disabled);
+    for (old, new) in [(&plain, &enabled), (&enabled, &plain), (&enabled, &disabled)] {
+        let mut history = vec![old.clone(), ChatMessage::user().with_text("Hi".into())];
+        history.push(ChatMessage::assistant().with_reasoning("private".into()).with_text("Hello".into()));
+        let mut next = vec![new.clone(), history[1].clone(), ChatMessage::assistant().with_text("Hello".into())];
+        next.push(ChatMessage::user().with_text("More".into()));
+        assert!(messages_have_prefix(&next, &history));
+        next[0] = ChatMessage::system().with_text("different".into()).with_reasoning_effort(ReasoningEffort::High);
+        assert!(!messages_have_prefix(&next, &history));
+    }
+}

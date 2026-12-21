@@ -1,4 +1,7 @@
-use std::{pin::Pin, sync::Arc};
+use std::{
+    pin::Pin,
+    sync::{Arc, Mutex},
+};
 
 use tokenizers::Tokenizer;
 
@@ -6,7 +9,10 @@ use crate::{
     traits::backend::{Error, Instance as InstanceTrait},
     types::{
         basic::SamplingParameters,
-        session::chat::{ChatConfig, ChatReplyConfig},
+        session::{
+            chat::{ChatConfig, ChatReplyConfig},
+            vision::VisionImage,
+        },
     },
 };
 
@@ -36,8 +42,43 @@ pub struct StreamConfig {
     pub grammar_trigger: Option<String>,
 }
 
+/// The encoded bytes are immutable so preflight and streaming can share a
+/// decode, including EXIF orientation and platform-specific image formats.
 pub struct StreamImage {
-    pub bytes: Vec<u8>,
+    bytes: Vec<u8>,
+    prepared: Mutex<Option<Result<VisionImage, String>>>,
+}
+
+impl From<Vec<u8>> for StreamImage {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            prepared: Mutex::default(),
+        }
+    }
+}
+
+impl StreamImage {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn prepare<T>(
+        &self,
+        decode: impl FnOnce(&[u8]) -> Result<VisionImage, String>,
+        inspect: impl FnOnce(&VisionImage) -> T,
+    ) -> Result<T, String> {
+        let mut prepared = self.prepared.lock().unwrap();
+        prepared.get_or_insert_with(|| decode(&self.bytes)).as_ref().map(inspect).map_err(Clone::clone)
+    }
+
+    /// Transfer ownership to the engine so idle sessions don't retain pixels.
+    pub fn take_or_decode(
+        &self,
+        decode: impl FnOnce(&[u8]) -> Result<VisionImage, String>,
+    ) -> Result<VisionImage, String> {
+        self.prepared.lock().unwrap().take().unwrap_or_else(|| decode(&self.bytes))
+    }
 }
 
 #[derive(Default)]

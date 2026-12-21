@@ -13,7 +13,9 @@ use shoji::types::{
     basic::{Token, TokenId},
     session::chat::{ChatContentBlock, ChatMessage, ChatModelCapabilities, ChatRole},
 };
-use token_stream_parser::{Parser as _, ParserState as _, token_stream::TokenStreamParser};
+use token_stream_parser::{
+    Parser as _, ParserState as _, reduction::ReductionParserSection, token_stream::TokenStreamParser,
+};
 use tokenizers::{Tokenizer, step_decode_stream};
 
 use self::{
@@ -44,6 +46,8 @@ pub struct HanashiEncodingImpl {
     prompt: Option<PromptRecord>,
     flushed_partial: bool,
     decoder: DecoderWindow,
+    #[cfg(test)]
+    full_encodings: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl HanashiEncodingImpl {
@@ -84,6 +88,8 @@ impl HanashiEncodingImpl {
             prompt: None,
             flushed_partial: false,
             decoder: DecoderWindow::default(),
+            #[cfg(test)]
+            full_encodings: Arc::default(),
         })
     }
 }
@@ -124,7 +130,6 @@ impl EncodingTrait for HanashiEncodingImpl {
         for token_id in &token_ids {
             let token = self.decoder.resolve(&self.tokenizer, *token_id)?;
             self.push_decoded_token(&token)?;
-            self.flushed_partial = false;
             self.state.tokens.push(token);
         }
 
@@ -156,9 +161,9 @@ impl HanashiEncodingImpl {
 
         let (text, sentinel) = self.render_messages(&messages, true)?;
         #[cfg(test)]
-        continuation::tests::FULL_ENCODINGS.set(continuation::tests::FULL_ENCODINGS.get() + 1);
+        self.full_encodings.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let token_ids = self.tokenize_rendered(&text, sentinel.as_deref())?;
-        tracing::debug!("Encoded tokens: {:?}", token_ids);
+        tracing::debug!(tokens = token_ids.len(), "Encoded chat prompt");
         let has_preamble = self.config.rendering.jinja.preamble_control_key.is_some();
         let pad = self.image_pad_token_id();
         let mut pads = Vec::new();
@@ -172,18 +177,19 @@ impl HanashiEncodingImpl {
                 pads.push(offset);
             }
             if has_preamble {
+                let section = self.parser.reduction().state().sections.len();
                 self.push_token_to_parser(&token, true)?;
+                // A literal opener can push a nested group without opening a root.
+                let roots = &self.parser.reduction().state().sections;
                 if token.is_special
-                    && self.config.parsing.reduction.groups.iter().any(|g| g.open_token() == Some(&token.value))
+                    && roots.len() == section + 1
+                    && matches!(&roots[section], ReductionParserSection::Group {open: Some(open), ..} if open.id == token.id)
                 {
-                    let sections = &self.parser.reduction().state().sections;
-                    if let Some(section) = sections.len().checked_sub(1) {
-                        frames.push(FrameStart {
-                            byte: offset,
-                            token: self.state.tokens.len(),
-                            section,
-                        });
-                    }
+                    frames.push(FrameStart {
+                        byte: offset,
+                        token: self.state.tokens.len(),
+                        section,
+                    });
                 }
             }
             let end = offset + token.value.len();

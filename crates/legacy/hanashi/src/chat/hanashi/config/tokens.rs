@@ -9,4 +9,7 @@ pub struct TokensConfig {
     pub banned_token_ids: Vec<TokenId>,
     #[serde(default)]
     pub image_pad_token: Option<String>,
+    /// Optional sampled role marker outside the reply parser's content groups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_message_token: Option<String>,
 }

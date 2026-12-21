@@ -26,13 +26,20 @@ impl HanashiEncodingImpl {
         if self.pending_framing_tokens.is_empty() {
             return Ok(false);
         }
+        self.flushed_partial = true;
+        self.drain_pending_framing()?;
+        self.parser.flush_extraction();
+        self.update_messages_from_parser_state()?;
+        Ok(true)
+    }
+
+    // A marker prefix that turns into ordinary text while decoding is
+    // different from an incomplete marker at the end of generation.
+    fn drain_pending_framing(&mut self) -> Result<(), Error> {
         for token in std::mem::take(&mut self.pending_framing_tokens) {
             self.push_token_to_parser(&token, true)?;
         }
-        self.parser.flush_extraction();
-        self.update_messages_from_parser_state()?;
-        self.flushed_partial = true;
-        Ok(true)
+        Ok(())
     }
 
     pub(super) fn push_decoded_token(
@@ -40,7 +47,7 @@ impl HanashiEncodingImpl {
         token: &Token,
     ) -> Result<(), Error> {
         if token.is_special || token.value.is_empty() || self.framing_tokens.contains(&token.value) {
-            self.flush()?;
+            self.drain_pending_framing()?;
             return self.push_token_to_parser(token, true);
         }
         loop {
@@ -71,7 +78,7 @@ impl HanashiEncodingImpl {
                 },
                 None if self.pending_framing_tokens.is_empty() => return self.push_token_to_parser(token, true),
                 None => {
-                    self.flush()?;
+                    self.drain_pending_framing()?;
                 },
             }
         }

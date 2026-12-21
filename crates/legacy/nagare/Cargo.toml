@@ -86,6 +86,9 @@ uuid = { workspace = true, features = ["js"] }
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 keisoku.workspace = true
 
+[dev-dependencies]
+tracing-subscriber.workspace = true
+
 [build-dependencies]
 napi-build = { workspace = true, optional = true }
 pyo3-build-config = { workspace = true, optional = true }

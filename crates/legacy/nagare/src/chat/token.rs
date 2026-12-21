@@ -48,6 +48,15 @@ enum PrefixState {
     Ready(Completion),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefillReason {
+    HistoryOrBoundary,
+    ImagesChanged,
+    ImagePlaceholders,
+    ImageSize,
+    ContextCapacity,
+}
+
 pub struct Session {
     instance: Arc<dyn ChatTokenBackendInstance>,
     state: Box<dyn State>,
@@ -148,6 +157,10 @@ impl Session {
         Ok(())
     }
 
+    pub(super) fn completed_turn(&self) -> bool {
+        self.prefix == PrefixState::Ready(Completion::Stop)
+    }
+
     pub(super) fn invalidate_prefix(&mut self) {
         self.prefix = PrefixState::Invalid;
     }
@@ -194,7 +207,6 @@ impl Session {
             cancel_token,
             encoding: &mut self.encoding,
             prefix: &mut self.prefix,
-            flushed_partial: false,
             input_has_images: !self.input.images.is_empty(),
             output_tokens_start,
             max_context_length: self.instance.max_context_length(),
@@ -299,21 +311,35 @@ impl Session {
         } else {
             Vec::new()
         };
-        let images: Vec<_> = ordered.iter().flat_map(|message| get_msg_images(message)).collect();
+        let images_matched = hashes.starts_with(&self.cached_image_ids);
         let completion = match prior {
-            PrefixState::Ready(reason) if hashes.starts_with(&self.cached_image_ids) => Some(reason),
+            PrefixState::Ready(reason) if images_matched => Some(reason),
             _ => None,
         };
         let cached = self.encoding.state().tokens.len();
         let ids = |tokens: &[Token]| tokens.iter().map(|t| u64::from(t.id)).collect::<Vec<_>>();
-        let input = self
+        let images = || ordered.iter().flat_map(|message| get_msg_images(message));
+        let retained = if completion.is_some() {
+            self.cached_image_ids.len()
+        } else {
+            0
+        };
+        let new_images = Self::stream_images(pad, images().skip(retained));
+        let mut reason = if images_matched {
+            PrefillReason::HistoryOrBoundary
+        } else {
+            PrefillReason::ImagesChanged
+        };
+        let suffix = self
             .encoding
             .encode_next(messages, completion, |plan| {
-                let new_images = images.iter().copied().skip(self.cached_image_ids.len());
-                let candidate = Self::attach_images(pad, new_images, ids(plan.suffix())).ok()?;
+                let suffix = ids(plan.suffix());
+                reason = PrefillReason::ImagePlaceholders;
+                Self::validate_pads(pad, &suffix, new_images.len()).ok()?;
                 let mut known = self.image_extra_tokens.is_some();
                 let mut new_extra = 0usize;
-                for image in &candidate.images {
+                reason = PrefillReason::ImageSize;
+                for image in &new_images {
                     match self.instance.image_token_count(image) {
                         Some(count) => new_extra = new_extra.checked_add(count.checked_sub(1)?)?,
                         None => known = false,
@@ -324,64 +350,77 @@ impl Session {
                 if !known && !(completion == Some(Completion::Stop) && plan.exact_prefix()) {
                     return None;
                 }
+                reason = PrefillReason::ContextCapacity;
                 fits_context(
                     cached,
-                    plan.suffix().len(),
+                    suffix.len(),
                     plan.canonical_len(),
                     self.image_extra_tokens.unwrap_or(0),
                     new_extra,
                     self.instance.max_context_length(),
                 )
-                .then_some(candidate)
+                .then_some(suffix)
             })
             .map_err(ChatSessionError::backend)?;
 
         self.cached_image_ids = hashes;
-        if let Some(input) = input {
-            self.input = input;
+        if let Some(tokens) = suffix {
+            self.input = StreamInput {
+                tokens,
+                images: new_images,
+            };
             return Ok(cached);
         }
-        self.input = Self::attach_images(pad, images.into_iter(), ids(&self.encoding.state().tokens))?;
+        // Preserve newly prepared images even if capacity forced a full prefill.
+        let mut all_images = Self::stream_images(pad, images().take(retained));
+        all_images.extend(new_images);
+        let tokens = ids(&self.encoding.state().tokens);
+        Self::validate_pads(pad, &tokens, all_images.len())?;
+        self.input = StreamInput {
+            tokens,
+            images: all_images,
+        };
         if matches!(prior, PrefixState::Ready(_)) {
-            tracing::debug!(
-                cached,
-                prefill = self.input.tokens.len(),
-                "Incompatible chat prefix, prefilling full prompt"
-            );
+            let prefill = self.input.tokens.len();
+            if images_matched
+                && prior == PrefixState::Ready(Completion::Stop)
+                && reason != PrefillReason::ContextCapacity
+            {
+                tracing::warn!(cached, prefill, ?prior, images_matched, ?reason, "Prefilling full chat prompt");
+            } else {
+                tracing::debug!(cached, prefill, ?prior, images_matched, ?reason, "Prefilling full chat prompt");
+            }
             self.state_reset().await?;
         }
         Ok(0)
     }
 
-    fn attach_images<'a>(
+    fn stream_images<'a>(
         pad: Option<u64>,
         images: impl Iterator<Item = &'a [u8]>,
-        tokens: Vec<u64>,
-    ) -> Result<StreamInput, ChatSessionError> {
-        let Some(pad) = pad else {
-            return Ok(StreamInput {
-                tokens,
-                ..Default::default()
-            });
-        };
+    ) -> Vec<StreamImage> {
+        if pad.is_none() {
+            return Vec::new();
+        }
+        images.map(|bytes| StreamImage::from(bytes.to_vec())).collect()
+    }
 
-        let images: Vec<_> = images
-            .map(|bytes| StreamImage {
-                bytes: bytes.to_vec(),
-            })
-            .collect();
+    fn validate_pads(
+        pad: Option<u64>,
+        tokens: &[u64],
+        images: usize,
+    ) -> Result<(), ChatSessionError> {
+        let Some(pad) = pad else {
+            return Ok(());
+        };
         let pad_count = tokens.iter().filter(|&&token| token == pad).count();
-        if pad_count > images.len() {
+        if pad_count > images {
             return Err(ChatSessionError::backend("image pad token has no matching image block"));
         }
-        if pad_count < images.len() {
+        if pad_count < images {
             return Err(ChatSessionError::backend("image block has no matching image pad token"));
         }
-
-        Ok(StreamInput {
-            tokens,
-            images,
-        })
+        Ok(())
     }
 
     fn build_output(
@@ -423,7 +462,7 @@ impl Session {
     ) -> Result<Output, ChatSessionError> {
         let have_finish_reason = finish_reason.is_some();
         if have_finish_reason {
-            state.flushed_partial = state.encoding.flush().map_err(ChatSessionError::backend)?;
+            state.encoding.flush().map_err(ChatSessionError::backend)?;
         }
         let stats = state.get_stats(have_finish_reason)?;
         let Some(message) = state.encoding.state().messages.last() else {
@@ -536,7 +575,6 @@ struct StreamingState<'a> {
     cancel_token: CancellationToken,
     encoding: &'a mut Encoding,
     prefix: &'a mut PrefixState,
-    flushed_partial: bool,
     input_has_images: bool,
     output_tokens_start: usize,
     max_context_length: Option<usize>,
@@ -563,10 +601,7 @@ impl Drop for StreamingState<'_> {
         *self.image_extra_tokens = self.total_image_extra();
 
         // Emit once per generated message, including streams stopped early.
-        tracing::debug!(
-            "Decoded tokens: {:?}",
-            self.encoding.state().tokens[self.output_tokens_start..].iter().map(|token| token.id).collect::<Vec<_>>()
-        );
+        tracing::debug!(tokens = self.encoding.state().tokens.len() - self.output_tokens_start, "Decoded chat reply");
     }
 }
 
@@ -592,7 +627,7 @@ impl StreamingState<'_> {
         &mut self,
         output: &Output,
     ) {
-        if self.flushed_partial
+        if !self.encoding.decoder_clean()
             || self.cancel_token.is_cancelled()
             || self.context_full()
             || (self.max_context_length.is_some() && self.total_image_extra().is_none())
@@ -712,13 +747,13 @@ mod tests {
     #[test]
     fn suffix_image_pads_require_uncached_image_blocks() {
         let images: [&[u8]; 2] = [b"cached", b"new"];
-        let suffix = || images.iter().copied().skip(1);
-        let input = Session::attach_images(Some(42), suffix(), vec![7, 42]).unwrap();
-        assert_eq!(input.images.len(), 1);
-        assert_eq!(input.images[0].bytes, b"new");
-        assert!(Session::attach_images(Some(42), images.iter().copied().skip(2), vec![42]).is_err());
-        assert!(Session::attach_images(Some(42), suffix(), vec![42, 42]).is_err());
-        assert!(Session::attach_images(Some(42), suffix(), vec![7]).is_err());
+        let suffix = Session::stream_images(Some(42), images.iter().copied().skip(1));
+        assert_eq!(suffix.len(), 1);
+        assert_eq!(suffix[0].bytes(), b"new");
+        assert!(Session::validate_pads(Some(42), &[7, 42], suffix.len()).is_ok());
+        assert!(Session::validate_pads(Some(42), &[42], 0).is_err());
+        assert!(Session::validate_pads(Some(42), &[42, 42], suffix.len()).is_err());
+        assert!(Session::validate_pads(Some(42), &[7], suffix.len()).is_err());
     }
 
     #[test]

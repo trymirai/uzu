@@ -5080,6 +5080,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "uniffi",
  "uuid",
  "wasm-bindgen",

@@ -4,6 +4,7 @@ mod error;
 pub mod hanashi;
 #[cfg(not(target_family = "wasm"))]
 pub mod harmony;
+mod history;
 mod state;
 
 pub use config::EncodingConfig;
@@ -129,11 +130,12 @@ impl Encoding {
                     full: &full.state().tokens,
                     cut: cached.len(),
                 };
-                let input = if prior.is_some()
+                let input = if let Some(reason) = prior
+                    && live.can_continue(reason)
                     && !cached.is_empty()
                     && plan.exact_prefix()
                     && !plan.suffix().is_empty()
-                    && messages.starts_with(&live.state().messages)
+                    && history::compatible(&live.state().messages, messages, reason, false)
                 {
                     prepare(plan)
                 } else {
@@ -153,6 +155,15 @@ impl Encoding {
             Self::Hanashi(inner) => inner.try_append(messages).map_err(Into::into),
             #[cfg(not(target_family = "wasm"))]
             Self::Harmony(_) => Ok(None),
+        }
+    }
+
+    /// A terminal flush may publish partial text while disqualifying reuse.
+    pub fn decoder_clean(&self) -> bool {
+        match self {
+            Self::Hanashi(inner) => inner.decoder_clean(),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Harmony(_) => true,
         }
     }
 

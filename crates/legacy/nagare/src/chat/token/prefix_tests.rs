@@ -84,7 +84,7 @@ impl Instance for Script {
     {
         let mut trace = self.trace.lock().unwrap();
         trace.prompts.push(input.tokens.clone());
-        trace.images.push(input.images.iter().map(|i| i.bytes.clone()).collect());
+        trace.images.push(input.images.iter().map(|i| i.bytes().to_vec()).collect());
         let mut events: Vec<_> = trace
             .reply
             .iter()
@@ -154,6 +154,10 @@ impl ChatTokenBackendInstance for Script {
 }
 
 fn tokenizer() -> Tokenizer {
+    tokenizer_with_call_marker(true)
+}
+
+fn tokenizer_with_call_marker(special: bool) -> Tokenizer {
     let mut alphabet: Vec<_> = ByteLevel::alphabet().into_iter().collect();
     alphabet.sort_unstable();
     let vocabulary: [(String, u32); 256] = alphabet
@@ -169,6 +173,10 @@ fn tokenizer() -> Tokenizer {
     tok.add_tokens(&["system", "user", "assistant", "OK", "\n\n"].map(|s| AddedToken::from(s, false)));
     let mut markers = HanashiConfig::Qwen4.resolve().unwrap().parsing.framing_config().tokens;
     markers.push("<|image_pad|>".into());
+    if !special {
+        markers.retain(|marker| marker != "<tool_call>");
+        tok.add_tokens(&[AddedToken::from("<tool_call>", false)]);
+    }
     tok.add_special_tokens(&markers.into_iter().map(|s| AddedToken::from(s, true)).collect::<Vec<_>>());
     tok
 }
@@ -644,4 +652,117 @@ async fn physical_image_positions_and_suffix_attachments_follow_real_pad_ids() {
             assert_eq!(trace.images[1].len(), 5);
         }
     }
+}
+
+#[tokio::test]
+async fn terminal_partial_marker_never_publishes_a_reusable_prefix() {
+    let tok = tokenizer_with_call_marker(false);
+    assert!(!tok.get_added_vocabulary().is_special_token("<tool_call>"));
+    let (mut session, backend) = fixture(tok).await;
+    backend.run(&mut session, &history(), backend.ids("OK<tool_")).await.unwrap();
+    assert_eq!(session.prefix, PrefixState::Invalid);
+}
+
+#[tokio::test]
+async fn updating_effort_keeps_the_accepted_history_and_rechecks_the_prompt() {
+    use tokio::sync::Mutex as AsyncMutex;
+
+    use crate::chat::{ChatSession, ChatSessionState, Instance};
+    let (mut token, backend) = fixture(tokenizer()).await;
+    let mut messages = history();
+    backend.run(&mut token, &messages, backend.ids("OK<|im_end|>")).await.unwrap();
+    messages.push(ChatMessage::assistant().with_text("OK".into()));
+    let session = ChatSession {
+        instance: Arc::new(AsyncMutex::new(Instance::Token(token))),
+        state: Arc::new(AsyncMutex::new(ChatSessionState::Idle)),
+        messages: Arc::new(AsyncMutex::new(messages.clone())),
+        tool_registry: None,
+    };
+    assert!(session.update_system_effort(None).await);
+    messages[0] = ChatMessage::system();
+    assert_eq!(session.messages().await, messages);
+    let mut instance = session.instance.lock().await;
+    let Instance::Token(token) = &mut *instance else {
+        unreachable!()
+    };
+    messages.push(user("Next"));
+    // Qwen4's default changes the historical preamble. Still require the byte check.
+    let output = backend.run(token, &messages, backend.ids("OK")).await.unwrap();
+    assert_eq!(output.stats.tokens_count_input_cached, Some(0));
+    assert_eq!(backend.trace.lock().unwrap().states, 2);
+}
+
+#[tokio::test]
+async fn unexpected_stop_misses_log_counts_and_reason_without_prompt_contents() {
+    use std::io::{Result, Write};
+
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+    impl Write for Buffer {
+        fn write(
+            &mut self,
+            bytes: &[u8],
+        ) -> Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || Buffer(writer.clone()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let (mut session, backend) = fixture(tokenizer()).await;
+    let mut h = history();
+    h[1] = user("private input");
+    backend.run(&mut session, &h, backend.ids("OK<|im_end|>")).await.unwrap();
+    h.push(ChatMessage::assistant().with_text("edited response".into()));
+    h.push(user("next request"));
+    backend.run(&mut session, &h, backend.ids("Done")).await.unwrap();
+    let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    for field in ["cached=", "prefill=", "reason=", "images_matched=true", "prior=Ready(Stop)"] {
+        assert!(text.contains(field), "{text}");
+    }
+    for secret in ["private input", "edited response", "next request"] {
+        assert!(!text.contains(secret));
+    }
+}
+
+#[tokio::test]
+async fn system_effort_changes_only_the_new_generation_slot_when_the_history_matches() {
+    use tokio::sync::Mutex as AsyncMutex;
+
+    use crate::chat::{ChatSession, ChatSessionState, Instance};
+    let (mut token, backend) = fixture(tokenizer()).await;
+    token.encoding = Encoding::Hanashi(HanashiEncodingImpl::new(HanashiConfig::Qwen35, backend.tokenizer()).unwrap());
+    let messages = vec![ChatMessage::system().with_text("System".into()), user("Hello")];
+    backend.run(&mut token, &messages, backend.ids("why\n</think>\n\nOK<|im_end|>")).await.unwrap();
+    let cached = token.encoding.state().tokens.len();
+    let session = ChatSession {
+        messages: Arc::new(AsyncMutex::new(token.encoding.state().messages.clone())),
+        instance: Arc::new(AsyncMutex::new(Instance::Token(token))),
+        state: Arc::new(AsyncMutex::new(ChatSessionState::Idle)),
+        tool_registry: None,
+    };
+    assert!(session.update_system_effort(Some(ReasoningEffort::Disabled)).await);
+    let mut messages = session.messages().await;
+    assert_eq!(messages[0].reasoning_effort(), Some(ReasoningEffort::Disabled));
+    assert_eq!(messages[0].text().as_deref(), Some("System"));
+    messages.push(user("Next"));
+    let mut instance = session.instance.lock().await;
+    let Instance::Token(token) = &mut *instance else {
+        unreachable!()
+    };
+    let output = backend.run(token, &messages, backend.ids("OK")).await.unwrap();
+    assert_eq!(output.stats.tokens_count_input_cached, Some(cached as u32));
+    assert!(token.encoding.state().text().ends_with("<think>\n\n</think>\n\nOK"));
+    drop(instance);
+    assert!(!session.update_system_effort(None).await, "effort can only change after Stop");
 }

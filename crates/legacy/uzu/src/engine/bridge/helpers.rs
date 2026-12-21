@@ -32,6 +32,21 @@ pub fn error_to_stream_output<'a>(
     Box::pin(stream::once(async move { Err::<ChatTokenStreamOutput, ShojiBackendError>(error.into()) }))
 }
 
+fn decode_image(bytes: &[u8]) -> Result<VisionImage, String> {
+    vision::decode_image(bytes).map_err(|err| err.to_string())
+}
+
+pub(super) fn prepare_image<T>(
+    image: &StreamImage,
+    inspect: impl FnOnce(&VisionImage) -> T,
+) -> Result<T, String> {
+    image.prepare(decode_image, inspect)
+}
+
+fn stream_image(image: &StreamImage) -> Result<VisionImage, String> {
+    image.take_or_decode(decode_image)
+}
+
 pub fn decode_images<B: Backend>(
     model: &LanguageModel<B>,
     images: &[StreamImage],
@@ -46,9 +61,7 @@ pub fn decode_images<B: Backend>(
     images
         .iter()
         .enumerate()
-        .map(|(index, image)| {
-            vision::decode_image(&image.bytes).map_err(|err| BackendError::other(format!("image {index}: {err}")))
-        })
+        .map(|(index, image)| stream_image(image).map_err(|err| BackendError::other(format!("image {index}: {err}"))))
         .collect()
 }
 
@@ -578,5 +591,25 @@ mod sampling_tests {
                 Ok(UzuSamplingMethod::Stochastic { .. })
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod prepared_image_tests {
+    use super::*;
+
+    #[test]
+    fn image_sizing_and_streaming_share_the_same_decoded_pixels() {
+        use std::io::Cursor;
+        let mut png = Cursor::new(Vec::new());
+        image::RgbImage::new(3, 5).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let image = StreamImage::from(png.into_inner());
+        let original = prepare_image(&image, |decoded| decoded.pixels.as_ptr()).unwrap();
+        let streamed = stream_image(&image).unwrap();
+        assert_eq!((streamed.width, streamed.height), (3, 5));
+        assert_eq!(streamed.pixels.as_ptr(), original);
+        let invalid = StreamImage::from(vec![1, 2, 3]);
+        assert!(prepare_image(&invalid, |_| ()).is_err());
+        assert!(stream_image(&invalid).is_err());
     }
 }

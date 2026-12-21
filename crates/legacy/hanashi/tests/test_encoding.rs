@@ -755,3 +755,73 @@ fn test_rendering_functiongemma_structured_tool_results() {
 fn test_encoding_inkling_2_mini() {
     run_encoding_test(&hanashi(HanashiConfig::Inkling2Mini), None, None, false, false, None);
 }
+
+#[test]
+fn harmony_prefix_requires_confirmed_final_content_or_a_bound_tool_result() {
+    let model = "openai_gpt-oss-20b";
+    if !tokenizer_directory(model).exists() {
+        return;
+    }
+    use hanashi::chat::Completion;
+    let call = "<|channel|>commentary to=functions.inspect <|constrain|>json<|message|>{}<|call|>";
+    for (sample, reason, binding, accept) in [
+        (call, Some(Completion::Stop), Some("id"), true),
+        (call, Some(Completion::Stop), Some("wrong"), false),
+        (call, None, Some("id"), false),
+        ("<|channel|>final", Some(Completion::Length), None, false),
+        ("<|channel|>analysis<|message|>partial", Some(Completion::Length), None, false),
+        ("<|channel|>final<|message|>OK", Some(Completion::Length), None, true),
+    ] {
+        let make = || build_encoding(harmony(HarmonyConfig::GptOss), model);
+        let mut live = make();
+        let mut messages = vec![ChatMessage::user().with_text("Start".into())];
+        live.encode(messages.clone()).unwrap();
+        live.decode(live.tokenize(sample).unwrap()).unwrap();
+        let mut assistant = live.state().messages.get(1).cloned().unwrap_or_else(ChatMessage::assistant);
+        let next = if let Some(id) = binding {
+            let ChatContentBlock::ToolCall {
+                value,
+            } = &mut assistant.content[0]
+            else {
+                unreachable!()
+            };
+            assert!(value.identifier.is_none());
+            value.identifier = Some("id".into());
+            ChatMessage::tool().with_block(ChatContentBlock::ToolCallResult {
+                identifier: Some(id.into()),
+                name: Some("inspect".into()),
+                value: serde_json::json!("ok").into(),
+            })
+        } else {
+            ChatMessage::user().with_text("Next".into())
+        };
+        messages.extend([assistant, next]);
+        let mut full = make();
+        full.encode(messages.clone()).unwrap();
+        assert!(full.state().tokens.starts_with(&live.state().tokens), "{sample}");
+        let result = live.encode_next(&messages, reason, |plan| Some(plan.suffix().len())).unwrap();
+        assert_eq!(result.is_some(), accept, "{sample} {binding:?}");
+        assert_eq!(live.state(), full.state());
+    }
+}
+
+#[test]
+fn inkling_sampled_image_pad_is_rejected_without_rejecting_real_model_headers() {
+    let model = "thinkingmachines_Inkling-2-Mini";
+    if !tokenizer_directory(model).exists() {
+        return;
+    }
+    let mut live = build_encoding(hanashi(HanashiConfig::Inkling2Mini), model);
+    for (extra, accept) in [("", true), ("<|unused_200054|>", false)] {
+        live.reset().unwrap();
+        live.encode(vec![ChatMessage::user().with_text("Hi".into())]).unwrap();
+        let sample = format!(
+            "<|message_model|><|content_thinking|> Think.\n<|end_message|>{extra}<|message_model|><|content_text|> Hello.<|end_message|><|content_model_end_sampling|>"
+        );
+        live.decode(live.tokenize(&sample).unwrap()).unwrap();
+        let mut next = live.state().messages.clone();
+        assert_eq!(next.last().unwrap().text().as_deref(), Some(" Hello."));
+        next.push(ChatMessage::user().with_text("Next".into()));
+        assert_eq!(live.try_append(&next).unwrap().is_some(), accept);
+    }
+}
