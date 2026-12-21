@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, CommandBufferEncoding, Context, Encoder, GpuBuffer, Kernels,
+        Backend, CommandBufferEncoding, Context, GpuBuffer, Kernels,
         gpu_types::gdn_conv::{CONV_KERNEL_SIZE, CONV_STATE_TAPS},
         kernel::{
             DeltaNetConvPackKernel, DeltaNetConvScanKernel, DeltaNetConvUpdateKernel, DeltaNetNormGateKernel,
@@ -71,7 +71,7 @@ impl<B: Backend> MixerState<B> for DeltaNetState<B> {
         &mut self,
         _batch_dim: &BatchTopology<B>,
         accepted_indices: &[u32],
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error> {
         let suffix_status = self.suffix_status.take().expect("delta net state has no suffix to accept");
         let accepted_index = *accepted_indices.last().expect("delta net state attempted to accept zero indices");
@@ -354,7 +354,7 @@ impl<B: Backend> DeltaNet<B> {
         in_projected: B::ScratchBuffer,
         batch_dim: &BatchTopology<B>,
         state: &mut DeltaNetState<B>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
         let tree_verify = self.tree_verify.as_ref().expect("DeltaNet tree verification is unsupported");
         let tree_size = batch_dim.size();
@@ -443,7 +443,7 @@ impl<B: Backend> DeltaNet<B> {
         &self,
         hidden: B::ScratchBuffer,
         batch_dim: &BatchTopology<B>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
         assert!(batch_dim.is_flat(), "stateless delta net requires sequential token order");
 
@@ -468,7 +468,7 @@ impl<B: Backend> DeltaNet<B> {
         suffix_length: u32,
         conv_state: &mut dyn GpuBuffer<B>,
         ssm_state: &mut dyn GpuBuffer<B>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
         let mut delta_output = command_buffer
             .allocate_scratch_for_shape(&[suffix_length, self.value_dim], self.outer_data_type)
@@ -659,7 +659,7 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
         hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
         state: Option<MaybeMut<dyn MixerState<B>>>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
         let SublayerInput::Single(hidden) = hidden else {
             // Rejected in `TransformerLayer::new`.

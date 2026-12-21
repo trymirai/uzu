@@ -2,7 +2,7 @@ mod read;
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder, Kernels,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Kernels,
         kernel::{
             GatedResidualExpandKernel, GatedResidualWriteKernel, PoolingMeanKernel,
             gated_residual::GatedResidualPendingWrite,
@@ -51,8 +51,8 @@ impl<B: Backend> GatedResidualConnection<B> {
         &self,
         stream: ResidualStream<B>,
         batch_dim: u32,
-        sublayer_body: impl FnOnce(SublayerInput<B>, &mut Encoder<B>) -> Result<B::ScratchBuffer, E>,
-        command_buffer: &mut Encoder<B>,
+        sublayer_body: impl FnOnce(SublayerInput<B>, &mut B::Encoder) -> Result<B::ScratchBuffer, E>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<ResidualStream<B>, E> {
         let ResidualStream::Gated {
             mut stream,
@@ -112,7 +112,7 @@ impl<B: Backend> GatedResidualHead<B> {
         &self,
         embeddings: B::ScratchBuffer,
         batch_dim: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<ResidualStream<B>, B::Error> {
         let mut stream = command_buffer
             .allocate_scratch_for_shape(&[batch_dim, self.stream_count, self.model_dim], DataType::BF16)?;
@@ -127,7 +127,7 @@ impl<B: Backend> GatedResidualHead<B> {
         &self,
         stream: &mut ResidualStream<B>,
         batch_dim: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let ResidualStream::Gated {
             stream,
@@ -149,7 +149,7 @@ impl<B: Backend> GatedResidualHead<B> {
         stream: ResidualStream<B>,
         batch_offset: u32,
         batch_dim: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, ResidualEncodeError<B>> {
         let ResidualStream::Gated {
             mut stream,

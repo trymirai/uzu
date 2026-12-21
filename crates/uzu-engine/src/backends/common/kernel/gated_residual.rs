@@ -1,5 +1,5 @@
 use crate::backends::common::{
-    Backend, BufferMut, BufferRef, Encoder,
+    Backend, BufferMut, BufferRef,
     gpu_types::gated_residual::{GatedResidualReadWeights, GatedResidualWeightsFormat},
 };
 
@@ -38,6 +38,6 @@ pub trait GatedResidualReadKernel<B: Backend>: Sized + Send + Sync {
         weights: GatedResidualReadWeights<'_, B>,
         output: &mut B::ScratchBuffer,
         write_gates: Option<&mut B::ScratchBuffer>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error>;
 }

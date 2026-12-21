@@ -1,5 +1,5 @@
 use crate::backends::common::{
-    Backend, Encoder,
+    Backend,
     gpu_types::{
         activation_type::ActivationType,
         moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
@@ -115,6 +115,6 @@ pub trait MoeKernel<B: Backend>: Sized + Send + Sync {
         weights: MoeWeights<'_, B>,
         output: &mut B::ScratchBuffer,
         batch_dim: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error>;
 }

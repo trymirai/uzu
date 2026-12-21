@@ -5,7 +5,7 @@ use crate::{
     backends::{
         Backend,
         common::{
-            CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu, Kernels,
+            CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
             gpu_types::vision::{AlphaBackground, ENCODER_IMAGE_CHANNELS, PixelLayout},
             kernel::{VisionImagePreprocessKernel, VisionPatchifyKernel, vision_resize::ResizeTable},
         },
@@ -222,7 +222,7 @@ impl<B: Backend> VisionModel<B> {
     pub fn encode(
         &self,
         image: &VisionImage,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<VisionEncodedImage<B>, VisionEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("vision encode");
 
@@ -290,7 +290,7 @@ impl<B: Backend> VisionModel<B> {
 
     fn preprocess(
         &self,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
         image: &VisionImage,
         width: u32,
         height: u32,

@@ -1,6 +1,6 @@
 use crate::backends::{
     common::{
-        Backend, BufferMut, BufferRef, Encoder, Kernels,
+        Backend, BufferMut, BufferRef, Kernels,
         gpu_types::gated_residual::{GatedResidualReadWeights, GatedResidualWeightsFormat},
         kernel::{
             Unsupported,
@@ -9,7 +9,7 @@ use crate::backends::{
         },
     },
     vulkan::{
-        Error, VkContext, Vulkan,
+        Error, VkCommandBufferEncoding, VkContext, Vulkan,
         kernel::{
             VkAttentionKernel, VkDeltaNetChunkedPrefill, VkDeltaNetUpdateKernel, VkIndexerKernel, VkLinearizeChain,
             VkLinearizeTree, VkMatmulKernel, VkMoeKernel, VkRadixTopKSmall,
@@ -59,7 +59,7 @@ impl GatedResidualReadKernel<Vulkan> for Unsupported<Vulkan> {
         _weights: GatedResidualReadWeights<'_, Vulkan>,
         _output: &mut <Vulkan as Backend>::ScratchBuffer,
         _write_gates: Option<&mut <Vulkan as Backend>::ScratchBuffer>,
-        _command_buffer: &mut Encoder<Vulkan>,
+        _command_buffer: &mut VkCommandBufferEncoding,
     ) -> Result<(), Error> {
         unreachable!()
     }

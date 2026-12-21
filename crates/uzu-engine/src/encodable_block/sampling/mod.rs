@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBufferEncoding, Context, Encoder, GpuBuffer, Kernels,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Context, GpuBuffer, Kernels,
         kernel::{RepetitionPenaltyKernel, UnifiedSamplingKernel},
     },
     data_type::DataType,
@@ -90,7 +90,7 @@ impl<B: Backend> Sampling<B> {
         batch_dim: &BatchTopology<B>,
         sampling_range: Range<u32>,
         sampling_method: &SamplingMethod,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::GlobalGpuBuffer, B::Error> {
         let command_buffer = &mut *command_buffer.debug_group("sampling");
 

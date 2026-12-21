@@ -2,7 +2,7 @@ use derive_more::Debug;
 use thiserror::Error;
 
 use crate::{
-    backends::common::{Backend, BufferRef, CommandBufferEncoding, Encoder},
+    backends::common::{Backend, BufferRef, CommandBufferEncoding},
     config::model::decision_model::DecisionModelConfig,
     data_type::DataType,
     encodable_block::{
@@ -104,7 +104,7 @@ impl<B: Backend> Decision<B> {
         &self,
         token_ids: impl BufferRef<B>,
         token_count: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, DecisionError<B>> {
         assert!(token_count > 0, "decision needs at least one token");
 

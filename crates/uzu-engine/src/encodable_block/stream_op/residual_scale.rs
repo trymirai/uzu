@@ -2,7 +2,7 @@ use num_traits::AsPrimitive;
 
 use crate::{
     backends::common::{
-        Backend, Encoder,
+        Backend,
         kernel::{Kernels, TensorAddScaleKernel},
     },
     data_type::DataType,
@@ -40,7 +40,7 @@ impl<B: Backend> ResidualScale<B> {
         &self,
         mut stream: B::ScratchBuffer,
         row_count: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> B::ScratchBuffer {
         let elements = row_count * self.model_dim;
         self.scale_kernel.encode(
