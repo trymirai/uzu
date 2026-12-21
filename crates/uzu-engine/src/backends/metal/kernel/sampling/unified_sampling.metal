@@ -102,7 +102,7 @@ PUBLIC KERNEL(UnifiedSampling) (
     Logit block_logits[WORDS_PER_OFFSET];
     load_block(block_logits, block_idx);
     PhiloxState rng;
-    if (is_stochastic) {
+    if (is_stochastic && !has_top_k) {
       philox_init(&rng, rng_seed, rng_offset + block_idx);
     }
 
@@ -112,23 +112,20 @@ PUBLIC KERNEL(UnifiedSampling) (
       Logit logit = block_logits[word];
       block_max.value = max(block_max.value, logit.value);
 
+      const float new_thread_pre_filter_logit_max = max(thread_pre_filter_logit_max, logit.value);
       if (has_top_p && logit.value != -INFINITY) {
-        float new_thread_pre_filter_logit_max = max(thread_pre_filter_logit_max, logit.value);
-
         thread_pre_filter_logit_norm =
             thread_pre_filter_logit_norm * exp(thread_pre_filter_logit_max - new_thread_pre_filter_logit_max) +
             exp(logit.value - new_thread_pre_filter_logit_max);
-
-        thread_pre_filter_logit_max = new_thread_pre_filter_logit_max;
-      } else if (has_min_p) {
-        thread_pre_filter_logit_max = max(thread_pre_filter_logit_max, logit.value);
       }
+      thread_pre_filter_logit_max = new_thread_pre_filter_logit_max;
 
-      if (is_stochastic) {
-        logit.value += -log(-log(uniform_float(&rng)));
+      if (!has_top_k) {
+        if (is_stochastic) {
+          logit.value += -log(-log(uniform_float(&rng)));
+        }
+        thread_post_gumbel_logit_max = logit > thread_post_gumbel_logit_max ? logit : thread_post_gumbel_logit_max;
       }
-
-      thread_post_gumbel_logit_max = logit > thread_post_gumbel_logit_max ? logit : thread_post_gumbel_logit_max;
     }
 
     if (has_filters) {
@@ -139,11 +136,15 @@ PUBLIC KERNEL(UnifiedSampling) (
       top2_blocks[1] = displaced_block.value > top2_blocks[1].value ? displaced_block : top2_blocks[1];
     }
   }
-  Logit candidate_logit_post_gumbel = threadgroup_cooperative_reduce<SimdReduceMaxLogit, THREADGROUP_SIZE>(
-      thread_post_gumbel_logit_max,
-      shared,
-      thread_context
-  );
+
+  Logit candidate_logit_post_gumbel = Logit::LOWEST;
+  if (!has_top_k) {
+    candidate_logit_post_gumbel = threadgroup_cooperative_reduce<SimdReduceMaxLogit, THREADGROUP_SIZE>(
+        thread_post_gumbel_logit_max,
+        shared,
+        thread_context
+    );
+  }
   // Only rows without filters are split: the last threadgroup to arrive picks the row's winner.
   if (threadgroups_per_row > 1) {
     device uint32_t* row_scratch = sync_scratch + ROW_SYNC_SCRATCH_WORDS * batch_idx;
@@ -193,15 +194,34 @@ PUBLIC KERNEL(UnifiedSampling) (
         thread_context
     );
   }
+  float kth_largest_lower_bound = -INFINITY;
+  if (has_top_k) {
+    const uint maxima_dropped_per_simdgroup = min((top_k - 1) / THREADGROUP_SIZE_IN_SIMDS, uint(METAL_SIMD_SIZE));
+    float remaining_lane_max = thread_pre_filter_logit_max;
+    for (uint i = 0; i < maxima_dropped_per_simdgroup; i++) {
+      remaining_lane_max = remaining_lane_max == simd_max(remaining_lane_max) ? -INFINITY : remaining_lane_max;
+    }
+    const float simdgroup_lower_bound = simd_max(remaining_lane_max);
+    kth_largest_lower_bound = -threadgroup_cooperative_reduce<SimdReduceMax<float>, THREADGROUP_SIZE>(
+        -simdgroup_lower_bound,
+        (threadgroup float*)shared,
+        thread_context
+    );
+  }
+
   const uint top2_block_indices[2] = {
       min(top2_blocks[0].index, top2_blocks[1].index),
       max(top2_blocks[0].index, top2_blocks[1].index),
   };
 
-  for (uint32_t iteration = 0; iteration < MAX_ITERS; iteration++) {
-    Logit candidate_logit_pre_filter = Logit::load(logits, candidate_logit_post_gumbel.index);
-    if (has_temperature) {
-      candidate_logit_pre_filter.value *= recip_temperature;
+  for (int iteration = has_top_k ? -1 : 0; iteration < MAX_ITERS; iteration++) {
+    const bool candidate_is_top_k_bound = iteration < 0;
+    Logit candidate_logit_pre_filter = {.value = kth_largest_lower_bound, .index = Logit::LOWEST.index};
+    if (!candidate_is_top_k_bound) {
+      candidate_logit_pre_filter = Logit::load(logits, candidate_logit_post_gumbel.index);
+      if (has_temperature) {
+        candidate_logit_pre_filter.value *= recip_temperature;
+      }
     }
 
     uint32_t thread_num_above_candidate = 0;
@@ -273,7 +293,7 @@ PUBLIC KERNEL(UnifiedSampling) (
         thread_context
     );
 
-    bool filters_passed = true;
+    bool filters_passed = !candidate_is_top_k_bound;
 
     if (has_top_k && num_above_candidate >= top_k) {
       filters_passed = false;
