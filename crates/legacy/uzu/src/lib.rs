@@ -37,8 +37,7 @@
 //! selectors. The backend queries `supportsPlacementSparse` when checking sparse
 //! buffer support.
 
-#[cfg(feature = "bindings-uniffi")]
-uniffi::setup_scaffolding!();
+mirai_bindings::setup!(uzu, init_python_module);
 
 #[cfg(feature = "bindings-pyo3")]
 #[pyo3::pyfunction]
@@ -50,14 +49,12 @@ fn generate_annotations() -> pyo3::PyResult<()> {
 }
 
 #[cfg(feature = "bindings-pyo3")]
-#[pyo3::pymodule]
-fn uzu(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
+fn init_python_module(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
     use pyo3::types::PyModuleMethods;
 
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
     pyo3_async_runtimes::tokio::init(builder);
-    mirai_bindings::register_classes(m)?;
     m.add_function(pyo3::wrap_pyfunction!(generate_annotations, m)?)?;
     Ok(())
 }

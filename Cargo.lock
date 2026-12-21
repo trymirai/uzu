@@ -4826,23 +4826,25 @@ dependencies = [
 
 [[package]]
 name = "mirai-bindings"
-version = "0.1.0"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b8f8f4650d96a0aecef27dd90cd4e8f1b66a79ac724ab17cf812e0f1c634453"
+checksum = "679cdcbc2b25802a482cec4bd635f266e9116288b81301185c9d1d5e9aa8256e"
 dependencies = [
  "inventory",
  "js-sys",
  "mirai-bindings-macros",
  "napi",
  "pyo3",
+ "pyo3-stub-gen",
+ "uniffi",
  "wasm-bindgen",
 ]
 
 [[package]]
 name = "mirai-bindings-macros"
-version = "0.1.0"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "602813b127df91c1e6994d09431dbc4fb59f93bc2fef4c6409de7100addbec6e"
+checksum = "b223b4b40659e09067e928507e0883b66dabb2f07413fb13e3a8da2eab327e5a"
 dependencies = [
  "convert_case 0.12.0",
  "heck 0.5.0",
