@@ -250,6 +250,12 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
         );
 
         if !copies.is_empty() {
+            // New rows are written after the ring, no overlap in copy.
+            let copies_per_group = if self.cache.ring_capacity.is_some_and(|capacity| copies[0].source >= capacity) {
+                4 // tuned on M5 Max
+            } else {
+                copies.len() as u32
+            };
             self.kv_cache_update.encode(
                 self.kv.k_codes.as_mut(),
                 Some(self.kv.v_codes.as_mut()),
@@ -257,6 +263,7 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
                 Some(self.kv.v_scales.as_mut()),
                 &copies,
                 copies.len() as u32,
+                copies_per_group,
                 command_buffer,
             );
         }

@@ -11,6 +11,7 @@ func KVCacheUpdate(
   [[Optional("!keys_only")]] Ptr<uint16_t, Access.ReadWrite> in_place_v_scales,
   [[Constant]] Ptr<Copy, Access.Read> copies,
   uint copy_count,
+  uint copies_per_group,
   [[Axis("num_kv_heads * head_dim / 4", "256")]] uint word,
   [[Specialize]] uint head_dim,
   [[Specialize]] uint num_kv_heads,
