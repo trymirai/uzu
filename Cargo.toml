@@ -244,7 +244,7 @@ needless_range_loop = "allow" # TODO: remove
 missing_safety_doc = "allow" # TODO: maybe remove?
 
 [workspace.metadata.published]
-version = "0.7.15"
+version = "0.7.16"
 
 [workspace.metadata.dinghy]
 forward-cfgs = ["backend"]
