@@ -4,7 +4,9 @@ use thiserror::Error;
 use crate::{
     backends::common::{
         Backend, Buffer, BufferRef, CommandBufferEncoding, Context, Encoder, Kernels,
-        kernel::{ShortConvDecodeKernel, ShortConvPackKernel, ShortConvPrefillKernel, ShortConvTrieKernel},
+        kernel::{
+            ShortConvDecodeKernel, ShortConvPackKernel, ShortConvPrefillKernel, ShortConvTrieKernel, matmul::MatmulA,
+        },
     },
     config::token_mixer::short_conv::ShortConvConfig,
     data_type::DataType,
@@ -304,8 +306,9 @@ impl<B: Backend> Mixer<B> for ShortConv<B> {
         hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
         state: Option<MaybeMut<dyn MixerState<B>>>,
+        suffix_tokens: u32,
         command_buffer: &mut Encoder<B>,
-    ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
+    ) -> Result<Option<B::ScratchBuffer>, MixerEncodeError<B>> {
         let SublayerInput::Single(hidden) = hidden else {
             // Rejected in `TransformerLayer::new`.
             unreachable!()
@@ -349,8 +352,14 @@ impl<B: Backend> Mixer<B> for ShortConv<B> {
             conv_output
         };
 
-        let output = self.out_projection.encode(conv_output, batch_dim.size(), command_buffer)?;
-
-        Ok(output)
+        if suffix_tokens == 0 {
+            return Ok(None);
+        }
+        let offset = size_for_shape(&[batch_dim.size() - suffix_tokens, self.hidden_dim], self.data_type);
+        let input = MatmulA::FullPrecision {
+            values: conv_output,
+            offset,
+        };
+        Ok(Some(self.out_projection.encode_input(input, suffix_tokens, command_buffer)?))
     }
 }

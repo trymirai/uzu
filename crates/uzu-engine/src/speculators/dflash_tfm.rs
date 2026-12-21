@@ -28,6 +28,7 @@ use crate::{
         dflash::{DFlash, DFlashEncodeError, DFlashNewError, DFlashOutput},
         embedding::Embedding,
         sampling::{PRng, Sampling, SamplingMethod},
+        transformer::HiddenFeatures,
         weaver::{EncodedWeaverTree, Weaver, WeaverCandidates, WeaverEncodeError, WeaverNewError, WeaverTreeShape},
     },
     safetensors::{ParameterLoader, ParameterLoaderError},
@@ -294,17 +295,25 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         self.dflash.empty_state(context_capacity, &self.context)
     }
 
+    /// Number of trailing tokens in this chunk visible to the first draft.
+    pub fn required_hidden_tokens(
+        &self,
+        chunk: std::ops::Range<u32>,
+        prefill_end: u32,
+    ) -> u32 {
+        let window_start = self.dflash.attention_window().map_or(0, |window| prefill_end.saturating_sub(window));
+        chunk.end.saturating_sub(chunk.start.max(window_start))
+    }
+
     pub fn encode_accept(
         &self,
         state: &mut DFlashState<B>,
-        target_features: &[B::ScratchBuffer],
+        hidden_features: &HiddenFeatures<B>,
         accepted_indices: &[u32],
-        prefill_end: Option<u32>,
         command_buffer: &mut Encoder<B>,
     ) -> Result<(), DFlashTreeError<B>> {
-        self.dflash
-            .encode_accept(target_features, accepted_indices, prefill_end, state, command_buffer)
-            .map_err(DFlashTreeError::DFlash)
+        self.dflash.encode_accept(hidden_features, accepted_indices, state, command_buffer)?;
+        Ok(())
     }
 
     pub fn make_shape(

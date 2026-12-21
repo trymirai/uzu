@@ -71,6 +71,7 @@ pub trait Mixer<B: Backend>: Any + Send + Sync {
         context: &B::Context,
     ) -> Result<Box<dyn MixerState<B>>, B::Error>;
 
+    /// Update state for all inputs and return only the requested trailing tokens.
     fn encode(
         &self,
         // TODO(arch): We should have another trait (i.e., `SeparableMixer`) that takes
@@ -79,8 +80,9 @@ pub trait Mixer<B: Backend>: Any + Send + Sync {
         hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
         state: Option<MaybeMut<dyn MixerState<B>>>,
+        suffix_tokens: u32,
         command_buffer: &mut Encoder<B>,
-    ) -> Result<B::ScratchBuffer, MixerEncodeError<B>>;
+    ) -> Result<Option<B::ScratchBuffer>, MixerEncodeError<B>>;
 }
 
 #[derive(Debug, Error)]

@@ -86,7 +86,7 @@ impl IndexerKernel<Metal> for IndexerMetalKernel {
         query_scales: impl BufferRef<Metal>,
         key_codes: impl BufferRef<Metal>,
         key_scales: impl BufferRef<Metal>,
-        rows: u32,
+        query_suffix: std::ops::Range<u32>,
         prefix_len: u32,
         cached_block_row: u32,
         candidates: u32,
@@ -94,6 +94,7 @@ impl IndexerKernel<Metal> for IndexerMetalKernel {
         trie: Option<impl BufferRef<Metal>>,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
+        let rows = query_suffix.end - query_suffix.start;
         let blocks = selected.blocks_per_query;
         assert!(rows > 0 && blocks > 0 && blocks <= candidates);
         assert!(blocks <= crate::backends::common::kernel::radix_top_k_small::MAX_K);
@@ -107,9 +108,9 @@ impl IndexerKernel<Metal> for IndexerMetalKernel {
             key_codes,
             key_scales,
             &mut scores,
-            0,
+            query_suffix.start,
             rows,
-            rows,
+            query_suffix.end,
             prefix_len,
             cached_block_row,
             rows_per_group,

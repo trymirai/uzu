@@ -15,7 +15,7 @@ use crate::{
     },
     data_type::DataType,
     encodable_block::{
-        batch_topology::BatchTopology,
+        batch_topology::{BatchKind, BatchTopology},
         convolution::{ConvolutionNewError, SeparableCausalConv},
         embedding_table_disk::SharedFiles,
         linear::{
@@ -112,6 +112,7 @@ impl<B: Backend> StreamOpStates<B> {
 }
 
 pub struct TransformerLayer<B: Backend> {
+    supports_partial_output: bool,
     prologue: Box<[StreamOp<B>]>,
     pub mixer: Box<dyn Mixer<B>>,
     mixer_sublayer: Sublayer<B>,
@@ -235,6 +236,10 @@ impl<B: Backend> TransformerLayerConv<B> {
 }
 
 impl<B: Backend> Sublayer<B> {
+    fn supports_partial_output(&self) -> bool {
+        self.conv.is_none() && self.connection.supports_partial_output()
+    }
+
     async fn new(
         model_dim: u32,
         data_type: DataType,
@@ -331,32 +336,39 @@ impl<B: Backend> Sublayer<B> {
     fn encode(
         &self,
         stream: ResidualStream<B>,
-        row_count: u32,
+        input_tokens: u32,
+        output_tokens: u32,
         command_buffer: &mut Encoder<B>,
-        body: impl FnOnce(SublayerInput<B>, &mut Encoder<B>) -> Result<B::ScratchBuffer, TransformerLayerError<B>>,
+        body: impl FnOnce(SublayerInput<B>, &mut Encoder<B>) -> Result<Option<B::ScratchBuffer>, TransformerLayerError<B>>,
     ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
-        self.connection.encode(stream, row_count, self.pre_norm.as_ref(), command_buffer, |input, command_buffer| {
+        let norm = self.pre_norm.as_ref();
+        self.connection.encode(stream, input_tokens, output_tokens, norm, command_buffer, |input, command_buffer| {
             let mut hidden = if let Some(conv) = &self.conv {
                 let SublayerInput::Single(hidden) = input else {
                     // Rejected in `TransformerLayer::new`.
                     unreachable!()
                 };
 
-                let (conv_output, coefficients) = conv.encode_pre_convolution(&hidden, row_count, command_buffer)?;
-                let body_output = body(SublayerInput::Single(conv_output), command_buffer)?;
-                conv.encode_post_convolution(&body_output, &coefficients, row_count, command_buffer)
+                let (conv_output, coefficients) = conv.encode_pre_convolution(&hidden, input_tokens, command_buffer)?;
+                let body_output = body(SublayerInput::Single(conv_output), command_buffer)?
+                    .expect("convolution requires all outputs");
+                conv.encode_post_convolution(&body_output, &coefficients, input_tokens, command_buffer)
                     .map_err(TransformerLayerError::Backend)?
             } else {
-                body(input, command_buffer)?
+                let Some(output) = body(input, command_buffer)? else {
+                    debug_assert_eq!(output_tokens, 0);
+                    return Ok(None);
+                };
+                output
             };
 
             if let Some(post_norm) = &self.post_norm {
                 hidden = post_norm
-                    .encode(&hidden, 0, row_count, None::<&mut B::ScratchBuffer>, command_buffer)
+                    .encode(&hidden, 0, output_tokens, None::<&mut B::ScratchBuffer>, command_buffer)
                     .map_err(TransformerLayerError::Backend)?;
             }
 
-            Ok(hidden)
+            Ok(Some(hidden))
         })
     }
 }
@@ -471,7 +483,11 @@ impl<B: Backend> TransformerLayer<B> {
         )
         .await?;
 
+        let supports_partial_output =
+            epilogue.is_empty() && mixer_sublayer.supports_partial_output() && mlp_sublayer.supports_partial_output();
+
         Ok(Self {
+            supports_partial_output,
             prologue,
             mixer,
             mixer_sublayer,
@@ -517,9 +533,16 @@ impl<B: Backend> TransformerLayer<B> {
         per_layer_inputs: Option<impl BufferRef<B>>,
         batch_dim: &BatchTopology<B>,
         state: Option<(MaybeMut<dyn MixerState<B>>, Option<&mut StreamOpStates<B>>)>,
+        requested_tokens: u32,
         command_buffer: &mut Encoder<B>,
-    ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
-        let row_count = batch_dim.size();
+    ) -> Result<(ResidualStream<B>, u32), TransformerLayerError<B>> {
+        let input_tokens = batch_dim.size();
+        // A token offset alone cannot describe image coordinates or tree ancestry.
+        let output_tokens = if self.supports_partial_output && matches!(batch_dim.kind(), BatchKind::Flat) {
+            requested_tokens
+        } else {
+            input_tokens
+        };
 
         let (state, mut stream_op_states) = match state {
             Some((mixer_state, stream_op_states)) => (Some(mixer_state), stream_op_states),
@@ -531,24 +554,34 @@ impl<B: Backend> TransformerLayer<B> {
             stream = op.encode(stream, batch_dim, per_layer_inputs, op_state, command_buffer)?;
         }
 
-        stream = self.mixer_sublayer.encode(stream, row_count, command_buffer, |hidden, command_buffer| {
-            Ok(self.mixer.encode(hidden, batch_dim, state, command_buffer)?)
-        })?;
+        stream =
+            self.mixer_sublayer.encode(stream, input_tokens, output_tokens, command_buffer, |hidden, encoder| {
+                Ok(self.mixer.encode(hidden, batch_dim, state, output_tokens, encoder)?)
+            })?;
+        if output_tokens == 0 {
+            return Ok((stream, 0));
+        }
 
-        stream = self.mlp_sublayer.encode(stream, row_count, command_buffer, |hidden, command_buffer| {
-            let SublayerInput::Single(hidden) = hidden else {
-                // Rejected in `TransformerLayer::new`.
-                unreachable!()
-            };
+        stream = self.mlp_sublayer.encode(
+            stream,
+            output_tokens,
+            output_tokens,
+            command_buffer,
+            |hidden, command_buffer| {
+                let SublayerInput::Single(hidden) = hidden else {
+                    // Rejected in `TransformerLayer::new`.
+                    unreachable!()
+                };
 
-            Ok(self.mlp.encode(hidden, row_count, command_buffer)?)
-        })?;
+                Ok(Some(self.mlp.encode(hidden, output_tokens, command_buffer)?))
+            },
+        )?;
 
         for (index, op) in self.epilogue.iter().enumerate() {
             let op_state = stream_op_states.as_deref_mut().and_then(|states| states.epilogue[index].as_mut());
             stream = op.encode(stream, batch_dim, per_layer_inputs, op_state, command_buffer)?;
         }
 
-        Ok(stream)
+        Ok((stream, output_tokens))
     }
 }

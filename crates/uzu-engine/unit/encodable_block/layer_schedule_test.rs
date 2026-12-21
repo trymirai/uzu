@@ -5,7 +5,9 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use uzu_engine_macros::uzu_test;
 
-use super::{CacheStep, LayerId, LayerSchedule, LoopAction, ReadoutStep, ScheduleError, StateId, StepState};
+use super::{
+    CacheStep, LayerId, LayerSchedule, LoopAction, ReadoutStep, RequiredOutputs, ScheduleError, StateId, StepState,
+};
 use crate::config::{
     stream_op::AnyStreamOpConfig,
     transformer::TransformerConfig,
@@ -187,6 +189,8 @@ fn trailing_shared_layers_become_readout_steps() {
 
     assert_eq!(*schedule.cache_steps, [owned(0, 0), owned(1, 1)]);
     assert_eq!(*schedule.readout_steps, [readout(2, 0), readout(3, 1)]);
+    assert_eq!(schedule.step_count(RequiredOutputs::cache_only()), 2);
+    assert_eq!(schedule.step_count(RequiredOutputs::last_logits()), 4);
 }
 
 #[uzu_test]
@@ -288,7 +292,11 @@ fn hidden_target_on_readout_step() {
         }]
     );
     assert_eq!(schedule.hidden_capture_count, 2);
-    assert!(schedule.has_readout_hiddens);
+    let mut features = RequiredOutputs::cache_only();
+    features.hidden_feature_tokens = 1;
+    assert_eq!(schedule.step_count(features), 3);
+    let earlier = build(&[None, None, Some(0)], None, Some(&[0]));
+    assert_eq!(earlier.step_count(features), 2);
 }
 
 #[uzu_test]

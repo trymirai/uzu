@@ -26,6 +26,7 @@ use crate::{
         mlp::MlpBlockNewError,
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         residual::ResidualStream,
+        transformer::HiddenFeatures,
         transformer_layer::{TransformerLayer, TransformerLayerError},
     },
     safetensors::ParameterTree,
@@ -246,6 +247,10 @@ impl<B: Backend> DFlash<B> {
         self.block_size
     }
 
+    pub fn attention_window(&self) -> Option<u32> {
+        self.attention_window
+    }
+
     pub fn max_context_length(&self) -> u32 {
         self.max_context_length
     }
@@ -268,40 +273,38 @@ impl<B: Backend> DFlash<B> {
         })
     }
 
-    /// `prefill_end` is the context length at the end of the prefill that these rows belong to, if any.
     pub fn encode_accept(
         &self,
-        target_features: &[B::ScratchBuffer],
+        hidden_features: &HiddenFeatures<B>,
         accepted_indices: &[u32],
-        prefill_end: Option<u32>,
         state: &mut DFlashState<B>,
         command_buffer: &mut Encoder<B>,
     ) -> Result<(), DFlashEncodeError<B>> {
-        if accepted_indices.is_empty() {
-            return Ok(());
-        }
-
         let command_buffer = &mut *command_buffer.debug_group("dflash accept");
 
-        let num_tokens = accepted_indices.len() as u32;
-        let context_length = state.context_length + num_tokens;
+        let skipped = accepted_indices.partition_point(|&index| index < hidden_features.tokens.start);
+        let captured_indices = &accepted_indices[skipped..];
+        let num_tokens = captured_indices.len() as u32;
+        let context_length = state.context_length + accepted_indices.len() as u32;
         assert!(context_length <= state.context_capacity, "DFlash state capacity exceeded");
         assert!(context_length <= self.max_context_length, "DFlash context exceeds configured RoPE capacity");
 
-        // Prefill rows that end before the draft attention window of the prefill's end are never read.
-        if prefill_end.zip(self.attention_window).is_some_and(|(end, window)| context_length + window <= end) {
+        if skipped > 0 {
+            let skipped_tokens = skipped as u32;
             for mixer_state in state.layer_states.iter_mut() {
                 (mixer_state.as_mut() as &mut dyn Any)
                     .downcast_mut::<AttentionState<B>>()
                     .expect("DFlash draft layer states must be attention states")
-                    .skip(num_tokens);
+                    .skip(skipped_tokens);
             }
-            state.context_length = context_length;
+            state.context_length += skipped_tokens;
+        }
+        if num_tokens == 0 {
             return Ok(());
         }
 
         let packed_features = self
-            .gather_accepted_features(target_features, accepted_indices, command_buffer)
+            .gather_accepted_features(hidden_features, captured_indices, command_buffer)
             .map_err(DFlashEncodeError::Backend)?;
         let projected_features = self.target_feature_projection.encode(packed_features, num_tokens, command_buffer)?;
         let normalized_features = self
@@ -340,28 +343,27 @@ impl<B: Backend> DFlash<B> {
 
     fn gather_accepted_features(
         &self,
-        target_features: &[B::ScratchBuffer],
-        accepted_indices: &[u32],
+        hidden_features: &HiddenFeatures<B>,
+        captured_indices: &[u32],
         command_buffer: &mut Encoder<B>,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let layer_count = self.target_layer_count;
-        assert_eq!(target_features.len(), layer_count as usize, "incorrect number of captured layers");
-        let layer_bytes = target_features[0].size();
-        let row_bytes = size_for_shape(&[self.model_dim], self.data_type);
-        assert_eq!(layer_bytes % row_bytes, 0, "captured layer has a partial feature row");
-        let rows_per_layer = (layer_bytes / row_bytes) as u32;
+        let rows_per_layer = hidden_features.tokens.end - hidden_features.tokens.start;
+        let layers = &hidden_features.layers;
+        assert_eq!(layers.len(), layer_count as usize, "incorrect number of captured layers");
+        let layer_bytes = size_for_shape(&[rows_per_layer, self.model_dim], self.data_type);
 
         // Treat the layer-major captures as a dense table and gather in [accepted token, layer] order.
-        let mut stacked_features = command_buffer.allocate_scratch(target_features.len() * layer_bytes)?;
-        for (layer_index, features) in target_features.iter().enumerate() {
+        let mut stacked_features = command_buffer.allocate_scratch(layers.len() * layer_bytes)?;
+        for (layer_index, features) in layers.iter().enumerate() {
             assert_eq!(features.size(), layer_bytes, "captured layers differ in row count");
             let start = layer_index * layer_bytes;
             command_buffer.encode_copy(features, stacked_features.subrange_mut(start..start + layer_bytes));
         }
-        let gather_rows = accepted_indices.len() as u32 * layer_count;
+        let gather_rows = captured_indices.len() as u32 * layer_count;
         let mut row_ids = Vec::with_capacity(gather_rows as usize);
-        for &row in accepted_indices {
-            assert!(row < rows_per_layer, "accepted index out of feature bounds");
+        for &index in captured_indices {
+            let row = hidden_features.row(index);
             row_ids.extend((0..layer_count).map(|layer| layer * rows_per_layer + row));
         }
         let row_ids = command_buffer.allocate_constant_from_slice(&row_ids)?;
@@ -422,11 +424,12 @@ impl<B: Backend> DFlash<B> {
         for (layer_index, (layer, mixer_state)) in self.layers.iter().zip(state.layer_states.iter_mut()).enumerate() {
             let command_buffer = &mut *command_buffer.debug_group(&format!("layer {layer_index}"));
             mixer_state.prepare(state.context_length, batch_size).map_err(DFlashEncodeError::Backend)?;
-            stream = layer.encode(
+            (stream, _) = layer.encode(
                 stream,
                 None::<&B::ScratchBuffer>,
                 &batch_topology,
                 Some((MaybeMut::Mut(mixer_state.as_mut()), None)),
+                batch_topology.size(),
                 command_buffer,
             )?;
         }

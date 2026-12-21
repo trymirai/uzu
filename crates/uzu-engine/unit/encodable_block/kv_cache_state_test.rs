@@ -31,7 +31,10 @@ fn ring_accepts_append_then_wrap() {
     assert_eq!(state.prefix_len(), 2);
 
     assert_eq!(accept(&mut state, &[0]), [(2, 0)]);
-    assert_eq!(state.ring_params().unwrap().ring_offset, 1);
+    let (queries, query_cache) = state.prepare_queries(4, 1);
+    assert_eq!(queries, 4);
+    assert_eq!(query_cache.ring_params().unwrap().ring_offset, 1);
+    assert_eq!(state.prepare_queries(4, 0).0, 0);
     assert_eq!(state.required_prefix_len(99), 2);
 }
 
@@ -60,7 +63,9 @@ fn rope_position_after_image() {
             accept_all(&mut state, BatchTopology::image(CellGrid::new(5, 3, 1), cells[0]..cells[1]));
         }
         assert_eq!((state.context_length(), state.rope_position()), (22, 12));
-        accept_all(&mut state, BatchTopology::flat(1));
-        assert_eq!(state.rope_position(), 13);
+        let (queries, cache) = state.prepare_queries(5, 2);
+        assert_eq!((queries, cache.prefix_len(), cache.rope_position()), (2, 25, 15));
+        accept_all(&mut state, BatchTopology::flat(5));
+        assert_eq!((state.context_length(), state.rope_position()), (27, 17));
     }
 }

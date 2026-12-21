@@ -161,7 +161,7 @@ fn attention_matches_cpu() {
                         &scales,
                         &codes,
                         &scales,
-                        2,
+                        0..2,
                         16,
                         8,
                         4,
