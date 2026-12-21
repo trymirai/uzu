@@ -46,6 +46,7 @@ PUBLIC KERNEL(UnifiedSampling) (
   uint group_idx GROUPS(batch_size * threadgroups_per_row),
   uint thread_idx THREADS(THREADGROUP_SIZE)
 ) {
+  const bool has_filters = has_top_k || has_top_p || has_min_p;
   const uint batch_idx = group_idx / threadgroups_per_row;
   const uint split_idx = group_idx % threadgroups_per_row;
   logits += vocab_size * batch_idx;
@@ -93,6 +94,8 @@ PUBLIC KERNEL(UnifiedSampling) (
   float thread_pre_filter_logit_max = -INFINITY;
   float thread_pre_filter_logit_norm = 0.0;
   Logit thread_post_gumbel_logit_max = Logit::LOWEST;
+  Logit top2_blocks[2] = {Logit::LOWEST, Logit::LOWEST};
+  float third_block_max = -INFINITY;
   const uint blocks_per_split = div_ceil(num_blocks, threadgroups_per_row);
   const uint split_end = min((split_idx + 1) * blocks_per_split, num_blocks);
   for (uint block_idx = split_idx * blocks_per_split; block_idx < split_end; block_idx++) {
@@ -103,9 +106,11 @@ PUBLIC KERNEL(UnifiedSampling) (
       philox_init(&rng, rng_seed, rng_offset + block_idx);
     }
 
+    Logit block_max = {.value = -INFINITY, .index = block_idx};
     METAL_PRAGMA_UNROLL
     for (uint word = 0; word < WORDS_PER_OFFSET; word++) {
       Logit logit = block_logits[word];
+      block_max.value = max(block_max.value, logit.value);
 
       if (has_top_p && logit.value != -INFINITY) {
         float new_thread_pre_filter_logit_max = max(thread_pre_filter_logit_max, logit.value);
@@ -124,6 +129,14 @@ PUBLIC KERNEL(UnifiedSampling) (
       }
 
       thread_post_gumbel_logit_max = logit > thread_post_gumbel_logit_max ? logit : thread_post_gumbel_logit_max;
+    }
+
+    if (has_filters) {
+      const bool is_new_top = block_max.value > top2_blocks[0].value;
+      const Logit displaced_block = is_new_top ? top2_blocks[0] : block_max;
+      top2_blocks[0] = is_new_top ? block_max : top2_blocks[0];
+      third_block_max = max(third_block_max, min(displaced_block.value, top2_blocks[1].value));
+      top2_blocks[1] = displaced_block.value > top2_blocks[1].value ? displaced_block : top2_blocks[1];
     }
   }
   Logit candidate_logit_post_gumbel = threadgroup_cooperative_reduce<SimdReduceMaxLogit, THREADGROUP_SIZE>(
@@ -154,6 +167,12 @@ PUBLIC KERNEL(UnifiedSampling) (
     }
     return;
   }
+  if (!has_filters) {
+    if (thread_idx == 0) {
+      *output = candidate_logit_post_gumbel.index;
+    }
+    return;
+  }
 
   float pre_filter_logit_max;
   if (has_top_p || has_min_p) {
@@ -174,12 +193,10 @@ PUBLIC KERNEL(UnifiedSampling) (
         thread_context
     );
   }
-  if (!has_top_k && !has_top_p && !has_min_p) {
-    if (thread_idx == 0) {
-      *output = candidate_logit_post_gumbel.index;
-    }
-    return;
-  }
+  const uint top2_block_indices[2] = {
+      min(top2_blocks[0].index, top2_blocks[1].index),
+      max(top2_blocks[0].index, top2_blocks[1].index),
+  };
 
   for (uint32_t iteration = 0; iteration < MAX_ITERS; iteration++) {
     Logit candidate_logit_pre_filter = Logit::load(logits, candidate_logit_post_gumbel.index);
@@ -190,14 +207,26 @@ PUBLIC KERNEL(UnifiedSampling) (
     uint32_t thread_num_above_candidate = 0;
     float thread_mass_above_candidate = 0.0;
     Logit thread_next_candidate_logit_post_gumbel = Logit::LOWEST;
-    for (uint block_idx = 0; block_idx < num_blocks; block_idx++) {
+    const bool scan_top2_only = third_block_max < candidate_logit_pre_filter.value;
+    const uint num_scanned_blocks = scan_top2_only ? 2 : num_blocks;
+    for (uint i = 0; i < num_scanned_blocks; i++) {
+      const uint block_idx = scan_top2_only ? top2_block_indices[i] : i;
       Logit block_logits[WORDS_PER_OFFSET];
       load_block(block_logits, block_idx);
+
+      bool any_above_candidate = false;
+      METAL_PRAGMA_UNROLL
+      for (uint word = 0; word < WORDS_PER_OFFSET; word++) {
+        any_above_candidate |= block_logits[word] > candidate_logit_pre_filter;
+      }
+      if (!any_above_candidate) {
+        continue;
+      }
+
       PhiloxState rng;
       if (is_stochastic) {
         philox_init(&rng, rng_seed, rng_offset + block_idx);
       }
-
       METAL_PRAGMA_UNROLL
       for (uint word = 0; word < WORDS_PER_OFFSET; word++) {
         Logit logit = block_logits[word];
