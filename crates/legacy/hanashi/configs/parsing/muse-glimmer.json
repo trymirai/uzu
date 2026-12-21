@@ -262,6 +262,49 @@
                             {
                                 "when": {
                                     "type": "equals",
+                                    "value": "assistant to=commentary"
+                                },
+                                "then": [
+                                    {
+                                        "type": "switch",
+                                        "key": [
+                                            {
+                                                "type": "get",
+                                                "path": [
+                                                    "$value",
+                                                    "content"
+                                                ]
+                                            }
+                                        ],
+                                        "cases": [
+                                            {
+                                                "when": {
+                                                    "type": "starts_with",
+                                                    "value": "<atem:function_calls>"
+                                                },
+                                                "then": [
+                                                    {
+                                                        "type": "call",
+                                                        "name": "build_tool_call_section"
+                                                    }
+                                                ]
+                                            }
+                                        ],
+                                        "default": [
+                                            {
+                                                "type": "call",
+                                                "name": "build_text_section",
+                                                "arguments": {
+                                                    "section_type": "$text"
+                                                }
+                                            }
+                                        ]
+                                    }
+                                ]
+                            },
+                            {
+                                "when": {
+                                    "type": "equals",
                                     "value": "assistant"
                                 },
                                 "then": [
