@@ -1,2 +1,2 @@
-#[bindings::export(Alias)]
+#[mirai_bindings::export(Alias)]
 pub type ModelIdentifier = String;

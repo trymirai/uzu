@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::basic::Metadata;
 
-#[bindings::export(Structure(Class))]
+#[mirai_bindings::export(Structure(Class))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ModelRegistry {
@@ -11,9 +11,9 @@ pub struct ModelRegistry {
     pub metadata: Metadata,
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl ModelRegistry {
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn name(&self) -> String {
         self.metadata.name.clone()
     }

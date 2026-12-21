@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Where the catalog of the Mirai registry came from.
-#[bindings::export(Enumeration)]
+#[mirai_bindings::export(Enumeration)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RegistryMode {
     /// The registry server sent it.
@@ -13,7 +13,7 @@ pub enum RegistryMode {
 }
 
 /// Why the catalog did not come from the registry server.
-#[bindings::export(Enumeration)]
+#[mirai_bindings::export(Enumeration)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OfflineReason {
     /// The server could not be reached, as happens without a network connection.

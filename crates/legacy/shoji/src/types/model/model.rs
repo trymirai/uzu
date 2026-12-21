@@ -8,7 +8,7 @@ use crate::types::{
     },
 };
 
-#[bindings::export(Structure(Class))]
+#[mirai_bindings::export(Structure(Class))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct Model {
@@ -25,9 +25,9 @@ pub struct Model {
     pub encoding: Option<Value>,
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl Model {
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn name(&self) -> String {
         let parts: Vec<Option<String>> = vec![
             self.family.as_ref().map(|family| family.name()),
@@ -42,17 +42,17 @@ impl Model {
         }
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn is_on_device(&self) -> bool {
         matches!(self.accessibility, ModelAccessibility::OnDevice { .. })
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn is_remote(&self) -> bool {
         matches!(self.accessibility, ModelAccessibility::Remote { .. })
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn is_downloadable(&self) -> bool {
         matches!(
             self.accessibility,
@@ -62,12 +62,12 @@ impl Model {
         )
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn is_quantized(&self) -> bool {
         self.quantization.is_some()
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn filesystem_path(&self) -> Option<String> {
         match &self.accessibility {
             ModelAccessibility::OnDevice {
@@ -80,9 +80,9 @@ impl Model {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl Model {
-    #[bindings::export(Method(Factory))]
+    #[mirai_bindings::export(Method(Factory))]
     pub fn external(
         identifier: ModelIdentifier,
         registry_identifier: String,
@@ -117,34 +117,34 @@ impl Model {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl Model {
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn is_chat_capable(&self) -> bool {
         self.specializations.iter().any(|specialization| matches!(specialization, ModelSpecialization::Chat { .. }))
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn is_classification_capable(&self) -> bool {
         self.specializations.contains(&ModelSpecialization::Classification {})
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn is_text_to_speech_capable(&self) -> bool {
         self.specializations.contains(&ModelSpecialization::TextToSpeech {})
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn is_translation_capable(&self) -> bool {
         self.specializations.contains(&ModelSpecialization::Translation {})
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn is_speculation_capable(&self) -> bool {
         self.specializations.contains(&ModelSpecialization::Speculation {})
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn is_vision_capable(&self) -> bool {
         self.specializations.iter().any(|specialization| {
             matches!(

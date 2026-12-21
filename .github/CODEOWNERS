@@ -7,7 +7,6 @@
 /crates/uzu-engine/src/config @uuuvn
 /crates/uzu-engine/src/parameters @uuuvn
 /crates/uzu-engine/src/speculators @uuuvn
-/crates/legacy/bindings @alexxale
 /crates/legacy/cli @alexxale
 /crates/legacy/cli/src/storage @eugenebokhan
 /crates/legacy/cli-tools/readme @alexxale

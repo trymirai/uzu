@@ -8,7 +8,7 @@ pub use error::PlayerError;
 use rodio::{DeviceSinkBuilder, Player as RodioPlayer, Sample, buffer::SamplesBuffer};
 use shoji::types::basic::PcmBatch;
 
-#[bindings::export(Class)]
+#[mirai_bindings::export(Class)]
 #[derive(Clone)]
 pub struct Player {
     context: Arc<PlayerContext>,
@@ -31,14 +31,14 @@ impl Player {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl Player {
-    #[bindings::export(Method(Factory))]
+    #[mirai_bindings::export(Method(Factory))]
     pub async fn create() -> Result<Self, PlayerError> {
         Self::new()
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn append_pcm_batch(
         &self,
         batch: PcmBatch,
@@ -66,7 +66,7 @@ impl Player {
         Ok(())
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn stop(&self) {
         self.context.player.stop();
     }

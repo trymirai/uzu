@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::session::chat::ReplyEnergy;
 
-#[bindings::export(Structure(Class))]
+#[mirai_bindings::export(Structure(Class))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecisionOption {
     pub key: String,
@@ -21,7 +21,7 @@ impl DecisionOption {
     }
 }
 
-#[bindings::export(Enumeration)]
+#[mirai_bindings::export(Enumeration)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DecisionQuestion {
@@ -40,14 +40,14 @@ pub enum DecisionQuestion {
     },
 }
 
-#[bindings::export(Structure(Class))]
+#[mirai_bindings::export(Structure(Class))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecisionInput {
     pub state: String,
     pub questions: Vec<DecisionQuestion>,
 }
 
-#[bindings::export(Enumeration)]
+#[mirai_bindings::export(Enumeration)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DecisionAnswer {
@@ -65,7 +65,7 @@ pub enum DecisionAnswer {
     },
 }
 
-#[bindings::export(Structure(Class))]
+#[mirai_bindings::export(Structure(Class))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecisionStats {
     pub tokens_count: i64,
@@ -74,14 +74,14 @@ pub struct DecisionStats {
     pub energy: Option<ReplyEnergy>,
 }
 
-#[bindings::export(Structure(Class))]
+#[mirai_bindings::export(Structure(Class))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecisionResult {
     pub answer: DecisionAnswer,
     pub stats: DecisionStats,
 }
 
-#[bindings::export(Structure(Class))]
+#[mirai_bindings::export(Structure(Class))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecisionOutput {
     // One per question, in input order.
