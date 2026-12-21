@@ -4,6 +4,7 @@
 
 #include "../../../common/integral_constant.h"
 #include "../../../common/thread_context.h"
+#include "../../../common/nax.h"
 
 #include "../defines.h"
 #include "../loader.h"

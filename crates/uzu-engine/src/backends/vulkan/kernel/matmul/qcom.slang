@@ -4,7 +4,7 @@ import common.hadamard;
 import generated.gemm;
 import generated.hadamard_order;
 import generated.quantization;
-import generated.trellis;
+import generated.trellis_open;
 import matmul.common.int8_operands;
 import matmul.common.matmul;
 
@@ -416,10 +416,10 @@ public func GemvInt8Qcom<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool>(
   Ptr<D, Access.ReadWrite> d,
   [[Optional("has_bias")]] Ptr<B, Access.Read> bias,
   [[Optional("gathered")]] Ptr<uint, Access.Read> gather,
-  [[Optional("has_rht")]] Ptr<int, Access.Read> rht_factors,
+  [[Optional("has_rht")]] Ptr<uint, Access.Read> rht_factors,
   [[Optional("TRELLIS")]] Ptr<float, Access.Read> row_scales,
   [[Optional("TRELLIS")]] Ptr<float, Access.Read> column_group_sums,
-  [[Optional("TRELLIS")]] TrellisCodebook codebook,
+  [[Optional("TRELLIS")]] OpenTrellisCodebook codebook,
   [[Optional("TRELLIS")]] uint row_bytes,
   GemmArgs args,
   [[Groups("args.n.div_ceil(64)")]] uint column_tile,
@@ -546,7 +546,7 @@ public func GemvInt8Qcom<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool>(
 
   if (sg == 0u) {
     let col_bias = (has_bias && active_col) ? bias[col].toFloat() : 0.0;
-    let rht_factor = (has_rht && valid_col) ? float(rht_factors[col]) : 0.0;
+    let rht_factor = (has_rht && valid_col) ? hadamard_sign(rht_factors, col) : 0.0;
     [ForceUnroll]
     for (uint I = 0u; I < 2u; I++) {
       let row = row_base + I;
@@ -598,7 +598,7 @@ void gemm_int8_qcom_run<B : IStorageFloat, D : IStorageFloat, let TRELLIS : bool
   Ptr<D, Access.ReadWrite> d,
   Ptr<B, Access.Read> output_bias,
   Ptr<uint, Access.ReadWrite> partials,
-  Ptr<int, Access.Read> rht_factors,
+  Ptr<uint, Access.Read> rht_factors,
   GemmParams params,
   uint group_size,
   uint column_tile,
@@ -729,7 +729,7 @@ void gemm_int8_qcom_run<B : IStorageFloat, D : IStorageFloat, let TRELLIS : bool
   if (col_base < params.N) {
     let valid_col = col < params.N;
     let col_bias = (has_bias && valid_col) ? output_bias[col].toFloat() : 0.0;
-    let rht_factor = (has_rht && valid_col) ? float(rht_factors[col]) : 0.0;
+    let rht_factor = (has_rht && valid_col) ? hadamard_sign(rht_factors, col) : 0.0;
 
     [unroll]
     for (int j = 0; j < BM; j++) {
@@ -780,10 +780,10 @@ public func GemmInt8Qcom<B: IStorageFloat, D: IStorageFloat, let TRELLIS: bool>(
   Ptr<D, Access.ReadWrite> d,
   [[Optional("has_bias")]] Ptr<B, Access.Read> bias,
   [[Optional("splits > 1")]] Ptr<uint, Access.ReadWrite> partials,
-  [[Optional("has_rht")]] Ptr<int, Access.Read> rht_factors,
+  [[Optional("has_rht")]] Ptr<uint, Access.Read> rht_factors,
   [[Optional("TRELLIS")]] Ptr<float, Access.Read> row_scales,
   [[Optional("TRELLIS")]] Ptr<float, Access.Read> column_group_sums,
-  [[Optional("TRELLIS")]] TrellisCodebook codebook,
+  [[Optional("TRELLIS")]] OpenTrellisCodebook codebook,
   [[Optional("TRELLIS")]] uint row_bytes,
   GemmArgs args,
   [[Groups("args.n.div_ceil(64 * SUBGROUPS)")]] uint column_tile,

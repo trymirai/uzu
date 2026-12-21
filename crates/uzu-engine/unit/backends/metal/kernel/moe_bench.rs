@@ -21,7 +21,7 @@ use crate::{
         metal::Metal,
     },
     tests::{
-        helpers::create_buffer_with_data,
+        helpers::{create_buffer_with_data, create_sign_buffer},
         measurement::FlopsAndBytes,
         moe::{ProjectionBuffers, ProjectionParameters, trellis_codebooks},
         util::shared_metal_context,
@@ -260,9 +260,8 @@ fn bench_moe_shape(
         (num_shared > 0).then(|| projection(num_shared, model_dim, hidden_dim, shared_trellis_bits)).unzip();
     let mirai_m = expert_format == MoeExpertFormat::MiraiM;
     let trellis = expert_format == MoeExpertFormat::MiraiS;
-    let expert_signs = |rng: &mut SmallRng, n, used: bool| {
-        used.then(|| create_buffer_with_data::<Metal, _>(&context, &rand_signs(rng, n)))
-    };
+    let expert_signs =
+        |rng: &mut SmallRng, n, used: bool| used.then(|| create_sign_buffer::<Metal>(&context, &rand_signs(rng, n)));
     let gpu_up_signs = expert_signs(&mut rng, up_n, mirai_m);
     let gpu_down_in_signs = expert_signs(&mut rng, hidden_dim, mirai_m || trellis);
     let gpu_down_out_signs = expert_signs(&mut rng, model_dim, mirai_m);

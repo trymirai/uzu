@@ -16,8 +16,8 @@ use crate::{
             kernel::{
                 ActivationQuantization, ActivationTransform, Kernels,
                 matmul::{
-                    ActivationFormat, Int8CodeLayout, MatmulA, MatmulArguments, MatmulB, MatmulDOps, MatmulKernel,
-                    MatmulOutput, MatmulShape, QuantParams, QuantParamsLayout, QuantizedB, QuantizedCorrection,
+                    ActivationFormat, AffineOffset, AffineQuantization, Int8CodeLayout, MatmulA, MatmulArguments,
+                    MatmulB, MatmulDOps, MatmulKernel, MatmulOutput, MatmulShape, QuantParams, QuantParamsLayout,
                     WeightsLayout,
                 },
             },
@@ -25,7 +25,7 @@ use crate::{
         cpu::Cpu,
     },
     data_type::{DataType, DataTypeRepr},
-    tests::helpers::{buffer_to_vec, create_buffer, create_buffer_with_data},
+    tests::helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, create_sign_buffer},
 };
 
 #[derive(Clone)]
@@ -282,7 +282,7 @@ impl<T: DataTypeRepr + Float> QuantInput<T> {
         }
         let context = block_on(<Cpu as Backend>::Context::new()).expect("CPU context");
         let input = create_buffer_with_data::<Cpu, T>(&context, &self.x);
-        let factors = create_buffer_with_data::<Cpu, i32>(&context, &vec![1; columns as usize]);
+        let factors = create_buffer_with_data::<Cpu, u32>(&context, &vec![0; columns as usize / 32]);
         let element_count = rows * columns;
         let mut values = create_buffer::<Cpu, i8>(&context, element_count as usize);
         let mut scales = create_buffer::<Cpu, f32>(&context, (element_count / activation_scale_group_size) as usize);
@@ -395,7 +395,7 @@ impl<B: Backend, T: DataTypeRepr + Float> QuantBuffers<B, T> {
             output_rht_factors: input
                 .output_rht_factors
                 .as_ref()
-                .map(|factors| create_buffer_with_data::<B, i32>(context, factors)),
+                .map(|factors| create_sign_buffer::<B>(context, factors)),
             y: create_buffer::<B, T>(context, (input.m as usize) * (input.n as usize)),
             weights_layout: Default::default(),
             _t: std::marker::PhantomData,
@@ -452,25 +452,27 @@ fn quant_b_variant<B: Backend, TB: BufferRef<B>, T: DataTypeRepr + Float>(
     input: &QuantInput<T>,
 ) -> MatmulB<B, TB> {
     let params = QuantParams::new(params_layout, input.n, input.group_count());
-    let correction = match input.quant_method {
-        QuantizationMethod::ScaleBias => QuantizedCorrection::Biases(biases.expect("bias buffer")),
-        QuantizationMethod::ScaleZeroPoint => QuantizedCorrection::ZeroPoints(zero_points.expect("zp buffer")),
-        QuantizationMethod::ScaleSymmetric => QuantizedCorrection::Symmetric,
+    let offset = match input.quant_method {
+        QuantizationMethod::ScaleBias => AffineOffset::Biases(biases.expect("bias buffer")),
+        QuantizationMethod::ScaleZeroPoint => AffineOffset::ZeroPoints(zero_points.expect("zp buffer")),
+        QuantizationMethod::ScaleSymmetric => AffineOffset::Symmetric,
     };
-    MatmulB::Quantized(QuantizedB {
+    MatmulB::Affine {
         codes: w,
-        scales,
-        correction,
-        params,
-        mode: input.mode,
-        group_size: if input.one_group_per_row {
-            input.k
-        } else {
-            input.group_size
+        quantization: AffineQuantization {
+            scales,
+            offset,
+            params,
+            mode: input.mode,
+            group_size: if input.one_group_per_row {
+                input.k
+            } else {
+                input.group_size
+            },
+            signed_codes: input.signed_codes,
         },
-        signed_codes: input.signed_codes,
         weights_layout,
-    })
+    }
 }
 
 pub fn quant_arguments<'a, B: Backend, T: DataTypeRepr + Float>(

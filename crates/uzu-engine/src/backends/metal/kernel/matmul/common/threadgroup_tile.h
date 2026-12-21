@@ -37,7 +37,8 @@ struct ThreadgroupTile {
   UZU_CONST ushort TILE_STRIDE_A = SIMDGROUP_BLOCK_SIZE * A_STRIDE_INNER;
   UZU_CONST ushort TILE_STRIDE_B = SIMDGROUP_BLOCK_SIZE * B_STRIDE_INNER;
 
-  Fragment<AT, TILE_ROWS, 1, SimdgroupFragmentOps> a_fragment;
+  using LeftCompute = conditional_t<is_same_v<BT, float>, float, AT>;
+  Fragment<LeftCompute, TILE_ROWS, 1, SimdgroupFragmentOps> a_fragment;
   Fragment<BT, 1, TILE_COLS, SimdgroupFragmentOps> b_fragment;
   Fragment<AccumulatorType, TILE_ROWS, TILE_COLS, SimdgroupFragmentOps> c_fragment;
 

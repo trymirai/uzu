@@ -6,7 +6,8 @@ use crate::{
                 ActivationQuantization,
                 activation_transform::ACTIVATION_SCALE_GROUP_SIZE,
                 matmul::{
-                    ActivationFormat, Int8CodeLayout, MatmulArguments, MatmulKernel, MatmulShape, QuantParamsLayout,
+                    ActivationFormat, AffineFormat, Int8CodeLayout, MatmulArguments, MatmulKernel, MatmulShape,
+                    QuantParamsLayout, TrellisLayout, WeightFormat,
                 },
             },
         },
@@ -18,7 +19,7 @@ use crate::{
             gpu_types::gemm::{GemmBLayout, GemmTiling},
             kernel::matmul::{
                 GemmKernel, MatmulMetalError,
-                gemm::{self, GemmPlan, GemmProblem, small_batch_format, small_m_weights},
+                gemm::{GemmEngine, GemmPlan, small_batch_format, small_m_weights},
                 gemv::{GemvKernel, GemvSpecialization, GemvTile},
                 layout,
                 matmul_dispatch::MatmulDispatch,
@@ -37,34 +38,29 @@ pub struct MatmulMetalKernel {
     output_data_type: DataType,
 }
 
-pub fn supports_integer_right_operand(shape: &MatmulShape) -> bool {
-    matches!((shape.b_bits, shape.signed_codes), (Some(2), false) | (Some(4), _) | (Some(8), true))
+pub fn supports_integer_right_operand(q: AffineFormat) -> bool {
+    matches!((q.bits, q.signed_codes), (2, false) | (4, _) | (8, true))
 }
 
 impl MatmulMetalKernel {
     pub fn is_all_bf16(&self) -> bool {
-        all_bf16(self.weights_data_type, self.input_data_type, self.output_data_type)
+        [self.weights_data_type, self.input_data_type, self.output_data_type] == [DataType::BF16; 3]
     }
 
     fn prefer_gemm_over_gemv(
+        &self,
         shape: MatmulShape,
         plan: GemmPlan,
-        weights_data_type: DataType,
-        input_data_type: DataType,
-        output_data_type: DataType,
     ) -> bool {
         // F32 is compiled for GEMV only.
-        if shape.gathered || plan.engine != gemm::GemmEngine::Mxu || weights_data_type == DataType::F32 {
+        if shape.gathered || plan.engine != GemmEngine::Mxu || self.weights_data_type == DataType::F32 {
             return false;
         }
-        let small_dense_output = !shape.is_quant() && shape.m <= 8 && shape.n <= 256;
+        let small_dense_output = matches!(shape.b, WeightFormat::FullPrecision) && shape.m <= 8 && shape.n <= 256;
         if small_dense_output {
             return false;
         }
-        if shape.m == 5
-            && (weights_data_type, input_data_type, output_data_type)
-                == (DataType::BF16, DataType::BF16, DataType::BF16)
-        {
+        if shape.m == 5 && self.is_all_bf16() {
             return false;
         }
         match shape.m {
@@ -86,26 +82,25 @@ impl MatmulMetalKernel {
         )
     }
 
-    pub fn choose_dispatch(
+    fn select_dispatch(
+        &self,
         shape: &MatmulShape,
         gemm_b_layout: GemmBLayout,
-        gpu_core_count: u32,
-        supports_mxu: bool,
-        weights_data_type: DataType,
-        input_data_type: DataType,
-        output_data_type: DataType,
+        context: &MetalContext,
     ) -> MatmulDispatch {
-        let problem = GemmProblem::new(*shape, weights_data_type, output_data_type, supports_mxu, gpu_core_count);
-        if shape.b_is_trellis {
-            return MatmulDispatch::Gemm(problem.select_plan());
-        }
+        let problem = self.gemm.problem(*shape, context);
         // Small M, one rule for every chip: batched GEMV for M=2..3 (M=2..4 with MXU), the register GEMM above that.
-        if all_bf16(weights_data_type, input_data_type, output_data_type) && small_m_weights(shape).is_some() {
-            if !supports_mxu && let Some(plan) = problem.small_batch_plan(gemm_b_layout) {
+        if let WeightFormat::Affine(q) = shape.b
+            && self.is_all_bf16()
+            && small_m_weights(q).is_some()
+        {
+            if !context.supports_mxu
+                && let Some(plan) = problem.small_batch_plan(gemm_b_layout)
+            {
                 return MatmulDispatch::Gemm(plan);
             }
-            let tile = match (supports_mxu, shape.m) {
-                (_, 2..=8) if shape.b_bits == Some(2) => None,
+            let tile = match (context.supports_mxu, shape.m) {
+                (_, 2..=8) if q.bits == 2 => None,
                 (false, 2..=8) => Some(GemvTile::quantized_output_tile(4, 32, shape.m.min(4), 8, 1)),
                 (true, 2..=4) => Some(GemvTile::quantized_output_tile(2, 16, shape.m, 8, 1)),
                 _ => None,
@@ -117,47 +112,17 @@ impl MatmulMetalKernel {
         let gemv = GemvSpecialization::select_shape(
             shape,
             gemm_b_layout,
-            weights_data_type,
-            input_data_type,
-            output_data_type,
-            gpu_core_count,
-        );
-        let plan = problem.select_plan();
-        match gemv {
-            None => MatmulDispatch::Gemm(plan),
-            Some(_)
-                if Self::prefer_gemm_over_gemv(*shape, plan, weights_data_type, input_data_type, output_data_type) =>
-            {
-                MatmulDispatch::Gemm(plan)
-            },
-            Some(gemv) => MatmulDispatch::Gemv(gemv),
-        }
-    }
-
-    fn select_dispatch(
-        &self,
-        shape: &MatmulShape,
-        gemm_b_layout: GemmBLayout,
-        context: &MetalContext,
-    ) -> MatmulDispatch {
-        Self::choose_dispatch(
-            shape,
-            gemm_b_layout,
-            context.gpu_core_count,
-            context.supports_mxu,
             self.weights_data_type,
             self.input_data_type,
             self.output_data_type,
-        )
+            context.gpu_core_count,
+        );
+        let plan = problem.select_plan();
+        match gemv {
+            Some(gemv) if !self.prefer_gemm_over_gemv(*shape, plan) => MatmulDispatch::Gemv(gemv),
+            _ => MatmulDispatch::Gemm(plan),
+        }
     }
-}
-
-fn all_bf16(
-    weights_data_type: DataType,
-    input_data_type: DataType,
-    output_data_type: DataType,
-) -> bool {
-    (weights_data_type, input_data_type, output_data_type) == (DataType::BF16, DataType::BF16, DataType::BF16)
 }
 
 impl MatmulKernel<Metal> for MatmulMetalKernel {
@@ -193,23 +158,33 @@ impl MatmulKernel<Metal> for MatmulMetalKernel {
         shape: &MatmulShape,
         context: &MetalContext,
     ) -> Option<ActivationQuantization> {
-        let weight_group_size = weight_block_k(shape.b_bits, shape.b_group_size)?;
-        let emit_group_sums = GemmKernel::requires_activation_group_sums(shape);
-        let code_layout = shape.b_bits.and_then(Int8CodeLayout::for_right_bits)?;
-        let quantization =
-            ActivationQuantization::new(ACTIVATION_SCALE_GROUP_SIZE, weight_group_size, emit_group_sums, code_layout)?;
         if !context.supports_mxu
             || self.input_data_type != DataType::BF16
             || self.output_data_type != DataType::BF16
-            || !shape.is_quant()
-            || shape.params_layout != Some(QuantParamsLayout::GroupOutput)
-            || !supports_integer_right_operand(shape)
             || !shape.b_transpose
             || shape.b_leading_dimension.is_some()
+        {
+            return None;
+        }
+        if let WeightFormat::Trellis(TrellisLayout::TailBiting(t)) = shape.b
+            && t.fine_bits != 0
+        {
+            return ActivationQuantization::per_row(shape.k);
+        }
+        let WeightFormat::Affine(q) = shape.b else {
+            return None;
+        };
+        let weight_group_size = weight_block_k(q);
+        let emit_group_sums = GemmKernel::requires_activation_group_sums(shape);
+        let code_layout = Int8CodeLayout::for_right_bits(q.bits)?;
+        let quantization =
+            ActivationQuantization::new(ACTIVATION_SCALE_GROUP_SIZE, weight_group_size, emit_group_sums, code_layout)?;
+        if q.params_layout != QuantParamsLayout::GroupOutput
+            || !supports_integer_right_operand(q)
             || !shape.k.is_multiple_of(ACTIVATION_SCALE_GROUP_SIZE)
             || !shape.k.is_multiple_of(weight_group_size)
             || !shape.n.is_multiple_of(32)
-            || shape.b_bits.and_then(|bits| layout::mxu_tiled_words_per_thread(shape.k, bits)).is_none()
+            || layout::mxu_tiled_words_per_thread(shape.k, q.bits).is_none()
         {
             return None;
         }
@@ -231,8 +206,8 @@ impl MatmulKernel<Metal> for MatmulMetalKernel {
         match small_batch_format(*shape, weights_layout) {
             Some((format, _))
                 if !context.supports_mxu
-                    && shape.params_layout == Some(QuantParamsLayout::GroupOutput)
-                    && all_bf16(self.weights_data_type, self.input_data_type, self.output_data_type) =>
+                    && matches!(shape.b, WeightFormat::Affine(q) if q.params_layout == QuantParamsLayout::GroupOutput)
+                    && self.is_all_bf16() =>
             {
                 format
             },
@@ -248,6 +223,16 @@ impl MatmulKernel<Metal> for MatmulMetalKernel {
         prepared: ActivationFormat,
         context: &MetalContext,
     ) -> ActivationFormat {
+        if matches!(prepared, ActivationFormat::Int8(q) if q.is_per_row()) {
+            return if bf16_shape.m > 16 && !bf16_shape.gathered {
+                prepared
+            } else {
+                ActivationFormat::Bf16
+            };
+        }
+        let WeightFormat::Affine(q) = bf16_shape.b else {
+            return ActivationFormat::Bf16;
+        };
         let dispatch = |shape: &MatmulShape| self.select_dispatch(shape, weights_layout, context);
         let usable = match prepared {
             ActivationFormat::PackedHalf {
@@ -260,18 +245,15 @@ impl MatmulKernel<Metal> for MatmulMetalKernel {
                 MatmulDispatch::Gemm(_) => true,
                 MatmulDispatch::Gemv(gemv) => {
                     let batch_rows = bf16_shape.m;
-                    let weight_bits = bf16_shape.b_bits;
                     let output_rows_for_one_tile_per_core =
                         GemmTiling::Tile16x32x256_Simdgroups1x1.block_n() * context.gpu_core_count;
-                    let batch_favors_w4_gemm = matches!(batch_rows, 3 | 4)
-                        || (batch_rows == 2 && bf16_shape.b_group_size.is_some_and(|group_size| group_size >= 64));
+                    let batch_favors_w4_gemm = matches!(batch_rows, 3 | 4) || (batch_rows == 2 && q.group_size >= 64);
                     let deep_k_favors_w4_gemm =
                         bf16_shape.k >= 8192 && bf16_shape.n < output_rows_for_one_tile_per_core / 2;
-                    let prefer_w4_gemm = weight_bits == Some(4)
-                        && !bf16_shape.gathered
-                        && (batch_favors_w4_gemm || deep_k_favors_w4_gemm);
+                    let prefer_w4_gemm =
+                        q.bits == 4 && !bf16_shape.gathered && (batch_favors_w4_gemm || deep_k_favors_w4_gemm);
                     let gemv_reloads_weights = gemv.input_row_tile() < batch_rows;
-                    let batch_favors_wide_gemm = batch_rows >= 3 && weight_bits != Some(2);
+                    let batch_favors_wide_gemm = batch_rows >= 3 && q.bits != 2;
                     prefer_w4_gemm
                         || (bf16_shape.n >= output_rows_for_one_tile_per_core
                             && (batch_favors_wide_gemm || gemv_reloads_weights))
@@ -308,34 +290,9 @@ impl MatmulKernel<Metal> for MatmulMetalKernel {
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), Self::Error> {
         let shape = MatmulShape::from_arguments(&arguments);
-        let plan = match self.select_dispatch(&shape, arguments.b.weights_layout(), command_buffer.context()) {
-            MatmulDispatch::Gemv(gemv) => {
-                return self.gemv.encode(arguments, gemv, command_buffer);
-            },
-            MatmulDispatch::Gemm(plan) => plan,
-        };
-
-        self.gemm.encode_plan(arguments, plan, command_buffer)
-    }
-}
-
-#[cfg(test)]
-impl MatmulMetalKernel {
-    pub fn encode_with_gemm_engine(
-        &self,
-        arguments: MatmulArguments<
-            '_,
-            Metal,
-            impl BufferRef<Metal>,
-            impl BufferRef<Metal>,
-            impl BufferMut<Metal>,
-            impl BufferRef<Metal>,
-        >,
-        engine: gemm::GemmEngine,
-        command_buffer: &mut MetalCommandBufferEncoding,
-    ) -> Result<(), MatmulMetalError> {
-        let shape = MatmulShape::from_arguments(&arguments);
-        let plan = self.gemm.select_plan_for_engine(&shape, engine, command_buffer.context())?;
-        self.gemm.encode_plan(arguments, plan, command_buffer)
+        match self.select_dispatch(&shape, arguments.b.weights_layout(), command_buffer.context()) {
+            MatmulDispatch::Gemv(gemv) => self.gemv.encode(arguments, gemv, command_buffer),
+            MatmulDispatch::Gemm(plan) => self.gemm.encode_plan(arguments, plan, command_buffer),
+        }
     }
 }

@@ -146,10 +146,13 @@ impl VkBuffer {
         vk.subrange(range.start as usize..range.end as usize)
     }
 
-    pub fn is_aligned_16(buffer: impl BufferRef<Vulkan>) -> bool {
+    pub fn is_aligned(
+        buffer: impl BufferRef<Vulkan>,
+        bytes: u64,
+    ) -> bool {
         let (buffer, range) = buffer.parts();
         let (vk, range) = Self::resolve(buffer, range);
-        (vk.device_address() + range.start).is_multiple_of(16)
+        (vk.device_address() + range.start).is_multiple_of(bytes)
     }
 
     pub fn resolve(

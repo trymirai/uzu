@@ -11,7 +11,7 @@ import generated.gated_act_mul;
   [[Optional("(ops == GatedActMulOp::Quantize || ops == GatedActMulOp::QuantizeWithGroupSums)")]] RWStructuredBuffer<int8_t> q_out,
   [[Optional("(ops == GatedActMulOp::Quantize || ops == GatedActMulOp::QuantizeWithGroupSums)")]] RWStructuredBuffer<float> scales_out,
   [[Optional("(ops == GatedActMulOp::QuantizeWithGroupSums)")]] RWStructuredBuffer<int32_t> group_sums_out,
-  [[Optional("use_hadamard")]] StructuredBuffer<int32_t> hadamard_factors,
+  [[Optional("use_hadamard")]] StructuredBuffer<uint32_t> hadamard_factors,
   uint32_t gated_dim,
   uint32_t batch_dim,
   uint32_t value_offset,

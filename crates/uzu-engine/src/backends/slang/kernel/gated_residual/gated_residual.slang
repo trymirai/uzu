@@ -27,7 +27,7 @@ import definitions;
 [[Public]] [[Kernel]] func GatedResidualMix<T>(
   StructuredBuffer<T> streams,
   StructuredBuffer<T> logits,
-  [[Optional("hadamard_size != 0")]] StructuredBuffer<int32_t> rht_factors,
+  [[Optional("hadamard_size != 0")]] StructuredBuffer<uint32_t> rht_factors,
   RWStructuredBuffer<T> output,
   uint32_t model_dim,
   uint32_t stream_count,

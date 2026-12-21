@@ -8,6 +8,7 @@ use crate::{
         GlobalBufferCpuGpu,
     },
     data_type::DataTypeRepr,
+    encodable_block::signs::pack_signs,
 };
 
 /// Invokes `$body` once per available backend, with `$B` bound to each backend type.
@@ -72,6 +73,13 @@ pub fn create_buffer_with_data<B: Backend, T: DataTypeRepr>(
         context.create_buffer_cpu_gpu(buffer_size_bytes::<T>(data.len())).expect("Failed to create buffer");
     buffer.copyin(data);
     buffer.handoff().expect("Failed to hand off buffer")
+}
+
+pub fn create_sign_buffer<B: Backend>(
+    context: &B::Context,
+    signs: &[i32],
+) -> B::GlobalGpuBuffer {
+    create_buffer_with_data::<B, u32>(context, &pack_signs(signs))
 }
 
 pub fn buffer_to_vec<B: Backend, T: DataTypeRepr>(

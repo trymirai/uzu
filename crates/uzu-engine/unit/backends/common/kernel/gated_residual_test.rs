@@ -13,8 +13,8 @@ use crate::{
     tests::{
         assert::assert_eq_float,
         helpers::{
-            buffer_to_vec, create_buffer, create_buffer_with_data, create_context, for_each_backend,
-            submit_command_buffer,
+            buffer_to_vec, create_buffer, create_buffer_with_data, create_context, create_sign_buffer,
+            for_each_backend, submit_command_buffer,
         },
     },
 };
@@ -148,7 +148,7 @@ fn test_mix(
         .expect("Failed to create GatedResidualMixKernel");
         let streams_buffer = create_buffer_with_data::<B, bf16>(&context, &streams);
         let logits_buffer = create_buffer_with_data::<B, bf16>(&context, &logits);
-        let signs_buffer = signs.as_ref().map(|signs| create_buffer_with_data::<B, i32>(&context, signs));
+        let signs_buffer = signs.as_ref().map(|signs| create_sign_buffer::<B>(&context, signs));
         let mut output_buffer = create_buffer::<B, bf16>(&context, expected.len());
         run::<B>(&context, |command_buffer| {
             kernel.encode(

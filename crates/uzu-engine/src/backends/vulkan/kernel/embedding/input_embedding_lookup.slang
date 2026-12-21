@@ -18,7 +18,7 @@ func InputEmbeddingLookup<T: IStorageFloat>(
   [[Optional("table_kind != EmbeddingTableKind::Dense")]] Ptr<T, Access.Read> scales,
   [[Optional("quantization_method == Some(QuantizationMethod::ScaleZeroPoint)")]] Ptr<uint8_t, Access.Read> zero_points,
   [[Optional("quantization_method == Some(QuantizationMethod::ScaleBias)")]] Ptr<T, Access.Read> biases,
-  [[Optional("hadamard_size != 0")]] Ptr<int, Access.Read> hadamard_factors,
+  [[Optional("hadamard_size != 0")]] Ptr<uint, Access.Read> hadamard_factors,
   [[Optional("table_kind == EmbeddingTableKind::D4S4")]] Ptr<uint8_t, Access.Read> ladder_indices,
   [[Optional("table_kind == EmbeddingTableKind::D4S4")]] Ptr<half, Access.Read> ladder,
   [[Optional("table_kind == EmbeddingTableKind::D4S4")]] Ptr<int8_t, Access.Read> codebook,
@@ -107,7 +107,7 @@ func InputEmbeddingLookup<T: IStorageFloat>(
   if (hadamard_size != 0) {
     value = hadamard_transform<INPUT_EMBEDDING_LOOKUP_TILE>(value, hadamard_size, hadamard_size);
     if (active) {
-      value = value * float(hadamard_factors[column]);
+      value = value * hadamard_sign(hadamard_factors, column);
     }
   }
   if (active) {

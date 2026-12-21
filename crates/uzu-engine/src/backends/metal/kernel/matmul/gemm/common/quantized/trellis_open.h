@@ -7,18 +7,15 @@
 
 using namespace metal;
 
-namespace uzu {
-namespace gemm {
+namespace uzu::gemm::trellis::open {
 
-namespace trellis {
-
-struct GemmTrellisFormat {
+struct Layout {
   uint32_t vector_width;
   uint32_t transition_bits;
   uint32_t restart_columns;
 };
 
-UZU_CONST uint K_STEP = 64, WEIGHT_BIAS = 54;
+UZU_CONST uint WEIGHT_BIAS = 54;
 UZU_CONST uint STATE_BITS = 16, BYTE_BITS = 8, WORD_BYTES = 4, WORD_BITS = 32, LANE_COLUMNS = 16, ROW_ALIGNMENT = 16;
 
 UZU_CONST uint HASH_MULTIPLIER = 0xCFCCB83Fu, HASH_INCREMENT = 0x584B4AA3u;
@@ -29,13 +26,13 @@ UZU_CONST uint TWO_BIT_FIELDS_MASK = 0x33333333u, BYTE_NIBBLES_MASK = 0x0F0F0F0F
 UZU_CONST uint FIELD_PAIR_SUM_MULTIPLIER = 3, DITHER_MULTIPLIER = 3;
 
 // Row layout: restart rows pad to ROW_ALIGNMENT bytes, connected rows to a byte
-static METAL_FUNC uint block_bits(const GemmTrellisFormat format, const uint block_columns) {
+static METAL_FUNC uint block_bits(const Layout format, const uint block_columns) {
   const uint state_count = block_columns / format.vector_width;
   const uint transition_count = state_count - 1;
   return STATE_BITS + transition_count * format.transition_bits;
 }
 
-static METAL_FUNC uint row_bytes(const GemmTrellisFormat format, const uint code_columns) {
+static METAL_FUNC uint row_bytes(const Layout format, const uint code_columns) {
   if (format.restart_columns == 0) {
     return (block_bits(format, code_columns) + BYTE_BITS - 1) / BYTE_BITS;
   }
@@ -45,19 +42,19 @@ static METAL_FUNC uint row_bytes(const GemmTrellisFormat format, const uint code
 }
 
 // Tape 2: each block's bits reversed, LSB first; state i is the LE 16-bit field at bit B - 16 - i*T
-static METAL_FUNC uint states_per_lane(const GemmTrellisFormat format) { return LANE_COLUMNS / format.vector_width; }
+static METAL_FUNC uint states_per_lane(const Layout format) { return LANE_COLUMNS / format.vector_width; }
 
-static METAL_FUNC uint states_per_window(const GemmTrellisFormat format) {
+static METAL_FUNC uint states_per_window(const Layout format) {
   const uint block_states = format.restart_columns / format.vector_width;
   return format.restart_columns == 0 ? states_per_lane(format) : min(states_per_lane(format), 1u << ctz(block_states));
 }
 
-static METAL_FUNC uint window_bits(const GemmTrellisFormat format) {
+static METAL_FUNC uint window_bits(const Layout format) {
   return STATE_BITS + (states_per_window(format) - 1) * format.transition_bits;
 }
 
 // Window starts are multiples of a power of two bits, at least a byte (row starts are only byte aligned)
-static METAL_FUNC uint max_window_bit_offset(const GemmTrellisFormat format) {
+static METAL_FUNC uint max_window_bit_offset(const Layout format) {
   const uint spacing = states_per_window(format) * format.transition_bits;
   uint unit = spacing;
   if (format.restart_columns != 0) {
@@ -104,7 +101,7 @@ static METAL_FUNC uint state_pair_weights(const uint first_state, const uint sec
 
 // Biased weights of the 16 columns from code_column, four per word
 static METAL_FUNC uint4 decode_biased_weight_quad(
-    const GemmTrellisFormat format,
+    const Layout format,
     const device uchar* codes,
     const uint row_start_byte,
     const uint code_column,
@@ -181,7 +178,4 @@ static METAL_FUNC uint4 decode_biased_weight_quad(
   return weights;
 }
 
-} // namespace trellis
-
-} // namespace gemm
-} // namespace uzu
+} // namespace uzu::gemm::trellis::open

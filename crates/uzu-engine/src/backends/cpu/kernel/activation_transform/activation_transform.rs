@@ -2,9 +2,13 @@ use half::bf16;
 use num_traits::{Float, NumCast};
 use uzu_engine_macros::kernel;
 
-use super::{hadamard_transform, min_max_symmetric_divisor, quantize_symmetric_i8};
 use crate::{
-    backends::common::{gpu_types::activation_transform::ActivationTransformOp, kernel::matmul::Int8CodeLayout},
+    backends::{
+        common::{gpu_types::activation_transform::ActivationTransformOp, kernel::matmul::Int8CodeLayout},
+        cpu::kernel::activation_transform::{
+            apply_signs, hadamard_transform, min_max_symmetric_divisor, quantize_symmetric_i8,
+        },
+    },
     data_type::DataTypeRepr,
 };
 
@@ -58,9 +62,10 @@ pub fn activation_transform<T: DataTypeRepr + Float, BiasT: DataTypeRepr + Float
         || ops == ActivationTransformOp::QuantizeWithGroupSums)]
     scales_out: Option<*mut f32>,
     #[optional(ops == ActivationTransformOp::QuantizeWithGroupSums)] group_sums_out: Option<*mut i32>,
-    #[optional(hadamard_size != 0)] rht_factors: Option<*const i32>,
+    #[optional(hadamard_size != 0)] rht_factors: Option<*const u32>,
     batch_size: u32,
     element_count: u32,
+    row_stride: u32,
     #[expect(unused_variables)]
     #[optional(ops == ActivationTransformOp::PackHalf)]
     packed_half_out: Option<*mut u32>,
@@ -84,40 +89,24 @@ pub fn activation_transform<T: DataTypeRepr + Float, BiasT: DataTypeRepr + Float
     let input_rht = ops != ActivationTransformOp::OutputRht;
     let quantize = matches!(ops, ActivationTransformOp::Quantize | ActivationTransformOp::QuantizeWithGroupSums);
     assert_eq!(bias.is_some(), has_bias);
+    assert_eq!(rht_factors.is_some(), hadamard_size != 0);
 
     let mut transformed = vec![0.0f32; columns];
-    let mut stripe = vec![0.0f32; hadamard_size as usize];
+    let signs = rht_factors.map(|ptr| unsafe { std::slice::from_raw_parts(ptr, columns / 32) });
     for row in 0..rows {
-        let row_offset = row * columns;
-        if hadamard_size == 0 {
-            for (index, value) in transformed.iter_mut().enumerate() {
-                *value = NumCast::from(unsafe { *input.add(row_offset + index) }).unwrap();
+        let row_offset = row * row_stride as usize;
+        for (index, value) in transformed.iter_mut().enumerate() {
+            *value = NumCast::from(unsafe { *input.add(row_offset + index) }).unwrap();
+        }
+        if let Some(signs) = signs {
+            if input_rht {
+                apply_signs(&mut transformed, signs);
             }
-        } else {
-            let rht_factors = rht_factors.expect("Hadamard transform requires factors");
-            for stripe_start in (0..columns).step_by(hadamard_size as usize) {
-                for lane in 0..hadamard_size as usize {
-                    let index = stripe_start + lane;
-                    let value: f32 = NumCast::from(unsafe { *input.add(row_offset + index) }).unwrap();
-                    let factor = unsafe { *rht_factors.add(index) } as f32;
-                    stripe[lane] = if input_rht {
-                        value * factor
-                    } else {
-                        value
-                    };
-                }
-
-                hadamard_transform(&mut stripe);
-
-                for lane in 0..hadamard_size as usize {
-                    let index = stripe_start + lane;
-                    let factor = unsafe { *rht_factors.add(index) } as f32;
-                    transformed[index] = if input_rht {
-                        stripe[lane]
-                    } else {
-                        stripe[lane] * factor
-                    };
-                }
+            for block in transformed.chunks_exact_mut(hadamard_size as usize) {
+                hadamard_transform(block);
+            }
+            if !input_rht {
+                apply_signs(&mut transformed, signs);
             }
         }
 

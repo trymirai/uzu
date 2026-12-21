@@ -8,7 +8,7 @@ use crate::{
             gpu_types::{activation_type::ActivationType, gated_act_mul::GatedActMulOp},
             kernel::matmul::Int8CodeLayout,
         },
-        cpu::kernel::activation_transform::{hadamard_transform, quantize_transformed_row},
+        cpu::kernel::activation_transform::{apply_signs, hadamard_transform, quantize_transformed_row},
     },
     data_type::DataTypeRepr,
 };
@@ -26,7 +26,7 @@ pub fn gated_act_mul<T: DataTypeRepr + Float>(
         || ops == GatedActMulOp::QuantizeWithGroupSums)]
     scales_out: Option<*mut f32>,
     #[optional(ops == GatedActMulOp::QuantizeWithGroupSums)] group_sums_out: Option<*mut i32>,
-    #[optional(use_hadamard)] hadamard_factors: Option<*const i32>,
+    #[optional(use_hadamard)] hadamard_factors: Option<*const u32>,
     gated_dim: u32,
     batch_dim: u32,
     value_offset: u32,
@@ -106,14 +106,10 @@ pub fn gated_act_mul<T: DataTypeRepr + Float>(
 
         if let Some(transformed) = transformed.as_mut() {
             let factors = hadamard_factors.expect("Hadamard factors are required");
-            let mut stripe = vec![0.0f32; hadamard_size as usize];
-            for stripe_start in (0..gated_dim).step_by(hadamard_size as usize) {
-                for lane in 0..hadamard_size as usize {
-                    let gated = stripe_start + lane;
-                    stripe[lane] = transformed[gated] * unsafe { *factors.add(gated) } as f32;
-                }
-                hadamard_transform(&mut stripe);
-                transformed[stripe_start..stripe_start + hadamard_size as usize].copy_from_slice(&stripe);
+            let factors = unsafe { std::slice::from_raw_parts(factors, gated_dim / 32) };
+            apply_signs(transformed, factors);
+            for block in transformed.chunks_exact_mut(hadamard_size as usize) {
+                hadamard_transform(block);
             }
 
             if quantize {

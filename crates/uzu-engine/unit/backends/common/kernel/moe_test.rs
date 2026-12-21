@@ -20,8 +20,8 @@ use crate::{
     data_type::DataType,
     tests::{
         helpers::{
-            buffer_to_vec, create_buffer, create_buffer_with_data, create_context, for_each_non_cpu_backend,
-            submit_command_buffer,
+            buffer_to_vec, create_buffer, create_buffer_with_data, create_context, create_sign_buffer,
+            for_each_non_cpu_backend, submit_command_buffer,
         },
         moe::{ProjectionParameters, trellis_codebooks},
         proptest::{ComparableTestResults, TestContextes, for_each_context},
@@ -239,11 +239,11 @@ fn run_moe_backend<B: Backend>(
         )
     });
     let nvfp4 = case.expert_format == MoeExpertFormat::Nvfp4;
-    let up_output_signs = create_buffer_with_data::<B, _>(context, &data.up_output_signs);
-    let down_input_signs = create_buffer_with_data::<B, _>(context, &data.down_input_signs);
-    let down_output_signs = create_buffer_with_data::<B, _>(context, &data.down_output_signs);
+    let up_output_signs = create_sign_buffer::<B>(context, &data.up_output_signs);
+    let down_input_signs = create_sign_buffer::<B>(context, &data.down_input_signs);
+    let down_output_signs = create_sign_buffer::<B>(context, &data.down_output_signs);
     let mirai_m = case.expert_format == MoeExpertFormat::MiraiM;
-    let input_signs = data.input_signs.as_ref().map(|signs| create_buffer_with_data::<B, _>(context, signs));
+    let input_signs = data.input_signs.as_ref().map(|signs| create_sign_buffer::<B>(context, signs));
     let codebooks = input_signs.is_some().then(|| create_buffer_with_data::<B, _>(context, &trellis_codebooks()));
 
     let (shared_up_mut, shared_down_mut) = match shared.as_mut() {

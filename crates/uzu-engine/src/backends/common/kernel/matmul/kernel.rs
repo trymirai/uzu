@@ -7,7 +7,7 @@ use crate::{
             ActivationQuantization,
             matmul::{
                 arguments::MatmulArguments,
-                routing::{ActivationFormat, MatmulShape},
+                routing::{ActivationFormat, MatmulShape, WeightFormat},
             },
         },
     },
@@ -64,6 +64,7 @@ pub trait MatmulKernel<B: Backend>: Sized + Send + Sync {
         _weights: &mut B::GlobalGpuBuffer,
         _context: &B::Context,
     ) -> Result<(Self::WeightsLayout, bool), B::Error> {
-        Ok((Self::WeightsLayout::default(), a8_shape.signed_codes))
+        let signed_codes = matches!(a8_shape.b, WeightFormat::Affine(q) if q.signed_codes);
+        Ok((Default::default(), signed_codes))
     }
 }

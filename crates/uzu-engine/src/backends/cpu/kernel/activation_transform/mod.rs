@@ -1,5 +1,5 @@
 pub mod activation_transform;
-pub(super) mod trellis;
+pub(super) mod trellis_open;
 
 pub const INT8_SYMMETRIC_QUANTIZATION_MAXIMUM: f32 = 127.0;
 
@@ -23,15 +23,26 @@ pub fn quantize_symmetric_i8(
     (value / divisor).round().clamp(-INT8_SYMMETRIC_QUANTIZATION_MAXIMUM, INT8_SYMMETRIC_QUANTIZATION_MAXIMUM) as i8
 }
 
+pub fn apply_signs(
+    values: &mut [f32],
+    words: &[u32],
+) {
+    let (blocks, tail) = values.as_chunks_mut::<32>();
+    assert!(tail.is_empty() && blocks.len() <= words.len());
+    for (block, &word) in blocks.iter_mut().zip(words) {
+        for (bit, value) in block.iter_mut().enumerate() {
+            *value = f32::from_bits(value.to_bits() ^ ((word >> bit) << 31));
+        }
+    }
+}
+
 pub fn hadamard_transform(values: &mut [f32]) {
     let mut stride = 1;
     while stride < values.len() {
-        for lane in 0..values.len() {
-            if lane & stride == 0 {
-                let a = values[lane];
-                let b = values[lane | stride];
-                values[lane] = a + b;
-                values[lane | stride] = a - b;
+        for block in values.chunks_exact_mut(stride * 2) {
+            let (left, right) = block.split_at_mut(stride);
+            for (a, b) in left.iter_mut().zip(right) {
+                (*a, *b) = (*a + *b, *a - *b);
             }
         }
         stride <<= 1;

@@ -28,7 +28,7 @@ PUBLIC KERNEL(GatedActMul) (
     device int8_t* q_out OPTIONAL(QUANTIZED),
     device float* scales_out OPTIONAL(QUANTIZED),
     device int32_t* group_sums_out OPTIONAL(EMITS_GROUP_SUMS),
-    const device int32_t* hadamard_factors OPTIONAL(use_hadamard),
+    const device uint* hadamard_factors OPTIONAL(use_hadamard),
     const constant uint& gated_dim,
     const constant uint& batch_dim,
     const constant uint& value_offset,
@@ -103,7 +103,7 @@ PUBLIC KERNEL(GatedActMul) (
   }
   if (hadamard) {
     if (block_in_bounds) {
-      results *= float4(load_vec4(hadamard_factors + first_index));
+      results = hadamard::apply_signs(results, hadamard_factors, first_index);
     }
     results = hadamard::simdgroup_transform_vector(lane_index, results, hadamard_size);
   }

@@ -463,7 +463,7 @@ public struct Int8Gemm<
     uint split_phase,
     uint splits,
     uint split_index,
-    Ptr<int, Access.Read> rht_factors,
+    Ptr<uint, Access.Read> rht_factors,
     bool has_rht,
     bool rht_bias,
   ) {
@@ -830,7 +830,7 @@ public struct Int8Gemm<
       let col_local = subgroup_id() % uint(BLOCKS) * 32 + lane;
       let col = block_col + col_local;
       if (col < n) {
-        let factor = rht_factors[col];
+        let factor = hadamard_sign(rht_factors, col);
         let bias = rht_bias ? output_bias[col].toFloat() : 0.0;
         [loop]
         for (int step = 0; step < BM * BLOCKS / SUBGROUPS; step++) {
@@ -838,7 +838,7 @@ public struct Int8Gemm<
           let row = block_row + row_local;
           if (row < m) {
             let value = asfloat(S.read(row_local * uint(BN / 4) + col_local / 4)[col_local % 4]);
-            var output = hadamard_butterflies(value, HADAMARD_TRANSFORM_BLOCK_SIZE) / sqrt(float(HADAMARD_TRANSFORM_BLOCK_SIZE)) * float(factor);
+            var output = hadamard_butterflies(value, HADAMARD_TRANSFORM_BLOCK_SIZE) / sqrt(float(HADAMARD_TRANSFORM_BLOCK_SIZE)) * factor;
             if (rht_bias) {
               output = D.fromFloat(output).toFloat() + bias;
             }

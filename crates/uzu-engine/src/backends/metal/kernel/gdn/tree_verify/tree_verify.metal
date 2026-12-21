@@ -129,7 +129,7 @@ PUBLIC KERNEL(TreeVerify)(
     device float* log_decay_out,
     device int8_t* q_out OPTIONAL(hadamard_size != 0),
     device float* scales_out OPTIONAL(hadamard_size != 0),
-    const device int32_t* rht_factors OPTIONAL(hadamard_size != 0),
+    const device uint* rht_factors OPTIONAL(hadamard_size != 0),
     constant const float& norm_epsilon,
     constant const float& activation_alpha,
     constant const uint& tree_size,
@@ -353,7 +353,7 @@ PUBLIC KERNEL(TreeVerify)(
     *reinterpret_cast<device ValueChannels*>(o + value_base + token * value_dim + dv) = result;
     // ActivationTransform of the out projection input.
     if (hadamard_size != 0) {
-      const float4 signed_values = float4(result) * float4(load_vec4(rht_factors + value_base + dv));
+      const float4 signed_values = hadamard::apply_signs(float4(result), rht_factors, value_base + dv);
       store_quantized_activation_vector(
           hadamard::simdgroup_transform_vector(lane, signed_values, hadamard_size),
           lane,
