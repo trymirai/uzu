@@ -93,7 +93,8 @@ PUBLIC KERNEL(UnifiedSampling) (
 
   float thread_pre_filter_logit_max = -INFINITY;
   float thread_pre_filter_logit_norm = 0.0;
-  Logit thread_post_gumbel_logit_max = Logit::LOWEST;
+  // A fully masked row still returns a valid index.
+  Logit thread_post_gumbel_logit_max = {.value = -INFINITY, .index = thread_idx};
   Logit top2_blocks[2] = {Logit::LOWEST, Logit::LOWEST};
   float third_block_max = -INFINITY;
   const uint blocks_per_split = div_ceil(num_blocks, threadgroups_per_row);
@@ -124,7 +125,8 @@ PUBLIC KERNEL(UnifiedSampling) (
         if (is_stochastic) {
           logit.value += -log(-log(uniform_float(&rng)));
         }
-        thread_post_gumbel_logit_max = logit > thread_post_gumbel_logit_max ? logit : thread_post_gumbel_logit_max;
+        thread_post_gumbel_logit_max =
+            logit.value > thread_post_gumbel_logit_max.value ? logit : thread_post_gumbel_logit_max;
       }
     }
 
