@@ -1,6 +1,6 @@
 #include <metal_stdlib>
 #include "../common/dsl.h"
-#include "../hadamard_transform/hadamard_transform.h"
+#include "../common/vector_access.h"
 
 #define ELEMENTS_PER_THREAD 4
 
