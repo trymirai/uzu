@@ -78,24 +78,15 @@ struct Coarse8Pair {
     return {simd_shuffle(words.y, prev_lane), words};
   }
 
+  METAL_FUNC uint2 states(uint phase) const {
+    if (phase == 3u)
+      return words;
+    return (uint2(prev, words.x) << (8u * phase + 8u)) | (words >> (24u - 8u * phase));
+  }
+
   METAL_FUNC uint2 decode_phase(uint phase) const {
-    const uint a0 = prev, b0 = words.x;
-    const uint a1 = words.x, b1 = words.y;
-    uint st0, st1;
-    if (phase == 0u) {
-      st0 = (a0 << 8u) | (b0 >> 24u);
-      st1 = (a1 << 8u) | (b1 >> 24u);
-    } else if (phase == 1u) {
-      st0 = (a0 << 16u) | (b0 >> 16u);
-      st1 = (a1 << 16u) | (b1 >> 16u);
-    } else if (phase == 2u) {
-      st0 = (a0 << 24u) | (b0 >> 8u);
-      st1 = (a1 << 24u) | (b1 >> 8u);
-    } else {
-      st0 = b0;
-      st1 = b1;
-    }
-    return uint2(coarse_hash(st0, phase), coarse_hash(st1, phase));
+    const uint2 st = states(phase);
+    return uint2(coarse_hash(st.x, phase), coarse_hash(st.y, phase));
   }
 };
 
@@ -243,6 +234,34 @@ struct Fine2C6Pair {
   }
 };
 
+// Fast non-overlapping register window for coarse_bits == 8, fine_bits == 2 (4.0 bpw, 32 uints = 128B/tile).
+// Each of the 8 pair lanes loads 2 coarse uints + 2 fine uints and shuffles prev from (pair-1)&7.
+struct Fine2C8Pair {
+  static constant constexpr uint WORDS = 32u;
+  Coarse8Pair coarse;
+  uint2 fine;
+
+  struct Raw {
+    uint2 words;
+    uint2 fine;
+  };
+
+  template <typename LoadU1, typename LoadU2>
+  static METAL_FUNC Raw load_raw(const device uint* tile, uint pair, LoadU1, LoadU2 load_u2) {
+    return {load_u2(tile + 2u * pair), load_u2(tile + 16u + 2u * pair)};
+  }
+
+  static METAL_FUNC Fine2C8Pair from_raw(Raw r, uint pair, uint prev_lane) {
+    return {Coarse8Pair::from_raw(r.words, pair, prev_lane), r.fine};
+  }
+
+  METAL_FUNC uint2 decode_phase(uint phase) const {
+    const uint2 st = coarse.states(phase);
+    const uint2 fn = (fine >> (2u * phase)) & 0x03030303u;
+    return uint2(refine(st.x, phase, 8u, 2u, fn.x), refine(st.y, phase, 8u, 2u, fn.y));
+  }
+};
+
 // Fast non-overlapping register window for coarse_bits == 8, fine_bits == 3 (5.0 bpw, 40 uints = 160B/tile).
 // Each of the 8 pair lanes loads 2 coarse uints + 3 fine uints and shuffles prev from (pair-1)&7.
 struct Fine3Pair {
@@ -269,31 +288,18 @@ struct Fine3Pair {
   }
 
   METAL_FUNC uint2 decode_phase(uint phase) const {
-    const uint a0 = prev, b0 = words.x;
-    const uint a1 = words.x, b1 = words.y;
-    uint st0, st1, fn0, fn1;
+    const uint2 st = Coarse8Pair{prev, words}.states(phase);
+    uint2 fn;
     if (phase == 0u) {
-      st0 = (a0 << 8u) | (b0 >> 24u);
-      st1 = (a1 << 8u) | (b1 >> 24u);
-      fn0 = group.x & 0x07070707u;
-      fn1 = group.z & 0x07070707u;
+      fn = group.xz & 0x07070707u;
     } else if (phase == 1u) {
-      st0 = (a0 << 16u) | (b0 >> 16u);
-      st1 = (a1 << 16u) | (b1 >> 16u);
-      fn0 = (group.x >> 3u) & 0x07070707u;
-      fn1 = (group.z >> 3u) & 0x07070707u;
+      fn = (group.xz >> 3u) & 0x07070707u;
     } else if (phase == 2u) {
-      st0 = (a0 << 24u) | (b0 >> 8u);
-      st1 = (a1 << 24u) | (b1 >> 8u);
-      fn0 = group.y & 0x07070707u;
-      fn1 = fine_six(group.x, group.y);
+      fn = uint2(group.y & 0x07070707u, fine_six(group.x, group.y));
     } else {
-      st0 = b0;
-      st1 = b1;
-      fn0 = (group.y >> 3u) & 0x07070707u;
-      fn1 = fine_seven(group.y, group.z);
+      fn = uint2((group.y >> 3u) & 0x07070707u, fine_seven(group.y, group.z));
     }
-    return uint2(refine(st0, phase, 8u, 3u, fn0), refine(st1, phase, 8u, 3u, fn1));
+    return uint2(refine(st.x, phase, 8u, 3u, fn.x), refine(st.y, phase, 8u, 3u, fn.y));
   }
 };
 
@@ -326,6 +332,10 @@ struct Pair {
       return {tile, Coarse10Pair::from_raw(Coarse10Pair::load_raw(tile, pair, u1, u2), pair, previous).w, 0};
     if (fine_bits == 0 && coarse_bits == 12)
       return {tile, Coarse12Pair::from_raw(Coarse12Pair::load_raw(tile, pair, u1, u2), pair, previous).w, 0};
+    if (fine_bits == 2 && coarse_bits == 8) {
+      const auto window = Fine2C8Pair::from_raw(Fine2C8Pair::load_raw(tile, pair, u1, u2), pair, previous);
+      return {tile, uint4(window.coarse.prev, window.coarse.words, 0), uint3(window.fine, 0)};
+    }
     if (fine_bits == 3) {
       const auto window = Fine3Pair::from_raw(Fine3Pair::load_raw(tile, pair, u1, u2), pair, previous);
       return {tile, uint4(window.prev, window.words, 0), window.group};
@@ -340,6 +350,8 @@ struct Pair {
       return Coarse10Pair{words}.decode_phase(phase);
     if (fine_bits == 0 && coarse_bits == 12)
       return Coarse12Pair{words}.decode_phase(phase);
+    if (fine_bits == 2 && coarse_bits == 8)
+      return Fine2C8Pair{{words.x, words.yz}, group.xy}.decode_phase(phase);
     if (fine_bits == 3)
       return Fine3Pair{words.x, words.yz, group}.decode_phase(phase);
     return uint2(
