@@ -59,15 +59,22 @@ fn node(
         trie_end,
         height,
         parent,
+        acceptance_probability: 1.0,
     }
 }
 
 fn padding() -> TrieNode {
-    node(u32::MAX, 0, 0, -1)
+    TrieNode {
+        trie_start: u32::MAX,
+        trie_end: 0,
+        height: 0,
+        parent: -1,
+        acceptance_probability: 0.0,
+    }
 }
 
-fn as_words(nodes: &[TrieNode]) -> Vec<[u32; 4]> {
-    bytemuck::cast_slice(nodes).to_vec()
+fn topology_words(nodes: &[TrieNode]) -> Vec<[u32; 4]> {
+    nodes.iter().map(|n| [n.trie_start, n.trie_end, n.height, n.parent as u32]).collect()
 }
 
 fn seed(depth: u32) -> u64 {
@@ -101,9 +108,24 @@ fn assert_linearized_eq(
     actual: &Linearized,
     label: &str,
 ) {
-    assert_eq!(as_words(&expected.0), as_words(&actual.0), "nodes {label}");
+    assert_eq!(topology_words(&expected.0), topology_words(&actual.0), "nodes {label}");
     assert_eq!(expected.1, actual.1, "token ids {label}");
     assert_eq!(expected.2, actual.2, "seeds {label}");
+}
+
+fn assert_probs_eq(
+    expected: &[f32],
+    actual: &[TrieNode],
+    label: &str,
+) {
+    assert_eq!(expected.len(), actual.len(), "prob len {label}");
+    for (i, (&exp_p, node)) in expected.iter().zip(actual.iter()).enumerate() {
+        assert!(
+            (exp_p - node.acceptance_probability).abs() <= 1e-5,
+            "prob[{i}] mismatch for {label}: expected {exp_p}, got {}",
+            node.acceptance_probability
+        );
+    }
 }
 
 fn run_chain<B: Backend>(
@@ -477,4 +499,23 @@ fn linearize_tree_tie_breaks_to_smallest_slot() {
 #[uzu_test]
 fn linearize_tree_keeps_first_open_slot_when_its_score_is_nan() {
     assert_first_child_kept_alone(f32::NAN, -0.5);
+    let tree = [slot(200, FRONTIER_NO_WINNER, 0, 0.0), slot(201, 0, 1, f32::NAN), slot(202, 0, 1, -0.5)];
+    for_each_backend!(|B| {
+        let (nodes, _, _) = run_tree::<B>(&tree, &[], 3, false, 1);
+        assert_probs_eq(&[1.0, 0.0, (-0.5f32).exp()], &nodes, "nan prob");
+    });
+}
+
+#[uzu_test]
+fn linearize_tree_emits_acceptance_probabilities() {
+    let (tree, frontier) = main_tree();
+    let cpu = run_tree::<crate::backends::cpu::Cpu>(&tree, &frontier, 9, false, 1);
+    // Root = 1.0, padding = 0.0, children = exp(sum_of_edges).
+    assert_eq!(cpu.0[0].acceptance_probability, 1.0);
+    assert_eq!(cpu.0[8].acceptance_probability, 0.0);
+    let expected: Vec<f32> = cpu.0.iter().map(|n| n.acceptance_probability).collect();
+    for_each_backend!(|B| {
+        let (nodes, _, _) = run_tree::<B>(&tree, &frontier, 9, false, FULL_SLOTS_PER_THREAD);
+        assert_probs_eq(&expected, &nodes, "main_tree budget=9");
+    });
 }

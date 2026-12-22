@@ -276,6 +276,7 @@ fn stateful_causal_conv_trie_matches_paths() {
             trie_end: node as u32,
             height: path(node).len() as u32 - 1,
             parent: parents[node],
+            acceptance_probability: 1.0,
         })
         .collect();
     let rows = to_bf16(&values(parents.len() * CHANNELS, 21));

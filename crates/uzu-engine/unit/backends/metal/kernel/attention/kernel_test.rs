@@ -104,18 +104,64 @@ fn attention_matches_cpu() {
                 continue;
             }
             let trie: Vec<GpuTrieNode> = if use_trie && suffix == 8 {
-                // (start, end, height, parent)
-                bytemuck::cast_slice::<[u32; 4], GpuTrieNode>(&[
-                    [0, 7, 0, u32::MAX],
-                    [1, 3, 1, 0],
-                    [2, 2, 2, 1],
-                    [3, 3, 2, 1],
-                    [4, 7, 1, 0],
-                    [5, 6, 2, 4],
-                    [6, 6, 3, 5],
-                    [7, 7, 2, 4],
-                ])
-                .to_vec()
+                vec![
+                    GpuTrieNode {
+                        trie_start: 0,
+                        trie_end: 7,
+                        height: 0,
+                        parent: -1,
+                        acceptance_probability: 1.0,
+                    },
+                    GpuTrieNode {
+                        trie_start: 1,
+                        trie_end: 3,
+                        height: 1,
+                        parent: 0,
+                        acceptance_probability: 1.0,
+                    },
+                    GpuTrieNode {
+                        trie_start: 2,
+                        trie_end: 2,
+                        height: 2,
+                        parent: 1,
+                        acceptance_probability: 1.0,
+                    },
+                    GpuTrieNode {
+                        trie_start: 3,
+                        trie_end: 3,
+                        height: 2,
+                        parent: 1,
+                        acceptance_probability: 1.0,
+                    },
+                    GpuTrieNode {
+                        trie_start: 4,
+                        trie_end: 7,
+                        height: 1,
+                        parent: 0,
+                        acceptance_probability: 1.0,
+                    },
+                    GpuTrieNode {
+                        trie_start: 5,
+                        trie_end: 6,
+                        height: 2,
+                        parent: 4,
+                        acceptance_probability: 1.0,
+                    },
+                    GpuTrieNode {
+                        trie_start: 6,
+                        trie_end: 6,
+                        height: 3,
+                        parent: 5,
+                        acceptance_probability: 1.0,
+                    },
+                    GpuTrieNode {
+                        trie_start: 7,
+                        trie_end: 7,
+                        height: 2,
+                        parent: 4,
+                        acceptance_probability: 1.0,
+                    },
+                ]
             } else {
                 (0..suffix as u32)
                     .map(|index| GpuTrieNode {
@@ -123,6 +169,7 @@ fn attention_matches_cpu() {
                         trie_end: suffix as u32 - 1,
                         height: index,
                         parent: index as i32 - 1,
+                        acceptance_probability: 1.0,
                     })
                     .collect()
             };

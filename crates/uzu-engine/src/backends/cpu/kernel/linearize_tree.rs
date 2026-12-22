@@ -26,6 +26,7 @@ unsafe fn emit_node(
     parent_flat: i32,
     token: u32,
     depth: u32,
+    acceptance_probability: f32,
     prng_seed: u64,
     root_position: u32,
 ) {
@@ -35,6 +36,7 @@ unsafe fn emit_node(
             trie_end: flat as u32,
             height: depth,
             parent: parent_flat,
+            acceptance_probability,
         };
         *token_ids.add(flat) = token;
         if let Some(seeds) = seeds {
@@ -55,6 +57,7 @@ unsafe fn pad_node(
             trie_end: 0,
             height: 0,
             parent: -1,
+            acceptance_probability: 0.0,
         };
         *token_ids.add(flat) = 0;
         if let Some(seeds) = seeds {
@@ -101,6 +104,7 @@ pub fn linearize_chain(
                     },
                     token,
                     i as u32,
+                    1.0,
                     prng_seed,
                     root_position,
                 );
@@ -230,8 +234,9 @@ pub fn linearize_tree(
         }
     }
 
+    let root_score = scores[0];
     unsafe {
-        emit_node(nodes, token_ids, seeds, 0, -1, slot_token(0), slot_depth(0), prng_seed, root_position);
+        emit_node(nodes, token_ids, seeds, 0, -1, slot_token(0), slot_depth(0), 1.0, prng_seed, root_position);
     }
     let mut emitted = 1usize;
 
@@ -265,6 +270,12 @@ pub fn linearize_tree(
                 *dfs_stack.add(base + 2) = (child + 1) as u32;
             }
             let flat = emitted;
+            let delta = scores[child] - root_score;
+            let acceptance_probability = if delta.is_finite() {
+                delta.exp().clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             unsafe {
                 emit_node(
                     nodes,
@@ -274,6 +285,7 @@ pub fn linearize_tree(
                     parent_flat as i32,
                     slot_token(child),
                     slot_depth(child),
+                    acceptance_probability,
                     prng_seed,
                     root_position,
                 );

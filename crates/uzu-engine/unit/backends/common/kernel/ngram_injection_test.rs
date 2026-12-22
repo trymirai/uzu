@@ -187,6 +187,7 @@ fn run_conv_trie_on<T: DataTypeRepr + Float, B: Backend>(
             trie_end: node as u32,
             height: 0,
             parent,
+            acceptance_probability: 1.0,
         })
         .collect::<Vec<_>>();
     let trie = create_buffer_with_data::<B, u32>(&context, bytemuck::cast_slice(&trie));

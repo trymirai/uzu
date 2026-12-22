@@ -41,6 +41,7 @@ void linearize_emit(
   int parent_flat,
   uint token,
   uint depth,
+  float acceptance_probability,
   uint2 prng_seed,
   uint root_position,
 ) {
@@ -49,6 +50,7 @@ void linearize_emit(
   node.trie_end = trie_end;
   node.height = depth;
   node.parent = parent_flat;
+  node.acceptance_probability = acceptance_probability;
   nodes[flat] = node;
   token_ids[flat] = token;
   if (with_seeds) {
@@ -70,6 +72,7 @@ void linearize_pad(
   node.trie_end = 0;
   node.height = 0;
   node.parent = -1;
+  node.acceptance_probability = 0.0;
   nodes[flat] = node;
   token_ids[flat] = 0;
   if (with_seeds) {
@@ -101,7 +104,7 @@ func LinearizeChain(
   let token = flat == 0 ? target_output_token[0] : sampled[flat - 1];
   let parent = flat == 0 ? -1 : int(flat - 1);
   linearize_emit(
-    nodes, token_ids, seeds, with_seeds, flat, chain - 1, parent, token, flat, uint2(prng_seed_low, prng_seed_high),
+    nodes, token_ids, seeds, with_seeds, flat, chain - 1, parent, token, flat, 1.0, uint2(prng_seed_low, prng_seed_high),
     root_position
   );
 }
@@ -283,9 +286,11 @@ func LinearizeTree(
     // Kept slots only ever open their own children, so a kept slot's parent is kept too.
     let parent = parents[item];
     let parent_flat = parent == FRONTIER_NO_WINNER ? -1 : int(linearize_slots[parent]);
+    let delta = scores[item] - root_score;
+    let acceptance_probability = slot == 0 ? 1.0 : ((isnan(delta) || isinf(delta)) ? 0.0 : clamp(exp(delta), 0.0, 1.0));
     linearize_emit(
-      nodes, token_ids, seeds, with_seeds, ranges[item].x, ranges[item].y, parent_flat, token, depth, prng_seed,
-      root_position
+      nodes, token_ids, seeds, with_seeds, ranges[item].x, ranges[item].y, parent_flat, token, depth,
+      acceptance_probability, prng_seed, root_position
     );
   }
   for (uint flat = kept + tid; flat < budget; flat += LINEARIZE_THREADS) {

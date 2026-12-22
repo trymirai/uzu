@@ -1,5 +1,6 @@
 #include "../common/mega.h"
 #include "../generated/matmul.h"
+#include "../generated/trie.h"
 #include "moe_common.h"
 
 // Unified non-persistent staged MoE kernels: pre-M3 (all batches) and M3+ prefill (b > 32).
@@ -258,6 +259,274 @@ KERNEL(MoeSelectExperts)(
         }
       }
   );
+}
+
+struct TreeSetStagedTgm {
+  float red_val[4];
+  uint red_idx[4];
+  float gain_val[4];
+  uint in_s_mask[8];
+};
+
+KERNEL(MoeSelectTreeSet)(
+    const device uint4* input,
+    const constant uzu::moe::MoeWeights& weights,
+    const device float* logits,
+    const device uzu::trie::TrieNode* trie,
+    device float* tree_scratch,
+    device uint* expert_ids,
+    device float* expert_scores,
+    device uint* routes,
+    device atomic_uint* sync_raw,
+    const uint model_dim SPECIALIZE,
+    const uint num_shared SPECIALIZE,
+    const uint num_routed SPECIALIZE,
+    const uint num_routed_active SPECIALIZE,
+    const bool has_shared_gate SPECIALIZE,
+    const float weight_scale SPECIALIZE,
+    const float mass_floor SPECIALIZE,
+    const constant uint& batch_dim,
+    threadgroup TreeSetStagedTgm& st,
+    uint lane THREADS(METAL_SIMD_SIZE),
+    uint sg THREADS(4),
+    uint group GROUPS(1)
+) {
+  (void)group;
+  constexpr float KAPPA = 1e-3f;
+  const uint tid = sg * 32u + lane;
+  const uint N = batch_dim;
+  const uint E = num_routed;
+  const uint K = num_routed_active;
+  const uint k_eff = min(K, E);
+  const uint num_active = num_shared + K;
+
+  if (num_shared > 0u && has_shared_gate) {
+    for (uint token = sg; token < N; token += 4u) {
+      auto x = input + size_t(token) * (model_dim / 8u);
+      float score = sigmoid(shared_gate_logit(x, weights, model_dim, lane));
+      uint base = token * num_active;
+      for (uint slot = lane; slot < num_shared; slot += 32u) {
+        expert_ids[base + slot] = slot;
+        expert_scores[base + slot] = score;
+      }
+    }
+  }
+
+  device float* values = tree_scratch;
+  device float* w_node = values + size_t(N) * E;
+  device float* kept_mass = w_node + N;
+  device float* inv_k = kept_mass + N;
+  device float* best_k = inv_k + N;
+
+  // Step 0: initialize node weights and per-node top-K tracking state.
+  float local_w_sum = 0.0f;
+  for (uint n = tid; n < N; n += 128u) {
+    float w = trie[n].acceptance_probability;
+    w = (isfinite(w) && w > 0.0f) ? w : 0.0f;
+    w_node[n] = w;
+    kept_mass[n] = 0.0f;
+    inv_k[n] = 1.0f / KAPPA;
+    device float* bk = best_k + size_t(n) * k_eff;
+    for (uint i = 0u; i < k_eff; ++i)
+      bk[i] = 0.0f;
+    local_w_sum += w;
+  }
+  float sg_w_sum = simd_sum(local_w_sum);
+  if (lane == 0u)
+    st.red_val[sg] = sg_w_sum;
+  if (tid < 8u)
+    st.in_s_mask[tid] = 0u;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float w_total = st.red_val[0] + st.red_val[1] + st.red_val[2] + st.red_val[3];
+  if (w_total <= 0.0f) {
+    for (uint n = tid; n < N; n += 128u)
+      w_node[n] = 1.0f;
+    w_total = float(N);
+  }
+  const float w_target = mass_floor * w_total;
+
+  // Step 1: compute per-node normalized expert values v[n, e] = exp(s - max_s) / own_top_k_exp_sum.
+  for (uint n = sg; n < N; n += 4u) {
+    const device float* row_logits = logits + size_t(n) * E;
+    float held[8];
+    float local_max = -INFINITY;
+    UZU_UNROLL(full)
+    for (uint i = 0u; i < 8u; ++i) {
+      uint e = i * 32u + lane;
+      float s = e < E ? row_logits[e] : -INFINITY;
+      held[i] = s;
+      local_max = max(local_max, s);
+    }
+    float row_max = simd_max(local_max);
+    float own_exp_sum = 0.0f;
+    for (uint rank = 0u; rank < k_eff; ++rank) {
+      Logit best = Logit::LOWEST;
+      UZU_UNROLL(full)
+      for (uint i = 0u; i < 8u; ++i)
+        best = held[i] > best.value ? Logit{held[i], i * 32u + lane} : best;
+      Logit winner = SimdReduceMaxLogit::simd_reduce(best);
+      if (winner.value > -INFINITY)
+        own_exp_sum += exp(winner.value - row_max);
+      UZU_UNROLL(full)
+      for (uint i = 0u; i < 8u; ++i)
+        held[i] = (i * 32u + lane == winner.index) ? -INFINITY : held[i];
+    }
+    float inv_own = own_exp_sum > 0.0f ? (1.0f / own_exp_sum) : 0.0f;
+    device float* row_values = values + size_t(n) * E;
+    UZU_UNROLL(full)
+    for (uint i = 0u; i < 8u; ++i) {
+      uint e = i * 32u + lane;
+      if (e < E)
+        row_values[e] = exp(row_logits[e] - row_max) * inv_own;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+  // Step 2: greedy log-utility expert set growth across all N nodes.
+  const uint e0 = tid;
+  const uint e1 = tid + 128u;
+  const bool has0 = e0 < E;
+  const bool has1 = e1 < E;
+  bool in_s0 = false;
+  bool in_s1 = false;
+  uint s_size = 0u;
+  float weighted_k = 0.0f;
+
+  while (k_eff > 0u && (s_size == 0u || weighted_k < w_target)) {
+    float d0 = 0.0f;
+    float d1 = 0.0f;
+    const bool eval0 = has0 && !in_s0;
+    const bool eval1 = has1 && !in_s1;
+    if (eval0 || eval1) {
+      for (uint n = 0u; n < N; ++n) {
+        float theta = best_k[size_t(n) * k_eff];
+        float wn = w_node[n];
+        float ik = inv_k[n];
+        const device float* row_values = values + size_t(n) * E;
+        if (eval0) {
+          float gain = row_values[e0] - theta;
+          if (gain > 0.0f)
+            d0 = fma(wn, log2(fma(gain, ik, 1.0f)), d0);
+        }
+        if (eval1) {
+          float gain = row_values[e1] - theta;
+          if (gain > 0.0f)
+            d1 = fma(wn, log2(fma(gain, ik, 1.0f)), d1);
+        }
+      }
+    }
+
+    Logit local_best = {0.0f, 0xffffffffu};
+    if (d0 > local_best.value)
+      local_best = {d0, e0};
+    if (d1 > local_best.value)
+      local_best = {d1, e1};
+    Logit sg_best = SimdReduceMaxLogit::simd_reduce(local_best);
+    if (lane == 0u) {
+      st.red_val[sg] = sg_best.value;
+      st.red_idx[sg] = sg_best.index;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float best_d = 0.0f;
+    uint best_e = 0xffffffffu;
+    UZU_UNROLL(full)
+    for (uint g = 0u; g < 4u; ++g) {
+      float rv = st.red_val[g];
+      uint ri = st.red_idx[g];
+      if (rv > best_d || (rv == best_d && ri < best_e)) {
+        best_d = rv;
+        best_e = ri;
+      }
+    }
+    if (best_e == 0xffffffffu || best_d <= 0.0f)
+      break;
+
+    if (e0 == best_e)
+      in_s0 = true;
+    else if (e1 == best_e)
+      in_s1 = true;
+    if (tid == 0u)
+      st.in_s_mask[best_e >> 5u] |= (1u << (best_e & 31u));
+    s_size += 1u;
+
+    float local_w_gain = 0.0f;
+    for (uint n = tid; n < N; n += 128u) {
+      float c = values[size_t(n) * E + best_e];
+      device float* bk = best_k + size_t(n) * k_eff;
+      float gain = max(c - bk[0], 0.0f);
+      if (gain > 0.0f) {
+        for (uint i = 0u; i < k_eff; ++i) {
+          float next = (i + 1u < k_eff) ? bk[i + 1u] : INFINITY;
+          bk[i] = max(bk[i], min(next, c));
+        }
+        float km = kept_mass[n] + gain;
+        kept_mass[n] = km;
+        inv_k[n] = 1.0f / max(km, KAPPA);
+        local_w_gain = fma(w_node[n], gain, local_w_gain);
+      }
+    }
+    float sg_gain = simd_sum(local_w_gain);
+    if (lane == 0u)
+      st.gain_val[sg] = sg_gain;
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    weighted_k += st.gain_val[0] + st.gain_val[1] + st.gain_val[2] + st.gain_val[3];
+  }
+
+  // Step 3: route each token to its top-min(K, s_size) experts inside S and record grouped routes.
+  device atomic_uint* counts = sync_raw + sizeof(StagedSync) / sizeof(atomic_uint);
+  const uint k_actual = min(k_eff, s_size);
+  for (uint n = sg; n < N; n += 4u) {
+    auto ids = expert_ids + size_t(n) * num_active;
+    auto scores = expert_scores + size_t(n) * num_active;
+    if (num_shared > 0u && !has_shared_gate) {
+      SPECIALIZED_STRIDED_FOR(uint, s, lane, 32u, num_shared) {
+        ids[s] = s;
+        scores[s] = 1.0f;
+      }
+    }
+    const device float* row_logits = logits + size_t(n) * E;
+    float held[8];
+    UZU_UNROLL(full)
+    for (uint i = 0u; i < 8u; ++i) {
+      uint e = i * 32u + lane;
+      bool allowed = e < E && ((st.in_s_mask[e >> 5u] >> (e & 31u)) & 1u) != 0u;
+      held[i] = allowed ? row_logits[e] : -INFINITY;
+    }
+
+    uint winner_id = 0u;
+    float winner_key = -INFINITY;
+    for (uint rank = 0u; rank < k_actual; ++rank) {
+      Logit best = Logit::LOWEST;
+      UZU_UNROLL(full)
+      for (uint i = 0u; i < 8u; ++i)
+        best = held[i] > best.value ? Logit{held[i], i * 32u + lane} : best;
+      Logit winner = SimdReduceMaxLogit::simd_reduce(best);
+      if (lane == rank) {
+        winner_id = winner.index;
+        winner_key = winner.value;
+      }
+      UZU_UNROLL(full)
+      for (uint i = 0u; i < 8u; ++i)
+        held[i] = (i * 32u + lane == winner.index) ? -INFINITY : held[i];
+    }
+
+    float max_score = simd_max(lane < k_actual ? winner_key : -INFINITY);
+    float w = lane < k_actual ? exp(winner_key - max_score) : 0.0f;
+    float w_sum = simd_sum(w);
+    if (lane < k_actual) {
+      uint slot = num_shared + lane;
+      ids[slot] = num_shared + winner_id;
+      scores[slot] = w_sum > 0.0f ? (w * weight_scale / w_sum) : 0.0f;
+      uint pos = atomic_fetch_add_explicit(counts + winner_id, 1u, memory_order_relaxed);
+      routes[size_t(winner_id) * N + pos] = (n << 8) | slot;
+    } else if (lane < K) {
+      uint slot = num_shared + lane;
+      ids[slot] = 0xffffffffu;
+      scores[slot] = 0.0f;
+    }
+  }
 }
 
 // Emits <= `chunk_size` StagedChunk descriptors from the per-expert counts recorded by MoeSelectExperts.
@@ -521,9 +790,11 @@ METAL_FUNC void project_mirai_s_to_tgm(
     else
       project_mirai_s_nax_int8<1, false>(routes, w, mat, input, input_scales, row0, cache_l2, lane, input_row, store);
   } else {
-    project_mirai_s_simd(routes, w, mat, input, row0, 0u, w.chunk_m, lane, input_row, [&](uint t, uint col, float v) {
-      dst[t * row_stride + col_base + col] = StageT(v);
-    });
+    auto emit = [&](uint t, uint col, float v) { dst[t * row_stride + col_base + col] = StageT(v); };
+    if (w.chunk_m <= 8u)
+      project_mirai_s_simd<2u, 1u>(routes, w, mat, input, row0, 0u, w.chunk_m, lane, input_row, emit);
+    else
+      project_mirai_s_simd<2u, 2u>(routes, w, mat, input, row0, 0u, w.chunk_m, lane, input_row, emit);
   }
 }
 

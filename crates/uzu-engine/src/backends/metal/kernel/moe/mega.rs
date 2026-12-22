@@ -1,13 +1,10 @@
-use std::collections::{HashMap, hash_map::Entry};
-
-use parking_lot::Mutex;
-
 use crate::{
     backends::{
         common::{
             Buffer, BufferMut, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
             CpuBuffer,
             gpu_types::moe::{MoeExpertFormat, MoeWeights},
+            kernel::kernel_cache::KernelCache,
         },
         metal::{
             Metal,
@@ -26,7 +23,7 @@ use crate::{
 
 #[derive(Default)]
 pub(super) struct MoeMega {
-    kernels: Mutex<HashMap<u32, MoeMegaMetalKernel>>,
+    kernels: KernelCache<(u32, bool), MoeMegaMetalKernel>,
 }
 
 fn arrival_words(
@@ -42,7 +39,7 @@ fn arrival_words(
     } else {
         0
     };
-    let chunk_counters = if (2..=8).contains(&batch_dim) || mirai_s {
+    let chunk_counters = if batch_dim <= 8 || mirai_s {
         batch_dim * num_active_experts
     } else {
         0
@@ -192,6 +189,7 @@ impl MoeMega {
         tail_biting: Option<&(GlobalGpuBuffer, GlobalGpuBuffer)>,
         output: &mut ScratchBuffer,
         batch_dim: u32,
+        trie: Option<&GlobalGpuBuffer>,
         mut intermediates: MoeIntermediates<impl BufferMut<Metal>>,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
@@ -206,14 +204,21 @@ impl MoeMega {
         };
         // Even a sparse verifier batch can select the same expert for several rows.
         let mxu = matmul.is_mxu();
-        let group_routes = batch_dim > 4 || (batch_dim > 1 && (mxu || pairs > routed / 8));
+        let has_tree_set = shape.mass_floor.is_some() && trie.is_some();
+        assert!(!has_tree_set || batch_dim <= 16);
+        let group_routes = has_tree_set || batch_dim > 4 || (batch_dim > 1 && (mxu || pairs > routed / 8));
 
         // The kernel counts and waits from its first instruction, so what it counts in is zeroed here: the expert
-        // counts, the logits that the parts of a split router add up, and the arrival counters.
+        // counts, the logits that the parts of a split router add up, optional tree-set prefetch slots, and arrivals.
         let logit_words = batch_dim as usize * routed;
         let count_words = (routed + 1).next_multiple_of(16);
         let split_logit_words = if router_parts > 1 {
             logit_words.next_multiple_of(16)
+        } else {
+            0
+        };
+        let prefetch_words = if has_tree_set {
+            256
         } else {
             0
         };
@@ -225,8 +230,8 @@ impl MoeMega {
             num_active_experts as usize,
             mirai_s,
         );
-        let mut counters =
-            command_buffer.allocate_constant((count_words + split_logit_words + arrival_words) * size_of::<u32>())?;
+        let mut counters = command_buffer
+            .allocate_constant((count_words + split_logit_words + prefetch_words + arrival_words) * size_of::<u32>())?;
         counters.as_slice_mut::<u32>().fill(0);
 
         let mut routed_work =
@@ -234,7 +239,7 @@ impl MoeMega {
         let mut logits =
             (router_parts == 1).then(|| command_buffer.allocate_scratch(logit_words * size_of::<f32>())).transpose()?;
         // A single token keeps one row per active expert, a batch one accumulator row per token.
-        let down_rows = if batch_dim == 1 {
+        let down_rows = if batch_dim == 1 && !has_tree_set {
             num_active_experts
         } else {
             batch_dim
@@ -278,10 +283,8 @@ impl MoeMega {
         let activation = shape.activation;
         let (gate_min, gate_max) = activation.gate_clipping.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
         let (up_min, up_max) = activation.up_clipping.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
-        let mut kernels = self.kernels.lock();
-        let kernel = match kernels.entry(batch_dim) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(MoeMegaMetalKernel::new(
+        let kernel = self.kernels.get_or_try_insert((batch_dim, has_tree_set), || {
+            MoeMegaMetalKernel::new(
                 command_buffer.context(),
                 matmul,
                 batch_dim,
@@ -307,8 +310,10 @@ impl MoeMega {
                 activation.up_soft_cap.unwrap_or_default(),
                 group_routes,
                 router_parts,
-            )?),
-        };
+                has_tree_set,
+                shape.mass_floor.unwrap_or(1.0),
+            )
+        })?;
         let scratch = MoeScratch {
             logits: logits.as_mut(),
             down_accum: &mut down_accum,
@@ -328,6 +333,7 @@ impl MoeMega {
             weights,
             tail_biting.map(|(up, _)| up),
             tail_biting.map(|(_, down)| down),
+            has_tree_set.then(|| trie.unwrap()),
             scratch,
             &mut counters,
             output,

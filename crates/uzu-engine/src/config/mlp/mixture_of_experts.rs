@@ -17,6 +17,9 @@ pub struct MixtureOfExpertsConfig {
     pub num_routed_active_experts: u32,
     pub router_has_biases: bool,
 
+    #[serde(default)]
+    pub mass_floor: Option<f32>,
+
     pub num_shared_experts: u32,
     pub expert_hidden_dim: u32,
     pub gate_config: Option<LinearConfig>,

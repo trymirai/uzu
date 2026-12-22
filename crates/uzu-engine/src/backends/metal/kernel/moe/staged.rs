@@ -13,6 +13,7 @@ use crate::{
             kernel::{
                 MoeDownMetalKernel, MoeGateUpMetalKernel, MoeGroupExpertsMetalKernel, MoeOutputMetalKernel,
                 MoePrepareInputMetalKernel, MoeRouterLogitsMetalKernel, MoeSelectExpertsMetalKernel,
+                MoeSelectTreeSetMetalKernel,
                 moe::{GlobalGpuBuffer, MoeIntermediates, MoeShape, ScratchBuffer},
             },
         },
@@ -77,6 +78,7 @@ pub(super) struct MoeStaged {
     logits: MoeRouterLogitsMetalKernel,
     select_direct: Option<MoeSelectExpertsMetalKernel>,
     select_grouped: MoeSelectExpertsMetalKernel,
+    select_tree_set: Option<MoeSelectTreeSetMetalKernel>,
     group: MoeGroupExpertsMetalKernel,
     prepare_in_grouped: Option<MoePrepareInputMetalKernel>,
     prepare_in_direct: Option<MoePrepareInputMetalKernel>,
@@ -167,6 +169,21 @@ impl MoeStaged {
             logits: MoeRouterLogitsMetalKernel::new(context, matmul, model, routed, shape.has_router_bias)?,
             select_direct: needs_direct.then(|| select(false)).transpose()?,
             select_grouped: select(true)?,
+            select_tree_set: shape
+                .mass_floor
+                .map(|mass_floor| {
+                    MoeSelectTreeSetMetalKernel::new(
+                        context,
+                        model,
+                        shared,
+                        routed,
+                        shape.num_routed_active_experts,
+                        shape.has_shared_gate,
+                        shape.weight_scale,
+                        mass_floor,
+                    )
+                })
+                .transpose()?,
             group: MoeGroupExpertsMetalKernel::new(context, shared, routed, chunk_size)?,
             prepare_in_grouped,
             prepare_in_direct,
@@ -184,12 +201,16 @@ impl MoeStaged {
         tail_biting: Option<&(GlobalGpuBuffer, GlobalGpuBuffer)>,
         output: &mut ScratchBuffer,
         batch: u32,
+        trie: Option<&GlobalGpuBuffer>,
         mut intermediates: MoeIntermediates<impl BufferMut<Metal>>,
         cb: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
         let routed = shape.num_routed_total_experts;
         let active = shape.num_active_experts();
-        let grouped = self.direct.is_none() || (batch > 1 && batch * active >= 2 * (routed + shape.num_shared_experts));
+        let use_tree_set = shape.mass_floor.is_some() && trie.is_some();
+        let grouped = use_tree_set
+            || self.direct.is_none()
+            || (batch > 1 && batch * active >= 2 * (routed + shape.num_shared_experts));
         let rows_per_token = if grouped {
             1
         } else {
@@ -210,7 +231,23 @@ impl MoeStaged {
         sync.as_slice_mut::<u32>().fill(0);
 
         let mut routes = grouped.then(|| cb.allocate_scratch_for_shape(&[routed, batch], DataType::U32)).transpose()?;
-        if grouped {
+        if use_tree_set {
+            let scratch_floats = batch as usize * (routed + shape.num_routed_active_experts + 3) as usize;
+            let mut tree_scratch = cb.allocate_scratch(scratch_floats * size_of::<f32>())?;
+            self.select_tree_set.as_ref().unwrap().encode(
+                input,
+                weights,
+                &logits,
+                trie.unwrap(),
+                &mut tree_scratch,
+                intermediates.expert_ids.reborrow(),
+                &mut intermediates.expert_scores,
+                routes.as_mut().unwrap(),
+                &mut sync,
+                batch,
+                cb,
+            );
+        } else if grouped {
             self.select_grouped.encode(
                 input,
                 weights,

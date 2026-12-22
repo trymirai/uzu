@@ -7,4 +7,5 @@ pub struct TrieNode {
     pub trie_end: u32,
     pub height: u32,
     pub parent: i32,
+    pub acceptance_probability: f32,
 }
