@@ -478,6 +478,7 @@ pub struct MetalKernelInfo {
     pub arguments: Box<[MetalArgument]>,
     pub variants: Option<Box<[MetalTemplateParameter]>>,
     pub constraints: Box<[Box<str>]>,
+    pub requirements: Box<[Box<str>]>,
 }
 
 impl MetalKernelInfo {
@@ -678,6 +679,18 @@ impl MetalKernelInfo {
             })
             .collect::<anyhow::Result<_>>()?;
 
+        let requirements: Box<[_]> = annotations
+            .iter()
+            .filter(|(k, _)| k.as_ref() == "dsl.require")
+            .map(|(_, v)| {
+                let [requirement_expr] = v.as_ref() else {
+                    bail!("malformed dsl.require annotation");
+                };
+
+                Ok(requirement_expr.clone())
+            })
+            .collect::<anyhow::Result<_>>()?;
+
         let integer_defines = integer_object_defines_from_source(source);
         let arguments = arg_nodes
             .into_iter()
@@ -691,6 +704,7 @@ impl MetalKernelInfo {
             arguments,
             variants,
             constraints,
+            requirements,
         }))
     }
 }

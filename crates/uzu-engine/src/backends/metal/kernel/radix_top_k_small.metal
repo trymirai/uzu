@@ -10,7 +10,7 @@ using namespace metal;
 #define THREADS_PER_TG 512
 #define SIMDGROUPS_PER_TG (THREADS_PER_TG / METAL_SIMD_SIZE)
 
-constant uint MAX_K = 512;
+#define MAX_K 512
 constant uint RADIX_BITS = 8;
 constant uint BUCKETS = 1 << RADIX_BITS;
 constant uint HISTOGRAM_REPLICAS = 8;
@@ -94,6 +94,7 @@ METAL_FUNC uint threadgroup_sort_descending(uint value, threadgroup uint* exchan
 // Slice winners keep column order, so the merge breaks ties like a single pass.
 template <typename T>
 VARIANTS(T, bfloat, half)
+REQUIRE(k > 0 && k <= MAX_K && k <= columns)
 KERNEL(RadixTopKSmall)(
     const device T* input,
     device uint* output_ids,

@@ -22,6 +22,10 @@ using namespace uzu::activation_transform;
 template <typename T, typename BiasT>
 VARIANTS(T, float, bfloat)
 VARIANTS(BiasT, float, bfloat)
+REQUIRE(element_count % 4 == 0)
+REQUIRE(hadamard_size == 0 || element_count % hadamard_size == 0)
+REQUIRE(!QUANTIZED || element_count % activation_scale_group_size == 0)
+REQUIRE(!EMITS_GROUP_SUMS || element_count % sum_group_size == 0)
 PUBLIC KERNEL(ActivationTransform)(
     const device T* input OPTIONAL(!in_place),
     device T* fp_out OPTIONAL(!QUANTIZED && !PACKED_HALF),

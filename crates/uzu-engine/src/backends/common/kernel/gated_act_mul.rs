@@ -135,11 +135,6 @@ impl<B: Backend> GatedActMul<B> {
     ) {
         assert_eq!(self.format, ActivationFormat::Bf16);
         assert_eq!(self.options.contains(GatedActMulOptions::INTERLEAVED), value_operand.is_none());
-        assert_eq!(self.options.contains(GatedActMulOptions::HADAMARD), hadamard_factors.is_some());
-        assert!(
-            !self.options.contains(GatedActMulOptions::HADAMARD)
-                || gated_dim.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE)
-        );
         let (gate_clip_min, gate_clip_max) = self.settings.gate_clipping.into_pair().unzip();
         let (value_clip_min, value_clip_max) = self.settings.value_clipping.into_pair().unzip();
         self.kernel.encode(
@@ -178,14 +173,7 @@ impl<B: Backend> GatedActMul<B> {
         let ActivationFormat::Int8(quantization) = self.format else {
             panic!("quantized gated activation required")
         };
-        assert!(self.options.contains(GatedActMulOptions::INTERLEAVED));
-        assert!(self.options.contains(GatedActMulOptions::HADAMARD));
-        assert!(gated_dim.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE));
-        assert!(gated_dim.is_multiple_of(quantization.scale_group_size()));
         assert_eq!(quantization.sum_group_size().is_some(), group_sums.is_some());
-        if let Some(group_size) = quantization.sum_group_size() {
-            assert!(gated_dim.is_multiple_of(group_size));
-        }
         let (gate_clip_min, gate_clip_max) = self.settings.gate_clipping.into_pair().unzip();
         let (value_clip_min, value_clip_max) = self.settings.value_clipping.into_pair().unzip();
         self.kernel.encode(
@@ -219,8 +207,7 @@ impl<B: Backend> GatedActMul<B> {
         batch_dim: u32,
         command_buffer: &mut B::Encoder,
     ) {
-        assert!(matches!(self.format, ActivationFormat::PackedHalf { .. }) && batch_dim <= 8);
-        assert!(gated_dim.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE));
+        assert!(batch_dim <= 8);
         let (gate_clip_min, gate_clip_max) = self.settings.gate_clipping.into_pair().unzip();
         let (value_clip_min, value_clip_max) = self.settings.value_clipping.into_pair().unzip();
         self.kernel.encode(

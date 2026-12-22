@@ -12,7 +12,6 @@ using namespace metal;
 // bias:        [conv_dim] (optional)
 // in_proj:     [suffix_len, out_stride], first conv_dim channels overwritten
 // state_out:   [conv_dim, KERNEL_SIZE - 1]
-// conv_dim and out_stride must be multiples of CHANNELS.
 
 constant constexpr uint CHANNELS = 8;
 constant constexpr uint VECTOR_WIDTH = 4;
@@ -43,6 +42,8 @@ METAL_FUNC void store_channels(device T* destination, const thread float (&value
 template <typename T, uint KERNEL_SIZE>
 VARIANTS(T, float, bfloat)
 VARIANTS(KERNEL_SIZE, 4)
+REQUIRE(conv_dim % 8 == 0)
+REQUIRE(out_stride % 4 == 0)
 PUBLIC KERNEL(DeltaNetConvScan)(
     device const float* packed,
     device const float* conv_weight,

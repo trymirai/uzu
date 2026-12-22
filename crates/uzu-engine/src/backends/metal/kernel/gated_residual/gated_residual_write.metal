@@ -3,6 +3,7 @@
 
 using namespace metal;
 
+REQUIRE(model_dim % 4 == 0)
 PUBLIC KERNEL(GatedResidualWrite)(
     device bfloat* stream,
     const device float* write_gates,
