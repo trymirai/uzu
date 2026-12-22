@@ -47,7 +47,7 @@ impl Experts {
         grouped: bool,
     ) -> Result<Self, MetalError> {
         let matmul = MetalMatmul::best_for(context);
-        let int8 = grouped && matmul.is_mxu();
+        let int8 = matmul.is_mxu();
         let (latent, active) = (shape.latent_dim, shape.num_active_experts);
         Ok(Self {
             int8,

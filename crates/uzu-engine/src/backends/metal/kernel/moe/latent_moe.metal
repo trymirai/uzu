@@ -68,7 +68,7 @@ KERNEL(LatentMoeUp)(
     const float alpha SPECIALIZE,
     const uint workers AUTOSPECIALIZE(context.gpu_core_count * 4),
     const constant uint& batch_dim,
-    threadgroup float projection[32 * 128],
+    threadgroup float* projection THREADGROUP(if grouped { 32 * 128 } else { 128 }),
     uint worker GROUPS(workers),
     uint lane THREADS(METAL_SIMD_SIZE),
     uint sg THREADS(4)
@@ -228,7 +228,7 @@ KERNEL(LatentMoeDown)(
     const bool grouped SPECIALIZE,
     const uint workers AUTOSPECIALIZE(context.gpu_core_count * 4),
     const constant uint& batch_dim,
-    threadgroup float projection[32 * 128],
+    threadgroup float* projection THREADGROUP(if grouped { 32 * 128 } else { 128 }),
     uint worker GROUPS(workers),
     uint lane THREADS(METAL_SIMD_SIZE),
     uint sg THREADS(4)
