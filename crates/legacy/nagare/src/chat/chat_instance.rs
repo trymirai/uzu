@@ -27,7 +27,7 @@ pub enum ChatInstanceKind {
 /// A loaded chat backend instance (model weights, tokenizer, configuration).
 /// Cloning is cheap and shares the underlying instance, so multiple [`ChatSession`]s
 /// can be created from one [`ChatInstance`] without loading the model again.
-#[bindings::export(Class)]
+#[mirai_bindings::export(Class)]
 #[derive(Clone)]
 pub struct ChatInstance {
     kind: ChatInstanceKind,
@@ -88,9 +88,9 @@ impl ChatInstance {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl ChatInstance {
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn model(&self) -> Model {
         self.model.clone()
     }

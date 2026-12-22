@@ -6,15 +6,15 @@ use crate::{
                 hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
                 moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
             },
-            kernel::moe::{MoeExpertActivation, MoeKernel},
+            kernel::moe::{MoeExpertActivation, MoeExpertConfig, MoeKernel},
         },
         vulkan::{
             Error, VkCommandBufferEncoding, VkContext, Vulkan,
             gpu_types::constants::MOE_GROUP_TOKENS,
             kernel::{
                 MoeDownGroupedVulkanKernel, MoeDownVulkanKernel, MoeGroupExpertsVulkanKernel, MoeOutputVulkanKernel,
-                MoeRotateVulkanKernel, MoeRouterLogitsVulkanKernel, MoeSelectExpertsVulkanKernel,
-                MoeUpGateGroupedVulkanKernel, MoeUpGateVulkanKernel,
+                MoeRouterLogitsVulkanKernel, MoeSelectExpertsVulkanKernel, MoeUpGateGroupedVulkanKernel,
+                MoeUpGateVulkanKernel,
             },
         },
     },
@@ -33,8 +33,6 @@ pub struct VkMoeKernel {
     activation: MoeExpertActivation,
     logits: MoeRouterLogitsVulkanKernel,
     select: MoeSelectExpertsVulkanKernel,
-    // MiraiS rotates the input rows and the hidden rows before their projections.
-    rotations: Option<(MoeRotateVulkanKernel, MoeRotateVulkanKernel)>,
     up_gate: MoeUpGateVulkanKernel,
     down: MoeDownVulkanKernel,
     grouped: Grouped,
@@ -54,24 +52,28 @@ impl MoeKernel<Vulkan> for VkMoeKernel {
         context: &VkContext,
         model_dim: u32,
         hidden_dim: u32,
-        num_shared_experts: u32,
-        num_routed_total_experts: u32,
+        shared_experts: &[MoeExpertConfig],
+        routed_experts: &[MoeExpertConfig],
         num_routed_active_experts: u32,
         has_shared_gate: bool,
         has_router_bias: bool,
         routing_mode: MoeRoutingMode,
         weight_scale: f32,
         activation: MoeExpertActivation,
-        expert_format: MoeExpertFormat,
     ) -> Result<Self, Error> {
+        let expert_format =
+            MoeExpertConfig::uniform_format(shared_experts, routed_experts).ok_or(Error::NotSupported)?;
+        if expert_format == MoeExpertFormat::MiraiS {
+            return Err(Error::NotSupported);
+        }
+        let num_shared_experts = shared_experts.len() as u32;
+        let num_routed_total_experts = routed_experts.len() as u32;
         assert!(model_dim.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE));
         assert!(hidden_dim.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE));
         assert!((1..=1024).contains(&num_routed_total_experts));
         assert!((1..=num_routed_total_experts).contains(&num_routed_active_experts));
         assert!(num_shared_experts + num_routed_active_experts <= 256);
         assert!(!has_shared_gate || num_shared_experts > 0);
-        let trellis = expert_format == MoeExpertFormat::MiraiS;
-        assert!(!trellis || (model_dim.is_power_of_two() && hidden_dim.is_power_of_two() && model_dim <= 2048));
         let gate_soft_cap = activation.gate_soft_cap.is_some();
         let up_soft_cap = activation.up_soft_cap.is_some();
         Ok(Self {
@@ -84,14 +86,6 @@ impl MoeKernel<Vulkan> for VkMoeKernel {
             activation,
             logits: MoeRouterLogitsVulkanKernel::new(context, has_router_bias)?,
             select: MoeSelectExpertsVulkanKernel::new(context, routing_mode, has_shared_gate)?,
-            rotations: trellis
-                .then(|| {
-                    Ok::<_, Error>((
-                        MoeRotateVulkanKernel::new(context, DataType::BF16)?,
-                        MoeRotateVulkanKernel::new(context, DataType::F32)?,
-                    ))
-                })
-                .transpose()?,
             up_gate: MoeUpGateVulkanKernel::new(
                 context,
                 expert_format,
@@ -195,21 +189,6 @@ impl MoeKernel<Vulkan> for VkMoeKernel {
             None
         };
 
-        let rotated_input = if let Some((rotate_input, _)) = &self.rotations {
-            let mut rotated = command_buffer.allocate_scratch_for_shape(&[batch_dim, model_dim], DataType::BF16)?;
-            rotate_input.encode(
-                input,
-                weights.input_signs.expect("trellis input_signs"),
-                &mut rotated,
-                batch_dim,
-                model_dim,
-                command_buffer,
-            );
-            Some(rotated)
-        } else {
-            None
-        };
-        let expert_input = rotated_input.as_ref().unwrap_or(input);
         let hidden_rows = batch_dim * num_active;
         let mut hidden = command_buffer.allocate_scratch_for_shape(&[hidden_rows, hidden_dim], DataType::F32)?;
         let activation = self.activation;
@@ -219,7 +198,7 @@ impl MoeKernel<Vulkan> for VkMoeKernel {
         let up_soft_cap = activation.up_soft_cap.unwrap_or_default();
         if let Some((routes, chunks, chunk_count, max_chunks)) = &routes {
             self.grouped.up_gate.encode(
-                expert_input,
+                input,
                 routes,
                 chunks,
                 chunk_count,
@@ -233,7 +212,6 @@ impl MoeKernel<Vulkan> for VkMoeKernel {
                 weights.shared_up_global_scales,
                 weights.up_output_signs,
                 weights.down_input_signs,
-                weights.codebooks,
                 &mut hidden,
                 *max_chunks,
                 model_dim,
@@ -251,7 +229,7 @@ impl MoeKernel<Vulkan> for VkMoeKernel {
             );
         } else {
             self.up_gate.encode(
-                expert_input,
+                input,
                 &expert_ids,
                 weights.routed_up_weights,
                 weights.routed_up_scales,
@@ -263,7 +241,6 @@ impl MoeKernel<Vulkan> for VkMoeKernel {
                 weights.shared_up_global_scales,
                 weights.up_output_signs,
                 weights.down_input_signs,
-                weights.codebooks,
                 &mut hidden,
                 batch_dim,
                 model_dim,
@@ -280,26 +257,11 @@ impl MoeKernel<Vulkan> for VkMoeKernel {
                 command_buffer,
             );
         }
-        let rotated_hidden = if let Some((_, rotate_hidden)) = &self.rotations {
-            let mut rotated = command_buffer.allocate_scratch_for_shape(&[hidden_rows, hidden_dim], DataType::F32)?;
-            rotate_hidden.encode(
-                &hidden,
-                weights.down_input_signs.expect("trellis down_input_signs"),
-                &mut rotated,
-                hidden_rows,
-                hidden_dim,
-                command_buffer,
-            );
-            Some(rotated)
-        } else {
-            None
-        };
-        let expert_hidden = rotated_hidden.as_ref().unwrap_or(&hidden);
         if let Some((routes, chunks, chunk_count, max_chunks)) = &routes {
             let mut accumulators = command_buffer.allocate_scratch_for_shape(&[batch_dim, model_dim], DataType::F32)?;
             command_buffer.encode_fill(&mut accumulators, 0);
             self.grouped.down.encode(
-                expert_hidden,
+                &hidden,
                 routes,
                 chunks,
                 chunk_count,
@@ -312,7 +274,6 @@ impl MoeKernel<Vulkan> for VkMoeKernel {
                 weights.shared_down_scales,
                 weights.shared_down_zero_points,
                 weights.shared_down_global_scales,
-                weights.codebooks,
                 &mut accumulators,
                 *max_chunks,
                 model_dim,
@@ -331,7 +292,7 @@ impl MoeKernel<Vulkan> for VkMoeKernel {
             );
         } else {
             self.down.encode(
-                expert_hidden,
+                &hidden,
                 &expert_ids,
                 &expert_scores,
                 weights.routed_down_weights,
@@ -343,7 +304,6 @@ impl MoeKernel<Vulkan> for VkMoeKernel {
                 weights.shared_down_zero_points,
                 weights.shared_down_global_scales,
                 weights.down_output_signs,
-                weights.codebooks,
                 output,
                 batch_dim,
                 model_dim,

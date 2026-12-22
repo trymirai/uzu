@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferRef, CommandBufferEncoding, Encoder,
+        Backend, Buffer, BufferRef, CommandBufferEncoding,
         kernel::{GatedActMul, GatedActMulSettings, Kernels, TensorAddScaleKernel},
     },
     config::stream_op::per_layer_embedding_injection::PerLayerEmbeddingInjectionConfig,
@@ -90,7 +90,7 @@ impl<B: Backend> PerLayerEmbeddingInjection<B> {
         mut stream: B::ScratchBuffer,
         per_layer_inputs: impl BufferRef<B>,
         row_count: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, StreamOpEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("per layer embedding injection");
 

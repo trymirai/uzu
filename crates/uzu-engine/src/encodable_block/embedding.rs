@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBufferEncoding, Encoder, Kernels,
+        Backend, BufferRef, CommandBufferEncoding, Kernels,
         kernel::{
             LogitTransformKernel,
             matmul::{MatmulA, MatmulArguments, MatmulDOps, MatmulGather, MatmulKernel, MatmulOutput},
@@ -187,7 +187,7 @@ impl<B: Backend> Embedding<B> {
         &self,
         token_ids: impl BufferRef<B>,
         batch_dim: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, EmbeddingError<B>> {
         let mut output = command_buffer
             .allocate_scratch_for_shape(&[batch_dim, self.model_dim], self.data_type)
@@ -217,7 +217,7 @@ impl<B: Backend> Embedding<B> {
         output_dim: u32,
         gather_indices: Option<impl BufferRef<B>>,
         apply_logit_transform: bool,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, EmbeddingError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("embedding readout");
 
@@ -275,7 +275,7 @@ impl<B: Backend> Embedding<B> {
         batch_dim: u32,
         output_dim: u32,
         gather_indices: Option<impl BufferRef<B>>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, EmbeddingError<B>> {
         match &self.tying {
             EmbeddingTying::Untied {

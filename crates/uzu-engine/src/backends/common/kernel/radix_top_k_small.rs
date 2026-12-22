@@ -1,4 +1,4 @@
-use crate::backends::common::{Backend, BufferMut, BufferRef, Encoder};
+use crate::backends::common::{Backend, BufferMut, BufferRef};
 
 pub const MAX_K: u32 = 512;
 
@@ -14,6 +14,6 @@ pub trait RadixTopKSmall<B: Backend>: Sized + Send + Sync {
         columns: u32,
         k: u32,
         sorted: bool,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error>;
 }

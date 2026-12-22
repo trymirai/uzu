@@ -175,6 +175,7 @@ mod tests {
             (HanashiConfig::Gemma4, Some("<channel|>")),
             (HanashiConfig::GptOss, Some("<|channel|>final<|message|>")),
             (HanashiConfig::MuseGlimmer, Some(" to=user<|message|>")),
+            (HanashiConfig::MuseGlimmer15, Some(" to=user<|message|>")),
             (HanashiConfig::Lfm25Thinking, Some("</think>")),
             (HanashiConfig::Qwen3, Some("</think>")),
             (HanashiConfig::Qwen3Thinking, Some("</think>")),

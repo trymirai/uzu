@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, Encoder, Kernels,
+        Backend, BufferMut, BufferRef, Kernels,
         gpu_types::{d4s4, embedding::EmbeddingTableKind, hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE},
         kernel::{InputEmbeddingLookupKernel, activation_transform::SUPPORTED_HADAMARD_BLOCK_SIZES, matmul::MatmulB},
     },
@@ -293,7 +293,7 @@ impl<B: Backend> EmbeddingTable<B> {
         mut output: impl BufferMut<B>,
         batch_dim: u32,
         scale: f32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error> {
         // Each row is written by exactly one part: only the last part zero-fills ids beyond the table.
         for part in &self.parts {

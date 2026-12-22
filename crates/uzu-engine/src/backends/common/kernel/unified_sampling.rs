@@ -3,9 +3,7 @@ use std::collections::{HashMap, hash_map::Entry};
 use parking_lot::Mutex;
 
 use crate::{
-    backends::common::{
-        Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder, Kernels, kernel::UnifiedSamplingKernel,
-    },
+    backends::common::{Backend, BufferMut, BufferRef, CommandBufferEncoding, Kernels, kernel::UnifiedSamplingKernel},
     data_type::DataType,
 };
 
@@ -24,7 +22,7 @@ pub trait UnifiedSampling<B: Backend>: Sized + Send + Sync {
         min_p: Option<f32>,
         vocab_size: u32,
         rows: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error>;
 }
 
@@ -58,7 +56,7 @@ impl<B: Backend> UnifiedSamplingKernels<B> {
         vocab_size: u32,
         rows: u32,
         split: Option<(u32, &mut B::ConstantBuffer)>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error> {
         let is_stochastic = seeds.is_some();
         let key = UnifiedSamplingKey {
@@ -129,7 +127,7 @@ impl<B: Backend> UnifiedSampling<B> for UnifiedSamplingKernels<B> {
         min_p: Option<f32>,
         vocab_size: u32,
         rows: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error> {
         self.encode_split(
             logits,

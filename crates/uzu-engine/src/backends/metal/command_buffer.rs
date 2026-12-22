@@ -114,6 +114,16 @@ impl MetalCommandBufferEncoding {
         })
     }
 
+    pub(super) fn barrier(&mut self) {
+        self.compute_encoder.barrier_after_encoder_stages_before_encoder_stages(
+            MTLStages::Dispatch,
+            MTLStages::Dispatch,
+            MTL4VisibilityOptions::Device,
+        );
+        self.reads.clear();
+        self.writes.clear();
+    }
+
     pub(super) fn access(
         &mut self,
         accesses: &[Access],
@@ -122,13 +132,7 @@ impl MetalCommandBufferEncoding {
         if accesses.iter().any(|access| {
             self.writes.overlaps(&access.range.into()) || (access.write && self.reads.overlaps(&access.range.into()))
         }) {
-            self.compute_encoder.barrier_after_encoder_stages_before_encoder_stages(
-                MTLStages::Dispatch,
-                MTLStages::Dispatch,
-                MTL4VisibilityOptions::Device,
-            );
-            self.reads.clear();
-            self.writes.clear();
+            self.barrier();
         }
 
         for access in accesses {

@@ -15,7 +15,8 @@ use crate::{
             gpu_types::moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
             kernel::{
                 Kernels,
-                moe::{MoeExpertActivation, MoeKernel},
+                matmul::TailBitingEncoding,
+                moe::{MoeExpertActivation, MoeExpertConfig, MoeKernel, MoeProjectionConfig},
             },
         },
         metal::Metal,
@@ -23,7 +24,7 @@ use crate::{
     tests::{
         helpers::{create_buffer_with_data, create_sign_buffer},
         measurement::FlopsAndBytes,
-        moe::{ProjectionBuffers, ProjectionParameters, trellis_codebooks},
+        moe::{ProjectionBuffers, ProjectionParameters},
         util::shared_metal_context,
     },
 };
@@ -44,7 +45,6 @@ struct MoeShape {
     weight_scale: f32,
     activation: MoeExpertActivation,
     expert_format: MoeExpertFormat,
-    trellis_bits: Option<u32>,
 }
 
 const QWEN4_M_SHAPE: MoeShape = MoeShape {
@@ -60,20 +60,11 @@ const QWEN4_M_SHAPE: MoeShape = MoeShape {
     weight_scale: 1.0,
     activation: MoeExpertActivation::SWIGLU,
     expert_format: MoeExpertFormat::MiraiM,
-    trellis_bits: None,
 };
 
-const QWEN4_S_T4_SHAPE: MoeShape = MoeShape {
-    name: "Qwen4-35B-A3B-S-T4",
+const QWEN4_S_SHAPE: MoeShape = MoeShape {
+    name: "Qwen4-35B-A3B-S",
     expert_format: MoeExpertFormat::MiraiS,
-    trellis_bits: Some(4),
-    ..QWEN4_M_SHAPE
-};
-
-const QWEN4_S_T7_SHAPE: MoeShape = MoeShape {
-    name: "Qwen4-35B-A3B-S-T7",
-    expert_format: MoeExpertFormat::MiraiS,
-    trellis_bits: Some(7),
     ..QWEN4_M_SHAPE
 };
 
@@ -89,7 +80,6 @@ const INKLING_SHAPE: MoeShape = MoeShape {
     routing_mode: MoeRoutingMode::SigmoidBiasGating,
     weight_scale: 8.0,
     expert_format: MoeExpertFormat::Nvfp4,
-    trellis_bits: None,
     activation: MoeExpertActivation {
         gate_soft_cap: Some(4.0),
         up_soft_cap: Some(25.0),
@@ -110,7 +100,6 @@ const QWEN38_FLASH_NEXT_SHAPE: MoeShape = MoeShape {
     weight_scale: 1.0,
     activation: MoeExpertActivation::SWIGLU,
     expert_format: MoeExpertFormat::MiraiM,
-    trellis_bits: None,
 };
 
 #[derive(Clone, Copy)]
@@ -216,7 +205,7 @@ fn rand_signs(
 
 #[uzu_bench(measurement = FlopsAndBytes)]
 fn bench_moe(c: &mut Criterion<FlopsAndBytes>) {
-    for shape in [&QWEN4_M_SHAPE, &QWEN4_S_T4_SHAPE, &QWEN4_S_T7_SHAPE, &INKLING_SHAPE, &QWEN38_FLASH_NEXT_SHAPE] {
+    for shape in [&QWEN4_M_SHAPE, &QWEN4_S_SHAPE, &INKLING_SHAPE, &QWEN38_FLASH_NEXT_SHAPE] {
         bench_moe_shape(c, shape);
     }
 }
@@ -225,7 +214,6 @@ fn bench_moe_shape(
     c: &mut Criterion<FlopsAndBytes>,
     shape: &MoeShape,
 ) {
-    let trellis_bits = shape.trellis_bits;
     let context = shared_metal_context();
     let model_dim = shape.model_dim as usize;
     let hidden_dim = shape.hidden_dim as usize;
@@ -244,29 +232,83 @@ fn bench_moe_shape(
         has_expert_bias.then(|| (0..num_routed).map(|_| rng.random_range(-1e-3f32..1e-3f32)).collect::<Vec<_>>());
     let gate_w = has_shared_gate.then(|| rand_bf16(&mut rng, model_dim, 1.0 / 64.0));
     let expert_format = shape.expert_format;
-    let shared_trellis_bits = trellis_bits.map(|_| 10);
-    let mut projection = |experts, rows, cols, trellis_bits: Option<u32>| match trellis_bits {
-        Some(bits) => ProjectionParameters::trellis_projection(&mut rng, experts, rows, cols, 1.0 / 64.0, |_| bits),
-        None => (
-            rand_u8(&mut rng, experts * rows * (cols / 2)),
-            ProjectionParameters::random(&mut rng, expert_format, experts, rows, cols),
-        ),
+    let (shared_experts, routed_experts): (Vec<MoeExpertConfig>, Vec<MoeExpertConfig>) = match expert_format {
+        MoeExpertFormat::MiraiM => {
+            (vec![MoeExpertConfig::MIRAI_M; num_shared], vec![MoeExpertConfig::MIRAI_M; num_routed])
+        },
+        MoeExpertFormat::MiraiS => {
+            // Matches Qwen4-35B-A3B-S bit-width distribution (shared 5.0 bpw; routed mostly 2.0-3.0 bpw).
+            let routed_up_rate = |e: usize| match (e * 100) / num_routed {
+                0..71 => 2.0,
+                71..95 => 2.5,
+                95..99 => 3.0,
+                _ => 3.5,
+            };
+            let routed_down_rate = |e: usize| match (e * 100) / num_routed {
+                0..29 => 2.0,
+                29..76 => 2.5,
+                76..95 => 3.0,
+                _ => 3.5,
+            };
+            let shared = (0..num_shared)
+                .map(|_| {
+                    MoeExpertConfig::mirai_s(
+                        TailBitingEncoding::new(5.0, 0.033).unwrap(),
+                        TailBitingEncoding::new(5.0, 0.033).unwrap(),
+                    )
+                })
+                .collect();
+            let routed = (0..num_routed)
+                .map(|e| {
+                    MoeExpertConfig::mirai_s(
+                        TailBitingEncoding::new(routed_up_rate(e), 0.025).unwrap(),
+                        TailBitingEncoding::new(routed_down_rate(e), 0.025).unwrap(),
+                    )
+                })
+                .collect();
+            (shared, routed)
+        },
+        MoeExpertFormat::Nvfp4 => (vec![MoeExpertConfig::NVFP4; num_shared], vec![MoeExpertConfig::NVFP4; num_routed]),
     };
-    let (routed_up_w, routed_up_params) = projection(num_routed, up_n, model_dim, trellis_bits);
-    let (routed_down_w, routed_down_params) = projection(num_routed, model_dim, hidden_dim, trellis_bits);
+    let mut projection =
+        |configs: &[MoeExpertConfig], pick: fn(&MoeExpertConfig) -> MoeProjectionConfig, rows, cols| {
+            if expert_format == MoeExpertFormat::MiraiS {
+                let encodings: Vec<TailBitingEncoding> = configs
+                    .iter()
+                    .map(|c| match pick(c) {
+                        MoeProjectionConfig::MiraiS(enc) => enc,
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                ProjectionParameters::mirai_s(&mut rng, rows, cols, &encodings)
+            } else {
+                let experts = configs.len();
+                (
+                    rand_u8(&mut rng, experts * rows * (cols / 2)),
+                    ProjectionParameters::random(&mut rng, expert_format, experts, rows, cols),
+                )
+            }
+        };
+    let (routed_up_w, routed_up_params) = projection(&routed_experts, |e| e.up, up_n, model_dim);
+    let (routed_down_w, routed_down_params) = projection(&routed_experts, |e| e.down, model_dim, hidden_dim);
     let (shared_up_w, shared_up_params) =
-        (num_shared > 0).then(|| projection(num_shared, up_n, model_dim, shared_trellis_bits)).unzip();
+        (num_shared > 0).then(|| projection(&shared_experts, |e| e.up, up_n, model_dim)).unzip();
     let (shared_down_w, shared_down_params) =
-        (num_shared > 0).then(|| projection(num_shared, model_dim, hidden_dim, shared_trellis_bits)).unzip();
-    let mirai_m = expert_format == MoeExpertFormat::MiraiM;
-    let trellis = expert_format == MoeExpertFormat::MiraiS;
-    let expert_signs =
-        |rng: &mut SmallRng, n, used: bool| used.then(|| create_sign_buffer::<Metal>(&context, &rand_signs(rng, n)));
-    let gpu_up_signs = expert_signs(&mut rng, up_n, mirai_m);
-    let gpu_down_in_signs = expert_signs(&mut rng, hidden_dim, mirai_m || trellis);
-    let gpu_down_out_signs = expert_signs(&mut rng, model_dim, mirai_m);
-    let gpu_input_signs = expert_signs(&mut rng, model_dim, trellis);
-    let gpu_codebooks = trellis.then(|| create_buffer_with_data::<Metal, _>(&context, &trellis_codebooks()));
+        (num_shared > 0).then(|| projection(&shared_experts, |e| e.down, model_dim, hidden_dim)).unzip();
+    let sign_rows = if expert_format == MoeExpertFormat::MiraiS {
+        num_shared + num_routed
+    } else {
+        1
+    };
+    let gpu_up_in_signs = (expert_format == MoeExpertFormat::MiraiS)
+        .then(|| create_sign_buffer::<Metal>(&context, &rand_signs(&mut rng, model_dim)));
+    let mut expert_signs = |n| {
+        matches!(expert_format, MoeExpertFormat::MiraiM | MoeExpertFormat::MiraiS)
+            .then(|| create_sign_buffer::<Metal>(&context, &rand_signs(&mut rng, n)))
+    };
+    let gpu_up_signs = expert_signs(sign_rows * up_n);
+    let gpu_down_in_signs = expert_signs(sign_rows * hidden_dim);
+    let gpu_down_out_signs = expert_signs(sign_rows * model_dim);
 
     struct WeightsSet {
         router: Buffer,
@@ -286,8 +328,24 @@ fn bench_moe_shape(
     let router_bytes = (num_routed * model_dim + router_bias.as_ref().map_or(0, Vec::len)) * size_of::<bf16>()
         + expert_bias.as_ref().map_or(0, Vec::len) * size_of::<f32>()
         + gate_bytes;
-    let expert_bytes =
-        (routed_up_w.len() + routed_down_w.len() + routed_up_params.bytes() + routed_down_params.bytes()) / num_routed;
+    let expert_bytes_table: Vec<usize> = shared_experts
+        .iter()
+        .chain(&routed_experts)
+        .map(|cfg| match (cfg.up, cfg.down) {
+            (MoeProjectionConfig::MiraiS(up), MoeProjectionConfig::MiraiS(down)) => {
+                up.layout.code_words(up_n as u32, model_dim as u32) as usize * size_of::<u32>()
+                    + up_n * size_of::<half::f16>()
+                    + down.layout.code_words(model_dim as u32, hidden_dim as u32) as usize * size_of::<u32>()
+                    + model_dim * size_of::<half::f16>()
+            },
+            _ => {
+                (routed_up_w.len() + routed_down_w.len() + routed_up_params.bytes() + routed_down_params.bytes())
+                    / num_routed
+            },
+        })
+        .collect();
+    let shared_bytes: usize = expert_bytes_table[..num_shared].iter().sum();
+    let routed_avg_bytes: usize = expert_bytes_table[num_shared..].iter().sum::<usize>() / num_routed;
     // Two FLOPs per multiply-add in the router, optional shared gate, and each active expert's gate, up and down.
     let router_flops = 2 * model_dim * (num_routed + usize::from(has_shared_gate));
     let expert_flops = 6 * model_dim * hidden_dim;
@@ -296,15 +354,14 @@ fn bench_moe_shape(
         &context,
         shape.model_dim,
         shape.hidden_dim,
-        shape.shared,
-        shape.routed,
+        &shared_experts,
+        &routed_experts,
         shape.top_k,
         has_shared_gate,
         shape.has_router_bias,
         shape.routing_mode,
         shape.weight_scale,
         shape.activation,
-        expert_format,
     )
     .unwrap();
 
@@ -312,7 +369,7 @@ fn bench_moe_shape(
     // read again only after it has left the system cache, as in a model of many layers, and rotate inputs to
     // exercise different expert routes.
     const COLD_BYTES: usize = 128 << 20;
-    let decode_bytes = router_bytes + (shape.shared + shape.top_k) as usize * expert_bytes;
+    let decode_bytes = router_bytes + shared_bytes + shape.top_k as usize * routed_avg_bytes;
     let weight_sets: Vec<WeightsSet> = (0..COLD_BYTES.div_ceil(decode_bytes).max(2))
         .map(|_| {
             let mut router = create_buffer_with_data::<Metal, _>(&context, &router_weights);
@@ -371,11 +428,10 @@ fn bench_moe_shape(
             .shared_down_params
             .as_ref()
             .and_then(|p| p.global_scales.as_ref()),
+        up_input_signs: gpu_up_in_signs.as_ref(),
         up_output_signs: gpu_up_signs.as_ref(),
         down_input_signs: gpu_down_in_signs.as_ref(),
         down_output_signs: gpu_down_out_signs.as_ref(),
-        input_signs: gpu_input_signs.as_ref(),
-        codebooks: gpu_codebooks.as_ref(),
     };
 
     let group_name = format!("Metal/Kernel/Moe/{}", shape.name);
@@ -428,7 +484,7 @@ fn bench_moe_shape(
             }
             block_on(cb.end_encoding().submit().wait_until_completed()).unwrap();
         }
-        let distinct_experts: usize = expert_ids
+        let distinct_bytes: usize = expert_ids
             .as_slice::<u32>()
             .chunks_exact(ids_per_input)
             .map(|ids| {
@@ -436,10 +492,13 @@ fn bench_moe_shape(
                 for &expert in ids {
                     used[expert as usize] = true;
                 }
-                used.into_iter().filter(|&seen| seen).count()
+                used.into_iter()
+                    .enumerate()
+                    .filter_map(|(e, seen)| seen.then_some(expert_bytes_table[e]))
+                    .sum::<usize>()
             })
             .sum();
-        let expert_bytes_per_batch = (distinct_experts * expert_bytes + input_count / 2) / input_count;
+        let expert_bytes_per_batch = (distinct_bytes + input_count / 2) / input_count;
         group.throughput(Throughput::ElementsAndBytes {
             elements: batch as u64 * flops_per_token as u64,
             bytes: (router_bytes + expert_bytes_per_batch) as u64,

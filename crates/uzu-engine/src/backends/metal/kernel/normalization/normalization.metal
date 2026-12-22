@@ -29,7 +29,6 @@ PUBLIC KERNEL(Normalization)(
     constant uint& element_count,
     constant float& epsilon,
     constant float& scale_offset,
-    constant uint& mixture_size,
     const bool in_place SPECIALIZE,
     const bool subtract_mean SPECIALIZE,
     const bool full_layer SPECIALIZE,
@@ -50,7 +49,6 @@ PUBLIC KERNEL(Normalization)(
   }
 
   const uint batch_offset = batch_idx * element_count;
-  const uint affine_offset = (batch_idx % mixture_size) * element_count;
   input += batch_offset;
   output += batch_offset;
   if (copy_to_shortcut) {
@@ -118,12 +116,12 @@ PUBLIC KERNEL(Normalization)(
       vec<InputT, VALUES_PER_THREAD> xs = residual_add ? load_vec4(shortcut + first) : load_vec4(input + first);
       METAL_PRAGMA_UNROLL
       for (uint k = 0; k < VALUES_PER_THREAD; ++k) {
-        const uint affine_index = affine_offset + first + k;
+        const uint index = first + k;
         AccumT normalized = (static_cast<AccumT>(xs[k]) - mean) * rms_inv;
         // If full_layer, normalize and scale in AccumT, cast to OutputT at the end
         // If not, cast to OutputT after normalize, scale in OutputT
         if (has_scales) {
-          AccumT scale = static_cast<AccumT>(scales[affine_index]) + static_cast<AccumT>(scale_offset);
+          AccumT scale = static_cast<AccumT>(scales[index]) + static_cast<AccumT>(scale_offset);
           normalized = full_layer ? normalized * scale
                                   : static_cast<AccumT>(static_cast<OutputT>(normalized) * static_cast<OutputT>(scale));
         }
@@ -131,7 +129,7 @@ PUBLIC KERNEL(Normalization)(
           normalized = static_cast<AccumT>(static_cast<OutputT>(normalized));
         }
         if (has_biases) {
-          normalized += static_cast<AccumT>(biases[affine_index]);
+          normalized += static_cast<AccumT>(biases[index]);
         }
         values[k] = normalized;
         outs[k] = static_cast<OutputT>(normalized);

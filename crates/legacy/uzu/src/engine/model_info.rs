@@ -4,7 +4,7 @@ use shoji::types::{basic::ReasoningEffort, model::Model, session::chat::ChatMode
 use crate::engine::{Engine, EngineError};
 
 /// Chat metadata available without loading model weights or allocating a session.
-#[bindings::export(Structure(Class))]
+#[mirai_bindings::export(Structure(Class))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatModelInfo {
     /// Architectural limit; absent before download or for models without a finite limit.
@@ -13,12 +13,12 @@ pub struct ChatModelInfo {
     pub default_reasoning_effort: Option<ReasoningEffort>,
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl Engine {
     /// Returns metadata for a Uzu chat model, including models not yet downloaded.
     /// Encoding capabilities come from the catalog; the context limit needs local configuration.
     /// Remote and non-chat models return `None`.
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn chat_model_info(
         &self,
         model: &Model,

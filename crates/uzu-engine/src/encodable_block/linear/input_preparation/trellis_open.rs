@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu, Kernels,
+        Backend, BufferRef, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
         gpu_types::trellis_open::{COLUMN_GROUP_COUNT, MAX_DIMENSION, MAX_HADAMARD_SIZE, MIN_HADAMARD_SIZE},
         kernel::{OpenTrellisTransformKernel, matmul::MatmulA, mixing_dimension},
     },
@@ -88,7 +88,7 @@ impl<B: Backend> OpenTrellisPreparation<B> {
         &self,
         input: impl BufferRef<B>,
         batch_dim: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<LinearInput<B>, B::Error> {
         let mut values = command_buffer.allocate_scratch_for_shape(&[batch_dim, self.input_dimension], DataType::I8)?;
         let mut column_group_sums =

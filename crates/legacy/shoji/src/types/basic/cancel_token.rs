@@ -1,6 +1,6 @@
 use tokio_util::sync::CancellationToken as TokioCancellationToken;
 
-#[bindings::export(Class)]
+#[mirai_bindings::export(Class)]
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken {
     inner: TokioCancellationToken,
@@ -14,19 +14,19 @@ impl CancelToken {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl CancelToken {
-    #[bindings::export(Method(Factory))]
+    #[mirai_bindings::export(Method(Factory))]
     pub fn create() -> Self {
         Self::new()
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn cancel(&self) {
         self.inner.cancel();
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn is_cancelled(&self) -> bool {
         self.inner.is_cancelled()
     }

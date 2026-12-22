@@ -2,7 +2,7 @@ use std::{path::Path, sync::Arc};
 
 use bytemuck::AnyBitPattern;
 
-use crate::backends::common::{Backend, BufferRef, DeviceCapabilities, Encoder};
+use crate::backends::common::{Backend, BufferRef, DeviceCapabilities};
 
 pub trait Context<B: Backend>: Sized + Send + Sync {
     fn new() -> impl Future<Output = Result<Arc<Self>, B::Error>> + Send;
@@ -13,7 +13,7 @@ pub trait Context<B: Backend>: Sized + Send + Sync {
         &self,
         name: Option<&str>,
         allocation_pool: Option<Arc<B::AllocationPool>>,
-    ) -> Result<Encoder<B>, B::Error>;
+    ) -> Result<B::Encoder, B::Error>;
 
     fn create_buffer_gpu(
         &self,

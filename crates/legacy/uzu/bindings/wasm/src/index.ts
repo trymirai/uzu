@@ -14,10 +14,10 @@ interface Stream {
 }
 
 // napi streams are async iterables. wasm-bindgen can't declare `[Symbol.asyncIterator]`, so the
-// bindings mark stream classes with a static `__uzuStream` getter and declare the method in the d.ts.
+// bindings mark stream classes with a static `__bindingsStream` getter and declare the method in the d.ts.
 function installAsyncIterators(): void {
     for (const value of Object.values(bindings)) {
-        if (typeof value !== 'function' || (value as { __uzuStream?: unknown }).__uzuStream !== true) {
+        if (typeof value !== 'function' || (value as { __bindingsStream?: unknown }).__bindingsStream !== true) {
             continue;
         }
         Object.defineProperty(value.prototype, Symbol.asyncIterator, {

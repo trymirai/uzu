@@ -2,24 +2,24 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::basic::{ContextLength, SamplingSeed};
 
-#[bindings::export(Structure(Class))]
+#[mirai_bindings::export(Structure(Class))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ChatConfig {
     pub context_length: ContextLength,
     pub sampling_seed: SamplingSeed,
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl ChatConfig {
-    #[bindings::export(Method(Factory))]
+    #[mirai_bindings::export(Method(Factory))]
     pub fn create() -> Self {
         Self::default()
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl ChatConfig {
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_context_length(
         &self,
         context_length: ContextLength,
@@ -30,7 +30,7 @@ impl ChatConfig {
         }
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_sampling_seed(
         &self,
         sampling_seed: SamplingSeed,

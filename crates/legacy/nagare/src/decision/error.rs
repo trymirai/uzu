@@ -1,7 +1,7 @@
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use crate::util::power::Error as EnergyError;
 
-#[bindings::export(Error)]
+#[mirai_bindings::export(Error)]
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum DecisionSessionError {

@@ -45,7 +45,7 @@ use uuid::Uuid;
 use crate::tool::bindings_uniffi::ForeignTool;
 use crate::tool::{func_def::ToolDescriptor, registry::ToolRegistry};
 
-#[bindings::export(Enumeration)]
+#[mirai_bindings::export(Enumeration)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ChatSessionStreamChunk {
     Replies {
@@ -59,27 +59,27 @@ pub enum ChatSessionStreamChunk {
     },
 }
 
-#[bindings::export(Class(Stream))]
+#[mirai_bindings::export(Class(Stream))]
 #[derive(Clone)]
 pub struct ChatSessionStream {
     receiver: Arc<Mutex<mpsc::UnboundedReceiver<ChatSessionStreamChunk>>>,
     cancel_token: CancelToken,
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl ChatSessionStream {
-    #[bindings::export(Method(StreamNext))]
+    #[mirai_bindings::export(Method(StreamNext))]
     pub async fn next(&self) -> Option<ChatSessionStreamChunk> {
         self.receiver.lock().await.recv().await
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn cancel_token(&self) -> CancelToken {
         self.cancel_token.clone()
     }
 }
 
-#[bindings::export(Enumeration)]
+#[mirai_bindings::export(Enumeration)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ChatSessionState {
     Idle,
@@ -123,7 +123,7 @@ impl Instance {
     }
 }
 
-#[bindings::export(Class)]
+#[mirai_bindings::export(Class)]
 #[derive(Clone)]
 pub struct ChatSession {
     instance: Arc<Mutex<Instance>>,
@@ -577,29 +577,29 @@ impl ChatSession {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl ChatSession {
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub async fn state(&self) -> ChatSessionState {
         *self.state.lock().await
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub async fn messages(&self) -> Vec<ChatMessage> {
         self.messages.lock().await.clone()
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub async fn supports_tool_calls(&self) -> bool {
         self.tool_registry.is_some()
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub async fn sampling_defaults(&self) -> Option<SamplingParameters> {
         self.instance.lock().await.sampling_defaults()
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn reset(&self) -> Result<(), ChatSessionError> {
         {
             let mut state = self.state.lock().await;
@@ -627,7 +627,7 @@ impl ChatSession {
         result
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn reply(
         &self,
         input: Vec<ChatMessage>,
@@ -651,7 +651,7 @@ impl ChatSession {
         outputs.ok_or(ChatSessionError::NoResponse {})
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn reply_with_stream(
         &self,
         input: Vec<ChatMessage>,

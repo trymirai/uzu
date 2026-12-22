@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferMut, BufferRef, CommandBufferEncoding, Context, Encoder, GpuBuffer, Kernels,
+        Backend, Buffer, BufferMut, BufferRef, CommandBufferEncoding, Context, GpuBuffer, Kernels,
         gpu_types::{
             hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
             weaver::{
@@ -342,7 +342,7 @@ impl<B: Backend> Weaver<B> {
         draft_hidden: impl BufferRef<B>,
         rope: &RoPE<B>,
         depth: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<Vec<KVCache<B>>, WeaverEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("weaver prefix");
 
@@ -439,7 +439,7 @@ impl<B: Backend> Weaver<B> {
         batch_node_count: u32,
         batch_start_slot: u32,
         mut head: Option<(&ConfidenceHead<B>, &mut ConfidenceHeadStep<B>)>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), WeaverEncodeError<B>> {
         let tree_slot_count = shape.slot_count();
         let ancestor_stride = self.max_depth;
@@ -618,7 +618,7 @@ impl<B: Backend> Weaver<B> {
         &self,
         logits: impl BufferRef<B>,
         rows: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<WeaverCandidates<B>, WeaverEncodeError<B>> {
         assert!(
             logits.size() >= size_for_shape(&[rows, self.vocab_size], DATA_TYPE),
@@ -660,7 +660,7 @@ impl<B: Backend> Weaver<B> {
         root_token: impl BufferRef<B>,
         shape: WeaverTreeShape,
         confidence_head: Option<&ConfidenceHead<B>>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<EncodedWeaverTree<B>, WeaverEncodeError<B>> {
         let (packed_tree, frontier) = {
             let command_buffer = &mut *command_buffer.debug_group("weaver tree");
