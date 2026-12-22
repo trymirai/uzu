@@ -368,14 +368,15 @@ struct Pair {
   uint2 words;
   uint3 group;
 
-  static METAL_FUNC Pair load(const device uint* tile, uint pair, uint fine_bits) {
+  // `prev_lane` holds the previous pair of the same tile.
+  static METAL_FUNC Pair load(const device uint* tile, uint pair, uint prev_lane, uint fine_bits) {
     if (fine_bits != 3)
       return {tile, 0, 0, 0};
-    const uint row = 2 * pair;
+    const uint2 words = *reinterpret_cast<const device uint2*>(tile + 2 * pair);
     return {
         tile,
-        tile[(row + 15) % 16],
-        *reinterpret_cast<const device uint2*>(tile + row),
+        simd_shuffle(words.y, prev_lane),
+        words,
         *reinterpret_cast<const device packed_uint3*>(tile + 16 + 3 * pair)
     };
   }

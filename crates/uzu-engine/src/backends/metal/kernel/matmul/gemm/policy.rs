@@ -149,13 +149,11 @@ pub fn trellis_tile(
             };
             (tiling, 1)
         },
+        (TrellisLayout::TailBiting(_), GemmEngine::Mxu) if m <= 16 && k.is_multiple_of(256) => {
+            (GemmTiling::Tile16x16x256_Simdgroups1x1x4, 1)
+        },
         (TrellisLayout::TailBiting(_), GemmEngine::Mxu) if m <= 16 && n.div_ceil(32) >= 8 * gpu_core_count => {
             (GemmTiling::Tile16x32x256_Simdgroups1x1, 1)
-        },
-        (TrellisLayout::TailBiting(_), GemmEngine::Mxu)
-            if m <= 16 && k.is_multiple_of(256) && n.div_ceil(16) < 6 * gpu_core_count =>
-        {
-            (GemmTiling::Tile16x16x256_Simdgroups1x1x4, 1)
         },
         (TrellisLayout::TailBiting(_), GemmEngine::Mxu) if m <= 16 && k.is_multiple_of(128) => {
             (GemmTiling::Tile16x32x128_Simdgroups1x2x2, 1)

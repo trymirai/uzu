@@ -206,6 +206,9 @@ KERNEL(GemmTrellis)(
       struct Panel {
         uzu::trellis_tail_biting::Pair rows[TILES_N];
       };
+      // MXU rows sit in lane bits 1, 2 and 4. The other bits pick the column.
+      const uint prev_row = (position.y + 7) % 8;
+      const uint prev_lane = (thread_context.simd_lane_id & 0x9u) | ((prev_row & 3) << 1) | ((prev_row & 4) << 2);
       const auto load = [&](uint k) {
         Panel panel;
         METAL_PRAGMA_UNROLL
@@ -213,7 +216,7 @@ KERNEL(GemmTrellis)(
           const uint row = row_base + 16 * frag;
           const uint live = alignment.contains(GemmAlignment::N) ? row : min(row, params->N - 1);
           const auto path = decoder.tile(live, k);
-          panel.rows[frag] = uzu::trellis_tail_biting::Pair::load(path, position.y, fine_bits);
+          panel.rows[frag] = uzu::trellis_tail_biting::Pair::load(path, position.y, prev_lane, fine_bits);
         }
         return panel;
       };
