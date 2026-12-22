@@ -46,6 +46,15 @@ fn prepare_cache<B: Backend>(
         false,
         0,
         false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        None,
+        None,
     )
     .unwrap();
     prepare.encode(
@@ -71,8 +80,10 @@ fn prepare_cache<B: Backend>(
         0,
         ROW_WIDTH as u32,
         KEYS,
-        0,
         None,
+        None,
+        None::<&B::GlobalGpuBuffer>,
+        None::<&mut B::GlobalGpuBuffer>,
         None::<&B::GlobalGpuBuffer>,
         None::<&mut B::GlobalGpuBuffer>,
         &mut command,
@@ -87,7 +98,7 @@ fn check_kv_copy<B: Backend>(keys_only: bool) {
     let mut rows: Vec<bf16> =
         (0..KEYS as usize * ROW_WIDTH).map(|i| bf16::from_f32(((i * 37 % 251) as f32 - 125.0) / 128.0)).collect();
     let mut actual = prepare_cache::<B>(&context, layout, &rows);
-    let copies = [(6, 5), (7, 6), (9, 7)].map(|(source, destination)| Copy {
+    let copies = [(6, 5), (7, 6), (9, 7), (11, 10)].map(|(source, destination)| Copy {
         source,
         destination,
     });
@@ -114,6 +125,7 @@ fn check_kv_copy<B: Backend>(keys_only: bool) {
         (!keys_only).then_some(actual.v_scales.as_mut()),
         &copies,
         copies.len() as u32,
+        3,
         &mut command,
     );
     submit_command_buffer(command);

@@ -2,13 +2,13 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-#[bindings::export(Alias)]
+#[mirai_bindings::export(Alias)]
 pub type TokenId = u32;
 
-#[bindings::export(Alias)]
+#[mirai_bindings::export(Alias)]
 pub type TokenValue = String;
 
-#[bindings::export(Structure(Class))]
+#[mirai_bindings::export(Structure(Class))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct Token {

@@ -3,7 +3,7 @@ use thiserror::Error;
 use crate::{
     backends::{
         Backend,
-        common::{BufferMut, CommandBufferEncoding, Encoder, Kernels, kernel::VisionPositionEmbeddingKernel},
+        common::{BufferMut, CommandBufferEncoding, Kernels, kernel::VisionPositionEmbeddingKernel},
     },
     config::vision::InterpolatedPositionEmbeddingConfig,
     data_type::DataType,
@@ -64,7 +64,7 @@ impl<B: Backend> VisionPositionEmbedding<B> {
         &self,
         stream: impl BufferMut<B>,
         grid: CellGrid,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) {
         let command_buffer = &mut *command_buffer.debug_group("vision embedding encode");
         self.kernel.encode(

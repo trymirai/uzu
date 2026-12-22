@@ -8,6 +8,7 @@ mod model_source;
 mod properties;
 mod quantization;
 mod registry;
+mod registry_provider;
 mod specialization;
 mod vendor;
 
@@ -21,5 +22,6 @@ pub use model_source::ModelSource;
 pub use properties::ModelProperties;
 pub use quantization::ModelQuantization;
 pub use registry::ModelRegistry;
+pub use registry_provider::RegistryProvider;
 pub use specialization::ModelSpecialization;
 pub use vendor::ModelVendor;

@@ -18,6 +18,9 @@
 
 #define METAL_SIMD_SIZE 32
 
+constant constexpr int MTL_GPU_FAMILY_APPLE9 = 1009;
+constant constexpr int MTL_GPU_FAMILY_APPLE11 = 1011;
+
 // NOTE: this is equivalent to just:
 // `for (TYPE INDEX = PHASE; INDEX < END; INDEX += STRIDE)`
 // but compiler is stupid so we have to spell it out for it to realize that loop is constant iters and can be

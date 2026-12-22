@@ -264,7 +264,8 @@ impl AttributesExt for [syn::Attribute] {
             let syn::Meta::List(list) = &attribute.meta else {
                 return false;
             };
-            (path.is_ident("export") || path.segments.iter().map(|segment| &segment.ident).eq(["bindings", "export"]))
+            (path.is_ident("export")
+                || path.segments.iter().map(|segment| &segment.ident).eq(["mirai_bindings", "export"]))
                 && list
                     .tokens
                     .to_string()

@@ -213,3 +213,7 @@ impl<B: Backend> LanguageModel<B> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "../../../unit/engine/language_model/logits_test.rs"]
 mod tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../../../unit/engine/language_model/forward_pass_bench.rs"]
+mod forward_pass_bench;

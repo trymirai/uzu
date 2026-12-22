@@ -7,7 +7,7 @@ use crate::types::{
     session::chat::{ChatContentBlock, ChatRole},
 };
 
-#[bindings::export(Structure)]
+#[mirai_bindings::export(Structure)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ChatMessageMetadata {
@@ -22,7 +22,7 @@ impl From<HashMap<String, Value>> for ChatMessageMetadata {
     }
 }
 
-#[bindings::export(Structure(Class))]
+#[mirai_bindings::export(Structure(Class))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ChatMessage {
@@ -31,9 +31,9 @@ pub struct ChatMessage {
     pub metadata: ChatMessageMetadata,
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl ChatMessage {
-    #[bindings::export(Method(Factory))]
+    #[mirai_bindings::export(Method(Factory))]
     pub fn for_role(role: ChatRole) -> Self {
         Self {
             role,
@@ -44,35 +44,35 @@ impl ChatMessage {
         }
     }
 
-    #[bindings::export(Method(Factory))]
+    #[mirai_bindings::export(Method(Factory))]
     pub fn system() -> Self {
         Self::for_role(ChatRole::System {})
     }
 
-    #[bindings::export(Method(Factory))]
+    #[mirai_bindings::export(Method(Factory))]
     pub fn developer() -> Self {
         Self::for_role(ChatRole::Developer {})
     }
 
-    #[bindings::export(Method(Factory))]
+    #[mirai_bindings::export(Method(Factory))]
     pub fn user() -> Self {
         Self::for_role(ChatRole::User {})
     }
 
-    #[bindings::export(Method(Factory))]
+    #[mirai_bindings::export(Method(Factory))]
     pub fn assistant() -> Self {
         Self::for_role(ChatRole::Assistant {})
     }
 
-    #[bindings::export(Method(Factory))]
+    #[mirai_bindings::export(Method(Factory))]
     pub fn tool() -> Self {
         Self::for_role(ChatRole::Tool {})
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl ChatMessage {
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_block(
         &self,
         block: ChatContentBlock,
@@ -85,7 +85,7 @@ impl ChatMessage {
         }
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_reasoning_effort(
         &self,
         reasoning_effort: ReasoningEffort,
@@ -95,7 +95,7 @@ impl ChatMessage {
         })
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_tool_namespaces(
         &self,
         tool_namespaces: Vec<ToolNamespace>,
@@ -105,7 +105,7 @@ impl ChatMessage {
         })
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_text(
         &self,
         text: String,
@@ -115,7 +115,7 @@ impl ChatMessage {
         })
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_reasoning(
         &self,
         reasoning: String,
@@ -125,7 +125,7 @@ impl ChatMessage {
         })
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_tool_call(
         &self,
         tool_call: ToolCall,
@@ -135,7 +135,7 @@ impl ChatMessage {
         })
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub fn with_tool_call_candidate(
         &self,
         value: Value,
@@ -158,14 +158,14 @@ macro_rules! blocks_by_type {
     };
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl ChatMessage {
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn reasoning_effort(&self) -> Option<ReasoningEffort> {
         blocks_by_type!(self, ReasoningEffort, value).next()
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn text(&self) -> Option<String> {
         blocks_by_type!(self, Text, value).reduce(|mut text, value| {
             text.push_str(&value);
@@ -173,7 +173,7 @@ impl ChatMessage {
         })
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn reasoning(&self) -> Option<String> {
         blocks_by_type!(self, Reasoning, value).reduce(|mut reasoning, value| {
             reasoning.push_str(&value);
@@ -181,12 +181,12 @@ impl ChatMessage {
         })
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn tool_namespaces(&self) -> Vec<ToolNamespace> {
         blocks_by_type!(self, Tools, namespaces).flatten().collect()
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn tool_calls(&self) -> Vec<ToolCall> {
         blocks_by_type!(self, ToolCall, value).collect()
     }

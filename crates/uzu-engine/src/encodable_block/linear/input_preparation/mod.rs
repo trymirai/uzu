@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::{
-    backends::common::{Backend, BufferRef, Encoder, kernel::ActivationFormat},
+    backends::common::{Backend, BufferRef, kernel::ActivationFormat},
     encodable_block::linear::LinearInput,
 };
 mod scalar;
@@ -58,7 +58,7 @@ impl<B: Backend> InputPreparation<B> {
         input: impl BufferRef<B>,
         batch_dim: u32,
         format: ActivationFormat,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<Option<LinearInput<B>>, B::Error> {
         match self {
             Self::Scalar(preparation) => preparation.prepare(input, batch_dim, format, command_buffer),
@@ -72,7 +72,7 @@ impl<B: Backend> InputPreparation<B> {
         offset: usize,
         batch_dim: u32,
         format: ActivationFormat,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<LinearInput<B>, B::Error> {
         match self {
             Self::Scalar(preparation) => preparation.prepare_owned(input, offset, batch_dim, format, command_buffer),

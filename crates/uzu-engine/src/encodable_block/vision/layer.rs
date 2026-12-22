@@ -3,7 +3,7 @@ use thiserror::Error;
 use crate::{
     backends::{
         Backend,
-        common::{CommandBufferEncoding, Encoder, Kernels, kernel::TensorAddScaleKernel},
+        common::{CommandBufferEncoding, Kernels, kernel::TensorAddScaleKernel},
     },
     config::{
         token_mixer::attention::AttentionConfig,
@@ -160,7 +160,7 @@ impl<B: Backend> VisionLayer<B> {
         &self,
         mut stream: B::ScratchBuffer,
         batch_dim: &BatchTopology<B>,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, VisionLayerEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("vision layer");
         let row_count = batch_dim.size();

@@ -47,6 +47,8 @@ pub fn gpu_type_gen_struct(gpu_type_struct: &GpuTypeStruct) -> anyhow::Result<St
                     };
                     let metal_element = if *atomic {
                         rust_to_metal_atomic(element.as_ref())
+                    } else if element.as_ref() == "void" {
+                        Ok("void")
                     } else {
                         rust_to_metal(element.as_ref())
                     };

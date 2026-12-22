@@ -18,7 +18,7 @@ use crate::util::helpers::model_reference;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use crate::util::power::EnergyRecorder;
 
-#[bindings::export(Enumeration)]
+#[mirai_bindings::export(Enumeration)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DecisionSessionState {
     Idle,
@@ -34,7 +34,7 @@ struct DecisionInstanceHolder {
     _checkpoint: Option<Checkpoint>,
 }
 
-#[bindings::export(Class)]
+#[mirai_bindings::export(Class)]
 #[derive(Clone)]
 pub struct DecisionSession {
     holder: Arc<Mutex<DecisionInstanceHolder>>,
@@ -162,14 +162,14 @@ impl DecisionSession {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl DecisionSession {
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub async fn state(&self) -> DecisionSessionState {
         *self.state.lock().await
     }
 
-    #[bindings::export(Method)]
+    #[mirai_bindings::export(Method)]
     pub async fn decide(
         &self,
         input: DecisionInput,

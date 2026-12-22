@@ -122,6 +122,80 @@ fn add_tool_result(
 }
 
 #[test]
+fn muse_glimmer_can_still_call_a_tool_named_commentary() {
+    let mut encoding = encoding(HanashiConfig::MuseGlimmer);
+    encoding.encode(vec![ChatMessage::user().with_text("Review.".into())]).unwrap();
+    decode(
+        &mut encoding,
+        concat!(
+            " to=commentary<|message|><atem:function_calls>\n<atem:invoke name=\"commentary\">\n",
+            "</atem:invoke>\n</atem:function_calls><|eot|>"
+        ),
+    );
+    let assistant = encoding.state().messages.last().unwrap();
+    assert_eq!(assistant.text(), None);
+    assert_eq!(assistant.tool_calls()[0].name, "commentary");
+}
+
+#[test]
+fn muse_glimmer_15_renders_numeric_reasoning_strengths() {
+    let config: HanashiConfig = serde_json::from_str(r#"{"name":"muse-glimmer-1.5"}"#).unwrap();
+    assert_eq!(config.default_reasoning_effort().unwrap(), Some(ReasoningEffort::XHigh));
+    assert!(!config.capabilities().unwrap().supports_disable_reasoning);
+    for (effort, strength) in [
+        (None, 512),
+        (Some(ReasoningEffort::Default), 512),
+        (Some(ReasoningEffort::Low), 8),
+        (Some(ReasoningEffort::Medium), 32),
+        (Some(ReasoningEffort::High), 256),
+        (Some(ReasoningEffort::XHigh), 512),
+    ] {
+        let mut messages = Vec::new();
+        if let Some(effort) = effort {
+            messages.push(ChatMessage::system().with_reasoning_effort(effort));
+        }
+        messages.push(ChatMessage::user().with_text("Explain <|eot|>".into()));
+        let prompt = canonical_text(config.clone(), messages);
+        assert!(prompt.contains(&format!("Reasoning strength: {strength}.")));
+        assert!(prompt.ends_with("<|start|>user<|message|>Explain < |eot|><|eot|><|start|>assistant"));
+    }
+}
+
+#[test]
+fn muse_glimmer_15_commentary_and_tool_call_survive_continuation() {
+    let config = HanashiConfig::MuseGlimmer15;
+    let mut encoding = encoding(config.clone());
+    let mut history = history();
+    history[0] = ChatMessage::system().with_reasoning_effort(ReasoningEffort::High);
+    encoding.encode(history.clone()).unwrap();
+    let completion = concat!(
+        " to=self<|message|>Check first.<|eom|>",
+        "<|start|>assistant to=commentary<|message|>Checking.<|eom|>",
+        "<|start|>assistant to=inspect<|message|>",
+        "<atem:function_calls>\n<atem:invoke name=\"inspect\">\n",
+        "<atem:parameter name=\"options\">files</atem:parameter>\n",
+        "</atem:invoke>\n</atem:function_calls><|eot|>"
+    );
+    decode(&mut encoding, completion);
+    let assistant = encoding.state().messages.last().unwrap();
+    assert_eq!(assistant.reasoning().as_deref(), Some("Check first."));
+    assert_eq!(assistant.text().as_deref(), Some("Checking."));
+    let calls = assistant.tool_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "inspect");
+    add_tool_result(&encoding, &mut history, "files");
+    let result = concat!(
+        "<|start|>tool inspect<|message|><tool_output name=\"inspect\">\ndone\n",
+        "</tool_output><|eot|><|start|>assistant"
+    );
+    assert!(canonical_text(config, history.clone()).ends_with(&format!("{completion}{result}")));
+    assert!(encoding.try_append(&history).unwrap().is_some());
+    assert!(encoding.state().text().ends_with(result));
+    decode(&mut encoding, " to=user<|message|>Done.<|eot|>");
+    assert_eq!(encoding.state().messages.last().unwrap().text().as_deref(), Some("Done."));
+}
+
+#[test]
 fn muse_glimmer_tool_arguments_survive_continuation() {
     let config = HanashiConfig::MuseGlimmer;
     for options in [

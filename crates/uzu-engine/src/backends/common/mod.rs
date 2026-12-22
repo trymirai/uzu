@@ -10,17 +10,14 @@ pub mod kernel;
 mod timestamp_span;
 
 pub use backend::Backend;
-#[cfg(backend = "vulkan")]
-pub use buffer::reference::Subbuffer;
 pub use buffer::{
     Buffer, CpuBuffer, GpuBuffer,
     global::{GlobalBufferCpuGpu, GlobalGpuBuffer},
-    reference::{BufferMut, BufferRef},
+    reference::{BufferMut, BufferRef, Subbuffer},
     sparse::SparseBuffer,
 };
 pub use command_buffer::{
     CommandBuffer, CommandBufferCompleted, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending,
-    Encoder, Pending,
 };
 pub use context::Context;
 pub use device_capabilities::DeviceCapabilities;

@@ -3,6 +3,7 @@
 #include <metal_stdlib>
 #include "../common/defines.h"
 #include "../common/thread_context.h"
+#include "../common/vector_access.h"
 #include "../generated/hadamard_order.h"
 
 using namespace metal;
@@ -12,21 +13,6 @@ static_assert(
     HADAMARD_TRANSFORM_BLOCK_SIZE == METAL_SIMD_SIZE,
     "Hadamard transform block size must match the Metal SIMD width"
 );
-
-template <typename T>
-static METAL_FUNC vec<T, 4> load_vec4(const device T* source) {
-  return *reinterpret_cast<const device packed_vec<T, 4>*>(source);
-}
-
-template <typename T>
-static METAL_FUNC vec<T, 4> load_vec4(const threadgroup T* source) {
-  return *reinterpret_cast<const threadgroup packed_vec<T, 4>*>(source);
-}
-
-template <typename T, typename SourceT>
-static METAL_FUNC void store_vec4(device T* destination, const vec<SourceT, 4> source) {
-  *reinterpret_cast<device packed_vec<T, 4>*>(destination) = vec<T, 4>(source);
-}
 
 // Preprocessor form: host codegen expands it inside GROUPS(...) expressions, which cannot see constexprs.
 #define HADAMARD_VECTOR_SIZE 4

@@ -6,7 +6,7 @@ use crate::{
     backends::{
         Backend,
         common::{
-            BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer, Encoder, GlobalBufferCpuGpu, Kernels,
+            BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
             gpu_types::vision::{AlphaBackground, ENCODER_IMAGE_CHANNELS, PixelLayout},
             kernel::{VisionImagePreprocessKernel, VisionPatchifyKernel, vision_resize::ResizeTable},
         },
@@ -279,7 +279,7 @@ impl<B: Backend> VisionModel<B> {
     pub fn encode(
         &self,
         image: &VisionImage,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<VisionEncodedImage<B>, VisionEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("vision encode");
 
@@ -366,7 +366,7 @@ impl<B: Backend> VisionModel<B> {
 
     fn preprocess(
         &self,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
         image: &VisionImage,
         width: u32,
         height: u32,
@@ -416,7 +416,7 @@ impl<B: Backend> VisionModel<B> {
         cls_emb: &B::GlobalGpuBuffer,
         stream: &B::ScratchBuffer,
         linear_rows: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, VisionEncodeError<B>> {
         let model_dim = self.config.encoder_config.model_dim;
         let row_size = size_for_shape(&[model_dim], self.data_type);
@@ -433,7 +433,7 @@ impl<B: Backend> VisionModel<B> {
         &self,
         stream: &B::ScratchBuffer,
         patch_rows: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, VisionEncodeError<B>> {
         let model_dim = self.config.encoder_config.model_dim;
         let row_size = size_for_shape(&[model_dim], self.data_type);

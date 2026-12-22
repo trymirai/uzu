@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder, Kernels,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Kernels,
         gpu_types::rope::RoPEKind,
         kernel::{AncestorAttentionKernel, AttentionKernel, AttentionKernelConfig, AttentionPrepareKernel},
     },
@@ -91,6 +91,7 @@ impl<B: Backend> WeaverLayer<B> {
                 scale: Some(attention_scale),
                 data_type: DATA_TYPE,
                 sparse_compression_ratio: None,
+                token_logit_bias: None,
             },
         )
         .map_err(WeaverNewError::Attention)?;
@@ -109,6 +110,15 @@ impl<B: Backend> WeaverLayer<B> {
             false,
             0,
             false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
         )
         .map_err(WeaverNewError::Backend)?;
         let pre_attention_norm = Normalization::new(
@@ -176,7 +186,7 @@ impl<B: Backend> WeaverLayer<B> {
         residual_state: impl BufferMut<B>,
         rope: &RoPE<B>,
         token_count: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<PreparedPrefixAttention<B>, WeaverEncodeError<B>> {
         let input = self
             .pre_attention_norm
@@ -215,8 +225,10 @@ impl<B: Backend> WeaverLayer<B> {
             0,
             3 * self.model_dim,
             token_count,
-            token_count,
             None,
+            None,
+            None::<&B::GlobalGpuBuffer>,
+            None::<&mut B::GlobalGpuBuffer>,
             None::<&B::GlobalGpuBuffer>,
             None::<&mut B::GlobalGpuBuffer>,
             command_buffer,
@@ -233,7 +245,7 @@ impl<B: Backend> WeaverLayer<B> {
         attention_output: B::ScratchBuffer,
         residual_state: impl BufferMut<B>,
         token_count: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, WeaverEncodeError<B>> {
         let projected_attention = self.out_projection.encode(attention_output, token_count, command_buffer)?;
         let mlp_input = self

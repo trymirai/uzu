@@ -6,7 +6,7 @@ use shoji::types::{
     basic::{Metadata, Value},
     model::{
         Model, ModelAccessibility, ModelBackend, ModelFamily, ModelProperties, ModelQuantization, ModelRegistry,
-        ModelSource, ModelSpecialization, ModelVendor,
+        ModelSource, ModelSpecialization, ModelVendor, RegistryProvider,
     },
 };
 
@@ -26,6 +26,7 @@ impl Response {
     pub fn models(
         &self,
         backend: &Backend,
+        provider_override: Option<RegistryProvider>,
     ) -> Vec<Model> {
         let mut identifiers = HashSet::new();
         let mut models = Vec::new();
@@ -33,7 +34,7 @@ impl Response {
             let name = entry.get("id").and_then(serde_json::Value::as_str).unwrap_or("<unnamed>").to_string();
             let model = serde_json::from_value::<ResponseModel>(entry.clone())
                 .map_err(|error| error.to_string())
-                .and_then(|model| model.into_model(&self.metadatas, backend));
+                .and_then(|model| model.into_model(&self.metadatas, backend, provider_override));
             match model {
                 Ok(model) if identifiers.insert(model.identifier.clone()) => models.push(model),
                 Ok(model) => {
@@ -119,6 +120,8 @@ enum Reference {
 struct Repository {
     identifier: String,
     commit_hash: Option<String>,
+    #[serde(rename = "type", default)]
+    provider: RegistryProvider,
 }
 
 fn deserialize_encoding<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
@@ -131,6 +134,7 @@ impl ResponseModel {
         self,
         metadatas: &[Metadata],
         backend: &Backend,
+        provider_override: Option<RegistryProvider>,
     ) -> Result<Model, String> {
         let metadata = |identifier: &str| {
             metadatas
@@ -165,11 +169,13 @@ impl ResponseModel {
                 }
                 let repository = repository.ok_or("it has no repository")?;
                 let commit_hash = repository.commit_hash.filter(|commit| is_commit_hash(commit));
+                let provider = provider_override.unwrap_or(repository.provider);
                 (
                     repository.identifier,
                     ModelAccessibility::OnDevice {
                         source: ModelSource::Registry {
                             commit_hash: commit_hash.ok_or("its repository is not pinned to a commit")?,
+                            provider,
                         },
                     },
                 )

@@ -28,7 +28,6 @@ pub fn normalization<
     element_count: u32,
     epsilon: f32,
     scale_offset: f32,
-    mixture_size: u32,
     #[specialize] in_place: bool,
     #[specialize] subtract_mean: bool,
     #[specialize] full_layer: bool,
@@ -60,7 +59,6 @@ pub fn normalization<
 
     for batch in 0..(batch_size as usize) {
         let batch_offset = batch * element_count;
-        let affine_offset = (batch % mixture_size as usize) * element_count;
 
         // Compute mean / rms_inv (+ residual add or copy to shortcut)
         let mut sum = AccumT::zero();
@@ -98,7 +96,7 @@ pub fn normalization<
             };
             let mut normalized: AccumT = (input_val - mean) * rms_inv;
             if has_scales {
-                let scale_val = unsafe { AccumT::from(*scales.unwrap().add(affine_offset + i)).unwrap() };
+                let scale_val = unsafe { AccumT::from(*scales.unwrap().add(i)).unwrap() };
                 let scale_with_offset = scale_val + scale_offset;
                 normalized = if full_layer {
                     normalized * scale_with_offset
@@ -111,7 +109,7 @@ pub fn normalization<
                 normalized = AccumT::from(OutputT::from(normalized).unwrap()).unwrap();
             }
             if has_biases {
-                normalized = normalized + unsafe { AccumT::from(*biases.unwrap().add(affine_offset + i)).unwrap() };
+                normalized = normalized + unsafe { AccumT::from(*biases.unwrap().add(i)).unwrap() };
             }
             row[i] = normalized;
         }

@@ -11,7 +11,8 @@ use crate::{
             gpu_types::{kv_layout, rope::RoPEKind, trie::TrieNode},
             kernel::{
                 AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, AttentionPrepareKernel,
-                attention::KeyBlocks, indexer::IndexerKernel,
+                attention::{KeyBlocks, TokenLogitBiasConfig},
+                indexer::IndexerKernel,
             },
         },
         cpu::Cpu,
@@ -35,13 +36,34 @@ fn ring_cache(
     KVCacheState::new(prefix + offset, Some(prefix.max(1)))
 }
 
+struct TokenBias {
+    sinks: Vec<f32>,
+    relative_logits: Vec<f32>,
+}
+
+impl TokenBias {
+    fn varied(
+        config: &AttentionKernelConfig,
+        suffix: u32,
+    ) -> Option<Self> {
+        let bias = config.token_logit_bias?;
+        Some(Self {
+            sinks: (0..suffix * bias.sink_row_stride).map(|i| (i * 7 % 11) as f32 - 3.0).collect(),
+            relative_logits: (0..suffix * config.num_q_heads * bias.relative_extent)
+                .map(|i| (i * 13 % 23) as f32 / 2.0 - 5.5)
+                .collect(),
+        })
+    }
+}
+
 fn run<B: Backend, T: DataTypeRepr>(
     config: AttentionKernelConfig,
     cache: KVCacheState,
     nodes: &[TrieNode],
     is_trie: bool,
+    token_bias: Option<&TokenBias>,
 ) -> (Vec<T>, f32) {
-    run_with_inputs::<B, T>(config, cache, nodes, is_trie, None, None, None)
+    run_with_inputs::<B, T>(config, cache, nodes, is_trie, None, None, None, token_bias)
 }
 
 fn run_with_inputs<B: Backend, T: DataTypeRepr>(
@@ -52,6 +74,7 @@ fn run_with_inputs<B: Backend, T: DataTypeRepr>(
     values_override: Option<&[T]>,
     gate_override: Option<&[T]>,
     selected_ids: Option<(&[i32], u32)>,
+    token_bias: Option<&TokenBias>,
 ) -> (Vec<T>, f32) {
     let context = create_context::<B>();
     let suffix = nodes.len() as u32;
@@ -101,6 +124,15 @@ fn run_with_inputs<B: Backend, T: DataTypeRepr>(
             false,
             0,
             trie.is_some(),
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
         )
         .unwrap();
         prepare.encode(
@@ -126,9 +158,11 @@ fn run_with_inputs<B: Backend, T: DataTypeRepr>(
             start,
             stride,
             length,
-            heads / config.num_groups * length,
+            None,
             None,
             trie,
+            None::<&mut B::GlobalGpuBuffer>,
+            None::<&B::GlobalGpuBuffer>,
             None::<&mut B::GlobalGpuBuffer>,
             &mut command,
         );
@@ -149,9 +183,13 @@ fn run_with_inputs<B: Backend, T: DataTypeRepr>(
         );
         (buf, blocks_per_query)
     });
-    let sinks = config
-        .has_sinks
-        .then(|| create_buffer_with_data::<B, T>(&context, &vec![T::from(1.5).unwrap(); config.num_q_heads as usize]));
+    let sinks = config.has_sinks.then(|| {
+        let sinks: Vec<T> = match token_bias {
+            Some(bias) => bias.sinks.iter().map(|&sink| T::from(sink).unwrap()).collect(),
+            None => vec![T::from(1.5).unwrap(); config.num_q_heads as usize],
+        };
+        create_buffer_with_data::<B, T>(&context, &sinks)
+    });
     let gate = config.gate_row_stride.map(|stride| {
         if let Some(custom) = gate_override {
             create_buffer_with_data::<B, T>(&context, custom)
@@ -161,6 +199,10 @@ fn run_with_inputs<B: Backend, T: DataTypeRepr>(
                 &(0..suffix * stride).map(|i| T::from((i * 7 % 37) as f32 / 17.0 - 1.0).unwrap()).collect::<Vec<_>>(),
             )
         }
+    });
+    let relative_logits = token_bias.map(|bias| {
+        let relative_logits: Vec<bf16> = bias.relative_logits.iter().map(|&logit| bf16::from_f32(logit)).collect();
+        create_buffer_with_data::<B, bf16>(&context, &relative_logits)
     });
     let result = kernel
         .encode(
@@ -182,6 +224,7 @@ fn run_with_inputs<B: Backend, T: DataTypeRepr>(
                 sinks: sinks.as_ref(),
                 cache,
                 gate: gate.as_ref(),
+                relative_logits: relative_logits.as_ref(),
             },
             &mut command,
         )
@@ -194,7 +237,11 @@ fn run_with_inputs<B: Backend, T: DataTypeRepr>(
     // MXU also quantizes attention probabilities to u8.
     #[cfg(backend = "metal")]
     let tolerance = if kernel.kv_layout().backend_opaque_layout == KVLayout::MxuTiled as u32 {
-        1.5e-2
+        if config.token_logit_bias.is_some() {
+            2.4e-2
+        } else {
+            1.5e-2
+        }
     } else {
         tolerance
     };
@@ -208,17 +255,17 @@ fn compare<T: DataTypeRepr + num_traits::Float + std::fmt::Display>(
     is_trie: bool,
     label: &str,
 ) {
+    let token_bias = TokenBias::varied(&config, nodes.len() as u32);
     for_each_non_cpu_backend!(|B| {
-        let (expected, _) = run::<Cpu, T>(config, cache, nodes, is_trie);
-        let (actual, tolerance) = run::<B, T>(config, cache, nodes, is_trie);
+        let (expected, _) = run::<Cpu, T>(config, cache, nodes, is_trie, token_bias.as_ref());
+        let (actual, tolerance) = run::<B, T>(config, cache, nodes, is_trie, token_bias.as_ref());
         assert_eq_float(&expected, &actual, tolerance, label);
     });
 }
 
-#[uzu_test]
-fn attention_windows_sinks_and_head_dims() {
+fn branching_nodes() -> Vec<TrieNode> {
     // (trie_start, trie_end, height, parent)
-    let nodes: &[TrieNode] = bytemuck::cast_slice::<[u32; 4], TrieNode>(&[
+    bytemuck::cast_slice::<[u32; 4], TrieNode>(&[
         [0, 7, 0, u32::MAX],
         [1, 3, 1, 0],
         [2, 2, 2, 1],
@@ -227,7 +274,13 @@ fn attention_windows_sinks_and_head_dims() {
         [5, 6, 2, 4],
         [6, 6, 3, 5],
         [7, 7, 2, 4],
-    ]);
+    ])
+    .to_vec()
+}
+
+#[uzu_test]
+fn attention_windows_sinks_and_head_dims() {
+    let nodes = &branching_nodes();
     for dim in [64, 128, 256, 512] {
         for (causal, ring, window, prefix, scale) in [
             (true, false, None, 37, None),
@@ -261,6 +314,7 @@ fn attention_windows_sinks_and_head_dims() {
                 scale,
                 data_type: DataType::BF16,
                 sparse_compression_ratio: None,
+                token_logit_bias: None,
             };
             let cache = if ring {
                 ring_cache(prefix, 11)
@@ -300,6 +354,7 @@ fn attention_large_tree_and_f32() {
         scale: Some(1.0 / 128.0_f32.sqrt()),
         data_type: DataType::F32,
         sparse_compression_ratio: None,
+        token_logit_bias: None,
     };
     compare::<f32>(config, KVCacheState::new(37, None), nodes, true, "INT8 f32 branching tree with 80 nodes");
     for (causal, ring, window, prefix) in [
@@ -322,6 +377,7 @@ fn attention_large_tree_and_f32() {
             scale: Some(1.0 / 256.0_f32.sqrt()),
             data_type: DataType::BF16,
             sparse_compression_ratio: None,
+            token_logit_bias: None,
         };
         let cache = if ring {
             ring_cache(prefix, 11)
@@ -355,6 +411,7 @@ fn attention_single_query() {
                         scale: Some(1.0 / (dim as f32).sqrt()),
                         data_type: DataType::BF16,
                         sparse_compression_ratio: None,
+                        token_logit_bias: None,
                     };
                     let cache = if ring {
                         ring_cache(
@@ -393,6 +450,7 @@ fn attention_vector_partial_rows() {
                 scale: Some(1.0 / 128.0_f32.sqrt()),
                 data_type: DataType::F32,
                 sparse_compression_ratio: None,
+                token_logit_bias: None,
             };
             let cache = if ring {
                 ring_cache(prefix, 7)
@@ -402,6 +460,121 @@ fn attention_vector_partial_rows() {
             compare::<f32>(config, cache, nodes, true, "INT8 vector partial rows, tree, F32, sinks and gate");
         }
     }
+}
+
+fn flat_nodes(suffix: u32) -> Vec<TrieNode> {
+    bytemuck::cast_slice::<[u32; 4], TrieNode>(&(0..suffix).map(|i| [i, i, i, u32::MAX]).collect::<Vec<_>>()).to_vec()
+}
+
+fn token_bias_config(
+    head_dim: u32,
+    num_groups: u32,
+    num_q_heads: u32,
+    ring: bool,
+    window: Option<u32>,
+    relative_extent: u32,
+) -> AttentionKernelConfig {
+    AttentionKernelConfig {
+        head_dim,
+        num_groups,
+        num_q_heads,
+        has_sinks: true,
+        gate_row_stride: Some(3 * num_q_heads * head_dim + 5),
+        is_kv_cache_ring: ring,
+        is_causal: true,
+        sliding_window_size: window,
+        scale: Some(1.0 / (head_dim as f32).sqrt()),
+        data_type: DataType::BF16,
+        sparse_compression_ratio: None,
+        token_logit_bias: Some(TokenLogitBiasConfig {
+            sink_row_stride: 3 * num_q_heads * head_dim + 5,
+            relative_extent,
+        }),
+    }
+}
+
+#[uzu_test]
+fn attention_token_logit_bias() {
+    for (head_dim, num_groups, num_q_heads) in [(128, 8, 24), (64, 2, 8)] {
+        for (ring, window, prefix) in
+            [(false, None, 0), (false, None, 37), (false, None, 1100), (true, Some(17), 37), (true, Some(1024), 1100)]
+        {
+            for relative_extent in [7, 1024] {
+                for suffix in [1, 5, 40] {
+                    let config = token_bias_config(head_dim, num_groups, num_q_heads, ring, window, relative_extent);
+                    let cache = if ring {
+                        ring_cache(prefix, 11)
+                    } else {
+                        KVCacheState::new(prefix, None)
+                    };
+                    let label = format!(
+                        "token bias D{head_dim} G{num_groups} Q{num_q_heads} ring={ring} window={window:?} \
+                         prefix={prefix} extent={relative_extent} suffix={suffix}"
+                    );
+                    compare::<bf16>(config, cache, &flat_nodes(suffix), false, &label);
+                }
+                let config = token_bias_config(head_dim, num_groups, num_q_heads, ring, window, relative_extent);
+                let cache = if ring {
+                    ring_cache(prefix, 11)
+                } else {
+                    KVCacheState::new(prefix, None)
+                };
+                let label = format!(
+                    "token bias tree D{head_dim} G{num_groups} Q{num_q_heads} ring={ring} window={window:?} \
+                     prefix={prefix} extent={relative_extent}"
+                );
+                compare::<bf16>(config, cache, &branching_nodes(), true, &label);
+            }
+        }
+    }
+}
+
+#[uzu_test]
+fn attention_relative_bias_can_isolate_tokens() {
+    let (prefix, suffix) = (37, 5);
+    let nodes = flat_nodes(suffix);
+    let cache = KVCacheState::new(prefix, None);
+    let config = token_bias_config(128, 2, 8, false, None, prefix + suffix);
+    let token_bias = TokenBias {
+        sinks: vec![-10_000.0; (suffix * config.token_logit_bias.unwrap().sink_row_stride) as usize],
+        relative_logits: (0..suffix * config.num_q_heads * (prefix + suffix))
+            .map(|i| {
+                if i % (prefix + suffix) == 0 {
+                    0.0
+                } else {
+                    -10_000.0
+                }
+            })
+            .collect(),
+    };
+    let (biased, tolerance) = run::<Cpu, bf16>(config, cache, &nodes, false, Some(&token_bias));
+    let windowed_config = AttentionKernelConfig {
+        has_sinks: false,
+        sliding_window_size: Some(1),
+        token_logit_bias: None,
+        ..config
+    };
+    let (windowed, _) = run::<Cpu, bf16>(windowed_config, cache, &nodes, false, None);
+    assert_eq_float(&windowed, &biased, tolerance, "relative bias isolating each token versus a window of 1");
+}
+
+#[uzu_test]
+fn attention_uniform_token_sinks_match_head_sinks() {
+    let (prefix, suffix) = (37, 5);
+    let nodes = flat_nodes(suffix);
+    let cache = KVCacheState::new(prefix, None);
+    let config = token_bias_config(128, 2, 8, false, None, 7);
+    let token_bias = TokenBias {
+        sinks: vec![1.5; (suffix * config.token_logit_bias.unwrap().sink_row_stride) as usize],
+        relative_logits: vec![0.0; (suffix * config.num_q_heads * 7) as usize],
+    };
+    let (token_sinks, tolerance) = run::<Cpu, bf16>(config, cache, &nodes, false, Some(&token_bias));
+    let head_sinks_config = AttentionKernelConfig {
+        token_logit_bias: None,
+        ..config
+    };
+    let (head_sinks, _) = run::<Cpu, bf16>(head_sinks_config, cache, &nodes, false, None);
+    assert_eq_float(&head_sinks, &token_sinks, tolerance, "uniform token sinks versus head sinks of 1.5");
 }
 
 fn path_tokens_reference(
@@ -699,6 +872,7 @@ fn sparse_cpu_reference(
             Some(&compact),
             token_gate,
             None,
+            None,
         );
         expected.extend(out);
     }
@@ -720,15 +894,23 @@ fn check_qsa_sparse_attention<B: Backend>(
     }
     let suffix = nodes.len();
     let cache = KVCacheState::new(prefix, None);
-    let (actual_none, tolerance) = run_with_inputs::<B, bf16>(config, cache, nodes, is_trie, None, None, None);
+    let (actual_none, tolerance) = run_with_inputs::<B, bf16>(config, cache, nodes, is_trie, None, None, None, None);
     assert_eq_float(
         expected_dense,
         &actual_none,
         tolerance.max(1.5e-2),
         &format!("QSA key_blocks=None D{} S{suffix} L{prefix} trie={is_trie}", config.head_dim),
     );
-    let (actual_sparse, _) =
-        run_with_inputs::<B, bf16>(config, cache, nodes, is_trie, None, None, Some((block_list, blocks_per_query)));
+    let (actual_sparse, _) = run_with_inputs::<B, bf16>(
+        config,
+        cache,
+        nodes,
+        is_trie,
+        None,
+        None,
+        Some((block_list, blocks_per_query)),
+        None,
+    );
     assert_eq_float(
         expected_sparse,
         &actual_sparse,
@@ -788,6 +970,7 @@ fn qsa_sparse_attention_matches_reference() {
             scale: None,
             data_type: DataType::BF16,
             sparse_compression_ratio: Some(ratio as u32),
+            token_logit_bias: None,
         };
         // Keep block 0 selected so empty-attention is avoided in reference compaction.
         let dropped = |node: usize, block: usize| block != 0 && (block * 7 + node).is_multiple_of(3);
@@ -814,7 +997,7 @@ fn qsa_sparse_attention_matches_reference() {
             ..config
         };
         let (expected_dense, _) =
-            run::<Cpu, bf16>(dense_config, KVCacheState::new(prefix as u32, None), nodes, is_trie);
+            run::<Cpu, bf16>(dense_config, KVCacheState::new(prefix as u32, None), nodes, is_trie, None);
         for_each_non_cpu_backend!(|B| {
             check_qsa_sparse_attention::<B>(
                 config,

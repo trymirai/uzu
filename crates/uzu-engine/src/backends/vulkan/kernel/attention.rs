@@ -49,6 +49,7 @@ impl AttentionKernel<Vulkan> for VkAttentionKernel {
                         config.is_causal,
                         is_trie,
                         config.sliding_window_size.is_some(),
+                        config.token_logit_bias.is_some(),
                         $is_sparse,
                         $compression_ratio,
                     )
@@ -103,8 +104,7 @@ impl AttentionKernel<Vulkan> for VkAttentionKernel {
         &self,
         input: AttentionInput<impl BufferRef<Vulkan>, impl BufferRef<Vulkan>, impl BufferRef<Vulkan>>,
         arguments: AttentionArguments<
-            '_,
-            Vulkan,
+            impl BufferRef<Vulkan>,
             impl BufferRef<Vulkan>,
             impl BufferRef<Vulkan>,
             impl BufferRef<Vulkan>,
@@ -161,6 +161,12 @@ impl AttentionKernel<Vulkan> for VkAttentionKernel {
         let mut maxs = command_buffer.allocate_scratch_for_shape(&[rows], DataType::F32)?;
         let is_trie = usize::from(arguments.trie.is_some());
         let ring_params = arguments.cache.ring_params();
+        assert_eq!(
+            arguments.relative_logits.is_some(),
+            config.token_logit_bias.is_some(),
+            "relative_logits must match AttentionKernelConfig::token_logit_bias"
+        );
+        let relative_extent = config.token_logit_bias.map(|bias| bias.relative_extent);
         let scale = config.scale.unwrap_or(1.0 / (config.head_dim as f32).sqrt());
         let blocks_per_query = sparse.as_ref().map(|(key_blocks, _)| key_blocks.blocks_per_query);
         let command_buffer = &mut *command_buffer.debug_group("attention core");
@@ -183,6 +189,8 @@ impl AttentionKernel<Vulkan> for VkAttentionKernel {
                     scale,
                     arguments.trie,
                     config.sliding_window_size,
+                    arguments.relative_logits,
+                    relative_extent,
                     sparse.as_ref().map(|(key_blocks, _)| key_blocks.query_blocks),
                     blocks_per_query,
                     config.num_q_heads,
@@ -210,6 +218,7 @@ impl AttentionKernel<Vulkan> for VkAttentionKernel {
             config.num_q_heads,
             suffix_length,
             config.gate_row_stride,
+            config.token_logit_bias.map_or(0, |bias| bias.sink_row_stride),
             blocks,
             command_buffer,
         );

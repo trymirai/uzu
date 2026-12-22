@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::traits::backend::Error as ShojiBackendError;
 
-#[bindings::export(Error)]
+#[mirai_bindings::export(Error)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
 #[non_exhaustive]
 pub enum BackendError {

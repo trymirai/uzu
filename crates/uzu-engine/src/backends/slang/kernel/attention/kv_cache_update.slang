@@ -9,6 +9,7 @@ import generated.kv_cache_update;
   [[Optional("!keys_only")]] RWStructuredBuffer<BFloat16> in_place_v_scales,
   [[Constant]] StructuredBuffer<Copy> copies,
   uint32_t copy_count,
+  uint32_t copies_per_group,
   [[Specialize]] uint32_t head_dim,
   [[Specialize]] uint32_t num_kv_heads,
   [[Specialize]] uint32_t backend_opaque_layout,

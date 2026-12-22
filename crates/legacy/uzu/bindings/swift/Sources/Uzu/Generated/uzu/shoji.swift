@@ -4859,9 +4859,9 @@ public func FfiConverterTypeModelAccessibility_lift(_ buf: RustBuffer) throws ->
 public enum ModelSource: Equatable, Hashable, Codable {
     
     /**
-     * The Hugging Face repository named by the model identifier, at this commit.
+     * The repository named by the model identifier, at this commit.
      */
-    case registry(commitHash: String
+    case registry(commitHash: String, provider: RegistryProvider
     )
     case filesystem(path: String
     )
@@ -4886,7 +4886,7 @@ public struct FfiConverterTypeModelSource: FfiConverterRustBuffer {
         let variant: Int32 = try readInt(&buf)
         switch variant {
         
-        case 1: return .registry(commitHash: try FfiConverterString.read(from: &buf)
+        case 1: return .registry(commitHash: try FfiConverterString.read(from: &buf), provider: try FfiConverterTypeRegistryProvider.read(from: &buf)
         )
         
         case 2: return .filesystem(path: try FfiConverterString.read(from: &buf)
@@ -4900,9 +4900,10 @@ public struct FfiConverterTypeModelSource: FfiConverterRustBuffer {
         switch value {
         
         
-        case let .registry(commitHash):
+        case let .registry(commitHash,provider):
             writeInt(&buf, Int32(1))
             FfiConverterString.write(commitHash, into: &buf)
+            FfiConverterTypeRegistryProvider.write(provider, into: &buf)
             
         
         case let .filesystem(path):
@@ -5192,6 +5193,75 @@ public func FfiConverterTypeReasoningEffort_lift(_ buf: RustBuffer) throws -> Re
 #endif
 @Sendable public func FfiConverterTypeReasoningEffort_lower(_ value: ReasoningEffort) -> RustBuffer {
     return FfiConverterTypeReasoningEffort.lower(value)
+}
+
+
+
+/**
+ * Where a registry model's repository is hosted.
+ */
+
+public enum RegistryProvider: Equatable, Hashable, Codable {
+    
+    case huggingFace
+    case modelScope
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension RegistryProvider: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRegistryProvider: FfiConverterRustBuffer {
+    typealias SwiftType = RegistryProvider
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RegistryProvider {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .huggingFace
+        
+        case 2: return .modelScope
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: RegistryProvider, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .huggingFace:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .modelScope:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRegistryProvider_lift(_ buf: RustBuffer) throws -> RegistryProvider {
+    return try FfiConverterTypeRegistryProvider.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeRegistryProvider_lower(_ value: RegistryProvider) -> RustBuffer {
+    return FfiConverterTypeRegistryProvider.lower(value)
 }
 
 

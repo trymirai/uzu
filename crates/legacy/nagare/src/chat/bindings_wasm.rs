@@ -1,8 +1,8 @@
-use bindings_types::{
+use kiban::rt::MakeSendFuture;
+use mirai_bindings::{
     js_sys::{Error as JavaScriptError, Function, Promise},
     wasm::{FromJs, JsResult, clone_handle, take_clone},
 };
-use kiban::rt::MakeSendFuture;
 use shoji::types::basic::{ToolFunction, Value};
 use uuid::Uuid;
 use wasm_bindgen::{JsCast, prelude::*};
@@ -24,7 +24,7 @@ impl Drop for JavaScriptInvocation {
     }
 }
 
-const NATIVE_TOOL_CLONE_METHOD: &str = "__uzuCloneNativeTool";
+const NATIVE_TOOL_CLONE_METHOD: &str = "__bindingsCloneNativeTool";
 
 #[derive(Clone)]
 #[wasm_bindgen]
@@ -57,7 +57,7 @@ impl NativeTool {
         })
     }
 
-    #[wasm_bindgen(js_name = "__uzuCloneNativeTool", skip_typescript)]
+    #[wasm_bindgen(js_name = "__bindingsCloneNativeTool", skip_typescript)]
     pub fn clone_handle_bindings_wasm(&self) -> ::wasm_bindgen::JsValue {
         clone_handle(self)
     }

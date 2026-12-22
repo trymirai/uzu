@@ -45,6 +45,7 @@ import {
   ModelSourceRegistry,
   ModelSpecializationChat,
   ReasoningEffort,
+  RegistryProvider,
   SamplingMethodStochastic,
   SamplingParameters,
   SamplingPolicyCustom,
@@ -1215,7 +1216,9 @@ test("model metadata keeps the model's full context and lists models before down
     "Uzu",
     "1",
     [new ModelSpecializationChat(false)],
-    new ModelAccessibilityOnDevice(new ModelSourceRegistry("0".repeat(40))),
+    new ModelAccessibilityOnDevice(
+      new ModelSourceRegistry("0".repeat(40), RegistryProvider.HuggingFace),
+    ),
   );
   const pendingInfo = new ChatModelInfo(
     undefined,
@@ -1320,7 +1323,9 @@ test("model discovery filters tool support and parameter count for downloaded an
         "Uzu",
         "1",
         [new ModelSpecializationChat(false)],
-        new ModelAccessibilityOnDevice(new ModelSourceRegistry("0".repeat(40))),
+        new ModelAccessibilityOnDevice(
+          new ModelSourceRegistry("0".repeat(40), RegistryProvider.HuggingFace),
+        ),
       );
       if (size !== undefined)
         candidate.properties = new ModelProperties(

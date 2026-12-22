@@ -188,6 +188,15 @@ fn run_prepare<B: Backend, const DIM: usize>(
         pool_keys,
         4 * u32::from(pool_keys),
         has_trie,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        None,
+        None,
     )
     .unwrap();
     let nodes = create_buffer_with_data::<B, u32>(
@@ -236,10 +245,12 @@ fn run_prepare<B: Backend, const DIM: usize>(
         33,
         (num_q_heads + 2) * DIM as u32 + ROW_PADDING as u32,
         SUFFIX as u32,
-        query_heads * SUFFIX as u32,
         pool_keys.then_some(PREFIX),
+        None,
         has_trie.then_some(&nodes),
         (pool_keys && grid.is_some()).then_some(&mut rope_coordinates),
+        None::<&B::GlobalGpuBuffer>,
+        None::<&mut B::GlobalGpuBuffer>,
         &mut command_buffer,
     );
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
@@ -344,6 +355,15 @@ fn run_rope_queries<B: Backend>(
         false,
         0,
         false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        None,
+        None,
     )
     .unwrap();
     let qkvg = create_buffer_with_data::<B, bf16>(context, rows);
@@ -374,8 +394,10 @@ fn run_rope_queries<B: Backend>(
         0,
         dim as u32,
         suffix as u32,
-        suffix as u32,
         None,
+        None,
+        None::<&B::GlobalGpuBuffer>,
+        None::<&mut B::GlobalGpuBuffer>,
         None::<&B::GlobalGpuBuffer>,
         None::<&mut B::GlobalGpuBuffer>,
         &mut command_buffer,

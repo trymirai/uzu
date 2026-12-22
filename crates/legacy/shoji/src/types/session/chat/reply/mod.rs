@@ -9,7 +9,7 @@ pub use stats::{ChatReplyJoulesPerToken, ChatReplySpeculatorStats, ChatReplyStat
 
 use crate::types::session::chat::ChatMessage;
 
-#[bindings::export(Structure(Class))]
+#[mirai_bindings::export(Structure(Class))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatReply {
     pub message: ChatMessage,
