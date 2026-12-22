@@ -870,7 +870,7 @@ METAL_FUNC QuantizedGroup<N> quantize_simd_group(vec<float, N> v) {
   return {q, float2(s, -float(simd_sum(lane_sum)))};
 }
 
-// Shared dual-issue K-loop for MiraiS tail-biting tiles: dual-issues t0 & t1 via Coarse8/10/12Pair or Fine3Pair,
+// Shared dual-issue K-loop for MiraiS tail-biting tiles: dual-issues t0 & t1 via one of the register-window pairs,
 // streaming one K-phase at a time so right weights stay in 2 regs and overlap integer decode with NAX igemm.
 template <typename OnGroupStart, typename OnPair, typename OnGroupEnd>
 METAL_FUNC void for_each_tail_biting_k_group(
@@ -886,11 +886,6 @@ METAL_FUNC void for_each_tail_biting_k_group(
   const uint prev_x = (cell.x + 7u) & 7u;
   const uint prev_lane = ((prev_x & 4u) << 2u) | (lane & 9u) | ((prev_x & 3u) << 1u);
   const uint groups = mat.in_dim / 128u;
-  const uint rate_mode =
-      mat.fine_bits == 0u
-          ? (mat.coarse_bits == 8u ? 0u : (mat.coarse_bits == 10u ? 1u : (mat.coarse_bits == 12u ? 2u : 5u)))
-          : (mat.fine_bits == 3u ? 3u : ((mat.fine_bits == 2u && mat.coarse_bits == 6u) ? 4u : 5u));
-
   // Coarse8Pair loads 1 contiguous 64B-aligned uint2 per lane (BypassL1L2); sub-64B strided words stay L1-cached.
   auto load_u1 = [&](const device uint* p) -> uint { return *p; };
   auto load_u2 = [&](const device uint* p) -> uint2 {
@@ -936,15 +931,20 @@ METAL_FUNC void for_each_tail_biting_k_group(
     }
   };
 
-  if (rate_mode == 0u) {
+  const uint rate = mat.coarse_bits * 16u + mat.fine_bits;
+  if (rate == 0x40u) {
+    run_pipelined(uzu::trellis_tail_biting::Coarse4Pair{});
+  } else if (rate == 0x60u) {
+    run_pipelined(uzu::trellis_tail_biting::Coarse6Pair{});
+  } else if (rate == 0x80u) {
     run_pipelined(uzu::trellis_tail_biting::Coarse8Pair{});
-  } else if (rate_mode == 1u) {
+  } else if (rate == 0xa0u) {
     run_pipelined(uzu::trellis_tail_biting::Coarse10Pair{});
-  } else if (rate_mode == 2u) {
+  } else if (rate == 0xc0u) {
     run_pipelined(uzu::trellis_tail_biting::Coarse12Pair{});
-  } else if (rate_mode == 3u) {
+  } else if (rate == 0x83u) {
     run_dual(uzu::trellis_tail_biting::Fine3Pair{});
-  } else if (rate_mode == 4u) {
+  } else if (rate == 0x62u) {
     run_dual(uzu::trellis_tail_biting::Fine2C6Pair{});
   } else {
     UZU_UNROLL(1)
