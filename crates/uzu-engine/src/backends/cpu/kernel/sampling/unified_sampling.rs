@@ -32,7 +32,7 @@ pub fn unified_sampling<T: DataTypeRepr + Float>(
     #[specialize] has_top_p: bool,
     #[specialize] has_min_p: bool,
 ) {
-    let _ = sync_scratch;
+    let _ = (sync_scratch, threadgroups_per_row);
     for batch_idx in 0..batch_size {
         let mut logits = unsafe {
             std::slice::from_raw_parts(logits.wrapping_add((vocab_size * batch_idx) as usize), vocab_size as usize)
