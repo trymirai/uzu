@@ -279,6 +279,8 @@ fn specialization_constants(
                 ("uint", false) => quote! { #name },
                 ("uint", true) => quote! { #name.unwrap_or(0) },
                 ("bool", false) => quote! { u32::from(#name) },
+                ("float", false) => quote! { #name.to_bits() },
+                ("float", true) => quote! { #name.map_or(0, f32::to_bits) },
                 (ty, false) if gpu_type_paths.kind_for(ty) == Some(GpuTypeKind::Enum) => quote! { (#name as u32) },
                 (ty, true) if gpu_type_paths.kind_for(ty) == Some(GpuTypeKind::Enum) => {
                     quote! { #name.map_or(0, |value| value as u32) }

@@ -5,16 +5,15 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{Backend, Buffer, BufferRef, CommandBufferEncoding},
-    config::transformer::TransformerConfig,
+    config::{residual::AnyResidualConfig, transformer::TransformerConfig},
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
         embedding_table_disk::{self, SharedFiles},
         linear::InputRhtParameters,
-        mixer::MixerState,
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         residual::{ResidualEncodeError, ResidualHead, ResidualNewError, ResidualStream},
-        transformer_layer::{StreamOpStates, TransformerLayer, TransformerLayerError},
+        transformer_layer::{LayerState, StreamOpStates, TransformerLayer, TransformerLayerError},
     },
     safetensors::ParameterTree,
     utils::maybe_mut::MaybeMut,
@@ -86,6 +85,8 @@ pub enum ScheduleError {
     SkippedLayerIndex(u32),
     #[error("Loop entry layer {0} doesn't start an attention residual block")]
     LoopEntryMidBlock(u32),
+    #[error("Hidden layer capture {0} is followed by a loop restart")]
+    HiddenCaptureBeforeLoopRestart(u32),
 }
 
 impl LayerSchedule {
@@ -219,6 +220,13 @@ impl LayerSchedule {
             }
         }
 
+        if let Some(step) = cache_steps
+            .windows(2)
+            .position(|pair| pair[0].captures_hidden && pair[1].loop_action == Some(LoopAction::Restart))
+        {
+            return Err(ScheduleError::HiddenCaptureBeforeLoopRestart(step as u32));
+        }
+
         let mut entry_blocks_len = vec![0; layers.len()];
         let mut blocks_len = 0;
         let mut max_blocks_len = 0;
@@ -275,7 +283,7 @@ impl LayerSchedule {
 
 pub struct TransformerState<B: Backend> {
     /// referenced by [`StateId`]s.
-    states: Box<[Box<dyn MixerState<B>>]>,
+    states: Box<[LayerState<B>]>,
     /// referenced by [`LayerId`]s.
     stream_ops: Box<[StreamOpStates<B>]>,
     context_length: u32,
@@ -311,7 +319,7 @@ impl<B: Backend> TransformerState<B> {
         suffix_length: u32,
     ) -> Result<(), B::Error> {
         for state in &mut self.states {
-            state.prepare(context_length, suffix_length)?;
+            state.mixer.prepare(context_length, suffix_length)?;
         }
 
         Ok(())
@@ -358,8 +366,6 @@ pub enum TransformerNewError<B: Backend> {
     Residual(#[from] ResidualNewError<B>),
     #[error("Readout expects RHT-rotated input but there is no output norm to apply it")]
     UnappliedReadoutRht,
-    #[error("Hidden features are not supported with block attention residuals")]
-    HiddenFeaturesUnsupportedByBlockAttention,
     #[error("Layer schedule error: {0}")]
     Schedule(#[from] ScheduleError),
     #[error("Block attention residuals support only one loop")]
@@ -383,6 +389,7 @@ pub struct Transformer<B: Backend> {
     output_norm: Option<Normalization<B>>,
     model_dim: u32,
     residual_head: ResidualHead<B>,
+    captures_output: bool,
 }
 
 impl<B: Backend> Transformer<B> {
@@ -396,6 +403,18 @@ impl<B: Backend> Transformer<B> {
         context: &B::Context,
     ) -> Result<Self, TransformerNewError<B>> {
         let residual_config = transformer_config.residual_config.clone();
+
+        let step_count =
+            transformer_config.layer_order.as_deref().map_or(transformer_config.layer_configs.len(), <[u32]>::len)
+                as u32;
+        let (hidden_feature_layer_indices, captures_output) = match hidden_feature_layer_indices {
+            Some([layers @ .., last])
+                if *last == step_count - 1 && matches!(residual_config, AnyResidualConfig::BlockAttnResConfig(_)) =>
+            {
+                (Some(layers), true)
+            },
+            indices => (indices, false),
+        };
 
         let num_layers = transformer_config.layer_configs.len() as u32;
         let mut layers = Vec::with_capacity(num_layers as usize);
@@ -458,16 +477,13 @@ impl<B: Backend> Transformer<B> {
         )
         .await?;
 
-        if hidden_feature_layer_indices.is_some() && !residual_head.supports_hidden_features() {
-            return Err(TransformerNewError::HiddenFeaturesUnsupportedByBlockAttention);
-        }
-
         Ok(Self {
             layers: layers.into_boxed_slice(),
             schedule,
             output_norm,
             model_dim: transformer_config.model_dim,
             residual_head,
+            captures_output,
         })
     }
 
@@ -483,7 +499,7 @@ impl<B: Backend> Transformer<B> {
     }
 
     pub fn speculation_supported(&self) -> bool {
-        self.residual_head.supports_hidden_features() && self.layers.iter().all(|layer| layer.speculation_supported())
+        self.layers.iter().all(|layer| layer.speculation_supported())
     }
 
     pub fn max_context_length(&self) -> Option<u32> {
@@ -509,7 +525,8 @@ impl<B: Backend> Transformer<B> {
             };
 
             assert_eq!(id.0 as usize, states.len());
-            states.push(self.layer(step.layer).mixer.create_empty_state(max_context_length, context)?);
+            let layer = self.layer(step.layer);
+            states.push(layer.create_empty_state(max_context_length, context)?);
         }
 
         let stream_ops =
@@ -593,7 +610,8 @@ impl<B: Backend> Transformer<B> {
             output_range,
             next_step,
         } = pass;
-        let readout_step_count = if self.schedule.has_readout_hiddens || output_range.is_some() {
+        let readout_step_count = if self.schedule.has_readout_hiddens || self.captures_output || output_range.is_some()
+        {
             self.schedule.readout_steps.len()
         } else {
             0
@@ -617,11 +635,11 @@ impl<B: Backend> Transformer<B> {
             }
 
             let layer_state = state.as_deref_mut().map(|state| {
-                let mixer_state = match step.state {
-                    StepState::Owned(state_id) => MaybeMut::Mut(state.states[state_id.0 as usize].as_mut()),
-                    StepState::Shared(state_id) => MaybeMut::Const(state.states[state_id.0 as usize].as_ref()),
+                let step_state = match step.state {
+                    StepState::Owned(state_id) => MaybeMut::Mut(&mut state.states[state_id.0 as usize]),
+                    StepState::Shared(state_id) => MaybeMut::Const(&state.states[state_id.0 as usize]),
                 };
-                (mixer_state, Some(&mut state.stream_ops[step.layer.0 as usize]))
+                (step_state, Some(&mut state.stream_ops[step.layer.0 as usize]))
             });
 
             let layer = &self.layers[step.layer.0 as usize];
@@ -642,7 +660,7 @@ impl<B: Backend> Transformer<B> {
                 .debug_group(&format!("readout step {readout_step_index} (layer {})", step.layer.0));
             let layer_state = state.as_deref_mut().map(|state| {
                 (
-                    MaybeMut::Const(state.states[step.state.0 as usize].as_ref()),
+                    MaybeMut::Const(&state.states[step.state.0 as usize]),
                     Some(&mut state.stream_ops[step.layer.0 as usize]),
                 )
             });
@@ -678,43 +696,64 @@ impl<B: Backend> Transformer<B> {
     ) -> Result<TransformerEncodeOutput<B>, TransformerEncodeError<B>> {
         let TransformerPass {
             stream,
-            hidden_features,
+            mut hidden_features,
             output_range,
             ..
         } = self.encode_steps(pass, usize::MAX, per_layer_inputs, batch_dim, state, command_buffer)?;
 
         debug_assert_eq!(hidden_features.len(), self.schedule.hidden_capture_count as usize);
-        let hidden_features = hidden_features.into_boxed_slice();
-
-        let Some(output_range) = output_range else {
-            return Ok(TransformerEncodeOutput {
-                output: None,
-                hidden_features,
-            });
-        };
-
-        let output_row_count = output_range.end - output_range.start;
-        let (hidden, row_offset) =
-            self.residual_head.readout(stream, output_range.start, output_row_count, command_buffer)?;
-        let output = match &self.output_norm {
-            Some(output_norm) => output_norm
-                .encode(&hidden, row_offset, output_row_count, None::<&mut B::ScratchBuffer>, command_buffer)
-                .map_err(TransformerEncodeError::Backend)?,
-            None if row_offset == 0 => hidden,
-            None => {
-                let row_size = hidden.size() / batch_dim.size() as usize;
-                let rows = row_offset as usize * row_size..(row_offset + output_row_count) as usize * row_size;
-                let mut output =
-                    command_buffer.allocate_scratch(rows.end - rows.start).map_err(TransformerEncodeError::Backend)?;
-                command_buffer.encode_copy((&hidden).subrange(rows), &mut output);
+        let output = match (self.captures_output, output_range) {
+            (false, None) => None,
+            (false, Some(output_range)) => Some(self.encode_output(stream, output_range, batch_dim, command_buffer)?),
+            (true, output_range) => {
+                let all_rows = self.encode_output(stream, (0..batch_dim.size()).into(), batch_dim, command_buffer)?;
+                let output = output_range
+                    .map(|output_range| Self::copy_rows(&all_rows, output_range, batch_dim, command_buffer))
+                    .transpose()?;
+                hidden_features.push(all_rows);
                 output
             },
         };
 
         Ok(TransformerEncodeOutput {
-            output: Some(output),
-            hidden_features,
+            output,
+            hidden_features: hidden_features.into_boxed_slice(),
         })
+    }
+
+    fn encode_output(
+        &self,
+        stream: ResidualStream<B>,
+        output_range: Range<u32>,
+        batch_dim: &BatchTopology<B>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<B::ScratchBuffer, TransformerEncodeError<B>> {
+        let output_row_count = output_range.end - output_range.start;
+        let (hidden, row_offset) =
+            self.residual_head.readout(stream, output_range.start, output_row_count, command_buffer)?;
+        match &self.output_norm {
+            Some(output_norm) => output_norm
+                .encode(&hidden, row_offset, output_row_count, None::<&mut B::ScratchBuffer>, command_buffer)
+                .map_err(TransformerEncodeError::Backend),
+            None if row_offset == 0 => Ok(hidden),
+            None => {
+                Self::copy_rows(&hidden, (row_offset..row_offset + output_row_count).into(), batch_dim, command_buffer)
+            },
+        }
+    }
+
+    fn copy_rows(
+        hidden: &B::ScratchBuffer,
+        rows: Range<u32>,
+        batch_dim: &BatchTopology<B>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<B::ScratchBuffer, TransformerEncodeError<B>> {
+        let row_size = hidden.size() / batch_dim.size() as usize;
+        let bytes = rows.start as usize * row_size..rows.end as usize * row_size;
+        let mut output =
+            command_buffer.allocate_scratch(bytes.end - bytes.start).map_err(TransformerEncodeError::Backend)?;
+        command_buffer.encode_copy(hidden.subrange(bytes), &mut output);
+        Ok(output)
     }
 
     pub fn start_ngram_read<'a>(

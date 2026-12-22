@@ -25,6 +25,7 @@ KERNEL(AttentionMatrixCombine)(
     const constant uint& kv_heads,
     const constant uint& num_splits,
     const constant uint& gate_row_stride OPTIONAL(has_gate),
+    const constant uint& sink_row_stride OPTIONAL(has_sinks),
     const bool has_gate SPECIALIZE,
     const bool has_sinks SPECIALIZE,
     threadgroup float row_partials[SIMDGROUPS_PER_GROUP * BD + SIMDGROUPS_PER_GROUP],
@@ -52,7 +53,8 @@ KERNEL(AttentionMatrixCombine)(
   constexpr ushort SPLITS_LOADED_TOGETHER = METAL_SIMD_SIZE / VALUES_PER_LANE;
   float rotated[VALUES_PER_LANE] = {};
   float denominator = 0.0f;
-  const float sink = has_sinks ? float(sinks[q_head_idx]) * M_LOG2E_F : -INFINITY;
+  const float sink =
+      has_sinks ? float(sinks[grouped_row_idx % params.q_len * sink_row_stride + q_head_idx]) * M_LOG2E_F : -INFINITY;
   float global_max = sink;
   for (uint split = lane; split < num_splits; split += METAL_SIMD_SIZE) {
     const uint split_row = split * split_rows + row;
@@ -124,6 +126,7 @@ KERNEL(AttentionMatrixCombine)(
       global_max,
       denominator,
       sinks,
+      sink_row_stride,
       has_sinks,
       output,
       gate,

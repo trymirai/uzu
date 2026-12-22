@@ -95,6 +95,7 @@ METAL_FUNC void attention_matrix_simd(
     const device bfloat* gate,
     uint gate_row_stride,
     const device bfloat* sinks,
+    uint sink_row_stride,
     const constant uzu::attention::AttnParams& params,
     uint query_tiles,
     uint num_splits,
@@ -103,6 +104,9 @@ METAL_FUNC void attention_matrix_simd(
     bool is_split,
     bool has_gate,
     bool has_sinks,
+    const device bfloat* relative_logits,
+    const constant uint& relative_extent,
+    bool has_relative_bias,
     const device int* selected_blocks,
     uint blocks_per_query,
     uint compression_ratio,
@@ -191,8 +195,19 @@ METAL_FUNC void attention_matrix_simd(
   const uint total =
       IS_SPARSE ? div_ceil(sparse_keys.key_count(), BK) : visible.count_until(div_ceil(params.k_len, BK));
   const uint2 split_blocks = visible.split(total, split, num_splits);
-  const uint oldest_visible =
-      window.oldest_visible(prefix_length, is_trie && is_sliding_window ? trie[query_position].height : query_position);
+  const uint query_height = is_trie ? trie[query_position].height : query_position;
+  const uint oldest_visible = window.oldest_visible(prefix_length, query_height);
+  RelativeBias relative_bias = {};
+  if (has_relative_bias) {
+    relative_bias = RelativeBias::make(
+        relative_logits,
+        relative_extent,
+        num_kv_heads * params.gqa_factor,
+        kv_head_index * params.gqa_factor + query_row / params.q_len,
+        query_position,
+        prefix_length + query_height
+    );
+  }
   Output output;
   output.clear();
   float running_max = -INFINITY;
@@ -278,11 +293,12 @@ METAL_FUNC void attention_matrix_simd(
     scores.map_coords(lane, [&](short, short col, float score) {
       return score * chunk_key_scales[chunk_offset + col];
     });
-    if (IS_SPARSE || is_sliding_window || key_base + BK > prefix_length) {
+    if (IS_SPARSE || has_relative_bias || is_sliding_window || key_base + BK > prefix_length) {
       scores.for_each_lane([&](ushort, ushort lane_col, thread float& score) {
         const uint col = lane_col / Ops::THREAD_ELEMENT_COLS * Ops::FRAGMENT_COLS + uint(position.x) +
                          lane_col % Ops::THREAD_ELEMENT_COLS;
         bool visible;
+        float bias = 0.0f;
         if constexpr (IS_SPARSE) {
           visible = chunk_rows[chunk_offset + col] >= 0;
         } else {
@@ -292,14 +308,13 @@ METAL_FUNC void attention_matrix_simd(
           if (is_trie && key >= prefix_length && key < params.k_len) {
             const auto node = trie[key - prefix_length];
             seeing_rows = RowRange::make(node.trie_start, node.trie_end);
-            if (is_sliding_window) {
-              key_position = prefix_length + node.height;
-            }
+            key_position = prefix_length + node.height;
           }
           visible = window.sees(oldest_visible, key_position) &&
                     (!(is_trie && is_causal) || seeing_rows.contains(query_position));
+          bias = relative_bias.at(key_position);
         }
-        score = visible ? score : -INFINITY;
+        score = visible ? score + bias : -INFINITY;
       });
     }
     float block_max;
@@ -365,6 +380,7 @@ METAL_FUNC void attention_matrix_simd(
           stats.x,
           stats.y,
           sinks,
+          sink_row_stride,
           has_sinks,
           output_rows,
           gate,

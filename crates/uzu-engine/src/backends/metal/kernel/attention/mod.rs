@@ -50,6 +50,11 @@ impl AttentionMetalKernel {
         config: &AttentionKernelConfig,
         use_mxu: bool,
     ) -> Result<Self, MetalError> {
+        let has_token_logit_bias = config.token_logit_bias.is_some();
+        assert!(
+            !has_token_logit_bias || config.sparse_compression_ratio.is_none(),
+            "token logit bias with sparse attention"
+        );
         let slices = (config.head_dim
             / if use_mxu {
                 kv_layout::SLICE_DIMS
@@ -83,6 +88,7 @@ impl AttentionMetalKernel {
                 is_split,
                 !is_split && config.gate_row_stride.is_some(),
                 !is_split && config.has_sinks,
+                has_token_logit_bias,
                 config.num_groups,
                 sparse.map(|(compression_ratio, _)| compression_ratio),
                 sparse.map(|(_, skip_padding)| skip_padding),
@@ -138,6 +144,7 @@ impl AttentionMetalKernel {
                         is_trie,
                         !split_kv && config.gate_row_stride.is_some(),
                         !split_kv && config.has_sinks,
+                        has_token_logit_bias,
                         config.num_groups,
                     )
                 };
@@ -219,7 +226,12 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
     fn encode(
         &self,
         input: AttentionInput<impl BufferRef<Metal>, impl BufferRef<Metal>, impl BufferRef<Metal>>,
-        arguments: AttentionArguments<'_, Metal, impl BufferRef<Metal>, impl BufferRef<Metal>, impl BufferRef<Metal>>,
+        arguments: AttentionArguments<
+            impl BufferRef<Metal>,
+            impl BufferRef<Metal>,
+            impl BufferRef<Metal>,
+            impl BufferRef<Metal>,
+        >,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<<Metal as Backend>::ScratchBuffer, MetalError> {
         let command_buffer = &mut *command_buffer.debug_group("attention core");
@@ -230,7 +242,15 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
             cache,
             gate,
             sinks,
+            relative_logits,
         } = arguments;
+        assert_eq!(
+            relative_logits.is_some(),
+            self.config.token_logit_bias.is_some(),
+            "relative_logits must match AttentionKernelConfig::token_logit_bias"
+        );
+        let relative_extent = self.config.token_logit_bias.map(|bias| bias.relative_extent);
+        let sink_row_stride = sinks.map(|_| self.config.token_logit_bias.map_or(0, |bias| bias.sink_row_stride));
         let config = &self.config;
         let (head_dim, num_q_heads, num_groups) = (config.head_dim, config.num_q_heads, config.num_groups);
         let prefix_len = cache.prefix_len();
@@ -313,10 +333,10 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
             .and_then(|(tile, _)| tile.kernels.output.as_ref())
             .map(|kernels| &kernels[trie_index]);
         let direct_output = direct_vector || matrix_output.is_some();
-        let (output_gate, output_gate_stride, output_sinks) = if direct_output {
-            (gate, config.gate_row_stride, sinks)
+        let (output_gate, output_gate_stride, output_sinks, output_sink_row_stride) = if direct_output {
+            (gate, config.gate_row_stride, sinks, sink_row_stride)
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
         let mut partials = if direct_output {
             None
@@ -332,7 +352,10 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
             command_buffer.allocate_scratch_for_shape(&[suffix_length, num_q_heads, head_dim], config.data_type)?;
         if let Some((tile, query_tiles)) = matrix {
             let kernel = matrix_output.unwrap_or(&tile.kernels.split[trie_index]);
-            let prefix = tile.mask_free_split.as_ref().filter(|_| !direct_output);
+            let prefix = tile
+                .mask_free_split
+                .as_ref()
+                .filter(|_| !direct_output && (trie.is_none() || relative_logits.is_none()));
             let prefix_splits = prefix.map_or(0, |_| {
                 (0..num_splits)
                     .take_while(|split| ((split + 1) * params.nk / num_splits) * kv_layout::TILE_KEYS <= params.q_off)
@@ -374,6 +397,9 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
                     output_gate,
                     output_gate_stride,
                     output_sinks,
+                    output_sink_row_stride,
+                    relative_logits,
+                    relative_extent,
                     params,
                     query_tiles,
                     num_splits,
@@ -410,6 +436,9 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
                 output_gate,
                 output_sinks,
                 output_gate_stride,
+                output_sink_row_stride,
+                relative_logits,
+                relative_extent,
                 params,
                 split_rows,
                 num_splits,
@@ -431,6 +460,7 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
                 num_groups,
                 num_splits,
                 config.gate_row_stride,
+                sink_row_stride,
                 command_buffer,
             );
         }

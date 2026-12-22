@@ -31,6 +31,9 @@ KERNEL(AttentionVector)(
     const device T* gate OPTIONAL(!SPLIT_KV && has_gate),
     const device T* sinks OPTIONAL(!SPLIT_KV && has_sinks),
     const constant uint& gate_row_stride OPTIONAL(!SPLIT_KV && has_gate),
+    const constant uint& sink_row_stride OPTIONAL(!SPLIT_KV && has_sinks),
+    const device bfloat* relative_logits OPTIONAL(has_relative_bias),
+    const constant uint& relative_extent OPTIONAL(has_relative_bias),
     const constant uzu::attention::AttnParams& params,
     const constant uint& rows,
     const constant uint& num_splits,
@@ -40,6 +43,7 @@ KERNEL(AttentionVector)(
     const bool is_trie SPECIALIZE,
     const bool has_gate SPECIALIZE,
     const bool has_sinks SPECIALIZE,
+    const bool has_relative_bias SPECIALIZE,
     const uint num_kv_heads SPECIALIZE,
     const ThreadContext thread_context,
     const uint group GROUPS(rows.div_ceil(4 * QUERIES)),
@@ -68,11 +72,22 @@ KERNEL(AttentionVector)(
   float4 result[QUERIES][N] = {};
   float maximum[QUERIES];
   float denominator[QUERIES];
+  RelativeBias relative_biases[QUERIES] = {};
   METAL_PRAGMA_UNROLL
   for (uint q = 0; q < QUERIES; ++q) {
     q_position[q] = (row + q) % params.q_len;
-    oldest_visible[q] =
-        window.oldest_visible(prefix_length, is_trie && is_sliding_window ? trie[q_position[q]].height : q_position[q]);
+    const uint query_height = is_trie ? trie[q_position[q]].height : q_position[q];
+    if (has_relative_bias) {
+      relative_biases[q] = RelativeBias::make(
+          relative_logits,
+          relative_extent,
+          num_kv_heads * params.gqa_factor,
+          (row + q) / params.q_len,
+          q_position[q],
+          prefix_length + query_height
+      );
+    }
+    oldest_visible[q] = window.oldest_visible(prefix_length, query_height);
     query_scale[q] = float(query_scales[row + q]) * params.scale * M_LOG2E_F;
     maximum[q] = -INFINITY;
     denominator[q] = 0.0f;
@@ -119,9 +134,7 @@ KERNEL(AttentionVector)(
       if (is_trie && key >= prefix_length && key < params.k_len) {
         const auto node = trie[key - prefix_length];
         seeing_rows[i] = RowRange::make(node.trie_start, node.trie_end);
-        if (is_sliding_window) {
-          key_positions[i] = prefix_length + node.height;
-        }
+        key_positions[i] = prefix_length + node.height;
       }
     }
     float4 probabilities[QUERIES];
@@ -138,7 +151,9 @@ KERNEL(AttentionVector)(
         const bool visible = window.sees(oldest_visible[q], key_positions[i]) &&
                              (!(is_trie && is_causal) || seeing_rows[i].contains(q_position[q]));
         const size_t scale_index = shape.scale_index(key, kv_head);
-        scores[q][i] = visible ? scores[q][i] * query_scale[q] * float(key_scales[scale_index]) : -INFINITY;
+        const float score =
+            scores[q][i] * query_scale[q] * float(key_scales[scale_index]) + relative_biases[q].at(key_positions[i]);
+        scores[q][i] = visible ? score : -INFINITY;
         value_scale[i] = visible ? float(value_scales[scale_index]) : 0.0f;
       }
       const float tile_max =
@@ -206,6 +221,7 @@ KERNEL(AttentionVector)(
           maximum[q],
           denominator[q],
           sinks,
+          sink_row_stride,
           has_sinks,
           output,
           gate,

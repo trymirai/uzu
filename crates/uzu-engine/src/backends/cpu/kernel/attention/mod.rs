@@ -43,7 +43,12 @@ impl AttentionKernel<Cpu> for AttentionCpuKernel {
     fn encode(
         &self,
         input: AttentionInput<impl BufferRef<Cpu>, impl BufferRef<Cpu>, impl BufferRef<Cpu>>,
-        arguments: AttentionArguments<'_, Cpu, impl BufferRef<Cpu>, impl BufferRef<Cpu>, impl BufferRef<Cpu>>,
+        arguments: AttentionArguments<
+            impl BufferRef<Cpu>,
+            impl BufferRef<Cpu>,
+            impl BufferRef<Cpu>,
+            impl BufferRef<Cpu>,
+        >,
         command_buffer: &mut CpuCommandBufferEncoding,
     ) -> Result<<Cpu as Backend>::ScratchBuffer, CpuError> {
         compute::encode(input, arguments, self.config, command_buffer)
