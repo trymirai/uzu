@@ -47,7 +47,9 @@ use crate::{
         local::{Config as LocalRegistryConfig, Registry as LocalRegistry},
         mirai::{Backend as MiraiBackend, REGISTRY_URL, Registry as MiraiRegistry, RegistryMode},
     },
-    storage::{BearerToken, Config as StorageConfig, DownloadState, HUGGING_FACE_URL, Storage, StorageError},
+    storage::{
+        BearerToken, Config as StorageConfig, DownloadState, HUGGING_FACE_URL, MODELSCOPE_URL, Storage, StorageError,
+    },
 };
 
 type SharedRegistry = Arc<dyn Registry<Error = RegistryError>>;
@@ -69,13 +71,14 @@ impl Engine {
     /// models here, and whatever needs a listing waits for it. A registry keeps the listing it
     /// got for as long as the engine lives; one that got none tries again when next asked.
     pub async fn new(config: EngineConfig) -> Result<Self, EngineError> {
-        Self::new_with_endpoints(config, REGISTRY_URL, HUGGING_FACE_URL).await
+        Self::new_with_endpoints(config, REGISTRY_URL, HUGGING_FACE_URL, MODELSCOPE_URL).await
     }
 
     async fn new_with_endpoints(
         config: EngineConfig,
         registry_url: &str,
         hugging_face_url: &str,
+        modelscope_url: &str,
     ) -> Result<Self, EngineError> {
         let runtime_handle = RuntimeHandle::try_current().map_err(|error| EngineError::TokioError {
             message: error.to_string(),
@@ -105,6 +108,7 @@ impl Engine {
                         download_manager_type: config.download_manager_type,
                         huggingface_url: hugging_face_url.to_string(),
                         huggingface_api_key: config.huggingface_api_key.map(BearerToken::from),
+                        modelscope_url: modelscope_url.to_string(),
                     },
                 )
                 .await?,

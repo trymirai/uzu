@@ -1,6 +1,6 @@
 use http::{
     Method,
-    header::{CONTENT_LENGTH, RANGE},
+    header::{AUTHORIZATION, CONTENT_LENGTH, RANGE},
 };
 use tokio::{io::AsyncReadExt, net::TcpStream};
 
@@ -15,7 +15,9 @@ pub struct Request {
     pub method: Method,
     /// The request path without its query string.
     pub path: String,
+    pub query: Option<String>,
     pub range: Option<String>,
+    pub authorization: Option<String>,
 }
 
 pub(crate) async fn read_request(stream: &mut TcpStream) -> Result<Request> {
@@ -43,7 +45,10 @@ pub(crate) async fn read_request(stream: &mut TcpStream) -> Result<Request> {
     let method =
         Method::from_bytes(parsed.method.ok_or(Error::MissingRequestMethod)?.as_bytes()).map_err(http::Error::from)?;
     let target = parsed.path.ok_or(Error::MissingRequestPath)?;
-    let path = target.split_once('?').map_or(target, |(path, _query)| path).to_string();
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path.to_string(), Some(query.to_string())),
+        None => (target.to_string(), None),
+    };
     let header = |name: http::HeaderName| {
         parsed
             .headers
@@ -53,6 +58,7 @@ pub(crate) async fn read_request(stream: &mut TcpStream) -> Result<Request> {
             .map(str::to_string)
     };
     let range = header(RANGE);
+    let authorization = header(AUTHORIZATION);
     let body_length = header(CONTENT_LENGTH).and_then(|length| length.parse::<usize>().ok()).unwrap_or(0);
 
     // Closing a socket with unread data resets the connection before the client reads the response.
@@ -68,6 +74,8 @@ pub(crate) async fn read_request(stream: &mut TcpStream) -> Result<Request> {
     Ok(Request {
         method,
         path,
+        query,
         range,
+        authorization,
     })
 }

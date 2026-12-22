@@ -1,6 +1,6 @@
 use std::sync::{Mutex, PoisonError};
 
-use shoji::types::model::{Model, ModelAccessibility, ModelIdentifier, ModelSource};
+use shoji::types::model::{Model, ModelAccessibility, ModelIdentifier, ModelSource, RegistryProvider};
 use tokio::sync::{Mutex as TokioMutex, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -14,16 +14,21 @@ pub struct Revision {
 }
 
 impl Revision {
-    pub fn of(model: &Model) -> Result<Self, StorageError> {
+    pub fn of(model: &Model) -> Result<(Self, RegistryProvider), StorageError> {
         match &model.accessibility {
             ModelAccessibility::OnDevice {
-                source: ModelSource::Registry {
-                    commit_hash,
+                source:
+                    ModelSource::Registry {
+                        commit_hash,
+                        provider,
+                    },
+            } if is_commit_hash(commit_hash) => Ok((
+                Self {
+                    repository: model.identifier.clone(),
+                    commit: commit_hash.clone(),
                 },
-            } if is_commit_hash(commit_hash) => Ok(Self {
-                repository: model.identifier.clone(),
-                commit: commit_hash.clone(),
-            }),
+                *provider,
+            )),
             _ => Err(StorageError::UnsupportedModel {
                 identifier: model.identifier.clone(),
             }),
