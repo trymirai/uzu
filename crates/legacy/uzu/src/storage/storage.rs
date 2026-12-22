@@ -11,7 +11,7 @@ use kiban::{
     fs::{FileLock, FileLockMode, asyn as fs},
     rt::RuntimeHandle,
 };
-use shoji::types::model::{Checkpoint, Model, ModelIdentifier};
+use shoji::types::model::{Checkpoint, Model, ModelIdentifier, RegistryProvider};
 use tokio::sync::{broadcast, watch};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_util::sync::CancellationToken;
@@ -50,10 +50,10 @@ pub(super) struct Shared {
     directory: Arc<Directory>,
     checkouts: Checkouts,
     /// A commit never changes, so its file list is asked for once.
-    manifests: Mutex<HashMap<Revision, Arc<Manifest>>>,
+    manifests: Mutex<HashMap<(RegistryProvider, Revision), Arc<Manifest>>>,
     /// Revisions the hub would not list when their state was read. Reading a state is frequent
     /// and must stay quick, so it does not ask again; a download does.
-    unlisted: Mutex<HashSet<Revision>>,
+    unlisted: Mutex<HashSet<(RegistryProvider, Revision)>>,
     entries: Mutex<HashMap<Revision, Arc<Entry>>>,
     events: broadcast::Sender<(ModelIdentifier, DownloadState)>,
 }
@@ -67,10 +67,11 @@ impl Storage {
         if cfg!(target_family = "wasm") && config.mode == StorageMode::ContentAddressed {
             return Err(StorageError::UnsupportedMode {});
         }
-        let hub =
-            Hub::new(&config.huggingface_url, config.huggingface_api_key).map_err(|message| StorageError::Io {
+        let hub = Hub::new(&config.huggingface_url, config.huggingface_api_key, &config.modelscope_url).map_err(
+            |message| StorageError::Io {
                 message,
-            })?;
+            },
+        )?;
         let mode = config.mode;
         let directory = Directory::open(config.base_path, async |path: &Path| {
             // Format 0 keeps every model in place. An engine that keeps models in a store finds
@@ -111,9 +112,9 @@ impl Storage {
         &self,
         model: &Model,
     ) -> Result<DownloadState, StorageError> {
-        let entry = self.shared.entry(model).await?;
+        let (entry, provider) = self.shared.entry(model).await?;
         if entry.running().is_none() {
-            entry.publish_if_idle(self.shared.idle_state(&entry).await);
+            entry.publish_if_idle(self.shared.idle_state(&entry, provider).await);
         }
         Ok(entry.state())
     }
@@ -123,7 +124,7 @@ impl Storage {
         &self,
         model: &Model,
     ) -> Result<watch::Receiver<DownloadState>, StorageError> {
-        Ok(self.shared.entry(model).await?.watch())
+        Ok(self.shared.entry(model).await?.0.watch())
     }
 
     /// Starts downloading the model, or continues where an earlier attempt stopped.
@@ -147,7 +148,7 @@ impl Storage {
         &self,
         model: &Model,
     ) -> Result<(), StorageError> {
-        let entry = self.shared.entry(model).await?;
+        let (entry, _) = self.shared.entry(model).await?;
         let _control = entry.control.lock().await;
         entry.stop().await;
         Ok(())
@@ -177,7 +178,7 @@ impl Storage {
         &self,
         model: &Model,
     ) -> Result<Checkpoint, StorageError> {
-        let entry = self.shared.entry(model).await?;
+        let (entry, _) = self.shared.entry(model).await?;
         let not_downloaded = || StorageError::NotDownloaded {
             identifier: model.identifier.clone(),
         };
@@ -198,7 +199,7 @@ impl Storage {
         &self,
         model: &Model,
     ) -> Option<Checkpoint> {
-        let entry = self.shared.entry(model).await.ok()?;
+        let (entry, _) = self.shared.entry(model).await.ok()?;
         if !entry.is_downloaded().await {
             return None;
         }
@@ -220,10 +221,10 @@ impl Storage {
         &self,
         model: &Model,
     ) -> Result<Vec<String>, StorageError> {
-        let entry = self.shared.entry(model).await?;
+        let (entry, provider) = self.shared.entry(model).await?;
         let discarded = verify::verify(&self.shared, &entry).await?;
         if !discarded.is_empty() {
-            entry.publish_if_idle(self.shared.idle_state(&entry).await);
+            entry.publish_if_idle(self.shared.idle_state(&entry, provider).await);
         }
         Ok(discarded)
     }
@@ -240,7 +241,7 @@ impl Storage {
         let Checkouts::Stored(store) = &self.shared.checkouts else {
             return;
         };
-        let listed = listed.iter().filter_map(|model| store.layout(&Revision::of(model).ok()?));
+        let listed = listed.iter().filter_map(|model| store.layout(&Revision::of(model).ok()?.0));
         let listed = listed.collect::<Vec<_>>();
         for layout in &listed {
             store.mark_used(layout).await;
@@ -256,7 +257,7 @@ impl Storage {
         model: &Model,
         kind: OperationKind,
     ) -> Result<Outcome, StorageError> {
-        let entry = self.shared.entry(model).await?;
+        let (entry, provider) = self.shared.entry(model).await?;
         let _control = entry.control.lock().await;
         if let Some((running, outcome)) = entry.running()
             && running == kind
@@ -265,10 +266,10 @@ impl Storage {
         }
         entry.stop().await;
         if kind == OperationKind::Download && entry.is_downloaded().await {
-            entry.publish_if_idle(self.shared.idle_state(&entry).await);
+            entry.publish_if_idle(self.shared.idle_state(&entry, provider).await);
             return Ok(watch::channel(Some(Ok(()))).1);
         }
-        Ok(Shared::run(&self.shared, &entry, kind))
+        Ok(Shared::run(&self.shared, &entry, provider, kind))
     }
 }
 
@@ -284,54 +285,58 @@ impl Shared {
     /// The file list of a revision: from the record of a checkout that is at it, else from the hub.
     pub async fn manifest(
         &self,
+        provider: RegistryProvider,
         revision: &Revision,
         record: Option<&Record>,
     ) -> Result<Arc<Manifest>, StorageError> {
-        if let Some(manifest) = self.known_manifest(revision, record) {
+        if let Some(manifest) = self.known_manifest(provider, revision, record) {
             return Ok(manifest);
         }
-        let manifest = self.hub.manifest(&revision.repository, &revision.commit).await.map_err(|message| {
-            StorageError::UnableToListFiles {
-                identifier: revision.repository.clone(),
-                message,
-            }
-        })?;
-        Ok(self.manifests().entry(revision.clone()).or_insert_with(|| Arc::new(manifest)).clone())
+        let manifest =
+            self.hub.manifest(provider, &revision.repository, &revision.commit).await.map_err(|message| {
+                StorageError::UnableToListFiles {
+                    identifier: revision.repository.clone(),
+                    message,
+                }
+            })?;
+        Ok(self.manifests().entry((provider, revision.clone())).or_insert_with(|| Arc::new(manifest)).clone())
     }
 
     /// The file list of a revision, when no request is needed for it.
     fn known_manifest(
         &self,
+        provider: RegistryProvider,
         revision: &Revision,
         record: Option<&Record>,
     ) -> Option<Arc<Manifest>> {
         let mut manifests = self.manifests();
-        if let Some(manifest) = manifests.get(revision) {
+        if let Some(manifest) = manifests.get(&(provider, revision.clone())) {
             return Some(manifest.clone());
         }
         let record = record.filter(|record| record.manifest.commit == revision.commit)?;
-        Some(manifests.entry(revision.clone()).or_insert_with(|| Arc::new(record.manifest.clone())).clone())
+        Some(manifests.entry((provider, revision.clone())).or_insert_with(|| Arc::new(record.manifest.clone())).clone())
     }
 
     async fn entry(
         &self,
         model: &Model,
-    ) -> Result<Arc<Entry>, StorageError> {
-        let revision = Revision::of(model)?;
+    ) -> Result<(Arc<Entry>, RegistryProvider), StorageError> {
+        let (revision, provider) = Revision::of(model)?;
         if let Some(entry) = self.entries().get(&revision) {
-            return Ok(entry.clone());
+            return Ok((entry.clone(), provider));
         }
         let layout = self.layout(&revision).ok_or_else(|| StorageError::UnsupportedModel {
             identifier: model.identifier.clone(),
         })?;
-        let state = self.disk_state(&revision, &layout).await;
+        let state = self.disk_state(&revision, provider, &layout).await;
         let entry = Arc::new(Entry::new(revision.clone(), layout, state, self.events.clone()));
-        Ok(self.entries().entry(revision).or_insert(entry).clone())
+        Ok((self.entries().entry(revision).or_insert(entry).clone(), provider))
     }
 
     fn run(
         shared: &Arc<Self>,
         entry: &Arc<Entry>,
+        provider: RegistryProvider,
         kind: OperationKind,
     ) -> Outcome {
         let cancel = CancellationToken::new();
@@ -344,7 +349,7 @@ impl Shared {
                 let (shared, entry, cancel) = (shared.clone(), entry.clone(), cancel.clone());
                 async move {
                     let result = match kind {
-                        OperationKind::Download => download::download(&shared, &entry, &cancel).await,
+                        OperationKind::Download => download::download(&shared, &entry, provider, &cancel).await,
                         OperationKind::Delete => download::delete(&shared, &entry, &cancel).await,
                     };
                     shared.tidy().await;
@@ -355,7 +360,7 @@ impl Shared {
                             entry.fail(error.to_string());
                         },
                     }
-                    entry.publish(shared.idle_state(&entry).await);
+                    entry.publish(shared.idle_state(&entry, provider).await);
                     finish.send_replace(Some(result));
                 }
             });
@@ -372,8 +377,9 @@ impl Shared {
     async fn idle_state(
         &self,
         entry: &Entry,
+        provider: RegistryProvider,
     ) -> DownloadState {
-        let state = self.disk_state(&entry.revision, &entry.layout).await;
+        let state = self.disk_state(&entry.revision, provider, &entry.layout).await;
         match entry.last_failure() {
             Some(message) if !state.is_downloaded() => DownloadState {
                 phase: DownloadPhase::Error {
@@ -389,17 +395,18 @@ impl Shared {
     async fn disk_state(
         &self,
         revision: &Revision,
+        provider: RegistryProvider,
         layout: &Layout,
     ) -> DownloadState {
         let record = Record::read(layout).await;
-        let manifest = match self.known_manifest(revision, record.as_ref()) {
+        let manifest = match self.known_manifest(provider, revision, record.as_ref()) {
             Some(manifest) => Some(manifest),
-            None if self.unlisted().contains(revision) => None,
-            None => match self.manifest(revision, None).await {
+            None if self.unlisted().contains(&(provider, revision.clone())) => None,
+            None => match self.manifest(provider, revision, None).await {
                 Ok(manifest) => Some(manifest),
                 Err(error) => {
                     tracing::warn!(%error, "model size unknown");
-                    self.unlisted().insert(revision.clone());
+                    self.unlisted().insert((provider, revision.clone()));
                     None
                 },
             },
@@ -478,11 +485,11 @@ impl Shared {
         }
     }
 
-    fn manifests(&self) -> std::sync::MutexGuard<'_, HashMap<Revision, Arc<Manifest>>> {
+    fn manifests(&self) -> std::sync::MutexGuard<'_, HashMap<(RegistryProvider, Revision), Arc<Manifest>>> {
         self.manifests.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn unlisted(&self) -> std::sync::MutexGuard<'_, HashSet<Revision>> {
+    fn unlisted(&self) -> std::sync::MutexGuard<'_, HashSet<(RegistryProvider, Revision)>> {
         self.unlisted.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

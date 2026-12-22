@@ -52,7 +52,7 @@ pub use directory::FORMAT_VERSION;
 pub use download_manager::{BearerToken, DownloadManagerType};
 pub use error::StorageError;
 pub use hash::is_commit_hash;
-pub use hub::HUGGING_FACE_URL;
+pub use hub::{HUGGING_FACE_URL, MODELSCOPE_URL};
 pub use mode::StorageMode;
 pub use path::default_base_path;
 pub use state::{DownloadPhase, DownloadState};

@@ -9,7 +9,7 @@ use mock_registry::{CatalogEntry, MockRegistry, StatusCode};
 use uzu::{
     registry::mirai::{Backend, OfflineReason, Registry, RegistryMode},
     traits::Registry as _,
-    types::model::{ModelAccessibility, ModelSource},
+    types::model::{ModelAccessibility, ModelSource, RegistryProvider},
 };
 
 const TOOLCHAIN: &str = "1.2.3";
@@ -23,6 +23,21 @@ fn entry(
         repository: repository.to_string(),
         commit: commit.to_string(),
         toolchain_version: toolchain_version.to_string(),
+        provider: None,
+    }
+}
+
+fn entry_with_provider(
+    repository: &str,
+    commit: &str,
+    toolchain_version: &str,
+    provider: &str,
+) -> CatalogEntry {
+    CatalogEntry {
+        repository: repository.to_string(),
+        commit: commit.to_string(),
+        toolchain_version: toolchain_version.to_string(),
+        provider: Some(provider.to_string()),
     }
 }
 
@@ -54,10 +69,31 @@ async fn commits(registry: &Registry) -> Vec<(String, String)> {
         .into_iter()
         .map(|model| match model.accessibility {
             ModelAccessibility::OnDevice {
-                source: ModelSource::Registry {
-                    commit_hash,
-                },
+                source:
+                    ModelSource::Registry {
+                        commit_hash,
+                        ..
+                    },
             } => (model.identifier, commit_hash),
+            accessibility => panic!("unexpected accessibility: {accessibility:?}"),
+        })
+        .collect()
+}
+
+async fn sources(registry: &Registry) -> Vec<(String, String, RegistryProvider)> {
+    registry
+        .models()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|model| match model.accessibility {
+            ModelAccessibility::OnDevice {
+                source:
+                    ModelSource::Registry {
+                        commit_hash,
+                        provider,
+                    },
+            } => (model.identifier, commit_hash, provider),
             accessibility => panic!("unexpected accessibility: {accessibility:?}"),
         })
         .collect()
@@ -208,4 +244,75 @@ async fn registry_without_a_catalog_tries_again_when_asked_and_then_keeps_what_i
     server.list(&[entry("mock/Tiny-1B", &commit('b'), TOOLCHAIN)]);
     assert_eq!(commits(&registry).await, [("mock/Tiny-1B".to_string(), commit('a'))]);
     assert_eq!(server.catalog_requests().len(), requests, "a loaded catalog is never requested again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repository_provider_defaults_to_huggingface_and_rejects_unknown_providers() {
+    let server = MockRegistry::start().await.unwrap();
+    server.list(&[
+        entry("mock/Default-1B", &commit('a'), TOOLCHAIN),
+        entry_with_provider("mock/Hf-1B", &commit('b'), TOOLCHAIN, "huggingface"),
+        entry_with_provider("mock/Ms-1B", &commit('c'), TOOLCHAIN, "modelscope"),
+        entry_with_provider("mock/Unknown-1B", &commit('d'), TOOLCHAIN, "github"),
+    ]);
+    let cache = tempfile::tempdir().unwrap();
+
+    let registry = registry(cache.path(), server.registry_url(), TOOLCHAIN);
+
+    assert_eq!(
+        sources(&registry).await,
+        [
+            ("mock/Default-1B".to_string(), commit('a'), RegistryProvider::HuggingFace),
+            ("mock/Hf-1B".to_string(), commit('b'), RegistryProvider::HuggingFace),
+            ("mock/Ms-1B".to_string(), commit('c'), RegistryProvider::ModelScope),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_override_replaces_catalog_provider_online_and_offline() {
+    let server = MockRegistry::start().await.unwrap();
+    server.list(&[
+        entry_with_provider("mock/Hf-1B", &commit('a'), TOOLCHAIN, "huggingface"),
+        entry_with_provider("mock/Ms-1B", &commit('b'), TOOLCHAIN, "modelscope"),
+    ]);
+    let registry_url = server.registry_url();
+    let cache = tempfile::tempdir().unwrap();
+
+    let overridden = Registry::builder()
+        .backend(Backend {
+            identifier: "uzu".to_string(),
+            version: TOOLCHAIN.to_string(),
+        })
+        .cache_path(cache.path().to_path_buf())
+        .registry_url(registry_url.clone())
+        .provider_override(RegistryProvider::ModelScope)
+        .build()
+        .unwrap();
+    assert_eq!(
+        sources(&overridden).await,
+        [
+            ("mock/Hf-1B".to_string(), commit('a'), RegistryProvider::ModelScope),
+            ("mock/Ms-1B".to_string(), commit('b'), RegistryProvider::ModelScope),
+        ]
+    );
+
+    drop(server);
+    let offline = Registry::builder()
+        .backend(Backend {
+            identifier: "uzu".to_string(),
+            version: TOOLCHAIN.to_string(),
+        })
+        .cache_path(cache.path().to_path_buf())
+        .registry_url(registry_url)
+        .provider_override(RegistryProvider::HuggingFace)
+        .build()
+        .unwrap();
+    assert_eq!(
+        sources(&offline).await,
+        [
+            ("mock/Hf-1B".to_string(), commit('a'), RegistryProvider::HuggingFace),
+            ("mock/Ms-1B".to_string(), commit('b'), RegistryProvider::HuggingFace),
+        ]
+    );
 }

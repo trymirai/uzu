@@ -7,6 +7,7 @@ use std::{
 use download_manager::{DownloadPhase as TransferPhase, DownloadTaskRequest};
 use futures::StreamExt;
 use kiban::fs::{FileLock, FileLockMode, asyn as fs};
+use shoji::types::model::RegistryProvider;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -28,6 +29,7 @@ use super::{
 pub async fn download(
     shared: &Shared,
     entry: &Entry,
+    provider: RegistryProvider,
     cancel: &CancellationToken,
 ) -> Result<(), StorageError> {
     let layout = &entry.layout;
@@ -35,7 +37,7 @@ pub async fn download(
     if existing.as_ref().is_some_and(|record| record.manifest.commit == entry.revision.commit && record.is_complete()) {
         return Ok(());
     }
-    let manifest = shared.manifest(&entry.revision, existing.as_ref()).await?;
+    let manifest = shared.manifest(provider, &entry.revision, existing.as_ref()).await?;
     let total_bytes = manifest.total_bytes();
     let downloading = |downloaded_bytes: u64| DownloadState {
         total_bytes: Some(total_bytes as i64),
@@ -52,8 +54,10 @@ pub async fn download(
 
     for file in record.missing().cloned().collect::<Vec<_>>() {
         let downloaded_bytes = record.downloaded_bytes();
-        fetch(shared, entry, &file, cancel, |file_bytes| entry.publish(downloading(downloaded_bytes + file_bytes)))
-            .await?;
+        fetch(shared, entry, provider, &file, cancel, |file_bytes| {
+            entry.publish(downloading(downloaded_bytes + file_bytes))
+        })
+        .await?;
         record.downloaded.insert(file.path.clone());
         record.write(layout).await?;
         entry.publish(downloading(record.downloaded_bytes()));
@@ -149,6 +153,7 @@ async fn sweep(
 async fn fetch(
     shared: &Shared,
     entry: &Entry,
+    provider: RegistryProvider,
     file: &ManifestFile,
     cancel: &CancellationToken,
     on_progress: impl Fn(u64),
@@ -164,8 +169,8 @@ async fn fetch(
     };
     let request = DownloadTaskRequest::file()
         .destination(&content)
-        .source_url(shared.hub.file_url(&entry.revision.repository, &entry.revision.commit, &file.path))
-        .maybe_bearer_token(shared.hub.token().cloned())
+        .source_url(shared.hub.file_url(provider, &entry.revision.repository, &entry.revision.commit, &file.path))
+        .maybe_bearer_token(shared.hub.token(provider).cloned())
         .expected_bytes(file.size)
         .build();
     let transfer = shared.transfers.download_task(request).await?;
