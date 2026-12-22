@@ -14,7 +14,8 @@ use crate::backends::{
         command_buffer::MetalCommandBufferEncoding,
         gpu_types::gemm::{GemmAlignment, GemmTiling, TRELLIS_DECODE_MAX_BATCH},
         kernel::{
-            GemmTrellisDecodeMetalKernel, GemmTrellisMetalKernel, GemmTrellisReduceMetalKernel,
+            GemmTailBitingDecodeMetalKernel, GemmTrellisDecodeMetalKernel, GemmTrellisMetalKernel,
+            GemmTrellisReduceMetalKernel,
             matmul::{
                 MatmulMetalError,
                 gemm::{GemmEngine, GemmPlan},
@@ -47,6 +48,7 @@ fn specialization_constants(layout: TrellisLayout) -> (bool, u32, u32, u32, u32,
 pub struct TrellisGemm {
     kernels: KernelCache<(GemmTiling, TrellisLayout, GemmAlignment, bool, bool), GemmTrellisMetalKernel>,
     decode_kernels: KernelCache<(TrellisLayout, DecodeTile), GemmTrellisDecodeMetalKernel>,
+    tail_biting_decode_kernels: KernelCache<(TrellisLayout, DecodeTile), GemmTailBitingDecodeMetalKernel>,
     reduce_kernels: [OnceLock<GemmTrellisReduceMetalKernel>; 2],
 }
 
@@ -121,7 +123,6 @@ impl TrellisGemm {
             ) if plan.engine == GemmEngine::Mxu
                 && !shape.gathered
                 && k.is_multiple_of(16)
-                && t.layout.fine_bits != 0
                 && Some(quantization) == ActivationQuantization::per_row(k) =>
             {
                 (values.subrange(..), Some(sums), Some(scales), None, Some(t.params))
@@ -146,18 +147,44 @@ impl TrellisGemm {
                 full: m.is_multiple_of(tokens) && n.is_multiple_of(16),
                 gathered: shape.gathered,
             };
+            if let Some(params) = tail_params {
+                let kernel = self.tail_biting_decode_kernels.get_or_try_insert((layout, tile), || {
+                    GemmTailBitingDecodeMetalKernel::new(
+                        command_buffer.context(),
+                        tile.tokens,
+                        tile.full,
+                        coarse_bits,
+                        fine_bits,
+                    )
+                })?;
+                kernel.encode(
+                    activations,
+                    codes,
+                    row_scales,
+                    params,
+                    arguments.output.values,
+                    m,
+                    k,
+                    n,
+                    output_stride,
+                    command_buffer,
+                );
+                return Ok(());
+            }
+            let (Some(column_group_sums), Some(activation_scales), Some(codebook)) =
+                (column_group_sums, activation_scales, codebook)
+            else {
+                return Err(unsupported());
+            };
             let kernel = self.decode_kernels.get_or_try_insert((layout, tile), || {
                 GemmTrellisDecodeMetalKernel::new(
                     command_buffer.context(),
-                    tail_biting,
                     tile.tokens,
                     tile.full,
                     tile.gathered,
                     vector_width,
                     transition_bits,
                     restart_columns,
-                    coarse_bits,
-                    fine_bits,
                 )
             })?;
             kernel.encode(
@@ -167,7 +194,6 @@ impl TrellisGemm {
                 codes,
                 row_scales,
                 codebook,
-                tail_params,
                 gather.map(|g| g.indices),
                 gather.map(|g| g.first_row),
                 gather.map(|g| g.row_count),

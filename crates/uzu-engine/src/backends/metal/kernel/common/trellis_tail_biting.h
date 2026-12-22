@@ -317,87 +317,55 @@ struct Fine3Pair {
   }
 };
 
+// SIMD lanes of a 16-row slab, in cooperative-matrix order: eight row pairs by four K tiles.
+struct PairLane {
+  uint pair, tile, previous;
+
+  static METAL_FUNC PairLane from(uint lane) {
+    const uint pair = ((lane >> 2) & 4) | ((lane >> 1) & 3);
+    const uint previous = (pair + 7) & 7;
+    return {pair, ((lane >> 2) & 2) | (lane & 1), ((previous & 4) << 2) | (lane & 9) | ((previous & 3) << 1)};
+  }
+};
+
+// Two rows of one tile, held in registers for every rate with a dedicated window.
 struct Pair {
   const device uint* tile;
-  uint prev;
-  uint2 words;
+  uint4 words;
   uint3 group;
 
-  static METAL_FUNC Pair load(const device uint* tile, uint pair, uint fine_bits) {
-    if (fine_bits != 3)
-      return {tile, 0, 0, 0};
-    const uint row = 2 * pair;
-    return {
-        tile,
-        tile[(row + 15) % 16],
-        *reinterpret_cast<const device uint2*>(tile + row),
-        *reinterpret_cast<const device packed_uint3*>(tile + 16 + 3 * pair)
-    };
+  static METAL_FUNC Pair load(const device uint* tile, PairLane lane, uint coarse_bits, uint fine_bits) {
+    const auto u1 = [](const device uint* p) { return *p; };
+    const auto u2 = [](const device uint* p) { return *reinterpret_cast<const device uint2*>(p); };
+    const uint pair = lane.pair, previous = lane.previous;
+    if (fine_bits == 0 && coarse_bits == 8) {
+      const auto window = Coarse8Pair::from_raw(Coarse8Pair::load_raw(tile, pair, u1, u2), pair, previous);
+      return {tile, uint4(window.prev, window.words, 0), 0};
+    }
+    if (fine_bits == 0 && coarse_bits == 10)
+      return {tile, Coarse10Pair::from_raw(Coarse10Pair::load_raw(tile, pair, u1, u2), pair, previous).w, 0};
+    if (fine_bits == 0 && coarse_bits == 12)
+      return {tile, Coarse12Pair::from_raw(Coarse12Pair::load_raw(tile, pair, u1, u2), pair, previous).w, 0};
+    if (fine_bits == 3) {
+      const auto window = Fine3Pair::from_raw(Fine3Pair::load_raw(tile, pair, u1, u2), pair, previous);
+      return {tile, uint4(window.prev, window.words, 0), window.group};
+    }
+    return {tile, 0, 0};
   }
 
   METAL_FUNC uint2 decode_phase(uint pair, uint phase, uint coarse_bits, uint fine_bits) const {
-    if (fine_bits != 3) {
-      return uint2(
-          levels(tile, 8 * pair + phase, coarse_bits, fine_bits),
-          levels(tile, 8 * pair + 4 + phase, coarse_bits, fine_bits)
-      );
-    }
-    const uint a0 = prev, b0 = words.x;
-    const uint a1 = words.x, b1 = words.y;
-    uint st0, st1, fn0, fn1;
-    if (phase == 0) {
-      st0 = (a0 << 8) | (b0 >> 24);
-      st1 = (a1 << 8) | (b1 >> 24);
-      fn0 = group.x & 0x07070707u;
-      fn1 = group.z & 0x07070707u;
-    } else if (phase == 1) {
-      st0 = (a0 << 16) | (b0 >> 16);
-      st1 = (a1 << 16) | (b1 >> 16);
-      fn0 = (group.x >> 3) & 0x07070707u;
-      fn1 = (group.z >> 3) & 0x07070707u;
-    } else if (phase == 2) {
-      st0 = (a0 << 24) | (b0 >> 8);
-      st1 = (a1 << 24) | (b1 >> 8);
-      fn0 = group.y & 0x07070707u;
-      fn1 = fine_six(group.x, group.y);
-    } else {
-      st0 = b0;
-      st1 = b1;
-      fn0 = (group.y >> 3) & 0x07070707u;
-      fn1 = fine_seven(group.y, group.z);
-    }
-    return uint2(refine(st0, phase, 8, 3, fn0), refine(st1, phase, 8, 3, fn1));
-  }
-
-  template <typename Store>
-  METAL_FUNC void decode(uint pair, uint coarse_bits, uint fine_bits, Store store) const {
-    if (fine_bits != 3) {
-      METAL_PRAGMA_UNROLL
-      for (uint i = 0; i < 8; ++i)
-        store(i / 4, i % 4, levels(tile, 8 * pair + i, coarse_bits, fine_bits));
-      return;
-    }
-
-    const uint fine[] = {
-        group.x,
-        group.x >> 3,
-        group.y,
-        group.y >> 3,
-        group.z,
-        group.z >> 3,
-        fine_six(group.x, group.y),
-        fine_seven(group.y, group.z)
-    };
-    METAL_PRAGMA_UNROLL
-    for (uint slot = 0; slot < 2; ++slot) {
-      const uint a = slot == 0 ? prev : words.x;
-      const uint b = slot == 0 ? words.x : words.y;
-      const uint states[] = {(a << 8) | (b >> 24), (a << 16) | (b >> 16), (a << 24) | (b >> 8), b};
-      METAL_PRAGMA_UNROLL
-      for (uint phase = 0; phase < 4; ++phase) {
-        store(slot, phase, refine(states[phase], phase, 8, 3, fine[4 * slot + phase] & 0x07070707u));
-      }
-    }
+    if (fine_bits == 0 && coarse_bits == 8)
+      return Coarse8Pair{words.x, words.yz}.decode_phase(phase);
+    if (fine_bits == 0 && coarse_bits == 10)
+      return Coarse10Pair{words, (pair & 1) != 0}.decode_phase(phase);
+    if (fine_bits == 0 && coarse_bits == 12)
+      return Coarse12Pair{words}.decode_phase(phase);
+    if (fine_bits == 3)
+      return Fine3Pair{words.x, words.yz, group}.decode_phase(phase);
+    return uint2(
+        levels(tile, 8 * pair + phase, coarse_bits, fine_bits),
+        levels(tile, 8 * pair + 4 + phase, coarse_bits, fine_bits)
+    );
   }
 };
 } // namespace uzu::trellis_tail_biting
