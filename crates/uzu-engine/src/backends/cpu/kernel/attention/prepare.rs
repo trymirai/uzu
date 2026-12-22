@@ -54,6 +54,7 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
     #[optional(has_relative_bias)] relative_profiles: Option<*const f32>,
     #[optional(has_relative_bias)] relative_logits: Option<*mut bf16>,
     #[specialize] rope_kind: RoPEKind,
+    #[specialize] rope_class_rows: u32,
     #[specialize] num_kv_heads: u32,
     #[specialize] backend_opaque_layout: u32,
     #[specialize] append_kv: bool,
@@ -160,7 +161,9 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
                     0
                 });
                 [rope_position, grid_column, grid_row] = match batch_row {
-                    Some(row) => mrope_coordinates(rope_grid.unwrap(), rope_position_offset.unwrap(), row),
+                    Some(row) => {
+                        mrope_coordinates(rope_grid.unwrap(), rope_class_rows, rope_position_offset.unwrap(), row)
+                    },
                     None => unsafe { *rope_coordinates.unwrap() },
                 };
             }
@@ -171,8 +174,12 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
                 unsafe { std::ptr::copy_nonoverlapping(source, raw_row(slot), head_dim) };
                 if let Some(coordinates) = rope_coordinates {
                     unsafe {
-                        *coordinates.add(slot) =
-                            mrope_coordinates(rope_grid.unwrap(), rope_position_offset.unwrap(), height)
+                        *coordinates.add(slot) = mrope_coordinates(
+                            rope_grid.unwrap(),
+                            rope_class_rows,
+                            rope_position_offset.unwrap(),
+                            height,
+                        )
                     };
                 }
                 if !(prefix + height as usize + 1).is_multiple_of(ratio) {

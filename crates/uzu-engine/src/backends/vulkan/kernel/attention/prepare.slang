@@ -88,6 +88,7 @@ func AttentionPrepare<ElementT : IStorageFloat>(
     [[Threads("64")]] uint tid,
     [[Specialize]] uint HEAD_DIM,
     [[Specialize]] RoPEKind rope_kind,
+    [[Specialize]] uint rope_class_rows,
     [[Specialize]] uint num_kv_heads,
     [[Specialize]] uint backend_opaque_layout,
     [[Specialize]] bool append_kv,
@@ -134,7 +135,7 @@ func AttentionPrepare<ElementT : IStorageFloat>(
   if (is_pooled_key) {
     // One key head: cached partial block, then one raw row per draft node.
     if (has_mrope && lane == 0) {
-      let coordinates = mrope_coordinates(rope_grid, rope_position_offset, token_height);
+      let coordinates = mrope_coordinates(rope_grid, rope_class_rows, rope_position_offset, token_height);
       for (uint axis = 0; axis < 3; axis++) {
         raw_rope_coordinates[(compression_ratio - 1 + token) * 3 + axis] = coordinates[axis];
       }
@@ -203,7 +204,12 @@ func AttentionPrepare<ElementT : IStorageFloat>(
     let is_cached_block_start = is_pooled_key && rope_position < prefix_tokens;
     let coordinates = is_cached_block_start
       ? uint3(raw_rope_coordinates[0], raw_rope_coordinates[1], raw_rope_coordinates[2])
-      : mrope_coordinates(rope_grid, rope_position_offset, is_pooled_key ? rope_position - prefix_tokens : token_height);
+      : mrope_coordinates(
+            rope_grid,
+            rope_class_rows,
+            rope_position_offset,
+            is_pooled_key ? rope_position - prefix_tokens : token_height
+        );
     rope_position = coordinates.x;
     grid_column = coordinates.y;
     grid_row = coordinates.z;

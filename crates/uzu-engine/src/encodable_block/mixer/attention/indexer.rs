@@ -67,6 +67,7 @@ impl<B: Backend> Indexer<B> {
                 DataType::BF16,
                 config.head_dim,
                 rope.kind(),
+                rope.class_rows(),
                 1,
                 0,
                 true,

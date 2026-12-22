@@ -170,6 +170,20 @@ impl<B: Backend> RoPE<B> {
         }
     }
 
+    /// Rows of class tokens before the grid cells; they don't rotate.
+    pub fn class_rows(&self) -> u32 {
+        match self.axes {
+            RoPEAxes::ContiguousGrid {
+                class_rows,
+                ..
+            } => class_rows,
+            RoPEAxes::Sequential
+            | RoPEAxes::InterleavedGrid {
+                ..
+            } => 0,
+        }
+    }
+
     pub fn arguments(
         &self,
         batch_kind: &BatchKind<B>,
@@ -197,18 +211,17 @@ impl<B: Backend> RoPE<B> {
         &self,
         batch_kind: &BatchKind<B>,
     ) -> Option<RoPEGridParams> {
-        let (height_pairs, width_pairs, class_rows) = match self.axes {
-            RoPEAxes::Sequential => return None,
-            RoPEAxes::ContiguousGrid {
-                height_pairs,
-                width_pairs,
-                class_rows,
-                ..
-            } => (height_pairs, width_pairs, class_rows),
-            RoPEAxes::InterleavedGrid {
-                height_pairs,
-                width_pairs,
-            } => (height_pairs, width_pairs, 0),
+        let (RoPEAxes::ContiguousGrid {
+            height_pairs,
+            width_pairs,
+            ..
+        }
+        | RoPEAxes::InterleavedGrid {
+            height_pairs,
+            width_pairs,
+        }) = self.axes
+        else {
+            return None;
         };
         let (grid, first_cell) = match batch_kind {
             &BatchKind::Image {
@@ -218,7 +231,6 @@ impl<B: Backend> RoPE<B> {
             _ => (CellGrid::new(1, 1, 1), 0),
         };
         Some(RoPEGridParams {
-            class_rows,
             grid_width: grid.width,
             grid_height: grid.height,
             first_cell,

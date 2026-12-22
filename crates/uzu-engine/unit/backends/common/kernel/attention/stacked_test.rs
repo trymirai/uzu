@@ -58,6 +58,7 @@ fn run_prepare<B: Backend>(
         DataType::BF16,
         HEAD_DIM as u32,
         RoPEKind::None,
+        0,
         1,
         kv_layout::<B>(&context, HEAD_DIM as u32, 1).backend_opaque_layout,
         false,

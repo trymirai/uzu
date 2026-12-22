@@ -21,7 +21,6 @@ enum class RoPEKind : uint32_t {
 
 // M-RoPE layout of a batch: its rows are consecutive cells of a run of equal grids (a text token is a 1×1 grid).
 //
-// - `class_rows`: rows of class tokens before the cells; they don't rotate.
 // - `first_cell`: cell of the first row after the class tokens, the next rows are the next cells.
 // - `grid_width`: grid width in cells.
 // - `grid_height`: grid height in cells.
@@ -29,7 +28,6 @@ enum class RoPEKind : uint32_t {
 // - `width_pairs`: number of pairs rotated by the cell's column; the rest rotate by the grid's position.
 // - `merge_size`: cells within a grid go in raster order of `merge_size`×`merge_size` blocks.
 typedef struct {
-  uint32_t class_rows;
   uint32_t first_cell;
   uint32_t grid_width;
   uint32_t grid_height;
