@@ -91,8 +91,7 @@ KERNEL(GemmTrellisDecode)(
       const int sum = simd_sum(int(sums[i][r]));
       const uint token = first_token + i;
       if (lane == 0 && live[r])
-        output[token * output_stride + first_row + r] =
-            bfloat(epilogue.template finish<false>(sum, token, rows[r]));
+        output[token * output_stride + first_row + r] = bfloat(epilogue.template finish<false>(sum, token, rows[r]));
     }
   }
 }
