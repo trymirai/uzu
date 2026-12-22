@@ -100,58 +100,38 @@ struct Coarse8Pair {
 };
 
 // Fast 4-word register window for coarse_bits == 10, fine_bits == 0 (2.5 bpw, 20 uints = 80B/tile).
-// Even pairs load 3 uints, odd pairs load 2 uints (zero overlap across the 8 pair lanes).
+// A pair is 80 bits. Odd pairs start mid-word and are realigned, so both parities share one decode path.
 struct Coarse10Pair {
   static constant constexpr uint WORDS = 20u;
   uint4 w;
-  bool odd;
 
   template <typename LoadU1, typename LoadU2>
   static METAL_FUNC uint3 load_raw(const device uint* tile, uint pair, LoadU1 load_u1, LoadU2) {
-    const bool odd = (pair & 1u) != 0u;
-    const uint base = (pair >> 1u) * 5u + (odd ? 3u : 0u);
-    return uint3(load_u1(tile + base), load_u1(tile + base + 1u), odd ? 0u : load_u1(tile + base + 2u));
+    const uint base = (5u * pair) >> 1u;
+    return uint3(load_u1(tile + base), load_u1(tile + base + 1u), load_u1(tile + base + 2u));
   }
 
   static METAL_FUNC Coarse10Pair from_raw(uint3 r, uint pair, uint prev_lane) {
-    const bool odd = (pair & 1u) != 0u;
-    const uint prev_b = simd_shuffle(r.y, prev_lane);
-    const uint prev_c = simd_shuffle(r.z, prev_lane);
-    return {odd ? uint4(prev_b, prev_c, r.x, r.y) : uint4(prev_b, r.x, r.y, r.z), odd};
+    const uint last = (r.y << 16u) | (r.z >> 16u);
+    const uint3 own = (pair & 1u) != 0u ? uint3((r.x << 16u) | (r.y >> 16u), last, r.z << 16u) : r;
+    return {uint4(simd_shuffle((pair & 1u) != 0u ? r.z : last, prev_lane), own)};
   }
 
   METAL_FUNC uint2 decode_phase(uint phase) const {
+    // off0 = 10: rel = {10, 20, 30, 40, 50, 60, 70, 80}
     uint st0, st1;
-    if (!odd) {
-      // off0 = 10: rel = {10, 20, 30, 40, 50, 60, 70, 80}
-      if (phase == 0u) {
-        st0 = (w.x << 10u) | (w.y >> 22u);
-        st1 = (w.y << 18u) | (w.z >> 14u);
-      } else if (phase == 1u) {
-        st0 = (w.x << 20u) | (w.y >> 12u);
-        st1 = (w.y << 28u) | (w.z >> 4u);
-      } else if (phase == 2u) {
-        st0 = (w.x << 30u) | (w.y >> 2u);
-        st1 = (w.z << 6u) | (w.w >> 26u);
-      } else {
-        st0 = (w.y << 8u) | (w.z >> 24u);
-        st1 = (w.z << 16u) | (w.w >> 16u);
-      }
+    if (phase == 0u) {
+      st0 = (w.x << 10u) | (w.y >> 22u);
+      st1 = (w.y << 18u) | (w.z >> 14u);
+    } else if (phase == 1u) {
+      st0 = (w.x << 20u) | (w.y >> 12u);
+      st1 = (w.y << 28u) | (w.z >> 4u);
+    } else if (phase == 2u) {
+      st0 = (w.x << 30u) | (w.y >> 2u);
+      st1 = (w.z << 6u) | (w.w >> 26u);
     } else {
-      // off0 = 26: rel = {26, 36, 46, 56, 66, 76, 86, 96}
-      if (phase == 0u) {
-        st0 = (w.x << 26u) | (w.y >> 6u);
-        st1 = (w.z << 2u) | (w.w >> 30u);
-      } else if (phase == 1u) {
-        st0 = (w.y << 4u) | (w.z >> 28u);
-        st1 = (w.z << 12u) | (w.w >> 20u);
-      } else if (phase == 2u) {
-        st0 = (w.y << 14u) | (w.z >> 18u);
-        st1 = (w.z << 22u) | (w.w >> 10u);
-      } else {
-        st0 = (w.y << 24u) | (w.z >> 8u);
-        st1 = w.w;
-      }
+      st0 = (w.y << 8u) | (w.z >> 24u);
+      st1 = (w.z << 16u) | (w.w >> 16u);
     }
     return uint2(coarse_hash(st0, phase), coarse_hash(st1, phase));
   }
@@ -357,7 +337,7 @@ struct Pair {
     if (fine_bits == 0 && coarse_bits == 8)
       return Coarse8Pair{words.x, words.yz}.decode_phase(phase);
     if (fine_bits == 0 && coarse_bits == 10)
-      return Coarse10Pair{words, (pair & 1) != 0}.decode_phase(phase);
+      return Coarse10Pair{words}.decode_phase(phase);
     if (fine_bits == 0 && coarse_bits == 12)
       return Coarse12Pair{words}.decode_phase(phase);
     if (fine_bits == 3)
