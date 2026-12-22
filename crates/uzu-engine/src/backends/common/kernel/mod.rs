@@ -13,6 +13,7 @@ pub mod indexer;
 #[cfg(any(backend = "metal", backend = "vulkan"))]
 pub mod kernel_cache;
 pub mod kv_layout;
+pub mod latent_moe;
 pub mod matmul;
 pub mod moe;
 pub mod radix_top_k_small;
@@ -39,6 +40,7 @@ pub trait Kernels<B: Backend>: Sized {
     type MatmulKernel: matmul::MatmulKernel<B>;
     type GatedResidualReadKernel: gated_residual::GatedResidualReadKernel<B>;
     type MoeKernel: moe::MoeKernel<B>;
+    type LatentMoeKernel: latent_moe::LatentMoeKernel<B>;
     type RadixTopKSmall: radix_top_k_small::RadixTopKSmall<B>;
 }
 

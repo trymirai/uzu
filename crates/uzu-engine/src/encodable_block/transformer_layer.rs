@@ -115,8 +115,7 @@ pub struct TransformerLayer<B: Backend> {
     prologue: Box<[StreamOp<B>]>,
     pub mixer: Box<dyn Mixer<B>>,
     mixer_sublayer: Sublayer<B>,
-    pub mlp: Box<dyn Mlp<B>>,
-    mlp_sublayer: Sublayer<B>,
+    mlp: Option<(Box<dyn Mlp<B>>, Sublayer<B>)>,
     epilogue: Box<[StreamOp<B>]>,
 }
 
@@ -374,7 +373,9 @@ impl<B: Backend> TransformerLayer<B> {
         files: &mut SharedFiles,
         context: &B::Context,
     ) -> Result<Self, TransformerLayerError<B>> {
-        if matches!(layer_config.mlp.common.connection_config, Some(AnyConnectionConfig::AttnResQKVReadConfig(_))) {
+        if let Some(mlp) = &layer_config.mlp
+            && matches!(mlp.common.connection_config, Some(AnyConnectionConfig::AttnResQKVReadConfig(_)))
+        {
             return Err(TransformerLayerError::QKVReadIntoMlp);
         }
         let mixer_reads_separately = matches!(
@@ -450,33 +451,37 @@ impl<B: Backend> TransformerLayer<B> {
         )
         .await?;
 
-        let (mlp, mlp_hadamard_factors) = <dyn Mlp<B>>::new(
-            model_dim,
-            layer_config.hidden_dim.unwrap_or(hidden_dim),
-            data_type,
-            &layer_config.mlp.body_config,
-            &parameter_tree.subtree("mlp").subtree("body"),
-            context,
-        )
-        .await?;
-        let mlp_sublayer = Sublayer::new(
-            model_dim,
-            data_type,
-            "mlp",
-            &layer_config.mlp.common,
-            mlp_hadamard_factors,
-            residual_config,
-            parameter_tree,
-            context,
-        )
-        .await?;
+        let mlp = if let Some(mlp_config) = &layer_config.mlp {
+            let (body, mlp_hadamard_factors) = <dyn Mlp<B>>::new(
+                model_dim,
+                layer_config.hidden_dim.unwrap_or(hidden_dim),
+                data_type,
+                &mlp_config.body_config,
+                &parameter_tree.subtree("mlp").subtree("body"),
+                context,
+            )
+            .await?;
+            let sublayer = Sublayer::new(
+                model_dim,
+                data_type,
+                "mlp",
+                &mlp_config.common,
+                mlp_hadamard_factors,
+                residual_config,
+                parameter_tree,
+                context,
+            )
+            .await?;
+            Some((body, sublayer))
+        } else {
+            None
+        };
 
         Ok(Self {
             prologue,
             mixer,
             mixer_sublayer,
             mlp,
-            mlp_sublayer,
             epilogue,
         })
     }
@@ -535,14 +540,17 @@ impl<B: Backend> TransformerLayer<B> {
             Ok(self.mixer.encode(hidden, batch_dim, state, command_buffer)?)
         })?;
 
-        stream = self.mlp_sublayer.encode(stream, row_count, command_buffer, |hidden, command_buffer| {
-            let SublayerInput::Single(hidden) = hidden else {
-                // Rejected in `TransformerLayer::new`.
-                unreachable!()
-            };
+        if let Some((mlp, sublayer)) = &self.mlp {
+            let shortcut = mlp.encode_shortcut(&mut stream, row_count, command_buffer)?;
+            stream = sublayer.encode(stream, row_count, command_buffer, |hidden, command_buffer| {
+                let SublayerInput::Single(hidden) = hidden else {
+                    // Rejected in `TransformerLayer::new`.
+                    unreachable!()
+                };
 
-            Ok(self.mlp.encode(hidden, row_count, command_buffer)?)
-        })?;
+                Ok(mlp.encode(hidden, shortcut, row_count, command_buffer)?)
+            })?;
+        }
 
         for (index, op) in self.epilogue.iter().enumerate() {
             let op_state = stream_op_states.as_deref_mut().and_then(|states| states.epilogue[index].as_mut());

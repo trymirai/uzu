@@ -6,7 +6,7 @@ use crate::{
         gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
         kernel::{
             ActivationTransform,
-            activation_transform::SUPPORTED_HADAMARD_BLOCK_SIZES,
+            activation_transform::{LARGE_HADAMARD_BLOCK_SIZES, SUPPORTED_HADAMARD_BLOCK_SIZES},
             matmul::{ActivationFormat, MatmulA},
         },
     },
@@ -32,7 +32,8 @@ impl<B: Backend> InputRhtParameters<B> {
         loaded: &mut Vec<(Self, Box<[u32]>)>,
         context: &B::Context,
     ) -> Result<usize, LinearBlockError<B>> {
-        if !SUPPORTED_HADAMARD_BLOCK_SIZES.contains(&size) || !input_dim.is_multiple_of(size) {
+        let supported = SUPPORTED_HADAMARD_BLOCK_SIZES.contains(&size) || LARGE_HADAMARD_BLOCK_SIZES.contains(&size);
+        if !supported || !input_dim.is_multiple_of(size) {
             return Err(LinearBlockError::UnsupportedConfiguration(format!(
                 "Hadamard block size {size} for input dimension {input_dim}"
             )));

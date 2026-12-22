@@ -44,7 +44,7 @@ fn layer() -> TransformerLayerConfig {
                 "kernel_size": 1,
             })),
         },
-        mlp: MlpSublayerConfig {
+        mlp: Some(MlpSublayerConfig {
             common: common(None),
             body_config: tagged(json!({
                 "type": "DenseMLPConfig",
@@ -56,7 +56,7 @@ fn layer() -> TransformerLayerConfig {
                 "up_clipping": null,
                 "up_soft_cap": null,
             })),
-        },
+        }),
         epilogue_configs: [].into(),
         hidden_dim: None,
         kv_source_layer_index: None,

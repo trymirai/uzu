@@ -67,6 +67,7 @@ impl<B: Backend> GatedProjection<B> {
                         | AnyIncoherenceProcessorSpec::PackedHadamardSpec(PackedHadamardSpec {
                             ty: _,
                             block_size: 32,
+                            input_block_size: None,
                             processing_mode: IncoherenceProcessingMode::InputOutput,
                         })),
                     ),

@@ -34,6 +34,7 @@ impl Kernels<WebGPU> for WebGPUKernels {
     type MatmulKernel = Unsupported<WebGPU>;
     type GatedResidualReadKernel = Unsupported<WebGPU>;
     type MoeKernel = Unsupported<WebGPU>;
+    type LatentMoeKernel = Unsupported<WebGPU>;
     type RadixTopKSmall = Unsupported<WebGPU>;
 }
 

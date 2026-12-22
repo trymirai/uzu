@@ -13,10 +13,11 @@ pub enum ActivationType {
     IDENTITY,
     SOFTPLUS,
     SIGMOID,
+    SquaredRelu,
 }
 
 impl ActivationType {
-    /// `alpha` is ignored by every activation except SiLU.
+    /// `alpha` is the slope of SiLU and the tanh clamp of squared ReLU; every other activation ignores it.
     pub fn activate<T: Float>(
         &self,
         x: T,
@@ -29,6 +30,7 @@ impl ActivationType {
             ActivationType::IDENTITY => x,
             ActivationType::SOFTPLUS => softplus(x),
             ActivationType::SIGMOID => sigmoid(x),
+            ActivationType::SquaredRelu => squared_relu(x, alpha),
         }
     }
 }
@@ -40,6 +42,14 @@ pub fn activation_silu_alpha<T: Float>(
     let x_float = x.to_f32().unwrap();
     let y_float = x_float / (1.0f32 + (-alpha * x_float).exp());
     T::from(y_float).unwrap()
+}
+
+fn squared_relu<T: Float>(
+    x: T,
+    tanh_clamp: f32,
+) -> T {
+    let clamped = tanh_clamp * (x.to_f32().unwrap() / tanh_clamp).tanh();
+    T::from(clamped.max(0.0).powi(2)).unwrap()
 }
 
 fn sigmoid<T: Float>(x: T) -> T {

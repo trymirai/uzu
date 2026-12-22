@@ -33,6 +33,7 @@ impl Kernels<Vulkan> for VulkanKernels {
     type LinearizeTreeKernel = VkLinearizeTree;
     type MatmulKernel = VkMatmulKernel;
     type MoeKernel = VkMoeKernel;
+    type LatentMoeKernel = Unsupported<Vulkan>;
     type RadixTopKSmall = VkRadixTopKSmall;
 }
 

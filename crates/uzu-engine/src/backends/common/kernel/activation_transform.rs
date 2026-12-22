@@ -19,6 +19,8 @@ fn assert_row_width(element_count: u32) {
 
 pub const MAX_HADAMARD_BLOCK_SIZE: u32 = 128;
 pub const SUPPORTED_HADAMARD_BLOCK_SIZES: [u32; 3] = [HADAMARD_TRANSFORM_BLOCK_SIZE, 64, MAX_HADAMARD_BLOCK_SIZE];
+/// Input-only rotations wider than a simdgroup; quantized rows get a single scale.
+pub const LARGE_HADAMARD_BLOCK_SIZES: [u32; 5] = [256, 512, 1024, 2048, 4096];
 pub const ACTIVATION_SCALE_GROUP_SIZE: u32 = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +89,17 @@ impl<B: Backend> ActivationTransform<B> {
         format: ActivationFormat,
     ) -> Result<Self, B::Error> {
         let has_bias = bias_data_type.is_some();
+        if hadamard_size > MAX_HADAMARD_BLOCK_SIZE {
+            assert!(LARGE_HADAMARD_BLOCK_SIZES.contains(&hadamard_size) && ops != ActivationTransformOp::OutputRht);
+            assert!(match format {
+                ActivationFormat::Int8(q) => q.is_per_row(),
+                ActivationFormat::Bf16 => true,
+                ActivationFormat::PackedHalf {
+                    ..
+                }
+                | ActivationFormat::OpenTrellis => false,
+            });
+        }
         let (codes_grouped_by_nibble, scale_group_size, sum_group_size, weight_bits) = match format {
             ActivationFormat::Int8(q) => (
                 q.code_layout().is_grouped_by_nibble(),

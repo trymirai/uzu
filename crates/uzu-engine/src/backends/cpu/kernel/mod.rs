@@ -11,6 +11,7 @@ mod confidence_head;
 mod convolution;
 mod embedding;
 mod gated_act_mul;
+mod gated_delta_product;
 mod gated_residual;
 mod gdn;
 mod linearize_tree;
@@ -28,6 +29,7 @@ mod tensor_add_scale;
 mod trellis_tail_biting;
 mod vision;
 mod weaver;
+mod wide_residual;
 
 include!(concat!(env!("OUT_DIR"), "/cpu.rs"));
 
@@ -42,5 +44,6 @@ impl Kernels<Cpu> for CpuKernels {
     type MatmulKernel = matmul::MatmulCpuKernel;
     type GatedResidualReadKernel = gated_residual::gated_residual_read::CpuGatedResidualReadKernel;
     type MoeKernel = moe::CpuMoeKernel;
+    type LatentMoeKernel = Unsupported<Cpu>;
     type RadixTopKSmall = radix_top_k_small::CpuRadixTopKSmall;
 }

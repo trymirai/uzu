@@ -1,3 +1,4 @@
+pub(super) mod latent;
 mod mega;
 mod staged;
 

@@ -6,7 +6,7 @@ use crate::{
         gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
         kernel::{
             ActivationTransform, GatherVocabularyLogitsKernel, MapTokenIdsKernel,
-            activation_transform::SUPPORTED_HADAMARD_BLOCK_SIZES,
+            activation_transform::{MAX_HADAMARD_BLOCK_SIZE, SUPPORTED_HADAMARD_BLOCK_SIZES},
             matmul::{ActivationFormat, MatmulA, MatmulGather},
         },
     },
@@ -249,8 +249,8 @@ impl<B: Backend> OutputStack<B> {
                         .await?;
                         output_rotations.push(rotation);
                     }
-                    let input =
-                        (p.processing_mode != IncoherenceProcessingMode::Output).then_some((p.block_size, true));
+                    let input = (p.processing_mode != IncoherenceProcessingMode::Output)
+                        .then_some((p.input_block_size.unwrap_or(p.block_size), true));
                     (*quantization_spec, input, None)
                 },
                 AnyWeightMatrixSpec::HybridSpec(HybridSpec {
@@ -321,7 +321,7 @@ impl<B: Backend> OutputStack<B> {
             let format = matrix.prepare_activation(context).map_err(LinearBlockError::Backend)?;
             // The fused gated activation only reduces within a SIMD group.
             let row_wide = matches!(format, ActivationFormat::Int8(q) if q.is_per_row());
-            let use_external = rht.is_some()
+            let use_external = rht.is_some_and(|rht| rht.hadamard_size <= MAX_HADAMARD_BLOCK_SIZE)
                 && !row_wide
                 && matches!(mode,
                     InputPreparationMode::AllowExternal { allow_quantized_activations }

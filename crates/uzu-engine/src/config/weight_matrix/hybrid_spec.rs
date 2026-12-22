@@ -22,6 +22,9 @@ pub struct HadamardSpec {
 #[uzu_config(self::IncoherenceProcessorSpec)]
 pub struct PackedHadamardSpec {
     pub block_size: u32,
+    /// The input side's block size where it differs from `block_size`.
+    #[serde(default)]
+    pub input_block_size: Option<u32>,
     pub processing_mode: IncoherenceProcessingMode,
 }
 

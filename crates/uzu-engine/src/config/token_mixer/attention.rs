@@ -67,6 +67,9 @@ pub struct AttentionConfig {
     pub is_causal: bool,
     pub scale: Option<f32>,
     pub sliding_window_size: Option<u32>,
+    /// Context limit of a layer without rotary embeddings, which otherwise carry it.
+    #[serde(default)]
+    pub max_sequence_length: Option<u32>,
     pub logit_soft_cap: Option<f32>,
     pub has_sinks: bool,
     pub has_qkvg_biases: bool,

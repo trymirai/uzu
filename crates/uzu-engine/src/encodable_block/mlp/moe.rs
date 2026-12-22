@@ -99,7 +99,7 @@ fn h128_tail_biting_spec(spec: &AnyWeightMatrixSpec) -> Option<&TailBitingTrelli
     }
 }
 
-async fn load_bf16_projection<B: Backend>(
+pub(super) async fn load_bf16_projection<B: Backend>(
     name: &str,
     weights: ParameterTree<'_, B>,
     shape: [u32; 2],
@@ -150,7 +150,7 @@ fn is_u4_spec(spec: &AnyWeightMatrixSpec) -> bool {
     )
 }
 
-fn check_common_rows<T: Copy + Eq, B: Backend>(
+pub(super) fn check_common_rows<T: Copy + Eq, B: Backend>(
     rows: &[T],
     row_len: usize,
     expected: &mut Option<Box<[T]>>,
@@ -165,15 +165,15 @@ fn check_common_rows<T: Copy + Eq, B: Backend>(
     Ok(())
 }
 
-struct ExpertProjection<B: Backend> {
-    weights: B::GlobalGpuBuffer,
-    scales: B::GlobalGpuBuffer,
+pub(super) struct ExpertProjection<B: Backend> {
+    pub(super) weights: B::GlobalGpuBuffer,
+    pub(super) scales: B::GlobalGpuBuffer,
     zero_points: Option<B::GlobalGpuBuffer>,
     global_scales: Option<B::GlobalGpuBuffer>,
 }
 
 impl<B: Backend> ExpertProjection<B> {
-    async fn load(
+    pub(super) async fn load(
         tree: &ParameterTree<'_, B>,
         experts: u32,
         rows: u32,
@@ -575,6 +575,7 @@ impl<B: Backend> Mlp<B> for MoeMlp<B> {
     fn encode(
         &self,
         input: B::ScratchBuffer,
+        _shortcut: Option<B::ScratchBuffer>,
         batch_dim: u32,
         command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, MlpEncodeError<B>> {

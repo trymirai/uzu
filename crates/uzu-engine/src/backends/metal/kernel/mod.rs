@@ -42,6 +42,7 @@ impl Kernels<Metal> for MetalKernels {
     type MatmulKernel = matmul::MatmulMetalKernel;
     type GatedResidualReadKernel = gated_residual::MetalGatedResidualReadKernel;
     type MoeKernel = moe::MetalMoeKernel;
+    type LatentMoeKernel = moe::latent::MetalLatentMoeKernel;
     type RadixTopKSmall = radix_top_k_small::MetalRadixTopKSmall;
 }
 

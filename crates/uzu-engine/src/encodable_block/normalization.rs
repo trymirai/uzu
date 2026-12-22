@@ -105,6 +105,12 @@ impl<B: Backend> Normalization<B> {
         })
     }
 
+    /// Scales and epsilon, for kernels that fuse an RMS norm into other work.
+    pub fn rms_parameters(&self) -> (&B::GlobalGpuBuffer, f32) {
+        assert!(self.biases.is_none() && self.scale_offset.is_none() && self.hadamard_factors.is_none());
+        (self.scales.as_ref().expect("RMS norm has scales"), self.epsilon)
+    }
+
     pub fn encode(
         &self,
         input: impl BufferRef<B>,

@@ -48,6 +48,7 @@ pub struct Attention<B: Backend> {
     num_kv_heads: Option<u32>,
     ring_capacity: Option<u32>,
     rope: Option<RoPE<B>>,
+    max_sequence_length: Option<u32>,
     data_type: DataType,
     has_gate: bool,
     projection_dim: u32,
@@ -283,6 +284,7 @@ impl<B: Backend> Attention<B> {
             num_groups,
             num_kv_heads,
             ring_capacity,
+            max_sequence_length: rope.as_ref().map(|rope| rope.max_sequence_length).or(config.max_sequence_length),
             rope,
             data_type,
             has_gate: config.has_gate,
@@ -500,7 +502,7 @@ impl<B: Backend> Mixer<B> for Attention<B> {
     }
 
     fn max_context_length(&self) -> Option<u32> {
-        self.rope.as_ref().map(|rope| rope.max_sequence_length)
+        self.max_sequence_length
     }
 
     fn create_empty_state(

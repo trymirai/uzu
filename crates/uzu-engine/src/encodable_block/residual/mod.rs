@@ -1,13 +1,16 @@
 mod additive;
 mod block_attention;
 mod gated;
+mod wide;
 
 use thiserror::Error;
 
+pub use self::wide::WideResidualRead;
 use self::{
     additive::AdditiveResidualConnection,
     block_attention::{BlockAttnResConnection, BlockAttnResHead},
     gated::{GatedResidualConnection, GatedResidualHead},
+    wide::{PendingWideWrite, WideResidualConnection, WideResidualHead},
 };
 use crate::{
     backends::common::{Backend, Buffer, CommandBufferEncoding, gpu_types::attention_residual::ATTN_RES_MAX_SOURCES},
@@ -34,6 +37,11 @@ pub enum ResidualStream<B: Backend> {
     Gated {
         stream: B::ScratchBuffer,
         pending: Option<PendingGatedWrite<B>>,
+    },
+    /// Parallel f32 streams; the last sublayer's output is added by the next read.
+    Wide {
+        stream: B::ScratchBuffer,
+        pending: Option<PendingWideWrite<B>>,
     },
     AttentionBlocks {
         blocks: B::ScratchBuffer,
@@ -87,6 +95,7 @@ enum ResidualConnectionInner<B: Backend> {
     Additive(AdditiveResidualConnection<B>),
     Gated(GatedResidualConnection<B>),
     BlockAttention(BlockAttnResConnection<B>),
+    Wide(WideResidualConnection<B>),
 }
 
 pub struct ResidualConnection<B: Backend>(ResidualConnectionInner<B>);
@@ -124,6 +133,12 @@ impl<B: Backend> ResidualConnection<B> {
                     .await?,
                 )
             },
+            (AnyResidualConfig::WideResidualConfig(config), None, None) => {
+                assert_eq!(data_type, DataType::BF16);
+                ResidualConnectionInner::Wide(
+                    WideResidualConnection::new(model_dim, config, parameter_tree, context).await?,
+                )
+            },
             _ => return Err(ResidualNewError::MismatchedConnectionConfig),
         };
         Ok(Self(inner))
@@ -152,6 +167,13 @@ impl<B: Backend> ResidualConnection<B> {
             ResidualConnectionInner::BlockAttention(connection) => {
                 connection.encode(stream, row_count, pre_norm, command_buffer, body)?
             },
+            ResidualConnectionInner::Wide(connection) => connection.encode(
+                stream,
+                row_count,
+                pre_norm.expect("wide residual sublayers are pre-normalized"),
+                command_buffer,
+                body,
+            )?,
         })
     }
 }
@@ -191,6 +213,7 @@ enum ResidualHeadInner<B: Backend> {
     Additive,
     Gated(GatedResidualHead<B>),
     BlockAttention(BlockAttnResHead<B>),
+    Wide(WideResidualHead<B>),
 }
 
 pub struct ResidualHead<B: Backend>(ResidualHeadInner<B>);
@@ -214,6 +237,10 @@ impl<B: Backend> ResidualHead<B> {
                 BlockAttnResHead::new(model_dim, data_type, config, block_source_capacity, parameter_tree, context)
                     .await?,
             ),
+            AnyResidualConfig::WideResidualConfig(config) => {
+                assert_eq!(data_type, DataType::BF16);
+                ResidualHeadInner::Wide(WideResidualHead::new(model_dim, config, parameter_tree, context).await?)
+            },
         };
         Ok(Self(inner))
     }
@@ -228,6 +255,7 @@ impl<B: Backend> ResidualHead<B> {
             ResidualHeadInner::Additive => Ok(ResidualStream::Single(embeddings)),
             ResidualHeadInner::Gated(head) => head.expand(embeddings, row_count, command_buffer),
             ResidualHeadInner::BlockAttention(head) => head.expand(embeddings, row_count, command_buffer),
+            ResidualHeadInner::Wide(head) => head.expand(embeddings, row_count, command_buffer),
         }
     }
 
@@ -238,7 +266,7 @@ impl<B: Backend> ResidualHead<B> {
         match &self.0 {
             ResidualHeadInner::BlockAttention(head) => head.start_loop(stream),
             // Rejected in `LayerSchedule::new`
-            ResidualHeadInner::Additive | ResidualHeadInner::Gated(_) => unreachable!(),
+            ResidualHeadInner::Additive | ResidualHeadInner::Gated(_) | ResidualHeadInner::Wide(_) => unreachable!(),
         }
     }
 
@@ -250,7 +278,7 @@ impl<B: Backend> ResidualHead<B> {
         match &self.0 {
             ResidualHeadInner::BlockAttention(head) => head.restart_loop(stream, command_buffer),
             // Rejected in `LayerSchedule::new`
-            ResidualHeadInner::Additive | ResidualHeadInner::Gated(_) => unreachable!(),
+            ResidualHeadInner::Additive | ResidualHeadInner::Gated(_) | ResidualHeadInner::Wide(_) => unreachable!(),
         }
     }
 
@@ -293,6 +321,12 @@ impl<B: Backend> ResidualHead<B> {
             ResidualHeadInner::Gated(head) => Ok((head.readout(stream, row_offset, row_count, command_buffer)?, 0)),
             ResidualHeadInner::BlockAttention(head) => {
                 Ok((head.readout(&stream, row_offset, row_count, command_buffer)?, 0))
+            },
+            ResidualHeadInner::Wide(head) => {
+                let mixed = head
+                    .readout(stream, row_offset + row_count, command_buffer)
+                    .map_err(ResidualEncodeError::Backend)?;
+                Ok((mixed, row_offset))
             },
         }
     }

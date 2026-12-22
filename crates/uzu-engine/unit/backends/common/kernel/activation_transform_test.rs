@@ -9,7 +9,8 @@ use crate::{
     backends::{
         common::{
             Backend, BufferMut, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
-            gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE as BLOCK_SIZE, kernel::ActivationTransform,
+            gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE as BLOCK_SIZE,
+            kernel::{ActivationTransform, activation_transform::LARGE_HADAMARD_BLOCK_SIZES},
         },
         cpu::Cpu,
     },
@@ -128,6 +129,46 @@ fn check<T: DataTypeRepr + Float + Debug>(tolerance: f64) {
                 }
             });
         }
+    }
+}
+
+#[uzu_test]
+fn large_input_rht_matches_a_direct_transform() {
+    for block in LARGE_HADAMARD_BLOCK_SIZES {
+        let (rows, channels) = (2, 3 * block as usize);
+        let data: Vec<bf16> =
+            (0..rows * channels).map(|index| bf16::from_f32((index as f32 * 0.7).sin() * 2.0)).collect();
+        let factors: Vec<i32> = (0..channels).map(|index| [1, 1, -1][index % 3]).collect();
+        let expected: Vec<f32> = data
+            .chunks_exact(block as usize)
+            .enumerate()
+            .flat_map(|(index, row)| {
+                let first = index * block as usize % channels;
+                let mut row: Vec<f32> =
+                    row.iter().enumerate().map(|(i, value)| value.to_f32() * factors[first + i] as f32).collect();
+                let mut stride = 1;
+                while stride < row.len() {
+                    for start in (0..row.len()).filter(|start| start & stride == 0) {
+                        let (a, b) = (row[start], row[start + stride]);
+                        (row[start], row[start + stride]) = (a + b, a - b);
+                    }
+                    stride *= 2;
+                }
+                row.into_iter().map(move |value| value / (block as f32).sqrt())
+            })
+            .collect();
+        for_each_backend!(|B| {
+            for in_place in [false, true] {
+                let actual = run::<bf16, B>(&data, &factors, channels, TransformOrder::Input(block), in_place);
+                for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                    let error = (actual.to_f32() - expected).abs();
+                    assert!(
+                        error <= 0.02 + expected.abs() * 0.005,
+                        "block {block}, in_place {in_place}, {index}: {actual} is not {expected}"
+                    );
+                }
+            }
+        });
     }
 }
 

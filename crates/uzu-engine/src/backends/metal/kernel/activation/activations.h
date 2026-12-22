@@ -85,7 +85,13 @@ inline T activate_sigmoid(T x) {
   return static_cast<T>(out);
 }
 
-// alpha scales the SiLU slope and is ignored by every other activation.
+template <typename T>
+inline T activate_squared_relu(T x, float tanh_clamp) {
+  const float clamped = tanh_clamp * fast::tanh(max(float(x), 0.0f) / tanh_clamp);
+  return static_cast<T>(clamped * clamped);
+}
+
+// alpha is the slope of SiLU and the tanh clamp of squared ReLU; every other activation ignores it.
 template <typename T>
 inline T activate(T x, ActivationType type, float alpha) {
   switch (type) {
@@ -101,5 +107,7 @@ inline T activate(T x, ActivationType type, float alpha) {
     return activate_softplus(x);
   case ActivationType::SIGMOID:
     return activate_sigmoid(x);
+  case ActivationType::SquaredRelu:
+    return activate_squared_relu(x, alpha);
   }
 }

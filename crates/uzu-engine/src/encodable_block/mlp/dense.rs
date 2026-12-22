@@ -98,6 +98,7 @@ impl<B: Backend> Mlp<B> for DenseMlp<B> {
     fn encode(
         &self,
         input: B::ScratchBuffer,
+        _shortcut: Option<B::ScratchBuffer>,
         batch_dim: u32,
         command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, MlpEncodeError<B>> {

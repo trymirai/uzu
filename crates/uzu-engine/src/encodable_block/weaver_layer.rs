@@ -240,6 +240,6 @@ impl<B: Backend> WeaverLayer<B> {
             .pre_mlp_norm
             .encode(&projected_attention, 0, token_count, Some(residual_state), command_buffer)
             .map_err(WeaverEncodeError::Backend)?;
-        self.mlp.encode(mlp_input, token_count, command_buffer).map_err(WeaverEncodeError::Mlp)
+        self.mlp.encode(mlp_input, None, token_count, command_buffer).map_err(WeaverEncodeError::Mlp)
     }
 }

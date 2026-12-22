@@ -51,7 +51,7 @@ pub struct MlpSublayerConfig {
 pub struct TransformerLayerConfig {
     pub prologue_configs: Box<[AnyStreamOpConfig]>,
     pub mixer: MixerSublayerConfig,
-    pub mlp: MlpSublayerConfig,
+    pub mlp: Option<MlpSublayerConfig>,
     pub epilogue_configs: Box<[AnyStreamOpConfig]>,
     pub hidden_dim: Option<u32>,
     pub kv_source_layer_index: Option<u32>,

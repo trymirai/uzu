@@ -17,5 +17,6 @@ enum class ActivationType : uint32_t {
   IDENTITY = 3,
   SOFTPLUS = 4,
   SIGMOID = 5,
+  SquaredRelu = 6,
 };
 } // namespace uzu::activation_type

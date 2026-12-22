@@ -13,6 +13,7 @@ use crate::{
         mixer::{
             attention::{Attention, AttentionEncodeError, AttentionNewError},
             delta_net::{DeltaNet, DeltaNetNewError},
+            gated_delta_product::{GatedDeltaProduct, GatedDeltaProductNewError},
             short_conv::{ShortConv, ShortConvNewError},
         },
         residual::SublayerInput,
@@ -23,6 +24,7 @@ use crate::{
 
 pub mod attention;
 pub mod delta_net;
+pub mod gated_delta_product;
 pub mod short_conv;
 
 // TODO(arch): This should be associated types on `Mixer`.
@@ -89,6 +91,8 @@ pub enum MixerNewError<B: Backend> {
     Attention(#[from] AttentionNewError<B>),
     #[error("Delta net mixer error: {0}")]
     DeltaNet(#[from] DeltaNetNewError<B>),
+    #[error("Gated delta product mixer error: {0}")]
+    GatedDeltaProduct(#[from] GatedDeltaProductNewError<B>),
     #[error("Short conv mixer error: {0}")]
     ShortConv(#[from] ShortConvNewError<B>),
 }
@@ -116,6 +120,13 @@ impl<B: Backend> dyn Mixer<B> {
                     DeltaNet::new(hidden_dim, data_type, config, parameter_tree, context).await?;
 
                 Ok((Box::new(delta_net), in_projection_input_hadamard_factors))
+            },
+            AnyTokenMixerConfig::GatedDeltaProductConfig(config) => {
+                assert!(rope_config.is_none(), "unexpected rope for gated delta product mixer");
+
+                let mixer = GatedDeltaProduct::new(hidden_dim, data_type, config, parameter_tree, context).await?;
+
+                Ok((Box::new(mixer), None))
             },
             AnyTokenMixerConfig::ShortConvConfig(config) => {
                 assert!(rope_config.is_none(), "unexpected rope for short conv mixer");

@@ -6,8 +6,9 @@ pub mod gelu;
 pub mod identity;
 pub mod sigmoid;
 pub mod silu;
+pub mod squared_relu;
 
-#[uzu_config_abstract(silu::SiLU, gelu::GELU, identity::Identity, sigmoid::Sigmoid)]
+#[uzu_config_abstract(silu::SiLU, gelu::GELU, identity::Identity, sigmoid::Sigmoid, squared_relu::SquaredReLU)]
 pub struct Activation;
 
 impl AnyActivation {
@@ -28,12 +29,14 @@ impl AnyActivation {
             }) => ActivationType::GELUExact,
             AnyActivation::Identity(_) => ActivationType::IDENTITY,
             AnyActivation::Sigmoid(_) => ActivationType::SIGMOID,
+            AnyActivation::SquaredReLU(_) => ActivationType::SquaredRelu,
         }
     }
 
     pub fn alpha(&self) -> f32 {
         match self {
             AnyActivation::SiLU(config) => config.alpha,
+            AnyActivation::SquaredReLU(config) => config.tanh_clamp,
             AnyActivation::GELU(_) | AnyActivation::Identity(_) | AnyActivation::Sigmoid(_) => 1.0,
         }
     }
