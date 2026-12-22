@@ -1,4 +1,3 @@
-use half::bf16;
 use shoji::types::session::vision::VisionImage;
 use thiserror::Error;
 
@@ -183,7 +182,7 @@ impl<B: Backend> VisionModel<B> {
         .await?;
 
         let cls_emb = if config.encoder_config.has_class_token {
-            Some(load_class_embedding(parameter_tree, model_dim, context).await?)
+            Some(parameter_tree.read_buffer("class_embedding", &[model_dim], data_type).await?)
         } else {
             None
         };
@@ -463,19 +462,6 @@ impl<B: Backend> VisionModel<B> {
 
 fn rgb_channels(color: &RgbColor) -> [u32; ENCODER_IMAGE_CHANNELS as usize] {
     [color.red, color.green, color.blue]
-}
-
-async fn load_class_embedding<B: Backend>(
-    parameter_tree: &ParameterTree<'_, B>,
-    model_dim: u32,
-    context: &B::Context,
-) -> Result<B::GlobalGpuBuffer, VisionLoadError<B>> {
-    let embedding = parameter_tree.read_slice::<bf16>("class_embedding", &[model_dim]).await?;
-    let position = parameter_tree.read_slice::<bf16>("class_position_embedding", &[model_dim]).await?;
-    let sum: Box<[bf16]> = embedding.iter().zip(&position).map(|(embedding, position)| embedding + position).collect();
-    let mut buffer = context.create_buffer_cpu_gpu(size_of_val(&*sum)).map_err(VisionLoadError::Backend)?;
-    buffer.copyin(&sum);
-    buffer.handoff().map_err(VisionLoadError::Backend)
 }
 
 fn channel_buffer<B: Backend>(
