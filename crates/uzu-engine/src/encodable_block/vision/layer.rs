@@ -291,8 +291,6 @@ fn create_vision_rope<B: Backend>(
         axes: RoPEAxes::ContiguousGrid {
             height_pairs: frequency_count,
             width_pairs: frequency_count,
-            width_first: false,
-            adjacent_pairs: false,
             class_rows,
             position_offset: rope_config.position_offset,
         },

@@ -21,8 +21,6 @@ enum RoPEKind : uint32_t {
 // - `height_pairs`: number of pairs rotated by the cell's row.
 // - `width_pairs`: number of pairs rotated by the cell's column; the rest rotate by the grid's position.
 // - `merge_size`: cells within a grid go in raster order of `merge_size`×`merge_size` blocks.
-// - `is_width_first`: nonzero swaps the axes: `height_pairs` rotate by the cell's column, `width_pairs` by its row.
-// - `has_adjacent_pairs`: nonzero if pair `i` is channels `(2i, 2i + 1)` instead of `(i, i + rope_dim / 2)`.
 struct RoPEGridParams {
   uint class_rows;
   uint first_cell;
@@ -31,6 +29,4 @@ struct RoPEGridParams {
   uint height_pairs;
   uint width_pairs;
   uint merge_size;
-  uint is_width_first;
-  uint has_adjacent_pairs;
 };

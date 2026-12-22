@@ -225,22 +225,15 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
                 }
                 source = normalized.as_ptr();
             }
-            let has_adjacent_pairs =
-                rope_kind == RoPEKind::ContiguousGrid && rope_grid.unwrap().has_adjacent_pairs != 0;
             for (channel, value) in values.iter_mut().enumerate() {
                 let element = if (is_query || is_key) && channel < rope_dim {
                     let half_dim = rope_dim / 2;
-                    // Adjacent channels (2i, 2i + 1) rotate like channels (i, i + half_dim)
-                    let (paired_channel, rope_channel) = if has_adjacent_pairs {
-                        (channel ^ 1, channel / 2 + channel % 2 * half_dim)
-                    } else {
-                        ((channel + half_dim) % rope_dim, channel)
-                    };
+                    let paired_channel = (channel + half_dim) % rope_dim;
                     let mut position = rope_position;
                     if has_mrope {
                         let grid = rope_grid.unwrap();
                         position += mrope_axis_offset(
-                            (rope_channel % half_dim) as u32,
+                            (channel % half_dim) as u32,
                             half_dim as u32,
                             grid_row,
                             grid_column,
@@ -255,7 +248,7 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
                         rope_inverse_frequencies.unwrap(),
                         rope_scale.unwrap(),
                         position,
-                        rope_channel,
+                        channel,
                         rope_dim,
                     );
                     ElementT::from(rotated).unwrap()

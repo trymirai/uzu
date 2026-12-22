@@ -35,10 +35,7 @@ pub(super) fn mrope_coordinates(
     }
     let cell = grid.first_cell + row - grid.class_rows;
     let grid_size = grid.grid_width * grid.grid_height;
-    let (mut column, mut row) = vision_patch_coordinates(cell % grid_size, grid.grid_width, grid.merge_size);
-    if grid.is_width_first != 0 {
-        (column, row) = (row, column);
-    }
+    let (column, row) = vision_patch_coordinates(cell % grid_size, grid.grid_width, grid.merge_size);
     [position_offset + cell / grid_size * grid.grid_width.max(grid.grid_height), column, row]
 }
 

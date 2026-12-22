@@ -56,7 +56,7 @@ METAL_FUNC uint3 mrope_coordinates(const uzu::rope::RoPEGridParams grid, uint32_
   const uint2 patch = vision_patch_coordinates(cell % grid_size, grid.grid_width, grid.merge_size);
   return uint3(
       position_offset + cell / grid_size * metal::max(grid.grid_width, grid.grid_height),
-      grid.is_width_first ? patch.yx : patch
+      patch
   );
 }
 
