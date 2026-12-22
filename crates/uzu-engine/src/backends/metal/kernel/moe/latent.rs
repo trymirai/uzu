@@ -17,8 +17,7 @@ use crate::{
             gpu_types::matmul::MetalMatmul,
             kernel::{
                 LatentMoeDownMetalKernel, LatentMoeHiddenMixMetalKernel, LatentMoePrepareInputMetalKernel,
-                LatentMoeUpMetalKernel, MoeGroupExpertsMetalKernel, MoeOutputMetalKernel, MoePrepareRouterMetalKernel,
-                MoeRouterLogitsMetalKernel, MoeSelectExpertsMetalKernel,
+                LatentMoeUpMetalKernel, MoeGroupExpertsMetalKernel, MoeOutputMetalKernel, MoeSelectExpertsMetalKernel,
                 moe::{GlobalGpuBuffer, ScratchBuffer},
             },
         },
@@ -84,7 +83,6 @@ pub struct MetalLatentMoeKernel {
     chunk_size: u32,
     up_experts: GlobalGpuBuffer,
     down_experts: GlobalGpuBuffer,
-    logits: MoeRouterLogitsMetalKernel,
     group: MoeGroupExpertsMetalKernel,
     direct: Experts,
     grouped: Experts,
@@ -135,7 +133,6 @@ impl LatentMoeKernel<Metal> for MetalLatentMoeKernel {
             chunk_size,
             up_experts: expert_table(context, up_encodings, HIDDEN_DIM, shape.latent_dim)?,
             down_experts: expert_table(context, down_encodings, shape.latent_dim, HIDDEN_DIM)?,
-            logits: MoeRouterLogitsMetalKernel::new(context, matmul, shape.model_dim, shape.num_experts, false)?,
             group: MoeGroupExpertsMetalKernel::new(context, 0, shape.num_experts, chunk_size)?,
             direct: Experts::new(context, shape, false)?,
             grouped: Experts::new(context, shape, true)?,
@@ -143,27 +140,9 @@ impl LatentMoeKernel<Metal> for MetalLatentMoeKernel {
         })
     }
 
-    async fn prepare_router(
-        &self,
-        router: GlobalGpuBuffer,
-        context: &MetalContext,
-    ) -> Result<GlobalGpuBuffer, MetalError> {
-        let mut cb = context.create_command_buffer(Some("prepare latent MoE router"), None)?;
-        let mut packed = context.create_buffer_gpu(router.size())?;
-        MoePrepareRouterMetalKernel::new(context)?.encode(
-            &router,
-            &mut packed,
-            self.shape.model_dim,
-            self.shape.num_experts,
-            &mut cb,
-        );
-        cb.end_encoding().submit().wait_until_completed().await?;
-        Ok(packed)
-    }
-
     fn encode(
         &self,
-        shortcut: &ScratchBuffer,
+        logits: &mut ScratchBuffer,
         latent: &ScratchBuffer,
         weights: MoeWeights<'_, Metal>,
         batch: u32,
@@ -182,9 +161,6 @@ impl LatentMoeKernel<Metal> for MetalLatentMoeKernel {
             &self.direct
         };
 
-        let mut logits = cb.allocate_scratch_for_shape(&[batch, num_experts], DataType::F32)?;
-        self.logits.encode(shortcut, weights.router_weights, None::<&ScratchBuffer>, &mut logits, batch, cb);
-
         let mut sync = cb.allocate_constant((SYNC_WORDS + num_experts) as usize * size_of::<u32>())?;
         sync.as_slice_mut::<u32>().fill(0);
         let mut expert_ids = cb.allocate_scratch_for_shape(&[batch, active], DataType::U32)?;
@@ -192,9 +168,9 @@ impl LatentMoeKernel<Metal> for MetalLatentMoeKernel {
         let mut routes =
             grouped.then(|| cb.allocate_scratch_for_shape(&[num_experts, batch], DataType::U32)).transpose()?;
         experts.select.encode(
-            shortcut,
+            latent,
             weights,
-            &mut logits,
+            logits,
             &mut expert_ids,
             &mut expert_scores,
             routes.as_mut(),

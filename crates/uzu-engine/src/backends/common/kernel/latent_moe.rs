@@ -17,7 +17,7 @@ pub struct LatentMoeShape {
     pub activation_alpha: f32,
 }
 
-/// Routes on `shortcut` and runs the chosen experts on `latent`: `sum(score * down(activation(up(latent))))`.
+/// Selects experts by their router `logits`, which it overwrites, and runs them on `latent`: `sum(score * down(activation(up(latent))))`.
 pub trait LatentMoeKernel<B: Backend>: Sized + Send + Sync {
     /// Width of an expert's hidden layer.
     const HIDDEN_DIM: u32 = 4096;
@@ -29,15 +29,9 @@ pub trait LatentMoeKernel<B: Backend>: Sized + Send + Sync {
         down_encodings: &[TailBitingEncoding],
     ) -> Result<Self, B::Error>;
 
-    fn prepare_router(
-        &self,
-        router: B::GlobalGpuBuffer,
-        context: &B::Context,
-    ) -> impl Future<Output = Result<B::GlobalGpuBuffer, B::Error>> + Send;
-
     fn encode(
         &self,
-        shortcut: &B::ScratchBuffer,
+        logits: &mut B::ScratchBuffer,
         latent: &B::ScratchBuffer,
         weights: MoeWeights<'_, B>,
         batch_dim: u32,
@@ -56,17 +50,9 @@ impl<B: Backend> LatentMoeKernel<B> for Unsupported<B> {
         unimplemented!("latent mixture of experts only runs on Metal")
     }
 
-    fn prepare_router(
-        &self,
-        _router: B::GlobalGpuBuffer,
-        _context: &B::Context,
-    ) -> impl Future<Output = Result<B::GlobalGpuBuffer, B::Error>> + Send {
-        std::future::pending()
-    }
-
     fn encode(
         &self,
-        _shortcut: &B::ScratchBuffer,
+        _logits: &mut B::ScratchBuffer,
         _latent: &B::ScratchBuffer,
         _weights: MoeWeights<'_, B>,
         _batch_dim: u32,

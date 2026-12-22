@@ -12,7 +12,10 @@ use crate::{
         kernel::{
             TensorAddScaleKernel,
             latent_moe::{LatentMoeKernel, LatentMoeShape},
-            matmul::{MatmulA, TailBitingEncoding},
+            matmul::{
+                MatmulA, MatmulArguments, MatmulB, MatmulDOps, MatmulGather, MatmulKernel, MatmulOutput,
+                TailBitingEncoding,
+            },
             moe::MoeProjectionConfig,
         },
     },
@@ -22,7 +25,10 @@ use crate::{
     },
     data_type::DataType,
     encodable_block::{
-        linear::{InputAccess, InputPreparationMode, Linear, LinearBlockError, OutputBasis, OutputRows, OutputStack},
+        linear::{
+            InputAccess, InputPreparationMode, Linear, LinearBlockError, LinearEncodeError, LinearMatmulError,
+            OutputBasis, OutputRows, OutputStack,
+        },
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         residual::{ResidualNewError, ResidualStream, WideResidualRead},
         signs::sign_buffer,
@@ -59,6 +65,8 @@ pub struct LatentMoeMlp<B: Backend> {
     down: OutputStack<B>,
     latent_dim: u32,
     experts: <B::Kernels as Kernels<B>>::LatentMoeKernel,
+    num_experts: u32,
+    router_kernel: <B::Kernels as Kernels<B>>::MatmulKernel,
     router: B::GlobalGpuBuffer,
     expert_bias: B::GlobalGpuBuffer,
     expert_up: ExpertProjection<B>,
@@ -170,7 +178,15 @@ impl<B: Backend> LatentMoeMlp<B> {
             .await?
             .0,
             latent_dim,
-            router: kernel.prepare_router(router, context).await.map_err(LatentMoeMlpNewError::Backend)?,
+            num_experts: experts,
+            router_kernel: <B::Kernels as Kernels<B>>::MatmulKernel::new(
+                context,
+                DataType::BF16,
+                DataType::BF16,
+                DataType::F32,
+            )
+            .map_err(|error| LinearBlockError::from(LinearMatmulError::Matmul(error)))?,
+            router,
             experts: kernel,
             expert_bias: parameter_tree.read_buffer("expert_bias", &[experts], DataType::F32).await?,
             expert_up,
@@ -260,9 +276,32 @@ impl<B: Backend> Mlp<B> for LatentMoeMlp<B> {
             OutputRows::<&B::ScratchBuffer>::Prefix(self.latent_dim),
             command_buffer,
         )?;
+        let mut logits = command_buffer
+            .allocate_scratch_for_shape(&[batch_dim, self.num_experts], DataType::F32)
+            .map_err(MlpEncodeError::Backend)?;
+        self.router_kernel
+            .encode(
+                MatmulArguments {
+                    a: MatmulA::full_precision(shortcut.subrange(..)),
+                    b: MatmulB::full_precision(self.router.subrange(..)),
+                    b_leading_dimension: None,
+                    b_transpose: true,
+                    output: MatmulOutput {
+                        values: &mut logits,
+                        row_stride: None,
+                        ops: MatmulDOps::none(),
+                    },
+                    gather: None::<MatmulGather<&B::ScratchBuffer>>,
+                    m: batch_dim,
+                    n: self.num_experts,
+                    k: self.model_dim,
+                },
+                command_buffer,
+            )
+            .map_err(LinearEncodeError::Matmul)?;
         let routed = self
             .experts
-            .encode(&shortcut, &latent, self.weights(), batch_dim, command_buffer)
+            .encode(&mut logits, &latent, self.weights(), batch_dim, command_buffer)
             .map_err(MlpEncodeError::Backend)?;
         let routed = self
             .norm
