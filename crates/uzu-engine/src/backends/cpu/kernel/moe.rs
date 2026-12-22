@@ -9,6 +9,7 @@ use crate::{
             gpu_types::{
                 hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
                 moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
+                trie::TrieNode,
             },
             kernel::{
                 activation_transform::MAX_HADAMARD_BLOCK_SIZE,
@@ -343,7 +344,152 @@ pub struct CpuMoeKernel {
     routing_mode: MoeRoutingMode,
     weight_scale: f32,
     activation: MoeExpertActivation,
+    mass_floor: Option<f32>,
     experts: CpuExperts,
+}
+
+/// Retained-mass floor expert selection (exact f32 reference).
+fn select_tree_expert_set(
+    all_logits: &[Vec<f32>],
+    weights: &[f32],
+    num_routed_active: usize,
+    mass_floor: f32,
+) -> Vec<usize> {
+    const KAPPA: f32 = 1e-3;
+    let n_nodes = all_logits.len();
+    if n_nodes == 0 {
+        return Vec::new();
+    }
+    let num_routed = all_logits[0].len();
+    let k = num_routed_active.min(num_routed);
+    if k == 0 {
+        return Vec::new();
+    }
+
+    let mut w: Vec<f32> = weights
+        .iter()
+        .map(|&v| {
+            if v.is_finite() && v > 0.0 {
+                v
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let w_sum: f32 = w.iter().copied().sum();
+    let w_total = if w_sum > 0.0 {
+        w_sum
+    } else {
+        w.fill(1.0);
+        n_nodes as f32
+    };
+    let w_target = mass_floor * w_total;
+
+    let mut values = vec![vec![0.0f32; num_routed]; n_nodes];
+    for n in 0..n_nodes {
+        let logits = &all_logits[n];
+        let max_s = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = logits.iter().map(|&s| (s - max_s).exp()).collect();
+        let mut order: Vec<usize> = (0..num_routed).collect();
+        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then_with(|| a.cmp(&b)));
+        let own_exp_sum: f32 = order[..k].iter().map(|&e| exps[e]).sum();
+        let inv_own = if own_exp_sum > 0.0 {
+            1.0 / own_exp_sum
+        } else {
+            0.0
+        };
+        for e in 0..num_routed {
+            values[n][e] = exps[e] * inv_own;
+        }
+    }
+
+    let mut in_set = vec![false; num_routed];
+    let mut selected = Vec::with_capacity(num_routed.min(n_nodes * k));
+    let mut best_k = vec![vec![0.0f32; k]; n_nodes];
+    let mut kept_mass = vec![0.0f32; n_nodes];
+    let mut inv_kept = vec![1.0 / KAPPA; n_nodes];
+    let mut weighted_kept = 0.0f32;
+
+    loop {
+        if !selected.is_empty() && weighted_kept >= w_target {
+            break;
+        }
+        let mut best_delta = 0.0f32;
+        let mut best_expert = None;
+        for e in 0..num_routed {
+            if in_set[e] {
+                continue;
+            }
+            let mut delta = 0.0f32;
+            for n in 0..n_nodes {
+                let gain = (values[n][e] - best_k[n][0]).max(0.0);
+                if gain > 0.0 {
+                    delta += w[n] * (1.0 + gain * inv_kept[n]).ln();
+                }
+            }
+            if delta > best_delta {
+                best_delta = delta;
+                best_expert = Some(e);
+            }
+        }
+        let Some(e_star) = best_expert else {
+            break;
+        };
+        in_set[e_star] = true;
+        selected.push(e_star);
+        let mut step_weighted_gain = 0.0f32;
+        for n in 0..n_nodes {
+            let c = values[n][e_star];
+            let gain = (c - best_k[n][0]).max(0.0);
+            if gain > 0.0 {
+                for i in 0..k {
+                    let next = if i + 1 < k {
+                        best_k[n][i + 1]
+                    } else {
+                        f32::INFINITY
+                    };
+                    best_k[n][i] = best_k[n][i].max(next.min(c));
+                }
+                kept_mass[n] += gain;
+                inv_kept[n] = 1.0 / kept_mass[n].max(KAPPA);
+                step_weighted_gain += w[n] * gain;
+            }
+        }
+        weighted_kept += step_weighted_gain;
+    }
+    selected
+}
+
+fn route_token_in_set(
+    logits: &[f32],
+    allowed: &[usize],
+    num_shared: usize,
+    shared_score: f32,
+    num_routed_active: usize,
+    weight_scale: f32,
+) -> Vec<(usize, f32)> {
+    let mut active = Vec::with_capacity(num_shared + num_routed_active.min(allowed.len()));
+    for s in 0..num_shared {
+        active.push((s, shared_score));
+    }
+    if allowed.is_empty() || num_routed_active == 0 {
+        return active;
+    }
+    let mut order = allowed.to_vec();
+    order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then_with(|| a.cmp(&b)));
+    order.truncate(num_routed_active);
+    let max_logit = order.iter().map(|&e| logits[e]).fold(f32::NEG_INFINITY, f32::max);
+    let weights: Vec<f32> = order.iter().map(|&e| (logits[e] - max_logit).exp()).collect();
+    let sum: f32 = weights.iter().copied().sum();
+    let inv = if sum > 0.0 {
+        weight_scale / sum
+    } else {
+        0.0
+    };
+    for (e, w) in order.into_iter().zip(weights) {
+        active.push((num_shared + e, w * inv));
+    }
+    active
 }
 
 impl MoeKernel<Cpu> for CpuMoeKernel {
@@ -359,11 +505,19 @@ impl MoeKernel<Cpu> for CpuMoeKernel {
         routing_mode: MoeRoutingMode,
         weight_scale: f32,
         activation: MoeExpertActivation,
+        mass_floor: Option<f32>,
     ) -> Result<Self, CpuError> {
         let expert_format =
             MoeExpertConfig::uniform_format(shared_experts, routed_experts).ok_or(CpuError::NotSupported)?;
         let num_shared_experts = shared_experts.len();
         let num_routed_total_experts = routed_experts.len();
+        if mass_floor.is_some()
+            && (routing_mode != MoeRoutingMode::Softmax
+                || num_routed_total_experts > 256
+                || num_routed_active_experts > 8)
+        {
+            return Err(CpuError::NotSupported);
+        }
         let block_align = match expert_format {
             MoeExpertFormat::MiraiS => MAX_HADAMARD_BLOCK_SIZE,
             MoeExpertFormat::MiraiM | MoeExpertFormat::Nvfp4 => HADAMARD_TRANSFORM_BLOCK_SIZE,
@@ -391,6 +545,7 @@ impl MoeKernel<Cpu> for CpuMoeKernel {
             routing_mode,
             weight_scale,
             activation,
+            mass_floor,
             experts,
         })
     }
@@ -401,6 +556,7 @@ impl MoeKernel<Cpu> for CpuMoeKernel {
         weights: MoeWeights<'_, Cpu>,
         output: &mut <Cpu as Backend>::ScratchBuffer,
         batch_dim: u32,
+        trie: Option<&<Cpu as Backend>::GlobalGpuBuffer>,
         command_buffer: &mut CpuCommandBufferEncoding,
     ) -> Result<(), CpuError> {
         let batch_dim = batch_dim as usize;
@@ -413,6 +569,9 @@ impl MoeKernel<Cpu> for CpuMoeKernel {
         let routing_mode = self.routing_mode;
         let weight_scale = self.weight_scale;
         let activation = self.activation;
+        let mass_floor = self.mass_floor;
+        let use_tree_set = mass_floor.is_some() && trie.is_some();
+        let trie_ptr = use_tree_set.then(|| buffer_ptr::<TrieNode>(trie.unwrap()));
 
         let input_ptr = buffer_ptr::<bf16>(input);
         let output_ptr = buffer_ptr_mut::<bf16>(output);
@@ -485,21 +644,36 @@ impl MoeKernel<Cpu> for CpuMoeKernel {
                 &table[expert * words..(expert + 1) * words]
             }
 
-            for token in 0..batch_dim {
-                let x: Vec<f32> =
-                    input[token * model_dim..(token + 1) * model_dim].iter().map(|v| v.to_f32()).collect();
-                let logits = router_logits(&x, router_w, router_bias);
+            let all_inputs: Vec<Vec<f32>> = (0..batch_dim)
+                .map(|token| input[token * model_dim..(token + 1) * model_dim].iter().map(|v| v.to_f32()).collect())
+                .collect();
+            let all_logits: Vec<Vec<f32>> =
+                all_inputs.iter().map(|x| router_logits(x, router_w, router_bias)).collect();
+            let allowed_set = if let (Some(trie_ptr), Some(rho)) = (trie_ptr, mass_floor) {
+                let nodes = unsafe { std::slice::from_raw_parts(trie_ptr.as_ptr(), batch_dim) };
+                let node_weights: Vec<f32> = nodes.iter().map(|n| n.acceptance_probability).collect();
+                Some(select_tree_expert_set(&all_logits, &node_weights, num_routed_active, rho))
+            } else {
+                None
+            };
+
+            for (token, (x, logits)) in all_inputs.into_iter().zip(&all_logits).enumerate() {
                 let shared_score =
                     gate.map_or(1.0, |gate| sigmoid(x.iter().zip(gate).map(|(v, w)| v * w.to_f32()).sum()));
-                let active = route_token(
-                    &logits,
-                    num_shared,
-                    shared_score,
-                    num_routed_active,
-                    routing_mode,
-                    expert_bias,
-                    weight_scale,
-                );
+                let active = match &allowed_set {
+                    Some(allowed) => {
+                        route_token_in_set(logits, allowed, num_shared, shared_score, num_routed_active, weight_scale)
+                    },
+                    None => route_token(
+                        logits,
+                        num_shared,
+                        shared_score,
+                        num_routed_active,
+                        routing_mode,
+                        expert_bias,
+                        weight_scale,
+                    ),
+                };
                 let up_input = match experts {
                     CpuExperts::MiraiS(_) => {
                         let mut rotated = x.clone();
@@ -578,3 +752,7 @@ impl MoeKernel<Cpu> for CpuMoeKernel {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../unit/backends/cpu/kernel/moe_test.rs"]
+mod tests;

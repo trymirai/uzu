@@ -263,19 +263,32 @@ fn compare<T: DataTypeRepr + num_traits::Float + std::fmt::Display>(
     });
 }
 
+fn trie_node(
+    trie_start: u32,
+    trie_end: u32,
+    height: u32,
+    parent: i32,
+) -> TrieNode {
+    TrieNode {
+        trie_start,
+        trie_end,
+        height,
+        parent,
+        acceptance_probability: 1.0,
+    }
+}
+
 fn branching_nodes() -> Vec<TrieNode> {
-    // (trie_start, trie_end, height, parent)
-    bytemuck::cast_slice::<[u32; 4], TrieNode>(&[
-        [0, 7, 0, u32::MAX],
-        [1, 3, 1, 0],
-        [2, 2, 2, 1],
-        [3, 3, 2, 1],
-        [4, 7, 1, 0],
-        [5, 6, 2, 4],
-        [6, 6, 3, 5],
-        [7, 7, 2, 4],
-    ])
-    .to_vec()
+    vec![
+        trie_node(0, 7, 0, -1),
+        trie_node(1, 3, 1, 0),
+        trie_node(2, 2, 2, 1),
+        trie_node(3, 3, 2, 1),
+        trie_node(4, 7, 1, 0),
+        trie_node(5, 6, 2, 4),
+        trie_node(6, 6, 3, 5),
+        trie_node(7, 7, 2, 4),
+    ]
 }
 
 #[uzu_test]
@@ -332,16 +345,16 @@ fn attention_windows_sinks_and_head_dims() {
 
 #[uzu_test]
 fn attention_large_tree_and_f32() {
-    let words: Vec<[u32; 4]> = (0..80)
+    let nodes: Vec<TrieNode> = (0..80u32)
         .map(|i| {
             if i == 0 {
-                [0, 79, 0, u32::MAX]
+                trie_node(0, 79, 0, -1)
             } else {
-                [i, i, 1, 0]
+                trie_node(i, i, 1, 0)
             }
         })
         .collect();
-    let nodes: &[TrieNode] = bytemuck::cast_slice(&words);
+    let nodes: &[TrieNode] = &nodes;
     let config = AttentionKernelConfig {
         head_dim: 128,
         num_groups: 2,
@@ -394,7 +407,8 @@ fn attention_large_tree_and_f32() {
 
 #[uzu_test]
 fn attention_single_query() {
-    let nodes: &[TrieNode] = bytemuck::cast_slice::<[u32; 4], TrieNode>(&[[0, 0, 0, u32::MAX]]);
+    let nodes = [trie_node(0, 0, 0, -1)];
+    let nodes: &[TrieNode] = &nodes;
     for dim in [64, 128, 256, 512] {
         for q_heads in [6, 8] {
             for prefix in [0, 31, 32, 37, 1025] {
@@ -435,7 +449,8 @@ fn attention_single_query() {
 
 #[uzu_test]
 fn attention_vector_partial_rows() {
-    let nodes: &[TrieNode] = bytemuck::cast_slice::<[u32; 4], TrieNode>(&[[0, 1, 0, u32::MAX], [1, 1, 1, 0]]);
+    let nodes = [trie_node(0, 1, 0, -1), trie_node(1, 1, 1, 0)];
+    let nodes: &[TrieNode] = &nodes;
     for prefix in [17, 1031] {
         for ring in [false, true] {
             let config = AttentionKernelConfig {
@@ -463,7 +478,7 @@ fn attention_vector_partial_rows() {
 }
 
 fn flat_nodes(suffix: u32) -> Vec<TrieNode> {
-    bytemuck::cast_slice::<[u32; 4], TrieNode>(&(0..suffix).map(|i| [i, i, i, u32::MAX]).collect::<Vec<_>>()).to_vec()
+    (0..suffix).map(|i| trie_node(i, i, i, -1)).collect()
 }
 
 fn token_bias_config(
@@ -759,18 +774,9 @@ fn run_qsa_indexer<B: Backend>(nodes: &[TrieNode]) {
 
 #[uzu_test]
 fn qsa_indexer_prepare_and_select_blocks() {
-    let nodes: &[TrieNode] = bytemuck::cast_slice::<[u32; 4], TrieNode>(&[
-        [0, 7, 0, u32::MAX],
-        [1, 3, 1, 0],
-        [2, 2, 2, 1],
-        [3, 3, 2, 1],
-        [4, 7, 1, 0],
-        [5, 6, 2, 4],
-        [6, 6, 3, 5],
-        [7, 7, 2, 4],
-    ]);
+    let nodes = branching_nodes();
     for_each_non_cpu_backend!(|B| {
-        run_qsa_indexer::<B>(nodes);
+        run_qsa_indexer::<B>(&nodes);
     });
 }
 
@@ -802,6 +808,7 @@ fn sparse_cpu_reference(
         trie_end: 0,
         height: 0,
         parent: -1,
+        acceptance_probability: 1.0,
     }];
     let mut expected = Vec::with_capacity(suffix * q_heads * dim);
     let mut path = Vec::new();
@@ -921,16 +928,64 @@ fn check_qsa_sparse_attention<B: Backend>(
 
 #[uzu_test]
 fn qsa_sparse_attention_matches_reference() {
-    let trie_8: &[TrieNode] = bytemuck::cast_slice::<[u32; 4], TrieNode>(&[
-        [0, 7, 0, u32::MAX],
-        [1, 3, 1, 0],
-        [2, 2, 2, 1],
-        [3, 3, 2, 1],
-        [4, 7, 1, 0],
-        [5, 6, 2, 4],
-        [6, 6, 3, 5],
-        [7, 7, 2, 4],
-    ]);
+    let trie_8: &[TrieNode] = &[
+        TrieNode {
+            trie_start: 0,
+            trie_end: 7,
+            height: 0,
+            parent: -1,
+            acceptance_probability: 1.0,
+        },
+        TrieNode {
+            trie_start: 1,
+            trie_end: 3,
+            height: 1,
+            parent: 0,
+            acceptance_probability: 1.0,
+        },
+        TrieNode {
+            trie_start: 2,
+            trie_end: 2,
+            height: 2,
+            parent: 1,
+            acceptance_probability: 1.0,
+        },
+        TrieNode {
+            trie_start: 3,
+            trie_end: 3,
+            height: 2,
+            parent: 1,
+            acceptance_probability: 1.0,
+        },
+        TrieNode {
+            trie_start: 4,
+            trie_end: 7,
+            height: 1,
+            parent: 0,
+            acceptance_probability: 1.0,
+        },
+        TrieNode {
+            trie_start: 5,
+            trie_end: 6,
+            height: 2,
+            parent: 4,
+            acceptance_probability: 1.0,
+        },
+        TrieNode {
+            trie_start: 6,
+            trie_end: 6,
+            height: 3,
+            parent: 5,
+            acceptance_probability: 1.0,
+        },
+        TrieNode {
+            trie_start: 7,
+            trie_end: 7,
+            height: 2,
+            parent: 4,
+            acceptance_probability: 1.0,
+        },
+    ];
     let ratio = 4usize;
     let mut rng = SmallRng::seed_from_u64(31);
     // Metal compiles sparse attention only for the QSA models' 256-wide heads.
@@ -951,6 +1006,7 @@ fn qsa_sparse_attention_matches_reference() {
                 trie_end: suffix as u32 - 1,
                 height: i,
                 parent: i as i32 - 1,
+                acceptance_probability: 1.0,
             })
             .collect();
         let nodes = if is_trie && suffix == 8 {

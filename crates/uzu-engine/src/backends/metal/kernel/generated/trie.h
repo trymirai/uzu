@@ -10,5 +10,6 @@ typedef struct {
   uint32_t trie_end;
   uint32_t height;
   int32_t parent;
+  float acceptance_probability;
 } TrieNode;
 } // namespace uzu::trie

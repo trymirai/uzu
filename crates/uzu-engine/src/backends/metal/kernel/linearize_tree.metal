@@ -31,10 +31,11 @@ METAL_FUNC void linearize_emit(
     int parent_flat,
     uint token,
     uint depth,
+    float acceptance_probability,
     uint64_t prng_seed,
     uint root_position
 ) {
-  out.nodes[flat] = TrieNode{flat, flat, depth, parent_flat};
+  out.nodes[flat] = TrieNode{flat, flat, depth, parent_flat, acceptance_probability};
   out.token_ids[flat] = token;
   if (with_seeds) {
     out.seeds[flat] = prng_derive(prng_seed, (uint64_t)root_position + depth);
@@ -42,7 +43,7 @@ METAL_FUNC void linearize_emit(
 }
 
 METAL_FUNC void linearize_pad(LinearizeOutputs out, bool with_seeds, uint flat) {
-  out.nodes[flat] = TrieNode{0xffffffffU, 0, 0, -1};
+  out.nodes[flat] = TrieNode{0xffffffffU, 0, 0, -1, 0.0f};
   out.token_ids[flat] = 0;
   if (with_seeds) {
     out.seeds[flat] = 0;
@@ -67,7 +68,7 @@ PUBLIC KERNEL(LinearizeChain)(
   for (uint i = 0; i < budget; i++) {
     if (i < chain) {
       const uint token = (i == 0) ? target_output_token[0] : sampled[i - 1];
-      linearize_emit(out, with_seeds, i, (i == 0) ? -1 : (int)(i - 1), token, i, prng_seed, root_position);
+      linearize_emit(out, with_seeds, i, (i == 0) ? -1 : (int)(i - 1), token, i, 1.0f, prng_seed, root_position);
       out.nodes[i].trie_end = chain - 1;
     } else {
       linearize_pad(out, with_seeds, i);
@@ -256,7 +257,9 @@ PUBLIC KERNEL(LinearizeTree)(
     const uint2 range = linearize_range(slot, kept, selected_slots, parent_slots);
     const uint token = slot_field(slot, TreeIdx::TokenId, FrontierIdx::TokenId);
     const uint depth = slot_field(slot, TreeIdx::Depth, FrontierIdx::Depth);
-    linearize_emit(out, with_seeds, range.x, -1, token, depth, prng_seed, root_position);
+    const float delta = scores[item] - root_score;
+    const float acceptance_probability = slot == 0 ? 1.0f : (isfinite(delta) ? clamp(exp(delta), 0.0f, 1.0f) : 0.0f);
+    linearize_emit(out, with_seeds, range.x, -1, token, depth, acceptance_probability, prng_seed, root_position);
     nodes[range.x].trie_end = range.y;
     flat_slots[slot] = ushort(range.x);
   }

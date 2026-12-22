@@ -55,8 +55,8 @@ fn bench_delta_net_tree_verify(c: &mut Criterion) {
         let mut in_proj = command_buffer.allocate_scratch(tree_size * TOTAL_PROJ_DIM * size_of::<bf16>()).unwrap();
         in_proj.copyin(&vec![bf16::from_f32(0.04); tree_size * TOTAL_PROJ_DIM]);
         let trie_nodes = (0..tree_size as u32)
-            // (trie_start, trie_end, height, parent)
-            .flat_map(|node| [node, tree_size as u32 - 1, node, node.wrapping_sub(1)])
+            // (trie_start, trie_end, height, parent, acceptance_probability)
+            .flat_map(|node| [node, tree_size as u32 - 1, node, node.wrapping_sub(1), 1.0f32.to_bits()])
             .collect::<Vec<_>>();
         let trie = create_buffer_with_data::<Metal, u32>(&context, &trie_nodes);
         let mut k = command_buffer.allocate_scratch(tree_size * K_HEADS * HEAD_DIM * size_of::<bf16>()).unwrap();

@@ -234,6 +234,7 @@ impl Block {
                         trie_end: node as u32,
                         height: 0,
                         parent,
+                        acceptance_probability: 1.0,
                     })
                     .collect::<Vec<_>>();
                 let nodes = create_buffer_with_data::<Cpu, u32>(&self.context, bytemuck::cast_slice(&nodes));

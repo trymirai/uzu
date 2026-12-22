@@ -72,6 +72,7 @@ fn trie_nodes(
                     row
                 },
                 parent,
+                acceptance_probability: 1.0,
             }
         })
         .collect()

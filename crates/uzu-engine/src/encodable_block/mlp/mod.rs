@@ -12,6 +12,7 @@ use crate::{
     config::mlp::AnyMLPConfig,
     data_type::DataType,
     encodable_block::{
+        batch_topology::BatchTopology,
         linear::{InputRhtParameters, LinearEncodeError},
         mlp::{
             dense::{DenseMlp, DenseMlpNewError},
@@ -33,7 +34,7 @@ pub trait Mlp<B: Backend>: Send + Sync {
     fn encode(
         &self,
         input: B::ScratchBuffer,
-        batch_dim: u32,
+        batch_dim: &BatchTopology<B>,
         command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, MlpEncodeError<B>>;
 }
