@@ -19,7 +19,6 @@ METAL_FUNC T prepare_norm(
     uint channel,
     float row_scale,
     const device float* scales,
-    bool has_scales,
     bool enabled,
     bool full_layer,
     float scale_offset
@@ -28,14 +27,14 @@ METAL_FUNC T prepare_norm(
     return value;
   }
   const float normalized = float(value) * row_scale;
-  if (!has_scales) {
+  if (scales == nullptr) {
     return T(normalized);
   }
   const float scale = scales[channel] + scale_offset;
   if (full_layer) {
     return T(normalized * scale);
   }
-  return T(T(normalized) * T(scale));
+  return T(normalized) * T(scale);
 }
 
 template <typename ElementT, uint HEAD_DIM>
@@ -95,39 +94,32 @@ PUBLIC KERNEL(AttentionPrepare)(
     const uint32_t head_idx GROUPS(num_q_heads + num_kv_heads * (if pool_keys { 1 } else { 2 })),
     const uint32_t lane THREADS(METAL_SIMD_SIZE)
 ) {
-  constexpr ushort VALUES_PER_LANE = HEAD_DIM / METAL_SIMD_SIZE;
-  const kv_layout::KVShape shape{HEAD_DIM, num_kv_heads, static_cast<kv_layout::KVLayout>(backend_opaque_layout)};
-  const ushort lane_index = ushort(lane);
   const bool is_query = has_queries && head_idx < num_q_heads;
   if (!append_kv && !is_query) {
     return;
   }
-  const size_t query_row = is_query ? size_t(head_idx) * suffix_length + token_idx : 0;
-  const bool is_key = !is_query && head_idx < num_q_heads + num_kv_heads;
-  const bool is_pooled_key = pool_keys && is_key;
-  const uint32_t kv_head = is_key ? head_idx - num_q_heads : head_idx - num_q_heads - num_kv_heads;
 
+  constexpr ushort VALUES_PER_LANE = HEAD_DIM / METAL_SIMD_SIZE;
+  const kv_layout::KVShape shape{HEAD_DIM, num_kv_heads, static_cast<kv_layout::KVLayout>(backend_opaque_layout)};
+  const bool is_key = !is_query && head_idx < num_q_heads + num_kv_heads;
+  const uint32_t kv_head = is_key ? head_idx - num_q_heads : head_idx - num_q_heads - num_kv_heads;
   const uint token_height = has_trie ? trie[token_idx].height : token_idx;
-  const device ElementT* head = qkvg + size_t(token_idx) * input_row_stride + size_t(head_idx) * HEAD_DIM;
   const uint norm_index = is_query ? 0 : is_key ? 1 : 2;
-  const uint32_t norm_op = norm_params.op[norm_index];
-  const bool norm_enabled = norm_op != uint32_t(uzu::qkv_norm::QKVL2Op::None);
-  const bool norm_full_layer = norm_params.full_layer[norm_index];
-  const float norm_scale_offset = norm_params.scale_offset[norm_index];
-  const bool has_scales = is_query ? has_query_norm_scales : is_key ? has_key_norm_scales : has_value_norm_scales;
-  const device float* norm_scales = nullptr;
-  if (has_scales) {
-    norm_scales = is_query ? query_norm_scales : is_key ? key_norm_scales : value_norm_scales;
-  }
   const bool has_mrope = rope_kind == RoPEKind::ContiguousGrid || rope_kind == RoPEKind::InterleavedGrid;
+  const device ElementT* head = qkvg + size_t(token_idx) * input_row_stride + size_t(head_idx) * HEAD_DIM;
+
+  // pool keys
+  const bool is_pooled_key = pool_keys && is_key;
   if (is_pooled_key) {
     // One key head: cached partial block, then one raw row per draft node.
     const uint tail_rows = compression_ratio - 1;
     if (has_mrope && lane == 0) {
       const uint3 coordinates = mrope_coordinates(rope_grid, rope_position_offset, token_height);
-      for (uint axis = 0; axis < 3; ++axis)
+      for (uint axis = 0; axis < 3; ++axis) {
         raw_rope_coordinates[(tail_rows + token_idx) * 3 + axis] = coordinates[axis];
+      }
     }
+
     const uint block_start = prefix_tokens - prefix_tokens % compression_ratio;
     const uint position = prefix_tokens + token_height;
     const bool completes_block = (position + 1) % compression_ratio == 0;
@@ -135,14 +127,18 @@ PUBLIC KERNEL(AttentionPrepare)(
     for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
       const uint channel = lane * VALUES_PER_LANE + v;
       raw_keys[size_t(tail_rows + token_idx) * HEAD_DIM + channel] = head[channel];
-      if (!completes_block)
+      if (!completes_block) {
         k_codes[shape.k_code_index(kv_token_offset + token_idx, kv_head, channel)] = 0;
+      }
     }
+
     if (!completes_block) {
-      if (lane == 0)
+      if (lane == 0) {
         k_scales[shape.scale_index(kv_token_offset + token_idx, kv_head)] = bfloat(1.0f);
+      }
       return;
     }
+
     float sums[VALUES_PER_LANE] = {};
     METAL_PRAGMA_UNROLL
     for (uint i = 0; i < compression_ratio; ++i) {
@@ -151,16 +147,23 @@ PUBLIC KERNEL(AttentionPrepare)(
           slot >= prefix_tokens ? qkvg + size_t(slot - prefix_tokens) * input_row_stride + size_t(head_idx) * HEAD_DIM
                                 : raw_keys + size_t(slot - block_start) * HEAD_DIM;
       METAL_PRAGMA_UNROLL
-      for (ushort v = 0; v < VALUES_PER_LANE; ++v)
+      for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
         sums[v] += float(row[lane * VALUES_PER_LANE + v]);
+      }
     }
+
     METAL_PRAGMA_UNROLL
-    for (ushort v = 0; v < VALUES_PER_LANE; ++v)
+    for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
       pooled_key[lane * VALUES_PER_LANE + v] = float(ElementT(sums[v] / compression_ratio));
+    }
     simdgroup_barrier(mem_flags::mem_threadgroup);
   }
+
+  // row scale
   const auto input = [&](uint channel) { return is_pooled_key ? ElementT(pooled_key[channel]) : head[channel]; };
   float row_scale = 1.0f;
+  const uint32_t norm_op = norm_params.op[norm_index];
+  const bool norm_enabled = norm_op != uint32_t(uzu::qkv_norm::QKVL2Op::None);
   if (norm_enabled) {
     float sum = 0.0f;
     METAL_PRAGMA_UNROLL
@@ -178,51 +181,69 @@ PUBLIC KERNEL(AttentionPrepare)(
                     : rsqrt(sum_sq / float(HEAD_DIM) + epsilon);
   }
 
+  // rope position
+  uint32_t rope_position = 0;
   const bool has_rope = rope_kind != RoPEKind::None;
-  uint32_t rope_position = !has_rope ? 0
-                           : is_pooled_key
-                               ? max(prefix_tokens + token_height + 1, compression_ratio) - compression_ratio
-                               : rope_position_offset + token_height;
+  if (has_rope) {
+    if (is_pooled_key) {
+      rope_position = max(prefix_tokens + token_height + 1, compression_ratio) - compression_ratio;
+    } else {
+      rope_position = rope_position_offset + token_height;
+    }
+  }
+
+  // mrope grid position
   uint32_t grid_row = 0;
   uint32_t grid_column = 0;
   if (has_mrope) {
+    uint3 coordinates;
     const bool is_cached_block_start = is_pooled_key && rope_position < prefix_tokens;
-    const uint3 coordinates = is_cached_block_start
-                                  ? uint3(raw_rope_coordinates[0], raw_rope_coordinates[1], raw_rope_coordinates[2])
-                                  : mrope_coordinates(
-                                        rope_grid,
-                                        rope_position_offset,
-                                        is_pooled_key ? rope_position - prefix_tokens : token_height
-                                    );
+    if (is_cached_block_start) {
+      coordinates = uint3(raw_rope_coordinates[0], raw_rope_coordinates[1], raw_rope_coordinates[2]);
+    } else {
+      uint32_t row = is_pooled_key ? rope_position - prefix_tokens : token_height;
+      coordinates = mrope_coordinates(rope_grid, rope_position_offset, row);
+    }
+
     rope_position = coordinates.x;
     grid_column = coordinates.y;
     grid_row = coordinates.z;
   }
 
+  // norm scales
+  const device float* norm_scales = nullptr;
+  if (is_query) {
+    if (has_query_norm_scales) {
+      norm_scales = query_norm_scales;
+    }
+  } else if (is_key) {
+    if (has_key_norm_scales) {
+      norm_scales = key_norm_scales;
+    }
+  } else if (has_value_norm_scales) {
+    norm_scales = value_norm_scales;
+  }
+
+  // values
+  const bool norm_full_layer = norm_params.full_layer[norm_index];
+  const float norm_scale_offset = norm_params.scale_offset[norm_index];
+  const ushort lane_index = ushort(lane);
   float values[VALUES_PER_LANE];
   METAL_PRAGMA_UNROLL
   for (ushort value_index = 0; value_index < VALUES_PER_LANE; ++value_index) {
     const uint32_t channel = value_index * METAL_SIMD_SIZE + lane_index;
-    ElementT element = prepare_norm(
-        input(channel),
-        channel,
-        row_scale,
-        norm_scales,
-        has_scales,
-        norm_enabled,
-        norm_full_layer,
-        norm_scale_offset
-    );
+    ElementT element =
+        prepare_norm(input(channel), channel, row_scale, norm_scales, norm_enabled, norm_full_layer, norm_scale_offset);
+
+    // rope
     if (has_rope && (is_query || is_key) && channel < rope_dim) {
       const uint half_dim = rope_dim / 2;
       const uint paired_channel = channel < half_dim ? channel + half_dim : channel - half_dim;
-
       const float paired = float(prepare_norm(
           input(paired_channel),
           paired_channel,
           row_scale,
           norm_scales,
-          has_scales,
           norm_enabled,
           norm_full_layer,
           norm_scale_offset
@@ -247,17 +268,20 @@ PUBLIC KERNEL(AttentionPrepare)(
     values[value_index] = float(element);
   }
 
+  // hadamard transform
   METAL_PRAGMA_UNROLL
   for (ushort value_index = 0; value_index < VALUES_PER_LANE; ++value_index) {
     values[value_index] *= kv_layout::rotation_sign(value_index * METAL_SIMD_SIZE + lane_index);
   }
   hadamard::simdgroup_transform<VALUES_PER_LANE, METAL_SIMD_SIZE>(lane_index, values);
 
+  // quantization
   int codes[VALUES_PER_LANE];
   const bfloat scale = kv_quantize_row<VALUES_PER_LANE>(values, codes);
 
+  // write codes
   const uint32_t key = kv_token_offset + token_idx;
-  const size_t scale_index = is_query ? query_row : shape.scale_index(key, kv_head);
+  const size_t scale_index = is_query ? size_t(head_idx) * suffix_length + token_idx : shape.scale_index(key, kv_head);
   METAL_PRAGMA_UNROLL
   for (ushort value_index = 0; value_index < VALUES_PER_LANE; ++value_index) {
     const uint32_t channel = value_index * METAL_SIMD_SIZE + lane_index;
@@ -269,14 +293,18 @@ PUBLIC KERNEL(AttentionPrepare)(
       v_codes[shape.v_code_index(key, kv_head, channel)] = uchar(codes[value_index] + kv_layout::V_CODE_BIAS);
     }
   }
+
+  // write scales
   float log_scale = 1.0f;
   if (has_log_scaling && is_query) {
     const float position = float(log_scaling_position_offset + token_height + 1u);
     log_scale += log_scaling_alpha * precise::log(max(position / float(log_scaling_position_floor), 1.0f));
   }
   if (lane_index == 0) {
-    (is_query ? q_scales : is_key ? k_scales : v_scales)[scale_index] = bfloat(float(scale) * log_scale);
+    device bfloat* scales = is_query ? q_scales : is_key ? k_scales : v_scales;
+    scales[scale_index] = bfloat(float(scale) * log_scale);
   }
+
   if (has_relative_bias && is_query) {
     const device ElementT* states =
         qkvg + size_t(token_idx) * input_row_stride + relative_offset + head_idx * relative_channels;
@@ -285,6 +313,7 @@ PUBLIC KERNEL(AttentionPrepare)(
       const float state = float(states[channel]);
       squares = fma(state, state, squares);
     }
+
     const float factor =
         min(relative_clip_threshold / (precise::sqrt(simd_sum(squares)) + relative_clip_epsilon), 1.0f) * log_scale;
     device bfloat* logits = relative_logits + (size_t(token_idx) * num_q_heads + head_idx) * relative_extent;
