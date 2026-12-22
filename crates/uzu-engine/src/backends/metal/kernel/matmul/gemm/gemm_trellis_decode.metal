@@ -111,11 +111,11 @@ KERNEL(GemmTailBitingDecode)(
     const bool full_tile SPECIALIZE,
     const uint coarse_bits SPECIALIZE,
     const uint fine_bits SPECIALIZE,
-    threadgroup float partials[4 * 4 * 16],
+    threadgroup float partials[16 * 4 * 16],
     const uint panel GROUPS(m.div_ceil(panel_size)),
     const uint row_block GROUPS(n.div_ceil(16)),
     const uint lane THREADS(METAL_SIMD_SIZE),
-    const uint simdgroup THREADS(4)
+    const uint simdgroup THREADS(16)
 ) {
   constexpr uint TOKENS = 4;
   const PairLane cell = PairLane::from(lane);
@@ -127,7 +127,7 @@ KERNEL(GemmTailBitingDecode)(
   const uint count = full_tile ? panel_size : min(panel_size, m - first_token);
   float2 sums[TOKENS] = {};
   float input_sums[TOKENS] = {};
-  for (uint tile = simdgroup * 4 + cell.tile; tile < tiles; tile += 16) {
+  for (uint tile = simdgroup * 4 + cell.tile; tile < tiles; tile += 64) {
     const Pair window = Pair::load(row_codes + tile * tile_words, cell, coarse_bits, fine_bits);
     METAL_PRAGMA_UNROLL
     for (uint phase = 0; phase < 4; ++phase) {
@@ -164,7 +164,7 @@ KERNEL(GemmTailBitingDecode)(
       continue;
     float sum = 0.0f;
     METAL_PRAGMA_UNROLL
-    for (uint slice = 0; slice < 4; ++slice)
+    for (uint slice = 0; slice < 16; ++slice)
       sum += partials[(slice * TOKENS + i) * 16 + lane];
     output[(first_token + i) * output_stride + row] = bfloat(sum * scale);
   }
