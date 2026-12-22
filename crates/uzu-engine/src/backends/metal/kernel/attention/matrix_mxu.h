@@ -228,13 +228,14 @@ METAL_FUNC void attention_matrix_mxu(
   const uint tile_first_row = query_tile_index * uint(Layout::BLOCK_ROWS);
   const uint tile_last_row = min(tile_first_row + uint(Layout::BLOCK_ROWS) - 1u, num_query_rows - 1u);
   constexpr uint BLOCK_KEYS = uzu::kv_layout::TILE_KEYS;
+  const uint2 tile_queries = tile_query_range(tile_first_row, tile_last_row, params.q_len, is_trie);
   const VisibleKeyBlocks visible = VisibleKeyBlocks::make<BLOCK_KEYS>(
       window,
       is_causal,
       prefix_length,
       ring_offset,
       IS_SPARSE || !(is_kv_cache_ring || is_sliding_window),
-      tile_query_range(tile_first_row, tile_last_row, params.q_len, is_trie)
+      tile_queries
   );
   const uint total = IS_SPARSE ? div_ceil(sparse_keys.key_count(), BLOCK_KEYS) : visible.count_until(params.nk);
   const uint2 split_blocks = visible.split(total, split_index, num_splits);
@@ -287,13 +288,13 @@ METAL_FUNC void attention_matrix_mxu(
   // Code offset = key part + channel part.
   const uint k_channel_offset = (uint)shape.k_code_index(0u, 0u, lane_channel);
   const uint v_channel_offset = (uint)shape.v_code_index(0u, 0u, channel_offset + lane_channel);
-  auto compute_probabilities = [&](uint block_index,
+  auto compute_probabilities = [&](bool masked,
+                                   uint key_block,
                                    uint channel_slice,
                                    threadgroup float4* slot_stats,
                                    threadgroup float2* slot_sums,
                                    threadgroup uchar* slot_codes,
                                    threadgroup uint* step_slots) UZU_ALWAYS_INLINE {
-    const uint key_block = visible.block_at(first_block + block_index + uint(channel_slice));
     const uint key_base = key_block * uint(uzu::kv_layout::TILE_KEYS);
 
     uint lane_slot = uint(uzu::kv_layout::NO_KEY_SLOT);
@@ -368,7 +369,7 @@ METAL_FUNC void attention_matrix_mxu(
                 head_scale_base + key_block * shape.scale_block_stride() + uint(score_position.x) + uint(scale_col);
             key_positions[lane_col] =
                 position_of_key(key_base + lane_column_key(lane_col), key_length, prefix_length, ring_offset);
-            valid = mask_free || key_positions[lane_col] != INVALID_POSITION;
+            valid = !masked || key_positions[lane_col] != INVALID_POSITION;
           }
           // Zero so masked scores stay -inf.
           key_scale_values[lane_col] =
@@ -390,7 +391,7 @@ METAL_FUNC void attention_matrix_mxu(
         score
     );
 
-    if (!IS_SPARSE && !mask_free) {
+    if (masked) {
       RowRange seeing_rows[KEYS_PER_LANE];
       METAL_PRAGMA_UNROLL
       for (int lane_col = 0; lane_col < KEYS_PER_LANE; ++lane_col) {
@@ -577,7 +578,21 @@ METAL_FUNC void attention_matrix_mxu(
         slot_lists + (slot_offset != 0u ? DEPTH_SLICES * uint(uzu::kv_layout::TILE_KEYS) : 0u);
 
     if (uint(channel_slice) < blocks_in_step) {
-      compute_probabilities(block_index, channel_slice, slot_stats, slot_sums, slot_codes, step_slots);
+      const uint key_block = visible.block_at(first_block + block_index + uint(channel_slice));
+      // Every row sees the block if the first row sees its last key and the last row's window starts at or before its
+      // first key. Not valid for the block in which a rotated ring ends: its keys are not consecutive.
+      const uint last_key = key_block * BLOCK_KEYS + BLOCK_KEYS - 1u;
+      const uint last_position = position_of_key(last_key, key_length, prefix_length, ring_offset);
+      const bool masked =
+          !IS_SPARSE && !mask_free &&
+          (is_trie || (ring_offset != 0u && prefix_length % BLOCK_KEYS != 0u) ||
+           !window.sees(window.oldest_visible(prefix_length, tile_queries.x), last_position) ||
+           !window.sees(window.oldest_visible(prefix_length, tile_queries.y + BLOCK_KEYS - 1u), last_position));
+      if (masked) {
+        compute_probabilities(true, key_block, channel_slice, slot_stats, slot_sums, slot_codes, step_slots);
+      } else {
+        compute_probabilities(false, key_block, channel_slice, slot_stats, slot_sums, slot_codes, step_slots);
+      }
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
