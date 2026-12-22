@@ -7,16 +7,19 @@ use crate::{
     backends::{
         common::{
             Backend, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context, Kernels,
+            gpu_types::{gdn_conv::CONV_STATE_TAPS, trie::TrieNode},
             kernel::{
-                GatedDeltaProductGateNormKernel, GatedDeltaProductScanKernel, WideResidualExpandKernel,
-                WideResidualStepKernel,
+                DeltaNetConvUpdateKernel, GatedDeltaProductConvAcceptKernel, GatedDeltaProductGateNormKernel,
+                GatedDeltaProductScanKernel, GatedDeltaProductTreeConvKernel, GatedDeltaProductTreeScanKernel,
+                WideResidualExpandKernel, WideResidualStepKernel,
             },
         },
         cpu::Cpu,
     },
+    data_type::DataType,
     tests::{
         assert::assert_eq_float,
-        helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, for_each_non_cpu_backend},
+        helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, for_each_backend, for_each_non_cpu_backend},
     },
 };
 
@@ -51,7 +54,7 @@ fn mix<B: Backend>(chunk: usize) -> (Vec<bf16>, Vec<f32>) {
     let dt_bias = create_buffer_with_data::<B, f32>(&context, &random(&mut rng, HEADS));
     let scales = create_buffer_with_data::<B, f32>(&context, &random(&mut rng, HEADS * VALUE_HEAD_DIM));
     let mut state = create_buffer_with_data::<B, f32>(&context, &random(&mut rng, HEADS * VALUE_HEAD_DIM * HEAD_DIM));
-    let scan = <B::Kernels as Kernels<B>>::GatedDeltaProductScanKernel::new(&context, STEPS as u32).unwrap();
+    let scan = <B::Kernels as Kernels<B>>::GatedDeltaProductScanKernel::new(&context, STEPS as u32, false).unwrap();
     let gate_norm = <B::Kernels as Kernels<B>>::GatedDeltaProductGateNormKernel::new(&context).unwrap();
     let mut mixed = Vec::new();
     for rows in projected.chunks(chunk * ROW) {
@@ -65,7 +68,8 @@ fn mix<B: Backend>(chunk: usize) -> (Vec<bf16>, Vec<f32>) {
             &a_log,
             &dt_bias,
             &mut state,
-            &mut values,
+            Some(&mut values),
+            None::<&<B as Backend>::GlobalGpuBuffer>,
             HEADS as u32,
             ROW as u32,
             tokens as u32,
@@ -100,6 +104,156 @@ fn gated_delta_product_matches_cpu() {
             assert_eq_float::<f32>(&expected_state, &state, 1e-3, &format!("state, {chunk} tokens at a time"));
         }
     });
+}
+
+const PARENTS: [i32; TOKENS] = [-1, 0, 1, 1, 3, 0];
+const KERNEL_SIZE: usize = CONV_STATE_TAPS as usize + 1;
+
+/// Inputs of a mixer whose convolution and scan have both seen earlier tokens.
+struct Committed<B: Backend> {
+    context: std::sync::Arc<B::Context>,
+    projected: Vec<bf16>,
+    conv_weight: B::GlobalGpuBuffer,
+    a_log: B::GlobalGpuBuffer,
+    dt_bias: B::GlobalGpuBuffer,
+    conv: B::GlobalGpuBuffer,
+    state: B::GlobalGpuBuffer,
+}
+
+impl<B: Backend> Committed<B> {
+    fn new() -> Self {
+        let context = block_on(B::Context::new()).unwrap();
+        let mut rng = SmallRng::seed_from_u64(13);
+        let mut buffer = |length| create_buffer_with_data::<B, f32>(&context, &random(&mut rng, length));
+        let conv_weight = buffer(GATE_OFFSET * KERNEL_SIZE);
+        let (a_log, dt_bias) = (buffer(HEADS), buffer(HEADS));
+        let conv = buffer(GATE_OFFSET * (KERNEL_SIZE - 1));
+        let state = buffer(HEADS * VALUE_HEAD_DIM * HEAD_DIM);
+        Self {
+            projected: random_bf16(&mut rng, TOKENS * ROW),
+            context,
+            conv_weight,
+            a_log,
+            dt_bias,
+            conv,
+            state,
+        }
+    }
+
+    /// Output of every node, and the conv and recurrent states after accepting `accepted`.
+    fn verify_tree(
+        mut self,
+        accepted: &[u32],
+    ) -> [Vec<f32>; 3] {
+        let context = &self.context;
+        let nodes = PARENTS.map(|parent| TrieNode {
+            trie_start: 0,
+            trie_end: 0,
+            height: 0,
+            parent,
+        });
+        let nodes = create_buffer_with_data::<B, u32>(context, bytemuck::cast_slice(&nodes));
+        let projected = create_buffer_with_data::<B, bf16>(context, &self.projected);
+        let accepted_rows = create_buffer_with_data::<B, u32>(context, accepted);
+        let mut convolved = create_buffer::<B, bf16>(context, TOKENS * ROW);
+        let mut values = create_buffer::<B, f32>(context, TOKENS * HEADS * VALUE_HEAD_DIM);
+        type K<B> = <B as Backend>::Kernels;
+        let conv = <K<B> as Kernels<B>>::GatedDeltaProductTreeConvKernel::new(context).unwrap();
+        let scan = <K<B> as Kernels<B>>::GatedDeltaProductTreeScanKernel::new(context, STEPS as u32).unwrap();
+        let conv_accept = <K<B> as Kernels<B>>::GatedDeltaProductConvAcceptKernel::new(context).unwrap();
+        let accept = <K<B> as Kernels<B>>::GatedDeltaProductScanKernel::new(context, STEPS as u32, true).unwrap();
+        let (heads, row, conv_dim, tokens) = (HEADS as u32, ROW as u32, GATE_OFFSET as u32, TOKENS as u32);
+        let count = accepted.len() as u32;
+        let mut cb = context.create_command_buffer(None, None).unwrap();
+        conv.encode(&projected, &nodes, &self.conv_weight, &self.conv, &mut convolved, conv_dim, row, tokens, &mut cb);
+        scan.encode(
+            &convolved,
+            &nodes,
+            &self.a_log,
+            &self.dt_bias,
+            &self.state,
+            &mut values,
+            heads,
+            row,
+            tokens,
+            &mut cb,
+        );
+        conv_accept.encode(&projected, &accepted_rows, &mut self.conv, row, count, conv_dim, &mut cb);
+        accept.encode(
+            &convolved,
+            &self.a_log,
+            &self.dt_bias,
+            &mut self.state,
+            None::<&mut <B as Backend>::GlobalGpuBuffer>,
+            Some(&accepted_rows),
+            heads,
+            row,
+            count,
+            &mut cb,
+        );
+        block_on(cb.end_encoding().submit().wait_until_completed()).unwrap();
+        [&values, &self.conv, &self.state].map(|buffer| buffer_to_vec::<B, f32>(context, buffer))
+    }
+
+    /// The same for `path` decoded one token at a time.
+    fn decode(
+        mut self,
+        path: &[u32],
+    ) -> [Vec<f32>; 3] {
+        let context = &self.context;
+        type K<B> = <B as Backend>::Kernels;
+        let conv = <K<B> as Kernels<B>>::DeltaNetConvUpdateKernel::new(context, DataType::BF16, false).unwrap();
+        let scan = <K<B> as Kernels<B>>::GatedDeltaProductScanKernel::new(context, STEPS as u32, false).unwrap();
+        let mut outputs = Vec::new();
+        for &token in path {
+            let mut row = create_buffer_with_data::<B, bf16>(context, &self.projected[token as usize * ROW..][..ROW]);
+            let mut values = create_buffer::<B, f32>(context, HEADS * VALUE_HEAD_DIM);
+            let mut cb = context.create_command_buffer(None, None).unwrap();
+            conv.encode(
+                &self.conv_weight,
+                None::<&<B as Backend>::GlobalGpuBuffer>,
+                &mut row,
+                &mut self.conv,
+                KERNEL_SIZE as u32,
+                GATE_OFFSET as u32,
+                CONV_STATE_TAPS,
+                &mut cb,
+            );
+            scan.encode(
+                &row,
+                &self.a_log,
+                &self.dt_bias,
+                &mut self.state,
+                Some(&mut values),
+                None::<&<B as Backend>::GlobalGpuBuffer>,
+                HEADS as u32,
+                ROW as u32,
+                1,
+                &mut cb,
+            );
+            block_on(cb.end_encoding().submit().wait_until_completed()).unwrap();
+            outputs.extend(buffer_to_vec::<B, f32>(context, &values));
+        }
+        let [conv, state] = [&self.conv, &self.state].map(|buffer| buffer_to_vec::<B, f32>(context, buffer));
+        [outputs, conv, state]
+    }
+}
+
+#[uzu_test]
+fn draft_tree_matches_decoding_each_path() {
+    const PATHS: [&[u32]; 4] = [&[0], &[0, 5], &[0, 1, 2], &[0, 1, 3, 4]];
+    const VALUES: usize = HEADS * VALUE_HEAD_DIM;
+    for path in PATHS {
+        let [expected, expected_conv, expected_state] = Committed::<Cpu>::new().decode(path);
+        for_each_backend!(|B| {
+            let [nodes, conv, state] = Committed::<B>::new().verify_tree(path);
+            let outputs: Vec<f32> =
+                path.iter().flat_map(|&node| nodes[node as usize * VALUES..][..VALUES].to_vec()).collect();
+            assert_eq_float::<f32>(&expected, &outputs, 1e-2, &format!("outputs of {path:?}"));
+            assert_eq_float::<f32>(&expected_conv, &conv, 1e-6, &format!("conv state after {path:?}"));
+            assert_eq_float::<f32>(&expected_state, &state, 1e-2, &format!("state after {path:?}"));
+        });
+    }
 }
 
 /// Streams and mixed output of an expand followed by one step.

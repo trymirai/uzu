@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use thiserror::Error;
 
 use crate::{
@@ -5,8 +7,9 @@ use crate::{
         Backend, CommandBufferEncoding, Context, GpuBuffer, Kernels,
         gpu_types::gdn_conv::{CONV_KERNEL_SIZE, CONV_STATE_TAPS},
         kernel::{
-            DeltaNetConvPackKernel, DeltaNetConvScanKernel, DeltaNetConvUpdateKernel, GatedDeltaProductGateNormKernel,
-            GatedDeltaProductScanKernel,
+            DeltaNetConvPackKernel, DeltaNetConvScanKernel, DeltaNetConvUpdateKernel,
+            GatedDeltaProductConvAcceptKernel, GatedDeltaProductGateNormKernel, GatedDeltaProductScanKernel,
+            GatedDeltaProductTreeConvKernel, GatedDeltaProductTreeScanKernel,
         },
     },
     config::token_mixer::gated_delta_product::GatedDeltaProductConfig,
@@ -36,10 +39,34 @@ pub enum GatedDeltaProductNewError<B: Backend> {
     Linear(#[from] LinearBlockError<B>),
 }
 
+enum UnacceptedSuffix<B: Backend> {
+    /// Already in the state.
+    Flat {
+        token_count: u32,
+    },
+    /// Rows of a draft tree before and after the convolution. The state has not seen them.
+    Tree {
+        projected: B::ScratchBuffer,
+        convolved: B::ScratchBuffer,
+    },
+}
+
+/// Advances the state along the accepted path of a draft tree.
+struct TreeAccept<B: Backend> {
+    num_heads: u32,
+    conv_dim: u32,
+    projected_dim: u32,
+    a_log: B::GlobalGpuBuffer,
+    dt_bias: B::GlobalGpuBuffer,
+    conv: <B::Kernels as Kernels<B>>::GatedDeltaProductConvAcceptKernel,
+    scan: <B::Kernels as Kernels<B>>::GatedDeltaProductScanKernel,
+}
+
 struct GatedDeltaProductState<B: Backend> {
     conv: B::GlobalGpuBuffer,
     recurrent: B::GlobalGpuBuffer,
-    unaccepted: Option<u32>,
+    unaccepted: Option<UnacceptedSuffix<B>>,
+    tree_accept: Arc<TreeAccept<B>>,
     is_empty: bool,
 }
 
@@ -56,14 +83,42 @@ impl<B: Backend> MixerState<B> for GatedDeltaProductState<B> {
         &mut self,
         _batch_dim: &BatchTopology<B>,
         accepted_indices: &[u32],
-        _command_buffer: &mut B::Encoder,
+        command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error> {
-        let suffix_length = self.unaccepted.take().expect("no suffix to accept");
-        assert_eq!(
-            accepted_indices.last(),
-            Some(&(suffix_length - 1)),
-            "the recurrent state only accepts whole suffixes"
-        );
+        match self.unaccepted.take().expect("no suffix to accept") {
+            UnacceptedSuffix::Flat {
+                token_count,
+            } => assert_eq!(accepted_indices.last(), Some(&(token_count - 1)), "a flat suffix is accepted whole"),
+            UnacceptedSuffix::Tree {
+                projected,
+                convolved,
+            } => {
+                let accept = &*self.tree_accept;
+                let accepted = command_buffer.allocate_constant_from_slice(accepted_indices)?;
+                let accepted_count = accepted_indices.len() as u32;
+                accept.conv.encode(
+                    &projected,
+                    &accepted,
+                    &mut self.conv,
+                    accept.projected_dim,
+                    accepted_count,
+                    accept.conv_dim,
+                    command_buffer,
+                );
+                accept.scan.encode(
+                    &convolved,
+                    &accept.a_log,
+                    &accept.dt_bias,
+                    &mut self.recurrent,
+                    None::<&mut B::ScratchBuffer>,
+                    Some(&accepted),
+                    accept.num_heads,
+                    accept.projected_dim,
+                    accepted_count,
+                    command_buffer,
+                );
+            },
+        }
         Ok(())
     }
 }
@@ -80,9 +135,10 @@ pub struct GatedDeltaProduct<B: Backend> {
     conv_update: <B::Kernels as Kernels<B>>::DeltaNetConvUpdateKernel,
     conv_pack: <B::Kernels as Kernels<B>>::DeltaNetConvPackKernel,
     conv_scan: <B::Kernels as Kernels<B>>::DeltaNetConvScanKernel,
-    a_log: B::GlobalGpuBuffer,
-    dt_bias: B::GlobalGpuBuffer,
     scan: <B::Kernels as Kernels<B>>::GatedDeltaProductScanKernel,
+    tree_conv: <B::Kernels as Kernels<B>>::GatedDeltaProductTreeConvKernel,
+    tree_scan: <B::Kernels as Kernels<B>>::GatedDeltaProductTreeScanKernel,
+    tree_accept: Arc<TreeAccept<B>>,
     norm_scales: B::GlobalGpuBuffer,
     gate_norm: <B::Kernels as Kernels<B>>::GatedDeltaProductGateNormKernel,
     out_projection: Box<dyn Linear<B>>,
@@ -131,10 +187,23 @@ impl<B: Backend> GatedDeltaProduct<B> {
                 .map_err(GatedDeltaProductNewError::Backend)?,
             conv_scan: <K<B> as Kernels<B>>::DeltaNetConvScanKernel::new(context, data_type, config.kernel_size, false)
                 .map_err(GatedDeltaProductNewError::Backend)?,
-            a_log: parameter_tree.read_buffer("a_log", &[heads], DataType::F32).await?,
-            dt_bias: parameter_tree.read_buffer("dt_bias", &[heads], DataType::F32).await?,
-            scan: <K<B> as Kernels<B>>::GatedDeltaProductScanKernel::new(context, steps)
+            scan: <K<B> as Kernels<B>>::GatedDeltaProductScanKernel::new(context, steps, false)
                 .map_err(GatedDeltaProductNewError::Backend)?,
+            tree_conv: <K<B> as Kernels<B>>::GatedDeltaProductTreeConvKernel::new(context)
+                .map_err(GatedDeltaProductNewError::Backend)?,
+            tree_scan: <K<B> as Kernels<B>>::GatedDeltaProductTreeScanKernel::new(context, steps)
+                .map_err(GatedDeltaProductNewError::Backend)?,
+            tree_accept: Arc::new(TreeAccept {
+                num_heads: heads,
+                conv_dim,
+                projected_dim,
+                a_log: parameter_tree.read_buffer("a_log", &[heads], DataType::F32).await?,
+                dt_bias: parameter_tree.read_buffer("dt_bias", &[heads], DataType::F32).await?,
+                conv: <K<B> as Kernels<B>>::GatedDeltaProductConvAcceptKernel::new(context)
+                    .map_err(GatedDeltaProductNewError::Backend)?,
+                scan: <K<B> as Kernels<B>>::GatedDeltaProductScanKernel::new(context, steps, true)
+                    .map_err(GatedDeltaProductNewError::Backend)?,
+            }),
             norm_scales: parameter_tree.read_buffer("norm.scales", &[value_dim], DataType::F32).await?,
             gate_norm: <K<B> as Kernels<B>>::GatedDeltaProductGateNormKernel::new(context)
                 .map_err(GatedDeltaProductNewError::Backend)?,
@@ -201,7 +270,7 @@ impl<B: Backend> GatedDeltaProduct<B> {
 
 impl<B: Backend> Mixer<B> for GatedDeltaProduct<B> {
     fn speculation_supported(&self) -> bool {
-        false
+        true
     }
 
     fn max_context_length(&self) -> Option<u32> {
@@ -218,6 +287,7 @@ impl<B: Backend> Mixer<B> for GatedDeltaProduct<B> {
             recurrent: context
                 .create_buffer_gpu(size_for_shape(&[self.num_heads, VALUE_HEAD_DIM, HEAD_DIM], DataType::F32))?,
             unaccepted: None,
+            tree_accept: self.tree_accept.clone(),
             is_empty: true,
         }))
     }
@@ -236,7 +306,6 @@ impl<B: Backend> Mixer<B> for GatedDeltaProduct<B> {
         let Some(MaybeMut::Mut(state)) = state.and_then(|state| state.downcast::<GatedDeltaProductState<B>>()) else {
             panic!("gated delta product requires its own mutable state");
         };
-        assert!(batch_dim.full_accept(), "gated delta product does not support speculation");
         assert!(state.unaccepted.is_none(), "the previous suffix was not accepted");
 
         let command_buffer = &mut *command_buffer.debug_group("gated delta product");
@@ -249,28 +318,60 @@ impl<B: Backend> Mixer<B> for GatedDeltaProduct<B> {
         let token_count = batch_dim.size();
         let value_dim = self.num_heads * VALUE_HEAD_DIM;
         let mut projected = self.in_projection.encode(hidden, token_count, command_buffer)?;
-        self.encode_conv(&mut projected, &mut state.conv, token_count, command_buffer)
-            .map_err(MixerEncodeError::Backend)?;
         let mut values = command_buffer
             .allocate_scratch_for_shape(&[token_count, value_dim], DataType::F32)
             .map_err(MixerEncodeError::Backend)?;
-        self.scan.encode(
-            &projected,
-            &self.a_log,
-            &self.dt_bias,
-            &mut state.recurrent,
-            &mut values,
-            self.num_heads,
-            self.projected_dim,
-            token_count,
-            command_buffer,
-        );
+        let (convolved, unconvolved) = if let Some(nodes) = batch_dim.nodes() {
+            let mut convolved = command_buffer
+                .allocate_scratch_for_shape(&[token_count, self.projected_dim], DataType::BF16)
+                .map_err(MixerEncodeError::Backend)?;
+            self.tree_conv.encode(
+                &projected,
+                nodes,
+                &self.conv_weight,
+                &state.conv,
+                &mut convolved,
+                self.conv_dim,
+                self.projected_dim,
+                token_count,
+                command_buffer,
+            );
+            self.tree_scan.encode(
+                &convolved,
+                nodes,
+                &self.tree_accept.a_log,
+                &self.tree_accept.dt_bias,
+                &state.recurrent,
+                &mut values,
+                self.num_heads,
+                self.projected_dim,
+                token_count,
+                command_buffer,
+            );
+            (convolved, Some(projected))
+        } else {
+            self.encode_conv(&mut projected, &mut state.conv, token_count, command_buffer)
+                .map_err(MixerEncodeError::Backend)?;
+            self.scan.encode(
+                &projected,
+                &self.tree_accept.a_log,
+                &self.tree_accept.dt_bias,
+                &mut state.recurrent,
+                Some(&mut values),
+                None::<&B::ConstantBuffer>,
+                self.num_heads,
+                self.projected_dim,
+                token_count,
+                command_buffer,
+            );
+            (projected, None)
+        };
         let mut normalized = command_buffer
             .allocate_scratch_for_shape(&[token_count, value_dim], DataType::BF16)
             .map_err(MixerEncodeError::Backend)?;
         self.gate_norm.encode(
             &values,
-            &projected,
+            &convolved,
             &self.norm_scales,
             &mut normalized,
             self.num_heads,
@@ -281,7 +382,15 @@ impl<B: Backend> Mixer<B> for GatedDeltaProduct<B> {
             token_count,
             command_buffer,
         );
-        state.unaccepted = Some(token_count);
+        state.unaccepted = Some(match unconvolved {
+            Some(projected) => UnacceptedSuffix::Tree {
+                projected,
+                convolved,
+            },
+            None => UnacceptedSuffix::Flat {
+                token_count,
+            },
+        });
         Ok(self.out_projection.encode(normalized, token_count, command_buffer)?)
     }
 }
