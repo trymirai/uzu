@@ -204,6 +204,7 @@ fn run_prepare<B: Backend, const DIM: usize>(
             trie_end: 0,
             height,
             parent: -1,
+            acceptance_probability: 1.0,
         })),
     );
     let block_token_rows = create_buffer_with_data::<B, i32>(&context, &[0, 0, 3, 3, 3, 3, 4, 4]);

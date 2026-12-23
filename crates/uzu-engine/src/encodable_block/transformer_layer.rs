@@ -572,8 +572,6 @@ impl<B: Backend> TransformerLayer<B> {
         state: Option<(MaybeMut<LayerState<B>>, Option<&mut StreamOpStates<B>>)>,
         command_buffer: &mut B::Encoder,
     ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
-        let row_count = batch_dim.size();
-
         let (state, mut stream_op_states) = match state {
             Some((mixer_state, stream_op_states)) => (Some(mixer_state), stream_op_states),
             None => (None, None),
@@ -613,7 +611,7 @@ impl<B: Backend> TransformerLayer<B> {
                     unreachable!()
                 };
 
-                Ok(self.mlp.encode(hidden, row_count, command_buffer)?)
+                Ok(self.mlp.encode(hidden, batch_dim, command_buffer)?)
             })?;
 
         for (index, op) in self.epilogue.iter().enumerate() {

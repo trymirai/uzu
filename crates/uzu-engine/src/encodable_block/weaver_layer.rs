@@ -10,7 +10,7 @@ use crate::{
         weaver::WeaverConfig,
     },
     encodable_block::{
-        batch_topology::BatchKind,
+        batch_topology::{BatchKind, BatchTopology},
         linear::Linear,
         mixer::attention::{KVCache, KVCacheState, rope::RoPE},
         mlp::Mlp,
@@ -253,6 +253,6 @@ impl<B: Backend> WeaverLayer<B> {
             .pre_mlp_norm
             .encode(&projected_attention, 0, token_count, Some(residual_state), command_buffer)
             .map_err(WeaverEncodeError::Backend)?;
-        self.mlp.encode(mlp_input, token_count, command_buffer).map_err(WeaverEncodeError::Mlp)
+        self.mlp.encode(mlp_input, &BatchTopology::flat(token_count), command_buffer).map_err(WeaverEncodeError::Mlp)
     }
 }

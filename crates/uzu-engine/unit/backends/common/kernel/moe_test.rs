@@ -12,6 +12,7 @@ use crate::{
             gpu_types::{
                 activation_type::ActivationType,
                 moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
+                trie::TrieNode,
             },
             kernel::{
                 matmul::TailBitingEncoding,
@@ -250,6 +251,16 @@ fn run_moe_backend<B: Backend>(
     case: &MoeCase,
     data: &MoeTestData,
 ) -> Result<MoeTestResults, TestCaseError> {
+    run_moe_backend_with_smoothing::<B>(context, case, data, None, None)
+}
+
+fn run_moe_backend_with_smoothing<B: Backend>(
+    context: &B::Context,
+    case: &MoeCase,
+    data: &MoeTestData,
+    trie_nodes: Option<&[TrieNode]>,
+    mass_floor: Option<f32>,
+) -> Result<MoeTestResults, TestCaseError> {
     let kernel = <B::Kernels as Kernels<B>>::MoeKernel::new(
         context,
         case.model_dim,
@@ -262,6 +273,7 @@ fn run_moe_backend<B: Backend>(
         case.routing_mode,
         case.weight_scale,
         case.activation,
+        mass_floor,
     )
     .map_err(|e| TestCaseError::fail(format!("MoeKernel::new failed: {e}")))?;
     let mut router_weights = create_buffer_with_data::<B, _>(context, &data.router_weights);
@@ -341,10 +353,11 @@ fn run_moe_backend<B: Backend>(
         down_input_signs: has_signs.then_some(&down_input_signs),
         down_output_signs: has_signs.then_some(&down_output_signs),
     };
+    let trie_buf = trie_nodes.map(|nodes| create_buffer_with_data::<B, u32>(context, bytemuck::cast_slice(nodes)));
     // The kernel must not depend on what an earlier dispatch left in the scratch memory it gets back from the pool.
     for input in [&scratch_decoy, &scratch_in] {
         kernel
-            .encode(input, weights(), &mut scratch_out, case.batch_dim, &mut cb)
+            .encode(input, weights(), &mut scratch_out, case.batch_dim, trie_buf.as_ref(), &mut cb)
             .map_err(|e| TestCaseError::fail(format!("MoeKernel::encode failed: {e}")))?;
     }
     cb.encode_copy(&scratch_out, &mut output_global);
@@ -908,6 +921,134 @@ fn test_moe_mirai_s_cpu_reference() {
             );
         }
     }
+}
+
+#[cfg(not(backend = "vulkan"))]
+fn check_smoothing_case(
+    contextes: &TestContextes,
+    case: &MoeCase,
+    data: &MoeTestData,
+    nodes: &[TrieNode],
+    mass_floor: f32,
+) -> Result<(), TestCaseError> {
+    for_each_context!(contextes, |context: &B::Context| {
+        run_moe_backend_with_smoothing::<B>(context, case, data, Some(nodes), Some(mass_floor))
+    })
+    .compare_results()
+}
+
+#[cfg(not(backend = "vulkan"))]
+#[uzu_test]
+fn test_moe_tree_smoothing_matches_cpu_reference() {
+    let contextes = TestContextes::new();
+    let probs = [1.0f32, 0.78, 0.55, 0.34, 0.21, 0.12, 0.05, 0.0, 0.65, 0.42, 0.18, 0.09, 0.04, 0.02, 0.01, 0.0];
+
+    for (expert_format, model_dim, hidden_dim, batch_dim, rhos) in [
+        (MoeExpertFormat::MiraiM, 512u32, 256u32, 1u32, &[0.95f32, 0.70][..]),
+        (MoeExpertFormat::MiraiM, 512, 256, 2, &[0.95, 0.70][..]),
+        (MoeExpertFormat::MiraiM, 512, 256, 4, &[0.95, 0.70][..]),
+        (MoeExpertFormat::MiraiM, 512, 256, 5, &[0.95, 0.70][..]),
+        (MoeExpertFormat::MiraiM, 512, 256, 8, &[1.0, 0.99, 0.95, 0.90, 0.70, 0.40][..]),
+        (MoeExpertFormat::MiraiM, 512, 256, 12, &[0.95, 0.80][..]),
+        (MoeExpertFormat::MiraiM, 512, 256, 16, &[0.95, 0.80][..]),
+        (MoeExpertFormat::MiraiM, 512, 256, 20, &[0.95, 0.80][..]),
+        (MoeExpertFormat::MiraiM, 512, 256, 32, &[0.95, 0.70, 0.40][..]),
+        (MoeExpertFormat::MiraiM, 512, 256, 64, &[0.95][..]),
+        (MoeExpertFormat::MiraiS, 512, 256, 1, &[0.95, 0.70][..]),
+        (MoeExpertFormat::MiraiS, 512, 256, 4, &[0.95, 0.80][..]),
+        (MoeExpertFormat::MiraiS, 512, 256, 8, &[0.95, 0.80][..]),
+        (MoeExpertFormat::MiraiS, 512, 256, 24, &[0.95, 0.80][..]),
+    ] {
+        let case = MoeCase {
+            model_dim,
+            hidden_dim,
+            num_shared_experts: 1,
+            num_routed_total_experts: 256,
+            num_routed_active_experts: 8,
+            has_shared_gate: true,
+            has_router_bias: false,
+            routing_mode: MoeRoutingMode::Softmax,
+            weight_scale: 1.0,
+            activation: MoeExpertActivation::SWIGLU,
+            expert_format,
+            batch_dim,
+            seed: 42 + u64::from(batch_dim) * 17 + u64::from(expert_format == MoeExpertFormat::MiraiS),
+        };
+        let data = generate_data(&case);
+        let nodes: Vec<TrieNode> = (0..batch_dim)
+            .map(|i| TrieNode {
+                trie_start: i,
+                trie_end: batch_dim - 1,
+                height: i,
+                parent: i as i32 - 1,
+                acceptance_probability: probs[i as usize % probs.len()],
+            })
+            .collect();
+
+        for &rho in rhos {
+            check_smoothing_case(&contextes, &case, &data, &nodes, rho).unwrap_or_else(|e| {
+                panic!("smoothing mismatch format={expert_format:?} batch={batch_dim} rho={rho}: {e}")
+            });
+        }
+    }
+
+    // Zero acceptance probability on root node (exercises TGM reuse before Step 0 in route_small_batch).
+    let zero_root_case = MoeCase {
+        model_dim: 512,
+        hidden_dim: 256,
+        num_shared_experts: 1,
+        num_routed_total_experts: 256,
+        num_routed_active_experts: 8,
+        has_shared_gate: true,
+        has_router_bias: false,
+        routing_mode: MoeRoutingMode::Softmax,
+        weight_scale: 1.0,
+        activation: MoeExpertActivation::SWIGLU,
+        expert_format: MoeExpertFormat::MiraiM,
+        batch_dim: 4,
+        seed: 555,
+    };
+    let zero_root_data = generate_data(&zero_root_case);
+    let zero_root_nodes: Vec<TrieNode> = (0..4u32)
+        .map(|i| TrieNode {
+            trie_start: i,
+            trie_end: 3,
+            height: i,
+            parent: i as i32 - 1,
+            acceptance_probability: if i == 0 {
+                0.0
+            } else {
+                0.5
+            },
+        })
+        .collect();
+    check_smoothing_case(&contextes, &zero_root_case, &zero_root_data, &zero_root_nodes, 0.90)
+        .expect("zero-weight root smoothing mismatch");
+
+    // Flat (non-Trie) batches with mass_floor configured bypass tree smoothing and match CPU.
+    let flat_case = MoeCase {
+        model_dim: 512,
+        hidden_dim: 256,
+        num_shared_experts: 1,
+        num_routed_total_experts: 256,
+        num_routed_active_experts: 8,
+        has_shared_gate: true,
+        has_router_bias: false,
+        routing_mode: MoeRoutingMode::Softmax,
+        weight_scale: 1.0,
+        activation: MoeExpertActivation::SWIGLU,
+        expert_format: MoeExpertFormat::MiraiM,
+        batch_dim: 20,
+        seed: 777,
+    };
+    let flat_data = generate_data(&flat_case);
+    (|| -> Result<(), TestCaseError> {
+        for_each_context!(contextes, |context: &B::Context| {
+            run_moe_backend_with_smoothing::<B>(context, &flat_case, &flat_data, None, Some(0.95))
+        })
+        .compare_results()
+    })()
+    .unwrap();
 }
 
 #[uzu_test]

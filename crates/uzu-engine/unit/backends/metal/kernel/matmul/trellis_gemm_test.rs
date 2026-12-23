@@ -8,10 +8,10 @@ use crate::{
             Backend, Context,
             gpu_types::gemm::GemmDTransform,
             kernel::{
-                ActivationTransform,
+                ActivationQuantization, ActivationTransform,
                 matmul::{
-                    ActivationFormat, MatmulArguments, MatmulB, MatmulDOps, MatmulGather, MatmulKernel, MatmulOutput,
-                    MatmulShape, OpenTrellisLayout, TailBitingEncoding, TrellisEncoding, WeightFormat,
+                    ActivationFormat, MatmulA, MatmulArguments, MatmulB, MatmulDOps, MatmulGather, MatmulKernel,
+                    MatmulOutput, MatmulShape, OpenTrellisLayout, TailBitingEncoding, TrellisEncoding, WeightFormat,
                 },
             },
         },
@@ -225,6 +225,67 @@ fn tail_biting_prefill_quantizes_rotated_rows() {
 }
 
 #[uzu_test]
+fn tail_biting_int8_matches_full_precision() {
+    const K: u32 = 512;
+    let context = shared_metal_context();
+    if !context.supports_mxu {
+        return;
+    }
+    let kernel = MatmulMetalKernel::new(&context, DataType::BF16, DataType::BF16, DataType::BF16).unwrap();
+    for (bits, m, n) in [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0]
+        .into_iter()
+        .flat_map(|bits| [(17, 45), (64, 4096), (67, 48)].map(|(m, n)| (bits, m, n)))
+    {
+        let encoding = TailBitingEncoding::new(bits, 1.0 / 32.0).unwrap();
+        let codes: Vec<u32> =
+            (0..encoding.layout.code_words(n, K)).map(|i| i.wrapping_mul(0x9E37_79B9).rotate_left(i % 31)).collect();
+        let codes = create_buffer_with_data::<Metal, _>(&context, &codes);
+        let scales = create_buffer_with_data::<Metal, _>(&context, &vec![f16::ONE; n as usize]);
+        let x: Vec<i8> = (0..m * K).map(|i| (i.wrapping_mul(0x9E37_79B9) >> 25) as i8 - 63).collect();
+        let sums: Vec<i32> =
+            x.as_chunks::<{ K as usize }>().0.iter().map(|row| row.iter().copied().map(i32::from).sum()).collect();
+        let values: Vec<bf16> = x.iter().map(|&v| bf16::from_f32(f32::from(v))).collect();
+        let run = |a: MatmulA<&<Metal as Backend>::GlobalGpuBuffer>| {
+            let mut output = create_buffer_with_data::<Metal, _>(&context, &vec![bf16::ONE; (m * n) as usize]);
+            let mut cb = context.create_command_buffer(None, None).unwrap();
+            kernel
+                .encode(
+                    MatmulArguments {
+                        a,
+                        b: MatmulB::Trellis {
+                            codes: &codes,
+                            row_scales: &scales,
+                            encoding: TrellisEncoding::TailBiting(encoding),
+                        },
+                        b_leading_dimension: None,
+                        b_transpose: true,
+                        output: MatmulOutput::new(&mut output, MatmulDOps::none()),
+                        gather: None::<MatmulGather<&<Metal as Backend>::GlobalGpuBuffer>>,
+                        m,
+                        n,
+                        k: K,
+                    },
+                    &mut cb,
+                )
+                .unwrap();
+            submit_command_buffer(cb);
+            buffer_to_vec::<Metal, bf16>(&context, &output)
+        };
+        let int8 = run(MatmulA::Int8Symmetric {
+            values: &create_buffer_with_data::<Metal, _>(&context, &x),
+            scales: &create_buffer_with_data::<Metal, _>(&context, &vec![1.0f32; m as usize]),
+            group_sums: Some(&create_buffer_with_data::<Metal, _>(&context, &sums)),
+            quantization: ActivationQuantization::per_row(K).unwrap(),
+        });
+        let full = run(MatmulA::full_precision(&create_buffer_with_data::<Metal, _>(&context, &values)));
+        for (index, (&a, &b)) in int8.iter().zip(&full).enumerate() {
+            let tolerance = (b.to_f32().abs() / 128.0).max(0.25);
+            assert!((a.to_f32() - b.to_f32()).abs() <= tolerance, "{bits} bpw, M={m}, N={n}, {index}: {a} vs {b}");
+        }
+    }
+}
+
+#[uzu_test]
 fn tail_biting_int8_forced_plans_match_reference() {
     let context = shared_metal_context();
     if !context.supports_mxu {
@@ -244,7 +305,7 @@ fn tail_biting_int8_forced_plans_match_reference() {
     let mut signs_vec = vec![1i32; K as usize];
     signs_vec[0] = -1;
     let signs = create_sign_buffer::<Metal>(&context, &signs_vec);
-    let quant = ActivationFormat::Int8(crate::backends::common::kernel::ActivationQuantization::per_row(K).unwrap());
+    let quant = ActivationFormat::Int8(ActivationQuantization::per_row(K).unwrap());
     let transform = ActivationTransform::<Metal>::quantize(&context, DataType::BF16, 128, quant).unwrap();
     let amplitude = |token: usize| [0.0, -2.0, 0.5, 1.0][token % 4];
     let plans = [

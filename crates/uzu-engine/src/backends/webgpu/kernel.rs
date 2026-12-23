@@ -108,6 +108,7 @@ impl MoeKernel<WebGPU> for Unsupported<WebGPU> {
         _routing_mode: MoeRoutingMode,
         _weight_scale: f32,
         _activation: MoeExpertActivation,
+        _mass_floor: Option<f32>,
     ) -> Result<Self, WebGPUError> {
         Err(WebGPUError::NotSupported)
     }
@@ -118,6 +119,7 @@ impl MoeKernel<WebGPU> for Unsupported<WebGPU> {
         _weights: MoeWeights<'_, WebGPU>,
         _output: &mut <WebGPU as Backend>::ScratchBuffer,
         _batch_dim: u32,
+        _trie: Option<&<WebGPU as Backend>::GlobalGpuBuffer>,
         _command_buffer: &mut WebGPUCommandBufferEncoding,
     ) -> Result<(), WebGPUError> {
         unreachable!()

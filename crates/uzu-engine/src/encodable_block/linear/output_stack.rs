@@ -529,13 +529,16 @@ impl<B: Backend> OutputStack<B> {
         command_buffer: &mut B::Encoder,
     ) {
         for rotation in &self.output_rotations {
-            let offset = rotation.rows.start as usize * self.data_type.size_in_bytes();
+            let element = self.data_type.size_in_bytes();
+            let size = rotation.rows.end - rotation.rows.start;
+            let first_byte = rotation.rows.start as usize * element;
+            let written_bytes = ((batch_dim as usize - 1) * self.output_dim as usize + size as usize) * element;
             rotation.transform.encode_fp_strided(
-                (&mut *output).subrange_mut(offset..),
+                (&mut *output).subrange_mut(first_byte..first_byte + written_bytes),
                 Some(&rotation.signs),
                 rotation.biases.as_ref(),
                 batch_dim,
-                rotation.rows.end - rotation.rows.start,
+                size,
                 self.output_dim,
                 command_buffer,
             );

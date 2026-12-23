@@ -45,6 +45,7 @@ fn nodes(flat: bool) -> Vec<TrieNode> {
                 },
                 height,
                 parent,
+                acceptance_probability: 1.0,
             }
         })
         .collect()

@@ -95,6 +95,7 @@ pub trait MoeKernel<B: Backend>: Sized + Send + Sync {
         routing_mode: MoeRoutingMode,
         weight_scale: f32,
         activation: MoeExpertActivation,
+        mass_floor: Option<f32>,
     ) -> Result<Self, B::Error>;
 
     fn prepare_weights(
@@ -115,6 +116,7 @@ pub trait MoeKernel<B: Backend>: Sized + Send + Sync {
         weights: MoeWeights<'_, B>,
         output: &mut B::ScratchBuffer,
         batch_dim: u32,
+        trie: Option<&B::GlobalGpuBuffer>,
         command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error>;
 }
