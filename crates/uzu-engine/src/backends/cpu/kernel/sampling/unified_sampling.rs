@@ -23,6 +23,8 @@ pub fn unified_sampling<T: DataTypeRepr + Float>(
     #[optional(has_min_p)] min_p: Option<f32>,
     vocab_size: u32,
     batch_size: u32,
+    #[optional(threadgroups_per_row > 1)] sync_scratch: Option<*mut u32>,
+    #[specialize] threadgroups_per_row: u32,
     #[specialize] is_stochastic: bool,
     #[specialize] has_bitmask: bool,
     #[specialize] has_temperature: bool,
@@ -30,6 +32,7 @@ pub fn unified_sampling<T: DataTypeRepr + Float>(
     #[specialize] has_top_p: bool,
     #[specialize] has_min_p: bool,
 ) {
+    let _ = (sync_scratch, threadgroups_per_row);
     for batch_idx in 0..batch_size {
         let mut logits = unsafe {
             std::slice::from_raw_parts(logits.wrapping_add((vocab_size * batch_idx) as usize), vocab_size as usize)

@@ -114,7 +114,7 @@ struct SamplingCase {
 }
 
 fn sampling_case() -> impl Strategy<Value = SamplingCase> {
-    (kernel_data_type(), any::<u64>().no_shrink(), 1usize..=7, 1usize..=123456, any::<bool>()).prop_flat_map(
+    (kernel_data_type(), any::<u64>().no_shrink(), 1usize..=32, 1usize..=123456, any::<bool>()).prop_flat_map(
         |(data_type, seed, batch_size, vocab_size, bitmask)| {
             let temperature = prop_oneof![Just(None), (0.05f32..=4.0).prop_map(Some),];
 

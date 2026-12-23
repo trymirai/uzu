@@ -126,6 +126,8 @@ func UnifiedSampling<T : IStorageFloat>(
   [[Optional("has_min_p")]] float min_p,
   uint vocab_size,
   uint batch_size,
+  [[Optional("threadgroups_per_row > 1")]] Ptr<uint, Access.ReadWrite> sync_scratch,
+  [[Specialize]] uint threadgroups_per_row,
   [[Specialize]] bool is_stochastic,
   [[Specialize]] bool has_bitmask,
   [[Specialize]] bool has_temperature,

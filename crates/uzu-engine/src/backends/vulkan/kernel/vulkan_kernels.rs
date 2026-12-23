@@ -6,6 +6,7 @@ use crate::backends::{
             Unsupported,
             gated_residual::{GatedResidualPendingWrite, GatedResidualReadKernel},
             tree_verify_blocks::TreeVerifyBlocks,
+            unified_sampling::UnifiedSamplingKernels,
         },
     },
     vulkan::{
@@ -34,6 +35,7 @@ impl Kernels<Vulkan> for VulkanKernels {
     type MatmulKernel = VkMatmulKernel;
     type MoeKernel = VkMoeKernel;
     type RadixTopKSmall = VkRadixTopKSmall;
+    type UnifiedSampling = UnifiedSamplingKernels<Vulkan>;
 }
 
 impl GatedResidualReadKernel<Vulkan> for Unsupported<Vulkan> {

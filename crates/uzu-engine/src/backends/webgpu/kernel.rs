@@ -13,6 +13,7 @@ use crate::{
                 matmul::{MatmulArguments, MatmulKernel},
                 moe::{MoeExpertActivation, MoeExpertConfig, MoeKernel},
                 radix_top_k_small::RadixTopKSmall,
+                unified_sampling::UnifiedSamplingKernels,
             },
         },
         webgpu::{
@@ -35,6 +36,7 @@ impl Kernels<WebGPU> for WebGPUKernels {
     type GatedResidualReadKernel = Unsupported<WebGPU>;
     type MoeKernel = Unsupported<WebGPU>;
     type RadixTopKSmall = Unsupported<WebGPU>;
+    type UnifiedSampling = UnifiedSamplingKernels<WebGPU>;
 }
 
 impl AttentionKernel<WebGPU> for Unsupported<WebGPU> {

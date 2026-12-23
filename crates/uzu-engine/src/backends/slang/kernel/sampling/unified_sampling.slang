@@ -13,6 +13,8 @@ import definitions;
   [[Optional("has_min_p")]] float min_p,
   uint32_t vocab_size,
   uint32_t batch_size,
+  [[Optional("threadgroups_per_row > 1")]] RWStructuredBuffer<uint32_t> sync_scratch,
+  [[Specialize]] uint32_t threadgroups_per_row,
   [[Specialize]] bool is_stochastic,
   [[Specialize]] bool has_bitmask,
   [[Specialize]] bool has_temperature,
