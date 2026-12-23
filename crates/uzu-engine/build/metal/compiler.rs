@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::Context;
-use itertools::{Itertools, izip};
+use itertools::Itertools;
 use quote::{format_ident, quote};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,7 @@ fn shard_footers(kernel_wrappers: &[KernelWrappers]) -> Vec<String> {
     let ncpu = std::thread::available_parallelism().map(|x| x.get()).unwrap_or(1);
     let num_shards = total_variants.div_ceil(MIN_VARIANTS_PER_SHARD).clamp(min_shards, min_shards.max(ncpu));
     let num_shards = if num_shards >= ncpu {
-        num_shards.div_ceil(ncpu) * ncpu
+        num_shards.next_multiple_of(ncpu)
     } else {
         num_shards
     };
@@ -44,7 +44,7 @@ fn shard_footers(kernel_wrappers: &[KernelWrappers]) -> Vec<String> {
         let mut emit = |index: usize, variants: Vec<&VariantWrapper>| {
             let footer = &mut footers[index];
             footer.push_str(kernel.header.as_deref().unwrap_or(""));
-            footer.push_str(&variants.iter().map(|variant| variant.source.as_ref()).join(""));
+            footer.extend(variants.into_iter().map(|variant| variant.source.as_ref()));
             footer.push_str(kernel.footer.as_deref().unwrap_or(""));
         };
 
@@ -139,7 +139,7 @@ impl MetalCompiler {
 
     fn compile(
         &self,
-        source_path: PathBuf,
+        source_path: &Path,
         intrinsics: &Path,
         gpu_types: &[&GpuTypes],
         gpu_type_paths: &GpuTypePaths,
@@ -150,11 +150,7 @@ impl MetalCompiler {
         let source_path_relative_str = source_path_relative.to_str().context("source path is not utf-8")?;
         debug_log!("compile start: {source_path_relative_str}");
 
-        let kernel_path: KernelPath = source_path_relative
-            .with_extension("")
-            .components()
-            .map(|component| component.as_os_str().to_str().unwrap().to_string())
-            .collect();
+        let kernel_path = KernelPath::from_source(source_path_relative)?;
 
         let output_base_path = self.output_directory.join(source_path_relative).with_extension("");
         fs::create_dir_all(output_base_path.parent().context("cannot get output directory")?)
@@ -179,17 +175,15 @@ impl MetalCompiler {
 
         let (kernel_infos, dependencies) = self
             .toolchain
-            .analyze(&source_path)
+            .analyze(source_path)
             .with_context(|| format!("cannot analyze {source_path_relative_str}"))?;
 
         let dependency_hashes = dependencies
             .into_iter()
             .map(|path| {
                 self.emit_rerun_if_changed_for_dependency(&path);
-                Ok((
-                    path.clone(),
-                    blake3::hash(&fs::read(path.as_ref()).with_context(|| format!("cannot read {path}"))?).into(),
-                ))
+                let contents = fs::read(path.as_ref()).with_context(|| format!("cannot read {path}"))?;
+                Ok((path, blake3::hash(&contents).into()))
             })
             .collect::<anyhow::Result<HashMap<Box<str>, [u8; blake3::OUT_LEN]>>>()
             .context("cannot hash dependencies")?;
@@ -207,7 +201,7 @@ impl MetalCompiler {
             let metallib_files: Vec<PathBuf> = match num_shards {
                 1 => vec![output_base_path.with_extension("metallib")],
                 num_shards => {
-                    (0..num_shards).map(|i| output_base_path.with_extension(format!("shard{i}.metallib"))).collect()
+                    Vec::from_fn(num_shards, |i| output_base_path.with_extension(format!("shard{i}.metallib")))
                 },
             };
 
@@ -222,14 +216,13 @@ impl MetalCompiler {
                 })
                 .collect();
 
-            let compile_outputs: Vec<_> = izip!(&footers, &metallib_files, &metallib_maybe_compressed_files)
-                .collect::<Vec<_>>()
+            let compile_outputs: Vec<_> = (&footers, &metallib_files, &metallib_maybe_compressed_files)
                 .into_par_iter()
                 .map(|(footer, metallib_file, compressed_file)| {
                     let footer_path = metallib_file.with_extension("metal");
                     fs::write(&footer_path, footer)
                         .with_context(|| format!("cannot write generated Metal source {}", footer_path.display()))?;
-                    let warnings = self.toolchain.compile(&source_path, &footer_path, intrinsics, metallib_file)?;
+                    let warnings = self.toolchain.compile(source_path, &footer_path, intrinsics, metallib_file)?;
 
                     if self.metallib_compressed {
                         let metallib_source = fs::read(metallib_file)?;
@@ -285,7 +278,7 @@ impl MetalCompiler {
         let cached = Cached {
             cache_key: *cache_key,
             dependency_hashes,
-            public_kernels: public_kernels.clone(),
+            public_kernels,
             has_kernels,
         };
         fs::write(&cached_file, serde_json::to_vec_pretty(&cached).context("cannot serialize cache")?)
@@ -298,7 +291,7 @@ impl MetalCompiler {
         };
         debug_log!("compile end: {source_path_relative_str}{sharding}");
 
-        Ok((kernel_path, public_kernels, has_kernels))
+        Ok((kernel_path, cached.public_kernels, cached.has_kernels))
     }
 }
 
@@ -336,7 +329,7 @@ impl Compiler for MetalCompiler {
         let compiled: Vec<(KernelPath, Box<[Kernel]>, bool)> = metal_sources
             .into_par_iter()
             .map(|path| {
-                self.compile(path.clone(), &intrinsics, &all_gpu_types, &gpu_type_paths, &cache_key)
+                self.compile(&path, &intrinsics, &all_gpu_types, &gpu_type_paths, &cache_key)
                     .with_context(|| format!("cannot compile {}", path.display()))
             })
             .collect::<anyhow::Result<_>>()?;

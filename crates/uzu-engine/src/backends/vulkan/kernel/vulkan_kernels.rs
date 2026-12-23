@@ -3,7 +3,6 @@ use crate::backends::{
         Backend, BufferMut, BufferRef, Kernels,
         gpu_types::gated_residual::{GatedResidualReadWeights, GatedResidualWeightsFormat},
         kernel::{
-            Unsupported,
             gated_residual::{GatedResidualPendingWrite, GatedResidualReadKernel},
             tree_verify_blocks::TreeVerifyBlocks,
         },
@@ -28,7 +27,7 @@ impl Kernels<Vulkan> for VulkanKernels {
     type DeltaNetChunkedPrefill = VkDeltaNetChunkedPrefill;
     type DeltaNetTreeVerify = TreeVerifyBlocks<Vulkan>;
     type DeltaNetUpdateKernel = VkDeltaNetUpdateKernel;
-    type GatedResidualReadKernel = Unsupported<Vulkan>;
+    type GatedResidualReadKernel = !;
     type LinearizeChainKernel = VkLinearizeChain;
     type LinearizeTreeKernel = VkLinearizeTree;
     type MatmulKernel = VkMatmulKernel;
@@ -36,7 +35,7 @@ impl Kernels<Vulkan> for VulkanKernels {
     type RadixTopKSmall = VkRadixTopKSmall;
 }
 
-impl GatedResidualReadKernel<Vulkan> for Unsupported<Vulkan> {
+impl GatedResidualReadKernel<Vulkan> for ! {
     fn new(
         _context: &VkContext,
         _model_dim: u32,
@@ -61,6 +60,6 @@ impl GatedResidualReadKernel<Vulkan> for Unsupported<Vulkan> {
         _write_gates: Option<&mut <Vulkan as Backend>::ScratchBuffer>,
         _command_buffer: &mut VkCommandBufferEncoding,
     ) -> Result<(), Error> {
-        unreachable!()
+        *self
     }
 }

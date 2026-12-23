@@ -81,8 +81,7 @@ pub fn stateful_causal_conv<T: DataTypeRepr + Float>(
         }
     }
     if !has_trie {
-        let last_windows: Vec<Vec<f32>> =
-            (0..channels).map(|channel| window(suffix_length as usize - 1, channel)).collect();
+        let last_windows: Vec<Vec<f32>> = Vec::from_fn(channels, |channel| window(suffix_length as usize - 1, channel));
         for (channel, last_window) in last_windows.iter().enumerate() {
             for row in 0..history {
                 unsafe { *tail.add(row * channels + channel) = last_window[row + 1] };

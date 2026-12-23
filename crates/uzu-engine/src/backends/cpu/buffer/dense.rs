@@ -1,5 +1,5 @@
 use std::{
-    alloc::{Layout, alloc, dealloc, handle_alloc_error},
+    alloc::{Allocator, Global, Layout, handle_alloc_error},
     os::raw::c_void,
     ptr::NonNull,
 };
@@ -19,7 +19,7 @@ impl CpuDenseBuffer {
     pub(in crate::backends::cpu) fn new(size: usize) -> Self {
         assert!(size > 0, "CPU buffer size must be nonzero");
         let layout = Layout::from_size_align(size, 64).expect("invalid CPU buffer layout");
-        let ptr = NonNull::new(unsafe { alloc(layout) }).unwrap_or_else(|| handle_alloc_error(layout)).cast();
+        let ptr = Global.allocate(layout).unwrap_or_else(|_| handle_alloc_error(layout)).cast();
         Self {
             ptr,
             layout,
@@ -33,7 +33,7 @@ unsafe impl Sync for CpuDenseBuffer {}
 
 impl Drop for CpuDenseBuffer {
     fn drop(&mut self) {
-        unsafe { dealloc(self.ptr.as_ptr().cast(), self.layout) };
+        unsafe { Global.deallocate(self.ptr.cast(), self.layout) };
     }
 }
 

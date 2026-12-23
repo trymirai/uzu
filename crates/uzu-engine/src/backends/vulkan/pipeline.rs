@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     ffi::CString,
     io::Cursor,
+    mem::DropGuard,
     path::PathBuf,
     sync::{
         Arc,
@@ -128,10 +129,12 @@ impl VkComputePipeline {
             vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(key.push_constant_size)
         });
         let layout_info = vk::PipelineLayoutCreateInfo::default().push_constant_ranges(range.as_slice());
-        let pipeline_layout = unsafe { device.create_pipeline_layout(&layout_info, None)? };
+        let pipeline_layout = unsafe { device.create_pipeline_layout(&layout_info, None) }?;
+        let pipeline_layout =
+            DropGuard::new(pipeline_layout, |layout| unsafe { device.destroy_pipeline_layout(layout, None) });
         let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
-        let module = unsafe { device.create_shader_module(&module_info, None) }
-            .inspect_err(|_| unsafe { device.destroy_pipeline_layout(pipeline_layout, None) })?;
+        let module = unsafe { device.create_shader_module(&module_info, None) }?;
+        let module = DropGuard::new(module, |module| unsafe { device.destroy_shader_module(module, None) });
 
         let entries = (0..)
             .zip(&key.specialization)
@@ -142,7 +145,7 @@ impl VkComputePipeline {
         let mut subgroup_size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
         let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(module)
+            .module(*module)
             .name(entry_point.as_c_str())
             .specialization_info(&specialization);
         if let Some(size) = key.required_subgroup_size {
@@ -150,12 +153,11 @@ impl VkComputePipeline {
             stage =
                 stage.push_next(&mut subgroup_size).flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
         }
-        let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(pipeline_layout);
-        let created = unsafe { device.create_compute_pipelines(cache, std::slice::from_ref(&info), None) };
-        unsafe { device.destroy_shader_module(module, None) };
-        let pipeline = created
-            .map_err(|(_, error)| error)
-            .inspect_err(|_| unsafe { device.destroy_pipeline_layout(pipeline_layout, None) })?[0];
+        let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(*pipeline_layout);
+        let pipeline = unsafe { device.create_compute_pipelines(cache, std::slice::from_ref(&info), None) }
+            .map_err(|(_, error)| error)?[0];
+        drop(module);
+        let pipeline_layout = DropGuard::dismiss(pipeline_layout);
 
         Ok(Self {
             device,

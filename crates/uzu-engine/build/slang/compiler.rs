@@ -43,13 +43,12 @@ impl<T: SlangTarget> SlangCompiler<T> {
     where
         F: FnOnce(&mut BlockingSlangCompiler<T>) -> anyhow::Result<R>,
     {
-        let blocking_compiler = if let Some(blocking_compiler) = self.blocking_compiler_pool.lock().unwrap().pop() {
+        let mut blocking_compiler = if let Some(blocking_compiler) = self.blocking_compiler_pool.lock().unwrap().pop() {
             blocking_compiler
         } else {
             BlockingSlangCompiler::new(self.fields.clone()).context("cannot create blocking compiler")?
         };
 
-        let mut blocking_compiler = blocking_compiler;
         let result = f(&mut blocking_compiler);
 
         self.blocking_compiler_pool.lock().unwrap().push(blocking_compiler);
@@ -89,10 +88,10 @@ impl<T: SlangTarget> Compiler for SlangCompiler<T> {
         let kernels = slang_sources
             .into_par_iter()
             .map(|path| {
-                self.with_blocking_compiler(|compiler| compiler.compile(path.clone(), &gpu_types))
+                self.with_blocking_compiler(|compiler| compiler.compile(&path, &gpu_types))
                     .with_context(|| format!("cannot compile {}", path.display()))
             })
-            .collect::<anyhow::Result<Vec<(Box<[Box<str>]>, Box<[Kernel]>, Box<[KernelName]>)>>>()?;
+            .collect::<anyhow::Result<Vec<_>>>()?;
 
         let mut kernels_bindgen = kernels
             .iter()
@@ -111,7 +110,7 @@ impl<T: SlangTarget> Compiler for SlangCompiler<T> {
         Ok(kernels
             .into_iter()
             .filter(|(_, kernels, _)| !kernels.is_empty())
-            .map(|(segments, kernels, _)| (segments.iter().map(|segment| segment.to_string()).collect(), kernels))
+            .map(|(path, kernels, _)| (path, kernels))
             .collect())
     }
 }

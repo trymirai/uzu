@@ -1,4 +1,5 @@
 use std::{
+    mem::DropGuard,
     sync::{Arc, mpsc},
     thread::JoinHandle,
     time::Instant,
@@ -328,23 +329,20 @@ impl VkCommandPool {
             .queue_family_index(device.physical_device.queue_family_index)
             .flags(vk::CommandPoolCreateFlags::TRANSIENT);
         let handle = unsafe { device.create_command_pool(&pool_info, None) }?;
+        let handle = DropGuard::new(handle, |pool| unsafe { device.destroy_command_pool(pool, None) });
         let buffer_info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(handle)
+            .command_pool(*handle)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
-        let command_buffer = unsafe { device.allocate_command_buffers(&buffer_info) }
-            .inspect_err(|_| unsafe { device.destroy_command_pool(handle, None) })?[0];
+        let command_buffer = unsafe { device.allocate_command_buffers(&buffer_info) }?[0];
         let timestamps = if device.physical_device.limits.supports_timestamps() {
             let query_info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2);
-            Some(
-                unsafe { device.create_query_pool(&query_info, None) }
-                    .inspect_err(|_| unsafe { device.destroy_command_pool(handle, None) })?,
-            )
+            Some(unsafe { device.create_query_pool(&query_info, None) }?)
         } else {
             None
         };
         Ok(Self {
-            handle,
+            handle: DropGuard::dismiss(handle),
             command_buffer,
             timestamps,
         })
