@@ -5,7 +5,7 @@ use crate::{
     backends::{
         Backend,
         common::{
-            BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
+            BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, GpuBuffer, Kernels,
             gpu_types::vision::{AlphaBackground, ENCODER_IMAGE_CHANNELS, PixelLayout},
             kernel::{VisionImagePreprocessKernel, VisionPatchifyKernel, vision_resize::ResizeTable},
         },
@@ -290,7 +290,17 @@ impl<B: Backend> VisionModel<B> {
         } else {
             (grid.width * patch_size, grid.height * patch_size)
         };
-        let pixels = self.preprocess(command_buffer, image, width, height)?;
+        let source = command_buffer.allocate_constant_from_slice(&image.pixels).map_err(VisionEncodeError::Backend)?;
+        // Preprocessing keeps the pixels of an RGB image of the target size as they are
+        let is_preprocessed =
+            pixel_layout(image.layout) == PixelLayout::RGB && (image.width, image.height) == (width, height);
+        let preprocessed;
+        let pixels: &dyn GpuBuffer<B> = if is_preprocessed {
+            &source
+        } else {
+            preprocessed = self.preprocess(&source, image, width, height, command_buffer)?;
+            &preprocessed
+        };
 
         // patchify
         let patch_rows = grid.cell_count();
@@ -306,7 +316,7 @@ impl<B: Backend> VisionModel<B> {
             .map_err(VisionEncodeError::Backend)?;
         command_buffer.encode_fill(&mut patches, 0);
         self.patchify.encode(
-            &pixels,
+            pixels,
             width,
             height,
             &mut patches,
@@ -365,12 +375,12 @@ impl<B: Backend> VisionModel<B> {
 
     fn preprocess(
         &self,
-        command_buffer: &mut B::Encoder,
+        source: impl BufferRef<B>,
         image: &VisionImage,
         width: u32,
         height: u32,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, VisionEncodeError<B>> {
-        let source = command_buffer.allocate_constant_from_slice(&image.pixels).map_err(VisionEncodeError::Backend)?;
         let mut pixels = command_buffer
             .allocate_scratch((width * height * ENCODER_IMAGE_CHANNELS) as usize)
             .map_err(VisionEncodeError::Backend)?;
@@ -391,7 +401,7 @@ impl<B: Backend> VisionModel<B> {
             PixelLayout::RGBA => &self.image_preprocess_rgba,
         };
         image_preprocess.encode(
-            &source,
+            source,
             image.width,
             image.height,
             &mut pixels,

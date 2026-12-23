@@ -16,19 +16,19 @@ use crate::{
 /// How far from an exact .5 the f32 sums of a backend may still round to either side
 const ROUNDING_TOLERANCE: f64 = 0.01;
 
-fn check_image_preprocess<B: Backend>(
+fn preprocess_image<B: Backend>(
+    pixels: &[u8],
     layout: PixelLayout,
     (src_width, src_height): (u32, u32),
     (dst_width, dst_height): (u32, u32),
     alpha_background: AlphaBackground,
-) {
-    let pixels = image_pixels(layout, src_width * src_height);
+) -> Vec<u8> {
     let x_table = ResizeTable::new(src_width, dst_width);
     let y_table = ResizeTable::new(src_height, dst_height);
 
     let ctx = create_context::<B>();
     let mut commands = ctx.create_command_buffer(None, None).unwrap();
-    let source = create_buffer_with_data::<B, _>(&ctx, &pixels);
+    let source = create_buffer_with_data::<B, _>(&ctx, pixels);
     let mut target = create_buffer::<B, u8>(&ctx, (dst_width * dst_height * ENCODER_IMAGE_CHANNELS) as usize);
     let x_windows = create_buffer_with_data::<B, _>(&ctx, &x_table.windows);
     let x_weights = create_buffer_with_data::<B, _>(&ctx, &x_table.weights);
@@ -54,13 +54,24 @@ fn check_image_preprocess<B: Backend>(
         &mut commands,
     );
     submit_command_buffer(commands);
+    buffer_to_vec::<B, u8>(&ctx, &target)
+}
+
+fn check_image_preprocess<B: Backend>(
+    layout: PixelLayout,
+    (src_width, src_height): (u32, u32),
+    (dst_width, dst_height): (u32, u32),
+    alpha_background: AlphaBackground,
+) {
+    let pixels = image_pixels(layout, src_width * src_height);
+    let result =
+        preprocess_image::<B>(&pixels, layout, (src_width, src_height), (dst_width, dst_height), alpha_background);
 
     let blended: Vec<[u8; 3]> = pixels
         .chunks_exact(layout.pixel_size() as usize)
         .zip(0..)
         .map(|(pixel, index)| blend_over_background(pixel, index % src_width, index / src_width, &alpha_background))
         .collect();
-    let result = buffer_to_vec::<B, u8>(&ctx, &target);
     for (rgb, index) in result.as_chunks::<3>().0.iter().zip(0..) {
         let (x, y) = (index % dst_width, index / dst_width);
         let expected = resized_pixel(&blended, (src_width, src_height), (dst_width, dst_height), x, y);
@@ -203,5 +214,22 @@ fn vision_image_preprocess() {
                 for_each_backend!(|B| check_image_preprocess::<B>(layout, source, target, background));
             }
         }
+    }
+}
+
+/// `VisionModel` passes RGB images of the target size to patchify without preprocessing
+#[uzu_test]
+fn vision_image_preprocess_same_size_rgb() {
+    let background = AlphaBackground {
+        cell_size: 0,
+        light: [255, 204, 10],
+        dark: [153, 0, 90],
+    };
+    for size in [(1, 1), (17, 9), (610, 5), (5, 2049)] {
+        let pixels = image_pixels(PixelLayout::RGB, size.0 * size.1);
+        for_each_backend!(|B| {
+            let result = preprocess_image::<B>(&pixels, PixelLayout::RGB, size, size, background);
+            assert!(result == pixels, "preprocessing changed the pixels of a {size:?} RGB image");
+        });
     }
 }

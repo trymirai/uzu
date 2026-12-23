@@ -109,7 +109,6 @@ PUBLIC KERNEL(AttentionPrepare)(
   const bool has_mrope = rope_kind == RoPEKind::ContiguousGrid || rope_kind == RoPEKind::InterleavedGrid;
   const device ElementT* head = qkvg + size_t(token_idx) * input_row_stride + size_t(head_idx) * HEAD_DIM;
 
-  // pool keys
   const bool is_pooled_key = pool_keys && is_key;
   if (is_pooled_key) {
     // One key head: cached partial block, then one raw row per draft node.
@@ -160,7 +159,6 @@ PUBLIC KERNEL(AttentionPrepare)(
     simdgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  // row scale
   const auto input = [&](uint channel) { return is_pooled_key ? ElementT(pooled_key[channel]) : head[channel]; };
   float row_scale = 1.0f;
   const uint32_t norm_op = norm_params.op[norm_index];
@@ -182,7 +180,6 @@ PUBLIC KERNEL(AttentionPrepare)(
                     : rsqrt(sum_sq / float(HEAD_DIM) + epsilon);
   }
 
-  // rope position
   uint32_t rope_position = 0;
   const bool has_rope = rope_kind != RoPEKind::None;
   if (has_rope) {
@@ -193,7 +190,6 @@ PUBLIC KERNEL(AttentionPrepare)(
     }
   }
 
-  // mrope grid position
   uint32_t grid_row = 0;
   uint32_t grid_column = 0;
   if (has_mrope) {
@@ -211,7 +207,6 @@ PUBLIC KERNEL(AttentionPrepare)(
     grid_row = coordinates.z;
   }
 
-  // norm scales
   const device float* norm_scales = nullptr;
   if (is_query) {
     if (has_query_norm_scales) {
@@ -225,7 +220,6 @@ PUBLIC KERNEL(AttentionPrepare)(
     norm_scales = value_norm_scales;
   }
 
-  // values
   const bool norm_full_layer = norm_params.full_layer[norm_index];
   const float norm_scale_offset = norm_params.scale_offset[norm_index];
   const ushort lane_index = ushort(lane);
@@ -236,7 +230,6 @@ PUBLIC KERNEL(AttentionPrepare)(
     ElementT element =
         prepare_norm(input(channel), channel, row_scale, norm_scales, norm_enabled, norm_full_layer, norm_scale_offset);
 
-    // rope
     if (has_rope && (is_query || is_key) && channel < rope_dim) {
       const uint half_dim = rope_dim / 2;
       const uint paired_channel = channel < half_dim ? channel + half_dim : channel - half_dim;
@@ -269,18 +262,15 @@ PUBLIC KERNEL(AttentionPrepare)(
     values[value_index] = float(element);
   }
 
-  // hadamard transform
   METAL_PRAGMA_UNROLL
   for (ushort value_index = 0; value_index < VALUES_PER_LANE; ++value_index) {
     values[value_index] *= kv_layout::rotation_sign(value_index * METAL_SIMD_SIZE + lane_index);
   }
   hadamard::simdgroup_transform<VALUES_PER_LANE, METAL_SIMD_SIZE>(lane_index, values);
 
-  // quantization
   int codes[VALUES_PER_LANE];
   const bfloat scale = kv_quantize_row<VALUES_PER_LANE>(values, codes);
 
-  // write codes
   const uint32_t key = kv_token_offset + token_idx;
   const size_t scale_index = is_query ? size_t(head_idx) * suffix_length + token_idx : shape.scale_index(key, kv_head);
   METAL_PRAGMA_UNROLL
@@ -295,7 +285,6 @@ PUBLIC KERNEL(AttentionPrepare)(
     }
   }
 
-  // write scales
   float log_scale = 1.0f;
   if (has_log_scaling && is_query) {
     const float position = float(log_scaling_position_offset + token_height + 1u);
