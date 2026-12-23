@@ -51,6 +51,8 @@ func AttentionTwoPass1(
   float scale,
   [[Optional("is_trie")]] Ptr<TrieNode, Access.Read> trie,
   [[Optional("is_sliding_window")]] uint sliding_window_size,
+  [[Optional("has_relative_bias")]] Ptr<bf16, Access.Read> relative_logits,
+  [[Optional("has_relative_bias")]] uint relative_extent,
   [[Optional("is_sparse")]] Ptr<int, Access.Read> selected_blocks,
   [[Optional("is_sparse")]] uint blocks_per_query,
   uint num_heads,
@@ -65,6 +67,7 @@ func AttentionTwoPass1(
   [[Specialize]] bool is_causal,
   [[Specialize]] bool is_trie,
   [[Specialize]] bool is_sliding_window,
+  [[Specialize]] bool has_relative_bias,
   [[Specialize]] bool is_sparse,
   [[Specialize]] uint compression_ratio,
 ) {
@@ -123,7 +126,12 @@ func AttentionTwoPass1(
         }
       }
       dot = segment_reduce<Sum<int>, ATTENTION_TWO_PASS_SIMDGROUPS * SIMD_SIZE>(dot, SIMD_SIZE);
-      let score = float(dot) * query_scale * k_scales[row].toFloat();
+      var score = float(dot) * query_scale * k_scales[row].toFloat();
+      if (has_relative_bias && active) {
+        score += relative_bias(
+          relative_logits, relative_extent, query, head, num_heads, query_position, mask.key_position(key)
+        );
+      }
 
       let new_max = max(max_score, score);
       let factor = exp(max_score - new_max);
@@ -165,6 +173,7 @@ func AttentionTwoPass2<T: IStorageFloat>(
   uint num_heads,
   uint suffix_length,
   [[Optional("has_gate")]] uint gate_row_stride,
+  uint sink_row_stride,
   uint blocks,
   [[Groups("num_heads.div_ceil(2)")]] uint head_pair,
   [[Groups("suffix_length")]] uint query,
@@ -188,7 +197,7 @@ func AttentionTwoPass2<T: IStorageFloat>(
   if (active) {
     var sink = NEGATIVE_INFINITY;
     if (has_sinks) {
-      sink = sinks[head].toFloat();
+      sink = sinks[query * sink_row_stride + head].toFloat();
     }
     var new_max = sink;
     for (uint block = 0; block < blocks; block++) {

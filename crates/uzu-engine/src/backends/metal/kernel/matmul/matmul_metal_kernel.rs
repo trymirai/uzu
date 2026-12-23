@@ -166,9 +166,7 @@ impl MatmulKernel<Metal> for MatmulMetalKernel {
         {
             return None;
         }
-        if let WeightFormat::Trellis(TrellisLayout::TailBiting(t)) = shape.b
-            && t.fine_bits != 0
-        {
+        if let WeightFormat::Trellis(TrellisLayout::TailBiting(_)) = shape.b {
             return ActivationQuantization::per_row(shape.k);
         }
         let WeightFormat::Affine(q) = shape.b else {

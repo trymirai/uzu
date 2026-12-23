@@ -362,6 +362,7 @@ fn bench_moe_shape(
         shape.routing_mode,
         shape.weight_scale,
         shape.activation,
+        None,
     )
     .unwrap();
 
@@ -469,6 +470,7 @@ fn bench_moe_shape(
                     weights(step % weight_sets.len()),
                     &mut output,
                     batch as u32,
+                    None,
                     expert_ids.subrange_mut(id_range(i)),
                     cb,
                 )
@@ -490,7 +492,9 @@ fn bench_moe_shape(
             .map(|ids| {
                 let mut used = vec![false; num_shared + num_routed];
                 for &expert in ids {
-                    used[expert as usize] = true;
+                    if (expert as usize) < used.len() {
+                        used[expert as usize] = true;
+                    }
                 }
                 used.into_iter()
                     .enumerate()

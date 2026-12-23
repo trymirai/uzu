@@ -60,7 +60,11 @@ impl MoeKernel<Vulkan> for VkMoeKernel {
         routing_mode: MoeRoutingMode,
         weight_scale: f32,
         activation: MoeExpertActivation,
+        mass_floor: Option<f32>,
     ) -> Result<Self, Error> {
+        if mass_floor.is_some() {
+            return Err(Error::NotSupported);
+        }
         let expert_format =
             MoeExpertConfig::uniform_format(shared_experts, routed_experts).ok_or(Error::NotSupported)?;
         if expert_format == MoeExpertFormat::MiraiS {
@@ -115,6 +119,7 @@ impl MoeKernel<Vulkan> for VkMoeKernel {
         weights: MoeWeights<'_, Vulkan>,
         output: &mut ScratchBuffer,
         batch_dim: u32,
+        _trie: Option<&<Vulkan as Backend>::GlobalGpuBuffer>,
         command_buffer: &mut VkCommandBufferEncoding,
     ) -> Result<(), Error> {
         let model_dim = self.model_dim;

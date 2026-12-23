@@ -76,6 +76,7 @@ __all__ = [
     "Player",
     "ReasoningEffort",
     "RegistryMode",
+    "RegistryProvider",
     "ReplyEnergy",
     "SamplingMethod",
     "SamplingParameters",
@@ -1108,12 +1109,14 @@ class ModelSource:
     @typing.final
     class Registry(ModelSource):
         r"""
-        The Hugging Face repository named by the model identifier, at this commit.
+        The repository named by the model identifier, at this commit.
         """
-        __match_args__ = ("commit_hash",)
+        __match_args__ = ("commit_hash", "provider",)
         @property
         def commit_hash(self) -> builtins.str: ...
-        def __new__(cls, commit_hash: builtins.str) -> ModelSource.Registry: ...
+        @property
+        def provider(self) -> RegistryProvider: ...
+        def __new__(cls, commit_hash: builtins.str, provider: RegistryProvider) -> ModelSource.Registry: ...
     
     @typing.final
     class Filesystem(ModelSource):
@@ -1569,6 +1572,14 @@ class ReasoningEffort(enum.Enum):
     Medium = ...
     High = ...
     XHigh = ...
+
+@typing.final
+class RegistryProvider(enum.Enum):
+    r"""
+    Where a registry model's repository is hosted.
+    """
+    HuggingFace = ...
+    ModelScope = ...
 
 @typing.final
 class StorageMode(enum.Enum):

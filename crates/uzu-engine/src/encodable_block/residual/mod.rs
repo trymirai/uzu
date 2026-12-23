@@ -177,14 +177,7 @@ fn encode_pre_norm<B: Backend>(
 
 pub enum SublayerInput<B: Backend> {
     Single(B::ScratchBuffer),
-    // TODO(perf): These could be slices of one buffer, so the read and the pre-norm run once for all three.
-    // Everything downstream takes an owned buffer per input though, so it'd need to take views instead
-    // (`MatmulA::FullPrecision` already has an `offset`).
-    Separate {
-        key: B::ScratchBuffer,
-        value: B::ScratchBuffer,
-        query: B::ScratchBuffer,
-    },
+    StackedQkv(B::ScratchBuffer),
 }
 
 enum ResidualHeadInner<B: Backend> {
@@ -254,10 +247,6 @@ impl<B: Backend> ResidualHead<B> {
         }
     }
 
-    pub fn supports_hidden_features(&self) -> bool {
-        matches!(self.0, ResidualHeadInner::Additive | ResidualHeadInner::Gated(_))
-    }
-
     /// Snapshots one feature row per token. Gated residuals average their streams.
     pub fn capture_hidden_feature(
         &self,
@@ -277,7 +266,8 @@ impl<B: Backend> ResidualHead<B> {
                     ..
                 },
             ) => head.average_residuals(stream, row_count, command_buffer),
-            _ => unreachable!("hidden feature capture requires an additive or gated residual stream"),
+            (ResidualHeadInner::BlockAttention(head), stream) => head.capture_partial(stream, command_buffer),
+            _ => unreachable!("hidden feature capture got a stream of another residual type"),
         }
     }
 

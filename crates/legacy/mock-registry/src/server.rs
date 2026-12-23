@@ -125,7 +125,13 @@ async fn handle(
     let (route, behavior) = {
         let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
         state.requests.push(request.clone());
-        (state.routes.get(&request.path).cloned(), state.behavior)
+        let route = request
+            .query
+            .as_deref()
+            .and_then(|query| state.routes.get(&format!("{}?{query}", request.path)))
+            .or_else(|| state.routes.get(&request.path))
+            .cloned();
+        (route, state.behavior)
     };
     match route {
         None => write_response_headers(&mut stream, &document_response(StatusCode::NOT_FOUND, 0)?).await,

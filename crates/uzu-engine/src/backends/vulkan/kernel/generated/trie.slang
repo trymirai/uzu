@@ -3,4 +3,5 @@ struct TrieNode {
   uint trie_end;
   uint height;
   int parent;
+  float acceptance_probability;
 };

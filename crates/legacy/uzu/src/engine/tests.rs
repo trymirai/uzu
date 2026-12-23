@@ -25,7 +25,7 @@ async fn engine(
     let config = EngineConfig::default()
         .with_base_path(Some(base.to_string_lossy().into_owned()))
         .with_download_manager_type(DownloadManagerType::Universal);
-    Engine::new_with_endpoints(config, server_urls.0, server_urls.1).await.unwrap()
+    Engine::new_with_endpoints(config, server_urls.0, server_urls.1, server_urls.1).await.unwrap()
 }
 
 /// A server whose catalog lists one model for this engine, and that model's commit.
@@ -36,6 +36,7 @@ async fn server_with_model() -> (MockRegistry, String) {
         repository: REPOSITORY.to_string(),
         commit: commit.clone(),
         toolchain_version: Engine::toolchain_version(),
+        provider: None,
     }]);
     (server, commit)
 }
@@ -147,8 +148,8 @@ async fn engine_drops_a_commit_its_catalog_moved_on_from_once_unused_for_long() 
             .with_download_manager_type(DownloadManagerType::Universal)
             .with_storage_mode(StorageMode::ContentAddressed)
     };
-    let urls = (server.registry_url(), server.hub_url());
-    let old_engine = Engine::new_with_endpoints(config(base.path()), &urls.0, &urls.1).await.unwrap();
+    let urls = (server.registry_url(), server.hub_url(), server.modelscope_url());
+    let old_engine = Engine::new_with_endpoints(config(base.path()), &urls.0, &urls.1, &urls.2).await.unwrap();
     let old = old_engine.model(REPOSITORY.to_string()).await.unwrap().unwrap();
     old_engine.downloader(&old).unwrap().download().await.unwrap();
     let old_checkout = old_engine.checkpoint(&old).await.unwrap().path().to_path_buf();
@@ -160,8 +161,9 @@ async fn engine_drops_a_commit_its_catalog_moved_on_from_once_unused_for_long() 
         repository: REPOSITORY.to_string(),
         commit: new_commit,
         toolchain_version: Engine::toolchain_version(),
+        provider: None,
     }]);
-    let new_engine = Engine::new_with_endpoints(config(base.path()), &urls.0, &urls.1).await.unwrap();
+    let new_engine = Engine::new_with_endpoints(config(base.path()), &urls.0, &urls.1, &urls.2).await.unwrap();
     let new = new_engine.model(REPOSITORY.to_string()).await.unwrap().unwrap();
     assert_eq!(new_engine.download_state(&new).await.unwrap().phase, DownloadPhase::NotDownloaded {});
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -171,7 +173,7 @@ async fn engine_drops_a_commit_its_catalog_moved_on_from_once_unused_for_long() 
     let record = std::fs::OpenOptions::new().write(true).open(old_checkout.with_extension("json")).unwrap();
     record.set_modified(long_ago).unwrap();
     drop(new_engine);
-    let _new_engine = Engine::new_with_endpoints(config(base.path()), &urls.0, &urls.1).await.unwrap();
+    let _new_engine = Engine::new_with_endpoints(config(base.path()), &urls.0, &urls.1, &urls.2).await.unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
         while old_checkout.exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -189,11 +191,36 @@ async fn engine_refuses_a_directory_in_a_format_it_does_not_know() {
     std::fs::write(base.path().join("version"), (FORMAT_VERSION + 1).to_string()).unwrap();
 
     let config = EngineConfig::default().with_base_path(Some(base.path().to_string_lossy().into_owned()));
-    let Err(error) = Engine::new_with_endpoints(config, &server.registry_url(), &server.hub_url()).await else {
+    let Err(error) =
+        Engine::new_with_endpoints(config, &server.registry_url(), &server.hub_url(), &server.modelscope_url()).await
+    else {
         panic!("the engine used a directory in a format from its future");
     };
 
     assert!(matches!(error, EngineError::Storage(StorageError::UnsupportedFormat { .. })), "{error}");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!base.path().join("registry.json").exists(), "a directory that is refused is left as it is");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn engine_downloads_modelscope_model_from_modelscope() {
+    let server = MockRegistry::start().await.unwrap();
+    let commit = server.publish(REPOSITORY, &[("config.json", b"{}"), ("model.safetensors", b"weights")]);
+    server.list(&[CatalogEntry {
+        repository: REPOSITORY.to_string(),
+        commit: commit.clone(),
+        toolchain_version: Engine::toolchain_version(),
+        provider: Some("modelscope".to_string()),
+    }]);
+    let base = tempfile::tempdir().unwrap();
+    let engine = engine(base.path(), (&server.registry_url(), &server.hub_url())).await;
+    let model = engine.model(REPOSITORY.to_string()).await.unwrap().unwrap();
+
+    engine.downloader(&model).unwrap().download().await.unwrap();
+
+    assert!(engine.checkpoint(&model).await.unwrap().path().join("model.safetensors").is_file());
+    assert_eq!(server.commit_requests(REPOSITORY, &commit).len(), 0);
+    assert_eq!(server.file_requests(REPOSITORY, &commit, "model.safetensors").len(), 0);
+    assert_eq!(server.modelscope_commit_requests(REPOSITORY, &commit).len(), 1);
+    assert_eq!(server.modelscope_file_requests(REPOSITORY, &commit, "model.safetensors").len(), 1);
 }

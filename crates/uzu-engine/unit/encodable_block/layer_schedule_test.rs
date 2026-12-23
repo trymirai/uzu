@@ -327,6 +327,13 @@ fn rejects_invalid_configs() {
         ("hidden targets unsorted", &[None; 3], None, Some(&[2, 1]), HiddenIndicesOutOfOrder(1)),
         ("hidden targets duplicated", &[None; 3], None, Some(&[1, 1]), HiddenIndicesOutOfOrder(1)),
         ("hidden target past the last step", &[None; 2], None, Some(&[2]), HiddenIndicesOutOfOrder(2)),
+        (
+            "hidden target before a loop restart",
+            &[None; 2],
+            Some(&[0, 1, 0, 1]),
+            Some(&[1]),
+            HiddenCaptureBeforeLoopRestart(1),
+        ),
     ];
 
     for (name, kv_sources, layer_order, hidden_targets, expected) in cases {
@@ -358,7 +365,9 @@ fn layer_order() -> impl Strategy<Value = (usize, Vec<u32>)> {
 #[uzu_test]
 fn looped_schedule_follows_order() {
     proptest!(|((layer_count, order) in layer_order(), hidden_mask in vec(any::<bool>(), 32))| {
-        let hidden_targets = (0..order.len() as u32).filter(|&step| hidden_mask[step as usize]).collect::<Vec<_>>();
+        let restarts_after = |step: usize| order.get(step + 1).is_some_and(|&next| next <= order[step]);
+        let captures = |step: usize| hidden_mask[step] && !restarts_after(step);
+        let hidden_targets = (0..order.len()).filter(|&step| captures(step)).map(|step| step as u32).collect::<Vec<_>>();
         let schedule = schedule(layers(&vec![None; layer_count]), Some(&order), Some(&hidden_targets)).unwrap();
 
         let restart_targets = order.windows(2).filter(|pair| pair[1] <= pair[0]).map(|pair| pair[1]).collect::<BTreeSet<_>>();
@@ -372,7 +381,7 @@ fn looped_schedule_follows_order() {
             } else {
                 None
             },
-            captures_hidden: hidden_mask[step],
+            captures_hidden: captures(step),
         }).collect::<Vec<_>>();
 
         prop_assert_eq!(&*schedule.cache_steps, &*expected);

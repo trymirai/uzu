@@ -955,6 +955,7 @@ module.exports.ClassificationRole = nativeBinding.ClassificationRole
 module.exports.ImageFormat = nativeBinding.ImageFormat
 module.exports.ImageTheme = nativeBinding.ImageTheme
 module.exports.ReasoningEffort = nativeBinding.ReasoningEffort
+module.exports.RegistryProvider = nativeBinding.RegistryProvider
 module.exports.ChatModelInfo = nativeBinding.ChatModelInfo
 module.exports.Downloader = nativeBinding.Downloader
 module.exports.DownloaderStream = nativeBinding.DownloaderStream

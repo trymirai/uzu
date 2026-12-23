@@ -206,6 +206,7 @@ KERNEL(GemmTrellis)(
       struct Panel {
         uzu::trellis_tail_biting::Pair rows[TILES_N];
       };
+      const auto pair_lane = uzu::trellis_tail_biting::PairLane::from(thread_context.simd_lane_id);
       const auto load = [&](uint k) {
         Panel panel;
         METAL_PRAGMA_UNROLL
@@ -213,7 +214,7 @@ KERNEL(GemmTrellis)(
           const uint row = row_base + 16 * frag;
           const uint live = alignment.contains(GemmAlignment::N) ? row : min(row, params->N - 1);
           const auto path = decoder.tile(live, k);
-          panel.rows[frag] = uzu::trellis_tail_biting::Pair::load(path, position.y, fine_bits);
+          panel.rows[frag] = uzu::trellis_tail_biting::Pair::load(path, pair_lane, coarse_bits, fine_bits);
         }
         return panel;
       };
@@ -265,11 +266,15 @@ KERNEL(GemmTrellis)(
           Right right;
           METAL_PRAGMA_UNROLL
           for (ushort frag = 0; frag < TILES_N; ++frag) {
-            panel.rows[frag].decode(position.y, coarse_bits, fine_bits, [&](uint slot, uint col, uint levels) {
+            METAL_PRAGMA_UNROLL
+            for (ushort col = 0; col < 4; ++col) {
+              const uint2 levels = panel.rows[frag].decode_phase(position.y, col, coarse_bits, fine_bits);
               // Center in FP32 before narrowing: 1024 + a half-integer is inexact in FP16.
-              reinterpret_cast<thread bfloat4*>(&right.fragment_at(frag, col))[slot] =
-                  bfloat4(float4(biased_bytes(levels)) - (1024.0f + tail_params.center));
-            });
+              METAL_PRAGMA_UNROLL
+              for (ushort slot = 0; slot < 2; ++slot)
+                reinterpret_cast<thread bfloat4*>(&right.fragment_at(frag, col))[slot] =
+                    bfloat4(float4(biased_bytes(levels[slot])) - (1024.0f + tail_params.center));
+            }
           }
           Ops::nax_mma(products, left, right);
         }
@@ -327,11 +332,11 @@ KERNEL(GemmTrellis)(
             return;
           float4 ordered;
           if constexpr (INT8) {
-            // Fine-code centers are multiples of 1/2. Center in integers before rounding large dots to FP32.
-            const int correction =
-                group_z == 0 ? int(2 * tail_params.center) * reinterpret_cast<const device int*>(activation_sums)[token]
-                             : 0;
-            ordered = float4(2 * raw - correction) * (0.5f * activation_scales[token]);
+            // Subtract the whole part of the center in integers before rounding large dots to FP32.
+            const int sum = group_z == 0 ? reinterpret_cast<const device int*>(activation_sums)[token] : 0;
+            const int whole = int(tail_params.center);
+            const float fraction = tail_params.center - float(whole);
+            ordered = (float4(raw - whole * sum) - fraction * float(sum)) * activation_scales[token];
           } else {
             ordered = raw;
           }

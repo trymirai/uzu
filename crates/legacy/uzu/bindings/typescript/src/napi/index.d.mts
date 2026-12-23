@@ -669,7 +669,8 @@ export declare class ModelSourceFilesystem {
 
 export declare class ModelSourceRegistry {
   commitHash: string
-  constructor(commitHash: string)
+  provider: RegistryProvider
+  constructor(commitHash: string, provider: RegistryProvider)
 }
 
 export declare class ModelSpecializationChat {
@@ -930,6 +931,12 @@ export declare enum ReasoningEffort {
   Medium = 'Medium',
   High = 'High',
   XHigh = 'XHigh',
+}
+
+/** Where a registry model's repository is hosted. */
+export declare enum RegistryProvider {
+  HuggingFace = 'HuggingFace',
+  ModelScope = 'ModelScope',
 }
 
 export type ReplyEnergy = ReplyEnergyTotal | ReplyEnergyComponents

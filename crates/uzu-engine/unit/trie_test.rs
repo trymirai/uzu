@@ -24,6 +24,7 @@ fn linearized_tree(
                 trie_end: end,
                 height,
                 parent,
+                acceptance_probability: 1.0,
             }
         })
         .collect();
@@ -34,6 +35,7 @@ fn linearized_tree(
             trie_end: 0,
             height: 0,
             parent: -1,
+            acceptance_probability: 0.0,
         });
         token_ids.push(0);
     }

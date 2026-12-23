@@ -114,6 +114,7 @@ METAL_FUNC void attention_matrix_mxu(
     const device bfloat* gate,
     uint gate_row_stride,
     const device bfloat* sinks,
+    uint sink_row_stride,
     const constant uzu::attention::AttnParams& params,
     uint query_tiles,
     uint num_splits,
@@ -124,6 +125,9 @@ METAL_FUNC void attention_matrix_mxu(
     bool is_split,
     bool has_gate,
     bool has_sinks,
+    const device bfloat* relative_logits,
+    const constant uint& relative_extent,
+    bool has_relative_bias,
     const device int* selected_blocks,
     uint blocks_per_query,
     uint compression_ratio,
@@ -209,7 +213,7 @@ METAL_FUNC void attention_matrix_mxu(
     METAL_PRAGMA_UNROLL
     for (ushort row = 0; row < ROWS_PER_LANE; ++row) {
       const uint query_index = (query_row_base + lane_rows[row]) % params.q_len;
-      const uint position = is_trie && is_sliding_window ? trie[query_index].height : query_index;
+      const uint position = is_trie ? trie[query_index].height : query_index;
       row_windows[query_band_offset + lane_rows[row]] =
           uint2(window.oldest_visible(prefix_length, position), query_index);
     }
@@ -288,6 +292,22 @@ METAL_FUNC void attention_matrix_mxu(
   // Code offset = key part + channel part.
   const uint k_channel_offset = (uint)shape.k_code_index(0u, 0u, lane_channel);
   const uint v_channel_offset = (uint)shape.v_code_index(0u, 0u, channel_offset + lane_channel);
+  RelativeBias relative_biases[ROWS_PER_LANE] = {};
+  if (!IS_SPARSE && has_relative_bias) {
+    METAL_PRAGMA_UNROLL
+    for (int row = 0; row < ROWS_PER_LANE; ++row) {
+      const uint query_row = min(query_row_base + lane_rows[row], num_query_rows - 1u);
+      const uint query_index = query_row % params.q_len;
+      relative_biases[row] = RelativeBias::make(
+          relative_logits,
+          relative_extent,
+          num_kv_heads * params.gqa_factor,
+          kv_head_index * params.gqa_factor + query_row / params.q_len,
+          query_index,
+          prefix_length + (is_trie ? trie[query_index].height : query_index)
+      );
+    }
+  }
   auto compute_probabilities = [&](bool masked,
                                    uint key_block,
                                    uint channel_slice,
@@ -400,9 +420,7 @@ METAL_FUNC void attention_matrix_mxu(
         if (is_trie && key >= prefix_length && key < key_length) {
           const auto node = trie[key - prefix_length];
           seeing_rows[lane_col] = RowRange::make(node.trie_start, node.trie_end);
-          if (is_sliding_window) {
-            key_positions[lane_col] = prefix_length + node.height;
-          }
+          key_positions[lane_col] = prefix_length + node.height;
         }
       }
       scores.for_each_lane([&](ushort row, ushort column, thread AccumType& value) UZU_ALWAYS_INLINE {
@@ -414,6 +432,12 @@ METAL_FUNC void attention_matrix_mxu(
           visible = visible && seeing_rows[column].contains(query_index);
         }
         value = visible ? value : -metal::numeric_limits<AccumType>::infinity();
+      });
+    }
+
+    if (!IS_SPARSE && has_relative_bias) {
+      scores.for_each_lane([&](ushort row, ushort column, thread AccumType& value) UZU_ALWAYS_INLINE {
+        value += AccumType(relative_biases[row].at(key_positions[column]));
       });
     }
 
@@ -658,6 +682,7 @@ METAL_FUNC void attention_matrix_mxu(
           stats.x,
           stats.y,
           sinks,
+          sink_row_stride,
           has_sinks,
           output,
           gate,

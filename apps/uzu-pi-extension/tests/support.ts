@@ -32,6 +32,7 @@ import {
   ModelSourceRegistry,
   ModelSpecializationChat,
   ReasoningEffort,
+  RegistryProvider,
   type ChatSessionStream,
   type DownloaderStream,
 } from "@trymirai/uzu";
@@ -56,7 +57,7 @@ const chat = (
 export const local = chat("local", new ModelSourceFilesystem("/models/local"));
 export const remote = chat(
   "mirai/remote",
-  new ModelSourceRegistry("0".repeat(40)),
+  new ModelSourceRegistry("0".repeat(40), RegistryProvider.HuggingFace),
 );
 const info = new ChatModelInfo(
   65536,

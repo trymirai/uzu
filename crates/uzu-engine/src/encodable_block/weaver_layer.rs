@@ -10,7 +10,7 @@ use crate::{
         weaver::WeaverConfig,
     },
     encodable_block::{
-        batch_topology::BatchKind,
+        batch_topology::{BatchKind, BatchTopology},
         linear::Linear,
         mixer::attention::{KVCache, KVCacheState, rope::RoPE},
         mlp::Mlp,
@@ -91,6 +91,7 @@ impl<B: Backend> WeaverLayer<B> {
                 scale: Some(attention_scale),
                 data_type: DATA_TYPE,
                 sparse_compression_ratio: None,
+                token_logit_bias: None,
             },
         )
         .map_err(WeaverNewError::Attention)?;
@@ -109,6 +110,15 @@ impl<B: Backend> WeaverLayer<B> {
             false,
             0,
             false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
         )
         .map_err(WeaverNewError::Backend)?;
         let pre_attention_norm = Normalization::new(
@@ -215,8 +225,10 @@ impl<B: Backend> WeaverLayer<B> {
             0,
             3 * self.model_dim,
             token_count,
-            token_count,
             None,
+            None,
+            None::<&B::GlobalGpuBuffer>,
+            None::<&mut B::GlobalGpuBuffer>,
             None::<&B::GlobalGpuBuffer>,
             None::<&mut B::GlobalGpuBuffer>,
             command_buffer,
@@ -240,6 +252,6 @@ impl<B: Backend> WeaverLayer<B> {
             .pre_mlp_norm
             .encode(&projected_attention, 0, token_count, Some(residual_state), command_buffer)
             .map_err(WeaverEncodeError::Backend)?;
-        self.mlp.encode(mlp_input, token_count, command_buffer).map_err(WeaverEncodeError::Mlp)
+        self.mlp.encode(mlp_input, &BatchTopology::flat(token_count), command_buffer).map_err(WeaverEncodeError::Mlp)
     }
 }

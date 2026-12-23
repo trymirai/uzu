@@ -73,6 +73,7 @@ fn get_output<T: DataTypeRepr + Float, B: Backend>(input: &Input<T>) -> (Vec<T>,
             trie_end: node as u32,
             height: 0,
             parent,
+            acceptance_probability: 1.0,
         })
         .collect();
     let trie = create_buffer_with_data::<B, u32>(&context, bytemuck::cast_slice(&trie));

@@ -1,7 +1,6 @@
 use std::ops::Range;
 
-use super::cell_grid::CellGrid;
-use crate::backends::common::Backend;
+use crate::{backends::common::Backend, encodable_block::cell_grid::CellGrid};
 
 pub enum BatchKind<B: Backend> {
     Flat,

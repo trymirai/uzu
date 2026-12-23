@@ -1183,8 +1183,10 @@ METAL_FUNC void project_mirai_s_nax_int8(
   }
 }
 
-// Non-MXU MiraiS projection: multiplies R_TILES*16 output rows by 1..16 tokens from BF16 rotated activations.
-template <uint R_TILES = 2, typename PairsPtr, typename XPtr, typename InputRow, typename Store>
+// Non-MXU MiraiS projection: multiplies R_TILES*16 output rows by 1..8*PANELS tokens from BF16 rotated activations.
+// Uses the shared zero-overlap *Pair trellis decoders (for_each_tail_biting_k_group) with transposed W * X^T
+// simdgroup_half8x8 MMAs (unsigned byte levels in half, center subtracted once in FP32 epilogue).
+template <uint R_TILES = 2, uint PANELS = 1, typename PairsPtr, typename XPtr, typename InputRow, typename Store>
 METAL_FUNC void project_mirai_s_simd(
     PairsPtr routes,
     WorkChunk w,
@@ -1203,80 +1205,122 @@ METAL_FUNC void project_mirai_s_simd(
     return;
   }
 
-  auto x_base = reinterpret_cast<const coherent(device) device bfloat*>(input);
-  const uint k_tiles = mat.in_dim / 16u;
-
   auto f32_elems = [](thread simdgroup_float8x8& m) -> thread float2& { return (thread float2&)m.thread_elements(); };
   auto f16_elems = [](thread simdgroup_half8x8& m) -> thread half2& { return (thread half2&)m.thread_elements(); };
   ushort2 cell = lane_cell(lane);
-  const uint panels = tok_count > 8u ? 2u : 1u;
-  size_t in_base[2];
+  const uint k_tiles = mat.in_dim / 16u;
+  const uint in_stride = mat.in_dim / 8u;
+  const bool odd_k = (cell.x & 1u) != 0u;
+
+  uint in_base[PANELS][2];
   UZU_UNROLL(full)
-  for (uint tp = 0; tp < 2u; ++tp) {
-    uint ti = tok0 + min(tp * 8u + cell.x, tok_count - 1u);
-    in_base[tp] = size_t(input_row(w.token_slot(routes, ti))) * mat.in_dim;
+  for (uint tp = 0u; tp < PANELS; ++tp) {
+    UZU_UNROLL(full)
+    for (uint s = 0u; s < 2u; ++s) {
+      uint ti = tok0 + min(tp * 8u + cell.y * 2u + s, tok_count - 1u);
+      in_base[tp][s] = input_row(w.token_slot(routes, ti)) * in_stride + cell.x;
+    }
   }
 
-  constexpr uint STRIPS = R_TILES * 2u;
-  Tile<8> sums[STRIPS][2] = {};
-  const uint k_tile_j = cell.x & 1u;
-  const uint phase = cell.x >> 1u;
-
+  float2 sum_x[PANELS] = {};
   UZU_UNROLL(1)
-  for (uint kt = 0; kt < k_tiles; kt += 2u) {
-    half4 a_lo[2], a_hi[2];
-    UZU_UNROLL(full)
-    for (uint tp = 0; tp < 2u; ++tp) {
-      if (tp < panels) {
-        a_lo[tp] = half4(
-            *reinterpret_cast<const coherent(device) device bfloat4*>(x_base + in_base[tp] + kt * 16u + cell.y * 4u)
-        );
-        a_hi[tp] = half4(*reinterpret_cast<const coherent(device) device bfloat4*>(
-            x_base + in_base[tp] + (kt + 1u) * 16u + cell.y * 4u
-        ));
-      }
-    }
-    UZU_UNROLL(full)
-    for (uint r = 0; r < STRIPS; ++r) {
-      const device uint* tile = mat.codes + size_t((row0 / 16u + r / 2u) * k_tiles + kt + k_tile_j) * mat.tile_words;
-      uint local_row = (r & 1u) * 8u + cell.y * 2u;
-      uchar4 w0 = as_type<uchar4>(
-          uzu::trellis_tail_biting::levels(tile, local_row * 4u + phase, mat.coarse_bits, mat.fine_bits)
-      );
-      uchar4 w1 = as_type<uchar4>(
-          uzu::trellis_tail_biting::levels(tile, (local_row + 1u) * 4u + phase, mat.coarse_bits, mat.fine_bits)
-      );
-      half4 b0 = half4(float4(w0) - mat.center);
-      half4 b1 = half4(float4(w1) - mat.center);
-      UZU_UNROLL(full)
-      for (uint tp = 0; tp < 2u; ++tp) {
-        if (tp >= panels)
-          break;
-        simdgroup_half8x8 tokens, experts;
-        simdgroup_float8x8 out;
-        f32_elems(out) = sums[r][tp];
-        UZU_UNROLL(full)
-        for (uint q = 0; q < 4u; ++q) {
-          f16_elems(tokens) = half2(a_lo[tp][q], a_hi[tp][q]);
-          f16_elems(experts) = half2(b0[q], b1[q]);
-          simdgroup_multiply_accumulate(out, tokens, experts, out);
-        }
-        sums[r][tp] = f32_elems(out);
-      }
-    }
-  }
+  for (uint r_tile = 0u; r_tile < R_TILES; ++r_tile) {
+    const uint r_off = r_tile * 16u;
+    const device uint* tile_row = mat.codes + size_t(((row0 + r_off) / 16u) * k_tiles) * mat.tile_words;
+    Tile<8> acc_even[PANELS] = {};
+    Tile<8> acc_odd[PANELS] = {};
 
-  UZU_UNROLL(full)
-  for (uint tp = 0; tp < 2u; ++tp) {
-    uint t_rel = tp * 8u + cell.x;
-    if (tp < panels && t_rel < tok_count) {
+    for_each_tail_biting_k_group(
+        mat,
+        tile_row,
+        false,
+        lane,
+        [] {},
+        [&](auto pair, uint k_u4) {
+          half4 h0_lo[PANELS], h0_hi[PANELS], h1_lo[PANELS], h1_hi[PANELS];
+          auto load_half_cols = [&](uint4 u, thread half4& lo, thread half4& hi) {
+            bfloat2 p0 = as_type<bfloat2>(u.x);
+            bfloat2 p1 = as_type<bfloat2>(u.y);
+            bfloat2 p2 = as_type<bfloat2>(u.z);
+            bfloat2 p3 = as_type<bfloat2>(u.w);
+            half4 ev(half(p0.x), half(p1.x), half(p2.x), half(p3.x));
+            half4 od(half(p0.y), half(p1.y), half(p2.y), half(p3.y));
+            half4 mine = odd_k ? od : ev;
+            half4 peer = simd_shuffle_xor(odd_k ? ev : od, 2u);
+            lo = odd_k ? peer : mine;
+            hi = odd_k ? mine : peer;
+          };
+          UZU_UNROLL(full)
+          for (uint tp = 0u; tp < PANELS; ++tp) {
+            uint4 u0 = input[in_base[tp][0] + k_u4 * 2u];
+            uint4 u1 = input[in_base[tp][1] + k_u4 * 2u];
+            if (r_tile == 0u) {
+              sum_x[tp].x += sum_bf16x8(as_type<BF16x8>(u0));
+              sum_x[tp].y += sum_bf16x8(as_type<BF16x8>(u1));
+            }
+            load_half_cols(u0, h0_lo[tp], h0_hi[tp]);
+            load_half_cols(u1, h1_lo[tp], h1_hi[tp]);
+          }
+
+          UZU_UNROLL(full)
+          for (uint phase = 0u; phase < 4u; ++phase) {
+            uint2 bp = pair.decode_phase(phase);
+            half4 w0 = half4(as_type<uchar4>(bp.x));
+            half4 w1 = half4(as_type<uchar4>(bp.y));
+            simdgroup_half8x8 a_e0, a_e1, a_o0, a_o1;
+            f16_elems(a_e0) = half2(w0.x, w0.y);
+            f16_elems(a_e1) = half2(w0.z, w0.w);
+            f16_elems(a_o0) = half2(w1.x, w1.y);
+            f16_elems(a_o1) = half2(w1.z, w1.w);
+            UZU_UNROLL(full)
+            for (uint tp = 0u; tp < PANELS; ++tp) {
+              half4 x0 = phase < 2u ? h0_lo[tp] : h0_hi[tp];
+              half4 x1 = phase < 2u ? h1_lo[tp] : h1_hi[tp];
+              uint idx = (phase & 1u) * 2u;
+              simdgroup_half8x8 b0, b1;
+              f16_elems(b0) = half2(x0[idx], x1[idx]);
+              f16_elems(b1) = half2(x0[idx + 1u], x1[idx + 1u]);
+              simdgroup_float8x8 out_e, out_o;
+              f32_elems(out_e) = acc_even[tp];
+              f32_elems(out_o) = acc_odd[tp];
+              simdgroup_multiply_accumulate(out_e, a_e0, b0, out_e);
+              simdgroup_multiply_accumulate(out_e, a_e1, b1, out_e);
+              simdgroup_multiply_accumulate(out_o, a_o0, b0, out_o);
+              simdgroup_multiply_accumulate(out_o, a_o1, b1, out_o);
+              acc_even[tp] = f32_elems(out_e);
+              acc_odd[tp] = f32_elems(out_o);
+            }
+          }
+        },
+        [](uint) {}
+    );
+
+    if (r_tile == 0u) {
       UZU_UNROLL(full)
-      for (uint r = 0; r < STRIPS; ++r) {
-        uint col = r * 8u + cell.y * 2u;
-        float2 sc = float2(*reinterpret_cast<const device half2*>(mat.row_scales + row0 + col)) * mat.code_scale;
-        float2 v = sums[r][tp] * sc;
-        store(t_rel, col, v.x);
-        store(t_rel, col + 1u, v.y);
+      for (uint tp = 0u; tp < PANELS; ++tp) {
+        sum_x[tp] += simd_shuffle_xor(sum_x[tp], 2u);
+        sum_x[tp] += simd_shuffle_xor(sum_x[tp], 4u);
+        sum_x[tp] += simd_shuffle_xor(sum_x[tp], 16u);
+      }
+    }
+
+    const uint r_even = r_off + 2u * cell.x;
+    const uint r_odd = r_even + 1u;
+    const float sc_even = float(mat.row_scales[row0 + r_even]) * mat.code_scale;
+    const float sc_odd = float(mat.row_scales[row0 + r_odd]) * mat.code_scale;
+    UZU_UNROLL(full)
+    for (uint tp = 0u; tp < PANELS; ++tp) {
+      float2 v_even = (acc_even[tp] - mat.center * sum_x[tp]) * sc_even;
+      float2 v_odd = (acc_odd[tp] - mat.center * sum_x[tp]) * sc_odd;
+      uint t0 = tp * 8u + 2u * cell.y;
+      if (t0 < tok_count) {
+        store(t0, r_even, v_even.x);
+        store(t0, r_odd, v_odd.x);
+      }
+      uint t1 = t0 + 1u;
+      if (t1 < tok_count) {
+        store(t1, r_even, v_even.y);
+        store(t1, r_odd, v_odd.y);
       }
     }
   }

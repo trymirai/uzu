@@ -1,23 +1,20 @@
 use std::{os::raw::c_void, ptr::NonNull};
 
-use crate::{
-    backends::{
-        common::{Backend, CpuBuffer, GpuBuffer},
-        cpu::Cpu,
-    },
-    utils::downcast::downcast_ref,
+use crate::backends::{
+    common::{Backend, CpuBuffer, GpuBuffer},
+    cpu::Cpu,
 };
 
 pub mod dense;
-pub mod sparse;
 
 pub(super) trait CpuBufferExt: GpuBuffer<Cpu> {
     fn cpu_address(&self) -> NonNull<c_void> {
-        if let Some(buffer) = downcast_ref::<<Cpu as Backend>::GlobalGpuBuffer>(self) {
+        let buffer = self.as_any();
+        if let Some(buffer) = buffer.downcast_ref::<<Cpu as Backend>::GlobalGpuBuffer>() {
             buffer.cpu_ptr()
-        } else if let Some(buffer) = downcast_ref::<<Cpu as Backend>::ConstantBuffer>(self) {
+        } else if let Some(buffer) = buffer.downcast_ref::<<Cpu as Backend>::ConstantBuffer>() {
             buffer.cpu_ptr()
-        } else if let Some(buffer) = downcast_ref::<<Cpu as Backend>::ScratchBuffer>(self) {
+        } else if let Some(buffer) = buffer.downcast_ref::<<Cpu as Backend>::ScratchBuffer>() {
             buffer.cpu_ptr()
         } else {
             unreachable!("Unsupported Cpu buffer type")

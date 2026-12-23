@@ -27,7 +27,7 @@ use crate::{
             VkTimestampRecorder, Vulkan,
         },
     },
-    utils::downcast::downcast_ref,
+    utils::as_any::AsAny,
 };
 
 const UPLOAD_PAGE_SIZE: usize = 64 * 1024;
@@ -456,7 +456,7 @@ impl CommandBufferEncoding<Vulkan> for VkCommandBufferEncoding {
     ) {
         let (source, source_range) = src.parts();
         // Host staging memory stays alive until the batch completes, so the queue's staging budget covers it.
-        let staging = downcast_ref::<VkHostBuffer>(source).is_some();
+        let staging = source.as_any().is::<VkHostBuffer>();
         let (destination, destination_range) = dst.parts();
         assert_eq!(source_range.iter().len(), destination_range.iter().len(), "copy ranges differ in size");
         let (source, source_range) = VkBuffer::resolve(source, source_range);

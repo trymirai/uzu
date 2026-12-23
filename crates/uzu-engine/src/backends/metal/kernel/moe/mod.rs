@@ -26,6 +26,7 @@ use crate::{
 };
 
 const MEGA_MAX_BATCH: u32 = 32;
+const MEGA_TREE_SET_MAX_BATCH: u32 = 16;
 
 pub struct MetalMoeKernel {
     shape: MoeShape,
@@ -113,6 +114,7 @@ struct MoeShape {
     routing_mode: MoeRoutingMode,
     weight_scale: f32,
     activation: MoeExpertActivation,
+    mass_floor: Option<f32>,
     expert_format: MoeExpertFormat,
 }
 
@@ -128,11 +130,22 @@ impl MoeShape {
         routing_mode: MoeRoutingMode,
         weight_scale: f32,
         activation: MoeExpertActivation,
+        mass_floor: Option<f32>,
     ) -> Result<Self, MetalError> {
         let expert_format = MoeExpertConfig::uniform_format(shared_experts, routed_experts)
             .ok_or_else(|| MetalError::CannotCreateFunction("Mixed expert formats are not supported".into()))?;
         let num_shared_experts = shared_experts.len() as u32;
         let num_routed_total_experts = routed_experts.len() as u32;
+        if mass_floor.is_some()
+            && (routing_mode != MoeRoutingMode::Softmax
+                || num_routed_total_experts > 256
+                || num_routed_active_experts > 8)
+        {
+            return Err(MetalError::CannotCreateFunction(format!(
+                "MoE mass_floor requires Softmax routing with <= 256 routed experts and <= 8 active experts \
+                 (got mode={routing_mode:?}, routed={num_routed_total_experts}, active={num_routed_active_experts})"
+            )));
+        }
         let block_align = match expert_format {
             MoeExpertFormat::MiraiS => MAX_HADAMARD_BLOCK_SIZE,
             MoeExpertFormat::MiraiM | MoeExpertFormat::Nvfp4 => HADAMARD_TRANSFORM_BLOCK_SIZE,
@@ -154,6 +167,7 @@ impl MoeShape {
             routing_mode,
             weight_scale,
             activation,
+            mass_floor,
             expert_format,
         })
     }
@@ -184,6 +198,7 @@ impl MoeKernel<Metal> for MetalMoeKernel {
         routing_mode: MoeRoutingMode,
         weight_scale: f32,
         activation: MoeExpertActivation,
+        mass_floor: Option<f32>,
     ) -> Result<Self, MetalError> {
         let shape = MoeShape::new(
             model_dim,
@@ -196,6 +211,7 @@ impl MoeKernel<Metal> for MetalMoeKernel {
             routing_mode,
             weight_scale,
             activation,
+            mass_floor,
         )?;
         let mega = context.supports_dynamic_caching.then(MoeMega::default);
         assert!(mega.is_none() || model_dim > 256);
@@ -227,11 +243,12 @@ impl MoeKernel<Metal> for MetalMoeKernel {
         weights: MoeWeights<'_, Metal>,
         output: &mut ScratchBuffer,
         batch_dim: u32,
+        trie: Option<&GlobalGpuBuffer>,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
         let mut expert_ids =
             command_buffer.allocate_scratch_for_shape(&self.shape.routing_shape(batch_dim), DataType::U32)?;
-        self.encode_inner(input, weights, output, batch_dim, &mut expert_ids, command_buffer)
+        self.encode_inner(input, weights, output, batch_dim, trie, &mut expert_ids, command_buffer)
     }
 }
 
@@ -242,6 +259,7 @@ impl MetalMoeKernel {
         weights: MoeWeights<'_, Metal>,
         output: &mut ScratchBuffer,
         batch_dim: u32,
+        trie: Option<&GlobalGpuBuffer>,
         expert_ids: impl BufferMut<Metal>,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
@@ -254,8 +272,13 @@ impl MetalMoeKernel {
                 .allocate_scratch_for_shape(&[batch_dim, num_active_experts, self.shape.hidden_dim], DataType::BF16)?,
         };
 
+        let mega_max_batch = if self.shape.mass_floor.is_some() && trie.is_some() {
+            MEGA_TREE_SET_MAX_BATCH
+        } else {
+            MEGA_MAX_BATCH
+        };
         if let Some(mega) = &self.mega
-            && batch_dim <= MEGA_MAX_BATCH
+            && batch_dim <= mega_max_batch
         {
             mega.encode(
                 &self.shape,
@@ -264,6 +287,7 @@ impl MetalMoeKernel {
                 self.tail_biting.as_ref(),
                 output,
                 batch_dim,
+                trie,
                 intermediates,
                 command_buffer,
             )
@@ -275,6 +299,7 @@ impl MetalMoeKernel {
                 self.tail_biting.as_ref(),
                 output,
                 batch_dim,
+                trie,
                 intermediates,
                 command_buffer,
             )

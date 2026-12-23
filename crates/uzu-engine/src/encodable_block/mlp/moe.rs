@@ -38,6 +38,7 @@ use crate::{
     },
     data_type::DataType,
     encodable_block::{
+        batch_topology::BatchTopology,
         linear::InputRhtParameters,
         mlp::{Mlp, MlpEncodeError},
         signs::{pack_signs, sign_buffer},
@@ -532,6 +533,7 @@ impl<B: Backend> MoeMlp<B> {
             routing_mode,
             weight_scale,
             activation,
+            config.mass_floor,
         )
         .map_err(MoeMlpNewError::Backend)?;
 
@@ -575,11 +577,12 @@ impl<B: Backend> Mlp<B> for MoeMlp<B> {
     fn encode(
         &self,
         input: B::ScratchBuffer,
-        batch_dim: u32,
+        batch_dim: &BatchTopology<B>,
         command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, MlpEncodeError<B>> {
+        let row_count = batch_dim.size();
         let mut output = command_buffer
-            .allocate_scratch_for_shape(&[batch_dim, self.model_dim], DataType::BF16)
+            .allocate_scratch_for_shape(&[row_count, self.model_dim], DataType::BF16)
             .map_err(MlpEncodeError::Backend)?;
 
         self.kernel
@@ -612,7 +615,8 @@ impl<B: Backend> Mlp<B> for MoeMlp<B> {
                     down_output_signs: self.down_output_signs.as_ref(),
                 },
                 &mut output,
-                batch_dim,
+                row_count,
+                batch_dim.nodes(),
                 command_buffer,
             )
             .map_err(MlpEncodeError::Backend)?;

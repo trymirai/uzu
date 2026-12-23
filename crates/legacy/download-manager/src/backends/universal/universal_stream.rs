@@ -110,7 +110,21 @@ impl UniversalStream {
                         )));
                     }
                 },
-                StatusCode::OK => resume_from = 0,
+                StatusCode::OK => {
+                    // Some servers (notably ModelScope for non-LFS files) honor Range with 200 OK
+                    // and a Content-Range header instead of 206 Partial Content.
+                    if let Some(header) = response.headers().get(CONTENT_RANGE) {
+                        let range = ContentRange::parse(Some(header))?;
+                        if range.start != Some(resume_from) {
+                            return Err(UniversalBackendError::Protocol(format!(
+                                "server returned bytes starting at {} but client requested {resume_from}",
+                                range.start.unwrap_or(0)
+                            )));
+                        }
+                    } else {
+                        resume_from = 0;
+                    }
+                },
                 StatusCode::RANGE_NOT_SATISFIABLE => {
                     let total =
                         ContentRange::parse(response.headers().get(CONTENT_RANGE)).ok().and_then(|range| range.total);

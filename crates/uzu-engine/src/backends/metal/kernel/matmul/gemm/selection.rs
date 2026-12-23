@@ -266,8 +266,10 @@ pub fn outer_block_k(
 
 fn mxu_is_eligible(shape: MatmulShape) -> bool {
     if let WeightFormat::Trellis(TrellisLayout::TailBiting(layout)) = shape.b {
-        // Fine codes use integer or half-integer centers. All centered levels fit exactly in BF16.
-        return layout.fine_bits != 0 && shape.k.is_multiple_of(TRELLIS_K_STEP);
+        // Only fine codes have centered levels that fit exactly in BF16. Int8 products keep the levels as integers.
+        // Single rows decode faster on SIMD groups, except at three fine bits.
+        let fine = layout.fine_bits == 3 || (layout.fine_bits != 0 && shape.m > 1);
+        return (fine || shape.a_is_quantized()) && shape.k.is_multiple_of(TRELLIS_K_STEP);
     }
     if shape.a_is_quantized() || !shape.is_affine() {
         return true;

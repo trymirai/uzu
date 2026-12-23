@@ -7,7 +7,7 @@ use crate::{
                 moe::{MoeRoutingMode, MoeWeights},
             },
             kernel::{
-                AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, Unsupported,
+                AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig,
                 gated_residual::{GatedResidualPendingWrite, GatedResidualReadKernel},
                 kv_layout::KVLayout,
                 matmul::{MatmulArguments, MatmulKernel},
@@ -27,21 +27,21 @@ include!(concat!(env!("OUT_DIR"), "/webgpu.rs"));
 
 impl Kernels<WebGPU> for WebGPUKernels {
     autogen_kernels!();
-    type AttentionKernel = Unsupported<WebGPU>;
-    type IndexerKernel = Unsupported<WebGPU>;
-    type DeltaNetChunkedPrefill = Unsupported<WebGPU>;
-    type DeltaNetTreeVerify = Unsupported<WebGPU>;
-    type MatmulKernel = Unsupported<WebGPU>;
-    type GatedResidualReadKernel = Unsupported<WebGPU>;
-    type MoeKernel = Unsupported<WebGPU>;
-    type RadixTopKSmall = Unsupported<WebGPU>;
+    type AttentionKernel = !;
+    type IndexerKernel = !;
+    type DeltaNetChunkedPrefill = !;
+    type DeltaNetTreeVerify = !;
+    type MatmulKernel = !;
+    type GatedResidualReadKernel = !;
+    type MoeKernel = !;
+    type RadixTopKSmall = !;
 }
 
-impl AttentionKernel<WebGPU> for Unsupported<WebGPU> {
+impl AttentionKernel<WebGPU> for ! {
     type Error = WebGPUError;
 
     fn kv_layout(&self) -> KVLayout {
-        unreachable!()
+        *self
     }
 
     fn new(
@@ -55,19 +55,18 @@ impl AttentionKernel<WebGPU> for Unsupported<WebGPU> {
         &self,
         _input: AttentionInput<impl BufferRef<WebGPU>, impl BufferRef<WebGPU>, impl BufferRef<WebGPU>>,
         _arguments: AttentionArguments<
-            '_,
-            WebGPU,
+            impl BufferRef<WebGPU>,
             impl BufferRef<WebGPU>,
             impl BufferRef<WebGPU>,
             impl BufferRef<WebGPU>,
         >,
         _command_buffer: &mut WebGPUCommandBufferEncoding,
     ) -> Result<<WebGPU as Backend>::ScratchBuffer, WebGPUError> {
-        Err(WebGPUError::NotSupported)
+        *self
     }
 }
 
-impl MatmulKernel<WebGPU> for Unsupported<WebGPU> {
+impl MatmulKernel<WebGPU> for ! {
     type Error = WebGPUError;
     type WeightsLayout = ();
 
@@ -92,11 +91,11 @@ impl MatmulKernel<WebGPU> for Unsupported<WebGPU> {
         >,
         _command_buffer: &mut WebGPUCommandBufferEncoding,
     ) -> Result<(), WebGPUError> {
-        Err(WebGPUError::NotSupported)
+        *self
     }
 }
 
-impl MoeKernel<WebGPU> for Unsupported<WebGPU> {
+impl MoeKernel<WebGPU> for ! {
     fn new(
         _context: &WebGPUContext,
         _model_dim: u32,
@@ -109,6 +108,7 @@ impl MoeKernel<WebGPU> for Unsupported<WebGPU> {
         _routing_mode: MoeRoutingMode,
         _weight_scale: f32,
         _activation: MoeExpertActivation,
+        _mass_floor: Option<f32>,
     ) -> Result<Self, WebGPUError> {
         Err(WebGPUError::NotSupported)
     }
@@ -119,13 +119,14 @@ impl MoeKernel<WebGPU> for Unsupported<WebGPU> {
         _weights: MoeWeights<'_, WebGPU>,
         _output: &mut <WebGPU as Backend>::ScratchBuffer,
         _batch_dim: u32,
+        _trie: Option<&<WebGPU as Backend>::GlobalGpuBuffer>,
         _command_buffer: &mut WebGPUCommandBufferEncoding,
     ) -> Result<(), WebGPUError> {
-        unreachable!()
+        *self
     }
 }
 
-impl GatedResidualReadKernel<WebGPU> for Unsupported<WebGPU> {
+impl GatedResidualReadKernel<WebGPU> for ! {
     fn new(
         _context: &WebGPUContext,
         _model_dim: u32,
@@ -150,11 +151,11 @@ impl GatedResidualReadKernel<WebGPU> for Unsupported<WebGPU> {
         _write_gates: Option<&mut <WebGPU as Backend>::ScratchBuffer>,
         _command_buffer: &mut WebGPUCommandBufferEncoding,
     ) -> Result<(), WebGPUError> {
-        unreachable!()
+        *self
     }
 }
 
-impl RadixTopKSmall<WebGPU> for Unsupported<WebGPU> {
+impl RadixTopKSmall<WebGPU> for ! {
     fn new(_context: &WebGPUContext) -> Result<Self, WebGPUError> {
         Err(WebGPUError::NotSupported)
     }
@@ -170,7 +171,7 @@ impl RadixTopKSmall<WebGPU> for Unsupported<WebGPU> {
         _sorted: bool,
         _command_buffer: &mut WebGPUCommandBufferEncoding,
     ) -> Result<(), WebGPUError> {
-        Err(WebGPUError::NotSupported)
+        *self
     }
 }
 

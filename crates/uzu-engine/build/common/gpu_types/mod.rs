@@ -66,13 +66,10 @@ pub fn parse_doc_comments(attrs: &[Attribute]) -> Box<[Box<str>]> {
             if doc.is_empty() {
                 vec![Box::<str>::from("")]
             } else {
-                doc.lines()
-                    .map(|line| line.strip_prefix(' ').unwrap_or(line).trim_end().to_string().into_boxed_str())
-                    .collect()
+                doc.lines().map(|line| line.trim_prefix(' ').trim_end().into()).collect()
             }
         })
-        .collect::<Vec<_>>()
-        .into_boxed_slice()
+        .collect()
 }
 
 pub fn format_doc_comments<'a>(

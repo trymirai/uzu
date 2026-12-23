@@ -3,29 +3,36 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBufferEncoding, Kernels,
+        Backend, BufferRef, CommandBufferEncoding, GpuBuffer, Kernels,
         gpu_types::{
             qkv_norm::{QKVL2Op, QKVNormParams},
             rope::RoPEKind,
         },
         kernel::{
             AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, AttentionPrepareKernel,
-            attention::KeyBlocks,
+            attention::{KeyBlocks, TokenLogitBiasConfig},
         },
     },
     config::{
         normalization::UpcastMode,
         rope::AnyRoPEConfig,
         token_mixer::{
-            attention::{AttentionConfig, HeadNormConfig},
+            attention::{AttentionConfig, HeadNormConfig, LogScalingConfig, ProjectionLayout},
             sparse_attention::SparseAttentionIndexerConfig,
         },
     },
     data_type::DataType,
     encodable_block::{
         batch_topology::{BatchKind, BatchTopology},
+        convolution::ConvolutionNewError,
         linear::{InputRhtParameters, Linear, LinearBlockError, LinearEncodeError},
-        mixer::{Mixer, MixerEncodeError, MixerState, attention::rope::RoPE},
+        mixer::{
+            Mixer, MixerEncodeError, MixerState,
+            attention::{
+                rope::RoPE,
+                stacked::{StackedProjection, StackedProjections},
+            },
+        },
         residual::SublayerInput,
     },
     safetensors::{ParameterLoaderError, ParameterTree},
@@ -33,6 +40,7 @@ use crate::{
 };
 
 mod indexer;
+mod stacked;
 mod state;
 
 use indexer::Indexer;
@@ -51,15 +59,24 @@ pub struct Attention<B: Backend> {
     data_type: DataType,
     has_gate: bool,
     projection_dim: u32,
+    gate_offset: u32,
     projection: Box<dyn Linear<B>>,
     qkv_norm_params: QKVNormParams,
     qkv_norm_scales: [Option<B::GlobalGpuBuffer>; 3],
     prepare: <B::Kernels as Kernels<B>>::AttentionPrepareKernel,
     prepare_trie: <B::Kernels as Kernels<B>>::AttentionPrepareKernel,
     prepare_kv_only: <B::Kernels as Kernels<B>>::AttentionPrepareKernel,
+    prepare_kv_only_trie: <B::Kernels as Kernels<B>>::AttentionPrepareKernel,
+    log_scaling: Option<LogScalingConfig>,
     sinks: Option<B::GlobalGpuBuffer>,
     kernel: <B::Kernels as Kernels<B>>::AttentionKernel,
     out_projection: Box<dyn Linear<B>>,
+    stacked: Option<StackedProjection<B>>,
+}
+
+enum Projections<'a, B: Backend> {
+    Fused(B::ScratchBuffer),
+    Stacked(&'a StackedProjection<B>, StackedProjections<B>),
 }
 
 #[derive(Debug, Error)]
@@ -74,6 +91,10 @@ pub enum AttentionNewError<B: Backend> {
     ParameterLoader(#[from] ParameterLoaderError<B>),
     #[error("Linear error: {0}")]
     Linear(#[from] LinearBlockError<B>),
+    #[error("Convolution error: {0}")]
+    Convolution(#[from] ConvolutionNewError<B>),
+    #[error("Unsupported attention configuration: {0}")]
+    UnsupportedConfiguration(&'static str),
 }
 
 #[derive(Debug, Error)]
@@ -124,15 +145,37 @@ impl<B: Backend> Attention<B> {
         };
         let attention_tree = indexer.as_ref().map(|_| parameter_tree.subtree("attention"));
         let parameter_tree = attention_tree.as_ref().unwrap_or(parameter_tree);
-        let (projection, in_projection_input_hadamard_factors) = <dyn Linear<B>>::new_with_input_rht(
-            hidden_dim,
-            config.qkvg_head_count() * config.head_dim + indexer.as_ref().map_or(0, Indexer::projection_dim),
-            data_type,
-            config.has_qkvg_biases,
-            &parameter_tree.subtree("qkvg_projection"),
-            context,
-        )
-        .await?;
+        let projection_dim = match &config.stacked_projection_config {
+            Some(stacked_config) => StackedProjection::<B>::query_stack_dim(config, stacked_config),
+            None => config.qkvg_head_count() * config.head_dim + indexer.as_ref().map_or(0, Indexer::projection_dim),
+        };
+        let projection_tree = parameter_tree.subtree("qkvg_projection");
+        let (projection, in_projection_input_hadamard_factors) = if config
+            .stacked_projection_config
+            .as_ref()
+            .is_some_and(|stacked_config| matches!(stacked_config.layout, ProjectionLayout::GroupedWithConvTaps))
+        {
+            let projection = <dyn Linear<B>>::new(
+                hidden_dim,
+                projection_dim,
+                data_type,
+                config.has_qkvg_biases,
+                &projection_tree,
+                context,
+            )
+            .await?;
+            (projection, None)
+        } else {
+            <dyn Linear<B>>::new_with_input_rht(
+                hidden_dim,
+                projection_dim,
+                data_type,
+                config.has_qkvg_biases,
+                &projection_tree,
+                context,
+            )
+            .await?
+        };
         let out_projection = <dyn Linear<B>>::new(
             config.num_heads * config.head_dim,
             hidden_dim,
@@ -142,9 +185,24 @@ impl<B: Backend> Attention<B> {
             context,
         )
         .await?;
-        let attention =
-            Self::from_parts(data_type, rope, config, projection, out_projection, indexer, parameter_tree, context)
-                .await?;
+        let stacked = match &config.stacked_projection_config {
+            Some(stacked_config) => Some(
+                StackedProjection::new(hidden_dim, data_type, config, stacked_config, parameter_tree, context).await?,
+            ),
+            None => None,
+        };
+        let attention = Self::from_parts(
+            data_type,
+            rope,
+            config,
+            projection,
+            out_projection,
+            indexer,
+            stacked,
+            parameter_tree,
+            context,
+        )
+        .await?;
         Ok((attention, in_projection_input_hadamard_factors))
     }
 
@@ -157,7 +215,7 @@ impl<B: Backend> Attention<B> {
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, AttentionNewError<B>> {
-        Self::from_parts(data_type, rope, config, projection, out_projection, None, parameter_tree, context).await
+        Self::from_parts(data_type, rope, config, projection, out_projection, None, None, parameter_tree, context).await
     }
 
     async fn from_parts(
@@ -167,17 +225,18 @@ impl<B: Backend> Attention<B> {
         projection: Box<dyn Linear<B>>,
         out_projection: Box<dyn Linear<B>>,
         indexer: Option<Indexer<B>>,
+        stacked: Option<StackedProjection<B>>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, AttentionNewError<B>> {
         if config.logit_soft_cap.is_some() {
             todo!("attention logit soft capping");
         }
-        if config.log_scaling_config.is_some() {
-            todo!("attention log scaling");
+        if config.stacked_projection_config.is_some() && stacked.is_none() {
+            return Err(AttentionNewError::UnsupportedConfiguration("stacked projections with external projections"));
         }
-        if config.stacked_projection_config.is_some() {
-            todo!("attention stacked projections");
+        if indexer.is_some() && stacked.is_some() {
+            return Err(AttentionNewError::UnsupportedConfiguration("sparse attention with stacked projections"));
         }
 
         let is_kv_sharing = config.is_kv_sharing;
@@ -222,7 +281,7 @@ impl<B: Backend> Attention<B> {
             }
         }
 
-        let sinks = if config.has_sinks {
+        let sinks = if config.has_sinks && stacked.is_none() {
             Some(parameter_tree.read_buffer("sinks", &[num_q_heads], data_type).await?)
         } else {
             None
@@ -232,15 +291,23 @@ impl<B: Backend> Attention<B> {
         let ring_capacity = sliding_window_size;
         let is_kv_cache_ring = ring_capacity.is_some();
 
-        let projection_dim =
-            config.qkvg_head_count() * config.head_dim + indexer.as_ref().map_or(0, Indexer::projection_dim);
+        let (projection_dim, gate_offset) = match &config.stacked_projection_config {
+            Some(stacked_config) => {
+                (StackedProjection::<B>::query_stack_dim(config, stacked_config), num_q_heads * head_dim)
+            },
+            None => {
+                let projection_dim =
+                    config.qkvg_head_count() * config.head_dim + indexer.as_ref().map_or(0, Indexer::projection_dim);
+                (projection_dim, projection_dim - num_q_heads * head_dim)
+            },
+        };
         let kernel = <B::Kernels as Kernels<B>>::AttentionKernel::new(
             context,
             AttentionKernelConfig {
                 head_dim,
                 num_groups,
                 num_q_heads,
-                has_sinks: sinks.is_some(),
+                has_sinks: config.has_sinks,
                 gate_row_stride: config.has_gate.then_some(projection_dim),
                 is_kv_cache_ring,
                 is_causal,
@@ -248,33 +315,50 @@ impl<B: Backend> Attention<B> {
                 scale: config.scale,
                 data_type,
                 sparse_compression_ratio: indexer.as_ref().map(|indexer| indexer.config.compression_ratio),
+                token_logit_bias: stacked.as_ref().map(|stacked| TokenLogitBiasConfig {
+                    sink_row_stride: projection_dim,
+                    relative_extent: stacked.relative_bias.extent,
+                }),
             },
         )
         .map_err(AttentionNewError::Kernel)?;
 
         let rope_kind = rope.as_ref().map_or(RoPEKind::None, RoPE::kind);
-        let new_prepare = |has_queries: bool, has_trie: bool| {
-            <B::Kernels as Kernels<B>>::AttentionPrepareKernel::new(
-                context,
-                data_type,
-                head_dim,
-                rope_kind,
-                num_groups,
-                kernel.kv_layout().backend_opaque_layout,
-                !is_kv_sharing,
-                has_queries,
-                has_queries && qkv_norm_scales[0].is_some(),
-                qkv_norm_scales[1].is_some(),
-                qkv_norm_scales[2].is_some(),
-                false,
-                0,
-                has_trie,
-            )
-            .map_err(AttentionNewError::Backend)
-        };
-        let prepare = new_prepare(true, false)?;
-        let prepare_trie = new_prepare(true, true)?;
-        let prepare_kv_only = new_prepare(false, false)?;
+        let new_prepare =
+            |append_kv: bool, has_queries: bool, has_trie: bool, stacked: Option<&StackedProjection<B>>| {
+                let relative_bias = stacked.map(|stacked| &stacked.relative_bias);
+                let log_scaling = config.log_scaling_config.as_ref().filter(|_| has_queries);
+                <B::Kernels as Kernels<B>>::AttentionPrepareKernel::new(
+                    context,
+                    data_type,
+                    head_dim,
+                    rope_kind,
+                    num_groups,
+                    kernel.kv_layout().backend_opaque_layout,
+                    append_kv,
+                    has_queries,
+                    has_queries && qkv_norm_scales[0].is_some(),
+                    qkv_norm_scales[1].is_some(),
+                    qkv_norm_scales[2].is_some(),
+                    false,
+                    0,
+                    has_trie,
+                    stacked.is_some(),
+                    relative_bias.map(|relative_bias| relative_bias.num_channels),
+                    relative_bias.map(|relative_bias| relative_bias.extent),
+                    stacked.map(|stacked| stacked.relative_offset),
+                    relative_bias.map(|relative_bias| relative_bias.clip_config.threshold),
+                    relative_bias.map(|relative_bias| relative_bias.clip_config.epsilon),
+                    log_scaling.is_some(),
+                    log_scaling.map(|log_scaling| log_scaling.alpha),
+                    log_scaling.map(|log_scaling| log_scaling.position_floor),
+                )
+                .map_err(AttentionNewError::Backend)
+            };
+        let prepare = new_prepare(!is_kv_sharing && stacked.is_none(), true, false, stacked.as_ref())?;
+        let prepare_trie = new_prepare(!is_kv_sharing && stacked.is_none(), true, true, stacked.as_ref())?;
+        let prepare_kv_only = new_prepare(!is_kv_sharing, false, false, None)?;
+        let prepare_kv_only_trie = new_prepare(!is_kv_sharing, false, true, None)?;
 
         Ok(Self {
             indexer,
@@ -287,15 +371,19 @@ impl<B: Backend> Attention<B> {
             data_type,
             has_gate: config.has_gate,
             projection_dim,
+            gate_offset,
             projection,
             qkv_norm_params,
             qkv_norm_scales,
             prepare,
             prepare_trie,
             prepare_kv_only,
+            prepare_kv_only_trie,
+            log_scaling: config.log_scaling_config.clone(),
             sinks,
             kernel,
             out_projection,
+            stacked,
         })
     }
 
@@ -306,25 +394,29 @@ impl<B: Backend> Attention<B> {
         mut state: Option<MaybeMut<AttentionState<B>>>,
         command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, AttentionEncodeError<B>> {
-        let qkvg = match hidden {
-            SublayerInput::Single(hidden) => self.projection.encode(hidden, batch_dim.size(), command_buffer)?,
-            #[expect(unused_variables)]
-            SublayerInput::Separate {
-                query,
-                key,
-                value,
-            } => todo!("separate QKV projections"),
+        let suffix_length = batch_dim.size();
+        let projections = match (&self.stacked, hidden) {
+            (Some(stacked), hidden) => Projections::Stacked(
+                stacked,
+                stacked.project(self.projection.as_ref(), hidden, suffix_length, command_buffer)?,
+            ),
+            (None, SublayerInput::Single(hidden)) => {
+                Projections::Fused(self.projection.encode(hidden, suffix_length, command_buffer)?)
+            },
+            (None, SublayerInput::StackedQkv(_)) => unreachable!("rejected in TransformerLayer::new"),
+        };
+        let query_projection = match &projections {
+            Projections::Fused(qkvg) => qkvg,
+            Projections::Stacked(_, projections) => &projections.query,
         };
 
-        let gate = self.has_gate.then(|| {
-            qkvg.subrange(
-                (self.projection_dim - self.num_q_heads * self.head_dim) as usize * self.data_type.size_in_bytes()..,
-            )
-        });
+        let gate = self
+            .has_gate
+            .then(|| query_projection.subrange(self.gate_offset as usize * self.data_type.size_in_bytes()..));
 
         let attention_output = {
             // Allocated before the indexer so they can't alias the block scores RadixTopK still reads (a false barrier).
-            let query_count = self.num_q_heads as usize * batch_dim.size() as usize;
+            let query_count = self.num_q_heads as usize * suffix_length as usize;
             let mut queries = command_buffer
                 .allocate_scratch(query_count * self.head_dim as usize)
                 .map_err(AttentionEncodeError::Backend)?;
@@ -334,6 +426,9 @@ impl<B: Backend> Attention<B> {
             let key_blocks = if let Some(indexer) = &self.indexer {
                 let Some(MaybeMut::Mut(state)) = state.as_mut() else {
                     panic!("sparse attention requires mutable state");
+                };
+                let Projections::Fused(qkvg) = &projections else {
+                    unreachable!("rejected in Self::from_parts")
                 };
                 let cache = state.cache();
                 let indexer_offset = ((self.num_q_heads + 2 * self.num_groups) * self.head_dim) as usize;
@@ -352,33 +447,93 @@ impl<B: Backend> Attention<B> {
                 None
             };
             let mut scratch_kv;
-            let (mut kv, cache) = match state {
+            let (mut kv, cache, conv_state) = match state {
                 Some(MaybeMut::Mut(state)) => {
                     let cache = state.cache();
-                    (MaybeMut::Mut(&mut state.kv), cache)
+                    (MaybeMut::Mut(&mut state.kv), cache, state.conv.as_mut())
                 },
-                Some(MaybeMut::Const(state)) => (MaybeMut::Const(&state.kv), state.cache()),
+                Some(MaybeMut::Const(state)) => (MaybeMut::Const(&state.kv), state.cache(), None),
                 None => {
                     assert!(self.num_kv_heads.is_some(), "stateless query-only attention");
                     assert!(batch_dim.is_flat(), "stateless attention doesn't support trie");
-                    scratch_kv = KVCache::allocate_scratch(self.kernel.kv_layout(), batch_dim.size(), command_buffer)
+                    scratch_kv = KVCache::allocate_scratch(self.kernel.kv_layout(), suffix_length, command_buffer)
                         .map_err(AttentionEncodeError::Backend)?;
-                    (MaybeMut::Mut(&mut scratch_kv), KVCacheState::new(0, self.ring_capacity))
+                    (MaybeMut::Mut(&mut scratch_kv), KVCacheState::new(0, self.ring_capacity), None)
                 },
             };
 
             let trie = batch_dim.nodes();
-            self.prepare(
-                &qkvg,
-                self.projection_dim,
-                Some((&mut queries, &mut query_scales)),
-                &mut kv,
-                cache,
-                batch_dim.kind(),
-                batch_dim.size(),
-                trie,
-                command_buffer,
-            );
+            let (prepare, prepare_kv_only) = if trie.is_some() {
+                (&self.prepare_trie, &self.prepare_kv_only_trie)
+            } else {
+                (&self.prepare, &self.prepare_kv_only)
+            };
+            let mut relative_logits_buffer;
+            let (sinks, relative_logits) = match &projections {
+                Projections::Fused(qkvg) => {
+                    self.prepare(
+                        prepare,
+                        qkvg,
+                        self.projection_dim,
+                        Some((&mut queries, &mut query_scales)),
+                        None,
+                        &mut kv,
+                        cache,
+                        batch_dim.kind(),
+                        suffix_length,
+                        trie,
+                        self.qkv_norm_scales[1].as_ref(),
+                        command_buffer,
+                    );
+                    (self.sinks.as_ref().map(|sinks| (sinks as &dyn GpuBuffer<B>).subrange(..)), None)
+                },
+                Projections::Stacked(stacked, projections) => {
+                    if let MaybeMut::Mut(kv) = &mut kv {
+                        let key_values = stacked
+                            .encode_key_values(projections, conv_state, batch_dim, command_buffer)
+                            .map_err(AttentionEncodeError::Backend)?;
+                        self.prepare(
+                            prepare_kv_only,
+                            &key_values,
+                            2 * stacked.key_value_dim,
+                            None,
+                            None,
+                            &mut MaybeMut::Mut(&mut **kv),
+                            cache,
+                            batch_dim.kind(),
+                            suffix_length,
+                            trie,
+                            self.qkv_norm_scales[1].as_ref(),
+                            command_buffer,
+                        );
+                    }
+                    relative_logits_buffer = command_buffer
+                        .allocate_scratch_for_shape(
+                            &[suffix_length, self.num_q_heads, stacked.relative_bias.extent],
+                            DataType::BF16,
+                        )
+                        .map_err(AttentionEncodeError::Backend)?;
+                    self.prepare(
+                        prepare,
+                        &projections.query,
+                        self.projection_dim,
+                        Some((&mut queries, &mut query_scales)),
+                        Some((&stacked.relative_profiles, &mut relative_logits_buffer)),
+                        &mut MaybeMut::Const(&*kv),
+                        cache,
+                        batch_dim.kind(),
+                        suffix_length,
+                        trie,
+                        self.qkv_norm_scales[1].as_ref(),
+                        command_buffer,
+                    );
+                    (
+                        Some(stacked.sinks(projections)),
+                        Some((&relative_logits_buffer as &dyn GpuBuffer<B>).subrange(..)),
+                    )
+                },
+            };
+
             let input = AttentionInput {
                 query_codes: &queries,
                 query_scales: &query_scales,
@@ -391,22 +546,23 @@ impl<B: Backend> Attention<B> {
                 .encode(
                     input,
                     AttentionArguments {
-                        suffix_length: batch_dim.size(),
+                        suffix_length,
                         trie,
                         key_blocks: key_blocks.as_ref().map(|blocks| KeyBlocks {
                             query_blocks: &blocks.query_blocks,
                             blocks_per_query: blocks.blocks_per_query,
                         }),
-                        sinks: self.sinks.as_ref(),
+                        sinks,
                         cache,
                         gate,
+                        relative_logits,
                     },
                     command_buffer,
                 )
                 .map_err(AttentionEncodeError::Kernel)?
         };
 
-        Ok(self.out_projection.encode(attention_output, batch_dim.size(), command_buffer)?)
+        Ok(self.out_projection.encode(attention_output, suffix_length, command_buffer)?)
     }
 
     /// Appends `batch_dim` rows of projected keys and values, `row_stride` elements apart.
@@ -415,27 +571,45 @@ impl<B: Backend> Attention<B> {
         key_value: impl BufferRef<B>,
         row_stride: u32,
         batch_dim: u32,
+        key_norm_scales: Option<&B::GlobalGpuBuffer>,
         state: &mut AttentionState<B>,
         command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error> {
+        assert!(self.stacked.is_none(), "projected key/values bypass the key/value convolutions");
         let cache = state.cache();
         let batch_dim = BatchTopology::flat(batch_dim);
         let kv = &mut MaybeMut::Mut(&mut state.kv);
-        self.prepare(key_value, row_stride, None, kv, cache, batch_dim.kind(), batch_dim.size(), None, command_buffer);
+        self.prepare(
+            &self.prepare_kv_only,
+            key_value,
+            row_stride,
+            None,
+            None,
+            kv,
+            cache,
+            batch_dim.kind(),
+            batch_dim.size(),
+            None,
+            key_norm_scales.or(self.qkv_norm_scales[1].as_ref()),
+            command_buffer,
+        );
         state.encode_accept(&batch_dim, &(0..batch_dim.size()).collect::<Box<[u32]>>(), command_buffer)?;
         Ok(())
     }
 
     fn prepare(
         &self,
+        prepare: &<B::Kernels as Kernels<B>>::AttentionPrepareKernel,
         qkvg: impl BufferRef<B>,
         input_row_stride: u32,
         queries: Option<(&mut B::ScratchBuffer, &mut B::ScratchBuffer)>,
+        relative_bias: Option<(&B::GlobalGpuBuffer, &mut B::ScratchBuffer)>,
         kv: &mut MaybeMut<'_, KVCache<B>>,
         cache: KVCacheState,
         batch_kind: &BatchKind<B>,
         suffix_length: u32,
         trie: Option<&B::GlobalGpuBuffer>,
+        key_norm_scales: Option<&B::GlobalGpuBuffer>,
         command_buffer: &mut B::Encoder,
     ) {
         assert_eq!(kv.layout, self.kernel.kv_layout(), "shared KV layout mismatch");
@@ -450,16 +624,12 @@ impl<B: Backend> Attention<B> {
             MaybeMut::Const(_) => (None, None, None, None),
         };
         let (query_codes, query_scales) = queries.unzip();
+        let (relative_profiles, relative_logits) = relative_bias.unzip();
         let has_queries = query_codes.is_some();
-        let (prepare, num_q_heads) = if has_queries {
-            let prepare = if trie.is_some() {
-                &self.prepare_trie
-            } else {
-                &self.prepare
-            };
-            (prepare, self.num_q_heads)
+        let num_q_heads = if has_queries {
+            self.num_q_heads
         } else {
-            (&self.prepare_kv_only, 0)
+            0
         };
 
         prepare.encode(
@@ -472,7 +642,7 @@ impl<B: Backend> Attention<B> {
             v_scales,
             rope.as_ref().map(|rope| rope.inverse_frequencies),
             self.qkv_norm_scales[0].as_ref().filter(|_| has_queries),
-            self.qkv_norm_scales[1].as_ref(),
+            key_norm_scales,
             self.qkv_norm_scales[2].as_ref(),
             None::<&B::GlobalGpuBuffer>,
             None::<&mut B::GlobalGpuBuffer>,
@@ -485,10 +655,12 @@ impl<B: Backend> Attention<B> {
             cache.prefix_len(),
             input_row_stride,
             suffix_length,
-            num_q_heads / self.num_groups * suffix_length,
             None,
+            (has_queries && self.log_scaling.is_some()).then(|| cache.context_length()),
             trie,
             None::<&mut B::GlobalGpuBuffer>,
+            relative_profiles,
+            relative_logits,
             command_buffer,
         );
     }

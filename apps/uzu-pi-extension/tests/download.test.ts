@@ -12,6 +12,7 @@ import {
   ModelSourceFilesystem,
   ModelSourceRegistry,
   ModelSpecializationChat,
+  RegistryProvider,
   type Downloader,
   type DownloaderStream,
 } from "@trymirai/uzu";
@@ -31,7 +32,9 @@ const model = Model.external(
   "Uzu",
   "1",
   [new ModelSpecializationChat(false)],
-  new ModelAccessibilityOnDevice(new ModelSourceRegistry("0".repeat(40))),
+  new ModelAccessibilityOnDevice(
+    new ModelSourceRegistry("0".repeat(40), RegistryProvider.HuggingFace),
+  ),
 );
 const GB = 1e9;
 const at = (
