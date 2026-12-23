@@ -10,7 +10,7 @@ using namespace metal;
 #define THREADS_PER_TG 512
 #define SIMDGROUPS_PER_TG (THREADS_PER_TG / METAL_SIMD_SIZE)
 
-#define MAX_K 512
+constant uint MAX_K = 512;
 constant uint RADIX_BITS = 8;
 constant uint BUCKETS = 1 << RADIX_BITS;
 constant uint HISTOGRAM_REPLICAS = 8;

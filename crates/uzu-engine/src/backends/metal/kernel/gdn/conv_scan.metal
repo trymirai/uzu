@@ -42,8 +42,8 @@ METAL_FUNC void store_channels(device T* destination, const thread float (&value
 template <typename T, uint KERNEL_SIZE>
 VARIANTS(T, float, bfloat)
 VARIANTS(KERNEL_SIZE, 4)
-REQUIRE(conv_dim % 8 == 0)
-REQUIRE(out_stride % 4 == 0)
+REQUIRE(conv_dim % CHANNELS == 0)
+REQUIRE(out_stride % VECTOR_WIDTH == 0)
 PUBLIC KERNEL(DeltaNetConvScan)(
     device const float* packed,
     device const float* conv_weight,

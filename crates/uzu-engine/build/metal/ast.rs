@@ -9,30 +9,41 @@ use crate::common::{
 };
 
 pub type MetalAstNode = clang_ast::Node<MetalAstKind>;
-type IntegerObjectDefines = Box<[(Box<str>, u64)]>;
+type IntegerConstants = Box<[(Box<str>, u64)]>;
 
-fn integer_object_defines_from_source(source: &str) -> IntegerObjectDefines {
+fn integer_constants_from_source(source: &str) -> IntegerConstants {
     source
         .lines()
         .filter_map(|line| {
-            let rest = line.trim_start().strip_prefix("#define")?.trim_start();
-            let (name, value) = rest.split_once(char::is_whitespace)?;
-            let value = value.split_whitespace().next()?.trim_end_matches(['u', 'U']).parse::<u64>().ok()?;
+            let line = line.trim_start();
+            let (name, value) = if let Some(rest) = line.strip_prefix("#define") {
+                let (name, value) = rest.trim_start().split_once(char::is_whitespace)?;
+                (name, value.split_whitespace().next()?)
+            } else {
+                // Only accept a complete literal initializer, never a prefix of an expression.
+                let (declaration, initializer) = line.strip_prefix("constant ")?.split_once('=')?;
+                let declaration = declaration.trim_start();
+                let declaration = declaration.strip_prefix("constexpr ").unwrap_or(declaration);
+                let name = declaration.trim_start().strip_prefix("uint ")?.trim();
+                let (value, _) = initializer.split_once(';')?;
+                (name, value.trim())
+            };
+            let value = value.trim_end_matches(['u', 'U']).parse::<u64>().ok()?;
             Some((name.into(), value))
         })
         .collect()
 }
 
-fn expand_integer_defines_in_threadgroup_dimension(
-    dimension_expression: &str,
-    defines: &IntegerObjectDefines,
+fn expand_integer_constants(
+    expression: &str,
+    constants: &IntegerConstants,
 ) -> Box<str> {
-    let Ok(mut expr) = syn::parse_str::<syn::Expr>(dimension_expression) else {
-        return dimension_expression.into();
+    let Ok(mut expr) = syn::parse_str::<syn::Expr>(expression) else {
+        return expression.into();
     };
     rewrite_paths_with(&mut expr, |path| {
         let ident = path.get_ident()?;
-        let (_, value) = defines.iter().find(|(name, _)| ident == name.as_ref())?;
+        let (_, value) = constants.iter().find(|(name, _)| ident == name.as_ref())?;
         syn::parse_str::<syn::Expr>(&value.to_string()).ok()
     });
     quote!(#expr).to_string().into_boxed_str()
@@ -204,7 +215,7 @@ impl MetalArgument {
     fn from_ast_node_and_source(
         argument_node: MetalAstNode,
         source: &str,
-        integer_defines: &IntegerObjectDefines,
+        integer_constants: &IntegerConstants,
     ) -> anyhow::Result<Self> {
         let MetalAstKind::ParmVarDecl {
             name,
@@ -246,7 +257,7 @@ impl MetalArgument {
             str::from_utf8(&source.as_bytes()[start_offset..=end_offset]).context("source range is not utf-8")?.into();
 
         let (argument_type, condition) =
-            parse_argument_annotation(&c_type, &source, annotation.as_deref(), integer_defines)?;
+            parse_argument_annotation(&c_type, &source, annotation.as_deref(), integer_constants)?;
         let binding_type = match argument_type {
             MetalArgumentType::Device => Some(KernelArgumentType::Buffer(if c_type.contains("const") {
                 KernelBufferAccess::Read
@@ -321,7 +332,7 @@ fn parse_argument_annotation(
     c_type: &str,
     source: &str,
     annotation: Option<&[Box<str>]>,
-    integer_defines: &IntegerObjectDefines,
+    integer_constants: &IntegerConstants,
 ) -> anyhow::Result<(MetalArgumentType, Option<Box<str>>)> {
     if let Some(annotation) = annotation
         && annotation.first().map(|s| s.as_ref()) == Some("dsl.specialize_if")
@@ -345,7 +356,7 @@ fn parse_argument_annotation(
         if annotation.len() != 2 {
             bail!("dsl.optional takes 1 argument, found {}", annotation.len() - 1);
         }
-        let argument_type = match parse_argument_type(c_type, source, None, integer_defines)? {
+        let argument_type = match parse_argument_type(c_type, source, None, integer_constants)? {
             MetalArgumentType::Shared(Some(dimensions)) => MetalArgumentType::DynamicShared(dimensions),
             ty @ (MetalArgumentType::Device | MetalArgumentType::Constant) => ty,
             _ => bail!("Only a buffer, a constant or a threadgroup array can be optional"),
@@ -353,7 +364,7 @@ fn parse_argument_annotation(
         return Ok((argument_type, Some(annotation[1].clone())));
     }
 
-    let argument_type = parse_argument_type(c_type, source, annotation, integer_defines)?;
+    let argument_type = parse_argument_type(c_type, source, annotation, integer_constants)?;
     Ok((argument_type, None))
 }
 
@@ -361,7 +372,7 @@ fn parse_argument_type(
     c_type: &str,
     source: &str,
     annotation: Option<&[Box<str>]>,
-    integer_defines: &IntegerObjectDefines,
+    integer_constants: &IntegerConstants,
 ) -> anyhow::Result<MetalArgumentType> {
     if let Some(annotation) = annotation {
         let mut annotation = annotation.to_vec();
@@ -440,9 +451,9 @@ fn parse_argument_type(
     if c_type.contains("threadgroup") && c_type.contains('*') {
         let lbracket = source.find('[').context("threadgroup missing size bracket")? + 1;
         let rbracket = source.rfind(']').context("threadgroup missing size bracket")?;
-        return Ok(MetalArgumentType::Shared(Some(expand_integer_defines_in_threadgroup_dimension(
+        return Ok(MetalArgumentType::Shared(Some(expand_integer_constants(
             &source[lbracket..rbracket],
-            integer_defines,
+            integer_constants,
         ))));
     }
 
@@ -635,7 +646,7 @@ impl MetalKernelInfo {
             bail!("mismatch between AST nodes and variants annotation");
         }
 
-        let variants = if is_template {
+        let variants: Option<Box<[MetalTemplateParameter]>> = if is_template {
             let template_names = template_parameters.iter().map(|(name, _)| name.as_ref()).collect::<Vec<_>>();
             let variant_names = variants.iter().map(|(name, _, _)| name.as_ref()).collect::<Vec<_>>();
             if template_names != variant_names {
@@ -679,6 +690,22 @@ impl MetalKernelInfo {
             })
             .collect::<anyhow::Result<_>>()?;
 
+        // Kernel arguments and template parameters shadow file-scope constants.
+        let integer_constants: IntegerConstants = integer_constants_from_source(source)
+            .into_iter()
+            .filter(|(name, _)| {
+                let is_parameter = variants.iter().flatten().any(|v| v.name == *name);
+                let is_argument = arg_nodes.iter().any(|arg| match &arg.kind {
+                    MetalAstKind::ParmVarDecl {
+                        name: Some(arg_name),
+                        ..
+                    } => arg_name == name,
+                    _ => false,
+                });
+                !is_parameter && !is_argument
+            })
+            .collect();
+
         let requirements: Box<[_]> = annotations
             .iter()
             .filter(|(k, _)| k.as_ref() == "dsl.require")
@@ -687,14 +714,13 @@ impl MetalKernelInfo {
                     bail!("malformed dsl.require annotation");
                 };
 
-                Ok(requirement_expr.clone())
+                Ok(expand_integer_constants(requirement_expr, &integer_constants))
             })
             .collect::<anyhow::Result<_>>()?;
 
-        let integer_defines = integer_object_defines_from_source(source);
         let arguments = arg_nodes
             .into_iter()
-            .map(|an| MetalArgument::from_ast_node_and_source(an, source, &integer_defines))
+            .map(|an| MetalArgument::from_ast_node_and_source(an, source, &integer_constants))
             .collect::<anyhow::Result<Box<[_]>>>()?;
 
         Ok(Some(MetalKernelInfo {
