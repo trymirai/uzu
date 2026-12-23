@@ -207,7 +207,6 @@ impl<B: Backend> GatedActMul<B> {
         batch_dim: u32,
         command_buffer: &mut B::Encoder,
     ) {
-        assert!(batch_dim <= 8);
         let (gate_clip_min, gate_clip_max) = self.settings.gate_clipping.into_pair().unzip();
         let (value_clip_min, value_clip_max) = self.settings.value_clipping.into_pair().unzip();
         self.kernel.encode(

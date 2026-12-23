@@ -336,7 +336,6 @@ impl<B: Backend> ActivationTransform<B> {
         element_count: u32,
         command_buffer: &mut B::Encoder,
     ) {
-        assert!(batch_size <= 8);
         self.kernel.encode(
             Some(input),
             None::<&mut B::ScratchBuffer>,

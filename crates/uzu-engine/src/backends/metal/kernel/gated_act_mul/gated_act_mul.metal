@@ -23,7 +23,8 @@ template <typename T>
 VARIANTS(T, float, bfloat)
 REQUIRE(!(QUANTIZED || use_hadamard) || gated_dim % hadamard_size == 0)
 REQUIRE(!QUANTIZED || gated_dim % activation_scale_group_size == 0)
-REQUIRE(!EMITS_GROUP_SUMS || gated_dim % sum_group_size == 0)
+REQUIRE(!PACKED_HALF || batch_dim <= 8)
+REQUIRE(!(EMITS_GROUP_SUMS || PACKED_HALF) || gated_dim % sum_group_size == 0)
 PUBLIC KERNEL(GatedActMul) (
     const device T* act_operand,
     const device T* value_operand OPTIONAL(!interleaved),

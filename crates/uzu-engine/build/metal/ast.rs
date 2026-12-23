@@ -414,7 +414,10 @@ fn parse_argument_type(
                 if annotation.len() != 2 {
                     bail!("dsl.axis requires 2 arguments, got {}", annotation.len());
                 }
-                Ok(MetalArgumentType::Axis(annotation.remove(0), annotation.remove(0)))
+                Ok(MetalArgumentType::Axis(
+                    expand_integer_constants(&annotation[0], integer_constants),
+                    annotation.remove(1),
+                ))
             },
             "dsl.groups" => {
                 if annotation.len() != 1 {
