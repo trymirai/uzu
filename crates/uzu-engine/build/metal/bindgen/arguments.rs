@@ -657,15 +657,19 @@ fn emit_constant_buffer_set(
 fn emit_shared_set(shared: &SharedArgument) -> TokenStream {
     let threadgroup_index = shared.threadgroup_index;
     let length = &shared.length_expression;
-    let length = match &shared.condition {
+    let bind = quote! {
+        command_buffer.compute_encoder.set_threadgroup_memory_length(#length, #threadgroup_index);
+    };
+    match &shared.condition {
         Some(condition) => {
             let guard = &condition.field_name;
-            quote! { if self.#guard { #length } else { 0 } }
+            quote! {
+                if self.#guard {
+                    #bind
+                }
+            }
         },
-        None => length.clone(),
-    };
-    quote! {
-        command_buffer.compute_encoder.set_threadgroup_memory_length(#length, #threadgroup_index);
+        None => bind,
     }
 }
 
