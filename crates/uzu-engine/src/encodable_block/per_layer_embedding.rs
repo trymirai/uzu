@@ -135,7 +135,7 @@ impl<B: Backend> PerLayerEmbedding<B> {
 
         let model_normed = self
             .projection_norm
-            .encode(&model_projected, 0, total_rows, None::<&mut B::ScratchBuffer>, command_buffer)
+            .encode(&model_projected, 0, total_rows, None, None, command_buffer)
             .map_err(PerLayerEmbeddingError::BackendError)?;
 
         let mut per_layer_inputs = command_buffer

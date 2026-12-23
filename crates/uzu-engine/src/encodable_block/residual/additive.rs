@@ -28,11 +28,18 @@ impl<B: Backend> AdditiveResidualConnection<B> {
         stream: B::ScratchBuffer,
         row_count: u32,
         pre_norm: Option<&Normalization<B>>,
+        post_norm: Option<&Normalization<B>>,
         command_buffer: &mut B::Encoder,
         sublayer_body: impl FnOnce(SublayerInput<B>, &mut B::Encoder) -> Result<B::ScratchBuffer, E>,
     ) -> Result<B::ScratchBuffer, E> {
         let input = encode_pre_norm(pre_norm, MaybeOwned::Borrowed(&stream), row_count, command_buffer)?;
         let update = sublayer_body(SublayerInput::Single(input), command_buffer)?;
+
+        if let Some(post_norm) = post_norm {
+            return post_norm
+                .encode(&update, 0, row_count, None, Some(stream), command_buffer)
+                .map_err(|err| E::from(ResidualEncodeError::Backend(err)));
+        }
 
         let mut output = command_buffer.allocate_scratch(stream.size()).map_err(ResidualEncodeError::Backend)?;
 

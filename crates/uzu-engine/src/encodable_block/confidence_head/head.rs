@@ -170,7 +170,7 @@ impl<B: Backend> ConfidenceHead<B> {
         }
         let normalized = self
             .draft_norm
-            .encode(draft_hidden, 1, depths, None::<&mut B::ScratchBuffer>, command_buffer)
+            .encode(draft_hidden, 1, depths, None, None, command_buffer)
             .map_err(ConfidenceHeadError::Backend)?;
         let draft = self.draft_projection.encode(normalized, depths, command_buffer)?;
         let (slots, width) = (params.tree_slot_count, self.config.model_dim);
@@ -350,7 +350,7 @@ async fn encode_token_features<B: Backend>(
         let rows = target_embedding.encode_lookup(&ids, count, &mut command_buffer)?;
         drop(ids);
         let normalized = token_norm
-            .encode(&rows, 0, count, None::<&mut B::ScratchBuffer>, &mut command_buffer)
+            .encode(&rows, 0, count, None, None, &mut command_buffer)
             .map_err(ConfidenceHeadError::Backend)?;
         let projected = token_projection.encode(normalized, count, &mut command_buffer)?;
         let range = start as usize * row_bytes..(start + count) as usize * row_bytes;

@@ -108,7 +108,7 @@ impl<B: Backend> PredictionHead<B> {
         );
         let normalized = self
             .normalization
-            .encode(&hidden, 0, batch_dim, None::<&mut B::ScratchBuffer>, command_buffer)
+            .encode(&hidden, 0, batch_dim, None, None, command_buffer)
             .map_err(PredictionHeadError::Backend)?;
         let logits = self.readout.encode(normalized, batch_dim, command_buffer)?;
 

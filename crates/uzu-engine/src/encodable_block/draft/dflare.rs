@@ -141,7 +141,7 @@ impl<B: Backend> DFlare<B> {
         );
         let normalized = layer_context
             .norm
-            .encode(&mixed, 0, num_tokens, None::<&mut B::ScratchBuffer>, command_buffer)
+            .encode(&mixed, 0, num_tokens, None, None, command_buffer)
             .map_err(DraftEncodeError::Backend)?;
         let key_value = layer_context.key_value_projection.encode(normalized, num_tokens, command_buffer)?;
         Ok((key_value, layer_context.key_value_dim, layer_context.key_norm_scales.as_ref()))

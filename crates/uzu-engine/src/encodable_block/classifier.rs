@@ -129,7 +129,7 @@ impl<B: Backend> Classifier<B> {
 
         let hidden = self
             .embedding_norm
-            .encode(&embedded, 0, batch_dim, None::<&mut B::ScratchBuffer>, command_buffer)
+            .encode(&embedded, 0, batch_dim, None, None, command_buffer)
             .map_err(ClassifierError::Backend)?;
 
         let batch_topology = BatchTopology::flat(batch_dim);

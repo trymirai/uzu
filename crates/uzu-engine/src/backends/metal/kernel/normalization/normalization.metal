@@ -2,9 +2,11 @@
 #include "../common/defines.h"
 #include "../common/dsl.h"
 #include "../common/thread_context.h"
+#include "../generated/shortcut_mode.h"
 #include "../hadamard_transform/hadamard_transform.h"
 
 using namespace metal;
+using uzu::shortcut_mode::ShortcutMode;
 
 #define BLOCK_SIZE (METAL_SIMD_SIZE * METAL_SIMD_SIZE)
 
@@ -23,7 +25,7 @@ PUBLIC KERNEL(Normalization)(
     const device AffineT* scales OPTIONAL(has_scales),
     const device AffineT* biases OPTIONAL(has_biases),
     device OutputT* output,
-    device InputT* shortcut OPTIONAL(copy_to_shortcut),
+    device InputT* shortcut OPTIONAL(shortcut_mode == ShortcutMode::Copy || shortcut_mode == ShortcutMode::AddBeforeNorm),
     const device uint* hadamard_factors OPTIONAL(use_hadamard),
     constant uint& batch_size,
     constant uint& element_count,
@@ -32,8 +34,7 @@ PUBLIC KERNEL(Normalization)(
     const bool in_place SPECIALIZE,
     const bool subtract_mean SPECIALIZE,
     const bool full_layer SPECIALIZE,
-    const bool copy_to_shortcut SPECIALIZE,
-    const bool residual_add SPECIALIZE,
+    const ShortcutMode shortcut_mode SPECIALIZE,
     const bool use_hadamard SPECIALIZE,
     const uint hadamard_size SPECIALIZE,
     const bool has_biases SPECIALIZE,
@@ -51,6 +52,7 @@ PUBLIC KERNEL(Normalization)(
   const uint batch_offset = batch_idx * element_count;
   input += batch_offset;
   output += batch_offset;
+  const bool copy_to_shortcut = shortcut_mode == ShortcutMode::Copy || shortcut_mode == ShortcutMode::AddBeforeNorm;
   if (copy_to_shortcut) {
     shortcut += batch_offset;
   }
@@ -61,12 +63,8 @@ PUBLIC KERNEL(Normalization)(
 
   for (uint first = thread_in_row * VALUES_PER_THREAD; first < element_count; first += BLOCK_SIZE * VALUES_PER_THREAD) {
     vec<InputT, VALUES_PER_THREAD> vals = load_vec4(input + first);
-    // We can also fuse:
-    // - TensorCopy (copy_to_shortcut)
-    // - TensorAddSwap (copy_to_shortcut + residual_add)
-    // Normalization in TensorAddSwap fusion mode operates on input + shortcut
     if (copy_to_shortcut) {
-      if (residual_add) {
+      if (shortcut_mode == ShortcutMode::AddBeforeNorm) {
         vals += load_vec4(shortcut + first);
       }
       store_vec4(shortcut + first, vals);
@@ -113,7 +111,8 @@ PUBLIC KERNEL(Normalization)(
     if (in_bounds) {
       // If we fuse TensorAddSwap, read shortcut (that now has input + shortcut)
       // No need for memory barrier because each thread only reads what it wrote
-      vec<InputT, VALUES_PER_THREAD> xs = residual_add ? load_vec4(shortcut + first) : load_vec4(input + first);
+      vec<InputT, VALUES_PER_THREAD> xs =
+          shortcut_mode == ShortcutMode::AddBeforeNorm ? load_vec4(shortcut + first) : load_vec4(input + first);
       METAL_PRAGMA_UNROLL
       for (uint k = 0; k < VALUES_PER_THREAD; ++k) {
         const uint index = first + k;
@@ -144,6 +143,9 @@ PUBLIC KERNEL(Normalization)(
       );
     }
     if (in_bounds) {
+      if (shortcut_mode == ShortcutMode::AddAfterNorm) {
+        outs += load_vec4(output + first);
+      }
       store_vec4(output + first, outs);
     }
   }

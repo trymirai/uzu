@@ -3,7 +3,10 @@ use num_traits::Float;
 use uzu_engine_macros::kernel;
 
 use crate::{
-    backends::cpu::kernel::activation_transform::{apply_signs, hadamard_transform},
+    backends::{
+        common::gpu_types::shortcut_mode::ShortcutMode,
+        cpu::kernel::activation_transform::{apply_signs, hadamard_transform},
+    },
     data_type::DataTypeRepr,
 };
 
@@ -22,7 +25,9 @@ pub fn normalization<
     #[optional(has_scales)] scales: Option<*const AffineT>,
     #[optional(has_biases)] biases: Option<*const AffineT>,
     output: *mut OutputT,
-    #[optional(copy_to_shortcut)] shortcut: Option<*mut InputT>,
+    #[optional(shortcut_mode == ShortcutMode::Copy || shortcut_mode == ShortcutMode::AddBeforeNorm)] shortcut: Option<
+        *mut InputT,
+    >,
     #[optional(use_hadamard)] hadamard_factors: Option<*const u32>,
     batch_size: u32,
     element_count: u32,
@@ -31,18 +36,16 @@ pub fn normalization<
     #[specialize] in_place: bool,
     #[specialize] subtract_mean: bool,
     #[specialize] full_layer: bool,
-    #[specialize] copy_to_shortcut: bool,
-    #[specialize] residual_add: bool,
+    #[specialize] shortcut_mode: ShortcutMode,
     #[specialize] use_hadamard: bool,
     #[specialize] hadamard_size: u32,
     #[specialize] has_biases: bool,
     #[specialize] has_scales: bool,
 ) {
-    assert_eq!(shortcut.is_some(), copy_to_shortcut);
+    assert_eq!(shortcut.is_some(), shortcut_mode == ShortcutMode::Copy || shortcut_mode == ShortcutMode::AddBeforeNorm);
     assert_eq!(hadamard_factors.is_some(), use_hadamard);
     assert_eq!(biases.is_some(), has_biases);
     assert_eq!(scales.is_some(), has_scales);
-    assert!(copy_to_shortcut || !residual_add);
     assert!(!use_hadamard || element_count.is_multiple_of(hadamard_size));
 
     let input = match in_place {
@@ -66,9 +69,9 @@ pub fn normalization<
         for i in 0..element_count {
             let input_val = unsafe { *input.add(batch_offset + i) };
             let mut val = input_val;
-            if copy_to_shortcut {
-                let skip_ptr = unsafe { shortcut.unwrap().add(batch_offset + i) };
-                if residual_add {
+            if let Some(shortcut) = shortcut {
+                let skip_ptr = unsafe { shortcut.add(batch_offset + i) };
+                if shortcut_mode == ShortcutMode::AddBeforeNorm {
                     val = val + unsafe { *skip_ptr };
                 }
                 unsafe { *skip_ptr = val };
@@ -89,7 +92,7 @@ pub fn normalization<
 
         // Normalization and scaling
         for i in 0..element_count {
-            let input_val = if residual_add {
+            let input_val = if shortcut_mode == ShortcutMode::AddBeforeNorm {
                 unsafe { AccumT::from(*shortcut.unwrap().add(batch_offset + i)).unwrap() }
             } else {
                 unsafe { AccumT::from(*input.add(batch_offset + i)).unwrap() }
@@ -130,7 +133,12 @@ pub fn normalization<
         }
 
         for (i, &value) in row.iter().enumerate() {
-            unsafe { *output.add(batch_offset + i) = OutputT::from(value).unwrap() };
+            let element = unsafe { output.add(batch_offset + i) };
+            let mut value = OutputT::from(value).unwrap();
+            if shortcut_mode == ShortcutMode::AddAfterNorm {
+                value = unsafe { *element } + value;
+            }
+            unsafe { *element = value };
         }
     }
 }

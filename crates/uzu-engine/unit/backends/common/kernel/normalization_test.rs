@@ -9,7 +9,7 @@ use crate::{
     backends::{
         common::{
             Backend, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context, Kernels,
-            gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
+            gpu_types::{hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE, shortcut_mode::ShortcutMode},
             kernel::{ActivationTransform, NormalizationKernel},
         },
         cpu::Cpu,
@@ -17,10 +17,7 @@ use crate::{
     data_type::{DataType, DataTypeRepr},
     tests::{
         assert::assert_eq_float,
-        helpers::{
-            buffer_to_vec, create_buffer, create_buffer_with_data, create_sign_buffer, for_each_backend,
-            for_each_non_cpu_backend,
-        },
+        helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, create_sign_buffer, for_each_backend},
     },
 };
 
@@ -37,6 +34,7 @@ fn get_output<
     epsilon: f32,
     full_layer: bool,
     rht: Option<(&[i32], u32)>,
+    shortcut_mode: ShortcutMode,
 ) -> Vec<OutputT> {
     let context = block_on(B::Context::new()).expect("Failed to create Context");
     let kernel = <<B as Backend>::Kernels as Kernels<B>>::NormalizationKernel::new(
@@ -48,8 +46,7 @@ fn get_output<
         false,
         false,
         full_layer,
-        false,
-        false,
+        shortcut_mode,
         rht.is_some(),
         rht.map_or(HADAMARD_TRANSFORM_BLOCK_SIZE, |(_, hadamard_size)| hadamard_size),
         false,
@@ -60,7 +57,9 @@ fn get_output<
     let input_buffer = create_buffer_with_data::<B, InputT>(&context, input);
     let scales_buffer = scales.map(|scales| create_buffer_with_data::<B, AffineT>(&context, scales));
     let hadamard_factors_buffer = rht.map(|(factors, _)| create_sign_buffer::<B>(&context, factors));
-    let mut output_buffer = create_buffer_with_data::<B, OutputT>(&context, &vec![OutputT::zero(); input.len()]);
+    let mut output_buffer = create_buffer_with_data::<B, OutputT>(&context, &vec![OutputT::one(); input.len()]);
+    let mut shortcut = matches!(shortcut_mode, ShortcutMode::Copy | ShortcutMode::AddBeforeNorm)
+        .then(|| create_buffer_with_data::<B, InputT>(&context, &vec![InputT::one(); input.len()]));
 
     let mut command_buffer = context.create_command_buffer(None, None).expect("Failed to create command buffer");
     kernel.encode(
@@ -68,7 +67,7 @@ fn get_output<
         scales_buffer.as_ref(),
         None::<&B::GlobalGpuBuffer>,
         &mut output_buffer,
-        None::<&mut B::GlobalGpuBuffer>,
+        shortcut.as_mut(),
         hadamard_factors_buffer.as_ref(),
         batch_size,
         element_count,
@@ -78,6 +77,15 @@ fn get_output<
     );
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).expect("Failed to wait command buffer");
 
+    if let Some(shortcut) = shortcut {
+        let actual = buffer_to_vec::<B, InputT>(&context, &shortcut);
+        let add = if shortcut_mode == ShortcutMode::Copy {
+            InputT::zero()
+        } else {
+            InputT::one()
+        };
+        assert!(actual.iter().zip(input).all(|(&y, &x)| y == x + add));
+    }
     buffer_to_vec::<B, OutputT>(&context, &output_buffer)
 }
 
@@ -107,6 +115,7 @@ fn test_internal<
         epsilon,
         full_layer,
         None,
+        ShortcutMode::None,
     );
 
     let eps = if matches!(InputT::data_type(), DataType::F16 | DataType::BF16)
@@ -118,23 +127,27 @@ fn test_internal<
         1e-5
     };
 
-    for_each_non_cpu_backend!(|B| {
-        let actual = get_output::<B, InputT, AffineT, OutputT>(
-            &input,
-            scales.as_deref(),
-            batch_size,
-            element_count,
-            epsilon,
-            full_layer,
-            None,
-        );
-        let message = format!(
-            "Normalization kernel test failed with backend={}, has_scales={}, full_layer={}",
-            std::any::type_name::<B>(),
-            has_scales,
-            full_layer,
-        );
-        assert_eq_float::<OutputT>(&expected, &actual, eps, &message);
+    for_each_backend!(|B| {
+        let normalize = |values: &[InputT], mode| {
+            get_output::<B, InputT, AffineT, OutputT>(
+                values,
+                scales.as_deref(),
+                batch_size,
+                element_count,
+                epsilon,
+                full_layer,
+                None,
+                mode,
+            )
+        };
+        let plain = normalize(&input, ShortcutMode::None);
+        assert_eq_float::<OutputT>(&expected, &plain, eps, std::any::type_name::<B>());
+        assert_eq!(normalize(&input, ShortcutMode::Copy), plain);
+
+        let sum: Vec<_> = input.iter().map(|&x| x + InputT::one()).collect();
+        assert_eq!(normalize(&input, ShortcutMode::AddBeforeNorm), normalize(&sum, ShortcutMode::None));
+        let after: Vec<_> = plain.iter().map(|&x| x + OutputT::one()).collect();
+        assert_eq!(normalize(&input, ShortcutMode::AddAfterNorm), after);
     });
 }
 
@@ -171,7 +184,16 @@ fn test_hadamard_block<T: DataTypeRepr + Float + Debug + Display>(
         })
         .collect();
 
-    let plain = get_output::<Cpu, T, T, T>(&input, Some(&scales), batch_size, element_count, epsilon, true, None);
+    let plain = get_output::<Cpu, T, T, T>(
+        &input,
+        Some(&scales),
+        batch_size,
+        element_count,
+        epsilon,
+        true,
+        None,
+        ShortcutMode::None,
+    );
 
     let context = block_on(<Cpu as Backend>::Context::new()).expect("Failed to create Context");
     let input_rht = ActivationTransform::<Cpu>::input_rht(context.as_ref(), T::data_type(), hadamard_size, false)
@@ -207,6 +229,7 @@ fn test_hadamard_block<T: DataTypeRepr + Float + Debug + Display>(
             epsilon,
             true,
             Some((&hadamard_factors, hadamard_size)),
+            ShortcutMode::None,
         );
         let message = format!("Normalization hadamard kernel test failed with backend={}", std::any::type_name::<B>());
         assert_eq_float::<T>(&expected, &actual, eps, &message);

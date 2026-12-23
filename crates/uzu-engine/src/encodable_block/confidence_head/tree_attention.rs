@@ -63,7 +63,7 @@ impl<B: Backend> TreeAttention<B> {
             let first = if index == 0 {
                 ShortcutMode::Copy
             } else {
-                ShortcutMode::Add
+                ShortcutMode::AddBeforeNorm
             };
             let attention_norm = Normalization::new(
                 width,
@@ -83,7 +83,7 @@ impl<B: Backend> TreeAttention<B> {
                 DATA_TYPE,
                 DATA_TYPE,
                 None,
-                ShortcutMode::Add,
+                ShortcutMode::AddBeforeNorm,
                 norm_config,
                 &layer.subtree("mlp_norm"),
                 context,
@@ -105,7 +105,7 @@ impl<B: Backend> TreeAttention<B> {
         let final_mode = if layers.is_empty() {
             ShortcutMode::None
         } else {
-            ShortcutMode::Add
+            ShortcutMode::AddBeforeNorm
         };
         let node_in = <dyn Linear<B>>::new(
             head_config.model_dim,
@@ -240,7 +240,7 @@ impl<B: Backend> TreeAttention<B> {
         for layer in &self.layers {
             let normalized = layer
                 .attention_norm
-                .encode(&hidden, 0, rows, Some(&mut residual), command_buffer)
+                .encode(&hidden, 0, rows, Some(&mut residual), None, command_buffer)
                 .map_err(ConfidenceHeadError::Backend)?;
             let qkv = layer.qkv.encode(normalized, rows, command_buffer)?;
             let mut attended = command_buffer
@@ -250,7 +250,7 @@ impl<B: Backend> TreeAttention<B> {
             let projected = layer.out.encode(attended, rows, command_buffer)?;
             let normalized = layer
                 .mlp_norm
-                .encode(&projected, 0, rows, Some(&mut residual), command_buffer)
+                .encode(&projected, 0, rows, Some(&mut residual), None, command_buffer)
                 .map_err(ConfidenceHeadError::Backend)?;
             let mut raised = layer.up.encode(normalized, rows, command_buffer)?;
             self.activation.encode(
@@ -264,8 +264,10 @@ impl<B: Backend> TreeAttention<B> {
             hidden = layer.down.encode(raised, rows, command_buffer)?;
         }
         let shortcut = (!self.layers.is_empty()).then_some(&mut residual);
-        let finished =
-            self.final_norm.encode(&hidden, 0, rows, shortcut, command_buffer).map_err(ConfidenceHeadError::Backend)?;
+        let finished = self
+            .final_norm
+            .encode(&hidden, 0, rows, shortcut, None, command_buffer)
+            .map_err(ConfidenceHeadError::Backend)?;
         let mut couple = |linear: &OutputStack<B>| {
             let output = OutputRows::<&B::ScratchBuffer>::Prefix(self.couple_dim);
             linear.encode_input(MatmulA::full_precision(&finished), rows, output, command_buffer)
