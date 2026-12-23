@@ -8,17 +8,19 @@ use crate::{
     },
     nn::{
         Encode, Fresh,
-        algebra::{Add, AddClaim as _, OrZero, Outer, zero_like},
+        activations::{SigmoidClaim as _, SiluClaim as _},
+        algebra::{AddClaim as _, MeanGroupsClaim as _, MulClaim as _, OrZero, Outer, ScaleClaim as _, zero_like},
         embedding::{self, Embedding},
         linear::MatmulClaim as _,
         norm::RmsNormClaim as _,
         residual::{
             self,
-            gated::{GatedResidualExpandExec, GatedResidualStream},
+            gated::{GatedResidualExpandExec, GatedResidualReadExec, GatedResidualStream},
         },
+        vectors::ReshapeClaim as _,
         weights::{
             FullPrecision,
-            quant::{Affine, Diagonal, Hadamard, InputOutputRotated},
+            quant::{Affine, Diagonal, Hadamard, InputOutputRotated, InputRotated},
         },
     },
 };
@@ -34,17 +36,22 @@ pub struct Qwen4<B: Backend> {
 
 pub struct Qwen4Kernels<B: Backend> {
     gated_residual_expand: GatedResidualExpandExec<B>,
+    mlp_connection_read: GatedResidualReadExec<B>,
 }
 
 pub struct Qwen4DeltaNetLayer<B: Backend> {
     mixer_connection: Qwen4Connection<B>,
     mlp_connection: Qwen4Connection<B>,
     // mixer: DeltaNet
-    // mlp: MoE
+    // XXX: `TODO` stands for the MoE's weights.
+    mlp: InputRotated<TODO, Hadamard<B>>,
 }
 
+// XXX: Doc. What a sublayer adds to the stream: its output, scaled for each stream by the write
+// gates. The next read adds it, so between sublayers the residual is the stream plus this. Zero
+// before the first sublayer. The `TODO`s stand for the write gates and the sublayer's output.
 // XXX: Should this just be an enum instead of using `OrZero`?
-type GatedResidual<'a, B: Backend> = Add<&'a GatedResidualStream<B>, OrZero<Outer<TODO, TODO>>>;
+type Contribution = OrZero<Outer<TODO, TODO>>;
 
 pub struct Qwen4Connection<B: Backend> {
     reader_norm_epsilon: f32,
@@ -113,10 +120,11 @@ impl<B: Backend> Qwen4<B> {
         input: Embedding<impl GpuBuffer<B>>,
         command_buffer: &mut B::Encoder,
     ) -> Result<Embedding<impl Buffer<B>>, B::Error> {
-        let stream =
+        let mut stream =
             self.residual_head.expand(input).encode_expr(Fresh, command_buffer, &self.kernels.gated_residual_expand)?;
 
-        self.pre_ngram_layer.encode((&stream).add(zero_like(&stream)), command_buffer)?;
+        let contribution = zero_like(&stream);
+        let contribution = self.pre_ngram_layer.encode(&mut stream, contribution, command_buffer, &self.kernels)?;
 
         todo!("Do ngrams");
         todo!("Do rest of layers");
@@ -138,32 +146,43 @@ impl crate::nn::algebra::Matrix for TODO {}
 impl<B: Backend> Qwen4DeltaNetLayer<B> {
     fn encode(
         &self,
-        stream: GatedResidual<'_, B>,
+        stream: &mut GatedResidualStream<B>,
+        contribution: Contribution,
         command_buffer: &mut B::Encoder,
-    ) -> Result<(), B::Error> {
-        let inv_streams = 1.0 / stream.left().stream_count() as f32;
+        kernels: &Qwen4Kernels<B>,
+    ) -> Result<Contribution, B::Error> {
+        let stream_count = stream.stream_count();
+        let inv_streams = 1.0 / stream_count as f32;
 
-        let conn = &self.mixer_connection;
-        let normed = (&conn.reader_scale).matmul(stream.rms_norm(conn.reader_norm_epsilon));
+        // MoE kernel rotation encoded separately.
+        let (moe, moe_input_rotation) = self.mlp.split();
 
-        todo!()
+        let mixer_conn = &self.mixer_connection;
+        let (contents, buffer) = stream.parts();
+        let flat = (&mixer_conn.reader_scale)
+            .matmul(contents.add(&contribution).rms_norm(mixer_conn.reader_norm_epsilon).concat_groups(stream_count));
+
+        let hidden = (&mixer_conn.reader_down).matmul(flat.clone()).scale(inv_streams).silu();
+        let mix_gates = (&mixer_conn.reader_up).matmul(hidden).sigmoid();
+        let mlp_input =
+            moe_input_rotation.matmul(flat.clone().mul(mix_gates).split_groups(stream_count).mean_groups(stream_count));
+
+        let write_gates = (&mixer_conn.injection).matmul(flat).scale(inv_streams).sigmoid().scale(2.0);
+
+        let (mlp_input, write_gates) =
+            (mlp_input, write_gates).encode_expr(buffer, command_buffer, &kernels.mlp_connection_read)?;
+
+        // let update = moe.forward(mlp_input).encode_expr(Fresh, command_buffer, &kernels.moe)?;
+
+        // XXX: The `TODO`s stand for `write_gates` and `update`, which need `Vectors` types first.
+        Ok(OrZero::NonZero(Outer::new(TODO, TODO)))
     }
 }
 
 mod yo {
-    use super::TODO;
-    use crate::{
-        backends::Backend,
-        nn::{
-            algebra::{Add, Outer},
-            residual::gated::GatedResidualStream,
-            vectors::Vectors,
-        },
-    };
+    use crate::nn::vectors::Vectors;
 
-    fn probe<T: Vectors>() {}
-
-    fn prob<B: Backend>() {
-        probe::<Add<GatedResidualStream<B>, Outer<TODO, TODO>>>()
+    fn probe<T: Vectors>(t: T) -> T {
+        t
     }
 }
