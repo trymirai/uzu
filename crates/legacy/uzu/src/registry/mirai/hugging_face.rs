@@ -55,7 +55,18 @@ impl HuggingFace {
         if let Some(token) = &self.token {
             request = request.header(AUTHORIZATION, token.header_value());
         }
-        let response = request.send().await.and_then(|response| response.error_for_status()).map_err(|error| {
+        #[cfg(not(target_os = "watchos"))]
+        let response = request.send().await;
+        #[cfg(target_os = "watchos")]
+        let response = match request.build() {
+            Ok(request) => Ok(nagare::api::url_session_execute(request).await.map_err(|error| {
+                RegistryError::UnableToGetModels {
+                    message: error.to_string(),
+                }
+            })?),
+            Err(error) => Err(error),
+        };
+        let response = response.and_then(|response| response.error_for_status()).map_err(|error| {
             RegistryError::UnableToGetModels {
                 message: error.to_string(),
             }

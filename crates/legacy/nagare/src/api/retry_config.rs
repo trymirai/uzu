@@ -23,13 +23,14 @@ impl Default for RetryConfig {
 }
 
 impl RetryConfig {
-    pub async fn send<F, Fut>(
+    pub async fn send<F, Fut, E>(
         &self,
         mut send_request: F,
     ) -> Result<Response, Error>
     where
         F: FnMut() -> Fut,
-        Fut: Future<Output = Result<Response, reqwest::Error>>,
+        Fut: Future<Output = Result<Response, E>>,
+        E: IsTransient + Into<Error>,
     {
         let attempts = self.max_attempts.max(1);
         let deadline = Instant::now() + self.budget;
@@ -52,7 +53,7 @@ impl RetryConfig {
                 Err(error) => error.is_transient(),
             };
             if !transient || attempt == attempts {
-                return result.map_err(Error::from);
+                return result.map_err(Into::into);
             }
 
             let requested = result.as_ref().ok().and_then(|response| retry_after(response.headers()));

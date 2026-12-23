@@ -57,7 +57,13 @@ impl Client {
         path: &str,
         body: &impl Serialize,
     ) -> Result<Response, Error> {
+        #[cfg(not(target_os = "watchos"))]
         let response = self.retry.send(|| self.request(path).json(body).send()).await?;
+        #[cfg(target_os = "watchos")]
+        let response = self
+            .retry
+            .send(|| async { crate::api::url_session_execute(self.request(path).json(body).build()?).await })
+            .await?;
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();

@@ -88,6 +88,12 @@ uuid = { workspace = true, features = ["js"] }
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 keisoku.workspace = true
 
+[target.'cfg(target_os = "watchos")'.dependencies]
+block2.workspace = true
+http.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
+
 [build-dependencies]
 napi-build = { workspace = true, optional = true }
 pyo3-build-config = { workspace = true, optional = true }
