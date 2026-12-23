@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[bindings::export(Structure(Class))]
+#[mirai_bindings::export(Structure(Class))]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct SamplingParameters {
     pub temperature: Option<f64>,

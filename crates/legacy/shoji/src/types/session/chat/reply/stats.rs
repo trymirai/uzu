@@ -5,7 +5,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-#[bindings::export(Enumeration)]
+#[mirai_bindings::export(Enumeration)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ReplyEnergy {
@@ -102,7 +102,7 @@ impl Add for ReplyEnergy {
     }
 }
 
-#[bindings::export(Enumeration)]
+#[mirai_bindings::export(Enumeration)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatReplyJoulesPerToken {
@@ -153,14 +153,14 @@ impl ChatReplyJoulesPerToken {
     }
 }
 
-#[bindings::export(Structure(Class))]
+#[mirai_bindings::export(Structure(Class))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ChatReplySpeculatorStats {
     pub tokens_per_forward_pass: f64,
     pub num_decode_forward_passes: u32,
 }
 
-#[bindings::export(Structure(Class))]
+#[mirai_bindings::export(Structure(Class))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ChatReplyStats {
     pub duration: f64,
@@ -176,24 +176,24 @@ pub struct ChatReplyStats {
     pub output_energy: Option<ReplyEnergy>,
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl ChatReplyStats {
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn tokens_count(&self) -> Option<u32> {
         self.tokens_count_input.and_then(|input| self.tokens_count_output.map(|output| input + output))
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn total_joules(&self) -> Option<f64> {
         self.input_energy.iter().chain(self.output_energy.iter()).map(ReplyEnergy::total).reduce(f64::add)
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn input_joules_per_token(&self) -> Option<ChatReplyJoulesPerToken> {
         self.input_energy.as_ref()?.per_token(self.tokens_count_input?)
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn output_joules_per_token(&self) -> Option<ChatReplyJoulesPerToken> {
         self.output_energy.as_ref()?.per_token(self.tokens_count_output?.checked_sub(1)?)
     }

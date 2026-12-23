@@ -8,12 +8,14 @@
 #include "../common/logit.h"
 #include "../common/nax.h"
 #include "../common/sigmoid.h"
+#include "../common/trellis_tail_biting.h"
 #include "../generated/moe.h"
 #include "../hadamard_transform/hadamard_transform.h"
 
 using namespace metal;
 using uzu::moe::MoeExpertFormat;
 using uzu::moe::MoeRoutingMode;
+using uzu::moe::MoeTailBitingExpert;
 
 // Widening a uint4 packet as two bfloat4 beats one eight-wide vector by 0.3-0.6 us.
 METAL_FUNC float dot_packet(uint4 a, uint4 b) {
@@ -209,6 +211,69 @@ METAL_FUNC ExpertSlice expert_projection(
                                    : (shared ? w.shared_down_global_scales : w.routed_down_global_scales);
   return ExpertMatrix{reinterpret_cast<const device uint*>(weights), scales, zeros, globals, format, in_dim, out_dim}
       .expert(shared ? expert : expert - num_shared);
+}
+
+struct TailBitingSlice {
+  const device uint* codes;
+  const device half* row_scales;
+  uint in_dim, out_dim, tile_words, coarse_bits, fine_bits;
+  float center, code_scale;
+};
+
+template <bool UP>
+METAL_FUNC TailBitingSlice tail_biting_projection(
+    const constant uzu::moe::MoeWeights& w,
+    const device MoeTailBitingExpert* experts,
+    uint expert,
+    uint num_shared,
+    uint in_dim,
+    uint out_dim
+) {
+  expert = simd_broadcast_first(expert);
+  const bool shared = expert < num_shared;
+  const uint local_e = shared ? expert : expert - num_shared;
+  const MoeTailBitingExpert desc = experts[expert];
+  const device uchar* codes = UP ? (shared ? w.shared_up_weights : w.routed_up_weights)
+                                 : (shared ? w.shared_down_weights : w.routed_down_weights);
+  const device uchar* scales =
+      UP ? (shared ? w.shared_up_scales : w.routed_up_scales) : (shared ? w.shared_down_scales : w.routed_down_scales);
+  const uint coarse_bits = desc.bits & 0xffu;
+  const uint fine_bits = desc.bits >> 8u;
+  return TailBitingSlice{
+      reinterpret_cast<const device uint*>(codes) + desc.code_offset_words,
+      reinterpret_cast<const device half*>(scales) + size_t(local_e) * out_dim,
+      in_dim,
+      out_dim,
+      2u * coarse_bits + 8u * fine_bits,
+      coarse_bits,
+      fine_bits,
+      desc.center,
+      desc.code_scale
+  };
+}
+
+METAL_FUNC float4 activate_hidden_mirai_s_f32(
+    float4 u,
+    float4 g,
+    ExpertActivation activation,
+    const constant uzu::moe::MoeWeights& w,
+    uint expert,
+    uint hidden_dim,
+    uint col,
+    uint lane
+) {
+  u = hadamard::simdgroup_transform_vector(ushort(lane), u, 128u);
+  g = hadamard::simdgroup_transform_vector(ushort(lane), g, 128u);
+  const device uint* up_out = w.up_output_signs + size_t(expert) * ((2u * hidden_dim) / 32u);
+  u = hadamard::apply_signs(u, up_out, col);
+  g = hadamard::apply_signs(g, up_out, hidden_dim + col);
+  float4 h;
+  UZU_UNROLL(full)
+  for (uint j = 0; j < 4u; ++j)
+    h[j] = activation.apply(u[j], g[j]);
+  const device uint* down_in = w.down_input_signs + size_t(expert) * (hidden_dim / 32u);
+  h = hadamard::apply_signs(h, down_in, col);
+  return hadamard::simdgroup_transform_vector(ushort(lane), h, 128u);
 }
 
 METAL_FUNC float activate_hidden_f32(
@@ -767,6 +832,496 @@ METAL_FUNC void project_nax(
       uint i = token_row(p, h);
       if (i < w.chunk_m)
         store(i, cell.y * 4, h ? sums[p].hi : sums[p].lo);
+    }
+  }
+}
+
+METAL_FUNC half4 biased_bytes(uint word) {
+  const uint2 pairs = uint2(word, word >> 8u) & 0x00ff00ffu;
+  return as_type<half4>(pairs | 0x64006400u).xzyw;
+}
+
+METAL_FUNC float sym_int8_scale(float max_abs) { return isfinite(max_abs) && max_abs > 0.0f ? max_abs / 127.0f : 1.0f; }
+
+METAL_FUNC int8_t quantize_sym_int8(float v, float scale) {
+  return static_cast<int8_t>(clamp(round(v / scale), -127.0f, 127.0f));
+}
+
+template <uint N>
+struct QuantizedGroup {
+  vec<int8_t, N> q;
+  float2 scale;
+};
+
+template <uint N>
+METAL_FUNC QuantizedGroup<N> quantize_simd_group(vec<float, N> v) {
+  float lane_max = 0.0f;
+  UZU_UNROLL(full)
+  for (uint i = 0; i < N; ++i)
+    lane_max = max(lane_max, fabs(v[i]));
+  const float s = sym_int8_scale(simd_max(lane_max));
+  vec<int8_t, N> q;
+  int lane_sum = 0;
+  UZU_UNROLL(full)
+  for (uint i = 0; i < N; ++i) {
+    q[i] = quantize_sym_int8(v[i], s);
+    lane_sum += int(q[i]);
+  }
+  return {q, float2(s, -float(simd_sum(lane_sum)))};
+}
+
+// Shared dual-issue K-loop for MiraiS tail-biting tiles: dual-issues t0 & t1 via Coarse8/10/12Pair or Fine3Pair,
+// streaming one K-phase at a time so right weights stay in 2 regs and overlap integer decode with NAX igemm.
+template <typename OnGroupStart, typename OnPair, typename OnGroupEnd>
+METAL_FUNC void for_each_tail_biting_k_group(
+    TailBitingSlice mat,
+    const device uint* tile_row,
+    bool cache_l2,
+    uint lane,
+    OnGroupStart on_group_start,
+    OnPair on_pair,
+    OnGroupEnd on_group_end
+) {
+  ushort2 cell = lane_cell(lane);
+  const uint prev_x = (cell.x + 7u) & 7u;
+  const uint prev_lane = ((prev_x & 4u) << 2u) | (lane & 9u) | ((prev_x & 3u) << 1u);
+  const uint groups = mat.in_dim / 128u;
+  const uint rate_mode =
+      mat.fine_bits == 0u
+          ? (mat.coarse_bits == 8u ? 0u : (mat.coarse_bits == 10u ? 1u : (mat.coarse_bits == 12u ? 2u : 5u)))
+          : (mat.fine_bits == 3u ? 3u : ((mat.fine_bits == 2u && mat.coarse_bits == 6u) ? 4u : 5u));
+
+  // Coarse8Pair loads 1 contiguous 64B-aligned uint2 per lane (BypassL1L2); sub-64B strided words stay L1-cached.
+  auto load_u1 = [&](const device uint* p) -> uint { return *p; };
+  auto load_u2 = [&](const device uint* p) -> uint2 {
+    auto ptr = reinterpret_cast<const device uint2*>(p);
+    return cache_l2 ? load_cache_control<CachePolicy::BypassL1>(ptr) : load_cache_control<CachePolicy::BypassL1L2>(ptr);
+  };
+
+  auto run_pipelined = [&](auto tag) {
+    using Pair = decltype(tag);
+    const device uint* t_init = tile_row + size_t(cell.y) * Pair::WORDS;
+    auto r0 = Pair::load_raw(t_init, cell.x, load_u1, load_u2);
+    auto r1 = Pair::load_raw(t_init + 4u * Pair::WORDS, cell.x, load_u1, load_u2);
+    UZU_UNROLL(1)
+    for (uint g = 0; g < groups; ++g) {
+      on_group_start();
+      const uint k0 = g * 8u;
+      auto p0 = Pair::from_raw(r0, cell.x, prev_lane);
+      auto p1 = Pair::from_raw(r1, cell.x, prev_lane);
+      if (g + 1u < groups) {
+        const device uint* nt0 = tile_row + size_t(k0 + 8u + cell.y) * Pair::WORDS;
+        r0 = Pair::load_raw(nt0, cell.x, load_u1, load_u2);
+        r1 = Pair::load_raw(nt0 + 4u * Pair::WORDS, cell.x, load_u1, load_u2);
+      }
+      on_pair(p0, k0);
+      on_pair(p1, k0 + 4u);
+      on_group_end(g);
+    }
+  };
+
+  auto run_dual = [&](auto tag) {
+    using Pair = decltype(tag);
+    UZU_UNROLL(1)
+    for (uint g = 0; g < groups; ++g) {
+      on_group_start();
+      const uint k0 = g * 8u;
+      const device uint* t0 = tile_row + size_t(k0 + cell.y) * Pair::WORDS;
+      const device uint* t1 = t0 + 4u * Pair::WORDS;
+      auto r0 = Pair::load_raw(t0, cell.x, load_u1, load_u2);
+      auto r1 = Pair::load_raw(t1, cell.x, load_u1, load_u2);
+      on_pair(Pair::from_raw(r0, cell.x, prev_lane), k0);
+      on_pair(Pair::from_raw(r1, cell.x, prev_lane), k0 + 4u);
+      on_group_end(g);
+    }
+  };
+
+  if (rate_mode == 0u) {
+    run_pipelined(uzu::trellis_tail_biting::Coarse8Pair{});
+  } else if (rate_mode == 1u) {
+    run_pipelined(uzu::trellis_tail_biting::Coarse10Pair{});
+  } else if (rate_mode == 2u) {
+    run_pipelined(uzu::trellis_tail_biting::Coarse12Pair{});
+  } else if (rate_mode == 3u) {
+    run_dual(uzu::trellis_tail_biting::Fine3Pair{});
+  } else if (rate_mode == 4u) {
+    run_dual(uzu::trellis_tail_biting::Fine2C6Pair{});
+  } else {
+    UZU_UNROLL(1)
+    for (uint g = 0; g < groups; ++g) {
+      on_group_start();
+      UZU_UNROLL(1)
+      for (uint sub = 0; sub < 2u; ++sub) {
+        const uint k_u4 = g * 8u + sub * 4u;
+        const device uint* tile_ptr = tile_row + size_t(k_u4 + cell.y) * mat.tile_words;
+        struct BoundPair {
+          const device uint* tile;
+          uint pair_idx, coarse_bits, fine_bits;
+          METAL_FUNC uint2 decode_phase(uint phase) const {
+            return uint2(
+                uzu::trellis_tail_biting::levels(tile, 8u * pair_idx + phase, coarse_bits, fine_bits),
+                uzu::trellis_tail_biting::levels(tile, 8u * pair_idx + 4u + phase, coarse_bits, fine_bits)
+            );
+          }
+        };
+        on_pair(BoundPair{tile_ptr, cell.x, mat.coarse_bits, mat.fine_bits}, k_u4);
+      }
+      on_group_end(g);
+    }
+  }
+}
+
+// SIMD dot product for MiraiS: multiplies R_TILES*16 output rows by M (1 or 2) BF16 tokens.
+template <uint M, uint R_TILES = 2, typename XPtr, typename InputRow, typename Emit>
+METAL_FUNC void project_mirai_s_dot(
+    TailBitingSlice mat,
+    XPtr input,
+    const thread uint2 (&pairs)[M],
+    uint row0,
+    bool cache_l2,
+    uint lane,
+    InputRow input_row,
+    Emit emit
+) {
+  ushort2 cell = lane_cell(lane);
+  const uint k_tiles = mat.in_dim / 16u;
+  const uint in_stride = mat.in_dim / 8u;
+  uint input_bases[M];
+  UZU_UNROLL(full)
+  for (uint t = 0; t < M; ++t)
+    input_bases[t] = input_row(pairs[t]) * in_stride + cell.y * 2u;
+
+  float sum_x[M] = {};
+  UZU_UNROLL(1)
+  for (uint r_tile = 0; r_tile < R_TILES; ++r_tile) {
+    const uint r_off = r_tile * 16u;
+    const device uint* tile_row = mat.codes + size_t(((row0 + r_off) / 16u) * k_tiles) * mat.tile_words;
+    float2 acc[M] = {};
+
+    for_each_tail_biting_k_group(
+        mat,
+        tile_row,
+        cache_l2,
+        lane,
+        [] {},
+        [&](auto pair, uint k_u4) {
+          UZU_UNROLL(full)
+          for (uint half_k = 0; half_k < 2u; ++half_k) {
+            BF16x8 a[M];
+            UZU_UNROLL(full)
+            for (uint t = 0; t < M; ++t) {
+              a[t] = as_type<BF16x8>(input[input_bases[t] + k_u4 * 2u + half_k]);
+              if (r_tile == 0u)
+                sum_x[t] += sum_bf16x8(a[t]);
+            }
+            UZU_UNROLL(full)
+            for (uint sub_p = 0; sub_p < 2u; ++sub_p) {
+              uint2 bp = pair.decode_phase(half_k * 2u + sub_p);
+              float4 w0 = float4(biased_bytes(bp.x));
+              float4 w1 = float4(biased_bytes(bp.y));
+              UZU_UNROLL(full)
+              for (uint t = 0; t < M; ++t) {
+                float4 x4 = sub_p == 0u ? float4(a[t].lo) : float4(a[t].hi);
+                acc[t][0] += dot(x4, w0);
+                acc[t][1] += dot(x4, w1);
+              }
+            }
+          }
+        },
+        [](uint) {}
+    );
+
+    const float bias_center = 1024.0f + mat.center;
+    UZU_UNROLL(full)
+    for (uint t = 0; t < M; ++t) {
+      float2 v = acc[t] - bias_center * sum_x[t];
+      v += simd_shuffle_xor(v, 1u);
+      v += simd_shuffle_xor(v, 8u);
+      if (cell.y == 0u) {
+        uint r0 = r_off + 2u * cell.x;
+        emit(t, r0, v[0] * float(mat.row_scales[row0 + r0]) * mat.code_scale);
+        emit(t, r0 + 1u, v[1] * float(mat.row_scales[row0 + r0 + 1u]) * mat.code_scale);
+      }
+    }
+  }
+}
+
+// NAX INT8 MiraiS projection (G_A=128): multiplies R_TILES*16 output rows by 1..32 contiguous int8 tokens.
+// NARROW uses igemm8x16x16<true, false> (<=8 tokens); wide uses igemm16x16x16<true, false> (PANELS=1,2).
+template <
+    uint PANELS,
+    bool NARROW,
+    uint R_TILES = 2,
+    typename PairsPtr,
+    typename XPtr,
+    typename ScalesPtr,
+    typename InputRow,
+    typename Store>
+METAL_FUNC void project_mirai_s_nax_int8(
+    PairsPtr routes,
+    WorkChunk w,
+    TailBitingSlice mat,
+    XPtr q_input_u4,
+    ScalesPtr q_scales,
+    uint row0,
+    bool cache_l2,
+    uint lane,
+    InputRow input_row,
+    Store store
+) {
+  ushort2 cell = lane_cell(lane);
+  const uint k_tiles = mat.in_dim / 16u;
+  const uint u4_stride = mat.in_dim / 16u;
+  const bool even = cell.y < 2u;
+  const uint col_out = (cell.y & 1u) * 8u + (even ? 0u : 4u);
+
+  if constexpr (NARROW) {
+    uint base_in = input_row(w.token_slot(routes, min(uint(cell.x), w.chunk_m - 1u))) * u4_stride + cell.y;
+    UZU_UNROLL(1)
+    for (uint r_tile = 0; r_tile < R_TILES; ++r_tile) {
+      const uint r_off = r_tile * 16u;
+      const device uint* tile_row = mat.codes + size_t(((row0 + r_off) / 16u) * k_tiles) * mat.tile_words;
+      F32x4 sum = {};
+      I32x4 prod;
+
+      for_each_tail_biting_k_group(
+          mat,
+          tile_row,
+          cache_l2,
+          lane,
+          [&] { prod = I32x4(0); },
+          [&](auto pair, uint k_u4) {
+            uint4 a = q_input_u4[base_in + k_u4];
+            UZU_UNROLL(full)
+            for (uint phase = 0; phase < 4u; ++phase)
+              prod = igemm8x16x16<true, false>(a[phase], pair.decode_phase(phase), prod);
+          },
+          [&](uint g) {
+            float2 sa = q_scales[(base_in >> 3u) + g];
+            sum = fma(sa.x, fma(mat.center, sa.y, float4(prod)), sum);
+          }
+      );
+
+      const float4 sc =
+          float4(*reinterpret_cast<const device half4*>(mat.row_scales + row0 + r_off + col_out)) * mat.code_scale;
+      float4 peer = simd_shuffle_xor(sum, 8);
+      float4 ordered = (even ? float4(sum.x, peer.x, sum.y, peer.y) : float4(peer.z, sum.z, peer.w, sum.w)) * sc;
+      if (cell.x < w.chunk_m)
+        store(cell.x, r_off + col_out, ordered);
+    }
+    return;
+  }
+
+  auto token_row = [&](uint p, uint h) { return p * 16u + cell.x + h * 8u; };
+  uint base_in[PANELS][2];
+  UZU_UNROLL(full)
+  for (uint h = 0; h < 2u; ++h) {
+    UZU_UNROLL(full)
+    for (uint p = 0; p < PANELS; ++p) {
+      uint row_idx = input_row(w.token_slot(routes, min(token_row(p, h), w.chunk_m - 1u)));
+      base_in[p][h] = row_idx * u4_stride + cell.y;
+    }
+  }
+
+  UZU_UNROLL(1)
+  for (uint r_tile = 0; r_tile < R_TILES; ++r_tile) {
+    const uint r_off = r_tile * 16u;
+    const device uint* tile_row = mat.codes + size_t(((row0 + r_off) / 16u) * k_tiles) * mat.tile_words;
+    Tile<16> sums[PANELS] = {};
+    I32x8 prod[PANELS];
+
+    for_each_tail_biting_k_group(
+        mat,
+        tile_row,
+        cache_l2,
+        lane,
+        [&] {
+          UZU_UNROLL(full)
+          for (uint p = 0; p < PANELS; ++p)
+            prod[p] = I32x8(0);
+        },
+        [&](auto pair, uint k_u4) {
+          uint4 a0[PANELS], a1[PANELS];
+          UZU_UNROLL(full)
+          for (uint p = 0; p < PANELS; ++p) {
+            a0[p] = q_input_u4[base_in[p][0] + k_u4];
+            a1[p] = q_input_u4[base_in[p][1] + k_u4];
+          }
+          UZU_UNROLL(full)
+          for (uint phase = 0; phase < 4u; ++phase) {
+            uint2 b = pair.decode_phase(phase);
+            UZU_UNROLL(full)
+            for (uint p = 0; p < PANELS; ++p)
+              prod[p] = igemm16x16x16<true, false>(uint2(a0[p][phase], a1[p][phase]), b, prod[p]);
+          }
+        },
+        [&](uint g) {
+          UZU_UNROLL(full)
+          for (uint p = 0; p < PANELS; ++p) {
+            float2 sa0 = q_scales[(base_in[p][0] >> 3u) + g];
+            float2 sa1 = q_scales[(base_in[p][1] >> 3u) + g];
+            sums[p].lo = fma(sa0.x, fma(mat.center, sa0.y, float4(prod[p].lo)), sums[p].lo);
+            sums[p].hi = fma(sa1.x, fma(mat.center, sa1.y, float4(prod[p].hi)), sums[p].hi);
+          }
+        }
+    );
+
+    const float4 sc =
+        float4(*reinterpret_cast<const device half4*>(mat.row_scales + row0 + r_off + col_out)) * mat.code_scale;
+    UZU_UNROLL(full)
+    for (uint p = 0; p < PANELS; ++p) {
+      UZU_UNROLL(full)
+      for (uint h = 0; h < 2u; ++h) {
+        float4 v = h ? sums[p].hi : sums[p].lo;
+        float4 peer = simd_shuffle_xor(v, 8);
+        float4 ordered = (even ? float4(v.x, peer.x, v.y, peer.y) : float4(peer.z, v.z, peer.w, v.w)) * sc;
+        uint i = token_row(p, h);
+        if (i < w.chunk_m)
+          store(i, r_off + col_out, ordered);
+      }
+    }
+  }
+}
+
+// Non-MXU MiraiS projection: multiplies R_TILES*16 output rows by 1..8*PANELS tokens from BF16 rotated activations.
+// Uses the shared zero-overlap *Pair trellis decoders (for_each_tail_biting_k_group) with transposed W * X^T
+// simdgroup_half8x8 MMAs (unsigned byte levels in half, center subtracted once in FP32 epilogue).
+template <uint R_TILES = 2, uint PANELS = 1, typename PairsPtr, typename XPtr, typename InputRow, typename Store>
+METAL_FUNC void project_mirai_s_simd(
+    PairsPtr routes,
+    WorkChunk w,
+    TailBitingSlice mat,
+    XPtr input,
+    uint row0,
+    uint tok0,
+    uint tok_count,
+    uint lane,
+    InputRow input_row,
+    Store store
+) {
+  if (tok_count == 1u) {
+    uint2 pairs[1] = {w.token_slot(routes, tok0)};
+    project_mirai_s_dot<1u, R_TILES>(mat, input, pairs, row0, false, lane, input_row, store);
+    return;
+  }
+
+  auto f32_elems = [](thread simdgroup_float8x8& m) -> thread float2& { return (thread float2&)m.thread_elements(); };
+  auto f16_elems = [](thread simdgroup_half8x8& m) -> thread half2& { return (thread half2&)m.thread_elements(); };
+  ushort2 cell = lane_cell(lane);
+  const uint k_tiles = mat.in_dim / 16u;
+  const uint in_stride = mat.in_dim / 8u;
+  const bool odd_k = (cell.x & 1u) != 0u;
+
+  uint in_base[PANELS][2];
+  UZU_UNROLL(full)
+  for (uint tp = 0u; tp < PANELS; ++tp) {
+    UZU_UNROLL(full)
+    for (uint s = 0u; s < 2u; ++s) {
+      uint ti = tok0 + min(tp * 8u + cell.y * 2u + s, tok_count - 1u);
+      in_base[tp][s] = input_row(w.token_slot(routes, ti)) * in_stride + cell.x;
+    }
+  }
+
+  float2 sum_x[PANELS] = {};
+  UZU_UNROLL(1)
+  for (uint r_tile = 0u; r_tile < R_TILES; ++r_tile) {
+    const uint r_off = r_tile * 16u;
+    const device uint* tile_row = mat.codes + size_t(((row0 + r_off) / 16u) * k_tiles) * mat.tile_words;
+    Tile<8> acc_even[PANELS] = {};
+    Tile<8> acc_odd[PANELS] = {};
+
+    for_each_tail_biting_k_group(
+        mat,
+        tile_row,
+        false,
+        lane,
+        [] {},
+        [&](auto pair, uint k_u4) {
+          half4 h0_lo[PANELS], h0_hi[PANELS], h1_lo[PANELS], h1_hi[PANELS];
+          auto load_half_cols = [&](uint4 u, thread half4& lo, thread half4& hi) {
+            bfloat2 p0 = as_type<bfloat2>(u.x);
+            bfloat2 p1 = as_type<bfloat2>(u.y);
+            bfloat2 p2 = as_type<bfloat2>(u.z);
+            bfloat2 p3 = as_type<bfloat2>(u.w);
+            half4 ev(half(p0.x), half(p1.x), half(p2.x), half(p3.x));
+            half4 od(half(p0.y), half(p1.y), half(p2.y), half(p3.y));
+            half4 mine = odd_k ? od : ev;
+            half4 peer = simd_shuffle_xor(odd_k ? ev : od, 2u);
+            lo = odd_k ? peer : mine;
+            hi = odd_k ? mine : peer;
+          };
+          UZU_UNROLL(full)
+          for (uint tp = 0u; tp < PANELS; ++tp) {
+            uint4 u0 = input[in_base[tp][0] + k_u4 * 2u];
+            uint4 u1 = input[in_base[tp][1] + k_u4 * 2u];
+            if (r_tile == 0u) {
+              sum_x[tp].x += sum_bf16x8(as_type<BF16x8>(u0));
+              sum_x[tp].y += sum_bf16x8(as_type<BF16x8>(u1));
+            }
+            load_half_cols(u0, h0_lo[tp], h0_hi[tp]);
+            load_half_cols(u1, h1_lo[tp], h1_hi[tp]);
+          }
+
+          UZU_UNROLL(full)
+          for (uint phase = 0u; phase < 4u; ++phase) {
+            uint2 bp = pair.decode_phase(phase);
+            half4 w0 = half4(as_type<uchar4>(bp.x));
+            half4 w1 = half4(as_type<uchar4>(bp.y));
+            simdgroup_half8x8 a_e0, a_e1, a_o0, a_o1;
+            f16_elems(a_e0) = half2(w0.x, w0.y);
+            f16_elems(a_e1) = half2(w0.z, w0.w);
+            f16_elems(a_o0) = half2(w1.x, w1.y);
+            f16_elems(a_o1) = half2(w1.z, w1.w);
+            UZU_UNROLL(full)
+            for (uint tp = 0u; tp < PANELS; ++tp) {
+              half4 x0 = phase < 2u ? h0_lo[tp] : h0_hi[tp];
+              half4 x1 = phase < 2u ? h1_lo[tp] : h1_hi[tp];
+              uint idx = (phase & 1u) * 2u;
+              simdgroup_half8x8 b0, b1;
+              f16_elems(b0) = half2(x0[idx], x1[idx]);
+              f16_elems(b1) = half2(x0[idx + 1u], x1[idx + 1u]);
+              simdgroup_float8x8 out_e, out_o;
+              f32_elems(out_e) = acc_even[tp];
+              f32_elems(out_o) = acc_odd[tp];
+              simdgroup_multiply_accumulate(out_e, a_e0, b0, out_e);
+              simdgroup_multiply_accumulate(out_e, a_e1, b1, out_e);
+              simdgroup_multiply_accumulate(out_o, a_o0, b0, out_o);
+              simdgroup_multiply_accumulate(out_o, a_o1, b1, out_o);
+              acc_even[tp] = f32_elems(out_e);
+              acc_odd[tp] = f32_elems(out_o);
+            }
+          }
+        },
+        [](uint) {}
+    );
+
+    if (r_tile == 0u) {
+      UZU_UNROLL(full)
+      for (uint tp = 0u; tp < PANELS; ++tp) {
+        sum_x[tp] += simd_shuffle_xor(sum_x[tp], 2u);
+        sum_x[tp] += simd_shuffle_xor(sum_x[tp], 4u);
+        sum_x[tp] += simd_shuffle_xor(sum_x[tp], 16u);
+      }
+    }
+
+    const uint r_even = r_off + 2u * cell.x;
+    const uint r_odd = r_even + 1u;
+    const float sc_even = float(mat.row_scales[row0 + r_even]) * mat.code_scale;
+    const float sc_odd = float(mat.row_scales[row0 + r_odd]) * mat.code_scale;
+    UZU_UNROLL(full)
+    for (uint tp = 0u; tp < PANELS; ++tp) {
+      float2 v_even = (acc_even[tp] - mat.center * sum_x[tp]) * sc_even;
+      float2 v_odd = (acc_odd[tp] - mat.center * sum_x[tp]) * sc_odd;
+      uint t0 = tp * 8u + 2u * cell.y;
+      if (t0 < tok_count) {
+        store(t0, r_even, v_even.x);
+        store(t0, r_odd, v_odd.x);
+      }
+      uint t1 = t0 + 1u;
+      if (t1 < tok_count) {
+        store(t1, r_even, v_even.y);
+        store(t1, r_odd, v_odd.y);
+      }
     }
   }
 }

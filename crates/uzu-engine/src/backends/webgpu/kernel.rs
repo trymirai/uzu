@@ -2,12 +2,16 @@ use crate::{
     backends::{
         common::{
             Backend, BufferMut, BufferRef, CommandBufferEncoding, Kernels,
-            gpu_types::moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
+            gpu_types::{
+                gated_residual::{GatedResidualReadWeights, GatedResidualWeightsFormat},
+                moe::{MoeRoutingMode, MoeWeights},
+            },
             kernel::{
                 AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, Unsupported,
+                gated_residual::{GatedResidualPendingWrite, GatedResidualReadKernel},
                 kv_layout::KVLayout,
                 matmul::{MatmulArguments, MatmulKernel},
-                moe::{MoeExpertActivation, MoeKernel},
+                moe::{MoeExpertActivation, MoeExpertConfig, MoeKernel},
                 radix_top_k_small::RadixTopKSmall,
             },
         },
@@ -28,6 +32,7 @@ impl Kernels<WebGPU> for WebGPUKernels {
     type DeltaNetChunkedPrefill = Unsupported<WebGPU>;
     type DeltaNetTreeVerify = Unsupported<WebGPU>;
     type MatmulKernel = Unsupported<WebGPU>;
+    type GatedResidualReadKernel = Unsupported<WebGPU>;
     type MoeKernel = Unsupported<WebGPU>;
     type RadixTopKSmall = Unsupported<WebGPU>;
 }
@@ -50,8 +55,7 @@ impl AttentionKernel<WebGPU> for Unsupported<WebGPU> {
         &self,
         _input: AttentionInput<impl BufferRef<WebGPU>, impl BufferRef<WebGPU>, impl BufferRef<WebGPU>>,
         _arguments: AttentionArguments<
-            '_,
-            WebGPU,
+            impl BufferRef<WebGPU>,
             impl BufferRef<WebGPU>,
             impl BufferRef<WebGPU>,
             impl BufferRef<WebGPU>,
@@ -96,15 +100,15 @@ impl MoeKernel<WebGPU> for Unsupported<WebGPU> {
         _context: &WebGPUContext,
         _model_dim: u32,
         _hidden_dim: u32,
-        _num_shared_experts: u32,
-        _num_routed_total_experts: u32,
+        _shared_experts: &[MoeExpertConfig],
+        _routed_experts: &[MoeExpertConfig],
         _num_routed_active_experts: u32,
         _has_shared_gate: bool,
         _has_router_bias: bool,
         _routing_mode: MoeRoutingMode,
         _weight_scale: f32,
         _activation: MoeExpertActivation,
-        _expert_format: MoeExpertFormat,
+        _mass_floor: Option<f32>,
     ) -> Result<Self, WebGPUError> {
         Err(WebGPUError::NotSupported)
     }
@@ -115,6 +119,36 @@ impl MoeKernel<WebGPU> for Unsupported<WebGPU> {
         _weights: MoeWeights<'_, WebGPU>,
         _output: &mut <WebGPU as Backend>::ScratchBuffer,
         _batch_dim: u32,
+        _trie: Option<&<WebGPU as Backend>::GlobalGpuBuffer>,
+        _command_buffer: &mut WebGPUCommandBufferEncoding,
+    ) -> Result<(), WebGPUError> {
+        unreachable!()
+    }
+}
+
+impl GatedResidualReadKernel<WebGPU> for Unsupported<WebGPU> {
+    fn new(
+        _context: &WebGPUContext,
+        _model_dim: u32,
+        _stream_count: u32,
+        _low_rank_dim: u32,
+        _norm_epsilon: f32,
+        _norm_scale_offset: f32,
+        _has_write_gate: bool,
+        _has_output_rht: bool,
+        _weights_format: GatedResidualWeightsFormat,
+    ) -> Result<Self, WebGPUError> {
+        Err(WebGPUError::NotSupported)
+    }
+
+    fn encode(
+        &self,
+        _stream: impl BufferMut<WebGPU>,
+        _pending_write: Option<GatedResidualPendingWrite<impl BufferRef<WebGPU>, impl BufferRef<WebGPU>>>,
+        _batch_dim: u32,
+        _weights: GatedResidualReadWeights<'_, WebGPU>,
+        _output: &mut <WebGPU as Backend>::ScratchBuffer,
+        _write_gates: Option<&mut <WebGPU as Backend>::ScratchBuffer>,
         _command_buffer: &mut WebGPUCommandBufferEncoding,
     ) -> Result<(), WebGPUError> {
         unreachable!()

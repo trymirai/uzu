@@ -104,18 +104,64 @@ fn attention_matches_cpu() {
                 continue;
             }
             let trie: Vec<GpuTrieNode> = if use_trie && suffix == 8 {
-                // (start, end, height, parent)
-                bytemuck::cast_slice::<[u32; 4], GpuTrieNode>(&[
-                    [0, 7, 0, u32::MAX],
-                    [1, 3, 1, 0],
-                    [2, 2, 2, 1],
-                    [3, 3, 2, 1],
-                    [4, 7, 1, 0],
-                    [5, 6, 2, 4],
-                    [6, 6, 3, 5],
-                    [7, 7, 2, 4],
-                ])
-                .to_vec()
+                vec![
+                    GpuTrieNode {
+                        trie_start: 0,
+                        trie_end: 7,
+                        height: 0,
+                        parent: -1,
+                        acceptance_probability: 1.0,
+                    },
+                    GpuTrieNode {
+                        trie_start: 1,
+                        trie_end: 3,
+                        height: 1,
+                        parent: 0,
+                        acceptance_probability: 1.0,
+                    },
+                    GpuTrieNode {
+                        trie_start: 2,
+                        trie_end: 2,
+                        height: 2,
+                        parent: 1,
+                        acceptance_probability: 1.0,
+                    },
+                    GpuTrieNode {
+                        trie_start: 3,
+                        trie_end: 3,
+                        height: 2,
+                        parent: 1,
+                        acceptance_probability: 1.0,
+                    },
+                    GpuTrieNode {
+                        trie_start: 4,
+                        trie_end: 7,
+                        height: 1,
+                        parent: 0,
+                        acceptance_probability: 1.0,
+                    },
+                    GpuTrieNode {
+                        trie_start: 5,
+                        trie_end: 6,
+                        height: 2,
+                        parent: 4,
+                        acceptance_probability: 1.0,
+                    },
+                    GpuTrieNode {
+                        trie_start: 6,
+                        trie_end: 6,
+                        height: 3,
+                        parent: 5,
+                        acceptance_probability: 1.0,
+                    },
+                    GpuTrieNode {
+                        trie_start: 7,
+                        trie_end: 7,
+                        height: 2,
+                        parent: 4,
+                        acceptance_probability: 1.0,
+                    },
+                ]
             } else {
                 (0..suffix as u32)
                     .map(|index| GpuTrieNode {
@@ -123,6 +169,7 @@ fn attention_matches_cpu() {
                         trie_end: suffix as u32 - 1,
                         height: index,
                         parent: index as i32 - 1,
+                        acceptance_probability: 1.0,
                     })
                     .collect()
             };
@@ -142,6 +189,7 @@ fn attention_matches_cpu() {
                 scale: Some(1.0 / (head_dim as f32).sqrt()),
                 data_type: DataType::BF16,
                 sparse_compression_ratio: sparse.then_some(COMPRESSION_RATIO as u32),
+                token_logit_bias: None,
             };
             let gate = gates.as_ref().map(|data| create_buffer_with_data::<Metal, bf16>(&metal, data));
             let kernel = AttentionMetalKernel::new_with_mxu(&metal, &config, use_mxu).unwrap();
@@ -250,6 +298,15 @@ fn attention_matches_cpu() {
                         false,
                         0,
                         trie.is_some(),
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        false,
+                        None,
+                        None,
                     )
                     .unwrap();
                     let mut query_codes = create_buffer::<Metal, i8>(&metal, kv_heads * query_rows * head_dim);
@@ -293,9 +350,11 @@ fn attention_matches_cpu() {
                         prefix as u32,
                         stride as u32,
                         suffix as u32,
-                        query_rows as u32,
+                        None,
                         None,
                         trie.as_ref(),
+                        None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
+                        None::<&<Metal as Backend>::GlobalGpuBuffer>,
                         None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
                         &mut command_buffer,
                     );
@@ -317,6 +376,7 @@ fn attention_matches_cpu() {
                         trie: trie.as_ref(),
                         cache: KVCacheState::new(prefix as u32, None),
                         gate: gate.as_ref(),
+                        relative_logits: None::<&<Metal as Backend>::ConstantBuffer>,
                         key_blocks: key_blocks.as_ref().map(|query_blocks| KeyBlocks {
                             query_blocks,
                             blocks_per_query: blocks_per_query as u32,

@@ -14,18 +14,22 @@ PUBLIC KERNEL(KVCacheUpdate)(
     device bfloat* in_place_v_scales OPTIONAL(!keys_only),
     const constant uzu::kv_cache_update::Copy* copies,
     const constant uint& copy_count,
+    const constant uint& copies_per_group,
     const uint head_dim SPECIALIZE,
     const uint num_kv_heads SPECIALIZE,
     const uint32_t backend_opaque_layout SPECIALIZE,
     const bool keys_only SPECIALIZE,
-    const uint element AXIS(num_kv_heads* head_dim, 256)
+    const uint element AXIS(num_kv_heads* head_dim, 256),
+    const uint group_idx AXIS(copy_count.div_ceil(copies_per_group), 1)
 ) {
   const kv_layout::KVShape shape{head_dim, num_kv_heads, static_cast<kv_layout::KVLayout>(backend_opaque_layout)};
   const uint kv_head = element / head_dim;
   const uint channel = element % head_dim;
   // Tiles load before storing; encode_accept asserts this is safe.
   constexpr uint TILE = 2;
-  for (uint first = 0; first < copy_count; first += TILE) {
+  copies += group_idx * copies_per_group;
+  const uint group_copy_count = min(copies_per_group, copy_count - group_idx * copies_per_group);
+  for (uint first = 0; first < group_copy_count; first += TILE) {
     kv_cache::KeyElement keys[TILE];
     uchar v_codes[TILE];
     bfloat v_scales[TILE];
@@ -50,11 +54,11 @@ PUBLIC KERNEL(KVCacheUpdate)(
       }
     };
     METAL_PRAGMA_UNROLL
-    for (uint i = 0; i < TILE && first + i < copy_count; ++i) {
+    for (uint i = 0; i < TILE && first + i < group_copy_count; ++i) {
       load(i);
     }
     METAL_PRAGMA_UNROLL
-    for (uint i = 0; i < TILE && first + i < copy_count; ++i) {
+    for (uint i = 0; i < TILE && first + i < group_copy_count; ++i) {
       store(i);
     }
   }

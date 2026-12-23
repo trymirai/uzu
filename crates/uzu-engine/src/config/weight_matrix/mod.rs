@@ -28,7 +28,6 @@ pub enum Layout {
     d4s4_spec::D4S4Spec,
     d4s4_spec::LatticeSpec,
     qtip_gaussian::QtipGaussianSpec,
-    qtip_gaussian::QtipGaussianExpertsSpec,
     tail_biting_trellis::TailBitingTrellisSpec,
     output_stack::OutputStackSpec
 )]

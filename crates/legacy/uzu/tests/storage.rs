@@ -12,10 +12,10 @@ use serde_json::Value;
 use tokio::time::timeout;
 use uzu::{
     storage::{
-        Config, DownloadManagerType, DownloadPhase, DownloadState, FORMAT_VERSION, RETENTION, Storage, StorageError,
-        StorageMode,
+        BearerToken, Config, DownloadManagerType, DownloadPhase, DownloadState, FORMAT_VERSION, RETENTION, Storage,
+        StorageError, StorageMode,
     },
-    types::model::{Checkpoint, Model, ModelAccessibility, ModelSource, ModelSpecialization},
+    types::model::{Checkpoint, Model, ModelAccessibility, ModelSource, ModelSpecialization, RegistryProvider},
 };
 
 const REPOSITORY: &str = "mock/Tiny-1B";
@@ -27,6 +27,13 @@ fn weights() -> Vec<u8> {
 }
 
 fn model(commit: &str) -> Model {
+    model_from(commit, RegistryProvider::HuggingFace)
+}
+
+fn model_from(
+    commit: &str,
+    provider: RegistryProvider,
+) -> Model {
     Model::external(
         REPOSITORY.to_string(),
         "mirai".to_string(),
@@ -40,6 +47,7 @@ fn model(commit: &str) -> Model {
         ModelAccessibility::OnDevice {
             source: ModelSource::Registry {
                 commit_hash: commit.to_string(),
+                provider,
             },
         },
         None,
@@ -56,8 +64,9 @@ async fn storage_in(
         base_path: base.to_path_buf(),
         mode,
         download_manager_type: DownloadManagerType::Universal,
-        huggingface_url: hub_url,
+        huggingface_url: hub_url.clone(),
         huggingface_api_key: None,
+        modelscope_url: hub_url,
     };
     Storage::new(RuntimeHandle::current(), config).await
 }
@@ -603,6 +612,7 @@ fn commit(model: &Model) -> &str {
         ModelAccessibility::OnDevice {
             source: ModelSource::Registry {
                 commit_hash,
+                ..
             },
         } => commit_hash,
         accessibility => panic!("not a model of the registry: {accessibility:?}"),
@@ -1047,4 +1057,105 @@ async fn engines_that_start_together_agree_on_the_format() {
     );
     assert!(both.0.is_ok() && both.1.is_ok());
     assert_eq!(std::fs::read_to_string(base.path().join("version")).unwrap(), FORMAT_VERSION.to_string());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modelscope_downloads_and_verifies_without_sending_hf_token() {
+    let hub = MockRegistry::start().await.unwrap();
+    let weights = weights();
+    let commit = hub.publish(
+        REPOSITORY,
+        &[("config.json", CONFIG), ("assets/notes.txt", b"notes"), ("model.safetensors", &weights)],
+    );
+    let base = tempfile::tempdir().unwrap();
+    let storage = Storage::new(
+        RuntimeHandle::current(),
+        Config {
+            base_path: base.path().to_path_buf(),
+            mode: StorageMode::InPlace,
+            download_manager_type: DownloadManagerType::Universal,
+            huggingface_url: hub.hub_url(),
+            huggingface_api_key: Some(BearerToken::from("hf-secret".to_string())),
+            modelscope_url: hub.modelscope_url(),
+        },
+    )
+    .await
+    .unwrap();
+    let model = model_from(&commit, RegistryProvider::ModelScope);
+
+    storage.download(&model).await.unwrap();
+
+    assert_eq!(files(&checkout(base.path())), ["assets/notes.txt", "config.json", "model.safetensors"]);
+    assert_eq!(std::fs::read(checkout(base.path()).join("model.safetensors")).unwrap(), weights);
+    assert_eq!(storage.verify(&model).await.unwrap(), Vec::<String>::new());
+
+    assert_eq!(hub.commit_requests(REPOSITORY, &commit).len(), 0);
+    assert_eq!(hub.file_requests(REPOSITORY, &commit, "model.safetensors").len(), 0);
+    let manifest_requests = hub.modelscope_commit_requests(REPOSITORY, &commit);
+    assert_eq!(manifest_requests.len(), 1);
+    assert_eq!(manifest_requests[0].authorization, None, "HF token must never be sent to ModelScope");
+    let weight_requests = hub.modelscope_file_requests(REPOSITORY, &commit, "model.safetensors");
+    assert_eq!(weight_requests.len(), 1);
+    assert_eq!(weight_requests[0].authorization, None, "HF token must never be sent to ModelScope");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn huggingface_and_modelscope_share_checkouts_and_lfs_blobs() {
+    let hub = MockRegistry::start().await.unwrap();
+    let weights = weights();
+    let old_commit = hub.publish(REPOSITORY, &[("config.json", CONFIG), ("model.safetensors", &weights)]);
+    let new_commit = hub.publish(REPOSITORY, &[("config.json", b"{\"layers\": 2}"), ("model.safetensors", &weights)]);
+    let base = tempfile::tempdir().unwrap();
+
+    // Download commit 1 from Hugging Face.
+    let hf_storage = store(base.path(), hub.hub_url()).await;
+    let old_hf = model_from(&old_commit, RegistryProvider::HuggingFace);
+    hf_storage.download(&old_hf).await.unwrap();
+    drop(hf_storage);
+
+    // Same commit accessed via ModelScope reuses the checkout with zero ModelScope requests.
+    let ms_storage = store(base.path(), hub.modelscope_url()).await;
+    let old_ms = model_from(&old_commit, RegistryProvider::ModelScope);
+    assert!(ms_storage.state(&old_ms).await.unwrap().is_downloaded());
+    assert_eq!(ms_storage.verify(&old_ms).await.unwrap(), Vec::<String>::new());
+    assert_eq!(hub.modelscope_commit_requests(REPOSITORY, &old_commit).len(), 0);
+
+    // Commit 2 accessed via ModelScope shares the unchanged LFS weights blob with commit 1 from HF.
+    let new_ms = model_from(&new_commit, RegistryProvider::ModelScope);
+    ms_storage.download(&new_ms).await.unwrap();
+    assert_eq!(hub.modelscope_file_requests(REPOSITORY, &new_commit, "config.json").len(), 1);
+    assert_eq!(
+        hub.modelscope_file_requests(REPOSITORY, &new_commit, "model.safetensors").len(),
+        0,
+        "unchanged LFS weights blob must be shared across Hugging Face and ModelScope"
+    );
+    assert_eq!(std::fs::read(stored_checkout(base.path(), &new_commit).join("model.safetensors")).unwrap(), weights);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_huggingface_download_resumes_from_modelscope() {
+    let hub = MockRegistry::start().await.unwrap();
+    let weights = weights();
+    let commit = hub.publish(REPOSITORY, &[("config.json", CONFIG), ("model.safetensors", &weights)]);
+    let base = tempfile::tempdir().unwrap();
+
+    hub.set_behavior(Behavior::THROTTLED);
+    let hf = storage(base.path(), hub.hub_url()).await;
+    let hf_model = model_from(&commit, RegistryProvider::HuggingFace);
+    hf.start(&hf_model).await.unwrap();
+    wait_for(&hf, &hf_model, |state| state.downloaded_bytes > CONFIG.len() as i64).await;
+    hf.stop(&hf_model).await.unwrap();
+    drop(hf);
+
+    hub.set_behavior(Behavior::empty());
+    let ms = storage(base.path(), hub.modelscope_url()).await;
+    let ms_model = model_from(&commit, RegistryProvider::ModelScope);
+    ms.download(&ms_model).await.unwrap();
+
+    assert_eq!(std::fs::read(checkout(base.path()).join("model.safetensors")).unwrap(), weights);
+    assert_eq!(ms.verify(&ms_model).await.unwrap(), Vec::<String>::new());
+    assert_eq!(hub.modelscope_file_requests(REPOSITORY, &commit, "config.json").len(), 0);
+    let ms_weight_requests = hub.modelscope_file_requests(REPOSITORY, &commit, "model.safetensors");
+    assert_eq!(ms_weight_requests.len(), 1);
+    assert!(ms_weight_requests[0].range.is_some(), "ModelScope resume must ask only for the missing bytes");
 }

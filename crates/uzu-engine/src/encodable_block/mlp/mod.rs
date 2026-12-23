@@ -8,10 +8,11 @@ use thiserror::Error;
 pub use ungated::{UngatedMlp, UngatedMlpNewError};
 
 use crate::{
-    backends::common::{Backend, Encoder},
+    backends::common::Backend,
     config::mlp::AnyMLPConfig,
     data_type::DataType,
     encodable_block::{
+        batch_topology::BatchTopology,
         linear::{InputRhtParameters, LinearEncodeError},
         mlp::{
             dense::{DenseMlp, DenseMlpNewError},
@@ -33,8 +34,8 @@ pub trait Mlp<B: Backend>: Send + Sync {
     fn encode(
         &self,
         input: B::ScratchBuffer,
-        batch_dim: u32,
-        command_buffer: &mut Encoder<B>,
+        batch_dim: &BatchTopology<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, MlpEncodeError<B>>;
 }
 

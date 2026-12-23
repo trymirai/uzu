@@ -10,7 +10,10 @@ use bon::bon;
 use kiban::fs::asyn as fs;
 use nagare::api::{Client, Error as ApiError};
 use serde::{Deserialize, Serialize};
-use shoji::{traits::Registry as RegistryTrait, types::model::Model};
+use shoji::{
+    traits::Registry as RegistryTrait,
+    types::model::{Model, RegistryProvider},
+};
 
 use super::{
     backend::Backend,
@@ -24,6 +27,7 @@ use crate::{helpers::Lazy, registry::RegistryError};
 pub const REGISTRY_URL: &str = "https://sdk.trymirai.com/api/v1";
 
 const SAVED_CATALOG: &str = "registry.json";
+const PROVIDER_OVERRIDE_ENV: &str = "UZU_REGISTRY_PROVIDER";
 
 /// The Mirai model catalog.
 ///
@@ -46,6 +50,7 @@ struct Source {
     request: FetchModels,
     backend: Backend,
     saved_path: PathBuf,
+    provider_override: Option<RegistryProvider>,
 }
 
 /// The copy of the server's answer kept on disk, shared by every engine using the cache directory.
@@ -66,7 +71,12 @@ impl Registry {
         /// The directory the catalog is saved in.
         cache_path: PathBuf,
         #[builder(default = REGISTRY_URL.to_string(), into)] registry_url: String,
+        provider_override: Option<RegistryProvider>,
     ) -> Result<Self, RegistryError> {
+        let provider_override = match provider_override {
+            Some(provider) => Some(provider),
+            None => env_provider_override()?,
+        };
         let client = Client::builder().base_url(registry_url).maybe_bearer_token(api_key).build().map_err(|error| {
             RegistryError::UnableToCreate {
                 message: error.to_string(),
@@ -83,6 +93,7 @@ impl Registry {
             request,
             backend,
             saved_path: cache_path.join(SAVED_CATALOG),
+            provider_override,
         });
         let catalog = Lazy::new(move || {
             let source = source.clone();
@@ -119,7 +130,7 @@ impl RegistryTrait for Registry {
 
 impl Source {
     async fn load(&self) -> Result<Catalog, RegistryError> {
-        load(&self.client, &self.request, &self.backend, &self.saved_path).await
+        load(&self.client, &self.request, &self.backend, &self.saved_path, self.provider_override).await
     }
 }
 
@@ -128,6 +139,7 @@ async fn load(
     request: &FetchModels,
     backend: &Backend,
     saved_path: &Path,
+    provider_override: Option<RegistryProvider>,
 ) -> Result<Catalog, RegistryError> {
     let reason = match fetch(client, request).await {
         Ok((raw, response)) => {
@@ -139,7 +151,7 @@ async fn load(
                 tracing::warn!(%error, path = %saved_path.display(), "unable to save the registry catalog");
             }
             return Ok(Catalog {
-                models: response.models(backend),
+                models: response.models(backend, provider_override),
                 mode: RegistryMode::Online {},
             });
         },
@@ -148,7 +160,7 @@ async fn load(
     tracing::warn!(?reason, "registry catalog unavailable, using the saved copy");
     match saved(backend, saved_path).await {
         Ok(response) => Ok(Catalog {
-            models: response.models(backend),
+            models: response.models(backend, provider_override),
             mode: RegistryMode::Offline {
                 reason,
             },
@@ -223,4 +235,37 @@ async fn save(
         let _ = fs::remove_file(&temporary).await;
     }
     replaced
+}
+
+fn env_provider_override() -> Result<Option<RegistryProvider>, RegistryError> {
+    match std::env::var(PROVIDER_OVERRIDE_ENV) {
+        Ok(value) => parse_provider_override(&value),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(RegistryError::UnableToCreate {
+            message: format!("invalid {PROVIDER_OVERRIDE_ENV}: {error}"),
+        }),
+    }
+}
+
+fn parse_provider_override(value: &str) -> Result<Option<RegistryProvider>, RegistryError> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    value.parse::<RegistryProvider>().map(Some).map_err(|message| RegistryError::UnableToCreate {
+        message: format!("invalid {PROVIDER_OVERRIDE_ENV}: {message}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_override_accepts_known_providers_and_rejects_others() {
+        assert_eq!(parse_provider_override("").unwrap(), None);
+        assert_eq!(parse_provider_override("huggingface").unwrap(), Some(RegistryProvider::HuggingFace));
+        assert_eq!(parse_provider_override("modelscope").unwrap(), Some(RegistryProvider::ModelScope));
+        assert!(parse_provider_override("hf").is_err());
+        assert!(parse_provider_override("github").is_err());
+    }
 }

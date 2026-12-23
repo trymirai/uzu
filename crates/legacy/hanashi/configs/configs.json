@@ -117,5 +117,12 @@
         "rendering": "muse-glimmer",
         "tokens": "muse-glimmer",
         "ordering": "default"
+    },
+    {
+        "name": "muse-glimmer-1.5",
+        "parsing": "muse-glimmer",
+        "rendering": "muse-glimmer-1.5",
+        "tokens": "muse-glimmer",
+        "ordering": "default"
     }
 ]

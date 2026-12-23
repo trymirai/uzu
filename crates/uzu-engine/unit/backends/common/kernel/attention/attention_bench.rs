@@ -44,6 +44,7 @@ fn bench_backend<B: Backend>(c: &mut Criterion) {
             scale: None,
             data_type: DataType::BF16,
             sparse_compression_ratio: None,
+            token_logit_bias: None,
         },
     )
     .expect("kernel");
@@ -94,6 +95,7 @@ fn bench_backend<B: Backend>(c: &mut Criterion) {
                                     sinks: None,
                                     cache: KVCacheState::new(prefix_length, None),
                                     gate: Some(&gate),
+                                    relative_logits: None::<&<B as Backend>::ConstantBuffer>,
                                 },
                                 command_buffer,
                             )

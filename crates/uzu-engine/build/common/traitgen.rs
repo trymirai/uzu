@@ -69,7 +69,7 @@ pub fn traitgen(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    args.push(quote! { command_buffer: &mut crate::backends::common::Encoder<B> });
+    args.push(quote! { command_buffer: &mut B::Encoder });
 
     let kernel_trait = quote! {
         #[allow(clippy::style, clippy::complexity, clippy::perf)]

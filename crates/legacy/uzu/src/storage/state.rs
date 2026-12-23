@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[bindings::export(Enumeration)]
+#[mirai_bindings::export(Enumeration)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DownloadPhase {
     NotDownloaded {},
@@ -14,7 +14,7 @@ pub enum DownloadPhase {
     },
 }
 
-#[bindings::export(Structure(Class))]
+#[mirai_bindings::export(Structure(Class))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DownloadState {
     /// The size of the model's files, once the list of them is known.
@@ -34,9 +34,9 @@ impl Default for DownloadState {
     }
 }
 
-#[bindings::export(Implementation)]
+#[mirai_bindings::export(Implementation)]
 impl DownloadState {
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn progress(&self) -> f32 {
         match self.total_bytes {
             Some(total_bytes) if total_bytes > 0 => self.downloaded_bytes as f32 / total_bytes as f32,
@@ -44,24 +44,24 @@ impl DownloadState {
         }
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn is_in_progress(&self) -> bool {
         matches!(self.phase, DownloadPhase::Waiting {} | DownloadPhase::Downloading {})
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn is_downloaded(&self) -> bool {
         matches!(self.phase, DownloadPhase::Downloaded {})
     }
 
     /// Whether a download of the model was started and is not running: part of the model is on
     /// disk, and starting the download continues from it.
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn is_paused(&self) -> bool {
         matches!(self.phase, DownloadPhase::NotDownloaded {}) && self.downloaded_bytes > 0
     }
 
-    #[bindings::export(Method(Getter))]
+    #[mirai_bindings::export(Method(Getter))]
     pub fn name(&self) -> String {
         match &self.phase {
             DownloadPhase::NotDownloaded {} if self.is_paused() => "Paused".to_string(),

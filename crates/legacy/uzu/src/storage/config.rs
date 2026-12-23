@@ -12,4 +12,5 @@ pub struct Config {
     pub download_manager_type: DownloadManagerType,
     pub huggingface_url: String,
     pub huggingface_api_key: Option<BearerToken>,
+    pub modelscope_url: String,
 }

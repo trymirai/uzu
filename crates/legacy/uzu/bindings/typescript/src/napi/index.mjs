@@ -126,6 +126,7 @@ export const ClassificationRole = cjs.ClassificationRole;
 export const ImageFormat = cjs.ImageFormat;
 export const ImageTheme = cjs.ImageTheme;
 export const ReasoningEffort = cjs.ReasoningEffort;
+export const RegistryProvider = cjs.RegistryProvider;
 export const ChatModelInfo = cjs.ChatModelInfo;
 export const Downloader = cjs.Downloader;
 export const DownloaderStream = cjs.DownloaderStream;

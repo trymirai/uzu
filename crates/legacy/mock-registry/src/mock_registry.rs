@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use http::StatusCode;
 use serde_json::{Value, json};
@@ -19,6 +19,7 @@ pub struct CatalogEntry {
     pub repository: String,
     pub commit: String,
     pub toolchain_version: String,
+    pub provider: Option<String>,
 }
 
 /// The Mirai catalog and the Hugging Face hub it points at, on one loopback port.
@@ -41,13 +42,19 @@ impl MockRegistry {
         format!("{}/registry", self.server.url)
     }
 
-    /// The base URL of the hub.
+    /// The base URL of the Hugging Face hub.
     pub fn hub_url(&self) -> String {
+        self.server.url.clone()
+    }
+
+    /// The base URL of the ModelScope hub.
+    pub fn modelscope_url(&self) -> String {
         self.server.url.clone()
     }
 
     /// Adds a commit holding exactly `files` to a hub repository and returns its hash.
     /// Files named `*.safetensors` are stored the way the hub stores large files.
+    /// Both Hugging Face and ModelScope endpoints serve the published commit.
     pub fn publish(
         &self,
         repository: &str,
@@ -55,36 +62,80 @@ impl MockRegistry {
     ) -> String {
         let mut commit = Sha1::new();
         commit.update(repository.as_bytes());
-        let siblings = files
-            .iter()
-            .map(|(name, bytes)| {
-                commit.update(name.as_bytes());
-                commit.update(bytes);
-                if name.ends_with(LFS_EXTENSION) {
-                    json!({
-                        "rfilename": name,
-                        "size": bytes.len(),
-                        "blobId": git_blob_sha1(b"large file pointer"),
-                        "lfs": { "sha256": hex(&Sha256::digest(bytes)), "size": bytes.len(), "pointerSize": 134 },
-                    })
-                } else {
-                    json!({ "rfilename": name, "size": bytes.len(), "blobId": git_blob_sha1(bytes) })
+        let mut siblings = Vec::with_capacity(files.len());
+        let mut ms_files = Vec::new();
+        let mut directories = BTreeSet::new();
+        for (name, bytes) in files {
+            commit.update(name.as_bytes());
+            commit.update(bytes);
+            let sha256 = hex(&Sha256::digest(bytes));
+            let is_lfs = name.ends_with(LFS_EXTENSION);
+            if is_lfs {
+                siblings.push(json!({
+                    "rfilename": name,
+                    "size": bytes.len(),
+                    "blobId": git_blob_sha1(b"large file pointer"),
+                    "lfs": { "sha256": sha256, "size": bytes.len(), "pointerSize": 134 },
+                }));
+            } else {
+                siblings.push(json!({ "rfilename": name, "size": bytes.len(), "blobId": git_blob_sha1(bytes) }));
+            }
+            let mut prefix = String::new();
+            let segments = name.split('/').collect::<Vec<_>>();
+            for segment in &segments[..segments.len().saturating_sub(1)] {
+                if !prefix.is_empty() {
+                    prefix.push('/');
                 }
-            })
-            .collect::<Vec<_>>();
+                prefix.push_str(segment);
+                directories.insert(prefix.clone());
+            }
+            ms_files.push(json!({
+                "Path": name,
+                "Type": "blob",
+                "IsLFS": is_lfs,
+                "Size": bytes.len(),
+                "Sha256": sha256,
+            }));
+        }
+        for directory in directories {
+            ms_files.insert(
+                0,
+                json!({
+                    "Path": directory,
+                    "Type": "tree",
+                    "IsLFS": false,
+                    "Size": 0,
+                    "Sha256": "",
+                }),
+            );
+        }
         let commit = hex(&commit.finalize());
         self.document(
             &format!("/api/models/{repository}/revision/{commit}"),
             StatusCode::OK,
             &json!({ "id": repository, "sha": commit, "siblings": siblings }),
         );
-        for (name, bytes) in files {
-            self.server.route(
-                &Self::file_path(repository, &commit, name),
-                Route::File {
-                    bytes: Arc::from(*bytes),
+        self.document(
+            &Self::modelscope_manifest_target(repository, &commit),
+            StatusCode::OK,
+            &json!({
+                "Code": 200,
+                "Success": true,
+                "Message": "success",
+                "Data": {
+                    "Files": ms_files,
+                    "LatestCommitter": {
+                        "ShortId": &commit[..8],
+                    },
                 },
-            );
+            }),
+        );
+        for (name, bytes) in files {
+            let route = Route::File {
+                bytes: Arc::from(*bytes),
+            };
+            self.server.route(&Self::file_path(repository, &commit, name), route.clone());
+            self.server.route(&Self::modelscope_file_path(repository, &commit, name), route);
         }
         commit
     }
@@ -134,6 +185,22 @@ impl MockRegistry {
         self.requests_to(&format!("/api/models/{repository}/revision/{commit}"))
     }
 
+    pub fn modelscope_commit_requests(
+        &self,
+        repository: &str,
+        commit: &str,
+    ) -> Vec<Request> {
+        let expected_path = format!("/api/v1/models/{repository}/repo/files");
+        let expected_query = format!("Revision={commit}&Recursive=True");
+        self.server
+            .requests()
+            .into_iter()
+            .filter(|request| {
+                request.path == expected_path && request.query.as_deref() == Some(expected_query.as_str())
+            })
+            .collect()
+    }
+
     pub fn file_requests(
         &self,
         repository: &str,
@@ -141,6 +208,15 @@ impl MockRegistry {
         name: &str,
     ) -> Vec<Request> {
         self.requests_to(&Self::file_path(repository, commit, name))
+    }
+
+    pub fn modelscope_file_requests(
+        &self,
+        repository: &str,
+        commit: &str,
+        name: &str,
+    ) -> Vec<Request> {
+        self.requests_to(&Self::modelscope_file_path(repository, commit, name))
     }
 
     fn requests_to(
@@ -173,6 +249,21 @@ impl MockRegistry {
     ) -> String {
         format!("/{repository}/resolve/{commit}/{name}")
     }
+
+    fn modelscope_manifest_target(
+        repository: &str,
+        commit: &str,
+    ) -> String {
+        format!("/api/v1/models/{repository}/repo/files?Revision={commit}&Recursive=True")
+    }
+
+    fn modelscope_file_path(
+        repository: &str,
+        commit: &str,
+        name: &str,
+    ) -> String {
+        format!("/models/{repository}/resolve/{commit}/{name}")
+    }
 }
 
 fn catalog(entries: &[CatalogEntry]) -> Value {
@@ -180,6 +271,13 @@ fn catalog(entries: &[CatalogEntry]) -> Value {
         .iter()
         .map(|entry| {
             let name = entry.repository.rsplit('/').next().unwrap_or(&entry.repository).to_lowercase();
+            let mut repository = serde_json::Map::from_iter([
+                ("identifier".to_string(), json!(entry.repository)),
+                ("commit_hash".to_string(), json!(entry.commit)),
+            ]);
+            if let Some(provider) = &entry.provider {
+                repository.insert("type".to_string(), json!(provider));
+            }
             json!({
                 "id": format!("mock:{name}"),
                 "registry": { "id": "mirai", "metadata_id": "registry" },
@@ -193,7 +291,7 @@ fn catalog(entries: &[CatalogEntry]) -> Value {
                     "reference": {
                         "type": "mirai",
                         "toolchain_version": entry.toolchain_version,
-                        "repository": { "identifier": entry.repository, "commit_hash": entry.commit },
+                        "repository": repository,
                         "source_repository": { "identifier": entry.repository, "commit_hash": null },
                         "files": [],
                     },

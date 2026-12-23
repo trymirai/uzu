@@ -64,10 +64,12 @@ PUBLIC KERNEL(AttentionPrepare)(
     const constant uint32_t& kv_token_offset,
     const constant uint32_t& input_row_stride,
     const constant uint32_t& suffix_length,
-    const constant uint32_t& query_rows,
     const constant uint32_t& prefix_tokens OPTIONAL(pool_keys),
+    const constant uint32_t& log_scaling_position_offset OPTIONAL(has_log_scaling),
     const device uzu::trie::TrieNode* trie OPTIONAL(has_trie),
     device uint* raw_rope_coordinates OPTIONAL(pool_keys && (rope_kind == RoPEKind::ContiguousGrid || rope_kind == RoPEKind::InterleavedGrid)),
+    const device float* relative_profiles OPTIONAL(has_relative_bias),
+    device bfloat* relative_logits OPTIONAL(has_relative_bias),
     const RoPEKind rope_kind SPECIALIZE,
     const uint32_t num_kv_heads SPECIALIZE,
     const uint32_t backend_opaque_layout SPECIALIZE,
@@ -79,6 +81,15 @@ PUBLIC KERNEL(AttentionPrepare)(
     const bool pool_keys SPECIALIZE,
     const uint32_t compression_ratio SPECIALIZE,
     const bool has_trie SPECIALIZE,
+    const bool has_relative_bias SPECIALIZE,
+    const uint32_t relative_channels SPECIALIZE_IF(has_relative_bias),
+    const uint32_t relative_extent SPECIALIZE_IF(has_relative_bias),
+    const uint32_t relative_offset SPECIALIZE_IF(has_relative_bias),
+    const float relative_clip_threshold SPECIALIZE_IF(has_relative_bias),
+    const float relative_clip_epsilon SPECIALIZE_IF(has_relative_bias),
+    const bool has_log_scaling SPECIALIZE,
+    const float log_scaling_alpha SPECIALIZE_IF(has_log_scaling),
+    const uint32_t log_scaling_position_floor SPECIALIZE_IF(has_log_scaling),
     threadgroup float pooled_key OPTIONAL(pool_keys)[HEAD_DIM],
     const uint32_t token_idx GROUPS(suffix_length),
     const uint32_t head_idx GROUPS(num_q_heads + num_kv_heads * (if pool_keys { 1 } else { 2 })),
@@ -91,10 +102,7 @@ PUBLIC KERNEL(AttentionPrepare)(
   if (!append_kv && !is_query) {
     return;
   }
-  const uint32_t gqa_factor = num_q_heads / num_kv_heads;
-  const size_t query_row =
-      is_query ? size_t(head_idx / gqa_factor) * query_rows + size_t(head_idx % gqa_factor) * suffix_length + token_idx
-               : 0;
+  const size_t query_row = is_query ? size_t(head_idx) * suffix_length + token_idx : 0;
   const bool is_key = !is_query && head_idx < num_q_heads + num_kv_heads;
   const bool is_pooled_key = pool_keys && is_key;
   const uint32_t kv_head = is_key ? head_idx - num_q_heads : head_idx - num_q_heads - num_kv_heads;
@@ -260,7 +268,31 @@ PUBLIC KERNEL(AttentionPrepare)(
       v_codes[shape.v_code_index(key, kv_head, channel)] = uchar(codes[value_index] + kv_layout::V_CODE_BIAS);
     }
   }
+  float log_scale = 1.0f;
+  if (has_log_scaling && is_query) {
+    const float position = float(log_scaling_position_offset + token_height + 1u);
+    log_scale += log_scaling_alpha * precise::log(max(position / float(log_scaling_position_floor), 1.0f));
+  }
   if (lane_index == 0) {
-    (is_query ? q_scales : is_key ? k_scales : v_scales)[scale_index] = scale;
+    (is_query ? q_scales : is_key ? k_scales : v_scales)[scale_index] = bfloat(float(scale) * log_scale);
+  }
+  if (has_relative_bias && is_query) {
+    const device ElementT* states =
+        qkvg + size_t(token_idx) * input_row_stride + relative_offset + head_idx * relative_channels;
+    float squares = 0.0f;
+    for (uint channel = lane_index; channel < relative_channels; channel += METAL_SIMD_SIZE) {
+      const float state = float(states[channel]);
+      squares = fma(state, state, squares);
+    }
+    const float factor =
+        min(relative_clip_threshold / (precise::sqrt(simd_sum(squares)) + relative_clip_epsilon), 1.0f) * log_scale;
+    device bfloat* logits = relative_logits + (size_t(token_idx) * num_q_heads + head_idx) * relative_extent;
+    for (uint distance = lane_index; distance < relative_extent; distance += METAL_SIMD_SIZE) {
+      float logit = 0.0f;
+      for (uint channel = 0; channel < relative_channels; ++channel) {
+        logit = fma(float(states[channel]) * factor, relative_profiles[channel * relative_extent + distance], logit);
+      }
+      logits[distance] = bfloat(logit);
+    }
   }
 }

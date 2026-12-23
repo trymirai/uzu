@@ -115,6 +115,15 @@ impl<B: Backend> Runner<B> {
                 false,
                 0,
                 false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
             )
             .unwrap();
             let data = create_buffer_with_data::<B, bf16>(&context, &values(length * kv_width, offset));
@@ -145,8 +154,10 @@ impl<B: Backend> Runner<B> {
                 0,
                 kv_width as u32,
                 length as u32,
-                0,
                 None,
+                None,
+                None::<&B::GlobalGpuBuffer>,
+                None::<&mut B::GlobalGpuBuffer>,
                 None::<&B::GlobalGpuBuffer>,
                 None::<&mut B::GlobalGpuBuffer>,
                 &mut command,

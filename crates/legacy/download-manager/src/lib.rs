@@ -1,5 +1,4 @@
-#[cfg(feature = "bindings-uniffi")]
-uniffi::setup_scaffolding!();
+mirai_bindings::setup!();
 
 mod backends;
 mod bearer_token;

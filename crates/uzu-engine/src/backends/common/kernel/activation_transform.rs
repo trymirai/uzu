@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBufferEncoding, Encoder, Kernels,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Kernels,
         gpu_types::{activation_transform::ActivationTransformOp, hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE},
         kernel::{
             ActivationTransformKernel,
@@ -181,7 +181,7 @@ impl<B: Backend> ActivationTransform<B> {
         rht_factors: Option<impl BufferRef<B>>,
         batch_dim: u32,
         input_dim: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) -> Result<MatmulA<B::ScratchBuffer>, B::Error> {
         if let ActivationFormat::PackedHalf {
             block_k,
@@ -242,7 +242,7 @@ impl<B: Backend> ActivationTransform<B> {
         rht_factors: Option<impl BufferRef<B>>,
         batch_size: u32,
         element_count: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) {
         assert!(self.format == ActivationFormat::Bf16 && !self.in_place && !self.has_bias);
         assert_row_width(element_count);
@@ -269,7 +269,7 @@ impl<B: Backend> ActivationTransform<B> {
         bias: Option<&B::GlobalGpuBuffer>,
         batch_size: u32,
         element_count: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) {
         self.encode_fp_strided(data, rht_factors, bias, batch_size, element_count, element_count, command_buffer);
     }
@@ -282,7 +282,7 @@ impl<B: Backend> ActivationTransform<B> {
         batch_size: u32,
         element_count: u32,
         row_stride: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) {
         assert!(row_stride >= element_count);
         assert!(self.format == ActivationFormat::Bf16 && self.in_place && self.has_bias == bias.is_some());
@@ -312,7 +312,7 @@ impl<B: Backend> ActivationTransform<B> {
         rht_factors: Option<impl BufferRef<B>>,
         batch_size: u32,
         element_count: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) {
         let ActivationFormat::Int8(quantization) = self.format else {
             panic!("quantized activation transform required")
@@ -352,7 +352,7 @@ impl<B: Backend> ActivationTransform<B> {
         rht_factors: Option<impl BufferRef<B>>,
         batch_size: u32,
         element_count: u32,
-        command_buffer: &mut Encoder<B>,
+        command_buffer: &mut B::Encoder,
     ) {
         assert!(matches!(self.format, ActivationFormat::PackedHalf { .. }) && batch_size <= 8);
         assert_row_width(element_count);
