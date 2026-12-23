@@ -211,7 +211,7 @@ fn kernel_wrappers(
             "1".to_string()
         };
 
-        let (mut wrapper_arguments, condition_definitions): (Vec<_>, Vec<_>) = kernel
+        let (mut wrapper_arguments, mut condition_definitions): (Vec<_>, Vec<_>) = kernel
             .arguments
             .iter()
             .filter(|a| matches!(&a.argument_type, MetalArgumentType::Device | MetalArgumentType::Constant))
@@ -230,7 +230,16 @@ fn kernel_wrappers(
 
         for (threadgroup_index, argument) in dynamic_shared_arguments(kernel).enumerate() {
             let element_type = shared_element_type(&argument.c_type);
-            wrapper_arguments.push(format!("{element_type}* {} [[threadgroup({threadgroup_index})]]", argument.name));
+            let name = &argument.name;
+            if let Some(condition) = argument.condition.as_deref() {
+                let condition_field = format!("__dsl_threadgroup_condition_{wrapper_name}_{name}");
+                condition_definitions.push(Some(format!("constant bool {condition_field} = ({condition});")));
+                wrapper_arguments.push(format!(
+                    "{element_type}* {name} [[threadgroup({threadgroup_index}), function_constant({condition_field})]]"
+                ));
+            } else {
+                wrapper_arguments.push(format!("{element_type}* {name} [[threadgroup({threadgroup_index})]]"));
+            }
         }
 
         if kernel.has_axis() {
