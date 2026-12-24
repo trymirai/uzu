@@ -121,6 +121,7 @@ fn tail_biting_batched_matches_lalamo_across_k_partitions() {
         check_projection::<B, 8, 512>();
         check_projection::<B, 32, 512>();
         check_projection::<B, 67, 512>();
+        check_projection::<B, 300, 512>();
     });
 }
 
