@@ -107,7 +107,8 @@ An entry in `models.json` can also state only part of this for a model, and the 
 | Uzu, MLX, llama.cpp | yes | yes | yes |
 | oMLX, TensorFold, Magnitude | yes | yes | no |
 | MTPLX, mlx-serve | yes | no | no |
-| Splash, Kapitsa | yes, with `top_k` from 1 to 32 | no | no |
+| Splash | yes | no | no |
+| Kapitsa | yes, with `top_k` from 1 to 32 | no | no |
 
 **Seeds** are from 0 to 2³² − 1. llama.cpp and Kapitsa reject 2³² − 1, and MTPLX 2³¹ and above.
 
