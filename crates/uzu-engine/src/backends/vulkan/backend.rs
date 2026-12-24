@@ -1,4 +1,4 @@
-use std::{convert::Infallible, sync::Arc};
+use std::sync::Arc;
 
 use crate::backends::{
     common::{
@@ -27,7 +27,7 @@ impl Backend for Vulkan {
     type ScratchBuffer = PoolAllocation<Self::GlobalGpuBuffer>;
     type SparseBuffer = VkSparseBuffer;
     type AllocationPool = PoolAllocator<Self::GlobalGpuBuffer>;
-    type CaptureSpan = Infallible;
+    type CaptureSpan = !;
     type Kernels = VulkanKernels;
     type Error = Error;
 

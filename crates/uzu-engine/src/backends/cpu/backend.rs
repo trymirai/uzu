@@ -1,5 +1,3 @@
-use std::convert::Infallible;
-
 use crate::backends::{
     common::{
         Backend,
@@ -9,7 +7,7 @@ use crate::backends::{
         },
     },
     cpu::{
-        buffer::{dense::CpuDenseBuffer, sparse::CpuSparseBuffer},
+        buffer::dense::CpuDenseBuffer,
         command_buffer::{CpuCommandBuffer, CpuCommandBufferEncoding},
         context::CpuContext,
         error::CpuError,
@@ -28,9 +26,9 @@ impl Backend for Cpu {
     type GlobalBufferCpuGpu = CpuDenseBuffer;
     type ConstantBuffer = BumpAllocation<CpuDenseBuffer>;
     type ScratchBuffer = PoolAllocation<CpuDenseBuffer>;
-    type SparseBuffer = CpuSparseBuffer;
+    type SparseBuffer = !;
     type AllocationPool = PoolAllocator<CpuDenseBuffer>;
-    type CaptureSpan = Infallible;
+    type CaptureSpan = !;
     type Kernels = CpuKernels;
     type Error = CpuError;
 

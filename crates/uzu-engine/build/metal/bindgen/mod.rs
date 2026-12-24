@@ -39,6 +39,15 @@ pub fn bindgen(
     let argument_emissions = arguments::parse(kernel, gpu_types, gpu_type_paths, &mut host_expression_rewriter)?;
 
     let dispatch_emission = dispatch::parse(kernel, &mut host_expression_rewriter)?;
+    let requirement_asserts = kernel
+        .requirements
+        .iter()
+        .map(|requirement| {
+            let expression = host_expression_rewriter.rewrite(requirement)?;
+            let message = format!("{kernel_name}: {requirement}");
+            Ok(quote! { assert!(#expression, "{}", #message); })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let referenced_parameter_names = host_expression_rewriter.finish();
 
     let conditional_buffer_fields: Vec<TokenStream> =
@@ -139,6 +148,7 @@ pub fn bindgen(
                 &self,
                 #(#encode_argument_definitions),*
             ) {
+                #(#requirement_asserts)*
                 #empty_dispatch_guards
                 let command_buffer = &mut *command_buffer.debug_group(#kernel_name);
                 #(#encode_deconstructs)*

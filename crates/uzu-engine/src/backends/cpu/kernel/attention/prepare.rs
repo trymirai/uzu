@@ -37,7 +37,6 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
     #[optional(pool_keys)] raw_keys: Option<*mut ElementT>,
     norm_params: QKVNormParams,
     num_q_heads: u32,
-    #[optional(rope_kind != RoPEKind::None)] rope_dim: Option<u32>,
     #[optional(rope_kind != RoPEKind::None)] rope_scale: Option<f32>,
     #[optional(rope_kind != RoPEKind::None)] rope_position_offset: Option<u32>,
     #[optional(rope_kind == RoPEKind::ContiguousGrid || rope_kind == RoPEKind::InterleavedGrid)] rope_grid: Option<
@@ -54,6 +53,9 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
     #[optional(has_relative_bias)] relative_profiles: Option<*const f32>,
     #[optional(has_relative_bias)] relative_logits: Option<*mut bf16>,
     #[specialize] rope_kind: RoPEKind,
+    #[specialize]
+    #[optional(rope_kind != RoPEKind::None)]
+    rope_dim: Option<u32>,
     #[specialize] num_kv_heads: u32,
     #[specialize] backend_opaque_layout: u32,
     #[specialize] append_kv: bool,

@@ -57,7 +57,6 @@ PUBLIC KERNEL(AttentionPrepare)(
     device ElementT* raw_keys OPTIONAL(pool_keys),
     const constant uzu::qkv_norm::QKVNormParams& norm_params,
     const constant uint32_t& num_q_heads,
-    const constant uint32_t& rope_dim OPTIONAL(rope_kind != RoPEKind::None),
     const constant float& rope_scale OPTIONAL(rope_kind != RoPEKind::None),
     const constant uint32_t& rope_position_offset OPTIONAL(rope_kind != RoPEKind::None),
     const constant uzu::rope::RoPEGridParams& rope_grid OPTIONAL(rope_kind == RoPEKind::ContiguousGrid || rope_kind == RoPEKind::InterleavedGrid),
@@ -71,6 +70,7 @@ PUBLIC KERNEL(AttentionPrepare)(
     const device float* relative_profiles OPTIONAL(has_relative_bias),
     device bfloat* relative_logits OPTIONAL(has_relative_bias),
     const RoPEKind rope_kind SPECIALIZE,
+    const uint32_t rope_dim SPECIALIZE_IF(rope_kind != RoPEKind::None),
     const uint32_t num_kv_heads SPECIALIZE,
     const uint32_t backend_opaque_layout SPECIALIZE,
     const bool append_kv SPECIALIZE,
@@ -97,7 +97,8 @@ PUBLIC KERNEL(AttentionPrepare)(
 ) {
   constexpr ushort VALUES_PER_LANE = HEAD_DIM / METAL_SIMD_SIZE;
   const kv_layout::KVShape shape{HEAD_DIM, num_kv_heads, static_cast<kv_layout::KVLayout>(backend_opaque_layout)};
-  const ushort lane_index = ushort(lane);
+  // The modulo tells the compiler the range, so channel offsets fold to constants.
+  const ushort lane_index = ushort(lane % METAL_SIMD_SIZE);
   const bool is_query = has_queries && head_idx < num_q_heads;
   if (!append_kv && !is_query) {
     return;
@@ -199,11 +200,8 @@ PUBLIC KERNEL(AttentionPrepare)(
     grid_row = coordinates.z;
   }
 
-  float values[VALUES_PER_LANE];
-  METAL_PRAGMA_UNROLL
-  for (ushort value_index = 0; value_index < VALUES_PER_LANE; ++value_index) {
-    const uint32_t channel = value_index * METAL_SIMD_SIZE + lane_index;
-    ElementT element = prepare_norm(
+  const auto normalized = [&](uint channel) {
+    return prepare_norm(
         input(channel),
         channel,
         row_scale,
@@ -213,37 +211,47 @@ PUBLIC KERNEL(AttentionPrepare)(
         norm_full_layer,
         norm_scale_offset
     );
-    if (has_rope && (is_query || is_key) && channel < rope_dim) {
-      const uint half_dim = rope_dim / 2;
-      const uint paired_channel = channel < half_dim ? channel + half_dim : channel - half_dim;
-      const float paired = float(prepare_norm(
-          input(paired_channel),
-          paired_channel,
-          row_scale,
-          norm_scales,
-          has_scales,
-          norm_enabled,
-          norm_full_layer,
-          norm_scale_offset
-      ));
+  };
+  const uint half_dim = rope_dim / 2;
+  const bool paired_in_lane = half_dim % METAL_SIMD_SIZE == 0;
+  float values[VALUES_PER_LANE];
+  METAL_PRAGMA_UNROLL
+  for (ushort value_index = 0; value_index < VALUES_PER_LANE; ++value_index) {
+    const uint channel = value_index * METAL_SIMD_SIZE + lane_index;
+    if (!has_rope || !(is_query || is_key) || channel >= rope_dim) {
+      values[value_index] = float(normalized(channel));
+      continue;
+    }
+    // the first half writes both channels of each pair
+    if (paired_in_lane && channel >= half_dim) {
+      continue;
+    }
 
-      uint32_t position = rope_position;
-      if (has_mrope) {
-        position += mrope_axis_offset(
-            channel % half_dim,
-            half_dim,
-            grid_row,
-            grid_column,
-            rope_grid.height_pairs,
-            rope_grid.width_pairs,
-            rope_kind == RoPEKind::InterleavedGrid
-        );
-      }
-      element = ElementT(
-          rope_rotate(float(element), paired, rope_inverse_frequencies, rope_scale, position, channel, rope_dim)
+    uint32_t position = rope_position;
+    if (has_mrope) {
+      position += mrope_axis_offset(
+          channel % half_dim,
+          half_dim,
+          grid_row,
+          grid_column,
+          rope_grid.height_pairs,
+          rope_grid.width_pairs,
+          rope_kind == RoPEKind::InterleavedGrid
       );
     }
-    values[value_index] = float(element);
+    const uint paired_channel = channel < half_dim ? channel + half_dim : channel - half_dim;
+    const float element = float(normalized(channel));
+    const float paired = float(normalized(paired_channel));
+    if (paired_in_lane) {
+      const float angle = float(position) * rope_inverse_frequencies[channel];
+      const float2 rotated = rope_rotate_pair(float2(element, paired), angle, rope_scale);
+      values[value_index] = float(ElementT(rotated.x));
+      values[value_index + half_dim / METAL_SIMD_SIZE] = float(ElementT(rotated.y));
+    } else {
+      values[value_index] = float(
+          ElementT(rope_rotate(element, paired, rope_inverse_frequencies, rope_scale, position, channel, rope_dim))
+      );
+    }
   }
 
   METAL_PRAGMA_UNROLL
@@ -257,15 +265,22 @@ PUBLIC KERNEL(AttentionPrepare)(
 
   const uint32_t key = kv_token_offset + token_idx;
   const size_t scale_index = is_query ? query_row : shape.scale_index(key, kv_head);
-  METAL_PRAGMA_UNROLL
-  for (ushort value_index = 0; value_index < VALUES_PER_LANE; ++value_index) {
-    const uint32_t channel = value_index * METAL_SIMD_SIZE + lane_index;
-    if (is_query) {
-      q_codes[scale_index * HEAD_DIM + channel] = int8_t(codes[value_index]);
-    } else if (is_key) {
-      k_codes[shape.k_code_index(key, kv_head, channel)] = int8_t(codes[value_index]);
-    } else {
-      v_codes[shape.v_code_index(key, kv_head, channel)] = uchar(codes[value_index] + kv_layout::V_CODE_BIAS);
+  if (is_query) {
+    METAL_PRAGMA_UNROLL
+    for (ushort value_index = 0; value_index < VALUES_PER_LANE; ++value_index) {
+      q_codes[scale_index * HEAD_DIM + value_index * METAL_SIMD_SIZE + lane_index] = int8_t(codes[value_index]);
+    }
+  } else if (is_key) {
+    METAL_PRAGMA_UNROLL
+    for (ushort value_index = 0; value_index < VALUES_PER_LANE; ++value_index) {
+      k_codes[shape.k_code_index(key, kv_head, value_index * METAL_SIMD_SIZE + lane_index)] =
+          int8_t(codes[value_index]);
+    }
+  } else {
+    METAL_PRAGMA_UNROLL
+    for (ushort value_index = 0; value_index < VALUES_PER_LANE; ++value_index) {
+      v_codes[shape.v_code_index(key, kv_head, value_index * METAL_SIMD_SIZE + lane_index)] =
+          uchar(codes[value_index] + kv_layout::V_CODE_BIAS);
     }
   }
   float log_scale = 1.0f;

@@ -68,7 +68,6 @@ func AttentionPrepare<ElementT : IStorageFloat>(
     [[Optional("pool_keys")]] Ptr<ElementT, Access.ReadWrite> raw_keys,
     QKVNormParams norm_params,
     uint num_q_heads,
-    [[Optional("rope_kind != RoPEKind::None")]] uint rope_dim,
     [[Optional("rope_kind != RoPEKind::None")]] float rope_scale,
     [[Optional("rope_kind != RoPEKind::None")]] uint rope_position_offset,
     [
@@ -88,6 +87,7 @@ func AttentionPrepare<ElementT : IStorageFloat>(
     [[Threads("64")]] uint tid,
     [[Specialize]] uint HEAD_DIM,
     [[Specialize]] RoPEKind rope_kind,
+    [[Specialize]] [[Optional("rope_kind != RoPEKind::None")]] uint rope_dim,
     [[Specialize]] uint num_kv_heads,
     [[Specialize]] uint backend_opaque_layout,
     [[Specialize]] bool append_kv,

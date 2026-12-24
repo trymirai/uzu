@@ -5,6 +5,12 @@
 #include "../generated/rope.h"
 #include "../vision/patch_grid.h"
 
+METAL_FUNC float2 rope_rotate_pair(float2 pair, float angle, float scale) {
+  float cosine;
+  const float sine = metal::precise::sincos(angle, cosine);
+  return metal::fma(float2(-pair.y, pair.x), float2(sine), pair * cosine) * scale;
+}
+
 METAL_FUNC float rope_rotate(
     float element,
     float paired,

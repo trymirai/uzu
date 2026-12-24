@@ -1,6 +1,3 @@
-#[cfg(any(backend = "webgpu", backend = "cpu", backend = "vulkan"))]
-use std::{convert::Infallible, marker::PhantomData};
-
 use crate::backends::common::Backend;
 
 pub mod activation_transform;
@@ -40,12 +37,6 @@ pub trait Kernels<B: Backend>: Sized {
     type GatedResidualReadKernel: gated_residual::GatedResidualReadKernel<B>;
     type MoeKernel: moe::MoeKernel<B>;
     type RadixTopKSmall: radix_top_k_small::RadixTopKSmall<B>;
-}
-
-#[cfg(any(backend = "webgpu", backend = "cpu", backend = "vulkan"))]
-pub struct Unsupported<B: Backend> {
-    never: Infallible,
-    _marker: PhantomData<fn() -> B>,
 }
 
 #[cfg(test)]

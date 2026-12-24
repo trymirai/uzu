@@ -175,6 +175,7 @@ fn run_prepare<B: Backend, const DIM: usize>(
         DataType::BF16,
         DIM as u32,
         rope_kind,
+        rope.then_some(rope_dim),
         1,
         layout.backend_opaque_layout,
         true,
@@ -236,7 +237,6 @@ fn run_prepare<B: Backend, const DIM: usize>(
             QKVNormParams::default()
         },
         query_heads,
-        rope.then_some(rope_dim),
         rope.then_some(1.0),
         rope.then_some(rope_offset),
         grid,
@@ -343,6 +343,7 @@ fn run_rope_queries<B: Backend>(
         DataType::BF16,
         dim as u32,
         grid.map_or(RoPEKind::Sequential, |(kind, _)| kind),
+        Some(2 * inverse_frequencies.len() as u32),
         1,
         kv_layout::<B>(context, dim as u32, 1).backend_opaque_layout,
         false,
@@ -385,7 +386,6 @@ fn run_rope_queries<B: Backend>(
         None::<&mut B::GlobalGpuBuffer>,
         QKVNormParams::default(),
         1,
-        Some(2 * inverse_frequencies.len() as u32),
         Some(1.0),
         Some(position_offset),
         grid.map(|(_, params)| params),
@@ -473,6 +473,8 @@ fn test_attention_prepare_mrope() {
         // Text tokens follow each other along all the axes
         let text: Vec<[u32; 3]> = (7..10).map(|position| [position; 3]).collect();
         check_mrope::<B>(64, &axes, decoder_grid(BatchTopology::flat(3)), 7, &text);
+        // Partial RoPE: 64 of 128 channels rotate, the pair sits in the same lane
+        check_mrope::<B>(128, &axes, decoder_grid(BatchTopology::flat(3)), 7, &text);
 
         // Vision encoder: the first half of the pairs rotates by the row, the second by the column
         let axes = [[1; 18], [2; 18]].concat();

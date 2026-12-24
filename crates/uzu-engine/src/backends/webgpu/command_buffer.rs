@@ -37,7 +37,8 @@ pub struct WebGPUCommandBufferEncoding {
     context: Arc<WebGPUContext>,
 }
 
-// TODO: workaround for wgpu trait solver overflow
+// The fields are Send on native and non-atomic wasm. Inferring this through the chat
+// backend's model-loading future exceeds the trait solver's recursion limit.
 unsafe impl Send for WebGPUCommandBufferEncoding {}
 
 impl WebGPUCommandBufferEncoding {

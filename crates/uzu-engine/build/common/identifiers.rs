@@ -1,5 +1,6 @@
-use std::borrow::Borrow;
+use std::{borrow::Borrow, path::Path};
 
+use anyhow::Context;
 use derive_more::{AsRef, Deref, Display, From};
 use serde::{Deserialize, Serialize};
 
@@ -35,8 +36,13 @@ impl Borrow<str> for ArgumentName {
 #[deref(forward)]
 pub struct KernelPath(Box<[String]>);
 
-impl FromIterator<String> for KernelPath {
-    fn from_iter<I: IntoIterator<Item = String>>(iter: I) -> Self {
-        Self(iter.into_iter().collect())
+impl KernelPath {
+    pub fn from_source(relative_path: &Path) -> anyhow::Result<Self> {
+        let segments = relative_path
+            .with_extension("")
+            .iter()
+            .map(|segment| segment.to_str().context("source path is not UTF-8").map(str::to_owned))
+            .collect::<anyhow::Result<_>>()?;
+        Ok(Self(segments))
     }
 }

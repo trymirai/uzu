@@ -95,8 +95,7 @@ impl IndexerKernel<Metal> for IndexerMetalKernel {
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
         let blocks = selected.blocks_per_query;
-        assert!(rows > 0 && blocks > 0 && blocks <= candidates);
-        assert!(blocks <= crate::backends::common::kernel::radix_top_k_small::MAX_K);
+        assert!(rows > 0);
         let mut scores =
             command_buffer.allocate_scratch(rows as usize * candidates as usize * size_of::<half::f16>())?;
         let id_bytes = rows as usize * blocks as usize * size_of::<u32>();

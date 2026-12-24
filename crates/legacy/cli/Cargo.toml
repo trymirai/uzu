@@ -22,7 +22,7 @@ cpu = ["uzu/cpu"]
 anyhow.workspace = true
 arboard = { version = "3", features = ["wayland-data-control"] }
 base64.workspace = true
-uzu-engine.workspace = true
+uzu-engine = { workspace = true, default-features = false }
 jiff.workspace = true
 clap.workspace = true
 comfy-table.workspace = true

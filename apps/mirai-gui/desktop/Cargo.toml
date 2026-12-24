@@ -29,7 +29,7 @@ futures.workspace = true
 jiff.workspace = true
 uuid.workspace = true
 dirs.workspace = true
-uzu = { workspace = true, features = ["metal"] }
+uzu = { workspace = true, default-features = false, features = ["metal"] }
 hanashi.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

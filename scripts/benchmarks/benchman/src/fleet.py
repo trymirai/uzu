@@ -36,10 +36,8 @@ def queues(work_pool: str) -> dict[str, Hardware]:
             kind: [tag.removeprefix(f"tag:{kind}-") for tag in worker.tags if tag.startswith(f"tag:{kind}-")]
             for kind in ("ram", "chip", "queue")
         }
-        if len(tags["ram"]) != 1 or len(tags["chip"]) != 1 or not tags["queue"]:
-            raise RuntimeError(
-                f"Worker {worker.name} needs one tag:ram-<N>gb, one tag:chip-<chip> and a tag:queue-<name>"
-            )
+        if len(tags["ram"]) != 1 or len(tags["chip"]) != 1:
+            raise RuntimeError(f"Worker {worker.name} needs one tag:ram-<N>gb and one tag:chip-<chip>")
         memory = int(tags["ram"][0].removesuffix("gb")) * 2**30
         for name in tags["queue"]:
             queue = served.get(name, Hardware(memory, frozenset()))

@@ -1,5 +1,3 @@
-use std::convert::Infallible;
-
 use crate::backends::{
     common::{
         Backend,
@@ -9,10 +7,7 @@ use crate::backends::{
         },
     },
     webgpu::{
-        buffer::{
-            dense::{WebGPUDenseBufferCpuGpu, WebGPUDenseBufferGpu},
-            sparse::WebGPUSparseBuffer,
-        },
+        buffer::dense::{WebGPUDenseBufferCpuGpu, WebGPUDenseBufferGpu},
         command_buffer::{WebGPUCommandBuffer, WebGPUCommandBufferEncoding},
         context::WebGPUContext,
         error::WebGPUError,
@@ -32,8 +27,8 @@ impl Backend for WebGPU {
     type ConstantBuffer = BumpAllocation<WebGPUDenseBufferCpuGpu>;
     type ScratchBuffer = PoolAllocation<WebGPUDenseBufferGpu>;
     type AllocationPool = PoolAllocator<WebGPUDenseBufferGpu>;
-    type CaptureSpan = Infallible;
-    type SparseBuffer = WebGPUSparseBuffer;
+    type CaptureSpan = !;
+    type SparseBuffer = !;
     type Kernels = WebGPUKernels;
     type Error = WebGPUError;
 
