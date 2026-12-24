@@ -54,8 +54,8 @@ pub enum EngineLoadLanguageModelError<B: Backend> {
     Tokenizer(#[from] tokenizers::Error),
     #[error("Image prefill does not support decoders with per-layer embeddings")]
     UnsupportedVisionPerLayerEmbedding,
-    #[error("Image prefill needs multimodal RoPE in every decoder layer with RoPE")]
-    UnsupportedVisionRoPE,
+    #[error("Image prefill does not support mixing multimodal and other RoPE types across decoder layers")]
+    UnsupportedVisionRoPEMixing,
     #[error("Vision error: {0}")]
     Vision(#[from] VisionLoadError<B>),
 }
@@ -70,11 +70,17 @@ impl<B: Backend> Engine<B> {
             return Err(EngineLoadLanguageModelError::UnsupportedVisionPerLayerEmbedding);
         }
 
-        let has_plain_rope = config.decoder_config.transformer_config.layer_configs.iter().any(|layer| {
-            layer.rope_config.as_ref().is_some_and(|rope| !matches!(rope, AnyRoPEConfig::MultimodalRoPEConfig(_)))
+        let layer_configs = &config.decoder_config.transformer_config.layer_configs;
+        let mut ropes = layer_configs.iter().filter_map(|layer| layer.rope_config.as_ref());
+        let has_mixed_rope = ropes.next().is_some_and(|first| {
+            let is_first_multimodal = matches!(first, AnyRoPEConfig::MultimodalRoPEConfig(_));
+            ropes.any(|rope| {
+                let is_rope_multimodal = matches!(rope, AnyRoPEConfig::MultimodalRoPEConfig(_));
+                is_rope_multimodal != is_first_multimodal
+            })
         });
-        if config.vision_config.is_some() && has_plain_rope {
-            return Err(EngineLoadLanguageModelError::UnsupportedVisionRoPE);
+        if config.vision_config.is_some() && has_mixed_rope {
+            return Err(EngineLoadLanguageModelError::UnsupportedVisionRoPEMixing);
         }
 
         let weight_loader = ParameterLoader::new(model_path.join("model.safetensors"), &*self.context).await?;

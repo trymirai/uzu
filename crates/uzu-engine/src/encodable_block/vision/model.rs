@@ -148,9 +148,7 @@ impl<B: Backend> VisionModel<B> {
             AnyImageSizeConfig::ImageResizePaddingConfig(config) => {
                 return Err(VisionLoadError::UnsupportedPaddingValue(config.padding_value));
             },
-            AnyImageSizeConfig::ImageResizeToTokenBudgetConfig(_) => {
-                panic!("TODO agolokoz: add support")
-            },
+            AnyImageSizeConfig::ImageResizeToTokenBudgetConfig(_) => false,
         };
 
         let solid_background = alpha_background.cell_size == 0;
