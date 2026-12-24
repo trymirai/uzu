@@ -1,7 +1,7 @@
 use crate::{
     backends::common::{
         Backend, Buffer, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, CommandBufferExecutable,
-        CommandBufferPending, Context, Kernels,
+        CommandBufferPending, Context, DeviceCapabilities, Kernels,
         gpu_types::{
             activation_type::ActivationType,
             confidence_head::{RELATIONS, SLOT_NUMBERS, TREE_ROWS_MAX},
@@ -483,30 +483,40 @@ async fn dense_parameters<B: Backend>(
     Ok(Some((weights, biases)))
 }
 
+/// Whether the fused kernels can run the tree block: they multiply on the matrix unit only, and need width 256,
+/// full-layer upcast norms with mean, scales and biases, and output widths that are multiples of 64.
+fn supports_fused_norms(
+    capabilities: DeviceCapabilities,
+    head_config: &ConfidenceHeadConfig,
+    config: &ConfidenceHeadTreeAttentionConfig,
+) -> bool {
+    let norm: &NormalizationConfig = &head_config.norm_config;
+    let (width, hidden, shifts) = (config.model_dim, config.hidden_dim, head_config.model_dim);
+    capabilities.contains(DeviceCapabilities::MATRIX_UNIT)
+        && width == FUSED_WIDTH
+        && config.num_layers != 0
+        && (3 * width).is_multiple_of(64)
+        && hidden.is_multiple_of(64)
+        && shifts.is_multiple_of(64)
+        && norm.upcast_mode == UpcastMode::FullLayer
+        && norm.subtract_mean
+        && norm.has_scale
+        && norm.has_biases
+}
+
 impl<B: Backend> FusedNorms<B> {
-    /// The fused path's parameters and kernels, when the tree block has the shape the fused kernel supports: width
-    /// 256, full-layer upcast norms with mean, scales and biases, full-precision dense layers with output widths that
-    /// are multiples of 64.
+    /// The fused path's parameters and kernels, when the device and the tree block's shape support them and its dense
+    /// layers are stored in full precision; the separate layers run otherwise.
     async fn load(
         head_config: &ConfidenceHeadConfig,
         config: &ConfidenceHeadTreeAttentionConfig,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Option<Self>, ConfidenceHeadError<B>> {
-        let norm: &NormalizationConfig = &head_config.norm_config;
-        let (width, hidden, shifts) = (config.model_dim, config.hidden_dim, head_config.model_dim);
-        if width != FUSED_WIDTH
-            || config.num_layers == 0
-            || !(3 * width).is_multiple_of(64)
-            || !hidden.is_multiple_of(64)
-            || !shifts.is_multiple_of(64)
-            || norm.upcast_mode != UpcastMode::FullLayer
-            || !norm.subtract_mean
-            || !norm.has_scale
-            || !norm.has_biases
-        {
+        if !supports_fused_norms(context.device_capabilities(), head_config, config) {
             return Ok(None);
         }
+        let (width, hidden, shifts) = (config.model_dim, config.hidden_dim, head_config.model_dim);
         let mut qkv = Vec::with_capacity(config.num_layers as usize);
         let mut up = Vec::with_capacity(config.num_layers as usize);
         for index in 0..config.num_layers {
@@ -596,3 +606,7 @@ impl<B: Backend> FusedNorms<B> {
         }))
     }
 }
+
+#[cfg(test)]
+#[path = "../../../unit/encodable_block/confidence_head_fused_norms_test.rs"]
+mod tests;
