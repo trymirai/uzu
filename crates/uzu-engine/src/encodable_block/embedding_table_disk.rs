@@ -1,72 +1,25 @@
-use std::io;
-#[cfg(not(target_arch = "wasm32"))]
-use std::{collections::HashMap, ops::Range};
-
-use thiserror::Error;
+use std::{collections::HashMap, io, ops::Range};
 
 use crate::{
     backends::Backend,
-    safetensors::{ParameterLoaderError, ParameterTree},
+    data_type::DataType,
+    safetensors::{DiskArray, ParameterLoaderError, ParameterTree},
+    utils::file::PendingRead,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use crate::{data_type::DataType, safetensors::DiskArray, utils::file::PendingRead};
 
 /// Like [`EmbeddingTable`](super::embedding_table::EmbeddingTable), but stored on disk (used for ngram embeddings).
-#[cfg(not(target_arch = "wasm32"))]
 pub struct EmbeddingTableDisk {
     records: DiskArray,
     num_rows: u32,
     row_size: usize,
 }
 
-// Uninhabited type on wasm
-#[cfg(target_arch = "wasm32")]
-pub enum EmbeddingTableDisk {}
-
-#[derive(Debug, Error)]
-pub enum EmbeddingTableDiskError<B: Backend> {
-    #[error("On-disk embedding tables are not supported on this platform")]
-    UnsupportedPlatform,
-    #[error("ParameterLoader error: {0}")]
-    ParameterLoaderError(#[from] ParameterLoaderError<B>),
-}
-
-#[cfg(target_arch = "wasm32")]
-pub struct PendingLookup;
-
-#[cfg(target_arch = "wasm32")]
-impl EmbeddingTableDisk {
-    pub fn load<B: Backend>(
-        _: u32,
-        _: usize,
-        _: &ParameterTree<'_, B>,
-    ) -> Result<Self, EmbeddingTableDiskError<B>> {
-        Err(EmbeddingTableDiskError::UnsupportedPlatform)
-    }
-
-    pub fn start_lookup(
-        &self,
-        _: &[u32],
-        _: Option<PendingLookup>,
-    ) -> PendingLookup {
-        match *self {}
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-impl PendingLookup {
-    pub fn finish(self) -> io::Result<Vec<u8>> {
-        Ok(Vec::new())
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 impl EmbeddingTableDisk {
     pub fn load<B: Backend>(
         num_rows: u32,
         row_size: usize,
         tree: &ParameterTree<'_, B>,
-    ) -> Result<Self, EmbeddingTableDiskError<B>> {
+    ) -> Result<Self, ParameterLoaderError<B>> {
         let records = tree.claim("records", &[num_rows, row_size as u32], DataType::U8)?;
         Ok(Self {
             records,
@@ -120,7 +73,6 @@ impl EmbeddingTableDisk {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub struct PendingLookup {
     row_size: usize,
     /// Each id's row index in `reads`.
@@ -130,7 +82,6 @@ pub struct PendingLookup {
     reads: Vec<PendingRead>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl PendingLookup {
     /// Returns the rows in id order.
     pub fn finish(self) -> io::Result<Vec<u8>> {
@@ -146,6 +97,6 @@ impl PendingLookup {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 #[path = "../../unit/encodable_block/embedding_table_disk_test.rs"]
 mod tests;

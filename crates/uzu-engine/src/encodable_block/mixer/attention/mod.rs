@@ -667,10 +667,6 @@ impl<B: Backend> Attention<B> {
 }
 
 impl<B: Backend> Mixer<B> for Attention<B> {
-    fn speculation_supported(&self) -> bool {
-        true
-    }
-
     fn max_context_length(&self) -> Option<u32> {
         self.rope.as_ref().map(|rope| rope.max_sequence_length)
     }

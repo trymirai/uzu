@@ -101,11 +101,6 @@ impl<B: Backend> Engine<B> {
         )
         .await?;
 
-        assert!(
-            resolved_speculator.is_none() || decoder.speculation_supported(),
-            "attempted to load speculator for a model that doesn't support one"
-        );
-
         let speculator = match resolved_speculator {
             Some(resolved) => {
                 Some(DFlashTfmSpeculator::load(resolved, decoder.embedding(), self.context.clone()).await?)
@@ -187,10 +182,6 @@ impl<B: Backend> LanguageModel<B> {
             // We just assume that unlimited context means constant state size on all mixers and is thus free
             None
         }
-    }
-
-    pub fn speculation_supported(&self) -> bool {
-        self.decoder.speculation_supported()
     }
 
     pub fn default_sampling_method(&self) -> SamplingMethod {
