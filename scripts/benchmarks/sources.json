@@ -2,8 +2,8 @@
   "splash": {
     "owner": "incoai",
     "repo": "splash",
-    "rev": "1.7.6",
-    "hash": "sha256-KvyZCAV2U4OT8YuHch4CjV5C9wzywsKOeIxFOvu9PR4="
+    "rev": "1.9.1",
+    "hash": "sha256-spA1W1jIZuoJV1B6WtF92xnao2GhHBA+x+H1UaxsoEU="
   },
   "llama_cpp": {
     "owner": "ggml-org",
