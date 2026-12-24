@@ -223,7 +223,7 @@
     },
     "reasoning_efforts": {
       "disabled": "low",
-      "default": "high",
+      "default": "xhigh",
       "low": "low",
       "medium": "medium",
       "high": "high",
@@ -244,7 +244,7 @@
     },
     "reasoning_efforts": {
       "disabled": "low",
-      "default": "high",
+      "default": "xhigh",
       "low": "low",
       "medium": "medium",
       "high": "high",
