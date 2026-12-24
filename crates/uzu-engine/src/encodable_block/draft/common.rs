@@ -18,7 +18,6 @@ use crate::{
         batch_topology::BatchTopology,
         draft::{dflare::DFlare, dflash::DFlash},
         embedding::{Embedding, EmbeddingError},
-        embedding_table_disk::SharedFiles,
         linear::{InputRhtParameters, LinearBlockError, LinearEncodeError},
         mixer::attention::{ATTENTION_SUFFIX_CAPACITY, Attention, AttentionNewError, AttentionState},
         mlp::MlpBlockNewError,
@@ -149,7 +148,6 @@ impl<B: Backend> DraftModel<B> {
         // Draft models are hard-coded with an additive residual.
         let residual_config = AnyResidualConfig::AdditiveResidualConfig(AdditiveResidualConfig::default());
         let mut layers = Vec::with_capacity(num_layers as usize);
-        let mut files = SharedFiles::default();
         for (layer_config, index) in config.layer_configs().iter().zip(0u32..) {
             let layer = TransformerLayer::new(
                 config.model_dim(),
@@ -160,7 +158,6 @@ impl<B: Backend> DraftModel<B> {
                 layer_config,
                 &residual_config,
                 &layers_tree.subtree(&index.to_string()),
-                &mut files,
                 context,
             )
             .await?;

@@ -1,15 +1,18 @@
-#[cfg(not(target_arch = "wasm32"))]
-use std::path::PathBuf;
 use std::{
     collections::HashMap,
+    io,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use std::{fs, range::Range, sync::Arc};
 
 use derive_more::Debug;
 use serde::Deserialize;
 use thiserror::Error;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::utils::file::{self, PendingRead};
 use crate::{
     backends::common::{Backend, Context, CpuBuffer, GlobalBufferCpuGpu},
     data_type::{DataType, DataTypeRepr},
@@ -19,7 +22,7 @@ use crate::{
 #[derive(Debug, Error)]
 pub enum ParameterLoaderError<B: Backend> {
     #[error("IO error: {0}")]
-    IO(#[from] std::io::Error),
+    IO(#[from] io::Error),
     #[error("Unable to deserialize safetensors header JSON: {0}")]
     HeaderDeserialization(#[from] serde_json::Error),
     #[error("Key {0:?} not found")]
@@ -76,14 +79,36 @@ struct TensorInfo {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub struct TensorRegion {
-    pub path: PathBuf,
-    pub range: std::range::Range<u64>,
+#[derive(Debug, Clone)]
+pub struct DiskArray {
+    file: Arc<fs::File>,
+    range: Range<u64>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DiskArray {
+    pub fn start_read_ranges(
+        &self,
+        ranges: impl IntoIterator<Item = impl Into<Range<u64>>>,
+    ) -> PendingRead {
+        let size = self.range.end - self.range.start;
+        let reads = ranges
+            .into_iter()
+            .map(|range| {
+                let range: Range<u64> = range.into();
+                assert!(
+                    range.start <= range.end && range.end <= size,
+                    "read range {range:?} out of bounds for DiskArray of size {size}"
+                );
+                let len = (range.end - range.start) as usize;
+                (self.file.clone(), self.range.start + range.start, vec![0u8; len])
+            })
+            .collect();
+        file::start_read_exact_at(reads)
+    }
 }
 
 pub struct ParameterLoader<'a, B: Backend> {
-    #[cfg(not(target_arch = "wasm32"))]
-    path: PathBuf,
     file: File,
     context: &'a B::Context,
     header: Header,
@@ -95,8 +120,7 @@ impl<'a, B: Backend> ParameterLoader<'a, B> {
         path: impl AsRef<Path>,
         context: &'a B::Context,
     ) -> Result<Self, ParameterLoaderError<B>> {
-        let path = path.as_ref().to_path_buf();
-        let file = File::open(&path).await?;
+        let file = File::open(path).await?;
         let mut header_size = [0; 8];
         file.read_exact_at(&mut header_size, 0).await?;
         let header_size = u64::from_le_bytes(header_size);
@@ -104,8 +128,6 @@ impl<'a, B: Backend> ParameterLoader<'a, B> {
         file.read_exact_at(&mut header, 8).await?;
         let header: Header = serde_json::from_slice(&header)?;
         Ok(Self {
-            #[cfg(not(target_arch = "wasm32"))]
-            path,
             file,
             context,
             header,
@@ -243,21 +265,18 @@ impl<B: Backend> ParameterTree<'_, B> {
         Ok(data.into_boxed_slice())
     }
 
-    /// Like [`Self::read_buffer`], but just returns a handle to the file location.
-    ///
-    /// This is used to read the ngram embedding table from disk.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn claim(
         &self,
         name: &str,
         shape: &[u32],
         dtype: DataType,
-    ) -> Result<TensorRegion, ParameterLoaderError<B>> {
+    ) -> Result<DiskArray, ParameterLoaderError<B>> {
         let tensor = self.tensor(name, shape, dtype)?;
         let (start, end) = tensor.data_offsets;
         tensor.read.store(true, Ordering::Relaxed);
-        Ok(TensorRegion {
-            path: self.loader.path.clone(),
+        Ok(DiskArray {
+            file: self.loader.file.as_std().clone(),
             range: (self.loader.data_offset + start..self.loader.data_offset + end).into(),
         })
     }
