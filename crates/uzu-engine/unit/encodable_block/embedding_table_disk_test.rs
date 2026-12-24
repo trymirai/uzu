@@ -11,7 +11,7 @@ use uzu_engine_macros::uzu_test;
 
 use crate::{
     backends::cpu::Cpu,
-    encodable_block::embedding_table_disk::{EmbeddingTableDisk, EmbeddingTableDiskError},
+    encodable_block::embedding_table_disk::EmbeddingTableDisk,
     safetensors::{ParameterLoader, ParameterLoaderError},
     tests::helpers::create_context,
 };
@@ -110,10 +110,7 @@ fn load_rejects_wrong_shape_without_claiming() {
         let loader = ParameterLoader::<Cpu>::new(&path, &context).await.expect("parameter loader");
         let tree = loader.tree().subtree("ngram_embedding");
         let result = EmbeddingTableDisk::load(NUM_ROWS, ROW_SIZE + 1, &tree);
-        assert!(matches!(
-            result,
-            Err(EmbeddingTableDiskError::ParameterLoaderError(ParameterLoaderError::InvalidTensor { .. }))
-        ));
+        assert!(matches!(result, Err(ParameterLoaderError::InvalidTensor { .. })));
         assert!(
             matches!(loader.assert_all_tensors_read(), Err(ParameterLoaderError::UnreadTensors(_))),
             "a failed claim must leave the tensor unread"

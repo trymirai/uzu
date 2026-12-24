@@ -280,10 +280,8 @@ impl<B: Backend> DeltaNet<B> {
                 None
             }
         });
-        // Tree verification loads four channels at a time (even head count) and keeps q / k tiles of up to 32 nodes in
-        // threadgroup memory, which f32 does not fit.
+        // Tree verification keeps q / k tiles of up to 32 nodes in threadgroup memory, which f32 does not fit.
         let tree_verify = if outer_data_type == DataType::BF16
-            && config.num_heads.is_multiple_of(2)
             && <<B::Kernels as Kernels<B>>::DeltaNetTreeVerify as DeltaNetTreeVerifyTrait<B>>::is_supported(context)
         {
             Some(
@@ -615,10 +613,6 @@ impl<B: Backend> DeltaNet<B> {
 }
 
 impl<B: Backend> Mixer<B> for DeltaNet<B> {
-    fn speculation_supported(&self) -> bool {
-        self.tree_verify.is_some()
-    }
-
     fn max_context_length(&self) -> Option<u32> {
         None
     }

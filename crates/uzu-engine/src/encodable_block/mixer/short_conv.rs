@@ -276,10 +276,6 @@ impl<B: Backend> ShortConv<B> {
 }
 
 impl<B: Backend> Mixer<B> for ShortConv<B> {
-    fn speculation_supported(&self) -> bool {
-        true
-    }
-
     fn max_context_length(&self) -> Option<u32> {
         None
     }

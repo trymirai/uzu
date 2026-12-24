@@ -22,7 +22,7 @@ use crate::{
         mixer::attention::{ATTENTION_SUFFIX_CAPACITY, Attention, AttentionNewError, AttentionState},
         mlp::MlpBlockNewError,
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
-        residual::ResidualStream,
+        residual::{AdditiveResidualStream, ResidualStream},
         transformer_layer::{LayerState, TransformerLayer, TransformerLayerError},
     },
     safetensors::{ParameterLoaderError, ParameterTree},
@@ -149,6 +149,11 @@ impl<B: Backend> DraftModel<B> {
         let residual_config = AnyResidualConfig::AdditiveResidualConfig(AdditiveResidualConfig::default());
         let mut layers = Vec::with_capacity(num_layers as usize);
         for (layer_config, index) in config.layer_configs().iter().zip(0u32..) {
+            if layer_config.has_ngram_embeddings() {
+                return Err(DraftNewError::StatefulStreamOp {
+                    layer_index: index,
+                });
+            }
             let layer = TransformerLayer::new(
                 config.model_dim(),
                 config.hidden_dim(),
@@ -161,11 +166,6 @@ impl<B: Backend> DraftModel<B> {
                 context,
             )
             .await?;
-            if layer.has_ngram_embeddings() {
-                return Err(DraftNewError::StatefulStreamOp {
-                    layer_index: index,
-                });
-            }
             layers.push(layer);
         }
         let output_norm = Normalization::new(
@@ -427,20 +427,20 @@ impl<B: Backend> DraftModel<B> {
 
         let batch_topology = BatchTopology::flat(batch_size);
 
-        let mut stream = ResidualStream::Single(block_embeddings);
+        let mut stream: Box<dyn ResidualStream<B>> = Box::new(AdditiveResidualStream(block_embeddings));
         for (layer_index, (layer, layer_state)) in self.layers.iter().zip(state.layer_states.iter_mut()).enumerate() {
             let command_buffer = &mut *command_buffer.debug_group(&format!("layer {layer_index}"));
             layer_state.mixer.prepare(state.context_length, batch_size).map_err(DraftEncodeError::Backend)?;
             stream = layer.encode(
                 stream,
-                None::<&B::ScratchBuffer>,
+                None,
                 &batch_topology,
                 Some((MaybeMut::Mut(layer_state), None)),
                 command_buffer,
             )?;
         }
 
-        let stream = stream.into_single().unwrap();
+        let stream = stream.downcast::<AdditiveResidualStream<B>>().0;
 
         let draft_hidden = self
             .output_norm

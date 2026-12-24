@@ -1,8 +1,12 @@
+#[cfg(not(target_arch = "wasm32"))]
+use std::any::Any;
 use std::sync::Arc;
 
 use derive_more::Debug;
 use thiserror::Error;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::encodable_block::stream_op::ngram_injection::{NGramInjection, NGramInjectionState};
 use crate::{
     backends::common::{
         Backend, BufferRef, CommandBufferEncoding,
@@ -10,6 +14,7 @@ use crate::{
     },
     config::{
         residual::{AnyConnectionConfig, AnyResidualConfig, block_attention::QKVReadMode},
+        stream_op::AnyStreamOpConfig,
         token_mixer::AnyTokenMixerConfig,
         transformer_layer::{SublayerConfigCommon, TransformerLayerConfig, TransformerLayerConvConfig},
     },
@@ -25,10 +30,7 @@ use crate::{
         mlp::{Mlp, MlpBlockNewError, MlpEncodeError},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         residual::{ResidualConnection, ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput},
-        stream_op::{
-            StreamOp, StreamOpEncodeError, StreamOpNewError, StreamOpState,
-            ngram_injection::{NGramInjection, NGramInjectionState},
-        },
+        stream_op::{StreamOp, StreamOpEncodeError, StreamOpNewError, StreamOpState},
     },
     safetensors::{ParameterLoaderError, ParameterTree},
     utils::maybe_mut::MaybeMut,
@@ -92,12 +94,12 @@ struct Sublayer<B: Backend> {
     conv: Option<TransformerLayerConv<B>>,
     post_norm: Option<Normalization<B>>,
     output_conv: Option<StatefulCausalConv<B>>,
-    connection: ResidualConnection<B>,
+    connection: Box<dyn ResidualConnection<B>>,
 }
 
 pub struct StreamOpStates<B: Backend> {
-    prologue: Box<[Option<StreamOpState<B>>]>,
-    epilogue: Box<[Option<StreamOpState<B>>]>,
+    prologue: Box<[Option<Box<dyn StreamOpState<B>>>]>,
+    epilogue: Box<[Option<Box<dyn StreamOpState<B>>>]>,
 }
 
 impl<B: Backend> StreamOpStates<B> {
@@ -119,12 +121,12 @@ pub struct LayerState<B: Backend> {
 }
 
 pub struct TransformerLayer<B: Backend> {
-    prologue: Box<[StreamOp<B>]>,
+    prologue: Box<[Box<dyn StreamOp<B>>]>,
     pub mixer: Box<dyn Mixer<B>>,
     mixer_sublayer: Sublayer<B>,
     pub mlp: Box<dyn Mlp<B>>,
     mlp_sublayer: Sublayer<B>,
-    epilogue: Box<[StreamOp<B>]>,
+    epilogue: Box<[Box<dyn StreamOp<B>>]>,
 }
 
 impl<B: Backend> TransformerLayerConv<B> {
@@ -333,7 +335,7 @@ impl<B: Backend> Sublayer<B> {
             None
         };
 
-        let connection = ResidualConnection::new(
+        let connection = <dyn ResidualConnection<B>>::new(
             residual_config,
             config.connection_config.as_ref(),
             model_dim,
@@ -355,57 +357,49 @@ impl<B: Backend> Sublayer<B> {
 
     fn encode(
         &self,
-        stream: ResidualStream<B>,
+        mut stream: Box<dyn ResidualStream<B>>,
         batch_dim: &BatchTopology<B>,
         command_buffer: &mut B::Encoder,
         output_conv_state: Option<&mut CausalConvState<B>>,
         body: impl FnOnce(SublayerInput<B>, &mut B::Encoder) -> Result<B::ScratchBuffer, TransformerLayerError<B>>,
-    ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
+    ) -> Result<Box<dyn ResidualStream<B>>, TransformerLayerError<B>> {
         let row_count = batch_dim.size();
-        let encode_body = |input, command_buffer: &mut B::Encoder| {
-            let mut hidden = if let Some(conv) = &self.conv {
-                let SublayerInput::Single(hidden) = input else {
-                    // Rejected in `TransformerLayer::new`.
-                    unreachable!()
-                };
+        let input = self.connection.read(stream.as_mut(), row_count, self.pre_norm.as_ref(), command_buffer)?;
 
-                let (conv_output, coefficients) = conv.encode_pre_convolution(&hidden, row_count, command_buffer)?;
-                let body_output = body(SublayerInput::Single(conv_output), command_buffer)?;
-                conv.encode_post_convolution(&body_output, &coefficients, row_count, command_buffer)
-                    .map_err(TransformerLayerError::Backend)?
-            } else {
-                body(input, command_buffer)?
+        let mut hidden = if let Some(conv) = &self.conv {
+            let SublayerInput::Single(hidden) = input else {
+                // Rejected in `TransformerLayer::new`.
+                unreachable!()
             };
 
-            if let Some(output_conv) = &self.output_conv {
-                let mut output =
-                    command_buffer.allocate_scratch((&hidden).size()).map_err(TransformerLayerError::Backend)?;
-
-                output_conv
-                    .encode(
-                        &hidden,
-                        output_conv.channels,
-                        None::<(&B::ScratchBuffer, u32)>,
-                        output_conv_state,
-                        &mut output,
-                        output_conv.channels,
-                        batch_dim,
-                        command_buffer,
-                    )
-                    .map_err(TransformerLayerError::Backend)?;
-                hidden = output;
-            }
-
-            Ok(hidden)
+            let (conv_output, coefficients) = conv.encode_pre_convolution(&hidden, row_count, command_buffer)?;
+            let body_output = body(SublayerInput::Single(conv_output), command_buffer)?;
+            conv.encode_post_convolution(&body_output, &coefficients, row_count, command_buffer)
+                .map_err(TransformerLayerError::Backend)?
+        } else {
+            body(input, command_buffer)?
         };
-        self.connection.encode(
-            stream,
-            row_count,
-            self.pre_norm.as_ref(),
-            self.post_norm.as_ref(),
-            command_buffer,
-            encode_body,
-        )
+
+        if let Some(output_conv) = &self.output_conv {
+            let mut output =
+                command_buffer.allocate_scratch((&hidden).size()).map_err(TransformerLayerError::Backend)?;
+
+            output_conv
+                .encode(
+                    &hidden,
+                    output_conv.channels,
+                    None::<(&B::ScratchBuffer, u32)>,
+                    output_conv_state,
+                    &mut output,
+                    output_conv.channels,
+                    batch_dim,
+                    command_buffer,
+                )
+                .map_err(TransformerLayerError::Backend)?;
+            hidden = output;
+        }
+
+        Ok(self.connection.write(stream, hidden, row_count, self.post_norm.as_ref(), command_buffer)?)
     }
 }
 
@@ -446,43 +440,28 @@ impl<B: Backend> TransformerLayer<B> {
             return Err(TransformerLayerError::OutputConvWithSharedState);
         }
 
-        let prologue_params = parameter_tree.subtree("prologue");
-        let mut prologue = Vec::with_capacity(layer_config.prologue_configs.len());
-        for (i, cfg) in layer_config.prologue_configs.iter().enumerate() {
-            prologue.push(
-                StreamOp::new(
-                    model_dim,
-                    layer_index,
-                    num_layers,
-                    data_type,
-                    cfg,
-                    residual_config,
-                    prologue_params.subtree(&i.to_string()),
-                    context,
-                )
-                .await?,
-            );
-        }
-        let prologue = prologue.into_boxed_slice();
-
-        let epilogue_params = parameter_tree.subtree("epilogue");
-        let mut epilogue = Vec::with_capacity(layer_config.epilogue_configs.len());
-        for (i, cfg) in layer_config.epilogue_configs.iter().enumerate() {
-            epilogue.push(
-                StreamOp::new(
-                    model_dim,
-                    layer_index,
-                    num_layers,
-                    data_type,
-                    cfg,
-                    residual_config,
-                    epilogue_params.subtree(&i.to_string()),
-                    context,
-                )
-                .await?,
-            );
-        }
-        let epilogue = epilogue.into_boxed_slice();
+        let new_stream_ops = async |name: &str, configs: &[AnyStreamOpConfig]| {
+            let parameter_tree = parameter_tree.subtree(name);
+            let mut ops = Vec::with_capacity(configs.len());
+            for (index, config) in configs.iter().enumerate() {
+                ops.push(
+                    <dyn StreamOp<B>>::new(
+                        model_dim,
+                        layer_index,
+                        num_layers,
+                        data_type,
+                        config,
+                        residual_config,
+                        parameter_tree.subtree(&index.to_string()),
+                        context,
+                    )
+                    .await?,
+                );
+            }
+            Ok::<_, StreamOpNewError<B>>(ops.into_boxed_slice())
+        };
+        let prologue = new_stream_ops("prologue", &layer_config.prologue_configs).await?;
+        let epilogue = new_stream_ops("epilogue", &layer_config.epilogue_configs).await?;
 
         let (mixer, mixer_hadamard_factors) = <dyn Mixer<B>>::new(
             model_dim,
@@ -546,10 +525,7 @@ impl<B: Backend> TransformerLayer<B> {
         })
     }
 
-    pub fn has_ngram_embeddings(&self) -> bool {
-        self.prologue.iter().chain(self.epilogue.iter()).any(|op| op.as_ngram_injection().is_some())
-    }
-
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn ngram_injections<'a, 's>(
         &'a self,
         states: &'s mut StreamOpStates<B>,
@@ -558,30 +534,29 @@ impl<B: Backend> TransformerLayer<B> {
             .iter()
             .zip(states.prologue.iter_mut())
             .chain(self.epilogue.iter().zip(states.epilogue.iter_mut()))
-            .filter_map(|(op, state)| Some((op.as_ngram_injection()?, state.as_mut()?.as_ngram_injection_mut()?)))
-    }
-
-    pub fn speculation_supported(&self) -> bool {
-        self.mixer.speculation_supported()
-            && self.prologue.iter().chain(self.epilogue.iter()).all(StreamOp::speculation_supported)
+            .filter_map(|(op, state)| {
+                let op = (op.as_ref() as &dyn Any).downcast_ref::<NGramInjection<B>>()?;
+                let state = (state.as_deref_mut()? as &mut dyn Any).downcast_mut::<NGramInjectionState<B>>()?;
+                Some((op, state))
+            })
     }
 
     pub fn encode(
         &self,
-        mut stream: ResidualStream<B>,
-        per_layer_inputs: Option<impl BufferRef<B>>,
+        mut stream: Box<dyn ResidualStream<B>>,
+        per_layer_inputs: Option<&B::ScratchBuffer>,
         batch_dim: &BatchTopology<B>,
         state: Option<(MaybeMut<LayerState<B>>, Option<&mut StreamOpStates<B>>)>,
         command_buffer: &mut B::Encoder,
-    ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
+    ) -> Result<Box<dyn ResidualStream<B>>, TransformerLayerError<B>> {
         let (state, mut stream_op_states) = match state {
             Some((mixer_state, stream_op_states)) => (Some(mixer_state), stream_op_states),
             None => (None, None),
         };
 
         for (index, op) in self.prologue.iter().enumerate() {
-            let op_state = stream_op_states.as_deref_mut().and_then(|states| states.prologue[index].as_mut());
-            stream = op.encode(stream, batch_dim, per_layer_inputs, op_state, command_buffer)?;
+            let op_state = stream_op_states.as_deref_mut().and_then(|states| states.prologue[index].as_deref_mut());
+            op.encode(stream.as_mut(), batch_dim, per_layer_inputs, op_state, command_buffer)?;
         }
 
         let (mixer_state, mixer_conv_state, mlp_conv_state) = match state {
@@ -617,8 +592,8 @@ impl<B: Backend> TransformerLayer<B> {
             })?;
 
         for (index, op) in self.epilogue.iter().enumerate() {
-            let op_state = stream_op_states.as_deref_mut().and_then(|states| states.epilogue[index].as_mut());
-            stream = op.encode(stream, batch_dim, per_layer_inputs, op_state, command_buffer)?;
+            let op_state = stream_op_states.as_deref_mut().and_then(|states| states.epilogue[index].as_deref_mut());
+            op.encode(stream.as_mut(), batch_dim, per_layer_inputs, op_state, command_buffer)?;
         }
 
         Ok(stream)

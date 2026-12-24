@@ -155,10 +155,6 @@ impl<B: Backend> Decoder<B> {
         })
     }
 
-    pub fn speculation_supported(&self) -> bool {
-        self.transformer.speculation_supported()
-    }
-
     pub fn max_context_length(&self) -> Option<u32> {
         self.transformer.max_context_length()
     }
