@@ -733,7 +733,7 @@ impl<B: Backend> Transformer<B> {
             self.residual_head.readout(stream, output_range.start, output_row_count, command_buffer)?;
         match &self.output_norm {
             Some(output_norm) => output_norm
-                .encode(&hidden, row_offset, output_row_count, None::<&mut B::ScratchBuffer>, command_buffer)
+                .encode(&hidden, row_offset, output_row_count, None, None, command_buffer)
                 .map_err(TransformerEncodeError::Backend),
             None if row_offset == 0 => Ok(hidden),
             None => {

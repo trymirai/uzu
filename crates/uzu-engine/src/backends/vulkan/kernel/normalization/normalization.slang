@@ -1,4 +1,5 @@
 import definitions;
+import generated.shortcut_mode;
 import common.hadamard;
 import common.workgroup_reduction;
 
@@ -21,7 +22,7 @@ func Normalization<
   [[Optional("has_scales")]] Ptr<AffineT, Access.Read> scales,
   [[Optional("has_biases")]] Ptr<AffineT, Access.Read> biases,
   Ptr<OutputT, Access.ReadWrite> output,
-  [[Optional("copy_to_shortcut")]] Ptr<InputT, Access.ReadWrite> shortcut,
+  [[Optional("shortcut_mode == ShortcutMode::Copy || shortcut_mode == ShortcutMode::AddBeforeNorm")]] Ptr<InputT, Access.ReadWrite> shortcut,
   [[Optional("use_hadamard")]] Ptr<uint, Access.Read> hadamard_factors,
   uint batch_size,
   uint element_count,
@@ -32,8 +33,7 @@ func Normalization<
   [[Specialize]] bool in_place,
   [[Specialize]] bool subtract_mean,
   [[Specialize]] bool full_layer,
-  [[Specialize]] bool copy_to_shortcut,
-  [[Specialize]] bool residual_add,
+  [[Specialize]] ShortcutMode shortcut_mode,
   [[Specialize]] bool use_hadamard,
   [[Specialize]] uint hadamard_size,
   [[Specialize]] bool has_biases,
@@ -52,8 +52,8 @@ func Normalization<
     } else {
       value = input[row + i];
     }
-    if (copy_to_shortcut) {
-      if (residual_add) {
+    if (shortcut_mode == ShortcutMode::Copy || shortcut_mode == ShortcutMode::AddBeforeNorm) {
+      if (shortcut_mode == ShortcutMode::AddBeforeNorm) {
         value = InputT.fromFloat(value.toFloat() + shortcut[row + i].toFloat());
       }
       shortcut[row + i] = value;
@@ -77,7 +77,7 @@ func Normalization<
     let active = i < element_count;
     var value = 0.0;
     if (active) {
-      let x = residual_add ? shortcut[row + i].toFloat() : in_place_load(input, output, row + i, in_place);
+      let x = shortcut_mode == ShortcutMode::AddBeforeNorm ? shortcut[row + i].toFloat() : in_place_load(input, output, row + i, in_place);
       value = (x - mean) * rms_inv;
       if (has_scales) {
         let scale = scales[i].toFloat() + scale_offset;
@@ -96,6 +96,9 @@ func Normalization<
       value = hadamard_transform<NORMALIZATION_THREADS>(factored, hadamard_size, hadamard_size);
     }
     if (active) {
+      if (shortcut_mode == ShortcutMode::AddAfterNorm) {
+        value = round_to<OutputT>(value) + output[row + i].toFloat();
+      }
       output[row + i] = OutputT.fromFloat(value);
     }
   }

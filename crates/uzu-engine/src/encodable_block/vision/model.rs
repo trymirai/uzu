@@ -270,7 +270,7 @@ impl<B: Backend> VisionModel<B> {
         // merger
         let normalized = self
             .merger_norm
-            .encode(&stream, 0, rows, None::<&mut B::ScratchBuffer>, command_buffer)
+            .encode(&stream, 0, rows, None, None, command_buffer)
             .map_err(VisionEncodeError::Backend)?;
         let token_grid = grid.merged();
         let embeddings = self.merger_mlp.encode(normalized, token_grid.cell_count(), command_buffer)?;

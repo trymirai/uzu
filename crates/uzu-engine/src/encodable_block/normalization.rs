@@ -3,6 +3,7 @@ use std::sync::Arc;
 use derive_more::Debug;
 use thiserror::Error;
 
+pub use crate::backends::common::gpu_types::shortcut_mode::ShortcutMode;
 use crate::{
     backends::common::{
         Backend, BufferMut, BufferRef, CommandBufferEncoding,
@@ -15,14 +16,6 @@ use crate::{
     safetensors::{ParameterLoaderError, ParameterTree},
     utils::size_for_shape::size_for_shape,
 };
-
-// This was used a lot previously, but is now only used in weaver and confidence heads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShortcutMode {
-    None,
-    Copy,
-    Add,
-}
 
 #[derive(Debug, Error)]
 pub enum NormalizationNewError<B: Backend> {
@@ -41,6 +34,7 @@ pub struct Normalization<B: Backend> {
     hadamard_factors: Option<Arc<B::GlobalGpuBuffer>>,
     input_data_type: DataType,
     output_data_type: DataType,
+    shortcut_mode: ShortcutMode,
     kernel: <B::Kernels as Kernels<B>>::NormalizationKernel,
 }
 
@@ -57,12 +51,6 @@ impl<B: Backend> Normalization<B> {
     ) -> Result<Self, NormalizationNewError<B>> {
         let (hadamard_size, hadamard_factors) = hadamard_factors.map(|rht| (rht.hadamard_size, rht.signs)).unzip();
         assert!(element_count.is_multiple_of(4), "normalization width ({element_count}) must be a multiple of 4");
-        let (copy_to_shortcut, residual_add) = match shortcut_mode {
-            ShortcutMode::None => (false, false),
-            ShortcutMode::Copy => (true, false),
-            ShortcutMode::Add => (true, true),
-        };
-
         let scales = if config.has_scale {
             Some(parameter_tree.read_buffer("scales", &[element_count], DataType::F32).await?)
         } else {
@@ -83,8 +71,7 @@ impl<B: Backend> Normalization<B> {
             false,
             config.subtract_mean,
             config.upcast_mode == UpcastMode::FullLayer,
-            copy_to_shortcut,
-            residual_add,
+            shortcut_mode,
             hadamard_factors.is_some(),
             hadamard_size.unwrap_or(HADAMARD_TRANSFORM_BLOCK_SIZE),
             biases.is_some(),
@@ -101,6 +88,7 @@ impl<B: Backend> Normalization<B> {
             hadamard_factors,
             input_data_type,
             output_data_type,
+            shortcut_mode,
             kernel,
         })
     }
@@ -110,14 +98,21 @@ impl<B: Backend> Normalization<B> {
         input: impl BufferRef<B>,
         row_offset: u32,
         row_count: u32,
-        shortcut: Option<impl BufferMut<B>>,
+        shortcut: Option<&mut B::ScratchBuffer>,
+        residual: Option<B::ScratchBuffer>,
         command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, B::Error> {
         let row_size = size_for_shape(&[self.element_count], self.input_data_type);
         let row_offset_bytes = row_offset as usize * row_size;
         let shortcut = shortcut.map(|shortcut| shortcut.subrange_mut(row_offset_bytes..));
-        let mut output =
-            command_buffer.allocate_scratch_for_shape(&[row_count, self.element_count], self.output_data_type)?;
+        assert_eq!(residual.is_some(), self.shortcut_mode == ShortcutMode::AddAfterNorm);
+
+        let mut output = match residual {
+            Some(stream) => stream,
+            None => {
+                command_buffer.allocate_scratch_for_shape(&[row_count, self.element_count], self.output_data_type)?
+            },
+        };
         self.kernel.encode(
             Some(input.subrange(row_offset_bytes..)),
             self.scales.as_ref(),
@@ -131,7 +126,6 @@ impl<B: Backend> Normalization<B> {
             self.scale_offset.unwrap_or(0.0),
             command_buffer,
         );
-
         Ok(output)
     }
 }

@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBufferEncoding, Kernels,
+        Backend, BufferRef, CommandBufferEncoding, Kernels,
         gpu_types::rope::RoPEKind,
         kernel::{AncestorAttentionKernel, AttentionKernel, AttentionKernelConfig, AttentionPrepareKernel},
     },
@@ -128,7 +128,7 @@ impl<B: Backend> WeaverLayer<B> {
             DATA_TYPE,
             None,
             if add_to_residual {
-                ShortcutMode::Add
+                ShortcutMode::AddBeforeNorm
             } else {
                 ShortcutMode::Copy
             },
@@ -142,7 +142,7 @@ impl<B: Backend> WeaverLayer<B> {
             DATA_TYPE,
             DATA_TYPE,
             None,
-            ShortcutMode::Add,
+            ShortcutMode::AddBeforeNorm,
             norm_config,
             &parameter_tree.subtree("pre_mlp_norm"),
             context,
@@ -184,14 +184,14 @@ impl<B: Backend> WeaverLayer<B> {
     pub fn encode_prefix_attention(
         &self,
         residual_input: impl BufferRef<B>,
-        residual_state: impl BufferMut<B>,
+        residual_state: &mut B::ScratchBuffer,
         rope: &RoPE<B>,
         token_count: u32,
         command_buffer: &mut B::Encoder,
     ) -> Result<PreparedPrefixAttention<B>, WeaverEncodeError<B>> {
         let input = self
             .pre_attention_norm
-            .encode(residual_input, 0, token_count, Some(residual_state), command_buffer)
+            .encode(residual_input, 0, token_count, Some(residual_state), None, command_buffer)
             .map_err(WeaverEncodeError::Backend)?;
         let qkv = self.qkv_projection.encode(input, token_count, command_buffer)?;
         let mut query_codes = command_buffer
@@ -243,14 +243,14 @@ impl<B: Backend> WeaverLayer<B> {
     pub fn encode_post_attention(
         &self,
         attention_output: B::ScratchBuffer,
-        residual_state: impl BufferMut<B>,
+        residual_state: &mut B::ScratchBuffer,
         token_count: u32,
         command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, WeaverEncodeError<B>> {
         let projected_attention = self.out_projection.encode(attention_output, token_count, command_buffer)?;
         let mlp_input = self
             .pre_mlp_norm
-            .encode(&projected_attention, 0, token_count, Some(residual_state), command_buffer)
+            .encode(&projected_attention, 0, token_count, Some(residual_state), None, command_buffer)
             .map_err(WeaverEncodeError::Backend)?;
         self.mlp.encode(mlp_input, &BatchTopology::flat(token_count), command_buffer).map_err(WeaverEncodeError::Mlp)
     }

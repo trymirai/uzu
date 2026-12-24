@@ -296,13 +296,17 @@ impl<B: Backend> Sublayer<B> {
         }
 
         let post_norm = if let Some(norm_config) = &config.post_norm_config {
+            let mode = match residual_config {
+                AnyResidualConfig::AdditiveResidualConfig(_) => ShortcutMode::AddAfterNorm,
+                _ => ShortcutMode::None,
+            };
             Some(
                 Normalization::new(
                     model_dim,
                     data_type,
                     data_type,
                     None,
-                    ShortcutMode::None,
+                    mode,
                     norm_config,
                     &parameter_tree.subtree("post_norm"),
                     context,
@@ -359,7 +363,7 @@ impl<B: Backend> Sublayer<B> {
         body: impl FnOnce(SublayerInput<B>, &mut B::Encoder) -> Result<B::ScratchBuffer, TransformerLayerError<B>>,
     ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
         let row_count = batch_dim.size();
-        self.connection.encode(stream, row_count, self.pre_norm.as_ref(), command_buffer, |input, command_buffer| {
+        let encode_body = |input, command_buffer: &mut B::Encoder| {
             let mut hidden = if let Some(conv) = &self.conv {
                 let SublayerInput::Single(hidden) = input else {
                     // Rejected in `TransformerLayer::new`.
@@ -393,14 +397,16 @@ impl<B: Backend> Sublayer<B> {
                 hidden = output;
             }
 
-            if let Some(post_norm) = &self.post_norm {
-                hidden = post_norm
-                    .encode(&hidden, 0, row_count, None::<&mut B::ScratchBuffer>, command_buffer)
-                    .map_err(TransformerLayerError::Backend)?;
-            }
-
             Ok(hidden)
-        })
+        };
+        self.connection.encode(
+            stream,
+            row_count,
+            self.pre_norm.as_ref(),
+            self.post_norm.as_ref(),
+            command_buffer,
+            encode_body,
+        )
     }
 }
 

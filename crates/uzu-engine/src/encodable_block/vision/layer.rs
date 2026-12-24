@@ -167,7 +167,7 @@ impl<B: Backend> VisionLayer<B> {
 
         let hidden = self
             .pre_attention_norm
-            .encode(&stream, 0, linear_rows, None::<&mut B::ScratchBuffer>, command_buffer)
+            .encode(&stream, 0, linear_rows, None, None, command_buffer)
             .map_err(VisionLayerEncodeError::Backend)?;
 
         let attention = self.attention.encode(SublayerInput::Single(hidden), batch_dim, None, command_buffer)?;
@@ -184,7 +184,7 @@ impl<B: Backend> VisionLayer<B> {
 
         let hidden = self
             .pre_mlp_norm
-            .encode(&stream, 0, linear_rows, None::<&mut B::ScratchBuffer>, command_buffer)
+            .encode(&stream, 0, linear_rows, None, None, command_buffer)
             .map_err(VisionLayerEncodeError::Backend)?;
 
         let mlp = self.mlp.encode(hidden, linear_rows, command_buffer)?;

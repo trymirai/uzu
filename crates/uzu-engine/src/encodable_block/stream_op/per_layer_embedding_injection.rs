@@ -116,7 +116,7 @@ impl<B: Backend> PerLayerEmbeddingInjection<B> {
         let projected = self.projection.encode(activated, row_count, command_buffer)?;
         let normed = self
             .norm
-            .encode(&projected, 0, row_count, None::<&mut B::ScratchBuffer>, command_buffer)
+            .encode(&projected, 0, row_count, None, None, command_buffer)
             .map_err(StreamOpEncodeError::Backend)?;
 
         let elements = row_count * self.model_dim;

@@ -86,7 +86,7 @@ impl<B: Backend> DFlash<B> {
             self.target_feature_projection.encode(packed_target_features, num_tokens, command_buffer)?;
         let normalized_features = self
             .projected_feature_norm
-            .encode(&projected_features, 0, num_tokens, None::<&mut B::ScratchBuffer>, command_buffer)
+            .encode(&projected_features, 0, num_tokens, None, None, command_buffer)
             .map_err(DraftEncodeError::Backend)?;
         Ok(self.state_kv_projection.encode(normalized_features, num_tokens, command_buffer)?)
     }
