@@ -33,8 +33,12 @@ pub fn get_heic_image(
 
     draw_image(&image, &mut pixels, width, height)?;
 
-    // The thumbnail has an alpha channel even when the file has none, so look at the pixels
-    let is_opaque = pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == u8::MAX);
+    // The thumbnail has an alpha channel even when the file has none, so check the source image
+    let source_image = unsafe { source.image_at_index(0, None) }.ok_or(VisionImageError::Heic("decoding failed"))?;
+    let is_opaque = matches!(
+        CGImage::alpha_info(Some(&source_image)),
+        CGImageAlphaInfo::None | CGImageAlphaInfo::NoneSkipFirst | CGImageAlphaInfo::NoneSkipLast
+    );
     let decoded = if is_opaque {
         // CoreGraphics can't draw 8-bit RGB into 3 bytes per pixel, so the buffer has 4: drop the alpha in place.
         for index in 1..width * height {
@@ -79,4 +83,45 @@ fn draw_image(
     let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width as f64, height as f64));
     CGContext::draw_image(Some(&context), rect, Some(image));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_close(
+        actual: &[u8],
+        expected: &[u8],
+    ) {
+        assert_eq!(actual.len(), expected.len());
+        assert!(
+            actual.iter().zip(expected).all(|(&actual, &expected)| actual.abs_diff(expected) <= 4),
+            "{actual:?} is not close to {expected:?}"
+        );
+    }
+
+    #[test]
+    fn opaque_heic_is_rgb() {
+        let bytes = include_bytes!("../../tests/vision/images/opaque.heic");
+        let image = get_heic_image(bytes, image::Limits::default()).unwrap();
+        let DynamicImage::ImageRgb8(image) = image else {
+            panic!("expected RGB, got {:?}", image.color());
+        };
+        assert_eq!(image.dimensions(), (64, 32));
+        assert_close(&image.get_pixel(8, 16).0, &[255, 0, 0]);
+        assert_close(&image.get_pixel(56, 16).0, &[255, 0, 0]);
+    }
+
+    /// The left half is red with 50% alpha, the right half is fully transparent.
+    #[test]
+    fn transparent_heic_is_rgba_with_straight_alpha() {
+        let bytes = include_bytes!("../../tests/vision/images/transparent.heic");
+        let image = get_heic_image(bytes, image::Limits::default()).unwrap();
+        let DynamicImage::ImageRgba8(image) = image else {
+            panic!("expected RGBA, got {:?}", image.color());
+        };
+        assert_eq!(image.dimensions(), (64, 32));
+        assert_close(&image.get_pixel(8, 16).0, &[255, 0, 0, 128]);
+        assert_close(&image.get_pixel(56, 16).0[3..], &[0]);
+    }
 }
