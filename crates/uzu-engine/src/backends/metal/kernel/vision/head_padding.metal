@@ -13,11 +13,13 @@
 //
 // @param input            — heads [rows, head_count * input_head_dim]
 // @param output           — heads [rows, head_count * output_head_dim]
-// @param input_head_dim   — head width of the input, a multiple of VALUES_PER_LANE
-// @param output_head_dim  — head width of the output, a multiple of VALUES_PER_LANE
+// @param input_head_dim   — head width of the input
+// @param output_head_dim  — head width of the output
 // @param length           — number of elements in output, one thread per VALUES_PER_LANE consecutive channels
 template <typename T>
 VARIANTS(T, bfloat)
+REQUIRE(input_head_dim % VALUES_PER_LANE == 0)
+REQUIRE(output_head_dim % VALUES_PER_LANE == 0)
 PUBLIC KERNEL(VisionHeadPadding)(
     const device T* input,
     device T* output,
