@@ -387,7 +387,7 @@ impl<B: Backend> VisionModel<B> {
         // layers
         let batch_dim = BatchTopology::image(grid, 0..encoder_rows);
         for layer in self.layers.iter() {
-            stream = layer.encode(stream, &batch_dim, command_buffer)?;
+            stream = layer.encode(stream, &batch_dim, None, command_buffer)?;
         }
 
         // merger
