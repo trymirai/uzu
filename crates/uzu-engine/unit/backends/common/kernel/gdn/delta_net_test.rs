@@ -10,8 +10,10 @@ use crate::{
             Backend, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context, Kernels,
             gpu_types::activation_type::ActivationType,
             kernel::{
-                DeltaNetConvPackKernel, DeltaNetConvScanKernel, DeltaNetConvUpdateKernel, DeltaNetNormGateKernel,
-                DeltaNetPrefillKernel, DeltaNetPrefillPrepKernel, DeltaNetUpdateKernel,
+                ActivationFormat, ActivationQuantization, ActivationTransform, DeltaNetConvPackKernel,
+                DeltaNetConvScanKernel, DeltaNetConvUpdateKernel, DeltaNetNormGateKernel, DeltaNetPrefillKernel,
+                DeltaNetPrefillPrepKernel, DeltaNetUpdateKernel, activation_transform::SUPPORTED_HADAMARD_BLOCK_SIZES,
+                matmul::Int8CodeLayout,
             },
         },
         cpu::Cpu,
@@ -19,7 +21,7 @@ use crate::{
     data_type::{DataType, DataTypeRepr},
     tests::helpers::{
         buffer_prefix_to_vec, buffer_to_vec, create_buffer, create_buffer_with_data, for_each_backend,
-        for_each_non_cpu_backend,
+        for_each_non_cpu_backend, submit_command_buffer,
     },
 };
 
@@ -407,10 +409,6 @@ fn run_prefill_with_norm_gate_typed<B: Backend, T: DataTypeRepr>(
         head_k_dim as u32,
     )
     .unwrap();
-    let norm_k =
-        <<B as Backend>::Kernels as Kernels<B>>::DeltaNetNormGateKernel::new(&context, T::data_type(), act_type)
-            .unwrap();
-
     let mut command_buffer = context.create_command_buffer(None, None).expect("Failed to create command buffer");
     prep_k.encode(
         &in_proj_array,
@@ -444,21 +442,68 @@ fn run_prefill_with_norm_gate_typed<B: Backend, T: DataTypeRepr>(
         num_dv_groups,
         &mut command_buffer,
     );
-    norm_k.encode(
-        &mut out_array,
-        &in_proj_array,
-        &norm_weight_array,
-        num_v_heads as u32,
-        head_v_dim as u32,
-        value_dim as u32,
-        conv_dim as u32,
-        total_proj_dim as u32,
-        1e-6f32,
-        1.0,
-        suffix_len as u32,
-        &mut command_buffer,
-    );
-    block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
+    let mut norm_gate = |size,
+                         codes: Option<&mut B::GlobalGpuBuffer>,
+                         scales: Option<&mut B::GlobalGpuBuffer>,
+                         signs: Option<&B::GlobalGpuBuffer>| {
+        <B::Kernels as Kernels<B>>::DeltaNetNormGateKernel::new(&context, T::data_type(), act_type, size)
+            .unwrap()
+            .encode(
+                &mut out_array,
+                &in_proj_array,
+                &norm_weight_array,
+                codes,
+                scales,
+                signs,
+                num_v_heads as u32,
+                head_v_dim as u32,
+                value_dim as u32,
+                conv_dim as u32,
+                total_proj_dim as u32,
+                1e-6,
+                1.0,
+                suffix_len as u32,
+                &mut command_buffer,
+            );
+    };
+    // The fused path leaves the prefill output intact for the in-place reference below.
+    let int8 = (B::NAME == "metal").then(|| {
+        let signs = create_buffer_with_data::<B, i32>(&context, &[1, -1, 1].repeat(value_dim.div_ceil(3))[..value_dim]);
+        let outputs = SUPPORTED_HADAMARD_BLOCK_SIZES.map(|size| {
+            let mut codes = create_buffer::<B, i8>(&context, suffix_len * value_dim);
+            let mut scales = create_buffer::<B, f32>(&context, suffix_len * num_v_heads);
+            norm_gate(size, Some(&mut codes), Some(&mut scales), Some(&signs));
+            (size, codes, scales)
+        });
+        (signs, outputs)
+    });
+    norm_gate(0, None, None, None);
+    submit_command_buffer(command_buffer);
+
+    if let Some((signs, outputs)) = int8 {
+        let dim = head_v_dim as u32;
+        let quantization = ActivationQuantization::new(dim, dim, false, Int8CodeLayout::Sequential).unwrap();
+        let mut expected_codes = create_buffer::<B, i8>(&context, suffix_len * value_dim);
+        let mut expected_scales = create_buffer::<B, f32>(&context, suffix_len * num_v_heads);
+        for (size, codes, scales) in outputs {
+            let mut cmd = context.create_command_buffer(None, None).unwrap();
+            ActivationTransform::<B>::quantize(&context, T::data_type(), size, ActivationFormat::Int8(quantization))
+                .unwrap()
+                .encode_quantize(
+                    &out_array,
+                    &mut expected_codes,
+                    &mut expected_scales,
+                    None::<&mut B::GlobalGpuBuffer>,
+                    Some(&signs),
+                    suffix_len as u32,
+                    value_dim as u32,
+                    &mut cmd,
+                );
+            submit_command_buffer(cmd);
+            assert_eq!(buffer_to_vec::<B, i8>(&context, &codes), buffer_to_vec::<B, i8>(&context, &expected_codes));
+            assert_eq!(buffer_to_vec::<B, f32>(&context, &scales), buffer_to_vec::<B, f32>(&context, &expected_scales));
+        }
+    }
 
     let out: Vec<T> = buffer_to_vec(&*context, &out_array);
     let out = out.into_iter().map(|value| value.to_f32().expect("output to f32")).collect();
@@ -753,6 +798,7 @@ fn bench_delta_net_prefill() {
         &context,
         DataType::BF16,
         ActivationType::SILU,
+        0,
     )
     .unwrap();
 
@@ -825,6 +871,9 @@ fn bench_delta_net_prefill() {
             &mut out_array,
             &in_proj_array,
             &norm_weight_array,
+            None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
+            None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
             num_v_heads as u32,
             head_v_dim as u32,
             value_dim as u32,

@@ -9,7 +9,7 @@ use crate::{
             DeltaNetConvPackKernel, DeltaNetConvScanKernel, DeltaNetConvUpdateKernel, DeltaNetNormGateKernel,
             DeltaNetPrefillKernel, DeltaNetPrefillPrepKernel, DeltaNetUpdateKernel, StateAdvanceKernel,
             delta_net_chunked_prefill::{DeltaNetChunkedPrefill, DeltaNetChunkedPrefillArgs},
-            delta_net_tree_verify::DeltaNetTreeVerify as DeltaNetTreeVerifyTrait,
+            delta_net_tree_verify::DeltaNetTreeVerify,
             matmul::{ActivationFormat, MatmulA},
         },
     },
@@ -17,7 +17,7 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
-        linear::{InputPreparationMode, InputRhtParameters, Linear, LinearBlockError, OutputBasis},
+        linear::{InputPreparationMode, InputRhtParameters, Linear, LinearBlockError, LinearInput, OutputBasis},
         mixer::{
             Mixer, MixerEncodeError, MixerState,
             delta_net::tree_verify::{TreeVerifyEncodeArguments, TreeVerifyNewArguments},
@@ -110,6 +110,11 @@ impl<B: Backend> MixerState<B> for DeltaNetState<B> {
     }
 }
 
+struct NormGateWithInt8Output<B: Backend> {
+    kernel: <B::Kernels as Kernels<B>>::DeltaNetNormGateKernel,
+    rht: InputRhtParameters<B>,
+}
+
 pub struct DeltaNet<B: Backend> {
     num_heads: u32,
     head_dim: u32,
@@ -135,11 +140,11 @@ pub struct DeltaNet<B: Backend> {
     delta_net_update: <B::Kernels as Kernels<B>>::DeltaNetUpdateKernel,
     delta_net_prefill_prep: <B::Kernels as Kernels<B>>::DeltaNetPrefillPrepKernel,
     delta_net_prefill: <B::Kernels as Kernels<B>>::DeltaNetPrefillKernel,
-    delta_net_norm_gate: <B::Kernels as Kernels<B>>::DeltaNetNormGateKernel,
+    norm_gate: <B::Kernels as Kernels<B>>::DeltaNetNormGateKernel,
+    norm_gate_with_int8_output: Option<NormGateWithInt8Output<B>>,
     tree_verify: Option<<B::Kernels as Kernels<B>>::DeltaNetTreeVerify>,
     chunked: Option<<B::Kernels as Kernels<B>>::DeltaNetChunkedPrefill>,
     out_projection: Box<dyn Linear<B>>,
-    out_input_rht: Option<InputRhtParameters<B>>,
 }
 
 #[derive(Debug, Error)]
@@ -250,12 +255,7 @@ impl<B: Backend> DeltaNet<B> {
         let delta_net_prefill =
             <B::Kernels as Kernels<B>>::DeltaNetPrefillKernel::new(context, outer_data_type, config.head_dim)
                 .map_err(DeltaNetNewError::Backend)?;
-        let delta_net_norm_gate = <B::Kernels as Kernels<B>>::DeltaNetNormGateKernel::new(
-            context,
-            outer_data_type,
-            config.output_gate.act_type(),
-        )
-        .map_err(DeltaNetNewError::Backend)?;
+
         let (out_projection, out_input) = <dyn Linear<B>>::new_with_input_preparation(
             value_dim,
             hidden_dim,
@@ -269,25 +269,38 @@ impl<B: Backend> DeltaNet<B> {
             context,
         )
         .await?;
-        let out_input_rht = out_input.and_then(|input| {
-            if let ActivationFormat::Int8(quantization) = input.activation_format
-                && <<B::Kernels as Kernels<B>>::DeltaNetTreeVerify as DeltaNetTreeVerifyTrait<B>>::writes_out_input()
-                && quantization.sum_group_size().is_none()
-                && !quantization.code_layout().is_grouped_by_nibble()
-            {
-                Some(input.rht)
-            } else {
-                None
-            }
-        });
+        let new_norm_gate = |hadamard_size| {
+            <B::Kernels as Kernels<B>>::DeltaNetNormGateKernel::new(
+                context,
+                outer_data_type,
+                config.output_gate.act_type(),
+                hadamard_size,
+            )
+            .map_err(DeltaNetNewError::Backend)
+        };
+        let norm_gate = new_norm_gate(0)?;
+        let norm_gate_with_int8_output = if let Some(input) = out_input
+            && let ActivationFormat::Int8(quantization) = input.activation_format
+            && <B::Kernels as Kernels<B>>::DeltaNetTreeVerify::writes_out_input()
+            && quantization.sum_group_size().is_none()
+            && !quantization.code_layout().is_grouped_by_nibble()
+        {
+            Some(NormGateWithInt8Output {
+                kernel: new_norm_gate(input.rht.hadamard_size)?,
+                rht: input.rht,
+            })
+        } else {
+            None
+        };
+
         // Tree verification loads four channels at a time (even head count) and keeps q / k tiles of up to 32 nodes in
         // threadgroup memory, which f32 does not fit.
         let tree_verify = if outer_data_type == DataType::BF16
             && config.num_heads.is_multiple_of(2)
-            && <<B::Kernels as Kernels<B>>::DeltaNetTreeVerify as DeltaNetTreeVerifyTrait<B>>::is_supported(context)
+            && <B::Kernels as Kernels<B>>::DeltaNetTreeVerify::is_supported(context)
         {
             Some(
-                <<B::Kernels as Kernels<B>>::DeltaNetTreeVerify as DeltaNetTreeVerifyTrait<B>>::new(
+                <B::Kernels as Kernels<B>>::DeltaNetTreeVerify::new(
                     context,
                     &TreeVerifyNewArguments {
                         data_type: outer_data_type,
@@ -296,7 +309,9 @@ impl<B: Backend> DeltaNet<B> {
                         head_v_dim: config.value_head_dim,
                         has_conv_bias: conv_config.has_biases,
                         act_type: config.output_gate.act_type(),
-                        output_hadamard_size: out_input_rht.as_ref().map_or(0, |rht| rht.hadamard_size),
+                        output_hadamard_size: norm_gate_with_int8_output
+                            .as_ref()
+                            .map_or(0, |gate| gate.rht.hadamard_size),
                     },
                 )
                 .map_err(DeltaNetNewError::Backend)?,
@@ -339,11 +354,11 @@ impl<B: Backend> DeltaNet<B> {
                 delta_net_update,
                 delta_net_prefill_prep,
                 delta_net_prefill,
-                delta_net_norm_gate,
+                norm_gate,
+                norm_gate_with_int8_output,
                 tree_verify,
                 chunked,
                 out_projection,
-                out_input_rht,
             },
             in_projection_input_hadamard_factors,
         ))
@@ -374,7 +389,7 @@ impl<B: Backend> DeltaNet<B> {
             .map_err(MixerEncodeError::Backend)?;
 
         let (mut out_codes, mut out_scales) = (None, None);
-        if self.out_input_rht.is_some() {
+        if self.norm_gate_with_int8_output.is_some() {
             out_codes = Some(
                 command_buffer
                     .allocate_scratch_for_shape(&[tree_size, self.value_dim], DataType::I8)
@@ -408,7 +423,7 @@ impl<B: Backend> DeltaNet<B> {
                     tree_size,
                     output_codes: out_codes.as_mut(),
                     output_scales: out_scales.as_mut(),
-                    output_signs: self.out_input_rht.as_ref().map(|rht| &*rht.signs),
+                    output_signs: self.norm_gate_with_int8_output.as_ref().map(|gate| &*gate.rht.signs),
                 },
                 command_buffer,
             )
@@ -462,6 +477,58 @@ impl<B: Backend> DeltaNet<B> {
         self.encode_flat(in_projected, batch_dim.size(), &mut conv_state, &mut ssm_state, command_buffer)
     }
 
+    fn encode_norm_gate(
+        &self,
+        mut delta_output: B::ScratchBuffer,
+        in_projected: &B::ScratchBuffer,
+        suffix_length: u32,
+        command_buffer: &mut Encoder<B>,
+    ) -> Result<LinearInput<B>, B::Error> {
+        let mut encode = |kernel: &<B::Kernels as Kernels<B>>::DeltaNetNormGateKernel,
+                          codes,
+                          scales,
+                          signs,
+                          command_buffer: &mut Encoder<B>| {
+            kernel.encode(
+                &mut delta_output,
+                in_projected,
+                &self.norm_weight,
+                codes,
+                scales,
+                signs,
+                self.num_heads,
+                self.value_head_dim,
+                self.value_dim,
+                self.conv_dim,
+                self.total_proj_dim,
+                self.norm_epsilon,
+                self.output_gate_alpha,
+                suffix_length,
+                command_buffer,
+            );
+        };
+
+        if let Some(gate) = &self.norm_gate_with_int8_output
+            && let ActivationFormat::Int8(quantization) =
+                self.out_projection.select_activation_format(suffix_length, None, command_buffer.context())
+        {
+            let mut values =
+                command_buffer.allocate_scratch_for_shape(&[suffix_length, self.value_dim], DataType::I8)?;
+            let mut scales =
+                command_buffer.allocate_scratch_for_shape(&[suffix_length, self.num_heads], INNER_DATA_TYPE)?;
+            encode(&gate.kernel, Some(&mut values), Some(&mut scales), Some(&*gate.rht.signs), command_buffer);
+            return Ok(MatmulA::Int8Symmetric {
+                values,
+                scales,
+                group_sums: None,
+                quantization,
+            });
+        }
+
+        encode(&self.norm_gate, None, None, None, command_buffer);
+        Ok(MatmulA::full_precision(delta_output))
+    }
+
     fn encode_flat(
         &self,
         mut in_projected: B::ScratchBuffer,
@@ -473,7 +540,7 @@ impl<B: Backend> DeltaNet<B> {
         let mut delta_output = command_buffer
             .allocate_scratch_for_shape(&[suffix_length, self.value_dim], self.outer_data_type)
             .map_err(MixerEncodeError::Backend)?;
-        if suffix_length == 1 {
+        let input = if suffix_length == 1 {
             self.conv_update.encode(
                 &self.conv_weight,
                 self.conv_bias.as_ref(),
@@ -501,6 +568,7 @@ impl<B: Backend> DeltaNet<B> {
                 self.output_gate_alpha,
                 command_buffer,
             );
+            MatmulA::full_precision(delta_output)
         } else {
             let conv_tile_tokens = suffix_length.div_ceil(CONV_TILES).max(CONV_MIN_TILE_TOKENS);
             debug_assert!(conv_tile_tokens >= self.kernel_size - 1);
@@ -594,23 +662,11 @@ impl<B: Backend> DeltaNet<B> {
                     command_buffer,
                 );
             }
-            self.delta_net_norm_gate.encode(
-                &mut delta_output,
-                &in_projected,
-                &self.norm_weight,
-                self.num_heads,
-                self.value_head_dim,
-                self.value_dim,
-                self.conv_dim,
-                self.total_proj_dim,
-                self.norm_epsilon,
-                self.output_gate_alpha,
-                suffix_length,
-                command_buffer,
-            );
-        }
+            self.encode_norm_gate(delta_output, &in_projected, suffix_length, command_buffer)
+                .map_err(MixerEncodeError::Backend)?
+        };
 
-        Ok(self.out_projection.encode(delta_output, suffix_length, command_buffer)?)
+        Ok(self.out_projection.encode_input(input, suffix_length, command_buffer)?)
     }
 }
 

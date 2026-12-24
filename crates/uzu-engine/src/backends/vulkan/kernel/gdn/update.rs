@@ -1,7 +1,7 @@
 use crate::{
     backends::{
         common::{
-            BufferMut, BufferRef,
+            Backend, BufferMut, BufferRef,
             gpu_types::activation_type::ActivationType,
             kernel::{DeltaNetNormGateKernel, DeltaNetUpdateKernel},
         },
@@ -27,7 +27,7 @@ impl DeltaNetUpdateKernel<Vulkan> for VkDeltaNetUpdateKernel {
     ) -> Result<Self, Error> {
         Ok(Self {
             update: DeltaNetUpdateVulkanKernel::new(context, data_type, head_k_dim)?,
-            norm_gate: DeltaNetNormGateVulkanKernel::new(context, data_type, act_type)?,
+            norm_gate: DeltaNetNormGateVulkanKernel::new(context, data_type, act_type, 0)?,
         })
     }
 
@@ -66,6 +66,9 @@ impl DeltaNetUpdateKernel<Vulkan> for VkDeltaNetUpdateKernel {
             out,
             in_proj,
             norm_weight,
+            None::<&mut <Vulkan as Backend>::ScratchBuffer>,
+            None::<&mut <Vulkan as Backend>::ScratchBuffer>,
+            None::<&<Vulkan as Backend>::ScratchBuffer>,
             num_v_heads,
             head_v_dim,
             value_dim,
