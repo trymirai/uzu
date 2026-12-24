@@ -120,6 +120,27 @@ impl<B: Backend> KVCache<B> {
     }
 }
 
+pub(super) fn allocate_sparse_or_dense<B: Backend>(
+    context: &B::Context,
+    bytes: usize,
+) -> Result<Box<dyn GpuBuffer<B>>, B::Error> {
+    Ok(if context.device_capabilities().contains(DeviceCapabilities::SPARSE_BUFFERS) {
+        Box::new(context.create_sparse_buffer(bytes)?)
+    } else {
+        Box::new(context.create_buffer_gpu(bytes)?)
+    })
+}
+
+pub(super) fn map_sparse<B: Backend>(
+    buffer: &mut dyn GpuBuffer<B>,
+    bytes: usize,
+) -> Result<(), B::Error> {
+    match (buffer as &mut dyn Any).downcast_mut::<B::SparseBuffer>() {
+        Some(sparse) => sparse.map(bytes),
+        None => Ok(()),
+    }
+}
+
 pub struct AttentionState<B: Backend> {
     pub indexer: Option<IndexerCache<B>>,
     cache: KVCacheState,
@@ -169,18 +190,11 @@ impl<B: Backend> AttentionState<B> {
         let max_elements = max_prefix_elements + ATTENTION_SUFFIX_CAPACITY;
         let code_bytes = layout.code_bytes(max_elements);
         let scale_bytes = layout.scale_bytes(max_elements);
-        let allocate = |bytes| -> Result<Box<dyn GpuBuffer<B>>, B::Error> {
-            Ok(if context.device_capabilities().contains(DeviceCapabilities::SPARSE_BUFFERS) {
-                Box::new(context.create_sparse_buffer(bytes)?)
-            } else {
-                Box::new(context.create_buffer_gpu(bytes)?)
-            })
-        };
         let kv = KVCache {
-            k_codes: allocate(code_bytes)?,
-            v_codes: allocate(code_bytes)?,
-            k_scales: allocate(scale_bytes)?,
-            v_scales: allocate(scale_bytes)?,
+            k_codes: allocate_sparse_or_dense(context, code_bytes)?,
+            v_codes: allocate_sparse_or_dense(context, code_bytes)?,
+            k_scales: allocate_sparse_or_dense(context, scale_bytes)?,
+            v_scales: allocate_sparse_or_dense(context, scale_bytes)?,
             layout,
         };
         let kv_cache_update = <B::Kernels as Kernels<B>>::KVCacheUpdateKernel::new(
@@ -227,19 +241,18 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
     ) -> Result<(), B::Error> {
         assert!(suffix_length <= ATTENTION_SUFFIX_CAPACITY, "suffix exceeds capacity");
 
-        let map = |buffer: &mut dyn GpuBuffer<B>, bytes: usize| -> Result<(), B::Error> {
-            match (buffer as &mut dyn Any).downcast_mut::<B::SparseBuffer>() {
-                Some(sparse) => sparse.map(bytes),
-                None => Ok(()),
-            }
-        };
-        let elements_required = self.cache.required_prefix_len(context_length) + suffix_length;
+        let prefix_length = self.cache.required_prefix_len(context_length);
+        let elements_required = prefix_length + suffix_length;
         let code_bytes = self.kv.layout.code_bytes(elements_required);
         let scale_bytes = self.kv.layout.scale_bytes(elements_required);
-        map(self.kv.k_codes.as_mut(), code_bytes)?;
-        map(self.kv.v_codes.as_mut(), code_bytes)?;
-        map(self.kv.k_scales.as_mut(), scale_bytes)?;
-        map(self.kv.v_scales.as_mut(), scale_bytes)
+        map_sparse(self.kv.k_codes.as_mut(), code_bytes)?;
+        map_sparse(self.kv.v_codes.as_mut(), code_bytes)?;
+        map_sparse(self.kv.k_scales.as_mut(), scale_bytes)?;
+        map_sparse(self.kv.v_scales.as_mut(), scale_bytes)?;
+        if let Some(indexer) = &mut self.indexer {
+            indexer.prepare(prefix_length, suffix_length)?;
+        }
+        Ok(())
     }
 
     fn encode_accept(
