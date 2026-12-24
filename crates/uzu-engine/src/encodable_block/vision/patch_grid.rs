@@ -82,8 +82,8 @@ pub(super) fn patch_grid(
             image.width.checked_next_multiple_of(block_size).ok_or(VisionImageError::ImageTooLarge)?,
             image.height.checked_next_multiple_of(block_size).ok_or(VisionImageError::ImageTooLarge)?,
         ),
-        AnyImageSizeConfig::ImageResizeToTokenBudgetConfig(_) => {
-            panic!("TODO agolokoz: implement")
+        AnyImageSizeConfig::ImageResizeToTokenBudgetConfig(config) => {
+            token_budget_size(image.width, image.height, block_size, config.max_tokens)?
         },
     };
     if width == 0 || height == 0 {
@@ -155,6 +155,48 @@ fn target_size(
     }
 
     Ok((new_width as u32, new_height as u32))
+}
+
+/// Picks the image size as `smart_resize` of HF Muse Glimmer does:
+/// 1. the sides in blocks of `block_size` scale down to `max_tokens` blocks, keeping the aspect ratio
+/// 2. each side rounds down or up, to the grid within `max_tokens` with the closest aspect ratio
+fn token_budget_size(
+    source_width: u32,
+    source_height: u32,
+    block_size: u32,
+    max_tokens: u32,
+) -> Result<(u32, u32), VisionImageError> {
+    let source_width = f64::from(source_width);
+    let source_height = f64::from(source_height);
+    let max_tokens = f64::from(max_tokens);
+
+    // calculate rows and columns of block_size
+    let mut columns = source_width / f64::from(block_size);
+    let mut rows = source_height / f64::from(block_size);
+    if rows * columns > max_tokens {
+        let scale = (max_tokens / (rows * columns)).sqrt();
+        columns *= scale;
+        rows *= scale;
+    }
+
+    // find most suitable rounded rows and columns
+    let source_ratio = source_height / source_width;
+    let aspect_error = |(columns, rows): (f64, f64)| (rows / columns - source_ratio).abs();
+    let pairs = vec![
+        (columns.floor(), rows.floor()),
+        (columns.ceil(), rows.floor()),
+        (columns.floor(), rows.ceil()),
+        (columns.ceil(), rows.ceil()),
+    ];
+    let (columns, rows) = pairs
+        .into_iter()
+        .filter(|&(columns, rows)| columns >= 1.0 && rows >= 1.0 && columns * rows <= max_tokens)
+        .min_by(|&left, &right| aspect_error(left).total_cmp(&aspect_error(right)))
+        .unwrap_or((columns.round_ties_even().max(1.0), rows.round_ties_even().max(1.0)));
+
+    let width = (columns as u32).checked_mul(block_size).ok_or(VisionImageError::ImageTooLarge)?;
+    let height = (rows as u32).checked_mul(block_size).ok_or(VisionImageError::ImageTooLarge)?;
+    Ok((width, height))
 }
 
 #[cfg(test)]

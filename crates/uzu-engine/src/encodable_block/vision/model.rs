@@ -7,7 +7,10 @@ use crate::{
         common::{
             BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, GpuBuffer, Kernels,
             gpu_types::vision::{AlphaBackground, ENCODER_IMAGE_CHANNELS, PixelLayout},
-            kernel::{VisionImagePreprocessKernel, VisionPatchifyKernel, vision_resize::ResizeTable},
+            kernel::{
+                VisionImagePreprocessKernel, VisionPatchifyKernel,
+                vision_resize::{ResizeFilter, ResizeTable},
+            },
         },
     },
     config::vision::{
@@ -94,6 +97,7 @@ pub struct VisionModel<B: Backend> {
     data_type: DataType,
     alpha_background: AlphaBackground,
     pad_pixels: bool,
+    resize_filter: ResizeFilter,
     image_mean: B::GlobalGpuBuffer,
     image_std: B::GlobalGpuBuffer,
     image_preprocess_rgb: <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel,
@@ -155,6 +159,12 @@ impl<B: Backend> VisionModel<B> {
                 return Err(VisionLoadError::UnsupportedPaddingValue(config.padding_value));
             },
             AnyImageSizeConfig::ImageResizeToTokenBudgetConfig(_) => false,
+        };
+        let resize_filter = match &config.preprocessing_config.image_size_config {
+            AnyImageSizeConfig::ImageResizeToTokenBudgetConfig(_) => ResizeFilter::Lanczos3,
+            AnyImageSizeConfig::ImageResizeConfig(_) | AnyImageSizeConfig::ImageResizePaddingConfig(_) => {
+                ResizeFilter::CatmullRom
+            },
         };
 
         let solid_background = alpha_background.cell_size == 0;
@@ -289,6 +299,7 @@ impl<B: Backend> VisionModel<B> {
             data_type,
             alpha_background,
             pad_pixels,
+            resize_filter,
             image_mean,
             image_std,
             image_preprocess_rgb,
@@ -419,8 +430,8 @@ impl<B: Backend> VisionModel<B> {
             .allocate_scratch((width * height * ENCODER_IMAGE_CHANNELS) as usize)
             .map_err(VisionEncodeError::Backend)?;
 
-        let x_table = ResizeTable::new(image.width, width);
-        let y_table = ResizeTable::new(image.height, height);
+        let x_table = ResizeTable::new(self.resize_filter, image.width, width);
+        let y_table = ResizeTable::new(self.resize_filter, image.height, height);
         let x_windows =
             command_buffer.allocate_constant_from_slice(&x_table.windows).map_err(VisionEncodeError::Backend)?;
         let x_weights =
