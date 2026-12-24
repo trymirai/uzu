@@ -5,8 +5,10 @@ use itertools::Itertools;
 use proc_macro2::TokenStream;
 use quote::{ToTokens, format_ident, quote};
 use syn::{
-    Expr, FnArg, GenericArgument, GenericParam, Ident, Item, ItemFn, PathArguments, Type, punctuated::Punctuated,
-    token::Comma, visit_mut::VisitMut,
+    Expr, FnArg, GenericArgument, GenericParam, Ident, Item, ItemFn, Pat, PathArguments, Type,
+    parse::{Parse, ParseStream},
+    token::Comma,
+    visit_mut::VisitMut,
 };
 
 use crate::common::{
@@ -165,13 +167,8 @@ impl CpuCompiler {
         source_path: PathBuf,
         gpu_type_paths: &GpuTypePaths,
     ) -> anyhow::Result<(KernelPath, Box<[Kernel]>)> {
-        let src_rel_path: KernelPath = source_path
-            .strip_prefix(&self.src_dir)
-            .context("source is not in src_dir")?
-            .with_extension("")
-            .components()
-            .map(|component| component.as_os_str().to_str().unwrap().to_string())
-            .collect();
+        let relative_path = source_path.strip_prefix(&self.src_dir).context("source is not in src_dir")?;
+        let kernel_path = KernelPath::from_source(relative_path)?;
 
         let source_contents = fs::read_to_string(&source_path).context("cannot read the source file")?;
         let source_ast = syn::parse_file(&source_contents).context("cannot parse ast")?;
@@ -190,7 +187,7 @@ impl CpuCompiler {
             })
             .collect::<anyhow::Result<_>>()?;
 
-        Ok((src_rel_path, kernels))
+        Ok((kernel_path, kernels))
     }
 
     fn compile_kernel(
@@ -203,31 +200,23 @@ impl CpuCompiler {
         let mut function_constraints: Vec<Expr> = Vec::new();
 
         for attr in ifn.attrs {
-            match attr.path().get_ident().map(|i| i.to_string()).as_ref().map(|s| s.as_ref()) {
-                Some("kernel") => {
-                    if kernel_ident.is_some() {
-                        bail!("Multiple kernel attributes!");
-                    }
-
-                    kernel_ident = Some(attr.parse_args::<Ident>().context("cannot parse kernel attribute arg")?);
-                },
-                Some("variants") => {
-                    let mut args = attr
-                        .parse_args_with(Punctuated::<Expr, Comma>::parse_terminated)
-                        .context("cannot parse variants attribute args")?
-                        .into_iter();
-
-                    function_variants.push((
-                        syn::parse2::<Ident>(args.next().context("variant must have a name")?.into_token_stream())
-                            .unwrap(),
-                        args.collect::<Box<[_]>>(),
-                    ));
-                },
-                Some("constraint") => {
-                    let expr = attr.parse_args::<Expr>().context("cannot parse constraint attribute")?;
-                    function_constraints.push(expr);
-                },
-                _ => {},
+            if attr.path().is_ident("kernel") {
+                anyhow::ensure!(kernel_ident.is_none(), "Multiple kernel attributes!");
+                kernel_ident = Some(attr.parse_args::<Ident>().context("cannot parse kernel attribute arg")?);
+            } else if attr.path().is_ident("variants") {
+                let variants = attr
+                    .parse_args_with(|input: ParseStream| {
+                        let name = input.parse::<Ident>()?;
+                        if !input.is_empty() {
+                            input.parse::<Comma>()?;
+                        }
+                        let values = input.parse_terminated(Expr::parse, Comma)?;
+                        Ok((name, values.into_iter().collect::<Box<[_]>>()))
+                    })
+                    .context("cannot parse variants attribute args")?;
+                function_variants.push(variants);
+            } else if attr.path().is_ident("constraint") {
+                function_constraints.push(attr.parse_args::<Expr>().context("cannot parse constraint attribute")?);
             }
         }
 
@@ -266,14 +255,23 @@ impl CpuCompiler {
                     bail!("self argument in a kernel is not supported");
                 };
 
-                let name = syn::parse2(argument.pat.into_token_stream()).context("cannot parse the argument name")?;
+                let Pat::Ident(name) = *argument.pat else {
+                    bail!("kernel argument must be an identifier");
+                };
+                anyhow::ensure!(
+                    name.by_ref.is_none() && name.mutability.is_none() && name.subpat.is_none(),
+                    "kernel argument must be a plain identifier"
+                );
 
                 let specialize = argument.attrs.iter().any(|attr| attr.path().is_ident("specialize"));
 
                 let conditional = argument
                     .attrs
                     .iter()
-                    .find_map(|attr| attr.path().is_ident("optional").then(|| attr.parse_args::<Expr>().unwrap()));
+                    .find(|attr| attr.path().is_ident("optional"))
+                    .map(|attr| attr.parse_args::<Expr>())
+                    .transpose()
+                    .context("cannot parse optional attribute")?;
 
                 let ty = if specialize {
                     FunctionArgumentType::Specialization(*argument.ty)
@@ -281,30 +279,25 @@ impl CpuCompiler {
                     let Type::Path(ty) = *argument.ty else {
                         bail!("conditional argument must be a type path");
                     };
-                    if ty.path.segments.len() != 1 {
+                    let Ok(seg) = ty.path.segments.into_iter().exactly_one() else {
                         bail!("conditional argument type path must have one segment");
-                    }
-                    let seg = &ty.path.segments[0];
+                    };
                     if seg.ident != "Option" {
                         bail!("conditional argument type must be Option<...>");
                     }
-                    let PathArguments::AngleBracketed(option_arguments) = &seg.arguments else {
+                    let PathArguments::AngleBracketed(option_arguments) = seg.arguments else {
                         bail!("conditional argument type must be angle bracketed");
                     };
-                    if option_arguments.args.len() != 1 {
-                        bail!("conditional argument type Option must have one generic argument");
-                    }
-                    let generic_argument = &option_arguments.args[0];
-                    let GenericArgument::Type(inner_ty) = generic_argument else {
-                        bail!("conditional argument type Option must have a type argument")
+                    let Ok(GenericArgument::Type(inner_ty)) = option_arguments.args.into_iter().exactly_one() else {
+                        bail!("conditional argument type Option must have exactly one type argument");
                     };
-                    Self::parse_type(inner_ty.clone()).context("failed to parse conditional argument type")?
+                    Self::parse_type(inner_ty).context("failed to parse conditional argument type")?
                 } else {
                     Self::parse_type(*argument.ty).context("failed to parse argument type")?
                 };
 
                 Ok(FunctionArgument {
-                    name,
+                    name: name.ident,
                     conditional,
                     ty,
                 })

@@ -1,5 +1,6 @@
 #include "../common/dsl.h"
 
+REQUIRE(model_dim % 8 == 0)
 KERNEL(MoePrepareRouter)(
     const device uint4* source,
     device uint4* packed,
@@ -14,6 +15,8 @@ KERNEL(MoePrepareRouter)(
   packed[size_t(stripe_start) * experts + row * stripe_width + column - stripe_start] = source[packet];
 }
 
+REQUIRE(input_dim % 32 == 0)
+REQUIRE(output_dim % 16 == 0)
 KERNEL(MoePrepareExperts)(
     const device uint* source,
     device uint* packed,

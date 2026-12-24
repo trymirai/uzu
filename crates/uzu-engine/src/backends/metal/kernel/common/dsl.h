@@ -14,6 +14,7 @@ using namespace metal;
 #define VARIANTS(TYPENAME, ...) DSL_META("dsl.variants", #TYPENAME, #__VA_ARGS__)
 #define AUTOVARIANTS(NAME, EXPR, ...) DSL_META("dsl.autovariants", #NAME, UZU_XSTR(EXPR), #__VA_ARGS__)
 #define CONSTRAINT(C) DSL_META("dsl.constraint", UZU_XSTR(C))
+#define REQUIRE(R) DSL_META("dsl.require", UZU_XSTR(R))
 #define PUBLIC DSL_META("dsl.public")
 #define PERSISTENT DSL_META("dsl.persistent")
 #define KERNEL(NAME) DSL_META("dsl.kernel") void NAME

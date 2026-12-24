@@ -1,5 +1,4 @@
 use std::{
-    convert::Infallible,
     path::Path,
     sync::{Arc, Weak, mpsc},
     thread,
@@ -91,7 +90,7 @@ impl Context<Cpu> for CpuContext {
     fn start_capture(
         &self,
         _output_path: &Path,
-    ) -> Result<Infallible, CpuError> {
+    ) -> Result<!, CpuError> {
         Err(CpuError::NotSupported)
     }
 

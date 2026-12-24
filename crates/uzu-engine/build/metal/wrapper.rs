@@ -309,7 +309,7 @@ fn kernel_wrappers(
         let underlying_call = format!("{underlying_name}({underlying_arguments})");
 
         let wrapper_body =
-            shared_definitions.chain(once(underlying_call)).map(|l| format!("  {l};\n")).collect::<Vec<_>>().join("");
+            shared_definitions.chain(once(underlying_call)).map(|l| format!("  {l};\n")).collect::<String>();
 
         let (defs, undefs): (Vec<_>, Vec<_>) = parameters
             .into_iter()

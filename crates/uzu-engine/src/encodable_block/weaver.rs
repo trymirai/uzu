@@ -250,7 +250,7 @@ impl<B: Backend> Weaver<B> {
             DATA_TYPE,
             DATA_TYPE,
             None,
-            ShortcutMode::Add,
+            ShortcutMode::AddBeforeNorm,
             &config.norm_config,
             &parameter_tree.subtree("output_norm"),
             context,
@@ -368,7 +368,7 @@ impl<B: Backend> Weaver<B> {
         }
         let normalized_prefix = self
             .hidden_state_norm
-            .encode(&prefix_hidden, 0, depth, None::<&mut B::ScratchBuffer>, command_buffer)
+            .encode(&prefix_hidden, 0, depth, None, None, command_buffer)
             .map_err(WeaverEncodeError::Backend)?;
         let mut residual_input = self.hidden_state_projection.encode(normalized_prefix, depth, command_buffer)?;
         let (last_layer, preceding_layers) = self.layers.split_last().expect("Weaver must have at least one layer");
@@ -494,7 +494,7 @@ impl<B: Backend> Weaver<B> {
             target_embedding.encode_lookup(node_token_ids.as_ref(), batch_node_count, command_buffer)?;
         let normalized_embedding = self
             .token_embedding_norm
-            .encode(&token_embedding, 0, batch_node_count, None::<&mut B::ScratchBuffer>, command_buffer)
+            .encode(&token_embedding, 0, batch_node_count, None, None, command_buffer)
             .map_err(WeaverEncodeError::Backend)?;
         let mut residual_input =
             self.token_embedding_projection.encode(normalized_embedding, batch_node_count, command_buffer)?;
@@ -505,7 +505,7 @@ impl<B: Backend> Weaver<B> {
         for layer in &self.layers {
             let input = layer
                 .pre_attention_norm
-                .encode(&residual_input, 0, batch_node_count, Some(&mut residual_state), command_buffer)
+                .encode(&residual_input, 0, batch_node_count, Some(&mut residual_state), None, command_buffer)
                 .map_err(WeaverEncodeError::Backend)?;
             let current_qkv = layer.qkv_projection.encode(input, batch_node_count, command_buffer)?;
             let mut attention_output = command_buffer
@@ -544,7 +544,7 @@ impl<B: Backend> Weaver<B> {
 
         let normalized_output = self
             .readout_norm
-            .encode(&residual_input, 0, batch_node_count, Some(&mut residual_state), command_buffer)
+            .encode(&residual_input, 0, batch_node_count, Some(&mut residual_state), None, command_buffer)
             .map_err(WeaverEncodeError::Backend)?;
         let query = self.readout_query_projection.encode(normalized_output, batch_node_count, command_buffer)?;
         let logit_residuals = target_embedding.encode_readout(

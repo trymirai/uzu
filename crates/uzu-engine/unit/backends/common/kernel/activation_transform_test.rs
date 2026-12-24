@@ -93,7 +93,10 @@ fn check<T: DataTypeRepr + Float + Debug>(tolerance: f64) {
         (TransformOrder::Output(64), true),
         (TransformOrder::Output(128), true),
     ] {
-        for (batch_count, channel_count) in [(1, 128), (4, 256), (2, 2048)] {
+        let identity = matches!(order, TransformOrder::Input(0) | TransformOrder::Output(0));
+        for (batch_count, channel_count) in
+            [(1, 128), (4, 256), (2, 2048)].into_iter().chain(identity.then_some((2, 36)))
+        {
             let data_f64: Vec<f64> =
                 (0..batch_count * channel_count).map(|index| ((index as f64) * 0.1).sin() * 2.0).collect();
             let factors: Vec<i32> = (0..channel_count)
@@ -106,14 +109,15 @@ fn check<T: DataTypeRepr + Float + Debug>(tolerance: f64) {
                 })
                 .collect();
             let data: Vec<T> = data_f64.iter().map(|&value| T::from(value).unwrap()).collect();
-            let expected = match order {
-                TransformOrder::Input(0) | TransformOrder::Output(0) => data.clone(),
-                _ => run::<T, Cpu>(&data, &factors, channel_count, order, in_place),
+            let expected = if identity {
+                data.clone()
+            } else {
+                run::<T, Cpu>(&data, &factors, channel_count, order, in_place)
             };
 
             for_each_backend!(|B| {
                 let actual = run::<T, B>(&data, &factors, channel_count, order, in_place);
-                if matches!(order, TransformOrder::Input(0) | TransformOrder::Output(0)) {
+                if identity {
                     assert_eq!(actual, expected, "identity transform must preserve input");
                 }
                 for (index, (actual_value, expected_value)) in actual.iter().zip(&expected).enumerate() {

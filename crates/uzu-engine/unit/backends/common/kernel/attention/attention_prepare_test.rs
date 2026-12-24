@@ -176,6 +176,7 @@ fn run_prepare<B: Backend, const DIM: usize>(
         DIM as u32,
         rope_kind,
         0,
+        rope.then_some(rope_dim),
         1,
         layout.backend_opaque_layout,
         true,
@@ -237,7 +238,6 @@ fn run_prepare<B: Backend, const DIM: usize>(
             QKVNormParams::default()
         },
         query_heads,
-        rope.then_some(rope_dim),
         rope.then_some(1.0),
         rope.then_some(rope_offset),
         grid,
@@ -345,6 +345,7 @@ fn run_rope_queries<B: Backend>(
         dim as u32,
         grid.map_or(RoPEKind::Sequential, |(kind, ..)| kind),
         grid.map_or(0, |(_, class_rows, _)| class_rows),
+        Some(2 * inverse_frequencies.len() as u32),
         1,
         kv_layout::<B>(context, dim as u32, 1).backend_opaque_layout,
         false,
@@ -387,7 +388,6 @@ fn run_rope_queries<B: Backend>(
         None::<&mut B::GlobalGpuBuffer>,
         QKVNormParams::default(),
         1,
-        Some(2 * inverse_frequencies.len() as u32),
         Some(1.0),
         Some(position_offset),
         grid.map(|(.., params)| params),
@@ -475,6 +475,8 @@ fn test_attention_prepare_mrope() {
         // Text tokens follow each other along all the axes
         let text: Vec<[u32; 3]> = (7..10).map(|position| [position; 3]).collect();
         check_mrope::<B>(64, &axes, decoder_grid(BatchTopology::flat(3)), 7, &text);
+        // Partial RoPE: 64 of 128 channels rotate, the pair sits in the same lane
+        check_mrope::<B>(128, &axes, decoder_grid(BatchTopology::flat(3)), 7, &text);
 
         // Patches go block by block, each 2x2 block in raster order
         let mut patches = Vec::new();

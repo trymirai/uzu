@@ -6,6 +6,8 @@
 
 template <typename T>
 VARIANTS(T, float, bfloat)
+REQUIRE(length % ELEMENTS_PER_THREAD == 0)
+REQUIRE(!has_bias || num_cols % ELEMENTS_PER_THREAD == 0)
 PUBLIC KERNEL(TensorAddScale)(
     const device T* input OPTIONAL(!in_place),
     const device T* bias OPTIONAL(has_bias),

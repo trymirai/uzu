@@ -37,7 +37,7 @@ pub fn delta_net_conv_scan<T: DataTypeRepr + Float, const KERNEL_SIZE: u32>(
     for tile in 0..suffix_len.div_ceil(tile_tokens) {
         for channel in 0..conv_dim {
             let mut window: Vec<f32> =
-                (0..taps).map(|tap| unsafe { *packed.add((tile * taps + tap) * conv_dim + channel) }).collect();
+                Vec::from_fn(taps, |tap| unsafe { *packed.add((tile * taps + tap) * conv_dim + channel) });
             for token in tile * tile_tokens..((tile + 1) * tile_tokens).min(suffix_len) {
                 let sample = unsafe { (*in_proj.add(token * out_stride + channel)).to_f32().unwrap() };
                 let mut acc = if has_bias {

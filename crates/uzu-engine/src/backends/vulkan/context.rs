@@ -1,5 +1,4 @@
 use std::{
-    convert::Infallible,
     path::Path,
     sync::{Arc, Weak},
 };
@@ -131,7 +130,7 @@ impl Context<Vulkan> for VkContext {
     fn start_capture(
         &self,
         _output_path: &Path,
-    ) -> Result<Infallible, Error> {
+    ) -> Result<!, Error> {
         Err(Error::NotSupported)
     }
 

@@ -1,5 +1,3 @@
-#[cfg(any(backend = "webgpu", backend = "cpu"))]
-use crate::backends::common::kernel::Unsupported;
 use crate::{
     backends::common::Backend,
     encodable_block::mixer::delta_net::tree_verify::{TreeVerifyEncodeArguments, TreeVerifyNewArguments},
@@ -27,7 +25,7 @@ pub trait DeltaNetTreeVerify<B: Backend>: Sized + Send + Sync {
 }
 
 #[cfg(any(backend = "webgpu", backend = "cpu"))]
-impl<B: Backend> DeltaNetTreeVerify<B> for Unsupported<B> {
+impl<B: Backend> DeltaNetTreeVerify<B> for ! {
     fn is_supported(_context: &B::Context) -> bool {
         false
     }
@@ -48,6 +46,6 @@ impl<B: Backend> DeltaNetTreeVerify<B> for Unsupported<B> {
         _arguments: TreeVerifyEncodeArguments<'_, B>,
         _command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, B::Error> {
-        unreachable!("unsupported DeltaNet tree verifier cannot encode")
+        *self
     }
 }

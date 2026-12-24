@@ -134,23 +134,35 @@ impl<B: Backend> ResidualConnection<B> {
         stream: ResidualStream<B>,
         row_count: u32,
         pre_norm: Option<&Normalization<B>>,
+        post_norm: Option<&Normalization<B>>,
         command_buffer: &mut B::Encoder,
         body: impl FnOnce(SublayerInput<B>, &mut B::Encoder) -> Result<B::ScratchBuffer, E>,
     ) -> Result<ResidualStream<B>, E> {
+        let normalize = |update: B::ScratchBuffer, command_buffer: &mut B::Encoder| {
+            if let Some(norm) = post_norm {
+                return norm
+                    .encode(&update, 0, row_count, None, None, command_buffer)
+                    .map_err(|err| E::from(ResidualEncodeError::Backend(err)));
+            }
+            Ok(update)
+        };
         Ok(match &self.0 {
             ResidualConnectionInner::Additive(connection) => ResidualStream::Single(connection.encode(
                 stream.into_single().unwrap(),
                 row_count,
                 pre_norm,
+                post_norm,
                 command_buffer,
                 body,
             )?),
             ResidualConnectionInner::Gated(connection) => {
                 assert!(pre_norm.is_none());
-                connection.encode(stream, row_count, body, command_buffer)?
+                connection.encode(stream, row_count, |input, cmd| normalize(body(input, cmd)?, cmd), command_buffer)?
             },
             ResidualConnectionInner::BlockAttention(connection) => {
-                connection.encode(stream, row_count, pre_norm, command_buffer, body)?
+                connection.encode(stream, row_count, pre_norm, command_buffer, |input, cmd| {
+                    normalize(body(input, cmd)?, cmd)
+                })?
             },
         })
     }
@@ -163,9 +175,9 @@ fn encode_pre_norm<B: Backend>(
     command_buffer: &mut B::Encoder,
 ) -> Result<B::ScratchBuffer, ResidualEncodeError<B>> {
     match (pre_norm, input) {
-        (Some(pre_norm), input) => pre_norm
-            .encode(&*input, 0, row_count, None::<&mut B::ScratchBuffer>, command_buffer)
-            .map_err(ResidualEncodeError::Backend),
+        (Some(pre_norm), input) => {
+            pre_norm.encode(&*input, 0, row_count, None, None, command_buffer).map_err(ResidualEncodeError::Backend)
+        },
         (None, MaybeOwned::Owned(input)) => Ok(input),
         (None, MaybeOwned::Borrowed(input)) => {
             let mut copy = command_buffer.allocate_scratch(input.size()).map_err(ResidualEncodeError::Backend)?;

@@ -447,7 +447,7 @@ impl<B: Backend> DraftModel<B> {
 
         let draft_hidden = self
             .output_norm
-            .encode(&stream, 0, batch_size, None::<&mut B::ScratchBuffer>, command_buffer)
+            .encode(&stream, 0, batch_size, None, None, command_buffer)
             .map_err(DraftEncodeError::Backend)?;
 
         let row_bytes = size_for_shape(&[target_embedding.model_dim()], DataType::BF16);

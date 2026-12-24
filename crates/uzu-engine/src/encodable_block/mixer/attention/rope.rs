@@ -24,7 +24,6 @@ pub enum RoPEAxes {
 
 pub struct RoPEArguments<'a, B: Backend> {
     pub inverse_frequencies: &'a B::GlobalGpuBuffer,
-    pub dim: u32,
     pub scale: f32,
     pub position_offset: u32,
     pub grid: Option<RoPEGridParams>,
@@ -191,7 +190,6 @@ impl<B: Backend> RoPE<B> {
     ) -> RoPEArguments<'_, B> {
         RoPEArguments {
             inverse_frequencies: &self.inverse_frequencies,
-            dim: self.dim,
             scale: self.scale,
             position_offset: match self.axes {
                 RoPEAxes::Sequential => cache.context_length(),

@@ -339,7 +339,7 @@ impl<B: Backend> VisionModel<B> {
         // pre-encoder norm
         if let Some(pre_encoder_norm) = &self.pre_encoder_norm {
             stream = pre_encoder_norm
-                .encode(&stream, 0, linear_rows, None::<&mut B::ScratchBuffer>, command_buffer)
+                .encode(&stream, 0, linear_rows, None, None, command_buffer)
                 .map_err(VisionEncodeError::Backend)?;
         }
 
@@ -352,7 +352,7 @@ impl<B: Backend> VisionModel<B> {
         // merger
         if let Some(merger_norm) = &self.merger_norm {
             stream = merger_norm
-                .encode(&stream, class_rows, patch_rows, None::<&mut B::ScratchBuffer>, command_buffer)
+                .encode(&stream, class_rows, patch_rows, None, None, command_buffer)
                 .map_err(VisionEncodeError::Backend)?;
         } else if class_rows > 0 {
             stream = self.remove_class_token(&stream, patch_rows, command_buffer)?;

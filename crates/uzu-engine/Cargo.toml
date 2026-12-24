@@ -149,7 +149,7 @@ is_close.workspace = true
 ndarray.workspace = true
 rstest.workspace = true
 tokio = { workspace = true, features = ["full"] }
-uzu.workspace = true
+uzu = { workspace = true, default-features = false }
 
 [target.'cfg(target_os = "ios")'.dev-dependencies]
 objc2.workspace = true

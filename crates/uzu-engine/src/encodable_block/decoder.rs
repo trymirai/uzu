@@ -189,7 +189,7 @@ impl<B: Backend> Decoder<B> {
         let embedded = self.embedding.encode_lookup(token_ids, batch_dim.size(), command_buffer)?;
         let embedded = if let Some(embedding_norm) = &self.embedding_norm {
             embedding_norm
-                .encode(&embedded, 0, batch_dim.size(), None::<&mut B::ScratchBuffer>, command_buffer)
+                .encode(&embedded, 0, batch_dim.size(), None, None, command_buffer)
                 .map_err(DecoderError::Backend)?
         } else {
             embedded

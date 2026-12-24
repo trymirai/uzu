@@ -1,5 +1,3 @@
-#[cfg(any(backend = "cpu", backend = "webgpu"))]
-use crate::backends::common::kernel::Unsupported;
 use crate::backends::common::{Backend, BufferMut, BufferRef, kernel::attention::KeyBlocks};
 
 pub trait IndexerKernel<B: Backend>: Sized + Send + Sync {
@@ -38,7 +36,7 @@ pub trait IndexerKernel<B: Backend>: Sized + Send + Sync {
 }
 
 #[cfg(any(backend = "cpu", backend = "webgpu"))]
-impl<B: Backend> IndexerKernel<B> for Unsupported<B> {
+impl<B: Backend> IndexerKernel<B> for ! {
     fn is_supported(_context: &B::Context) -> bool {
         false
     }
@@ -60,7 +58,7 @@ impl<B: Backend> IndexerKernel<B> for Unsupported<B> {
         _block_token_rows: impl BufferMut<B>,
         _command_buffer: &mut B::Encoder,
     ) {
-        unreachable!("unsupported indexer cannot encode")
+        *self
     }
 
     fn select_blocks(
@@ -77,6 +75,6 @@ impl<B: Backend> IndexerKernel<B> for Unsupported<B> {
         _trie: Option<impl BufferRef<B>>,
         _command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error> {
-        unreachable!("unsupported indexer cannot encode")
+        *self
     }
 }

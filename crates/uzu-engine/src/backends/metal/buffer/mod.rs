@@ -3,12 +3,9 @@ use std::range::Range;
 use metal::MTLBuffer;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 
-use crate::{
-    backends::{
-        common::{Backend, GpuBuffer},
-        metal::Metal,
-    },
-    utils::downcast::downcast_ref,
+use crate::backends::{
+    common::{Backend, GpuBuffer},
+    metal::Metal,
 };
 
 pub mod dense;
@@ -16,15 +13,16 @@ pub mod sparse;
 
 pub(super) trait MetalBufferExt: GpuBuffer<Metal> {
     fn downcast(&self) -> (&Retained<ProtocolObject<dyn MTLBuffer>>, usize) {
-        if let Some(buffer) = downcast_ref::<<Metal as Backend>::GlobalGpuBuffer>(self) {
+        let buffer = self.as_any();
+        if let Some(buffer) = buffer.downcast_ref::<<Metal as Backend>::GlobalGpuBuffer>() {
             (buffer.backing_buffer().mtl_buffer(), buffer.range().start)
-        } else if let Some(buffer) = downcast_ref::<<Metal as Backend>::ConstantBuffer>(self) {
+        } else if let Some(buffer) = buffer.downcast_ref::<<Metal as Backend>::ConstantBuffer>() {
             let (page, offset) = buffer.page().downcast();
             (page, offset + buffer.range().start)
-        } else if let Some(buffer) = downcast_ref::<<Metal as Backend>::ScratchBuffer>(self) {
+        } else if let Some(buffer) = buffer.downcast_ref::<<Metal as Backend>::ScratchBuffer>() {
             let (page, offset) = buffer.page().downcast();
             (page, offset + buffer.range().start)
-        } else if let Some(buffer) = downcast_ref::<<Metal as Backend>::SparseBuffer>(self) {
+        } else if let Some(buffer) = buffer.downcast_ref::<<Metal as Backend>::SparseBuffer>() {
             (buffer.mtl_buffer(), 0)
         } else {
             unreachable!()
