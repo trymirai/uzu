@@ -12,6 +12,7 @@ import definitions;
   uint32_t model_dim,
   uint32_t length,
   [[Specialize]] bool align_corners,
+  [[Specialize]] bool zero_padding,
   [[Axis("length / 4", "256")]] uint32_t output_index,
 ) {
   // TODO

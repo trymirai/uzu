@@ -30,13 +30,39 @@ fn vision_table_coordinate(
     count: u32,
     side: u32,
     align_corners: bool,
+    zero_padding: bool,
 ) -> f32 {
     if align_corners {
         return vision_linspace(index, count, side);
     }
 
     let center = (index as f32 + 0.5) * side as f32 / count as f32 - 0.5;
-    center.clamp(0.0, (side - 1) as f32)
+    if zero_padding {
+        center
+    } else {
+        center.clamp(0.0, (side - 1) as f32)
+    }
+}
+
+/// Weights of the table cells `cell` and `cell + 1` around `coordinate`; cells outside the table get zero weight.
+fn vision_axis_weights(
+    coordinate: f32,
+    cell: i32,
+    side: u32,
+) -> [f32; 2] {
+    let fraction = coordinate - cell as f32;
+    [
+        if cell >= 0 {
+            1.0 - fraction
+        } else {
+            0.0
+        },
+        if cell + 1 < side as i32 {
+            fraction
+        } else {
+            0.0
+        },
+    ]
 }
 
 /// Adds the learned position embedding, bilinearly resized to the patch grid, to the patch embeddings,
@@ -53,25 +79,28 @@ pub fn vision_position_embedding<T: DataTypeRepr>(
     model_dim: u32,
     length: u32,
     #[specialize] align_corners: bool,
+    #[specialize] zero_padding: bool,
 ) {
     for output_index in 0..length {
         let row = output_index / model_dim;
         let channel = output_index % model_dim;
 
         let (patch_x, patch_y) = vision_patch_coordinates(row, grid_width, merge_size);
-        let y = vision_table_coordinate(patch_y, grid_height, side, align_corners);
-        let x = vision_table_coordinate(patch_x, grid_width, side, align_corners);
-        let y_floor = y as u32;
-        let x_floor = x as u32;
-        let y_ceil = (y_floor + 1).min(side - 1);
-        let x_ceil = (x_floor + 1).min(side - 1);
+        let y = vision_table_coordinate(patch_y, grid_height, side, align_corners, zero_padding);
+        let x = vision_table_coordinate(patch_x, grid_width, side, align_corners, zero_padding);
+        let y_cell = y.floor() as i32;
+        let x_cell = x.floor() as i32;
+        let y_floor = y_cell.max(0) as u32;
+        let x_floor = x_cell.max(0) as u32;
+        let y_ceil = ((y_cell + 1) as u32).min(side - 1);
+        let x_ceil = ((x_cell + 1) as u32).min(side - 1);
 
         let corners =
             [y_floor * side + x_floor, y_floor * side + x_ceil, y_ceil * side + x_floor, y_ceil * side + x_ceil];
 
-        let dy = y - y_floor as f32;
-        let dx = x - x_floor as f32;
-        let weights = [(1.0 - dy) * (1.0 - dx), (1.0 - dy) * dx, dy * (1.0 - dx), dy * dx];
+        let wy = vision_axis_weights(y, y_cell, side);
+        let wx = vision_axis_weights(x, x_cell, side);
+        let weights = [wy[0] * wx[0], wy[0] * wx[1], wy[1] * wx[0], wy[1] * wx[1]];
 
         // Accumulated in f32, rounded to T once when added to the stream
         let mut embedding = 0.0;

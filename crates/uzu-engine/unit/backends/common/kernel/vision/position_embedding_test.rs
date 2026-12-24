@@ -20,7 +20,8 @@ fn check_position_embedding<B: Backend>() {
         (0..9 * MODEL_DIM).map(|i| bf16::from_f32((i / MODEL_DIM) as f32 + 0.25 * (i % MODEL_DIM) as f32)).collect();
     let table = create_buffer_with_data::<B, _>(&ctx, &table);
     let mut stream = create_buffer_with_data::<B, _>(&ctx, &[bf16::ONE; PATCH_COUNT * MODEL_DIM]);
-    let pos = <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(&ctx, DataType::BF16, true).unwrap();
+    let pos =
+        <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(&ctx, DataType::BF16, true, false).unwrap();
     pos.encode(&table, &mut stream, 3, 4, 6, 2, MODEL_DIM as u32, (PATCH_COUNT * MODEL_DIM) as u32, &mut commands);
     submit_command_buffer(commands);
 
@@ -37,12 +38,14 @@ fn check_position_embedding<B: Backend>() {
     assert_eq!(buffer_to_vec::<B, bf16>(&ctx, &stream), expected_positions);
 }
 
-/// Weights of all table cells for one patch along one axis, as in `torch.nn.functional.interpolate`
+/// Weights of all table cells for one patch along one axis, as in `torch.nn.functional.interpolate`,
+/// or as in `torch.nn.functional.grid_sample(padding_mode="zeros")` with `zero_padding`
 fn bilinear_weights(
     patch: usize,
     patch_count: usize,
     side: usize,
     align_corners: bool,
+    zero_padding: bool,
 ) -> Vec<f64> {
     let (patch, patch_count, last) = (patch as f64, patch_count as f64, (side - 1) as f64);
     let center = if align_corners {
@@ -50,12 +53,17 @@ fn bilinear_weights(
     } else {
         (patch + 0.5) * side as f64 / patch_count - 0.5
     };
-    let center = center.clamp(0.0, last);
+    let center = if zero_padding {
+        center
+    } else {
+        center.clamp(0.0, last)
+    };
     (0..side).map(|cell| (1.0 - (cell as f64 - center).abs()).max(0.0)).collect()
 }
 
-fn check_align_corners<B: Backend>(
+fn check_resize<B: Backend>(
     align_corners: bool,
+    zero_padding: bool,
     grid_width: usize,
     grid_height: usize,
     merge_size: usize,
@@ -68,8 +76,13 @@ fn check_align_corners<B: Backend>(
     let table_buffer = create_buffer_with_data::<B, _>(&ctx, &table);
     let length = grid_width * grid_height * MODEL_DIM;
     let mut stream = create_buffer_with_data::<B, _>(&ctx, &vec![bf16::ONE; length]);
-    let kernel =
-        <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(&ctx, DataType::BF16, align_corners).unwrap();
+    let kernel = <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(
+        &ctx,
+        DataType::BF16,
+        align_corners,
+        zero_padding,
+    )
+    .unwrap();
     kernel.encode(
         &table_buffer,
         &mut stream,
@@ -86,8 +99,8 @@ fn check_align_corners<B: Backend>(
     let stream = buffer_to_vec::<B, bf16>(&ctx, &stream);
     let order = patch_order(grid_width, grid_height, merge_size);
     for ((px, py), actual) in order.into_iter().zip(stream.as_chunks::<MODEL_DIM>().0) {
-        let weights_x = bilinear_weights(px, grid_width, SIDE, align_corners);
-        let weights_y = bilinear_weights(py, grid_height, SIDE, align_corners);
+        let weights_x = bilinear_weights(px, grid_width, SIDE, align_corners, zero_padding);
+        let weights_y = bilinear_weights(py, grid_height, SIDE, align_corners, zero_padding);
         for (channel, actual) in actual.iter().enumerate() {
             let mut expected = 1.0;
             for (row, weight_y) in weights_y.iter().enumerate() {
@@ -99,8 +112,8 @@ fn check_align_corners<B: Backend>(
             // BF16 keeps 8 significant bits
             assert!(
                 (actual.to_f64() - expected).abs() <= expected / 256.0,
-                "align_corners = {align_corners}, {grid_width}x{grid_height}: channel {channel} of patch ({px}, {py}) \
-                 is {actual}, expected {expected}"
+                "align_corners = {align_corners}, zero_padding = {zero_padding}, {grid_width}x{grid_height}: \
+                 channel {channel} of patch ({px}, {py}) is {actual}, expected {expected}"
             );
         }
     }
@@ -112,12 +125,12 @@ fn vision_position_embedding() {
 }
 
 #[uzu_test]
-fn vision_position_embedding_align_corners() {
+fn vision_position_embedding_resize() {
     // The table is 5x5: larger, smaller and mixed grids, its own size and an axis of one patch
     let grids = [(8, 8, 2), (2, 2, 2), (2, 12, 2), (5, 5, 1), (1, 3, 1)];
-    for align_corners in [true, false] {
+    for (align_corners, zero_padding) in [(true, false), (true, true), (false, false), (false, true)] {
         for (grid_width, grid_height, merge_size) in grids {
-            for_each_backend!(|B| check_align_corners::<B>(align_corners, grid_width, grid_height, merge_size));
+            for_each_backend!(|B| check_resize::<B>(align_corners, zero_padding, grid_width, grid_height, merge_size));
         }
     }
 }

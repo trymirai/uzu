@@ -5,7 +5,7 @@ use crate::{
         Backend,
         common::{BufferMut, CommandBufferEncoding, Kernels, kernel::VisionPositionEmbeddingKernel},
     },
-    config::vision::encoder::VisionPositionEmbeddingConfig,
+    config::vision::encoder::{VisionPositionEmbeddingConfig, VisionPositionEmbeddingPadding},
     data_type::DataType,
     encodable_block::cell_grid::CellGrid,
     safetensors::{ParameterLoaderError, ParameterTree},
@@ -49,9 +49,17 @@ impl<B: Backend> VisionPositionEmbedding<B> {
             return Err(VisionPositionEmbeddingNewError::UnsupportedModelDim(model_dim));
         }
 
-        let kernel =
-            <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(context, data_type, config.align_corners)
-                .map_err(VisionPositionEmbeddingNewError::Backend)?;
+        let zero_padding = match config.padding {
+            VisionPositionEmbeddingPadding::Nearest => false,
+            VisionPositionEmbeddingPadding::Constant => true,
+        };
+        let kernel = <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(
+            context,
+            data_type,
+            config.align_corners,
+            zero_padding,
+        )
+        .map_err(VisionPositionEmbeddingNewError::Backend)?;
         Ok(Self {
             table: tree.read_buffer("table", &[num_positions, model_dim], data_type).await?,
             side,

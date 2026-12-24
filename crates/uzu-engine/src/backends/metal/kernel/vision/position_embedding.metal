@@ -20,14 +20,23 @@ METAL_FUNC float vision_linspace(uint index, uint count, uint side) {
 // Example: count = 4, side = 2 (cell i of the table is centered at i):
 //   align_corners = true:   0, 1/3, 2/3, 1         — the first and the last patch match the corner cells
 //   align_corners = false:  -1/4, 1/4, 3/4, 5/4    — both grids cover the same area, patches keep their centers;
-//                           0, 1/4, 3/4, 1         — then points beyond the edge cell centers move to these centers
-METAL_FUNC float vision_table_coordinate(uint index, uint count, uint side, bool align_corners) {
+//                           without zero_padding, points beyond the edge cell centers then move to these centers:
+//                           0, 1/4, 3/4, 1
+METAL_FUNC float vision_table_coordinate(uint index, uint count, uint side, bool align_corners, bool zero_padding) {
   if (align_corners) {
     return vision_linspace(index, count, side);
   }
 
   const float center = (static_cast<float>(index) + 0.5f) * static_cast<float>(side) / static_cast<float>(count) - 0.5f;
-  return metal::clamp(center, 0.0f, static_cast<float>(side - 1));
+  return zero_padding ? center : metal::clamp(center, 0.0f, static_cast<float>(side - 1));
+}
+
+// Weights of the table cells `cell` and `cell + 1` around `coordinate`; cells outside the table get zero weight
+METAL_FUNC float2 vision_axis_weights(float coordinate, int cell, uint side) {
+  const float fraction = coordinate - static_cast<float>(cell);
+  const float floor_weight = cell >= 0 ? 1.0f - fraction : 0.0f;
+  const float ceil_weight = cell + 1 < static_cast<int>(side) ? fraction : 0.0f;
+  return float2(floor_weight, ceil_weight);
 }
 
 // Adds the learned position embedding, bilinearly resized from side x side to the patch grid, to the patch embeddings.
@@ -44,6 +53,7 @@ METAL_FUNC float vision_table_coordinate(uint index, uint count, uint side, bool
 // @param length       — number of elements in stream (rows * model_dim), one thread per 4 consecutive channels;
 //                       model_dim must be a multiple of 4
 // @param align_corners — how patches map to table cells, see vision_table_coordinate
+// @param zero_padding  — table cells beyond the edges are zeros instead of copies of the edge cells
 template <typename T>
 VARIANTS(T, bfloat)
 PUBLIC KERNEL(VisionPositionEmbedding)(
@@ -56,6 +66,7 @@ PUBLIC KERNEL(VisionPositionEmbedding)(
     constant uint& model_dim,
     constant uint& length,
     const bool align_corners SPECIALIZE,
+    const bool zero_padding SPECIALIZE,
     const uint output_index AXIS(length / 4, 256)
 ) {
   const uint first_element = output_index * 4;
@@ -63,12 +74,14 @@ PUBLIC KERNEL(VisionPositionEmbedding)(
   const uint channel = first_element % model_dim;
 
   const uint2 patch_position = vision_patch_coordinates(row, grid_width, merge_size);
-  const float y = vision_table_coordinate(patch_position.y, grid_height, side, align_corners);
-  const float x = vision_table_coordinate(patch_position.x, grid_width, side, align_corners);
-  const uint y_floor = static_cast<uint>(y);
-  const uint x_floor = static_cast<uint>(x);
-  const uint y_ceil = min(y_floor + 1, side - 1);
-  const uint x_ceil = min(x_floor + 1, side - 1);
+  const float y = vision_table_coordinate(patch_position.y, grid_height, side, align_corners, zero_padding);
+  const float x = vision_table_coordinate(patch_position.x, grid_width, side, align_corners, zero_padding);
+  const int y_cell = static_cast<int>(metal::floor(y));
+  const int x_cell = static_cast<int>(metal::floor(x));
+  const uint y_floor = static_cast<uint>(max(y_cell, 0));
+  const uint x_floor = static_cast<uint>(max(x_cell, 0));
+  const uint y_ceil = min(static_cast<uint>(y_cell + 1), side - 1);
+  const uint x_ceil = min(static_cast<uint>(x_cell + 1), side - 1);
 
   // 2d coordinate transforms into row number from table
   const uint corners[4] = {
@@ -79,13 +92,13 @@ PUBLIC KERNEL(VisionPositionEmbedding)(
   };
 
   // bilinear weights: the closer a point is to a neighbor, the greater that neighbor's weight
-  const float dy = y - static_cast<float>(y_floor);
-  const float dx = x - static_cast<float>(x_floor);
+  const float2 wy = vision_axis_weights(y, y_cell, side);
+  const float2 wx = vision_axis_weights(x, x_cell, side);
   const float weights[4] = {
-      (1.0f - dy) * (1.0f - dx),
-      (1.0f - dy) * dx,
-      dy * (1.0f - dx),
-      dy * dx,
+      wy[0] * wx[0],
+      wy[0] * wx[1],
+      wy[1] * wx[0],
+      wy[1] * wx[1],
   };
 
   // accumulated in float, rounded to T once when added to the stream
