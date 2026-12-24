@@ -107,13 +107,14 @@ An entry in `models.json` can also state only part of this for a model, and the 
 | Uzu, MLX, llama.cpp | yes | yes | yes |
 | oMLX, TensorFold, Magnitude | yes | yes | no |
 | MTPLX, mlx-serve | yes | no | no |
-| Splash, Kapitsa | yes, with `top_k` from 1 to 32 | no | no |
+| Splash | yes | no | no |
+| Kapitsa | yes, with `top_k` from 1 to 32 | no | no |
 
 **Seeds** are from 0 to 2³² − 1. llama.cpp and Kapitsa reject 2³² − 1, and MTPLX 2³¹ and above.
 
 **Reasoning.** A dataset's requests ask for an effort (`disabled`, `default`, `low`, `medium`, `high`, `xhigh`), and each model gets the nearest one it has:
 
-- `default` is the effort that the model's default amounts to: `xhigh` for Qwen3.8, `high` for Muse Glimmer.
+- `default` is the effort that the model's default amounts to: `xhigh` for Qwen3.8 and Muse Glimmer 1.5, `high` for Muse Glimmer.
 - A level the model lacks is the next one up, else its highest: `high` is `xhigh` for Qwen3.8. Qwen3.5 and Qwen3.6 have no levels and reason as they do by default.
 - `disabled` on a model that can't stop reasoning is its lowest level, and on one that never reasons it is `default`.
 
