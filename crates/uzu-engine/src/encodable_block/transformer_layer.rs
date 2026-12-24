@@ -17,7 +17,6 @@ use crate::{
     encodable_block::{
         batch_topology::BatchTopology,
         convolution::{CausalConvState, ConvolutionNewError, SeparableCausalConv, StatefulCausalConv},
-        embedding_table_disk::SharedFiles,
         linear::{
             InputAccess, InputPreparationMode, InputRhtParameters, LinearBlockError, LinearEncodeError, OutputBasis,
             OutputRows, OutputStack,
@@ -420,7 +419,6 @@ impl<B: Backend> TransformerLayer<B> {
         layer_config: &TransformerLayerConfig,
         residual_config: &AnyResidualConfig,
         parameter_tree: &ParameterTree<'_, B>,
-        files: &mut SharedFiles,
         context: &B::Context,
     ) -> Result<Self, TransformerLayerError<B>> {
         if matches!(layer_config.mlp.common.connection_config, Some(AnyConnectionConfig::AttnResQKVReadConfig(_))) {
@@ -460,7 +458,6 @@ impl<B: Backend> TransformerLayer<B> {
                     cfg,
                     residual_config,
                     prologue_params.subtree(&i.to_string()),
-                    files,
                     context,
                 )
                 .await?,
@@ -480,7 +477,6 @@ impl<B: Backend> TransformerLayer<B> {
                     cfg,
                     residual_config,
                     epilogue_params.subtree(&i.to_string()),
-                    files,
                     context,
                 )
                 .await?,

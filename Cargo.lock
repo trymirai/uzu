@@ -362,17 +362,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-fs"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8034a681df4aed8b8edbd7fbe472401ecf009251c8b40556b304567052e294c5"
-dependencies = [
- "async-lock",
- "blocking",
- "futures-lite",
-]
-
-[[package]]
 name = "async-io"
 version = "2.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10185,9 +10174,9 @@ version = "0.7.16"
 dependencies = [
  "anyhow",
  "ash",
- "async-fs",
  "bitflags 2.13.2",
  "blake3",
+ "blocking",
  "bytemuck",
  "clang-ast",
  "criterion",

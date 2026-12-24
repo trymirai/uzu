@@ -1,4 +1,4 @@
-use std::{cmp::Reverse, range::Range, sync::Arc};
+use std::{cmp::Reverse, io, range::Range, sync::Arc};
 
 use derive_more::Debug;
 use thiserror::Error;
@@ -9,7 +9,7 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
-        embedding_table_disk::{self, SharedFiles},
+        embedding_table_disk::PendingLookup,
         linear::InputRhtParameters,
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         residual::{ResidualEncodeError, ResidualHead, ResidualNewError, ResidualStream},
@@ -418,7 +418,6 @@ impl<B: Backend> Transformer<B> {
 
         let num_layers = transformer_config.layer_configs.len() as u32;
         let mut layers = Vec::with_capacity(num_layers as usize);
-        let mut files = SharedFiles::default();
         for (layer_config, layer_index) in transformer_config.layer_configs.iter().zip(0u32..) {
             let layer_loader = parameter_tree.subtree(&format!("layers.{}", layer_index));
 
@@ -431,7 +430,6 @@ impl<B: Backend> Transformer<B> {
                 layer_config,
                 &residual_config,
                 &layer_loader,
-                &mut files,
                 context,
             )
             .await
@@ -756,21 +754,23 @@ impl<B: Backend> Transformer<B> {
         Ok(output)
     }
 
-    pub fn start_ngram_read<'a>(
-        &'a self,
+    pub fn start_ngram_read(
+        &self,
         state: &mut TransformerState<B>,
         token_ids: &[u32],
         parents: Option<&[i32]>,
-        ahead: Option<NGramRead<'a>>,
-    ) -> NGramRead<'a> {
+        ahead: Option<NGramRead>,
+    ) -> NGramRead {
+        let mut ahead = ahead.into_iter().flat_map(|ahead| ahead.lookups);
         let mut lookups = Vec::new();
         for (layer, stream_ops) in self.layers.iter().zip(&mut state.stream_ops) {
             for (op, op_state) in layer.ngram_injections(stream_ops) {
-                lookups.push((op.ngram_embedding(), op.ngram_ids(op_state, token_ids, parents)));
+                lookups.push(op.start_read(op_state, token_ids, parents, ahead.next()));
             }
         }
+        debug_assert!(ahead.next().is_none());
         NGramRead {
-            lookup: embedding_table_disk::start_lookup(&lookups, ahead.map(|ahead| ahead.lookup)),
+            lookups,
             token_ids: token_ids.into(),
         }
     }
@@ -778,16 +778,15 @@ impl<B: Backend> Transformer<B> {
     pub fn finish_ngram_read(
         &self,
         state: &mut TransformerState<B>,
-        read: NGramRead<'_>,
-    ) -> std::io::Result<()> {
-        let rows = read.lookup.finish()?;
+        read: NGramRead,
+    ) -> io::Result<()> {
         let injections = self
             .layers
             .iter()
             .zip(&mut state.stream_ops)
             .flat_map(|(layer, stream_ops)| layer.ngram_injections(stream_ops));
-        for ((op, op_state), row) in injections.zip(rows) {
-            op.fill_rows(op_state, &read.token_ids, row);
+        for ((op, op_state), lookup) in injections.zip(read.lookups) {
+            op.fill_rows(op_state, &read.token_ids, lookup.finish()?);
         }
         Ok(())
     }
@@ -797,14 +796,14 @@ impl<B: Backend> Transformer<B> {
         state: &mut TransformerState<B>,
         token_ids: &[u32],
         parents: Option<&[i32]>,
-    ) -> std::io::Result<()> {
+    ) -> io::Result<()> {
         let read = self.start_ngram_read(state, token_ids, parents, None);
         self.finish_ngram_read(state, read)
     }
 }
 
-pub struct NGramRead<'a> {
-    lookup: embedding_table_disk::PendingLookup<'a>,
+pub struct NGramRead {
+    lookups: Vec<PendingLookup>,
     token_ids: Box<[u32]>,
 }
 

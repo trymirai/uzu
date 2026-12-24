@@ -8,30 +8,49 @@ use std::{
     },
 };
 
-pub use async_fs::read;
-use futures::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use parking_lot::{Condvar, Mutex};
 
-pub struct File(futures::lock::Mutex<async_fs::File>);
+pub async fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+    let path = path.as_ref().to_path_buf();
+    blocking::unblock(move || std::fs::read(path)).await
+}
+
+pub struct File(Arc<std::fs::File>);
 
 impl File {
     pub async fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        Ok(Self(futures::lock::Mutex::new(async_fs::File::open(path).await?)))
+        let path = path.as_ref().to_path_buf();
+        let file = blocking::unblock(move || open_file(&path)).await?;
+        Ok(Self(Arc::new(file)))
     }
 
     pub async fn read_exact_at(
         &self,
         buffer: &mut [u8],
-        offset: u64,
+        mut offset: u64,
     ) -> io::Result<()> {
-        let mut file = self.0.lock().await;
-        file.seek(SeekFrom::Start(offset)).await?;
-        file.read_exact(buffer).await
+        for chunk in buffer.chunks_mut(8 * 1024 * 1024) {
+            let file = self.0.clone();
+            let len = chunk.len();
+            let data = blocking::unblock(move || {
+                let mut data = vec![0u8; len];
+                read_one(&file, offset, &mut data)?;
+                Ok::<_, io::Error>(data)
+            })
+            .await?;
+            chunk.copy_from_slice(&data);
+            offset += len as u64;
+        }
+        Ok(())
+    }
+
+    pub fn as_std(&self) -> &Arc<std::fs::File> {
+        &self.0
     }
 }
 
 /// Tell the OS to avoid caching as much as possible while opening the file.
-pub fn open_random_access(path: impl AsRef<Path>) -> io::Result<std::fs::File> {
+fn open_file(path: &Path) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -268,7 +287,8 @@ fn read_one(
 }
 
 pub async fn exists(path: impl AsRef<Path>) -> bool {
-    async_fs::metadata(path).await.is_ok()
+    let path = path.as_ref().to_path_buf();
+    blocking::unblock(move || std::fs::metadata(path).is_ok()).await
 }
 
 #[cfg(test)]

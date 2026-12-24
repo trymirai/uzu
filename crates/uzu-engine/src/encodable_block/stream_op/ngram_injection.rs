@@ -26,7 +26,7 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
-        embedding_table_disk::{EmbeddingTableDisk, SharedFiles},
+        embedding_table_disk::{EmbeddingTableDisk, PendingLookup},
         linear::Linear,
         signs::load_legacy_signs,
         stream_op::{StreamOpEncodeError, StreamOpNewError},
@@ -151,7 +151,6 @@ impl<B: Backend> NGramInjection<B> {
         config: &NGramInjectionConfig,
         residual_config: &GatedResidualConfig,
         parameter_tree: &ParameterTree<'_, B>,
-        files: &mut SharedFiles,
         context: &B::Context,
     ) -> Result<Self, StreamOpNewError<B>> {
         let hash_config = &config.hash_config;
@@ -311,7 +310,7 @@ impl<B: Backend> NGramInjection<B> {
             None => size_for_shape(&[1, row_dim], data_type),
             Some(records) => records.code_bytes + records.scale_bytes + records.correction_bytes,
         };
-        let ngram_embedding = EmbeddingTableDisk::load(num_rows, record_bytes, records_tree, files).await?;
+        let ngram_embedding = EmbeddingTableDisk::load(num_rows, record_bytes, records_tree)?;
         let key_projection = <dyn Linear<B>>::new(
             config.embedding_dim,
             stream_count * model_dim,
@@ -398,20 +397,16 @@ impl<B: Backend> NGramInjection<B> {
         })
     }
 
-    pub fn ngram_embedding(&self) -> &EmbeddingTableDisk {
-        &self.ngram_embedding
-    }
-
-    /// Rows of [`Self::ngram_embedding`] the batch needs, one per token and head, token-major.
-    pub fn ngram_ids(
+    pub fn start_read(
         &self,
         state: &NGramInjectionState<B>,
         token_ids: &[u32],
         parents: Option<&[i32]>,
-    ) -> Vec<u32> {
+        ahead: Option<PendingLookup>,
+    ) -> PendingLookup {
         let mut ngram_ids = vec![0u32; token_ids.len() * self.num_heads() as usize];
         hash(&self.hash_config, &state.history, token_ids, parents, &mut ngram_ids);
-        ngram_ids
+        self.ngram_embedding.start_lookup(&ngram_ids, ahead)
     }
 
     /// Takes the batch's tokens and their rows, before or after [`Self::encode`] but before its command buffer

@@ -6,7 +6,7 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
-        embedding_table_disk::{EmbeddingTableDiskError, SharedFiles},
+        embedding_table_disk::EmbeddingTableDiskError,
         linear::{LinearBlockError, LinearEncodeError},
         normalization::NormalizationNewError,
         residual::{PendingGatedWrite, ResidualStream},
@@ -95,7 +95,6 @@ impl<B: Backend> StreamOp<B> {
         config: &AnyStreamOpConfig,
         residual_config: &AnyResidualConfig,
         parameter_tree: ParameterTree<'_, B>,
-        files: &mut SharedFiles,
         context: &B::Context,
     ) -> Result<Self, StreamOpNewError<B>> {
         match config {
@@ -110,16 +109,8 @@ impl<B: Backend> StreamOp<B> {
                 )
                 .map_err(StreamOpNewError::Backend)?;
                 Ok(Self::NGramInjection {
-                    op: NGramInjection::new(
-                        model_dim,
-                        data_type,
-                        config,
-                        residual_config,
-                        &parameter_tree,
-                        files,
-                        context,
-                    )
-                    .await?,
+                    op: NGramInjection::new(model_dim, data_type, config, residual_config, &parameter_tree, context)
+                        .await?,
                     flush_write,
                 })
             },
