@@ -4,6 +4,7 @@ mod activation;
 pub(crate) mod activation_transform;
 mod attention;
 mod attention_residual;
+mod candidate_selector;
 mod confidence_head;
 mod convolution;
 mod embedding;
