@@ -117,7 +117,7 @@ KERNEL(GemmTailBitingInputSums)(
     sums[token * INPUT_SUM_SIMDGROUPS + simdgroup] = total;
 }
 
-#define TAIL_BITING_SIMDGROUPS (16 / (1 + TOKENS / 32 + TOKENS / 64))
+#define TAIL_BITING_SIMDGROUPS (16 >> (TOKENS / 32))
 
 template <uint TOKENS>
 VARIANTS(TOKENS, 1, 8, 32, 64)

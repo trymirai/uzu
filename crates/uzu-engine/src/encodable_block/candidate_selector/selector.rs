@@ -10,8 +10,8 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         candidate_selector::{CandidateSelectorEncodeError, CandidateSelectorNewError},
+        draft::{candidates::DraftCandidates, common::DATA_TYPE, hidden_unrotation::HiddenUnrotation},
         linear::Linear,
-        weaver::{DATA_TYPE, DraftCandidates, HiddenUnrotation},
     },
     safetensors::ParameterTree,
     utils::size_for_shape::size_for_shape,
@@ -81,6 +81,10 @@ impl<B: Backend> CandidateSelector<B> {
         })
     }
 
+    pub fn max_tree_slots(&self) -> u32 {
+        FRONTIER_MAX_SLOTS / self.config.candidate_pool_size
+    }
+
     pub fn encode_candidates(
         &self,
         logits: impl BufferRef<B>,
@@ -110,7 +114,7 @@ impl<B: Backend> CandidateSelector<B> {
     ) -> Result<B::GlobalGpuBuffer, CandidateSelectorEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("candidate selector");
         let depth_count = depth_seeds.len() as u32;
-        assert!(tree_slot_count * self.config.candidate_pool_size <= FRONTIER_MAX_SLOTS, "selector tree is too large");
+        assert!(tree_slot_count <= self.max_tree_slots(), "selector tree is too large");
         let model_dim = self.config.model_dim;
 
         let row_bytes = size_for_shape(&[model_dim], DATA_TYPE);
