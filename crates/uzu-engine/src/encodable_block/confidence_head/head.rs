@@ -67,6 +67,9 @@ pub struct ConfidenceHead<B: Backend> {
     refine: <B::Kernels as Kernels>::ConfidenceHeadRefineKernel,
     round_weights: B::GlobalGpuBuffer,
     tree_attention: Option<TreeAttention<B>>,
+    /// Runs the rounds through the kernels that the merged one replaces, as its reference.
+    #[cfg(test)]
+    separate_rounds: Option<tests::SeparateRounds<B>>,
 }
 
 impl<B: Backend> ConfidenceHead<B> {
@@ -171,6 +174,8 @@ impl<B: Backend> ConfidenceHead<B> {
             tree_attention,
             pools: <B::Kernels as Kernels>::ConfidenceHeadPoolsWideKernel::new(context)
                 .map_err(ConfidenceHeadError::Backend)?,
+            #[cfg(test)]
+            separate_rounds: None,
         })
     }
 
@@ -288,6 +293,27 @@ impl<B: Backend> ConfidenceHead<B> {
         slot_ancestors: impl BufferMut<Backend = B>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) {
+        #[cfg(test)]
+        if let Some(rounds) = &self.separate_rounds {
+            return rounds.encode(
+                self,
+                step,
+                shape,
+                residual_logits,
+                candidate_logits,
+                candidate_ids,
+                depth_seeds,
+                node_metadata,
+                node_valid,
+                node_token_ids,
+                node_ancestor_indices,
+                node_candidate_ids,
+                frontier,
+                packed_tree,
+                slot_ancestors,
+                command_buffer,
+            );
+        }
         let params = ConfidenceHeadRoundParams {
             candidates: step.params.candidates,
             children: step.params.children,
@@ -435,3 +461,7 @@ async fn encode_token_features<B: Backend>(
     }
     Ok(table)
 }
+
+#[cfg(test)]
+#[path = "../../../unit/encodable_block/confidence_head_rounds_test.rs"]
+mod tests;

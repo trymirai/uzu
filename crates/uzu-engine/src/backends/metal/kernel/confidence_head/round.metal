@@ -114,6 +114,9 @@ METAL_FUNC const device bfloat* round_weights(
 //   copies into node_candidate_ids / node_candidate_logits for it, so node_candidate_logits is not needed;
 // - the children pass writes only the children's tokens, parents, depths and activity: the log-probabilities it also
 //   wrote are overwritten by the edges stage.
+// The frontier has to be device coherent: the threadgroup that runs the frontier pass reads the entries that the
+// round's other threadgroups wrote in this same dispatch, and device memory is coherent only within a threadgroup by
+// default, whatever the memory order of `arrivals`.
 PUBLIC KERNEL(ConfidenceHeadRound)(
     const device bfloat* residual_logits,
     const device float* candidate_logits,
@@ -128,7 +131,7 @@ PUBLIC KERNEL(ConfidenceHeadRound)(
     device uint* node_token_ids,
     device uint* node_ancestor_indices,
     device uint* node_candidate_ids,
-    device uint* frontier,
+    coherent(device) device uint* frontier,
     device uint* packed_tree,
     device uint* slot_ancestors,
     device float* scores,
@@ -702,7 +705,10 @@ PUBLIC KERNEL(ConfidenceHeadRound)(
 
     const uint token = real ? frontier[uint(FrontierIdx::TokenId) * capacity + winner] : 0u;
     const uint parent = real ? frontier[uint(FrontierIdx::ParentSlot) * capacity + winner] : FRONTIER_NO_WINNER;
-    const uint depth = real ? frontier[uint(FrontierIdx::Depth) * capacity + winner] : 0u;
+    // One below the parent's slot, as the children pass sets it. A node's depth gives its position and its noise in the
+    // target pass, so it is taken from the parent link itself and cannot disagree with it.
+    const uint depth =
+        real && parent < tree_slot_count ? packed_tree[uint(TreeIdx::Depth) * tree_slot_count + parent] + 1u : 0u;
     const uint cumulative_logprob = real ? frontier[uint(FrontierIdx::PathLogprobBits) * capacity + winner] : 0u;
     const uint logprob = real ? frontier[uint(FrontierIdx::EdgeLogprobBits) * capacity + winner] : 0u;
 

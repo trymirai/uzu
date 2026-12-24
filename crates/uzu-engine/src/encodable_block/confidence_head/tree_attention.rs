@@ -220,6 +220,12 @@ impl<B: Backend> TreeAttention<B> {
         })
     }
 
+    /// Leaves the fused kernels out, as on a device without a matrix unit.
+    #[cfg(test)]
+    pub fn use_separate_layers(&mut self) {
+        self.fused = None;
+    }
+
     pub fn encode(
         &self,
         node_inputs: B::ScratchBuffer,
