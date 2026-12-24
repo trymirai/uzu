@@ -1,14 +1,16 @@
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferRef, CommandBufferEncoding,
+        Backend, Buffer, CommandBufferEncoding,
         kernel::{GatedActMul, GatedActMulSettings, Kernels, TensorAddScaleKernel},
     },
     config::stream_op::per_layer_embedding_injection::PerLayerEmbeddingInjectionConfig,
     data_type::DataType,
     encodable_block::{
+        batch_topology::BatchTopology,
         linear::Linear,
         normalization::{Normalization, ShortcutMode},
-        stream_op::{StreamOpEncodeError, StreamOpNewError},
+        residual::{AdditiveResidualStream, ResidualStream},
+        stream_op::{StreamOp, StreamOpEncodeError, StreamOpNewError, StreamOpState},
     },
     safetensors::ParameterTree,
 };
@@ -84,18 +86,24 @@ impl<B: Backend> PerLayerEmbeddingInjection<B> {
             data_type,
         })
     }
+}
 
-    pub fn encode(
+impl<B: Backend> StreamOp<B> for PerLayerEmbeddingInjection<B> {
+    fn encode(
         &self,
-        mut stream: B::ScratchBuffer,
-        per_layer_inputs: impl BufferRef<B>,
-        row_count: u32,
+        stream: &mut dyn ResidualStream<B>,
+        batch_dim: &BatchTopology<B>,
+        per_layer_inputs: Option<&B::ScratchBuffer>,
+        _state: Option<&mut dyn StreamOpState<B>>,
         command_buffer: &mut B::Encoder,
-    ) -> Result<B::ScratchBuffer, StreamOpEncodeError<B>> {
+    ) -> Result<(), StreamOpEncodeError<B>> {
+        let stream = &mut stream.downcast_mut::<AdditiveResidualStream<B>>().0;
+        let per_layer_inputs = per_layer_inputs.ok_or(StreamOpEncodeError::MissingPerLayerInputs)?;
+        let row_count = batch_dim.size();
         let command_buffer = &mut *command_buffer.debug_group("per layer embedding injection");
 
         let mut gate_input = command_buffer.allocate_scratch(stream.size()).map_err(StreamOpEncodeError::Backend)?;
-        command_buffer.encode_copy(&stream, &mut gate_input);
+        command_buffer.encode_copy(&*stream, &mut gate_input);
         let gate_out = self.gate.encode(gate_input, row_count, command_buffer)?;
 
         let mut activated = command_buffer
@@ -123,13 +131,13 @@ impl<B: Backend> PerLayerEmbeddingInjection<B> {
         self.residual_add.encode(
             None::<&B::ScratchBuffer>,
             Some(&normed),
-            &mut stream,
+            stream,
             elements,
             elements,
             1.0,
             command_buffer,
         );
 
-        Ok(stream)
+        Ok(())
     }
 }

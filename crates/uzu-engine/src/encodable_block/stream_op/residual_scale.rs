@@ -6,7 +6,11 @@ use crate::{
         kernel::{Kernels, TensorAddScaleKernel},
     },
     data_type::DataType,
-    encodable_block::stream_op::StreamOpNewError,
+    encodable_block::{
+        batch_topology::BatchTopology,
+        residual::{AdditiveResidualStream, ResidualStream},
+        stream_op::{StreamOp, StreamOpEncodeError, StreamOpNewError, StreamOpState},
+    },
     safetensors::ParameterTree,
     utils::dispatch_dtype::dispatch_dtype,
 };
@@ -35,23 +39,28 @@ impl<B: Backend> ResidualScale<B> {
             model_dim,
         })
     }
+}
 
-    pub fn encode(
+impl<B: Backend> StreamOp<B> for ResidualScale<B> {
+    fn encode(
         &self,
-        mut stream: B::ScratchBuffer,
-        row_count: u32,
+        stream: &mut dyn ResidualStream<B>,
+        batch_dim: &BatchTopology<B>,
+        _per_layer_inputs: Option<&B::ScratchBuffer>,
+        _state: Option<&mut dyn StreamOpState<B>>,
         command_buffer: &mut B::Encoder,
-    ) -> B::ScratchBuffer {
-        let elements = row_count * self.model_dim;
+    ) -> Result<(), StreamOpEncodeError<B>> {
+        let stream = &mut stream.downcast_mut::<AdditiveResidualStream<B>>().0;
+        let elements = batch_dim.size() * self.model_dim;
         self.scale_kernel.encode(
             None::<&B::ScratchBuffer>,
             None::<&B::ScratchBuffer>,
-            &mut stream,
+            stream,
             self.model_dim,
             elements,
             self.scale,
             command_buffer,
         );
-        stream
+        Ok(())
     }
 }

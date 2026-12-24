@@ -1,4 +1,4 @@
-use std::mem;
+use std::{any::Any, mem};
 
 use crate::{
     backends::common::{
@@ -7,7 +7,8 @@ use crate::{
             embedding::EmbeddingTableKind, quantization::QuantizationMode, quantization_method::QuantizationMethod,
         },
         kernel::{
-            InputEmbeddingLookupKernel, NGramConvInjectKernel, NGramConvInjectTrieKernel, NGramGateKernel,
+            GatedResidualWriteKernel, InputEmbeddingLookupKernel, NGramConvInjectKernel, NGramConvInjectTrieKernel,
+            NGramGateKernel,
             matmul::{QuantParams, QuantParamsLayout},
         },
     },
@@ -26,10 +27,11 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
-        embedding_table_disk::{EmbeddingTableDisk, SharedFiles},
+        embedding_table_disk::{EmbeddingTableDisk, PendingLookup},
         linear::Linear,
+        residual::{GatedResidualStream, ResidualStream},
         signs::load_legacy_signs,
-        stream_op::{StreamOpEncodeError, StreamOpNewError},
+        stream_op::{StreamOp, StreamOpEncodeError, StreamOpNewError, StreamOpState},
     },
     safetensors::ParameterTree,
     utils::size_for_shape::size_for_shape,
@@ -62,8 +64,8 @@ pub struct NGramInjectionState<B: Backend> {
     is_empty: bool,
 }
 
-impl<B: Backend> NGramInjectionState<B> {
-    pub fn encode_accept(
+impl<B: Backend> StreamOpState<B> for NGramInjectionState<B> {
+    fn encode_accept(
         &mut self,
         accepted_indices: &[u32],
         command_buffer: &mut B::Encoder,
@@ -135,6 +137,7 @@ pub struct NGramInjection<B: Backend> {
     gate_kernel: <B::Kernels as Kernels<B>>::NGramGateKernel,
     conv_kernel: <B::Kernels as Kernels<B>>::NGramConvInjectKernel,
     conv_trie_kernel: <B::Kernels as Kernels<B>>::NGramConvInjectTrieKernel,
+    flush_write: <B::Kernels as Kernels<B>>::GatedResidualWriteKernel,
     model_dim: u32,
     stream_count: u32,
     embedding_dim: u32,
@@ -151,7 +154,6 @@ impl<B: Backend> NGramInjection<B> {
         config: &NGramInjectionConfig,
         residual_config: &GatedResidualConfig,
         parameter_tree: &ParameterTree<'_, B>,
-        files: &mut SharedFiles,
         context: &B::Context,
     ) -> Result<Self, StreamOpNewError<B>> {
         let hash_config = &config.hash_config;
@@ -311,7 +313,7 @@ impl<B: Backend> NGramInjection<B> {
             None => size_for_shape(&[1, row_dim], data_type),
             Some(records) => records.code_bytes + records.scale_bytes + records.correction_bytes,
         };
-        let ngram_embedding = EmbeddingTableDisk::load(num_rows, record_bytes, records_tree, files).await?;
+        let ngram_embedding = EmbeddingTableDisk::load(num_rows, record_bytes, records_tree)?;
         let key_projection = <dyn Linear<B>>::new(
             config.embedding_dim,
             stream_count * model_dim,
@@ -348,6 +350,8 @@ impl<B: Backend> NGramInjection<B> {
             .map_err(StreamOpNewError::Backend)?;
         let conv_trie_kernel = <B::Kernels as Kernels<B>>::NGramConvInjectTrieKernel::new(context, data_type)
             .map_err(StreamOpNewError::Backend)?;
+        let flush_write = <B::Kernels as Kernels<B>>::GatedResidualWriteKernel::new(context, model_dim, stream_count)
+            .map_err(StreamOpNewError::Backend)?;
 
         Ok(Self {
             ngram_embedding,
@@ -362,6 +366,7 @@ impl<B: Backend> NGramInjection<B> {
             gate_kernel,
             conv_kernel,
             conv_trie_kernel,
+            flush_write,
             model_dim,
             stream_count,
             embedding_dim: config.embedding_dim,
@@ -380,38 +385,16 @@ impl<B: Backend> NGramInjection<B> {
         self.stream_count * self.model_dim
     }
 
-    pub fn create_empty_state(
-        &self,
-        context: &B::Context,
-    ) -> Result<NGramInjectionState<B>, B::Error> {
-        let conv_state_size = size_for_shape(&[self.conv_kernel_size - 1, self.channels()], self.data_type);
-        Ok(NGramInjectionState {
-            history: Vec::new(),
-            history_length: self.hash_config.ngram_size as usize - 1,
-            pending_tokens: Vec::new(),
-            pending_rows: None,
-            row_buffers: Vec::new(),
-            conv_state: context.create_buffer_gpu(conv_state_size)?,
-            pending_conv_state: context.create_buffer_gpu(conv_state_size)?,
-            suffix_status: None,
-            is_empty: true,
-        })
-    }
-
-    pub fn ngram_embedding(&self) -> &EmbeddingTableDisk {
-        &self.ngram_embedding
-    }
-
-    /// Rows of [`Self::ngram_embedding`] the batch needs, one per token and head, token-major.
-    pub fn ngram_ids(
+    pub fn start_read(
         &self,
         state: &NGramInjectionState<B>,
         token_ids: &[u32],
         parents: Option<&[i32]>,
-    ) -> Vec<u32> {
+        ahead: Option<PendingLookup>,
+    ) -> PendingLookup {
         let mut ngram_ids = vec![0u32; token_ids.len() * self.num_heads() as usize];
         hash(&self.hash_config, &state.history, token_ids, parents, &mut ngram_ids);
-        ngram_ids
+        self.ngram_embedding.start_lookup(&ngram_ids, ahead)
     }
 
     /// Takes the batch's tokens and their rows, before or after [`Self::encode`] but before its command buffer
@@ -459,15 +442,46 @@ impl<B: Backend> NGramInjection<B> {
             slot[looked_up * bytes..].fill(0);
         }
     }
+}
+
+impl<B: Backend> StreamOp<B> for NGramInjection<B> {
+    fn create_empty_state(
+        &self,
+        context: &B::Context,
+    ) -> Result<Option<Box<dyn StreamOpState<B>>>, B::Error> {
+        let conv_state_size = size_for_shape(&[self.conv_kernel_size - 1, self.channels()], self.data_type);
+        Ok(Some(Box::new(NGramInjectionState {
+            history: Vec::new(),
+            history_length: self.hash_config.ngram_size as usize - 1,
+            pending_tokens: Vec::new(),
+            pending_rows: None,
+            row_buffers: Vec::new(),
+            conv_state: context.create_buffer_gpu(conv_state_size)?,
+            pending_conv_state: context.create_buffer_gpu(conv_state_size)?,
+            suffix_status: None,
+            is_empty: true,
+        })))
+    }
 
     // TODO(arch): use typestate with `Self::fill_rows`?
-    pub fn encode(
+    fn encode(
         &self,
-        mut stream: B::ScratchBuffer,
+        stream: &mut dyn ResidualStream<B>,
         batch_dim: &BatchTopology<B>,
-        state: &mut NGramInjectionState<B>,
+        _per_layer_inputs: Option<&B::ScratchBuffer>,
+        state: Option<&mut dyn StreamOpState<B>>,
         command_buffer: &mut B::Encoder,
-    ) -> Result<B::ScratchBuffer, StreamOpEncodeError<B>> {
+    ) -> Result<(), StreamOpEncodeError<B>> {
+        let Some(state) = state.and_then(|state| (state as &mut dyn Any).downcast_mut::<NGramInjectionState<B>>())
+        else {
+            // technically, lalamo supports stateless ngram embeddings
+            // by essentially throwing out its work each time
+            return Err(StreamOpEncodeError::MissingState);
+        };
+        let stream = stream.downcast_mut::<GatedResidualStream<B>>();
+        stream.flush(&self.flush_write, batch_dim.size(), command_buffer);
+        let stream = &mut stream.stream;
+
         let command_buffer = &mut *command_buffer.debug_group("n-gram injection");
 
         assert!(state.suffix_status.is_none(), "n-gram injection called with state with unaccepted tokens");
@@ -548,7 +562,7 @@ impl<B: Backend> NGramInjection<B> {
             .map_err(StreamOpEncodeError::Backend)?;
         self.gate_kernel.encode(
             &keys,
-            &stream,
+            &*stream,
             &values,
             &self.key_scales,
             &self.query_scales,
@@ -569,7 +583,7 @@ impl<B: Backend> NGramInjection<B> {
                 &state.conv_state,
                 &self.conv_weights,
                 &gated,
-                &mut stream,
+                &mut *stream,
                 &mut state.pending_conv_state,
                 num_tokens,
                 self.channels(),
@@ -590,7 +604,7 @@ impl<B: Backend> NGramInjection<B> {
                 nodes,
                 &self.conv_weights,
                 &gated,
-                &mut stream,
+                &mut *stream,
                 &mut conv_states,
                 num_tokens,
                 self.channels(),
@@ -601,7 +615,7 @@ impl<B: Backend> NGramInjection<B> {
                 conv_states,
             }
         });
-        Ok(stream)
+        Ok(())
     }
 }
 

@@ -1,4 +1,4 @@
-use std::range::Range;
+use std::{io, range::Range};
 
 use derive_more::Debug;
 use thiserror::Error;
@@ -155,10 +155,6 @@ impl<B: Backend> Decoder<B> {
         })
     }
 
-    pub fn speculation_supported(&self) -> bool {
-        self.transformer.speculation_supported()
-    }
-
     pub fn max_context_length(&self) -> Option<u32> {
         self.transformer.max_context_length()
     }
@@ -279,21 +275,21 @@ impl<B: Backend> Decoder<B> {
         self.transformer.has_pre_ngram_steps()
     }
 
-    pub fn start_ngram_read<'a>(
-        &'a self,
+    pub fn start_ngram_read(
+        &self,
         state: &mut TransformerState<B>,
         token_ids: &[u32],
         parents: Option<&[i32]>,
-        ahead: Option<NGramRead<'a>>,
-    ) -> NGramRead<'a> {
+        ahead: Option<NGramRead>,
+    ) -> NGramRead {
         self.transformer.start_ngram_read(state, token_ids, parents, ahead)
     }
 
     pub fn finish_ngram_read(
         &self,
         state: &mut TransformerState<B>,
-        read: NGramRead<'_>,
-    ) -> std::io::Result<()> {
+        read: NGramRead,
+    ) -> io::Result<()> {
         self.transformer.finish_ngram_read(state, read)
     }
 
@@ -302,7 +298,7 @@ impl<B: Backend> Decoder<B> {
         state: &mut TransformerState<B>,
         token_ids: &[u32],
         parents: Option<&[i32]>,
-    ) -> std::io::Result<()> {
+    ) -> io::Result<()> {
         self.transformer.prepare_ngram_rows(state, token_ids, parents)
     }
 }

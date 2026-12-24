@@ -1,4 +1,7 @@
-use super::{ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput, encode_pre_norm};
+use super::{
+    ResidualConnection, ResidualEncodeError, ResidualHead, ResidualNewError, ResidualStream, SublayerInput,
+    encode_post_norm, encode_pre_norm,
+};
 use crate::{
     backends::common::{
         Backend, Buffer, BufferMut, BufferRef, CommandBufferEncoding, Kernels,
@@ -211,6 +214,15 @@ enum BlockAttnResReads<B: Backend> {
     },
 }
 
+struct BlockAttnResStream<B: Backend> {
+    blocks: B::ScratchBuffer,
+    blocks_len: usize,
+    previous_pass: Option<B::ScratchBuffer>,
+    start_index: Option<usize>,
+}
+
+impl<B: Backend> ResidualStream<B> for BlockAttnResStream<B> {}
+
 pub struct BlockAttnResConnection<B: Backend> {
     model_dim: u32,
     data_type: DataType,
@@ -314,24 +326,22 @@ impl<B: Backend> BlockAttnResConnection<B> {
                 .map_err(ResidualNewError::Backend)?,
         })
     }
+}
 
-    pub(super) fn encode<E: From<ResidualEncodeError<B>>>(
+impl<B: Backend> ResidualConnection<B> for BlockAttnResConnection<B> {
+    fn read(
         &self,
-        stream: ResidualStream<B>,
+        stream: &mut dyn ResidualStream<B>,
         row_count: u32,
         pre_norm: Option<&Normalization<B>>,
         command_buffer: &mut B::Encoder,
-        sublayer_body: impl FnOnce(SublayerInput<B>, &mut B::Encoder) -> Result<B::ScratchBuffer, E>,
-    ) -> Result<ResidualStream<B>, E> {
-        let ResidualStream::AttentionBlocks {
-            mut blocks,
-            mut blocks_len,
+    ) -> Result<SublayerInput<B>, ResidualEncodeError<B>> {
+        let BlockAttnResStream {
+            blocks,
+            blocks_len,
             previous_pass,
-            start_index,
-        } = stream
-        else {
-            unreachable!();
-        };
+            ..
+        } = stream.downcast_ref::<BlockAttnResStream<B>>();
 
         let slot_size = row_count as usize * self.model_dim as usize * self.data_type.size_in_bytes();
         let source_count = blocks_len + 1;
@@ -342,10 +352,8 @@ impl<B: Backend> BlockAttnResConnection<B> {
             BlockAttnResReads::RunningSum => {
                 let mut running_sum =
                     command_buffer.allocate_scratch(slot_size).map_err(ResidualEncodeError::Backend)?;
-                command_buffer.encode_copy(
-                    (&blocks).subrange(blocks_len * slot_size..source_count * slot_size),
-                    &mut running_sum,
-                );
+                command_buffer
+                    .encode_copy(blocks.subrange(blocks_len * slot_size..source_count * slot_size), &mut running_sum);
                 (running_sum, 1)
             },
             BlockAttnResReads::Queries {
@@ -362,7 +370,7 @@ impl<B: Backend> BlockAttnResConnection<B> {
                     )
                     .map_err(ResidualEncodeError::Backend)?;
                 read.encode(
-                    (&blocks).subrange(..source_count * slot_size),
+                    blocks.subrange(..source_count * slot_size),
                     queries,
                     &mut output,
                     row_count,
@@ -384,26 +392,36 @@ impl<B: Backend> BlockAttnResConnection<B> {
             None => (reads, read_count),
         };
         let inputs = encode_pre_norm(pre_norm, MaybeOwned::Owned(inputs), input_count * row_count, command_buffer)?;
-        let input = match input_count {
+        Ok(match input_count {
             1 => SublayerInput::Single(inputs),
             3 => SublayerInput::StackedQkv(inputs),
             count => unreachable!("expected 1 or 3 inputs, got {count}"),
-        };
+        })
+    }
 
-        let update = sublayer_body(input, command_buffer)?;
+    fn write(
+        &self,
+        stream: Box<dyn ResidualStream<B>>,
+        update: B::ScratchBuffer,
+        row_count: u32,
+        post_norm: Option<&Normalization<B>>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<Box<dyn ResidualStream<B>>, ResidualEncodeError<B>> {
+        let mut stream = stream.downcast::<BlockAttnResStream<B>>();
+        let update = encode_post_norm(post_norm, update, row_count, command_buffer)?;
+        let slot_size = row_count as usize * self.model_dim as usize * self.data_type.size_in_bytes();
 
         if self.starts_block {
-            blocks_len += 1;
-            command_buffer.encode_copy(
-                (&update).subrange(..slot_size),
-                (&mut blocks).subrange_mut(blocks_len * slot_size..(blocks_len + 1) * slot_size),
-            );
+            stream.blocks_len += 1;
+            let dst = stream.blocks_len * slot_size..(stream.blocks_len + 1) * slot_size;
+            command_buffer.encode_copy((&update).subrange(..slot_size), (&mut stream.blocks).subrange_mut(dst));
         } else {
             let elements = row_count * self.model_dim;
+            let dst = stream.blocks_len * slot_size..(stream.blocks_len + 1) * slot_size;
             self.add.encode(
                 None::<&B::ScratchBuffer>,
                 Some(&update),
-                (&mut blocks).subrange_mut(blocks_len * slot_size..(blocks_len + 1) * slot_size),
+                (&mut stream.blocks).subrange_mut(dst),
                 elements,
                 elements,
                 1.0,
@@ -411,12 +429,7 @@ impl<B: Backend> BlockAttnResConnection<B> {
             );
         }
 
-        Ok(ResidualStream::AttentionBlocks {
-            blocks,
-            blocks_len,
-            previous_pass,
-            start_index,
-        })
+        Ok(stream)
     }
 }
 
@@ -461,55 +474,51 @@ impl<B: Backend> BlockAttnResHead<B> {
                 .map_err(ResidualNewError::Backend)?,
         })
     }
+}
 
-    pub(super) fn expand(
+impl<B: Backend> ResidualHead<B> for BlockAttnResHead<B> {
+    fn expand(
         &self,
         embeddings: B::ScratchBuffer,
         row_count: u32,
         command_buffer: &mut B::Encoder,
-    ) -> Result<ResidualStream<B>, B::Error> {
+    ) -> Result<Box<dyn ResidualStream<B>>, B::Error> {
         // `[source_capacity, row_count, model_dim]`, starting with the embeddings as the running sum.
         let slot_size = row_count as usize * self.model_dim as usize * self.data_type.size_in_bytes();
         let mut blocks = command_buffer.allocate_scratch(self.source_capacity as usize * slot_size)?;
         command_buffer.encode_copy((&embeddings).subrange(..slot_size), (&mut blocks).subrange_mut(..slot_size));
-        Ok(ResidualStream::AttentionBlocks {
+        Ok(Box::new(BlockAttnResStream {
             blocks,
             blocks_len: 0,
             previous_pass: None,
             start_index: None,
-        })
+        }))
     }
 
-    pub(super) fn start_loop(
+    fn start_loop(
         &self,
-        stream: &mut ResidualStream<B>,
+        stream: &mut dyn ResidualStream<B>,
     ) {
-        let ResidualStream::AttentionBlocks {
+        let BlockAttnResStream {
             blocks_len,
             start_index,
             ..
-        } = stream
-        else {
-            unreachable!();
-        };
+        } = stream.downcast_mut::<BlockAttnResStream<B>>();
         assert!(start_index.is_none());
         *start_index = Some(*blocks_len + 1);
     }
 
-    pub(super) fn restart_loop(
+    fn restart_loop(
         &self,
-        stream: &mut ResidualStream<B>,
+        stream: &mut dyn ResidualStream<B>,
         command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error> {
-        let ResidualStream::AttentionBlocks {
+        let BlockAttnResStream {
             blocks,
             blocks_len,
             previous_pass,
             start_index,
-        } = stream
-        else {
-            unreachable!();
-        };
+        } = stream.downcast_mut::<BlockAttnResStream<B>>();
         let start_index = start_index.unwrap();
         let slot_size = blocks.size() / self.source_capacity as usize;
         let pass_range = start_index * slot_size..(*blocks_len + 1) * slot_size;
@@ -521,40 +530,35 @@ impl<B: Backend> BlockAttnResHead<B> {
         Ok(())
     }
 
-    pub fn capture_partial(
+    fn capture_hidden_feature(
         &self,
-        stream: &ResidualStream<B>,
+        stream: &mut dyn ResidualStream<B>,
+        _row_count: u32,
         command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, B::Error> {
-        let ResidualStream::AttentionBlocks {
+        let BlockAttnResStream {
             blocks,
             blocks_len,
             ..
-        } = stream
-        else {
-            unreachable!();
-        };
+        } = stream.downcast_ref::<BlockAttnResStream<B>>();
         let slot_size = blocks.size() / self.source_capacity as usize;
         let mut partial = command_buffer.allocate_scratch(slot_size)?;
         command_buffer.encode_copy(blocks.subrange(blocks_len * slot_size..(blocks_len + 1) * slot_size), &mut partial);
         Ok(partial)
     }
 
-    pub(super) fn readout(
+    fn readout(
         &self,
-        stream: &ResidualStream<B>,
+        stream: Box<dyn ResidualStream<B>>,
         row_offset: u32,
         row_count: u32,
         command_buffer: &mut B::Encoder,
-    ) -> Result<B::ScratchBuffer, ResidualEncodeError<B>> {
-        let ResidualStream::AttentionBlocks {
+    ) -> Result<(B::ScratchBuffer, u32), ResidualEncodeError<B>> {
+        let BlockAttnResStream {
             blocks,
             blocks_len,
             ..
-        } = stream
-        else {
-            unreachable!();
-        };
+        } = *stream.downcast::<BlockAttnResStream<B>>();
         let row_size = self.model_dim as usize * self.data_type.size_in_bytes();
         // Scratch buffers are exactly the size requested, so this recovers the row count `expand` sized for.
         let stream_row_count = blocks.size() / (self.source_capacity as usize * row_size);
@@ -574,6 +578,6 @@ impl<B: Backend> BlockAttnResHead<B> {
             self.epsilon,
             command_buffer,
         );
-        Ok(output)
+        Ok((output, 0))
     }
 }

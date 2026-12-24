@@ -1,24 +1,24 @@
+use std::any::Any;
+
 use thiserror::Error;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::encodable_block::stream_op::ngram_injection::NGramInjection;
 use crate::{
-    backends::common::{Backend, BufferRef, Kernels, kernel::GatedResidualWriteKernel},
+    backends::common::Backend,
     config::{residual::AnyResidualConfig, stream_op::AnyStreamOpConfig},
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
-        embedding_table_disk::{EmbeddingTableDiskError, SharedFiles},
         linear::{LinearBlockError, LinearEncodeError},
         normalization::NormalizationNewError,
-        residual::{PendingGatedWrite, ResidualStream},
-        stream_op::{
-            ngram_injection::{NGramInjection, NGramInjectionState},
-            per_layer_embedding_injection::PerLayerEmbeddingInjection,
-            residual_scale::ResidualScale,
-        },
+        residual::ResidualStream,
+        stream_op::{per_layer_embedding_injection::PerLayerEmbeddingInjection, residual_scale::ResidualScale},
     },
     safetensors::{ParameterLoaderError, ParameterTree},
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod ngram_injection;
 pub mod per_layer_embedding_injection;
 pub mod residual_scale;
@@ -33,8 +33,7 @@ pub enum StreamOpNewError<B: Backend> {
     Linear(#[from] LinearBlockError<B>),
     #[error("Normalization error: {0}")]
     Normalization(#[from] NormalizationNewError<B>),
-    #[error("Embedding table error: {0}")]
-    EmbeddingTable(#[from] EmbeddingTableDiskError<B>),
+    #[cfg(not(target_arch = "wasm32"))]
     #[error("N-gram injection requires a gated residual")]
     NGramInjectionRequiresGatedResidual,
     #[error("{0} requires an additive residual")]
@@ -55,38 +54,33 @@ pub enum StreamOpEncodeError<B: Backend> {
     MissingState,
 }
 
-pub enum StreamOpState<B: Backend> {
-    NGramInjection(NGramInjectionState<B>),
-}
-
-impl<B: Backend> StreamOpState<B> {
-    pub fn encode_accept(
+pub trait StreamOpState<B: Backend>: Any + Send {
+    fn encode_accept(
         &mut self,
         accepted_indices: &[u32],
         command_buffer: &mut B::Encoder,
-    ) -> Result<(), B::Error> {
-        match self {
-            Self::NGramInjection(state) => state.encode_accept(accepted_indices, command_buffer),
-        }
-    }
-
-    pub fn as_ngram_injection_mut(&mut self) -> Option<&mut NGramInjectionState<B>> {
-        match self {
-            Self::NGramInjection(state) => Some(state),
-        }
-    }
+    ) -> Result<(), B::Error>;
 }
 
-pub enum StreamOp<B: Backend> {
-    NGramInjection {
-        op: NGramInjection<B>,
-        flush_write: <B::Kernels as Kernels<B>>::GatedResidualWriteKernel,
-    },
-    PerLayerEmbeddingInjection(PerLayerEmbeddingInjection<B>),
-    ResidualScale(ResidualScale<B>),
+pub trait StreamOp<B: Backend>: Any + Send + Sync {
+    fn create_empty_state(
+        &self,
+        _context: &B::Context,
+    ) -> Result<Option<Box<dyn StreamOpState<B>>>, B::Error> {
+        Ok(None)
+    }
+
+    fn encode(
+        &self,
+        stream: &mut dyn ResidualStream<B>,
+        batch_dim: &BatchTopology<B>,
+        per_layer_inputs: Option<&B::ScratchBuffer>,
+        state: Option<&mut dyn StreamOpState<B>>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<(), StreamOpEncodeError<B>>;
 }
 
-impl<B: Backend> StreamOp<B> {
+impl<B: Backend> dyn StreamOp<B> {
     pub async fn new(
         model_dim: u32,
         layer_index: u32,
@@ -95,33 +89,22 @@ impl<B: Backend> StreamOp<B> {
         config: &AnyStreamOpConfig,
         residual_config: &AnyResidualConfig,
         parameter_tree: ParameterTree<'_, B>,
-        files: &mut SharedFiles,
         context: &B::Context,
-    ) -> Result<Self, StreamOpNewError<B>> {
+    ) -> Result<Box<dyn StreamOp<B>>, StreamOpNewError<B>> {
         match config {
+            #[cfg(not(target_arch = "wasm32"))]
             AnyStreamOpConfig::NGramInjectionConfig(config) => {
                 let AnyResidualConfig::GatedResidualConfig(residual_config) = residual_config else {
                     return Err(StreamOpNewError::NGramInjectionRequiresGatedResidual);
                 };
-                let flush_write = <B::Kernels as Kernels<B>>::GatedResidualWriteKernel::new(
-                    context,
-                    model_dim,
-                    residual_config.stream_count,
-                )
-                .map_err(StreamOpNewError::Backend)?;
-                Ok(Self::NGramInjection {
-                    op: NGramInjection::new(
-                        model_dim,
-                        data_type,
-                        config,
-                        residual_config,
-                        &parameter_tree,
-                        files,
-                        context,
-                    )
-                    .await?,
-                    flush_write,
-                })
+                Ok(Box::new(
+                    NGramInjection::new(model_dim, data_type, config, residual_config, &parameter_tree, context)
+                        .await?,
+                ))
+            },
+            #[cfg(target_arch = "wasm32")]
+            AnyStreamOpConfig::NGramInjectionConfig(_) => {
+                Err(StreamOpNewError::UnsupportedConfiguration("n-gram injection is not supported on wasm32".into()))
             },
             AnyStreamOpConfig::PerLayerEmbeddingInjectionConfig(_) | AnyStreamOpConfig::ResidualScaleConfig(_)
                 if !matches!(residual_config, AnyResidualConfig::AdditiveResidualConfig(_)) =>
@@ -131,7 +114,7 @@ impl<B: Backend> StreamOp<B> {
                     _ => "Residual scale",
                 }))
             },
-            AnyStreamOpConfig::PerLayerEmbeddingInjectionConfig(config) => Ok(Self::PerLayerEmbeddingInjection(
+            AnyStreamOpConfig::PerLayerEmbeddingInjectionConfig(config) => Ok(Box::new(
                 PerLayerEmbeddingInjection::new(
                     model_dim,
                     layer_index,
@@ -144,92 +127,7 @@ impl<B: Backend> StreamOp<B> {
                 .await?,
             )),
             AnyStreamOpConfig::ResidualScaleConfig(_) => {
-                Ok(Self::ResidualScale(ResidualScale::new(model_dim, data_type, &parameter_tree, context).await?))
-            },
-        }
-    }
-
-    pub fn create_empty_state(
-        &self,
-        context: &B::Context,
-    ) -> Result<Option<StreamOpState<B>>, B::Error> {
-        match self {
-            Self::NGramInjection {
-                op,
-                flush_write: _,
-            } => Ok(Some(StreamOpState::NGramInjection(op.create_empty_state(context)?))),
-            Self::PerLayerEmbeddingInjection(_) | Self::ResidualScale(_) => Ok(None),
-        }
-    }
-
-    pub fn as_ngram_injection(&self) -> Option<&NGramInjection<B>> {
-        match self {
-            Self::NGramInjection {
-                op,
-                flush_write: _,
-            } => Some(op),
-            Self::PerLayerEmbeddingInjection(_) | Self::ResidualScale(_) => None,
-        }
-    }
-
-    pub fn speculation_supported(&self) -> bool {
-        match self {
-            Self::NGramInjection {
-                op: _,
-                flush_write: _,
-            }
-            | Self::PerLayerEmbeddingInjection(_)
-            | Self::ResidualScale(_) => true,
-        }
-    }
-
-    pub fn encode(
-        &self,
-        stream: ResidualStream<B>,
-        batch_dim: &BatchTopology<B>,
-        per_layer_inputs: Option<impl BufferRef<B>>,
-        state: Option<&mut StreamOpState<B>>,
-        command_buffer: &mut B::Encoder,
-    ) -> Result<ResidualStream<B>, StreamOpEncodeError<B>> {
-        let row_count = batch_dim.size();
-        match self {
-            Self::NGramInjection {
-                op,
-                flush_write,
-            } => {
-                let Some(StreamOpState::NGramInjection(state)) = state else {
-                    // technically, lalamo supports stateless ngram embeddings
-                    // by essentially throwing out its work each time
-                    return Err(StreamOpEncodeError::MissingState);
-                };
-                let ResidualStream::Gated {
-                    mut stream,
-                    pending,
-                } = stream
-                else {
-                    unreachable!();
-                };
-                if let Some(PendingGatedWrite {
-                    write_gates,
-                    update,
-                }) = pending
-                {
-                    flush_write.encode(&mut stream, &write_gates, &update, row_count, command_buffer);
-                }
-                let out = op.encode(stream, batch_dim, state, command_buffer)?;
-                Ok(ResidualStream::Gated {
-                    stream: out,
-                    pending: None,
-                })
-            },
-            Self::PerLayerEmbeddingInjection(op) => {
-                let per_layer_inputs = per_layer_inputs.ok_or(StreamOpEncodeError::MissingPerLayerInputs)?;
-                let out = op.encode(stream.into_single().unwrap(), per_layer_inputs, row_count, command_buffer)?;
-                Ok(ResidualStream::Single(out))
-            },
-            Self::ResidualScale(op) => {
-                let out = op.encode(stream.into_single().unwrap(), row_count, command_buffer);
-                Ok(ResidualStream::Single(out))
+                Ok(Box::new(ResidualScale::new(model_dim, data_type, &parameter_tree, context).await?))
             },
         }
     }

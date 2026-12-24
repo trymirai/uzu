@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{any::Any, sync::Arc};
 
 use uzu_engine_macros::uzu_test;
 
@@ -17,8 +17,11 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
-        embedding_table_disk::{self, SharedFiles},
-        stream_op::ngram_injection::{NGramInjection, NGramInjectionState, hash, num_heads},
+        residual::GatedResidualStream,
+        stream_op::{
+            StreamOp, StreamOpState,
+            ngram_injection::{NGramInjection, NGramInjectionState, hash, num_heads},
+        },
     },
     safetensors::ParameterLoader,
     tests::{
@@ -184,17 +187,10 @@ impl Block {
         let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
         let block = runtime.block_on(async {
             let loader = ParameterLoader::<Cpu>::new(&path, &context).await.expect("parameter loader");
-            let block = NGramInjection::new(
-                MODEL_DIM,
-                DataType::F32,
-                &config,
-                &residual_config,
-                &loader.tree(),
-                &mut SharedFiles::default(),
-                &context,
-            )
-            .await
-            .unwrap_or_else(|_| panic!("failed to load n-gram injection"));
+            let block =
+                NGramInjection::new(MODEL_DIM, DataType::F32, &config, &residual_config, &loader.tree(), &context)
+                    .await
+                    .unwrap_or_else(|_| panic!("failed to load n-gram injection"));
             loader.assert_all_tensors_read().expect("every tensor is used");
             block
         });
@@ -215,12 +211,7 @@ impl Block {
         accepted: &[u32],
     ) -> Vec<f32> {
         let num_tokens = tokens.len() as u32;
-        let ngram_ids = self.block.ngram_ids(state, tokens, parents);
-        let rows = embedding_table_disk::start_lookup(&[(self.block.ngram_embedding(), ngram_ids)], None)
-            .finish()
-            .expect("lookup")
-            .pop()
-            .expect("one lookup, one result");
+        let rows = self.block.start_read(state, tokens, parents, None).finish().expect("lookup");
         self.block.fill_rows(state, tokens, rows);
 
         let batch_dim = match parents {
@@ -252,16 +243,15 @@ impl Block {
         let mut stream = command_buffer.allocate_scratch(input.size()).expect("scratch");
         command_buffer.encode_copy(&input, &mut stream);
         drop(input);
-        let stream = self
-            .block
-            .encode(stream, &batch_dim, state, &mut command_buffer)
+        let mut stream = GatedResidualStream::new(stream);
+        StreamOp::encode(&self.block, &mut stream, &batch_dim, None, Some(state), &mut command_buffer)
             .unwrap_or_else(|_| panic!("failed to encode n-gram injection"));
-        command_buffer.encode_copy(&stream, &mut output);
+        command_buffer.encode_copy(&stream.stream, &mut output);
         drop(stream);
         submit_command_buffer(command_buffer);
 
         let mut command_buffer = self.context.create_command_buffer(None, None).expect("command buffer");
-        state.encode_accept(accepted, &mut command_buffer).expect("accept");
+        StreamOpState::encode_accept(state, accepted, &mut command_buffer).expect("accept");
         submit_command_buffer(command_buffer);
 
         buffer_to_vec::<Cpu, f32>(&self.context, &output)
@@ -284,12 +274,18 @@ fn test_ngram_injection_trie_accept_matches_flat_path() {
     let accepted = [0, 2, 3];
     let path = accepted.map(|node| trie_tokens[node as usize]);
 
-    let mut trie_state = block.block.create_empty_state(&block.context).expect("state");
+    let create_state = || {
+        *(StreamOp::create_empty_state(&block.block, &block.context).expect("state").expect("stateful") as Box<dyn Any>)
+            .downcast::<NGramInjectionState<Cpu>>()
+            .expect("ngram state")
+    };
+
+    let mut trie_state = create_state();
     block.step(&mut trie_state, &[10, 20], None, &[0, 1]);
     let trie_stream = block.step(&mut trie_state, &trie_tokens, Some(&parents), &accepted);
     let trie_next = block.step(&mut trie_state, &[60], None, &[0]);
 
-    let mut flat_state = block.block.create_empty_state(&block.context).expect("state");
+    let mut flat_state = create_state();
     block.step(&mut flat_state, &[10, 20], None, &[0, 1]);
     let flat_stream = block.step(&mut flat_state, &path, None, &[0, 1, 2]);
     let flat_next = block.step(&mut flat_state, &[60], None, &[0]);

@@ -112,6 +112,7 @@ struct TreeConvolution {
 template <typename T, uint TOKENS>
 VARIANTS(T, bfloat)
 VARIANTS(TOKENS, 8, 16)
+REQUIRE(num_v_heads % 2 == 0)
 PUBLIC KERNEL(TreeVerify)(
     const device T* in_proj,
     const device float* conv_weight,
