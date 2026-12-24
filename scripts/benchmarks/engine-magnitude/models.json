@@ -46,8 +46,11 @@
   "trymirai/Muse-Glimmer-30B-L": {
     "model": "unsloth/Muse-Glimmer-30B-GGUF:UD-Q8_K_XL",
     "revision": "faa5b025c584459c13febfa5c59883516710ae39",
-    "model_size": 32300651040,
-    "specdec": false,
+    "model_size": 33931856416,
+    "draft_model": "magnitudedev/Muse-Glimmer-30B-DFlash-GGUF:dflash-kquant.gguf",
+    "draft_revision": "40434dabff898ca2dda99f88a02b422a03715d67",
+    "specdec": true,
+    "speculative_method": "dflash",
     "sampling": {
       "temp": 1.0,
       "top_k": 64,
@@ -68,8 +71,11 @@
   "trymirai/Muse-Glimmer-30B-M": {
     "model": "unsloth/Muse-Glimmer-30B-GGUF:UD-Q4_K_XL",
     "revision": "faa5b025c584459c13febfa5c59883516710ae39",
-    "model_size": 15878222368,
-    "specdec": false,
+    "model_size": 17509427744,
+    "draft_model": "magnitudedev/Muse-Glimmer-30B-DFlash-GGUF:dflash-kquant.gguf",
+    "draft_revision": "40434dabff898ca2dda99f88a02b422a03715d67",
+    "specdec": true,
+    "speculative_method": "dflash",
     "sampling": {
       "temp": 1.0,
       "top_k": 64,
@@ -178,8 +184,11 @@
   "trymirai/Qwen3.8-27B-L": {
     "model": "unsloth/Qwen3.8-27B-GGUF:UD-Q8_K_XL",
     "revision": "4af51b3542f775b0a8e4b310bfb3f17e01c306c9",
-    "model_size": 31457991680,
+    "model_size": 33514406528,
+    "draft_model": "magnitudedev/Qwen3.8-27B-DFlash2-GGUF:Qwen3.8-27B-DFlash2-Q8_0.gguf",
+    "draft_revision": "ead2a051a43bf91e8982e00d2c060efb3b984cb5",
     "specdec": true,
+    "speculative_method": "dflash2",
     "sampling": {
       "temp": 1.0,
       "top_k": 20,
@@ -200,8 +209,11 @@
   "trymirai/Qwen3.8-27B-M": {
     "model": "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL",
     "revision": "4af51b3542f775b0a8e4b310bfb3f17e01c306c9",
-    "model_size": 17659407264,
+    "model_size": 19715822112,
+    "draft_model": "magnitudedev/Qwen3.8-27B-DFlash2-GGUF:Qwen3.8-27B-DFlash2-Q8_0.gguf",
+    "draft_revision": "ead2a051a43bf91e8982e00d2c060efb3b984cb5",
     "specdec": true,
+    "speculative_method": "dflash2",
     "sampling": {
       "temp": 1.0,
       "top_k": 20,
@@ -221,9 +233,37 @@
   },
   "trymirai/Qwen4-35B-A3B-M": {
     "model": "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_NL",
-    "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
-    "model_size": 33102024992,
+    "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+    "model_size": 33892389152,
+    "draft_model": "magnitudedev/Qwen4-35B-A3B-GGUF:Qwen4-35B-A3B-DFlash2-BF16.gguf",
+    "draft_revision": "8cc98e98b3d032819822cb24e6f1c3053e81af16",
     "specdec": true,
+    "speculative_method": "dflash2",
+    "sampling": {
+      "temp": 1.0,
+      "top_k": 20,
+      "top_p": 0.95,
+      "min_p": null,
+      "repetition_penalty": null,
+      "suffix_repetition_length": null
+    },
+    "reasoning_efforts": {
+      "disabled": "disabled",
+      "default": "high",
+      "low": "low",
+      "medium": "high",
+      "high": "high",
+      "xhigh": "xhigh"
+    }
+  },
+  "trymirai/Qwen4-35B-A3B-S": {
+    "model": "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_M",
+    "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+    "model_size": 27403358496,
+    "draft_model": "magnitudedev/Qwen4-35B-A3B-GGUF:Qwen4-35B-A3B-DFlash2-BF16.gguf",
+    "draft_revision": "8cc98e98b3d032819822cb24e6f1c3053e81af16",
+    "specdec": true,
+    "speculative_method": "dflash2",
     "sampling": {
       "temp": 1.0,
       "top_k": 20,

@@ -10,7 +10,7 @@ from benchman.task import TaskResponse, resolve_tasks
 
 
 async def run_local(run: Run, root: Path, archive: bytes) -> None:
-    """Runs the tasks on this Mac. local-direct builds in the checkout at root, local-nix from its archive."""
+    """Runs the tasks on this Mac. local builds in the checkout at root, local-nix from its archive."""
 
     async def archived() -> bytes:
         return archive

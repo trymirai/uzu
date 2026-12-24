@@ -11,7 +11,29 @@
   inherit (pkgs) lib;
   version = lib.versions.majorMinor (lib.trim (builtins.readFile ../.python-version));
   python = pkgs.${"python" + builtins.replaceStrings ["."] [""] version};
-  workspace = uv2nix.lib.workspace.loadWorkspace {workspaceRoot = projectRoot;};
+
+  # pyproject.nix keeps the first compatible wheel when only the macOS version
+  # differs. Prefer the newest MLX builds supported by our deployment target.
+  lock = lib.importTOML (projectRoot + "/uv.lock");
+  preferNewerMLX = package:
+    package
+    // lib.optionalAttrs (builtins.elem package.name ["mlx" "mlx-metal"]) {
+      wheels = lib.sort (a: b: lib.versionOlder (baseNameOf b.url) (baseNameOf a.url)) package.wheels;
+    };
+  workspace = uv2nix.lib.workspace.loadWorkspace {
+    workspaceRoot = projectRoot;
+    uvLock = lock // {package = map preferNewerMLX lock.package;};
+  };
+  stdenv =
+    pkgs.stdenv
+    // lib.optionalAttrs (lib.any (package: package.name == "mlx") lock.package) {
+      targetPlatform =
+        pkgs.stdenv.targetPlatform
+        // {
+          darwinSdkVersion = (lib.importTOML ../../../.config/platforms.toml).envs.MACOSX_DEPLOYMENT_TARGET;
+        };
+    };
+
   overlay = lib.composeManyExtensions [
     pyproject-build-systems.overlays.wheel
     (workspace.mkPyprojectOverlay {sourcePreference = "wheel";})
@@ -25,20 +47,29 @@
         };
       }
       // lib.optionalAttrs (prev ? mlx) {
-        # WORKAROUND: The wheel's libmlx belongs to a separate distribution.
+        mlx-metal = prev.mlx-metal.overrideAttrs (old: {
+          postFixup =
+            (old.postFixup or "")
+            + ''
+              if ! grep -aq _nax "$out/${python.sitePackages}/mlx/lib/mlx.metallib"; then
+                echo "mlx-metal is missing NAX kernels" >&2
+                exit 1
+              fi
+            '';
+        });
+        # The MLX extension resolves its dylibs via @loader_path/lib and MTPLX
+        # looks for the headers next to the resolved extension.
         mlx = prev.mlx.overrideAttrs (old: {
           postFixup =
             (old.postFixup or "")
             + ''
-              for module in "$out/${python.sitePackages}/mlx/"*.so; do
-                install_name_tool -change @rpath/libmlx.dylib ${final.mlx-metal}/${python.sitePackages}/mlx/lib/libmlx.dylib "$module"
-              done
+              ln -s ${final.mlx-metal}/${python.sitePackages}/mlx/{include,lib} "$out/${python.sitePackages}/mlx/"
             '';
         });
       })
     overrides
   ];
-  pythonSet = (pkgs.callPackage pyproject-nix.build.packages {inherit python;}).overrideScope (final: prev:
+  pythonSet = (pkgs.callPackage pyproject-nix.build.packages {inherit python stdenv;}).overrideScope (final: prev:
     # WORKAROUND: uv2nix adds sandbox exceptions rejected by sandbox=true.
       lib.mapAttrs (
         _: package:

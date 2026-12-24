@@ -26,4 +26,4 @@ exclude-dependencies = ["torch"]
 
 [tool.uv.sources]
 benchmarks-common = { path = "../common-py", editable = true }
-omlx = { git = "https://github.com/jundot/omlx", tag = "v0.8.5" }
+omlx = { git = "https://github.com/jundot/omlx", tag = "v0.8.7" }

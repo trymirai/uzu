@@ -21,11 +21,10 @@ pub fn build(b: *std.Build) void {
     const release_tag = b.option([]const u8, "release-tag", "MLX-Serve release tag") orelse
         std.mem.trim(u8, b.run(&.{ "git", "describe", "--tags", "--exact-match", "HEAD" }), " \r\n");
     options.addOption([]const u8, "version", std.mem.trimStart(u8, release_tag, "v"));
+    options.addOption(i32, "wire_id", @import("build/config.zig").readWireId(b));
     options.addOption([]const u8, "git_sha", "");
     options.addOption([]const u8, "mlx_c_version", "source");
-    options.addOption([]const u8, "ds4_commit", "disabled");
     options.addOption([]const u8, "llama_tag", "disabled");
-    options.addOption(bool, "ds4_engine", false);
     options.addOption(bool, "llama_engine", false);
     options.addOption(bool, "units", false);
     options.addOption(bool, "ios", ios);
@@ -44,21 +43,12 @@ pub fn build(b: *std.Build) void {
     const libs = @import("build/libs.zig");
     libs.addVendoredSources(b, mod);
     const c_modules = libs.CModules.init(b, target, optimize);
+    mod.addImport("server_root", mod);
     mod.addImport("stb", c_modules.stb);
     mod.addImport("webp", c_modules.webp);
-    mod.addImport("jinja_c", c_modules.jinja_c);
-    _ = libs.addExl3Module(b, mod, target, optimize);
     const embedded = libs.Embedded.init(b, target, optimize);
     mod.addImport("mlx_steel_sources", embedded.mlx_steel_sources);
-    mod.addIncludePath(b.path("lib/jinja_cpp"));
-
-    // Compile the vendored Jinja sources instead of using its checked-in archive.
-    inline for (.{ "jinja_wrapper", "caps", "lexer", "parser", "runtime", "jinja_string", "value" }) |name| {
-        mod.addCSourceFile(.{
-            .file = b.path("lib/jinja_cpp/" ++ name ++ ".cpp"),
-            .flags = &.{ "-std=c++17", "-O2", "-DNDEBUG" },
-        });
-    }
+    mod.addImport("agent_skills", embedded.agent_skills);
     libs.addAneSources(b, mod);
 
     const system = b.addTranslateC(.{
@@ -98,6 +88,7 @@ pub fn build(b: *std.Build) void {
         lib.bundle_compiler_rt = true;
         b.installArtifact(lib);
     } else {
+        libs.addRdmaShimSources(b, mod);
         libs.addStreamSources(b, mod, false);
         mod.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ mlx_dir, "include/metal_cpp" }) });
 

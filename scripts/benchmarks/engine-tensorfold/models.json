@@ -1,8 +1,8 @@
 {
   "trymirai/Qwen3.5-2B-L": {
-    "model": "mlx-community/Qwen3.5-2B-MLX-4bit",
-    "revision": "93760be4f1f69842a46bc13dbdc0f19e291392a3",
-    "model_size": 1749083534,
+    "model": "mlx-community/Qwen3.5-2B-MLX-8bit",
+    "revision": "e6ffd0033d03c9efa880984e611028e0da63905f",
+    "model_size": 2689721967,
     "specdec": false,
     "sampling": {
       "temp": 0.6,
@@ -44,9 +44,9 @@
     }
   },
   "trymirai/Qwen3.8-27B-L": {
-    "model": "mlx-community/Qwen3.8-27B-4bit",
-    "revision": "b935172e4bb5dcd0543774a34748fb92422e3027",
-    "model_size": 19923423932,
+    "model": "mlx-community/Qwen3.8-27B-8bit",
+    "revision": "1159008f24a3f97d7afd366fcfee9a79f3bd2b94",
+    "model_size": 33373454321,
     "draft_model": "incoai/Qwen3.8-27B-DFlash2",
     "draft_revision": "015e795645c74b1a0eeef3b570031fb62e769bc5",
     "specdec": true,

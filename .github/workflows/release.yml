@@ -529,5 +529,5 @@ jobs:
     uses: ./.github/workflows/release-bench.yml
     with:
       ref: ${{ inputs.version }}
-      tag: ${{ inputs.version }}
+      tag: uzu-${{ inputs.version }}
     secrets: inherit
