@@ -29,6 +29,8 @@ use crate::{
     utils::{maybe_mut::MaybeMut, size_for_shape::size_for_shape},
 };
 
+pub const DATA_TYPE: DataType = DataType::BF16;
+
 pub struct DraftState<B: Backend> {
     layer_states: Box<[LayerState<B>]>,
     context_length: u32,

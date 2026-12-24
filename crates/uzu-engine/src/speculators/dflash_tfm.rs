@@ -23,13 +23,14 @@ use crate::{
         batch_topology::BatchTopology,
         confidence_head::{ConfidenceHead, ConfidenceHeadError},
         draft::{
+            candidates::DraftCandidates,
             common::{DraftEncodeError, DraftModel, DraftNewError, DraftOutput, DraftVariant},
             dflare::DFlare,
             dflash::DFlash,
         },
         embedding::Embedding,
         sampling::{PRng, Sampling, SamplingMethod},
-        weaver::{EncodedWeaverTree, Weaver, WeaverCandidates, WeaverEncodeError, WeaverNewError, WeaverTreeShape},
+        weaver::{EncodedWeaverTree, Weaver, WeaverEncodeError, WeaverNewError, WeaverTreeShape},
     },
     safetensors::{ParameterLoader, ParameterLoaderError},
     utils::file,
@@ -118,7 +119,7 @@ pub struct TreeDraft<B: Backend> {
     dflash_output: DraftOutput<B>,
     dflash_depth: u32,
     root_position: u32,
-    candidates: Option<WeaverCandidates<B>>,
+    candidates: Option<DraftCandidates<B>>,
     source: Option<ProposalSource<B>>,
 }
 
