@@ -283,11 +283,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             Some(AnyDraftAdapterConfig::DSparkConfig(_)) => todo!("DSpark adapter"),
             None => None,
         };
-        let confidence_head_config = match &config {
-            AnySpeculatorConfig::DFlashSpeculatorConfig(config) => config.confidence_head_config.as_ref(),
-            AnySpeculatorConfig::DFlareSpeculatorConfig(_) => None,
-        };
-        let confidence_head = match confidence_head_config {
+        let confidence_head = match config.confidence_head_config() {
             Some(head_config) => Some(
                 ConfidenceHead::new(
                     head_config,
