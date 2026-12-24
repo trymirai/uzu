@@ -5,7 +5,7 @@ use crate::{
         Backend,
         common::{BufferMut, CommandBufferEncoding, Kernels, kernel::VisionPositionEmbeddingKernel},
     },
-    config::vision::encoder::InterpolatedPositionEmbeddingConfig,
+    config::vision::encoder::VisionPositionEmbeddingConfig,
     data_type::DataType,
     encodable_block::cell_grid::CellGrid,
     safetensors::{ParameterLoaderError, ParameterTree},
@@ -33,7 +33,7 @@ pub struct VisionPositionEmbedding<B: Backend> {
 impl<B: Backend> VisionPositionEmbedding<B> {
     pub async fn new(
         data_type: DataType,
-        config: &InterpolatedPositionEmbeddingConfig,
+        config: &VisionPositionEmbeddingConfig,
         model_dim: u32,
         tree: &ParameterTree<'_, B>,
         context: &B::Context,

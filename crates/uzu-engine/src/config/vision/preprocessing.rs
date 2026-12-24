@@ -2,7 +2,7 @@ use uzu_engine_macros::{uzu_config, uzu_config_abstract};
 
 use crate::backends::common::gpu_types::vision::ENCODER_IMAGE_CHANNELS;
 
-#[uzu_config_abstract(ImageResizeConfig, ImageResizePaddingConfig)]
+#[uzu_config_abstract(ImageResizeConfig, ImageResizePaddingConfig, ImageResizeToTokenBudgetConfig)]
 pub struct ImageSizeConfig;
 
 #[uzu_config(self::ImageSizeConfig)]
@@ -14,6 +14,11 @@ pub struct ImageResizeConfig {
 #[uzu_config(self::ImageSizeConfig)]
 pub struct ImageResizePaddingConfig {
     pub padding_value: f32,
+}
+
+#[uzu_config(self::ImageSizeConfig)]
+pub struct ImageResizeToTokenBudgetConfig {
+    pub max_tokens: u32,
 }
 
 #[uzu_config]

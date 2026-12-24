@@ -82,6 +82,9 @@ pub(super) fn patch_grid(
             image.width.checked_next_multiple_of(block_size).ok_or(VisionImageError::ImageTooLarge)?,
             image.height.checked_next_multiple_of(block_size).ok_or(VisionImageError::ImageTooLarge)?,
         ),
+        AnyImageSizeConfig::ImageResizeToTokenBudgetConfig(_) => {
+            panic!("TODO agolokoz: implement")
+        },
     };
     if width == 0 || height == 0 {
         return Err(VisionImageError::InvalidDimensions {

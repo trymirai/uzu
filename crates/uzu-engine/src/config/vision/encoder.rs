@@ -6,9 +6,20 @@ use crate::config::{
 };
 
 #[uzu_config]
-pub struct InterpolatedPositionEmbeddingConfig {
+#[derive(Copy, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VisionPositionEmbeddingPadding {
+    #[default]
+    Nearest,
+    Constant,
+}
+
+#[uzu_config]
+pub struct VisionPositionEmbeddingConfig {
     pub num_positions: u32,
     pub align_corners: bool,
+    #[serde(default)]
+    pub padding: VisionPositionEmbeddingPadding,
 }
 
 #[uzu_config]
@@ -29,12 +40,24 @@ pub struct VisionLayerConfig {
 }
 
 #[uzu_config]
+pub struct VisionWindowConfig {
+    pub size_in_patches: u32,
+    pub layer_indices: Box<[u32]>,
+}
+
+#[uzu_config]
+pub struct VisionProjectionConfig {
+    pub input_dim: u32,
+    pub normalization_config: NormalizationConfig,
+}
+
+#[uzu_config]
 pub struct VisionEncoderConfig {
     pub patch_embedding_config: LinearConfig,
     pub has_patch_embedding_biases: bool,
     pub has_class_token: bool,
     pub pre_encoder_norm_config: Option<NormalizationConfig>,
-    pub position_embedding_config: InterpolatedPositionEmbeddingConfig,
+    pub position_embedding_config: VisionPositionEmbeddingConfig,
     pub rope_config: VisionRoPEConfig,
     pub layer_configs: Box<[VisionLayerConfig]>,
     pub merger_norm_config: Option<NormalizationConfig>,
@@ -46,4 +69,8 @@ pub struct VisionEncoderConfig {
     pub model_dim: u32,
     pub hidden_dim: u32,
     pub output_dim: u32,
+    #[serde(default)]
+    pub window_config: Option<VisionWindowConfig>,
+    #[serde(default)]
+    pub projection_config: Option<VisionProjectionConfig>,
 }
