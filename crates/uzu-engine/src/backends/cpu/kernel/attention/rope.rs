@@ -5,26 +5,6 @@ use crate::{
     data_type::DataTypeRepr,
 };
 
-pub(super) fn rope_rotate(
-    element: f32,
-    paired: f32,
-    inverse_frequencies: *const f32,
-    scale: f32,
-    position: u32,
-    channel: usize,
-    rope_dim: usize,
-) -> f32 {
-    let half_rope_dim = rope_dim / 2;
-    let signed_paired = if channel < half_rope_dim {
-        -paired
-    } else {
-        paired
-    };
-    let angle = position as f32 * unsafe { *inverse_frequencies.add(channel % half_rope_dim) };
-    let (sin_val, cos_val) = angle.sin_cos();
-    element * (cos_val * scale) + signed_paired * (sin_val * scale)
-}
-
 pub(super) fn mrope_coordinates(
     grid: RoPEGridParams,
     class_rows: u32,
@@ -83,5 +63,13 @@ pub(super) fn apply_rope<ResultT: DataTypeRepr + Float, ElementT: DataTypeRepr +
     };
     let input = unsafe { (*head.add(head_dim_idx)).to_f32().unwrap() };
     let paired = unsafe { (*head.add(paired_idx)).to_f32().unwrap() };
-    ResultT::from(rope_rotate(input, paired, inverse_frequencies, scale, position, head_dim_idx, rope_dim)).unwrap()
+    let signed_paired = if head_dim_idx < half_rope_dim {
+        -paired
+    } else {
+        paired
+    };
+    let angle = position as f32 * unsafe { *inverse_frequencies.add(head_dim_idx % half_rope_dim) };
+    let (sin_val, cos_val) = angle.sin_cos();
+
+    ResultT::from(input * (cos_val * scale) + signed_paired * (sin_val * scale)).unwrap()
 }

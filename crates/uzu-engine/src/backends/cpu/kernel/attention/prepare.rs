@@ -12,7 +12,7 @@ use crate::{
         },
         cpu::kernel::{
             activation_transform::{INT8_SYMMETRIC_QUANTIZATION_MAXIMUM as INT8_MAX, hadamard_transform},
-            attention::rope::{mrope_axis_offset, mrope_coordinates, rope_rotate},
+            attention::rope::{apply_rope, mrope_axis_offset, mrope_coordinates},
         },
     },
     data_type::DataTypeRepr,
@@ -234,14 +234,12 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
             }
             for (channel, value) in values.iter_mut().enumerate() {
                 let element = if (is_query || is_key) && channel < rope_dim {
-                    let half_dim = rope_dim / 2;
-                    let paired_channel = (channel + half_dim) % rope_dim;
                     let mut position = rope_position;
                     if has_mrope {
                         let grid = rope_grid.unwrap();
                         position += mrope_axis_offset(
-                            (channel % half_dim) as u32,
-                            half_dim as u32,
+                            (channel % (rope_dim / 2)) as u32,
+                            (rope_dim / 2) as u32,
                             grid_row,
                             grid_column,
                             grid.height_pairs,
@@ -249,16 +247,14 @@ pub fn attention_prepare<ElementT: DataTypeRepr + Float, const HEAD_DIM: u32>(
                             rope_kind == RoPEKind::InterleavedGrid,
                         );
                     }
-                    let rotated = rope_rotate(
-                        unsafe { *source.add(channel) }.to_f32().unwrap(),
-                        unsafe { *source.add(paired_channel) }.to_f32().unwrap(),
+                    apply_rope::<ElementT, _>(
+                        source,
                         rope_inverse_frequencies.unwrap(),
                         rope_scale.unwrap(),
                         position,
                         channel,
                         rope_dim,
-                    );
-                    ElementT::from(rotated).unwrap()
+                    )
                 } else {
                     unsafe { *source.add(channel) }
                 }
