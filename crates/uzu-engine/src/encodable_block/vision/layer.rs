@@ -7,7 +7,7 @@ use crate::{
     },
     config::{
         token_mixer::attention::AttentionConfig,
-        vision::{VisionLayerConfig, VisionRoPEConfig},
+        vision::encoder::{VisionLayerConfig, VisionRoPEConfig},
     },
     data_type::DataType,
     encodable_block::{

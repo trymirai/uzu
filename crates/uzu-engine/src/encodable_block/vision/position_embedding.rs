@@ -5,7 +5,7 @@ use crate::{
         Backend,
         common::{BufferMut, CommandBufferEncoding, Kernels, kernel::VisionPositionEmbeddingKernel},
     },
-    config::vision::InterpolatedPositionEmbeddingConfig,
+    config::vision::encoder::InterpolatedPositionEmbeddingConfig,
     data_type::DataType,
     encodable_block::cell_grid::CellGrid,
     safetensors::{ParameterLoaderError, ParameterTree},

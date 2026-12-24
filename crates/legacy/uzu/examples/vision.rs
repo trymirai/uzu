@@ -1,10 +1,13 @@
-use std::{error::Error, fs, io, io::Write};
+use std::{error::Error, fs};
 
+use serde_json::json;
 use shoji::types::{
     basic::ReasoningEffort,
     session::chat::{ChatConfig, ChatContentBlock, ChatMessage, ChatReplyConfig},
 };
 use uzu::engine::{Engine, EngineConfig};
+
+const MODEL_PATH: &str = "/Users/glk/.cache/huggingface/hub/models--trymirai--Muse-Glimmer-1.5-30B-S/snapshots/1017b1b8b68ed7289bb3248fd0b3215f033e8da5";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -14,13 +17,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     ];
 
     let engine = Engine::new(EngineConfig::default()).await?;
-    let model = engine.model("trymirai/Qwen3.5-9B-M".to_string()).await?.ok_or("Model not found")?;
-    let downloader = engine.download(&model).await?;
-    while let Some(update) = downloader.next().await {
-        print!("\r\u{001B}[2KDownload progress: {:.2}%", update.progress() * 100.0);
-        io::stdout().flush()?;
-    }
-    println!();
+    let mut model = engine.model_by_path(MODEL_PATH.to_string()).await?.ok_or("Model not found")?;
+    model.encoding = Some(json!({"type": "hanashi", "name": "muse-glimmer-1.5"}).into());
 
     let mut user_message = ChatMessage::user();
     for source in &sources {
@@ -33,7 +31,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let messages = vec![
         ChatMessage::system()
             .with_text("You are a helpful assistant".to_string())
-            .with_reasoning_effort(ReasoningEffort::Disabled),
+            .with_reasoning_effort(ReasoningEffort::Low),
         user_message.with_text("What's on the images?".to_string()),
     ];
     let replies = session

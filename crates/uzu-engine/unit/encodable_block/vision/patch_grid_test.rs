@@ -2,7 +2,7 @@ use uzu_engine_macros::uzu_test;
 
 use super::{VisionImage, VisionImageError, VisionPixelLayout, patch_grid};
 use crate::{
-    config::vision::{AnyImageSizeConfig, ImageResizeConfig, ImageResizePaddingConfig},
+    config::vision::preprocessing::{AnyImageSizeConfig, ImageResizeConfig, ImageResizePaddingConfig},
     encodable_block::cell_grid::CellGrid,
 };
 

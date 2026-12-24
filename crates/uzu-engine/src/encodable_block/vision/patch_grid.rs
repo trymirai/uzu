@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::gpu_types::vision::{ENCODER_IMAGE_CHANNELS, PixelLayout},
-    config::vision::AnyImageSizeConfig,
+    config::vision::preprocessing::AnyImageSizeConfig,
     encodable_block::cell_grid::CellGrid,
 };
 

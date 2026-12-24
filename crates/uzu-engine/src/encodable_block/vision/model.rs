@@ -10,7 +10,10 @@ use crate::{
             kernel::{VisionImagePreprocessKernel, VisionPatchifyKernel, vision_resize::ResizeTable},
         },
     },
-    config::vision::{AnyImageAlphaBackgroundConfig, AnyImageSizeConfig, RgbColor, VisionConfig},
+    config::vision::{
+        VisionConfig,
+        preprocessing::{AnyImageAlphaBackgroundConfig, AnyImageSizeConfig, RgbColor},
+    },
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
