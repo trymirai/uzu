@@ -3,7 +3,6 @@ use std::thread;
 use std::{
     borrow::Cow,
     collections::{HashMap, hash_map::Entry},
-    convert::Infallible,
     path::Path,
     sync::{Arc, Weak},
 };
@@ -262,7 +261,7 @@ impl Context<WebGPU> for WebGPUContext {
     fn start_capture(
         &self,
         _trace_path: &Path,
-    ) -> Result<Infallible, WebGPUError> {
+    ) -> Result<!, WebGPUError> {
         Err(WebGPUError::NotSupported)
     }
 

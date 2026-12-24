@@ -287,7 +287,7 @@ impl MetalToolchain {
 
         let compile_output = cmd.output().context("cannot execute metal compiler")?;
 
-        let stderr = String::from_utf8_lossy(&compile_output.stderr).into_owned().into_boxed_str();
+        let stderr = String::from_utf8_lossy_owned(compile_output.stderr).into_boxed_str();
 
         if !compile_output.status.success() {
             bail!("metal compiler failed: {stderr}");

@@ -1,15 +1,18 @@
-use std::{any::Any, os::raw::c_void, ptr::NonNull, range::Range};
+use std::{os::raw::c_void, ptr::NonNull, range::Range};
 
 use bytemuck::{AnyBitPattern, NoUninit};
 
-use crate::backends::common::{BufferMut, BufferRef};
+use crate::{
+    backends::common::{BufferMut, BufferRef},
+    utils::as_any::AsAny,
+};
 
 pub mod global;
 pub mod sparse;
 
 pub mod reference;
 
-pub trait Buffer<B>: Any + Send + Sync + Unpin {
+pub trait Buffer<B>: AsAny + Send + Sync + Unpin {
     fn size(&self) -> usize;
 }
 

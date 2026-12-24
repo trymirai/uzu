@@ -1,5 +1,3 @@
-#[cfg(any(backend = "webgpu", backend = "cpu"))]
-use crate::backends::common::kernel::Unsupported;
 use crate::{
     backends::common::{Backend, GpuBuffer},
     data_type::DataType,
@@ -40,7 +38,7 @@ pub trait DeltaNetChunkedPrefill<B: Backend>: Sized + Send + Sync {
 }
 
 #[cfg(any(backend = "webgpu", backend = "cpu"))]
-impl<B: Backend> DeltaNetChunkedPrefill<B> for Unsupported<B> {
+impl<B: Backend> DeltaNetChunkedPrefill<B> for ! {
     fn new(
         _context: &B::Context,
         _outer_data_type: DataType,
@@ -54,7 +52,7 @@ impl<B: Backend> DeltaNetChunkedPrefill<B> for Unsupported<B> {
         &self,
         _suffix_len: u32,
     ) -> bool {
-        match self.never {}
+        *self
     }
 
     fn encode(
@@ -62,6 +60,6 @@ impl<B: Backend> DeltaNetChunkedPrefill<B> for Unsupported<B> {
         _args: DeltaNetChunkedPrefillArgs<'_, B>,
         _command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error> {
-        match self.never {}
+        *self
     }
 }

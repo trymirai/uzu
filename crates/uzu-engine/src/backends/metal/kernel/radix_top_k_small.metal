@@ -94,6 +94,7 @@ METAL_FUNC uint threadgroup_sort_descending(uint value, threadgroup uint* exchan
 // Slice winners keep column order, so the merge breaks ties like a single pass.
 template <typename T>
 VARIANTS(T, bfloat, half)
+REQUIRE(k > 0 && k <= MAX_K && k <= columns)
 KERNEL(RadixTopKSmall)(
     const device T* input,
     device uint* output_ids,

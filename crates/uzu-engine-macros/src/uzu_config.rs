@@ -1,8 +1,8 @@
 use proc_macro::TokenStream;
-use quote::{ToTokens, format_ident, quote};
+use quote::{format_ident, quote};
 use syn::{
-    Data, DataStruct, DeriveInput, Field, Fields, FieldsNamed, Generics, ItemStruct, Path, Token, Type,
-    parse_macro_input, parse_quote, punctuated::Punctuated, spanned::Spanned,
+    Data, DeriveInput, Field, Fields, ItemStruct, Path, Token, Type, parse_macro_input, parse_quote,
+    punctuated::Punctuated, spanned::Spanned,
 };
 
 // TODO: This is very hacky, there has to be a better way to do all of this stuff
@@ -15,10 +15,7 @@ pub fn uzu_config_abstract(
     let input = parse_macro_input!(input as ItemStruct);
 
     let struct_fields = match input.fields {
-        Fields::Named(FieldsNamed {
-            named,
-            ..
-        }) => named,
+        Fields::Named(fields) => fields.named,
         Fields::Unit => Punctuated::new(),
         fields => {
             return syn::Error::new(fields.span(), "uzu_config_abstract requires a named-field or unit struct")
@@ -112,18 +109,8 @@ pub fn uzu_config(
             quote! { #fields_macro_base_path }
         };
 
-        let struct_fields = match input.data {
-            Data::Struct(DataStruct {
-                fields: Fields::Named(FieldsNamed {
-                    named,
-                    ..
-                }),
-                ..
-            }) => named,
-            Data::Struct(DataStruct {
-                fields: Fields::Unit,
-                ..
-            }) => Punctuated::new(),
+        let struct_fields = match &input.data {
+            Data::Struct(data) if !matches!(data.fields, Fields::Unnamed(_)) => data.fields.iter(),
             _ => {
                 return syn::Error::new(
                     input.ident.span(),
@@ -139,7 +126,6 @@ pub fn uzu_config(
         let input_ident = input.ident;
         let input_ident_str = input_ident.to_string();
         let input_generics = input.generics;
-        let struct_fields = struct_fields.into_iter().collect::<Vec<_>>();
         let callback_ident = format_ident!("__emit_{}", input_ident);
 
         // Re-entry with super fields inserted
@@ -162,22 +148,24 @@ pub fn uzu_config(
         .into();
     };
 
-    let fields: Vec<&mut Field> = match &mut input.data {
-        Data::Struct(data_struct) => data_struct.fields.iter_mut().collect(),
-        Data::Enum(data_enum) => data_enum.variants.iter_mut().flat_map(|variant| variant.fields.iter_mut()).collect(),
-        Data::Union(_) => panic!("Unions are not supported by uzu_config!"),
-    };
-
-    for field in fields {
+    let add_required = |field: &mut Field| {
         field.attrs.push(parse_quote!(#[serde(deserialize_with = "crate::utils::strict_serde::required")]));
+    };
+    match &mut input.data {
+        Data::Struct(data) => data.fields.iter_mut().for_each(add_required),
+        Data::Enum(data) => data.variants.iter_mut().flat_map(|variant| &mut variant.fields).for_each(add_required),
+        Data::Union(_) => {
+            return syn::Error::new_spanned(&input.ident, "Unions are not supported by uzu_config!")
+                .to_compile_error()
+                .into();
+        },
     }
 
     let input_ident = &input.ident;
-    let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
-
-    let impl_generics = impl_generics.into_token_stream().into();
-    let mut impl_generics = parse_macro_input!(impl_generics as Generics);
-    impl_generics.params.insert(0, parse_quote!('__de));
+    let (_, type_generics, where_clause) = input.generics.split_for_impl();
+    let mut generics = input.generics.clone();
+    generics.params.insert(0, parse_quote!('__de));
+    let (impl_generics, _, _) = generics.split_for_impl();
 
     quote! {
         #[derive(Debug, Clone, PartialEq, ::serde::Serialize, ::serde::Deserialize)]

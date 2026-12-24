@@ -1,14 +1,7 @@
-use std::{
-    collections::HashMap,
-    env,
-    path::PathBuf,
-    sync::{
-        LazyLock,
-        mpsc::{self, Receiver, Sender},
-    },
-};
+use std::{collections::HashMap, env, path::PathBuf, sync::LazyLock};
 
 use derive_more::Debug;
+use futures::channel::oneshot::{self, Receiver, Sender};
 use parking_lot::Mutex;
 use thiserror::Error;
 
@@ -59,7 +52,7 @@ impl CaptureMatcher {
                 };
                 let (start, end) = span.split_once("..").unwrap_or((span, span));
 
-                let (sender, receiver) = mpsc::channel();
+                let (sender, receiver) = oneshot::channel();
 
                 assert!(!starts.contains_key(start), "duplicate capture start: {start:?}");
                 starts.insert(start.to_owned(), (sender, output_path));
@@ -109,4 +102,3 @@ impl CaptureMatcher {
 pub struct CaptureMatcherSpan {
     _end: Receiver<Box<dyn Send + Sync>>,
 }
-unsafe impl Sync for CaptureMatcherSpan {}

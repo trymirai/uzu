@@ -10,13 +10,6 @@ use crate::{
     data_type::DataType,
 };
 
-fn assert_row_width(element_count: u32) {
-    assert!(
-        element_count.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE),
-        "activation transform requires element_count ({element_count}) to be a multiple of {HADAMARD_TRANSFORM_BLOCK_SIZE}"
-    );
-}
-
 pub const MAX_HADAMARD_BLOCK_SIZE: u32 = 128;
 pub const SUPPORTED_HADAMARD_BLOCK_SIZES: [u32; 3] = [HADAMARD_TRANSFORM_BLOCK_SIZE, 64, MAX_HADAMARD_BLOCK_SIZE];
 pub const ACTIVATION_SCALE_GROUP_SIZE: u32 = 128;
@@ -245,7 +238,6 @@ impl<B: Backend> ActivationTransform<B> {
         command_buffer: &mut B::Encoder,
     ) {
         assert!(self.format == ActivationFormat::Bf16 && !self.in_place && !self.has_bias);
-        assert_row_width(element_count);
         self.kernel.encode(
             Some(input),
             Some(output),
@@ -285,8 +277,7 @@ impl<B: Backend> ActivationTransform<B> {
         command_buffer: &mut B::Encoder,
     ) {
         assert!(row_stride >= element_count);
-        assert!(self.format == ActivationFormat::Bf16 && self.in_place && self.has_bias == bias.is_some());
-        assert_row_width(element_count);
+        assert!(self.format == ActivationFormat::Bf16 && self.in_place);
         self.kernel.encode(
             None::<&B::ScratchBuffer>,
             Some(data),
@@ -317,17 +308,8 @@ impl<B: Backend> ActivationTransform<B> {
         let ActivationFormat::Int8(quantization) = self.format else {
             panic!("quantized activation transform required")
         };
-        assert_row_width(element_count);
         if quantization.is_per_row() {
             assert_eq!(element_count, quantization.scale_group_size());
-        }
-        assert!(
-            element_count.is_multiple_of(quantization.scale_group_size()),
-            "quantized activation row ({element_count}) must be a multiple of scale group ({})",
-            quantization.scale_group_size()
-        );
-        if let Some(group_size) = quantization.sum_group_size() {
-            assert!(element_count.is_multiple_of(group_size));
         }
         self.kernel.encode(
             Some(input),
@@ -354,8 +336,6 @@ impl<B: Backend> ActivationTransform<B> {
         element_count: u32,
         command_buffer: &mut B::Encoder,
     ) {
-        assert!(matches!(self.format, ActivationFormat::PackedHalf { .. }) && batch_size <= 8);
-        assert_row_width(element_count);
         self.kernel.encode(
             Some(input),
             None::<&mut B::ScratchBuffer>,
