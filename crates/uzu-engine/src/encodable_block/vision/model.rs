@@ -26,6 +26,7 @@ use crate::{
             layer::{VisionLayer, VisionLayerEncodeError, VisionLayerNewError},
             patch_grid::{VisionImageError, patch_grid, pixel_layout},
             position_embedding::{VisionPositionEmbedding, VisionPositionEmbeddingNewError},
+            projection::{VisionProjection, VisionProjectionEncodeError, VisionProjectionNewError},
         },
     },
     safetensors::{ParameterLoaderError, ParameterTree},
@@ -51,6 +52,8 @@ pub enum VisionLoadError<B: Backend> {
     Parameter(#[from] ParameterLoaderError<B>),
     #[error("Position embedding error: {0}")]
     PositionEmbedding(#[from] VisionPositionEmbeddingNewError<B>),
+    #[error("Projection error: {0}")]
+    Projection(#[from] VisionProjectionNewError<B>),
     #[error("MLP error: {0}")]
     UngatedMlp(#[from] UngatedMlpNewError<B>),
     #[error("Unsupported data type: {0:?}")]
@@ -77,6 +80,8 @@ pub enum VisionEncodeError<B: Backend> {
     Mlp(#[from] MlpEncodeError<B>),
     #[error("Model has no vision encoder")]
     NoVisionEncoder,
+    #[error("Projection error: {0}")]
+    Projection(#[from] VisionProjectionEncodeError<B>),
 }
 
 pub struct VisionEncodedImage<B: Backend> {
@@ -101,6 +106,7 @@ pub struct VisionModel<B: Backend> {
     layers: Box<[VisionLayer<B>]>,
     merger_norm: Option<Normalization<B>>,
     merger_mlp: UngatedMlp<B>,
+    projection: Option<VisionProjection<B>>,
 }
 
 impl<B: Backend> VisionModel<B> {
@@ -243,16 +249,35 @@ impl<B: Backend> VisionModel<B> {
         };
 
         let merged_dim = model_dim * config.encoder_config.spatial_merge_size.pow(2);
+        let (merger_hidden_dim, merger_output_dim) = match &config.encoder_config.projection_config {
+            Some(projection_config) => (projection_config.input_dim, projection_config.input_dim),
+            None => (merged_dim, config.encoder_config.output_dim),
+        };
         let merger_mlp = UngatedMlp::new(
             data_type,
             &config.encoder_config.merger_mlp_config,
             &parameter_tree.subtree("merger_mlp"),
             merged_dim,
-            merged_dim,
-            config.encoder_config.output_dim,
+            merger_hidden_dim,
+            merger_output_dim,
             context,
         )
         .await?;
+
+        let projection = if let Some(projection_config) = &config.encoder_config.projection_config {
+            let projection = VisionProjection::new(
+                data_type,
+                projection_config,
+                &config.encoder_config.merger_mlp_config.activation,
+                &parameter_tree.subtree("projection"),
+                config.encoder_config.output_dim,
+                context,
+            )
+            .await?;
+            Some(projection)
+        } else {
+            None
+        };
 
         let image_mean =
             channel_buffer::<B>(context, &config.preprocessing_config.image_mean).map_err(VisionLoadError::Backend)?;
@@ -276,6 +301,7 @@ impl<B: Backend> VisionModel<B> {
             layers: layers.into(),
             merger_norm,
             merger_mlp,
+            projection,
         })
     }
 
@@ -362,7 +388,11 @@ impl<B: Backend> VisionModel<B> {
             stream = self.remove_class_token(&stream, patch_rows, command_buffer)?;
         }
         let token_grid = grid.merged();
-        let embeddings = self.merger_mlp.encode(stream, token_grid.cell_count(), command_buffer)?;
+        let mut embeddings = self.merger_mlp.encode(stream, token_grid.cell_count(), command_buffer)?;
+
+        if let Some(projection) = &self.projection {
+            embeddings = projection.encode(embeddings, token_grid.cell_count(), command_buffer)?;
+        }
 
         Ok(VisionEncodedImage {
             embeddings,
