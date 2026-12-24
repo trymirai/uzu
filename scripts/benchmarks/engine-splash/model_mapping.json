@@ -1,4 +1,6 @@
 {
+  "trymirai/Muse-Glimmer-1.5-30B-S": "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K",
+  "trymirai/Muse-Glimmer-1.5-30B-XS": "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K",
   "trymirai/Qwen3.8-27B-L": "mlx-community/Qwen3.8-27B-4bit",
   "trymirai/Qwen3.8-27B-M": "mlx-community/Qwen3.8-27B-4bit",
   "trymirai/Qwen4-35B-A3B-M": "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_NL"

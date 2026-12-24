@@ -55,16 +55,13 @@ def get_splash_reasoning(effort: ReasoningEffort, reasoning: dict) -> str:
 
 
 def sampling_options(sampling: StochasticSampling) -> dict[str, float | int]:
-    if sampling.top_k is None or not 1 <= sampling.top_k <= 32:
-        raise ValueError("Splash requires top_k in [1, 32]")
-
     if sampling.min_p not in (None, 0.0):
         raise ValueError("Splash does not support nonzero min_p")
 
     return {
         "temperature": 1.0 if sampling.temp is None else sampling.temp,
         "top_p": 1.0 if sampling.top_p is None else sampling.top_p,
-        "top_k": sampling.top_k,
+        "top_k": 0 if sampling.top_k is None else sampling.top_k,
     }
 
 

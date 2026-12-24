@@ -1,4 +1,48 @@
 {
+  "trymirai/Muse-Glimmer-1.5-30B-S": {
+    "model": "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K",
+    "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
+    "model_size": 15686273440,
+    "specdec": true,
+    "sampling": {
+      "temp": 1.0,
+      "top_k": 64,
+      "top_p": 0.95,
+      "min_p": null,
+      "repetition_penalty": null,
+      "suffix_repetition_length": null
+    },
+    "reasoning_efforts": {
+      "disabled": "low",
+      "default": "high",
+      "low": "low",
+      "medium": "medium",
+      "high": "high",
+      "xhigh": "xhigh"
+    }
+  },
+  "trymirai/Muse-Glimmer-1.5-30B-XS": {
+    "model": "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K",
+    "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
+    "model_size": 15686273440,
+    "specdec": true,
+    "sampling": {
+      "temp": 1.0,
+      "top_k": 64,
+      "top_p": 0.95,
+      "min_p": null,
+      "repetition_penalty": null,
+      "suffix_repetition_length": null
+    },
+    "reasoning_efforts": {
+      "disabled": "low",
+      "default": "high",
+      "low": "low",
+      "medium": "medium",
+      "high": "high",
+      "xhigh": "xhigh"
+    }
+  },
   "trymirai/Qwen3.8-27B-L": {
     "model": "mlx-community/Qwen3.8-27B-4bit",
     "revision": "b935172e4bb5dcd0543774a34748fb92422e3027",

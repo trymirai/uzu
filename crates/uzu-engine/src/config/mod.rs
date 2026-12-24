@@ -1,4 +1,5 @@
 pub mod activation;
+pub mod candidate_selector;
 pub mod classifier;
 pub mod clipping;
 pub mod confidence_head;
@@ -25,5 +26,9 @@ pub mod vision;
 pub mod weaver;
 pub mod weight_matrix;
 
-#[uzu_engine_macros::uzu_config_abstract(weaver::WeaverConfig, dspark::DSparkConfig)]
+#[uzu_engine_macros::uzu_config_abstract(
+    weaver::WeaverConfig,
+    dspark::DSparkConfig,
+    candidate_selector::CandidateSelectorConfig
+)]
 pub struct DraftAdapterConfig;

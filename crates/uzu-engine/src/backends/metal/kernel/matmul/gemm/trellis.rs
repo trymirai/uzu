@@ -14,8 +14,8 @@ use crate::backends::{
         command_buffer::MetalCommandBufferEncoding,
         gpu_types::gemm::{GemmAlignment, GemmTiling, TRELLIS_DECODE_MAX_BATCH},
         kernel::{
-            GemmTailBitingDecodeMetalKernel, GemmTrellisDecodeMetalKernel, GemmTrellisMetalKernel,
-            GemmTrellisReduceMetalKernel,
+            GemmTailBitingDecodeMetalKernel, GemmTailBitingInputSumsMetalKernel, GemmTrellisDecodeMetalKernel,
+            GemmTrellisMetalKernel, GemmTrellisReduceMetalKernel,
             matmul::{
                 MatmulMetalError,
                 gemm::{GemmEngine, GemmPlan},
@@ -24,6 +24,7 @@ use crate::backends::{
     },
 };
 
+const TAIL_BITING_PANELS: [u32; 4] = [1, 8, 32, 64];
 const LANE_COLUMNS: u32 = 16;
 const MAX_CENTERED_WEIGHT: u32 = 57;
 const MAX_ACTIVATION: u32 = 128;
@@ -49,6 +50,7 @@ pub struct TrellisGemm {
     kernels: KernelCache<(GemmTiling, TrellisLayout, GemmAlignment, bool, bool), GemmTrellisMetalKernel>,
     decode_kernels: KernelCache<(TrellisLayout, DecodeTile), GemmTrellisDecodeMetalKernel>,
     tail_biting_decode_kernels: KernelCache<(TrellisLayout, DecodeTile), GemmTailBitingDecodeMetalKernel>,
+    tail_biting_input_sums_kernel: OnceLock<GemmTailBitingInputSumsMetalKernel>,
     reduce_kernels: [OnceLock<GemmTrellisReduceMetalKernel>; 2],
 }
 
@@ -133,21 +135,33 @@ impl TrellisGemm {
         let (tail_biting, vector_width, transition_bits, restart_columns, coarse_bits, fine_bits) =
             specialization_constants(layout);
         let use_decode = plan.engine == GemmEngine::Simdgroup
-            && (1..=TRELLIS_DECODE_MAX_BATCH).contains(&m)
-            && (tail_biting || k <= DECODE_MAX_EXACT_K);
+            && (tail_biting || (m <= TRELLIS_DECODE_MAX_BATCH && k <= DECODE_MAX_EXACT_K));
         // Gathered rows are decoded per output element, so the plan's tiling does not apply.
         if shape.gathered || use_decode {
-            let tokens = match (shape.gathered, encoding) {
-                (true, _) => 1,
-                (_, TrellisEncoding::Open(_)) => m,
-                (_, TrellisEncoding::TailBiting(_)) => m.min(4),
+            let tokens = if shape.gathered {
+                1
+            } else if tail_biting {
+                TAIL_BITING_PANELS.into_iter().find(|&panel| m <= panel).unwrap_or(64)
+            } else {
+                m
             };
             let tile = DecodeTile {
                 tokens,
-                full: m.is_multiple_of(tokens) && n.is_multiple_of(16),
+                full: m.is_multiple_of(tokens) && n.is_multiple_of(16) && k.is_multiple_of(64),
                 gathered: shape.gathered,
             };
             if let Some(params) = tail_params {
+                let fractional_center = tokens > 1 && params.center.fract() != 0.0;
+                let input_sums = fractional_center
+                    .then(|| {
+                        let kernel = get_or_try_init(&self.tail_biting_input_sums_kernel, || {
+                            GemmTailBitingInputSumsMetalKernel::new(command_buffer.context())
+                        })?;
+                        let mut sums = command_buffer.allocate_scratch(m as usize * size_of::<[f32; 4]>())?;
+                        kernel.encode(activations, &mut sums, m, k, command_buffer);
+                        Ok::<_, MatmulMetalError>(sums)
+                    })
+                    .transpose()?;
                 let kernel = self.tail_biting_decode_kernels.get_or_try_insert((layout, tile), || {
                     GemmTailBitingDecodeMetalKernel::new(
                         command_buffer.context(),
@@ -155,6 +169,7 @@ impl TrellisGemm {
                         tile.full,
                         coarse_bits,
                         fine_bits,
+                        fractional_center,
                     )
                 })?;
                 kernel.encode(
@@ -162,6 +177,7 @@ impl TrellisGemm {
                     codes,
                     row_scales,
                     params,
+                    input_sums.as_ref(),
                     arguments.output.values,
                     m,
                     k,
