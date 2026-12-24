@@ -23,8 +23,7 @@ using uzu::trellis_tail_biting::TailBitingParams;
 // Pre-M5 stages both operands in threadgroup memory, each row padded by 16 bytes.
 #define TRELLIS_STAGE_A                                                                                                \
   (USE_MXU ? TRELLIS_PARTIALS : gemm_tiling_block_m(GEMM_TILING) * (gemm_tiling_block_k(GEMM_TILING) + 8))
-#define TRELLIS_STAGE_B                                                                                                \
-  (USE_MXU ? 1 : gemm_tiling_block_n(GEMM_TILING) * (gemm_tiling_block_k(GEMM_TILING) + 8))
+#define TRELLIS_STAGE_B (USE_MXU ? 1 : gemm_tiling_block_n(GEMM_TILING) * (gemm_tiling_block_k(GEMM_TILING) + 8))
 
 namespace {
 
@@ -43,8 +42,7 @@ struct TrellisWeightLoader {
     for (uint i = tid; i < Core::THREADGROUP_BLOCK_N * WINDOWS; i += Core::THREADGROUP_THREADS) {
       const uint r = i / WINDOWS;
       const uint c = i % WINDOWS * Decoder::COLUMNS;
-      const auto window =
-          r < uint(valid.y) && c < uint(valid.x) ? decoder.load(row + r, column + c) : uint4(0u);
+      const auto window = r < uint(valid.y) && c < uint(valid.x) ? decoder.load(row + r, column + c) : uint4(0u);
       METAL_PRAGMA_UNROLL
       for (uint q = 0; q < Decoder::COLUMNS / 4; ++q) {
         auto dst = destination + r * Core::SHARED_STRIDE_B + c + 4 * q;

@@ -209,7 +209,10 @@ struct Fine2C6Pair {
   template <typename LoadU1, typename LoadU2>
   static METAL_FUNC Raw load_raw(const device uint* tile, uint pair, LoadU1 load_u1, LoadU2 load_u2) {
     const uint fbase = 12u + 2u * pair;
-    return {Coarse6Pair::load_raw(tile, pair, load_u1, load_u2), uint2(load_u1(tile + fbase), load_u1(tile + fbase + 1u))};
+    return {
+        Coarse6Pair::load_raw(tile, pair, load_u1, load_u2),
+        uint2(load_u1(tile + fbase), load_u1(tile + fbase + 1u))
+    };
   }
 
   static METAL_FUNC Fine2C6Pair from_raw(Raw r, uint pair, uint prev_lane) {
