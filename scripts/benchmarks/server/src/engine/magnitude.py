@@ -76,6 +76,9 @@ def resolve_model(model: str, revision: str | None) -> Path:
 
 class MagnitudeConfig(ModelConfig):
     revision: str | None = None
+    draft_model: str | None = None
+    draft_revision: str | None = None
+    speculative_method: str | None = None
 
 
 class MagnitudeServerEngine(ServerEngine):
@@ -88,6 +91,9 @@ class MagnitudeServerEngine(ServerEngine):
     def __init__(self, host: str, port: int, config: MagnitudeConfig):
         super().__init__(host, port, config)
         self.revision = config.revision
+        self.draft_model = config.draft_model
+        self.draft_revision = config.draft_revision
+        self.speculative_method = config.speculative_method
         self.specdec = config.specdec
 
     def create_process(self) -> subprocess.Popen:
@@ -95,22 +101,32 @@ class MagnitudeServerEngine(ServerEngine):
         binary = os.environ.get("BENCHMARK_MAGNITUDE_BINARY")
         if binary is None:
             binary = str(self.PROJECT_DIR / "target/release/magnitude-engine")
-        return subprocess.Popen(
+        args = [
+            binary,
+            "--model",
+            str(model),
+            "--no-projector",
+        ]
+        if self.draft_model is not None:
+            draft = resolve_model(self.draft_model, self.draft_revision)
+            args.extend(["--draft", str(draft)])
+        method = self.speculative_method or (
+            "auto" if self.draft_model is not None or self.specdec is None else "mtp" if self.specdec else "plain"
+        )
+        args.extend(
             [
-                binary,
-                "--model",
-                str(model),
-                "--no-projector",
-                # Without a separate draft, the model's own MTP heads are the only way to speculate.
                 "--method",
-                "auto" if self.specdec is None else "mtp" if self.specdec else "plain",
+                method,
                 "--host",
                 self.host,
                 "--port",
                 str(self.port),
                 "--served-model",
                 self.model,
-            ],
+            ]
+        )
+        return subprocess.Popen(
+            args,
             stdin=subprocess.DEVNULL,
             stdout=sys.stderr,
             start_new_session=True,

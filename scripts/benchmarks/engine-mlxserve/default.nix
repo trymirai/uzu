@@ -6,9 +6,18 @@
   benchmarksPython,
 }: let
   source = sources.mlxserve;
+  # Apply each submodule's patches in the same order as scripts/build-mlx.sh.
+  patchModule = module: ''
+    while read -r dir file; do
+      if [[ "$dir" == "lib/${module}" ]]; then
+        patch -p1 < "${source}/$file"
+      fi
+    done < ${source}/scripts/build-mlx-patches.txt
+  '';
   mlx = native {
     name = "mlx-serve-mlx";
     src = source + "/lib/mlx-src";
+    postPatch = patchModule "mlx-src";
     nativeBuildInputs = [pkgs.cmake pkgs.ninja pkgs.zsh pkgs.darwin.DarwinTools];
     buildInputs = [pkgs.fmt];
     cmakeFlags = [
@@ -27,7 +36,7 @@
   mlxc = native {
     name = "mlx-serve-mlx-c";
     src = source + "/lib/mlxc-src";
-    patches = ["${source}/patches/mlxc-sdpa-window-size.patch"];
+    postPatch = patchModule "mlxc-src";
     nativeBuildInputs = [pkgs.cmake pkgs.ninja];
     buildInputs = [mlx];
     cmakeFlags = ["-DBUILD_SHARED_LIBS=ON" "-DMLX_C_USE_SYSTEM_MLX=ON" "-DMLX_C_BUILD_EXAMPLES=OFF" "-DCMAKE_OSX_DEPLOYMENT_TARGET=26.2"];

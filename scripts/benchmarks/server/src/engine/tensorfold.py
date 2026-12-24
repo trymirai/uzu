@@ -119,6 +119,13 @@ class TensorFoldServerEngine(ServerEngine):
         # The allocator's peak since the server started, which TensorFold offers no way to reset.
         allocator = httpx2.get(get_openai_base_url(self.host, self.port).copy_with(path="/memory"), timeout=60)
         allocator.raise_for_status()
+        allocator_data = allocator.json()
+        if "device" in allocator_data:
+            memory_used = allocator_data["device"]["peak_bytes"]
+        elif "process" in allocator_data:
+            memory_used = allocator_data["process"]["lifetime_peak_physical_footprint_bytes"]
+        else:
+            memory_used = memory.phys_footprint
 
         usage = response.usage
         extras = response.model_extra or {}
@@ -147,7 +154,7 @@ class TensorFoldServerEngine(ServerEngine):
             ),
             duration=duration,
             energy_gpu=energy_gpu,
-            memory_used=allocator.json()["device"]["peak_bytes"],
+            memory_used=memory_used,
             # As for UZU, these are process snapshots after the response.
             memory_phys_footprint=memory.phys_footprint,
             memory_resident=memory.resident_size,

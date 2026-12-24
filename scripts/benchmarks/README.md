@@ -22,9 +22,8 @@ Each selection has its own hosts, engines, models, datasets, seed and `--filter-
 
 **Hosts** (`-h`, default `local`):
 
-- `local`: this Mac, as `local-nix` where there is Nix and as `local-direct` elsewhere.
-- `local-nix`: this Mac, building the engine with Nix from the same source a worker would get.
-- `local-direct`: this Mac, building the engine in the checkout with its `build.sh` and running it with its `run.sh`.
+- `local` builds the engine in this checkout with its `build.sh` and runs it with its `run.sh`.
+- `local-nix` builds the engine on this Mac with Nix from the same source a worker would get.
 - `POOL/QUEUE`: a queue of a work pool of the fleet. The run is a Prefect flow run; the source is shipped there and the worker builds the engine with Nix.
 - `POOL/PATTERN`, like `macs-fleet/bench-*`: every matching queue that an online worker serves.
 - `!HOST` leaves out what it names or matches: `-h 'macs-fleet/bench-*' '!macs-fleet/bench-m2'`.
@@ -52,7 +51,7 @@ Splash is the one engine with a chip requirement: an M3 or newer.
 - `spec:` keeps the selection to models that decode speculatively, `!spec:` to those that don't.
 - `!` after that leaves prompts out: `'!spec:!oneoff/ai-*'` leaves them out for the models that don't decode speculatively.
 - The default is `spec:mirai-mixture-fast !spec:oneoff/london-summary`.
-- `-d oneoff/london-summary^+3 spec:mirai-mixture-fast^3` is London three times after one warmup for every model, and the fast mixture three times too for the speculative ones.
+- `-d oneoff/london-summary^+3 oneoff/pp32768^+3 spec:mirai-mixture-fast^3` is London and 32K prefill three times after one warmup for every model, and the fast mixture three times too for the speculative ones.
 
 Datasets come from Hugging Face with your own login, which the gated `mirai-mixture` ones need. A request without its own output limit may generate 4,096 tokens, and an engine that doesn't answer a request in 30 minutes fails its run.
 
@@ -108,13 +107,14 @@ An entry in `models.json` can also state only part of this for a model, and the 
 | Uzu, MLX, llama.cpp | yes | yes | yes |
 | oMLX, TensorFold, Magnitude | yes | yes | no |
 | MTPLX, mlx-serve | yes | no | no |
-| Splash, Kapitsa | yes, with `top_k` from 1 to 32 | no | no |
+| Splash | yes | no | no |
+| Kapitsa | yes, with `top_k` from 1 to 32 | no | no |
 
 **Seeds** are from 0 to 2³² − 1. llama.cpp and Kapitsa reject 2³² − 1, and MTPLX 2³¹ and above.
 
 **Reasoning.** A dataset's requests ask for an effort (`disabled`, `default`, `low`, `medium`, `high`, `xhigh`), and each model gets the nearest one it has:
 
-- `default` is the effort that the model's default amounts to: `xhigh` for Qwen3.8, `high` for Muse Glimmer.
+- `default` is the effort that the model's default amounts to: `xhigh` for Qwen3.8 and Muse Glimmer 1.5, `high` for Muse Glimmer.
 - A level the model lacks is the next one up, else its highest: `high` is `xhigh` for Qwen3.8. Qwen3.5 and Qwen3.6 have no levels and reason as they do by default.
 - `disabled` on a model that can't stop reasoning is its lowest level, and on one that never reasons it is `default`.
 
@@ -200,7 +200,7 @@ The [merge benchmark workflow](../../.github/workflows/merge-bench.yml) runs it 
 A release is a selection and a tag. This tags Uzu's release benchmark, submits what is missing of it and returns; the second command shows the tag, exiting with 75 until it has everything:
 
 ```bash
-uv run --project benchman benchman -h 'macs-fleet/bench-*' -e uzu -m '*' -d oneoff/london-summary^+3 spec:mirai-mixture-fast^3 --filter-ram -o tag:macs-fleet/0.6.18 -b
+uv run --project benchman benchman -h 'macs-fleet/bench-*' -e uzu -m '*' -d oneoff/london-summary^+3 oneoff/pp32768^+3 spec:mirai-mixture-fast^3 --filter-ram -o tag:macs-fleet/uzu-0.6.18 -b
 uv run --project benchman benchman -i tag:macs-fleet/0.6.18
 ```
 
