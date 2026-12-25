@@ -177,9 +177,9 @@ fn token_budget_size(
     let mut columns = source_width / f64::from(block_size);
     let mut rows = source_height / f64::from(block_size);
     if rows * columns > max_tokens {
-        let scale = (max_tokens / (rows * columns)).sqrt();
-        columns *= scale;
-        rows *= scale;
+        let ratio = columns / rows;
+        rows = (max_tokens / ratio).sqrt();
+        columns = rows * ratio;
     }
 
     // find most suitable rounded rows and columns
