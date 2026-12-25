@@ -44,7 +44,7 @@ fn vision_table_coordinate(
     }
 }
 
-/// Weights of the table cells `cell` and `cell + 1` around `coordinate`; cells outside the table get zero weight.
+/// Weights of the table cells `cell` and `cell + 1` around `coordinate`, cells outside the table get zero weight.
 fn vision_axis_weights(
     coordinate: f32,
     cell: i32,

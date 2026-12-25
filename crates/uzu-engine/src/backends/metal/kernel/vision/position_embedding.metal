@@ -31,7 +31,7 @@ METAL_FUNC float vision_table_coordinate(uint index, uint count, uint side, bool
   return zero_padding ? center : metal::clamp(center, 0.0f, static_cast<float>(side - 1));
 }
 
-// Weights of the table cells `cell` and `cell + 1` around `coordinate`; cells outside the table get zero weight
+// Weights of the table cells `cell` and `cell + 1` around `coordinate`, cells outside the table get zero weight
 METAL_FUNC float2 vision_axis_weights(float coordinate, int cell, uint side) {
   const float fraction = coordinate - static_cast<float>(cell);
   const float floor_weight = cell >= 0 ? 1.0f - fraction : 0.0f;
@@ -75,11 +75,11 @@ PUBLIC KERNEL(VisionPositionEmbedding)(
     const bool align_corners SPECIALIZE,
     const bool zero_padding SPECIALIZE,
     const bool width_height_order SPECIALIZE,
-    const uint output_index AXIS(length / 4, 256)
+    const uint channel_index AXIS(model_dim / 4, 128),
+    const uint row AXIS(length / model_dim, 1)
 ) {
-  const uint first_element = output_index * 4;
-  const uint row = first_element / model_dim;
-  const uint channel = first_element % model_dim;
+  const uint channel = channel_index * 4;
+  const uint first_element = row * model_dim + channel;
 
   uint2 patch_position = vision_patch_coordinates(row, grid_width, merge_size);
   uint2 grid_size = uint2(grid_width, grid_height);

@@ -69,7 +69,6 @@ fn write_weights(name: &str) -> PathBuf {
 
 fn load_layer<B: Backend>(
     name: &str,
-    is_window_layer: bool,
     context: &B::Context,
 ) -> VisionLayer<B> {
     let norm = json!({
@@ -123,7 +122,6 @@ fn load_layer<B: Backend>(
             &config,
             &rope_config,
             0,
-            is_window_layer,
             &loader.tree().subtree("layer"),
             MODEL_DIM as u32,
             HIDDEN_DIM as u32,
@@ -171,7 +169,7 @@ fn encode<B: Backend>(
 
 fn check_windows<B: Backend>(name: &str) {
     let context = create_context::<B>();
-    let layer = load_layer::<B>(name, true, &context);
+    let layer = load_layer::<B>(name, &context);
     // Windows of a 10x8 grid: a whole block of linear rows and a part of one
     let grid = CellGrid::new(10, 8, 2);
     let windows = [CellGrid::new(8, 8, 2), CellGrid::new(2, 8, 2)];
@@ -185,10 +183,6 @@ fn check_windows<B: Backend>(name: &str) {
     let full = encode(&layer, 0..80, grid, None, &context);
     let difference = full.iter().zip(&actual).map(|(full, actual)| (full - actual).abs()).fold(0.0, f32::max);
     assert!(difference > 0.05, "{name}: windows don't change the attention");
-
-    let full_layer = load_layer::<B>(name, false, &context);
-    let ignored_windows = encode(&full_layer, 0..80, grid, Some(&windows), &context);
-    assert_eq_float(&full, &ignored_windows, 1e-3, name);
 }
 
 #[uzu_test]

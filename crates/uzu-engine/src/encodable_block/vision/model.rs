@@ -264,17 +264,11 @@ impl<B: Backend> VisionModel<B> {
         let mut layers = Vec::with_capacity(config.encoder_config.layer_configs.len());
         for (index, layer_config) in config.encoder_config.layer_configs.iter().enumerate() {
             let layer_tree = parameter_tree.subtree(&format!("layers.{index}"));
-            let is_window_layer = config
-                .encoder_config
-                .window_config
-                .as_ref()
-                .is_some_and(|window_config| window_config.layer_indices.contains(&(index as u32)));
             let vision_layer = VisionLayer::new(
                 data_type,
                 layer_config,
                 &config.encoder_config.rope_config,
                 u32::from(config.encoder_config.has_class_token),
-                is_window_layer,
                 &layer_tree,
                 model_dim,
                 config.encoder_config.hidden_dim,
@@ -434,33 +428,39 @@ impl<B: Backend> VisionModel<B> {
         // layers
         let batch_dim = BatchTopology::image(grid, 0..encoder_rows);
 
-        let partition = self
-            .config
-            .encoder_config
-            .window_config
-            .as_ref()
+        let window_config = self.config.encoder_config.window_config.as_ref();
+        let partition = window_config
             .map(|window_config| WindowPartition::new(grid, window_config.size_in_patches))
             .filter(|partition| partition.windows.len() > 1);
         let windows = partition.as_ref().map(|partition| &*partition.windows);
 
-        let mut is_window_order = false;
-        for layer in self.layers.iter() {
+        let mut is_prev_layer_window = false;
+        for (index, layer) in self.layers.iter().enumerate() {
+            let is_window_layer =
+                window_config.is_some_and(|window_config| window_config.layer_indices.contains(&(index as u32)));
+
             // Window layers need the patches of each window together, full attention layers need the grid order
             if let Some(partition) = &partition
-                && layer.is_window_layer != is_window_order
+                && is_window_layer != is_prev_layer_window
             {
-                let row_indices = if layer.is_window_layer {
+                let row_indices = if is_window_layer {
                     &partition.order
                 } else {
                     &partition.inverse
                 };
                 stream = self.reorder_patches(&stream, row_indices, linear_rows, command_buffer)?;
-                is_window_order = layer.is_window_layer;
+                is_prev_layer_window = is_window_layer;
             }
-            stream = layer.encode(stream, &batch_dim, windows, command_buffer)?;
+
+            let layer_windows = if is_window_layer {
+                windows
+            } else {
+                None
+            };
+            stream = layer.encode(stream, &batch_dim, layer_windows, command_buffer)?;
         }
         if let Some(partition) = &partition
-            && is_window_order
+            && is_prev_layer_window
         {
             stream = self.reorder_patches(&stream, &partition.inverse, linear_rows, command_buffer)?;
         }

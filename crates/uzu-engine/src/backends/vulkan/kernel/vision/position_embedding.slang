@@ -2,19 +2,21 @@ import definitions;
 import vision.patch_grid;
 
 float vision_linspace(uint index, uint count, uint side) {
-  if (count <= 1) return 0.0f;
+  if (count <= 1)
+    return 0.0f;
   let end = float(side - 1);
   let step = end / float(count - 1);
   return index < count / 2 ? float(index) * step : end - float(count - index - 1) * step;
 }
 
 float vision_table_coordinate(uint index, uint count, uint side, bool align_corners, bool zero_padding) {
-  if (align_corners) return vision_linspace(index, count, side);
+  if (align_corners)
+    return vision_linspace(index, count, side);
   let center = (float(index) + 0.5f) * float(side) / float(count) - 0.5f;
   return zero_padding ? center : clamp(center, 0.0f, float(side - 1));
 }
 
-// Weights of the table cells `cell` and `cell + 1` around `coordinate`; cells outside the table get zero weight
+// Weights of the table cells `cell` and `cell + 1` around `coordinate`, cells outside the table get zero weight
 float2 vision_axis_weights(float coordinate, int cell, uint side) {
   let fraction = coordinate - float(cell);
   let floor_weight = cell >= 0 ? 1.0f - fraction : 0.0f;
@@ -23,19 +25,21 @@ float2 vision_axis_weights(float coordinate, int cell, uint side) {
 }
 
 [[Variants("T", "bf16")]]
-[[Kernel]] [[Public]] func VisionPositionEmbedding<T: IStorageFloat>(
-  Ptr<T, Access.Read> table,
-  Ptr<T, Access.ReadWrite> stream,
-  uint side,
-  uint grid_width,
-  uint grid_height,
-  uint merge_size,
-  uint model_dim,
-  uint length,
-  [[Specialize]] bool align_corners,
-  [[Specialize]] bool zero_padding,
-  [[Specialize]] bool width_height_order,
-  [[Axis("length / 4", "256")]] uint output_index,
+[[Kernel]]
+[[Public]]
+func VisionPositionEmbedding<T : IStorageFloat>(
+    Ptr<T, Access.Read> table,
+    Ptr<T, Access.ReadWrite> stream,
+    uint side,
+    uint grid_width,
+    uint grid_height,
+    uint merge_size,
+    uint model_dim,
+    uint length,
+    [[Specialize]] bool align_corners,
+    [[Specialize]] bool zero_padding,
+    [[Specialize]] bool width_height_order,
+    [[Axis("length / 4", "256")]] uint output_index,
 ) {
   // Each thread adds 4 consecutive channels; model_dim must be a multiple of 4
   let first_element = output_index * 4;

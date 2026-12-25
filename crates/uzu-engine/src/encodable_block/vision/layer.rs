@@ -71,7 +71,6 @@ pub struct VisionLayer<B: Backend> {
     residual_add: <B::Kernels as Kernels<B>>::TensorAddScaleKernel,
     data_type: DataType,
     model_dim: u32,
-    pub is_window_layer: bool,
 }
 
 impl<B: Backend> VisionLayer<B> {
@@ -80,7 +79,6 @@ impl<B: Backend> VisionLayer<B> {
         config: &VisionLayerConfig,
         rope_config: &VisionRoPEConfig,
         class_rows: u32,
-        is_window_layer: bool,
         parameter_tree: &ParameterTree<'_, B>,
         model_dim: u32,
         hidden_dim: u32,
@@ -159,10 +157,10 @@ impl<B: Backend> VisionLayer<B> {
             residual_add,
             data_type,
             model_dim,
-            is_window_layer,
         })
     }
 
+    /// Attends within each window if `windows` are given, over all rows otherwise.
     pub fn encode(
         &self,
         mut stream: B::ScratchBuffer,
@@ -180,7 +178,7 @@ impl<B: Backend> VisionLayer<B> {
             .encode(&stream, 0, linear_rows, None, None, command_buffer)
             .map_err(VisionLayerEncodeError::Backend)?;
 
-        let attention = match windows.filter(|_| self.is_window_layer) {
+        let attention = match windows {
             Some(windows) => self.attend_windows(&hidden, windows, command_buffer)?,
             None => self.attention.encode(SublayerInput::Single(hidden), batch_dim, None, command_buffer)?,
         };
