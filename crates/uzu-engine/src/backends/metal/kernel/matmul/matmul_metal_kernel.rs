@@ -222,7 +222,7 @@ impl MatmulKernel<Metal> for MatmulMetalKernel {
         context: &MetalContext,
     ) -> ActivationFormat {
         if matches!(prepared, ActivationFormat::Int8(q) if q.is_per_row()) {
-            return if bf16_shape.m > 16 && !bf16_shape.gathered {
+            return if bf16_shape.m > 1 && !bf16_shape.gathered {
                 prepared
             } else {
                 ActivationFormat::Bf16

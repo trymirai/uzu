@@ -234,7 +234,7 @@ fn tail_biting_int8_matches_full_precision() {
     let kernel = MatmulMetalKernel::new(&context, DataType::BF16, DataType::BF16, DataType::BF16).unwrap();
     for (bits, m, n) in [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0]
         .into_iter()
-        .flat_map(|bits| [(17, 45), (64, 4096), (67, 48)].map(|(m, n)| (bits, m, n)))
+        .flat_map(|bits| [(2, 45), (16, 4096), (17, 45), (64, 4096), (67, 48), (323, 2048)].map(|(m, n)| (bits, m, n)))
     {
         let encoding = TailBitingEncoding::new(bits, 1.0 / 32.0).unwrap();
         let codes: Vec<u32> =
@@ -349,9 +349,33 @@ fn tail_biting_int8_forced_plans_match_reference() {
             },
             45u32,
         ),
+        (
+            GemmPlan {
+                engine: GemmEngine::Mxu,
+                tiling: GemmTiling::Tile16x32x256_Simdgroups1x1,
+                split_k: 1,
+            },
+            45u32,
+        ),
+        (
+            GemmPlan {
+                engine: GemmEngine::Mxu,
+                tiling: GemmTiling::Tile16x32x128_Simdgroups1x2x2,
+                split_k: 1,
+            },
+            48u32,
+        ),
+        (
+            GemmPlan {
+                engine: GemmEngine::Mxu,
+                tiling: GemmTiling::Tile16x16x256_Simdgroups1x1x4,
+                split_k: 1,
+            },
+            45u32,
+        ),
     ];
     let scales = create_buffer_with_data::<Metal, _>(&context, &[f16::ONE; STRIDE as usize]);
-    for m in [17u32, 32, 33, 64, 67] {
+    for m in [2u32, 8, 16, 17, 32, 33, 64, 67] {
         let mut x = vec![bf16::ZERO; (m * K) as usize];
         for (token, row) in x.as_chunks_mut::<{ K as usize }>().0.iter_mut().enumerate() {
             let a = amplitude(token);
