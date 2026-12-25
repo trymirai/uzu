@@ -16,13 +16,13 @@ pub enum CandidateSelectorNewError<B: Backend> {
     #[error("parameter error: {0}")]
     Parameter(#[from] ParameterLoaderError<B>),
     #[error(
-        "selector for model dim {model_dim} and vocabulary {vocab_size} doesn't fit the draft's {draft_model_dim} and {draft_vocab_size}"
+        "selector for model dim {model_dim} and vocabulary {vocab_size} doesn't fit the target's {target_model_dim} and {target_vocab_size}"
     )]
-    DraftMismatch {
+    TargetMismatch {
         model_dim: u32,
         vocab_size: u32,
-        draft_model_dim: u32,
-        draft_vocab_size: u32,
+        target_model_dim: u32,
+        target_vocab_size: u32,
     },
 }
 

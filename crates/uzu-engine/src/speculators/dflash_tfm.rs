@@ -316,8 +316,8 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             },
             Some(AnyDraftAdapterConfig::CandidateSelectorConfig(selector_config)) => {
                 let selector = CandidateSelector::new(
-                    draft.model_dim(),
-                    draft_vocab_size,
+                    target_embedding.model_dim(),
+                    target_embedding.vocab_size(),
                     selector_config,
                     target_embedding.readout_input_hadamard_factors(),
                     &speculator_tree.subtree("adapter"),
@@ -633,7 +633,6 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                     &depth_seeds(shape.max_tree_depth - 1),
                     shape.tree_budget,
                     noise_scale,
-                    target_embedding.vocab_size(),
                     command_buffer,
                 )?;
                 ProposalSource::Tree {

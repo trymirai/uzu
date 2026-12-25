@@ -28,8 +28,8 @@ pub struct CandidateSelector<B: Backend> {
 
 impl<B: Backend> CandidateSelector<B> {
     pub async fn new(
-        draft_model_dim: u32,
-        draft_vocab_size: u32,
+        target_model_dim: u32,
+        target_vocab_size: u32,
         config: &CandidateSelectorConfig,
         readout_input_hadamard_factors: Option<Arc<B::GlobalGpuBuffer>>,
         parameter_tree: &ParameterTree<'_, B>,
@@ -41,12 +41,12 @@ impl<B: Backend> CandidateSelector<B> {
             rank,
             ..
         } = *config;
-        if (model_dim, vocab_size) != (draft_model_dim, draft_vocab_size) {
-            return Err(CandidateSelectorNewError::DraftMismatch {
+        if (model_dim, vocab_size) != (target_model_dim, target_vocab_size) {
+            return Err(CandidateSelectorNewError::TargetMismatch {
                 model_dim,
                 vocab_size,
-                draft_model_dim,
-                draft_vocab_size,
+                target_model_dim,
+                target_vocab_size,
             });
         }
         let codebook_shape = [vocab_size, rank];
@@ -90,7 +90,6 @@ impl<B: Backend> CandidateSelector<B> {
         depth_seeds: &[u64],
         tree_slot_count: u32,
         noise_scale: f32,
-        noise_vocab_size: u32,
         command_buffer: &mut B::Encoder,
     ) -> Result<B::GlobalGpuBuffer, CandidateSelectorEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("candidate selector");
@@ -127,7 +126,7 @@ impl<B: Backend> CandidateSelector<B> {
             depth_count,
             self.config.candidate_pool_size,
             self.config.rank,
-            noise_vocab_size,
+            self.config.vocab_size,
             noise_scale,
             command_buffer,
         );
