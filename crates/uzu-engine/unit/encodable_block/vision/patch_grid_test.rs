@@ -92,7 +92,7 @@ fn vision_image_padding() {
     assert!(matches!(grid(0, 4, 0), Err(VisionImageError::InvalidDimensions { .. })));
 }
 
-/// Expected grids are from `smart_resize` of the HF Muse Glimmer image processor
+/// Match HF Muse Glimmer smart_resize except when its fallback exceeds the token budget.
 #[uzu_test]
 fn vision_image_token_budget() {
     let budget = AnyImageSizeConfig::ImageResizeToTokenBudgetConfig(ImageResizeToTokenBudgetConfig {
@@ -113,7 +113,8 @@ fn vision_image_token_budget() {
         (10, 10, 2, 2),
         (5000, 7, 358, 2),
         // No grid of this aspect ratio fits in the budget
-        (200000, 7, 14286, 2),
+        (200000, 7, 8192, 2),
+        (7, 200000, 2, 8192),
     ] {
         let image = rgba_image(width, height, (width * height * 4) as usize);
         assert_eq!(
@@ -122,4 +123,9 @@ fn vision_image_token_budget() {
             "{width}x{height}"
         );
     }
+}
+
+#[uzu_test]
+fn vision_image_token_budget_rejects_zero() {
+    assert!(matches!(super::token_budget_size(28, 28, 28, 0), Err(VisionImageError::ImageTooLarge)));
 }

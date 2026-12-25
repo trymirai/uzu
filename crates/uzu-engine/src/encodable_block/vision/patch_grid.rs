@@ -168,6 +168,9 @@ fn token_budget_size(
 ) -> Result<(u32, u32), VisionImageError> {
     let source_width = f64::from(source_width);
     let source_height = f64::from(source_height);
+    if max_tokens == 0 {
+        return Err(VisionImageError::ImageTooLarge);
+    }
     let max_tokens = f64::from(max_tokens);
 
     // calculate rows and columns of block_size
@@ -192,7 +195,12 @@ fn token_budget_size(
         .into_iter()
         .filter(|&(columns, rows)| columns >= 1.0 && rows >= 1.0 && columns * rows <= max_tokens)
         .min_by(|&left, &right| aspect_error(left).total_cmp(&aspect_error(right)))
-        .unwrap_or((columns.round_ties_even().max(1.0), rows.round_ties_even().max(1.0)));
+        // If even one block on the short side exceeds the budget, cap the long side.
+        .unwrap_or(if columns >= rows {
+            (max_tokens, 1.0)
+        } else {
+            (1.0, max_tokens)
+        });
 
     let width = (columns as u32).checked_mul(block_size).ok_or(VisionImageError::ImageTooLarge)?;
     let height = (rows as u32).checked_mul(block_size).ok_or(VisionImageError::ImageTooLarge)?;
