@@ -26,6 +26,8 @@ use crate::{
 
 const MEGA_MAX_BATCH: u32 = 32;
 const GROUP_SIZE: u32 = 64;
+const NARROW_DOWN_TILES_PER_CORE: f32 = 2.0;
+const LARGE_DOWN_TILES_PER_CORE: f32 = 2.5;
 
 struct MegaTierPipelines {
     le8: GatedResidualReadMegaMetalKernel,
@@ -43,6 +45,7 @@ struct StagedPipelines {
     norm_write_read: GatedResidualReadNormMetalKernel,
     down_small: GatedResidualReadDownMetalKernel,
     down_large: GatedResidualReadDownMetalKernel,
+    down_narrow: Option<GatedResidualReadDownMetalKernel>,
     up: GatedResidualReadUpMetalKernel,
 }
 
@@ -53,6 +56,7 @@ pub struct MetalGatedResidualReadKernel {
     has_write_gate: bool,
     weights_format: GatedResidualWeightsFormat,
     supports_mxu: bool,
+    gpu_core_count: u32,
     down_k_splits: u32,
     write_k_splits: u32,
     mega: Option<MegaPipelines>,
@@ -98,6 +102,22 @@ impl MetalGatedResidualReadKernel {
         };
         let workers = max_workers.min((down_tasks + write_k_splits).max(up_blocks)).max(1);
         (workers, down_k_splits, write_k_splits)
+    }
+
+    fn down_kernel(
+        &self,
+        batch_dim: u32,
+    ) -> &GatedResidualReadDownMetalKernel {
+        let tiles_per_core = |tile_tokens: u32| {
+            (batch_dim.div_ceil(tile_tokens) * (self.low_rank_dim / GROUP_SIZE)) as f32 / self.gpu_core_count as f32
+        };
+        match &self.staged.down_narrow {
+            Some(_) if tiles_per_core(64) > LARGE_DOWN_TILES_PER_CORE => &self.staged.down_large,
+            Some(narrow) if tiles_per_core(32) > NARROW_DOWN_TILES_PER_CORE => narrow,
+            Some(_) => &self.staged.down_small,
+            None if batch_dim > 512 => &self.staged.down_large,
+            None => &self.staged.down_small,
+        }
     }
 }
 
@@ -173,27 +193,26 @@ impl GatedResidualReadKernel<Metal> for MetalGatedResidualReadKernel {
                 has_write_gate,
             )
         };
+        let make_down = |panels, large_batch| {
+            GatedResidualReadDownMetalKernel::new(
+                context,
+                matmul,
+                weights_format,
+                panels,
+                model_dim,
+                stream_count,
+                low_rank_dim,
+                large_batch,
+            )
+        };
         let staged = StagedPipelines {
             norm_read: make_norm(false)?,
             norm_write_read: make_norm(true)?,
-            down_small: GatedResidualReadDownMetalKernel::new(
-                context,
-                matmul,
-                weights_format,
-                model_dim,
-                stream_count,
-                low_rank_dim,
-                false,
-            )?,
-            down_large: GatedResidualReadDownMetalKernel::new(
-                context,
-                matmul,
-                weights_format,
-                model_dim,
-                stream_count,
-                low_rank_dim,
-                true,
-            )?,
+            down_small: make_down(2, false)?,
+            down_large: make_down(2, true)?,
+            down_narrow: (matmul == MetalMatmul::Mxu16x16x16 && weights_format == GatedResidualWeightsFormat::Int8H32)
+                .then(|| make_down(1, true))
+                .transpose()?,
             up: GatedResidualReadUpMetalKernel::new(
                 context,
                 matmul,
@@ -213,6 +232,7 @@ impl GatedResidualReadKernel<Metal> for MetalGatedResidualReadKernel {
             has_write_gate,
             weights_format,
             supports_mxu: context.supports_mxu,
+            gpu_core_count: context.gpu_core_count,
             down_k_splits,
             write_k_splits,
             mega,
@@ -366,12 +386,7 @@ impl GatedResidualReadKernel<Metal> for MetalGatedResidualReadKernel {
             command_buffer,
         );
         let down_act = xn_rot.as_ref().or(xn.as_ref()).unwrap();
-        let down_kernel = if batch_dim > 512 {
-            &self.staged.down_large
-        } else {
-            &self.staged.down_small
-        };
-        down_kernel.encode(
+        self.down_kernel(batch_dim).encode(
             down_act,
             xn_rot_scales.as_ref(),
             weights,

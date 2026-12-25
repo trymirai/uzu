@@ -157,9 +157,11 @@ KERNEL(GatedResidualReadNorm)(
   }
 }
 
-template <MetalMatmul MATMUL, GatedResidualWeightsFormat FORMAT>
+template <MetalMatmul MATMUL, GatedResidualWeightsFormat FORMAT, uint PANELS>
 VARIANTS(MATMUL, MetalMatmul::SimdMat8x8x8, MetalMatmul::Mxu16x16x16, MetalMatmul::Mxu8x16x16)
 VARIANTS(FORMAT, GatedResidualWeightsFormat::Bf16, GatedResidualWeightsFormat::Int8H32)
+VARIANTS(PANELS, 2, 1)
+CONSTRAINT(PANELS == 2 || (MATMUL == MetalMatmul::Mxu16x16x16 && FORMAT == GatedResidualWeightsFormat::Int8H32))
 KERNEL(GatedResidualReadDown)(
     const device void* act,
     const device float* act_scales OPTIONAL(GR_INT8_MXU),
@@ -172,7 +174,7 @@ KERNEL(GatedResidualReadDown)(
     const uint low_rank_dim SPECIALIZE,
     const bool large_batch SPECIALIZE,
     threadgroup float tgm[GR_SIMDGROUPS * 32 * 32],
-    uint m_tile GROUPS(if large_batch { batch_dim.div_ceil(64) } else { batch_dim.div_ceil(16) }),
+    uint m_tile GROUPS(if large_batch { batch_dim.div_ceil(PANELS * 32) } else { batch_dim.div_ceil(16) }),
     uint blk GROUPS(if large_batch { low_rank_dim / 64 } else { low_rank_dim / 32 }),
     uint lane THREADS(METAL_SIMD_SIZE),
     uint sg THREADS(GR_SIMDGROUPS)
@@ -292,18 +294,18 @@ KERNEL(GatedResidualReadDown)(
     return;
   }
 
-  const uint tok_base = m_tile * 64u + sg / 2u * 32u;
+  const uint tok_base = m_tile * PANELS * 32u + sg / 2u * (PANELS * 16u);
   if (tok_base >= batch_dim)
     return;
-  const uint tok_count = min(32u, batch_dim - tok_base);
+  const uint tok_count = min(PANELS * 16u, batch_dim - tok_base);
   const uint row_blk = blk * 2u + sg % 2u;
   const uint row0 = row_blk * 32u;
   threadgroup float* sg_tgm = tgm + sg * (32u * 32u);
 
   if constexpr (USE_NAX) {
-    F32x8 sums[2][2];
+    F32x8 sums[PANELS][2];
     if constexpr (USE_W8A8) {
-      gr_project_nax_i8<2, 2, CachePolicy::Cached, false, false, false, NARROW_M6>(
+      gr_project_nax_i8<PANELS, 2, CachePolicy::Cached, false, false, false, NARROW_M6>(
           act,
           act_scales,
           weights.down_weights,
@@ -319,7 +321,7 @@ KERNEL(GatedResidualReadDown)(
           sums
       );
     } else {
-      gr_project_nax_bf16<2, 2, CachePolicy::BypassL1>(
+      gr_project_nax_bf16<PANELS, 2, CachePolicy::BypassL1>(
           act,
           weights.down_weights,
           tok_base,
@@ -385,7 +387,7 @@ KERNEL(GatedResidualReadDown)(
       }
     };
     UZU_UNROLL(full)
-    for (uint p = 0; p < 2u; ++p) {
+    for (uint p = 0; p < PANELS; ++p) {
       finish_pair(sums[p][0].lo, sums[p][1].lo, p * 16u + cell.x);
       finish_pair(sums[p][0].hi, sums[p][1].hi, p * 16u + cell.x + 8u);
     }
