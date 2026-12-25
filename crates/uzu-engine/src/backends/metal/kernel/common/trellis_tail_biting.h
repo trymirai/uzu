@@ -302,14 +302,11 @@ struct Pair {
       return {tile, 0, 0};
     const uint word_count = 2 * coarse_bits;
     const uint first = lane.pair * coarse_bits / 4;
-    uint4 words(
-        SHUFFLE_PREVIOUS ? 0 : tile[(first + word_count - 1) % word_count],
-        tile[first],
-        tile[first + 1],
-        coarse_bits > 8 ? tile[first + 2] : 0
-    );
+    uint4 words(0, tile[first], tile[first + 1], coarse_bits > 8 ? tile[first + 2] : 0);
     if constexpr (SHUFFLE_PREVIOUS)
       words.x = simd_shuffle(words[(lane.pair + 1) * coarse_bits / 4 - first], lane.previous);
+    else
+      words.x = tile[(first + word_count - 1) % word_count];
     if (coarse_bits % 4 == 2 && lane.pair % 2 == 1)
       words = (words << 16) | uint4(words.yzw >> 16, 0);
     const device uint* fine = tile + word_count + fine_bits * lane.pair;

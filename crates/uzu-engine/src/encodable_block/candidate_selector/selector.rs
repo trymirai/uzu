@@ -3,8 +3,8 @@ use std::sync::Arc;
 use crate::{
     backends::common::{
         Backend, BufferRef, CommandBufferEncoding, Context, Kernels,
-        gpu_types::weaver::{CANDIDATES_MAX, FRONTIER_MAX_SLOTS, TreeIdx},
-        kernel::{SelectCandidateTreeKernel, radix_top_k_small::RadixTopKSmall},
+        gpu_types::weaver::{FRONTIER_MAX_SLOTS, TreeIdx},
+        kernel::SelectCandidateTreeKernel,
     },
     config::candidate_selector::CandidateSelectorConfig,
     data_type::DataType,
@@ -22,7 +22,6 @@ pub struct CandidateSelector<B: Backend> {
     predecessor_codebook: B::GlobalGpuBuffer,
     successor_codebook: B::GlobalGpuBuffer,
     hidden_unrotation: Option<HiddenUnrotation<B>>,
-    top_k: <B::Kernels as Kernels<B>>::RadixTopKSmall,
     select_tree: <B::Kernels as Kernels<B>>::SelectCandidateTreeKernel,
     config: CandidateSelectorConfig,
 }
@@ -40,7 +39,6 @@ impl<B: Backend> CandidateSelector<B> {
             model_dim,
             vocab_size,
             rank,
-            candidate_pool_size,
             ..
         } = *config;
         if (model_dim, vocab_size) != (draft_model_dim, draft_vocab_size) {
@@ -50,9 +48,6 @@ impl<B: Backend> CandidateSelector<B> {
                 draft_model_dim,
                 draft_vocab_size,
             });
-        }
-        if !(1..=CANDIDATES_MAX.min(vocab_size)).contains(&candidate_pool_size) {
-            return Err(CandidateSelectorNewError::InvalidCandidatePoolSize(candidate_pool_size));
         }
         let codebook_shape = [vocab_size, rank];
         Ok(Self {
@@ -73,32 +68,18 @@ impl<B: Backend> CandidateSelector<B> {
                 .map(|factors| HiddenUnrotation::new(factors, context))
                 .transpose()
                 .map_err(CandidateSelectorNewError::Backend)?,
-            top_k: <B::Kernels as Kernels<B>>::RadixTopKSmall::new(context)
-                .map_err(CandidateSelectorNewError::Backend)?,
             select_tree: <B::Kernels as Kernels<B>>::SelectCandidateTreeKernel::new(context)
                 .map_err(CandidateSelectorNewError::Backend)?,
             config: config.clone(),
         })
     }
 
-    pub fn max_tree_slots(&self) -> u32 {
-        FRONTIER_MAX_SLOTS / self.config.candidate_pool_size
+    pub fn candidate_pool_size(&self) -> u32 {
+        self.config.candidate_pool_size
     }
 
-    pub fn encode_candidates(
-        &self,
-        logits: impl BufferRef<B>,
-        rows: u32,
-        command_buffer: &mut B::Encoder,
-    ) -> Result<DraftCandidates<B>, B::Error> {
-        DraftCandidates::encode(
-            &self.top_k,
-            logits,
-            rows,
-            self.config.vocab_size,
-            self.config.candidate_pool_size,
-            command_buffer,
-        )
+    pub fn max_tree_slots(&self) -> u32 {
+        FRONTIER_MAX_SLOTS / self.config.candidate_pool_size
     }
 
     pub fn encode_tree(

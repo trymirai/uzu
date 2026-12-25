@@ -12,6 +12,8 @@ using namespace uzu::weaver;
 #define SELECTOR_SIMDGROUPS 16
 #define SELECTOR_THREADS (SELECTOR_SIMDGROUPS * METAL_SIMD_SIZE)
 
+static_assert(SELECTOR_THREADS >= CANDIDATES_MAX, "a thread per candidate");
+
 PUBLIC KERNEL(SelectCandidateTree)(
     const device bfloat* hidden,
     const device bfloat* predecessor_codebook,

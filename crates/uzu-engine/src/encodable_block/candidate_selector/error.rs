@@ -2,7 +2,7 @@ use derive_more::Debug;
 use thiserror::Error;
 
 use crate::{
-    backends::common::{Backend, gpu_types::weaver::CANDIDATES_MAX},
+    backends::common::Backend,
     encodable_block::linear::{LinearBlockError, LinearEncodeError},
     safetensors::ParameterLoaderError,
 };
@@ -24,8 +24,6 @@ pub enum CandidateSelectorNewError<B: Backend> {
         draft_model_dim: u32,
         draft_vocab_size: u32,
     },
-    #[error("candidate_pool_size must fit the vocabulary and be in 1..={max}, got {0}", max = CANDIDATES_MAX)]
-    InvalidCandidatePoolSize(u32),
 }
 
 #[derive(Debug, Error)]
