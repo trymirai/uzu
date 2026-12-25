@@ -7,12 +7,12 @@ use crate::{
     backends::common::{
         Backend, Buffer, BufferMut, BufferRef, CommandBufferEncoding, Context, GpuBuffer, Kernels,
         gpu_types::weaver::{
-            CANDIDATES_MAX, FRONTIER_MAX_SLOTS, FRONTIER_MAX_WIDTH, FrontierIdx, MetadataIdx, TreeIdx,
+            FRONTIER_MAX_SLOTS, FRONTIER_MAX_WIDTH, FrontierIdx, MetadataIdx, TreeIdx,
             WeaverSelectionMode::{Children, Frontier, Fused},
         },
         kernel::{
             AncestorAttentionKernel, AttentionArguments, AttentionInput, AttentionKernel, WeaverSelectKernel,
-            attention::KeyBlocks, radix_top_k_small::RadixTopKSmall,
+            attention::KeyBlocks,
         },
     },
     config::weaver::WeaverConfig,
@@ -51,18 +51,8 @@ impl WeaverTreeShape {
 }
 
 pub struct EncodedWeaverTree<B: Backend> {
-    packed_tree: B::GlobalGpuBuffer,
-    frontier: B::GlobalGpuBuffer,
-}
-
-impl<B: Backend> EncodedWeaverTree<B> {
-    pub fn packed_tree(&self) -> &B::GlobalGpuBuffer {
-        &self.packed_tree
-    }
-
-    pub fn frontier(&self) -> &B::GlobalGpuBuffer {
-        &self.frontier
-    }
+    pub packed_tree: B::GlobalGpuBuffer,
+    pub frontier: B::GlobalGpuBuffer,
 }
 
 pub struct Weaver<B: Backend> {
@@ -75,7 +65,6 @@ pub struct Weaver<B: Backend> {
     readout_query_projection: Box<dyn Linear<B>>,
     hidden_unrotation: Option<HiddenUnrotation<B>>,
     rope: RoPE<B>,
-    top_k: <B::Kernels as Kernels<B>>::RadixTopKSmall,
     top_children: <B::Kernels as Kernels<B>>::WeaverSelectKernel,
     top_children_with_prune_noise: <B::Kernels as Kernels<B>>::WeaverSelectKernel,
     frontier_select: <B::Kernels as Kernels<B>>::WeaverSelectKernel,
@@ -103,8 +92,6 @@ pub enum WeaverNewError<B: Backend> {
     InvalidLayerCount,
     #[error("model_dim must be divisible by num_heads")]
     InvalidHeadConfig,
-    #[error("candidate_pool_size must fit the vocabulary and be in 1..={max}, got {0}", max = CANDIDATES_MAX)]
-    InvalidCandidatePoolSize(u32),
     #[error("rope head_dim {actual} does not match model_dim / num_heads = {expected}")]
     InvalidRopeHeadDim {
         expected: u32,
@@ -148,12 +135,6 @@ impl<B: Backend> Weaver<B> {
         }
         if config.num_heads == 0 || !config.model_dim.is_multiple_of(config.num_heads) {
             return Err(WeaverNewError::InvalidHeadConfig);
-        }
-        if config.candidate_pool_size == 0
-            || config.candidate_pool_size > CANDIDATES_MAX
-            || config.candidate_pool_size > vocab_size
-        {
-            return Err(WeaverNewError::InvalidCandidatePoolSize(config.candidate_pool_size));
         }
         let head_dim = config.model_dim / config.num_heads;
         if *config.rope_config.head_dim() != head_dim {
@@ -249,7 +230,6 @@ impl<B: Backend> Weaver<B> {
             .map(|factors| HiddenUnrotation::new(factors, context))
             .transpose()
             .map_err(WeaverNewError::Backend)?;
-        let top_k = <B::Kernels as Kernels<B>>::RadixTopKSmall::new(context).map_err(WeaverNewError::Backend)?;
         let top_children = <B::Kernels as Kernels<B>>::WeaverSelectKernel::new(context, 256, Children, false)
             .map_err(WeaverNewError::Backend)?;
         let top_children_with_prune_noise =
@@ -269,7 +249,6 @@ impl<B: Backend> Weaver<B> {
             readout_query_projection,
             hidden_unrotation,
             rope: RoPE::new(&config.rope_config, context).map_err(WeaverNewError::Backend)?,
-            top_k,
             top_children,
             top_children_with_prune_noise,
             frontier_select,
@@ -284,6 +263,10 @@ impl<B: Backend> Weaver<B> {
 
     pub fn max_depth(&self) -> u32 {
         self.max_depth
+    }
+
+    pub fn candidate_pool_size(&self) -> u32 {
+        self.candidate_pool_size
     }
 
     fn encode_prefix(
@@ -556,16 +539,6 @@ impl<B: Backend> Weaver<B> {
         }
 
         Ok(())
-    }
-
-    pub fn encode_candidates(
-        &self,
-        logits: impl BufferRef<B>,
-        rows: u32,
-        command_buffer: &mut B::Encoder,
-    ) -> Result<DraftCandidates<B>, WeaverEncodeError<B>> {
-        DraftCandidates::encode(&self.top_k, logits, rows, self.vocab_size, self.candidate_pool_size, command_buffer)
-            .map_err(WeaverEncodeError::Backend)
     }
 
     pub fn encode_tree(

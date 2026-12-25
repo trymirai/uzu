@@ -1,4 +1,5 @@
 pub mod batch_topology;
+pub mod candidate_selector;
 pub mod cell_grid;
 pub mod classifier;
 pub mod confidence_head;
