@@ -20,8 +20,8 @@ fn check_position_embedding<B: Backend>() {
         (0..9 * MODEL_DIM).map(|i| bf16::from_f32((i / MODEL_DIM) as f32 + 0.25 * (i % MODEL_DIM) as f32)).collect();
     let table = create_buffer_with_data::<B, _>(&ctx, &table);
     let mut stream = create_buffer_with_data::<B, _>(&ctx, &[bf16::ONE; PATCH_COUNT * MODEL_DIM]);
-    let pos =
-        <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(&ctx, DataType::BF16, true, false).unwrap();
+    let pos = <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(&ctx, DataType::BF16, true, false, false)
+        .unwrap();
     pos.encode(&table, &mut stream, 3, 4, 6, 2, MODEL_DIM as u32, (PATCH_COUNT * MODEL_DIM) as u32, &mut commands);
     submit_command_buffer(commands);
 
@@ -64,6 +64,7 @@ fn bilinear_weights(
 fn check_resize<B: Backend>(
     align_corners: bool,
     zero_padding: bool,
+    width_height_order: bool,
     grid_width: usize,
     grid_height: usize,
     merge_size: usize,
@@ -81,6 +82,7 @@ fn check_resize<B: Backend>(
         DataType::BF16,
         align_corners,
         zero_padding,
+        width_height_order,
     )
     .unwrap();
     kernel.encode(
@@ -98,9 +100,17 @@ fn check_resize<B: Backend>(
 
     let stream = buffer_to_vec::<B, bf16>(&ctx, &stream);
     let order = patch_order(grid_width, grid_height, merge_size);
+    // Table lookup position (x, y) of each patch in raster order, `torch.meshgrid(xs, ys, indexing="xy")` when swapped
+    let (lookup_width, lookup_height) = if width_height_order {
+        (grid_height, grid_width)
+    } else {
+        (grid_width, grid_height)
+    };
+    let lookup: Vec<_> = (0..lookup_height).flat_map(|y| (0..lookup_width).map(move |x| (x, y))).collect();
     for ((px, py), actual) in order.into_iter().zip(stream.as_chunks::<MODEL_DIM>().0) {
-        let weights_x = bilinear_weights(px, grid_width, SIDE, align_corners, zero_padding);
-        let weights_y = bilinear_weights(py, grid_height, SIDE, align_corners, zero_padding);
+        let (x, y) = lookup[py * grid_width + px];
+        let weights_x = bilinear_weights(x, lookup_width, SIDE, align_corners, zero_padding);
+        let weights_y = bilinear_weights(y, lookup_height, SIDE, align_corners, zero_padding);
         for (channel, actual) in actual.iter().enumerate() {
             let mut expected = 1.0;
             for (row, weight_y) in weights_y.iter().enumerate() {
@@ -112,8 +122,8 @@ fn check_resize<B: Backend>(
             // BF16 keeps 8 significant bits
             assert!(
                 (actual.to_f64() - expected).abs() <= expected / 256.0,
-                "align_corners = {align_corners}, zero_padding = {zero_padding}, {grid_width}x{grid_height}: \
-                 channel {channel} of patch ({px}, {py}) is {actual}, expected {expected}"
+                "align_corners = {align_corners}, zero_padding = {zero_padding}, \
+                 width_height_order = {width_height_order}, {grid_width}x{grid_height}: channel {channel} of patch ({px}, {py}) is {actual}, expected {expected}"
             );
         }
     }
@@ -127,10 +137,19 @@ fn vision_position_embedding() {
 #[uzu_test]
 fn vision_position_embedding_resize() {
     // The table is 5x5: larger, smaller and mixed grids, its own size and an axis of one patch
-    let grids = [(8, 8, 2), (2, 2, 2), (2, 12, 2), (5, 5, 1), (1, 3, 1)];
+    let grids = [(8, 8, 2), (2, 2, 2), (2, 12, 2), (6, 4, 2), (5, 5, 1), (1, 3, 1)];
     for (align_corners, zero_padding) in [(true, false), (true, true), (false, false), (false, true)] {
         for (grid_width, grid_height, merge_size) in grids {
-            for_each_backend!(|B| check_resize::<B>(align_corners, zero_padding, grid_width, grid_height, merge_size));
+            for width_height_order in [false, true] {
+                for_each_backend!(|B| check_resize::<B>(
+                    align_corners,
+                    zero_padding,
+                    width_height_order,
+                    grid_width,
+                    grid_height,
+                    merge_size
+                ));
+            }
         }
     }
 }

@@ -80,14 +80,21 @@ pub fn vision_position_embedding<T: DataTypeRepr>(
     length: u32,
     #[specialize] align_corners: bool,
     #[specialize] zero_padding: bool,
+    #[specialize] width_height_order: bool,
 ) {
     for output_index in 0..length {
         let row = output_index / model_dim;
         let channel = output_index % model_dim;
 
-        let (patch_x, patch_y) = vision_patch_coordinates(row, grid_width, merge_size);
-        let y = vision_table_coordinate(patch_y, grid_height, side, align_corners, zero_padding);
-        let x = vision_table_coordinate(patch_x, grid_width, side, align_corners, zero_padding);
+        let (mut patch_x, mut patch_y) = vision_patch_coordinates(row, grid_width, merge_size);
+        let (mut lookup_width, mut lookup_height) = (grid_width, grid_height);
+        if width_height_order {
+            let raster_index = patch_y * grid_width + patch_x;
+            (patch_x, patch_y) = (raster_index % grid_height, raster_index / grid_height);
+            (lookup_width, lookup_height) = (grid_height, grid_width);
+        }
+        let y = vision_table_coordinate(patch_y, lookup_height, side, align_corners, zero_padding);
+        let x = vision_table_coordinate(patch_x, lookup_width, side, align_corners, zero_padding);
         let y_cell = y.floor() as i32;
         let x_cell = x.floor() as i32;
         let y_floor = y_cell.max(0) as u32;

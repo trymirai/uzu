@@ -34,13 +34,20 @@ float2 vision_axis_weights(float coordinate, int cell, uint side) {
   uint length,
   [[Specialize]] bool align_corners,
   [[Specialize]] bool zero_padding,
+  [[Specialize]] bool width_height_order,
   [[Axis("length / 4", "256")]] uint output_index,
 ) {
   // Each thread adds 4 consecutive channels; model_dim must be a multiple of 4
   let first_element = output_index * 4;
-  let patch = vision_patch_coordinates(first_element / model_dim, grid_width, merge_size);
-  let x = vision_table_coordinate(patch.x, grid_width, side, align_corners, zero_padding);
-  let y = vision_table_coordinate(patch.y, grid_height, side, align_corners, zero_padding);
+  var patch = vision_patch_coordinates(first_element / model_dim, grid_width, merge_size);
+  var grid_size = uint2(grid_width, grid_height);
+  if (width_height_order) {
+    let raster_index = patch.y * grid_width + patch.x;
+    patch = uint2(raster_index % grid_height, raster_index / grid_height);
+    grid_size = grid_size.yx;
+  }
+  let x = vision_table_coordinate(patch.x, grid_size.x, side, align_corners, zero_padding);
+  let y = vision_table_coordinate(patch.y, grid_size.y, side, align_corners, zero_padding);
   let x_cell = int(floor(x));
   let y_cell = int(floor(y));
   let x0 = uint(max(x_cell, 0));

@@ -13,6 +13,7 @@ import definitions;
   uint32_t length,
   [[Specialize]] bool align_corners,
   [[Specialize]] bool zero_padding,
+  [[Specialize]] bool width_height_order,
   [[Axis("length / 4", "256")]] uint32_t output_index,
 ) {
   // TODO

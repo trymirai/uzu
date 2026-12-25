@@ -15,11 +15,22 @@ pub enum VisionPositionEmbeddingPadding {
 }
 
 #[uzu_config]
+#[derive(Copy, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VisionPositionEmbeddingGridOrder {
+    #[default]
+    HeightWidth,
+    WidthHeight,
+}
+
+#[uzu_config]
 pub struct VisionPositionEmbeddingConfig {
     pub num_positions: u32,
     pub align_corners: bool,
     #[serde(default)]
     pub padding: VisionPositionEmbeddingPadding,
+    #[serde(default)]
+    pub grid_order: VisionPositionEmbeddingGridOrder,
 }
 
 #[uzu_config]

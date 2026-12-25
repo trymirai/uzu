@@ -1,4 +1,4 @@
-use std::{error::Error, fs};
+use std::{error::Error, fs, io, io::Write};
 
 use serde_json::json;
 use shoji::types::{
@@ -6,8 +6,6 @@ use shoji::types::{
     session::chat::{ChatConfig, ChatContentBlock, ChatMessage, ChatReplyConfig},
 };
 use uzu::engine::{Engine, EngineConfig};
-
-const MODEL_PATH: &str = "/Users/glk/.cache/huggingface/hub/models--trymirai--Muse-Glimmer-1.5-30B-S/snapshots/1017b1b8b68ed7289bb3248fd0b3215f033e8da5";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -17,8 +15,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     ];
 
     let engine = Engine::new(EngineConfig::default()).await?;
-    let mut model = engine.model_by_path(MODEL_PATH.to_string()).await?.ok_or("Model not found")?;
-    model.encoding = Some(json!({"type": "hanashi", "name": "muse-glimmer-1.5"}).into());
+    let model = engine.model("trymirai/Muse-Glimmer-1.5-30B-S".to_string()).await?.ok_or("Model not found")?;
+    let downloader = engine.download(&model).await?;
+    while let Some(update) = downloader.next().await {
+        print!("\r\u{001B}[2KDownload progress: {:.2}%", update.progress() * 100.0);
+        io::stdout().flush()?;
+    }
+    println!();
 
     let mut user_message = ChatMessage::user();
     for source in &sources {

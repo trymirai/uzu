@@ -40,8 +40,8 @@ METAL_FUNC float2 vision_axis_weights(float coordinate, int cell, uint side) {
 }
 
 // Adds the learned position embedding, bilinearly resized from side x side to the patch grid, to the patch embeddings.
-// The table holds embeddings for a side x side patch grid; other grids get them bilinearly resized,
-// like resizing an image
+// The table holds embeddings for a side x side patch grid.
+// Other grids get them bilinearly resized, like resizing an image
 //
 // @param table        — learned position embeddings [side * side, model_dim]
 // @param stream       — patch embeddings [rows, model_dim], updated in place
@@ -54,6 +54,13 @@ METAL_FUNC float2 vision_axis_weights(float coordinate, int cell, uint side) {
 //                       model_dim must be a multiple of 4
 // @param align_corners — how patches map to table cells, see vision_table_coordinate
 // @param zero_padding  — table cells beyond the edges are zeros instead of copies of the edge cells
+// @param width_height_order — sides of the grid on which patch n gets its table position (x, y).
+//                       Example for an image of 3x2 patches (width x height):
+//                         false: 3x2 grid, (n % 3, n / 3)      true: 2x3 grid, (n % 2, n / 2)
+//                           0 1 2    (0,0) (1,0) (2,0)           0 1    (0,0) (1,0)
+//                           3 4 5    (0,1) (1,1) (2,1)           2 3    (0,1) (1,1)
+//                                                                4 5    (0,2) (1,2)
+//                         patch 2 -> (2,0)                     patch 2 -> (0,1)
 template <typename T>
 VARIANTS(T, bfloat)
 PUBLIC KERNEL(VisionPositionEmbedding)(
@@ -67,15 +74,22 @@ PUBLIC KERNEL(VisionPositionEmbedding)(
     constant uint& length,
     const bool align_corners SPECIALIZE,
     const bool zero_padding SPECIALIZE,
+    const bool width_height_order SPECIALIZE,
     const uint output_index AXIS(length / 4, 256)
 ) {
   const uint first_element = output_index * 4;
   const uint row = first_element / model_dim;
   const uint channel = first_element % model_dim;
 
-  const uint2 patch_position = vision_patch_coordinates(row, grid_width, merge_size);
-  const float y = vision_table_coordinate(patch_position.y, grid_height, side, align_corners, zero_padding);
-  const float x = vision_table_coordinate(patch_position.x, grid_width, side, align_corners, zero_padding);
+  uint2 patch_position = vision_patch_coordinates(row, grid_width, merge_size);
+  uint2 grid_size = uint2(grid_width, grid_height);
+  if (width_height_order) {
+    const uint raster_index = patch_position.y * grid_width + patch_position.x;
+    patch_position = uint2(raster_index % grid_height, raster_index / grid_height);
+    grid_size = grid_size.yx;
+  }
+  const float y = vision_table_coordinate(patch_position.y, grid_size.y, side, align_corners, zero_padding);
+  const float x = vision_table_coordinate(patch_position.x, grid_size.x, side, align_corners, zero_padding);
   const int y_cell = static_cast<int>(metal::floor(y));
   const int x_cell = static_cast<int>(metal::floor(x));
   const uint y_floor = static_cast<uint>(max(y_cell, 0));

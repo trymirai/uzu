@@ -5,7 +5,9 @@ use crate::{
         Backend,
         common::{BufferMut, CommandBufferEncoding, Kernels, kernel::VisionPositionEmbeddingKernel},
     },
-    config::vision::encoder::{VisionPositionEmbeddingConfig, VisionPositionEmbeddingPadding},
+    config::vision::encoder::{
+        VisionPositionEmbeddingConfig, VisionPositionEmbeddingGridOrder, VisionPositionEmbeddingPadding,
+    },
     data_type::DataType,
     encodable_block::cell_grid::CellGrid,
     safetensors::{ParameterLoaderError, ParameterTree},
@@ -53,11 +55,16 @@ impl<B: Backend> VisionPositionEmbedding<B> {
             VisionPositionEmbeddingPadding::Nearest => false,
             VisionPositionEmbeddingPadding::Constant => true,
         };
+        let width_height_order = match config.grid_order {
+            VisionPositionEmbeddingGridOrder::HeightWidth => false,
+            VisionPositionEmbeddingGridOrder::WidthHeight => true,
+        };
         let kernel = <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(
             context,
             data_type,
             config.align_corners,
             zero_padding,
+            width_height_order,
         )
         .map_err(VisionPositionEmbeddingNewError::Backend)?;
         Ok(Self {
