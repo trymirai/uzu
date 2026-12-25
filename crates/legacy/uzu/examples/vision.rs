@@ -1,6 +1,5 @@
 use std::{error::Error, fs, io, io::Write};
 
-use serde_json::json;
 use shoji::types::{
     basic::ReasoningEffort,
     session::chat::{ChatConfig, ChatContentBlock, ChatMessage, ChatReplyConfig},
@@ -15,7 +14,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     ];
 
     let engine = Engine::new(EngineConfig::default()).await?;
-    let model = engine.model("trymirai/Muse-Glimmer-1.5-30B-S".to_string()).await?.ok_or("Model not found")?;
+    let model = engine.model("trymirai/Qwen3.5-9B-M".to_string()).await?.ok_or("Model not found")?;
     let downloader = engine.download(&model).await?;
     while let Some(update) = downloader.next().await {
         print!("\r\u{001B}[2KDownload progress: {:.2}%", update.progress() * 100.0);
@@ -34,7 +33,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let messages = vec![
         ChatMessage::system()
             .with_text("You are a helpful assistant".to_string())
-            .with_reasoning_effort(ReasoningEffort::Low),
+            .with_reasoning_effort(ReasoningEffort::Disabled),
         user_message.with_text("What's on the images?".to_string()),
     ];
     let replies = session
