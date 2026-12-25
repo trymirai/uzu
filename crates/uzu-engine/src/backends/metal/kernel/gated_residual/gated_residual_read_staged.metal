@@ -172,8 +172,8 @@ KERNEL(GatedResidualReadDown)(
     const uint low_rank_dim SPECIALIZE,
     const bool large_batch SPECIALIZE,
     threadgroup float tgm[GR_SIMDGROUPS * 32 * 32],
-    uint m_tile GROUPS(if large_batch { batch_dim.div_ceil(128) } else { batch_dim.div_ceil(16) }),
-    uint blk GROUPS(low_rank_dim / 32),
+    uint m_tile GROUPS(if large_batch { batch_dim.div_ceil(64) } else { batch_dim.div_ceil(16) }),
+    uint blk GROUPS(if large_batch { low_rank_dim / 64 } else { low_rank_dim / 32 }),
     uint lane THREADS(METAL_SIMD_SIZE),
     uint sg THREADS(GR_SIMDGROUPS)
 ) {
@@ -292,17 +292,18 @@ KERNEL(GatedResidualReadDown)(
     return;
   }
 
-  const uint tok_base = m_tile * 128u + sg * 32u;
+  const uint tok_base = m_tile * 64u + sg / 2u * 32u;
   if (tok_base >= batch_dim)
     return;
   const uint tok_count = min(32u, batch_dim - tok_base);
-  const uint row0 = blk * 32u;
+  const uint row_blk = blk * 2u + sg % 2u;
+  const uint row0 = row_blk * 32u;
   threadgroup float* sg_tgm = tgm + sg * (32u * 32u);
 
   if constexpr (USE_NAX) {
     F32x8 sums[2][2];
     if constexpr (USE_W8A8) {
-      gr_project_nax_i8<2, 2, CachePolicy::BypassL1, false, false, false, NARROW_M6>(
+      gr_project_nax_i8<2, 2, CachePolicy::Cached, false, false, false, NARROW_M6>(
           act,
           act_scales,
           weights.down_weights,
@@ -336,8 +337,8 @@ KERNEL(GatedResidualReadDown)(
     const uint col1 = col0 + 16u;
     const uint down_blocks = low_rank_dim / 32u;
     const uint num_g = down_blocks >> 1;
-    const uint g = blk >> 1;
-    const uint blk_odd = blk & 1u;
+    const uint g = row_blk >> 1;
+    const uint blk_odd = row_blk & 1u;
 
     auto finish_pair = [&](float4 v0, float4 v1, uint t) {
       if constexpr (INT8) {
@@ -373,7 +374,7 @@ KERNEL(GatedResidualReadDown)(
           const size_t pair_idx = ((size_t(tok) * num_g + g) * 4u + cell.y) * 2u + blk_odd;
           gr_store_uint2(hidden, pair_idx, uint2(q0, q1));
           if (cell.y == 0u)
-            hidden_scales[size_t(tok) * down_blocks + blk] = scale;
+            hidden_scales[size_t(tok) * down_blocks + row_blk] = scale;
         }
       } else {
         if (t < tok_count) {
@@ -424,7 +425,7 @@ KERNEL(GatedResidualReadDown)(
         hidden,
         hidden_scales,
         tok_base + t,
-        blk,
+        row_blk,
         low_rank_dim,
         inv_streams,
         lane

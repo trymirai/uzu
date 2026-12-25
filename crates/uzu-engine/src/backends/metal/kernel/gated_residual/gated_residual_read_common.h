@@ -472,18 +472,40 @@ METAL_FUNC void gr_project_nax_i8(
     }
 
     const uint ap = g * 4u + cell.y;
-    UZU_UNROLL(full)
-    for (uint p = 0; p < PANELS; ++p) {
-      const uint4 a0 = gr_load_uint4(act_i8, a_row0[p] + ap);
-      const uint4 a1 = HALF_M ? a0 : gr_load_uint4(act_i8, a_row1[p] + ap);
-
-      if constexpr (!G32_ACT_SCALES) {
-        const float as0 = act_scales[sc_row0[p] + g];
-        const float as1 = HALF_M ? as0 : act_scales[sc_row1[p] + g];
+    if constexpr (!G32_ACT_SCALES) {
+      constexpr bool LOADS_BEFORE_MMAS = N_TILES > 1u && !NARROW_M6;
+      uint4 a0[PANELS], a1[PANELS];
+      float as0[PANELS], as1[PANELS];
+      auto load_panel = [&](uint p) {
+        a0[p] = gr_load_uint4(act_i8, a_row0[p] + ap);
+        a1[p] = HALF_M ? a0[p] : gr_load_uint4(act_i8, a_row1[p] + ap);
+        as0[p] = act_scales[sc_row0[p] + g];
+        as1[p] = HALF_M ? as0[p] : act_scales[sc_row1[p] + g];
+      };
+      auto mma_panel = [&](uint p) {
         UZU_UNROLL(full)
         for (uint n = 0; n < N_TILES; ++n)
-          gr_nax_i8_mma_g64<HALF_M, NARROW_M6>(a0, a1, as0, as1, u0[n], u1[n], ws[n], sums[p][n]);
+          gr_nax_i8_mma_g64<HALF_M, NARROW_M6>(a0[p], a1[p], as0[p], as1[p], u0[n], u1[n], ws[n], sums[p][n]);
+      };
+      if constexpr (LOADS_BEFORE_MMAS) {
+        UZU_UNROLL(full)
+        for (uint p = 0; p < PANELS; ++p)
+          load_panel(p);
+        UZU_UNROLL(full)
+        for (uint p = 0; p < PANELS; ++p)
+          mma_panel(p);
       } else {
+        UZU_UNROLL(full)
+        for (uint p = 0; p < PANELS; ++p) {
+          load_panel(p);
+          mma_panel(p);
+        }
+      }
+    } else {
+      UZU_UNROLL(full)
+      for (uint p = 0; p < PANELS; ++p) {
+        const uint4 a0 = gr_load_uint4(act_i8, a_row0[p] + ap);
+        const uint4 a1 = HALF_M ? a0 : gr_load_uint4(act_i8, a_row1[p] + ap);
         const float2 as0 = gr_load_f32x2(act_scales, sc_row0[p] + g * 2u);
         const float2 as1 = HALF_M ? as0 : gr_load_f32x2(act_scales, sc_row1[p] + g * 2u);
         UZU_UNROLL(full)
