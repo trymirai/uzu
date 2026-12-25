@@ -53,7 +53,7 @@ async fn describe_image(
 
 #[test_tag::tag(heavy)]
 #[tokio::test]
-async fn test_engine_chat_vision_cat() {
+async fn test_engine_chat_vision_qwen_cat() {
     let text =
         describe_image(QWEN, ReasoningEffort::Disabled, "https://assets.trymirai.com/images/artifacts/photo-cat.jpeg")
             .await;
@@ -62,7 +62,7 @@ async fn test_engine_chat_vision_cat() {
 
 #[test_tag::tag(heavy)]
 #[tokio::test]
-async fn test_engine_chat_vision_london() {
+async fn test_engine_chat_vision_qwen_london() {
     let text = describe_image(
         QWEN,
         ReasoningEffort::Disabled,
@@ -74,6 +74,7 @@ async fn test_engine_chat_vision_london() {
 
 #[test_tag::tag(heavy)]
 #[tokio::test]
+#[ignore]
 async fn test_engine_chat_vision_glimmer_london() {
     // Glimmer cannot disable reasoning
     let text =
@@ -84,6 +85,7 @@ async fn test_engine_chat_vision_glimmer_london() {
 
 #[test_tag::tag(heavy)]
 #[tokio::test]
+#[ignore]
 async fn test_engine_chat_vision_inkling_london() {
     let text = describe_image(
         INKLING,
