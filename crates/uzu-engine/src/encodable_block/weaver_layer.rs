@@ -11,11 +11,12 @@ use crate::{
     },
     encodable_block::{
         batch_topology::{BatchKind, BatchTopology},
+        draft::common::DATA_TYPE,
         linear::Linear,
         mixer::attention::{KVCache, KVCacheState, rope::RoPE},
         mlp::Mlp,
         normalization::{Normalization, ShortcutMode},
-        weaver::{DATA_TYPE, WeaverEncodeError, WeaverNewError},
+        weaver::{WeaverEncodeError, WeaverNewError},
     },
     safetensors::ParameterTree,
 };
