@@ -26,6 +26,8 @@ use crate::{
 
 const MEGA_MAX_BATCH: u32 = 32;
 const GROUP_SIZE: u32 = 64;
+const NARROW_DOWN_TILES_PER_CORE: f32 = 2.0;
+const LARGE_DOWN_TILES_PER_CORE: f32 = 2.5;
 
 struct MegaTierPipelines {
     le8: GatedResidualReadMegaMetalKernel,
@@ -43,6 +45,7 @@ struct StagedPipelines {
     norm_write_read: GatedResidualReadNormMetalKernel,
     down_small: GatedResidualReadDownMetalKernel,
     down_large: GatedResidualReadDownMetalKernel,
+    down_narrow: Option<GatedResidualReadDownMetalKernel>,
     up: GatedResidualReadUpMetalKernel,
 }
 
@@ -53,6 +56,7 @@ pub struct MetalGatedResidualReadKernel {
     has_write_gate: bool,
     weights_format: GatedResidualWeightsFormat,
     supports_mxu: bool,
+    gpu_core_count: u32,
     down_k_splits: u32,
     write_k_splits: u32,
     mega: Option<MegaPipelines>,
@@ -98,6 +102,22 @@ impl MetalGatedResidualReadKernel {
         };
         let workers = max_workers.min((down_tasks + write_k_splits).max(up_blocks)).max(1);
         (workers, down_k_splits, write_k_splits)
+    }
+
+    fn down_kernel(
+        &self,
+        batch_dim: u32,
+    ) -> &GatedResidualReadDownMetalKernel {
+        let tiles_per_core = |tile_tokens: u32| {
+            (batch_dim.div_ceil(tile_tokens) * (self.low_rank_dim / GROUP_SIZE)) as f32 / self.gpu_core_count as f32
+        };
+        match &self.staged.down_narrow {
+            Some(_) if tiles_per_core(64) > LARGE_DOWN_TILES_PER_CORE => &self.staged.down_large,
+            Some(narrow) if tiles_per_core(32) > NARROW_DOWN_TILES_PER_CORE => narrow,
+            Some(_) => &self.staged.down_small,
+            None if batch_dim > 512 => &self.staged.down_large,
+            None => &self.staged.down_small,
+        }
     }
 }
 
@@ -173,27 +193,26 @@ impl GatedResidualReadKernel<Metal> for MetalGatedResidualReadKernel {
                 has_write_gate,
             )
         };
+        let make_down = |panels, large_batch| {
+            GatedResidualReadDownMetalKernel::new(
+                context,
+                matmul,
+                weights_format,
+                panels,
+                model_dim,
+                stream_count,
+                low_rank_dim,
+                large_batch,
+            )
+        };
         let staged = StagedPipelines {
             norm_read: make_norm(false)?,
             norm_write_read: make_norm(true)?,
-            down_small: GatedResidualReadDownMetalKernel::new(
-                context,
-                matmul,
-                weights_format,
-                model_dim,
-                stream_count,
-                low_rank_dim,
-                false,
-            )?,
-            down_large: GatedResidualReadDownMetalKernel::new(
-                context,
-                matmul,
-                weights_format,
-                model_dim,
-                stream_count,
-                low_rank_dim,
-                true,
-            )?,
+            down_small: make_down(2, false)?,
+            down_large: make_down(2, true)?,
+            down_narrow: (matmul == MetalMatmul::Mxu16x16x16 && weights_format == GatedResidualWeightsFormat::Int8H32)
+                .then(|| make_down(1, true))
+                .transpose()?,
             up: GatedResidualReadUpMetalKernel::new(
                 context,
                 matmul,
@@ -201,6 +220,7 @@ impl GatedResidualReadKernel<Metal> for MetalGatedResidualReadKernel {
                 model_dim,
                 stream_count,
                 low_rank_dim,
+                norm_scale_offset,
                 has_output_rht,
             )?,
         };
@@ -212,6 +232,7 @@ impl GatedResidualReadKernel<Metal> for MetalGatedResidualReadKernel {
             has_write_gate,
             weights_format,
             supports_mxu: context.supports_mxu,
+            gpu_core_count: context.gpu_core_count,
             down_k_splits,
             write_k_splits,
             mega,
@@ -243,7 +264,7 @@ impl GatedResidualReadKernel<Metal> for MetalGatedResidualReadKernel {
 
     fn encode(
         &self,
-        stream: impl BufferMut<Metal>,
+        mut stream: impl BufferMut<Metal>,
         pending_write: Option<GatedResidualPendingWrite<impl BufferRef<Metal>, impl BufferRef<Metal>>>,
         batch_dim: u32,
         weights: GatedResidualReadWeights<'_, Metal>,
@@ -261,12 +282,8 @@ impl GatedResidualReadKernel<Metal> for MetalGatedResidualReadKernel {
         };
 
         let down_blocks = self.low_rank_dim / 32;
-        let mut xn = command_buffer
-            .allocate_scratch_for_shape(&[batch_dim, self.stream_count, self.model_dim], DataType::BF16)?;
         let mut xn_rot = is_int8
-            .then(|| {
-                command_buffer.allocate_scratch_for_shape(&[batch_dim, self.stream_count, self.model_dim], act_dtype)
-            })
+            .then(|| command_buffer.allocate_scratch_for_shape(&[batch_dim, stream_dim], act_dtype))
             .transpose()?;
         let mut xn_rot_scales = use_w8a8
             .then(|| command_buffer.allocate_scratch_for_shape(&[batch_dim, stream_dim / GROUP_SIZE], DataType::F32))
@@ -301,6 +318,7 @@ impl GatedResidualReadKernel<Metal> for MetalGatedResidualReadKernel {
                 })
                 .transpose()?;
 
+            let mut xn = command_buffer.allocate_scratch_for_shape(&[batch_dim, stream_dim], DataType::BF16)?;
             let counter_slots = (6 + down_blocks) as usize;
             let mut counters = command_buffer.allocate_constant(counter_slots * 16 * size_of::<u32>())?;
             counters.as_slice_mut::<u32>().fill(0);
@@ -348,25 +366,27 @@ impl GatedResidualReadKernel<Metal> for MetalGatedResidualReadKernel {
         } else {
             &self.staged.norm_read
         };
+        let mut xn = (!use_w8a8)
+            .then(|| command_buffer.allocate_scratch_for_shape(&[batch_dim, stream_dim], DataType::BF16))
+            .transpose()?;
+        let mut row_inv_rms = use_w8a8
+            .then(|| command_buffer.allocate_scratch_for_shape(&[batch_dim, self.stream_count], DataType::F32))
+            .transpose()?;
         norm_kernel.encode(
-            stream,
+            stream.reborrow(),
             prev_write_gates,
             prev_update,
             weights,
-            &mut xn,
+            xn.as_mut(),
             xn_rot.as_mut(),
             xn_rot_scales.as_mut(),
+            row_inv_rms.as_mut(),
             write_gates,
             batch_dim,
             command_buffer,
         );
-        let down_act = xn_rot.as_ref().unwrap_or(&xn);
-        let down_kernel = if batch_dim > 512 {
-            &self.staged.down_large
-        } else {
-            &self.staged.down_small
-        };
-        down_kernel.encode(
+        let down_act = xn_rot.as_ref().or(xn.as_ref()).unwrap();
+        self.down_kernel(batch_dim).encode(
             down_act,
             xn_rot_scales.as_ref(),
             weights,
@@ -375,7 +395,17 @@ impl GatedResidualReadKernel<Metal> for MetalGatedResidualReadKernel {
             batch_dim,
             command_buffer,
         );
-        self.staged.up.encode(&hidden, hidden_scales.as_ref(), &xn, weights, output, batch_dim, command_buffer);
+        self.staged.up.encode(
+            &hidden,
+            hidden_scales.as_ref(),
+            xn.as_ref(),
+            use_w8a8.then(|| stream.as_ref()),
+            row_inv_rms.as_ref(),
+            weights,
+            output,
+            batch_dim,
+            command_buffer,
+        );
 
         Ok(())
     }
