@@ -143,7 +143,7 @@ KERNEL(GemmTailBitingDecode)(
     float2 sums = 0.0f;
     float input_sum = 0.0f;
     for (uint tile = simdgroup * 4 + cell.tile; tile < tiles; tile += 4 * SIMDGROUPS) {
-      const Pair window = Pair::load(row_codes + tile * tile_words, cell, coarse_bits, fine_bits);
+      const Pair window = Pair::load<false>(row_codes + tile * tile_words, cell, coarse_bits, fine_bits);
       METAL_PRAGMA_UNROLL
       for (uint phase = 0; phase < 4; ++phase) {
         const uint2 levels = window.decode_phase(cell.pair, phase, coarse_bits, fine_bits);
@@ -169,7 +169,8 @@ KERNEL(GemmTailBitingDecode)(
     for (uint base = simdgroup * 4; base < tiles; base += 4 * SIMDGROUPS) {
       half4 weights[2][4] = {};
       if (full_tile || base + cell.tile < tiles) {
-        const Pair window = Pair::load(row_codes + (base + cell.tile) * tile_words, cell, coarse_bits, fine_bits);
+        const Pair window =
+            Pair::load<false>(row_codes + (base + cell.tile) * tile_words, cell, coarse_bits, fine_bits);
         METAL_PRAGMA_UNROLL
         for (uint phase = 0; phase < 4; ++phase) {
           const uint2 levels = window.decode_phase(cell.pair, phase, coarse_bits, fine_bits);
