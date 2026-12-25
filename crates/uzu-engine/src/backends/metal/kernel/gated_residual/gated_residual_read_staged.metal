@@ -47,6 +47,17 @@ KERNEL(GatedResidualPrepareWeights)(
   }
 }
 
+#define GR_INT8_MXU                                                                                                    \
+  ((MATMUL == MetalMatmul::Mxu16x16x16 || MATMUL == MetalMatmul::Mxu8x16x16) &&                                        \
+   FORMAT == GatedResidualWeightsFormat::Int8H32)
+
+METAL_FUNC bfloat4
+gr_rms_normed(const device bfloat* x, const device float* norm_scales, float inv_rms, float scale_offset) {
+  const float4 raw = float4(*reinterpret_cast<const device bfloat4*>(x));
+  const float4 sc = *reinterpret_cast<const device float4*>(norm_scales) + scale_offset;
+  return bfloat4(raw * (inv_rms * sc));
+}
+
 template <MetalMatmul MATMUL, GatedResidualWeightsFormat FORMAT>
 VARIANTS(MATMUL, MetalMatmul::SimdMat8x8x8, MetalMatmul::Mxu16x16x16, MetalMatmul::Mxu8x16x16)
 VARIANTS(FORMAT, GatedResidualWeightsFormat::Bf16, GatedResidualWeightsFormat::Int8H32)
@@ -55,12 +66,10 @@ KERNEL(GatedResidualReadNorm)(
     const device float* prev_write_gates OPTIONAL(has_pending_write),
     const device bfloat* prev_update OPTIONAL(has_pending_write),
     const constant GatedResidualReadWeights& weights,
-    device bfloat* xn,
+    device bfloat* xn OPTIONAL(!GR_INT8_MXU),
     device void* xn_rot OPTIONAL(FORMAT == GatedResidualWeightsFormat::Int8H32),
-    device float* xn_rot_scales OPTIONAL(
-        (MATMUL == MetalMatmul::Mxu16x16x16 || MATMUL == MetalMatmul::Mxu8x16x16) &&
-        FORMAT == GatedResidualWeightsFormat::Int8H32
-    ),
+    device float* xn_rot_scales OPTIONAL(GR_INT8_MXU),
+    device float* row_inv_rms OPTIONAL(GR_INT8_MXU),
     device float* write_gates OPTIONAL(has_write_gate),
     const constant uint& batch_dim,
     const uint model_dim SPECIALIZE,
@@ -99,13 +108,14 @@ KERNEL(GatedResidualReadNorm)(
       sq += dot(v, v);
     }
     const float inv_rms = rsqrt(simd_sum(sq) / float(model_dim) + norm_epsilon);
+    if (USE_W8A8 && lane == 0)
+      row_inv_rms[size_t(tok) * stream_count + s] = inv_rms;
 
     for (uint ch = lane * 4u; ch < model_dim; ch += METAL_SIMD_SIZE * 4u) {
-      const float4 raw = float4(*reinterpret_cast<const device bfloat4*>(stream + row_off + ch));
-      const float4 sc =
-          *reinterpret_cast<const device float4*>(weights.norm_scales + scale_off + ch) + norm_scale_offset;
-      const bfloat4 normed = bfloat4(raw * (inv_rms * sc));
-      *reinterpret_cast<device bfloat4*>(xn + row_off + ch) = normed;
+      const bfloat4 normed =
+          gr_rms_normed(stream + row_off + ch, weights.norm_scales + scale_off + ch, inv_rms, norm_scale_offset);
+      if constexpr (!USE_W8A8)
+        *reinterpret_cast<device bfloat4*>(xn + row_off + ch) = normed;
 
       if (has_write_gate) {
         const float4 fn = float4(normed);
@@ -147,29 +157,25 @@ KERNEL(GatedResidualReadNorm)(
   }
 }
 
-template <MetalMatmul MATMUL, GatedResidualWeightsFormat FORMAT>
+template <MetalMatmul MATMUL, GatedResidualWeightsFormat FORMAT, uint PANELS>
 VARIANTS(MATMUL, MetalMatmul::SimdMat8x8x8, MetalMatmul::Mxu16x16x16, MetalMatmul::Mxu8x16x16)
 VARIANTS(FORMAT, GatedResidualWeightsFormat::Bf16, GatedResidualWeightsFormat::Int8H32)
+VARIANTS(PANELS, 2, 1)
+CONSTRAINT(PANELS == 2 || (MATMUL == MetalMatmul::Mxu16x16x16 && FORMAT == GatedResidualWeightsFormat::Int8H32))
 KERNEL(GatedResidualReadDown)(
     const device void* act,
-    const device float* act_scales OPTIONAL(
-        (MATMUL == MetalMatmul::Mxu16x16x16 || MATMUL == MetalMatmul::Mxu8x16x16) &&
-        FORMAT == GatedResidualWeightsFormat::Int8H32
-    ),
+    const device float* act_scales OPTIONAL(GR_INT8_MXU),
     const constant GatedResidualReadWeights& weights,
     device void* hidden,
-    device float* hidden_scales OPTIONAL(
-        (MATMUL == MetalMatmul::Mxu16x16x16 || MATMUL == MetalMatmul::Mxu8x16x16) &&
-        FORMAT == GatedResidualWeightsFormat::Int8H32
-    ),
+    device float* hidden_scales OPTIONAL(GR_INT8_MXU),
     const constant uint& batch_dim,
     const uint model_dim SPECIALIZE,
     const uint stream_count SPECIALIZE,
     const uint low_rank_dim SPECIALIZE,
     const bool large_batch SPECIALIZE,
     threadgroup float tgm[GR_SIMDGROUPS * 32 * 32],
-    uint m_tile GROUPS(if large_batch { batch_dim.div_ceil(128) } else { batch_dim.div_ceil(16) }),
-    uint blk GROUPS(low_rank_dim / 32),
+    uint m_tile GROUPS(if large_batch { batch_dim.div_ceil(PANELS * 32) } else { batch_dim.div_ceil(16) }),
+    uint blk GROUPS(if large_batch { low_rank_dim / 64 } else { low_rank_dim / 32 }),
     uint lane THREADS(METAL_SIMD_SIZE),
     uint sg THREADS(GR_SIMDGROUPS)
 ) {
@@ -288,17 +294,18 @@ KERNEL(GatedResidualReadDown)(
     return;
   }
 
-  const uint tok_base = m_tile * 128u + sg * 32u;
+  const uint tok_base = m_tile * PANELS * 32u + sg / 2u * (PANELS * 16u);
   if (tok_base >= batch_dim)
     return;
-  const uint tok_count = min(32u, batch_dim - tok_base);
-  const uint row0 = blk * 32u;
+  const uint tok_count = min(PANELS * 16u, batch_dim - tok_base);
+  const uint row_blk = blk * 2u + sg % 2u;
+  const uint row0 = row_blk * 32u;
   threadgroup float* sg_tgm = tgm + sg * (32u * 32u);
 
   if constexpr (USE_NAX) {
-    F32x8 sums[2][2];
+    F32x8 sums[PANELS][2];
     if constexpr (USE_W8A8) {
-      gr_project_nax_i8<2, 2, CachePolicy::BypassL1, false, false, false, NARROW_M6>(
+      gr_project_nax_i8<PANELS, 2, CachePolicy::Cached, false, false, false, NARROW_M6>(
           act,
           act_scales,
           weights.down_weights,
@@ -314,7 +321,7 @@ KERNEL(GatedResidualReadDown)(
           sums
       );
     } else {
-      gr_project_nax_bf16<2, 2, CachePolicy::BypassL1>(
+      gr_project_nax_bf16<PANELS, 2, CachePolicy::BypassL1>(
           act,
           weights.down_weights,
           tok_base,
@@ -332,8 +339,8 @@ KERNEL(GatedResidualReadDown)(
     const uint col1 = col0 + 16u;
     const uint down_blocks = low_rank_dim / 32u;
     const uint num_g = down_blocks >> 1;
-    const uint g = blk >> 1;
-    const uint blk_odd = blk & 1u;
+    const uint g = row_blk >> 1;
+    const uint blk_odd = row_blk & 1u;
 
     auto finish_pair = [&](float4 v0, float4 v1, uint t) {
       if constexpr (INT8) {
@@ -369,7 +376,7 @@ KERNEL(GatedResidualReadDown)(
           const size_t pair_idx = ((size_t(tok) * num_g + g) * 4u + cell.y) * 2u + blk_odd;
           gr_store_uint2(hidden, pair_idx, uint2(q0, q1));
           if (cell.y == 0u)
-            hidden_scales[size_t(tok) * down_blocks + blk] = scale;
+            hidden_scales[size_t(tok) * down_blocks + row_blk] = scale;
         }
       } else {
         if (t < tok_count) {
@@ -380,7 +387,7 @@ KERNEL(GatedResidualReadDown)(
       }
     };
     UZU_UNROLL(full)
-    for (uint p = 0; p < 2u; ++p) {
+    for (uint p = 0; p < PANELS; ++p) {
       finish_pair(sums[p][0].lo, sums[p][1].lo, p * 16u + cell.x);
       finish_pair(sums[p][0].hi, sums[p][1].hi, p * 16u + cell.x + 8u);
     }
@@ -420,7 +427,7 @@ KERNEL(GatedResidualReadDown)(
         hidden,
         hidden_scales,
         tok_base + t,
-        blk,
+        row_blk,
         low_rank_dim,
         inv_streams,
         lane
@@ -433,17 +440,17 @@ VARIANTS(MATMUL, MetalMatmul::SimdMat8x8x8, MetalMatmul::Mxu16x16x16, MetalMatmu
 VARIANTS(FORMAT, GatedResidualWeightsFormat::Bf16, GatedResidualWeightsFormat::Int8H32)
 KERNEL(GatedResidualReadUp)(
     const device void* hidden,
-    const device float* hidden_scales OPTIONAL(
-        (MATMUL == MetalMatmul::Mxu16x16x16 || MATMUL == MetalMatmul::Mxu8x16x16) &&
-        FORMAT == GatedResidualWeightsFormat::Int8H32
-    ),
-    const device bfloat* xn,
+    const device float* hidden_scales OPTIONAL(GR_INT8_MXU),
+    const device bfloat* xn OPTIONAL(!GR_INT8_MXU),
+    const device bfloat* stream OPTIONAL(GR_INT8_MXU),
+    const device float* row_inv_rms OPTIONAL(GR_INT8_MXU),
     const constant GatedResidualReadWeights& weights,
     device bfloat* output,
     const constant uint& batch_dim,
     const uint model_dim SPECIALIZE,
     const uint stream_count SPECIALIZE,
     const uint low_rank_dim SPECIALIZE,
+    const float norm_scale_offset SPECIALIZE,
     const bool has_output_rht SPECIALIZE,
     threadgroup float tgm[GR_SIMDGROUPS * 32 * 32],
     threadgroup float accum[32 * 32],
@@ -518,8 +525,16 @@ KERNEL(GatedResidualReadUp)(
           }
           if (t < tok_count) {
             const size_t x_base = (size_t(tok_base + t) * stream_count + s) * model_dim + ch_blk * 32u;
-            const float4 x0 = float4(*reinterpret_cast<const device bfloat4*>(xn + x_base + c0));
-            const float4 x1 = float4(*reinterpret_cast<const device bfloat4*>(xn + x_base + c1));
+            float4 x0, x1;
+            if constexpr (USE_W8A8) {
+              const float inv_rms = row_inv_rms[size_t(tok_base + t) * stream_count + s];
+              const device float* norm_scales = weights.norm_scales + s * model_dim + ch_blk * 32u;
+              x0 = float4(gr_rms_normed(stream + x_base + c0, norm_scales + c0, inv_rms, norm_scale_offset));
+              x1 = float4(gr_rms_normed(stream + x_base + c1, norm_scales + c1, inv_rms, norm_scale_offset));
+            } else {
+              x0 = float4(*reinterpret_cast<const device bfloat4*>(xn + x_base + c0));
+              x1 = float4(*reinterpret_cast<const device bfloat4*>(xn + x_base + c1));
+            }
             *reinterpret_cast<threadgroup float4*>(s_tgm + t * 32u + c0) =
                 float4(sigmoid(v0.x) * x0.x, sigmoid(v0.y) * x0.y, sigmoid(v0.z) * x0.z, sigmoid(v0.w) * x0.w);
             *reinterpret_cast<threadgroup float4*>(s_tgm + t * 32u + c1) =

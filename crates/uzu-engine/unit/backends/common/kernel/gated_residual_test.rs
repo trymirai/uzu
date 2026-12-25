@@ -414,6 +414,8 @@ fn test_gated_residual_read_large_batch_and_fallback_shapes() {
         (0x106u64, 2048u32, 4u32, 256u32, 16u32, GatedResidualWeightsFormat::Int8H32, true, true, true),
         (0x107u64, 2048u32, 4u32, 256u32, 12u32, GatedResidualWeightsFormat::Bf16, true, true, false),
         (0x108u64, 2048u32, 4u32, 256u32, 20u32, GatedResidualWeightsFormat::Bf16, true, true, true),
+        (0x109u64, 2048u32, 4u32, 256u32, 700u32, GatedResidualWeightsFormat::Int8H32, true, true, true),
+        (0x10au64, 2048u32, 4u32, 256u32, 1700u32, GatedResidualWeightsFormat::Int8H32, true, true, true),
     ];
     for (
         seed,

@@ -386,17 +386,17 @@ METAL_FUNC void gr_project_nax_i8(
   const uint a_sc_stride = G32_ACT_SCALES ? (in_dim / 32u) : num_g;
   const uint tile_n0 = row0 / 16u;
 
-  size_t a_row0[PANELS], a_row1[PANELS];
-  size_t sc_row0[PANELS], sc_row1[PANELS];
+  uint a_row0[PANELS], a_row1[PANELS];
+  uint sc_row0[PANELS], sc_row1[PANELS];
   UZU_UNROLL(full)
   for (uint p = 0; p < PANELS; ++p) {
     const uint t0 = min(tok_base + p * 16u + cell.x, batch_dim - 1u);
-    a_row0[p] = size_t(t0) * a_pkts_per_row;
-    sc_row0[p] = size_t(t0) * a_sc_stride;
+    a_row0[p] = t0 * a_pkts_per_row;
+    sc_row0[p] = t0 * a_sc_stride;
     if constexpr (!HALF_M) {
       const uint t1 = min(tok_base + p * 16u + cell.x + 8u, batch_dim - 1u);
-      a_row1[p] = size_t(t1) * a_pkts_per_row;
-      sc_row1[p] = size_t(t1) * a_sc_stride;
+      a_row1[p] = t1 * a_pkts_per_row;
+      sc_row1[p] = t1 * a_sc_stride;
     } else {
       a_row1[p] = a_row0[p];
       sc_row1[p] = sc_row0[p];
@@ -417,16 +417,15 @@ METAL_FUNC void gr_project_nax_i8(
   uint g = g_begin;
   if constexpr (UNROLL_G2 && N_TILES == 1u && PANELS == 1u && !G32_ACT_SCALES) {
     for (; g + 1u < g_end; g += 2u) {
-      const size_t tb0 = (size_t(tile_n0) * num_g + g) * 64u;
-      const size_t tb1 = tb0 + 64u;
+      const uint tb0 = (tile_n0 * num_g + g) * 64u;
+      const uint tb1 = tb0 + 64u;
       const uint4 u0_a = load_cache_control<W_POLICY>(w_pkts + tb0 + lane_u0);
       const uint4 u1_a = load_cache_control<W_POLICY>(w_pkts + tb0 + lane_u1);
       const uint4 u0_b = load_cache_control<W_POLICY>(w_pkts + tb1 + lane_u0);
       const uint4 u1_b = load_cache_control<W_POLICY>(w_pkts + tb1 + lane_u1);
-      const float4 ws_a =
-          float4(*reinterpret_cast<const device bfloat4*>(w_scales + size_t(g) * out_dim + row0 + cell.y * 4u));
+      const float4 ws_a = float4(*reinterpret_cast<const device bfloat4*>(w_scales + g * out_dim + row0 + cell.y * 4u));
       const float4 ws_b =
-          float4(*reinterpret_cast<const device bfloat4*>(w_scales + size_t(g + 1u) * out_dim + row0 + cell.y * 4u));
+          float4(*reinterpret_cast<const device bfloat4*>(w_scales + (g + 1u) * out_dim + row0 + cell.y * 4u));
 
       gr_nax_i8_accum_group<HALF_M, NARROW_M6>(
           act_i8,
@@ -466,27 +465,47 @@ METAL_FUNC void gr_project_nax_i8(
     float4 ws[N_TILES];
     UZU_UNROLL(full)
     for (uint n = 0; n < N_TILES; ++n) {
-      const size_t tb = (size_t(tile_n0 + n) * num_g + g) * 64u;
+      const uint tb = ((tile_n0 + n) * num_g + g) * 64u;
       u0[n] = load_cache_control<W_POLICY>(w_pkts + tb + lane_u0);
       u1[n] = load_cache_control<W_POLICY>(w_pkts + tb + lane_u1);
-      ws[n] = float4(
-          *reinterpret_cast<const device bfloat4*>(w_scales + size_t(g) * out_dim + row0 + n * 16u + cell.y * 4u)
-      );
+      ws[n] = float4(*reinterpret_cast<const device bfloat4*>(w_scales + g * out_dim + row0 + n * 16u + cell.y * 4u));
     }
 
     const uint ap = g * 4u + cell.y;
-    UZU_UNROLL(full)
-    for (uint p = 0; p < PANELS; ++p) {
-      const uint4 a0 = gr_load_uint4(act_i8, a_row0[p] + ap);
-      const uint4 a1 = HALF_M ? a0 : gr_load_uint4(act_i8, a_row1[p] + ap);
-
-      if constexpr (!G32_ACT_SCALES) {
-        const float as0 = act_scales[sc_row0[p] + g];
-        const float as1 = HALF_M ? as0 : act_scales[sc_row1[p] + g];
+    if constexpr (!G32_ACT_SCALES) {
+      constexpr bool LOADS_BEFORE_MMAS = N_TILES > 1u && !NARROW_M6;
+      uint4 a0[PANELS], a1[PANELS];
+      float as0[PANELS], as1[PANELS];
+      auto load_panel = [&](uint p) {
+        a0[p] = gr_load_uint4(act_i8, a_row0[p] + ap);
+        a1[p] = HALF_M ? a0[p] : gr_load_uint4(act_i8, a_row1[p] + ap);
+        as0[p] = act_scales[sc_row0[p] + g];
+        as1[p] = HALF_M ? as0[p] : act_scales[sc_row1[p] + g];
+      };
+      auto mma_panel = [&](uint p) {
         UZU_UNROLL(full)
         for (uint n = 0; n < N_TILES; ++n)
-          gr_nax_i8_mma_g64<HALF_M, NARROW_M6>(a0, a1, as0, as1, u0[n], u1[n], ws[n], sums[p][n]);
+          gr_nax_i8_mma_g64<HALF_M, NARROW_M6>(a0[p], a1[p], as0[p], as1[p], u0[n], u1[n], ws[n], sums[p][n]);
+      };
+      if constexpr (LOADS_BEFORE_MMAS) {
+        UZU_UNROLL(full)
+        for (uint p = 0; p < PANELS; ++p)
+          load_panel(p);
+        UZU_UNROLL(full)
+        for (uint p = 0; p < PANELS; ++p)
+          mma_panel(p);
       } else {
+        UZU_UNROLL(full)
+        for (uint p = 0; p < PANELS; ++p) {
+          load_panel(p);
+          mma_panel(p);
+        }
+      }
+    } else {
+      UZU_UNROLL(full)
+      for (uint p = 0; p < PANELS; ++p) {
+        const uint4 a0 = gr_load_uint4(act_i8, a_row0[p] + ap);
+        const uint4 a1 = HALF_M ? a0 : gr_load_uint4(act_i8, a_row1[p] + ap);
         const float2 as0 = gr_load_f32x2(act_scales, sc_row0[p] + g * 2u);
         const float2 as1 = HALF_M ? as0 : gr_load_f32x2(act_scales, sc_row1[p] + g * 2u);
         UZU_UNROLL(full)
@@ -886,18 +905,12 @@ METAL_FUNC void gr_nax_h32(thread float4& v0, thread float4& v1, uint lane) {
     a = float4(ta.x + ta.z, ta.y + ta.w, ta.x - ta.z, ta.y - ta.w);
     b = float4(tb.x + tb.z, tb.y + tb.w, tb.x - tb.z, tb.y - tb.w);
   }
-  {
-    const float4 pa = simd_shuffle_xor(a, 1);
-    const float4 pb = simd_shuffle_xor(b, 1);
-    a = (lane & 1u) ? (pa - a) : (a + pa);
-    b = (lane & 1u) ? (pb - b) : (b + pb);
-  }
-  {
-    const float4 pa = simd_shuffle_xor(a, 8);
-    const float4 pb = simd_shuffle_xor(b, 8);
-    a = (lane & 8u) ? (pa - a) : (a + pa);
-    b = (lane & 8u) ? (pb - b) : (b + pb);
-  }
+  const float4 sign1 = (lane & 1u) ? -1.0f : 1.0f;
+  const float4 sign8 = (lane & 8u) ? -1.0f : 1.0f;
+  a = fma(sign1, a, simd_shuffle_xor(a, 1));
+  b = fma(sign1, b, simd_shuffle_xor(b, 1));
+  a = fma(sign8, a, simd_shuffle_xor(a, 8));
+  b = fma(sign8, b, simd_shuffle_xor(b, 8));
   constexpr float inv_sqrt32 = 0.17677669529663689f;
   v0 = a * inv_sqrt32;
   v1 = b * inv_sqrt32;
