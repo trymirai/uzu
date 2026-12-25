@@ -137,8 +137,8 @@ pub fn trellis_tile(
 ) -> (GemmTiling, u32) {
     let (m, n, k) = (shape.m, shape.n, shape.k);
     match (layout, engine) {
-        (TrellisLayout::TailBiting(_), GemmEngine::Simdgroup) => (simdgroup_quant_tile(m), SPLIT_K_TARGET_TILES_FP),
-        (TrellisLayout::TailBiting(_), GemmEngine::Mxu) if shape.a_is_quantized() => {
+        (TrellisLayout::TailBiting(_), GemmEngine::Simdgroup) => (simdgroup_quant_tile(m), 1),
+        (TrellisLayout::TailBiting(_), GemmEngine::Mxu) if shape.a_is_quantized() && m > 16 => {
             let tiles = m.div_ceil(64).saturating_mul(n.div_ceil(32));
             let tiling = if tiles < 3 * gpu_core_count && k.is_multiple_of(256) {
                 GemmTiling::Tile64x16x256_Simdgroups1x1x4

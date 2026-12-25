@@ -7,55 +7,23 @@
 namespace uzu::gemm::trellis {
 
 using uzu::trellis_open::OpenTrellisCodebook;
-using uzu::trellis_tail_biting::TailBitingParams;
 
 UZU_CONST uint K_STEP = 64;
 
-template <bool TAIL_BITING>
 struct Decoder {
-  UZU_CONST uint COLUMNS = TAIL_BITING ? 4 : open::LANE_COLUMNS;
-  using Window = conditional_t<TAIL_BITING, float4, uint4>;
-  using Stage = conditional_t<TAIL_BITING, float, half>;
+  UZU_CONST uint COLUMNS = open::LANE_COLUMNS;
 
   const device uint8_t* codes;
-  const device uint8_t* row_scales;
-  const constant TailBitingParams* tail;
   open::Layout layout;
-  uint coarse_bits;
-  uint fine_bits;
   uint k;
 
-  METAL_FUNC const device uint* tile(uint row, uint column) const {
-    const uint words = 2 * coarse_bits + 8 * fine_bits;
-    const uint tile = (row / 16 * (k / 16) + column / 16) * words;
-    return reinterpret_cast<const device uint*>(codes) + tile;
-  }
-
-  template <bool SCALE = true>
-  METAL_FUNC Window load(uint row, uint column) const {
-    if constexpr (TAIL_BITING) {
-#pragma clang fp reassociate(off)
-      const uint step = row % 16 * 4 + column % 16 / 4;
-      const uint packed = uzu::trellis_tail_biting::levels(tile(row, column), step, coarse_bits, fine_bits);
-      const float4 centered = float4(as_type<uchar4>(packed)) - tail->center;
-      if constexpr (SCALE) {
-        const float scale = reinterpret_cast<const device half*>(row_scales)[row];
-        return centered * tail->code_scale * scale;
-      } else {
-        return centered;
-      }
-    } else {
-      return open::decode_biased_weight_quad(layout, codes, row * open::row_bytes(layout, k), column, k);
-    }
+  METAL_FUNC uint4 load(uint row, uint column) const {
+    return open::decode_biased_weight_quad(layout, codes, row * open::row_bytes(layout, k), column, k);
   }
 
   template <bool CENTER>
-  static METAL_FUNC float4 quad(Window window, uint index) {
-    if constexpr (TAIL_BITING) {
-      return window;
-    } else {
-      return float4(as_type<uchar4>(window[index])) - (CENTER ? float(open::WEIGHT_BIAS) : 0.0f);
-    }
+  static METAL_FUNC float4 quad(uint4 window, uint index) {
+    return float4(as_type<uchar4>(window[index])) - (CENTER ? float(open::WEIGHT_BIAS) : 0.0f);
   }
 };
 

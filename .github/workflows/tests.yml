@@ -178,7 +178,7 @@ jobs:
       - if: ${{ runner.os == 'Windows' }}
         uses: actions/setup-java@v5
         with:
-          distribution: 'temurin'
+          distribution: 'corretto'
           java-version: '27'
 
       - name: "Verify"
@@ -316,7 +316,7 @@ jobs:
       - uses: ./.github/actions/setup-legacy
       - uses: actions/setup-java@v6
         with:
-          distribution: 'temurin'
+          distribution: 'corretto'
           java-version: '27'
 
       - name: Build the engine and its bindings

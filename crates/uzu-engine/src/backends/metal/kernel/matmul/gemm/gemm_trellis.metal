@@ -23,15 +23,15 @@ using uzu::trellis_tail_biting::TailBitingParams;
 // Pre-M5 stages both operands in threadgroup memory, each row padded by 16 bytes.
 #define TRELLIS_STAGE_A                                                                                                \
   (USE_MXU ? TRELLIS_PARTIALS : gemm_tiling_block_m(GEMM_TILING) * (gemm_tiling_block_k(GEMM_TILING) + 8))
-#define TRELLIS_STAGE_B                                                                                                \
-  (USE_MXU ? 1 : gemm_tiling_block_n(GEMM_TILING) * (gemm_tiling_block_k(GEMM_TILING) * (TAIL_BITING ? 2 : 1) + 8))
+#define TRELLIS_STAGE_B (USE_MXU ? 1 : gemm_tiling_block_n(GEMM_TILING) * (gemm_tiling_block_k(GEMM_TILING) + 8))
 
 namespace {
 
-template <typename Core, typename Decoder>
+template <typename Core>
 struct TrellisWeightLoader {
+  using Decoder = trellis::Decoder;
   Decoder decoder;
-  threadgroup typename Decoder::Stage* destination;
+  threadgroup half* destination;
   uint row, column, tid;
 
   METAL_FUNC void load_unsafe() const { load_safe(short2(Core::THREADGROUP_BLOCK_K, Core::THREADGROUP_BLOCK_N)); }
@@ -42,13 +42,11 @@ struct TrellisWeightLoader {
     for (uint i = tid; i < Core::THREADGROUP_BLOCK_N * WINDOWS; i += Core::THREADGROUP_THREADS) {
       const uint r = i / WINDOWS;
       const uint c = i % WINDOWS * Decoder::COLUMNS;
-      const auto window =
-          r < uint(valid.y) && c < uint(valid.x) ? decoder.load(row + r, column + c) : typename Decoder::Window(0);
-      using Quad = vec<typename Decoder::Stage, 4>;
+      const auto window = r < uint(valid.y) && c < uint(valid.x) ? decoder.load(row + r, column + c) : uint4(0u);
       METAL_PRAGMA_UNROLL
       for (uint q = 0; q < Decoder::COLUMNS / 4; ++q) {
         auto dst = destination + r * Core::SHARED_STRIDE_B + c + 4 * q;
-        *reinterpret_cast<threadgroup Quad*>(dst) = Quad(Decoder::template quad<false>(window, q));
+        *reinterpret_cast<threadgroup half4*>(dst) = half4(Decoder::quad<false>(window, q));
       }
     }
   }
@@ -59,7 +57,6 @@ struct TrellisWeightLoader {
 template <GemmTiling GEMM_TILING, bool USE_MXU, bool TAIL_BITING, bool INT8>
 VARIANTS(
     GEMM_TILING,
-    GemmTiling::Tile8x32x32_Simdgroups1x1,
     GemmTiling::Tile16x32x32_Simdgroups2x1,
     GemmTiling::Tile32x32x32_Simdgroups2x2,
     GemmTiling::Tile64x64x32_Simdgroups2x2,
@@ -75,19 +72,20 @@ VARIANTS(
 VARIANTS(USE_MXU, false, true)
 VARIANTS(TAIL_BITING, false, true)
 VARIANTS(INT8, false, true)
-CONSTRAINT(TAIL_BITING || INT8)
+CONSTRAINT((TAIL_BITING && USE_MXU) || (!TAIL_BITING && INT8))
 CONSTRAINT(!TAIL_BITING || !INT8 || GEMM_TILING == GemmTiling::Tile64x32x256_Simdgroups1x2 ||
            GEMM_TILING == GemmTiling::Tile64x16x256_Simdgroups1x1x4 ||
-           GEMM_TILING == GemmTiling::Tile64x32x128_Simdgroups1x2x2)
+           GEMM_TILING == GemmTiling::Tile64x32x128_Simdgroups1x2x2 ||
+           GEMM_TILING == GemmTiling::Tile16x32x256_Simdgroups1x1 ||
+           GEMM_TILING == GemmTiling::Tile16x32x128_Simdgroups1x2x2 ||
+           GEMM_TILING == GemmTiling::Tile16x16x256_Simdgroups1x1x4)
 CONSTRAINT(!TAIL_BITING || INT8 ||
            (GEMM_TILING != GemmTiling::Tile64x32x256_Simdgroups1x2 &&
             GEMM_TILING != GemmTiling::Tile64x16x256_Simdgroups1x1x4 &&
             GEMM_TILING != GemmTiling::Tile64x32x128_Simdgroups1x2x2))
-CONSTRAINT(!TAIL_BITING || (GEMM_TILING != GemmTiling::Tile16x32x32_Simdgroups2x1 &&
-                            GEMM_TILING != GemmTiling::Tile32x64x256_Simdgroups2x2 &&
+CONSTRAINT(!TAIL_BITING || (GEMM_TILING != GemmTiling::Tile32x64x256_Simdgroups2x2 &&
                             GEMM_TILING != GemmTiling::Tile128x128x256_Simdgroups4x4))
-CONSTRAINT(TAIL_BITING || (GEMM_TILING != GemmTiling::Tile8x32x32_Simdgroups1x1 &&
-                          GEMM_TILING != GemmTiling::Tile16x32x128_Simdgroups1x2x2 &&
+CONSTRAINT(TAIL_BITING || (GEMM_TILING != GemmTiling::Tile16x32x128_Simdgroups1x2x2 &&
                           GEMM_TILING != GemmTiling::Tile16x16x256_Simdgroups1x1x4 &&
                           GEMM_TILING != GemmTiling::Tile64x32x256_Simdgroups1x2 &&
                           GEMM_TILING != GemmTiling::Tile64x16x256_Simdgroups1x1x4 &&
@@ -140,19 +138,10 @@ KERNEL(GemmTrellis)(
   constexpr ushort SIMDGROUP_BLOCK_N = BLOCK_N / SIMDGROUPS_PER_COLUMN;
   constexpr ushort TILES_M = SIMDGROUP_BLOCK_M / Ops::FRAGMENT_ROWS;
   constexpr ushort TILES_N = SIMDGROUP_BLOCK_N / Ops::FRAGMENT_COLS;
-  using Decoder = trellis::Decoder<TAIL_BITING>;
   using Epilogue = trellis::Epilogue<TAIL_BITING>;
   using Sum = conditional_t<INT8, int, float>;
   using Products = uzu::matmul::Fragment<Sum, TILES_M, TILES_N, Ops>;
-  const Decoder decoder{
-      codes,
-      row_scales,
-      &tail_params,
-      {vector_width, transition_bits, restart_columns},
-      coarse_bits,
-      fine_bits,
-      params->K
-  };
+  const trellis::Decoder decoder{codes, {vector_width, transition_bits, restart_columns}, params->K};
   const Epilogue
       epilogue{&codebook, reinterpret_cast<const device float4*>(activation_sums), activation_scales, row_scales};
   const uint partition_k = params->K / partition_count;
@@ -177,11 +166,14 @@ KERNEL(GemmTrellis)(
     uint2 tile(group_x, group_y);
     if constexpr (TAIL_BITING && INT8 && K_SLICES == 1) {
       constexpr uint WIDTH = 8;
+      constexpr uint BAND = 4;
       if (params->threadgroups_per_row % WIDTH == 0) {
         const uint index = group_y * params->threadgroups_per_row + group_x;
-        const uint height = params->threadgroups_per_column;
-        tile.x = (index / WIDTH / height) * WIDTH + index % WIDTH;
-        tile.y = index / WIDTH % height;
+        const uint band = index / (params->threadgroups_per_row * BAND) * BAND;
+        const uint band_index = index - band * params->threadgroups_per_row;
+        const uint height = min(BAND, params->threadgroups_per_column - band);
+        tile.x = (band_index / WIDTH / height) * WIDTH + band_index % WIDTH;
+        tile.y = band + band_index / WIDTH % height;
       }
     }
     const uint token_base = tile.y * BLOCK_M + SIMDGROUP_BLOCK_M * (simdgroup / SIMDGROUPS_PER_COLUMN);
@@ -213,7 +205,8 @@ KERNEL(GemmTrellis)(
         for (ushort frag = 0; frag < TILES_N; ++frag) {
           const uint row = row_base + 16 * frag;
           const uint live = alignment.contains(GemmAlignment::N) ? row : min(row, params->N - 1);
-          const auto path = decoder.tile(live, k);
+          const uint tile = live / 16 * (params->K / 16) + k / 16;
+          const auto path = reinterpret_cast<const device uint*>(codes) + tile * (2 * coarse_bits + 8 * fine_bits);
           panel.rows[frag] = uzu::trellis_tail_biting::Pair::load(path, pair_lane, coarse_bits, fine_bits);
         }
         return panel;
@@ -408,11 +401,8 @@ KERNEL(GemmTrellis)(
       });
     }
   } else {
-    using Input = conditional_t<TAIL_BITING, bfloat, int8_t>;
-    using LeftStage = conditional_t<TAIL_BITING, bfloat, half>;
-    using LeftOperand = operands::LeftOperandFor<GemmAPrologueKind::FullPrecision, LeftStage, ushort(0), false>;
-    using RightOperand =
-        operands::RightOperandFor<GemmBPrologueKind::FullPrecision, ushort(0), ushort(0), typename Decoder::Stage>;
+    using LeftOperand = operands::LeftOperandFor<GemmAPrologueKind::FullPrecision, half, ushort(0), false>;
+    using RightOperand = operands::RightOperandFor<GemmBPrologueKind::FullPrecision, ushort(0), ushort(0), half>;
     using Core = SimdgroupMmaCore<float, GEMM_TILING, true, LeftOperand, RightOperand>;
     constexpr ushort BLOCK_K = Core::THREADGROUP_BLOCK_K;
     constexpr ushort A_READS = BLOCK_M * BLOCK_K / Core::THREADGROUP_THREADS;
@@ -420,32 +410,32 @@ KERNEL(GemmTrellis)(
     constexpr uint SLAB_ITERATIONS = 1024 / BLOCK_K;
     static_assert(SLAB_ITERATIONS * BLOCK_K * 128 * 111 < (1 << 24), "a slab must sum exactly in float");
     using ALoader = uzu::matmul::ThreadgroupLoader<
-        Input,
+        int8_t,
         BLOCK_M,
         BLOCK_K,
         Core::SHARED_STRIDE_A,
         true,
         Core::THREADGROUP_THREADS,
-        TAIL_BITING ? 1 : 8,
+        8,
         A_READS,
         A_COLS,
         Core::THREADGROUP_THREADS / A_COLS,
-        LeftStage>;
+        half>;
     const uint block_row = group_y * BLOCK_M;
     const uint block_col = group_x * BLOCK_N;
     const ushort tile_block_rows = ushort(min(uint(BLOCK_M), params->M - block_row));
     const ushort tile_block_cols = ushort(min(uint(BLOCK_N), params->N - block_col));
     const ushort leftover_block_depth = ushort(partition_k % BLOCK_K);
-    auto a_shared = reinterpret_cast<threadgroup LeftStage*>(stage);
-    auto b_shared = reinterpret_cast<threadgroup typename Decoder::Stage*>(stage + TRELLIS_STAGE_A);
+    auto a_shared = reinterpret_cast<threadgroup half*>(stage);
+    auto b_shared = reinterpret_cast<threadgroup half*>(stage + TRELLIS_STAGE_A);
     ALoader a_loader(
-        reinterpret_cast<const device Input*>(activations) + size_t(block_row) * params->leading_dimension_a + k_offset,
+        activations + size_t(block_row) * params->leading_dimension_a + k_offset,
         params->leading_dimension_a,
         a_shared,
         thread_context
     );
     const uint tid = simdgroup * METAL_SIMD_SIZE + thread_context.simd_lane_id;
-    TrellisWeightLoader<Core, Decoder> b_loader{decoder, b_shared, block_col, k_offset, tid};
+    TrellisWeightLoader<Core> b_loader{decoder, b_shared, block_col, k_offset, tid};
     typename Core::TileAccumulator slab(thread_context);
     const uint iterations = params->aligned_inner_iterations;
     dispatch_gemm_alignment(alignment.raw_value, [&](auto mask) {
@@ -462,26 +452,21 @@ KERNEL(GemmTrellis)(
             leftover_block_depth
         );
       };
-      if constexpr (TAIL_BITING) {
-        accumulate(iterations);
-      } else {
-        // Bound each float sum so it can be drained into an exact integer accumulator.
-        for (uint done = 0; done < iterations; done += SLAB_ITERATIONS) {
-          slab.c_fragment.clear();
-          accumulate(min(SLAB_ITERATIONS, iterations - done));
-          METAL_PRAGMA_UNROLL
-          for (ushort i = 0; i < Products::ELEMENTS_PER_FRAGMENT; ++i)
-            products.elements()[i] += int(slab.c_fragment.elements()[i]);
-        }
+      // Bound each float sum so it can be drained into an exact integer accumulator.
+      for (uint done = 0; done < iterations; done += SLAB_ITERATIONS) {
+        slab.c_fragment.clear();
+        accumulate(min(SLAB_ITERATIONS, iterations - done));
+        METAL_PRAGMA_UNROLL
+        for (ushort i = 0; i < Products::ELEMENTS_PER_FRAGMENT; ++i)
+          products.elements()[i] += int(slab.c_fragment.elements()[i]);
       }
     });
     ushort index = 0;
-    slab.for_each_output([&](ushort token_offset, ushort row_offset, ushort lane_column, float sum) {
-      const Sum value = TAIL_BITING ? Sum(sum) : products.elements()[index++];
+    slab.for_each_output([&](ushort token_offset, ushort row_offset, ushort lane_column, float) {
       store(
           block_row + slab.simdgroup_row_offset + token_offset,
           block_col + slab.simdgroup_col_offset + row_offset + lane_column,
-          value
+          products.elements()[index++]
       );
     });
   }
