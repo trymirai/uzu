@@ -6,19 +6,17 @@ use crate::config::{
 };
 
 #[uzu_config]
-#[derive(Copy, Default)]
+#[derive(Copy)]
 #[serde(rename_all = "snake_case")]
 pub enum VisionPositionEmbeddingPadding {
-    #[default]
     Nearest,
     Constant,
 }
 
 #[uzu_config]
-#[derive(Copy, Default)]
+#[derive(Copy)]
 #[serde(rename_all = "snake_case")]
 pub enum VisionPositionEmbeddingGridOrder {
-    #[default]
     HeightWidth,
     WidthHeight,
 }
@@ -27,9 +25,7 @@ pub enum VisionPositionEmbeddingGridOrder {
 pub struct VisionPositionEmbeddingConfig {
     pub num_positions: u32,
     pub align_corners: bool,
-    #[serde(default)]
     pub padding: VisionPositionEmbeddingPadding,
-    #[serde(default)]
     pub grid_order: VisionPositionEmbeddingGridOrder,
 }
 
@@ -80,8 +76,6 @@ pub struct VisionEncoderConfig {
     pub model_dim: u32,
     pub hidden_dim: u32,
     pub output_dim: u32,
-    #[serde(default)]
     pub window_config: Option<VisionWindowConfig>,
-    #[serde(default)]
     pub projection_config: Option<VisionProjectionConfig>,
 }

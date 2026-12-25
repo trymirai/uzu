@@ -168,9 +168,6 @@ fn token_budget_size(
 ) -> Result<(u32, u32), VisionImageError> {
     let source_width = f64::from(source_width);
     let source_height = f64::from(source_height);
-    if max_tokens == 0 {
-        return Err(VisionImageError::ImageTooLarge);
-    }
     let max_tokens = f64::from(max_tokens);
 
     // calculate rows and columns of block_size

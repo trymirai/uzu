@@ -106,6 +106,7 @@ fn vision_image_token_budget() {
         // The whole budget
         (1792, 1792, 128, 128),
         // Over the budget
+        (1820, 1820, 128, 128),
         (4000, 3000, 146, 110),
         (3000, 4000, 110, 146),
         // Sides under a block
@@ -123,9 +124,4 @@ fn vision_image_token_budget() {
             "{width}x{height}"
         );
     }
-}
-
-#[uzu_test]
-fn vision_image_token_budget_rejects_zero() {
-    assert!(matches!(super::token_budget_size(28, 28, 28, 0), Err(VisionImageError::ImageTooLarge)));
 }
