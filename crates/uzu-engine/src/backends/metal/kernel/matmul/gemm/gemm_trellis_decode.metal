@@ -1,10 +1,12 @@
 #include "../../common/dsl.h"
 #include "../../common/unpack.h"
 #include "../common/quant_unpack.h"
+#include "../../generated/activation_transform.h"
 #include "common/trellis.h"
 
 using namespace metal;
 using namespace uzu::gemm;
+using uzu::activation_transform::PAIRED_ROWS_SUM_COLUMNS;
 using uzu::trellis_open::OpenTrellisCodebook;
 using uzu::trellis_tail_biting::Pair;
 using uzu::trellis_tail_biting::PairLane;
@@ -96,27 +98,6 @@ KERNEL(GemmTrellisDecode)(
   }
 }
 
-#define INPUT_SUM_SIMDGROUPS 4
-
-KERNEL(GemmTailBitingInputSums)(
-    const device uint4* activations,
-    device float* sums,
-    const constant uint& m,
-    const constant uint& k,
-    const uint token GROUPS(m),
-    const uint lane THREADS(METAL_SIMD_SIZE),
-    const uint simdgroup THREADS(INPUT_SUM_SIMDGROUPS)
-) {
-  float4 sum = 0.0f;
-  for (uint i = simdgroup * METAL_SIMD_SIZE + lane; i < k / 8; i += INPUT_SUM_SIMDGROUPS * METAL_SIMD_SIZE) {
-    const uint4 values = activations[token * (k / 8) + i];
-    sum += float4(as_type<vec<bfloat, 4>>(values.xy)) + float4(as_type<vec<bfloat, 4>>(values.zw));
-  }
-  const float total = simd_sum(sum.x + sum.y + sum.z + sum.w);
-  if (lane == 0)
-    sums[token * INPUT_SUM_SIMDGROUPS + simdgroup] = total;
-}
-
 #define TAIL_BITING_SIMDGROUPS (16 >> (TOKENS / 32))
 
 template <uint TOKENS>
@@ -126,7 +107,6 @@ KERNEL(GemmTailBitingDecode)(
     const device uint8_t* codes,
     const device uint8_t* row_scales,
     const constant TailBitingParams& params,
-    const device float* input_sums OPTIONAL(fractional_center),
     device bfloat* output,
     const constant uint& m,
     const constant uint& k,
@@ -135,7 +115,6 @@ KERNEL(GemmTailBitingDecode)(
     const bool full_tile SPECIALIZE,
     const uint coarse_bits SPECIALIZE,
     const uint fine_bits SPECIALIZE,
-    const bool fractional_center SPECIALIZE,
     threadgroup float partials[TAIL_BITING_SIMDGROUPS * TOKENS * 16],
     const uint group_x GROUPS(m.div_ceil(TOKENS)),
     const uint group_y GROUPS(n.div_ceil(16)),
@@ -180,6 +159,7 @@ KERNEL(GemmTailBitingDecode)(
       *reinterpret_cast<threadgroup float2*>(partials + simdgroup * 16 + 2 * cell.pair) = sum;
   } else {
     constexpr uint BATCHES = TOKENS / 8;
+    const auto pairs = reinterpret_cast<const device uint4*>(activations);
     simdgroup_matrix<float, 8, 8> sums[BATCHES][2];
     METAL_PRAGMA_UNROLL
     for (uint b = 0; b < BATCHES; ++b)
@@ -202,22 +182,18 @@ KERNEL(GemmTailBitingDecode)(
       for (uint b = 0; b < BATCHES; ++b) {
         if (8 * b >= count)
           continue;
-        vec<bfloat, 4> x[2][2] = {};
-        METAL_PRAGMA_UNROLL
-        for (uint t = 0; t < 2; ++t) {
-          const uint token = 8 * b + 2 * cell.tile + t;
-          if (full_tile || (token < count && base + input_tile < tiles)) {
-            const uint index = (first_token + token) * k / 8 + (base + input_tile) * 2 + input_half;
-            const uint4 values = reinterpret_cast<const device uint4*>(activations)[index];
-            x[t][0] = as_type<vec<bfloat, 4>>(values.xy);
-            x[t][1] = as_type<vec<bfloat, 4>>(values.zw);
-          }
+        uint4 inputs[2] = {};
+        const uint token = 8 * b + 2 * cell.tile;
+        if (full_tile || (token < count && base + input_tile < tiles)) {
+          const uint index = (first_token + token) / 2 * (k / 4) + (base + input_tile) * 4 + input_half * 2;
+          inputs[0] = pairs[index];
+          inputs[1] = pairs[index + 1];
         }
         METAL_PRAGMA_UNROLL
         for (uint q = 0; q < 8; ++q) {
           simdgroup_matrix<bfloat, 8, 8> right;
           reinterpret_cast<thread vec<bfloat, 2>&>(right.thread_elements()) =
-              vec<bfloat, 2>(x[0][q / 4][q % 4], x[1][q / 4][q % 4]);
+              as_type<vec<bfloat, 2>>(inputs[q / 4][q % 4]);
           METAL_PRAGMA_UNROLL
           for (uint r = 0; r < 2; ++r) {
             simdgroup_matrix<half, 8, 8> left;
@@ -250,9 +226,14 @@ KERNEL(GemmTailBitingDecode)(
     METAL_PRAGMA_UNROLL
     for (uint slice = 0; slice < SIMDGROUPS; ++slice)
       sum += partials[slice * OUTPUTS + index];
-    if (fractional_center) {
-      const float4 input_sum = reinterpret_cast<const device float4*>(input_sums)[first_token + token];
-      sum -= fract(center) * dot(input_sum, float4(1.0f));
+    if constexpr (TOKENS > 1) {
+      const uint sum_tiles = (k + PAIRED_ROWS_SUM_COLUMNS - 1) / PAIRED_ROWS_SUM_COLUMNS;
+      const auto row_sums = reinterpret_cast<const device float*>(activations + (m + m % 2) * k * sizeof(bfloat)) +
+                            (first_token + token) * sum_tiles;
+      float input_sum = 0.0f;
+      for (uint tile = 0; tile < sum_tiles; ++tile)
+        input_sum += row_sums[tile];
+      sum -= fract(center) * input_sum;
     }
     output[(first_token + token) * output_stride + row] =
         bfloat(sum * params.code_scale * float(reinterpret_cast<const device half*>(row_scales)[row]));

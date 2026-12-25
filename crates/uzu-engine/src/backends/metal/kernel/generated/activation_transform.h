@@ -11,5 +11,8 @@ enum class ActivationTransformOp : uint32_t {
   Quantize = 2,
   QuantizeWithGroupSums = 3,
   PackHalf = 4,
+  PairRows = 5,
 };
+
+static constant constexpr uint32_t PAIRED_ROWS_SUM_COLUMNS = 512;
 } // namespace uzu::activation_transform

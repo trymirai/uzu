@@ -1,6 +1,9 @@
 use std::mem::size_of;
 
-use crate::backends::common::kernel::ActivationQuantization;
+use crate::{
+    backends::common::{gpu_types::activation_transform::PAIRED_ROWS_SUM_COLUMNS, kernel::ActivationQuantization},
+    data_type::DataType,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Int8CodeLayout {
@@ -57,6 +60,9 @@ pub enum MatmulA<T> {
         block_k: u32,
         bits: u32,
     },
+    PairedRows {
+        values: T,
+    },
     Int8Symmetric {
         values: T,
         scales: T,
@@ -96,6 +102,11 @@ impl<T> MatmulA<T> {
                 block_k: *block_k,
                 bits: *bits,
             },
+            Self::PairedRows {
+                values,
+            } => MatmulA::PairedRows {
+                values,
+            },
             Self::Int8Symmetric {
                 values,
                 scales,
@@ -128,4 +139,12 @@ pub fn packed_half_bytes(
 ) -> usize {
     assert!(matches!((bits, block_k), (4, 32 | 64) | (2, 128)) && k.is_multiple_of(block_k));
     (k / block_k) as usize * (32 * (block_k as usize / 8) + 16) * size_of::<u32>()
+}
+
+pub fn paired_rows_bytes(
+    rows: u32,
+    columns: u32,
+) -> usize {
+    rows.next_multiple_of(2) as usize * columns as usize * DataType::BF16.size_in_bytes()
+        + rows as usize * columns.div_ceil(PAIRED_ROWS_SUM_COLUMNS) as usize * size_of::<f32>()
 }

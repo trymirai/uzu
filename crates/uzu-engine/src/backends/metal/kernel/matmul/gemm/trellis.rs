@@ -1,29 +1,35 @@
 use std::{slice::from_ref, sync::OnceLock};
 
-use crate::backends::{
-    common::{
-        BufferMut, BufferRef, CommandBufferEncoding,
-        kernel::{
-            ActivationQuantization,
-            kernel_cache::{KernelCache, get_or_try_init},
-            matmul::{MatmulA, MatmulArguments, MatmulB, MatmulShape, TrellisEncoding, TrellisLayout},
+use crate::{
+    backends::{
+        common::{
+            Backend, BufferMut, BufferRef, CommandBufferEncoding,
+            kernel::{
+                ActivationQuantization, ActivationTransform,
+                kernel_cache::{KernelCache, get_or_try_init},
+                matmul::{
+                    ActivationFormat, MatmulA, MatmulArguments, MatmulB, MatmulShape, TrellisEncoding, TrellisLayout,
+                },
+            },
         },
-    },
-    metal::{
-        Metal,
-        command_buffer::MetalCommandBufferEncoding,
-        gpu_types::gemm::{GemmAlignment, GemmTiling, TRELLIS_DECODE_MAX_BATCH},
-        kernel::{
-            GemmTailBitingDecodeMetalKernel, GemmTailBitingInputSumsMetalKernel, GemmTrellisDecodeMetalKernel,
-            GemmTrellisMetalKernel, GemmTrellisReduceMetalKernel,
-            matmul::{
-                MatmulMetalError,
-                gemm::{GemmEngine, GemmPlan},
+        metal::{
+            Metal,
+            command_buffer::MetalCommandBufferEncoding,
+            gpu_types::gemm::{GemmAlignment, GemmTiling, TRELLIS_DECODE_MAX_BATCH},
+            kernel::{
+                GemmTailBitingDecodeMetalKernel, GemmTrellisDecodeMetalKernel, GemmTrellisMetalKernel,
+                GemmTrellisReduceMetalKernel,
+                matmul::{
+                    MatmulMetalError,
+                    gemm::{GemmEngine, GemmPlan},
+                },
             },
         },
     },
+    data_type::DataType,
 };
 
+const MAX_TRACKED_ROWS: u32 = 64;
 const TAIL_BITING_PANELS: [u32; 4] = [1, 8, 32, 64];
 const LANE_COLUMNS: u32 = 16;
 const MAX_CENTERED_WEIGHT: u32 = 57;
@@ -50,7 +56,7 @@ pub struct TrellisGemm {
     kernels: KernelCache<(GemmTiling, TrellisLayout, GemmAlignment, bool, bool), GemmTrellisMetalKernel>,
     decode_kernels: KernelCache<(TrellisLayout, DecodeTile), GemmTrellisDecodeMetalKernel>,
     tail_biting_decode_kernels: KernelCache<(TrellisLayout, DecodeTile), GemmTailBitingDecodeMetalKernel>,
-    tail_biting_input_sums_kernel: OnceLock<GemmTailBitingInputSumsMetalKernel>,
+    pair_rows: OnceLock<ActivationTransform<Metal>>,
     reduce_kernels: [OnceLock<GemmTrellisReduceMetalKernel>; 2],
 }
 
@@ -83,6 +89,44 @@ impl TrellisGemm {
         let (m, n, k) = (shape.m, shape.n, shape.k);
         let gather = arguments.gather;
         let output_stride = arguments.output.checked_row_stride(n)?;
+        if plan.engine == GemmEngine::Simdgroup
+            && m > 1
+            && !shape.gathered
+            && let (
+                TrellisEncoding::TailBiting(_),
+                MatmulA::FullPrecision {
+                    values,
+                    offset,
+                },
+            ) = (encoding, &arguments.a)
+        {
+            let pair_rows = get_or_try_init(&self.pair_rows, || {
+                ActivationTransform::quantize(command_buffer.context(), DataType::BF16, 0, ActivationFormat::PairedRows)
+            })?;
+            let a = pair_rows.prepare_quantized(
+                values.subrange(*offset..),
+                None::<&<Metal as Backend>::ScratchBuffer>,
+                m,
+                k,
+                command_buffer,
+            )?;
+            return self.encode_plan(
+                MatmulArguments {
+                    a: a.as_ref(),
+                    b: arguments.b,
+                    b_leading_dimension: arguments.b_leading_dimension,
+                    b_transpose: arguments.b_transpose,
+                    output: arguments.output,
+                    gather,
+                    m,
+                    n,
+                    k,
+                },
+                shape,
+                plan,
+                command_buffer,
+            );
+        }
         let (tiling, split_k) = (plan.tiling, plan.split_k);
         if !arguments.b_transpose
             || arguments.b_leading_dimension.is_some()
@@ -113,6 +157,14 @@ impl TrellisGemm {
                 },
             ) if !shape.gathered && k.is_multiple_of(16) => {
                 (values.subrange(offset..), None, None, None, Some(t.params))
+            },
+            (
+                TrellisEncoding::TailBiting(t),
+                MatmulA::PairedRows {
+                    values,
+                },
+            ) if plan.engine == GemmEngine::Simdgroup && !shape.gathered && k.is_multiple_of(16) => {
+                (values.subrange(..), None, None, None, Some(t.params))
             },
             (
                 TrellisEncoding::TailBiting(t),
@@ -151,17 +203,6 @@ impl TrellisGemm {
                 gathered: shape.gathered,
             };
             if let Some(params) = tail_params {
-                let fractional_center = tokens > 1 && params.center.fract() != 0.0;
-                let input_sums = fractional_center
-                    .then(|| {
-                        let kernel = get_or_try_init(&self.tail_biting_input_sums_kernel, || {
-                            GemmTailBitingInputSumsMetalKernel::new(command_buffer.context())
-                        })?;
-                        let mut sums = command_buffer.allocate_scratch(m as usize * size_of::<[f32; 4]>())?;
-                        kernel.encode(activations, &mut sums, m, k, command_buffer);
-                        Ok::<_, MatmulMetalError>(sums)
-                    })
-                    .transpose()?;
                 let kernel = self.tail_biting_decode_kernels.get_or_try_insert((layout, tile), || {
                     GemmTailBitingDecodeMetalKernel::new(
                         command_buffer.context(),
@@ -169,22 +210,25 @@ impl TrellisGemm {
                         tile.full,
                         coarse_bits,
                         fine_bits,
-                        fractional_center,
                     )
                 })?;
-                kernel.encode(
-                    activations,
-                    codes,
-                    row_scales,
-                    params,
-                    input_sums.as_ref(),
-                    arguments.output.values,
-                    m,
-                    k,
-                    n,
-                    output_stride,
-                    command_buffer,
-                );
+                let element = DataType::BF16.size_in_bytes() as u64;
+                let rows =
+                    (m <= MAX_TRACKED_ROWS).then_some((u64::from(n) * element, u64::from(output_stride) * element));
+                command_buffer.with_write_rows(rows, |encoder| {
+                    kernel.encode(
+                        activations,
+                        codes,
+                        row_scales,
+                        params,
+                        arguments.output.values,
+                        m,
+                        k,
+                        n,
+                        output_stride,
+                        encoder,
+                    );
+                });
                 return Ok(());
             }
             let (Some(column_group_sums), Some(activation_scales), Some(codebook)) =

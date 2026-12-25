@@ -51,6 +51,7 @@ pub struct MetalCommandBufferEncoding {
     pub(super) argument_table: Retained<ProtocolObject<dyn MTL4ArgumentTable>>,
     reads: RangeSet<u64>,
     writes: RangeSet<u64>,
+    write_rows: Option<(u64, u64)>,
     constant_allocator: Option<BumpAllocator<<Metal as Backend>::GlobalGpuBuffer>>,
     allocation_pool: Arc<<Metal as Backend>::AllocationPool>,
     pub(super) context: Arc<MetalContext>,
@@ -106,6 +107,7 @@ impl MetalCommandBufferEncoding {
             argument_table,
             reads: RangeSet::new(),
             writes: RangeSet::new(),
+            write_rows: None,
             constant_allocator: Some(constant_allocator),
             allocation_pool,
             context,
@@ -124,22 +126,39 @@ impl MetalCommandBufferEncoding {
         self.writes.clear();
     }
 
+    pub fn with_write_rows(
+        &mut self,
+        rows: Option<(u64, u64)>,
+        encode: impl FnOnce(&mut Self),
+    ) {
+        self.write_rows = rows;
+        encode(self);
+        self.write_rows = None;
+    }
+
     pub(super) fn access(
         &mut self,
         accesses: &[Access],
     ) {
+        let accesses: Vec<_> = accesses
+            .iter()
+            .flat_map(|access| {
+                let (first, end) = (access.range.start, access.range.end);
+                let size = (end - first).max(1);
+                let (row_bytes, stride) = self.write_rows.filter(|_| access.write).unwrap_or((size, size));
+                (first..end).step_by(stride as usize).map(move |row| (row..(row + row_bytes).min(end), access.write))
+            })
+            .collect();
         // TODO: more fine grained barriers
-        if accesses.iter().any(|access| {
-            self.writes.overlaps(&access.range.into()) || (access.write && self.reads.overlaps(&access.range.into()))
-        }) {
+        if accesses.iter().any(|(range, write)| self.writes.overlaps(range) || (*write && self.reads.overlaps(range))) {
             self.barrier();
         }
 
-        for access in accesses {
-            if access.write {
-                self.writes.insert(access.range.into());
+        for (range, write) in accesses {
+            if write {
+                self.writes.insert(range);
             } else {
-                self.reads.insert(access.range.into());
+                self.reads.insert(range);
             }
         }
     }

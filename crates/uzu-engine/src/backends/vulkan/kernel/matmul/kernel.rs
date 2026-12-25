@@ -530,6 +530,9 @@ impl MatmulKernel<Vulkan> for VkMatmulKernel {
             ),
             MatmulA::PackedHalf {
                 ..
+            }
+            | MatmulA::PairedRows {
+                ..
             } => return Err(precondition("full-precision, A8 or trellis A")),
         };
         let b_layout = b.weights_layout();

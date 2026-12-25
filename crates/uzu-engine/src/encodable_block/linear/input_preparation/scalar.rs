@@ -95,9 +95,12 @@ impl<B: Backend> ScalarPreparation<B> {
                     .map(|kernel| (rht.signs.clone(), kernel))
             })
             .transpose()?;
-        let quantizer = matches!(format, ActivationFormat::Int8(_) | ActivationFormat::PackedHalf { .. })
-            .then(|| ActivationTransform::quantize(context, data_type, hadamard_size, format))
-            .transpose()?;
+        let quantizer = matches!(
+            format,
+            ActivationFormat::Int8(_) | ActivationFormat::PackedHalf { .. } | ActivationFormat::PairedRows
+        )
+        .then(|| ActivationTransform::quantize(context, data_type, hadamard_size, format))
+        .transpose()?;
         Ok(Self {
             rotation,
             quantizer,
