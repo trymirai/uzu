@@ -9,7 +9,7 @@ pub mod routing;
 pub use arguments::{MatmulArguments, MatmulGather};
 pub use d_ops::MatmulDOps;
 pub use kernel::MatmulKernel;
-pub use matmul_a::{Int8CodeLayout, MatmulA, packed_half_bytes};
+pub use matmul_a::{Int8CodeLayout, MatmulA, packed_half_bytes, paired_rows_bytes};
 pub use matmul_b::{
     AffineOffset, AffineQuantization, MatmulB, OpenTrellisEncoding, OpenTrellisLayout, TailBitingEncoding,
     TrellisEncoding, TrellisLayout,

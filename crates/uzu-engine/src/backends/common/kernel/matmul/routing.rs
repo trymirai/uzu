@@ -18,6 +18,7 @@ pub enum ActivationFormat {
         block_k: u32,
         bits: u32,
     },
+    PairedRows,
     OpenTrellis,
 }
 
@@ -80,6 +81,9 @@ impl MatmulShape {
                     block_k: *block_k,
                     bits: *bits,
                 },
+                MatmulA::PairedRows {
+                    ..
+                } => ActivationFormat::PairedRows,
                 MatmulA::Int8Symmetric {
                     quantization,
                     ..

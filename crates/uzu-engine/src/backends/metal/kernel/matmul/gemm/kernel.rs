@@ -339,6 +339,9 @@ impl GemmKernel {
             },
             MatmulA::OpenTrellis {
                 ..
+            }
+            | MatmulA::PairedRows {
+                ..
             } => {
                 return Err(MatmulMetalError::UnsupportedLayout {
                     path: "Gemm",

@@ -200,6 +200,9 @@ impl MatmulKernel<Cpu> for MatmulCpuKernel {
             },
             MatmulA::PackedHalf {
                 ..
+            }
+            | MatmulA::PairedRows {
+                ..
             } => {
                 return Err(MatmulCpuError::UnsupportedLayout {
                     path: "CpuMatmul",
