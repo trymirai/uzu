@@ -3,15 +3,17 @@ import definitions;
 
 [[Variants("T", "BFloat16")]]
 [[Public]] [[Kernel]] func VisionPatchify<T>(
-  StructuredBuffer<uint8_t> pixels,
+  StructuredBuffer<uint8_t> src_pixels,
+  uint32_t src_width,
+  uint32_t src_height,
   RWStructuredBuffer<T> patches,
+  uint32_t rows,
   StructuredBuffer<float> image_mean,
   StructuredBuffer<float> image_std,
-  uint32_t width,
   uint32_t patch_size,
   uint32_t merge_size,
   uint32_t temporal_patch_size,
-  uint32_t rows,
+  [[Specialize]] bool pad_pixels,
   [[Axis("3 * temporal_patch_size * patch_size * patch_size", "256")]] uint32_t patch_col,
   [[Axis("rows", "1")]] uint32_t patch_row,
 ) {

@@ -31,47 +31,62 @@ using namespace uzu::vision;
 //    row 0:  aR bR eR fR aR bR eR fR │ aG … aG … │ aB … aB …
 //            └─ frame0 ─┘└─ frame1 ─┘
 //
-// @param pixels                — input image [height, width, ENCODER_IMAGE_CHANNELS]
+// @param src_pixels            — input image [src_height, src_width, ENCODER_IMAGE_CHANNELS]
+// @param src_width             — image width
+// @param src_height            — image height
 // @param patches               — result patches
 //                                [rows, ENCODER_IMAGE_CHANNELS * temporal_patch_size * patch_size * patch_size]
+// @param rows                  — number of patch rows; grid is [temporal_patch_size * patch_size * patch_size, rows],
+//                                one thread per pixel of a frame writes all its channels
 // @param image_mean            — mean for image normalization [ENCODER_IMAGE_CHANNELS], each value for each channel
 // @param image_std             — std dev for image normalization [ENCODER_IMAGE_CHANNELS],
 //                                each value for each channel
-// @param width                 — image width
 // @param patch_size            — patch side size
 // @param merge_size            — block side size for merger (how many patches merge in 1 token)
 // @param temporal_patch_size   — frames count per patch
-// @param rows                  — number of patch rows; grid is [patch_dim, rows], one thread per element
+// @param pad_pixels            — the grid covers the image rounded up to whole merge blocks, and pixels outside the
+//                                image are -1 on the 0-255 scale, before rescaling and normalization
 template <typename T>
 VARIANTS(T, bfloat)
 PUBLIC KERNEL(VisionPatchify)(
-    const device uchar* pixels,
+    const device uchar* src_pixels,
+    constant uint& src_width,
+    constant uint& src_height,
     device T* patches,
+    constant uint& rows,
     const device float* image_mean,
     const device float* image_std,
-    constant uint& width,
     constant uint& patch_size,
     constant uint& merge_size,
     constant uint& temporal_patch_size,
-    constant uint& rows,
-    const uint patch_col AXIS(3 * temporal_patch_size * patch_size * patch_size, 256),
+    const bool pad_pixels SPECIALIZE,
+    const uint channel_col AXIS(temporal_patch_size * patch_size * patch_size, 256),
     const uint patch_row AXIS(rows, 1)
 ) {
-  static_assert(ENCODER_IMAGE_CHANNELS == 3, "ENCODER_IMAGE_CHANNELS must match the dispatch expression");
+  static_assert(ENCODER_IMAGE_CHANNELS == 3, "pixels are read as float3");
   const uint patch_area = patch_size * patch_size;
-  const uint patch_dim = ENCODER_IMAGE_CHANNELS * temporal_patch_size * patch_area;
+  const uint channel_dim = temporal_patch_size * patch_area;
+  const uint patch_dim = ENCODER_IMAGE_CHANNELS * channel_dim;
 
-  const uint channel = patch_col / (temporal_patch_size * patch_area);
-  const uint y_in_patch = (patch_col % patch_area) / patch_size;
-  const uint x_in_patch = patch_col % patch_size;
+  const uint y_in_patch = (channel_col % patch_area) / patch_size;
+  const uint x_in_patch = channel_col % patch_size;
 
-  const uint grid_width = width / patch_size;
+  const uint block_size = patch_size * merge_size;
+  const uint grid_width = pad_pixels ? (src_width + block_size - 1) / block_size * merge_size : src_width / patch_size;
   const uint2 patch_position = vision_patch_coordinates(patch_row, grid_width, merge_size);
   const uint y = patch_position.y * patch_size + y_in_patch;
   const uint x = patch_position.x * patch_size + x_in_patch;
 
-  const uint pixel_idx = (y * width + x) * ENCODER_IMAGE_CHANNELS + channel;
-  const float pixel = static_cast<float>(pixels[pixel_idx]) / MAX_CHANNEL_VALUE;
-  const float normalized_pixel = (pixel - image_mean[channel]) / image_std[channel];
-  patches[patch_row * patch_dim + patch_col] = static_cast<T>(normalized_pixel);
+  float3 pixel = float3(-1.0f);
+  if (!pad_pixels || (x < src_width && y < src_height)) {
+    const uint pixel_idx = (y * src_width + x) * ENCODER_IMAGE_CHANNELS;
+    pixel = float3(src_pixels[pixel_idx], src_pixels[pixel_idx + 1], src_pixels[pixel_idx + 2]);
+  }
+
+  for (uint channel = 0; channel < ENCODER_IMAGE_CHANNELS; ++channel) {
+    const float rescaled_pixel = pixel[channel] / MAX_CHANNEL_VALUE;
+    const float normalized_pixel = (rescaled_pixel - image_mean[channel]) / image_std[channel];
+    const uint patch_idx = patch_row * patch_dim + channel * channel_dim + channel_col;
+    patches[patch_idx] = static_cast<T>(normalized_pixel);
+  }
 }

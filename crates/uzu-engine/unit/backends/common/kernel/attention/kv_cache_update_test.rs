@@ -36,6 +36,7 @@ fn prepare_cache<B: Backend>(
         DataType::BF16,
         HEAD_DIM,
         RoPEKind::None,
+        0,
         None,
         NUM_HEADS,
         layout.backend_opaque_layout,

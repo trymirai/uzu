@@ -5,6 +5,7 @@ use crate::{
         Backend,
         common::{BufferMut, CommandBufferEncoding, Kernels, kernel::VisionPositionEmbeddingKernel},
     },
+    config::vision::InterpolatedPositionEmbeddingConfig,
     data_type::DataType,
     encodable_block::cell_grid::CellGrid,
     safetensors::{ParameterLoaderError, ParameterTree},
@@ -32,11 +33,12 @@ pub struct VisionPositionEmbedding<B: Backend> {
 impl<B: Backend> VisionPositionEmbedding<B> {
     pub async fn new(
         data_type: DataType,
-        num_positions: u32,
+        config: &InterpolatedPositionEmbeddingConfig,
         model_dim: u32,
         tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, VisionPositionEmbeddingNewError<B>> {
+        let num_positions = config.num_positions;
         let side = num_positions.isqrt();
         if side * side != num_positions {
             return Err(VisionPositionEmbeddingNewError::NonSquareTable(num_positions));
@@ -47,8 +49,9 @@ impl<B: Backend> VisionPositionEmbedding<B> {
             return Err(VisionPositionEmbeddingNewError::UnsupportedModelDim(model_dim));
         }
 
-        let kernel = <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(context, data_type)
-            .map_err(VisionPositionEmbeddingNewError::Backend)?;
+        let kernel =
+            <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(context, data_type, config.align_corners)
+                .map_err(VisionPositionEmbeddingNewError::Backend)?;
         Ok(Self {
             table: tree.read_buffer("table", &[num_positions, model_dim], data_type).await?,
             side,

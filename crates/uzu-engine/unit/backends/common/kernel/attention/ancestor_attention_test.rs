@@ -105,6 +105,7 @@ impl<B: Backend> Runner<B> {
                 DataType::BF16,
                 HEAD_DIM as u32,
                 RoPEKind::None,
+                0,
                 None,
                 NUM_HEADS,
                 layout.backend_opaque_layout,

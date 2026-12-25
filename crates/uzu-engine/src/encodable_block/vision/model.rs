@@ -5,12 +5,12 @@ use crate::{
     backends::{
         Backend,
         common::{
-            CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
+            BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, GpuBuffer, Kernels,
             gpu_types::vision::{AlphaBackground, ENCODER_IMAGE_CHANNELS, PixelLayout},
             kernel::{VisionImagePreprocessKernel, VisionPatchifyKernel, vision_resize::ResizeTable},
         },
     },
-    config::vision::VisionConfig,
+    config::vision::{AnyImageAlphaBackgroundConfig, AnyImageSizeConfig, RgbColor, VisionConfig},
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
@@ -25,7 +25,8 @@ use crate::{
             position_embedding::{VisionPositionEmbedding, VisionPositionEmbeddingNewError},
         },
     },
-    safetensors::ParameterTree,
+    safetensors::{ParameterLoaderError, ParameterTree},
+    utils::size_for_shape::size_for_shape,
 };
 
 #[derive(Debug, Error)]
@@ -43,6 +44,8 @@ pub enum VisionLoadError<B: Backend> {
         output_dim: u32,
         decoder_model_dim: u32,
     },
+    #[error("Parameter loading error: {0}")]
+    Parameter(#[from] ParameterLoaderError<B>),
     #[error("Position embedding error: {0}")]
     PositionEmbedding(#[from] VisionPositionEmbeddingNewError<B>),
     #[error("MLP error: {0}")]
@@ -51,6 +54,8 @@ pub enum VisionLoadError<B: Backend> {
     UnsupportedDataType(DataType),
     #[error("Unsupported input channel count: {0}, expected RGB")]
     UnsupportedInChannels(u32),
+    #[error("Unsupported image padding value: {0}, expected -1")]
+    UnsupportedPaddingValue(f32),
 }
 
 #[derive(Debug, Error)]
@@ -76,16 +81,11 @@ pub struct VisionEncodedImage<B: Backend> {
     pub grid: CellGrid,
 }
 
-/// Background behind transparent pixels: the default configuration for qwen models, other models could use other values
-const ALPHA_BACKGROUND: AlphaBackground = AlphaBackground {
-    cell_size: 0,
-    light: [u8::MAX as u32; 3],
-    dark: [u8::MAX as u32; 3],
-};
-
 pub struct VisionModel<B: Backend> {
     pub config: VisionConfig,
     data_type: DataType,
+    alpha_background: AlphaBackground,
+    pad_pixels: bool,
     image_mean: B::GlobalGpuBuffer,
     image_std: B::GlobalGpuBuffer,
     image_preprocess_rgb: <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel,
@@ -93,8 +93,10 @@ pub struct VisionModel<B: Backend> {
     patchify: <B::Kernels as Kernels<B>>::VisionPatchifyKernel,
     patch_emb: Box<dyn Linear<B>>,
     pos_emb: VisionPositionEmbedding<B>,
+    cls_emb: Option<B::GlobalGpuBuffer>,
+    pre_encoder_norm: Option<Normalization<B>>,
     layers: Box<[VisionLayer<B>]>,
-    merger_norm: Normalization<B>,
+    merger_norm: Option<Normalization<B>>,
     merger_mlp: UngatedMlp<B>,
 }
 
@@ -123,7 +125,29 @@ impl<B: Backend> VisionModel<B> {
             });
         }
 
-        let solid_background = ALPHA_BACKGROUND.cell_size == 0;
+        let alpha_background = match &config.preprocessing_config.alpha_background_config {
+            AnyImageAlphaBackgroundConfig::ImageSolidBackgroundConfig(config) => AlphaBackground {
+                cell_size: 0,
+                light: rgb_channels(&config.color),
+                dark: rgb_channels(&config.color),
+            },
+            AnyImageAlphaBackgroundConfig::ImageCheckerboardBackgroundConfig(config) => AlphaBackground {
+                cell_size: config.cell_size,
+                light: rgb_channels(&config.light),
+                dark: rgb_channels(&config.dark),
+            },
+        };
+
+        let pad_pixels = match &config.preprocessing_config.image_size_config {
+            AnyImageSizeConfig::ImageResizeConfig(_) => false,
+            // The patchify kernels pad with -1 only
+            AnyImageSizeConfig::ImageResizePaddingConfig(config) if config.padding_value == -1.0 => true,
+            AnyImageSizeConfig::ImageResizePaddingConfig(config) => {
+                return Err(VisionLoadError::UnsupportedPaddingValue(config.padding_value));
+            },
+        };
+
+        let solid_background = alpha_background.cell_size == 0;
         let image_preprocess_rgb =
             <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(context, PixelLayout::RGB, solid_background)
                 .map_err(VisionLoadError::Backend)?;
@@ -131,7 +155,7 @@ impl<B: Backend> VisionModel<B> {
             <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel::new(context, PixelLayout::RGBA, solid_background)
                 .map_err(VisionLoadError::Backend)?;
 
-        let patchify = <B::Kernels as Kernels<B>>::VisionPatchifyKernel::new(context, data_type)
+        let patchify = <B::Kernels as Kernels<B>>::VisionPatchifyKernel::new(context, data_type, pad_pixels)
             .map_err(VisionLoadError::Backend)?;
 
         let patch_dim = config.encoder_config.in_channels
@@ -142,21 +166,43 @@ impl<B: Backend> VisionModel<B> {
             patch_dim,
             model_dim,
             data_type,
-            true,
+            config.encoder_config.has_patch_embedding_biases,
             &parameter_tree.subtree("patch_embedding"),
             context,
         )
         .await?;
 
-        let num_positions = config.encoder_config.position_embedding_config.num_positions;
         let pos_emb = VisionPositionEmbedding::new(
             data_type,
-            num_positions,
+            &config.encoder_config.position_embedding_config,
             model_dim,
             &parameter_tree.subtree("position_embedding"),
             context,
         )
         .await?;
+
+        let cls_emb = if config.encoder_config.has_class_token {
+            Some(parameter_tree.read_buffer("class_embedding", &[model_dim], data_type).await?)
+        } else {
+            None
+        };
+
+        let pre_encoder_norm = if let Some(pre_encoder_norm_config) = &config.encoder_config.pre_encoder_norm_config {
+            let normalization = Normalization::new(
+                model_dim,
+                data_type,
+                data_type,
+                None,
+                ShortcutMode::None,
+                pre_encoder_norm_config,
+                &parameter_tree.subtree("pre_encoder_norm"),
+                context,
+            )
+            .await?;
+            Some(normalization)
+        } else {
+            None
+        };
 
         let mut layers = Vec::with_capacity(config.encoder_config.layer_configs.len());
         for (index, layer_config) in config.encoder_config.layer_configs.iter().enumerate() {
@@ -165,6 +211,7 @@ impl<B: Backend> VisionModel<B> {
                 data_type,
                 layer_config,
                 &config.encoder_config.rope_config,
+                u32::from(config.encoder_config.has_class_token),
                 &layer_tree,
                 model_dim,
                 config.encoder_config.hidden_dim,
@@ -174,17 +221,22 @@ impl<B: Backend> VisionModel<B> {
             layers.push(vision_layer);
         }
 
-        let merger_norm = Normalization::new(
-            model_dim,
-            data_type,
-            data_type,
-            None,
-            ShortcutMode::None,
-            &config.encoder_config.merger_norm_config,
-            &parameter_tree.subtree("merger_norm"),
-            context,
-        )
-        .await?;
+        let merger_norm = if let Some(merger_norm_config) = &config.encoder_config.merger_norm_config {
+            let normalization = Normalization::new(
+                model_dim,
+                data_type,
+                data_type,
+                None,
+                ShortcutMode::None,
+                merger_norm_config,
+                &parameter_tree.subtree("merger_norm"),
+                context,
+            )
+            .await?;
+            Some(normalization)
+        } else {
+            None
+        };
 
         let merged_dim = model_dim * config.encoder_config.spatial_merge_size.pow(2);
         let merger_mlp = UngatedMlp::new(
@@ -206,6 +258,8 @@ impl<B: Backend> VisionModel<B> {
         Ok(Self {
             config,
             data_type,
+            alpha_background,
+            pad_pixels,
             image_mean,
             image_std,
             image_preprocess_rgb,
@@ -213,6 +267,8 @@ impl<B: Backend> VisionModel<B> {
             patchify,
             patch_emb,
             pos_emb,
+            cls_emb,
+            pre_encoder_norm,
             layers: layers.into(),
             merger_norm,
             merger_mlp,
@@ -229,13 +285,28 @@ impl<B: Backend> VisionModel<B> {
         // preprocess
         let grid = self.patch_grid(image)?;
         let patch_size = self.config.encoder_config.patch_size;
-        let width = grid.width * patch_size;
-        let height = grid.height * patch_size;
-        let pixels = self.preprocess(command_buffer, image, width, height)?;
+        let (width, height) = if self.pad_pixels {
+            (image.width, image.height)
+        } else {
+            (grid.width * patch_size, grid.height * patch_size)
+        };
+        let source = command_buffer.allocate_constant_from_slice(&image.pixels).map_err(VisionEncodeError::Backend)?;
+        // Preprocessing keeps the pixels of an RGB image of the target size as they are
+        let is_preprocessed =
+            pixel_layout(image.layout) == PixelLayout::RGB && (image.width, image.height) == (width, height);
+        let preprocessed;
+        let pixels: &dyn GpuBuffer<B> = if is_preprocessed {
+            &source
+        } else {
+            preprocessed = self.preprocess(&source, image, width, height, command_buffer)?;
+            &preprocessed
+        };
 
         // patchify
-        let rows = grid.cell_count();
-        let linear_rows = linear_rows_count(rows);
+        let patch_rows = grid.cell_count();
+        let class_rows = u32::from(self.cls_emb.is_some());
+        let encoder_rows = class_rows + patch_rows;
+        let linear_rows = linear_rows_count(encoder_rows);
         let patch_dim = self.config.encoder_config.in_channels
             * self.config.encoder_config.temporal_patch_size
             * patch_size
@@ -245,35 +316,49 @@ impl<B: Backend> VisionModel<B> {
             .map_err(VisionEncodeError::Backend)?;
         command_buffer.encode_fill(&mut patches, 0);
         self.patchify.encode(
-            &pixels,
+            pixels,
+            width,
+            height,
             &mut patches,
+            patch_rows,
             &self.image_mean,
             &self.image_std,
-            width,
             patch_size,
             grid.merge_size,
             self.config.encoder_config.temporal_patch_size,
-            rows,
             command_buffer,
         );
 
         // embeddings
         let mut stream = self.patch_emb.encode(patches, linear_rows, command_buffer)?;
         self.pos_emb.encode(&mut stream, grid, command_buffer);
+        if let Some(cls_emb) = &self.cls_emb {
+            stream = self.prepend_class_token(cls_emb, &stream, linear_rows, command_buffer)?;
+        }
+
+        // pre-encoder norm
+        if let Some(pre_encoder_norm) = &self.pre_encoder_norm {
+            stream = pre_encoder_norm
+                .encode(&stream, 0, linear_rows, None, None, command_buffer)
+                .map_err(VisionEncodeError::Backend)?;
+        }
 
         // layers
-        let batch_dim = BatchTopology::image(grid, 0..rows);
+        let batch_dim = BatchTopology::image(grid, 0..encoder_rows);
         for layer in self.layers.iter() {
             stream = layer.encode(stream, &batch_dim, command_buffer)?;
         }
 
         // merger
-        let normalized = self
-            .merger_norm
-            .encode(&stream, 0, rows, None, None, command_buffer)
-            .map_err(VisionEncodeError::Backend)?;
+        if let Some(merger_norm) = &self.merger_norm {
+            stream = merger_norm
+                .encode(&stream, class_rows, patch_rows, None, None, command_buffer)
+                .map_err(VisionEncodeError::Backend)?;
+        } else if class_rows > 0 {
+            stream = self.remove_class_token(&stream, patch_rows, command_buffer)?;
+        }
         let token_grid = grid.merged();
-        let embeddings = self.merger_mlp.encode(normalized, token_grid.cell_count(), command_buffer)?;
+        let embeddings = self.merger_mlp.encode(stream, token_grid.cell_count(), command_buffer)?;
 
         Ok(VisionEncodedImage {
             embeddings,
@@ -290,12 +375,12 @@ impl<B: Backend> VisionModel<B> {
 
     fn preprocess(
         &self,
-        command_buffer: &mut B::Encoder,
+        source: impl BufferRef<B>,
         image: &VisionImage,
         width: u32,
         height: u32,
+        command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, VisionEncodeError<B>> {
-        let source = command_buffer.allocate_constant_from_slice(&image.pixels).map_err(VisionEncodeError::Backend)?;
         let mut pixels = command_buffer
             .allocate_scratch((width * height * ENCODER_IMAGE_CHANNELS) as usize)
             .map_err(VisionEncodeError::Backend)?;
@@ -316,13 +401,13 @@ impl<B: Backend> VisionModel<B> {
             PixelLayout::RGBA => &self.image_preprocess_rgba,
         };
         image_preprocess.encode(
-            &source,
+            source,
             image.width,
             image.height,
             &mut pixels,
             width,
             height,
-            ALPHA_BACKGROUND,
+            self.alpha_background,
             &x_windows,
             &x_weights,
             x_table.window_capacity,
@@ -335,22 +420,58 @@ impl<B: Backend> VisionModel<B> {
         Ok(pixels)
     }
 
+    fn prepend_class_token(
+        &self,
+        cls_emb: &B::GlobalGpuBuffer,
+        stream: &B::ScratchBuffer,
+        linear_rows: u32,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<B::ScratchBuffer, VisionEncodeError<B>> {
+        let model_dim = self.config.encoder_config.model_dim;
+        let row_size = size_for_shape(&[model_dim], self.data_type);
+        let patches_size = size_for_shape(&[linear_rows - 1, model_dim], self.data_type);
+        let mut output = command_buffer
+            .allocate_scratch_for_shape(&[linear_rows, model_dim], self.data_type)
+            .map_err(VisionEncodeError::Backend)?;
+        command_buffer.encode_copy(cls_emb, output.subrange_mut(..row_size));
+        command_buffer.encode_copy(stream.subrange(..patches_size), output.subrange_mut(row_size..));
+        Ok(output)
+    }
+
+    fn remove_class_token(
+        &self,
+        stream: &B::ScratchBuffer,
+        patch_rows: u32,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<B::ScratchBuffer, VisionEncodeError<B>> {
+        let model_dim = self.config.encoder_config.model_dim;
+        let row_size = size_for_shape(&[model_dim], self.data_type);
+        let patches_size = size_for_shape(&[patch_rows, model_dim], self.data_type);
+        let mut patches = command_buffer
+            .allocate_scratch_for_shape(&[patch_rows, model_dim], self.data_type)
+            .map_err(VisionEncodeError::Backend)?;
+        command_buffer.encode_copy(stream.subrange(row_size..row_size + patches_size), &mut patches);
+        Ok(patches)
+    }
+
     fn patch_grid(
         &self,
         image: &VisionImage,
     ) -> Result<CellGrid, VisionImageError> {
         let config = &self.config.encoder_config;
-        let preprocessing_config = &self.config.preprocessing_config;
         patch_grid(
             image,
             config.patch_size,
             config.spatial_merge_size,
             config.temporal_patch_size,
             config.model_dim,
-            preprocessing_config.min_pixels,
-            preprocessing_config.max_pixels,
+            &self.config.preprocessing_config.image_size_config,
         )
     }
+}
+
+fn rgb_channels(color: &RgbColor) -> [u32; ENCODER_IMAGE_CHANNELS as usize] {
+    [color.red, color.green, color.blue]
 }
 
 fn channel_buffer<B: Backend>(

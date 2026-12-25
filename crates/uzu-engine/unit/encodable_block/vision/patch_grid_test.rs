@@ -1,18 +1,33 @@
 use uzu_engine_macros::uzu_test;
 
 use super::{VisionImage, VisionImageError, VisionPixelLayout, patch_grid};
-use crate::encodable_block::cell_grid::CellGrid;
+use crate::{
+    config::vision::{AnyImageSizeConfig, ImageResizeConfig, ImageResizePaddingConfig},
+    encodable_block::cell_grid::CellGrid,
+};
+
+fn rgba_image(
+    width: u32,
+    height: u32,
+    bytes: usize,
+) -> VisionImage {
+    VisionImage {
+        width,
+        height,
+        pixels: vec![0; bytes].into_boxed_slice(),
+        layout: VisionPixelLayout::RGBA,
+    }
+}
 
 #[uzu_test]
 fn vision_image_validation() {
     let grid_in_pixel_range = |width, height, bytes, patch_size, merge_size, min_pixels, max_pixels| {
-        let image = VisionImage {
-            width,
-            height,
-            pixels: vec![0; bytes].into_boxed_slice(),
-            layout: VisionPixelLayout::RGBA,
-        };
-        patch_grid(&image, patch_size, merge_size, 2, 64, min_pixels, max_pixels)
+        let resize = AnyImageSizeConfig::ImageResizeConfig(ImageResizeConfig {
+            ty: Default::default(),
+            min_pixels,
+            max_pixels,
+        });
+        patch_grid(&rgba_image(width, height, bytes), patch_size, merge_size, 2, 64, &resize)
     };
     let grid = |width, height, bytes, patch_size, merge_size| {
         grid_in_pixel_range(width, height, bytes, patch_size, merge_size, 0, u32::MAX)
@@ -51,4 +66,26 @@ fn vision_image_validation() {
         assert!(matches!(grid(4, 4, 64, patch, merge), Err(VisionImageError::InvalidBlockSize { .. })));
     }
     assert!(matches!(grid(u32::MAX, 1, 0, 1, 1), Err(VisionImageError::ImageTooLarge)));
+}
+
+#[uzu_test]
+fn vision_image_padding() {
+    let padding = AnyImageSizeConfig::ImageResizePaddingConfig(ImageResizePaddingConfig {
+        ty: Default::default(),
+        padding_value: -1.0,
+    });
+    let grid = |width, height, bytes| patch_grid(&rgba_image(width, height, bytes), 2, 2, 2, 64, &padding);
+
+    // Sides round up to multiples of the block size
+    assert_eq!(grid(8, 4, 128).unwrap(), CellGrid::new(4, 2, 2));
+    assert_eq!(grid(5, 9, 180).unwrap(), CellGrid::new(4, 6, 2));
+    // The aspect ratio limit is for resizing only
+    assert_eq!(grid(201, 1, 804).unwrap(), CellGrid::new(102, 2, 2));
+    // Inkling: 40x40 blocks of 2x2 patches, one frame per patch
+    for (width, height, expected) in [(640, 480, CellGrid::new(32, 24, 2)), (641, 479, CellGrid::new(34, 24, 2))] {
+        let image = rgba_image(width, height, (width * height * 4) as usize);
+        assert_eq!(patch_grid(&image, 20, 2, 1, 1024, &padding).unwrap(), expected);
+    }
+    assert!(matches!(grid(5, 9, 179), Err(VisionImageError::PixelLength { .. })));
+    assert!(matches!(grid(0, 4, 0), Err(VisionImageError::InvalidDimensions { .. })));
 }

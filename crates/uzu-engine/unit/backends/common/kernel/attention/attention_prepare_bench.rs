@@ -44,6 +44,7 @@ fn bench_backend<B: Backend>(c: &mut Criterion) {
         DataType::BF16,
         HEAD_DIM,
         RoPEKind::Sequential,
+        0,
         Some(HEAD_DIM),
         NUM_KV_HEADS,
         layout.backend_opaque_layout,

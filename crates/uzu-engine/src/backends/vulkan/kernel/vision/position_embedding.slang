@@ -8,6 +8,12 @@ float vision_linspace(uint index, uint count, uint side) {
   return index < count / 2 ? float(index) * step : end - float(count - index - 1) * step;
 }
 
+float vision_table_coordinate(uint index, uint count, uint side, bool align_corners) {
+  if (align_corners) return vision_linspace(index, count, side);
+  let center = (float(index) + 0.5f) * float(side) / float(count) - 0.5f;
+  return clamp(center, 0.0f, float(side - 1));
+}
+
 [[Variants("T", "bf16")]]
 [[Kernel]] [[Public]] func VisionPositionEmbedding<T: IStorageFloat>(
   Ptr<T, Access.Read> table,
@@ -18,13 +24,14 @@ float vision_linspace(uint index, uint count, uint side) {
   uint merge_size,
   uint model_dim,
   uint length,
+  [[Specialize]] bool align_corners,
   [[Axis("length / 4", "256")]] uint output_index,
 ) {
   // Each thread adds 4 consecutive channels; model_dim must be a multiple of 4
   let first_element = output_index * 4;
   let patch = vision_patch_coordinates(first_element / model_dim, grid_width, merge_size);
-  let x = vision_linspace(patch.x, grid_width, side);
-  let y = vision_linspace(patch.y, grid_height, side);
+  let x = vision_table_coordinate(patch.x, grid_width, side, align_corners);
+  let y = vision_table_coordinate(patch.y, grid_height, side, align_corners);
   let x0 = uint(x);
   let y0 = uint(y);
   let x1 = min(x0 + 1, side - 1);

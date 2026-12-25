@@ -35,6 +35,7 @@ import generated.trie;
   [[Optional("has_relative_bias")]] StructuredBuffer<float> relative_profiles,
   [[Optional("has_relative_bias")]] RWStructuredBuffer<BFloat16> relative_logits,
   [[Specialize]] RoPEKind rope_kind,
+  [[Specialize]] uint32_t rope_class_rows,
   [[Specialize]] [[Optional("rope_kind != RoPEKind::None")]] uint32_t rope_dim,
   [[Specialize]] uint32_t num_kv_heads,
   [[Specialize]] uint32_t backend_opaque_layout,

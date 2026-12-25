@@ -114,6 +114,7 @@ fn run_with_inputs<B: Backend, T: DataTypeRepr>(
             config.data_type,
             dim,
             RoPEKind::None,
+            0,
             None,
             config.num_groups,
             kernel.kv_layout().backend_opaque_layout,

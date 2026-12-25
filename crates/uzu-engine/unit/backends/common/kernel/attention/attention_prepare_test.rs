@@ -175,6 +175,7 @@ fn run_prepare<B: Backend, const DIM: usize>(
         DataType::BF16,
         DIM as u32,
         rope_kind,
+        0,
         rope.then_some(rope_dim),
         1,
         layout.backend_opaque_layout,
@@ -335,14 +336,15 @@ fn run_rope_queries<B: Backend>(
     rows: &[bf16],
     inverse_frequencies: &[f32],
     position_offset: u32,
-    grid: Option<(RoPEKind, RoPEGridParams)>,
+    grid: Option<(RoPEKind, u32, RoPEGridParams)>,
 ) -> (Vec<i8>, Vec<bf16>) {
     let suffix = rows.len() / dim;
     let kernel = <B::Kernels as Kernels<B>>::AttentionPrepareKernel::new(
         context,
         DataType::BF16,
         dim as u32,
-        grid.map_or(RoPEKind::Sequential, |(kind, _)| kind),
+        grid.map_or(RoPEKind::Sequential, |(kind, ..)| kind),
+        grid.map_or(0, |(_, class_rows, _)| class_rows),
         Some(2 * inverse_frequencies.len() as u32),
         1,
         kv_layout::<B>(context, dim as u32, 1).backend_opaque_layout,
@@ -388,7 +390,7 @@ fn run_rope_queries<B: Backend>(
         1,
         Some(1.0),
         Some(position_offset),
-        grid.map(|(_, params)| params),
+        grid.map(|(.., params)| params),
         0,
         dim as u32,
         suffix as u32,
@@ -409,7 +411,7 @@ fn run_rope_queries<B: Backend>(
 fn check_mrope<B: Backend>(
     dim: usize,
     axes: &[usize],
-    grid: (RoPEKind, RoPEGridParams),
+    grid: (RoPEKind, u32, RoPEGridParams),
     position_offset: u32,
     positions: &[[u32; 3]],
 ) {
@@ -432,18 +434,18 @@ fn check_mrope<B: Backend>(
     }
 }
 
-/// Kernel kind and grid the attention block passes to the kernel for `batch`
+/// Kernel kind, class rows and grid the attention block passes to the kernel for `batch`
 fn grid_params<B: Backend>(
     context: &B::Context,
     pairs: u32,
     axes: RoPEAxes,
     batch: BatchTopology<B>,
-) -> (RoPEKind, RoPEGridParams) {
+) -> (RoPEKind, u32, RoPEGridParams) {
     let rope = RoPE {
         axes,
         ..RoPE::from_inverse_frequencies(&vec![1.0; pairs as usize], 1.0, 2 * pairs, 1, context).unwrap()
     };
-    (rope.kind(), rope.grid_params(batch.kind()).unwrap())
+    (rope.kind(), rope.class_rows(), rope.grid_params(batch.kind()).unwrap())
 }
 
 #[uzu_test]
@@ -476,17 +478,6 @@ fn test_attention_prepare_mrope() {
         // Partial RoPE: 64 of 128 channels rotate, the pair sits in the same lane
         check_mrope::<B>(128, &axes, decoder_grid(BatchTopology::flat(3)), 7, &text);
 
-        // Vision encoder: the first half of the pairs rotates by the row, the second by the column
-        let axes = [[1; 18], [2; 18]].concat();
-        let vision_grid = grid_params::<B>(
-            &context,
-            36,
-            RoPEAxes::ContiguousGrid {
-                height_pairs: 18,
-                width_pairs: 18,
-            },
-            BatchTopology::image(CellGrid::new(6, 4, 2), 0..24),
-        );
         // Patches go block by block, each 2x2 block in raster order
         let mut patches = Vec::new();
         for block_row in 0..2 {
@@ -498,6 +489,33 @@ fn test_attention_prepare_mrope() {
                 }
             }
         }
-        check_mrope::<B>(128, &axes, vision_grid, 0, &patches);
+        // Vision encoder: the first half of the pairs rotates by the row, the second by the column
+        let vision_grid = grid_params::<B>(
+            &context,
+            36,
+            RoPEAxes::ContiguousGrid {
+                height_pairs: 18,
+                width_pairs: 18,
+                class_rows: 0,
+                position_offset: 0,
+            },
+            BatchTopology::image(CellGrid::new(6, 4, 2), 0..24),
+        );
+        check_mrope::<B>(128, &[[1; 18], [2; 18]].concat(), vision_grid, 0, &patches);
+        // Inkling: a class token that doesn't rotate, patches count from one
+        let class_grid = grid_params::<B>(
+            &context,
+            32,
+            RoPEAxes::ContiguousGrid {
+                height_pairs: 16,
+                width_pairs: 16,
+                class_rows: 1,
+                position_offset: 1,
+            },
+            BatchTopology::image(CellGrid::new(6, 4, 2), 0..25),
+        );
+        let mut rows = vec![[0; 3]];
+        rows.extend(patches.iter().map(|[_, row, column]| [1, row + 1, column + 1]));
+        check_mrope::<B>(64, &[[1; 16], [2; 16]].concat(), class_grid, 1, &rows);
     });
 }

@@ -324,6 +324,7 @@ impl<B: Backend> Attention<B> {
         .map_err(AttentionNewError::Kernel)?;
 
         let rope_kind = rope.as_ref().map_or(RoPEKind::None, RoPE::kind);
+        let rope_class_rows = rope.as_ref().map_or(0, RoPE::class_rows);
         let new_prepare =
             |append_kv: bool, has_queries: bool, has_trie: bool, stacked: Option<&StackedProjection<B>>| {
                 let relative_bias = stacked.map(|stacked| &stacked.relative_bias);
@@ -333,6 +334,7 @@ impl<B: Backend> Attention<B> {
                     data_type,
                     head_dim,
                     rope_kind,
+                    rope_class_rows,
                     rope.as_ref().map(|rope| rope.dim),
                     num_groups,
                     kernel.kv_layout().backend_opaque_layout,

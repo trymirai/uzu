@@ -7,10 +7,14 @@ use crate::{
 
 pub(super) fn mrope_coordinates(
     grid: RoPEGridParams,
+    class_rows: u32,
     position_offset: u32,
     row: u32,
 ) -> [u32; 3] {
-    let cell = grid.first_cell + row;
+    if row < class_rows {
+        return [0; 3];
+    }
+    let cell = grid.first_cell + row - class_rows;
     let grid_size = grid.grid_width * grid.grid_height;
     let (column, row) = vision_patch_coordinates(cell % grid_size, grid.grid_width, grid.merge_size);
     [position_offset + cell / grid_size * grid.grid_width.max(grid.grid_height), column, row]

@@ -11,6 +11,7 @@ import definitions;
   uint32_t merge_size,
   uint32_t model_dim,
   uint32_t length,
+  [[Specialize]] bool align_corners,
   [[Axis("length / 4", "256")]] uint32_t output_index,
 ) {
   // TODO
