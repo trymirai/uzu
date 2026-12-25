@@ -651,7 +651,7 @@ impl MoeKernel<Cpu> for CpuMoeKernel {
                 all_inputs.iter().map(|x| router_logits(x, router_w, router_bias)).collect();
             let allowed_set = if let (Some(trie_ptr), Some(rho)) = (trie_ptr, mass_floor) {
                 let nodes = unsafe { std::slice::from_raw_parts(trie_ptr.as_ptr(), batch_dim) };
-                let node_weights: Vec<f32> = nodes.iter().map(|n| n.acceptance_probability).collect();
+                let node_weights: Vec<f32> = nodes.iter().map(|n| n.acceptance_probability.sqrt()).collect();
                 Some(select_tree_expert_set(&all_logits, &node_weights, num_routed_active, rho))
             } else {
                 None

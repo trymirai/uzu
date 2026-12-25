@@ -318,11 +318,11 @@ KERNEL(MoeSelectTreeSet)(
   device float* inv_k = kept_mass + N;
   device float* best_k = inv_k + N;
 
-  // Step 0: initialize node weights and per-node top-K tracking state.
+  // Step 0: initialize node weights (square roots of the reach) and per-node top-K tracking state.
   float local_w_sum = 0.0f;
   for (uint n = tid; n < N; n += 128u) {
     float w = trie[n].acceptance_probability;
-    w = (isfinite(w) && w > 0.0f) ? w : 0.0f;
+    w = (isfinite(w) && w > 0.0f) ? sqrt(w) : 0.0f;
     w_node[n] = w;
     kept_mass[n] = 0.0f;
     inv_k[n] = 1.0f / KAPPA;

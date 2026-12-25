@@ -270,10 +270,10 @@ METAL_FUNC void route_tree_set(
     }
   };
 
-  // Step 0: load node reach weights and initialize TGM state.
+  // Step 0: load node weights (square roots of the reach) and initialize TGM state.
   if (sg == 0u) {
     float w = lane < N ? trie[lane].acceptance_probability : 0.0f;
-    w = (isfinite(w) && w > 0.0f) ? w : 0.0f;
+    w = (isfinite(w) && w > 0.0f) ? sqrt(w) : 0.0f;
     float w_sum = simd_sum(w);
     if (w_sum <= 0.0f) {
       w = lane < N ? 1.0f : 0.0f;
