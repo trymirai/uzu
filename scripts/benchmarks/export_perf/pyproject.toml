@@ -1,0 +1,26 @@
+[project]
+name = "export_perf"
+version = "0.1.0"
+description = "Website perf.json export from benchman runs"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "benchman",
+    "prefect[gcp]==3.8.5",
+    "zstandard>=0.25.0",
+]
+
+[project.scripts]
+export_perf = "export_perf.main:app"
+
+[build-system]
+requires = ["setuptools>=84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["export_perf"]
+package-dir = { export_perf = "src" }
+package-data = { export_perf = ["completion.*"] }
+
+[tool.uv.sources]
+benchman = { path = "../benchman", editable = true }
+benchmarks-common = { path = "../common-py", editable = true }

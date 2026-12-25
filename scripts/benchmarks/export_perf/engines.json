@@ -1,0 +1,42 @@
+{
+  "uzu": {
+    "name": "uzu",
+    "tag_url": "https://github.com/trymirai/uzu/releases/tag/{version}"
+  },
+  "mlx": {
+    "name": "MLX",
+    "tag_url": "https://github.com/ml-explore/mlx/releases/tag/v{version}"
+  },
+  "llamacpp": {
+    "name": "llama.cpp",
+    "tag_url": "https://github.com/ggml-org/llama.cpp/releases/tag/v{version}"
+  },
+  "mtplx": {
+    "name": "MTPLX",
+    "tag_url": "https://github.com/youssofal/MTPLX/releases/tag/v{version}"
+  },
+  "omlx": {
+    "name": "oMLX",
+    "tag_url": "https://github.com/jundot/omlx/releases/tag/v{version}"
+  },
+  "splash": {
+    "name": "Splash",
+    "tag_url": "https://github.com/incoai/splash/releases/tag/{version}"
+  },
+  "kapitsa": {
+    "name": "Kapitsa",
+    "tag_url": "https://github.com/nace-ai/kapitsa/releases/tag/v{version}"
+  },
+  "magnitude": {
+    "name": "Magnitude",
+    "tag_url": "https://github.com/magnitudedev/magnitude/releases/tag/%40magnitudedev%2Fcli%40{version}"
+  },
+  "mlxserve": {
+    "name": "MLX Serve",
+    "tag_url": "https://github.com/ddalcu/mlx-serve/releases/tag/v{version}"
+  },
+  "tensorfold": {
+    "name": "TensorFold",
+    "tag_url": "https://github.com/ashhart/TensorFold/releases/tag/v{version}"
+  }
+}
