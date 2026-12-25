@@ -281,11 +281,12 @@ struct Fine3Pair {
 
 // SIMD lanes of a 16-row slab, in cooperative-matrix order: eight row pairs by four K tiles.
 struct PairLane {
-  uint pair, tile;
+  uint pair, tile, previous;
 
   static METAL_FUNC PairLane from(uint lane) {
     const uint pair = ((lane >> 2) & 4) | ((lane >> 1) & 3);
-    return {pair, ((lane >> 2) & 2) | (lane & 1)};
+    const uint previous = (pair + 7) & 7;
+    return {pair, ((lane >> 2) & 2) | (lane & 1), ((previous & 4) << 2) | (lane & 9) | ((previous & 3) << 1)};
   }
 };
 
@@ -295,17 +296,20 @@ struct Pair {
   uint4 words;
   uint3 group;
 
+  template <bool SHUFFLE_PREVIOUS>
   static METAL_FUNC Pair load(const device uint* tile, PairLane lane, uint coarse_bits, uint fine_bits) {
     if ((fine_bits == 0 && coarse_bits == 4) || (fine_bits != 0 && coarse_bits != 8))
       return {tile, 0, 0};
     const uint word_count = 2 * coarse_bits;
     const uint first = lane.pair * coarse_bits / 4;
     uint4 words(
-        tile[(first + word_count - 1) % word_count],
+        SHUFFLE_PREVIOUS ? 0 : tile[(first + word_count - 1) % word_count],
         tile[first],
         tile[first + 1],
         coarse_bits > 8 ? tile[first + 2] : 0
     );
+    if constexpr (SHUFFLE_PREVIOUS)
+      words.x = simd_shuffle(words[(lane.pair + 1) * coarse_bits / 4 - first], lane.previous);
     if (coarse_bits % 4 == 2 && lane.pair % 2 == 1)
       words = (words << 16) | uint4(words.yzw >> 16, 0);
     const device uint* fine = tile + word_count + fine_bits * lane.pair;
