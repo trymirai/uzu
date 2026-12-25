@@ -6,22 +6,20 @@ use thiserror::Error;
 use crate::{
     backends::common::{
         Backend, Buffer, BufferMut, BufferRef, CommandBufferEncoding, Context, GpuBuffer, Kernels,
-        gpu_types::{
-            hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
-            weaver::{
-                CANDIDATES_MAX, FRONTIER_MAX_SLOTS, FRONTIER_MAX_WIDTH, FrontierIdx, MetadataIdx, TreeIdx,
-                WeaverSelectionMode::{Children, Frontier, Fused},
-            },
+        gpu_types::weaver::{
+            CANDIDATES_MAX, FRONTIER_MAX_SLOTS, FRONTIER_MAX_WIDTH, FrontierIdx, MetadataIdx, TreeIdx,
+            WeaverSelectionMode::{Children, Frontier, Fused},
         },
         kernel::{
-            ActivationTransform, AncestorAttentionKernel, AttentionArguments, AttentionInput, AttentionKernel,
-            WeaverSelectKernel, attention::KeyBlocks, radix_top_k_small::RadixTopKSmall,
+            AncestorAttentionKernel, AttentionArguments, AttentionInput, AttentionKernel, WeaverSelectKernel,
+            attention::KeyBlocks, radix_top_k_small::RadixTopKSmall,
         },
     },
     config::weaver::WeaverConfig,
     data_type::DataType,
     encodable_block::{
         confidence_head::{ConfidenceHead, ConfidenceHeadError, ConfidenceHeadStep},
+        draft::{candidates::DraftCandidates, common::DATA_TYPE, hidden_unrotation::HiddenUnrotation},
         embedding::{Embedding, EmbeddingError},
         linear::{Linear, LinearBlockError, LinearEncodeError, OutputBasis},
         mixer::attention::{KVCache, KVCacheState, rope::RoPE},
@@ -32,8 +30,6 @@ use crate::{
     safetensors::ParameterTree,
     utils::size_for_shape::size_for_shape,
 };
-
-pub const DATA_TYPE: DataType = DataType::BF16;
 
 pub struct WeaverTreeShape {
     pub tree_budget: u32,
@@ -51,36 +47,6 @@ pub struct WeaverTreeShape {
 impl WeaverTreeShape {
     pub fn slot_count(&self) -> u32 {
         1 + self.rounds.saturating_sub(1) * self.expand_per_round
-    }
-}
-
-/// The draft's top tokens per lookahead row, best first.
-pub struct WeaverCandidates<B: Backend> {
-    ids: B::GlobalGpuBuffer,
-    logits: B::ScratchBuffer,
-    pool_size: usize,
-}
-
-impl<B: Backend> WeaverCandidates<B> {
-    /// Top-1 chain under `root` plus runner-ups at the first depths; call once the draft completed.
-    pub async fn guess(
-        &self,
-        context: &B::Context,
-        root: u32,
-        budget: usize,
-    ) -> Result<(Vec<u32>, Vec<i32>), B::Error> {
-        let ids = context.copyout::<u32>(&self.ids).await?;
-        let (mut tokens, mut parents) = (vec![root], vec![-1]);
-        let mut parent = 0;
-        for (row, width) in ids.chunks(self.pool_size).zip([3, 2, 1, 1]) {
-            let start = tokens.len();
-            tokens.extend(row.iter().take(width));
-            parents.resize(tokens.len(), parent);
-            parent = start as i32;
-        }
-        tokens.truncate(budget);
-        parents.truncate(budget);
-        Ok((tokens, parents))
     }
 }
 
@@ -107,7 +73,7 @@ pub struct Weaver<B: Backend> {
     layers: Box<[WeaverLayer<B>]>,
     readout_norm: Normalization<B>,
     readout_query_projection: Box<dyn Linear<B>>,
-    prefix_unrotation: Option<PrefixUnrotation<B>>,
+    hidden_unrotation: Option<HiddenUnrotation<B>>,
     rope: RoPE<B>,
     top_k: <B::Kernels as Kernels<B>>::RadixTopKSmall,
     top_children: <B::Kernels as Kernels<B>>::WeaverSelectKernel,
@@ -119,11 +85,6 @@ pub struct Weaver<B: Backend> {
     max_depth: u32,
     candidate_pool_size: u32,
     vocab_size: u32,
-}
-
-struct PrefixUnrotation<B: Backend> {
-    factors: Arc<B::GlobalGpuBuffer>,
-    transform: ActivationTransform<B>,
 }
 
 #[derive(Debug, Error)]
@@ -284,19 +245,8 @@ impl<B: Backend> Weaver<B> {
             context,
         )
         .await?;
-        let prefix_unrotation = readout_input_hadamard_factors
-            .map(|factors| {
-                Ok(PrefixUnrotation {
-                    factors,
-                    transform: ActivationTransform::output_rht(
-                        context,
-                        DATA_TYPE,
-                        None,
-                        HADAMARD_TRANSFORM_BLOCK_SIZE,
-                        true,
-                    )?,
-                })
-            })
+        let hidden_unrotation = readout_input_hadamard_factors
+            .map(|factors| HiddenUnrotation::new(factors, context))
             .transpose()
             .map_err(WeaverNewError::Backend)?;
         let top_k = <B::Kernels as Kernels<B>>::RadixTopKSmall::new(context).map_err(WeaverNewError::Backend)?;
@@ -317,7 +267,7 @@ impl<B: Backend> Weaver<B> {
             layers: layers.into_boxed_slice(),
             readout_norm,
             readout_query_projection,
-            prefix_unrotation,
+            hidden_unrotation,
             rope: RoPE::new(&config.rope_config, context).map_err(WeaverNewError::Backend)?,
             top_k,
             top_children,
@@ -356,15 +306,8 @@ impl<B: Backend> Weaver<B> {
             draft_hidden.subrange(hidden_row_bytes..depth as usize * hidden_row_bytes),
             prefix_hidden.subrange_mut(hidden_row_bytes..),
         );
-        if let Some(unrotation) = &self.prefix_unrotation {
-            unrotation.transform.encode_fp_in_place(
-                &mut prefix_hidden,
-                Some(&*unrotation.factors),
-                None,
-                depth,
-                self.target_model_dim,
-                command_buffer,
-            );
+        if let Some(unrotation) = &self.hidden_unrotation {
+            unrotation.encode(&mut prefix_hidden, depth, self.target_model_dim, command_buffer);
         }
         let normalized_prefix = self
             .hidden_state_norm
@@ -620,35 +563,9 @@ impl<B: Backend> Weaver<B> {
         logits: impl BufferRef<B>,
         rows: u32,
         command_buffer: &mut B::Encoder,
-    ) -> Result<WeaverCandidates<B>, WeaverEncodeError<B>> {
-        assert!(
-            logits.size() >= size_for_shape(&[rows, self.vocab_size], DATA_TYPE),
-            "draft logits do not cover the lookahead rows"
-        );
-        let shape = [rows, self.candidate_pool_size];
-        let mut ids = command_buffer
-            .context()
-            .create_buffer_gpu(size_for_shape(&shape, DataType::U32))
-            .map_err(WeaverEncodeError::Backend)?;
-        let mut candidate_logits =
-            command_buffer.allocate_scratch_for_shape(&shape, DataType::F32).map_err(WeaverEncodeError::Backend)?;
-        self.top_k
-            .encode(
-                logits,
-                &mut ids,
-                &mut candidate_logits,
-                rows,
-                self.vocab_size,
-                self.candidate_pool_size,
-                true,
-                command_buffer,
-            )
-            .map_err(WeaverEncodeError::Backend)?;
-        Ok(WeaverCandidates {
-            ids,
-            logits: candidate_logits,
-            pool_size: self.candidate_pool_size as usize,
-        })
+    ) -> Result<DraftCandidates<B>, WeaverEncodeError<B>> {
+        DraftCandidates::encode(&self.top_k, logits, rows, self.vocab_size, self.candidate_pool_size, command_buffer)
+            .map_err(WeaverEncodeError::Backend)
     }
 
     pub fn encode_tree(
@@ -656,7 +573,7 @@ impl<B: Backend> Weaver<B> {
         target_hidden: impl BufferRef<B>,
         draft_hidden: impl BufferRef<B>,
         target_embedding: &Embedding<B>,
-        candidates: &WeaverCandidates<B>,
+        candidates: &DraftCandidates<B>,
         depth_seeds: &[u64],
         root_token: impl BufferRef<B>,
         shape: WeaverTreeShape,
@@ -688,7 +605,7 @@ impl<B: Backend> Weaver<B> {
             let frontier_capacity = tree_slot_count * shape.expand_width;
             let pool_depth_count = shape.dflash_depth - 1;
             let vocab_size = self.vocab_size;
-            let WeaverCandidates {
+            let DraftCandidates {
                 ids: candidate_ids,
                 logits: candidate_logits,
                 ..
