@@ -211,9 +211,8 @@
   },
   "trymirai/Muse-Glimmer-1.5-30B-S": {
     "model": "trymirai/Muse-Glimmer-1.5-30B-S",
-    "revision": "e34a28ff623118e6225d4c0b0a74d31198d93bd5",
     "model_size": 8736544166,
-    "specdec": true,
+    "specdec": false,
     "sampling": {
       "temp": 1.0,
       "top_k": 64,
@@ -233,9 +232,8 @@
   },
   "trymirai/Muse-Glimmer-1.5-30B-XS": {
     "model": "trymirai/Muse-Glimmer-1.5-30B-XS",
-    "revision": "9a911272c3681cd0506c4409966ec8d42cece62b",
     "model_size": 6539616241,
-    "specdec": true,
+    "specdec": false,
     "sampling": {
       "temp": 1.0,
       "top_k": 64,

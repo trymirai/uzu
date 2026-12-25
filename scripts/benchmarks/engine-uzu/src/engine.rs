@@ -13,7 +13,6 @@ use uzu::{
         basic::{
             ReasoningEffort, SamplingMethod, SamplingSeed, ToolCall, ToolDescription, ToolFunction, ToolNamespace,
         },
-        model::{ModelAccessibility, ModelSource, RegistryProvider},
         session::chat::{ChatConfig, ChatContentBlock, ChatMessage, ChatReplyConfig, ChatRole},
     },
 };
@@ -41,20 +40,10 @@ impl UzuEngine {
     pub async fn new(config: &ModelConfig) -> anyhow::Result<Self> {
         let sampling = config.sampling.as_ref().map(get_sampling).transpose()?;
         let engine = Engine::new(EngineConfig::default()).await?;
-        let listed = config.revision.as_ref().map_or(config.model.as_str(), |_| "trymirai/Muse-Glimmer-1.5-30B-S");
-        let mut model = engine
-            .resolve_model(listed.to_string())
+        let model = engine
+            .resolve_model(config.model.clone())
             .await?
             .with_context(|| format!("Model not found: {}", config.model))?;
-        if let Some(revision) = &config.revision {
-            model.identifier = config.model.clone();
-            model.accessibility = ModelAccessibility::OnDevice {
-                source: ModelSource::Registry {
-                    commit_hash: revision.clone(),
-                    provider: RegistryProvider::HuggingFace,
-                },
-            };
-        }
         ensure!(model.is_on_device(), "Uzu benchmarks require an on-device model");
 
         if model.is_downloadable() {

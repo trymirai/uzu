@@ -14,7 +14,6 @@ pub struct Args {
 #[serde(deny_unknown_fields)]
 pub struct ModelConfig {
     pub model: String,
-    pub revision: Option<String>,
     pub specdec: Option<bool>,
     pub sampling: Option<BenchSampling>,
     #[expect(dead_code, reason = "callers apply the mapping before they send a request")]
