@@ -318,6 +318,7 @@ impl<B: Backend> VisionModel<B> {
             let projection = VisionProjection::new(
                 data_type,
                 projection_config,
+                // The projection config has no activation of its own: as in lalamo, it reuses the merger's
                 &config.encoder_config.merger_mlp_config.activation,
                 &parameter_tree.subtree("projection"),
                 config.encoder_config.output_dim,
