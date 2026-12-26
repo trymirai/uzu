@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBufferEncoding, GpuBuffer, Kernels,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, GpuBuffer, Kernels, Subbuffer,
         gpu_types::{
             qkv_norm::{QKVL2Op, QKVNormParams},
             rope::RoPEKind,
@@ -24,6 +24,7 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         batch_topology::{BatchKind, BatchTopology},
+        cell_grid::CellGrid,
         convolution::ConvolutionNewError,
         linear::{InputRhtParameters, Linear, LinearBlockError, LinearEncodeError},
         mixer::{
@@ -36,7 +37,7 @@ use crate::{
         residual::SublayerInput,
     },
     safetensors::{ParameterLoaderError, ParameterTree},
-    utils::maybe_mut::MaybeMut,
+    utils::{maybe_mut::MaybeMut, size_for_shape::size_for_shape},
 };
 
 mod indexer;
@@ -75,7 +76,7 @@ pub struct Attention<B: Backend> {
 }
 
 enum Projections<'a, B: Backend> {
-    Fused(B::ScratchBuffer),
+    Fused(Subbuffer<'a, B::ScratchBuffer, false>),
     Stacked(&'a StackedProjection<B>, StackedProjections<B>),
 }
 
@@ -394,178 +395,224 @@ impl<B: Backend> Attention<B> {
         &self,
         hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
-        mut state: Option<MaybeMut<AttentionState<B>>>,
+        state: Option<MaybeMut<AttentionState<B>>>,
         command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, AttentionEncodeError<B>> {
         let suffix_length = batch_dim.size();
+        let qkvg;
         let projections = match (&self.stacked, hidden) {
             (Some(stacked), hidden) => Projections::Stacked(
                 stacked,
                 stacked.project(self.projection.as_ref(), hidden, suffix_length, command_buffer)?,
             ),
             (None, SublayerInput::Single(hidden)) => {
-                Projections::Fused(self.projection.encode(hidden, suffix_length, command_buffer)?)
+                qkvg = self.projection.encode(hidden, suffix_length, command_buffer)?;
+                Projections::Fused(qkvg.subrange(..))
             },
             (None, SublayerInput::StackedQkv(_)) => unreachable!("rejected in TransformerLayer::new"),
         };
-        let query_projection = match &projections {
-            Projections::Fused(qkvg) => qkvg,
-            Projections::Stacked(_, projections) => &projections.query,
+        let attention_output = self.attend_projected(&projections, batch_dim, state, command_buffer)?;
+        Ok(self.out_projection.encode(attention_output, suffix_length, command_buffer)?)
+    }
+
+    /// Attends within each window as within a separate image. `hidden` has the rows of the windows one after another.
+    pub fn encode_windows(
+        &self,
+        hidden: B::ScratchBuffer,
+        windows: &[CellGrid],
+        command_buffer: &mut B::Encoder,
+    ) -> Result<B::ScratchBuffer, AttentionEncodeError<B>> {
+        assert!(self.stacked.is_none(), "window attention doesn't support stacked projections");
+
+        let command_buffer = &mut *command_buffer.debug_group("window attention");
+        let row_count = windows.iter().map(|window| window.cell_count()).sum::<u32>();
+        let qkvg = self.projection.encode(hidden, row_count, command_buffer)?;
+        let mut output = command_buffer
+            .allocate_scratch_for_shape(&[row_count, self.num_q_heads, self.head_dim], self.data_type)
+            .map_err(AttentionEncodeError::Backend)?;
+
+        let qkvg_row_size = size_for_shape(&[self.projection_dim], self.data_type);
+        let output_row_size = size_for_shape(&[self.num_q_heads, self.head_dim], self.data_type);
+        let mut start = 0;
+        for &window in windows {
+            let window_rows = window.cell_count();
+            let end = start + window_rows as usize;
+            let window_output = self.attend_projected(
+                &Projections::Fused(qkvg.subrange(start * qkvg_row_size..end * qkvg_row_size)),
+                &BatchTopology::image(window, 0..window_rows),
+                None,
+                command_buffer,
+            )?;
+            command_buffer.encode_copy(
+                window_output.subrange(..window_rows as usize * output_row_size),
+                output.subrange_mut(start * output_row_size..end * output_row_size),
+            );
+            start = end;
+        }
+
+        Ok(self.out_projection.encode(output, row_count, command_buffer)?)
+    }
+
+    /// Attention between the input and output projections
+    fn attend_projected(
+        &self,
+        projections: &Projections<'_, B>,
+        batch_dim: &BatchTopology<B>,
+        mut state: Option<MaybeMut<AttentionState<B>>>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<B::ScratchBuffer, AttentionEncodeError<B>> {
+        let suffix_length = batch_dim.size();
+        let query_projection = match projections {
+            Projections::Fused(qkvg) => *qkvg,
+            Projections::Stacked(_, projections) => projections.query.subrange(..),
         };
 
         let gate = self
             .has_gate
             .then(|| query_projection.subrange(self.gate_offset as usize * self.data_type.size_in_bytes()..));
 
-        let attention_output = {
-            // Allocated before the indexer so they can't alias the block scores RadixTopK still reads (a false barrier).
-            let query_count = self.num_q_heads as usize * suffix_length as usize;
-            let mut queries = command_buffer
-                .allocate_scratch(query_count * self.head_dim as usize)
-                .map_err(AttentionEncodeError::Backend)?;
-            let mut query_scales = command_buffer
-                .allocate_scratch(query_count * DataType::BF16.size_in_bytes())
-                .map_err(AttentionEncodeError::Backend)?;
-            let key_blocks = if let Some(indexer) = &self.indexer {
-                let Some(MaybeMut::Mut(state)) = state.as_mut() else {
-                    panic!("sparse attention requires mutable state");
-                };
-                let Projections::Fused(qkvg) = &projections else {
-                    unreachable!("rejected in Self::from_parts")
-                };
-                let cache = state.cache();
-                let indexer_offset = ((self.num_q_heads + 2 * self.num_groups) * self.head_dim) as usize;
-                indexer
-                    .encode(
-                        state.indexer.as_mut().expect("missing indexer state"),
-                        qkvg.subrange(indexer_offset * self.data_type.size_in_bytes()..),
-                        self.projection_dim,
-                        self.rope.as_ref().unwrap(),
-                        batch_dim,
-                        cache,
-                        command_buffer,
-                    )
-                    .map_err(AttentionEncodeError::Backend)?
-            } else {
-                None
+        // Allocated before the indexer so they can't alias the block scores RadixTopK still reads (a false barrier).
+        let query_count = self.num_q_heads as usize * suffix_length as usize;
+        let mut queries = command_buffer
+            .allocate_scratch(query_count * self.head_dim as usize)
+            .map_err(AttentionEncodeError::Backend)?;
+        let mut query_scales = command_buffer
+            .allocate_scratch(query_count * DataType::BF16.size_in_bytes())
+            .map_err(AttentionEncodeError::Backend)?;
+        let key_blocks = if let Some(indexer) = &self.indexer {
+            let Some(MaybeMut::Mut(state)) = state.as_mut() else {
+                panic!("sparse attention requires mutable state");
             };
-            let mut scratch_kv;
-            let (mut kv, cache, conv_state) = match state {
-                Some(MaybeMut::Mut(state)) => {
-                    let cache = state.cache();
-                    (MaybeMut::Mut(&mut state.kv), cache, state.conv.as_mut())
-                },
-                Some(MaybeMut::Const(state)) => (MaybeMut::Const(&state.kv), state.cache(), None),
-                None => {
-                    assert!(self.num_kv_heads.is_some(), "stateless query-only attention");
-                    assert!(batch_dim.is_flat(), "stateless attention doesn't support trie");
-                    scratch_kv = KVCache::allocate_scratch(self.kernel.kv_layout(), suffix_length, command_buffer)
-                        .map_err(AttentionEncodeError::Backend)?;
-                    (MaybeMut::Mut(&mut scratch_kv), KVCacheState::new(0, self.ring_capacity), None)
-                },
+            let Projections::Fused(qkvg) = projections else {
+                unreachable!("rejected in Self::from_parts")
             };
-
-            let trie = batch_dim.nodes();
-            let (prepare, prepare_kv_only) = if trie.is_some() {
-                (&self.prepare_trie, &self.prepare_kv_only_trie)
-            } else {
-                (&self.prepare, &self.prepare_kv_only)
-            };
-            let mut relative_logits_buffer;
-            let (sinks, relative_logits) = match &projections {
-                Projections::Fused(qkvg) => {
-                    self.prepare(
-                        prepare,
-                        qkvg,
-                        self.projection_dim,
-                        Some((&mut queries, &mut query_scales)),
-                        None,
-                        &mut kv,
-                        cache,
-                        batch_dim.kind(),
-                        suffix_length,
-                        trie,
-                        self.qkv_norm_scales[1].as_ref(),
-                        command_buffer,
-                    );
-                    (self.sinks.as_ref().map(|sinks| (sinks as &dyn GpuBuffer<B>).subrange(..)), None)
-                },
-                Projections::Stacked(stacked, projections) => {
-                    if let MaybeMut::Mut(kv) = &mut kv {
-                        let key_values = stacked
-                            .encode_key_values(projections, conv_state, batch_dim, command_buffer)
-                            .map_err(AttentionEncodeError::Backend)?;
-                        self.prepare(
-                            prepare_kv_only,
-                            &key_values,
-                            2 * stacked.key_value_dim,
-                            None,
-                            None,
-                            &mut MaybeMut::Mut(&mut **kv),
-                            cache,
-                            batch_dim.kind(),
-                            suffix_length,
-                            trie,
-                            self.qkv_norm_scales[1].as_ref(),
-                            command_buffer,
-                        );
-                    }
-                    relative_logits_buffer = command_buffer
-                        .allocate_scratch_for_shape(
-                            &[suffix_length, self.num_q_heads, stacked.relative_bias.extent],
-                            DataType::BF16,
-                        )
-                        .map_err(AttentionEncodeError::Backend)?;
-                    self.prepare(
-                        prepare,
-                        &projections.query,
-                        self.projection_dim,
-                        Some((&mut queries, &mut query_scales)),
-                        Some((&stacked.relative_profiles, &mut relative_logits_buffer)),
-                        &mut MaybeMut::Const(&*kv),
-                        cache,
-                        batch_dim.kind(),
-                        suffix_length,
-                        trie,
-                        self.qkv_norm_scales[1].as_ref(),
-                        command_buffer,
-                    );
-                    (
-                        Some(stacked.sinks(projections)),
-                        Some((&relative_logits_buffer as &dyn GpuBuffer<B>).subrange(..)),
-                    )
-                },
-            };
-
-            let input = AttentionInput {
-                query_codes: &queries,
-                query_scales: &query_scales,
-                k_codes: kv.k_codes.as_ref(),
-                k_scales: kv.k_scales.as_ref(),
-                v_codes: kv.v_codes.as_ref(),
-                v_scales: kv.v_scales.as_ref(),
-            };
-            self.kernel
+            let cache = state.cache();
+            let indexer_offset = ((self.num_q_heads + 2 * self.num_groups) * self.head_dim) as usize;
+            indexer
                 .encode(
-                    input,
-                    AttentionArguments {
-                        suffix_length,
-                        trie,
-                        key_blocks: key_blocks.as_ref().map(|blocks| KeyBlocks {
-                            query_blocks: &blocks.query_blocks,
-                            blocks_per_query: blocks.blocks_per_query,
-                        }),
-                        sinks,
-                        cache,
-                        gate,
-                        relative_logits,
-                    },
+                    state.indexer.as_mut().expect("missing indexer state"),
+                    qkvg.subrange(indexer_offset * self.data_type.size_in_bytes()..),
+                    self.projection_dim,
+                    self.rope.as_ref().unwrap(),
+                    batch_dim,
+                    cache,
                     command_buffer,
                 )
-                .map_err(AttentionEncodeError::Kernel)?
+                .map_err(AttentionEncodeError::Backend)?
+        } else {
+            None
+        };
+        let mut scratch_kv;
+        let (mut kv, cache, conv_state) = match state {
+            Some(MaybeMut::Mut(state)) => {
+                let cache = state.cache();
+                (MaybeMut::Mut(&mut state.kv), cache, state.conv.as_mut())
+            },
+            Some(MaybeMut::Const(state)) => (MaybeMut::Const(&state.kv), state.cache(), None),
+            None => {
+                assert!(self.num_kv_heads.is_some(), "stateless query-only attention");
+                assert!(batch_dim.is_flat(), "stateless attention doesn't support trie");
+                scratch_kv = KVCache::allocate_scratch(self.kernel.kv_layout(), suffix_length, command_buffer)
+                    .map_err(AttentionEncodeError::Backend)?;
+                (MaybeMut::Mut(&mut scratch_kv), KVCacheState::new(0, self.ring_capacity), None)
+            },
         };
 
-        Ok(self.out_projection.encode(attention_output, suffix_length, command_buffer)?)
+        let trie = batch_dim.nodes();
+        let (prepare, prepare_kv_only) = if trie.is_some() {
+            (&self.prepare_trie, &self.prepare_kv_only_trie)
+        } else {
+            (&self.prepare, &self.prepare_kv_only)
+        };
+        let mut relative_logits_buffer;
+        let (sinks, relative_logits) = match projections {
+            Projections::Fused(qkvg) => {
+                self.prepare(
+                    prepare,
+                    *qkvg,
+                    self.projection_dim,
+                    Some((&mut queries, &mut query_scales)),
+                    None,
+                    &mut kv,
+                    cache,
+                    batch_dim.kind(),
+                    suffix_length,
+                    trie,
+                    self.qkv_norm_scales[1].as_ref(),
+                    command_buffer,
+                );
+                (self.sinks.as_ref().map(|sinks| (sinks as &dyn GpuBuffer<B>).subrange(..)), None)
+            },
+            Projections::Stacked(stacked, projections) => {
+                if let MaybeMut::Mut(kv) = &mut kv {
+                    let key_values = stacked
+                        .encode_key_values(projections, conv_state, batch_dim, command_buffer)
+                        .map_err(AttentionEncodeError::Backend)?;
+                    self.prepare(
+                        prepare_kv_only,
+                        &key_values,
+                        2 * stacked.key_value_dim,
+                        None,
+                        None,
+                        &mut MaybeMut::Mut(&mut **kv),
+                        cache,
+                        batch_dim.kind(),
+                        suffix_length,
+                        trie,
+                        self.qkv_norm_scales[1].as_ref(),
+                        command_buffer,
+                    );
+                }
+                relative_logits_buffer = command_buffer
+                    .allocate_scratch_for_shape(
+                        &[suffix_length, self.num_q_heads, stacked.relative_bias.extent],
+                        DataType::BF16,
+                    )
+                    .map_err(AttentionEncodeError::Backend)?;
+                self.prepare(
+                    prepare,
+                    &projections.query,
+                    self.projection_dim,
+                    Some((&mut queries, &mut query_scales)),
+                    Some((&stacked.relative_profiles, &mut relative_logits_buffer)),
+                    &mut MaybeMut::Const(&*kv),
+                    cache,
+                    batch_dim.kind(),
+                    suffix_length,
+                    trie,
+                    self.qkv_norm_scales[1].as_ref(),
+                    command_buffer,
+                );
+                (Some(stacked.sinks(projections)), Some((&relative_logits_buffer as &dyn GpuBuffer<B>).subrange(..)))
+            },
+        };
+
+        let input = AttentionInput {
+            query_codes: &queries,
+            query_scales: &query_scales,
+            k_codes: kv.k_codes.as_ref(),
+            k_scales: kv.k_scales.as_ref(),
+            v_codes: kv.v_codes.as_ref(),
+            v_scales: kv.v_scales.as_ref(),
+        };
+        self.kernel
+            .encode(
+                input,
+                AttentionArguments {
+                    suffix_length,
+                    trie,
+                    key_blocks: key_blocks.as_ref().map(|blocks| KeyBlocks {
+                        query_blocks: &blocks.query_blocks,
+                        blocks_per_query: blocks.blocks_per_query,
+                    }),
+                    sinks,
+                    cache,
+                    gate,
+                    relative_logits,
+                },
+                command_buffer,
+            )
+            .map_err(AttentionEncodeError::Kernel)
     }
 
     /// Appends `batch_dim` rows of projected keys and values, `row_stride` elements apart.

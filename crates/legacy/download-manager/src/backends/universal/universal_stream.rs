@@ -40,13 +40,26 @@ impl UniversalStream {
         completion: TokioOneshotSender<()>,
     ) -> Self {
         Self {
-            client: Client::new(),
+            client: Self::client(),
             config,
             generation,
             events,
             pause,
             completion,
         }
+    }
+
+    fn client() -> Client {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            Client::builder()
+                .http2_adaptive_window(true)
+                .build()
+                .expect("the HTTP client is built from constant settings")
+        }
+        // The browser manages the connection itself.
+        #[cfg(target_family = "wasm")]
+        Client::new()
     }
 
     pub async fn run(mut self) {

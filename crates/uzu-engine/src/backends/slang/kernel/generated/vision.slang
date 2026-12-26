@@ -9,6 +9,11 @@ struct AlphaBackground {
   uint dark[3];
 };
 
+struct BilinearTap {
+  uint cells[2];
+  float weights[2];
+};
+
 enum ColorChannel : uint32_t {
   Red = 0,
   Green = 1,
