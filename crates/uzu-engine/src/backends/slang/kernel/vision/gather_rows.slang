@@ -7,8 +7,9 @@ import definitions;
   StructuredBuffer<uint32_t> row_indices,
   RWStructuredBuffer<T> output,
   uint32_t row_size,
-  uint32_t length,
-  [[Axis("length / 4", "256")]] uint32_t output_index,
+  uint32_t row_count,
+  [[Axis("row_size / 4", "128")]] uint32_t channel_index,
+  [[Axis("row_count", "1")]] uint32_t row,
 ) {
   // TODO
 }

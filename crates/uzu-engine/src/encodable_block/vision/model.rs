@@ -559,7 +559,7 @@ impl<B: Backend> VisionModel<B> {
             let patches_size = size_for_shape(&[row_count, model_dim], self.data_type);
             command_buffer.encode_fill(output.subrange_mut(patches_size..), 0);
         }
-        self.gather_rows.encode(stream, &row_indices, &mut output, model_dim, row_count * model_dim, command_buffer);
+        self.gather_rows.encode(stream, &row_indices, &mut output, model_dim, row_count, command_buffer);
         Ok(output)
     }
 

@@ -6,11 +6,12 @@ import definitions;
   Ptr<uint, Access.Read> row_indices,
   Ptr<T, Access.ReadWrite> output,
   uint row_size,
-  uint length,
-  [[Axis("length / 4", "256")]] uint output_index,
+  uint row_count,
+  [[Axis("row_size / 4", "128")]] uint channel_index,
+  [[Axis("row_count", "1")]] uint row,
 ) {
   // Each thread copies 4 consecutive elements; row_size must be a multiple of 4
-  let first_element = output_index * 4;
-  let source = row_indices[first_element / row_size] * row_size + first_element % row_size;
-  store_float4_aligned(output, first_element, load_float4_aligned(input, source));
+  let channel = channel_index * 4;
+  let source = row_indices[row] * row_size + channel;
+  store_float4_aligned(output, row * row_size + channel, load_float4_aligned(input, source));
 }

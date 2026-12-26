@@ -20,7 +20,7 @@ fn check_gather_rows<B: Backend>() {
     let indices = create_buffer_with_data::<B, _>(&ctx, &row_indices);
     let mut output = create_buffer::<B, bf16>(&ctx, length);
     let kernel = <B::Kernels as Kernels<B>>::VisionGatherRowsKernel::new(&ctx, DataType::BF16).unwrap();
-    kernel.encode(&input, &indices, &mut output, ROW_SIZE as u32, length as u32, &mut commands);
+    kernel.encode(&input, &indices, &mut output, ROW_SIZE as u32, row_indices.len() as u32, &mut commands);
     submit_command_buffer(commands);
 
     let expected: Vec<_> =

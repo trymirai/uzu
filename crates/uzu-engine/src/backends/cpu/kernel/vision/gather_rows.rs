@@ -11,14 +11,13 @@ pub fn vision_gather_rows<T: DataTypeRepr>(
     row_indices: *const u32,
     output: *mut T,
     row_size: u32,
-    length: u32,
+    row_count: u32,
 ) {
-    for output_index in 0..length {
-        let row = (output_index / row_size) as usize;
-        let channel = (output_index % row_size) as usize;
+    let row_size = row_size as usize;
+    for row in 0..row_count as usize {
         unsafe {
             let source_row = *row_indices.add(row) as usize;
-            *output.add(output_index as usize) = *input.add(source_row * row_size as usize + channel);
+            input.add(source_row * row_size).copy_to_nonoverlapping(output.add(row * row_size), row_size);
         }
     }
 }
