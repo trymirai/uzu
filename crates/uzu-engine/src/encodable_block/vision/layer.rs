@@ -3,7 +3,7 @@ use thiserror::Error;
 use crate::{
     backends::{
         Backend,
-        common::{BufferMut, BufferRef, CommandBufferEncoding, Kernels, kernel::TensorAddScaleKernel},
+        common::{CommandBufferEncoding, Kernels, kernel::TensorAddScaleKernel},
     },
     config::{
         token_mixer::attention::AttentionConfig,
@@ -27,7 +27,6 @@ use crate::{
         vision::head_padding::{HeadPaddedLinear, PaddedSide, linear_rows_count},
     },
     safetensors::ParameterTree,
-    utils::size_for_shape::size_for_shape,
 };
 
 #[derive(Debug, Error)]
@@ -69,7 +68,6 @@ pub struct VisionLayer<B: Backend> {
     pre_mlp_norm: Normalization<B>,
     mlp: UngatedMlp<B>,
     residual_add: <B::Kernels as Kernels<B>>::TensorAddScaleKernel,
-    data_type: DataType,
     model_dim: u32,
 }
 
@@ -155,7 +153,6 @@ impl<B: Backend> VisionLayer<B> {
             pre_mlp_norm,
             mlp,
             residual_add,
-            data_type,
             model_dim,
         })
     }
@@ -179,7 +176,9 @@ impl<B: Backend> VisionLayer<B> {
             .map_err(VisionLayerEncodeError::Backend)?;
 
         let attention = match windows {
-            Some(windows) => self.attend_windows(&hidden, windows, command_buffer)?,
+            Some(windows) => {
+                self.attention.encode_windows(hidden, windows, command_buffer).map_err(MixerEncodeError::from)?
+            },
             None => self.attention.encode(SublayerInput::Single(hidden), batch_dim, None, command_buffer)?,
         };
 
@@ -211,50 +210,6 @@ impl<B: Backend> VisionLayer<B> {
         );
 
         Ok(stream)
-    }
-
-    /// Runs attention over each window as over a separate image.
-    fn attend_windows(
-        &self,
-        hidden: &B::ScratchBuffer,
-        windows: &[CellGrid],
-        command_buffer: &mut B::Encoder,
-    ) -> Result<B::ScratchBuffer, VisionLayerEncodeError<B>> {
-        let row_size = size_for_shape(&[self.model_dim], self.data_type);
-        let row_count = windows.iter().map(|window| window.cell_count()).sum::<u32>();
-        let mut output = command_buffer
-            .allocate_scratch_for_shape(&[row_count, self.model_dim], self.data_type)
-            .map_err(VisionLayerEncodeError::Backend)?;
-
-        let mut start = 0;
-        for &window in windows {
-            let window_rows = window.cell_count();
-            let linear_rows = linear_rows_count(window_rows);
-            let window_size = window_rows as usize * row_size;
-            let mut window_hidden = command_buffer
-                .allocate_scratch_for_shape(&[linear_rows, self.model_dim], self.data_type)
-                .map_err(VisionLayerEncodeError::Backend)?;
-
-            let hidden_src = hidden.subrange(start..start + window_size);
-            let hidden_dst = window_hidden.subrange_mut(..window_size);
-            command_buffer.encode_copy(hidden_src, hidden_dst);
-            if linear_rows > window_rows {
-                command_buffer.encode_fill(window_hidden.subrange_mut(window_size..), 0);
-            }
-
-            let attention = self.attention.encode(
-                SublayerInput::Single(window_hidden),
-                &BatchTopology::image(window, 0..window_rows),
-                None,
-                command_buffer,
-            )?;
-            let attn_src = attention.subrange(..window_size);
-            let attn_dst = output.subrange_mut(start..start + window_size);
-            command_buffer.encode_copy(attn_src, attn_dst);
-
-            start += window_size;
-        }
-        Ok(output)
     }
 
     async fn load_padded_attention(
