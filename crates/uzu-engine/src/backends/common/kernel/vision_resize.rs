@@ -56,8 +56,8 @@ fn sinc(x: f32) -> f32 {
     }
 }
 
-/// Source pixels that one target pixel reads along one axis, and what their filter weights need.
-struct ResizeTaps {
+/// Source pixels that one target pixel reads along one axis, and how the filter is placed over them.
+struct ResizeWindow {
     /// First source pixel of the window
     first: u32,
 
@@ -69,18 +69,15 @@ struct ResizeTaps {
 
     /// Filter stretch: the source / target ratio when downscaling, so the filter also smooths against aliasing. 1 when upscaling
     scale: f32,
-
-    /// Sum of the raw weights over the window, to normalize them to 1 also where the image edge clamps the window
-    weight_sum: f32,
 }
 
-/// Taps of target pixel `target` when `source_size` pixels are resized to `target_size` along one axis.
-fn resize_taps(
+/// Window of target pixel `target` when `source_size` pixels are resized to `target_size` along one axis.
+fn resize_window(
     filter: ResizeFilter,
     target: u32,
     source_size: u32,
     target_size: u32,
-) -> ResizeTaps {
+) -> ResizeWindow {
     let ratio = source_size as f32 / target_size as f32;
     let scale = ratio.max(1.0);
     let support = filter.support() * scale;
@@ -88,27 +85,12 @@ fn resize_taps(
 
     let first = ((input - support).floor() as i32).clamp(0, source_size as i32 - 1) as u32;
     let end = ((input + support).ceil() as i32).clamp(first as i32 + 1, source_size as i32) as u32;
-    let center = input - 0.5;
-    let mut weight_sum = 0.0;
-    for source in first..end {
-        weight_sum += filter.weight((source as f32 - center) / scale);
-    }
-    ResizeTaps {
+    ResizeWindow {
         first,
         end,
-        center,
+        center: input - 0.5,
         scale,
-        weight_sum,
     }
-}
-
-/// Normalized weight of source pixel `source` from the window of `taps`; the weights of a window sum to 1
-fn resize_weight(
-    filter: ResizeFilter,
-    taps: &ResizeTaps,
-    source: u32,
-) -> f32 {
-    filter.weight((source as f32 - taps.center) / taps.scale) / taps.weight_sum
 }
 
 /// Windows and weights of all target pixels along one axis, as `VisionImagePreprocess` reads them.
@@ -129,16 +111,23 @@ impl ResizeTable {
         source_size: u32,
         target_size: u32,
     ) -> Self {
-        let taps: Vec<ResizeTaps> =
-            (0..target_size).map(|target| resize_taps(filter, target, source_size, target_size)).collect();
-        let window_capacity = taps.iter().map(|taps| taps.end - taps.first).max().unwrap_or(1);
+        let resize_windows: Vec<ResizeWindow> =
+            (0..target_size).map(|target| resize_window(filter, target, source_size, target_size)).collect();
+        let window_capacity = resize_windows.iter().map(|window| window.end - window.first).max().unwrap_or(1);
 
-        let mut windows = Vec::with_capacity(2 * taps.len());
-        let mut weights = vec![0.0; taps.len() * window_capacity as usize];
-        for (target_weights, taps) in weights.chunks_exact_mut(window_capacity as usize).zip(&taps) {
-            windows.extend([taps.first, taps.end]);
-            for (weight, source) in target_weights.iter_mut().zip(taps.first..taps.end) {
-                *weight = resize_weight(filter, taps, source);
+        let mut windows = Vec::with_capacity(2 * resize_windows.len());
+        let mut weights = vec![0.0; resize_windows.len() * window_capacity as usize];
+        for (target_weights, window) in weights.chunks_exact_mut(window_capacity as usize).zip(&resize_windows) {
+            windows.extend([window.first, window.end]);
+            let target_weights = &mut target_weights[..(window.end - window.first) as usize];
+            let mut weight_sum = 0.0;
+            for (weight, source) in target_weights.iter_mut().zip(window.first..window.end) {
+                *weight = filter.weight((source as f32 - window.center) / window.scale);
+                weight_sum += *weight;
+            }
+            // The weights of a window sum to 1, also where the image edge clamps the window
+            for weight in target_weights {
+                *weight /= weight_sum;
             }
         }
 
