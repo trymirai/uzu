@@ -3,7 +3,10 @@ use thiserror::Error;
 use crate::{
     backends::{
         Backend,
-        common::{BufferMut, CommandBufferEncoding, Kernels, kernel::VisionPositionEmbeddingKernel},
+        common::{
+            BufferMut, CommandBufferEncoding, Kernels,
+            kernel::{VisionPositionEmbeddingKernel, vision_position_table::position_taps},
+        },
     },
     config::vision::encoder::{
         VisionPositionEmbeddingConfig, VisionPositionEmbeddingGridOrder, VisionPositionEmbeddingPadding,
@@ -29,6 +32,9 @@ pub struct VisionPositionEmbedding<B: Backend> {
     table: B::GlobalGpuBuffer,
     side: u32,
     model_dim: u32,
+    align_corners: bool,
+    zero_padding: bool,
+    width_height_order: bool,
     kernel: <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel,
 }
 
@@ -59,18 +65,16 @@ impl<B: Backend> VisionPositionEmbedding<B> {
             VisionPositionEmbeddingGridOrder::HeightWidth => false,
             VisionPositionEmbeddingGridOrder::WidthHeight => true,
         };
-        let kernel = <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(
-            context,
-            data_type,
-            config.align_corners,
-            zero_padding,
-            width_height_order,
-        )
-        .map_err(VisionPositionEmbeddingNewError::Backend)?;
+        let kernel =
+            <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(context, data_type, width_height_order)
+                .map_err(VisionPositionEmbeddingNewError::Backend)?;
         Ok(Self {
             table: tree.read_buffer("table", &[num_positions, model_dim], data_type).await?,
             side,
             model_dim,
+            align_corners: config.align_corners,
+            zero_padding,
+            width_height_order,
             kernel,
         })
     }
@@ -80,11 +84,22 @@ impl<B: Backend> VisionPositionEmbedding<B> {
         stream: impl BufferMut<B>,
         grid: CellGrid,
         command_buffer: &mut B::Encoder,
-    ) {
+    ) -> Result<(), B::Error> {
         let command_buffer = &mut *command_buffer.debug_group("vision embedding encode");
+        let (lookup_width, lookup_height) = if self.width_height_order {
+            (grid.height, grid.width)
+        } else {
+            (grid.width, grid.height)
+        };
+        let x_taps = position_taps(lookup_width, self.side, self.align_corners, self.zero_padding);
+        let y_taps = position_taps(lookup_height, self.side, self.align_corners, self.zero_padding);
+        let x_taps = command_buffer.allocate_constant_from_slice(&x_taps)?;
+        let y_taps = command_buffer.allocate_constant_from_slice(&y_taps)?;
         self.kernel.encode(
             &self.table,
             stream,
+            &x_taps,
+            &y_taps,
             self.side,
             grid.width,
             grid.height,
@@ -93,5 +108,6 @@ impl<B: Backend> VisionPositionEmbedding<B> {
             grid.cell_count() * self.model_dim,
             command_buffer,
         );
+        Ok(())
     }
 }

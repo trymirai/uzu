@@ -413,7 +413,7 @@ impl<B: Backend> VisionModel<B> {
 
         // embeddings
         let mut stream = self.patch_emb.encode(patches, linear_rows, command_buffer)?;
-        self.pos_emb.encode(&mut stream, grid, command_buffer);
+        self.pos_emb.encode(&mut stream, grid, command_buffer).map_err(VisionEncodeError::Backend)?;
         if let Some(cls_emb) = &self.cls_emb {
             stream = self.prepend_class_token(cls_emb, &stream, linear_rows, command_buffer)?;
         }

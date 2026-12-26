@@ -16,6 +16,11 @@ typedef struct {
   uint32_t dark[3];
 } AlphaBackground;
 
+typedef struct {
+  uint32_t cells[2];
+  float weights[2];
+} BilinearTap;
+
 enum class ColorChannel : uint32_t {
   Red = 0,
   Green = 1,

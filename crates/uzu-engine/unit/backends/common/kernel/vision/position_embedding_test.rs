@@ -3,7 +3,11 @@ use uzu_engine_macros::uzu_test;
 
 use super::patch_order::patch_order;
 use crate::{
-    backends::common::{Backend, Context, Kernels, kernel::VisionPositionEmbeddingKernel},
+    backends::common::{
+        Backend, CommandBufferEncoding, Context, Kernels,
+        gpu_types::vision::BilinearTap,
+        kernel::{VisionPositionEmbeddingKernel, vision_position_table::position_taps},
+    },
     data_type::DataType,
     tests::helpers::{buffer_to_vec, create_buffer_with_data, create_context, for_each_backend, submit_command_buffer},
 };
@@ -20,9 +24,23 @@ fn check_position_embedding<B: Backend>() {
         (0..9 * MODEL_DIM).map(|i| bf16::from_f32((i / MODEL_DIM) as f32 + 0.25 * (i % MODEL_DIM) as f32)).collect();
     let table = create_buffer_with_data::<B, _>(&ctx, &table);
     let mut stream = create_buffer_with_data::<B, _>(&ctx, &[bf16::ONE; PATCH_COUNT * MODEL_DIM]);
-    let pos = <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(&ctx, DataType::BF16, true, false, false)
-        .unwrap();
-    pos.encode(&table, &mut stream, 3, 4, 6, 2, MODEL_DIM as u32, (PATCH_COUNT * MODEL_DIM) as u32, &mut commands);
+    let x_taps = commands.allocate_constant_from_slice(&position_taps(4, 3, true, false)).unwrap();
+    let y_taps = commands.allocate_constant_from_slice(&position_taps(6, 3, true, false)).unwrap();
+    let pos = <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(&ctx, DataType::BF16, false).unwrap();
+    pos.encode(
+        &table,
+        &mut stream,
+        &x_taps,
+        &y_taps,
+        3,
+        4,
+        6,
+        2,
+        MODEL_DIM as u32,
+        (PATCH_COUNT * MODEL_DIM) as u32,
+        &mut commands,
+    );
+    drop((x_taps, y_taps));
     submit_command_buffer(commands);
 
     // Resize the 3x3 table to 4x6: the columns land on x = 0, 2/3, 4/3, 2 and the rows on y = 0, 2/5, .., 2.
@@ -77,17 +95,24 @@ fn check_resize<B: Backend>(
     let table_buffer = create_buffer_with_data::<B, _>(&ctx, &table);
     let length = grid_width * grid_height * MODEL_DIM;
     let mut stream = create_buffer_with_data::<B, _>(&ctx, &vec![bf16::ONE; length]);
-    let kernel = <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(
-        &ctx,
-        DataType::BF16,
-        align_corners,
-        zero_padding,
-        width_height_order,
-    )
-    .unwrap();
+    let (lookup_width, lookup_height) = if width_height_order {
+        (grid_height, grid_width)
+    } else {
+        (grid_width, grid_height)
+    };
+    let [x_taps, y_taps] = [lookup_width, lookup_height].map(|count| {
+        commands
+            .allocate_constant_from_slice(&position_taps(count as u32, SIDE as u32, align_corners, zero_padding))
+            .unwrap()
+    });
+    let kernel =
+        <B::Kernels as Kernels<B>>::VisionPositionEmbeddingKernel::new(&ctx, DataType::BF16, width_height_order)
+            .unwrap();
     kernel.encode(
         &table_buffer,
         &mut stream,
+        &x_taps,
+        &y_taps,
         SIDE as u32,
         grid_width as u32,
         grid_height as u32,
@@ -96,16 +121,12 @@ fn check_resize<B: Backend>(
         length as u32,
         &mut commands,
     );
+    drop((x_taps, y_taps));
     submit_command_buffer(commands);
 
     let stream = buffer_to_vec::<B, bf16>(&ctx, &stream);
     let order = patch_order(grid_width, grid_height, merge_size);
     // Table lookup position (x, y) of each patch in raster order, `torch.meshgrid(xs, ys, indexing="xy")` when swapped
-    let (lookup_width, lookup_height) = if width_height_order {
-        (grid_height, grid_width)
-    } else {
-        (grid_width, grid_height)
-    };
     let lookup: Vec<_> = (0..lookup_height).flat_map(|y| (0..lookup_width).map(move |x| (x, y))).collect();
     for ((px, py), actual) in order.into_iter().zip(stream.as_chunks::<MODEL_DIM>().0) {
         let (x, y) = lookup[py * grid_width + px];
@@ -152,4 +173,23 @@ fn vision_position_embedding_resize() {
             }
         }
     }
+}
+
+#[uzu_test]
+fn vision_position_taps() {
+    let tap = |cells, weights| BilinearTap {
+        cells,
+        weights,
+    };
+    // 4 patches over 2 cells land on -1/4, 1/4, 3/4, 5/4
+    let inner = [tap([0, 1], [0.75, 0.25]), tap([0, 1], [0.25, 0.75])];
+    // Cells outside the table weigh nothing
+    let zeros = [tap([0, 0], [0.0, 0.75]), inner[0], inner[1], tap([1, 1], [0.75, 0.0])];
+    assert_eq!(*position_taps(4, 2, false, true), zeros);
+    // Without zero padding the outer patches move to the edge cells
+    let nearest = [tap([0, 1], [1.0, 0.0]), inner[0], inner[1], tap([1, 1], [1.0, 0.0])];
+    assert_eq!(*position_taps(4, 2, false, false), nearest);
+    // Aligned corners: 0, 1/2, 1
+    let aligned = [tap([0, 1], [1.0, 0.0]), tap([0, 1], [0.5, 0.5]), tap([1, 1], [1.0, 0.0])];
+    assert_eq!(*position_taps(3, 2, true, false), aligned);
 }
