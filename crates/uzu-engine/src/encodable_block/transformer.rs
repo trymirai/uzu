@@ -314,6 +314,26 @@ impl<B: Backend> TransformerState<B> {
         self.context_length
     }
 
+    pub(crate) fn states(&self) -> &[LayerState<B>] {
+        &self.states
+    }
+
+    pub(crate) fn states_mut(&mut self) -> &mut [LayerState<B>] {
+        &mut self.states
+    }
+
+    pub(crate) fn stream_ops(&self) -> &[StreamOpStates<B>] {
+        &self.stream_ops
+    }
+
+    pub(crate) fn advance_context_length(
+        &mut self,
+        length: u32,
+    ) -> Option<()> {
+        self.context_length = self.context_length.checked_add(length)?;
+        Some(())
+    }
+
     pub fn prepare(
         &mut self,
         context_length: u32,
@@ -488,6 +508,30 @@ impl<B: Backend> Transformer<B> {
 
     pub fn model_dim(&self) -> u32 {
         self.model_dim
+    }
+
+    pub(crate) fn layers(&self) -> &[TransformerLayer<B>] {
+        &self.layers
+    }
+
+    /// Maps each physical layer index `0..layers.len()` to `Some(state_id)` when it owns
+    /// its cache state, or `None` when it shares another layer's cache state.
+    /// Returns `None` if the transformer uses a looped layer schedule.
+    pub(crate) fn owned_layer_state_map(&self) -> Option<Vec<Option<usize>>> {
+        if self.schedule.cache_steps.iter().any(|step| step.loop_action.is_some()) {
+            return None;
+        }
+        let mut map = vec![None; self.layers.len()];
+        for step in &self.schedule.cache_steps {
+            let layer_idx = step.layer.0 as usize;
+            if let StepState::Owned(state_id) = step.state {
+                if map[layer_idx].is_some() {
+                    return None;
+                }
+                map[layer_idx] = Some(state_id.0 as usize);
+            }
+        }
+        Some(map)
     }
 
     fn layer(

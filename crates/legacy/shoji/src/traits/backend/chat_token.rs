@@ -1,9 +1,12 @@
-use std::{pin::Pin, sync::Arc};
+use std::{any::Any, pin::Pin, sync::Arc};
 
 use tokenizers::Tokenizer;
 
 use crate::{
-    traits::backend::{Error, Instance as InstanceTrait},
+    traits::{
+        State,
+        backend::{Error, Instance as InstanceTrait},
+    },
     types::{
         basic::SamplingParameters,
         session::chat::{ChatConfig, ChatReplyConfig},
@@ -78,4 +81,23 @@ pub trait Instance:
     fn stop_token_ids(&self) -> Option<Box<[u64]>>;
 
     fn sampling_defaults(&self) -> SamplingParameters;
+
+    /// Validate that an already-verified MongrelKV page payload is compatible with
+    /// this model's layer layout, geometry, and context limits without mutating state.
+    fn validate_mongrelkv(
+        &self,
+        _payload: Arc<dyn Any + Send + Sync>,
+    ) -> Result<(), Error> {
+        Err(Error::from("Backend does not support MongrelKV hydration"))
+    }
+
+    /// Hydrate an already-verified MongrelKV page payload into `state`.
+    /// Non-local or unsupported backends fail closed by default.
+    fn hydrate_mongrelkv<'a>(
+        &'a self,
+        _state: &'a mut dyn State,
+        _payload: Arc<dyn Any + Send + Sync>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
+        Box::pin(async { Err(Error::from("Backend does not support MongrelKV hydration")) })
+    }
 }

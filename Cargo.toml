@@ -50,6 +50,9 @@ members = [
 # -- engine
 uzu-engine.path = "crates/uzu-engine"
 uzu-engine-macros.path = "crates/uzu-engine-macros"
+# Local path dependency for development/conformance testing; for upstream PRs
+# switch to `git = "https://github.com/VisorCraft/MongrelKV"` (or crates.io).
+mongrelkv = { path = "../mongrelkv/rust" }
 
 thiserror = "2.0.21"
 derive_more = { version = "2.1.1", features = ["from", "deref", "as_ref", "display"] }

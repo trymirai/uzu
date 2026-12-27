@@ -1,4 +1,4 @@
-use std::{collections::HashMap, pin::Pin, str::FromStr, sync::Arc};
+use std::{any::Any, collections::HashMap, path::PathBuf, pin::Pin, str::FromStr, sync::Arc};
 
 use rocket::{
     Request, State,
@@ -17,13 +17,20 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::Instrument;
 use uzu::{
-    session::chat::{ChatSession, ChatSessionError, ChatSessionStream, ChatSessionStreamChunk, UNPARSED_ARGUMENTS_KEY},
+    session::chat::{
+        ChatSession, ChatSessionError, ChatSessionStream, ChatSessionStreamChunk, MongrelKVValidator,
+        UNPARSED_ARGUMENTS_KEY,
+    },
     types::{
         basic::{BackendError, Grammar, ReasoningEffort, SamplingMethod, SamplingSeed},
         session::chat::{
             ChatContentBlock, ChatMessage, ChatReplyConfig, ChatReplyFinishReason, ChatReplyStats, ChatRole,
         },
     },
+};
+use uzu_engine::mongrelkv::{
+    MongrelKVConfig, MongrelKVError, MongrelKVRequest, VerifiedMongrelKVPage, load_and_verify_page, parse_rope_style,
+    standard_prefix_cache_salt,
 };
 
 use crate::{
@@ -46,6 +53,8 @@ pub struct ChatState {
     pub session: Arc<Mutex<ChatSession>>,
     pub thinking_support: ThinkingSupport,
     pub prefix_cache: bool,
+    pub mongrel_kv_config: Arc<MongrelKVConfig>,
+    pub mongrel_kv_validator: Option<MongrelKVValidator>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -122,9 +131,207 @@ pub struct ChatCompletionRequest {
     // vLLM-style container; only its enable_thinking key is honored, other keys are ignored.
     #[serde(default)]
     pub chat_template_kwargs: Option<serde_json::Value>,
+    // Raw value so invalid MongrelKV specs return HTTP 400 invalid_request_error (not Rocket's 422).
+    #[serde(default)]
+    pub mongrel_kv: Option<serde_json::Value>,
+    // Optional caller prefix-cache partition salt; standard requests are escaped via
+    // `standard_prefix_cache_salt` so they can never forge `mongrelkv:`.
+    #[serde(default)]
+    pub cache_salt: Option<String>,
     #[serde(default)]
     #[allow(dead_code)]
     pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OaiMongrelKVRequest {
+    pub page_path: String,
+    #[serde(default)]
+    pub pos_offset: u32,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub system_prompt_sha256: Option<String>,
+    #[serde(default)]
+    pub base_fingerprint: Option<String>,
+    #[serde(default)]
+    pub captured_token_origin: Option<u32>,
+    #[serde(default)]
+    pub expected_crc32: Option<u32>,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub rope_base: Option<f64>,
+    #[serde(default)]
+    pub rope_dim: Option<usize>,
+    #[serde(default)]
+    pub rope_style: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct MongrelKVRequestError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+/// Extract the canonical effective system prompt from leading `system` /
+/// `developer` messages (matching `merge_adjacent_system_messages`). Fails
+/// closed on non-text content parts, tool/reasoning metadata, or non-leading
+/// `system`/`developer` messages.
+pub(crate) fn extract_effective_system_prompt(messages: &[OaiMessage]) -> Result<String, MongrelKVRequestError> {
+    let mut effective = String::new();
+    let mut saw_non_system = false;
+    let mut has_system_text = false;
+
+    for message in messages {
+        let is_system = matches!(to_chat_role(&message.role), ChatRole::System {});
+        if !is_system {
+            saw_non_system = true;
+            continue;
+        }
+        if saw_non_system {
+            return Err(MongrelKVRequestError {
+                code: "invalid_system_prompt",
+                message: "non-leading system/developer messages are forbidden with mongrel_kv".to_string(),
+            });
+        }
+        if message.has_image() {
+            return Err(MongrelKVRequestError {
+                code: "invalid_system_prompt",
+                message: "system/developer messages must contain only text when using mongrel_kv".to_string(),
+            });
+        }
+        if message.tool_call_id.is_some()
+            || message.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())
+            || message.reasoning_content.as_ref().is_some_and(|reasoning| !reasoning.is_empty())
+        {
+            return Err(MongrelKVRequestError {
+                code: "invalid_system_prompt",
+                message: "system/developer messages cannot carry tool calls or reasoning with mongrel_kv".to_string(),
+            });
+        }
+        let mut msg_text = String::new();
+        for part in &message.content {
+            match part {
+                OaiContentPart::Text(text) => msg_text.push_str(text),
+                OaiContentPart::Image(_) => {
+                    return Err(MongrelKVRequestError {
+                        code: "invalid_system_prompt",
+                        message: "system/developer messages must contain only text when using mongrel_kv".to_string(),
+                    });
+                },
+            }
+        }
+        if !msg_text.is_empty() {
+            if has_system_text {
+                effective.push_str("\n\n");
+            }
+            effective.push_str(&msg_text);
+            has_system_text = true;
+        }
+    }
+
+    Ok(effective)
+}
+
+pub(crate) fn parse_and_verify_mongrel_kv(
+    raw: &serde_json::Value,
+    messages: &[OaiMessage],
+    config: &MongrelKVConfig,
+) -> Result<Arc<VerifiedMongrelKVPage>, MongrelKVRequestError> {
+    if !config.is_enabled() {
+        return Err(MongrelKVRequestError {
+            code: "mongrel_kv_disabled",
+            message: MongrelKVError::Disabled.to_string(),
+        });
+    }
+    let parsed: OaiMongrelKVRequest = serde_json::from_value(raw.clone()).map_err(|error| MongrelKVRequestError {
+        code: "invalid_mongrel_kv_request",
+        message: format!("invalid mongrel_kv request object: {error}"),
+    })?;
+    if parsed.pos_offset != 0 {
+        return Err(MongrelKVRequestError {
+            code: "unsupported_mongrel_kv_pos_offset",
+            message: format!(
+                "HTTP /v1/chat/completions resets session state before hydration and requires pos_offset == 0 (got {})",
+                parsed.pos_offset
+            ),
+        });
+    }
+    let effective_system_prompt = extract_effective_system_prompt(messages)?;
+    let actual_sys_sha = mongrelkv::sha256_hex(effective_system_prompt.as_bytes());
+    if let Some(ref client_sys_sha) = parsed.system_prompt_sha256 {
+        let parsed_client = mongrelkv::security::parse_hex_32(client_sys_sha, "mongrel_kv.system_prompt_sha256")
+            .map_err(|error| MongrelKVRequestError {
+                code: "mongrel_kv_security_error",
+                message: error.to_string(),
+            })?;
+        let actual_bytes = mongrelkv::security::parse_hex_32(&actual_sys_sha, "effective system_prompt_sha256")
+            .expect("sha256_hex is 64 hex chars");
+        if !mongrelkv::constant_time_eq(&parsed_client, &actual_bytes) {
+            return Err(MongrelKVRequestError {
+                code: "mongrel_kv_security_error",
+                message: "mongrel_kv.system_prompt_sha256 does not match the request's effective system prompt"
+                    .to_string(),
+            });
+        }
+    }
+    let rope_style =
+        parsed.rope_style.as_deref().map(parse_rope_style).transpose().map_err(|error| MongrelKVRequestError {
+            code: "invalid_mongrel_kv_request",
+            message: error.to_string(),
+        })?;
+    let request = MongrelKVRequest {
+        page_path: PathBuf::from(parsed.page_path),
+        pos_offset: parsed.pos_offset,
+        tenant_id: parsed.tenant_id,
+        system_prompt_sha256: Some(actual_sys_sha),
+        base_fingerprint: parsed.base_fingerprint,
+        captured_token_origin: parsed.captured_token_origin,
+        expected_crc32: parsed.expected_crc32,
+        expected_sha256: parsed.expected_sha256,
+        rope_base: parsed.rope_base,
+        rope_dim: parsed.rope_dim,
+        rope_style,
+    };
+    load_and_verify_page(&request, config).map(Arc::new).map_err(|error| {
+        let code = match &error {
+            MongrelKVError::Disabled => "mongrel_kv_disabled",
+            MongrelKVError::Security(_) => "mongrel_kv_security_error",
+            MongrelKVError::UnsupportedArchitecture(_) => "unsupported_mongrel_kv_architecture",
+            MongrelKVError::Validation(_)
+            | MongrelKVError::GeometryMismatch(_)
+            | MongrelKVError::PositionOffsetMismatch {
+                ..
+            }
+            | MongrelKVError::ContextLengthExceeded {
+                ..
+            }
+            | MongrelKVError::Backend(_) => "invalid_mongrel_kv_page",
+        };
+        MongrelKVRequestError {
+            code,
+            message: error.to_string(),
+        }
+    })
+}
+
+pub(crate) fn request_isolation_salt(
+    verified_page: Option<&VerifiedMongrelKVPage>,
+    user_cache_salt: Option<&str>,
+) -> String {
+    match verified_page {
+        Some(page) => page.isolation_salt.clone(),
+        None => standard_prefix_cache_salt(user_cache_salt),
+    }
+}
+
+pub(crate) fn prefix_cache_salt_matches(
+    active_salt: Option<&str>,
+    desired_salt: &str,
+) -> bool {
+    active_salt.is_some_and(|active| active == desired_salt)
 }
 
 #[derive(Deserialize)]
@@ -452,6 +659,14 @@ pub(crate) fn build_messages(
     request: &ChatCompletionRequest,
     thinking_support: ThinkingSupport,
 ) -> Result<Vec<ChatMessage>, MessageBuildError> {
+    build_messages_with_mongrel_kv(request, thinking_support, request.mongrel_kv.is_some())
+}
+
+pub(crate) fn build_messages_with_mongrel_kv(
+    request: &ChatCompletionRequest,
+    thinking_support: ThinkingSupport,
+    mongrel_kv_active: bool,
+) -> Result<Vec<ChatMessage>, MessageBuildError> {
     let tools =
         choose_tools(request.tools.as_deref(), request.tool_choice.as_ref()).map_err(MessageBuildError::ToolChoice)?;
     if let Some(message) = request.messages.iter().find(|message| message.has_image() && message.role != "user") {
@@ -462,18 +677,53 @@ pub(crate) fn build_messages(
     }
 
     let mut messages = to_chat_messages(&request.messages);
-    if let Some((effort, source)) = requested_reasoning_effort(request)? {
-        let fulfilled = thinking_support.fulfill_requested_effort(effort).map_err(|detail| source.error(detail))?;
-        if let Some(effort) = fulfilled {
-            // The engine reads the effort from a reasoning_effort block carried on a system
-            // message. Merge into a leading system message when the client sent one:
-            // templates reject two system messages in a row.
-            match messages.first_mut() {
-                Some(first) if first.role == (ChatRole::System {}) => {
-                    *first = first.clone().with_reasoning_effort(effort);
-                },
-                _ => messages.insert(0, ChatMessage::system().with_reasoning_effort(effort)),
+    let requested = requested_reasoning_effort(request)?;
+    let effective_effort = if mongrel_kv_active {
+        if let Some((effort, source)) = requested
+            && effort != ReasoningEffort::Disabled
+        {
+            return Err(source.error("mongrel_kv requires thinking/reasoning to be disabled".to_string()));
+        }
+        if let Some(kwargs) = request.chat_template_kwargs.as_ref().and_then(serde_json::Value::as_object) {
+            if let Some(val) = kwargs.get("thinking").filter(|v| !v.is_null())
+                && val.as_bool() != Some(false)
+            {
+                return Err(MessageBuildError::EnableThinking(
+                    "mongrel_kv requires chat_template_kwargs.thinking to be false".to_string(),
+                ));
             }
+            if let Some(val) = kwargs.get("reasoning_effort").filter(|v| !v.is_null()) {
+                let raw = val.as_str().ok_or_else(|| {
+                    MessageBuildError::ReasoningEffort(
+                        "chat_template_kwargs.reasoning_effort must be a string".to_string(),
+                    )
+                })?;
+                let parsed = ReasoningEffort::from_str(raw).map_err(MessageBuildError::ReasoningEffort)?;
+                if parsed != ReasoningEffort::Disabled {
+                    return Err(MessageBuildError::ReasoningEffort(
+                        "mongrel_kv requires thinking/reasoning to be disabled".to_string(),
+                    ));
+                }
+            }
+        }
+        thinking_support.fulfill_requested_effort(ReasoningEffort::Disabled).map_err(|detail| {
+            MessageBuildError::EnableThinking(format!("mongrel_kv requires disabling thinking: {detail}"))
+        })?
+    } else if let Some((effort, source)) = requested {
+        thinking_support.fulfill_requested_effort(effort).map_err(|detail| source.error(detail))?
+    } else {
+        None
+    };
+
+    if let Some(effort) = effective_effort {
+        // The engine reads the effort from a reasoning_effort block carried on a system
+        // message. Merge into a leading system message when the client sent one:
+        // templates reject two system messages in a row.
+        match messages.first_mut() {
+            Some(first) if first.role == (ChatRole::System {}) => {
+                *first = first.clone().with_reasoning_effort(effort);
+            },
+            _ => messages.insert(0, ChatMessage::system().with_reasoning_effort(effort)),
         }
     }
     backfill_tool_result_names(&mut messages);
@@ -780,14 +1030,28 @@ async fn prepare_input(
     session: &ChatSession,
     mut messages: Vec<ChatMessage>,
     prefix_cache: bool,
+    verified_page: Option<Arc<VerifiedMongrelKVPage>>,
+    user_cache_salt: Option<&str>,
 ) -> Result<Vec<ChatMessage>, uzu::session::chat::ChatSessionError> {
-    if prefix_cache {
+    let desired_salt = request_isolation_salt(verified_page.as_deref(), user_cache_salt);
+    let active_salt = session.active_isolation_salt().await;
+    let salt_matches = prefix_cache_salt_matches(active_salt.as_deref(), &desired_salt);
+
+    if prefix_cache && salt_matches {
         let current = session.messages().await;
         if !current.is_empty() && messages.len() > current.len() && messages_have_prefix(&messages, &current) {
             return Ok(messages.split_off(current.len()));
         }
     }
+
     session.reset().await?;
+    if let Some(page) = verified_page {
+        let isolation_salt = page.isolation_salt.clone();
+        let payload: Arc<dyn Any + Send + Sync> = page;
+        session.hydrate_mongrelkv(payload, isolation_salt).await?;
+    } else {
+        session.set_standard_isolation_salt(desired_salt).await;
+    }
     Ok(messages)
 }
 
@@ -806,6 +1070,7 @@ async fn cancel_and_drain(stream: &ChatSessionStream) {
     while stream.next().await.is_some() {}
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_blocking(
     session: Arc<Mutex<ChatSession>>,
     messages: Vec<ChatMessage>,
@@ -814,6 +1079,8 @@ async fn run_blocking(
     model: String,
     created: i64,
     prefix_cache: bool,
+    verified_page: Option<Arc<VerifiedMongrelKVPage>>,
+    user_cache_salt: Option<String>,
     parameter_types: ToolParameterTypes,
     sender: mpsc::UnboundedSender<Vec<u8>>,
     log: RequestLog,
@@ -840,7 +1107,7 @@ async fn run_blocking(
             },
         }
     };
-    let input = match prepare_input(&session, messages, prefix_cache).await {
+    let input = match prepare_input(&session, messages, prefix_cache, verified_page, user_cache_salt.as_deref()).await {
         Ok(input) => input,
         Err(error) => {
             log.fail(&error.to_string());
@@ -938,6 +1205,7 @@ async fn run_blocking(
     send_response(&sender, &response);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_stream(
     session: Arc<Mutex<ChatSession>>,
     messages: Vec<ChatMessage>,
@@ -946,6 +1214,8 @@ async fn run_stream(
     model: String,
     created: i64,
     prefix_cache: bool,
+    verified_page: Option<Arc<VerifiedMongrelKVPage>>,
+    user_cache_salt: Option<String>,
     parameter_types: ToolParameterTypes,
     sender: mpsc::UnboundedSender<Event>,
     log: RequestLog,
@@ -960,7 +1230,7 @@ async fn run_stream(
         },
     };
     let has_tools = messages.iter().any(|message| !message.tool_namespaces().is_empty());
-    let input = match prepare_input(&session, messages, prefix_cache).await {
+    let input = match prepare_input(&session, messages, prefix_cache, verified_page, user_cache_salt.as_deref()).await {
         Ok(input) => input,
         Err(error) => {
             log.fail(&error.to_string());
@@ -1312,6 +1582,36 @@ pub async fn handle_chat_completions(
         },
     };
 
+    let verified_page = match &request.mongrel_kv {
+        Some(raw) => {
+            if request.messages.iter().any(OaiMessage::has_image) {
+                let detail = "mongrel_kv cannot be combined with image content parts".to_string();
+                log.fail(&detail);
+                return invalid_request_response("mongrel_kv", "unsupported_mongrel_kv_multimodal", detail);
+            }
+            match parse_and_verify_mongrel_kv(raw, &request.messages, &chat.mongrel_kv_config) {
+                Ok(page) => {
+                    let Some(validator) = chat.mongrel_kv_validator.as_ref() else {
+                        let detail = "MongrelKV hydration is only supported on local token backends".to_string();
+                        log.fail(&detail);
+                        return invalid_request_response("mongrel_kv", "unsupported_mongrel_kv_architecture", detail);
+                    };
+                    if let Err(detail) = validator(Arc::clone(&page) as Arc<dyn Any + Send + Sync>) {
+                        log.fail(&detail);
+                        return invalid_request_response("mongrel_kv", "invalid_mongrel_kv_page", detail);
+                    }
+                    Some(page)
+                },
+                Err(error) => {
+                    log.fail(&error.message);
+                    return invalid_request_response("mongrel_kv", error.code, error.message);
+                },
+            }
+        },
+        None => None,
+    };
+    let user_cache_salt = request.cache_salt.clone();
+
     // The parser keeps every argument the text the model wrote; the declared
     // schemas restore the types when replies cross back into the OpenAI wire format.
     let parameter_types = tool_parameter_types(request.tools.as_deref());
@@ -1321,8 +1621,21 @@ pub async fn handle_chat_completions(
         let session = Arc::clone(&chat.session);
         let (sender, receiver) = mpsc::unbounded_channel::<Event>();
         tokio::spawn(
-            run_stream(session, messages, config, id, model, created, chat.prefix_cache, parameter_types, sender, log)
-                .in_current_span(),
+            run_stream(
+                session,
+                messages,
+                config,
+                id,
+                model,
+                created,
+                chat.prefix_cache,
+                verified_page,
+                user_cache_salt,
+                parameter_types,
+                sender,
+                log,
+            )
+            .in_current_span(),
         );
         let body: Pin<Box<dyn Stream<Item = Event> + Send>> = Box::pin(UnboundedReceiverStream::new(receiver));
         ChatCompletionResult::Stream(EventStream::from(body))
@@ -1338,6 +1651,8 @@ pub async fn handle_chat_completions(
                 model,
                 created,
                 chat.prefix_cache,
+                verified_page,
+                user_cache_salt,
                 parameter_types,
                 sender,
                 log,

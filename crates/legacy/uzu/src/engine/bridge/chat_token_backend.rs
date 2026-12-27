@@ -287,6 +287,39 @@ impl<B: Backend> ChatTokenBackendInstance for UzuChatTokenBackendInstance<B> {
     fn sampling_defaults(&self) -> SamplingParameters {
         self.sampling_defaults
     }
+
+    fn validate_mongrelkv(
+        &self,
+        payload: Arc<dyn Any + Send + Sync>,
+    ) -> Result<(), ShojiBackendError> {
+        let verified = payload
+            .downcast_ref::<uzu_engine::mongrelkv::VerifiedMongrelKVPage>()
+            .ok_or_else(|| ShojiBackendError::from("invalid MongrelKV verified payload type"))?;
+        self.model
+            .validate_verified_mongrelkv(verified, self.max_context_length)
+            .map_err(|err| ShojiBackendError::from(err.to_string()))
+    }
+
+    fn hydrate_mongrelkv<'a>(
+        &'a self,
+        state: &'a mut dyn State,
+        payload: Arc<dyn Any + Send + Sync>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ShojiBackendError>> + Send + 'a>> {
+        Box::pin(async move {
+            let state = (state as &mut dyn Any)
+                .downcast_mut::<UzuChatTokenBackendInstanceState<B>>()
+                .ok_or_else(|| ShojiBackendError::from("invalid uzu chat token backend state"))?;
+            let verified = payload
+                .downcast_ref::<uzu_engine::mongrelkv::VerifiedMongrelKVPage>()
+                .ok_or_else(|| ShojiBackendError::from("invalid MongrelKV verified payload type"))?;
+            let model_state = state.value.get_mut();
+            self.model
+                .hydrate_verified_mongrelkv(model_state, verified)
+                .await
+                .map(|_| ())
+                .map_err(|err| ShojiBackendError::from(err.to_string()))
+        })
+    }
 }
 
 struct UzuChatTokenStream<S> {

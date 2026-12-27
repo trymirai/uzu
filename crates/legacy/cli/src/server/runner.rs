@@ -9,6 +9,7 @@ use uzu::{
     storage::DownloadPhase,
     types::{basic::SamplingSeed, model::ModelSpecialization, session::chat::ChatConfig},
 };
+use uzu_engine::mongrelkv::MongrelKVConfig;
 
 use crate::{
     common::thinking::ThinkingSupport,
@@ -27,6 +28,7 @@ pub async fn run_server(
     verbose_file_logs: bool,
     seed: Option<i64>,
     measure_energy: bool,
+    mongrel_kv_config: MongrelKVConfig,
 ) -> Result<()> {
     let file_logger = if verbose_file_logs {
         let cache_dir = std::env::var_os("XDG_CACHE_HOME")
@@ -100,10 +102,14 @@ pub async fn run_server(
             })
         });
         let session = engine.chat(resolved, chat_config).await.context("Failed to create chat session")?;
+        let mongrel_kv_enabled = mongrel_kv_config.is_enabled();
+        let mongrel_kv_validator = session.mongrelkv_validator().await;
         let state = ChatState {
             session: Arc::new(Mutex::new(session)),
             thinking_support,
             prefix_cache,
+            mongrel_kv_config: Arc::new(mongrel_kv_config),
+            mongrel_kv_validator,
         };
         let rocket = rocket
             .manage(state)
@@ -114,13 +120,20 @@ pub async fn run_server(
         } else {
             "disabled"
         };
+        let mongrel_kv_status = if mongrel_kv_enabled {
+            "enabled (allowlist configured)"
+        } else {
+            "disabled"
+        };
         let details = format!(
             concat!(
                 "🗄️  Prefix cache: {prefix_cache_enabled}\n",
+                "🧩 MongrelKV:    {mongrel_kv_status}\n",
                 "📝 Endpoints:\n",
                 "   POST /v1/chat/completions (or /chat/completions)\n",
             ),
             prefix_cache_enabled = prefix_cache_enabled,
+            mongrel_kv_status = mongrel_kv_status,
         );
         (rocket, "OpenAI-compatible server", details)
     };

@@ -20,7 +20,9 @@ where
             for part in &parts {
                 match part.get("type").and_then(serde_json::Value::as_str) {
                     Some("text") => {
-                        let text = part.get("text").and_then(serde_json::Value::as_str).unwrap_or_default();
+                        let text = part.get("text").and_then(serde_json::Value::as_str).ok_or_else(|| {
+                            serde::de::Error::custom("text content part is missing string field `text`")
+                        })?;
                         // Adjacent text parts form one text block.
                         match content.last_mut() {
                             Some(OaiContentPart::Text(previous)) => previous.push_str(text),

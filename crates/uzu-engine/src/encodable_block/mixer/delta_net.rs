@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, CommandBufferEncoding, Context, GpuBuffer, Kernels,
+        Backend, Buffer, CommandBufferEncoding, Context, GpuBuffer, Kernels,
         gpu_types::gdn_conv::{CONV_KERNEL_SIZE, CONV_STATE_TAPS},
         kernel::{
             DeltaNetConvPackKernel, DeltaNetConvScanKernel, DeltaNetConvUpdateKernel, DeltaNetNormGateKernel,
@@ -56,6 +56,47 @@ pub struct DeltaNetState<B: Backend> {
     conv_dim: u32,
     total_proj_dim: u32,
     is_empty: bool,
+}
+
+impl<B: Backend> DeltaNetState<B> {
+    pub(crate) fn has_pending_suffix(&self) -> bool {
+        self.suffix_status.is_some()
+    }
+
+    pub(crate) fn conv_state_bytes(&self) -> usize {
+        self.conv_state.size()
+    }
+
+    pub(crate) fn ssm_state_bytes(&self) -> usize {
+        self.ssm_state.size()
+    }
+
+    /// Uploads pre-validated FP32 `conv_state` (`[conv_dim, kernel_size - 1]`) and
+    /// `ssm_state` (`[num_heads, value_head_dim, head_dim]`) into this `DeltaNetState`.
+    /// Call [`Self::mark_hydrated`] only after command-buffer completion so failed
+    /// submissions never leave `is_empty` cleared with uninitialized buffers.
+    pub(crate) fn encode_hydrate(
+        &mut self,
+        conv_state_cd: &[f32],
+        ssm_state_nv_dv_dk: &[f32],
+        command_buffer: &mut B::Encoder,
+    ) -> Result<(), B::Error> {
+        debug_assert!(self.suffix_status.is_none(), "cannot hydrate DeltaNetState with unaccepted suffix");
+        debug_assert_eq!(std::mem::size_of_val(conv_state_cd), self.conv_state.size());
+        debug_assert_eq!(std::mem::size_of_val(ssm_state_nv_dv_dk), self.ssm_state.size());
+
+        let conv_buf = command_buffer.allocate_constant_from_slice(conv_state_cd)?;
+        command_buffer.encode_copy(&conv_buf, &mut self.conv_state);
+
+        let ssm_buf = command_buffer.allocate_constant_from_slice(ssm_state_nv_dv_dk)?;
+        command_buffer.encode_copy(&ssm_buf, &mut self.ssm_state);
+
+        Ok(())
+    }
+
+    pub(crate) fn mark_hydrated(&mut self) {
+        self.is_empty = false;
+    }
 }
 
 impl<B: Backend> MixerState<B> for DeltaNetState<B> {
@@ -345,6 +386,30 @@ impl<B: Backend> DeltaNet<B> {
             },
             in_projection_input_hadamard_factors,
         ))
+    }
+
+    pub(crate) fn num_heads(&self) -> u32 {
+        self.num_heads
+    }
+
+    pub(crate) fn num_groups(&self) -> u32 {
+        self.num_groups
+    }
+
+    pub(crate) fn head_dim(&self) -> u32 {
+        self.head_dim
+    }
+
+    pub(crate) fn value_head_dim(&self) -> u32 {
+        self.value_head_dim
+    }
+
+    pub(crate) fn conv_dim(&self) -> u32 {
+        self.conv_dim
+    }
+
+    pub(crate) fn kernel_size(&self) -> u32 {
+        self.kernel_size
     }
 
     fn encode_tree_verify(

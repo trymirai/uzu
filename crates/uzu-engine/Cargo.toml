@@ -85,6 +85,7 @@ xxhash-rust = { workspace = true, features = ["xxh3"], optional = true }
 
 [dependencies]
 uzu-engine-macros.workspace = true
+mongrelkv.workspace = true
 bitflags.workspace = true
 derive_more = { workspace = true, features = ["debug"] }
 shoji.workspace = true
@@ -149,6 +150,7 @@ is_close.workspace = true
 ndarray.workspace = true
 rstest.workspace = true
 tokio = { workspace = true, features = ["full"] }
+tempfile.workspace = true
 uzu = { workspace = true, default-features = false }
 
 [target.'cfg(target_os = "ios")'.dev-dependencies]

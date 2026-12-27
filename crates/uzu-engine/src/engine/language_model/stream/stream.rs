@@ -519,7 +519,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             None
         };
 
-        let output_norm = decoder_output.final_hidden.filter(|_| self.model.speculator.is_some());
+        let output_norm = decoder_output
+            .final_hidden
+            .filter(|_| self.model.speculator.is_some() && self.model_state.speculator_state.is_some());
         let sampled_row = batch_dim.size() - 1;
         let output_token = self
             .model
@@ -592,6 +594,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let mut trie_cpu = None;
         let mut tree_draft = None;
         let (batch_dim, token_ids, trie_seeds, mut speculator_pendings) = if self.propose_trie
+            && self.model_state.speculator_state.is_some()
             && let Some(speculator) = &self.model.speculator
             && let Some(shape) = speculator.make_shape(
                 self.model_state.max_context_length.map(|max_context_length| max_context_length - context_length),
@@ -900,8 +903,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 .encode_accept(&batch_dim, &(0..batch_dim.size()).collect::<Box<[u32]>>(), &mut command_buffer)
                 .map_err(LanguageModelStreamError::Backend)?;
 
-            if let Some(speculator) = self.model.speculator.as_ref() {
-                let speculator_state = self.model_state.speculator_state.as_mut().unwrap();
+            if let (Some(speculator), Some(speculator_state)) =
+                (self.model.speculator.as_ref(), self.model_state.speculator_state.as_mut())
+            {
                 speculator.encode_accept(
                     speculator_state,
                     &decoder_output.hidden_features,
@@ -932,7 +936,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         }
 
         let new_job = GenerationJob::Pending {
-            output_norm: decoder_output.final_hidden.filter(|_| self.model.speculator.is_some()),
+            output_norm: decoder_output
+                .final_hidden
+                .filter(|_| self.model.speculator.is_some() && self.model_state.speculator_state.is_some()),
             output_tokens,
             batch_dim,
             input_token_ids: Some(token_ids),
@@ -977,9 +983,11 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 .map_err(LanguageModelStreamError::Backend)?;
         }
 
-        if let Some(speculator) = self.model.speculator.as_ref() {
+        if let (Some(speculator), Some(speculator_state)) =
+            (self.model.speculator.as_ref(), self.model_state.speculator_state.as_mut())
+        {
             speculator.encode_accept(
-                self.model_state.speculator_state.as_mut().unwrap(),
+                speculator_state,
                 &resolved.hidden_features,
                 accepted_token_indices,
                 None,
@@ -1146,14 +1154,10 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             .transformer_state
             .encode_accept(batch_dim, &rows, command_buffer)
             .map_err(LanguageModelStreamError::Backend)?;
-        if let Some(speculator) = model.speculator.as_ref() {
-            speculator.encode_accept(
-                model_state.speculator_state.as_mut().unwrap(),
-                hidden_features,
-                &rows,
-                Some(prefill_end),
-                command_buffer,
-            )?;
+        if let (Some(speculator), Some(speculator_state)) =
+            (model.speculator.as_ref(), model_state.speculator_state.as_mut())
+        {
+            speculator.encode_accept(speculator_state, hidden_features, &rows, Some(prefill_end), command_buffer)?;
         }
         Ok(())
     }

@@ -113,6 +113,10 @@ impl<B: Backend> StreamOpStates<B> {
         }
         Ok(())
     }
+
+    pub(crate) fn has_stateful_ops(&self) -> bool {
+        self.prologue.iter().chain(self.epilogue.iter()).any(Option::is_some)
+    }
 }
 
 pub struct LayerState<B: Backend> {
@@ -611,6 +615,24 @@ impl<B: Backend> TransformerLayer<B> {
                 self.mlp_sublayer.output_conv.as_ref().map(|conv| conv.create_state(context)).transpose()?,
             ],
         })
+    }
+
+    pub(crate) fn has_output_conv(&self) -> bool {
+        self.mixer_sublayer.output_conv.is_some() || self.mlp_sublayer.output_conv.is_some()
+    }
+
+    pub(crate) fn has_stateful_stream_ops(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.prologue
+                .iter()
+                .chain(self.epilogue.iter())
+                .any(|op| (op.as_ref() as &dyn Any).is::<NGramInjection<B>>())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 }
 

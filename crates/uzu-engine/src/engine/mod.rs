@@ -18,7 +18,7 @@ pub mod language_model;
 
 pub struct Engine<B: Backend> {
     _capture_span: Option<CaptureMatcherSpan>,
-    context: Arc<B::Context>,
+    pub(crate) context: Arc<B::Context>,
 }
 
 #[derive(Debug, Error)]

@@ -13,6 +13,8 @@ pub mod backends;
 
 pub mod engine;
 
+pub mod mongrelkv;
+
 pub use utils::version::{TOOLCHAIN_VERSION, VERSION};
 
 #[cfg(test)]

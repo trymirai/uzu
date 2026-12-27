@@ -29,6 +29,7 @@ pub struct RoPEArguments<'a, B: Backend> {
 
 pub struct RoPE<B: Backend> {
     pub inverse_frequencies: B::GlobalGpuBuffer,
+    pub inverse_frequencies_cpu: Box<[f32]>,
     pub scale: f32,
     pub dim: u32,
     pub max_sequence_length: u32,
@@ -148,11 +149,16 @@ impl<B: Backend> RoPE<B> {
         buffer.copyin(inverse_frequencies);
         Ok(Self {
             inverse_frequencies: buffer.handoff()?,
+            inverse_frequencies_cpu: inverse_frequencies.into(),
             scale,
             dim,
             max_sequence_length,
             axes: RoPEAxes::Sequential,
         })
+    }
+
+    pub(crate) fn inverse_frequencies_cpu(&self) -> &[f32] {
+        &self.inverse_frequencies_cpu
     }
 
     pub fn kind(&self) -> RoPEKind {
@@ -176,7 +182,7 @@ impl<B: Backend> RoPE<B> {
             inverse_frequencies: &self.inverse_frequencies,
             scale: self.scale,
             position_offset: match self.axes {
-                RoPEAxes::Sequential => cache.context_length(),
+                RoPEAxes::Sequential => cache.sequential_rope_position(),
                 _ => cache.rope_position(),
             },
             grid: self.grid_params(batch_kind),

@@ -23,6 +23,7 @@ pub struct KVCacheState {
     context_length: u32,
     ring_capacity: Option<u32>,
     rope_position: u32,
+    unpopulated_prefix_len: u32,
 }
 
 impl KVCacheState {
@@ -35,6 +36,7 @@ impl KVCacheState {
             context_length,
             ring_capacity,
             rope_position: context_length,
+            unpopulated_prefix_len: 0,
         }
     }
 
@@ -44,6 +46,42 @@ impl KVCacheState {
 
     pub fn rope_position(self) -> u32 {
         self.rope_position
+    }
+
+    pub fn unpopulated_prefix_len(self) -> u32 {
+        self.unpopulated_prefix_len
+    }
+
+    pub fn sequential_rope_position(self) -> u32 {
+        self.context_length + self.unpopulated_prefix_len
+    }
+
+    pub fn ring_capacity(self) -> Option<u32> {
+        self.ring_capacity
+    }
+
+    pub(crate) fn advance_hydrated(
+        &mut self,
+        length: u32,
+    ) -> Option<()> {
+        let next_ctx = self.context_length.checked_add(length)?;
+        let next_rope = self.rope_position.checked_add(length)?;
+        next_ctx.checked_add(self.unpopulated_prefix_len)?;
+        self.context_length = next_ctx;
+        self.rope_position = next_rope;
+        Some(())
+    }
+
+    pub(crate) fn clear_expired_and_advance_unpopulated(
+        &mut self,
+        length: u32,
+    ) -> Option<()> {
+        let next_unpopulated = self.unpopulated_prefix_len.checked_add(self.context_length)?.checked_add(length)?;
+        let next_rope = self.rope_position.checked_add(length)?;
+        self.context_length = 0;
+        self.unpopulated_prefix_len = next_unpopulated;
+        self.rope_position = next_rope;
+        Some(())
     }
 
     pub fn prefix_len(self) -> u32 {
@@ -161,6 +199,31 @@ impl<B: Backend> AttentionState<B> {
     ) {
         self.cache.context_length += length;
         self.cache.rope_position += length;
+    }
+
+    /// Commits `length` hydrated KV prefix slots written directly into `self.kv`.
+    pub(crate) fn advance_hydrated(
+        &mut self,
+        length: u32,
+    ) -> Option<()> {
+        self.cache.advance_hydrated(length)
+    }
+
+    /// Advances only logical RoPE/log-scaling positions for an unpopulated sparse
+    /// sliding-window layer, clearing any pre-window entries that have fully expired.
+    pub(crate) fn clear_expired_and_advance_unpopulated(
+        &mut self,
+        length: u32,
+    ) -> Option<()> {
+        self.cache.clear_expired_and_advance_unpopulated(length)
+    }
+
+    pub(crate) fn has_indexer(&self) -> bool {
+        self.indexer.is_some()
+    }
+
+    pub(crate) fn has_stacked_conv(&self) -> bool {
+        self.conv.is_some()
     }
 
     pub fn create_empty(

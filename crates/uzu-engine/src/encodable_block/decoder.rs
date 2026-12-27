@@ -167,6 +167,10 @@ impl<B: Backend> Decoder<B> {
         &self.transformer
     }
 
+    pub(crate) fn has_per_layer_embedding(&self) -> bool {
+        self.per_layer_embedding.is_some()
+    }
+
     pub fn create_empty_state(
         &self,
         max_context_length: Option<u32>,

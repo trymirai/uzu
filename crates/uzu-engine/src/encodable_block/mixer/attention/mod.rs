@@ -388,6 +388,34 @@ impl<B: Backend> Attention<B> {
         })
     }
 
+    pub(crate) fn head_dim(&self) -> u32 {
+        self.head_dim
+    }
+
+    pub(crate) fn num_kv_heads(&self) -> Option<u32> {
+        self.num_kv_heads
+    }
+
+    pub(crate) fn ring_capacity(&self) -> Option<u32> {
+        self.ring_capacity
+    }
+
+    pub(crate) fn rope(&self) -> Option<&RoPE<B>> {
+        self.rope.as_ref()
+    }
+
+    pub(crate) fn has_indexer(&self) -> bool {
+        self.indexer.is_some()
+    }
+
+    pub(crate) fn has_stacked(&self) -> bool {
+        self.stacked.is_some()
+    }
+
+    pub(crate) fn kv_layout(&self) -> crate::backends::common::kernel::kv_layout::KVLayout {
+        self.kernel.kv_layout()
+    }
+
     fn attend(
         &self,
         hidden: SublayerInput<B>,
@@ -656,7 +684,7 @@ impl<B: Backend> Attention<B> {
             input_row_stride,
             suffix_length,
             None,
-            (has_queries && self.log_scaling.is_some()).then(|| cache.context_length()),
+            (has_queries && self.log_scaling.is_some()).then(|| cache.sequential_rope_position()),
             trie,
             None::<&mut B::GlobalGpuBuffer>,
             relative_profiles,

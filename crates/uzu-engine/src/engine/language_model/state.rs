@@ -13,11 +13,49 @@ pub struct LanguageModelState<B: Backend> {
     pub(super) transformer_state: TransformerState<B>,
     pub(super) speculator_state: Option<DraftState<B>>,
     pub(super) max_context_length: Option<u32>,
+    pub(crate) mongrelkv_isolation_salt: Option<String>,
+    pub(crate) mongrelkv_hydrated_tokens: u32,
 }
 
 impl<B: Backend> LanguageModelState<B> {
     pub fn tokens(&self) -> &[u64] {
         &self.tokens
+    }
+
+    pub fn context_length(&self) -> u32 {
+        self.transformer_state.context_length()
+    }
+
+    pub fn mongrelkv_isolation_salt(&self) -> Option<&str> {
+        self.mongrelkv_isolation_salt.as_deref()
+    }
+
+    pub fn is_mongrelkv_hydrated(&self) -> bool {
+        self.mongrelkv_isolation_salt.is_some()
+    }
+
+    pub fn mongrelkv_hydrated_tokens(&self) -> u32 {
+        self.mongrelkv_hydrated_tokens
+    }
+
+    pub(crate) fn max_context_length(&self) -> Option<u32> {
+        self.max_context_length
+    }
+
+    pub(crate) fn transformer_state_mut(&mut self) -> &mut TransformerState<B> {
+        &mut self.transformer_state
+    }
+
+    pub(crate) fn mark_mongrelkv_hydrated(
+        &mut self,
+        isolation_salt: String,
+        hydrated_tokens: u32,
+    ) {
+        // Hydrated KV/recurrent pages do not carry draft hidden features for DFlash/DFlare;
+        // disabling speculation on hydrated states prevents stale draft-state drift or rollback.
+        self.speculator_state = None;
+        self.mongrelkv_isolation_salt = Some(isolation_salt);
+        self.mongrelkv_hydrated_tokens = self.mongrelkv_hydrated_tokens.saturating_add(hydrated_tokens);
     }
 
     pub fn set_sampling_seed(
@@ -83,6 +121,8 @@ impl<B: Backend> LanguageModel<B> {
             transformer_state,
             speculator_state,
             max_context_length,
+            mongrelkv_isolation_salt: None,
+            mongrelkv_hydrated_tokens: 0,
         })
     }
 }

@@ -15,7 +15,7 @@ pub mod tool_call;
 #[cfg(test)]
 mod tool_cancellation_tests;
 
-use std::{panic::AssertUnwindSafe, sync::Arc};
+use std::{any::Any, panic::AssertUnwindSafe, sync::Arc};
 
 pub use chat_instance::{ChatInstance, ChatInstanceKind};
 pub use error::ChatSessionError;
@@ -44,6 +44,8 @@ use uuid::Uuid;
 #[cfg(feature = "bindings-uniffi")]
 use crate::tool::bindings_uniffi::ForeignTool;
 use crate::tool::{func_def::ToolDescriptor, registry::ToolRegistry};
+
+pub type MongrelKVValidator = Arc<dyn Fn(Arc<dyn Any + Send + Sync>) -> Result<(), String> + Send + Sync>;
 
 #[mirai_bindings::export(Enumeration)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -189,6 +191,54 @@ impl ChatSession {
 
     pub async fn peak_memory_usage(&self) -> Option<usize> {
         self.instance.lock().await.peak_memory_usage()
+    }
+
+    pub async fn active_isolation_salt(&self) -> Option<String> {
+        let guard = self.instance.lock().await;
+        match &*guard {
+            Instance::Token(session) => session.active_isolation_salt().map(str::to_owned),
+            Instance::Message(_) => None,
+        }
+    }
+
+    pub async fn set_standard_isolation_salt(
+        &self,
+        isolation_salt: String,
+    ) {
+        let mut guard = self.instance.lock().await;
+        if let Instance::Token(session) = &mut *guard {
+            session.set_standard_isolation_salt(isolation_salt);
+        }
+    }
+
+    pub async fn mongrelkv_validator(&self) -> Option<MongrelKVValidator> {
+        let guard = self.instance.lock().await;
+        match &*guard {
+            Instance::Token(session) => Some(session.mongrelkv_validator()),
+            Instance::Message(_) => None,
+        }
+    }
+
+    /// Atomically hydrate a verified MongrelKV page payload into the underlying
+    /// local token-backend session state while idle.
+    pub async fn hydrate_mongrelkv(
+        &self,
+        payload: Arc<dyn Any + Send + Sync>,
+        isolation_salt: String,
+    ) -> Result<(), ChatSessionError> {
+        {
+            let state = self.state.lock().await;
+            if *state != ChatSessionState::Idle {
+                return Err(ChatSessionError::UnableToPerformOperationInCurrentState {});
+            }
+        }
+        let mut guard = self.instance.lock().await;
+        match &mut *guard {
+            Instance::Token(session) => session.hydrate_mongrelkv(payload, isolation_salt).await,
+            Instance::Message(_) => {
+                Err(ChatSessionError::backend("MongrelKV hydration is only supported on local token backends"))
+            },
+        }
     }
 
     pub async fn add_tool(

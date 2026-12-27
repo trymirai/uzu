@@ -15,6 +15,7 @@ path = "src/main.rs"
 [features]
 default = ["metal", "cpu"]
 metal = ["uzu/metal"]
+vulkan = ["uzu/vulkan"]
 webgpu = ["uzu/webgpu"]
 cpu = ["uzu/cpu"]
 
@@ -23,6 +24,7 @@ anyhow.workspace = true
 arboard = { version = "3", features = ["wayland-data-control"] }
 base64.workspace = true
 uzu-engine = { workspace = true, default-features = false }
+mongrelkv.workspace = true
 jiff.workspace = true
 clap.workspace = true
 comfy-table.workspace = true
@@ -55,6 +57,9 @@ unicode-segmentation.workspace = true
 unicode-width.workspace = true
 uuid.workspace = true
 uzu = { workspace = true, default-features = false }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
