@@ -12,7 +12,7 @@ use crate::{
         },
         cpu::{
             Cpu,
-            buffer::CpuBufferExt,
+            command_buffer::CpuCommandBufferEncoding,
             kernel::{matmul::MatmulCpuError, trellis_tail_biting},
         },
     },
@@ -59,10 +59,21 @@ impl WeightData {
         b_transpose: bool,
         k: usize,
         weight_rows: usize,
+        command_buffer: &mut CpuCommandBufferEncoding,
     ) -> Result<Self, MatmulCpuError> {
-        fn buffer_ptr(view: impl BufferRef<Cpu>) -> SendPtr<u8> {
+        fn buffer_ptr(
+            view: impl BufferRef<Cpu>,
+            command_buffer: &mut CpuCommandBufferEncoding,
+        ) -> SendPtr<u8> {
             let (buffer, range) = view.parts();
-            SendPtr(buffer.cpu_address().as_ptr().cast::<u8>().cast_const().wrapping_byte_add(range.start))
+            SendPtr(
+                command_buffer
+                    .retain_and_address(buffer)
+                    .as_ptr()
+                    .cast::<u8>()
+                    .cast_const()
+                    .wrapping_byte_add(range.start),
+            )
         }
         match b {
             MatmulB::FullPrecision {
@@ -75,7 +86,7 @@ impl WeightData {
                     weight_rows
                 });
                 Ok(Self::FullPrecision {
-                    ptr: buffer_ptr(weights),
+                    ptr: buffer_ptr(weights, command_buffer),
                     leading_dimension,
                     transpose: b_transpose,
                 })
@@ -91,8 +102,8 @@ impl WeightData {
                     });
                 }
                 Ok(Self::OpenTrellis {
-                    codes: buffer_ptr(codes),
-                    row_scales: SendPtr(buffer_ptr(row_scales).as_ptr().cast()),
+                    codes: buffer_ptr(codes, command_buffer),
+                    row_scales: SendPtr(buffer_ptr(row_scales, command_buffer).as_ptr().cast()),
                     rows: weight_rows,
                     format: encoding.layout,
                     codebook: encoding.codebook,
@@ -109,8 +120,8 @@ impl WeightData {
                     });
                 }
                 Ok(Self::TailBiting {
-                    codes: SendPtr(buffer_ptr(codes).as_ptr().cast()),
-                    row_scales: SendPtr(buffer_ptr(row_scales).as_ptr().cast()),
+                    codes: SendPtr(buffer_ptr(codes, command_buffer).as_ptr().cast()),
+                    row_scales: SendPtr(buffer_ptr(row_scales, command_buffer).as_ptr().cast()),
                     rows: weight_rows,
                     encoding,
                 })
@@ -120,13 +131,13 @@ impl WeightData {
                 quantization,
                 ..
             } => Ok(Self::Quantized {
-                weights: buffer_ptr(codes),
-                scales: buffer_ptr(quantization.scales),
+                weights: buffer_ptr(codes, command_buffer),
+                scales: buffer_ptr(quantization.scales, command_buffer),
                 zero_points: quantization
                     .offset
                     .zero_points()
-                    .map(|values| (buffer_ptr(values), quantization.zero_point_strides())),
-                biases: quantization.offset.biases().map(buffer_ptr),
+                    .map(|values| (buffer_ptr(values, command_buffer), quantization.zero_point_strides())),
+                biases: quantization.offset.biases().map(|b| buffer_ptr(b, command_buffer)),
                 scale_strides: quantization.params.scale_strides(),
                 bits: quantization.bits() as usize,
                 group_size: quantization.group_size as usize,

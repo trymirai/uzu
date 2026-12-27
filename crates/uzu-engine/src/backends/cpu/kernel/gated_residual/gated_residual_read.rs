@@ -9,7 +9,6 @@ use crate::{
         },
         cpu::{
             Cpu,
-            buffer::CpuBufferExt,
             command_buffer::CpuCommandBufferEncoding,
             context::CpuContext,
             error::CpuError,
@@ -19,14 +18,22 @@ use crate::{
     utils::pointers::{SendPtr, SendPtrMut},
 };
 
-fn buffer_ptr<T>(view: impl BufferRef<Cpu>) -> SendPtr<T> {
+fn buffer_ptr<T>(
+    view: impl BufferRef<Cpu>,
+    command_buffer: &mut CpuCommandBufferEncoding,
+) -> SendPtr<T> {
     let (buffer, range) = view.parts();
-    SendPtr(buffer.cpu_address().as_ptr().cast::<u8>().wrapping_byte_add(range.start).cast::<T>())
+    SendPtr(command_buffer.retain_and_address(buffer).as_ptr().cast::<u8>().wrapping_byte_add(range.start).cast::<T>())
 }
 
-fn buffer_ptr_mut<T>(view: impl BufferMut<Cpu>) -> SendPtrMut<T> {
+fn buffer_ptr_mut<T>(
+    view: impl BufferMut<Cpu>,
+    command_buffer: &mut CpuCommandBufferEncoding,
+) -> SendPtrMut<T> {
     let (buffer, range) = view.parts();
-    SendPtrMut(buffer.cpu_address().as_ptr().cast::<u8>().wrapping_byte_add(range.start).cast::<T>())
+    SendPtrMut(
+        command_buffer.retain_and_address(buffer).as_ptr().cast::<u8>().wrapping_byte_add(range.start).cast::<T>(),
+    )
 }
 
 fn sigmoid(x: f32) -> f32 {
@@ -149,21 +156,24 @@ impl GatedResidualReadKernel<Cpu> for CpuGatedResidualReadKernel {
         let norm_scale_offset = self.norm_scale_offset;
         let weights_format = self.weights_format;
 
-        let stream_ptr = buffer_ptr_mut::<bf16>(stream);
-        let pending_ptrs = pending_write.map(|p| (buffer_ptr::<f32>(p.write_gates), buffer_ptr::<bf16>(p.update)));
-        let output_ptr = buffer_ptr_mut::<bf16>(output);
-        let norm_scales_ptr = buffer_ptr::<f32>(weights.norm_scales);
-        let down_w_ptr = buffer_ptr::<u8>(weights.down_weights);
-        let down_s_ptr = weights.down_scales.map(buffer_ptr::<bf16>);
-        let down_in_ptr = weights.down_input_signs.map(buffer_ptr::<u32>);
-        let down_out_ptr = weights.down_output_signs.map(buffer_ptr::<u32>);
-        let up_w_ptr = buffer_ptr::<u8>(weights.up_weights);
-        let up_s_ptr = weights.up_scales.map(buffer_ptr::<bf16>);
-        let up_in_ptr = weights.up_input_signs.map(buffer_ptr::<u32>);
-        let up_out_ptr = weights.up_output_signs.map(buffer_ptr::<u32>);
-        let write_w_ptr = self.has_write_gate.then(|| buffer_ptr::<bf16>(weights.write_weights.unwrap()));
-        let write_g_ptr = self.has_write_gate.then(|| buffer_ptr_mut::<f32>(write_gates.unwrap()));
-        let out_rht_ptr = self.has_output_rht.then(|| buffer_ptr::<u32>(weights.output_rht_signs.unwrap()));
+        let stream_ptr = buffer_ptr_mut::<bf16>(stream, command_buffer);
+        let pending_ptrs = pending_write
+            .map(|p| (buffer_ptr::<f32>(p.write_gates, command_buffer), buffer_ptr::<bf16>(p.update, command_buffer)));
+        let output_ptr = buffer_ptr_mut::<bf16>(output, command_buffer);
+        let norm_scales_ptr = buffer_ptr::<f32>(weights.norm_scales, command_buffer);
+        let down_w_ptr = buffer_ptr::<u8>(weights.down_weights, command_buffer);
+        let down_s_ptr = weights.down_scales.map(|b| buffer_ptr::<bf16>(b, command_buffer));
+        let down_in_ptr = weights.down_input_signs.map(|b| buffer_ptr::<u32>(b, command_buffer));
+        let down_out_ptr = weights.down_output_signs.map(|b| buffer_ptr::<u32>(b, command_buffer));
+        let up_w_ptr = buffer_ptr::<u8>(weights.up_weights, command_buffer);
+        let up_s_ptr = weights.up_scales.map(|b| buffer_ptr::<bf16>(b, command_buffer));
+        let up_in_ptr = weights.up_input_signs.map(|b| buffer_ptr::<u32>(b, command_buffer));
+        let up_out_ptr = weights.up_output_signs.map(|b| buffer_ptr::<u32>(b, command_buffer));
+        let write_w_ptr =
+            self.has_write_gate.then(|| buffer_ptr::<bf16>(weights.write_weights.unwrap(), command_buffer));
+        let write_g_ptr = self.has_write_gate.then(|| buffer_ptr_mut::<f32>(write_gates.unwrap(), command_buffer));
+        let out_rht_ptr =
+            self.has_output_rht.then(|| buffer_ptr::<u32>(weights.output_rht_signs.unwrap(), command_buffer));
 
         command_buffer.push_command(move || {
             let stream_all = unsafe { std::slice::from_raw_parts_mut(stream_ptr.as_ptr(), batch_dim * stream_dim) };

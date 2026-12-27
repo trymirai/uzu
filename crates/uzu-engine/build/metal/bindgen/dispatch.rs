@@ -94,8 +94,11 @@ fn build_indirect_dispatch(
     threads.extend(repeat_n(quote! { 1 }, 3 - threads.len()));
 
     let dispatch_code = quote! {
+        let __dsl_indirect_addr =
+            command_buffer.retain_and_address(__dsl_indirect_dispatch_buffer.0)
+                + __dsl_indirect_dispatch_buffer.1.start as u64;
         command_buffer.compute_encoder.dispatch_threadgroups_indirect(
-            __dsl_indirect_dispatch_buffer.0.gpu_address() + __dsl_indirect_dispatch_buffer.1.start as u64,
+            __dsl_indirect_addr,
             MTLSize::new(#((#threads) as usize, )*),
         );
     };

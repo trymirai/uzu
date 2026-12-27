@@ -445,11 +445,10 @@ fn bench_moe_shape(
             RoutingWorkload::Independent => 4,
         };
         let pool = context.create_allocation_pool();
-        let allocate =
-            || pool.allocate(batch * model_dim * size_of::<bf16>(), |size| context.create_buffer_gpu(size)).unwrap();
+        let mut setup_cb = context.create_command_buffer(None, Some(pool.clone())).unwrap();
         let mut gpu_inputs: Vec<ScratchBuffer> = (0..input_count)
             .map(|index| {
-                let mut scratch = allocate();
+                let mut scratch = setup_cb.allocate_scratch(batch * model_dim * size_of::<bf16>()).unwrap();
                 scratch.copyin(&shape.routing_workload.input(&mut rng, batch, model_dim, index, input_count));
                 scratch
             })
@@ -457,7 +456,8 @@ fn bench_moe_shape(
         if matches!(shape.routing_workload, RoutingWorkload::Qwen4) {
             gpu_inputs.shuffle(&mut rng);
         }
-        let mut output = allocate();
+        let mut output = setup_cb.allocate_scratch(batch * model_dim * size_of::<bf16>()).unwrap();
+        drop(setup_cb);
         let ids_per_input = batch * (num_shared + shape.top_k as usize);
         let id_bytes = ids_per_input * size_of::<u32>();
         let id_range = |i: usize| i * id_bytes..(i + 1) * id_bytes;
@@ -480,7 +480,7 @@ fn bench_moe_shape(
         // Measure which experts the timed inputs select. Count each expert's weights once per dispatch.
         const DISPATCHES_PER_COMMAND_BUFFER: usize = 16;
         for start in (0..input_count).step_by(DISPATCHES_PER_COMMAND_BUFFER) {
-            let mut cb = context.create_command_buffer(Some(&group_name), None).unwrap();
+            let mut cb = context.create_command_buffer(Some(&group_name), Some(pool.clone())).unwrap();
             for i in start..(start + DISPATCHES_PER_COMMAND_BUFFER).min(input_count) {
                 encode(i, &mut expert_ids, &mut cb);
             }
@@ -517,7 +517,7 @@ fn bench_moe_shape(
                 while iters > 0 {
                     let count = iters.min(DISPATCHES_PER_COMMAND_BUFFER as u64);
                     let _capture = CAPTURE_MATCHER.capture::<Metal>(&context, &bench_name).unwrap();
-                    let mut cb = context.create_command_buffer(Some(&bench_name), None).unwrap();
+                    let mut cb = context.create_command_buffer(Some(&bench_name), Some(pool.clone())).unwrap();
                     for _ in 0..count {
                         encode(step, &mut expert_ids, &mut cb);
                         step += 1;

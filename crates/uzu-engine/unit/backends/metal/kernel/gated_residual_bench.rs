@@ -224,10 +224,6 @@ fn bench_format(
                 create_buffer_with_data::<Metal, f32>(&context, &prev_gates_neg),
             ]
         });
-        let mut output =
-            pool.allocate(batch as usize * model_dim * size_of::<bf16>(), |s| context.create_buffer_gpu(s)).unwrap();
-        let mut write_gates =
-            pool.allocate(batch as usize * stream_count * size_of::<f32>(), |s| context.create_buffer_gpu(s)).unwrap();
 
         group.throughput(Throughput::ElementsAndBytes {
             elements: batch as u64 * flops_per_token as u64,
@@ -248,7 +244,10 @@ fn bench_format(
                 while iters > 0 {
                     let count = iters.min(DISPATCHES_PER_COMMAND_BUFFER as u64);
                     let _capture = CAPTURE_MATCHER.capture::<Metal>(&context, &bench_name).unwrap();
-                    let mut cb = context.create_command_buffer(Some(&bench_name), None).unwrap();
+                    let mut cb = context.create_command_buffer(Some(&bench_name), Some(pool.clone())).unwrap();
+                    let mut output = cb.allocate_scratch(batch as usize * model_dim * size_of::<bf16>()).unwrap();
+                    let mut write_gates =
+                        cb.allocate_scratch(batch as usize * stream_count * size_of::<f32>()).unwrap();
                     for _ in 0..count {
                         let stream_buf = streams.next_mut();
                         let pending = if let (Some(updates), Some(prev_gates_bufs)) = (&mut updates, &prev_gates_bufs) {

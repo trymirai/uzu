@@ -8,6 +8,8 @@ use crate::{
 };
 
 pub mod global;
+#[cfg(any(backend = "metal", backend = "cpu"))]
+pub mod retained;
 pub mod sparse;
 
 pub mod reference;
