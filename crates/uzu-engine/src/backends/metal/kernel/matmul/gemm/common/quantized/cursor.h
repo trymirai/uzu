@@ -2,6 +2,7 @@
 
 #include <metal_stdlib>
 
+#include "../../../../common/cache_control.h"
 #include "../../../../common/thread_context.h"
 #include "../../../../generated/gemm.h"
 #include "../../../common/fragment.h"
@@ -95,13 +96,29 @@ struct Int8Cursor {
   ushort simd_lane_id;
   GemmBLayout gemm_b_layout;
   uint chunk_stride;
+  bool stream_weights;
 
   METAL_FUNC Fragment load(const uint chunk) const thread {
     const device int8_t* chunk_address = address + chunk * chunk_stride;
     if (gemm_b_layout == GemmBLayout::MxuTiled) {
       Fragment tile;
-      const uint4 low = *reinterpret_cast<const device uint4*>(chunk_address);
-      const uint4 high = *reinterpret_cast<const device uint4*>(chunk_address + sizeof(uint4));
+      const auto ptr = reinterpret_cast<const device uint4*>(chunk_address);
+      uint4 low, high;
+      if (stream_weights) {
+        // Each lane owns two consecutive 16-byte packets. Lanes eight
+        // apart are 16 packets apart. Exchange the middle two so each
+        // streaming load reads complete 64-byte sectors.
+        const bool upper = (simd_lane_id & 8u) != 0;
+        const auto base = ptr - (upper ? 15u : 0u);
+        const uint4 a = load_cache_control<CachePolicy::BypassL1L2>(base);
+        const uint4 b = load_cache_control<CachePolicy::BypassL1L2>(base + 16u);
+        const uint4 other = simd_shuffle_xor(upper ? a : b, 8);
+        low = upper ? other : a;
+        high = upper ? b : other;
+      } else {
+        low = ptr[0];
+        high = ptr[1];
+      }
       const uint words[8] = {low.x, low.y, low.z, low.w, high.x, high.y, high.z, high.w};
       for_each_fragment_row<Fragment>([&](ushort fragment_row, ushort row_slot, short) {
         METAL_PRAGMA_UNROLL
@@ -252,7 +269,8 @@ static METAL_FUNC auto make_left_cursor(
       tile.simdgroup_limit_m,
       ushort(thread_context.simd_lane_id),
       GemmBLayout::RowMajor,
-      uint(Int8Cursor<Fragment, ALIGNED, LeftOperand::GROUPED_BY_NIBBLE>::BLOCK_K)
+      uint(Int8Cursor<Fragment, ALIGNED, LeftOperand::GROUPED_BY_NIBBLE>::BLOCK_K),
+      false
   };
 }
 
@@ -303,14 +321,15 @@ static METAL_FUNC auto make_right_cursor(
   } else {
     static_assert(Operand::BITS == 8, "integer tile cursors support 2-bit, 4-bit and 8-bit codes");
     const device int8_t* origin_int8 = reinterpret_cast<const device int8_t*>(current);
-    return Int8Cursor<Fragment, ALIGNED, false>{
+    using Cursor = Int8Cursor<Fragment, ALIGNED, false>;
+    return Cursor{
         origin_int8,
         row_stride_bytes,
         tile.simdgroup_limit_n,
         ushort(thread_context.simd_lane_id),
         source.gemm_b_layout,
-        source.gemm_b_layout == GemmBLayout::MxuTiled ? Layout::BLOCK_CHUNK_BYTES
-                                                      : uint(Int8Cursor<Fragment, ALIGNED, false>::BLOCK_K)
+        source.gemm_b_layout == GemmBLayout::MxuTiled ? Layout::BLOCK_CHUNK_BYTES : uint(Cursor::BLOCK_K),
+        source.stream_weights
     };
   }
 }

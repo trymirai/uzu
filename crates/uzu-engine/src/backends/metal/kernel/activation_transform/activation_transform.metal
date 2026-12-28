@@ -18,6 +18,7 @@ using namespace uzu::activation_transform;
 #define QUANTIZED (ops == ActivationTransformOp::Quantize || ops == ActivationTransformOp::QuantizeWithGroupSums)
 #define EMITS_GROUP_SUMS (ops == ActivationTransformOp::QuantizeWithGroupSums)
 #define PACKED_HALF (ops == ActivationTransformOp::PackHalf)
+#define PAIRED_ROWS (ops == ActivationTransformOp::PairRows)
 
 template <typename T, typename BiasT>
 VARIANTS(T, float, bfloat)
@@ -137,6 +138,25 @@ PUBLIC KERNEL(ActivationTransform)(
   const bool in_bounds = first_index < element_count;
   const uint element_index = batch_index * row_stride + first_index;
   float4 values = in_bounds ? transform(first_index) : float4(0);
+  if (PAIRED_ROWS) {
+    static_assert(TILE_ELEMENTS == PAIRED_ROWS_SUM_COLUMNS, "one sum per threadgroup");
+    const vec<T, 4> rounded = vec<T, 4>(values);
+    if (in_bounds) {
+      METAL_PRAGMA_UNROLL
+      for (uint i = 0; i < hadamard::VECTOR_SIZE; ++i)
+        fp_out[(batch_index / 2 * element_count + first_index + i) * 2 + batch_index % 2] = rounded[i];
+    }
+    const float partial = simd_sum(dot(float4(rounded), 1.0f));
+    if (lane_index == 0)
+      maxima[thread_context.simdgroup_index] = partial;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (thread_index == 0) {
+      const uint tiles = (element_count + PAIRED_ROWS_SUM_COLUMNS - 1) / PAIRED_ROWS_SUM_COLUMNS;
+      device float* row_sums = reinterpret_cast<device float*>(fp_out + (batch_size + batch_size % 2) * element_count);
+      row_sums[batch_index * tiles + activation_tile_index] = maxima[0] + maxima[1] + maxima[2] + maxima[3];
+    }
+    return;
+  }
   if (!QUANTIZED && !PACKED_HALF) {
     if (in_bounds) {
       if (has_bias) {

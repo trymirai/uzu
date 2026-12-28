@@ -320,7 +320,8 @@ impl<B: Backend> OutputStack<B> {
             .await?;
             let format = matrix.prepare_activation(context).map_err(LinearBlockError::Backend)?;
             // The fused gated activation only reduces within a SIMD group.
-            let row_wide = matches!(format, ActivationFormat::Int8(q) if q.is_per_row());
+            let row_wide =
+                format == ActivationFormat::PairedRows || matches!(format, ActivationFormat::Int8(q) if q.is_per_row());
             let use_external = rht.is_some()
                 && !row_wide
                 && matches!(mode,

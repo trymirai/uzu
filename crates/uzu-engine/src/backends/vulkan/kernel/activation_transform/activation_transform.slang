@@ -6,7 +6,7 @@ import generated.activation_transform;
 [[Variants("T", "float, bf16")]]
 [[Variants("BiasT", "float, bf16")]]
 [[Kernel]] [[Public]]
-[[Precondition("new", "ops != ActivationTransformOp::PackHalf")]]
+[[Precondition("new", "ops != ActivationTransformOp::PackHalf && ops != ActivationTransformOp::PairRows")]]
 [[Precondition("new", "hadamard_size == 0 || hadamard_size.is_power_of_two() && hadamard_size <= 128")]]
 [[Precondition("new", "ops == ActivationTransformOp::InputRht || ops == ActivationTransformOp::OutputRht || activation_scale_group_size.is_power_of_two() && activation_scale_group_size <= 128")]]
 [[Precondition("new", "ops != ActivationTransformOp::QuantizeWithGroupSums || sum_group_size.is_power_of_two() && sum_group_size <= 128")]]

@@ -4,7 +4,7 @@ use crate::{
         gpu_types::{activation_transform::ActivationTransformOp, hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE},
         kernel::{
             ActivationTransformKernel,
-            matmul::{ActivationFormat, Int8CodeLayout, MatmulA, packed_half_bytes},
+            matmul::{ActivationFormat, Int8CodeLayout, MatmulA, packed_half_bytes, paired_rows_bytes},
         },
     },
     data_type::DataType,
@@ -91,7 +91,7 @@ impl<B: Backend> ActivationTransform<B> {
                 block_k,
                 bits,
             } => (false, HADAMARD_TRANSFORM_BLOCK_SIZE, block_k, bits),
-            ActivationFormat::Bf16 | ActivationFormat::OpenTrellis => {
+            ActivationFormat::Bf16 | ActivationFormat::PairedRows | ActivationFormat::OpenTrellis => {
                 (false, HADAMARD_TRANSFORM_BLOCK_SIZE, HADAMARD_TRANSFORM_BLOCK_SIZE, 0)
             },
         };
@@ -157,12 +157,14 @@ impl<B: Backend> ActivationTransform<B> {
         hadamard_size: u32,
         quantization: ActivationFormat,
     ) -> Result<Self, B::Error> {
+        assert!(quantization != ActivationFormat::PairedRows || data_type == DataType::BF16);
         let op = match quantization {
             ActivationFormat::Int8(q) if q.sum_group_size().is_some() => ActivationTransformOp::QuantizeWithGroupSums,
             ActivationFormat::Int8(_) => ActivationTransformOp::Quantize,
             ActivationFormat::PackedHalf {
                 ..
             } => ActivationTransformOp::PackHalf,
+            ActivationFormat::PairedRows => ActivationTransformOp::PairRows,
             ActivationFormat::Bf16 | ActivationFormat::OpenTrellis => unreachable!(),
         };
         Self::new(context, data_type, None, op, hadamard_size, false, quantization)
@@ -187,6 +189,26 @@ impl<B: Backend> ActivationTransform<B> {
                 values,
                 block_k,
                 bits,
+            });
+        }
+        if self.format == ActivationFormat::PairedRows {
+            let mut values = command_buffer.allocate_scratch(paired_rows_bytes(batch_dim, input_dim))?;
+            self.kernel.encode(
+                Some(input),
+                Some(&mut values),
+                None::<&B::GlobalGpuBuffer>,
+                None::<&mut B::ScratchBuffer>,
+                None::<&mut B::ScratchBuffer>,
+                None::<&mut B::ScratchBuffer>,
+                rht_factors,
+                batch_dim,
+                input_dim,
+                input_dim,
+                None::<&mut B::ScratchBuffer>,
+                command_buffer,
+            );
+            return Ok(MatmulA::PairedRows {
+                values,
             });
         }
         let ActivationFormat::Int8(quantization) = self.format else {

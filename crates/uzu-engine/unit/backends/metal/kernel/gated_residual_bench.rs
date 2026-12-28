@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use criterion::{BenchmarkId, Criterion, Throughput};
 use futures::executor::block_on;
 use half::bf16;
@@ -9,9 +7,7 @@ use uzu_engine_macros::uzu_bench;
 use crate::{
     backends::{
         common::{
-            Backend, CommandBufferCompleted, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending,
-            Context,
-            capture_matcher::CAPTURE_MATCHER,
+            Backend, CommandBufferEncoding, Context,
             gpu_types::gated_residual::{GatedResidualReadWeights, GatedResidualWeightsFormat},
             kernel::{
                 GatedResidualWriteKernel, Kernels,
@@ -21,7 +17,10 @@ use crate::{
         metal::Metal,
     },
     tests::{
-        cold_pool::ColdPool, helpers::create_buffer_with_data, measurement::FlopsAndBytes, util::shared_metal_context,
+        cold_pool::ColdPool,
+        helpers::create_buffer_with_data,
+        measurement::{FlopsAndBytes, iter_encode_batches},
+        util::shared_metal_context,
     },
 };
 
@@ -49,7 +48,10 @@ struct WeightSet {
 }
 
 impl WeightSet {
-    fn weights(&self) -> GatedResidualReadWeights<'_, Metal> {
+    fn weights(
+        &self,
+        output_rht: bool,
+    ) -> GatedResidualReadWeights<'_, Metal> {
         GatedResidualReadWeights {
             norm_scales: &self.norm_scales,
             down_weights: &self.down_weights,
@@ -61,7 +63,7 @@ impl WeightSet {
             up_input_signs: self.up_input_signs.as_ref(),
             up_output_signs: self.up_output_signs.as_ref(),
             write_weights: Some(&self.write_weights),
-            output_rht_signs: Some(&self.output_rht_signs),
+            output_rht_signs: output_rht.then_some(&self.output_rht_signs),
         }
     }
 }
@@ -81,18 +83,21 @@ fn bench_format(
 ) {
     let with_write = mode != BenchMode::ReadOnly;
     let context = shared_metal_context();
-    let kernel = <<Metal as Backend>::Kernels as Kernels<Metal>>::GatedResidualReadKernel::new(
-        &context,
-        MODEL_DIM,
-        STREAM_COUNT,
-        LOW_RANK_DIM,
-        NORM_EPSILON,
-        NORM_SCALE_OFFSET,
-        true,
-        true,
-        format,
-    )
-    .expect("GatedResidualReadKernel::new");
+    // Each layer reads before the mixer and the MLP. Only the MLP input needs the output RHT.
+    let [mixer, mlp] = [false, true].map(|output_rht| {
+        <<Metal as Backend>::Kernels as Kernels<Metal>>::GatedResidualReadKernel::new(
+            &context,
+            MODEL_DIM,
+            STREAM_COUNT,
+            LOW_RANK_DIM,
+            NORM_EPSILON,
+            NORM_SCALE_OFFSET,
+            true,
+            output_rht,
+            format,
+        )
+        .expect("GatedResidualReadKernel::new")
+    });
     let write_kernel = (mode == BenchMode::WriteReadUnfused).then(|| {
         <<Metal as Backend>::Kernels as Kernels<Metal>>::GatedResidualWriteKernel::new(
             &context,
@@ -157,7 +162,7 @@ fn bench_format(
     let mut sets = ColdPool::new(weight_bytes, || {
         let mut down_weights = create_buffer_with_data::<Metal, u8>(&context, &down_w_data);
         let mut up_weights = create_buffer_with_data::<Metal, u8>(&context, &up_w_data);
-        block_on(kernel.prepare_weights(&mut down_weights, &mut up_weights, &context)).unwrap();
+        block_on(mixer.prepare_weights(&mut down_weights, &mut up_weights, &context)).unwrap();
         WeightSet {
             norm_scales: create_buffer_with_data::<Metal, f32>(&context, &norm_scales_data),
             down_weights,
@@ -173,6 +178,7 @@ fn bench_format(
         }
     });
 
+    let average_weight_bytes = weight_bytes - size_of_val(output_rht_data.as_slice()) / 2;
     // Useful FLOPs per token: down_proj (2*R*K) + up_proj (2*K*R) + write_gate (2*S*K) [+ write FMA (2*K)].
     let flops_per_token = 2 * low_rank * stream_dim
         + 2 * stream_dim * low_rank
@@ -202,88 +208,58 @@ fn bench_format(
     let pool = context.create_allocation_pool();
 
     for batch in (1..=32).chain([64, 256, 512, 1024, 2048, 4096]) {
+        // Weights change between layers, while the residual stream and recent update stay live.
         let stream_data: Vec<bf16> =
             (0..batch as usize * stream_dim).map(|i| bf16::from_f32(((i * 31) % 97) as f32 * 0.03 - 1.5)).collect();
-        let mut streams = ColdPool::new(size_of_val(stream_data.as_slice()), || {
-            create_buffer_with_data::<Metal, bf16>(&context, &stream_data)
-        });
-        let update_data: Vec<bf16> =
-            (0..batch as usize * model_dim).map(|i| bf16::from_f32(((i * 43) % 71) as f32 * 0.02 - 0.7)).collect();
-        let mut updates = with_write.then(|| {
-            ColdPool::new(size_of_val(update_data.as_slice()), || {
-                create_buffer_with_data::<Metal, bf16>(&context, &update_data)
-            })
-        });
-        // Alternate +g / -g across dispatches so in-place stream += g * update stays bounded in bf16.
-        let prev_gates_pos: Vec<f32> =
-            (0..batch as usize * stream_count).map(|i| 0.25 + ((i * 29) % 41) as f32 * 0.01).collect();
-        let prev_gates_neg: Vec<f32> = prev_gates_pos.iter().map(|v| -v).collect();
-        let prev_gates_bufs = with_write.then(|| {
-            [
+        let mut stream = create_buffer_with_data::<Metal, bf16>(&context, &stream_data);
+        let write_inputs = with_write.then(|| {
+            let update_data: Vec<bf16> =
+                (0..batch as usize * model_dim).map(|i| bf16::from_f32(((i * 43) % 71) as f32 * 0.02 - 0.7)).collect();
+            let update = create_buffer_with_data::<Metal, bf16>(&context, &update_data);
+            // Alternate +g / -g to keep the in-place stream update bounded.
+            let prev_gates_pos: Vec<f32> =
+                (0..batch as usize * stream_count).map(|i| 0.25 + ((i * 29) % 41) as f32 * 0.01).collect();
+            let prev_gates_neg: Vec<f32> = prev_gates_pos.iter().map(|v| -v).collect();
+            let gates = [
                 create_buffer_with_data::<Metal, f32>(&context, &prev_gates_pos),
                 create_buffer_with_data::<Metal, f32>(&context, &prev_gates_neg),
-            ]
+            ];
+            (update, gates)
         });
-        let mut output =
-            pool.allocate(batch as usize * model_dim * size_of::<bf16>(), |s| context.create_buffer_gpu(s)).unwrap();
-        let mut write_gates =
-            pool.allocate(batch as usize * stream_count * size_of::<f32>(), |s| context.create_buffer_gpu(s)).unwrap();
 
         group.throughput(Throughput::ElementsAndBytes {
             elements: batch as u64 * flops_per_token as u64,
-            bytes: (weight_bytes + batch as usize * activation_bytes_per_token) as u64,
+            bytes: (average_weight_bytes + batch as usize * activation_bytes_per_token) as u64,
         });
 
         let id = BenchmarkId::from_parameter(batch);
         let bench_name = format!("{group_name}/{batch}");
-        let mut sign_phase = 0usize;
+        let mut is_mlp = false;
         group.bench_function(id, |b| {
-            streams.prepare();
-            if let Some(updates) = &mut updates {
-                updates.prepare();
-            }
             sets.prepare();
-            b.iter_custom(|mut iters| {
-                let mut total = Duration::ZERO;
-                while iters > 0 {
-                    let count = iters.min(DISPATCHES_PER_COMMAND_BUFFER as u64);
-                    let _capture = CAPTURE_MATCHER.capture::<Metal>(&context, &bench_name).unwrap();
-                    let mut cb = context.create_command_buffer(Some(&bench_name), None).unwrap();
-                    for _ in 0..count {
-                        let stream_buf = streams.next_mut();
-                        let pending = if let (Some(updates), Some(prev_gates_bufs)) = (&mut updates, &prev_gates_bufs) {
-                            let prev_gates = &prev_gates_bufs[sign_phase & 1];
-                            sign_phase = sign_phase.wrapping_add(1);
-                            let upd_buf = &*updates.next_mut();
-                            if let Some(write_kernel) = &write_kernel {
-                                write_kernel.encode(&mut *stream_buf, prev_gates, upd_buf, batch, &mut cb);
-                                None
-                            } else {
-                                Some(GatedResidualPendingWrite {
-                                    write_gates: prev_gates,
-                                    update: upd_buf,
-                                })
-                            }
-                        } else {
-                            None
-                        };
-                        kernel
-                            .encode(
-                                &mut *stream_buf,
-                                pending,
-                                batch,
-                                sets.next_mut().weights(),
-                                &mut output,
-                                Some(&mut write_gates),
-                                &mut cb,
-                            )
-                            .unwrap();
+            iter_encode_batches::<Metal>(&context, Some(&pool), b, &bench_name, DISPATCHES_PER_COMMAND_BUFFER, |cb| {
+                let pending = write_inputs.as_ref().and_then(|(update, gates)| {
+                    let write_gates = &gates[usize::from(is_mlp)];
+                    if let Some(write_kernel) = &write_kernel {
+                        write_kernel.encode(&mut stream, write_gates, update, batch, cb);
+                        None
+                    } else {
+                        Some(GatedResidualPendingWrite {
+                            write_gates,
+                            update,
+                        })
                     }
-                    let completed = block_on(cb.end_encoding().submit().wait_until_completed()).unwrap();
-                    total += completed.gpu_execution_time().unwrap();
-                    iters -= count;
-                }
-                total
+                });
+                let read = if is_mlp {
+                    &mlp
+                } else {
+                    &mixer
+                };
+                let mut output = cb.allocate_scratch(batch as usize * model_dim * size_of::<bf16>()).unwrap();
+                let mut write_gates = cb.allocate_scratch(batch as usize * stream_count * size_of::<f32>()).unwrap();
+                let weights = sets.next_mut().weights(is_mlp);
+                read.encode(&mut stream, pending, batch, weights, &mut output, Some(&mut write_gates), cb).unwrap();
+                is_mlp = !is_mlp;
             });
         });
     }

@@ -923,16 +923,48 @@ fn test_moe_mirai_s_cpu_reference() {
     }
 }
 
+/// The outputs here are far below the absolute tolerance of `MoeTestResults`, which passes with any expert set.
+#[cfg(not(backend = "vulkan"))]
+struct MoeSmoothingTestResults(Vec<bf16>);
+
+#[cfg(not(backend = "vulkan"))]
+impl ComparableTestResults for MoeSmoothingTestResults {
+    fn compare(
+        backend: &str,
+        actual: &MoeSmoothingTestResults,
+        reference: &MoeSmoothingTestResults,
+    ) -> Result<(), TestCaseError> {
+        prop_assert_eq!(actual.0.len(), reference.0.len(), "{} output length mismatch", backend);
+        let error = actual.0.iter().zip(&reference.0).map(|(a, r)| (a.to_f32() - r.to_f32()).powi(2)).sum::<f32>();
+        let norm = reference.0.iter().map(|r| r.to_f32().powi(2)).sum::<f32>();
+        let relative = (error / norm).sqrt();
+        prop_assert!(relative <= 2e-2, "{} differs from cpu by {} of the output norm", backend, relative);
+        Ok(())
+    }
+}
+
+/// The router scores of `generate_data` are almost equal, so any eight experts reach the floor. Scaled, the best and the
+/// eighth score are about 0.8 apart, as in Qwen4.
+#[cfg(not(backend = "vulkan"))]
+fn generate_smoothing_data(case: &MoeCase) -> MoeTestData {
+    let mut data = generate_data(case);
+    for weight in &mut data.router_weights {
+        *weight = bf16::from_f32(weight.to_f32() * 256.0);
+    }
+    data
+}
+
 #[cfg(not(backend = "vulkan"))]
 fn check_smoothing_case(
     contextes: &TestContextes,
     case: &MoeCase,
     data: &MoeTestData,
-    nodes: &[TrieNode],
+    nodes: Option<&[TrieNode]>,
     mass_floor: f32,
 ) -> Result<(), TestCaseError> {
     for_each_context!(contextes, |context: &B::Context| {
-        run_moe_backend_with_smoothing::<B>(context, case, data, Some(nodes), Some(mass_floor))
+        run_moe_backend_with_smoothing::<B>(context, case, data, nodes, Some(mass_floor))
+            .map(|results| MoeSmoothingTestResults(results.0))
     })
     .compare_results()
 }
@@ -974,7 +1006,7 @@ fn test_moe_tree_smoothing_matches_cpu_reference() {
             batch_dim,
             seed: 42 + u64::from(batch_dim) * 17 + u64::from(expert_format == MoeExpertFormat::MiraiS),
         };
-        let data = generate_data(&case);
+        let data = generate_smoothing_data(&case);
         let nodes: Vec<TrieNode> = (0..batch_dim)
             .map(|i| TrieNode {
                 trie_start: i,
@@ -986,7 +1018,7 @@ fn test_moe_tree_smoothing_matches_cpu_reference() {
             .collect();
 
         for &rho in rhos {
-            check_smoothing_case(&contextes, &case, &data, &nodes, rho).unwrap_or_else(|e| {
+            check_smoothing_case(&contextes, &case, &data, Some(&nodes), rho).unwrap_or_else(|e| {
                 panic!("smoothing mismatch format={expert_format:?} batch={batch_dim} rho={rho}: {e}")
             });
         }
@@ -1008,7 +1040,7 @@ fn test_moe_tree_smoothing_matches_cpu_reference() {
         batch_dim: 4,
         seed: 555,
     };
-    let zero_root_data = generate_data(&zero_root_case);
+    let zero_root_data = generate_smoothing_data(&zero_root_case);
     let zero_root_nodes: Vec<TrieNode> = (0..4u32)
         .map(|i| TrieNode {
             trie_start: i,
@@ -1022,7 +1054,7 @@ fn test_moe_tree_smoothing_matches_cpu_reference() {
             },
         })
         .collect();
-    check_smoothing_case(&contextes, &zero_root_case, &zero_root_data, &zero_root_nodes, 0.90)
+    check_smoothing_case(&contextes, &zero_root_case, &zero_root_data, Some(&zero_root_nodes), 0.90)
         .expect("zero-weight root smoothing mismatch");
 
     // Flat (non-Trie) batches with mass_floor configured bypass tree smoothing and match CPU.
@@ -1041,14 +1073,8 @@ fn test_moe_tree_smoothing_matches_cpu_reference() {
         batch_dim: 20,
         seed: 777,
     };
-    let flat_data = generate_data(&flat_case);
-    (|| -> Result<(), TestCaseError> {
-        for_each_context!(contextes, |context: &B::Context| {
-            run_moe_backend_with_smoothing::<B>(context, &flat_case, &flat_data, None, Some(0.95))
-        })
-        .compare_results()
-    })()
-    .unwrap();
+    let flat_data = generate_smoothing_data(&flat_case);
+    check_smoothing_case(&contextes, &flat_case, &flat_data, None, 0.95).expect("flat batch mismatch");
 }
 
 #[uzu_test]

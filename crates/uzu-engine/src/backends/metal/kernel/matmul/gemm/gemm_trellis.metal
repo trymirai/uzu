@@ -207,7 +207,7 @@ KERNEL(GemmTrellis)(
           const uint live = alignment.contains(GemmAlignment::N) ? row : min(row, params->N - 1);
           const uint tile = live / 16 * (params->K / 16) + k / 16;
           const auto path = reinterpret_cast<const device uint*>(codes) + tile * (2 * coarse_bits + 8 * fine_bits);
-          panel.rows[frag] = uzu::trellis_tail_biting::Pair::load(path, pair_lane, coarse_bits, fine_bits);
+          panel.rows[frag] = uzu::trellis_tail_biting::Pair::load<true>(path, pair_lane, coarse_bits, fine_bits);
         }
         return panel;
       };

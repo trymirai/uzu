@@ -201,6 +201,13 @@ impl MatmulKernel<Metal> for MatmulMetalKernel {
         if let Some(quantization) = self.select_activation_quantization(shape, context) {
             return ActivationFormat::Int8(quantization);
         }
+        if !context.supports_mxu
+            && self.is_all_bf16()
+            && shape.b_transpose
+            && matches!(shape.b, WeightFormat::Trellis(TrellisLayout::TailBiting(_)))
+        {
+            return ActivationFormat::PairedRows;
+        }
         match small_batch_format(*shape, weights_layout) {
             Some((format, _))
                 if !context.supports_mxu
@@ -221,7 +228,7 @@ impl MatmulKernel<Metal> for MatmulMetalKernel {
         prepared: ActivationFormat,
         context: &MetalContext,
     ) -> ActivationFormat {
-        if matches!(prepared, ActivationFormat::Int8(q) if q.is_per_row()) {
+        if prepared == ActivationFormat::PairedRows || matches!(prepared, ActivationFormat::Int8(q) if q.is_per_row()) {
             return if bf16_shape.m > 1 && !bf16_shape.gathered {
                 prepared
             } else {

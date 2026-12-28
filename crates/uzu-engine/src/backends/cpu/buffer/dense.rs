@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::backends::{
-    common::{Buffer, CpuBuffer, GlobalBufferCpuGpu, GlobalGpuBuffer, GpuBuffer},
+    common::{Buffer, CpuBuffer, GlobalBufferCpuGpu, GpuBuffer, RetainedBuffer},
     cpu::{Cpu, error::CpuError},
 };
 
@@ -51,9 +51,7 @@ impl CpuBuffer<Cpu> for CpuDenseBuffer {
     }
 }
 
-impl GlobalGpuBuffer<Cpu> for CpuDenseBuffer {}
-
-impl GlobalBufferCpuGpu<Cpu> for CpuDenseBuffer {
+impl GlobalBufferCpuGpu<Cpu> for RetainedBuffer<CpuDenseBuffer> {
     fn handoff(self) -> Result<Self, CpuError> {
         Ok(self)
     }
