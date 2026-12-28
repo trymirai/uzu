@@ -99,6 +99,7 @@ struct RightStorage {
   bool signed_codes;
   bool hoist_row_metadata;
   GemmBLayout gemm_b_layout;
+  bool stream_weights;
 
   METAL_FUNC uint sign_mask() const thread {
     return signed_codes ? (Right::BITS == 4 ? W4_SIGN_MASK : W8_SIGN_MASK) : 0u;
@@ -177,10 +178,11 @@ METAL_FUNC RightStorage<Right> pack_right(
     const device uint8_t* zero_points,
     const bool signed_codes,
     const bool hoist_row_metadata,
-    const GemmBLayout gemm_b_layout
+    const GemmBLayout gemm_b_layout,
+    const bool stream_weights
 ) {
   if constexpr (!Right::QUANTIZED) {
-    return {dense, nullptr, nullptr, nullptr, nullptr, false, false, GemmBLayout::RowMajor};
+    return {dense, nullptr, nullptr, nullptr, nullptr, false, false, GemmBLayout::RowMajor, false};
   } else {
     return {
         nullptr,
@@ -190,7 +192,8 @@ METAL_FUNC RightStorage<Right> pack_right(
         Right::SCHEME == GemmBPrologueKind::ScaleZeroPointDequant ? zero_points : nullptr,
         signed_codes,
         hoist_row_metadata,
-        gemm_b_layout
+        gemm_b_layout,
+        stream_weights
     };
   }
 }

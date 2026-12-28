@@ -402,15 +402,22 @@ fn test_gated_residual_read_qwen4_proptest() {
 
 #[cfg(backend = "metal")]
 #[uzu_test]
-fn test_gated_residual_read_large_batch_and_fallback_shapes() {
-    // Covers staged down_large (batch_dim > 512), fused pending writes, and non-2048 / non-fast_up fallback paths.
+fn test_gated_residual_read_batch_tiers_and_shapes() {
     let cases = [
+        // Partial tiles, uneven stream splits, and the transition to staged execution above 32 rows.
+        (0x201u64, 192u32, 1u32, 64u32, 1u32, GatedResidualWeightsFormat::Int8H32, false, false, false),
+        (0x202u64, 1088u32, 3u32, 192u32, 7u32, GatedResidualWeightsFormat::Int8H32, true, true, false),
+        (0x203u64, 2048u32, 4u32, 256u32, 8u32, GatedResidualWeightsFormat::Int8H32, true, true, true),
+        (0x204u64, 192u32, 5u32, 192u32, 9u32, GatedResidualWeightsFormat::Bf16, false, true, true),
+        (0x205u64, 3072u32, 2u32, 192u32, 17u32, GatedResidualWeightsFormat::Int8H32, true, false, false),
+        (0x206u64, 256u32, 8u32, 64u32, 31u32, GatedResidualWeightsFormat::Int8H32, false, true, true),
+        (0x207u64, 64u32, 1u32, 256u32, 32u32, GatedResidualWeightsFormat::Bf16, true, true, false),
+        (0x208u64, 256u32, 4u32, 128u32, 33u32, GatedResidualWeightsFormat::Int8H32, true, true, false),
         (0x101u64, 2048u32, 4u32, 256u32, 520u32, GatedResidualWeightsFormat::Int8H32, true, true, true),
         (0x102u64, 2048u32, 4u32, 256u32, 520u32, GatedResidualWeightsFormat::Bf16, false, false, false),
         (0x103u64, 256u32, 2u32, 128u32, 5u32, GatedResidualWeightsFormat::Int8H32, true, true, true),
         (0x104u64, 256u32, 6u32, 128u32, 12u32, GatedResidualWeightsFormat::Int8H32, true, true, false),
         (0x105u64, 256u32, 2u32, 128u32, 40u32, GatedResidualWeightsFormat::Bf16, true, true, true),
-        // Explicitly cover W8A8 Le16 fast_up + fused pending write and Bf16 Le16/Le32 multi-ch_blk fallback.
         (0x106u64, 2048u32, 4u32, 256u32, 16u32, GatedResidualWeightsFormat::Int8H32, true, true, true),
         (0x107u64, 2048u32, 4u32, 256u32, 12u32, GatedResidualWeightsFormat::Bf16, true, true, false),
         (0x108u64, 2048u32, 4u32, 256u32, 20u32, GatedResidualWeightsFormat::Bf16, true, true, true),

@@ -88,7 +88,7 @@ impl MetalGatedResidualReadKernel {
         };
         let down_tasks = down_blocks * down_k_splits;
         let write_k_splits = if has_write_gate {
-            // 1 uint4 packet/thread across 256 threads/TG = 32 G64 groups per W_write TG.
+            // Target 32 groups per W_write worker, or 8 K=32 steps per SIMD group.
             let natural_splits = total_k_groups.div_ceil(32).max(1);
             let free_workers = max_workers.saturating_sub(down_tasks);
             let cap = if free_workers >= 1 {
@@ -319,7 +319,8 @@ impl GatedResidualReadKernel<Metal> for MetalGatedResidualReadKernel {
                 .transpose()?;
 
             let mut xn = command_buffer.allocate_scratch_for_shape(&[batch_dim, stream_dim], DataType::BF16)?;
-            let counter_slots = (6 + down_blocks) as usize;
+            // Normalization, hidden blocks, write gates, then one arrival counter per down block.
+            let counter_slots = (3 + down_blocks) as usize;
             let mut counters = command_buffer.allocate_constant(counter_slots * 16 * size_of::<u32>())?;
             counters.as_slice_mut::<u32>().fill(0);
 

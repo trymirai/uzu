@@ -1390,7 +1390,8 @@ struct GateUpBlock {
         [&](uint i, uint col, float4 vals) {
           auto dst = ctx.tgm + i * 64 + sg * 16 + col;
           *reinterpret_cast<threadgroup float4*>(dst) = vals;
-        }
+        },
+        ctx.sh.batch <= 8u
     );
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1766,7 +1767,8 @@ struct DownBlock {
           for (uint j = 0; j < 4; ++j) {
             atomic_fetch_add_explicit(dst + j, vals[j], memory_order_relaxed);
           }
-        }
+        },
+        ctx.sh.batch <= 8u
     );
   }
 

@@ -227,11 +227,6 @@ fn bench_format(
             (update, gates)
         });
 
-        let mut setup_cb = context.create_command_buffer(None, Some(pool.clone())).unwrap();
-        let mut output = setup_cb.allocate_scratch(batch as usize * model_dim * size_of::<bf16>()).unwrap();
-        let mut write_gates = setup_cb.allocate_scratch(batch as usize * stream_count * size_of::<f32>()).unwrap();
-        drop(setup_cb);
-
         group.throughput(Throughput::ElementsAndBytes {
             elements: batch as u64 * flops_per_token as u64,
             bytes: (average_weight_bytes + batch as usize * activation_bytes_per_token) as u64,
@@ -260,6 +255,8 @@ fn bench_format(
                 } else {
                     &mixer
                 };
+                let mut output = cb.allocate_scratch(batch as usize * model_dim * size_of::<bf16>()).unwrap();
+                let mut write_gates = cb.allocate_scratch(batch as usize * stream_count * size_of::<f32>()).unwrap();
                 let weights = sets.next_mut().weights(is_mlp);
                 read.encode(&mut stream, pending, batch, weights, &mut output, Some(&mut write_gates), cb).unwrap();
                 is_mlp = !is_mlp;
