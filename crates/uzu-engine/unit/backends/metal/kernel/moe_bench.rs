@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use criterion::{BenchmarkId, Criterion, Throughput};
 use futures::executor::block_on;
 use half::bf16;
@@ -9,9 +7,8 @@ use uzu_engine_macros::uzu_bench;
 use crate::{
     backends::{
         common::{
-            Backend, BufferMut, CommandBufferCompleted, CommandBufferEncoding, CommandBufferExecutable,
-            CommandBufferPending, Context, CpuBuffer,
-            capture_matcher::CAPTURE_MATCHER,
+            Backend, BufferMut, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
+            CpuBuffer,
             gpu_types::moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
             kernel::{
                 Kernels,
@@ -23,7 +20,7 @@ use crate::{
     },
     tests::{
         helpers::{create_buffer_with_data, create_sign_buffer},
-        measurement::FlopsAndBytes,
+        measurement::{FlopsAndBytes, iter_encode_batches},
         moe::{ProjectionBuffers, ProjectionParameters},
         util::shared_metal_context,
     },
@@ -512,21 +509,9 @@ fn bench_moe_shape(
         let bench_name = format!("{group_name}/{batch}");
         let mut step = 0usize;
         group.bench_function(id, |b| {
-            b.iter_custom(|mut iters| {
-                let mut total = Duration::ZERO;
-                while iters > 0 {
-                    let count = iters.min(DISPATCHES_PER_COMMAND_BUFFER as u64);
-                    let _capture = CAPTURE_MATCHER.capture::<Metal>(&context, &bench_name).unwrap();
-                    let mut cb = context.create_command_buffer(Some(&bench_name), Some(pool.clone())).unwrap();
-                    for _ in 0..count {
-                        encode(step, &mut expert_ids, &mut cb);
-                        step += 1;
-                    }
-                    let completed = block_on(cb.end_encoding().submit().wait_until_completed()).unwrap();
-                    total += completed.gpu_execution_time().unwrap();
-                    iters -= count;
-                }
-                total
+            iter_encode_batches::<Metal>(&context, Some(&pool), b, &bench_name, DISPATCHES_PER_COMMAND_BUFFER, |cb| {
+                encode(step, &mut expert_ids, cb);
+                step += 1;
             });
         });
     }

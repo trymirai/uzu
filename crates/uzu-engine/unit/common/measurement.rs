@@ -1,9 +1,48 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use criterion::{
-    Throughput,
+    Bencher, Throughput,
     measurement::{Measurement, ValueFormatter, WallTime},
 };
+use futures::executor::block_on;
+
+use crate::backends::common::{
+    Backend, CommandBufferCompleted, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
+    capture_matcher::CAPTURE_MATCHER,
+};
+
+/// Time only GPU work. Bound consecutive iterations in a command buffer independently of
+/// Criterion's sample size so a longer sample doesn't turn into a longer run of one pipeline.
+pub fn iter_encode_batches<B: Backend>(
+    context: &B::Context,
+    pool: Option<&Arc<B::AllocationPool>>,
+    bencher: &mut Bencher<'_, impl Measurement<Value = Duration>>,
+    benchmark_path: &str,
+    iterations_per_buffer: usize,
+    mut encode: impl FnMut(&mut B::Encoder),
+) {
+    assert!(iterations_per_buffer > 0);
+    bencher.iter_custom(|mut remaining| {
+        let mut total = Duration::ZERO;
+        while remaining > 0 {
+            let count = remaining.min(iterations_per_buffer as u64);
+            let _capture = CAPTURE_MATCHER
+                .capture::<B>(context, benchmark_path)
+                .unwrap_or_else(|error| panic!("failed to capture benchmark {benchmark_path}: {error}"));
+            let mut cb = context.create_command_buffer(Some(benchmark_path), pool.cloned()).unwrap();
+            for _ in 0..count {
+                encode(&mut cb);
+            }
+            let completed = block_on(cb.end_encoding().submit().wait_until_completed()).unwrap();
+            total += completed.gpu_execution_time().unwrap();
+            remaining -= count;
+        }
+        total
+    });
+}
 
 /// Duration measurement for benchmarks that report useful FLOPs and bytes per iteration.
 pub struct FlopsAndBytes;
