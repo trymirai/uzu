@@ -19,7 +19,6 @@ use crate::{
         },
         cpu::{
             Cpu,
-            buffer::CpuBufferExt,
             command_buffer::CpuCommandBufferEncoding,
             context::CpuContext,
             error::CpuError,
@@ -278,14 +277,20 @@ fn route_token(
     active
 }
 
-fn buffer_ptr<T>(buf: impl BufferRef<Cpu>) -> SendPtr<T> {
+fn buffer_ptr<T>(
+    buf: impl BufferRef<Cpu>,
+    command_buffer: &mut CpuCommandBufferEncoding,
+) -> SendPtr<T> {
     let (inner, range) = buf.parts();
-    SendPtr(inner.cpu_address().as_ptr().cast::<T>().cast_const().wrapping_byte_add(range.start))
+    SendPtr(command_buffer.retain_and_address(inner).as_ptr().cast::<T>().cast_const().wrapping_byte_add(range.start))
 }
 
-fn buffer_ptr_mut<T>(buf: impl BufferMut<Cpu>) -> SendPtrMut<T> {
+fn buffer_ptr_mut<T>(
+    buf: impl BufferMut<Cpu>,
+    command_buffer: &mut CpuCommandBufferEncoding,
+) -> SendPtrMut<T> {
     let (inner, range) = buf.parts();
-    SendPtrMut(inner.cpu_address().as_ptr().cast::<T>().wrapping_byte_add(range.start))
+    SendPtrMut(command_buffer.retain_and_address(inner).as_ptr().cast::<T>().wrapping_byte_add(range.start))
 }
 
 struct TailBitingTable {
@@ -571,49 +576,50 @@ impl MoeKernel<Cpu> for CpuMoeKernel {
         let activation = self.activation;
         let mass_floor = self.mass_floor;
         let use_tree_set = mass_floor.is_some() && trie.is_some();
-        let trie_ptr = use_tree_set.then(|| buffer_ptr::<TrieNode>(trie.unwrap()));
+        let trie_ptr = use_tree_set.then(|| buffer_ptr::<TrieNode>(trie.unwrap(), command_buffer));
 
-        let input_ptr = buffer_ptr::<bf16>(input);
-        let output_ptr = buffer_ptr_mut::<bf16>(output);
-        let router_w_ptr = buffer_ptr::<bf16>(weights.router_weights);
-        let router_bias_ptr = self.has_router_bias.then(|| buffer_ptr::<bf16>(weights.router_bias.unwrap()));
-        let expert_bias_ptr = weights.expert_bias.map(buffer_ptr::<f32>);
-        let gate_ptr = has_shared_gate.then(|| buffer_ptr::<bf16>(weights.gate_weights.unwrap()));
+        let input_ptr = buffer_ptr::<bf16>(input, command_buffer);
+        let output_ptr = buffer_ptr_mut::<bf16>(output, command_buffer);
+        let router_w_ptr = buffer_ptr::<bf16>(weights.router_weights, command_buffer);
+        let router_bias_ptr =
+            self.has_router_bias.then(|| buffer_ptr::<bf16>(weights.router_bias.unwrap(), command_buffer));
+        let expert_bias_ptr = weights.expert_bias.map(|b| buffer_ptr::<f32>(b, command_buffer));
+        let gate_ptr = has_shared_gate.then(|| buffer_ptr::<bf16>(weights.gate_weights.unwrap(), command_buffer));
         let experts = self.experts.clone();
         let routed = (
             ExpertProjection {
-                weights: buffer_ptr(weights.routed_up_weights),
-                scales: buffer_ptr(weights.routed_up_scales),
-                zero_points: weights.routed_up_zero_points.map(buffer_ptr),
-                global_scales: weights.routed_up_global_scales.map(buffer_ptr),
+                weights: buffer_ptr(weights.routed_up_weights, command_buffer),
+                scales: buffer_ptr(weights.routed_up_scales, command_buffer),
+                zero_points: weights.routed_up_zero_points.map(|b| buffer_ptr(b, command_buffer)),
+                global_scales: weights.routed_up_global_scales.map(|b| buffer_ptr(b, command_buffer)),
             },
             ExpertProjection {
-                weights: buffer_ptr(weights.routed_down_weights),
-                scales: buffer_ptr(weights.routed_down_scales),
-                zero_points: weights.routed_down_zero_points.map(buffer_ptr),
-                global_scales: weights.routed_down_global_scales.map(buffer_ptr),
+                weights: buffer_ptr(weights.routed_down_weights, command_buffer),
+                scales: buffer_ptr(weights.routed_down_scales, command_buffer),
+                zero_points: weights.routed_down_zero_points.map(|b| buffer_ptr(b, command_buffer)),
+                global_scales: weights.routed_down_global_scales.map(|b| buffer_ptr(b, command_buffer)),
             },
         );
         let shared = (num_shared > 0).then(|| {
             (
                 ExpertProjection {
-                    weights: buffer_ptr(weights.shared_up_weights.unwrap()),
-                    scales: buffer_ptr(weights.shared_up_scales.unwrap()),
-                    zero_points: weights.shared_up_zero_points.map(buffer_ptr),
-                    global_scales: weights.shared_up_global_scales.map(buffer_ptr),
+                    weights: buffer_ptr(weights.shared_up_weights.unwrap(), command_buffer),
+                    scales: buffer_ptr(weights.shared_up_scales.unwrap(), command_buffer),
+                    zero_points: weights.shared_up_zero_points.map(|b| buffer_ptr(b, command_buffer)),
+                    global_scales: weights.shared_up_global_scales.map(|b| buffer_ptr(b, command_buffer)),
                 },
                 ExpertProjection {
-                    weights: buffer_ptr(weights.shared_down_weights.unwrap()),
-                    scales: buffer_ptr(weights.shared_down_scales.unwrap()),
-                    zero_points: weights.shared_down_zero_points.map(buffer_ptr),
-                    global_scales: weights.shared_down_global_scales.map(buffer_ptr),
+                    weights: buffer_ptr(weights.shared_down_weights.unwrap(), command_buffer),
+                    scales: buffer_ptr(weights.shared_down_scales.unwrap(), command_buffer),
+                    zero_points: weights.shared_down_zero_points.map(|b| buffer_ptr(b, command_buffer)),
+                    global_scales: weights.shared_down_global_scales.map(|b| buffer_ptr(b, command_buffer)),
                 },
             )
         });
-        let up_input_signs = weights.up_input_signs.map(buffer_ptr::<u32>);
-        let up_output_signs = weights.up_output_signs.map(buffer_ptr::<u32>);
-        let down_input_signs = weights.down_input_signs.map(buffer_ptr::<u32>);
-        let down_output_signs = weights.down_output_signs.map(buffer_ptr::<u32>);
+        let up_input_signs = weights.up_input_signs.map(|b| buffer_ptr::<u32>(b, command_buffer));
+        let up_output_signs = weights.up_output_signs.map(|b| buffer_ptr::<u32>(b, command_buffer));
+        let down_input_signs = weights.down_input_signs.map(|b| buffer_ptr::<u32>(b, command_buffer));
+        let down_output_signs = weights.down_output_signs.map(|b| buffer_ptr::<u32>(b, command_buffer));
         command_buffer.push_command(move || {
             let up_out_dim = 2 * hidden_dim;
             let total_experts = num_shared + num_routed;

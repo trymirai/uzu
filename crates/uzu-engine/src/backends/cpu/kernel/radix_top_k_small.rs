@@ -6,9 +6,7 @@ use crate::{
             BufferMut, BufferRef,
             kernel::radix_top_k_small::{MAX_K, RadixTopKSmall},
         },
-        cpu::{
-            Cpu, buffer::CpuBufferExt, command_buffer::CpuCommandBufferEncoding, context::CpuContext, error::CpuError,
-        },
+        cpu::{Cpu, command_buffer::CpuCommandBufferEncoding, context::CpuContext, error::CpuError},
     },
     utils::pointers::{SendPtr, SendPtrMut},
 };
@@ -38,12 +36,28 @@ impl RadixTopKSmall<Cpu> for CpuRadixTopKSmall {
         let (input, input_range) = input.parts();
         let (output_ids, output_ids_range) = output_ids.parts();
         let (output_scores, output_scores_range) = output_scores.parts();
-        let input =
-            SendPtr(input.cpu_address().as_ptr().cast::<bf16>().cast_const().wrapping_byte_add(input_range.start));
-        let output_ids =
-            SendPtrMut(output_ids.cpu_address().as_ptr().cast::<u32>().wrapping_byte_add(output_ids_range.start));
-        let output_scores =
-            SendPtrMut(output_scores.cpu_address().as_ptr().cast::<f32>().wrapping_byte_add(output_scores_range.start));
+        let input = SendPtr(
+            command_buffer
+                .retain_and_address(input)
+                .as_ptr()
+                .cast::<bf16>()
+                .cast_const()
+                .wrapping_byte_add(input_range.start),
+        );
+        let output_ids = SendPtrMut(
+            command_buffer
+                .retain_and_address(output_ids)
+                .as_ptr()
+                .cast::<u32>()
+                .wrapping_byte_add(output_ids_range.start),
+        );
+        let output_scores = SendPtrMut(
+            command_buffer
+                .retain_and_address(output_scores)
+                .as_ptr()
+                .cast::<f32>()
+                .wrapping_byte_add(output_scores_range.start),
+        );
         command_buffer.push_command(move || {
             let output_ids = unsafe { std::slice::from_raw_parts_mut(output_ids.as_ptr(), rows * k) };
             let output_scores = unsafe { std::slice::from_raw_parts_mut(output_scores.as_ptr(), rows * k) };

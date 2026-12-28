@@ -10,7 +10,6 @@ use crate::{
         },
         cpu::{
             Cpu,
-            buffer::CpuBufferExt,
             command_buffer::CpuCommandBufferEncoding,
             error::CpuError,
             kernel::{
@@ -104,25 +103,28 @@ pub(super) fn encode(
     config: AttentionKernelConfig,
     command_buffer: &mut CpuCommandBufferEncoding,
 ) -> Result<<Cpu as crate::backends::common::Backend>::ScratchBuffer, CpuError> {
-    fn ptr(view: impl BufferRef<Cpu>) -> SendPtr<u8> {
+    fn ptr(
+        view: impl BufferRef<Cpu>,
+        command_buffer: &mut CpuCommandBufferEncoding,
+    ) -> SendPtr<u8> {
         let (buffer, range) = view.parts();
-        SendPtr(buffer.cpu_address().as_ptr().cast::<u8>().cast_const().wrapping_add(range.start))
+        SendPtr(command_buffer.retain_and_address(buffer).as_ptr().cast::<u8>().cast_const().wrapping_add(range.start))
     }
     let output = command_buffer.allocate_scratch_for_shape(
         &[arguments.suffix_length, config.num_q_heads, config.head_dim],
         config.data_type,
     )?;
-    let output_ptr = SendPtrMut(ptr(&output).as_ptr().cast_mut());
-    let q_codes = ptr(input.query_codes);
-    let q_scales = ptr(input.query_scales);
-    let k_codes = ptr(input.k_codes);
-    let k_scales = ptr(input.k_scales);
-    let v_codes = ptr(input.v_codes);
-    let v_scales = ptr(input.v_scales);
-    let trie = arguments.trie.map(ptr);
-    let sinks = arguments.sinks.map(ptr);
-    let gate = arguments.gate.map(ptr);
-    let relative_logits = arguments.relative_logits.map(ptr);
+    let output_ptr = SendPtrMut(ptr(&output, command_buffer).as_ptr().cast_mut());
+    let q_codes = ptr(input.query_codes, command_buffer);
+    let q_scales = ptr(input.query_scales, command_buffer);
+    let k_codes = ptr(input.k_codes, command_buffer);
+    let k_scales = ptr(input.k_scales, command_buffer);
+    let v_codes = ptr(input.v_codes, command_buffer);
+    let v_scales = ptr(input.v_scales, command_buffer);
+    let trie = arguments.trie.map(|b| ptr(b, command_buffer));
+    let sinks = arguments.sinks.map(|b| ptr(b, command_buffer));
+    let gate = arguments.gate.map(|b| ptr(b, command_buffer));
+    let relative_logits = arguments.relative_logits.map(|b| ptr(b, command_buffer));
     assert_eq!(
         relative_logits.is_some(),
         config.token_logit_bias.is_some(),

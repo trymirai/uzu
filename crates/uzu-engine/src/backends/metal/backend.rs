@@ -1,6 +1,6 @@
 use crate::backends::{
     common::{
-        Backend,
+        Backend, RetainedBuffer,
         allocator::{
             block::BlockAllocation,
             bump::BumpAllocation,
@@ -24,12 +24,12 @@ impl Backend for Metal {
     type Context = MetalContext;
     type CommandBuffer = MetalCommandBuffer;
     type DebugGroupSpan<'a> = MetalDebugGroupSpan<'a>;
-    type GlobalGpuBuffer = BlockAllocation<MetalDenseBuffer>;
-    type GlobalBufferCpuGpu = BlockAllocation<MetalDenseBuffer>;
-    type ConstantBuffer = BumpAllocation<Self::GlobalGpuBuffer>;
-    type ScratchBuffer = PoolAllocation<Self::GlobalGpuBuffer>;
+    type GlobalGpuBuffer = RetainedBuffer<BlockAllocation<MetalDenseBuffer>>;
+    type GlobalBufferCpuGpu = RetainedBuffer<BlockAllocation<MetalDenseBuffer>>;
+    type ConstantBuffer = BumpAllocation<BlockAllocation<MetalDenseBuffer>>;
+    type ScratchBuffer = PoolAllocation<BlockAllocation<MetalDenseBuffer>>;
     type SparseBuffer = MetalSparseBuffer;
-    type AllocationPool = PoolAllocator<Self::GlobalGpuBuffer>;
+    type AllocationPool = PoolAllocator<BlockAllocation<MetalDenseBuffer>>;
     type CaptureSpan = MetalCaptureSpan;
     type Kernels = MetalKernels;
     type Error = MetalError;

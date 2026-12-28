@@ -410,11 +410,11 @@ impl CpuCompiler {
                     FunctionArgumentType::Pointer(access) => {
                         let (buffer_ptr, buffer_ptr_wrapper) = match access {
                             KernelBufferAccess::Read => (
-                                quote! { crate::backends::cpu::buffer::CpuBufferExt::cpu_address(__dsl_buffer).as_ptr().cast::<u8>().cast_const() },
+                                quote! { command_buffer.retain_and_address(__dsl_buffer).as_ptr().cast::<u8>().cast_const() },
                                 quote! { crate::utils::pointers::SendPtr },
                             ),
                             KernelBufferAccess::ReadWrite => (
-                                quote! { crate::backends::cpu::buffer::CpuBufferExt::cpu_address(__dsl_buffer).as_ptr().cast::<u8>() },
+                                quote! { command_buffer.retain_and_address(__dsl_buffer).as_ptr().cast::<u8>() },
                                 quote! { crate::utils::pointers::SendPtrMut },
                             ),
                         };
