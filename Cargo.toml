@@ -1,7 +1,7 @@
 [workspace.package]
 edition = "2024"
 rust-version = "1.100"
-version = "0.7.18"
+version = "0.7.19"
 authors = ["Mirai Tech Inc. <contact@getmirai.co>"]
 description = "A high-performance inference engine for AI models"
 readme = "README.md"
