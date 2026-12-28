@@ -13,6 +13,8 @@ pub enum RoPEAxes {
     ContiguousGrid {
         height_pairs: u32,
         width_pairs: u32,
+        class_rows: u32,
+        position_offset: u32,
     },
     InterleavedGrid {
         height_pairs: u32,
@@ -167,6 +169,20 @@ impl<B: Backend> RoPE<B> {
         }
     }
 
+    /// Rows of class tokens before the grid cells; they don't rotate.
+    pub fn class_rows(&self) -> u32 {
+        match self.axes {
+            RoPEAxes::ContiguousGrid {
+                class_rows,
+                ..
+            } => class_rows,
+            RoPEAxes::Sequential
+            | RoPEAxes::InterleavedGrid {
+                ..
+            } => 0,
+        }
+    }
+
     pub fn arguments(
         &self,
         batch_kind: &BatchKind<B>,
@@ -177,7 +193,13 @@ impl<B: Backend> RoPE<B> {
             scale: self.scale,
             position_offset: match self.axes {
                 RoPEAxes::Sequential => cache.context_length(),
-                _ => cache.rope_position(),
+                RoPEAxes::ContiguousGrid {
+                    position_offset,
+                    ..
+                } => cache.rope_position() + position_offset,
+                RoPEAxes::InterleavedGrid {
+                    ..
+                } => cache.rope_position(),
             },
             grid: self.grid_params(batch_kind),
         }
@@ -190,6 +212,7 @@ impl<B: Backend> RoPE<B> {
         let (RoPEAxes::ContiguousGrid {
             height_pairs,
             width_pairs,
+            ..
         }
         | RoPEAxes::InterleavedGrid {
             height_pairs,

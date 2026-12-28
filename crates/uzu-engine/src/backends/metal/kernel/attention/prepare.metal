@@ -70,6 +70,7 @@ PUBLIC KERNEL(AttentionPrepare)(
     const device float* relative_profiles OPTIONAL(has_relative_bias),
     device bfloat* relative_logits OPTIONAL(has_relative_bias),
     const RoPEKind rope_kind SPECIALIZE,
+    const uint32_t rope_class_rows SPECIALIZE,
     const uint32_t rope_dim SPECIALIZE_IF(rope_kind != RoPEKind::None),
     const uint32_t num_kv_heads SPECIALIZE,
     const uint32_t backend_opaque_layout SPECIALIZE,
@@ -125,7 +126,7 @@ PUBLIC KERNEL(AttentionPrepare)(
     // One key head: cached partial block, then one raw row per draft node.
     const uint tail_rows = compression_ratio - 1;
     if (has_mrope && lane == 0) {
-      const uint3 coordinates = mrope_coordinates(rope_grid, rope_position_offset, token_height);
+      const uint3 coordinates = mrope_coordinates(rope_grid, rope_class_rows, rope_position_offset, token_height);
       for (uint axis = 0; axis < 3; ++axis)
         raw_rope_coordinates[(tail_rows + token_idx) * 3 + axis] = coordinates[axis];
     }
@@ -192,6 +193,7 @@ PUBLIC KERNEL(AttentionPrepare)(
                                   ? uint3(raw_rope_coordinates[0], raw_rope_coordinates[1], raw_rope_coordinates[2])
                                   : mrope_coordinates(
                                         rope_grid,
+                                        rope_class_rows,
                                         rope_position_offset,
                                         is_pooled_key ? rope_position - prefix_tokens : token_height
                                     );
