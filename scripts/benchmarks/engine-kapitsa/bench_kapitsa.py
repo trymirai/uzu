@@ -128,10 +128,9 @@ class KapitsaEngine(InferenceEngine):
                 self.library.kapitsa_string_free(error)
                 return None
             self._check(status, error)
-            try:
-                return ctypes.string_at(prompt)
-            finally:
-                self.library.kapitsa_string_free(prompt)
+            rendered = ctypes.string_at(prompt)
+            self.library.kapitsa_string_free(prompt)
+            return None if effort == "medium" and rendered == render("high") else rendered
 
         return get_supported_reasoning_efforts(lambda effort: honors_reasoning_effort(effort, render))
 
