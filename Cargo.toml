@@ -1,7 +1,7 @@
 [workspace.package]
 edition = "2024"
 rust-version = "1.100"
-version = "0.7.16"
+version = "0.7.18"
 authors = ["Mirai Tech Inc. <contact@getmirai.co>"]
 description = "A high-performance inference engine for AI models"
 readme = "README.md"
@@ -294,7 +294,7 @@ opt-level = 2
 overflow-checks = true
 
 [workspace.metadata.published]
-version = "0.7.16"
+version = "0.7.18"
 
 [workspace.metadata.dinghy]
 forward-cfgs = ["backend"]
