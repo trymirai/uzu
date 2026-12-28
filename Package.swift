@@ -18,8 +18,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "uzu",
-            url: "https://artifacts.trymirai.com/uzu-swift/releases/0.7.17.zip",
-            checksum: "aa0382ed2bca1fa679577dd3f794f2247949d8d10e605b624a114669125be5bb"
+            url: "https://artifacts.trymirai.com/uzu-swift/releases/0.7.18.zip",
+            checksum: "14705be6d0693ed1b17ffd2f9454056be03fe496022c754e660e128da3d4711a"
         ),
         .target(
             name: "Uzu",
