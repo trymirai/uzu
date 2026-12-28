@@ -10,6 +10,8 @@ pub mod kernel;
 mod timestamp_span;
 
 pub use backend::Backend;
+#[cfg(any(backend = "metal", backend = "cpu"))]
+pub use buffer::retained::{RetainedBuffer, RetainedBufferPool};
 pub use buffer::{
     Buffer, CpuBuffer, GpuBuffer,
     global::{GlobalBufferCpuGpu, GlobalGpuBuffer},

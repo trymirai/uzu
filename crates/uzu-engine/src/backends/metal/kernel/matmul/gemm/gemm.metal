@@ -169,6 +169,7 @@ KERNEL(Gemm)(
     const GemmBLayout gemm_b_layout SPECIALIZE,
     const bool hoist_row_metadata SPECIALIZE,
     const bool stage_rht SPECIALIZE,
+    const bool stream_weights SPECIALIZE,
     threadgroup AT a_shared[GEMM_TGA_ELEMENTS],
     threadgroup BT b_shared[GEMM_TGB_ELEMENTS],
     threadgroup float rht_stage OPTIONAL(stage_rht)
@@ -203,7 +204,8 @@ KERNEL(Gemm)(
       zero_points,
       signed_codes,
       hoist_row_metadata,
-      gemm_b_layout
+      gemm_b_layout,
+      stream_weights
   );
 
   if constexpr (USE_MXU) {

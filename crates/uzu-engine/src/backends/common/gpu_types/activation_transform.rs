@@ -6,4 +6,7 @@ pub enum ActivationTransformOp {
     Quantize,
     QuantizeWithGroupSums,
     PackHalf,
+    PairRows,
 }
+
+pub const PAIRED_ROWS_SUM_COLUMNS: u32 = 512;

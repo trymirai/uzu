@@ -13,13 +13,7 @@
 #include "../hadamard_transform/hadamard_transform.h"
 
 using namespace metal;
-using uzu::gated_residual::GatedResidualBatchTier;
-using uzu::gated_residual::GatedResidualWeightsFormat;
 using uzu::matmul::MetalMatmul;
-
-#define GR_SIMDGROUPS 4
-
-namespace uzu::gated_residual {
 
 constant constexpr uint GR_GROUP_SIZE = 64;
 
@@ -47,16 +41,6 @@ METAL_FUNC uint4 gr_load_uint4(Ptr base, size_t pkt_idx) {
 }
 
 template <typename Ptr>
-METAL_FUNC void gr_store_uint4(Ptr base, size_t pkt_idx, uint4 val) {
-  if constexpr (metal::is_same_v<Ptr, coherent(device) device bfloat*> ||
-                metal::is_same_v<Ptr, coherent(device) device void*>) {
-    reinterpret_cast<coherent(device) device uint4*>(base)[pkt_idx] = val;
-  } else {
-    reinterpret_cast<device uint4*>(base)[pkt_idx] = val;
-  }
-}
-
-template <typename Ptr>
 METAL_FUNC void gr_store_uint(Ptr base, size_t word_idx, uint val) {
   if constexpr (metal::is_same_v<Ptr, coherent(device) device void*>) {
     reinterpret_cast<coherent(device) device uint*>(base)[word_idx] = val;
@@ -75,9 +59,8 @@ METAL_FUNC float2 gr_load_f32x2(Ptr base, size_t idx) {
   }
 }
 
-// Quantize a float4 inside a 16-lane G64 group (16 lanes x 4 elems = 64 elems) into signed int8
-// stored in igemm-native [g, cell.y (0..3), sub (0..3)] layout using a simd_shuffle transpose so all
-// 16 lanes perform ONE 100% coalesced 64-byte coherent store!
+// One G64 row is four MXU packets. Transpose the four words per packet
+// in the store address so the next matrix multiply can load a uint4 directly.
 template <typename DstPtr, typename ScPtr>
 METAL_FUNC void gr_quant_store_g64_vec4(
     float4 r,
@@ -88,22 +71,18 @@ METAL_FUNC void gr_quant_store_g64_vec4(
     uint total_k_groups,
     uint lane
 ) {
+  const size_t row = size_t(tok) * total_k_groups + g;
   float amax = max(max(abs(r.x), abs(r.y)), max(abs(r.z), abs(r.w)));
   amax = max(amax, simd_shuffle_xor(amax, 1));
   amax = max(amax, simd_shuffle_xor(amax, 2));
   amax = max(amax, simd_shuffle_xor(amax, 4));
   amax = max(amax, simd_shuffle_xor(amax, 8));
-  const float scale = amax > 0.0f ? (amax / 127.0f) : 0.0f;
-  const float inv_scale = amax > 0.0f ? (127.0f / amax) : 0.0f;
-  const char4 q = char4(rint(clamp(r * inv_scale, -127.0f, 127.0f)));
-  const uint l16 = lane & 15u;
-  const uint src_lane = (lane & ~15u) | ((l16 & 3u) << 2) | (l16 >> 2);
-  const uint q_coalesced = simd_shuffle(as_type<uint>(q), src_lane);
-  const size_t word_idx = (size_t(tok) * total_k_groups + g) * 16u + l16;
-  gr_store_uint(dst_i8, word_idx, q_coalesced);
-  if (l16 == 0u) {
-    dst_scales[size_t(tok) * total_k_groups + g] = scale;
-  }
+  const char4 q = char4(rint(r * (amax > 0.0f ? 127.0f / amax : 0.0f)));
+  const uint sub = lane % 16u;
+  const uint word = (sub % 4u) * 4u + sub / 4u;
+  gr_store_uint(dst_i8, row * 16u + word, as_type<uint>(q));
+  if (sub == 0u)
+    dst_scales[row] = amax / 127.0f;
 }
 
 template <typename Ptr>
@@ -117,8 +96,7 @@ METAL_FUNC void gr_store_uint2(Ptr base, size_t pair_idx, uint2 val) {
 
 // Quantize a float4 inside an 8-lane H32 block (8 lanes x 4 elems = 32 elems) into signed int8
 // packed in igemm-native [tok, g = blk>>1, cell.y (0..3), blk&1] uint2 slots so W_up reads ONE single uint4!
-// When SINGLE_TOK is true, only lanes 0..3 write (1 token per SG); otherwise all 4 8-lane sub-tokens write.
-template <bool SINGLE_TOK = false, typename DstPtr, typename ScPtr>
+template <typename DstPtr, typename ScPtr>
 METAL_FUNC void gr_quant_store_g32_vec4(
     float4 h,
     DstPtr dst_i8,
@@ -137,116 +115,14 @@ METAL_FUNC void gr_quant_store_g32_vec4(
   const uint q = as_type<uint>(char4(rint(clamp(h * inv_scale, -127.0f, 127.0f))));
   const uint q_hi = simd_shuffle_xor(q, 4);
   const uint lane8 = lane & 7u;
-  if (SINGLE_TOK ? (lane < 4u) : (lane8 < 4u)) {
+  if (lane8 < 4u) {
     const uint g = blk >> 1;
     const uint num_g = down_blocks >> 1;
     const size_t pair_idx = ((size_t(tok) * num_g + g) * 4u + lane8) * 2u + (blk & 1u);
     gr_store_uint2(dst_i8, pair_idx, uint2(q, q_hi));
-    if (SINGLE_TOK ? (lane == 0u) : (lane8 == 0u)) {
+    if (lane8 == 0u) {
       dst_scales[size_t(tok) * down_blocks + blk] = scale;
     }
-  }
-}
-
-// Generic per-stream RMSNorm (+ optional fused pending write + optional H32 + optional G64 int8 quant for MXU).
-template <uint NUM_SGS, bool INT8, bool QUANT_I8, typename XnPtr, typename XnRotPtr, typename ScPtr>
-METAL_FUNC void gr_norm_stream(
-    device bfloat* stream,
-    const device float* prev_write_gates,
-    const device bfloat* prev_update,
-    bool has_pending_write,
-    const device float* norm_scales,
-    const device uint* down_input_signs,
-    XnPtr xn,
-    XnRotPtr xn_rot,
-    ScPtr xn_rot_scales,
-    uint token,
-    uint s,
-    uint model_dim,
-    uint stream_count,
-    float norm_epsilon,
-    float norm_scale_offset,
-    threadgroup float* sg_sq,
-    uint sg,
-    uint lane
-) {
-  const size_t row_off = (size_t(token) * stream_count + s) * model_dim;
-  const size_t upd_off = size_t(token) * model_dim;
-  const uint scale_off = s * model_dim;
-  const uint total_k_groups = (stream_count * model_dim) / GR_GROUP_SIZE;
-  const uint vec_blocks = model_dim / 128u;
-  const float prev_gate = has_pending_write ? prev_write_gates[size_t(token) * stream_count + s] : 0.0f;
-
-  auto load_and_maybe_write = [&](uint ch) -> float4 {
-    const float4 cur = float4(*reinterpret_cast<const device bfloat4*>(stream + row_off + ch));
-    if (has_pending_write) {
-      const float4 upd = float4(*reinterpret_cast<const device bfloat4*>(prev_update + upd_off + ch));
-      const bfloat4 updated = bfloat4(fma(prev_gate, upd, cur));
-      *reinterpret_cast<device bfloat4*>(stream + row_off + ch) = updated;
-      return float4(updated);
-    }
-    return cur;
-  };
-
-  float sq = 0.0f;
-  for (uint vb = sg; vb < vec_blocks; vb += NUM_SGS) {
-    const uint ch = vb * 128u + lane * 4u;
-    const float4 v = load_and_maybe_write(ch);
-    sq += dot(v, v);
-  }
-  if ((model_dim % 128u) != 0u && sg == 0) {
-    const uint ch = vec_blocks * 128u + lane * 4u;
-    if (ch < model_dim) {
-      const float4 v = load_and_maybe_write(ch);
-      sq += dot(v, v);
-    }
-  }
-  sq = simd_sum(sq);
-  if (lane == 0)
-    sg_sq[sg] = sq;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  float total_sq = 0.0f;
-  UZU_UNROLL(full)
-  for (uint g = 0; g < NUM_SGS; ++g)
-    total_sq += sg_sq[g];
-  const float inv_rms = rsqrt(total_sq / float(model_dim) + norm_epsilon);
-
-  auto finish_ch = [&](uint ch) {
-    const float4 raw = float4(*reinterpret_cast<const device bfloat4*>(stream + row_off + ch));
-    const float4 sc = *reinterpret_cast<const device float4*>(norm_scales + scale_off + ch) + norm_scale_offset;
-    const bfloat4 normed = bfloat4(raw * (inv_rms * sc));
-    if constexpr (metal::is_same_v<XnPtr, coherent(device) device bfloat*>) {
-      *reinterpret_cast<coherent(device) device bfloat4*>(xn + row_off + ch) = normed;
-    } else {
-      *reinterpret_cast<device bfloat4*>(xn + row_off + ch) = normed;
-    }
-    if constexpr (INT8) {
-      float4 r = hadamard::apply_signs(float4(normed), down_input_signs, scale_off + ch);
-      hadamard::simdgroup_transform<4, 8>(ushort(lane), reinterpret_cast<thread float*>(&r));
-      if constexpr (QUANT_I8) {
-        const uint g = (scale_off + ch) / GR_GROUP_SIZE;
-        gr_quant_store_g64_vec4(r, xn_rot, xn_rot_scales, token, g, total_k_groups, lane);
-      } else {
-        const bfloat4 r_bf = bfloat4(r);
-        if constexpr (metal::is_same_v<XnRotPtr, coherent(device) device void*>) {
-          *reinterpret_cast<coherent(device) device bfloat4*>(
-              reinterpret_cast<coherent(device) device bfloat*>(xn_rot) + row_off + ch
-          ) = r_bf;
-        } else {
-          *reinterpret_cast<device bfloat4*>(reinterpret_cast<device bfloat*>(xn_rot) + row_off + ch) = r_bf;
-        }
-      }
-    }
-  };
-
-  for (uint vb = sg; vb < vec_blocks; vb += NUM_SGS) {
-    finish_ch(vb * 128u + lane * 4u);
-  }
-  if ((model_dim % 128u) != 0u && sg == 0) {
-    const uint ch = vec_blocks * 128u + lane * 4u;
-    if (ch < model_dim)
-      finish_ch(ch);
   }
 }
 
@@ -254,7 +130,7 @@ METAL_FUNC void gr_norm_stream(
 // Core W8A8 NAX igemm accumulators for one G64 group (64 K-elements = 4 K-steps of 16):
 // - gr_nax_i8_mma_g64: 1 activation scale per G64 group (W_down).
 // - gr_nax_i8_mma_g32: 2 activation scales per G64 group, 1 per H32 half (W_up).
-template <bool HALF_M, bool NARROW_M6>
+template <bool NARROW_M6>
 METAL_FUNC void gr_nax_i8_mma_g64(
     uint4 a0,
     uint4 a1,
@@ -265,13 +141,7 @@ METAL_FUNC void gr_nax_i8_mma_g64(
     float4 ws,
     thread F32x8& acc
 ) {
-  if constexpr (NARROW_M6 && HALF_M) {
-    I32x4 c = igemm8x16x16(a0.x, uint2(u0.x, u1.x), I32x4(0));
-    c = igemm8x16x16(a0.y, uint2(u0.y, u1.y), c);
-    c = igemm8x16x16(a0.z, uint2(u0.z, u1.z), c);
-    F32x4 cf = igemm8x16x16_fp(a0.w, uint2(u0.w, u1.w), c);
-    acc.lo = fma(as0 * ws, cf, acc.lo);
-  } else if constexpr (NARROW_M6) {
+  if constexpr (NARROW_M6) {
     I32x8 c = igemm16x16x16(uint2(a0.x, a1.x), uint2(u0.x, u1.x), I32x8(0));
     c = igemm16x16x16(uint2(a0.y, a1.y), uint2(u0.y, u1.y), c);
     c = igemm16x16x16(uint2(a0.z, a1.z), uint2(u0.z, u1.z), c);
@@ -284,8 +154,7 @@ METAL_FUNC void gr_nax_i8_mma_g64(
     c = igemm16x16x16(uint2(a0.z, a1.z), uint2(u0.z, u1.z), c);
     c = igemm16x16x16(uint2(a0.w, a1.w), uint2(u0.w, u1.w), c);
     acc.lo = fma(as0 * ws, float4(c.lo), acc.lo);
-    if constexpr (!HALF_M)
-      acc.hi = fma(as1 * ws, float4(c.hi), acc.hi);
+    acc.hi = fma(as1 * ws, float4(c.hi), acc.hi);
   }
 }
 
@@ -318,14 +187,14 @@ METAL_FUNC void gr_nax_i8_mma_g32(
     c0 = igemm16x16x16(uint2(a0.y, a1.y), uint2(u0.y, u1.y), c0);
     I32x8 c1 = igemm16x16x16(uint2(a0.z, a1.z), uint2(u0.z, u1.z), I32x8(0));
     c1 = igemm16x16x16(uint2(a0.w, a1.w), uint2(u0.w, u1.w), c1);
-    acc.lo = fma(as0.x * ws, float4(c0.lo), fma(as0.y * ws, float4(c1.lo), acc.lo));
+    acc.lo = fma(fma(float4(c0.lo), as0.x, float4(c1.lo) * as0.y), ws, acc.lo);
     if constexpr (!HALF_M)
-      acc.hi = fma(as1.x * ws, float4(c0.hi), fma(as1.y * ws, float4(c1.hi), acc.hi));
+      acc.hi = fma(fma(float4(c0.hi), as1.x, float4(c1.hi) * as1.y), ws, acc.hi);
   }
 }
 
 // Accumulate one preloaded G64 W8A8 NAX group into `acc`.
-template <bool HALF_M, bool NARROW_M6, typename APtr, typename AScPtr>
+template <bool NARROW_M6, typename APtr, typename AScPtr>
 METAL_FUNC void gr_nax_i8_accum_group(
     APtr act_i8,
     AScPtr act_scales,
@@ -342,27 +211,21 @@ METAL_FUNC void gr_nax_i8_accum_group(
 ) {
   const uint ap = g * 4u + cell_y;
   const uint4 a0 = gr_load_uint4(act_i8, a_row0 + ap);
-  const uint4 a1 = HALF_M ? a0 : gr_load_uint4(act_i8, a_row1 + ap);
+  const uint4 a1 = gr_load_uint4(act_i8, a_row1 + ap);
   const float as0 = act_scales[sc_row0 + g];
-  const float as1 = HALF_M ? as0 : act_scales[sc_row1 + g];
-  gr_nax_i8_mma_g64<HALF_M, NARROW_M6>(a0, a1, as0, as1, u0, u1, ws, acc);
+  const float as1 = act_scales[sc_row1 + g];
+  gr_nax_i8_mma_g64<NARROW_M6>(a0, a1, as0, as1, u0, u1, ws, acc);
 }
 
-// W8A8 NAX igemm16x16x16 projection (132 TOPS, ZERO weight unpack ALU!):
-// - Weights pre-packed as [out_dim / 16, in_dim / 64, 16, 4 uint4s] signed int8 (XOR 0x80 applied on load),
-//   where lane (cell.x, cell.y) uint4 holds [.x = 0..15, .y = 16..31, .z = 32..47, .w = 48..63]!
-// - Activations stored in matching [batch, in_dim / 64, 4 uint4s] signed int8 layout -> ONE uint4 load!
-// - G32_ACT_SCALES == false (W_down): 1 activation scale per G64 group.
-// - G32_ACT_SCALES == true  (W_up):   2 activation scales per G64 group (1 per H32 block).
-// ============================================================================
+// Staged projections compute full 16-row panels. INT8 weights are packed
+// as [out_dim / 16, in_dim / 64, 16, 4 uint4s]. Each G64 activation group
+// uses one scale on the way down or two H32 scales on the way up.
 template <
     uint PANELS,
     uint N_TILES,
     CachePolicy W_POLICY,
     bool G32_ACT_SCALES,
-    bool HALF_M = false,
-    bool UNROLL_G2 = false,
-    bool NARROW_M6 = false,
+    bool NARROW_M6,
     typename APtr,
     typename AScPtr>
 METAL_FUNC void gr_project_nax_i8(
@@ -386,21 +249,16 @@ METAL_FUNC void gr_project_nax_i8(
   const uint a_sc_stride = G32_ACT_SCALES ? (in_dim / 32u) : num_g;
   const uint tile_n0 = row0 / 16u;
 
-  size_t a_row0[PANELS], a_row1[PANELS];
-  size_t sc_row0[PANELS], sc_row1[PANELS];
+  uint a_row0[PANELS], a_row1[PANELS];
+  uint sc_row0[PANELS], sc_row1[PANELS];
   UZU_UNROLL(full)
   for (uint p = 0; p < PANELS; ++p) {
     const uint t0 = min(tok_base + p * 16u + cell.x, batch_dim - 1u);
-    a_row0[p] = size_t(t0) * a_pkts_per_row;
-    sc_row0[p] = size_t(t0) * a_sc_stride;
-    if constexpr (!HALF_M) {
-      const uint t1 = min(tok_base + p * 16u + cell.x + 8u, batch_dim - 1u);
-      a_row1[p] = size_t(t1) * a_pkts_per_row;
-      sc_row1[p] = size_t(t1) * a_sc_stride;
-    } else {
-      a_row1[p] = a_row0[p];
-      sc_row1[p] = sc_row0[p];
-    }
+    a_row0[p] = t0 * a_pkts_per_row;
+    sc_row0[p] = t0 * a_sc_stride;
+    const uint t1 = min(tok_base + p * 16u + cell.x + 8u, batch_dim - 1u);
+    a_row1[p] = t1 * a_pkts_per_row;
+    sc_row1[p] = t1 * a_sc_stride;
   }
 
   UZU_UNROLL(full)
@@ -415,20 +273,19 @@ METAL_FUNC void gr_project_nax_i8(
   const uint lane_u1 = (cell.x + 8u) * 4u + cell.y;
 
   uint g = g_begin;
-  if constexpr (UNROLL_G2 && N_TILES == 1u && PANELS == 1u && !G32_ACT_SCALES) {
+  if constexpr (N_TILES == 1u && PANELS == 1u && !G32_ACT_SCALES) {
     for (; g + 1u < g_end; g += 2u) {
-      const size_t tb0 = (size_t(tile_n0) * num_g + g) * 64u;
-      const size_t tb1 = tb0 + 64u;
+      const uint tb0 = (tile_n0 * num_g + g) * 64u;
+      const uint tb1 = tb0 + 64u;
       const uint4 u0_a = load_cache_control<W_POLICY>(w_pkts + tb0 + lane_u0);
       const uint4 u1_a = load_cache_control<W_POLICY>(w_pkts + tb0 + lane_u1);
       const uint4 u0_b = load_cache_control<W_POLICY>(w_pkts + tb1 + lane_u0);
       const uint4 u1_b = load_cache_control<W_POLICY>(w_pkts + tb1 + lane_u1);
-      const float4 ws_a =
-          float4(*reinterpret_cast<const device bfloat4*>(w_scales + size_t(g) * out_dim + row0 + cell.y * 4u));
+      const float4 ws_a = float4(*reinterpret_cast<const device bfloat4*>(w_scales + g * out_dim + row0 + cell.y * 4u));
       const float4 ws_b =
-          float4(*reinterpret_cast<const device bfloat4*>(w_scales + size_t(g + 1u) * out_dim + row0 + cell.y * 4u));
+          float4(*reinterpret_cast<const device bfloat4*>(w_scales + (g + 1u) * out_dim + row0 + cell.y * 4u));
 
-      gr_nax_i8_accum_group<HALF_M, NARROW_M6>(
+      gr_nax_i8_accum_group<NARROW_M6>(
           act_i8,
           act_scales,
           a_row0[0],
@@ -442,7 +299,7 @@ METAL_FUNC void gr_project_nax_i8(
           ws_a,
           sums[0][0]
       );
-      gr_nax_i8_accum_group<HALF_M, NARROW_M6>(
+      gr_nax_i8_accum_group<NARROW_M6>(
           act_i8,
           act_scales,
           a_row0[0],
@@ -459,46 +316,64 @@ METAL_FUNC void gr_project_nax_i8(
     }
   }
 
-  // Note: when g_end - g_begin is a small compile-time constant (e.g. 4 in Mega W_down & W_up!),
-  // unrolling lets the GPU issue weight loads across iterations in parallel (hiding DRAM latency!).
   for (; g < g_end; ++g) {
     uint4 u0[N_TILES], u1[N_TILES];
     float4 ws[N_TILES];
     UZU_UNROLL(full)
     for (uint n = 0; n < N_TILES; ++n) {
-      const size_t tb = (size_t(tile_n0 + n) * num_g + g) * 64u;
+      const uint tb = ((tile_n0 + n) * num_g + g) * 64u;
       u0[n] = load_cache_control<W_POLICY>(w_pkts + tb + lane_u0);
       u1[n] = load_cache_control<W_POLICY>(w_pkts + tb + lane_u1);
-      ws[n] = float4(
-          *reinterpret_cast<const device bfloat4*>(w_scales + size_t(g) * out_dim + row0 + n * 16u + cell.y * 4u)
-      );
+      ws[n] = float4(*reinterpret_cast<const device bfloat4*>(w_scales + g * out_dim + row0 + n * 16u + cell.y * 4u));
     }
 
     const uint ap = g * 4u + cell.y;
-    UZU_UNROLL(full)
-    for (uint p = 0; p < PANELS; ++p) {
-      const uint4 a0 = gr_load_uint4(act_i8, a_row0[p] + ap);
-      const uint4 a1 = HALF_M ? a0 : gr_load_uint4(act_i8, a_row1[p] + ap);
-
-      if constexpr (!G32_ACT_SCALES) {
-        const float as0 = act_scales[sc_row0[p] + g];
-        const float as1 = HALF_M ? as0 : act_scales[sc_row1[p] + g];
+    if constexpr (!G32_ACT_SCALES) {
+      constexpr bool LOADS_BEFORE_MMAS = N_TILES > 1u && !NARROW_M6;
+      uint4 a0[PANELS], a1[PANELS];
+      float as0[PANELS], as1[PANELS];
+      auto load_panel = [&](uint p) {
+        a0[p] = gr_load_uint4(act_i8, a_row0[p] + ap);
+        a1[p] = gr_load_uint4(act_i8, a_row1[p] + ap);
+        as0[p] = act_scales[sc_row0[p] + g];
+        as1[p] = act_scales[sc_row1[p] + g];
+      };
+      auto mma_panel = [&](uint p) {
         UZU_UNROLL(full)
         for (uint n = 0; n < N_TILES; ++n)
-          gr_nax_i8_mma_g64<HALF_M, NARROW_M6>(a0, a1, as0, as1, u0[n], u1[n], ws[n], sums[p][n]);
+          gr_nax_i8_mma_g64<NARROW_M6>(a0[p], a1[p], as0[p], as1[p], u0[n], u1[n], ws[n], sums[p][n]);
+      };
+      if constexpr (LOADS_BEFORE_MMAS) {
+        UZU_UNROLL(full)
+        for (uint p = 0; p < PANELS; ++p)
+          load_panel(p);
+        UZU_UNROLL(full)
+        for (uint p = 0; p < PANELS; ++p)
+          mma_panel(p);
       } else {
+        UZU_UNROLL(full)
+        for (uint p = 0; p < PANELS; ++p) {
+          load_panel(p);
+          mma_panel(p);
+        }
+      }
+    } else {
+      UZU_UNROLL(full)
+      for (uint p = 0; p < PANELS; ++p) {
+        const uint4 a0 = gr_load_uint4(act_i8, a_row0[p] + ap);
+        const uint4 a1 = gr_load_uint4(act_i8, a_row1[p] + ap);
         const float2 as0 = gr_load_f32x2(act_scales, sc_row0[p] + g * 2u);
-        const float2 as1 = HALF_M ? as0 : gr_load_f32x2(act_scales, sc_row1[p] + g * 2u);
+        const float2 as1 = gr_load_f32x2(act_scales, sc_row1[p] + g * 2u);
         UZU_UNROLL(full)
         for (uint n = 0; n < N_TILES; ++n)
-          gr_nax_i8_mma_g32<HALF_M, NARROW_M6>(a0, a1, as0, as1, u0[n], u1[n], ws[n], sums[p][n]);
+          gr_nax_i8_mma_g32<false, NARROW_M6>(a0, a1, as0, as1, u0[n], u1[n], ws[n], sums[p][n]);
       }
     }
   }
 }
 
 // BF16 NAX fgemm16x16x16 projection over contiguous 16x64 NAX-tiled BF16 weights.
-template <uint PANELS, uint N_TILES, CachePolicy W_POLICY, bool HALF_M = false, typename APtr>
+template <uint PANELS, uint N_TILES, CachePolicy W_POLICY, typename APtr>
 METAL_FUNC void gr_project_nax_bf16(
     APtr act,
     const device void* weights_raw,
@@ -521,12 +396,8 @@ METAL_FUNC void gr_project_nax_bf16(
   for (uint p = 0; p < PANELS; ++p) {
     const uint t0 = min(tok_base + p * 16u + cell.x, batch_dim - 1u);
     a_row0[p] = size_t(t0) * packets_per_row;
-    if constexpr (!HALF_M) {
-      const uint t1 = min(tok_base + p * 16u + cell.x + 8u, batch_dim - 1u);
-      a_row1[p] = size_t(t1) * packets_per_row;
-    } else {
-      a_row1[p] = a_row0[p];
-    }
+    const uint t1 = min(tok_base + p * 16u + cell.x + 8u, batch_dim - 1u);
+    a_row1[p] = size_t(t1) * packets_per_row;
   }
 
   UZU_UNROLL(full)
@@ -554,14 +425,14 @@ METAL_FUNC void gr_project_nax_bf16(
       UZU_UNROLL(full)
       for (uint p = 0; p < PANELS; ++p) {
         const BF16x8 a0 = as_type<BF16x8>(gr_load_uint4(act, a_row0[p] + pkt0));
-        const BF16x8 a1 = HALF_M ? a0 : as_type<BF16x8>(gr_load_uint4(act, a_row1[p] + pkt0));
+        const BF16x8 a1 = as_type<BF16x8>(gr_load_uint4(act, a_row1[p] + pkt0));
         sums[p][0] = fgemm16x16x16(BF16x8(a0.lo, a1.lo), BF16x8(b0_0.lo, b1_0.lo), sums[p][0]);
         sums[p][0] = fgemm16x16x16(BF16x8(a0.hi, a1.hi), BF16x8(b0_0.hi, b1_0.hi), sums[p][0]);
       }
       UZU_UNROLL(full)
       for (uint p = 0; p < PANELS; ++p) {
         const BF16x8 a0 = as_type<BF16x8>(gr_load_uint4(act, a_row0[p] + pkt1));
-        const BF16x8 a1 = HALF_M ? a0 : as_type<BF16x8>(gr_load_uint4(act, a_row1[p] + pkt1));
+        const BF16x8 a1 = as_type<BF16x8>(gr_load_uint4(act, a_row1[p] + pkt1));
         sums[p][0] = fgemm16x16x16(BF16x8(a0.lo, a1.lo), BF16x8(b0_1.lo, b1_1.lo), sums[p][0]);
         sums[p][0] = fgemm16x16x16(BF16x8(a0.hi, a1.hi), BF16x8(b0_1.hi, b1_1.hi), sums[p][0]);
       }
@@ -579,7 +450,7 @@ METAL_FUNC void gr_project_nax_bf16(
         UZU_UNROLL(full)
         for (uint p = 0; p < PANELS; ++p) {
           const BF16x8 a0 = as_type<BF16x8>(gr_load_uint4(act, a_row0[p] + pkt));
-          const BF16x8 a1 = HALF_M ? a0 : as_type<BF16x8>(gr_load_uint4(act, a_row1[p] + pkt));
+          const BF16x8 a1 = as_type<BF16x8>(gr_load_uint4(act, a_row1[p] + pkt));
           UZU_UNROLL(full)
           for (uint n = 0; n < N_TILES; ++n) {
             sums[p][n] = fgemm16x16x16(BF16x8(a0.lo, a1.lo), BF16x8(b0[n].lo, b1[n].lo), sums[p][n]);
@@ -886,48 +757,15 @@ METAL_FUNC void gr_nax_h32(thread float4& v0, thread float4& v1, uint lane) {
     a = float4(ta.x + ta.z, ta.y + ta.w, ta.x - ta.z, ta.y - ta.w);
     b = float4(tb.x + tb.z, tb.y + tb.w, tb.x - tb.z, tb.y - tb.w);
   }
-  {
-    const float4 pa = simd_shuffle_xor(a, 1);
-    const float4 pb = simd_shuffle_xor(b, 1);
-    a = (lane & 1u) ? (pa - a) : (a + pa);
-    b = (lane & 1u) ? (pb - b) : (b + pb);
-  }
-  {
-    const float4 pa = simd_shuffle_xor(a, 8);
-    const float4 pb = simd_shuffle_xor(b, 8);
-    a = (lane & 8u) ? (pa - a) : (a + pa);
-    b = (lane & 8u) ? (pb - b) : (b + pb);
-  }
+  const float4 sign1 = (lane & 1u) ? -1.0f : 1.0f;
+  const float4 sign8 = (lane & 8u) ? -1.0f : 1.0f;
+  a = fma(sign1, a, simd_shuffle_xor(a, 1));
+  b = fma(sign1, b, simd_shuffle_xor(b, 1));
+  a = fma(sign8, a, simd_shuffle_xor(a, 8));
+  b = fma(sign8, b, simd_shuffle_xor(b, 8));
   constexpr float inv_sqrt32 = 0.17677669529663689f;
   v0 = a * inv_sqrt32;
   v1 = b * inv_sqrt32;
-}
-
-// Native float4 32-element Walsh-Hadamard transform on 8 elements/lane across 4 consecutive lanes (zero scalar array!).
-METAL_FUNC void gr_h32_vec8(thread float4& v0, thread float4& v1, uint lane) {
-  {
-    const float4 t0 = float4(v0.x + v0.y, v0.x - v0.y, v0.z + v0.w, v0.z - v0.w);
-    const float4 t1 = float4(v1.x + v1.y, v1.x - v1.y, v1.z + v1.w, v1.z - v1.w);
-    const float4 a0 = float4(t0.x + t0.z, t0.y + t0.w, t0.x - t0.z, t0.y - t0.w);
-    const float4 a1 = float4(t1.x + t1.z, t1.y + t1.w, t1.x - t1.z, t1.y - t1.w);
-    v0 = a0 + a1;
-    v1 = a0 - a1;
-  }
-  {
-    const float4 p0 = simd_shuffle_xor(v0, 1);
-    const float4 p1 = simd_shuffle_xor(v1, 1);
-    v0 = (lane & 1u) ? (p0 - v0) : (v0 + p0);
-    v1 = (lane & 1u) ? (p1 - v1) : (v1 + p1);
-  }
-  {
-    const float4 p0 = simd_shuffle_xor(v0, 2);
-    const float4 p1 = simd_shuffle_xor(v1, 2);
-    v0 = (lane & 2u) ? (p0 - v0) : (v0 + p0);
-    v1 = (lane & 2u) ? (p1 - v1) : (v1 + p1);
-  }
-  constexpr float inv_sqrt32 = 0.17677669529663689f;
-  v0 *= inv_sqrt32;
-  v1 *= inv_sqrt32;
 }
 
 // Native float4 32-element Walsh-Hadamard transform across 8 consecutive lanes (zero scalarization!).
@@ -952,21 +790,16 @@ METAL_FUNC float4 gr_h32_vec4(float4 v, uint lane) {
   return v * inv_sqrt32;
 }
 
-// Apply a preloaded 32-bit sign word (zero device load in hot epilogue!).
+// Apply a packed sign word to four channels.
 METAL_FUNC float4 gr_apply_sign_word(float4 values, uint sign_word, uint offset_in_32) {
   const uint bits = sign_word >> offset_in_32;
   return select(values, -values, (uint4(bits) & uint4(1, 2, 4, 8)) != 0);
 }
 
-// Vectorized 4-wide W_down epilogue using preloaded sign words (zero cold sign-buffer stall!).
+// Rotate a four-channel fragment, apply SiLU and prepare the up projection.
 template <bool INT8>
-METAL_FUNC float4 gr_down_epilogue_f32_vec4_preloaded(
-    float4 val,
-    uint down_out_sign_word,
-    uint up_in_sign_word,
-    float inv_streams,
-    uint lane
-) {
+METAL_FUNC float4
+gr_down_epilogue_f32_vec4(float4 val, uint down_out_sign_word, uint up_in_sign_word, float inv_streams, uint lane) {
   const uint c = (lane & 7u) * 4u;
   if constexpr (INT8) {
     val = gr_h32_vec4(val, lane);
@@ -986,61 +819,6 @@ METAL_FUNC float4 gr_down_epilogue_f32_vec4_preloaded(
   return h;
 }
 
-// Store W_down epilogue output using preloaded sign words.
-// When SINGLE_TOK is true, only lanes 0..7 store (1 token per SG); otherwise 4 tokens/SG (8 lanes each).
-template <bool INT8, bool QUANT_I8, bool SINGLE_TOK = false, typename HiddenPtr, typename ScPtr>
-METAL_FUNC void gr_store_hidden_vec4_preloaded(
-    float4 val,
-    uint down_out_sign_word,
-    uint up_in_sign_word,
-    HiddenPtr hidden,
-    ScPtr hidden_scales,
-    uint tok,
-    uint blk,
-    uint low_rank_dim,
-    float inv_streams,
-    uint lane
-) {
-  const float4 h =
-      gr_down_epilogue_f32_vec4_preloaded<INT8>(val, down_out_sign_word, up_in_sign_word, inv_streams, lane);
-  if constexpr (QUANT_I8) {
-    gr_quant_store_g32_vec4<SINGLE_TOK>(h, hidden, hidden_scales, tok, blk, low_rank_dim / 32u, lane);
-  } else if (!SINGLE_TOK || lane < 8u) {
-    const uint c = (lane & 7u) * 4u;
-    if constexpr (metal::is_same_v<HiddenPtr, coherent(device) device void*>) {
-      *reinterpret_cast<coherent(device) device bfloat4*>(
-          reinterpret_cast<coherent(device) device bfloat*>(hidden) + size_t(tok) * low_rank_dim + blk * 32u + c
-      ) = bfloat4(h);
-    } else {
-      *reinterpret_cast<device bfloat4*>(
-          reinterpret_cast<device bfloat*>(hidden) + size_t(tok) * low_rank_dim + blk * 32u + c
-      ) = bfloat4(h);
-    }
-  }
-}
-
-// Finalize 1 H32 output block using preloaded output_rht sign word.
-METAL_FUNC void gr_store_output_vec4_preloaded(
-    float4 sum,
-    float inv_streams,
-    bool has_output_rht,
-    uint output_rht_sign_word,
-    device bfloat* output,
-    uint tok,
-    uint ch_blk,
-    uint model_dim,
-    uint lane
-) {
-  const uint c = (lane & 7u) * 4u;
-  const uint ch = ch_blk * 32u + c;
-  float4 out = sum * inv_streams;
-  if (has_output_rht) {
-    out = gr_apply_sign_word(out, output_rht_sign_word, c);
-    out = gr_h32_vec4(out, lane);
-  }
-  *reinterpret_cast<device bfloat4*>(output + size_t(tok) * model_dim + ch) = bfloat4(out);
-}
-
 // Store W_down epilogue output (int8 + G32 scale when QUANT_I8, bfloat4 otherwise).
 template <bool INT8, bool QUANT_I8, typename HiddenPtr, typename ScPtr>
 METAL_FUNC void gr_store_hidden_vec4(
@@ -1057,18 +835,21 @@ METAL_FUNC void gr_store_hidden_vec4(
 ) {
   const uint d_sign = INT8 ? down_output_signs[blk] : 0u;
   const uint u_sign = INT8 ? up_input_signs[blk] : 0u;
-  gr_store_hidden_vec4_preloaded<INT8, QUANT_I8, false>(
-      val,
-      d_sign,
-      u_sign,
-      hidden,
-      hidden_scales,
-      tok,
-      blk,
-      low_rank_dim,
-      inv_streams,
-      lane
-  );
+  const float4 h = gr_down_epilogue_f32_vec4<INT8>(val, d_sign, u_sign, inv_streams, lane);
+  if constexpr (QUANT_I8) {
+    gr_quant_store_g32_vec4(h, hidden, hidden_scales, tok, blk, low_rank_dim / 32u, lane);
+  } else {
+    const uint c = (lane & 7u) * 4u;
+    if constexpr (metal::is_same_v<HiddenPtr, coherent(device) device void*>) {
+      *reinterpret_cast<coherent(device) device bfloat4*>(
+          reinterpret_cast<coherent(device) device bfloat*>(hidden) + size_t(tok) * low_rank_dim + blk * 32u + c
+      ) = bfloat4(h);
+    } else {
+      *reinterpret_cast<device bfloat4*>(
+          reinterpret_cast<device bfloat*>(hidden) + size_t(tok) * low_rank_dim + blk * 32u + c
+      ) = bfloat4(h);
+    }
+  }
 }
 
 // Vectorized 4-wide W_up stream epilogue (8 lanes = 1 H32 block, 4 tokens/SG in parallel!).
@@ -1101,7 +882,7 @@ METAL_FUNC float4 gr_up_stream_vec4(
   return float4(sigmoid(val.x) * x.x, sigmoid(val.y) * x.y, sigmoid(val.z) * x.z, sigmoid(val.w) * x.w);
 }
 
-// Finalize 1 H32 output block (8 lanes x float4 = 32 channels, 4 tokens/SG in parallel!).
+// Finalize one H32 block per eight lanes.
 METAL_FUNC void gr_store_output_vec4(
     float4 sum,
     float inv_streams,
@@ -1113,8 +894,12 @@ METAL_FUNC void gr_store_output_vec4(
     uint model_dim,
     uint lane
 ) {
-  const uint rht_sign = has_output_rht ? output_rht_signs[ch_blk] : 0u;
-  gr_store_output_vec4_preloaded(sum, inv_streams, has_output_rht, rht_sign, output, tok, ch_blk, model_dim, lane);
+  const uint c = (lane & 7u) * 4u;
+  const uint ch = ch_blk * 32u + c;
+  float4 out = sum * inv_streams;
+  if (has_output_rht) {
+    out = gr_apply_sign_word(out, output_rht_signs[ch_blk], c);
+    out = gr_h32_vec4(out, lane);
+  }
+  *reinterpret_cast<device bfloat4*>(output + size_t(tok) * model_dim + ch) = bfloat4(out);
 }
-
-} // namespace uzu::gated_residual

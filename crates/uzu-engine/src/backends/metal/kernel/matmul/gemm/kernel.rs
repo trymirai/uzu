@@ -99,6 +99,7 @@ impl GemmKernel {
                 specialization.gemm_b_layout,
                 specialization.hoist_row_metadata,
                 specialization.stage_rht,
+                specialization.stream_weights,
             )
         })
     }
@@ -338,6 +339,9 @@ impl GemmKernel {
                 )
             },
             MatmulA::OpenTrellis {
+                ..
+            }
+            | MatmulA::PairedRows {
                 ..
             } => {
                 return Err(MatmulMetalError::UnsupportedLayout {
