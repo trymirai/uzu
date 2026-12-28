@@ -41,6 +41,8 @@ pub struct LanguageModelStream<'a, B: Backend> {
     submitter: StreamEnqueuer<'a, B>,
     job: Option<GenerationJob<B>>,
     emitting: Option<(ResolvedJob<B>, usize)>,
+    /// A call failed or was dropped halfway, so submitted work may be untracked.
+    is_interrupted: bool,
 }
 
 struct StreamEnqueuer<'a, B: Backend> {
@@ -1168,6 +1170,7 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
         model_state: &'a mut LanguageModelState<B>,
         options: LanguageModelStreamOptions,
     ) -> Result<Self, LanguageModelStreamError<B>> {
+        model_state.is_settled = false;
         let mut submitter = StreamEnqueuer::new(model, model_state, options)?;
         let job = submitter.prefill(input)?;
 
@@ -1175,6 +1178,7 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
             submitter,
             emitting: None,
             job: Some(job),
+            is_interrupted: false,
         })
     }
 
@@ -1198,6 +1202,13 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
     }
 
     pub async fn generate(&mut self) -> Result<Option<u64>, LanguageModelStreamError<B>> {
+        let was_interrupted = mem::replace(&mut self.is_interrupted, true);
+        let token = self.generate_next().await?;
+        self.is_interrupted = was_interrupted;
+        Ok(token)
+    }
+
+    async fn generate_next(&mut self) -> Result<Option<u64>, LanguageModelStreamError<B>> {
         if let Some(token) = self.emit_token() {
             return Ok(Some(token));
         }
@@ -1257,6 +1268,14 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
     }
 
     pub async fn close(&mut self) -> Result<(), LanguageModelStreamError<B>> {
+        let was_interrupted = mem::replace(&mut self.is_interrupted, true);
+        self.drain().await?;
+        self.is_interrupted = was_interrupted;
+        self.submitter.model_state.is_settled = !was_interrupted;
+        Ok(())
+    }
+
+    async fn drain(&mut self) -> Result<(), LanguageModelStreamError<B>> {
         if let Some((mut last_resolved, emitted_len)) = self.emitting.take() {
             let output_len = last_resolved.output_tokens.len();
             let accept_len = output_len.min(emitted_len + 1);

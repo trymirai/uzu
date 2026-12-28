@@ -2,6 +2,7 @@
 
 #include "../common/defines.h"
 #include "kv_layout.h"
+#include "../generated/attention.h"
 #include "../generated/ring.h"
 #include "../generated/trie.h"
 
@@ -113,6 +114,39 @@ struct VisibleKeyBlocks {
   METAL_FUNC uint2 split(uint total_blocks, uint split, uint num_splits) const thread {
     const uint first = split * total_blocks / num_splits;
     return uint2(first, max(first, min((split + 1u) * total_blocks / num_splits, causal_blocks)));
+  }
+};
+
+// The key tiles one code format holds, in token order: listed ones, then a contiguous tail.
+struct KeyTileList {
+  const device uint* listed_tiles;
+  uint listed_count;
+  uint tail_offset;
+  bool enabled;
+
+  METAL_FUNC static KeyTileList make(
+      const device uint* listed_tiles,
+      const constant uzu::attention::KeyTiles& tiles,
+      bool enabled
+  ) {
+    return {listed_tiles, enabled ? tiles.listed_count : 0u, enabled ? tiles.tail_offset : 0u, enabled};
+  }
+
+  METAL_FUNC uint2
+  split(const thread VisibleKeyBlocks& blocks, uint total_blocks, uint split, uint num_splits) const thread {
+    if (!enabled)
+      return blocks.split(total_blocks, split, num_splits);
+    // Demoted tiles precede every query, so they leave the causal cutoff too.
+    const uint count = total_blocks - tail_offset;
+    const uint visible = min(blocks.causal_blocks, total_blocks) - tail_offset;
+    const uint first = split * count / num_splits;
+    return uint2(first, max(first, min((split + 1u) * count / num_splits, visible)));
+  }
+
+  METAL_FUNC uint block_at(const thread VisibleKeyBlocks& blocks, uint i) const thread {
+    if (!enabled)
+      return blocks.block_at(i);
+    return i < listed_count ? listed_tiles[i] : i + tail_offset;
   }
 };
 

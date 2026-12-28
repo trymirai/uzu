@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use derive_more::Debug;
 use thiserror::Error;
 
@@ -39,6 +41,7 @@ use crate::{
     utils::maybe_mut::MaybeMut,
 };
 
+mod demotion;
 mod indexer;
 mod stacked;
 mod state;
@@ -69,7 +72,7 @@ pub struct Attention<B: Backend> {
     prepare_kv_only_trie: <B::Kernels as Kernels<B>>::AttentionPrepareKernel,
     log_scaling: Option<LogScalingConfig>,
     sinks: Option<B::GlobalGpuBuffer>,
-    kernel: <B::Kernels as Kernels<B>>::AttentionKernel,
+    kernel: Arc<<B::Kernels as Kernels<B>>::AttentionKernel>,
     out_projection: Box<dyn Linear<B>>,
     stacked: Option<StackedProjection<B>>,
 }
@@ -382,7 +385,7 @@ impl<B: Backend> Attention<B> {
             prepare_kv_only_trie,
             log_scaling: config.log_scaling_config.clone(),
             sinks,
-            kernel,
+            kernel: Arc::new(kernel),
             out_projection,
             stacked,
         })
@@ -543,27 +546,31 @@ impl<B: Backend> Attention<B> {
                 v_codes: kv.v_codes.as_ref(),
                 v_scales: kv.v_scales.as_ref(),
             };
-            self.kernel
-                .encode(
-                    input,
-                    AttentionArguments {
-                        suffix_length,
-                        trie,
-                        key_blocks: key_blocks.as_ref().map(|blocks| KeyBlocks {
-                            query_blocks: &blocks.query_blocks,
-                            blocks_per_query: blocks.blocks_per_query,
-                        }),
-                        sinks,
-                        cache,
-                        gate,
-                        relative_logits,
-                    },
-                    command_buffer,
-                )
-                .map_err(AttentionEncodeError::Kernel)?
+            let arguments = AttentionArguments {
+                suffix_length,
+                trie,
+                key_blocks: key_blocks.as_ref().map(|blocks| KeyBlocks {
+                    query_blocks: &blocks.query_blocks,
+                    blocks_per_query: blocks.blocks_per_query,
+                }),
+                sinks,
+                cache,
+                gate,
+                relative_logits,
+            };
+            match &kv.demoted {
+                Some(demoted) => self.kernel.encode_mixed(input, demoted.codes(), arguments, command_buffer),
+                None => self.kernel.encode(input, arguments, command_buffer),
+            }
+            .map_err(AttentionEncodeError::Kernel)?
         };
 
         Ok(self.out_projection.encode(attention_output, suffix_length, command_buffer)?)
+    }
+
+    /// Whether this layer can attend to a cache with INT4 rows.
+    pub fn reads_demoted_rows(&self) -> bool {
+        self.kernel.demotion_tile_keys().is_some()
     }
 
     /// Appends `batch_dim` rows of projected keys and values, `row_stride` elements apart.

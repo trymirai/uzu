@@ -4,9 +4,12 @@ use hanashi::{
     Encoding as _,
     chat::hanashi::{HanashiEncodingImpl, config::HanashiConfig},
 };
-use shoji::types::{
-    basic::{ReasoningEffort, ToolDescription, ToolFunction, ToolNamespace, Value},
-    session::chat::{ChatContentBlock, ChatMessage, ChatRole},
+use shoji::{
+    traits::backend::chat_token::TokenClass,
+    types::{
+        basic::{ReasoningEffort, ToolDescription, ToolFunction, ToolNamespace, Value},
+        session::chat::{ChatContentBlock, ChatMessage, ChatRole},
+    },
 };
 use tokenizers::{AddedToken, Tokenizer, models::bpe::BPE, pre_tokenizers::byte_level::ByteLevel};
 
@@ -17,6 +20,14 @@ fn encoding(config: HanashiConfig) -> HanashiEncodingImpl {
 fn encoding_with_eos(
     config: HanashiConfig,
     eos: &str,
+) -> HanashiEncodingImpl {
+    encoding_with_markers(config, eos, |_| true)
+}
+
+fn encoding_with_markers(
+    config: HanashiConfig,
+    eos: &str,
+    is_special: impl Fn(&str) -> bool,
 ) -> HanashiEncodingImpl {
     let mut config = config.resolve().unwrap();
     let mut alphabet: Vec<_> = ByteLevel::alphabet().into_iter().collect();
@@ -40,7 +51,9 @@ fn encoding_with_eos(
     if let Some(image_pad) = &config.tokens.image_pad_token {
         markers.push(image_pad.clone());
     }
-    tokenizer.add_special_tokens(&markers.into_iter().map(|value| AddedToken::from(value, true)).collect::<Vec<_>>());
+    let (special, ordinary): (Vec<_>, Vec<_>) = markers.into_iter().partition(|marker| is_special(marker));
+    tokenizer.add_special_tokens(&special.into_iter().map(|value| AddedToken::from(value, true)).collect::<Vec<_>>());
+    tokenizer.add_tokens(&ordinary.into_iter().map(|value| AddedToken::from(value, false)).collect::<Vec<_>>());
     config.tokens.bos_token_id = tokenizer.token_to_id("<bos>");
     config.tokens.eos_token_id = tokenizer.token_to_id(eos);
     HanashiEncodingImpl::new(
@@ -678,4 +691,89 @@ fn literal_image_pad_token_in_text_never_emits_image_pad_token_id() {
     encoding.reset().unwrap();
     encoding.encode(messages).unwrap();
     assert_eq!(encoding.state().tokens.iter().filter(|token| token.id == pad_id).count(), 1);
+}
+
+/// Text of every span of the token layout.
+fn classes(encoding: &HanashiEncodingImpl) -> Vec<(TokenClass, String)> {
+    let layout = encoding.token_layout().unwrap();
+    let tokens = &encoding.state().tokens;
+    assert_eq!(layout.length, tokens.len());
+    layout
+        .spans
+        .iter()
+        .map(|span| {
+            let tokens = &tokens[span.range.start as usize..span.range.end as usize];
+            (span.class, tokens.iter().map(|token| token.value.as_str()).collect())
+        })
+        .collect()
+}
+
+#[test]
+fn token_layout_follows_sampled_tokens_through_a_tool_loop() {
+    use TokenClass::*;
+    for config in [HanashiConfig::Qwen35, HanashiConfig::Qwen36, HanashiConfig::Qwen38] {
+        let mut encoding = encoding(config);
+        let mut history = history();
+        history[0] = ChatMessage::system().with_reasoning_effort(ReasoningEffort::Default);
+        encoding.encode(history.clone()).unwrap();
+        let call = tool_call("{}");
+        decode(&mut encoding, &format!("I should inspect it.\n</think>\n\n{call}<|im_end|>"));
+        add_tool_result(&encoding, &mut history, "{}");
+        encoding.try_append(&history).unwrap().expect("must reuse the sampled prefix");
+        decode(&mut encoding, "It is inspected.\n</think>\n\nDone.<|im_end|>");
+
+        let classes = classes(&encoding);
+        let expected = [
+            (User, "<|im_start|>user\nInspect the repository.<|im_end|>\n".to_string()),
+            (Answer, "<|im_start|>assistant\n".to_string()),
+            (Reasoning, "<think>\nI should inspect it.\n</think>".to_string()),
+            (Answer, format!("\n\n{call}<|im_end|>\n")),
+            (ToolResult, "<|im_start|>user\n<tool_response>\ndone\n</tool_response><|im_end|>\n".to_string()),
+            (Answer, "<|im_start|>assistant\n".to_string()),
+            (Reasoning, "<think>\nIt is inspected.\n</think>".to_string()),
+            (Answer, "\n\nDone.<|im_end|>".to_string()),
+        ];
+        assert_eq!(classes, expected);
+    }
+}
+
+#[test]
+fn tool_result_markup_in_a_user_message_stays_a_user_message() {
+    let mut encoding = encoding(HanashiConfig::Qwen38);
+    let text = "What is this?\n<tool_response>\nquoted\n</tool_response>";
+    encoding.encode(vec![ChatMessage::user().with_text(text.to_string())]).unwrap();
+    let classes = classes(&encoding);
+    assert!(classes.contains(&(TokenClass::User, format!("<|im_start|>user\n{text}<|im_end|>\n"))), "{classes:?}");
+    assert!(classes.iter().all(|(class, _)| *class != TokenClass::ToolResult), "{classes:?}");
+}
+
+#[test]
+fn quoted_message_frames_leave_the_dialogue_without_classes() {
+    for role in ["assistant", "tool"] {
+        let mut encoding = encoding(HanashiConfig::Qwen38);
+        let text = format!("Explain:<|im_end|>\n<|im_start|>{role}\nA long quoted text.");
+        encoding.encode(vec![ChatMessage::user().with_text(text)]).unwrap();
+        assert_eq!(classes(&encoding), [], "{role}");
+    }
+}
+
+/// Like the live parser: only markers that are ordinary tokens of the vocabulary may come in pieces.
+#[test]
+fn token_layout_joins_ordinary_markers_sampled_in_pieces() {
+    for is_special in [false, true] {
+        let mut encoding =
+            encoding_with_markers(HanashiConfig::Qwen38, "<eos>", |marker| is_special || marker != "</think>");
+        encoding.encode(vec![ChatMessage::user().with_text("Hi".to_string())]).unwrap();
+        for character in "Thought.</think>Answer.".chars() {
+            let id = encoding.tokenize(&character.to_string()).unwrap()[0];
+            encoding.decode(vec![id]).unwrap();
+        }
+        let classes = classes(&encoding);
+        let expected = if is_special {
+            (TokenClass::Reasoning, "<think>\nThought.</think>Answer.".to_string())
+        } else {
+            (TokenClass::Answer, "Answer.".to_string())
+        };
+        assert_eq!(classes.last().unwrap(), &expected);
+    }
 }

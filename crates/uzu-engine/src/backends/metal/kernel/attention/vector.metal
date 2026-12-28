@@ -2,6 +2,7 @@
 #include "../common/dsl.h"
 #include "../common/thread_context.h"
 #include "../generated/attention.h"
+#include "int4_codes.h"
 #include "kv_layout.h"
 #include "mask.h"
 #include "rotated_output.h"
@@ -37,6 +38,8 @@ KERNEL(AttentionVector)(
     const constant uzu::attention::AttnParams& params,
     const constant uint& rows,
     const constant uint& num_splits,
+    const device uint* key_tiles OPTIONAL(has_key_tiles),
+    const constant uzu::attention::KeyTiles& key_tile_counts OPTIONAL(has_key_tiles),
     const bool is_causal SPECIALIZE,
     const bool is_kv_cache_ring SPECIALIZE,
     const bool is_sliding_window SPECIALIZE,
@@ -44,6 +47,8 @@ KERNEL(AttentionVector)(
     const bool has_gate SPECIALIZE,
     const bool has_sinks SPECIALIZE,
     const bool has_relative_bias SPECIALIZE,
+    const bool has_key_tiles SPECIALIZE,
+    const bool is_int4 SPECIALIZE,
     const uint num_kv_heads SPECIALIZE,
     const ThreadContext thread_context,
     const uint group GROUPS(rows.div_ceil(4 * QUERIES)),
@@ -88,7 +93,8 @@ KERNEL(AttentionVector)(
       );
     }
     oldest_visible[q] = window.oldest_visible(prefix_length, query_height);
-    query_scale[q] = float(query_scales[row + q]) * params.scale * M_LOG2E_F;
+    query_scale[q] =
+        float(query_scales[row + q]) * params.scale * M_LOG2E_F * (is_int4 ? uzu::kv_layout::INT4_SCALE : 1.0f);
     maximum[q] = -INFINITY;
     denominator[q] = 0.0f;
   }
@@ -100,9 +106,12 @@ KERNEL(AttentionVector)(
       !(is_kv_cache_ring || is_sliding_window),
       tile_query_range(row, row + QUERIES - 1u, params.q_len, is_trie)
   );
-  const uint2 split_blocks = blocks.split(blocks.count_until(div_ceil(params.k_len, TILE_KEYS)), split, num_splits);
+  const KeyTileList tiles = KeyTileList::make(key_tiles, key_tile_counts, has_key_tiles);
+  const uint total_blocks =
+      is_int4 ? key_tile_counts.listed_count : blocks.count_until(div_ceil(params.k_len, TILE_KEYS));
+  const uint2 split_blocks = tiles.split(blocks, total_blocks, split, num_splits);
   for (uint block = split_blocks.x; block < split_blocks.y; ++block) {
-    const uint first_key = blocks.block_at(block) * TILE_KEYS;
+    const uint first_key = tiles.block_at(blocks, block) * TILE_KEYS;
     const size_t region = shape.block_region(first_key / 32, kv_head) + (first_key % 32) * HEAD_DIM;
     float4 scores[QUERIES] = {};
     _Pragma("clang loop unroll_count(4)") for (uint fragment_index = 0; fragment_index < HEAD_DIM / (CHANNEL_LANES * 4);
@@ -111,9 +120,14 @@ KERNEL(AttentionVector)(
       float4 keys[KEYS_PER_LANE];
       METAL_PRAGMA_UNROLL
       for (uint i = 0; i < KEYS_PER_LANE; ++i) {
-        keys[i] = float4(
-            *reinterpret_cast<const device char4*>(key_codes + region + (key_row + i * KEY_ROWS) * HEAD_DIM + channel)
-        );
+        const size_t offset = region + (key_row + i * KEY_ROWS) * HEAD_DIM + channel;
+        keys[i] = is_int4
+                      ? float4(
+                            uzu::kv_layout::unpack_int4_to_f16(
+                                uzu::kv_layout::load_int4_word(reinterpret_cast<const device uchar*>(key_codes), offset)
+                            )
+                        )
+                      : float4(*reinterpret_cast<const device char4*>(key_codes + offset));
       }
       METAL_PRAGMA_UNROLL
       for (uint q = 0; q < QUERIES; ++q) {
@@ -184,8 +198,11 @@ KERNEL(AttentionVector)(
       for (uint i = 0; i < N; ++i) {
         const uint channel = i * 128 + lane * 4;
         if (channel < HEAD_DIM) {
-          const uint packed = *reinterpret_cast<const device uint*>(value_codes + region + key * HEAD_DIM + channel);
-          const float4 value = float4(as_type<char4>(packed ^ 0x80808080u));
+          const size_t offset = region + key * HEAD_DIM + channel;
+          const float4 value =
+              is_int4
+                  ? float4(uzu::kv_layout::unpack_int4_to_f16(uzu::kv_layout::load_int4_word(value_codes, offset)))
+                  : float4(as_type<char4>(*reinterpret_cast<const device uint*>(value_codes + offset) ^ 0x80808080u));
           METAL_PRAGMA_UNROLL
           for (uint q = 0; q < QUERIES; ++q)
             result[q][i] += weights[q] * value;
@@ -201,7 +218,8 @@ KERNEL(AttentionVector)(
       for (uint i = 0; i < N; ++i) {
         const uint channel = i * 128 + lane * 4;
         if (channel < HEAD_DIM)
-          *reinterpret_cast<device bfloat4*>(output + partial_row * HEAD_DIM + channel) = bfloat4(result[q][i]);
+          *reinterpret_cast<device bfloat4*>(output + partial_row * HEAD_DIM + channel) =
+              bfloat4(result[q][i] * (is_int4 ? uzu::kv_layout::INT4_SCALE : 1.0f));
       }
       if (lane == 0) {
         partial_maxs[partial_row] = maximum[q];

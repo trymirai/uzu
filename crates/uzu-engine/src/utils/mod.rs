@@ -6,6 +6,7 @@ pub mod maybe_mut;
 pub mod maybe_owned;
 #[cfg(any(backend = "webgpu", backend = "cpu"))]
 pub mod pointers;
+pub mod ranges;
 pub mod size_for_shape;
 pub mod strict_serde;
 pub mod timestamps;

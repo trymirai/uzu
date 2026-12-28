@@ -1,4 +1,4 @@
-use std::{pin::Pin, sync::Arc};
+use std::{ops::Range, pin::Pin, sync::Arc};
 
 use tokenizers::Tokenizer;
 
@@ -35,10 +35,38 @@ pub struct StreamImage {
     pub bytes: Vec<u8>,
 }
 
+/// What a span of tokens holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TokenClass {
+    /// A user message, which starts a new turn.
+    User,
+    Reasoning,
+    ToolResult,
+    /// Assistant text and tool calls.
+    Answer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenSpan {
+    pub range: Range<u32>,
+    pub class: TokenClass,
+}
+
+/// Classes of the tokens of a whole dialogue: the cached ones and the new input.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TokenLayout {
+    /// Number of tokens described.
+    pub length: usize,
+    /// Sorted and disjoint. Tokens outside of them, like system messages, have no class.
+    pub spans: Vec<TokenSpan>,
+}
+
 #[derive(Default)]
 pub struct StreamInput {
     pub tokens: Vec<u64>,
     pub images: Vec<StreamImage>,
+    /// Filled when [`Instance::uses_token_layout`] asks for it and the classes are known.
+    pub layout: Option<TokenLayout>,
 }
 pub type StreamOutput = TokenStreamOutput;
 pub type StreamMetrics = Option<TokenStreamMetrics>;
@@ -69,6 +97,11 @@ pub trait Instance:
         image_pad_token_id: u64,
     ) -> Result<Box<dyn Instance>, Error> {
         Err(format!("Backend does not support image pad token {image_pad_token_id}").into())
+    }
+
+    /// Whether [`StreamInput::layout`] is of any use to this instance.
+    fn uses_token_layout(&self) -> bool {
+        false
     }
 
     fn tokenizer(&self) -> Arc<Tokenizer>;

@@ -1,4 +1,4 @@
-use std::{cmp::Reverse, io, range::Range, sync::Arc};
+use std::{any::Any, cmp::Reverse, io, range::Range, sync::Arc};
 
 use derive_more::Debug;
 use thiserror::Error;
@@ -12,12 +12,13 @@ use crate::{
     encodable_block::{
         batch_topology::BatchTopology,
         linear::InputRhtParameters,
+        mixer::attention::{Attention, AttentionState},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         residual::{ResidualEncodeError, ResidualHead, ResidualNewError, ResidualStream},
         transformer_layer::{LayerState, StreamOpStates, TransformerLayer, TransformerLayerError},
     },
     safetensors::ParameterTree,
-    utils::maybe_mut::MaybeMut,
+    utils::{maybe_mut::MaybeMut, ranges},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -326,6 +327,69 @@ impl<B: Backend> TransformerState<B> {
         Ok(())
     }
 
+    fn attention_states(&self) -> impl Iterator<Item = &AttentionState<B>> {
+        self.states.iter().filter_map(|state| (state.mixer.as_ref() as &dyn Any).downcast_ref())
+    }
+
+    fn demotable_states(&self) -> impl Iterator<Item = (&AttentionState<B>, u32)> {
+        self.attention_states().filter_map(|state| Some((state, state.demotion_unit_tiles()?)))
+    }
+
+    /// Bytes of physical memory behind the keys and values.
+    pub fn kv_mapped_bytes(&self) -> usize {
+        self.attention_states().map(|state| state.kv.mapped_bytes()).sum()
+    }
+
+    /// Bytes behind the keys and values once a prefill of `incoming` tokens has taken the context to `context_length`.
+    pub fn kv_forecast_bytes(
+        &self,
+        context_length: u32,
+        incoming: u32,
+    ) -> usize {
+        self.attention_states().map(|state| state.forecast_bytes(context_length, incoming)).sum()
+    }
+
+    /// The aligned run of tiles that every demotable cache can convert, or `None` without such caches.
+    pub fn demotion_unit_tiles(&self) -> Option<u32> {
+        self.demotable_states().map(|(_, unit)| unit).reduce(|a, b| a / ranges::gcd(a as usize, b as usize) as u32 * b)
+    }
+
+    pub fn demotion_tile_keys(&self) -> Option<u32> {
+        let mut keys = self.attention_states().filter_map(AttentionState::demotion_tile_keys);
+        let first = keys.next()?;
+        keys.all(|keys| keys == first).then_some(first)
+    }
+
+    /// Bytes that demoting one tile gives back over all caches.
+    pub fn demotion_tile_saving(&self) -> usize {
+        self.demotable_states().map(|(state, _)| state.demotion_tile_saving()).sum()
+    }
+
+    /// Tiles that are INT4 in every demotable cache.
+    pub fn demoted_tiles(&self) -> Vec<Range<u32>> {
+        self.demotable_states()
+            .map(|(state, _)| state.kv.demoted_tiles().to_vec())
+            .reduce(|a, b| ranges::subtract(&a, &ranges::subtract(&a, &b)))
+            .unwrap_or_default()
+    }
+
+    /// See [`AttentionState::demote`]. After an error some caches keep their new placement and stay valid.
+    pub fn demote(
+        &mut self,
+        tiles: &[Range<u32>],
+        context: &B::Context,
+    ) -> Result<(), B::Error> {
+        let mut shared = None;
+        for state in &mut self.states {
+            if let Some(state) = (state.mixer.as_mut() as &mut dyn Any).downcast_mut::<AttentionState<B>>()
+                && state.demotion_unit_tiles().is_some()
+            {
+                state.demote(tiles, &mut shared, context)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn encode_accept(
         &mut self,
         batch_dim: &BatchTopology<B>,
@@ -522,6 +586,27 @@ impl<B: Backend> Transformer<B> {
             assert_eq!(id.0 as usize, states.len());
             let layer = self.layer(step.layer);
             states.push(layer.create_empty_state(max_context_length, context)?);
+        }
+
+        let shared_steps = self
+            .schedule
+            .cache_steps
+            .iter()
+            .filter_map(|step| match step.state {
+                StepState::Shared(id) => Some((step.layer, id)),
+                StepState::Owned(_) => None,
+            })
+            .chain(self.schedule.readout_steps.iter().map(|step| (step.layer, step.state)));
+        for (reader, owner) in shared_steps {
+            let reads_demoted_rows = (self.layer(reader).mixer.as_ref() as &dyn Any)
+                .downcast_ref::<Attention<B>>()
+                .is_some_and(Attention::reads_demoted_rows);
+            if !reads_demoted_rows
+                && let Some(state) =
+                    (states[owner.0 as usize].mixer.as_mut() as &mut dyn Any).downcast_mut::<AttentionState<B>>()
+            {
+                state.forbid_demotion();
+            }
         }
 
         let stream_ops =

@@ -30,7 +30,7 @@ use uzu_engine::{
     backends::Backend,
     engine::{
         Engine,
-        language_model::{LanguageModel, stream::LanguageModelInput},
+        language_model::{LanguageModel, demotion::KVDemotionPolicy, stream::LanguageModelInput},
     },
 };
 
@@ -195,6 +195,14 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
             }
         }
 
+        if let Some(layout) = &input.layout {
+            // The cache stays valid after an error, only larger than asked.
+            match self.model.demote(model_state, layout, input.tokens.len() as u32) {
+                Ok(report) => tracing::debug!("KV demotion: {report:?}"),
+                Err(error) => tracing::warn!("KV demotion failed: {error}"),
+            }
+        }
+
         let stream = match self.model.stream(&model_input, model_state, options) {
             Ok(stream) => stream,
             Err(err) => {
@@ -270,6 +278,10 @@ impl<B: Backend> ChatTokenBackendInstance for UzuChatTokenBackendInstance<B> {
             image_pad_token_id: Some(image_pad_token_id),
             ..self.clone()
         }))
+    }
+
+    fn uses_token_layout(&self) -> bool {
+        KVDemotionPolicy::from_env().is_some()
     }
 
     fn tokenizer(&self) -> Arc<Tokenizer> {

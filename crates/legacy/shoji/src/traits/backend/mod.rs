@@ -99,4 +99,10 @@ pub trait Instance: Send + Sync {
     fn peak_memory_usage(&self) -> Option<usize>;
 }
 
-pub trait State: Send + Sync + Any + 'static {}
+pub trait State: Send + Sync + Any + 'static {
+    /// Whether the next stream may continue from this state. A stream that was dropped halfway may have left tokens in
+    /// it that it never returned.
+    fn is_reusable(&self) -> bool {
+        true
+    }
+}

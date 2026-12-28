@@ -4,7 +4,7 @@ use thiserror::Error;
 use crate::{
     backends::common::Backend,
     encodable_block::{draft::common::DraftState, sampling::PRng, transformer::TransformerState},
-    engine::language_model::LanguageModel,
+    engine::language_model::{LanguageModel, demotion::KVDemotionPolicy},
 };
 
 pub struct LanguageModelState<B: Backend> {
@@ -13,9 +13,17 @@ pub struct LanguageModelState<B: Backend> {
     pub(super) transformer_state: TransformerState<B>,
     pub(super) speculator_state: Option<DraftState<B>>,
     pub(super) max_context_length: Option<u32>,
+    pub(super) kv_demotion_policy: Option<KVDemotionPolicy>,
+    /// No stream is open and the last one closed cleanly, so no GPU work uses this state.
+    pub(super) is_settled: bool,
 }
 
 impl<B: Backend> LanguageModelState<B> {
+    /// Whether the last stream closed cleanly, so the state holds exactly the tokens that were returned.
+    pub fn is_settled(&self) -> bool {
+        self.is_settled
+    }
+
     pub fn tokens(&self) -> &[u64] {
         &self.tokens
     }
@@ -83,6 +91,8 @@ impl<B: Backend> LanguageModel<B> {
             transformer_state,
             speculator_state,
             max_context_length,
+            kv_demotion_policy: KVDemotionPolicy::from_env(),
+            is_settled: true,
         })
     }
 }

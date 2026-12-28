@@ -83,6 +83,41 @@ pub fn splits(
     splits.clamp(1, max_splits.min(params.nk).max(1))
 }
 
+/// Largest prefill chunk that must fit both code formats. Matches `ATTENTION_SUFFIX_CAPACITY`.
+const MIXED_PREFILL_ROWS: u64 = 4096;
+
+fn split_row_bytes(head_dim: u32) -> u64 {
+    head_dim as u64 * DataType::BF16.size_in_bytes() as u64 + 2 * DataType::F32.size_in_bytes() as u64
+}
+
+/// Whether the two splits that a cache with both code formats needs at least stay within the prefill scratch budget.
+pub fn mixed_prefill_fits(
+    num_q_heads: u32,
+    head_dim: u32,
+) -> bool {
+    2 * MIXED_PREFILL_ROWS * num_q_heads as u64 * split_row_bytes(head_dim) <= PREFILL_SPLIT_SCRATCH_BYTES
+}
+
+// Measured on M1 Max. The formats hardly overlap on the GPU, so each has to fill it alone, and INT4 threadgroups that
+// miss the first round because of INT8 ones would double the time unless they are short.
+const INT4_DECODE_SPLITS: u32 = 3;
+
+/// Splits of each code format, at least one. Prefill shares `splits` by tiles, because its scratch is limited.
+pub fn format_splits(
+    splits: u32,
+    [int8_tiles, int4_tiles]: [u32; 2],
+    suffix_length: u32,
+) -> [u32; 2] {
+    if suffix_length <= MXU_DECODE_MAX_SUFFIX {
+        return [splits.min(int8_tiles), (splits * INT4_DECODE_SPLITS).min(int4_tiles)];
+    }
+    let splits = splits.max(2);
+    let tiles = u64::from(int8_tiles + int4_tiles);
+    let int4 = ((u64::from(splits) * u64::from(int4_tiles) + tiles / 2) / tiles) as u32;
+    let int4 = int4.clamp(1, splits - 1).min(int4_tiles);
+    [(splits - int4).min(int8_tiles), int4]
+}
+
 fn prefill_splits(
     params: &AttnParams,
     keys: u32,
@@ -92,7 +127,7 @@ fn prefill_splits(
     if params.k_len < PREFILL_SPLIT_MIN_KV {
         return 1;
     }
-    let row_bytes = head_dim as u64 * DataType::BF16.size_in_bytes() as u64 + 2 * DataType::F32.size_in_bytes() as u64;
+    let row_bytes = split_row_bytes(head_dim);
     let scratch_splits = (PREFILL_SPLIT_SCRATCH_BYTES / (split_rows as u64 * row_bytes)) as u32;
     let rounded_splits = (keys + PREFILL_SPLIT_KEYS / 2) / PREFILL_SPLIT_KEYS;
     rounded_splits.min(scratch_splits)

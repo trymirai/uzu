@@ -10,7 +10,7 @@ use std::{
 use metal::{
     MTL4CommandAllocator, MTL4CommandQueue, MTL4CommandQueueDescriptor, MTLCaptureTarget, MTLComputePipelineState,
     MTLDevice, MTLDeviceExt, MTLEvent, MTLEventExt, MTLFunctionConstantValues, MTLGPUFamily, MTLLibrary,
-    MTLResidencySet, MTLResidencySetDescriptor, MTLSparsePageSize,
+    MTLResidencySet, MTLResidencySetDescriptor, MTLSharedEvent, MTLSparsePageSize,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use parking_lot::Mutex;
@@ -41,6 +41,8 @@ use crate::backends::{
 pub(super) struct SparseState {
     pub did_ops: bool,
     pub event_value: u64,
+    /// Last value of `compute_event` and `release_event`.
+    pub release_value: u64,
 }
 
 pub struct MetalContext {
@@ -55,6 +57,10 @@ pub struct MetalContext {
     pub command_queue: Retained<ProtocolObject<dyn MTL4CommandQueue>>,
     pub(super) sparse_queue: Retained<ProtocolObject<dyn MTL4CommandQueue>>,
     pub(super) sparse_event: Retained<ProtocolObject<dyn MTLEvent>>,
+    /// Compute work submitted before an unmap is done.
+    pub(super) compute_event: Retained<ProtocolObject<dyn MTLEvent>>,
+    /// The unmap is done.
+    pub(super) release_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(super) sparse_state: Mutex<SparseState>,
     pub(super) block_allocator: Arc<BlockAllocator<MetalDenseBuffer>>,
     pub(super) heaps: Arc<MetalHeaps>,
@@ -173,10 +179,15 @@ impl Context<Metal> for MetalContext {
 
         let sparse_event = device.new_event().ok_or(MetalError::CannotCreateEvent)?;
         sparse_event.set_label(Some("sparse event"));
+        let compute_event = device.new_event().ok_or(MetalError::CannotCreateEvent)?;
+        compute_event.set_label(Some("compute event"));
+        let release_event = device.new_shared_event().ok_or(MetalError::CannotCreateEvent)?;
+        release_event.set_label(Some("sparse release event"));
 
         let sparse_state = SparseState {
             did_ops: false,
             event_value: 0,
+            release_value: 0,
         };
 
         // Sub-allocate buffers up to 1 MiB from shared backing buffers.
@@ -185,7 +196,11 @@ impl Context<Metal> for MetalContext {
         let max_empty_bytes = 64 * 1024 * 1024;
         let block_allocator = BlockAllocator::new(min_backing_buffer_size, max_empty_bytes);
 
-        let heaps = MetalHeaps::new(device.clone(), peak_memory_usage.clone(), MTLSparsePageSize::SIZE_256, 256);
+        // Memory goes back to the system by whole heaps, so with large ones a cache that gives up scattered pages would
+        // free none.
+        let pages_per_heap = 16;
+        let heaps =
+            MetalHeaps::new(device.clone(), peak_memory_usage.clone(), MTLSparsePageSize::SIZE_256, pages_per_heap);
 
         Ok(Arc::new_cyclic(|weak_self: &Weak<Self>| Self {
             device,
@@ -199,6 +214,8 @@ impl Context<Metal> for MetalContext {
             command_queue,
             sparse_queue,
             sparse_event,
+            compute_event,
+            release_event,
             sparse_state: Mutex::new(sparse_state),
             block_allocator,
             heaps,

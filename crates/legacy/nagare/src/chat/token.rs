@@ -147,7 +147,7 @@ impl Session {
     ) -> Pin<Box<dyn Stream<Item = Result<Output, ChatSessionError>> + Send + 'a>> {
         let time_start = Instant::now();
 
-        if !self.prefix_valid
+        if !(self.prefix_valid && self.state.is_reusable())
             && let Err(error) = self.reset().await
         {
             return error_stream(error);
@@ -158,6 +158,13 @@ impl Session {
             Ok(cached_tokens) => cached_tokens,
             Err(error) => return error_stream(error),
         };
+        // Images take more rows of the cache than they have tokens, so positions would not match.
+        if self.instance.uses_token_layout() && self.cached_image_ids.is_empty() {
+            self.input.layout = match self.encoding.token_layout() {
+                Ok(layout) => layout,
+                Err(error) => return error_stream(ChatSessionError::backend(error)),
+            };
+        }
 
         let instance = self.instance.as_ref();
         #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -340,6 +347,7 @@ impl Session {
         Ok(StreamInput {
             tokens,
             images,
+            layout: None,
         })
     }
 

@@ -34,6 +34,20 @@ impl HanashiEncodingImpl {
         Ok(true)
     }
 
+    /// The marker that ordinary tokens with this text spell or start to spell, and whether it is complete.
+    pub(super) fn split_marker(
+        &self,
+        text: &str,
+    ) -> Option<(bool, u32)> {
+        self.framing_tokens
+            .iter()
+            .filter(|marker| {
+                !self.tokenizer.get_added_vocabulary().is_special_token(marker) && marker.starts_with(text)
+            })
+            .filter_map(|marker| self.tokenizer.token_to_id(marker).map(|id| (marker.len() == text.len(), id)))
+            .min_by_key(|(complete, _)| !complete)
+    }
+
     pub(super) fn push_decoded_token(
         &mut self,
         token: &Token,
@@ -49,15 +63,7 @@ impl HanashiEncodingImpl {
                 .map(|token| token.value.as_str())
                 .chain(std::iter::once(token.value.as_str()))
                 .collect();
-            let marker = self
-                .framing_tokens
-                .iter()
-                .filter(|marker| {
-                    !self.tokenizer.get_added_vocabulary().is_special_token(marker) && marker.starts_with(&text)
-                })
-                .filter_map(|marker| self.tokenizer.token_to_id(marker).map(|id| (marker.len() == text.len(), id)))
-                .min_by_key(|(complete, _)| !complete);
-            match marker {
+            match self.split_marker(&text) {
                 Some((true, id)) => {
                     self.pending_framing_tokens.clear();
                     // Normalize the parser view only; State.tokens retains the sampled IDs.

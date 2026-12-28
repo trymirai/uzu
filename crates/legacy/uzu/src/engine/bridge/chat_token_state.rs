@@ -19,4 +19,8 @@ impl<B: Backend> UzuChatTokenBackendInstanceState<B> {
     }
 }
 
-impl<B: Backend> LlmInstanceState for UzuChatTokenBackendInstanceState<B> {}
+impl<B: Backend> LlmInstanceState for UzuChatTokenBackendInstanceState<B> {
+    fn is_reusable(&self) -> bool {
+        self.value.lock().is_settled()
+    }
+}

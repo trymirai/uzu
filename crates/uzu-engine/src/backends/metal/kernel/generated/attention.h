@@ -31,4 +31,12 @@ typedef struct {
   // Key tiling: ceil(k_len / BK)
   uint32_t nk;
 } AttnParams;
+
+// Tiles of `kv_layout::TILE_KEYS` keys that one code format holds: `listed_count` listed ones, then, for INT8, a
+// contiguous tail where the `i`-th tile is `i + tail_offset`.
+typedef struct {
+  uint32_t listed_count;
+  // How many tiles the other format holds. All of them come before the tail.
+  uint32_t tail_offset;
+} KeyTiles;
 } // namespace uzu::attention

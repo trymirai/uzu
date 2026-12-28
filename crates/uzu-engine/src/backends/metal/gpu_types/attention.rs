@@ -26,3 +26,13 @@ pub struct AttnParams {
     /// Key tiling: ceil(k_len / BK)
     pub nk: u32,
 }
+
+/// Tiles of `kv_layout::TILE_KEYS` keys that one code format holds: `listed_count` listed ones, then, for INT8, a
+/// contiguous tail where the `i`-th tile is `i + tail_offset`.
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct KeyTiles {
+    pub listed_count: u32,
+    /// How many tiles the other format holds. All of them come before the tail.
+    pub tail_offset: u32,
+}

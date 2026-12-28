@@ -10,7 +10,10 @@ pub use config::EncodingConfig;
 pub use context::TokenizerLocation;
 pub use error::Error;
 pub use hanashi::renderer::strftime_now;
-use shoji::types::{basic::TokenId, session::chat::ChatMessage};
+use shoji::{
+    traits::backend::chat_token::TokenLayout,
+    types::{basic::TokenId, session::chat::ChatMessage},
+};
 pub use state::{State, SynchronizationError, SynchronizationResult};
 
 #[cfg(not(target_family = "wasm"))]
@@ -70,6 +73,15 @@ impl Encoding {
     ) -> Result<Option<Vec<TokenId>>, Error> {
         match self {
             Self::Hanashi(inner) => inner.try_append(messages).map_err(Into::into),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Harmony(_) => Ok(None),
+        }
+    }
+
+    /// Classes of the tokens so far, or `None` for encodings without them.
+    pub fn token_layout(&self) -> Result<Option<TokenLayout>, Error> {
+        match self {
+            Self::Hanashi(inner) => inner.token_layout().map(Some).map_err(Into::into),
             #[cfg(not(target_family = "wasm"))]
             Self::Harmony(_) => Ok(None),
         }

@@ -203,6 +203,22 @@ pub struct MetalHeapPage {
 }
 
 impl MetalHeapPage {
+    /// Keeps the first `pages` pages and returns the rest.
+    pub fn split_off(
+        &mut self,
+        pages: usize,
+    ) -> Self {
+        let middle = self.range.start + pages;
+        assert!(self.range.start < middle && middle < self.range.end, "split outside of the heap pages");
+        let rest = Self {
+            heaps: self.heaps.clone(),
+            heap: self.heap.clone(),
+            range: (middle..self.range.end).into(),
+        };
+        self.range = (self.range.start..middle).into();
+        rest
+    }
+
     pub fn heap(&self) -> &Retained<ProtocolObject<dyn MTLHeap>> {
         &self.heap
     }

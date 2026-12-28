@@ -364,4 +364,26 @@ impl SparseBuffer<Vulkan> for VkSparseBuffer {
     ) -> Result<(), Error> {
         match *self {}
     }
+
+    fn page_size(&self) -> usize {
+        match *self {}
+    }
+
+    fn map_range(
+        &mut self,
+        _range: std::range::Range<usize>,
+    ) -> Result<(), Error> {
+        match *self {}
+    }
+
+    fn unmap_range(
+        &mut self,
+        _range: std::range::Range<usize>,
+    ) {
+        match *self {}
+    }
+
+    fn mapped_bytes(&self) -> usize {
+        match *self {}
+    }
 }

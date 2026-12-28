@@ -30,6 +30,14 @@ impl KVLayout {
         keys.next_multiple_of(self.key_alignment) as usize * self.num_kv_heads as usize * self.head_dim as usize
     }
 
+    /// Bytes of packed INT4 codes. A code keeps its index, so its byte offset halves.
+    pub fn demoted_code_bytes(
+        &self,
+        keys: u32,
+    ) -> usize {
+        self.code_bytes(keys) / 2
+    }
+
     pub fn scale_bytes(
         &self,
         keys: u32,

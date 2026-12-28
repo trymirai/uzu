@@ -105,7 +105,7 @@ impl HanashiEncodingImpl {
         Ok(Some(suffix_ids))
     }
 
-    fn empty_copy(&self) -> Result<Self, Error> {
+    pub(super) fn empty_copy(&self) -> Result<Self, Error> {
         Self::new(
             HanashiConfig::Custom {
                 config: self.config.clone(),

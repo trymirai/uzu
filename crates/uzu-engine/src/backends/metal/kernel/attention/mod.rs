@@ -1,18 +1,32 @@
 mod policy;
 
+use std::{
+    range::Range,
+    sync::{LazyLock, OnceLock},
+};
+
 use crate::{
     backends::{
         common::{
-            Backend, BufferMut, BufferRef, CommandBufferEncoding,
-            kernel::{AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, kv_layout::KVLayout},
+            Backend, BufferMut, BufferRef, CommandBufferEncoding, GpuBuffer,
+            kernel::{
+                AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, attention::DemotedCodes,
+                kv_layout::KVLayout,
+            },
         },
         metal::{
             Metal,
             command_buffer::MetalCommandBufferEncoding,
             context::MetalContext,
             error::MetalError,
-            gpu_types::{attention::AttnParams, kv_layout},
-            kernel::{AttentionMatrixCombineMetalKernel, AttentionMatrixMetalKernel, AttentionVectorMetalKernel},
+            gpu_types::{
+                attention::{AttnParams, KeyTiles},
+                kv_layout,
+            },
+            kernel::{
+                AttentionMatrixCombineMetalKernel, AttentionMatrixMetalKernel, AttentionVectorMetalKernel,
+                KVDemoteMetalKernel,
+            },
         },
     },
     data_type::DataType,
@@ -23,10 +37,14 @@ pub struct AttentionMetalKernel {
     use_mxu: bool,
     tiles: Vec<KernelTile>,
     vector: Vec<[AttentionVectorMetalKernel; 2]>,
+    /// By query count, minus one.
+    mixed_vector: [MixedKernels<AttentionVectorMetalKernel>; 2],
+    demote: [OnceLock<KVDemoteMetalKernel>; 2],
     combine: AttentionMatrixCombineMetalKernel,
     sparse: Option<KernelTile>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum TrieMode {
     Disabled = 0,
     Enabled = 1,
@@ -42,6 +60,136 @@ struct KernelTile {
     simdgroups: u32,
     mask_free_split: Option<AttentionMatrixMetalKernel>,
     kernels: MatrixKernels,
+    mixed: MixedKernels<AttentionMatrixMetalKernel>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodeFormat {
+    /// The whole cache is INT8.
+    Int8,
+    /// The INT8 tiles of a cache with demoted rows.
+    Int8Tiles,
+    /// The INT4 tiles. Every query sees all of them, so they need neither a trie nor masks.
+    Int4Tiles,
+}
+
+impl CodeFormat {
+    fn has_key_tiles(self) -> bool {
+        self != Self::Int8
+    }
+
+    fn is_int4(self) -> bool {
+        self == Self::Int4Tiles
+    }
+}
+
+/// Kernels that only caches with demoted rows use, compiled on first use.
+struct MixedKernels<K> {
+    int8: [OnceLock<K>; 2],
+    int4: OnceLock<K>,
+}
+
+impl<K> Default for MixedKernels<K> {
+    fn default() -> Self {
+        Self {
+            int8: Default::default(),
+            int4: OnceLock::new(),
+        }
+    }
+}
+
+impl<K> MixedKernels<K> {
+    fn get(
+        &self,
+        format: CodeFormat,
+        trie_mode: TrieMode,
+        new: impl FnOnce() -> Result<K, MetalError>,
+    ) -> Result<&K, MetalError> {
+        let kernel = match format {
+            CodeFormat::Int8 => unreachable!("not a mixed kernel"),
+            CodeFormat::Int8Tiles => &self.int8[trie_mode as usize],
+            CodeFormat::Int4Tiles => &self.int4,
+        };
+        get_or_try_init(kernel, new)
+    }
+}
+
+fn get_or_try_init<K>(
+    cell: &OnceLock<K>,
+    new: impl FnOnce() -> Result<K, MetalError>,
+) -> Result<&K, MetalError> {
+    if let Some(kernel) = cell.get() {
+        return Ok(kernel);
+    }
+    let kernel = new()?;
+    Ok(cell.get_or_init(|| kernel))
+}
+
+fn new_matrix_kernel(
+    context: &MetalContext,
+    config: &AttentionKernelConfig,
+    use_mxu: bool,
+    simdgroups: u32,
+    sparse: Option<(u32, bool)>,
+    mask_free: bool,
+    trie_mode: TrieMode,
+    is_split: bool,
+    format: CodeFormat,
+) -> Result<AttentionMatrixMetalKernel, MetalError> {
+    let is_sparse = sparse.is_some();
+    AttentionMatrixMetalKernel::new(
+        context,
+        DataType::BF16,
+        config.head_dim,
+        use_mxu,
+        simdgroups,
+        is_sparse,
+        !is_sparse && config.is_causal && !format.is_int4(),
+        !is_sparse && config.is_kv_cache_ring,
+        !is_sparse && config.sliding_window_size.is_some(),
+        mask_free,
+        trie_mode == TrieMode::Enabled,
+        is_split,
+        !is_split && config.gate_row_stride.is_some(),
+        !is_split && config.has_sinks,
+        config.token_logit_bias.is_some(),
+        format.has_key_tiles(),
+        format.is_int4(),
+        config.num_groups,
+        sparse.map(|(compression_ratio, _)| compression_ratio),
+        sparse.map(|(_, skip_padding)| skip_padding),
+    )
+}
+
+fn new_vector_kernel(
+    context: &MetalContext,
+    config: &AttentionKernelConfig,
+    queries: u32,
+    split_kv: bool,
+    trie_mode: TrieMode,
+    format: CodeFormat,
+) -> Result<AttentionVectorMetalKernel, MetalError> {
+    AttentionVectorMetalKernel::new(
+        context,
+        if split_kv {
+            DataType::BF16
+        } else {
+            config.data_type
+        },
+        config.head_dim,
+        queries,
+        split_kv,
+        config.is_causal && !format.is_int4(),
+        config.is_kv_cache_ring,
+        config.sliding_window_size.is_some(),
+        trie_mode == TrieMode::Enabled,
+        !split_kv && config.gate_row_stride.is_some(),
+        !split_kv && config.has_sinks,
+        config.token_logit_bias.is_some(),
+        format.has_key_tiles(),
+        format.is_int4(),
+        config.num_groups,
+    )
 }
 
 impl AttentionMetalKernel {
@@ -71,27 +219,17 @@ impl AttentionMetalKernel {
                 }
                 / slices
         };
-        let matrix_kernel = |simdgroups, sparse: Option<(u32, bool)>, mask_free, trie_mode, is_split: bool| {
-            let is_sparse = sparse.is_some();
-            AttentionMatrixMetalKernel::new(
+        let matrix_kernel = |simdgroups, sparse, mask_free, trie_mode, is_split| {
+            new_matrix_kernel(
                 context,
-                DataType::BF16,
-                config.head_dim,
+                config,
                 use_mxu,
                 simdgroups,
-                is_sparse,
-                !is_sparse && config.is_causal,
-                !is_sparse && config.is_kv_cache_ring,
-                !is_sparse && config.sliding_window_size.is_some(),
+                sparse,
                 mask_free,
-                matches!(trie_mode, TrieMode::Enabled),
+                trie_mode,
                 is_split,
-                !is_split && config.gate_row_stride.is_some(),
-                !is_split && config.has_sinks,
-                has_token_logit_bias,
-                config.num_groups,
-                sparse.map(|(compression_ratio, _)| compression_ratio),
-                sparse.map(|(_, skip_padding)| skip_padding),
+                CodeFormat::Int8,
             )
         };
         let matrix_kernels = |simdgroups, sparse: Option<(u32, bool)>| -> Result<MatrixKernels, MetalError> {
@@ -122,33 +260,15 @@ impl AttentionMetalKernel {
                 mask_free_split: plain_causal
                     .then(|| matrix_kernel(simdgroups, None, true, TrieMode::Disabled, true))
                     .transpose()?,
+                mixed: MixedKernels::default(),
             });
         }
         let mut vector = Vec::new();
         if !use_mxu {
             for (queries, split_kv) in [(1, false), (1, true), (2, true)] {
-                let kernel = |is_trie| {
-                    AttentionVectorMetalKernel::new(
-                        context,
-                        if split_kv {
-                            DataType::BF16
-                        } else {
-                            config.data_type
-                        },
-                        config.head_dim,
-                        queries,
-                        split_kv,
-                        config.is_causal,
-                        config.is_kv_cache_ring,
-                        config.sliding_window_size.is_some(),
-                        is_trie,
-                        !split_kv && config.gate_row_stride.is_some(),
-                        !split_kv && config.has_sinks,
-                        has_token_logit_bias,
-                        config.num_groups,
-                    )
-                };
-                vector.push([kernel(false)?, kernel(true)?]);
+                let kernel =
+                    |trie_mode| new_vector_kernel(context, config, queries, split_kv, trie_mode, CodeFormat::Int8);
+                vector.push([kernel(TrieMode::Disabled)?, kernel(TrieMode::Enabled)?]);
             }
         }
         Ok(Self {
@@ -156,6 +276,8 @@ impl AttentionMetalKernel {
             use_mxu,
             tiles,
             vector,
+            mixed_vector: Default::default(),
+            demote: Default::default(),
             combine: AttentionMatrixCombineMetalKernel::new(
                 context,
                 config.data_type,
@@ -196,11 +318,49 @@ impl AttentionMetalKernel {
                         rows,
                         simdgroups,
                         mask_free_split: None,
+                        mixed: MixedKernels::default(),
                         kernels: matrix_kernels(simdgroups, Some((compression_ratio, skip_padding)))?,
                     })
                 })
                 .transpose()?,
         })
+    }
+}
+
+impl AttentionMetalKernel {
+    fn params(
+        &self,
+        prefix_length: u32,
+        suffix_length: u32,
+    ) -> AttnParams {
+        let (head_dim, num_q_heads, num_groups) =
+            (self.config.head_dim, self.config.num_q_heads, self.config.num_groups);
+        let gqa_factor = num_q_heads / num_groups;
+        let kv_length = prefix_length + suffix_length;
+        AttnParams {
+            q_strides: [0, gqa_factor * suffix_length * head_dim, head_dim],
+            k_strides: [0, head_dim, num_groups * head_dim],
+            v_strides: [0, head_dim, num_groups * head_dim],
+            o_strides: [0, head_dim, num_q_heads * head_dim],
+            gqa_factor,
+            scale: self.config.scale.unwrap_or(1.0 / (head_dim as f32).sqrt()),
+            q_len: suffix_length,
+            k_len: kv_length,
+            q_off: prefix_length,
+            nk: kv_length.div_ceil(kv_layout::TILE_KEYS),
+        }
+    }
+
+    /// The kernel for `grouped_rows` and how many of its tiles cover them.
+    fn matrix_tile(
+        &self,
+        grouped_rows: u32,
+        suffix_length: u32,
+    ) -> Option<(&KernelTile, u32)> {
+        self.tiles
+            .iter()
+            .min_by_key(|tile| policy::tile_order(tile.rows, grouped_rows, suffix_length, self.use_mxu))
+            .map(|tile| (tile, grouped_rows.div_ceil(tile.rows)))
     }
 }
 
@@ -220,7 +380,11 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
         context: &MetalContext,
         config: AttentionKernelConfig,
     ) -> Result<Self, MetalError> {
-        Self::new_with_mxu(context, &config, context.supports_mxu && config.data_type == DataType::BF16)
+        // `UZU_ATTENTION_MXU=0` keeps attention on SIMD kernels, the only ones that read INT4 rows, for measurements.
+        static ALLOWS_MXU: LazyLock<bool> =
+            LazyLock::new(|| std::env::var("UZU_ATTENTION_MXU").map_or(true, |value| value != "0"));
+        let use_mxu = *ALLOWS_MXU && context.supports_mxu && config.data_type == DataType::BF16;
+        Self::new_with_mxu(context, &config, use_mxu)
     }
 
     fn encode(
@@ -268,28 +432,14 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
             "the MXU core addresses its K and V cache with 32-bit byte offsets"
         );
         let grouped_rows = gqa_factor * suffix_length;
-        let params = AttnParams {
-            q_strides: [0, grouped_rows * head_dim, head_dim],
-            k_strides: [0, head_dim, num_groups * head_dim],
-            v_strides: [0, head_dim, num_groups * head_dim],
-            o_strides: [0, head_dim, num_q_heads * head_dim],
-            gqa_factor,
-            scale: config.scale.unwrap_or(1.0 / (head_dim as f32).sqrt()),
-            q_len: suffix_length,
-            k_len: kv_length,
-            q_off: prefix_len,
-            nk: kv_length.div_ceil(kv_layout::TILE_KEYS),
-        };
+        let params = self.params(prefix_len, suffix_length);
         let short_context = kv_length <= kv_layout::TILE_KEYS;
         let matrix = if key_blocks.is_some() {
             let tile =
                 self.sparse.as_ref().expect("key_blocks must match AttentionKernelConfig::sparse_compression_ratio");
             Some((tile, suffix_length))
         } else if self.use_mxu || (!short_context && grouped_rows > 4) {
-            self.tiles
-                .iter()
-                .min_by_key(|tile| policy::tile_order(tile.rows, grouped_rows, suffix_length, self.use_mxu))
-                .map(|tile| (tile, grouped_rows.div_ceil(tile.rows)))
+            self.matrix_tile(grouped_rows, suffix_length)
         } else {
             None
         };
@@ -406,6 +556,8 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
                     split_base,
                     split_count,
                     suffix_length,
+                    None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                    None,
                     key_blocks.as_ref().map(|blocks| blocks.query_blocks),
                     key_blocks.as_ref().map(|blocks| blocks.blocks_per_query),
                     command_buffer,
@@ -442,6 +594,8 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
                 params,
                 split_rows,
                 num_splits,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None,
                 command_buffer,
             );
         }
@@ -465,6 +619,237 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
             );
         }
         Ok(output)
+    }
+
+    fn demotion_tile_keys(&self) -> Option<u32> {
+        // MXU kernels read codes straight into matrix operands and have no INT4 loads yet.
+        let supported = !self.use_mxu
+            && self.config.is_causal
+            && !self.config.is_kv_cache_ring
+            && self.config.sliding_window_size.is_none()
+            && self.config.sparse_compression_ratio.is_none()
+            && self.config.token_logit_bias.is_none()
+            && self.config.head_dim <= 256
+            && policy::mixed_prefill_fits(self.config.num_q_heads, self.config.head_dim);
+        supported.then_some(kv_layout::TILE_KEYS)
+    }
+
+    fn encode_mixed(
+        &self,
+        input: AttentionInput<impl BufferRef<Metal>, &dyn GpuBuffer<Metal>, &dyn GpuBuffer<Metal>>,
+        demoted: DemotedCodes<'_, Metal>,
+        arguments: AttentionArguments<
+            impl BufferRef<Metal>,
+            impl BufferRef<Metal>,
+            impl BufferRef<Metal>,
+            impl BufferRef<Metal>,
+        >,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<<Metal as Backend>::ScratchBuffer, MetalError> {
+        assert!(self.demotion_tile_keys().is_some(), "unsupported attention with demoted rows");
+        let command_buffer = &mut *command_buffer.debug_group("mixed attention core");
+        let config = &self.config;
+        let (head_dim, num_groups) = (config.head_dim, config.num_groups);
+        let placement = demoted.placement;
+        let suffix_length = arguments.suffix_length;
+        let params = self.params(arguments.cache.prefix_len(), suffix_length);
+        assert!(placement.frozen_keys() <= params.q_off, "demoted rows outside of the committed prefix");
+
+        let grouped_rows = params.gqa_factor * suffix_length;
+        let matrix = (grouped_rows > 4).then(|| self.matrix_tile(grouped_rows, suffix_length)).flatten();
+        let vector_queries = if grouped_rows.is_multiple_of(2) {
+            2
+        } else {
+            1
+        };
+        let padded_rows = matrix.map_or(grouped_rows, |(tile, query_tiles)| query_tiles * tile.rows);
+        let split_rows = num_groups * padded_rows;
+        let total_splits = policy::splits(
+            &params,
+            head_dim,
+            split_rows,
+            command_buffer.context().gpu_core_count.max(1),
+            matrix.map_or(split_rows.div_ceil(4 * vector_queries), |(_, tiles)| num_groups * tiles),
+            matrix.map(|(tile, _)| (tile.simdgroups * grouped_rows.min(tile.rows)).div_ceil(tile.rows)),
+            self.use_mxu,
+            None,
+        );
+        let int4_count = placement.int4_count;
+        let format_tiles = [params.nk - int4_count, int4_count];
+        let [int8_splits, int4_splits] = policy::format_splits(total_splits, format_tiles, suffix_length);
+        let num_splits = int8_splits + int4_splits;
+
+        let partial_rows = split_rows * num_splits;
+        let mut values = command_buffer.allocate_scratch_for_shape(&[partial_rows, head_dim], DataType::BF16)?;
+        let mut maxima = command_buffer.allocate_scratch_for_shape(&[partial_rows], DataType::F32)?;
+        let mut sums = command_buffer.allocate_scratch_for_shape(&[partial_rows], DataType::F32)?;
+        let mut output = command_buffer
+            .allocate_scratch_for_shape(&[suffix_length, config.num_q_heads, head_dim], config.data_type)?;
+
+        let int4_offset = int8_splits as usize * split_rows as usize;
+        let context = command_buffer.context.clone();
+        let mut dispatch = |format: CodeFormat,
+                            [k_codes, v_codes]: [&dyn GpuBuffer<Metal>; 2],
+                            listed_tiles: &<Metal as Backend>::GlobalGpuBuffer,
+                            tiles: KeyTiles,
+                            splits: u32,
+                            first_row: usize|
+         -> Result<(), MetalError> {
+            let trie = arguments.trie.filter(|_| !format.is_int4());
+            let trie_mode = if trie.is_some() {
+                TrieMode::Enabled
+            } else {
+                TrieMode::Disabled
+            };
+            let rows = split_rows as usize * splits as usize;
+            let range = |row_bytes: usize| first_row * row_bytes..(first_row + rows) * row_bytes;
+            let mut values = (&mut values).subrange_mut(range(head_dim as usize * DataType::BF16.size_in_bytes()));
+            let maxima = (&mut maxima).subrange_mut(range(DataType::F32.size_in_bytes()));
+            let sums = (&mut sums).subrange_mut(range(DataType::F32.size_in_bytes()));
+            if let Some((tile, query_tiles)) = matrix {
+                let kernel = tile.mixed.get(format, trie_mode, || {
+                    new_matrix_kernel(
+                        &context,
+                        config,
+                        self.use_mxu,
+                        tile.simdgroups,
+                        None,
+                        false,
+                        trie_mode,
+                        true,
+                        format,
+                    )
+                })?;
+                kernel.encode(
+                    input.query_codes,
+                    input.query_scales,
+                    k_codes,
+                    input.k_scales,
+                    v_codes,
+                    input.v_scales,
+                    trie,
+                    None,
+                    None,
+                    Some(values),
+                    Some(maxima),
+                    Some(sums),
+                    None::<&mut <Metal as Backend>::ScratchBuffer>,
+                    None::<&<Metal as Backend>::ScratchBuffer>,
+                    None,
+                    None::<&<Metal as Backend>::ScratchBuffer>,
+                    None,
+                    None::<&<Metal as Backend>::ScratchBuffer>,
+                    None,
+                    params,
+                    query_tiles,
+                    splits,
+                    0,
+                    splits,
+                    suffix_length,
+                    Some(listed_tiles),
+                    Some(tiles),
+                    None::<&<Metal as Backend>::ScratchBuffer>,
+                    None,
+                    command_buffer,
+                );
+            } else {
+                let kernel = self.mixed_vector[vector_queries as usize - 1].get(format, trie_mode, || {
+                    new_vector_kernel(&context, config, vector_queries, true, trie_mode, format)
+                })?;
+                kernel.encode(
+                    input.query_codes,
+                    input.query_scales,
+                    k_codes,
+                    input.k_scales,
+                    v_codes,
+                    input.v_scales,
+                    values.reborrow(),
+                    Some(maxima),
+                    Some(sums),
+                    trie,
+                    None,
+                    None,
+                    None::<&<Metal as Backend>::ScratchBuffer>,
+                    None::<&<Metal as Backend>::ScratchBuffer>,
+                    None,
+                    None,
+                    None::<&<Metal as Backend>::ScratchBuffer>,
+                    None,
+                    params,
+                    split_rows,
+                    splits,
+                    Some(listed_tiles),
+                    Some(tiles),
+                    command_buffer,
+                );
+            }
+            Ok(())
+        };
+        dispatch(
+            CodeFormat::Int8Tiles,
+            [input.k_codes, input.v_codes],
+            &placement.int8_tiles,
+            KeyTiles {
+                listed_count: placement.int8_count,
+                tail_offset: int4_count,
+            },
+            int8_splits,
+            0,
+        )?;
+        dispatch(
+            CodeFormat::Int4Tiles,
+            [demoted.k_codes, demoted.v_codes],
+            &placement.int4_tiles,
+            KeyTiles {
+                listed_count: int4_count,
+                tail_offset: 0,
+            },
+            int4_splits,
+            int4_offset,
+        )?;
+
+        self.combine.encode(
+            &values,
+            &maxima,
+            &sums,
+            &mut output,
+            arguments.gate,
+            arguments.sinks,
+            params,
+            grouped_rows,
+            padded_rows,
+            num_groups,
+            num_splits,
+            config.gate_row_stride,
+            // One row of sinks for all queries: `demotion_tile_keys` rules out a token logit bias.
+            arguments.sinks.map(|_| 0),
+            command_buffer,
+        );
+        Ok(output)
+    }
+
+    fn encode_demote(
+        &self,
+        int8: [&dyn GpuBuffer<Metal>; 2],
+        int4: [&mut dyn GpuBuffer<Metal>; 2],
+        tiles: Range<u32>,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<(), MetalError> {
+        let context = command_buffer.context.clone();
+        let tile_vectors =
+            kv_layout::TILE_KEYS * self.config.num_groups * self.config.head_dim / size_of::<[u32; 4]>() as u32;
+        for (is_value, (int8, int4)) in int8.into_iter().zip(int4).enumerate() {
+            let kernel =
+                get_or_try_init(&self.demote[is_value], || KVDemoteMetalKernel::new(&context, is_value as u32))?;
+            kernel.encode(
+                int8,
+                int4,
+                tiles.start * tile_vectors,
+                (tiles.end - tiles.start) * tile_vectors,
+                command_buffer,
+            );
+        }
+        Ok(())
     }
 }
 

@@ -20,6 +20,7 @@ use crate::{
 };
 pub use crate::{config::model::generation::GenerationConfig, utils::strict_serde::Unsupported};
 
+pub mod demotion;
 pub mod grammar;
 pub mod state;
 pub mod stream;

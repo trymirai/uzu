@@ -1,6 +1,7 @@
 pub mod config;
 mod continuation;
 mod error;
+mod layout;
 pub mod messages;
 mod ordering;
 pub mod renderer;

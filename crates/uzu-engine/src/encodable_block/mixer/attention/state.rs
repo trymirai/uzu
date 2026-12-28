@@ -11,7 +11,11 @@ use crate::{
         convolution::CausalConvState,
         mixer::{
             Mixer, MixerState,
-            attention::{Attention, indexer::IndexerCache},
+            attention::{
+                Attention,
+                demotion::{DemotedKV, Demoter},
+                indexer::IndexerCache,
+            },
         },
     },
 };
@@ -59,7 +63,7 @@ impl KVCacheState {
         })
     }
 
-    fn required_prefix_len(
+    pub(super) fn required_prefix_len(
         self,
         context_length: u32,
     ) -> u32 {
@@ -102,6 +106,7 @@ pub struct KVCache<B: Backend> {
     pub v_codes: Box<dyn GpuBuffer<B>>,
     pub k_scales: Box<dyn GpuBuffer<B>>,
     pub v_scales: Box<dyn GpuBuffer<B>>,
+    pub demoted: Option<DemotedKV<B>>,
 }
 
 impl<B: Backend> KVCache<B> {
@@ -116,6 +121,7 @@ impl<B: Backend> KVCache<B> {
             k_scales: Box::new(command_buffer.allocate_scratch(layout.scale_bytes(max_elements))?),
             v_scales: Box::new(command_buffer.allocate_scratch(layout.scale_bytes(max_elements))?),
             layout,
+            demoted: None,
         })
     }
 }
@@ -147,6 +153,8 @@ pub struct AttentionState<B: Backend> {
     pub kv: KVCache<B>,
     pub conv: Option<[CausalConvState<B>; 2]>,
     kv_cache_update: <B::Kernels as Kernels<B>>::KVCacheUpdateKernel,
+    /// `None` when the cache can't hold INT4 rows.
+    pub(super) demoter: Option<Demoter<B>>,
 }
 
 impl<B: Backend> AttentionState<B> {
@@ -196,7 +204,9 @@ impl<B: Backend> AttentionState<B> {
             k_scales: allocate_sparse_or_dense(context, scale_bytes)?,
             v_scales: allocate_sparse_or_dense(context, scale_bytes)?,
             layout,
+            demoted: None,
         };
+        let demoter = Demoter::new(&attention.kernel, max_elements, context);
         let kv_cache_update = <B::Kernels as Kernels<B>>::KVCacheUpdateKernel::new(
             context,
             head_dim,
@@ -229,6 +239,7 @@ impl<B: Backend> AttentionState<B> {
             kv,
             conv,
             kv_cache_update,
+            demoter,
         })
     }
 }
@@ -273,6 +284,10 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
                 .is_some(),
             "copy reads a row an earlier copy wrote"
         );
+        if let Some(demoted) = &self.kv.demoted {
+            let frozen = demoted.codes().placement.frozen_keys();
+            assert!(copies.iter().all(|copy| copy.destination >= frozen), "a write into demoted rows");
+        }
 
         if !copies.is_empty() {
             // New rows are written after the ring, no overlap in copy.

@@ -3,6 +3,7 @@
 #include "../common/unpack.h"
 #include "../matmul/common/fragment.h"
 #include "../matmul/common/simdgroup_fragment_ops.h"
+#include "int4_codes.h"
 #include "kv_layout.h"
 #include "mask.h"
 #include "matrix_layout.h"
@@ -19,6 +20,7 @@ METAL_FUNC void gather_vectors(
     uzu::kv_layout::KVShape shape,
     const threadgroup int* rows,
     uint first,
+    bool is_int4,
     thread uint4 (&words)[GATHER_GROUP]
 ) {
   constexpr uint VECTORS_PER_ROW = HEAD_DIM / 16;
@@ -31,10 +33,13 @@ METAL_FUNC void gather_vectors(
     const int row = IS_SPARSE || g == 0
                         ? first_row
                         : (vector < VECTORS ? rows[vector / VECTORS_PER_ROW] : uzu::kv_layout::NO_KEY_SLOT);
-    words[g] = row >= 0 ? *reinterpret_cast<const device uint4*>(
-                              codes + shape.row_code_index(uint(row), vector % VECTORS_PER_ROW * 16)
-                          )
-                        : uint4(0);
+    if (row < 0) {
+      words[g] = uint4(0);
+      continue;
+    }
+    const size_t offset = shape.row_code_index(uint(row), vector % VECTORS_PER_ROW * 16);
+    words[g] = is_int4 ? uzu::kv_layout::load_int4_vector(reinterpret_cast<const device uchar*>(codes), offset)
+                       : *reinterpret_cast<const device uint4*>(codes + offset);
   }
 }
 
@@ -45,6 +50,7 @@ METAL_FUNC void stage_int8_tile(
     uzu::kv_layout::KVShape shape,
     uint first_vector,
     const threadgroup int* rows,
+    bool is_int4,
     thread uint4 (&words)[GATHER_GROUP]
 ) {
   constexpr uint ROW_STRIDE = HEAD_DIM + 8;
@@ -55,18 +61,19 @@ METAL_FUNC void stage_int8_tile(
   METAL_PRAGMA_NO_UNROLL
   for (uint first = first_vector; first < VECTORS; first += GATHER_GROUP * THREADS) {
     if (first != first_vector)
-      gather_vectors<HEAD_DIM, BK, NUM_SIMDGROUPS, IS_SPARSE>(codes, shape, rows, first, words);
+      gather_vectors<HEAD_DIM, BK, NUM_SIMDGROUPS, IS_SPARSE>(codes, shape, rows, first, is_int4, words);
     METAL_PRAGMA_UNROLL
     for (uint g = 0; g < GATHER_GROUP; ++g) {
       const uint vector = first + g * SLOT;
       if (vector < VECTORS) {
-        if constexpr (IS_VALUE)
+        // INT4 values have no bias.
+        if (IS_VALUE && !is_int4)
           words[g] ^= uint4(0x80808080u);
         METAL_PRAGMA_UNROLL
         for (ushort chunk = 0; chunk < 4; ++chunk) {
           *reinterpret_cast<threadgroup half4*>(
               tile + vector / VECTORS_PER_ROW * ROW_STRIDE + vector % VECTORS_PER_ROW * 16 + chunk * 4
-          ) = unpack_word_i8_to_f16(words[g][chunk]);
+          ) = is_int4 ? uzu::kv_layout::unpack_int4_to_f16(words[g][chunk]) : unpack_word_i8_to_f16(words[g][chunk]);
         }
       }
     }
@@ -111,6 +118,8 @@ METAL_FUNC void attention_matrix_simd(
     uint blocks_per_query,
     uint compression_ratio,
     uint num_kv_heads,
+    KeyTileList tiles,
+    bool is_int4,
     threadgroup float* exchange,
     threadgroup half* kv_tile,
     threadgroup ulong* row_masks,
@@ -155,7 +164,8 @@ METAL_FUNC void attention_matrix_simd(
   const uint query_row = min(row_base + uint(position.y) * query_row_step, last_query_row);
   const uint query_position = query_row % params.q_len;
   const size_t query_group = size_t(kv_head_index) * grouped_rows;
-  const float query_scale = float(query_scales[query_group + query_row]) * params.scale * M_LOG2E_F;
+  const float query_scale = float(query_scales[query_group + query_row]) * params.scale * M_LOG2E_F *
+                            (is_int4 ? uzu::kv_layout::INT4_SCALE : 1.0f);
   const uzu::kv_layout::KVShape shape{HEAD_DIM, num_kv_heads, uzu::kv_layout::KVLayout::RowMajor};
 
   Query queries[DEPTH_FRAGMENTS];
@@ -192,9 +202,10 @@ METAL_FUNC void attention_matrix_simd(
       IS_SPARSE || !(is_kv_cache_ring || is_sliding_window),
       tile_query_range(tile_first, tile_last, params.q_len, is_trie)
   );
-  const uint total =
-      IS_SPARSE ? div_ceil(sparse_keys.key_count(), BK) : visible.count_until(div_ceil(params.k_len, BK));
-  const uint2 split_blocks = visible.split(total, split, num_splits);
+  const uint total = is_int4     ? tiles.listed_count
+                     : IS_SPARSE ? div_ceil(sparse_keys.key_count(), BK)
+                                 : visible.count_until(div_ceil(params.k_len, BK));
+  const uint2 split_blocks = tiles.split(visible, total, split, num_splits);
   const uint query_height = is_trie ? trie[query_position].height : query_position;
   const uint oldest_visible = window.oldest_visible(prefix_length, query_height);
   RelativeBias relative_bias = {};
@@ -218,16 +229,16 @@ METAL_FUNC void attention_matrix_simd(
   threadgroup float* chunk_value_scales = chunk_key_scales + Scratch::CHUNK_KEYS;
 
   for (uint block = split_blocks.x; block < split_blocks.y; ++block) {
-    const uint key_base = visible.block_at(block) * BK;
+    const uint key_base = tiles.block_at(visible, block) * BK;
     const uint thread_index = simdgroup * METAL_SIMD_SIZE + lane;
     const uint first_vector = thread_index * (IS_SPARSE ? GATHER_GROUP : 1);
     const uint chunk_offset = (block - split_blocks.x) % (Scratch::CHUNK_KEYS / BK) * BK;
     if (chunk_offset == 0) {
       for (uint k = thread_index; k < Scratch::CHUNK_KEYS; k += THREADS) {
         const uint chunk_block = block + k / BK;
-        const uint key = visible.block_at(chunk_block) * BK + k % BK;
         uint slot = uzu::kv_layout::NO_KEY_SLOT;
         if (chunk_block < split_blocks.y) {
+          const uint key = tiles.block_at(visible, chunk_block) * BK + k % BK;
           slot = IS_SPARSE ? sparse_keys.slot(key) : key;
         }
         const int row = slot < params.k_len ? int(shape.scale_index(slot, kv_head_index)) : uzu::kv_layout::NO_KEY_SLOT;
@@ -243,6 +254,7 @@ METAL_FUNC void attention_matrix_simd(
         shape,
         chunk_rows + chunk_offset,
         first_vector,
+        is_int4,
         words
     );
     stage_int8_tile<HEAD_DIM, BK, false, NUM_SIMDGROUPS, IS_SPARSE>(
@@ -251,6 +263,7 @@ METAL_FUNC void attention_matrix_simd(
         shape,
         first_vector,
         chunk_rows + chunk_offset,
+        is_int4,
         words
     );
     // Load the value tile's first vectors now so their latency hides behind the scores.
@@ -259,6 +272,7 @@ METAL_FUNC void attention_matrix_simd(
         shape,
         chunk_rows + chunk_offset,
         first_vector,
+        is_int4,
         words
     );
     Scores scores;
@@ -288,6 +302,7 @@ METAL_FUNC void attention_matrix_simd(
         shape,
         first_vector,
         chunk_rows + chunk_offset,
+        is_int4,
         words
     );
     scores.map_coords(lane, [&](short, short col, float score) {
@@ -392,6 +407,9 @@ METAL_FUNC void attention_matrix_simd(
       );
     }
     return;
+  }
+  if (is_int4) {
+    output.map([](float value) { return value * uzu::kv_layout::INT4_SCALE; });
   }
   const uint partial_row = (split * num_kv_heads + kv_head_index) * query_tiles * BLOCK_ROWS + row_base;
   output.store(lane, partial_values + size_t(partial_row) * HEAD_DIM + channel_base, int(query_row_step * HEAD_DIM));
