@@ -1,4 +1,4 @@
-use bytemuck::NoUninit;
+use bytemuck::{NoUninit, Pod, Zeroable};
 
 /// Color channels of a vision encoder input image (RGB)
 pub const ENCODER_IMAGE_CHANNELS: u32 = 3;
@@ -12,6 +12,14 @@ pub struct AlphaBackground {
     pub cell_size: u32,
     pub light: [u32; 3],
     pub dark: [u32; 3],
+}
+
+// Two neighbor cells of the position embedding table along one axis and their bilinear weights
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct BilinearTap {
+    pub cells: [u32; 2],
+    pub weights: [f32; 2],
 }
 
 #[repr(C)]

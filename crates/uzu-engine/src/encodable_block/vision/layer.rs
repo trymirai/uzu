@@ -7,11 +7,12 @@ use crate::{
     },
     config::{
         token_mixer::attention::AttentionConfig,
-        vision::{VisionLayerConfig, VisionRoPEConfig},
+        vision::encoder::{VisionLayerConfig, VisionRoPEConfig},
     },
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
+        cell_grid::CellGrid,
         linear::{Linear, LinearBlockError},
         mixer::{
             Mixer, MixerEncodeError,
@@ -156,10 +157,12 @@ impl<B: Backend> VisionLayer<B> {
         })
     }
 
+    /// Attends within each window if `windows` are given, over all rows otherwise.
     pub fn encode(
         &self,
         mut stream: B::ScratchBuffer,
         batch_dim: &BatchTopology<B>,
+        windows: Option<&[CellGrid]>,
         command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, VisionLayerEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("vision layer");
@@ -172,7 +175,12 @@ impl<B: Backend> VisionLayer<B> {
             .encode(&stream, 0, linear_rows, None, None, command_buffer)
             .map_err(VisionLayerEncodeError::Backend)?;
 
-        let attention = self.attention.encode(SublayerInput::Single(hidden), batch_dim, None, command_buffer)?;
+        let attention = match windows {
+            Some(windows) => {
+                self.attention.encode_windows(hidden, windows, command_buffer).map_err(MixerEncodeError::from)?
+            },
+            None => self.attention.encode(SublayerInput::Single(hidden), batch_dim, None, command_buffer)?,
+        };
 
         self.residual_add.encode(
             None::<&B::ScratchBuffer>,
@@ -297,3 +305,7 @@ fn create_vision_rope<B: Backend>(
         ..RoPE::from_inverse_frequencies(&inverse_frequencies, 1.0, rope_config.head_dim, u32::MAX, context)?
     })
 }
+
+#[cfg(test)]
+#[path = "../../../unit/encodable_block/vision/layer_test.rs"]
+mod tests;

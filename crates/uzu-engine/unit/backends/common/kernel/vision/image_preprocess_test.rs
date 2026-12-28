@@ -1,4 +1,4 @@
-use std::array;
+use std::{array, f64::consts::PI};
 
 use uzu_engine_macros::uzu_test;
 
@@ -6,7 +6,10 @@ use crate::{
     backends::common::{
         Backend, Context, Kernels,
         gpu_types::vision::{AlphaBackground, ENCODER_IMAGE_CHANNELS, MAX_CHANNEL_VALUE, PixelLayout},
-        kernel::{VisionImagePreprocessKernel, vision_resize::ResizeTable},
+        kernel::{
+            VisionImagePreprocessKernel,
+            vision_resize::{ResizeFilter, ResizeTable},
+        },
     },
     tests::helpers::{
         buffer_to_vec, create_buffer, create_buffer_with_data, create_context, for_each_backend, submit_command_buffer,
@@ -17,14 +20,15 @@ use crate::{
 const ROUNDING_TOLERANCE: f64 = 0.01;
 
 fn preprocess_image<B: Backend>(
+    filter: ResizeFilter,
     pixels: &[u8],
     layout: PixelLayout,
     (src_width, src_height): (u32, u32),
     (dst_width, dst_height): (u32, u32),
     alpha_background: AlphaBackground,
 ) -> Vec<u8> {
-    let x_table = ResizeTable::new(src_width, dst_width);
-    let y_table = ResizeTable::new(src_height, dst_height);
+    let x_table = ResizeTable::new(filter, src_width, dst_width);
+    let y_table = ResizeTable::new(filter, src_height, dst_height);
 
     let ctx = create_context::<B>();
     let mut commands = ctx.create_command_buffer(None, None).unwrap();
@@ -58,14 +62,21 @@ fn preprocess_image<B: Backend>(
 }
 
 fn check_image_preprocess<B: Backend>(
+    filter: ResizeFilter,
     layout: PixelLayout,
     (src_width, src_height): (u32, u32),
     (dst_width, dst_height): (u32, u32),
     alpha_background: AlphaBackground,
 ) {
     let pixels = image_pixels(layout, src_width * src_height);
-    let result =
-        preprocess_image::<B>(&pixels, layout, (src_width, src_height), (dst_width, dst_height), alpha_background);
+    let result = preprocess_image::<B>(
+        filter,
+        &pixels,
+        layout,
+        (src_width, src_height),
+        (dst_width, dst_height),
+        alpha_background,
+    );
 
     let blended: Vec<[u8; 3]> = pixels
         .chunks_exact(layout.pixel_size() as usize)
@@ -74,13 +85,13 @@ fn check_image_preprocess<B: Backend>(
         .collect();
     for (rgb, index) in result.as_chunks::<3>().0.iter().zip(0..) {
         let (x, y) = (index % dst_width, index / dst_width);
-        let expected = resized_pixel(&blended, (src_width, src_height), (dst_width, dst_height), x, y);
+        let expected = resized_pixel(filter, &blended, (src_width, src_height), (dst_width, dst_height), x, y);
         for (&actual, expected) in rgb.iter().zip(expected) {
             let lowest = round_channel(expected - ROUNDING_TOLERANCE);
             let highest = round_channel(expected + ROUNDING_TOLERANCE);
             assert!(
                 (lowest..=highest).contains(&actual),
-                "{layout:?} {src_width}x{src_height} -> {dst_width}x{dst_height}, {alpha_background:?}: \
+                "{filter:?} {layout:?} {src_width}x{src_height} -> {dst_width}x{dst_height}, {alpha_background:?}: \
                  target pixel ({x}, {y}) is {rgb:?}, the exact value of a channel is {expected}",
             );
         }
@@ -136,30 +147,52 @@ fn cubic(x: f64) -> f64 {
     }
 }
 
+/// Lanczos filter with a = 3, the filter of Pillow's `LANCZOS`
+fn lanczos(x: f64) -> f64 {
+    let sinc = |x: f64| {
+        if x == 0.0 {
+            1.0
+        } else {
+            (PI * x).sin() / (PI * x)
+        }
+    };
+    if x.abs() < 3.0 {
+        sinc(x) * sinc(x / 3.0)
+    } else {
+        0.0
+    }
+}
+
 /// Weights of all source pixels for one target pixel along one axis
-fn bicubic_weights(
+fn filter_weights(
+    filter: ResizeFilter,
     target: u32,
     source_size: u32,
     target_size: u32,
 ) -> Vec<f64> {
     let ratio = f64::from(source_size) / f64::from(target_size);
     let center = (f64::from(target) + 0.5) * ratio;
+    let filter = match filter {
+        ResizeFilter::CatmullRom => cubic,
+        ResizeFilter::Lanczos3 => lanczos,
+    };
     let weights: Vec<f64> =
-        (0..source_size).map(|source| cubic((f64::from(source) + 0.5 - center) / ratio.max(1.0))).collect();
+        (0..source_size).map(|source| filter((f64::from(source) + 0.5 - center) / ratio.max(1.0))).collect();
     let sum: f64 = weights.iter().sum();
     weights.iter().map(|weight| weight / sum).collect()
 }
 
-/// Target pixel (x, y) before rounding: the blended source pixels with the weights of Pillow's `BICUBIC`, in f64
+/// Target pixel (x, y) before rounding: the blended source pixels with the weights of Pillow's filter, in f64
 fn resized_pixel(
+    filter: ResizeFilter,
     blended: &[[u8; 3]],
     (src_width, src_height): (u32, u32),
     (dst_width, dst_height): (u32, u32),
     x: u32,
     y: u32,
 ) -> [f64; 3] {
-    let weights_x = bicubic_weights(x, src_width, dst_width);
-    let weights_y = bicubic_weights(y, src_height, dst_height);
+    let weights_x = filter_weights(filter, x, src_width, dst_width);
+    let weights_y = filter_weights(filter, y, src_height, dst_height);
     let mut pixel = [0.0; 3];
     for (row, weight_y) in blended.chunks_exact(src_width as usize).zip(&weights_y) {
         for (color, weight_x) in row.iter().zip(&weights_x) {
@@ -211,7 +244,9 @@ fn vision_image_preprocess() {
     for layout in [PixelLayout::RGB, PixelLayout::RGBA] {
         for background in [solid, checkerboard, odd_checkerboard, inkling] {
             for (source, target) in sizes {
-                for_each_backend!(|B| check_image_preprocess::<B>(layout, source, target, background));
+                for filter in [ResizeFilter::CatmullRom, ResizeFilter::Lanczos3] {
+                    for_each_backend!(|B| check_image_preprocess::<B>(filter, layout, source, target, background));
+                }
             }
         }
     }
@@ -227,9 +262,11 @@ fn vision_image_preprocess_same_size_rgb() {
     };
     for size in [(1, 1), (17, 9), (610, 5), (5, 2049)] {
         let pixels = image_pixels(PixelLayout::RGB, size.0 * size.1);
-        for_each_backend!(|B| {
-            let result = preprocess_image::<B>(&pixels, PixelLayout::RGB, size, size, background);
-            assert!(result == pixels, "preprocessing changed the pixels of a {size:?} RGB image");
-        });
+        for filter in [ResizeFilter::CatmullRom, ResizeFilter::Lanczos3] {
+            for_each_backend!(|B| {
+                let result = preprocess_image::<B>(filter, &pixels, PixelLayout::RGB, size, size, background);
+                assert!(result == pixels, "{filter:?} preprocessing changed the pixels of a {size:?} RGB image");
+            });
+        }
     }
 }

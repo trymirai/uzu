@@ -2,7 +2,9 @@ use uzu_engine_macros::uzu_test;
 
 use super::{VisionImage, VisionImageError, VisionPixelLayout, patch_grid};
 use crate::{
-    config::vision::{AnyImageSizeConfig, ImageResizeConfig, ImageResizePaddingConfig},
+    config::vision::preprocessing::{
+        AnyImageSizeConfig, ImageResizeConfig, ImageResizePaddingConfig, ImageResizeToTokenBudgetConfig,
+    },
     encodable_block::cell_grid::CellGrid,
 };
 
@@ -88,4 +90,38 @@ fn vision_image_padding() {
     }
     assert!(matches!(grid(5, 9, 179), Err(VisionImageError::PixelLength { .. })));
     assert!(matches!(grid(0, 4, 0), Err(VisionImageError::InvalidDimensions { .. })));
+}
+
+/// Match HF Muse Glimmer smart_resize except when its fallback exceeds the token budget.
+#[uzu_test]
+fn vision_image_token_budget() {
+    let budget = AnyImageSizeConfig::ImageResizeToTokenBudgetConfig(ImageResizeToTokenBudgetConfig {
+        ty: Default::default(),
+        max_tokens: 4096,
+    });
+    for (width, height, grid_width, grid_height) in [
+        (640, 480, 46, 34),
+        (641, 479, 46, 34),
+        (1920, 1080, 138, 78),
+        // The whole budget
+        (1792, 1792, 128, 128),
+        // Over the budget
+        (1820, 1820, 128, 128),
+        (4000, 3000, 146, 110),
+        (3000, 4000, 110, 146),
+        // Sides under a block
+        (1, 1, 2, 2),
+        (10, 10, 2, 2),
+        (5000, 7, 358, 2),
+        // No grid of this aspect ratio fits in the budget
+        (200000, 7, 8192, 2),
+        (7, 200000, 2, 8192),
+    ] {
+        let image = rgba_image(width, height, (width * height * 4) as usize);
+        assert_eq!(
+            patch_grid(&image, 14, 2, 2, 1536, &budget).unwrap(),
+            CellGrid::new(grid_width, grid_height, 2),
+            "{width}x{height}"
+        );
+    }
 }

@@ -7,10 +7,16 @@ use crate::{
         common::{
             BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, GpuBuffer, Kernels,
             gpu_types::vision::{AlphaBackground, ENCODER_IMAGE_CHANNELS, PixelLayout},
-            kernel::{VisionImagePreprocessKernel, VisionPatchifyKernel, vision_resize::ResizeTable},
+            kernel::{
+                VisionGatherRowsKernel, VisionImagePreprocessKernel, VisionPatchifyKernel,
+                vision_resize::{ResizeFilter, ResizeTable},
+            },
         },
     },
-    config::vision::{AnyImageAlphaBackgroundConfig, AnyImageSizeConfig, RgbColor, VisionConfig},
+    config::vision::{
+        VisionConfig,
+        preprocessing::{AnyImageAlphaBackgroundConfig, AnyImageSizeConfig, RgbColor},
+    },
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
@@ -23,6 +29,8 @@ use crate::{
             layer::{VisionLayer, VisionLayerEncodeError, VisionLayerNewError},
             patch_grid::{VisionImageError, patch_grid, pixel_layout},
             position_embedding::{VisionPositionEmbedding, VisionPositionEmbeddingNewError},
+            projection::{VisionProjection, VisionProjectionEncodeError, VisionProjectionNewError},
+            window::WindowPartition,
         },
     },
     safetensors::{ParameterLoaderError, ParameterTree},
@@ -33,6 +41,11 @@ use crate::{
 pub enum VisionLoadError<B: Backend> {
     #[error("Backend error: {0}")]
     Backend(#[source] B::Error),
+    #[error("Attention window size {window_size} must be a positive multiple of the spatial merge size {merge_size}")]
+    InvalidWindowSize {
+        window_size: u32,
+        merge_size: u32,
+    },
     #[error("Vision layer error: {0}")]
     Layer(#[from] VisionLayerNewError<B>),
     #[error("Linear block error: {0}")]
@@ -48,6 +61,8 @@ pub enum VisionLoadError<B: Backend> {
     Parameter(#[from] ParameterLoaderError<B>),
     #[error("Position embedding error: {0}")]
     PositionEmbedding(#[from] VisionPositionEmbeddingNewError<B>),
+    #[error("Projection error: {0}")]
+    Projection(#[from] VisionProjectionNewError<B>),
     #[error("MLP error: {0}")]
     UngatedMlp(#[from] UngatedMlpNewError<B>),
     #[error("Unsupported data type: {0:?}")]
@@ -56,6 +71,13 @@ pub enum VisionLoadError<B: Backend> {
     UnsupportedInChannels(u32),
     #[error("Unsupported image padding value: {0}, expected -1")]
     UnsupportedPaddingValue(f32),
+    #[error("Window attention doesn't support class tokens")]
+    UnsupportedWindowClassToken,
+    #[error("Window attention layer {layer_index} is out of range, the encoder has {layer_count} layers")]
+    WindowLayerOutOfRange {
+        layer_index: u32,
+        layer_count: usize,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -74,6 +96,8 @@ pub enum VisionEncodeError<B: Backend> {
     Mlp(#[from] MlpEncodeError<B>),
     #[error("Model has no vision encoder")]
     NoVisionEncoder,
+    #[error("Projection error: {0}")]
+    Projection(#[from] VisionProjectionEncodeError<B>),
 }
 
 pub struct VisionEncodedImage<B: Backend> {
@@ -86,6 +110,7 @@ pub struct VisionModel<B: Backend> {
     data_type: DataType,
     alpha_background: AlphaBackground,
     pad_pixels: bool,
+    resize_filter: ResizeFilter,
     image_mean: B::GlobalGpuBuffer,
     image_std: B::GlobalGpuBuffer,
     image_preprocess_rgb: <B::Kernels as Kernels<B>>::VisionImagePreprocessKernel,
@@ -96,8 +121,10 @@ pub struct VisionModel<B: Backend> {
     cls_emb: Option<B::GlobalGpuBuffer>,
     pre_encoder_norm: Option<Normalization<B>>,
     layers: Box<[VisionLayer<B>]>,
+    gather_rows: <B::Kernels as Kernels<B>>::VisionGatherRowsKernel,
     merger_norm: Option<Normalization<B>>,
     merger_mlp: UngatedMlp<B>,
+    projection: Option<VisionProjection<B>>,
 }
 
 impl<B: Backend> VisionModel<B> {
@@ -125,6 +152,29 @@ impl<B: Backend> VisionModel<B> {
             });
         }
 
+        let layer_count = config.encoder_config.layer_configs.len();
+        if let Some(window_config) = &config.encoder_config.window_config {
+            let window_size = window_config.size_in_patches;
+            let merge_size = config.encoder_config.spatial_merge_size;
+            if window_size == 0 || !window_size.is_multiple_of(merge_size) {
+                return Err(VisionLoadError::InvalidWindowSize {
+                    window_size,
+                    merge_size,
+                });
+            }
+            if config.encoder_config.has_class_token {
+                return Err(VisionLoadError::UnsupportedWindowClassToken);
+            }
+            if let Some(&layer_index) =
+                window_config.layer_indices.iter().find(|&&layer_index| layer_index as usize >= layer_count)
+            {
+                return Err(VisionLoadError::WindowLayerOutOfRange {
+                    layer_index,
+                    layer_count,
+                });
+            }
+        }
+
         let alpha_background = match &config.preprocessing_config.alpha_background_config {
             AnyImageAlphaBackgroundConfig::ImageSolidBackgroundConfig(config) => AlphaBackground {
                 cell_size: 0,
@@ -144,6 +194,13 @@ impl<B: Backend> VisionModel<B> {
             AnyImageSizeConfig::ImageResizePaddingConfig(config) if config.padding_value == -1.0 => true,
             AnyImageSizeConfig::ImageResizePaddingConfig(config) => {
                 return Err(VisionLoadError::UnsupportedPaddingValue(config.padding_value));
+            },
+            AnyImageSizeConfig::ImageResizeToTokenBudgetConfig(_) => false,
+        };
+        let resize_filter = match &config.preprocessing_config.image_size_config {
+            AnyImageSizeConfig::ImageResizeToTokenBudgetConfig(_) => ResizeFilter::Lanczos3,
+            AnyImageSizeConfig::ImageResizeConfig(_) | AnyImageSizeConfig::ImageResizePaddingConfig(_) => {
+                ResizeFilter::CatmullRom
             },
         };
 
@@ -221,6 +278,9 @@ impl<B: Backend> VisionModel<B> {
             layers.push(vision_layer);
         }
 
+        let gather_rows = <B::Kernels as Kernels<B>>::VisionGatherRowsKernel::new(context, data_type)
+            .map_err(VisionLoadError::Backend)?;
+
         let merger_norm = if let Some(merger_norm_config) = &config.encoder_config.merger_norm_config {
             let normalization = Normalization::new(
                 model_dim,
@@ -239,16 +299,36 @@ impl<B: Backend> VisionModel<B> {
         };
 
         let merged_dim = model_dim * config.encoder_config.spatial_merge_size.pow(2);
+        let (merger_hidden_dim, merger_output_dim) = match &config.encoder_config.projection_config {
+            Some(projection_config) => (projection_config.input_dim, projection_config.input_dim),
+            None => (merged_dim, config.encoder_config.output_dim),
+        };
         let merger_mlp = UngatedMlp::new(
             data_type,
             &config.encoder_config.merger_mlp_config,
             &parameter_tree.subtree("merger_mlp"),
             merged_dim,
-            merged_dim,
-            config.encoder_config.output_dim,
+            merger_hidden_dim,
+            merger_output_dim,
             context,
         )
         .await?;
+
+        let projection = if let Some(projection_config) = &config.encoder_config.projection_config {
+            let projection = VisionProjection::new(
+                data_type,
+                projection_config,
+                // The projection config has no activation of its own: as in lalamo, it reuses the merger's
+                &config.encoder_config.merger_mlp_config.activation,
+                &parameter_tree.subtree("projection"),
+                config.encoder_config.output_dim,
+                context,
+            )
+            .await?;
+            Some(projection)
+        } else {
+            None
+        };
 
         let image_mean =
             channel_buffer::<B>(context, &config.preprocessing_config.image_mean).map_err(VisionLoadError::Backend)?;
@@ -260,6 +340,7 @@ impl<B: Backend> VisionModel<B> {
             data_type,
             alpha_background,
             pad_pixels,
+            resize_filter,
             image_mean,
             image_std,
             image_preprocess_rgb,
@@ -270,8 +351,10 @@ impl<B: Backend> VisionModel<B> {
             cls_emb,
             pre_encoder_norm,
             layers: layers.into(),
+            gather_rows,
             merger_norm,
             merger_mlp,
+            projection,
         })
     }
 
@@ -331,7 +414,7 @@ impl<B: Backend> VisionModel<B> {
 
         // embeddings
         let mut stream = self.patch_emb.encode(patches, linear_rows, command_buffer)?;
-        self.pos_emb.encode(&mut stream, grid, command_buffer);
+        self.pos_emb.encode(&mut stream, grid, command_buffer).map_err(VisionEncodeError::Backend)?;
         if let Some(cls_emb) = &self.cls_emb {
             stream = self.prepend_class_token(cls_emb, &stream, linear_rows, command_buffer)?;
         }
@@ -345,8 +428,42 @@ impl<B: Backend> VisionModel<B> {
 
         // layers
         let batch_dim = BatchTopology::image(grid, 0..encoder_rows);
-        for layer in self.layers.iter() {
-            stream = layer.encode(stream, &batch_dim, command_buffer)?;
+
+        let window_config = self.config.encoder_config.window_config.as_ref();
+        let partition = window_config
+            .map(|window_config| WindowPartition::new(grid, window_config.size_in_patches))
+            .filter(|partition| partition.windows.len() > 1);
+        let windows = partition.as_ref().map(|partition| &*partition.windows);
+
+        let mut is_prev_layer_window = false;
+        for (index, layer) in self.layers.iter().enumerate() {
+            let is_window_layer =
+                window_config.is_some_and(|window_config| window_config.layer_indices.contains(&(index as u32)));
+
+            // Window layers need the patches of each window together, full attention layers need the grid order
+            if let Some(partition) = &partition
+                && is_window_layer != is_prev_layer_window
+            {
+                let row_indices = if is_window_layer {
+                    &partition.order
+                } else {
+                    &partition.inverse
+                };
+                stream = self.reorder_patches(&stream, row_indices, linear_rows, command_buffer)?;
+                is_prev_layer_window = is_window_layer;
+            }
+
+            let layer_windows = if is_window_layer {
+                windows
+            } else {
+                None
+            };
+            stream = layer.encode(stream, &batch_dim, layer_windows, command_buffer)?;
+        }
+        if let Some(partition) = &partition
+            && is_prev_layer_window
+        {
+            stream = self.reorder_patches(&stream, &partition.inverse, linear_rows, command_buffer)?;
         }
 
         // merger
@@ -358,7 +475,11 @@ impl<B: Backend> VisionModel<B> {
             stream = self.remove_class_token(&stream, patch_rows, command_buffer)?;
         }
         let token_grid = grid.merged();
-        let embeddings = self.merger_mlp.encode(stream, token_grid.cell_count(), command_buffer)?;
+        let mut embeddings = self.merger_mlp.encode(stream, token_grid.cell_count(), command_buffer)?;
+
+        if let Some(projection) = &self.projection {
+            embeddings = projection.encode(embeddings, token_grid.cell_count(), command_buffer)?;
+        }
 
         Ok(VisionEncodedImage {
             embeddings,
@@ -385,8 +506,8 @@ impl<B: Backend> VisionModel<B> {
             .allocate_scratch((width * height * ENCODER_IMAGE_CHANNELS) as usize)
             .map_err(VisionEncodeError::Backend)?;
 
-        let x_table = ResizeTable::new(image.width, width);
-        let y_table = ResizeTable::new(image.height, height);
+        let x_table = ResizeTable::new(self.resize_filter, image.width, width);
+        let y_table = ResizeTable::new(self.resize_filter, image.height, height);
         let x_windows =
             command_buffer.allocate_constant_from_slice(&x_table.windows).map_err(VisionEncodeError::Backend)?;
         let x_weights =
@@ -418,6 +539,29 @@ impl<B: Backend> VisionModel<B> {
         );
 
         Ok(pixels)
+    }
+
+    /// Row `i` of the result is row `row_indices[i]` of `stream`
+    fn reorder_patches(
+        &self,
+        stream: &B::ScratchBuffer,
+        row_indices: &[u32],
+        linear_rows: u32,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<B::ScratchBuffer, VisionEncodeError<B>> {
+        let model_dim = self.config.encoder_config.model_dim;
+        let row_count = row_indices.len() as u32;
+        let row_indices =
+            command_buffer.allocate_constant_from_slice(row_indices).map_err(VisionEncodeError::Backend)?;
+        let mut output = command_buffer
+            .allocate_scratch_for_shape(&[linear_rows, model_dim], self.data_type)
+            .map_err(VisionEncodeError::Backend)?;
+        if linear_rows > row_count {
+            let patches_size = size_for_shape(&[row_count, model_dim], self.data_type);
+            command_buffer.encode_fill(output.subrange_mut(patches_size..), 0);
+        }
+        self.gather_rows.encode(stream, &row_indices, &mut output, model_dim, row_count, command_buffer);
+        Ok(output)
     }
 
     fn prepend_class_token(
