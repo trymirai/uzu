@@ -223,10 +223,11 @@ jobs:
         run: |
           set -euo pipefail
           # Tauri only warns when the signing key does not match the pubkey.
-          brew install --quiet minisign
+          export PATH="${PATH}:/nix/var/nix/profiles/default/bin"
           node -p "require('./desktop/tauri.conf.json').plugins.updater.pubkey" | base64 -d > "${RUNNER_TEMP}/updater.pub"
           base64 -d < "${SIG_PATH}" > "${RUNNER_TEMP}/updater.minisig"
-          minisign -Vm "${TARGZ_PATH}" -p "${RUNNER_TEMP}/updater.pub" -x "${RUNNER_TEMP}/updater.minisig"
+          nix run --inputs-from "${GITHUB_WORKSPACE}" nixpkgs#minisign -- \
+            -Vm "${TARGZ_PATH}" -p "${RUNNER_TEMP}/updater.pub" -x "${RUNNER_TEMP}/updater.minisig"
           BUILT="$(defaults read "${APP_PATH}/Contents/Info" CFBundleShortVersionString)"
           if [ "${BUILT}" != "${APP_VERSION}" ]; then
             echo "Built app is ${BUILT}, expected ${APP_VERSION}" >&2
