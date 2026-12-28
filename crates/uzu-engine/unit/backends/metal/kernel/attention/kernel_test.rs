@@ -288,6 +288,7 @@ fn attention_matches_cpu() {
                         DataType::BF16,
                         head_dim as u32,
                         RoPEKind::None,
+                        0,
                         None,
                         kv_heads as u32,
                         kernel.kv_layout().backend_opaque_layout,

@@ -7,11 +7,12 @@ use crate::{
     },
     config::{
         token_mixer::attention::AttentionConfig,
-        vision::{VisionLayerConfig, VisionRoPEConfig},
+        vision::encoder::{VisionLayerConfig, VisionRoPEConfig},
     },
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
+        cell_grid::CellGrid,
         linear::{Linear, LinearBlockError},
         mixer::{
             Mixer, MixerEncodeError,
@@ -75,6 +76,7 @@ impl<B: Backend> VisionLayer<B> {
         data_type: DataType,
         config: &VisionLayerConfig,
         rope_config: &VisionRoPEConfig,
+        class_rows: u32,
         parameter_tree: &ParameterTree<'_, B>,
         model_dim: u32,
         hidden_dim: u32,
@@ -99,6 +101,7 @@ impl<B: Backend> VisionLayer<B> {
             data_type,
             &config.attention_config,
             rope_config,
+            class_rows,
             &parameter_tree.subtree("attention"),
             model_dim,
             padded_head_dim,
@@ -154,10 +157,12 @@ impl<B: Backend> VisionLayer<B> {
         })
     }
 
+    /// Attends within each window if `windows` are given, over all rows otherwise.
     pub fn encode(
         &self,
         mut stream: B::ScratchBuffer,
         batch_dim: &BatchTopology<B>,
+        windows: Option<&[CellGrid]>,
         command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, VisionLayerEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("vision layer");
@@ -170,7 +175,12 @@ impl<B: Backend> VisionLayer<B> {
             .encode(&stream, 0, linear_rows, None, None, command_buffer)
             .map_err(VisionLayerEncodeError::Backend)?;
 
-        let attention = self.attention.encode(SublayerInput::Single(hidden), batch_dim, None, command_buffer)?;
+        let attention = match windows {
+            Some(windows) => {
+                self.attention.encode_windows(hidden, windows, command_buffer).map_err(MixerEncodeError::from)?
+            },
+            None => self.attention.encode(SublayerInput::Single(hidden), batch_dim, None, command_buffer)?,
+        };
 
         self.residual_add.encode(
             None::<&B::ScratchBuffer>,
@@ -206,6 +216,7 @@ impl<B: Backend> VisionLayer<B> {
         data_type: DataType,
         config: &AttentionConfig,
         rope_config: &VisionRoPEConfig,
+        class_rows: u32,
         tree: &ParameterTree<'_, B>,
         model_dim: u32,
         padded_head_dim: u32,
@@ -256,7 +267,7 @@ impl<B: Backend> VisionLayer<B> {
         padded_config.head_dim = padded_head_dim;
         padded_config.scale = Some(config.scale.unwrap_or(1.0 / (config.head_dim as f32).sqrt()));
 
-        let rope = create_vision_rope(rope_config, context).map_err(VisionLayerNewError::Backend)?;
+        let rope = create_vision_rope(rope_config, class_rows, context).map_err(VisionLayerNewError::Backend)?;
         let attention = Attention::with_projections(
             data_type,
             Some(rope),
@@ -274,6 +285,7 @@ impl<B: Backend> VisionLayer<B> {
 
 fn create_vision_rope<B: Backend>(
     rope_config: &VisionRoPEConfig,
+    class_rows: u32,
     context: &B::Context,
 ) -> Result<RoPE<B>, B::Error> {
     let half_dim = rope_config.head_dim / 2;
@@ -283,11 +295,17 @@ fn create_vision_rope<B: Backend>(
         .map(|pair| 1.0 / rope_config.base.powf((2 * (pair % frequency_count)) as f32 / half_dim as f32))
         .collect();
     Ok(RoPE {
-        // The first half of the pairs rotates by the patch row, the second by its column
+        // Split halves, height first: the first half of the pairs rotates by the patch row, the second by its column
         axes: RoPEAxes::ContiguousGrid {
             height_pairs: frequency_count,
             width_pairs: frequency_count,
+            class_rows,
+            position_offset: rope_config.position_offset,
         },
         ..RoPE::from_inverse_frequencies(&inverse_frequencies, 1.0, rope_config.head_dim, u32::MAX, context)?
     })
 }
+
+#[cfg(test)]
+#[path = "../../../unit/encodable_block/vision/layer_test.rs"]
+mod tests;

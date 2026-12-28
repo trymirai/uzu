@@ -162,6 +162,18 @@ fn muse_glimmer_15_renders_numeric_reasoning_strengths() {
 }
 
 #[test]
+fn muse_glimmer_15_renders_images() {
+    let config: HanashiConfig = serde_json::from_str(r#"{"name":"muse-glimmer-1.5"}"#).unwrap();
+    let message = ChatMessage::user()
+        .with_block(ChatContentBlock::Image {
+            bytes: vec![],
+        })
+        .with_text("What's this?".into());
+    let prompt = canonical_text(config, vec![message]);
+    assert!(prompt.contains("<|message|><|image_start|><|patch|><|image_end|>What's this?<|eot|>"), "{prompt}");
+}
+
+#[test]
 fn muse_glimmer_15_commentary_and_tool_call_survive_continuation() {
     let config = HanashiConfig::MuseGlimmer15;
     let mut encoding = encoding(config.clone());
