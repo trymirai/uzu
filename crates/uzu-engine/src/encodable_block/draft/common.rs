@@ -164,6 +164,7 @@ impl<B: Backend> DraftModel<B> {
                 data_type,
                 layer_config,
                 &residual_config,
+                false,
                 &layers_tree.subtree(&index.to_string()),
                 context,
             )
@@ -438,6 +439,7 @@ impl<B: Backend> DraftModel<B> {
                 None,
                 &batch_topology,
                 Some((MaybeMut::Mut(layer_state), None)),
+                None,
                 command_buffer,
             )?;
         }

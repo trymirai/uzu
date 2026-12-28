@@ -71,9 +71,9 @@ public struct AttentionMask {
       if (is_causal) {
         use_key = use_key && key_position <= query_position && query_position - key_position < sliding_window_size;
       } else if (key_position <= query_position) {
-        use_key = use_key && query_position - key_position <= sliding_window_size / 2;
+        use_key = use_key && query_position - key_position < sliding_window_size;
       } else {
-        use_key = use_key && key_position - query_position <= sliding_window_size / 2;
+        use_key = use_key && key_position - query_position < sliding_window_size;
       }
     }
     return use_key;

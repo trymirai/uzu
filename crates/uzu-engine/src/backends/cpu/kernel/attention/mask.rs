@@ -54,10 +54,8 @@ pub fn should_use_key(
     if let Some(sliding_window_size) = sliding_window_size {
         if is_causal {
             use_key &= key_position <= query_position && (query_position - key_position) < sliding_window_size;
-        } else if key_position <= query_position {
-            use_key &= (query_position - key_position) <= sliding_window_size / 2;
         } else {
-            use_key &= (key_position - query_position) <= sliding_window_size / 2;
+            use_key &= key_position.abs_diff(query_position) < sliding_window_size;
         }
     }
 

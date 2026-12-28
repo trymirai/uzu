@@ -9,7 +9,7 @@ use thiserror::Error;
 use crate::encodable_block::stream_op::ngram_injection::{NGramInjection, NGramInjectionState};
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBufferEncoding,
+        Backend, Buffer, BufferRef, CommandBufferEncoding,
         kernel::{ActivationTransform, matmul::MatmulA},
     },
     config::{
@@ -90,11 +90,13 @@ struct TransformerLayerConv<B: Backend> {
 }
 
 struct Sublayer<B: Backend> {
+    model_dim: u32,
     pre_norm: Option<Normalization<B>>,
     conv: Option<TransformerLayerConv<B>>,
     post_norm: Option<Normalization<B>>,
     output_conv: Option<StatefulCausalConv<B>>,
     connection: Box<dyn ResidualConnection<B>>,
+    capture_unrotation: Option<(ActivationTransform<B>, Arc<B::GlobalGpuBuffer>)>,
 }
 
 pub struct StreamOpStates<B: Backend> {
@@ -250,6 +252,7 @@ impl<B: Backend> Sublayer<B> {
         name: &'static str,
         config: &SublayerConfigCommon,
         mut input_hadamard_factors: Option<InputRhtParameters<B>>,
+        captures_input: bool,
         residual_config: &AnyResidualConfig,
         layer_parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
@@ -271,6 +274,16 @@ impl<B: Backend> Sublayer<B> {
         } else {
             None
         };
+
+        let capture_unrotation = input_hadamard_factors
+            .as_ref()
+            .filter(|_| captures_input)
+            .map(|rht| {
+                ActivationTransform::output_rht(context, data_type, None, rht.hadamard_size, false)
+                    .map(|kernel| (kernel, Arc::clone(&rht.signs)))
+            })
+            .transpose()
+            .map_err(TransformerLayerError::Backend)?;
 
         let pre_norm = if let Some(norm_config) = &config.pre_norm_config {
             Some(
@@ -347,11 +360,13 @@ impl<B: Backend> Sublayer<B> {
         .await?;
 
         Ok(Self {
+            model_dim,
             pre_norm,
             conv,
             post_norm,
             output_conv,
             connection,
+            capture_unrotation,
         })
     }
 
@@ -361,10 +376,24 @@ impl<B: Backend> Sublayer<B> {
         batch_dim: &BatchTopology<B>,
         command_buffer: &mut B::Encoder,
         output_conv_state: Option<&mut CausalConvState<B>>,
+        capture_input: Option<&mut Vec<B::ScratchBuffer>>,
         body: impl FnOnce(SublayerInput<B>, &mut B::Encoder) -> Result<B::ScratchBuffer, TransformerLayerError<B>>,
     ) -> Result<Box<dyn ResidualStream<B>>, TransformerLayerError<B>> {
         let row_count = batch_dim.size();
         let input = self.connection.read(stream.as_mut(), row_count, self.pre_norm.as_ref(), command_buffer)?;
+
+        if let Some(captured) = capture_input {
+            let SublayerInput::Single(ref hidden) = input else {
+                unreachable!("mixer input capture requires single sublayer input");
+            };
+            let mut copy = command_buffer.allocate_scratch(hidden.size()).map_err(TransformerLayerError::Backend)?;
+            if let Some((transform, signs)) = &self.capture_unrotation {
+                transform.encode_fp(hidden, &mut copy, Some(&**signs), row_count, self.model_dim, command_buffer);
+            } else {
+                command_buffer.encode_copy(hidden, &mut copy);
+            }
+            captured.push(copy);
+        }
 
         let mut hidden = if let Some(conv) = &self.conv {
             let SublayerInput::Single(hidden) = input else {
@@ -381,8 +410,7 @@ impl<B: Backend> Sublayer<B> {
         };
 
         if let Some(output_conv) = &self.output_conv {
-            let mut output =
-                command_buffer.allocate_scratch((&hidden).size()).map_err(TransformerLayerError::Backend)?;
+            let mut output = command_buffer.allocate_scratch(hidden.size()).map_err(TransformerLayerError::Backend)?;
 
             output_conv
                 .encode(
@@ -412,6 +440,7 @@ impl<B: Backend> TransformerLayer<B> {
         data_type: DataType,
         layer_config: &TransformerLayerConfig,
         residual_config: &AnyResidualConfig,
+        captures_mixer_input: bool,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, TransformerLayerError<B>> {
@@ -478,6 +507,7 @@ impl<B: Backend> TransformerLayer<B> {
             "mixer",
             &layer_config.mixer.common,
             mixer_hadamard_factors,
+            captures_mixer_input,
             residual_config,
             parameter_tree,
             context,
@@ -499,6 +529,7 @@ impl<B: Backend> TransformerLayer<B> {
             "mlp",
             &layer_config.mlp.common,
             mlp_hadamard_factors,
+            false,
             residual_config,
             parameter_tree,
             context,
@@ -547,6 +578,7 @@ impl<B: Backend> TransformerLayer<B> {
         per_layer_inputs: Option<&B::ScratchBuffer>,
         batch_dim: &BatchTopology<B>,
         state: Option<(MaybeMut<LayerState<B>>, Option<&mut StreamOpStates<B>>)>,
+        capture_mixer_input: Option<&mut Vec<B::ScratchBuffer>>,
         command_buffer: &mut B::Encoder,
     ) -> Result<Box<dyn ResidualStream<B>>, TransformerLayerError<B>> {
         let (state, mut stream_op_states) = match state {
@@ -578,18 +610,25 @@ impl<B: Backend> TransformerLayer<B> {
             batch_dim,
             command_buffer,
             mixer_conv_state,
+            capture_mixer_input,
             |hidden, command_buffer| Ok(self.mixer.encode(hidden, batch_dim, mixer_state, command_buffer)?),
         )?;
 
-        stream =
-            self.mlp_sublayer.encode(stream, batch_dim, command_buffer, mlp_conv_state, |hidden, command_buffer| {
+        stream = self.mlp_sublayer.encode(
+            stream,
+            batch_dim,
+            command_buffer,
+            mlp_conv_state,
+            None,
+            |hidden, command_buffer| {
                 let SublayerInput::Single(hidden) = hidden else {
                     // Rejected in `TransformerLayer::new`.
                     unreachable!()
                 };
 
                 Ok(self.mlp.encode(hidden, batch_dim, command_buffer)?)
-            })?;
+            },
+        )?;
 
         for (index, op) in self.epilogue.iter().enumerate() {
             let op_state = stream_op_states.as_deref_mut().and_then(|states| states.epilogue[index].as_deref_mut());
