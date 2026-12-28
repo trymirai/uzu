@@ -17,6 +17,7 @@ pub struct GemmSpecialization {
     pub tiling: GemmTiling,
     pub use_mxu: bool,
     pub stage_rht: bool,
+    pub stream_weights: bool,
     pub output_transform: GemmDTransform,
     pub alignment: GemmAlignment,
     pub transpose_b: bool,
@@ -45,6 +46,11 @@ impl GemmSpecialization {
             tiling: plan.tiling,
             use_mxu,
             stage_rht: policy::stage_rht(plan, shape, output_transform),
+            // A single M tile reads each packet once. Preserve L2 for data shared across dispatches.
+            stream_weights: shape.m <= 16
+                && gemm_b_layout == GemmBLayout::MxuTiled
+                && weights.bits == 8
+                && plan.tiling == GemmTiling::Tile16x32x256_Simdgroups1x1x4,
             output_transform,
             alignment,
             transpose_b: shape.b_transpose,

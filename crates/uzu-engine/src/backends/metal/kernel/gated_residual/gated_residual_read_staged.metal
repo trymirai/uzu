@@ -6,6 +6,8 @@
 using namespace metal;
 using namespace uzu::gated_residual;
 
+#define GR_SIMDGROUPS 4
+
 // Non-persistent staged Gated Residual Read kernels for prefill (batch_dim > 32) and pre-M3 GPUs.
 // Uses W8A8 NAX igemm16x16x16 (132 TOPS!) on MXU GPUs for Int8H32! 100% bit-deterministic (zero float atomics).
 
@@ -206,7 +208,7 @@ KERNEL(GatedResidualReadDown)(
     if constexpr (USE_NAX) {
       F32x8 sums[1][1];
       if constexpr (USE_W8A8) {
-        gr_project_nax_i8<1, 1, CachePolicy::BypassL1, false, false, true, NARROW_M6>(
+        gr_project_nax_i8<1, 1, CachePolicy::BypassL1, false, NARROW_M6>(
             act,
             act_scales,
             weights.down_weights,
@@ -305,7 +307,7 @@ KERNEL(GatedResidualReadDown)(
   if constexpr (USE_NAX) {
     F32x8 sums[PANELS][2];
     if constexpr (USE_W8A8) {
-      gr_project_nax_i8<PANELS, 2, CachePolicy::Cached, false, false, false, NARROW_M6>(
+      gr_project_nax_i8<PANELS, 2, CachePolicy::Cached, false, NARROW_M6>(
           act,
           act_scales,
           weights.down_weights,
@@ -485,7 +487,7 @@ KERNEL(GatedResidualReadUp)(
       if constexpr (USE_NAX) {
         F32x8 sums[2][2];
         if constexpr (USE_W8A8) {
-          gr_project_nax_i8<2, 2, CachePolicy::BypassL1, true, false, false, NARROW_M6>(
+          gr_project_nax_i8<2, 2, CachePolicy::BypassL1, true, NARROW_M6>(
               hidden,
               hidden_scales,
               weights.up_weights,

@@ -740,7 +740,8 @@ METAL_FUNC void router_mma(X x, W w, uint pkt0, uint panels, uint lane, thread T
   }
 }
 
-// Each SIMDgroup multiplies 16 output rows by 16 or 32 tokens using NAX fgemm16x16x16.
+// Each SIMDgroup projects 16 channels for one or two panels of up to 16 tokens.
+// A batch of at most eight can leave the upper half of the MXU result unused.
 template <uint PANELS, typename PairsPtr, typename XPtr, typename InputRow, typename Store>
 METAL_FUNC void project_nax(
     PairsPtr grouped_pairs,
@@ -750,14 +751,17 @@ METAL_FUNC void project_nax(
     uint row0,
     uint lane,
     InputRow input_row,
-    Store store
+    Store store,
+    bool half_m = false
 ) {
   ushort2 cell = lane_cell(lane);
   auto token_row = [&](uint p, uint h) { return p * 16 + cell.x + h * 8; };
-  uint input_bases[PANELS][2], weight_rows[2];
+  const bool small_affine = half_m && mat.expert_format == MoeExpertFormat::MiraiM;
+  const uint token_halves = half_m ? 1u : 2u;
+  const uint weight_rows[2] = {row0 + cell.x, row0 + cell.x + 8u};
+  uint input_bases[PANELS][2];
   UZU_UNROLL(full)
-  for (uint h = 0; h < 2; ++h) {
-    weight_rows[h] = row0 + cell.x + h * 8;
+  for (uint h = 0; h < token_halves; ++h) {
     UZU_UNROLL(full)
     for (uint p = 0; p < PANELS; ++p) {
       auto pair = w.token_slot(grouped_pairs, min(token_row(p, h), w.chunk_m - 1));
@@ -788,12 +792,13 @@ METAL_FUNC void project_nax(
       b0[k] = mat.unpack<true>(words[k * 2], origin[0], weight_rows[0], g * 8 + k * 4 + cell.y);
       b1[k] = mat.unpack<true>(words[k * 2 + 1], origin[1], weight_rows[1], g * 8 + k * 4 + cell.y);
     }
-    float4 scale =
-        mat.expert_format == MoeExpertFormat::Nvfp4
-            ? float4(mat.global_scale)
-            : float4(
-                  *reinterpret_cast<const device bfloat4*>(mat.affine_scales() + g * mat.out_dim + row0 + cell.y * 4)
-              );
+    float4 scale(mat.global_scale);
+    if (mat.expert_format != MoeExpertFormat::Nvfp4) {
+      // Small decode batches visit each expert tile only once. Keep these
+      // one-use loads from evicting reusable activations from L2.
+      const auto p = reinterpret_cast<const device bfloat4*>(mat.affine_scales() + g * mat.out_dim + row0 + cell.y * 4);
+      scale = float4(small_affine ? load_cache_control<CachePolicy::BypassL1L2>(p) : *p);
+    }
     UZU_UNROLL(full)
     for (uint p = 0; p < PANELS; ++p) {
       BF16x8 a0[2], a1[2];
@@ -801,7 +806,8 @@ METAL_FUNC void project_nax(
       for (uint k = 0; k < slices; ++k) {
         uint pkt = g * 8 + k * 4 + cell.y;
         a0[k] = as_type<BF16x8>(input[input_bases[p][0] + pkt]);
-        a1[k] = as_type<BF16x8>(input[input_bases[p][1] + pkt]);
+        // Reuse the other half of the same packet for the unused MXU rows.
+        a1[k] = half_m ? BF16x8(a0[k].hi, a0[k].lo) : as_type<BF16x8>(input[input_bases[p][1] + pkt]);
       }
       Tile<16> product = {};
       UZU_UNROLL(full)
@@ -810,10 +816,16 @@ METAL_FUNC void project_nax(
         product = fgemm16x16x16(BF16x8(a0[k].hi, a1[k].hi), F16x8(b0[k].hi, b1[k].hi), product);
       }
       sums[p].lo = fma(scale, product.lo, sums[p].lo);
-      sums[p].hi = fma(scale, product.hi, sums[p].hi);
+      if (!half_m)
+        sums[p].hi = fma(scale, product.hi, sums[p].hi);
     }
   };
-  if constexpr (PANELS == 1) {
+  if (small_affine && mat.in_dim % (4u * 64u) == 0u) {
+    // With half the live inputs and sums, four G64 groups fit in flight.
+    UZU_UNROLL(4)
+    for (uint g = 0; g < mat.in_dim / 64; ++g)
+      accumulate_group(g, 2);
+  } else if constexpr (PANELS == 1) {
     UZU_UNROLL(2)
     for (uint g = 0; g < mat.in_dim / 64; ++g)
       accumulate_group(g, 2);
@@ -828,7 +840,7 @@ METAL_FUNC void project_nax(
   UZU_UNROLL(full)
   for (uint p = 0; p < PANELS; ++p) {
     UZU_UNROLL(full)
-    for (uint h = 0; h < 2; ++h) {
+    for (uint h = 0; h < token_halves; ++h) {
       uint i = token_row(p, h);
       if (i < w.chunk_m)
         store(i, cell.y * 4, h ? sums[p].hi : sums[p].lo);

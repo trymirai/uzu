@@ -99,6 +99,7 @@ impl GemmKernel {
                 specialization.gemm_b_layout,
                 specialization.hoist_row_metadata,
                 specialization.stage_rht,
+                specialization.stream_weights,
             )
         })
     }
