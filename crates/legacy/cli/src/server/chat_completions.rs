@@ -132,6 +132,13 @@ pub struct ChatCompletionRequest {
     // vLLM-style container; only its enable_thinking key is honored, other keys are ignored.
     #[serde(default)]
     pub chat_template_kwargs: Option<serde_json::Value>,
+    // Additional thinking/reasoning/extra_body fields inspected fail-closed on MongrelKV turns.
+    #[serde(default)]
+    pub thinking: Option<serde_json::Value>,
+    #[serde(default)]
+    pub reasoning: Option<serde_json::Value>,
+    #[serde(default)]
+    pub extra_body: Option<serde_json::Value>,
     // Raw value so invalid MongrelKV specs return HTTP 400 invalid_request_error (not Rocket's 422).
     #[serde(default)]
     pub mongrel_kv: Option<serde_json::Value>,
@@ -239,47 +246,177 @@ pub(crate) fn extract_effective_system_prompt(messages: &[OaiMessage]) -> Result
     Ok(effective)
 }
 
-pub(crate) fn reject_thinking_for_mongrel_kv(request: &ChatCompletionRequest) -> Result<(), MongrelKVRequestError> {
-    if let Some(val) = &request.enable_thinking {
-        let disallowed = match val {
-            serde_json::Value::Bool(b) => *b,
-            serde_json::Value::Null => false,
-            _ => true,
-        };
-        if disallowed {
-            return Err(MongrelKVRequestError {
-                code: "invalid_mongrel_kv_request",
-                message: "enable_thinking cannot be enabled on MongrelKV turns".to_string(),
-            });
-        }
+fn is_disabled_effort_str(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "" | "none" | "off" | "disabled")
+}
+
+fn is_zero_or_null_budget(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Null => true,
+        serde_json::Value::Number(n) => n.as_u64() == Some(0) || n.as_i64() == Some(0) || n.as_f64() == Some(0.0),
+        _ => false,
     }
-    if let Some(val) = &request.reasoning_effort {
-        let disallowed = match val {
-            serde_json::Value::Null => false,
-            serde_json::Value::String(s) => !matches!(s.trim().to_ascii_lowercase().as_str(), "" | "none" | "off"),
-            _ => true,
-        };
-        if disallowed {
-            return Err(MongrelKVRequestError {
-                code: "invalid_mongrel_kv_request",
-                message: "reasoning_effort cannot enable thinking on MongrelKV turns".to_string(),
-            });
-        }
+}
+
+fn validate_disabled_thinking_value(
+    val: &serde_json::Value,
+    field: &str,
+) -> Result<(), MongrelKVRequestError> {
+    match val {
+        serde_json::Value::Null | serde_json::Value::Bool(false) => Ok(()),
+        serde_json::Value::Object(map) => {
+            if let Some(ty) = map.get("type").filter(|v| !v.is_null()) {
+                let ok = ty.as_str().is_some_and(is_disabled_effort_str);
+                if !ok {
+                    return Err(MongrelKVRequestError {
+                        code: "invalid_mongrel_kv_request",
+                        message: format!("{field}.type cannot enable thinking on MongrelKV turns"),
+                    });
+                }
+            }
+            if let Some(enabled) = map.get("enabled").filter(|v| !v.is_null())
+                && enabled.as_bool() != Some(false)
+            {
+                return Err(MongrelKVRequestError {
+                    code: "invalid_mongrel_kv_request",
+                    message: format!("{field}.enabled cannot enable thinking on MongrelKV turns"),
+                });
+            }
+            for effort_key in ["effort", "effort_name", "reasoning_effort"] {
+                if let Some(ev) = map.get(effort_key).filter(|v| !v.is_null()) {
+                    let ok = ev.as_str().is_some_and(is_disabled_effort_str);
+                    if !ok {
+                        return Err(MongrelKVRequestError {
+                            code: "invalid_mongrel_kv_request",
+                            message: format!("{field}.{effort_key} cannot enable reasoning on MongrelKV turns"),
+                        });
+                    }
+                }
+            }
+            for budget_key in
+                ["budget_tokens", "max_tokens", "thinking_budget", "max_thinking_tokens", "reasoning_budget"]
+            {
+                if let Some(bv) = map.get(budget_key)
+                    && !is_zero_or_null_budget(bv)
+                {
+                    return Err(MongrelKVRequestError {
+                        code: "invalid_mongrel_kv_request",
+                        message: format!(
+                            "{field}.{budget_key} cannot set a thinking/reasoning budget on MongrelKV turns"
+                        ),
+                    });
+                }
+            }
+            Ok(())
+        },
+        _ => Err(MongrelKVRequestError {
+            code: "invalid_mongrel_kv_request",
+            message: format!("{field} cannot enable thinking/reasoning on MongrelKV turns"),
+        }),
     }
-    if let Some(serde_json::Value::Object(map)) = &request.chat_template_kwargs
-        && let Some(val) = map.get("enable_thinking")
+}
+
+fn validate_thinking_container(
+    val: &serde_json::Value,
+    prefix: &str,
+    depth: u8,
+) -> Result<(), MongrelKVRequestError> {
+    if val.is_null() {
+        return Ok(());
+    }
+    if depth > 4 {
+        return Err(MongrelKVRequestError {
+            code: "invalid_mongrel_kv_request",
+            message: format!("{prefix} nesting exceeds maximum allowed depth on MongrelKV turns"),
+        });
+    }
+    let Some(map) = val.as_object() else {
+        return Err(MongrelKVRequestError {
+            code: "invalid_mongrel_kv_request",
+            message: format!("{prefix} must be a JSON object on MongrelKV turns"),
+        });
+    };
+    if let Some(v) = map.get("enable_thinking")
+        && !matches!(v, serde_json::Value::Null | serde_json::Value::Bool(false))
     {
-        let disallowed = match val {
-            serde_json::Value::Bool(b) => *b,
-            serde_json::Value::Null => false,
-            _ => true,
-        };
-        if disallowed {
+        return Err(MongrelKVRequestError {
+            code: "invalid_mongrel_kv_request",
+            message: format!("{prefix}.enable_thinking cannot be enabled on MongrelKV turns"),
+        });
+    }
+    if let Some(v) = map.get("preserve_thinking")
+        && !matches!(v, serde_json::Value::Null | serde_json::Value::Bool(false))
+    {
+        return Err(MongrelKVRequestError {
+            code: "invalid_mongrel_kv_request",
+            message: format!("{prefix}.preserve_thinking cannot be enabled on MongrelKV turns"),
+        });
+    }
+    for effort_key in ["reasoning_effort", "effort", "effort_name"] {
+        if let Some(v) = map.get(effort_key).filter(|v| !v.is_null()) {
+            let ok = v.as_str().is_some_and(is_disabled_effort_str);
+            if !ok {
+                return Err(MongrelKVRequestError {
+                    code: "invalid_mongrel_kv_request",
+                    message: format!("{prefix}.{effort_key} cannot enable thinking/reasoning on MongrelKV turns"),
+                });
+            }
+        }
+    }
+    if let Some(v) = map.get("thinking") {
+        validate_disabled_thinking_value(v, &format!("{prefix}.thinking"))?;
+    }
+    if let Some(v) = map.get("reasoning") {
+        validate_disabled_thinking_value(v, &format!("{prefix}.reasoning"))?;
+    }
+    for budget_key in ["thinking_budget", "max_thinking_tokens", "reasoning_budget", "budget_tokens"] {
+        if let Some(v) = map.get(budget_key)
+            && !is_zero_or_null_budget(v)
+        {
             return Err(MongrelKVRequestError {
                 code: "invalid_mongrel_kv_request",
-                message: "chat_template_kwargs.enable_thinking cannot be enabled on MongrelKV turns".to_string(),
+                message: format!("{prefix}.{budget_key} cannot set a thinking/reasoning budget on MongrelKV turns"),
             });
         }
+    }
+    if let Some(nested) = map.get("chat_template_kwargs") {
+        validate_thinking_container(nested, &format!("{prefix}.chat_template_kwargs"), depth + 1)?;
+    }
+    if let Some(nested) = map.get("extra_body") {
+        validate_thinking_container(nested, &format!("{prefix}.extra_body"), depth + 1)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn reject_thinking_for_mongrel_kv(request: &ChatCompletionRequest) -> Result<(), MongrelKVRequestError> {
+    if let Some(val) = &request.enable_thinking
+        && !matches!(val, serde_json::Value::Null | serde_json::Value::Bool(false))
+    {
+        return Err(MongrelKVRequestError {
+            code: "invalid_mongrel_kv_request",
+            message: "enable_thinking cannot be enabled on MongrelKV turns".to_string(),
+        });
+    }
+    if let Some(val) = &request.reasoning_effort
+        && !val.is_null()
+        && !val.as_str().is_some_and(is_disabled_effort_str)
+    {
+        return Err(MongrelKVRequestError {
+            code: "invalid_mongrel_kv_request",
+            message: "reasoning_effort cannot enable thinking on MongrelKV turns".to_string(),
+        });
+    }
+    if let Some(val) = &request.thinking {
+        validate_disabled_thinking_value(val, "thinking")?;
+    }
+    if let Some(val) = &request.reasoning {
+        validate_disabled_thinking_value(val, "reasoning")?;
+    }
+    if let Some(val) = &request.chat_template_kwargs {
+        validate_thinking_container(val, "chat_template_kwargs", 0)?;
+    }
+    if let Some(val) = &request.extra_body {
+        validate_thinking_container(val, "extra_body", 0)?;
     }
     Ok(())
 }
@@ -781,10 +918,10 @@ pub(crate) fn build_messages_with_mongrel_kv(
         }
         if let Some(kwargs) = request.chat_template_kwargs.as_ref().and_then(serde_json::Value::as_object) {
             if let Some(val) = kwargs.get("thinking").filter(|v| !v.is_null())
-                && val.as_bool() != Some(false)
+                && validate_disabled_thinking_value(val, "chat_template_kwargs.thinking").is_err()
             {
                 return Err(MessageBuildError::EnableThinking(
-                    "mongrel_kv requires chat_template_kwargs.thinking to be false".to_string(),
+                    "mongrel_kv requires chat_template_kwargs.thinking to be disabled".to_string(),
                 ));
             }
             if let Some(val) = kwargs.get("reasoning_effort").filter(|v| !v.is_null()) {
@@ -800,6 +937,9 @@ pub(crate) fn build_messages_with_mongrel_kv(
                     ));
                 }
             }
+        }
+        if let Err(err) = reject_thinking_for_mongrel_kv(request) {
+            return Err(MessageBuildError::EnableThinking(err.message));
         }
         thinking_support.fulfill_requested_effort(ReasoningEffort::Disabled).map_err(|detail| {
             MessageBuildError::EnableThinking(format!("mongrel_kv requires disabling thinking: {detail}"))

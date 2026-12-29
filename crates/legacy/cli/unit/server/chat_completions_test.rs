@@ -1283,5 +1283,39 @@ fn mongrel_kv_non_bolt_page_store_props_and_thinking_rejection() {
 
     bad_req.chat_template_kwargs = Some(serde_json::json!({ "enable_thinking": false }));
     reject_thinking_for_mongrel_kv(&bad_req).expect("thinking=false + effort=none allowed");
+
+    // Non-object chat_template_kwargs, nested reasoning_effort / budget / preserve_thinking,
+    // and top-level thinking / reasoning / extra_body all fail closed.
+    bad_req.chat_template_kwargs = Some(serde_json::json!("not-an-object"));
+    assert!(reject_thinking_for_mongrel_kv(&bad_req).is_err());
+
+    bad_req.chat_template_kwargs = Some(serde_json::json!({ "reasoning_effort": "high" }));
+    assert!(reject_thinking_for_mongrel_kv(&bad_req).is_err());
+
+    bad_req.chat_template_kwargs = Some(serde_json::json!({ "preserve_thinking": true }));
+    assert!(reject_thinking_for_mongrel_kv(&bad_req).is_err());
+
+    bad_req.chat_template_kwargs = Some(serde_json::json!({ "thinking_budget": 128 }));
+    assert!(reject_thinking_for_mongrel_kv(&bad_req).is_err());
+
+    bad_req.chat_template_kwargs = Some(serde_json::json!({ "thinking": { "type": "disabled", "budget_tokens": 64 } }));
+    assert!(reject_thinking_for_mongrel_kv(&bad_req).is_err());
+
+    bad_req.chat_template_kwargs = Some(serde_json::json!({ "thinking": { "type": "disabled", "budget_tokens": 0 } }));
+    reject_thinking_for_mongrel_kv(&bad_req).expect("disabled thinking with zero budget allowed");
+
+    bad_req.thinking = Some(serde_json::json!({ "type": "enabled", "budget_tokens": 1024 }));
+    assert!(reject_thinking_for_mongrel_kv(&bad_req).is_err());
+    bad_req.thinking = None;
+
+    bad_req.reasoning = Some(serde_json::json!({ "effort": "medium" }));
+    assert!(reject_thinking_for_mongrel_kv(&bad_req).is_err());
+    bad_req.reasoning = None;
+
+    bad_req.extra_body = Some(serde_json::json!({ "chat_template_kwargs": { "enable_thinking": true } }));
+    assert!(reject_thinking_for_mongrel_kv(&bad_req).is_err());
+    bad_req.extra_body = Some(serde_json::json!({ "chat_template_kwargs": { "enable_thinking": false } }));
+    reject_thinking_for_mongrel_kv(&bad_req).expect("explicitly disabled extra_body allowed");
+
     let _ = B64.encode(&blob);
 }

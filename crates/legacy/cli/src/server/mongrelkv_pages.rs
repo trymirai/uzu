@@ -290,7 +290,6 @@ impl<'r> FromRequest<'r> for MongrelKVHeaders {
         let handle = req
             .headers()
             .get_one("X-MongrelKV-Handle")
-            .or_else(|| req.headers().get_one("X-TriPi-Mkkv-Handle"))
             .or_else(|| req.headers().get_one("X-MongrelKV-Page-Id"))
             .map(str::to_string);
         let is_binary = req.content_type().is_some_and(|ct| *ct == ContentType::Binary);

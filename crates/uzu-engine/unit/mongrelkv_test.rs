@@ -2632,4 +2632,59 @@ fn test_mongrelkv_round2_regressions_large_pages_swa_expiry_and_rope_guards() {
         ),
         "MHSP with non-zero captured_token_origin must fail closed"
     );
+
+    // 9. Manifest valid_from_ts / valid_to_ts window is enforced by default whenever a manifest is present
+    let base_req = MongrelKVRequest {
+        page_path: PathBuf::from("window.mkkv"),
+        ..MongrelKVRequest::default()
+    };
+    let expired_manifest = MemoryPageManifest {
+        valid_from_ts: 1,
+        valid_to_ts: 2,
+        ..MemoryPageManifest::default()
+    };
+    assert!(
+        matches!(
+            verify_loaded_bytes(
+                &nul_blob,
+                Some(expired_manifest),
+                None,
+                &base_req,
+                &nul_cfg,
+                &PageSecurityPolicy::default(),
+            ),
+            Err(MongrelKVError::Security(_))
+        ),
+        "expired manifest must fail closed by default"
+    );
+
+    let future_manifest = MemoryPageManifest {
+        valid_from_ts: i64::MAX - 10,
+        valid_to_ts: 0,
+        ..MemoryPageManifest::default()
+    };
+    assert!(
+        matches!(
+            verify_loaded_bytes(
+                &nul_blob,
+                Some(future_manifest),
+                None,
+                &base_req,
+                &nul_cfg,
+                &PageSecurityPolicy::default(),
+            ),
+            Err(MongrelKVError::Security(_))
+        ),
+        "not-yet-valid manifest must fail closed by default"
+    );
+
+    let unbounded_manifest = MemoryPageManifest {
+        valid_from_ts: 1,
+        valid_to_ts: 0,
+        ..MemoryPageManifest::default()
+    };
+    verify_loaded_bytes(&nul_blob, Some(unbounded_manifest), None, &base_req, &nul_cfg, &PageSecurityPolicy::default())
+        .expect("manifest with valid_to_ts == 0 remains unbounded");
+    verify_loaded_bytes(&nul_blob, None, None, &base_req, &nul_cfg, &PageSecurityPolicy::default())
+        .expect("manifest-less page still passes when require_manifest == false");
 }

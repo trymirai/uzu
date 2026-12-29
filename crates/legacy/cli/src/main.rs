@@ -238,8 +238,16 @@ fn build_mongrel_kv_config(
             mongrelkv::security::parse_hex_32(&vo, "base_fingerprint.vo_basis_sha256")
                 .context("Invalid vo_basis_sha256 in --mongrel-kv-base-fingerprint file")?;
             mongrel_kv_config.security_policy.expected_base_fingerprint = Some(vo);
-            if mongrel_kv_config.security_policy.expected_is_oscar_rv_folded.is_none() {
-                mongrel_kv_config.security_policy.expected_is_oscar_rv_folded = fp.is_oscar_rv_folded;
+            match (mongrel_kv_config.security_policy.expected_is_oscar_rv_folded, fp.is_oscar_rv_folded) {
+                (Some(cli_folded), Some(file_folded)) if cli_folded != file_folded => {
+                    bail!(
+                        "--mongrel-kv-oscar-rv-folded ({cli_folded}) conflicts with --mongrel-kv-base-fingerprint file is_oscar_rv_folded ({file_folded})"
+                    );
+                },
+                (None, Some(file_folded)) => {
+                    mongrel_kv_config.security_policy.expected_is_oscar_rv_folded = Some(file_folded);
+                },
+                _ => {},
             }
         } else if looks_like_path {
             bail!("--mongrel-kv-base-fingerprint path '{}' does not exist", candidate.display());
@@ -316,5 +324,47 @@ mod mongrel_kv_cli_tests {
             cfg.security_policy.manifest_hmac_key.as_deref(),
             Some(&[0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04][..])
         );
+    }
+
+    #[test]
+    fn conflicting_oscar_rv_folded_and_fingerprint_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let fp_path = dir.path().join("base_fp.json");
+        std::fs::write(
+            &fp_path,
+            format!(
+                r#"{{"schema":"mindfall.base_vo_fingerprint.v2","vo_basis_sha256":"{}","is_oscar_rv_folded":true}}"#,
+                "a".repeat(64)
+            ),
+        )
+        .unwrap();
+
+        let err = build_mongrel_kv_config(
+            vec![dir.path().to_path_buf()],
+            false,
+            false,
+            None,
+            Some(fp_path.to_string_lossy().into_owned()),
+            None,
+            None,
+            None,
+            Some(false),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("conflicts with"), "unexpected err: {err}");
+
+        let ok = build_mongrel_kv_config(
+            vec![dir.path().to_path_buf()],
+            false,
+            false,
+            None,
+            Some(fp_path.to_string_lossy().into_owned()),
+            None,
+            None,
+            None,
+            Some(true),
+        )
+        .unwrap();
+        assert_eq!(ok.security_policy.expected_is_oscar_rv_folded, Some(true));
     }
 }

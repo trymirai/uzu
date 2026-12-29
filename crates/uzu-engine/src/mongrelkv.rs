@@ -401,6 +401,18 @@ pub fn verify_loaded_bytes(
     config: &MongrelKVConfig,
     effective_policy: &PageSecurityPolicy,
 ) -> Result<VerifiedMongrelKVPage, MongrelKVError> {
+    let mut policy_storage = effective_policy.clone();
+    if manifest.is_some() && policy_storage.current_unix_ts.is_none() {
+        let now_u64 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|err| MongrelKVError::Security(format!("system clock precedes UNIX_EPOCH: {err}")))?
+            .as_secs();
+        let now_i64 = i64::try_from(now_u64)
+            .map_err(|_| MongrelKVError::Security("system clock timestamp overflows i64".to_string()))?;
+        policy_storage.current_unix_ts = Some(now_i64);
+    }
+    let effective_policy = &policy_storage;
+
     let format = PageFormat::detect(blob)?;
     let page_sha256 = sha256_hex(blob);
     let manifest_origin = manifest.as_ref().and_then(|m| m.captured_token_origin);
