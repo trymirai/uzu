@@ -17,6 +17,8 @@ constexpr constant uint GATHER_GROUP = 2;
 template <uint HEAD_DIM, uint BK, uint NUM_SIMDGROUPS, bool IS_SPARSE, typename Code>
 METAL_FUNC void gather_vectors(
     const device Code* codes,
+    const device uchar* int4_codes,
+    uzu::kv_layout::DemotedRows demoted,
     uzu::kv_layout::KVShape shape,
     const threadgroup int* rows,
     uint first,
@@ -27,6 +29,19 @@ METAL_FUNC void gather_vectors(
   constexpr uint VECTORS = BK * VECTORS_PER_ROW;
   constexpr uint SLOT = IS_SPARSE ? 1 : NUM_SIMDGROUPS * METAL_SIMD_SIZE;
   const int first_row = first < VECTORS ? rows[first / VECTORS_PER_ROW] : uzu::kv_layout::NO_KEY_SLOT;
+  if (demoted.enabled) {
+    // One load covers the group of an INT4 row. `stage_int8_tile` splits it, so that nothing waits for the load here.
+    // Selecting the address is faster than branching over the formats.
+    const bool is_tagged = demoted.is_tagged(first_row);
+    const uint row = uint(is_tagged ? first_row - uzu::kv_layout::DemotedRows::ROW_TAG : max(first_row, 0));
+    const size_t offset = shape.row_code_index(row, first % VECTORS_PER_ROW * 16);
+    const device uint4* vectors =
+        is_tagged ? reinterpret_cast<const device uint4*>(int4_codes + offset / 2)
+                  : reinterpret_cast<const device uint4*>(reinterpret_cast<const device uchar*>(codes) + offset);
+    words[0] = first_row < 0 ? uint4(0) : vectors[0];
+    words[1] = first_row < 0 ? uint4(0) : vectors[is_tagged ? 0 : 1];
+    return;
+  }
   METAL_PRAGMA_UNROLL
   for (uint g = 0; g < GATHER_GROUP; ++g) {
     const uint vector = first + g * SLOT;
@@ -46,6 +61,8 @@ METAL_FUNC void gather_vectors(
 template <uint HEAD_DIM, uint BK, bool IS_VALUE, uint NUM_SIMDGROUPS, bool IS_SPARSE, typename Code>
 METAL_FUNC void stage_int8_tile(
     const device Code* codes,
+    const device uchar* int4_codes,
+    uzu::kv_layout::DemotedRows demoted,
     threadgroup half* tile,
     uzu::kv_layout::KVShape shape,
     uint first_vector,
@@ -61,14 +78,28 @@ METAL_FUNC void stage_int8_tile(
   METAL_PRAGMA_NO_UNROLL
   for (uint first = first_vector; first < VECTORS; first += GATHER_GROUP * THREADS) {
     if (first != first_vector)
-      gather_vectors<HEAD_DIM, BK, NUM_SIMDGROUPS, IS_SPARSE>(codes, shape, rows, first, is_int4, words);
+      gather_vectors<HEAD_DIM, BK, NUM_SIMDGROUPS, IS_SPARSE>(
+          codes,
+          int4_codes,
+          demoted,
+          shape,
+          rows,
+          first,
+          is_int4,
+          words
+      );
     METAL_PRAGMA_UNROLL
     for (uint g = 0; g < GATHER_GROUP; ++g) {
       const uint vector = first + g * SLOT;
       if (vector < VECTORS) {
+        const uint4 loaded = words[g];
         // INT4 values have no bias.
         if (IS_VALUE && !is_int4)
           words[g] ^= uint4(0x80808080u);
+        if (demoted.enabled) {
+          const uint4 widened = uzu::kv_layout::widen_int4_vector(g == 0 ? loaded.xy : loaded.zw);
+          words[g] = select(words[g], widened, demoted.is_tagged(rows[vector / VECTORS_PER_ROW]));
+        }
         METAL_PRAGMA_UNROLL
         for (ushort chunk = 0; chunk < 4; ++chunk) {
           *reinterpret_cast<threadgroup half4*>(
@@ -119,6 +150,7 @@ METAL_FUNC void attention_matrix_simd(
     uint compression_ratio,
     uint num_kv_heads,
     KeyTileList tiles,
+    uzu::kv_layout::DemotedRows demoted,
     bool is_int4,
     threadgroup float* exchange,
     threadgroup half* kv_tile,
@@ -242,15 +274,19 @@ METAL_FUNC void attention_matrix_simd(
           slot = IS_SPARSE ? sparse_keys.slot(key) : key;
         }
         const int row = slot < params.k_len ? int(shape.scale_index(slot, kv_head_index)) : uzu::kv_layout::NO_KEY_SLOT;
-        chunk_rows[k] = row;
-        chunk_key_scales[k] = row >= 0 ? float(key_scales[row]) : 0.0f;
-        chunk_value_scales[k] = row >= 0 ? float(value_scales[row]) : 0.0f;
+        const bool is_demoted = row >= 0 && demoted.contains(slot);
+        const float code_scale = is_demoted ? uzu::kv_layout::WIDENED_INT4_SCALE : 1.0f;
+        chunk_rows[k] = is_demoted ? row + uzu::kv_layout::DemotedRows::ROW_TAG : row;
+        chunk_key_scales[k] = row >= 0 ? float(key_scales[row]) * code_scale : 0.0f;
+        chunk_value_scales[k] = row >= 0 ? float(value_scales[row]) * code_scale : 0.0f;
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     uint4 words[GATHER_GROUP];
     gather_vectors<HEAD_DIM, BK, NUM_SIMDGROUPS, IS_SPARSE>(
         key_codes,
+        demoted.key_codes,
+        demoted,
         shape,
         chunk_rows + chunk_offset,
         first_vector,
@@ -259,6 +295,8 @@ METAL_FUNC void attention_matrix_simd(
     );
     stage_int8_tile<HEAD_DIM, BK, false, NUM_SIMDGROUPS, IS_SPARSE>(
         key_codes,
+        demoted.key_codes,
+        demoted,
         kv_tile,
         shape,
         first_vector,
@@ -269,6 +307,8 @@ METAL_FUNC void attention_matrix_simd(
     // Load the value tile's first vectors now so their latency hides behind the scores.
     gather_vectors<HEAD_DIM, BK, NUM_SIMDGROUPS, IS_SPARSE>(
         value_codes,
+        demoted.value_codes,
+        demoted,
         shape,
         chunk_rows + chunk_offset,
         first_vector,
@@ -298,6 +338,8 @@ METAL_FUNC void attention_matrix_simd(
     }
     stage_int8_tile<HEAD_DIM, BK, true, NUM_SIMDGROUPS, IS_SPARSE>(
         value_codes,
+        demoted.value_codes,
+        demoted,
         kv_tile,
         shape,
         first_vector,

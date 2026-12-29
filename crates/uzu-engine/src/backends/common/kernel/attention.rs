@@ -70,6 +70,9 @@ pub struct KVPlacement<B: Backend> {
     /// INT8 tiles before the last INT4 one. All later tiles are INT8.
     pub int8_tiles: B::GlobalGpuBuffer,
     pub int8_count: u32,
+    /// A bit per tile up to the last INT4 one, set for INT4.
+    pub int4_bits: B::GlobalGpuBuffer,
+    pub int4_bit_count: u32,
 }
 
 impl<B: Backend> KVPlacement<B> {
@@ -95,6 +98,12 @@ impl<B: Backend> KVPlacement<B> {
         let gap_starts = std::iter::once(0).chain(demoted.iter().map(|range| range.end));
         let gaps = gap_starts.zip(demoted.iter().map(|range| range.start));
         let (int8_tiles, int8_count) = upload(gaps.flat_map(|(start, end)| start..end).collect())?;
+        let int4_bit_count = demoted.last().unwrap().end;
+        let mut bits = vec![0u32; int4_bit_count.div_ceil(u32::BITS) as usize];
+        for tile in demoted.iter().flat_map(|range| range.iter()) {
+            bits[(tile / u32::BITS) as usize] |= 1 << (tile % u32::BITS);
+        }
+        let (int4_bits, _) = upload(bits)?;
         Ok(Self {
             demoted,
             tile_keys,
@@ -102,6 +111,8 @@ impl<B: Backend> KVPlacement<B> {
             int4_count,
             int8_tiles,
             int8_count,
+            int4_bits,
+            int4_bit_count,
         })
     }
 

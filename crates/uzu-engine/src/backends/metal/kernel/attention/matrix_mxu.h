@@ -5,6 +5,7 @@
 #include "../generated/attention.h"
 #include "../generated/trie.h"
 #include "../matmul/common/fragment.h"
+#include "int4_codes.h"
 #include "kv_layout.h"
 #include "mask.h"
 #include "matrix_layout.h"
@@ -133,6 +134,9 @@ METAL_FUNC void attention_matrix_mxu(
     uint compression_ratio,
     bool skip_padding,
     uint num_kv_heads,
+    KeyTileList tiles,
+    uzu::kv_layout::DemotedRows demoted,
+    bool is_int4,
     threadgroup float* probability_exchange,
     threadgroup uint2* row_windows,
     threadgroup uint4* tile_scratch,
@@ -241,12 +245,15 @@ METAL_FUNC void attention_matrix_mxu(
       IS_SPARSE || !(is_kv_cache_ring || is_sliding_window),
       tile_queries
   );
-  const uint total = IS_SPARSE ? div_ceil(sparse_keys.key_count(), BLOCK_KEYS) : visible.count_until(params.nk);
-  const uint2 split_blocks = visible.split(total, split_index, num_splits);
+  const uint total = is_int4     ? tiles.listed_count
+                     : IS_SPARSE ? div_ceil(sparse_keys.key_count(), BLOCK_KEYS)
+                                 : visible.count_until(params.nk);
+  const uint2 split_blocks = tiles.split(visible, total, split_index, num_splits);
   const uint first_block = split_blocks.x;
   const uint block_count = split_blocks.y - first_block;
 
-  const AccumType log2_attention_scale = AccumType(params.scale) * AccumType(M_LOG2E_F);
+  const AccumType code_scale = is_int4 ? AccumType(uzu::kv_layout::WIDENED_INT4_SCALE) : AccumType(1);
+  const AccumType log2_attention_scale = AccumType(params.scale) * AccumType(M_LOG2E_F) * code_scale;
 
   const uzu::kv_layout::KVShape shape{HEAD_DIM, num_kv_heads, uzu::kv_layout::KVLayout::MxuTiled};
 
@@ -318,14 +325,18 @@ METAL_FUNC void attention_matrix_mxu(
     const uint key_base = key_block * uint(uzu::kv_layout::TILE_KEYS);
 
     uint lane_slot = uint(uzu::kv_layout::NO_KEY_SLOT);
+    AccumType lane_code_scale = AccumType(1);
     uint4 key_offsets(first_key_offset + key_block * shape.block_stride());
     if constexpr (IS_SPARSE) {
       lane_slot = sparse_keys.slot(key_base + uint(lane));
       const uint lane_address = slot_address(lane_slot);
-      const uint lane_key_offset = (uint)shape.k_code_index(lane_address, kv_head_index, 0u);
+      const bool is_demoted = demoted.contains(lane_address);
+      const uint tag = is_demoted ? uzu::kv_layout::DemotedRows::OFFSET_TAG : 0u;
+      lane_code_scale = is_demoted ? AccumType(uzu::kv_layout::WIDENED_INT4_SCALE) : AccumType(1);
+      const uint lane_key_offset = (uint)shape.k_code_index(lane_address, kv_head_index, 0u) + tag;
       // step_slots holds the V key part; readers add their channel part.
       step_slots[uint(channel_slice) * uint(uzu::kv_layout::TILE_KEYS) + uint(lane)] =
-          (uint)shape.v_code_index(lane_address, kv_head_index, 0u);
+          (uint)shape.v_code_index(lane_address, kv_head_index, 0u) + tag;
       METAL_PRAGMA_UNROLL
       for (uint key = 0; key < uint(LANE_KEYS); ++key) {
         key_offsets[key] = simd_shuffle(lane_key_offset, ushort(lane_first_key + key)) + k_channel_offset;
@@ -350,11 +361,12 @@ METAL_FUNC void attention_matrix_mxu(
         METAL_PRAGMA_UNROLL
         for (int pair_index = 0; pair_index < 2; ++pair_index) {
           const int fragment_offset = (depth_fragment + pair_index) * int(uzu::kv_layout::BLOCK_FRAGMENT_BYTES);
-          const uint4 packed_keys = uzu::kv_layout::load_code_words(
-              reinterpret_cast<const device uchar*>(key_codes) + fragment_offset,
-              key_offsets,
-              gather_codes
-          );
+          const device uchar* keys = reinterpret_cast<const device uchar*>(key_codes);
+          const uint4 packed_keys =
+              demoted.enabled
+                  ? demoted.load_words(keys, demoted.key_codes, key_offsets + uint(fragment_offset), gather_codes)
+              : is_int4 ? uzu::kv_layout::load_widened_int4(keys, key_offsets.x + uint(fragment_offset))
+                        : uzu::kv_layout::load_code_words(keys + fragment_offset, key_offsets, gather_codes);
           key_fragments.fragment_data[pair_index] = as_type<CodeVector>(uint2(packed_keys.x, packed_keys.y));
           key_fragments.fragment_data[2 + pair_index] = as_type<CodeVector>(uint2(packed_keys.z, packed_keys.w));
         }
@@ -380,8 +392,12 @@ METAL_FUNC void attention_matrix_mxu(
           const int scale_col = fragment_col * Ops::FRAGMENT_COLS + column;
           uint scale_index;
           bool valid;
+          AccumType column_code_scale = code_scale;
           if constexpr (IS_SPARSE) {
-            const int column_scale = simd_shuffle(lane_scale, ushort(lane_column_key(lane_col)));
+            const ushort column_lane = ushort(lane_column_key(lane_col));
+            const int column_scale = simd_shuffle(lane_scale, column_lane);
+            if (demoted.enabled)
+              column_code_scale = simd_shuffle(lane_code_scale, column_lane);
             scale_index = uint(max(column_scale, 0));
             valid = column_scale >= 0;
           } else {
@@ -394,7 +410,9 @@ METAL_FUNC void attention_matrix_mxu(
           // Zero so masked scores stay -inf.
           key_scale_values[lane_col] =
               metal::select(AccumType(0), AccumType(key_scales[scale_index]), !IS_SPARSE || valid);
-          const float value_scale = float(value_scales[scale_index]);
+          if (demoted.enabled)
+            key_scale_values[lane_col] *= column_code_scale;
+          const float value_scale = float(value_scales[scale_index]) * column_code_scale;
           log2_value_scales[lane_col] = valid ? metal::precise::log2(value_scale) : (IS_SPARSE ? -INFINITY : 0.0f);
           inverse_value_scales[lane_col] = valid ? metal::precise::divide(1.0f, value_scale) : 0.0f;
         }
@@ -525,7 +543,7 @@ METAL_FUNC void attention_matrix_mxu(
         for (int pair = 0; pair < KEY_PAIRS; ++pair) {
           value_offsets[uzu::kv_layout::PAIR_KEYS * pair] =
               first_value_offsets[pair] +
-              visible.block_at(first_block + block_index + published_block) * shape.block_stride();
+              tiles.block_at(visible, first_block + block_index + published_block) * shape.block_stride();
         }
       }
       thread AccumType* output_elements = softmax.output.elements();
@@ -536,7 +554,7 @@ METAL_FUNC void attention_matrix_mxu(
         OperandFragment<uchar, KEY_FRAGMENTS, FRAGMENTS_PER_PANEL, Ops> value_fragments;
         METAL_PRAGMA_UNROLL
         for (int key_fragment = 0; key_fragment < KEY_FRAGMENTS; ++key_fragment) {
-          const device uchar* panel_values = value_codes + panel * uzu::kv_layout::BLOCK_FRAGMENT_BYTES;
+          const uint panel_offset = uint(panel) * uzu::kv_layout::BLOCK_FRAGMENT_BYTES;
           const uint first_offset = value_offsets[uzu::kv_layout::PAIR_KEYS * key_fragment];
           const uint second_offset = value_offsets[uzu::kv_layout::PAIR_KEYS * key_fragment + 1];
           const uint4 offsets(
@@ -545,7 +563,11 @@ METAL_FUNC void attention_matrix_mxu(
               first_offset + uzu::kv_layout::TILE_LANE_BYTES,
               second_offset + uzu::kv_layout::TILE_LANE_BYTES
           );
-          const uint4 packed_values = uzu::kv_layout::load_code_words(panel_values, offsets, gather_codes);
+          const uint4 packed_values =
+              demoted.enabled
+                  ? demoted.load_words(value_codes, demoted.value_codes, offsets + panel_offset, gather_codes)
+              : is_int4 ? uzu::kv_layout::load_widened_int4(value_codes, first_offset + panel_offset)
+                        : uzu::kv_layout::load_code_words(value_codes + panel_offset, offsets, gather_codes);
           value_fragments.fragment_data[key_fragment * FRAGMENTS_PER_PANEL] = as_type<ValueVector>(packed_values.xy);
           value_fragments.fragment_data[key_fragment * FRAGMENTS_PER_PANEL + 1] =
               as_type<ValueVector>(packed_values.zw);
@@ -602,14 +624,15 @@ METAL_FUNC void attention_matrix_mxu(
         slot_lists + (slot_offset != 0u ? DEPTH_SLICES * uint(uzu::kv_layout::TILE_KEYS) : 0u);
 
     if (uint(channel_slice) < blocks_in_step) {
-      const uint key_block = visible.block_at(first_block + block_index + uint(channel_slice));
+      const uint key_block = tiles.block_at(visible, first_block + block_index + uint(channel_slice));
       // Every row sees the block if the first row sees its last key and the last row's window starts at or before its
       // first key. Not valid for the block in which a rotated ring ends: its keys are not consecutive.
       const uint last_key = key_block * BLOCK_KEYS + BLOCK_KEYS - 1u;
       const uint last_position = position_of_key(last_key, key_length, prefix_length, ring_offset);
       const bool masked =
           !IS_SPARSE && !mask_free &&
-          (is_trie || (ring_offset != 0u && prefix_length % BLOCK_KEYS != 0u) ||
+          ((is_trie && (!tiles.enabled || last_key >= prefix_length)) ||
+           (ring_offset != 0u && prefix_length % BLOCK_KEYS != 0u) ||
            !window.sees(window.oldest_visible(prefix_length, tile_queries.x), last_position) ||
            !window.sees(window.oldest_visible(prefix_length, tile_queries.y + BLOCK_KEYS - 1u), last_position));
       if (masked) {

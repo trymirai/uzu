@@ -10,7 +10,7 @@ This is a **memory feature**. Prior measurements (stage 0) showed no speedup on 
 
 Adopt the mixed-format softmax reduction and the page lifecycle from [Minima-KV](https://arxiv.org/abs/2608.23834). Adapt its FP8/TQ3 stores to uzu's rotated INT8 representation and a symmetric INT4 codec. Choose tokens by class and age instead of attention scoring. The paper reports quality and direct-decode speed from separate profiles, so validate the exact shipping configuration for both.
 
-Initial scope is opt-in, single-owner, causal full attention on Metal with sparse buffers and head dimension up to 256. Start with text-only Qwen hybrid models (Qwen3.5-9B, Qwen3.8-27B). Leave Gated DeltaNet and other recurrent layers untouched. **Include target-model speculative decoding**: both checkpoints ship with a speculator. Draft caches stay INT8. Exclude ring/sliding-window caches, indexer-selected attention (Qwen4), multimodal inputs, relative-logit variants and head dimension 512 until independently qualified. No promotion, automatic eviction, K4V2 tier, context extension or changes to exported model configuration.
+Initial scope is opt-in, single-owner, causal full attention on Metal with sparse buffers and head dimension up to 256. Start with text-only Qwen hybrid models (Qwen3.5-9B, Qwen3.8-27B). Leave Gated DeltaNet and other recurrent layers untouched. **Include target-model speculative decoding**: both checkpoints ship with a speculator. Draft caches stay INT8. Indexer-selected attention (Qwen4) was added later, see the last part of section 6. Exclude ring/sliding-window caches, multimodal inputs, relative-logit variants and head dimension 512 until independently qualified. No promotion, automatic eviction, K4V2 tier, context extension or changes to exported model configuration.
 
 ## 2. Architecture and invariants
 
@@ -162,7 +162,7 @@ Do vector, matrix SIMD and prefill first, then MXU. Do not enable session-level 
 2. **Splits.** Compute the total split count with the existing policy for the full key length, raise it to at least two, then divide it between formats by tile count, at least one each and at most one per tile. The policy may have returned one split because only one fits its 256 MiB prefill scratch budget, so check scratch explicitly for two. If two do not fit, shrink the prefill chunk or reject the geometry before any demotion.
 3. **Output slots.** Put INT8 in slots [0, n8) and INT4 in [n8, n8 + n4). The combine kernel ignores slot order. Bind disjoint subranges of the partial buffers with dispatch-local split indices. Do not add an output-base argument to the shaders.
 4. **INT4 specialization.** INT4 rows lie strictly inside the committed prefix of a causal cache, so every query sees all of them, including speculative trie nodes. Build one configuration per kernel family and geometry: split output, no trie, no mask. The INT8 dispatch keeps the trie and mask variants.
-5. **Loads and scale factor.** Unpack nibbles into registers in the existing load helpers and restore the V bias where the arithmetic expects it. The gathered MXU loads serve only sparse trie attention and need no INT4 version. Fold the K factor `127 / 7` into the query score scale. Apply the V factor **once to the finished numerator** when storing the partial. On MXU the V scale is part of the log score, the quantized probabilities and the denominator correction, so do not put the factor into only one of them.
+5. **Loads and scale factor.** Unpack nibbles into registers in the existing load helpers and restore the V bias where the arithmetic expects it. Sparse attention reads both formats in one dispatch instead, because every query picks its own keys: a bitmap of INT4 tiles decides the format per key, and the factor `127 / 7` goes into the K and V scales of the INT4 keys. Fold the K factor `127 / 7` into the query score scale. Apply the V factor **once to the finished numerator** when storing the partial. On MXU the V scale is part of the log score, the quantized probabilities and the denominator correction, so do not put the factor into only one of them.
 6. Pass the optional INT4 view and placement alongside `AttentionInput` in `backends/common/kernel/attention.rs`. For mixed inputs force split output, then run one `AttentionMatrixCombine`. Keep the unmodified direct and split routes when no INT4 pages exist.
 7. Preserve the invariant of `matrix_combine.metal`: a partition returns a base-2 normalization reference m, denominator l and unnormalized rotated numerator u, both relative to `exp2(m)`. On MXU, m includes the log V scale and, because of lazy rescaling, can be below the true maximum. This is valid because l and u share the reference, so tests must not require m to equal the maximum. An empty partition writes a zero sum and finite zero numerator. Sinks, inverse rotation and gate are applied once by the existing finalization.
 
@@ -227,7 +227,7 @@ Each change set must keep ordinary INT8 execution usable. Do not publish a mixed
 
 ## 6. Implementation status and results (2026-12-28)
 
-Implemented on branch `kv-cache-demotion-int4`, except change set 5 (MXU), where demotion stays off. Opt in with `UZU_KV_DEMOTION=<high MiB>[:<low MiB>[:<recent tokens>]]`; the defaults are low = 3/4 of high and 2048 recent tokens. All numbers are from one M1 Max.
+Implemented on branch `kv-cache-demotion-int4`. Opt in with `UZU_KV_DEMOTION=<high MiB>[:<low MiB>[:<recent tokens>]]`; the defaults are low = 3/4 of high and 2048 recent tokens. Numbers are from one M1 Max unless they name the M5 Max.
 
 ### Memory
 
@@ -261,7 +261,7 @@ Median GPU time of a whole target pass, INT4 against INT8, `demoted_cache_matche
 
 ### Not covered
 
-- MXU devices, the `webgpu` build (no slang library here), Qwen4.
+- The `webgpu` build (no slang library here). Qwen4 as a whole model on MXU: the kernels pass their tests on M5 Max, but the model was not run there.
 - Dialogues above 8K tokens, long tool loops inside one turn, and class order against age order. The release gates on quality are therefore still open.
 - Known and left alone: demotion waits with `futures::executor::block_on`, which panics inside another `futures` executor (Tokio is fine).
 
@@ -269,4 +269,134 @@ Median GPU time of a whole target pass, INT4 against INT8, `demoted_cache_matche
 
 `scripts/bench-kv-demotion.py` повторяет замеры памяти, скорости и качества и печатает таблицы; отчёт и сырые данные остаются в `target/kv-demotion/`. Проверка длинных циклов с инструментами — тест `long_tool_loops` в `crates/legacy/uzu/tests/kv_demotion.rs`: модель сама проходит цепочку из 48 накладных (около 20K токенов), ведёт сумму и в конце отвечает на вопрос о самых старых накладных, которого заранее не знает.
 
-На GPU с MXU (M5 и новее) ядра INT4 не читают. Там скрипт сравнивает форматы с `UZU_ATTENTION_MXU=0` и отдельно показывает обычный INT8 на MXU.
+#### M5 Max (40 ядер GPU, 128 ГБ), Qwen3.5-9B, 2026-12-28
+
+До появления ядер MXU, читающих INT4: оба формата на SIMD-ядрах, около 80% кэша в INT4:
+
+| Замер | INT8 | INT4 | Изменение | INT8 на MXU | INT4 против MXU |
+|---|---:|---:|---:|---:|---:|
+| KV на 32K, МиБ | 516 | 312 | −39,5% | | |
+| Проход 1 токена, 16K, мс | 10,62 | 10,69 | +0,6% | 10,10 | +5,9% |
+| Проход 8 токенов, 16K, мс | 12,52 | 12,56 | +0,3% | 11,01 | +14,0% |
+| Проход 512 токенов, 16K, мс | 220,9 | 221,4 | +0,2% | 108,4 | +104% |
+| Проход 1 токена, 64K, мс | 12,42 | 12,36 | −0,5% | 11,51 | +7,4% |
+| Проход 8 токенов, 64K, мс | 16,64 | 16,51 | −0,8% | 12,59 | +31,2% |
+| Проход 512 токенов, 64K, мс | 458,4 | 460,2 | +0,4% | 142,0 | +224% |
+
+- Циклы на 48 вызовов (8 задач, 20K токенов): 8/8 в обоих форматах, старые накладные 16/16, лишних вызовов нет.
+- Диалоги (40 по 4 вопроса): 149/160 в INT4 и 151/160 в INT8; только INT8 прав в 7 вопросах, только INT4 — в 5. Диалогов хотя бы с одной ошибкой 5 и 4.
+
+Вывод: формат на M5 почти бесплатен, но отказ от MXU ради него — нет. Для M5 нужны ядра MXU, читающие INT4.
+
+#### Ядра MXU с чтением INT4, M5 Max, 2026-12-28
+
+Как устроено:
+
+- Раскладка MXU хранит коды группами по 16 байт, а INT4 сохраняет номера кодов. Байт хранит два кода, отстоящих на 4, поэтому 8 байт разворачиваются в 16 операндов INT8 сдвигом и маской. Развёрнутый код в 16 раз больше кода INT4, это исправляет множитель `127 / (7 * 16)` в масштабах запроса и значения. Смещение значений остаётся 128.
+- Матричный блок умеет умножать INT8 на INT4 сам, но не принимает INT4 из регистров.
+- Обычное число частей делится между форматами по плиткам. Утроение частей INT4, как на SIMD, было хуже: до +28% вместо +5…7% в худшем случае.
+
+GPU-время прохода Qwen3.5-9B, около 80% кэша в INT4, против INT8 на MXU:
+
+| Токенов в проходе | 16K | 64K |
+|---:|---:|---:|
+| 1 | −1,4% | −5,8% |
+| 8 | −0,7% | −5,1% |
+| 512 | +1,6% | +4,2% |
+
+Один слой attention: −4…−46% на 1 и 8 токенах, −23…+7% на 16, около +12,5% на 512. Из них примерно 6% даёт разделение на два прохода со списком плиток, ещё 6% — то, что операнды проходят через регистры; сама распаковка около 0,6%. Проверено и отброшено: загрузка 16 байт сразу на два фрагмента (медленнее), отдельное ядро INT8 без масок (около 1 п.п.), чтение номеров плиток раз за шаг (1,3 п.п.), прямой адрес для сплошных отрезков (без эффекта).
+
+Память KV на 32K: 516 → 312 МиБ. Диалоги (30 по 4 вопроса): верно 114/120 в INT4 и 112/120 в INT8.
+
+Циклы на 48 вызовов (40 задач, 20K токенов): целиком верно 38/40 в INT4 и 39/40 в INT8. Старые накладные: 79/80 и 80/80, одно число INT4 вспомнил неверно. Лишних вызовов нет. Токенов INT4 написал на 9,6% больше (95%: +0,9…+21,7), в основном из-за нескольких задач, где модель начала подробно пересчитывать сумму.
+
+Контроль: те же 40 задач с другой нарезкой промпта (куски по 200, 130 и 70 токенов), то есть с другим округлением, по три повтора на INT8 и на INT4.
+
+| Прогон | INT8: верно | INT4: верно | INT8: токены | INT4: токены |
+|---|---:|---:|---:|---:|
+| Исходная нарезка | 39/40 | 38/40 | | +9,6% |
+| Куски 200 | 36/40 | 37/40 | −2,3% | −1,3% |
+| Куски 130 | 37/40 | 37/40 | −1,3% | −1,4% |
+| Куски 70 | 37/40 | 37/40 | −0,8% | −1,0% |
+| Три повтора вместе | 110/120 | 111/120 | | +0,2% к INT8 (95%: −1,3…+1,7) |
+
+Токены в строках прогонов даны против исходного INT8. Старые накладные в повторах вспомнены 240/240 в обоих форматах.
+
+Прибавка 9,6% не повторилась. Её дали задачи 15 и 22, где модель начала подробно пересчитывать сумму. Таких срывов (длина больше 1,5 обычной) вышло 2 на 160 циклов INT4 и 0 на 160 циклов INT8: разница в пределах случайности, но редкое учащение эти числа не исключают.
+
+##### Qwen3.8-27B-M, M5 Max, 2026-12-28
+
+GPU-время прохода, около 80% кэша в INT4, против INT8 на MXU:
+
+| Токенов в проходе | 16K | 64K |
+|---:|---:|---:|
+| 1 | −0,9% | −4,2% |
+| 8 | −0,2% | −3,0% |
+| 512 | +1,7% | +4,2% |
+
+Память KV на 32K: 1032 → 624 МиБ. Предсказания следующего токена расходятся с INT8 примерно как у INT8 с другим округлением, на 64K чуть сильнее (средний KL до 1,8e-3 против 7,5e-4 у контроля на 16K).
+
+| Проверка | INT8 | INT4 |
+|---|---:|---:|
+| Диалоги (70 по 4 вопроса) | 278/280 | 278/280 |
+| Циклы на 48 вызовов | 24/24 | 24/24 |
+| Старые накладные в циклах | 48/48 | 48/48 |
+| Токены в циклах | | +0,1% (−0,9…+1,2) |
+
+У каждого формата ошибся один диалог. INT4 в диалоге 29 дал ответ, который получается, если взять из старого отчёта число на две строки выше нужного (302 вместо 377). С исходной нарезкой это повторяется, с тремя другими нарезками ответ верен. Вместе с одним неверным числом у 9B (97 вместо 66) это две ошибки чтения старых данных в INT4 и ни одной такой в INT8: слишком мало для вывода, но при включении по умолчанию за этим стоит следить.
+
+##### Qwen4-35B-A3B-M, M1 Max, 2026-12-29 (эмуляция)
+
+До появления ядер разреженного внимания сжатие на Qwen4 не работало: из 40 слоёв внимание есть в 10, все десять разреженные (блоки по 4 токена, до 2048 токенов на запрос), и `demotion_tile_keys` их исключал. Движок отвечал `Unsupported`.
+
+Качество проверено эмуляцией в отдельной копии: старые коды округляются до уровней INT4 и остаются в INT8. На Qwen3.5-9B (16K) медианный KL эмуляции совпал с настоящим INT4: 8,5e-5 против 8,4e-5 при 41% и 8,0e-6 против 8,9e-6 при 78%.
+
+| Проверка | INT8 | INT4 (эмуляция) |
+|---|---:|---:|
+| Диалоги (20 по 4 вопроса) | 80/80 | 80/80 |
+| Циклы на 48 вызовов | 12/12 | 12/12 |
+| Старые накладные в циклах | 24/24 | 24/24 |
+| Токены в циклах | | +2,0% (−7,2…+11,1) |
+
+Следующий токен на 16K: расхождение INT4 с INT8 такое же, как у INT8 с другим округлением. На 64K при 80% INT4 медианный KL 1,8e-4, контроля с другим округлением там нет.
+
+KV занимает около 10 КиБ на токен: 645 МиБ на 64K. При 80% INT4 экономия по расчёту около 250 МиБ на 64K и 1 ГиБ на 256K при весах 29 ГиБ.
+
+Попутно: Qwen4 на INT8 недетерминирован. Два одинаковых кэша дают средний KL до 4e-3, повтор жадной генерации меняет длину ответов. У 9B оба кэша совпадают точно. Причина не искалась.
+
+##### Qwen4-35B-A3B-M, M1 Max, 2026-12-29 (настоящий INT4)
+
+Разреженное внимание читает оба формата за один проход: формат ключа берётся из битовой карты тайлов (`KVPlacement::int4_bits`), множитель `127 / 7` входит в масштабы K и V. Пока контекст короче бюджета индексатора, работают прежние смешанные ядра плотного внимания.
+
+GPU-время прохода, около 80% кэша в INT4, против INT8:
+
+| Токенов в проходе | 16K (75% INT4) | 64K (80% INT4) |
+|---:|---:|---:|
+| 1 | +0,1% | +0,5% |
+| 8 | +0,5% | +0,2% |
+| 512 | +1,0% | +3,8% |
+
+Два одинаковых кэша INT8 расходятся до 1,3%, на 512 токенов сделано всего 5 замеров. Отдельно внимание медленнее на 5–12%, но в проходе модели его доля мала.
+
+Память KV: 720 → 465 МиБ (−35%) на 64K с добавленными при замерах токенами и 325 → 200 МиБ (−38%) на 32K. Metal после роста кэша ещё на 8K токенов держит 395 МиБ вместо 503.
+
+| Проверка | INT8 | INT4 |
+|---|---:|---:|
+| Диалоги (20 по 4 вопроса) | 80/80 | 80/80 |
+| Циклы на 48 вызовов | 12/12 | 12/12 |
+| Старые накладные в циклах | 24/24 | 24/24 |
+| Токены в продолжениях диалогов | | −0,6% (−2,7…+0,8) |
+| Токены в циклах | | −3,2% (−14,3…+8,4) |
+
+INT8 здесь взят из прогона эмуляции: его ядра не менялись. Медианный KL к INT8 на 16K 6,0e-4 (38% INT4) и 4,0e-6 (75%), на 64K 1,4e-4 (80%), как в эмуляции.
+
+MXU, M5 Max: все тесты движка проходят, в том числе `sparse_mixed_attention_matches_int8`. GPU-время одного слоя разреженного внимания с 80% INT4 против INT8 (два прогона, случайные блоки):
+
+| Токенов в проходе | 16K | 64K |
+|---:|---:|---:|
+| 1 | +17…18% | +14…17% |
+| 8 | +11…20% | −1…+2% |
+| 16 | +15…16% | −3% |
+| 512 | −1,5% | −35% |
+
+На одном токене это около 2,5 мкс на слой, то есть около 25 мкс на проход из десяти таких слоёв. Сама модель на M5 не запускалась: Qwen4 там не скачан.

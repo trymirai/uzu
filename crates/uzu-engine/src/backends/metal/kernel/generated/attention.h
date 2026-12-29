@@ -33,7 +33,8 @@ typedef struct {
 } AttnParams;
 
 // Tiles of `kv_layout::TILE_KEYS` keys that one code format holds: `listed_count` listed ones, then, for INT8, a
-// contiguous tail where the `i`-th tile is `i + tail_offset`.
+// contiguous tail where the `i`-th tile is `i + tail_offset`. Sparse kernels get a bit per tile instead of a list, and
+// `listed_count` is the number of bits.
 typedef struct {
   uint32_t listed_count;
   // How many tiles the other format holds. All of them come before the tail.

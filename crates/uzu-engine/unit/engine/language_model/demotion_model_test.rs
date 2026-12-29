@@ -68,9 +68,13 @@ impl<B: Backend> Fixture<B> {
         let pass = decoder
             .begin(&token_ids, &topology, Some((first_output..rows).into()), &mut command_buffer)
             .unwrap_or_else(|error| panic!("decoder.begin: {error}"));
+        let ngram_read = decoder.has_ngram_embeddings().then(|| decoder.start_ngram_read(state, tokens, None, None));
         let output = decoder
             .finish(pass, &topology, state, &mut command_buffer)
             .unwrap_or_else(|error| panic!("decoder.finish: {error}"));
+        if let Some(read) = ngram_read {
+            decoder.finish_ngram_read(state, read).unwrap();
+        }
         drop(token_ids);
         let readback = wants_logits.then(|| {
             let size = size_for_shape(&[rows, self.model.vocab_size as u32], DataType::BF16);
@@ -79,11 +83,8 @@ impl<B: Backend> Fixture<B> {
             command_buffer.encode_copy((&logits).subrange(..size), &mut readback);
             readback
         });
-        let completed = block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
-
-        let mut command_buffer = context.create_command_buffer(None, Some(self.pool.clone())).unwrap();
         state.encode_accept(&topology, &(0..rows).collect::<Box<[_]>>(), &mut command_buffer).unwrap();
-        block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
+        let completed = block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
         let logits = readback.map_or(Vec::new(), |readback| block_on(context.copyout::<bf16>(&readback)).unwrap());
         (completed.gpu_execution_time().unwrap_or_default(), logits)
     }

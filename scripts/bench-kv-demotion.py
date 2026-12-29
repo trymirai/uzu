@@ -8,9 +8,6 @@
 Missing models are downloaded. The tables and the raw results go to target/kv-demotion/. The report names the chip, the
 memory size and the macOS version, but nothing about the user. Interrupting the run prints what is measured so far.
 Leave the Mac alone while it runs: other GPU work changes the timings.
-
-INT4 rows are read by SIMD kernels only. On a GPU with MXU (M5 and newer) every comparison therefore runs with
-UZU_ATTENTION_MXU=0, and the usual INT8 attention on MXU is timed next to it.
 """
 
 import argparse
@@ -94,7 +91,6 @@ class Runner:
         self.binaries = binaries
         self.raw_path = raw_path
         self.records = []
-        self.has_mxu = False
 
     def add(self, record):
         self.records.append(record)
@@ -145,14 +141,8 @@ def measure(runner, options, device):
     prefixes = [short] + ([65536] if memory >= 24 and not options.quick else [])
 
     attention = {"TEST_PREFIX": short} if options.quick else {}
-    runner.run("Attention kernels", "engine", "mixed_attention_timing", attention, mxu="default")
-    # Without INT4 support the test times INT8 alone, on MXU where there is one.
-    timings = runner.of("attention")
-    runner.has_mxu = bool(timings) and not any(record["int4_share"] > 0 for record in timings)
-    runner.add({"kind": "device", **device, "mxu": runner.has_mxu, "model": model, "quick": options.quick})
-    simd = {"UZU_ATTENTION_MXU": 0} if runner.has_mxu else {}
-    if runner.has_mxu:
-        runner.run("Attention kernels without MXU", "engine", "mixed_attention_timing", {**attention, **simd}, mxu="off")
+    runner.run("Attention kernels", "engine", "mixed_attention_timing", attention)
+    runner.add({"kind": "device", **device, "model": model, "quick": options.quick})
 
     timed = [(model, prefix) for prefix in prefixes]
     if options.with_27b:
@@ -164,13 +154,11 @@ def measure(runner, options, device):
         variables = {"TEST_MODEL": name, "TEST_TEXT": text, "TEST_PREFIX": prefix}
         title = f"{name.split('/')[1]}, {prefix} tokens"
         test = "demoted_cache_matches_int8_on_a_model"
-        if runner.has_mxu:
-            runner.run(f"{title}: INT8 on MXU", "engine", test, variables, model=name, mxu="default")
-        runner.run(f"{title}: speed and next tokens", "engine", test, {**variables, **simd}, model=name, mxu="compared")
-    variables = {"TEST_MODEL": model, "TEST_TEXT": text, "TEST_PREFIX": short, **simd}
+        runner.run(f"{title}: speed and next tokens", "engine", test, variables, model=name)
+    variables = {"TEST_MODEL": model, "TEST_TEXT": text, "TEST_PREFIX": short}
     runner.run(
         "Next tokens, INT8 against INT8 with other rounding", "engine", "demoted_cache_matches_int8_on_a_model",
-        {**variables, "TEST_CONTROL": 1}, model=model, mxu="control",
+        {**variables, "TEST_CONTROL": 1}, model=model, run="control",
     )
     memory_prefix = 32768 if memory >= 24 and not options.quick else short
     runner.run(
@@ -188,7 +176,7 @@ def measure(runner, options, device):
             for arm in list(ARMS)[:: 1 if index % 2 else -1]:
                 variables = {
                     "TEST_MODEL": model, "TEST_FIRST": first, "TEST_COUNT": size, "TEST_NOTES": options.notes,
-                    "UZU_KV_DEMOTION": ARMS[arm], "RUST_LOG": "uzu=debug", **simd,
+                    "UZU_KV_DEMOTION": ARMS[arm], "RUST_LOG": "uzu=debug",
                 }
                 runner.run(f"{title} {first + 1}-{first + size} of {count}, {arm.upper()}", "chat", test, variables, arm=arm)
 
@@ -240,7 +228,6 @@ def report(records):
         return [r for r in records if r["kind"] == kind and all(r.get(key) == value for key, value in labels.items())]
 
     device = of("device")[0] if of("device") else {}
-    has_mxu = device.get("mxu", False)
     summary = []
     sections = []
 
@@ -265,26 +252,20 @@ def report(records):
 
     # Whole passes
     rows = []
-    for r in of("pass", mxu="compared"):
-        if "int4_ms" not in r or r["case"] == "none":
+    for r in of("pass"):
+        if "int4_ms" not in r or r["case"] == "none" or r.get("run") == "control":
             continue
         name = r["model"].split("/")[-1]
         row = [
             f"{name}, {r['prefix']} tokens", r["rows"], f"{r['int4_share'] * 100:.0f}%", f"{r['int8_ms']:.2f}",
             f"{r['int4_ms']:.2f}", change(r["int4_ms"], r["int8_ms"]),
         ]
-        if has_mxu:
-            usual = of("pass", mxu="default", model=r["model"], prefix=r["prefix"], rows=r["rows"])
-            row += [f"{usual[0]['int8_ms']:.2f}", change(r["int4_ms"], usual[0]["int8_ms"])] if usual else ["?", "?"]
         rows.append(row)
         if r["case"] == "contiguous" and r["rows"] in (1, 8):
             title = f"Pass of {r['rows']} token{'s' if r['rows'] > 1 else ''}, {row[0]}"
             summary.append([title, f"{row[3]} ms", f"{row[4]} ms", row[5]])
-            if has_mxu and row[-1] != "?":
-                summary.append([title + ", INT8 on MXU", f"{row[-2]} ms", f"{row[4]} ms", row[-1]])
     if rows:
         header = ["Model and context", "Tokens in pass", "INT4 share", "INT8, ms", "INT4, ms", "Change"]
-        header += ["INT8 on MXU, ms", "INT4 against MXU"] if has_mxu else []
         noise = [abs(r["int4_ms"] / r["int8_ms"] - 1) * 100 for r in of("pass", case="none") if "int4_ms" in r]
         note = "GPU time of the whole model, median."
         if noise:
@@ -292,20 +273,19 @@ def report(records):
         sections.append(("Speed of the model", note, table(header, rows)))
 
     # Attention alone
-    compared = of("attention", mxu="off" if has_mxu else "default")
-    times = {(r["q_heads"], r["prefix"], r["rows"], round(r["int4_share"], 1)): r["us"] for r in compared}
-    usual = {(r["q_heads"], r["prefix"], r["rows"]): r["us"] for r in of("attention", mxu="default")}
+    times = {
+        (r.get("sparse", False), r["q_heads"], r["prefix"], r["rows"], round(r["int4_share"], 1)): r["us"]
+        for r in of("attention")
+    }
     rows = []
-    for key in sorted({key[:3] for key in times}):
+    for key in sorted({key[:4] for key in times}):
         int8 = times[(*key, 0.0)]
-        row = [f"{key[0]} heads, {key[1]} tokens", key[2], f"{int8:.0f}"]
+        kind = "sparse, " if key[0] else ""
+        row = [f"{kind}{key[1]} heads, {key[2]} tokens", key[3], f"{int8:.0f}"]
         row += [change(times[(*key, share)], int8) if (*key, share) in times else "?" for share in (0.4, 0.8)]
-        if has_mxu:
-            row += [f"{usual[key]:.0f}", change(times[(*key, 0.8)], usual[key]) if (*key, 0.8) in times else "?"]
         rows.append(row)
     if rows:
         header = ["Attention and context", "Tokens in pass", "INT8, us", "40% INT4", "80% INT4"]
-        header += ["INT8 on MXU, us", "80% INT4 against MXU"] if has_mxu else []
         sections.append(("Speed of attention alone", "One layer, GPU time, median.", table(header, rows)))
 
     # Next tokens
@@ -392,10 +372,9 @@ def report(records):
 
     lines = ["# KV cache demotion: INT8 against INT4", ""]
     if device:
-        gpu = "SIMD kernels instead of MXU for both formats" if has_mxu else "no MXU"
         lines.append(
             f"{device['chip']}, {device['gpu_cores']} GPU cores, {device['memory_gb']} GB, macOS {device['macos']}, "
-            f"{gpu}. Commit {device['commit']}. Chat model {device['model'].split('/')[-1]}."
+            f"commit {device['commit']}. Chat model {device['model'].split('/')[-1]}."
         )
         if device["on_battery"] or device["low_power"]:
             lines.append("\n**Ran on battery or in low power mode, so the timings may be off.**")

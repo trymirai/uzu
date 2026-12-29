@@ -102,13 +102,15 @@ pub fn mixed_prefill_fits(
 // miss the first round because of INT8 ones would double the time unless they are short.
 const INT4_DECODE_SPLITS: u32 = 3;
 
-/// Splits of each code format, at least one. Prefill shares `splits` by tiles, because its scratch is limited.
+/// Splits of each code format, at least one. MXU kernels share `splits` by tiles, which measured best on M5 Max for all
+/// row counts. So does SIMD prefill, because its scratch is limited.
 pub fn format_splits(
     splits: u32,
     [int8_tiles, int4_tiles]: [u32; 2],
     suffix_length: u32,
+    use_mxu: bool,
 ) -> [u32; 2] {
-    if suffix_length <= MXU_DECODE_MAX_SUFFIX {
+    if !use_mxu && suffix_length <= MXU_DECODE_MAX_SUFFIX {
         return [splits.min(int8_tiles), (splits * INT4_DECODE_SPLITS).min(int4_tiles)];
     }
     let splits = splits.max(2);

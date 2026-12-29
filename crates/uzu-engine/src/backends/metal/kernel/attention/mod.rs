@@ -1,9 +1,6 @@
 mod policy;
 
-use std::{
-    range::Range,
-    sync::{LazyLock, OnceLock},
-};
+use std::{range::Range, sync::OnceLock};
 
 use crate::{
     backends::{
@@ -42,6 +39,8 @@ pub struct AttentionMetalKernel {
     demote: [OnceLock<KVDemoteMetalKernel>; 2],
     combine: AttentionMatrixCombineMetalKernel,
     sparse: Option<KernelTile>,
+    /// Sparse kernels for caches with demoted rows, by whether they write partials and by trie mode.
+    mixed_sparse: [[OnceLock<AttentionMatrixMetalKernel>; 2]; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,6 +70,8 @@ enum CodeFormat {
     Int8Tiles,
     /// The INT4 tiles. Every query sees all of them, so they need neither a trie nor masks.
     Int4Tiles,
+    /// Both formats in one pass, only for sparse kernels: every query picks its own keys.
+    Mixed,
 }
 
 impl CodeFormat {
@@ -106,7 +107,7 @@ impl<K> MixedKernels<K> {
         new: impl FnOnce() -> Result<K, MetalError>,
     ) -> Result<&K, MetalError> {
         let kernel = match format {
-            CodeFormat::Int8 => unreachable!("not a mixed kernel"),
+            CodeFormat::Int8 | CodeFormat::Mixed => unreachable!("not a kernel of tiles in one format"),
             CodeFormat::Int8Tiles => &self.int8[trie_mode as usize],
             CodeFormat::Int4Tiles => &self.int4,
         };
@@ -159,6 +160,16 @@ fn new_matrix_kernel(
         sparse.map(|(compression_ratio, _)| compression_ratio),
         sparse.map(|(_, skip_padding)| skip_padding),
     )
+}
+
+/// The compression ratio and whether sparse kernels with tiles of `rows` can skip the padding row of a lane.
+fn sparse_options(
+    config: &AttentionKernelConfig,
+    use_mxu: bool,
+    rows: u32,
+) -> Option<(u32, bool)> {
+    let skip_padding = use_mxu && config.num_q_heads / config.num_groups <= rows / 2;
+    config.sparse_compression_ratio.map(|compression_ratio| (compression_ratio, skip_padding))
 }
 
 fn new_vector_kernel(
@@ -313,16 +324,16 @@ impl AttentionMetalKernel {
                         let bands = (config.num_q_heads / config.num_groups).div_ceil(8);
                         (simdgroups * bands, 8 * bands)
                     };
-                    let skip_padding = use_mxu && config.num_q_heads / config.num_groups <= rows / 2;
                     Ok(KernelTile {
                         rows,
                         simdgroups,
                         mask_free_split: None,
                         mixed: MixedKernels::default(),
-                        kernels: matrix_kernels(simdgroups, Some((compression_ratio, skip_padding)))?,
+                        kernels: matrix_kernels(simdgroups, sparse_options(config, use_mxu, rows))?,
                     })
                 })
                 .transpose()?,
+            mixed_sparse: Default::default(),
         })
     }
 }
@@ -351,45 +362,11 @@ impl AttentionMetalKernel {
         }
     }
 
-    /// The kernel for `grouped_rows` and how many of its tiles cover them.
-    fn matrix_tile(
-        &self,
-        grouped_rows: u32,
-        suffix_length: u32,
-    ) -> Option<(&KernelTile, u32)> {
-        self.tiles
-            .iter()
-            .min_by_key(|tile| policy::tile_order(tile.rows, grouped_rows, suffix_length, self.use_mxu))
-            .map(|tile| (tile, grouped_rows.div_ceil(tile.rows)))
-    }
-}
-
-impl AttentionKernel<Metal> for AttentionMetalKernel {
-    type Error = MetalError;
-
-    fn kv_layout(&self) -> KVLayout {
-        let layout = if self.use_mxu {
-            kv_layout::KVLayout::MxuTiled
-        } else {
-            kv_layout::KVLayout::RowMajor
-        };
-        KVLayout::new(self.config.head_dim, self.config.num_groups, kv_layout::TILE_KEYS, layout as u32)
-    }
-
-    fn new(
-        context: &MetalContext,
-        config: AttentionKernelConfig,
-    ) -> Result<Self, MetalError> {
-        // `UZU_ATTENTION_MXU=0` keeps attention on SIMD kernels, the only ones that read INT4 rows, for measurements.
-        static ALLOWS_MXU: LazyLock<bool> =
-            LazyLock::new(|| std::env::var("UZU_ATTENTION_MXU").map_or(true, |value| value != "0"));
-        let use_mxu = *ALLOWS_MXU && context.supports_mxu && config.data_type == DataType::BF16;
-        Self::new_with_mxu(context, &config, use_mxu)
-    }
-
-    fn encode(
+    /// Attention in one pass. Only sparse kernels can read demoted rows this way.
+    fn encode_pass(
         &self,
         input: AttentionInput<impl BufferRef<Metal>, impl BufferRef<Metal>, impl BufferRef<Metal>>,
+        demoted: Option<DemotedCodes<'_, Metal>>,
         arguments: AttentionArguments<
             impl BufferRef<Metal>,
             impl BufferRef<Metal>,
@@ -416,6 +393,11 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
         let relative_extent = self.config.token_logit_bias.map(|bias| bias.relative_extent);
         let sink_row_stride = sinks.map(|_| self.config.token_logit_bias.map_or(0, |bias| bias.sink_row_stride));
         let config = &self.config;
+        assert!(demoted.is_none() || key_blocks.is_some(), "one pass over demoted rows needs a sparse kernel");
+        assert!(
+            demoted.is_none() || (cache.prefix_len() + suffix_length) * config.num_groups < 1 << 30,
+            "sparse kernels tag the row indices of INT4 rows in bit 30"
+        );
         let (head_dim, num_q_heads, num_groups) = (config.head_dim, config.num_q_heads, config.num_groups);
         let prefix_len = cache.prefix_len();
         let kv_length = prefix_len + suffix_length;
@@ -427,10 +409,7 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
             "attention assumes a full ring"
         );
         let gqa_factor = num_q_heads / num_groups;
-        assert!(
-            !self.use_mxu || input.k_codes.size().max(input.v_codes.size()) as u64 <= u64::from(u32::MAX),
-            "the MXU core addresses its K and V cache with 32-bit byte offsets"
-        );
+        self.check_code_bytes(input.k_codes.size().max(input.v_codes.size()));
         let grouped_rows = gqa_factor * suffix_length;
         let params = self.params(prefix_len, suffix_length);
         let short_context = kv_length <= kv_layout::TILE_KEYS;
@@ -477,11 +456,31 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
             )
         };
 
-        let trie_index = trie.map_or(TrieMode::Disabled, |_| TrieMode::Enabled) as usize;
+        let trie_mode = trie.map_or(TrieMode::Disabled, |_| TrieMode::Enabled);
+        let trie_index = trie_mode as usize;
         let matrix_output = matrix
             .filter(|_| num_splits == 1)
             .and_then(|(tile, _)| tile.kernels.output.as_ref())
             .map(|kernels| &kernels[trie_index]);
+        let mixed_kernel = match (&demoted, matrix) {
+            (Some(_), Some((tile, _))) => {
+                let is_split = matrix_output.is_none();
+                Some(get_or_try_init(&self.mixed_sparse[usize::from(is_split)][trie_index], || {
+                    new_matrix_kernel(
+                        command_buffer.context(),
+                        config,
+                        self.use_mxu,
+                        tile.simdgroups,
+                        sparse_options(config, self.use_mxu, tile.rows),
+                        false,
+                        trie_mode,
+                        is_split,
+                        CodeFormat::Mixed,
+                    )
+                })?)
+            },
+            _ => None,
+        };
         let direct_output = direct_vector || matrix_output.is_some();
         let (output_gate, output_gate_stride, output_sinks, output_sink_row_stride) = if direct_output {
             (gate, config.gate_row_stride, sinks, sink_row_stride)
@@ -501,7 +500,7 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
         let mut output =
             command_buffer.allocate_scratch_for_shape(&[suffix_length, num_q_heads, head_dim], config.data_type)?;
         if let Some((tile, query_tiles)) = matrix {
-            let kernel = matrix_output.unwrap_or(&tile.kernels.split[trie_index]);
+            let kernel = mixed_kernel.or(matrix_output).unwrap_or(&tile.kernels.split[trie_index]);
             let prefix = tile
                 .mask_free_split
                 .as_ref()
@@ -556,10 +555,15 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
                     split_base,
                     split_count,
                     suffix_length,
-                    None::<&<Metal as Backend>::GlobalGpuBuffer>,
-                    None,
+                    demoted.as_ref().map(|demoted| &demoted.placement.int4_bits),
+                    demoted.as_ref().map(|demoted| KeyTiles {
+                        listed_count: demoted.placement.int4_bit_count,
+                        tail_offset: 0,
+                    }),
                     key_blocks.as_ref().map(|blocks| blocks.query_blocks),
                     key_blocks.as_ref().map(|blocks| blocks.blocks_per_query),
+                    demoted.as_ref().map(|demoted| demoted.k_codes),
+                    demoted.as_ref().map(|demoted| demoted.v_codes),
                     command_buffer,
                 );
             }
@@ -621,13 +625,66 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
         Ok(output)
     }
 
+    fn check_code_bytes(
+        &self,
+        bytes: usize,
+    ) {
+        assert!(
+            !self.use_mxu || u32::try_from(bytes).is_ok(),
+            "the MXU core addresses its K and V cache with 32-bit byte offsets"
+        );
+    }
+
+    /// The kernel for `grouped_rows` and how many of its tiles cover them.
+    fn matrix_tile(
+        &self,
+        grouped_rows: u32,
+        suffix_length: u32,
+    ) -> Option<(&KernelTile, u32)> {
+        self.tiles
+            .iter()
+            .min_by_key(|tile| policy::tile_order(tile.rows, grouped_rows, suffix_length, self.use_mxu))
+            .map(|tile| (tile, grouped_rows.div_ceil(tile.rows)))
+    }
+}
+
+impl AttentionKernel<Metal> for AttentionMetalKernel {
+    type Error = MetalError;
+
+    fn kv_layout(&self) -> KVLayout {
+        let layout = if self.use_mxu {
+            kv_layout::KVLayout::MxuTiled
+        } else {
+            kv_layout::KVLayout::RowMajor
+        };
+        KVLayout::new(self.config.head_dim, self.config.num_groups, kv_layout::TILE_KEYS, layout as u32)
+    }
+
+    fn new(
+        context: &MetalContext,
+        config: AttentionKernelConfig,
+    ) -> Result<Self, MetalError> {
+        Self::new_with_mxu(context, &config, context.supports_mxu && config.data_type == DataType::BF16)
+    }
+
+    fn encode(
+        &self,
+        input: AttentionInput<impl BufferRef<Metal>, impl BufferRef<Metal>, impl BufferRef<Metal>>,
+        arguments: AttentionArguments<
+            impl BufferRef<Metal>,
+            impl BufferRef<Metal>,
+            impl BufferRef<Metal>,
+            impl BufferRef<Metal>,
+        >,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<<Metal as Backend>::ScratchBuffer, MetalError> {
+        self.encode_pass(input, None, arguments, command_buffer)
+    }
+
     fn demotion_tile_keys(&self) -> Option<u32> {
-        // MXU kernels read codes straight into matrix operands and have no INT4 loads yet.
-        let supported = !self.use_mxu
-            && self.config.is_causal
+        let supported = self.config.is_causal
             && !self.config.is_kv_cache_ring
             && self.config.sliding_window_size.is_none()
-            && self.config.sparse_compression_ratio.is_none()
             && self.config.token_logit_bias.is_none()
             && self.config.head_dim <= 256
             && policy::mixed_prefill_fits(self.config.num_q_heads, self.config.head_dim);
@@ -647,16 +704,24 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<<Metal as Backend>::ScratchBuffer, MetalError> {
         assert!(self.demotion_tile_keys().is_some(), "unsupported attention with demoted rows");
+        assert!(
+            demoted.placement.frozen_keys() <= arguments.cache.prefix_len(),
+            "demoted rows outside of the committed prefix"
+        );
+        if arguments.key_blocks.is_some() {
+            return self.encode_pass(input, Some(demoted), arguments, command_buffer);
+        }
+        self.check_code_bytes(input.k_codes.size().max(input.v_codes.size()));
         let command_buffer = &mut *command_buffer.debug_group("mixed attention core");
         let config = &self.config;
         let (head_dim, num_groups) = (config.head_dim, config.num_groups);
         let placement = demoted.placement;
         let suffix_length = arguments.suffix_length;
         let params = self.params(arguments.cache.prefix_len(), suffix_length);
-        assert!(placement.frozen_keys() <= params.q_off, "demoted rows outside of the committed prefix");
 
         let grouped_rows = params.gqa_factor * suffix_length;
-        let matrix = (grouped_rows > 4).then(|| self.matrix_tile(grouped_rows, suffix_length)).flatten();
+        let matrix =
+            (self.use_mxu || grouped_rows > 4).then(|| self.matrix_tile(grouped_rows, suffix_length)).flatten();
         let vector_queries = if grouped_rows.is_multiple_of(2) {
             2
         } else {
@@ -676,7 +741,7 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
         );
         let int4_count = placement.int4_count;
         let format_tiles = [params.nk - int4_count, int4_count];
-        let [int8_splits, int4_splits] = policy::format_splits(total_splits, format_tiles, suffix_length);
+        let [int8_splits, int4_splits] = policy::format_splits(total_splits, format_tiles, suffix_length, self.use_mxu);
         let num_splits = int8_splits + int4_splits;
 
         let partial_rows = split_rows * num_splits;
@@ -714,7 +779,7 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
                         self.use_mxu,
                         tile.simdgroups,
                         None,
-                        false,
+                        self.use_mxu && format.is_int4(),
                         trie_mode,
                         true,
                         format,
@@ -750,6 +815,8 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
                     Some(tiles),
                     None::<&<Metal as Backend>::ScratchBuffer>,
                     None,
+                    None::<&dyn GpuBuffer<Metal>>,
+                    None::<&dyn GpuBuffer<Metal>>,
                     command_buffer,
                 );
             } else {
@@ -839,8 +906,9 @@ impl AttentionKernel<Metal> for AttentionMetalKernel {
         let tile_vectors =
             kv_layout::TILE_KEYS * self.config.num_groups * self.config.head_dim / size_of::<[u32; 4]>() as u32;
         for (is_value, (int8, int4)) in int8.into_iter().zip(int4).enumerate() {
-            let kernel =
-                get_or_try_init(&self.demote[is_value], || KVDemoteMetalKernel::new(&context, is_value as u32))?;
+            let kernel = get_or_try_init(&self.demote[is_value], || {
+                KVDemoteMetalKernel::new(&context, is_value == 1, self.use_mxu)
+            })?;
             kernel.encode(
                 int8,
                 int4,
