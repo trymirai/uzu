@@ -378,6 +378,19 @@ pub fn load_and_verify_page(
     verify_loaded_bytes(&blob, manifest, raw_sidecar.as_deref(), request, config, &effective_policy)
 }
 
+/// Verify an already-loaded byte buffer using the server's security policy merged
+/// with any per-request CRC32/SHA-256 integrity expectations.
+pub fn verify_page_bytes(
+    blob: &[u8],
+    manifest: Option<MemoryPageManifest>,
+    raw_sidecar: Option<&[u8]>,
+    request: &MongrelKVRequest,
+    config: &MongrelKVConfig,
+) -> Result<VerifiedMongrelKVPage, MongrelKVError> {
+    let effective_policy = build_effective_policy(&config.security_policy, request)?;
+    verify_loaded_bytes(blob, manifest, raw_sidecar, request, config, &effective_policy)
+}
+
 /// Verify an already-loaded byte buffer (used by [`load_and_verify_page`] and
 /// deterministic unit tests).
 pub fn verify_loaded_bytes(
@@ -766,6 +779,7 @@ pub(crate) fn encode_passthrough_kv_hydrate<B: Backend>(
         DataType::F32,
         head_dim,
         RoPEKind::None,
+        0,
         None,
         num_kv_heads,
         layout.backend_opaque_layout,

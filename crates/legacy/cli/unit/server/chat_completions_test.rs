@@ -1233,6 +1233,33 @@ fn mongrel_kv_non_bolt_page_store_props_and_thinking_rejection() {
     .expect_err("cross-tenant handle lookup must fail closed");
     assert_eq!(cross.code, "invalid_mongrel_kv_request");
 
+    // Per-request expected_crc32 and expected_sha256 MUST be enforced on cached page_handle lookups!
+    let bad_crc = parse_and_verify_mongrel_kv_with_store(
+        &serde_json::json!({
+            "page_handle": "non-bolt-h1",
+            "tenant_id": "tenant-a",
+            "expected_crc32": 0xDEADBEEFu32
+        }),
+        &[],
+        &cfg,
+        Some(&store),
+    )
+    .expect_err("mismatched expected_crc32 on page_handle must fail closed");
+    assert_eq!(bad_crc.code, "mongrel_kv_security_error");
+
+    let bad_sha = parse_and_verify_mongrel_kv_with_store(
+        &serde_json::json!({
+            "page_handle": "non-bolt-h1",
+            "tenant_id": "tenant-a",
+            "expected_sha256": "0".repeat(64)
+        }),
+        &[],
+        &cfg,
+        Some(&store),
+    )
+    .expect_err("mismatched expected_sha256 on page_handle must fail closed");
+    assert_eq!(bad_sha.code, "mongrel_kv_security_error");
+
     assert!(!store.delete("tenant-b", "non-bolt-h1").unwrap());
     assert!(store.delete("tenant-a", "non-bolt-h1").unwrap());
     assert!(store.is_empty());
