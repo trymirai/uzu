@@ -1,0 +1,17 @@
+{
+  "alibaba": {
+    "name": "Alibaba",
+    "logo": "https://assets.trymirai.com/registry/icons/alibaba/796fd6ea01ca351f6397e2579d9412162293c410f14cdd3f70e99c4181d68bcd.svg"
+  },
+  "liquidai": {
+    "name": "LiquidAI",
+    "logo": "https://assets.trymirai.com/registry/icons/liquidai/858e1f116f012f80f1901198e41684a9f82e8416ccad716dc3fc981dcd2fdcba.svg"
+  },
+  "meta": {
+    "name": "Meta",
+    "logo": "https://assets.trymirai.com/registry/icons/meta/1b4bfe85e334335d96e7881bdf5755024b9a2ae47395f009a586635f518ee4d2.svg"
+  },
+  "vllm-sr": {
+    "name": "vLLM Semantic Router"
+  }
+}
