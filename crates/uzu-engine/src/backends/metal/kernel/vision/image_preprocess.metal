@@ -37,7 +37,8 @@ METAL_FUNC float3 source_color(
 
 // Prepares image to patchifying:
 // * blends an image over the alpha background
-// * resizes it with CatmullRom into an RGB image: vertical sums first, then horizontal, rounded to 8 bits once
+// * resizes it into an RGB image with the filter weights of `ResizeTable`: vertical sums first, then horizontal,
+//   rounded to 8 bits once
 //
 // A threadgroup makes VISION_IMAGE_PREPROCESS_THREADS target pixels of one row. Its threads first sum the source
 // columns these pixels read vertically, one column per thread, then after a barrier each thread sums its own window

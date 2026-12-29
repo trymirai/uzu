@@ -93,6 +93,32 @@ fn run_quant_metal<T: DataTypeRepr + Float>(
     buffer_to_vec::<Metal, T>(context, &buffers.y)
 }
 
+#[uzu_test]
+fn mxu_streaming_w8_preserves_lane_packets() {
+    let context = block_on(MetalContext::new()).expect("Metal context");
+    if !context.supports_mxu {
+        return;
+    }
+    let (input, _) = QuantInput::<bf16>::new(8, 2048, 256, 64, 8, QuantizationMethod::ScaleSymmetric, 0)
+        .with_prepared_a_and_reference(ACTIVATION_SCALE_GROUP_SIZE, None);
+    let input = input.with_group_output();
+    let matmul = MatmulMetalKernel::new(&context, DataType::BF16, DataType::BF16, DataType::BF16).unwrap();
+    let mut buffers = QuantBuffers::<Metal, bf16>::allocate(&context, &input);
+    tile_weights(&matmul, &mut buffers, &input, &context);
+    let gemm = GemmKernel::new(DataType::BF16, DataType::BF16, DataType::BF16);
+    let plan = GemmPlan {
+        engine: GemmEngine::Mxu,
+        tiling: GemmTiling::Tile16x32x256_Simdgroups1x1x4,
+        split_k: 1,
+    };
+    let mut command_buffer = context.create_command_buffer(None, None).unwrap();
+    gemm.encode_plan(quant_arguments(&mut buffers, &input), plan, &mut command_buffer).unwrap();
+    block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
+    let actual = buffer_to_vec::<Metal, bf16>(&context, &buffers.y);
+    let expected = run_quant_metal::<bf16>(&context, &input, GemmBLayout::RowMajor, Some(GemmEngine::Mxu));
+    assert_eq!(actual, expected);
+}
+
 fn run_parity<T: DataTypeRepr + Float + Debug + Display>(
     m: u32,
     k: u32,

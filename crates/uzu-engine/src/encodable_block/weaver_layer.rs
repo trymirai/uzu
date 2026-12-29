@@ -101,6 +101,7 @@ impl<B: Backend> WeaverLayer<B> {
             DATA_TYPE,
             head_dim,
             RoPEKind::Sequential,
+            0,
             Some(head_dim),
             num_heads,
             prefix_attention.kv_layout().backend_opaque_layout,

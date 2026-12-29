@@ -30,7 +30,6 @@ use crate::{
         state::LanguageModelState,
         stream::{LanguageModelInput, LanguageModelStreamError, LanguageModelStreamOptions},
     },
-    speculators::dflash_tfm::TreeDraft,
     trie,
     utils::{
         size_for_shape::size_for_shape,
@@ -61,8 +60,6 @@ enum GenerationJob<B: Backend> {
         batch_dim: BatchTopology<B>,
         input_token_ids: Option<B::GlobalGpuBuffer>,
         trie_cpu: Option<(Vec<TrieNodeGpu>, Vec<u32>)>,
-        tree_draft: Option<TreeDraft<B>>,
-        trie_seeds: Option<B::GlobalGpuBuffer>,
         hidden_features: Box<[B::ScratchBuffer]>,
         capture_span: Option<CaptureMatcherSpan>,
         pendings: Box<[B::Pending]>,
@@ -129,8 +126,6 @@ impl<B: Backend> GenerationJob<B> {
                 batch_dim,
                 input_token_ids,
                 trie_cpu,
-                tree_draft,
-                trie_seeds,
                 hidden_features,
                 capture_span,
                 pendings,
@@ -139,8 +134,6 @@ impl<B: Backend> GenerationJob<B> {
                 for pending in pendings {
                     wait(pending, timestamps).await.map_err(LanguageModelStreamError::Backend)?;
                 }
-                drop(tree_draft);
-                drop(trie_seeds);
                 let gpu_tokens =
                     context.copyout::<u32>(&output_tokens_buffer).await.map_err(LanguageModelStreamError::Backend)?;
 
@@ -565,8 +558,6 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             batch_dim,
             input_token_ids: None,
             trie_cpu: None,
-            tree_draft: None,
-            trie_seeds: None,
             hidden_features: decoder_output.hidden_features,
             capture_span: None,
             pendings: pendings.into_boxed_slice(),
@@ -632,7 +623,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 )
             };
 
-            let mut draft = speculator.encode_draft(
+            let draft = speculator.encode_draft(
                 self.model_state.speculator_state.as_mut().unwrap(),
                 target_output_token,
                 self.model.decoder.embedding(),
@@ -644,7 +635,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             command_buffer = self.start_recording(&format!("decode {round} (tree)"))?;
 
             let proposal = speculator.propose_tree(
-                &mut draft,
+                &draft,
                 target_output_norm,
                 target_output_token,
                 self.model.decoder.embedding(),
@@ -940,11 +931,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 .final_hidden
                 .filter(|_| self.model.speculator.is_some() && self.model_state.speculator_state.is_some()),
             output_tokens,
+            input_token_ids: (!batch_dim.full_accept() && trie_cpu.is_none()).then_some(token_ids),
             batch_dim,
-            input_token_ids: Some(token_ids),
             trie_cpu,
-            tree_draft,
-            trie_seeds,
             hidden_features: decoder_output.hidden_features,
             capture_span,
             pendings: pendings.into_boxed_slice(),
@@ -1240,8 +1229,10 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
             // Accepted behind the next draft, unless there is none.
             let accept_pending = self.submitter.encode_accept(&mut queued, emitted_len, context_full)?;
 
-            let queued_pass = if !context_full {
-                Some(self.submitter.get_and_queue_pass(GenerationJob::Resolved(queued), target_accept_len).await?)
+            let new_job = if !context_full {
+                let (_, new_job) =
+                    self.submitter.get_and_queue_pass(GenerationJob::Resolved(queued), target_accept_len).await?;
+                Some(new_job)
             } else {
                 None
             };
@@ -1254,10 +1245,8 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
                     .map_err(LanguageModelStreamError::Backend)?;
             }
 
-            // Important to keep `last_resolved` alive
-            if let Some((last_resolved, new_job)) = queued_pass {
+            if let Some(new_job) = new_job {
                 let resolved_new = self.submitter.resolve_take(new_job).await?;
-                drop(last_resolved);
                 self.emitting = Some((resolved_new, 0))
             } else {
                 assert!(self.emit_token().is_none());
@@ -1288,20 +1277,17 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
 
             // Make sure last token is accepted.
             if emitted_len == output_len && !context_full {
-                // Important to keep `prev_resolved` alive
-                let (prev_resolved, next_job) = match self.job.take() {
-                    Some(job) => (None, job),
+                let next_job = match self.job.take() {
+                    Some(job) => job,
                     None => {
                         self.submitter.propose_trie = false;
                         let queued =
                             self.submitter.get_and_queue_pass(GenerationJob::Resolved(last_resolved), None).await;
                         self.submitter.propose_trie = true;
-                        let (prev_resolved, next_job) = queued?;
-                        (Some(prev_resolved), next_job)
+                        queued?.1
                     },
                 };
                 let mut next_resolved = self.submitter.resolve_take(next_job).await?;
-                drop(prev_resolved);
                 let accept_pending = self.submitter.encode_accept(&mut next_resolved, 1, true)?;
                 if let Some(pending) = accept_pending {
                     wait(pending, self.submitter.options.timestamps.as_ref())

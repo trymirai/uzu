@@ -18,7 +18,7 @@ pub enum RoPEKind {
 
 /// M-RoPE layout of a batch: its rows are consecutive cells of a run of equal grids (a text token is a 1×1 grid).
 ///
-/// - `first_cell`: cell of the batch's first row; row `i` is cell `first_cell + i`.
+/// - `first_cell`: cell of the first row after the class tokens, the next rows are the next cells.
 /// - `grid_width`: grid width in cells.
 /// - `grid_height`: grid height in cells.
 /// - `height_pairs`: number of pairs rotated by the cell's row.

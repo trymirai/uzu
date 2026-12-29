@@ -1,12 +1,16 @@
 use std::{
     path::Path,
-    sync::{Arc, Weak, mpsc},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
 };
 
 use crate::backends::{
     common::{
-        Backend, BufferRef, Context, CpuBuffer, DeviceCapabilities,
+        Backend, BufferRef, Context, CpuBuffer, DeviceCapabilities, RetainedBuffer,
         allocator::{bump::BumpAllocator, pool::PoolAllocator},
     },
     cpu::{Cpu, buffer::dense::CpuDenseBuffer, command_buffer::CpuCommandBufferEncoding, error::CpuError},
@@ -14,7 +18,14 @@ use crate::backends::{
 
 pub struct CpuContext {
     pub(super) command_queue: mpsc::Sender<Box<dyn FnOnce() + Send>>,
+    next_command_buffer_id: AtomicU64,
     weak_self: Weak<CpuContext>,
+}
+
+impl CpuContext {
+    pub(super) fn next_command_buffer_id(&self) -> u64 {
+        self.next_command_buffer_id.fetch_add(1, Ordering::Relaxed)
+    }
 }
 
 impl Context<Cpu> for CpuContext {
@@ -29,6 +40,7 @@ impl Context<Cpu> for CpuContext {
 
         Ok(Arc::new_cyclic(|weak_self| CpuContext {
             command_queue: command_queue_sender,
+            next_command_buffer_id: AtomicU64::new(1),
             weak_self: weak_self.clone(),
         }))
     }
@@ -51,14 +63,14 @@ impl Context<Cpu> for CpuContext {
         &self,
         size: usize,
     ) -> Result<<Cpu as Backend>::GlobalGpuBuffer, CpuError> {
-        Ok(CpuDenseBuffer::new(size))
+        Ok(RetainedBuffer::new(CpuDenseBuffer::new(size)))
     }
 
     fn create_buffer_cpu_gpu(
         &self,
         size: usize,
     ) -> Result<<Cpu as Backend>::GlobalBufferCpuGpu, CpuError> {
-        Ok(CpuDenseBuffer::new(size))
+        Ok(RetainedBuffer::new(CpuDenseBuffer::new(size)))
     }
 
     fn create_sparse_buffer(
@@ -70,7 +82,7 @@ impl Context<Cpu> for CpuContext {
 
     async fn copyout<T: bytemuck::AnyBitPattern>(
         &self,
-        buffer: impl BufferRef<Cpu, Buffer = CpuDenseBuffer>,
+        buffer: impl BufferRef<Cpu, Buffer = <Cpu as Backend>::GlobalGpuBuffer>,
     ) -> Result<Vec<T>, CpuError> {
         let (buffer, range) = buffer.parts();
         let bytes = unsafe {

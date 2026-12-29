@@ -1,6 +1,6 @@
 use crate::backends::{
     common::{
-        Backend,
+        Backend, RetainedBuffer,
         allocator::{
             bump::BumpAllocation,
             pool::{PoolAllocation, PoolAllocator},
@@ -22,8 +22,8 @@ impl Backend for Cpu {
     type Context = CpuContext;
     type CommandBuffer = CpuCommandBuffer;
     type DebugGroupSpan<'a> = &'a mut CpuCommandBufferEncoding;
-    type GlobalGpuBuffer = CpuDenseBuffer;
-    type GlobalBufferCpuGpu = CpuDenseBuffer;
+    type GlobalGpuBuffer = RetainedBuffer<CpuDenseBuffer>;
+    type GlobalBufferCpuGpu = RetainedBuffer<CpuDenseBuffer>;
     type ConstantBuffer = BumpAllocation<CpuDenseBuffer>;
     type ScratchBuffer = PoolAllocation<CpuDenseBuffer>;
     type SparseBuffer = !;

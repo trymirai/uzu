@@ -53,8 +53,12 @@ METAL_FUNC uint32_t mrope_axis_offset(
   return 0;
 }
 
-METAL_FUNC uint3 mrope_coordinates(const uzu::rope::RoPEGridParams grid, uint32_t position_offset, uint32_t row) {
-  const uint32_t cell = grid.first_cell + row;
+METAL_FUNC uint3
+mrope_coordinates(const uzu::rope::RoPEGridParams grid, uint32_t class_rows, uint32_t position_offset, uint32_t row) {
+  if (row < class_rows) {
+    return uint3(0);
+  }
+  const uint32_t cell = grid.first_cell + row - class_rows;
   const uint32_t grid_size = grid.grid_width * grid.grid_height;
   const uint2 patch = vision_patch_coordinates(cell % grid_size, grid.grid_width, grid.merge_size);
   return uint3(position_offset + cell / grid_size * metal::max(grid.grid_width, grid.grid_height), patch);

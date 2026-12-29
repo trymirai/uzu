@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use criterion::{BenchmarkId, Criterion, Throughput};
 use futures::executor::block_on;
 use half::bf16;
@@ -9,9 +7,8 @@ use uzu_engine_macros::uzu_bench;
 use crate::{
     backends::{
         common::{
-            Backend, BufferMut, CommandBufferCompleted, CommandBufferEncoding, CommandBufferExecutable,
-            CommandBufferPending, Context, CpuBuffer,
-            capture_matcher::CAPTURE_MATCHER,
+            Backend, BufferMut, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
+            CpuBuffer,
             gpu_types::moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
             kernel::{
                 Kernels,
@@ -23,7 +20,7 @@ use crate::{
     },
     tests::{
         helpers::{create_buffer_with_data, create_sign_buffer},
-        measurement::FlopsAndBytes,
+        measurement::{FlopsAndBytes, iter_encode_batches},
         moe::{ProjectionBuffers, ProjectionParameters},
         util::shared_metal_context,
     },
@@ -445,11 +442,10 @@ fn bench_moe_shape(
             RoutingWorkload::Independent => 4,
         };
         let pool = context.create_allocation_pool();
-        let allocate =
-            || pool.allocate(batch * model_dim * size_of::<bf16>(), |size| context.create_buffer_gpu(size)).unwrap();
+        let mut setup_cb = context.create_command_buffer(None, Some(pool.clone())).unwrap();
         let mut gpu_inputs: Vec<ScratchBuffer> = (0..input_count)
             .map(|index| {
-                let mut scratch = allocate();
+                let mut scratch = setup_cb.allocate_scratch(batch * model_dim * size_of::<bf16>()).unwrap();
                 scratch.copyin(&shape.routing_workload.input(&mut rng, batch, model_dim, index, input_count));
                 scratch
             })
@@ -457,7 +453,8 @@ fn bench_moe_shape(
         if matches!(shape.routing_workload, RoutingWorkload::Qwen4) {
             gpu_inputs.shuffle(&mut rng);
         }
-        let mut output = allocate();
+        let mut output = setup_cb.allocate_scratch(batch * model_dim * size_of::<bf16>()).unwrap();
+        drop(setup_cb);
         let ids_per_input = batch * (num_shared + shape.top_k as usize);
         let id_bytes = ids_per_input * size_of::<u32>();
         let id_range = |i: usize| i * id_bytes..(i + 1) * id_bytes;
@@ -480,7 +477,7 @@ fn bench_moe_shape(
         // Measure which experts the timed inputs select. Count each expert's weights once per dispatch.
         const DISPATCHES_PER_COMMAND_BUFFER: usize = 16;
         for start in (0..input_count).step_by(DISPATCHES_PER_COMMAND_BUFFER) {
-            let mut cb = context.create_command_buffer(Some(&group_name), None).unwrap();
+            let mut cb = context.create_command_buffer(Some(&group_name), Some(pool.clone())).unwrap();
             for i in start..(start + DISPATCHES_PER_COMMAND_BUFFER).min(input_count) {
                 encode(i, &mut expert_ids, &mut cb);
             }
@@ -512,21 +509,9 @@ fn bench_moe_shape(
         let bench_name = format!("{group_name}/{batch}");
         let mut step = 0usize;
         group.bench_function(id, |b| {
-            b.iter_custom(|mut iters| {
-                let mut total = Duration::ZERO;
-                while iters > 0 {
-                    let count = iters.min(DISPATCHES_PER_COMMAND_BUFFER as u64);
-                    let _capture = CAPTURE_MATCHER.capture::<Metal>(&context, &bench_name).unwrap();
-                    let mut cb = context.create_command_buffer(Some(&bench_name), None).unwrap();
-                    for _ in 0..count {
-                        encode(step, &mut expert_ids, &mut cb);
-                        step += 1;
-                    }
-                    let completed = block_on(cb.end_encoding().submit().wait_until_completed()).unwrap();
-                    total += completed.gpu_execution_time().unwrap();
-                    iters -= count;
-                }
-                total
+            iter_encode_batches::<Metal>(&context, Some(&pool), b, &bench_name, DISPATCHES_PER_COMMAND_BUFFER, |cb| {
+                encode(step, &mut expert_ids, cb);
+                step += 1;
             });
         });
     }

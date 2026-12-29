@@ -18,11 +18,12 @@ use rangemap::RangeSet;
 use crate::backends::{
     common::{
         Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferCompleted, CommandBufferEncoding,
-        CommandBufferExecutable, CommandBufferPending, Context, TimestampSpan, allocator::bump::BumpAllocator,
+        CommandBufferExecutable, CommandBufferPending, Context, GpuBuffer, RetainedBufferPool, TimestampSpan,
+        allocator::{block::BlockAllocation, bump::BumpAllocator},
     },
     metal::{
         Metal,
-        buffer::MetalBufferExt,
+        buffer::{MetalBufferExt, dense::MetalDenseBuffer},
         context::MetalContext,
         error::MetalError,
         kernel::{BlitCopyMetalKernel, BlitFillMetalKernel},
@@ -52,8 +53,9 @@ pub struct MetalCommandBufferEncoding {
     reads: RangeSet<u64>,
     writes: RangeSet<u64>,
     write_rows: Option<(u64, u64)>,
-    constant_allocator: Option<BumpAllocator<<Metal as Backend>::GlobalGpuBuffer>>,
+    constant_allocator: Option<BumpAllocator<BlockAllocation<MetalDenseBuffer>>>,
     allocation_pool: Arc<<Metal as Backend>::AllocationPool>,
+    retained_buffers: Option<RetainedBufferPool<BlockAllocation<MetalDenseBuffer>>>,
     pub(super) context: Arc<MetalContext>,
     timestamps: Option<MetalTimestampRecorder>,
     label: Option<String>,
@@ -100,6 +102,8 @@ impl MetalCommandBufferEncoding {
 
         let allocation_pool = allocation_pool.unwrap_or_else(|| context.create_allocation_pool());
 
+        let retained_buffers = RetainedBufferPool::new(context.next_command_buffer_id());
+
         Ok(Self {
             command_allocator,
             command_buffer,
@@ -110,10 +114,18 @@ impl MetalCommandBufferEncoding {
             write_rows: None,
             constant_allocator: Some(constant_allocator),
             allocation_pool,
+            retained_buffers: Some(retained_buffers),
             context,
             timestamps: None,
             label: name.map(str::to_owned),
         })
+    }
+
+    pub(super) fn retain_and_address(
+        &mut self,
+        buffer: &(impl GpuBuffer<Metal> + ?Sized),
+    ) -> u64 {
+        buffer.gpu_address_and_retain(self.retained_buffers.as_mut().unwrap())
     }
 
     pub(super) fn barrier(&mut self) {
@@ -174,14 +186,14 @@ impl CommandBufferEncoding<Metal> for MetalCommandBufferEncoding {
         size: usize,
     ) -> Result<<Metal as Backend>::ConstantBuffer, MetalError> {
         let alignment = usize::min(size, 64).next_power_of_two();
-        self.constant_allocator.as_mut().unwrap().allocate(size, alignment, |size| self.context.create_buffer_gpu(size))
+        self.constant_allocator.as_mut().unwrap().allocate(size, alignment, |size| self.context.allocate_block(size))
     }
 
     fn allocate_scratch(
         &mut self,
         size: usize,
     ) -> Result<<Metal as Backend>::ScratchBuffer, MetalError> {
-        self.allocation_pool.allocate(size, |size| self.context.create_buffer_gpu(size))
+        self.allocation_pool.allocate(size, |size| self.context.allocate_block(size))
     }
 
     fn encode_copy(
@@ -269,6 +281,7 @@ impl CommandBufferEncoding<Metal> for MetalCommandBufferEncoding {
             command_buffer: self.command_buffer.clone(),
             constant_allocator,
             allocation_pool: self.allocation_pool.clone(),
+            retained_buffers: self.retained_buffers.take().unwrap(),
             context: self.context.clone(),
             timestamps: self.timestamps.take(),
         }
@@ -318,8 +331,9 @@ impl Drop for MetalDebugGroupSpan<'_> {
 pub struct MetalCommandBufferExecutable {
     command_allocator: Retained<ProtocolObject<dyn MTL4CommandAllocator>>,
     command_buffer: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
-    constant_allocator: BumpAllocator<<Metal as Backend>::GlobalGpuBuffer>,
+    constant_allocator: BumpAllocator<BlockAllocation<MetalDenseBuffer>>,
     allocation_pool: Arc<<Metal as Backend>::AllocationPool>,
+    retained_buffers: RetainedBufferPool<BlockAllocation<MetalDenseBuffer>>,
     context: Arc<MetalContext>,
     timestamps: Option<MetalTimestampRecorder>,
 }
@@ -345,6 +359,7 @@ impl CommandBufferExecutable<Metal> for MetalCommandBufferExecutable {
 
         let constant_allocator = self.constant_allocator;
         let allocation_pool = self.allocation_pool.clone();
+        let retained_buffers = self.retained_buffers;
         let feedback_handler = move |feedback: &ProtocolObject<dyn MTL4CommitFeedback>| {
             let message = if let Some(error) = feedback.error() {
                 Err(MetalError::CommandBufferExecution(error.to_string()))
@@ -356,7 +371,7 @@ impl CommandBufferExecutable<Metal> for MetalCommandBufferExecutable {
             };
             let _ = sender.unbounded_send(message);
             context_clone.command_allocator_cache.lock().push(command_allocator.clone());
-            let _keep_alive = (&command_buffer, &constant_allocator, &allocation_pool);
+            let _keep_alive = (&command_buffer, &constant_allocator, &allocation_pool, &retained_buffers);
         };
 
         let options = MTL4CommitOptions::new();

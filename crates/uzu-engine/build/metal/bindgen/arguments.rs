@@ -484,7 +484,8 @@ fn emit_buffer_set(buffer: &BufferArgument) -> TokenStream {
     let name = &buffer.name;
     let buffer_index = buffer.buffer_index;
     let unconditional_set = quote! {
-        command_buffer.argument_table.set_address(#name.0.gpu_address() + #name.1.start as u64, #buffer_index);
+        let __dsl_addr = command_buffer.retain_and_address(#name.0) + #name.1.start as u64;
+        command_buffer.argument_table.set_address(__dsl_addr, #buffer_index);
     };
     match &buffer.condition {
         Some(condition) => {
@@ -535,12 +536,13 @@ fn emit_buffer_struct_deconstruct(arg: &BufferStructArgument) -> TokenStream {
                 buffer_ranges.push(quote! {
                     let #field_range = (#field_ref).map(|buffer| {
                         let (buffer, range) = crate::backends::common::BufferRef::parts(#buffer_ref);
-                        buffer.gpu_address_subrange(range)
+                        let base = command_buffer.retain_and_address(buffer);
+                        (base + range.start as u64)..(base + range.end as u64)
                     });
                 });
                 packed_fields.push(quote! { #field_ident: u64 });
                 packed_inits.push(quote! {
-                    #field_ident: #field_range.map_or(0, |range| range.start)
+                    #field_ident: #field_range.as_ref().map_or(0, |range| range.start)
                 });
             },
             GpuTypeStructFieldType::Scalar(ty) => {
@@ -621,7 +623,7 @@ fn emit_buffer_struct_accesses(arg: &BufferStructArgument) -> Vec<TokenStream> {
         let field_range = format_ident!("__dsl_range_{}_{}", value_name, field_ident);
         let expr = quote! {
             #field_range.map(|range| crate::backends::metal::command_buffer::Access {
-                range,
+                range: range.into(),
                 write: #write,
             })
         };

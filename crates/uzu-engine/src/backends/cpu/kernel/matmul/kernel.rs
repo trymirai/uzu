@@ -1,7 +1,7 @@
 use crate::{
     backends::{
         common::{
-            Backend, BufferMut, BufferRef, CpuBuffer, Kernels,
+            Backend, BufferMut, BufferRef, Kernels,
             gpu_types::{hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE, quantization::QuantizationMode},
             kernel::{
                 ActivationQuantization, ActivationTransform, TensorAddBiasKernel,
@@ -12,7 +12,6 @@ use crate::{
         },
         cpu::{
             Cpu,
-            buffer::CpuBufferExt,
             command_buffer::CpuCommandBufferEncoding,
             context::CpuContext,
             kernel::matmul::{
@@ -41,12 +40,27 @@ fn int8_a_data(
     scales: impl BufferRef<Cpu>,
     group_size: usize,
     code_layout: Int8CodeLayout,
+    command_buffer: &mut CpuCommandBufferEncoding,
 ) -> AData {
     let (values, values_range) = values.parts();
     let (scales, scales_range) = scales.parts();
     AData::Int8 {
-        values: SendPtr(values.cpu_address().as_ptr().cast::<u8>().cast_const().wrapping_byte_add(values_range.start)),
-        scales: SendPtr(scales.cpu_address().as_ptr().cast::<u8>().cast_const().wrapping_byte_add(scales_range.start)),
+        values: SendPtr(
+            command_buffer
+                .retain_and_address(values)
+                .as_ptr()
+                .cast::<u8>()
+                .cast_const()
+                .wrapping_byte_add(values_range.start),
+        ),
+        scales: SendPtr(
+            command_buffer
+                .retain_and_address(scales)
+                .as_ptr()
+                .cast::<u8>()
+                .cast_const()
+                .wrapping_byte_add(scales_range.start),
+        ),
         group_size,
         code_layout,
     }
@@ -139,7 +153,12 @@ impl MatmulKernel<Cpu> for MatmulCpuKernel {
                 let (values, range) = values.parts();
                 let byte_offset = range.start + offset;
                 AData::FullPrecision(SendPtr(
-                    values.cpu_address().as_ptr().cast::<u8>().cast_const().wrapping_byte_add(byte_offset),
+                    command_buffer
+                        .retain_and_address(values)
+                        .as_ptr()
+                        .cast::<u8>()
+                        .cast_const()
+                        .wrapping_byte_add(byte_offset),
                 ))
             },
             MatmulA::Int8Symmetric {
@@ -176,7 +195,7 @@ impl MatmulKernel<Cpu> for MatmulCpuKernel {
                         reason: "symmetric int8 activations require compatible quantized or tail-biting weights",
                     });
                 }
-                int8_a_data(values, scales, a_group_size as usize, code_layout)
+                int8_a_data(values, scales, a_group_size as usize, code_layout, command_buffer)
             },
             // Trellis activations carry one scale per row, so the whole K row is one group.
             MatmulA::OpenTrellis {
@@ -196,7 +215,7 @@ impl MatmulKernel<Cpu> for MatmulCpuKernel {
                         reason: "Kronecker-prepared input requires open trellis weights",
                     });
                 }
-                int8_a_data(values, scales, k_u, Int8CodeLayout::Sequential)
+                int8_a_data(values, scales, k_u, Int8CodeLayout::Sequential, command_buffer)
             },
             MatmulA::PackedHalf {
                 ..
@@ -209,20 +228,30 @@ impl MatmulKernel<Cpu> for MatmulCpuKernel {
                 });
             },
         };
-        let bias_ptr = bias_buffer.map(|bias| SendPtr(bias.cpu_ptr().as_ptr().cast::<u8>().cast_const()));
+        let bias_ptr =
+            bias_buffer.map(|bias| SendPtr(command_buffer.retain_and_address(bias).as_ptr().cast::<u8>().cast_const()));
         let gather_window = gather.map(|gather| {
             let (indices, range) = gather.indices.parts();
             (
-                SendPtr(indices.cpu_address().as_ptr().cast::<u32>().cast_const().wrapping_byte_add(range.start)),
+                SendPtr(
+                    command_buffer
+                        .retain_and_address(indices)
+                        .as_ptr()
+                        .cast::<u32>()
+                        .cast_const()
+                        .wrapping_byte_add(range.start),
+                ),
                 gather.first_row as usize,
                 gather.row_count as usize,
             )
         });
         let (d_buffer, d_range) = d.reborrow().parts();
-        let d_ptr = SendPtrMut(d_buffer.cpu_address().as_ptr().cast::<u8>().wrapping_byte_add(d_range.start));
+        let d_ptr = SendPtrMut(
+            command_buffer.retain_and_address(d_buffer).as_ptr().cast::<u8>().wrapping_byte_add(d_range.start),
+        );
 
         let weight_rows = gather.filter(|_| b_transpose).map_or(n, |g| g.row_count) as usize;
-        let weight_data = WeightData::from_b(b, b_leading_dimension, b_transpose, k_u, weight_rows)?;
+        let weight_data = WeightData::from_b(b, b_leading_dimension, b_transpose, k_u, weight_rows, command_buffer)?;
 
         let weights_data_type = self.weights_data_type;
         let input_data_type = self.input_data_type;

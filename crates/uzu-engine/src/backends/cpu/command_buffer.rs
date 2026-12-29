@@ -1,4 +1,6 @@
 use std::{
+    os::raw::c_void,
+    ptr::NonNull,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -9,7 +11,8 @@ use crate::{
     backends::{
         common::{
             Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferCompleted, CommandBufferEncoding,
-            CommandBufferExecutable, CommandBufferPending, TimestampSpan, allocator::bump::BumpAllocator,
+            CommandBufferExecutable, CommandBufferPending, GpuBuffer, RetainedBufferPool, TimestampSpan,
+            allocator::bump::BumpAllocator,
         },
         cpu::{
             Cpu,
@@ -34,6 +37,7 @@ pub struct CpuCommandBufferEncoding {
     commands: Vec<Box<dyn FnOnce() + Send>>,
     constant_allocator: BumpAllocator<CpuDenseBuffer>,
     allocation_pool: Arc<<Cpu as Backend>::AllocationPool>,
+    retained_buffers: RetainedBufferPool<CpuDenseBuffer>,
     context: Arc<CpuContext>,
 }
 
@@ -43,12 +47,21 @@ impl CpuCommandBufferEncoding {
         constant_allocator: BumpAllocator<CpuDenseBuffer>,
         allocation_pool: Arc<<Cpu as Backend>::AllocationPool>,
     ) -> CpuCommandBufferEncoding {
+        let retained_buffers = RetainedBufferPool::new(context.next_command_buffer_id());
         CpuCommandBufferEncoding {
             commands: Vec::new(),
             constant_allocator,
             allocation_pool,
+            retained_buffers,
             context,
         }
+    }
+
+    pub(super) fn retain_and_address(
+        &mut self,
+        buffer: &(impl GpuBuffer<Cpu> + ?Sized),
+    ) -> NonNull<c_void> {
+        buffer.cpu_address_and_retain(&mut self.retained_buffers)
     }
 
     pub fn push_command(
@@ -88,8 +101,8 @@ impl CommandBufferEncoding<Cpu> for CpuCommandBufferEncoding {
         let (dst, dst_range) = dst.parts();
         assert_eq!(src_range.iter().len(), dst_range.iter().len());
 
-        let src_ptr = SendPtr(unsafe { src.cpu_address().as_ptr().cast::<u8>().add(src_range.start) });
-        let dst_ptr = SendPtrMut(unsafe { dst.cpu_address().as_ptr().cast::<u8>().add(dst_range.start) });
+        let src_ptr = SendPtr(unsafe { self.retain_and_address(src).as_ptr().cast::<u8>().add(src_range.start) });
+        let dst_ptr = SendPtrMut(unsafe { self.retain_and_address(dst).as_ptr().cast::<u8>().add(dst_range.start) });
 
         self.push_command(move || unsafe {
             std::ptr::copy(src_ptr.as_ptr(), dst_ptr.as_ptr(), src_range.iter().len());
@@ -103,7 +116,7 @@ impl CommandBufferEncoding<Cpu> for CpuCommandBufferEncoding {
     ) {
         let (dst, range) = dst.parts();
         let size = range.iter().len();
-        let dst = SendPtrMut(unsafe { dst.cpu_address().as_ptr().cast::<u8>().add(range.start) });
+        let dst = SendPtrMut(unsafe { self.retain_and_address(dst).as_ptr().cast::<u8>().add(range.start) });
         self.push_command(move || unsafe {
             dst.as_ptr().write_bytes(value, size);
         });
@@ -132,6 +145,7 @@ impl CommandBufferEncoding<Cpu> for CpuCommandBufferEncoding {
             commands: self.commands,
             constant_allocator: self.constant_allocator,
             allocation_pool: self.allocation_pool,
+            retained_buffers: self.retained_buffers,
             context: self.context,
         }
     }
@@ -141,6 +155,7 @@ pub struct CpuCommandBufferExecutable {
     commands: Vec<Box<dyn FnOnce() + Send>>,
     constant_allocator: BumpAllocator<CpuDenseBuffer>,
     allocation_pool: Arc<<Cpu as Backend>::AllocationPool>,
+    retained_buffers: RetainedBufferPool<CpuDenseBuffer>,
     context: Arc<CpuContext>,
 }
 
@@ -167,6 +182,7 @@ impl CommandBufferExecutable<Cpu> for CpuCommandBufferExecutable {
 
                 let _ = return_sender.send(completed);
                 drop(self.constant_allocator);
+                drop(self.retained_buffers);
             }))
             .unwrap();
 

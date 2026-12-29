@@ -4,7 +4,7 @@ use metal::{MTLBuffer, MTLDevice, MTLDeviceExt, MTLResidencySet, MTLResidencySet
 use objc2::{rc::Retained, runtime::ProtocolObject};
 
 use crate::backends::{
-    common::{Buffer, CpuBuffer, GlobalBufferCpuGpu, GlobalGpuBuffer, GpuBuffer, allocator::block::BlockAllocation},
+    common::{Buffer, CpuBuffer, GlobalBufferCpuGpu, GpuBuffer, RetainedBuffer, allocator::block::BlockAllocation},
     metal::{Metal, context::MetalContext, error::MetalError},
 };
 
@@ -61,9 +61,7 @@ impl CpuBuffer<Metal> for MetalDenseBuffer {
     }
 }
 
-impl GlobalGpuBuffer<Metal> for BlockAllocation<MetalDenseBuffer> {}
-
-impl GlobalBufferCpuGpu<Metal> for BlockAllocation<MetalDenseBuffer> {
+impl GlobalBufferCpuGpu<Metal> for RetainedBuffer<BlockAllocation<MetalDenseBuffer>> {
     fn handoff(self) -> Result<Self, MetalError> {
         Ok(self)
     }

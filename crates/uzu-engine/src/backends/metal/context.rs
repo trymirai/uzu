@@ -3,7 +3,7 @@ use std::{
     path::Path,
     sync::{
         Arc, OnceLock, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -17,8 +17,11 @@ use parking_lot::Mutex;
 
 use crate::backends::{
     common::{
-        Backend, BufferRef, Context, CpuBuffer, DeviceCapabilities,
-        allocator::{block::BlockAllocator, pool::PoolAllocator},
+        Backend, BufferRef, Context, CpuBuffer, DeviceCapabilities, RetainedBuffer,
+        allocator::{
+            block::{BlockAllocation, BlockAllocator},
+            pool::PoolAllocator,
+        },
         capture_matcher::CAPTURE_MATCHER,
     },
     metal::{
@@ -56,6 +59,7 @@ pub struct MetalContext {
     pub(super) block_allocator: Arc<BlockAllocator<MetalDenseBuffer>>,
     pub(super) heaps: Arc<MetalHeaps>,
     pub(super) peak_memory_usage: Arc<AtomicUsize>,
+    next_command_buffer_id: AtomicU64,
     pub(super) command_allocator_cache: Mutex<Vec<Retained<ProtocolObject<dyn MTL4CommandAllocator>>>>,
     library_cache: Mutex<HashMap<usize, Retained<ProtocolObject<dyn MTLLibrary>>>>,
     pipeline_cache: Mutex<HashMap<String, Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
@@ -66,6 +70,17 @@ pub struct MetalContext {
 }
 
 impl MetalContext {
+    pub(super) fn next_command_buffer_id(&self) -> u64 {
+        self.next_command_buffer_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(super) fn allocate_block(
+        &self,
+        size: usize,
+    ) -> Result<BlockAllocation<MetalDenseBuffer>, MetalError> {
+        self.block_allocator.allocate(size, |size| MetalDenseBuffer::new(&self.weak_self.upgrade().unwrap(), size))
+    }
+
     pub(super) fn gpu_clock(&self) -> &MetalGpuClock {
         self.gpu_clock.get_or_init(|| MetalGpuClock::sample(&self.device))
     }
@@ -188,6 +203,7 @@ impl Context<Metal> for MetalContext {
             block_allocator,
             heaps,
             peak_memory_usage,
+            next_command_buffer_id: AtomicU64::new(1),
             command_allocator_cache: Mutex::new(Vec::with_capacity(32)),
             library_cache: Mutex::new(HashMap::new()),
             pipeline_cache: Mutex::new(HashMap::new()),
@@ -214,14 +230,14 @@ impl Context<Metal> for MetalContext {
         &self,
         size: usize,
     ) -> Result<<Metal as Backend>::GlobalGpuBuffer, MetalError> {
-        self.block_allocator.allocate(size, |size| MetalDenseBuffer::new(&self.weak_self.upgrade().unwrap(), size))
+        Ok(RetainedBuffer::new(self.allocate_block(size)?))
     }
 
     fn create_buffer_cpu_gpu(
         &self,
         size: usize,
     ) -> Result<<Metal as Backend>::GlobalBufferCpuGpu, MetalError> {
-        self.block_allocator.allocate(size, |size| MetalDenseBuffer::new(&self.weak_self.upgrade().unwrap(), size))
+        Ok(RetainedBuffer::new(self.allocate_block(size)?))
     }
 
     fn create_sparse_buffer(

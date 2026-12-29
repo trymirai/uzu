@@ -150,9 +150,10 @@ struct IntegerSchedule {
           right_scale_column_start =
               clamp_group_output_column(right_scale_column_start, metadata_context.padded_output_count);
         }
-        scales[tile_n] = *reinterpret_cast<const device ScaleVector*>(
+        const auto scale_ptr = reinterpret_cast<const device ScaleVector*>(
             right.scales + right_group_index * metadata_context.right_scale_group_stride + right_scale_column_start
         );
+        scales[tile_n] = right.stream_weights ? load_cache_control<CachePolicy::BypassL1L2>(scale_ptr) : *scale_ptr;
         if constexpr (HAS_BIAS) {
           const auto biases = *reinterpret_cast<const device ScaleVector*>(
               right.bias() + right_group_index * metadata_context.right_scale_group_stride + right_scale_column_start
