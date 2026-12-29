@@ -30,13 +30,13 @@ use uzu::{
 };
 use uzu_engine::mongrelkv::{
     MongrelKVConfig, MongrelKVError, MongrelKVRequest, VerifiedMongrelKVPage, load_and_verify_page, parse_rope_style,
-    standard_prefix_cache_salt,
+    standard_prefix_cache_salt, verify_loaded_bytes,
 };
 
 use crate::{
     common::thinking::ThinkingSupport,
     server::{
-        ServerState,
+        MongrelKVPageStore, ServerState,
         chat_tool_calls::{
             OaiTool, OaiToolCall, ToolCallStreamer, ToolParameterTypes, backfill_tool_result_names, choose_tools,
             coerce_tool_call, insert_tools_message, oai_tool_call, parse_parameter_text, reply_tool_calls,
@@ -55,6 +55,7 @@ pub struct ChatState {
     pub prefix_cache: bool,
     pub mongrel_kv_config: Arc<MongrelKVConfig>,
     pub mongrel_kv_validator: Option<MongrelKVValidator>,
+    pub mongrel_kv_page_store: Arc<MongrelKVPageStore>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -146,7 +147,10 @@ pub struct ChatCompletionRequest {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OaiMongrelKVRequest {
-    pub page_path: String,
+    #[serde(default)]
+    pub page_path: Option<String>,
+    #[serde(default)]
+    pub page_handle: Option<String>,
     #[serde(default)]
     pub pos_offset: u32,
     #[serde(default)]
@@ -235,10 +239,65 @@ pub(crate) fn extract_effective_system_prompt(messages: &[OaiMessage]) -> Result
     Ok(effective)
 }
 
+pub(crate) fn reject_thinking_for_mongrel_kv(request: &ChatCompletionRequest) -> Result<(), MongrelKVRequestError> {
+    if let Some(val) = &request.enable_thinking {
+        let disallowed = match val {
+            serde_json::Value::Bool(b) => *b,
+            serde_json::Value::Null => false,
+            _ => true,
+        };
+        if disallowed {
+            return Err(MongrelKVRequestError {
+                code: "invalid_mongrel_kv_request",
+                message: "enable_thinking cannot be enabled on MongrelKV turns".to_string(),
+            });
+        }
+    }
+    if let Some(val) = &request.reasoning_effort {
+        let disallowed = match val {
+            serde_json::Value::Null => false,
+            serde_json::Value::String(s) => !matches!(s.trim().to_ascii_lowercase().as_str(), "" | "none" | "off"),
+            _ => true,
+        };
+        if disallowed {
+            return Err(MongrelKVRequestError {
+                code: "invalid_mongrel_kv_request",
+                message: "reasoning_effort cannot enable thinking on MongrelKV turns".to_string(),
+            });
+        }
+    }
+    if let Some(serde_json::Value::Object(map)) = &request.chat_template_kwargs
+        && let Some(val) = map.get("enable_thinking")
+    {
+        let disallowed = match val {
+            serde_json::Value::Bool(b) => *b,
+            serde_json::Value::Null => false,
+            _ => true,
+        };
+        if disallowed {
+            return Err(MongrelKVRequestError {
+                code: "invalid_mongrel_kv_request",
+                message: "chat_template_kwargs.enable_thinking cannot be enabled on MongrelKV turns".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn parse_and_verify_mongrel_kv(
     raw: &serde_json::Value,
     messages: &[OaiMessage],
     config: &MongrelKVConfig,
+) -> Result<Arc<VerifiedMongrelKVPage>, MongrelKVRequestError> {
+    parse_and_verify_mongrel_kv_with_store(raw, messages, config, None)
+}
+
+pub(crate) fn parse_and_verify_mongrel_kv_with_store(
+    raw: &serde_json::Value,
+    messages: &[OaiMessage],
+    config: &MongrelKVConfig,
+    page_store: Option<&MongrelKVPageStore>,
 ) -> Result<Arc<VerifiedMongrelKVPage>, MongrelKVRequestError> {
     if !config.is_enabled() {
         return Err(MongrelKVRequestError {
@@ -250,6 +309,14 @@ pub(crate) fn parse_and_verify_mongrel_kv(
         code: "invalid_mongrel_kv_request",
         message: format!("invalid mongrel_kv request object: {error}"),
     })?;
+    let has_path = parsed.page_path.as_deref().is_some_and(|p| !p.trim().is_empty());
+    let has_handle = parsed.page_handle.as_deref().is_some_and(|h| !h.trim().is_empty());
+    if has_path == has_handle {
+        return Err(MongrelKVRequestError {
+            code: "invalid_mongrel_kv_request",
+            message: "mongrel_kv must specify exactly one non-empty `page_path` or `page_handle`".to_string(),
+        });
+    }
     if parsed.pos_offset != 0 {
         return Err(MongrelKVRequestError {
             code: "unsupported_mongrel_kv_pos_offset",
@@ -282,20 +349,7 @@ pub(crate) fn parse_and_verify_mongrel_kv(
             code: "invalid_mongrel_kv_request",
             message: error.to_string(),
         })?;
-    let request = MongrelKVRequest {
-        page_path: PathBuf::from(parsed.page_path),
-        pos_offset: parsed.pos_offset,
-        tenant_id: parsed.tenant_id,
-        system_prompt_sha256: Some(actual_sys_sha),
-        base_fingerprint: parsed.base_fingerprint,
-        captured_token_origin: parsed.captured_token_origin,
-        expected_crc32: parsed.expected_crc32,
-        expected_sha256: parsed.expected_sha256,
-        rope_base: parsed.rope_base,
-        rope_dim: parsed.rope_dim,
-        rope_style,
-    };
-    load_and_verify_page(&request, config).map(Arc::new).map_err(|error| {
+    let map_mk_error = |error: MongrelKVError| {
         let code = match &error {
             MongrelKVError::Disabled => "mongrel_kv_disabled",
             MongrelKVError::Security(_) => "mongrel_kv_security_error",
@@ -314,7 +368,50 @@ pub(crate) fn parse_and_verify_mongrel_kv(
             code,
             message: error.to_string(),
         }
-    })
+    };
+    if let Some(handle) = parsed.page_handle.as_deref().filter(|h| !h.trim().is_empty()) {
+        let Some(store) = page_store else {
+            return Err(MongrelKVRequestError {
+                code: "mongrel_kv_disabled",
+                message: "MongrelKV page cache is unavailable".to_string(),
+            });
+        };
+        let tenant = parsed.tenant_id.as_deref().unwrap_or("default");
+        let cached = store.get(tenant, handle).map_err(|(code, message)| MongrelKVRequestError {
+            code,
+            message,
+        })?;
+        let request = MongrelKVRequest {
+            page_path: PathBuf::new(),
+            pos_offset: parsed.pos_offset,
+            tenant_id: Some(tenant.to_string()),
+            system_prompt_sha256: Some(actual_sys_sha),
+            base_fingerprint: parsed.base_fingerprint,
+            captured_token_origin: parsed.captured_token_origin,
+            expected_crc32: parsed.expected_crc32,
+            expected_sha256: parsed.expected_sha256.or(Some(cached.sha256)),
+            rope_base: parsed.rope_base,
+            rope_dim: parsed.rope_dim,
+            rope_style,
+        };
+        return verify_loaded_bytes(&cached.blob, None, None, &request, config, &config.security_policy)
+            .map(Arc::new)
+            .map_err(map_mk_error);
+    }
+    let request = MongrelKVRequest {
+        page_path: PathBuf::from(parsed.page_path.unwrap_or_default()),
+        pos_offset: parsed.pos_offset,
+        tenant_id: parsed.tenant_id,
+        system_prompt_sha256: Some(actual_sys_sha),
+        base_fingerprint: parsed.base_fingerprint,
+        captured_token_origin: parsed.captured_token_origin,
+        expected_crc32: parsed.expected_crc32,
+        expected_sha256: parsed.expected_sha256,
+        rope_base: parsed.rope_base,
+        rope_dim: parsed.rope_dim,
+        rope_style,
+    };
+    load_and_verify_page(&request, config).map(Arc::new).map_err(map_mk_error)
 }
 
 pub(crate) fn request_isolation_salt(
@@ -1584,12 +1681,21 @@ pub async fn handle_chat_completions(
 
     let verified_page = match &request.mongrel_kv {
         Some(raw) => {
+            if let Err(error) = reject_thinking_for_mongrel_kv(&request) {
+                log.fail(&error.message);
+                return invalid_request_response("mongrel_kv", error.code, error.message);
+            }
             if request.messages.iter().any(OaiMessage::has_image) {
                 let detail = "mongrel_kv cannot be combined with image content parts".to_string();
                 log.fail(&detail);
                 return invalid_request_response("mongrel_kv", "unsupported_mongrel_kv_multimodal", detail);
             }
-            match parse_and_verify_mongrel_kv(raw, &request.messages, &chat.mongrel_kv_config) {
+            match parse_and_verify_mongrel_kv_with_store(
+                raw,
+                &request.messages,
+                &chat.mongrel_kv_config,
+                Some(&chat.mongrel_kv_page_store),
+            ) {
                 Ok(page) => {
                     let Some(validator) = chat.mongrel_kv_validator.as_ref() else {
                         let detail = "MongrelKV hydration is only supported on local token backends".to_string();

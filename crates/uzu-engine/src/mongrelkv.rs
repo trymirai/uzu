@@ -29,7 +29,7 @@ use std::{
 use mongrelkv::{
     CascadeStatePage, MAX_HYBRID_PAGE_BYTES, MAX_MANIFEST_BYTES, MAX_MKKV_BLOB_BYTES, MHSP_LAYER_TYPE_GDN,
     MHSP_LAYER_TYPE_QSA, MemoryPageManifest, MkkvPage, PageFormat, PageSecurityPolicy, PartialRopeDeltaTable,
-    Qwen4StatePage, RopeStyle, decode_mkkv, dequantize_hybrid_kv_to_f32, dequantize_mkkv_layer_to_f32,
+    Qwen4StatePage, RopeStyle, decode_mkkv_with_options, dequantize_hybrid_kv_to_f32, dequantize_mkkv_layer_to_f32,
     escape_standard_cache_salt, parse_manifest_json, read_confined_file, sha256_hex,
     try_compute_prefix_cache_isolation_salt, verify_page_security,
 };
@@ -89,6 +89,8 @@ pub struct MongrelKVConfig {
     pub default_rope_dim: Option<usize>,
     /// RoPE pairing convention for `MKKV` key rebasing (default: `Gemma4Proportional`).
     pub default_rope_style: RopeStyle,
+    /// Enforce strict Bolt E4B layer/head-dim geometry when decoding `MKKV` pages (default: `false`).
+    pub strict_bolt_geometry: bool,
 }
 
 impl Default for MongrelKVConfig {
@@ -100,6 +102,7 @@ impl Default for MongrelKVConfig {
             default_rope_base: None,
             default_rope_dim: None,
             default_rope_style: RopeStyle::Gemma4Proportional,
+            strict_bolt_geometry: false,
         }
     }
 }
@@ -413,7 +416,7 @@ pub fn verify_loaded_bytes(
 
     match format {
         PageFormat::Mkkv => {
-            let page = decode_mkkv(blob)?;
+            let page = decode_mkkv_with_options(blob, config.strict_bolt_geometry)?;
             verify_page_security(
                 blob,
                 effective_policy,
@@ -1137,7 +1140,20 @@ pub fn validate_verified_against_transformer<B: Backend>(
                 )));
             }
             let expected_gdn_c = page.header.gdn_c()? as u32;
+            if page.header.vocab > 0 {
+                let vocab_i64 = i64::from(page.header.vocab);
+                for &tok in &page.tok_hist {
+                    if i64::from(tok) < 0 || i64::from(tok) >= vocab_i64 {
+                        return Err(MongrelKVError::Validation(format!(
+                            "MHSP tok_hist token id {tok} out of [0, {}) bounds",
+                            page.header.vocab
+                        )));
+                    }
+                }
+            }
             let mut seen_layers = BTreeSet::new();
+            let mut seen_qsa = 0u32;
+            let mut seen_gdn = 0u32;
             for layer_state in &page.layers {
                 let row = &layer_state.row;
                 let layer_idx = usize::from(row.layer_id);
@@ -1202,6 +1218,7 @@ pub fn validate_verified_against_transformer<B: Backend>(
                                 expected_gdn_c,
                             )));
                         }
+                        seen_gdn += 1;
                     },
                     MHSP_LAYER_TYPE_QSA => {
                         if layer_state.indexer.is_some() {
@@ -1260,6 +1277,7 @@ pub fn validate_verified_against_transformer<B: Backend>(
                                 limit: rope.max_sequence_length,
                             });
                         }
+                        seen_qsa += 1;
                     },
                     other_type => {
                         return Err(MongrelKVError::UnsupportedArchitecture(format!(
@@ -1269,11 +1287,13 @@ pub fn validate_verified_against_transformer<B: Backend>(
                     },
                 }
             }
-            if seen_layers.len() != layers.len() {
+            if seen_layers.len() != layers.len() || seen_qsa != page.header.n_qsa || seen_gdn != page.header.n_gdn {
                 return Err(MongrelKVError::GeometryMismatch(format!(
-                    "MHSP page populated {} of {} model layers",
+                    "MHSP layer counts (total={}, qsa={seen_qsa}, gdn={seen_gdn}) disagree with model/header (total={}, qsa={}, gdn={})",
                     seen_layers.len(),
-                    layers.len()
+                    layers.len(),
+                    page.header.n_qsa,
+                    page.header.n_gdn
                 )));
             }
             Ok(())
@@ -1553,9 +1573,23 @@ fn stage_mhsp_hydration<B: Backend>(
             .checked_sub(1)
             .ok_or_else(|| MongrelKVError::Validation("MHSP gdn_dconv must be >= 1".to_string()))? as usize;
 
+    if page.header.vocab > 0 {
+        let vocab_i64 = i64::from(page.header.vocab);
+        for &tok in &page.tok_hist {
+            if i64::from(tok) < 0 || i64::from(tok) >= vocab_i64 {
+                return Err(MongrelKVError::Validation(format!(
+                    "MHSP tok_hist token id {tok} out of [0, {}) bounds",
+                    page.header.vocab
+                )));
+            }
+        }
+    }
+
     let mut staged_attention = Vec::new();
     let mut staged_deltanet = Vec::new();
     let mut seen_layers = BTreeSet::new();
+    let mut seen_qsa = 0u32;
+    let mut seen_gdn = 0u32;
 
     for layer_state in &page.layers {
         let row = &layer_state.row;
@@ -1664,6 +1698,7 @@ fn stage_mhsp_hydration<B: Backend>(
                     conv_state_cd,
                     ssm_state_nv_dv_dk: ssm_fp32.clone(),
                 });
+                seen_gdn += 1;
             },
             MHSP_LAYER_TYPE_QSA => {
                 if layer_state.indexer.is_some() {
@@ -1768,6 +1803,7 @@ fn stage_mhsp_hydration<B: Backend>(
                     layout: attention.kv_layout(),
                     packed_kv_f32,
                 });
+                seen_qsa += 1;
             },
             other_type => {
                 return Err(MongrelKVError::UnsupportedArchitecture(format!(
@@ -1778,11 +1814,13 @@ fn stage_mhsp_hydration<B: Backend>(
         }
     }
 
-    if seen_layers.len() != layers.len() {
+    if seen_layers.len() != layers.len() || seen_qsa != page.header.n_qsa || seen_gdn != page.header.n_gdn {
         return Err(MongrelKVError::GeometryMismatch(format!(
-            "MHSP page populated {} of {} model layers",
+            "MHSP layer counts (total={}, qsa={seen_qsa}, gdn={seen_gdn}) disagree with model/header (total={}, qsa={}, gdn={})",
             seen_layers.len(),
-            layers.len()
+            layers.len(),
+            page.header.n_qsa,
+            page.header.n_gdn
         )));
     }
 

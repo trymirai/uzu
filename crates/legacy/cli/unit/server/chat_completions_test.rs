@@ -1144,3 +1144,117 @@ fn mongrel_kv_chsp_returns_http_400_unsupported_architecture() {
         .expect_err("CHSP must fail closed");
     assert_eq!(err.code, "unsupported_mongrel_kv_architecture");
 }
+
+#[test]
+fn mongrel_kv_non_bolt_page_store_props_and_thinking_rejection() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+    use mongrelkv::{
+        KvQuantKind, MkkvLayer, MkkvPage, MongrelKvScope, encode_mkkv_v2_with_options, quantize_mkkv_tensor,
+    };
+
+    use crate::server::mongrelkv_pages::{MongrelKVPageStore, build_props};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = MongrelKVConfig {
+        allowed_page_dirs: vec![dir.path().to_path_buf()],
+        ..MongrelKVConfig::default()
+    };
+
+    // 1. Non-Bolt MKKV page (n_kv_heads=4, head_dim=128) decodes cleanly when strict_bolt_geometry=false!
+    let n_tokens = 2u32;
+    let n_kv_heads = 4u16;
+    let hd = 128u16;
+    let elems = (n_tokens as usize) * usize::from(n_kv_heads) * usize::from(hd);
+    let mut layers = Vec::new();
+    for lid in [5u16, 11, 17, 23] {
+        let k: Vec<f32> = (0..elems).map(|i| ((i + usize::from(lid)) % 64) as f32 * 0.01).collect();
+        let v: Vec<f32> = (0..elems).map(|i| -(((i + usize::from(lid)) % 64) as f32 * 0.01)).collect();
+        let (k_data, k_scales_f16) = quantize_mkkv_tensor(&k, KvQuantKind::Int8Group32).unwrap();
+        let (v_data, v_scales_f16) = quantize_mkkv_tensor(&v, KvQuantKind::Int8Group32).unwrap();
+        layers.push(MkkvLayer {
+            layer_id: lid,
+            head_dim: hd,
+            is_global: true,
+            quant: Some(KvQuantKind::Int8Group32),
+            k_data,
+            v_data,
+            k_scales_f16,
+            v_scales_f16,
+        });
+    }
+    let page = MkkvPage {
+        scope: MongrelKvScope::Fa5To23GlobalOnly,
+        quant: KvQuantKind::Int8Group32,
+        group_size: 0,
+        n_tokens,
+        n_kv_heads,
+        is_mixed_v2: true,
+        layers,
+    };
+    let blob = encode_mkkv_v2_with_options(&page, false).unwrap();
+
+    // 2. Bounded tenant-scoped MongrelKVPageStore put/get/delete + /props capability advertisement.
+    let store = MongrelKVPageStore::new();
+    let props_dis = build_props("test-model", &MongrelKVConfig::default(), true, &store);
+    assert!(!props_dis.supports_mongrel_kv);
+    assert_eq!(props_dis.mongrel_kv_format, "none");
+
+    let summary = store.put("tenant-a", Some("non-bolt-h1"), blob.clone(), false).unwrap();
+    assert!(summary.stored);
+    assert_eq!(summary.page_handle, "non-bolt-h1");
+    assert_eq!(summary.format, "mkkv");
+    assert_eq!(summary.n_tokens, 2);
+    assert_eq!(summary.n_layers, 4);
+
+    let props_en = build_props("test-model", &cfg, true, &store);
+    assert!(props_en.supports_mongrel_kv);
+    assert!(props_en.supports_mongrel_kv_v2);
+    assert!(props_en.supports_mongrel_kv_hybrid);
+    assert!(props_en.supports_mongrel_kv_page_cache);
+    assert!(props_en.supports_mongrel_kv_binary_put);
+    assert_eq!(props_en.cached_pages, 1);
+
+    // 3. Tenant-isolated page_handle resolution via parse_and_verify_mongrel_kv_with_store.
+    let ok = parse_and_verify_mongrel_kv_with_store(
+        &serde_json::json!({ "page_handle": "non-bolt-h1", "tenant_id": "tenant-a" }),
+        &[],
+        &cfg,
+        Some(&store),
+    )
+    .expect("owning tenant must resolve cached non-Bolt page_handle");
+    assert_eq!(ok.n_tokens, 2);
+
+    let cross = parse_and_verify_mongrel_kv_with_store(
+        &serde_json::json!({ "page_handle": "non-bolt-h1", "tenant_id": "tenant-b" }),
+        &[],
+        &cfg,
+        Some(&store),
+    )
+    .expect_err("cross-tenant handle lookup must fail closed");
+    assert_eq!(cross.code, "invalid_mongrel_kv_request");
+
+    assert!(!store.delete("tenant-b", "non-bolt-h1").unwrap());
+    assert!(store.delete("tenant-a", "non-bolt-h1").unwrap());
+    assert!(store.is_empty());
+
+    // 4. Thinking/reasoning parameters fail closed on MongrelKV turns.
+    let mut bad_req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "messages": [{ "role": "user", "content": "hi" }],
+        "enable_thinking": true,
+        "mongrel_kv": { "page_handle": "h1" }
+    }))
+    .unwrap();
+    assert!(reject_thinking_for_mongrel_kv(&bad_req).is_err());
+
+    bad_req.enable_thinking = Some(serde_json::Value::Bool(false));
+    bad_req.reasoning_effort = Some(serde_json::json!("high"));
+    assert!(reject_thinking_for_mongrel_kv(&bad_req).is_err());
+
+    bad_req.reasoning_effort = Some(serde_json::json!("none"));
+    bad_req.chat_template_kwargs = Some(serde_json::json!({ "enable_thinking": true }));
+    assert!(reject_thinking_for_mongrel_kv(&bad_req).is_err());
+
+    bad_req.chat_template_kwargs = Some(serde_json::json!({ "enable_thinking": false }));
+    reject_thinking_for_mongrel_kv(&bad_req).expect("thinking=false + effort=none allowed");
+    let _ = B64.encode(&blob);
+}

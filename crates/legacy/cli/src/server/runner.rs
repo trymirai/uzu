@@ -14,7 +14,8 @@ use uzu_engine::mongrelkv::MongrelKVConfig;
 use crate::{
     common::thinking::ThinkingSupport,
     server::{
-        ChatState, DecisionState, ServerState, handle_chat_completions, handle_decisions, handle_models,
+        ChatState, DecisionState, MongrelKVPageStore, ServerState, handle_chat_completions, handle_decisions,
+        handle_delete_mongrelkv_page, handle_health, handle_models, handle_props, handle_put_mongrelkv_page,
         handle_system_one,
         log::{self, FileLogger, RequestLoggingFairing},
     },
@@ -86,7 +87,7 @@ pub async fn run_server(
         };
         let rocket = rocket
             .manage(state)
-            .mount("/", routes![handle_system_one, handle_decisions, handle_models])
+            .mount("/", routes![handle_system_one, handle_decisions, handle_models, handle_health, handle_props])
             .mount("/v1", routes![handle_system_one, handle_decisions, handle_models]);
         let details = concat!(
             "📝 Endpoints:\n",
@@ -110,11 +111,30 @@ pub async fn run_server(
             prefix_cache,
             mongrel_kv_config: Arc::new(mongrel_kv_config),
             mongrel_kv_validator,
+            mongrel_kv_page_store: Arc::new(MongrelKVPageStore::new()),
         };
         let rocket = rocket
             .manage(state)
-            .mount("/", routes![handle_chat_completions, handle_models])
-            .mount("/v1", routes![handle_chat_completions, handle_models]);
+            .mount(
+                "/",
+                routes![
+                    handle_chat_completions,
+                    handle_models,
+                    handle_health,
+                    handle_props,
+                    handle_put_mongrelkv_page,
+                    handle_delete_mongrelkv_page
+                ],
+            )
+            .mount(
+                "/v1",
+                routes![
+                    handle_chat_completions,
+                    handle_models,
+                    handle_put_mongrelkv_page,
+                    handle_delete_mongrelkv_page
+                ],
+            );
         let prefix_cache_enabled = if prefix_cache {
             "enabled"
         } else {
