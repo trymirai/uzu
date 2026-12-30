@@ -1,3 +1,5 @@
+use std::cell::{Cell, LazyCell};
+
 use criterion::{BenchmarkId, Criterion, Throughput};
 use futures::executor::block_on;
 use half::bf16;
@@ -20,7 +22,7 @@ use crate::{
     },
     tests::{
         helpers::{create_buffer_with_data, create_sign_buffer},
-        measurement::{FlopsAndBytes, iter_encode_batches},
+        measurement::{FlopsAndBytes, iter_encode_batches, with_setup},
         moe::{ProjectionBuffers, ProjectionParameters},
         util::shared_metal_context,
     },
@@ -200,17 +202,33 @@ fn rand_signs(
         .collect()
 }
 
-#[uzu_bench(measurement = FlopsAndBytes)]
-fn bench_moe(c: &mut Criterion<FlopsAndBytes>) {
-    for shape in [&QWEN4_M_SHAPE, &QWEN4_S_SHAPE, &INKLING_SHAPE, &QWEN38_FLASH_NEXT_SHAPE] {
-        bench_moe_shape(c, shape);
-    }
+struct WeightsSet {
+    router: Buffer,
+    router_bias: Option<Buffer>,
+    expert_bias: Option<Buffer>,
+    gate_w: Option<Buffer>,
+    routed_up_w: Buffer,
+    routed_up_params: ProjectionBuffers<Metal>,
+    routed_down_w: Buffer,
+    routed_down_params: ProjectionBuffers<Metal>,
+    shared_up_w: Option<Buffer>,
+    shared_up_params: Option<ProjectionBuffers<Metal>>,
+    shared_down_w: Option<Buffer>,
+    shared_down_params: Option<ProjectionBuffers<Metal>>,
 }
 
-fn bench_moe_shape(
-    c: &mut Criterion<FlopsAndBytes>,
-    shape: &MoeShape,
-) {
+struct Layer {
+    kernel: <<Metal as Backend>::Kernels as Kernels<Metal>>::MoeKernel,
+    weight_sets: Vec<WeightsSet>,
+    gpu_up_in_signs: Option<Buffer>,
+    gpu_up_signs: Option<Buffer>,
+    gpu_down_in_signs: Option<Buffer>,
+    gpu_down_out_signs: Option<Buffer>,
+    expert_bytes_table: Vec<usize>,
+    router_bytes: usize,
+}
+
+fn prepare_layer(shape: &MoeShape) -> Layer {
     let context = shared_metal_context();
     let model_dim = shape.model_dim as usize;
     let hidden_dim = shape.hidden_dim as usize;
@@ -307,20 +325,6 @@ fn bench_moe_shape(
     let gpu_down_in_signs = expert_signs(sign_rows * hidden_dim);
     let gpu_down_out_signs = expert_signs(sign_rows * model_dim);
 
-    struct WeightsSet {
-        router: Buffer,
-        router_bias: Option<Buffer>,
-        expert_bias: Option<Buffer>,
-        gate_w: Option<Buffer>,
-        routed_up_w: Buffer,
-        routed_up_params: ProjectionBuffers<Metal>,
-        routed_down_w: Buffer,
-        routed_down_params: ProjectionBuffers<Metal>,
-        shared_up_w: Option<Buffer>,
-        shared_up_params: Option<ProjectionBuffers<Metal>>,
-        shared_down_w: Option<Buffer>,
-        shared_down_params: Option<ProjectionBuffers<Metal>>,
-    }
     let gate_bytes = gate_w.as_ref().map_or(0, Vec::len) * size_of::<bf16>();
     let router_bytes = (num_routed * model_dim + router_bias.as_ref().map_or(0, Vec::len)) * size_of::<bf16>()
         + expert_bias.as_ref().map_or(0, Vec::len) * size_of::<f32>()
@@ -343,10 +347,6 @@ fn bench_moe_shape(
         .collect();
     let shared_bytes: usize = expert_bytes_table[..num_shared].iter().sum();
     let routed_avg_bytes: usize = expert_bytes_table[num_shared..].iter().sum::<usize>() / num_routed;
-    // Two FLOPs per multiply-add in the router, optional shared gate, and each active expert's gate, up and down.
-    let router_flops = 2 * model_dim * (num_routed + usize::from(has_shared_gate));
-    let expert_flops = 6 * model_dim * hidden_dim;
-    let flops_per_token = router_flops + (num_shared + shape.top_k as usize) * expert_flops;
     let kernel = <<Metal as Backend>::Kernels as Kernels<Metal>>::MoeKernel::new(
         &context,
         shape.model_dim,
@@ -402,118 +402,168 @@ fn bench_moe_shape(
         })
         .collect();
 
-    let weights = |index: usize| MoeWeights {
-        router_weights: &weight_sets[index].router,
-        router_bias: weight_sets[index].router_bias.as_ref(),
-        expert_bias: weight_sets[index].expert_bias.as_ref(),
-        gate_weights: weight_sets[index].gate_w.as_ref(),
-        routed_up_weights: &weight_sets[index].routed_up_w,
-        routed_up_scales: &weight_sets[index].routed_up_params.scales,
-        routed_up_zero_points: weight_sets[index].routed_up_params.zero_points.as_ref(),
-        routed_up_global_scales: weight_sets[index].routed_up_params.global_scales.as_ref(),
-        routed_down_weights: &weight_sets[index].routed_down_w,
-        routed_down_scales: &weight_sets[index].routed_down_params.scales,
-        routed_down_zero_points: weight_sets[index].routed_down_params.zero_points.as_ref(),
-        routed_down_global_scales: weight_sets[index].routed_down_params.global_scales.as_ref(),
-        shared_up_weights: weight_sets[index].shared_up_w.as_ref(),
-        shared_up_scales: weight_sets[index].shared_up_params.as_ref().map(|p| &p.scales),
-        shared_up_zero_points: weight_sets[index].shared_up_params.as_ref().and_then(|p| p.zero_points.as_ref()),
-        shared_up_global_scales: weight_sets[index].shared_up_params.as_ref().and_then(|p| p.global_scales.as_ref()),
-        shared_down_weights: weight_sets[index].shared_down_w.as_ref(),
-        shared_down_scales: weight_sets[index].shared_down_params.as_ref().map(|p| &p.scales),
-        shared_down_zero_points: weight_sets[index].shared_down_params.as_ref().and_then(|p| p.zero_points.as_ref()),
-        shared_down_global_scales: weight_sets[index]
-            .shared_down_params
-            .as_ref()
-            .and_then(|p| p.global_scales.as_ref()),
-        up_input_signs: gpu_up_in_signs.as_ref(),
-        up_output_signs: gpu_up_signs.as_ref(),
-        down_input_signs: gpu_down_in_signs.as_ref(),
-        down_output_signs: gpu_down_out_signs.as_ref(),
+    Layer {
+        kernel,
+        weight_sets,
+        gpu_up_in_signs,
+        gpu_up_signs,
+        gpu_down_in_signs,
+        gpu_down_out_signs,
+        expert_bytes_table,
+        router_bytes,
+    }
+}
+
+impl Layer {
+    fn weights(
+        &self,
+        step: usize,
+    ) -> MoeWeights<'_, Metal> {
+        let set = &self.weight_sets[step % self.weight_sets.len()];
+        MoeWeights {
+            router_weights: &set.router,
+            router_bias: set.router_bias.as_ref(),
+            expert_bias: set.expert_bias.as_ref(),
+            gate_weights: set.gate_w.as_ref(),
+            routed_up_weights: &set.routed_up_w,
+            routed_up_scales: &set.routed_up_params.scales,
+            routed_up_zero_points: set.routed_up_params.zero_points.as_ref(),
+            routed_up_global_scales: set.routed_up_params.global_scales.as_ref(),
+            routed_down_weights: &set.routed_down_w,
+            routed_down_scales: &set.routed_down_params.scales,
+            routed_down_zero_points: set.routed_down_params.zero_points.as_ref(),
+            routed_down_global_scales: set.routed_down_params.global_scales.as_ref(),
+            shared_up_weights: set.shared_up_w.as_ref(),
+            shared_up_scales: set.shared_up_params.as_ref().map(|p| &p.scales),
+            shared_up_zero_points: set.shared_up_params.as_ref().and_then(|p| p.zero_points.as_ref()),
+            shared_up_global_scales: set.shared_up_params.as_ref().and_then(|p| p.global_scales.as_ref()),
+            shared_down_weights: set.shared_down_w.as_ref(),
+            shared_down_scales: set.shared_down_params.as_ref().map(|p| &p.scales),
+            shared_down_zero_points: set.shared_down_params.as_ref().and_then(|p| p.zero_points.as_ref()),
+            shared_down_global_scales: set.shared_down_params.as_ref().and_then(|p| p.global_scales.as_ref()),
+            up_input_signs: self.gpu_up_in_signs.as_ref(),
+            up_output_signs: self.gpu_up_signs.as_ref(),
+            down_input_signs: self.gpu_down_in_signs.as_ref(),
+            down_output_signs: self.gpu_down_out_signs.as_ref(),
+        }
+    }
+}
+
+#[uzu_bench]
+fn bench_moe(c: Criterion) {
+    let measurement = FlopsAndBytes::default();
+    let mut c = c.with_measurement(&measurement);
+    for shape in [&QWEN4_M_SHAPE, &QWEN4_S_SHAPE, &INKLING_SHAPE, &QWEN38_FLASH_NEXT_SHAPE] {
+        let layer = LazyCell::new(|| prepare_layer(shape));
+        let group_name = format!("Metal/Kernel/Moe/{}", shape.name);
+        let mut group = c.benchmark_group(&group_name);
+        let batches = [1usize, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
+        let model_dim = shape.model_dim as usize;
+        let hidden_dim = shape.hidden_dim as usize;
+        let num_shared = shape.shared as usize;
+        let num_routed = shape.routed as usize;
+        let has_shared_gate = num_shared > 0;
+        // Two FLOPs per multiply-add in the router, optional shared gate, and each active expert's gate, up and down.
+        let router_flops = 2 * model_dim * (num_routed + usize::from(has_shared_gate));
+        let expert_flops = 6 * model_dim * hidden_dim;
+        let flops_per_token = router_flops + (num_shared + shape.top_k as usize) * expert_flops;
+        for batch in batches {
+            measurement.measured_bytes.set(None);
+            group.throughput(Throughput::Elements(batch as u64 * flops_per_token as u64));
+            let bench_name = format!("{group_name}/{batch}");
+            group.bench_function(
+                BenchmarkId::from_parameter(batch),
+                with_setup(|| prepare_batch(&layer, shape, batch, &bench_name, &measurement.measured_bytes)),
+            );
+        }
+        group.finish();
+    }
+}
+
+fn prepare_batch<'a>(
+    layer: &'a Layer,
+    shape: &MoeShape,
+    batch: usize,
+    bench_name: &'a str,
+    measured_bytes: &Cell<Option<u64>>,
+) -> impl FnMut(&mut criterion::Bencher<'_, &FlopsAndBytes>) + use<'a> {
+    let context = shared_metal_context();
+    let model_dim = shape.model_dim as usize;
+    let num_shared = shape.shared as usize;
+    let num_routed = shape.routed as usize;
+    // Keep inputs and their rotation independent of which other batches Criterion selects.
+    let mut rng = SmallRng::seed_from_u64(batch as u64);
+    let input_count = match shape.routing_workload {
+        RoutingWorkload::Qwen4 => 64,
+        RoutingWorkload::Independent if batch <= 16 => 32,
+        RoutingWorkload::Independent => 4,
+    };
+    let pool = context.create_allocation_pool();
+    let mut setup_cb = context.create_command_buffer(None, Some(pool.clone())).unwrap();
+    let mut gpu_inputs: Vec<ScratchBuffer> = (0..input_count)
+        .map(|index| {
+            let mut scratch = setup_cb.allocate_scratch(batch * model_dim * size_of::<bf16>()).unwrap();
+            scratch.copyin(&shape.routing_workload.input(&mut rng, batch, model_dim, index, input_count));
+            scratch
+        })
+        .collect();
+    if matches!(shape.routing_workload, RoutingWorkload::Qwen4) {
+        gpu_inputs.shuffle(&mut rng);
+    }
+    let mut output = setup_cb.allocate_scratch(batch * model_dim * size_of::<bf16>()).unwrap();
+    drop(setup_cb);
+    let ids_per_input = batch * (num_shared + shape.top_k as usize);
+    let id_bytes = ids_per_input * size_of::<u32>();
+    let id_range = move |i: usize| i * id_bytes..(i + 1) * id_bytes;
+    let mut expert_ids = context.create_buffer_gpu(input_count * id_bytes).unwrap();
+    let mut encode = move |step: usize, expert_ids: &mut Buffer, cb: &mut _| {
+        let i = step % gpu_inputs.len();
+        layer
+            .kernel
+            .encode_inner(
+                &gpu_inputs[i],
+                layer.weights(step),
+                &mut output,
+                batch as u32,
+                None,
+                expert_ids.subrange_mut(id_range(i)),
+                cb,
+            )
+            .unwrap();
     };
 
-    let group_name = format!("Metal/Kernel/Moe/{}", shape.name);
-    let mut group = c.benchmark_group(&group_name);
-    let batches = [1usize, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
-    for batch in batches {
-        let input_count = match shape.routing_workload {
-            RoutingWorkload::Qwen4 => 64,
-            RoutingWorkload::Independent if batch <= 16 => 32,
-            RoutingWorkload::Independent => 4,
-        };
-        let pool = context.create_allocation_pool();
-        let mut setup_cb = context.create_command_buffer(None, Some(pool.clone())).unwrap();
-        let mut gpu_inputs: Vec<ScratchBuffer> = (0..input_count)
-            .map(|index| {
-                let mut scratch = setup_cb.allocate_scratch(batch * model_dim * size_of::<bf16>()).unwrap();
-                scratch.copyin(&shape.routing_workload.input(&mut rng, batch, model_dim, index, input_count));
-                scratch
-            })
-            .collect();
-        if matches!(shape.routing_workload, RoutingWorkload::Qwen4) {
-            gpu_inputs.shuffle(&mut rng);
+    // Measure which experts the timed inputs select. Count each expert's weights once per dispatch.
+    const DISPATCHES_PER_COMMAND_BUFFER: usize = 16;
+    for start in (0..input_count).step_by(DISPATCHES_PER_COMMAND_BUFFER) {
+        let mut cb = context.create_command_buffer(Some(bench_name), Some(pool.clone())).unwrap();
+        for i in start..(start + DISPATCHES_PER_COMMAND_BUFFER).min(input_count) {
+            encode(i, &mut expert_ids, &mut cb);
         }
-        let mut output = setup_cb.allocate_scratch(batch * model_dim * size_of::<bf16>()).unwrap();
-        drop(setup_cb);
-        let ids_per_input = batch * (num_shared + shape.top_k as usize);
-        let id_bytes = ids_per_input * size_of::<u32>();
-        let id_range = |i: usize| i * id_bytes..(i + 1) * id_bytes;
-        let mut expert_ids = context.create_buffer_gpu(input_count * id_bytes).unwrap();
-        let mut encode = |step: usize, expert_ids: &mut Buffer, cb: &mut _| {
-            let i = step % gpu_inputs.len();
-            kernel
-                .encode_inner(
-                    &gpu_inputs[i],
-                    weights(step % weight_sets.len()),
-                    &mut output,
-                    batch as u32,
-                    None,
-                    expert_ids.subrange_mut(id_range(i)),
-                    cb,
-                )
-                .unwrap();
-        };
-
-        // Measure which experts the timed inputs select. Count each expert's weights once per dispatch.
-        const DISPATCHES_PER_COMMAND_BUFFER: usize = 16;
-        for start in (0..input_count).step_by(DISPATCHES_PER_COMMAND_BUFFER) {
-            let mut cb = context.create_command_buffer(Some(&group_name), Some(pool.clone())).unwrap();
-            for i in start..(start + DISPATCHES_PER_COMMAND_BUFFER).min(input_count) {
-                encode(i, &mut expert_ids, &mut cb);
-            }
-            block_on(cb.end_encoding().submit().wait_until_completed()).unwrap();
-        }
-        let distinct_bytes: usize = expert_ids
-            .as_slice::<u32>()
-            .chunks_exact(ids_per_input)
-            .map(|ids| {
-                let mut used = vec![false; num_shared + num_routed];
-                for &expert in ids {
-                    if (expert as usize) < used.len() {
-                        used[expert as usize] = true;
-                    }
+        block_on(cb.end_encoding().submit().wait_until_completed()).unwrap();
+    }
+    let distinct_bytes: usize = expert_ids
+        .as_slice::<u32>()
+        .chunks_exact(ids_per_input)
+        .map(|ids| {
+            let mut used = vec![false; num_shared + num_routed];
+            for &expert in ids {
+                if (expert as usize) < used.len() {
+                    used[expert as usize] = true;
                 }
-                used.into_iter()
-                    .enumerate()
-                    .filter_map(|(e, seen)| seen.then_some(expert_bytes_table[e]))
-                    .sum::<usize>()
-            })
-            .sum();
-        let expert_bytes_per_batch = (distinct_bytes + input_count / 2) / input_count;
-        group.throughput(Throughput::ElementsAndBytes {
-            elements: batch as u64 * flops_per_token as u64,
-            bytes: (router_bytes + expert_bytes_per_batch) as u64,
-        });
-
-        let id = BenchmarkId::from_parameter(batch);
-        let bench_name = format!("{group_name}/{batch}");
-        let mut step = 0usize;
-        group.bench_function(id, |b| {
-            iter_encode_batches::<Metal>(&context, Some(&pool), b, &bench_name, DISPATCHES_PER_COMMAND_BUFFER, |cb| {
-                encode(step, &mut expert_ids, cb);
-                step += 1;
-            });
+            }
+            used.into_iter()
+                .enumerate()
+                .filter_map(|(e, seen)| seen.then_some(layer.expert_bytes_table[e]))
+                .sum::<usize>()
+        })
+        .sum();
+    let expert_bytes_per_batch = (distinct_bytes + input_count / 2) / input_count;
+    measured_bytes.set(Some((layer.router_bytes + expert_bytes_per_batch) as u64));
+    let mut step = 0usize;
+    move |b: &mut criterion::Bencher<'_, &FlopsAndBytes>| {
+        iter_encode_batches::<Metal>(&context, Some(&pool), b, bench_name, DISPATCHES_PER_COMMAND_BUFFER, |cb| {
+            encode(step, &mut expert_ids, cb);
+            step += 1;
         });
     }
-    group.finish();
 }

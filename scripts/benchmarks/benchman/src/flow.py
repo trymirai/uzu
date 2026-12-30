@@ -7,22 +7,18 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager, closing, redirect_stderr
 from datetime import UTC, datetime, timedelta
 from functools import cache
-from threading import Lock
 from typing import Any, TypeVar
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from benchman.device import read_device
 from benchman.engine import build_engine, cool_down, run_engine, run_task, warm_up
-from benchman.nix_path_hack import add_nix_to_path
 from benchman.pickle_by_value_hack import pickle_benchman_by_value
-from benchman.prefect_bundle_quiet_hack import quieten_bundle_dependencies
 from benchman.report import Run
 from benchman.source import unpack
 from benchman.storage import THREADS, Records, Storage, digest
 from benchman.task import Failure, Outcome, TaskRecord, TaskResponse, resolve_tasks
 from prefect import Task, flow, get_run_logger
 from prefect.artifacts import acreate_markdown_artifact
-from prefect.bundles import convert_step_to_command, create_bundle_for_flow_run
 from prefect.cache_policies import NO_CACHE
 from prefect.client.orchestration import get_client
 from prefect.client.schemas.filters import (
@@ -34,12 +30,11 @@ from prefect.client.schemas.filters import (
 )
 from prefect.client.schemas.objects import FlowRun, StateType
 from prefect.context import FlowRunContext
-from prefect.results import resolve_result_storage
-from prefect.states import Cancelling, Pending, Scheduled
+from prefect.states import Cancelling
 from prefect.task_engine import AsyncTaskRunEngine
-from prefect.utilities.callables import get_call_parameters
-from prefect.utilities.processutils import command_to_string
 from prefect.utilities.urls import url_for
+from prun.bundle import Bundle, storage_block
+from prun.nix_path_hack import add_nix_to_path
 
 T = TypeVar("T")
 
@@ -180,11 +175,7 @@ async def benchmark(nar_hash: str, engine: str, config: dict[str, Any], tasks: s
 
 @cache
 def pool_storage(work_pool: str) -> Storage:
-    with get_client(sync_client=True) as client:
-        storage_id = client.read_work_pool(work_pool).storage_configuration.default_result_storage_block_id
-    if storage_id is None:
-        raise RuntimeError(f"Work pool {work_pool!r} has no default result storage")
-    return Storage(resolve_result_storage(storage_id))
+    return Storage(storage_block(work_pool))
 
 
 def records(run: Run) -> Records:
@@ -312,69 +303,55 @@ class Dispatch:
         is stored already.
         """
         pickle_benchman_by_value()
-        quieten_bundle_dependencies()
-        bundle_keys = {run: str(uuid4()) for run in unclaimed}
         tasks = {
             run: pool_storage(run.work_pool).write_tasks({name: run.tasks[name] for name in claimable})
             for run, claimable in unclaimed.items()
         }
 
-        bundling = Lock()
-        with get_client(sync_client=True) as client, ThreadPoolExecutor(THREADS) as pool:
-            steps = {}
+        if archive is not None:
             for work_pool, source in {(run.work_pool, run.source) for run in unclaimed}:
-                if archive is not None:
-                    pool_storage(work_pool).write_archive(source, archive)
-                steps[work_pool] = client.read_work_pool(work_pool).storage_configuration
+                pool_storage(work_pool).write_archive(source, archive)
 
-            def reserve(run: Run) -> FlowRun:
-                work_pool, _, work_queue = run.host.partition("/")
-                execute = convert_step_to_command(steps[work_pool].bundle_execution_step, bundle_keys[run])
-                arguments = (run.source, run.engine, run.config, tasks[run], self.records[run].run)
-                flow_run = client.create_flow_run(
+        with get_client(sync_client=True) as client, ThreadPoolExecutor(THREADS) as pool:
+
+            def reserve(run: Run) -> Bundle:
+                bundle = Bundle(
+                    client,
+                    run.host,
+                    pool_storage(run.work_pool),
                     benchmark,
-                    parameters=benchmark.serialize_parameters(get_call_parameters(benchmark, arguments, {})),
-                    # So that no worker takes it before its tasks are claimed and its bundle is stored.
-                    state=Pending(),
-                    job_variables={"command": command_to_string(execute)},
-                    work_pool_name=work_pool,
-                    work_queue_name=work_queue,
+                    run.source,
+                    run.engine,
+                    run.config,
+                    tasks[run],
+                    self.records[run].run,
                 )
-                self.reserved.add(flow_run.id)
-                return flow_run
+                self.reserved.add(bundle.id)
+                return bundle
 
             def claim(task: tuple[Run, str]) -> bool:
                 run, name = task
                 over = unclaimed[run][name]
                 # A record that awaits its outcome keeps its tags; a stored one's have their copy.
                 kept = over.tags if over and over.outcome is None else []
-                record = TaskRecord(flow_run_id=flow_runs[run].id, tags=list(dict.fromkeys([*kept, *self.tags])))
+                record = TaskRecord(flow_run_id=bundles[run].id, tags=list(dict.fromkeys([*kept, *self.tags])))
                 return self.records[run].write(name, record, over)
 
             def schedule(run: Run) -> None:
-                storage = pool_storage(run.work_pool)
-                remote = benchmark.with_options(result_storage=storage.block)
-                # One at a time: Prefect has the flow's modules pickled by value only while it makes a bundle,
-                # so the end of one would leave another with modules that the workers don't have.
-                with bundling:
-                    bundle = create_bundle_for_flow_run(flow=remote, flow_run=flow_runs[run])["bundle"]
-                # Where the work pool's upload step would store it, without starting that step's process.
-                (step,) = steps[run.work_pool].bundle_upload_step.values()
-                storage.write_bundle(step["bucket"], bundle_keys[run], bundle)
-                client.set_flow_run_state(flow_runs[run].id, Scheduled())
-                self.reserved.remove(flow_runs[run].id)
-                self.started.add(flow_runs[run].id)
+                bundles[run].schedule()
+                self.reserved.remove(bundles[run].id)
+                self.started.add(bundles[run].id)
 
             try:
-                flow_runs = dict(zip(unclaimed, pool.map(reserve, unclaimed), strict=True))
+                bundles = dict(zip(unclaimed, pool.map(reserve, unclaimed), strict=True))
                 claims = [(run, name) for run, claimable in unclaimed.items() for name in claimable]
                 won = {run: [] for run in unclaimed}
                 for (run, _), claimed in zip(claims, pool.map(claim, claims), strict=True):
                     won[run].append(claimed)
                 for run in unclaimed:
                     if not any(won[run]):
-                        client.delete_flow_run(flow_runs[run].id)
-                        self.reserved.remove(flow_runs[run].id)
+                        client.delete_flow_run(bundles[run].id)
+                        self.reserved.remove(bundles[run].id)
                 started = [run for run in unclaimed if any(won[run])]
                 list(pool.map(schedule, started))
             except BaseException:
@@ -382,9 +359,9 @@ class Dispatch:
                 raise
 
         for run in started:
-            self.measuring[flow_runs[run].id] = run
+            self.measuring[bundles[run].id] = run
             run.state, run.completed, run.message, run.missing = "Pending", None, "", 0
-            run.url = url_for("flow-run", obj_id=flow_runs[run].id)
+            run.url = url_for("flow-run", obj_id=bundles[run].id)
         return [run for run in unclaimed if not all(won[run])]
 
     def tag(self) -> None:

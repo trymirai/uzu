@@ -125,24 +125,37 @@
         hostToolchainNativeBuildInputs = with pkgs; [cmake shader-slang-env] ++ (lib.optionals stdenv.hostPlatform.isLinux [pkg-config bindgen-env]);
         nixToolchainNativeBuildInputs = hostToolchainNativeBuildInputs ++ (with pkgs; lib.optionals stdenv.hostPlatform.isDarwin [metal-toolchain]);
 
-        benchman = pkgs.writeShellApplication {
-          name = "benchman";
-          runtimeInputs = [pkgs.uv];
-          text = ''
-            if [[ -v _BENCHMAN_COMPLETE ]]; then
-              installed="$(dirname "''${DIRENV_FILE:-}")/scripts/benchmarks/benchman/.venv/bin/benchman"
-              [[ -x "$installed" ]] || exit 0
-              PYTHONDONTWRITEBYTECODE=1 exec "$installed" "$@"
-            fi
-            root="$(dirname "''${DIRENV_FILE:?benchman runs in the uzu direnv}")"
-            [[ "$PWD/" == "$root/"* ]] || { echo "benchman: $PWD is outside $root" >&2; exit 1; }
-            exec uv run --project "$root/scripts/benchmarks/benchman" -- benchman "$@"
-          '';
-        };
+        pythonCommand = project: name:
+          pkgs.writeShellApplication {
+            inherit name;
+            runtimeInputs = [pkgs.uv pkgs.git];
+            text = ''
+              if [[ -n ''${DIRENV_FILE:-} ]]; then
+                root="$(dirname "$DIRENV_FILE")"
+              else
+                root="$(git rev-parse --show-toplevel)"
+              fi
+              project="$root/scripts/${project}"
+              if [[ -v _${pkgs.lib.toUpper name}_COMPLETE ]]; then
+                installed="$project/.venv/bin/${name}"
+                [[ -x "$installed" ]] || exit 0
+                PYTHONDONTWRITEBYTECODE=1 exec "$installed" "$@"
+              fi
+              [[ "$PWD/" == "$root/"* ]] || { echo "${name}: $PWD is outside $root" >&2; exit 1; }
+              exec uv run --project "$project" -- ${name} "$@"
+            '';
+          };
 
-        benchmanCompletions = pkgs.runCommand "benchman-completions" {} ''
+        benchman = pythonCommand "benchmarks/benchman" "benchman";
+        prun = pythonCommand "prun" "prun";
+
+        shellCompletions = pkgs.runCommand "shell-completions" {} ''
+          # The rustup shim exposes binaries only. Zsh delegates both prun Cargo forms to _cargo.
+          install -Dm644 ${rustToolchainNixCC}/share/zsh/site-functions/_cargo $out/share/zsh/site-functions/_cargo
           install -Dm644 ${./scripts/benchmarks/benchman/src/completion.zsh} $out/share/zsh/site-functions/_benchman
           install -Dm644 ${./scripts/benchmarks/benchman/src/completion.fish} $out/share/fish/vendor_completions.d/benchman.fish
+          install -Dm644 ${./scripts/prun/src/completion.zsh} $out/share/zsh/site-functions/_prun
+          install -Dm644 ${./scripts/prun/src/completion.fish} $out/share/fish/vendor_completions.d/prun.fish
         '';
 
         # TensorFold checks its exact .zig-version when building the native engine.
@@ -151,7 +164,7 @@
           hash = "sha256-dXy3DrGQHDpXCnr+Wi/1tPEktPm9bBDJQiQ/0VyiMaM=";
         };
         benchmarkDevshellPackages = with pkgs;
-          [bash git curl gnumake ninja huggingface-cli prefect benchman benchmanCompletions]
+          [bash git curl gnumake ninja huggingface-cli prefect benchman]
           ++ lib.optionals stdenv.hostPlatform.isDarwin [benchmarkZig pkg-config libwebp];
         benchmarkDevshellEnvironment = {
           dontAddPythonPath = true;
@@ -160,6 +173,7 @@
         commonDevshellPackages = with pkgs;
           [
             nil
+            rsync
             temurin-bin-27
             playwright-env
             uv
@@ -168,7 +182,9 @@
             pnpm_12
             wasm-bindgen-cli_0_2_130 # Keep in sync with Cargo.toml.
             (pkgs.callPackage ./scripts/safetensors-explorer.nix {})
-            (pkgs.callPackage ./scripts/urun.nix {})
+            (pkgs.callPackage ./scripts/srun.nix {})
+            prun
+            shellCompletions
             evcxr
             cargo-deny
             cargo-nextest

@@ -3,7 +3,7 @@ import re
 import shlex
 import signal
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import redirect_stdout, suppress
 
 import typer
@@ -22,11 +22,20 @@ class Files(str):
     __slots__ = ()
 
 
+class Prefix(str):
+    """Complete a prefix without adding a space before the rest of the word."""
+
+    __slots__ = ()
+
+
 class OrderedZshComplete(ZshComplete):
     def complete(self) -> str:
         items = self.get_completions(*self.get_completion_args())
         replies = ["_files"] if any(isinstance(item.value, Files) for item in items) else []
-        items = [item for item in items if not isinstance(item.value, Files)]
+        prefixes = [item.value for item in items if isinstance(item.value, Prefix)]
+        if prefixes:
+            replies.append(f"compadd -S '' -- {shlex.join(prefixes)}")
+        items = [item for item in items if not isinstance(item.value, (Files, Prefix))]
         if items:
             values = [item.value for item in items]
             width = max(map(len, values))
@@ -34,7 +43,7 @@ class OrderedZshComplete(ZshComplete):
             rows = "-l " if shown != values else ""
             # -V keeps the order; zsh sorts the group that Typer's own reply makes.
             arrays = f"values=({shlex.join(values)}) shown=({shlex.join(shown)})"
-            replies.append(f"local -a {arrays}; compadd -V benchman {rows}-d shown -a values")
+            replies.append(f"local -a {arrays}; compadd -V {shlex.quote(self.prog_name)} {rows}-d shown -a values")
         return "; ".join(replies)
 
 
@@ -50,6 +59,22 @@ class SingleCallFishComplete(FishComplete):
         return reply
 
 
+def complete_pools(text: str, names: Callable[[str], Iterable[str]]) -> Iterator[str]:
+    from prun import fleet
+
+    work_pool, slash, _ = text.partition("/")
+    work_pools = [work_pool] if slash else [name for name in fleet.work_pools() if name.startswith(text)]
+    yield from (f"{name}/" for name in work_pools)
+    if len(work_pools) == 1:
+        yield from (f"{work_pools[0]}/{name}" for name in names(work_pools[0]))
+
+
+def complete_queues(_: typer.Context, text: str) -> Iterator[str]:
+    from prun import fleet
+
+    yield from complete_pools(text, lambda work_pool: sorted(fleet.queues(work_pool)))
+
+
 def completes(
     candidates: Callable[[typer.Context, str], Iterable[str]], prefix: str = "!?"
 ) -> Callable[[typer.Context, str], list[str]]:
@@ -57,7 +82,8 @@ def completes(
         raise Expired
 
     def complete(ctx: typer.Context, incomplete: str) -> list[str]:
-        head = re.match(rf"(?:.*,)?(?:{prefix})", incomplete)[0]
+        match = re.match(rf"(?:.*,)?(?:{prefix})", incomplete)
+        head = match[0] if match else ""
         text = incomplete[len(head) :]
         found = []
         os.dup2(os.open(os.devnull, os.O_WRONLY), 2)

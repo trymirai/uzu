@@ -8,7 +8,7 @@
   rsync,
 }:
 writeShellApplication {
-  name = "urun";
+  name = "srun";
   runtimeInputs = [coreutils direnv git jujutsu openssh rsync];
-  text = builtins.readFile ./urun;
+  text = builtins.readFile ./srun;
 }

@@ -10,7 +10,7 @@ use crate::{
 };
 
 #[uzu_bench]
-fn bench_model_loading(c: &mut Criterion) {
+fn bench_model_loading(mut c: Criterion) {
     let mut group = c.benchmark_group("Model loading");
     group.sample_size(10);
     group.warm_up_time(Duration::from_secs(1));

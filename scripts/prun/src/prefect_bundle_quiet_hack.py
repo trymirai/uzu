@@ -14,4 +14,4 @@ class QuietSubprocess:
 
 def quieten_bundle_dependencies() -> None:
     # Prefect lists the packages for a bundle with `uv pip freeze`, which names the environment on our stderr.
-    prefect.bundles.subprocess = QuietSubprocess()
+    prefect.bundles.subprocess = QuietSubprocess()  # ty: ignore[invalid-assignment]

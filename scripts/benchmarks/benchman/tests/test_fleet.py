@@ -8,7 +8,7 @@ from benchman.fleet import queues
 
 def discover(workers: dict[str, list[str]]) -> dict[str, Hardware]:
     pool = uuid4()
-    with patch("benchman.fleet.get_client") as get_client:
+    with patch("prun.fleet.get_client") as get_client:
         client = get_client.return_value.__enter__.return_value
         client.request.return_value.json.return_value = [
             {"name": name, "work_pool_id": pool, "status": "ONLINE", "tags": tags} for name, tags in workers.items()

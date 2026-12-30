@@ -4,9 +4,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from benchman.nar import nar, source_files
 from hypothesis import given
 from hypothesis import strategies as st
+from prun.source import nar, source_files
 
 names = st.text("abcxyz019-_.", min_size=1, max_size=6).filter(lambda name: name not in (".", ".."))
 leaves = st.tuples(st.binary(max_size=40), st.booleans()) | names.map(Path)

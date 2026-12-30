@@ -8,6 +8,7 @@ dependencies = [
     "cryptography>=50.0.2",
     "huggingface-hub>=2.4.0",
     "pyarrow>=26.0.1",
+    "prun",
     "pydantic>=2.14.2",
     "rich>=15.0.0",
     "typer>=0.29.0",
@@ -29,6 +30,7 @@ package-data = { benchman = ["completion.*"], "benchman.datasets.oneoff" = ["*.j
 default-groups = ["dev", "prefect"]
 
 [tool.uv.sources]
+prun = { path = "../../prun", editable = true }
 benchmarks-common = { path = "../common-py", editable = true }
 
 [dependency-groups]

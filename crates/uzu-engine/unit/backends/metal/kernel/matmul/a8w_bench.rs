@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{cell::LazyCell, time::Duration};
 
 use criterion::{BenchmarkId, Criterion, Throughput};
 use half::bf16;
@@ -251,15 +251,37 @@ fn encode_step(
     }
 }
 
-fn bench_bits(
-    c: &mut Criterion,
-    context: &MetalContext,
-    prepare: &ActivationTransform<Metal>,
-    hadamard: &ActivationTransform<Metal>,
-    bits: u32,
-) {
-    let matmul = <MetalMatmul as MatmulKernel<Metal>>::new(context, DataType::BF16, DataType::BF16, DataType::BF16)
-        .expect("matmul kernel");
+#[uzu_bench]
+fn bench_a8w(mut c: Criterion) {
+    let context = &shared_metal_context();
+    if !context.supports_mxu {
+        return;
+    }
+    let bits = 8;
+    let kernels = LazyCell::new(|| {
+        let hadamard =
+            ActivationTransform::<Metal>::input_rht(context, DataType::BF16, HADAMARD_TRANSFORM_BLOCK_SIZE, true)
+                .expect("hadamard kernel");
+
+        let prepare = ActivationTransform::<Metal>::quantize(
+            context,
+            DataType::BF16,
+            HADAMARD_TRANSFORM_BLOCK_SIZE,
+            ActivationFormat::Int8(
+                ActivationQuantization::new(
+                    128,
+                    128,
+                    false,
+                    Int8CodeLayout::for_right_bits(bits).expect("W8 benchmark"),
+                )
+                .expect("supported activation quantization"),
+            ),
+        )
+        .expect("prepare kernel");
+        let matmul = <MetalMatmul as MatmulKernel<Metal>>::new(context, DataType::BF16, DataType::BF16, DataType::BF16)
+            .expect("matmul kernel");
+        (prepare, hadamard, matmul)
+    });
     let mut group = c.benchmark_group(format!("{}/Kernel/A8W/w{bits}", type_short_name::<Metal>()));
     group.sample_size(10);
     group.warm_up_time(Duration::from_millis(100));
@@ -267,16 +289,20 @@ fn bench_bits(
 
     for (layer, shape) in qwen3_layer_shapes(bits) {
         let (m, k, n) = (shape.m, shape.k, shape.n);
-        let mut data = BenchmarkData::new(
-            context,
-            m,
-            k,
-            n,
-            bits,
-            HADAMARD_TRANSFORM_BLOCK_SIZE,
-            0xA8_00 ^ u64::from(bits) ^ k as u64 ^ n as u64,
-        );
-        let mut output = create_buffer::<Metal, bf16>(context, (m * n) as usize);
+        let mut buffers = LazyCell::new(|| {
+            let data = BenchmarkData::new(
+                context,
+                m,
+                k,
+                n,
+                bits,
+                HADAMARD_TRANSFORM_BLOCK_SIZE,
+                0xA8_00 ^ u64::from(bits) ^ k as u64 ^ n as u64,
+            );
+            let output = create_buffer::<Metal, bf16>(context, (m * n) as usize);
+
+            (data, output)
+        });
         let shape_label = format!("{layer}_m{m}_k{k}_n{n}");
 
         let paths = [BenchPath::A8GemmMxu, BenchPath::Bf16GemmMxu, BenchPath::Bf16Routed];
@@ -284,37 +310,15 @@ fn bench_bits(
         group.throughput(Throughput::Elements(u64::from(m) * u64::from(k) * u64::from(n)));
         for path in paths {
             group.bench_function(BenchmarkId::new(path.label(), &shape_label), |bench| {
+                let (data, output) = LazyCell::force_mut(&mut buffers);
+                let (prepare, hadamard, matmul) = &*kernels;
                 let benchmark_path =
                     format!("{}/Kernel/A8W/w{bits}/{}/{shape_label}", type_short_name::<Metal>(), path.label());
                 iter_encode_loop_named::<Metal, _>(context, bench, &benchmark_path, |command_buffer| {
-                    encode_step(path, &mut data, &mut output, prepare, hadamard, &matmul, command_buffer);
+                    encode_step(path, data, &mut *output, prepare, hadamard, matmul, command_buffer);
                 });
             });
         }
     }
     group.finish();
-}
-
-#[uzu_bench]
-fn bench_a8w(c: &mut Criterion) {
-    let context = shared_metal_context();
-    if !context.supports_mxu {
-        return;
-    }
-    let hadamard =
-        ActivationTransform::<Metal>::input_rht(&context, DataType::BF16, HADAMARD_TRANSFORM_BLOCK_SIZE, true)
-            .expect("hadamard kernel");
-
-    let bits = 8;
-    let prepare = ActivationTransform::<Metal>::quantize(
-        &context,
-        DataType::BF16,
-        HADAMARD_TRANSFORM_BLOCK_SIZE,
-        ActivationFormat::Int8(
-            ActivationQuantization::new(128, 128, false, Int8CodeLayout::for_right_bits(bits).expect("W8 benchmark"))
-                .expect("supported activation quantization"),
-        ),
-    )
-    .expect("prepare kernel");
-    bench_bits(c, &context, &prepare, &hadamard, bits);
 }

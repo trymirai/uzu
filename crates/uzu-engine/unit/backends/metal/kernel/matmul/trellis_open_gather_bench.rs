@@ -1,4 +1,4 @@
-use std::{collections::HashSet, ops::Range};
+use std::{cell::LazyCell, collections::HashSet, ops::Range};
 
 use criterion::{BenchmarkId, Criterion, Throughput};
 use half::bf16;
@@ -135,32 +135,39 @@ impl StepBuffers {
 }
 
 #[uzu_bench]
-fn bench_open_trellis_gather(c: &mut Criterion) {
-    let context = shared_metal_context();
-    let mut rng = SmallRng::seed_from_u64(42);
+fn bench_open_trellis_gather(mut c: Criterion) {
+    let context = LazyCell::new(shared_metal_context);
     let row_bytes = ENCODING.layout.code_row_bytes(MODEL_DIMENSION as u32) as usize;
-    let mut codes = vec![0u8; VOCABULARY_SIZE * row_bytes];
-    rng.fill(&mut codes[..]);
-    let codes = create_buffer_with_data::<Metal, u8>(&context, &codes);
-    let row_scales: Vec<f32> = (0..VOCABULARY_SIZE).map(|_| rng.random_range(ROW_SCALES)).collect();
-    let row_scales = create_buffer_with_data::<Metal, f32>(&context, &row_scales);
-    let matmul =
-        <MetalMatmul as MatmulKernel<Metal>>::new(&context, DataType::BF16, DataType::BF16, DataType::BF16).unwrap();
+    let weights = LazyCell::new(|| {
+        let mut rng = SmallRng::seed_from_u64(42);
+        let mut codes = vec![0u8; VOCABULARY_SIZE * row_bytes];
+        rng.fill(&mut codes[..]);
+        let codes = create_buffer_with_data::<Metal, u8>(&context, &codes);
+        let row_scales: Vec<f32> = (0..VOCABULARY_SIZE).map(|_| rng.random_range(ROW_SCALES)).collect();
+        let row_scales = create_buffer_with_data::<Metal, f32>(&context, &row_scales);
+        let matmul =
+            <MetalMatmul as MatmulKernel<Metal>>::new(&context, DataType::BF16, DataType::BF16, DataType::BF16)
+                .unwrap();
 
+        (codes, row_scales, matmul)
+    });
     let mut group =
         c.benchmark_group(format!("{}/Kernel/TrellisGather/Qwen35WeaverReadout", type_short_name::<Metal>()));
     for node_count in STEP_NODE_COUNTS {
         // A step reads only its candidates' rows, so that is what a copy keeps out of the cache. Hot ids recur across
         // steps as they do in the model.
+        let mut rng = SmallRng::seed_from_u64(node_count as u64);
         let mut steps = ColdPool::new(step_weight_row_count(node_count) * row_bytes, || {
             StepBuffers::allocate(&context, &mut rng, node_count)
         });
         // In the model a step waits for the kernel that prepares its activations. Writing one output makes the steps
         // wait for each other instead of overlapping.
-        let mut output = create_buffer::<Metal, bf16>(&context, node_count * CANDIDATE_COUNT);
+        let mut output = LazyCell::new(|| create_buffer::<Metal, bf16>(&context, node_count * CANDIDATE_COUNT));
         group.throughput(Throughput::Elements((node_count * CANDIDATE_COUNT * MODEL_DIMENSION) as u64));
         let shape = format!("m{node_count}_k{MODEL_DIMENSION}_n{CANDIDATE_COUNT}");
         group.bench_function(BenchmarkId::from_parameter(shape), |bencher| {
+            let (codes, row_scales, matmul) = &*weights;
+            let output = LazyCell::force_mut(&mut output);
             iter_encode_loop::<Metal, _>(&context, bencher, |command_buffer| {
                 let step = steps.next_mut();
                 let arguments = MatmulArguments {
@@ -170,13 +177,13 @@ fn bench_open_trellis_gather(c: &mut Criterion) {
                         scales: &step.activation_scales,
                     },
                     b: MatmulB::Trellis {
-                        codes: &codes,
-                        row_scales: &row_scales,
+                        codes,
+                        row_scales,
                         encoding: TrellisEncoding::Open(ENCODING),
                     },
                     b_leading_dimension: None,
                     b_transpose: true,
-                    output: MatmulOutput::new(&mut output, MatmulDOps::none()),
+                    output: MatmulOutput::new(&mut *output, MatmulDOps::none()),
                     gather: Some(MatmulGather {
                         indices: &step.candidates,
                         first_row: 0,
