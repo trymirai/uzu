@@ -3,6 +3,8 @@ mod token_class_change_walk;
 mod token_class_rules;
 mod token_layout_tracker;
 
+pub use token_layout_tracker::TokenLayoutTracker;
+
 const GROUP_CONTENT: &str = "content";
 const GROUP_REASONING: &str = "reasoning";
 const GROUP_ROLE: &str = "role";

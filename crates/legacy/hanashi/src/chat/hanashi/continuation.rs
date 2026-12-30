@@ -100,6 +100,7 @@ impl HanashiEncodingImpl {
         }
         candidate.parser.flush_extraction();
         candidate.update_messages_from_parser_state()?;
+        std::mem::swap(&mut candidate.token_layout_tracker, &mut self.token_layout_tracker);
         *self = candidate;
 
         Ok(Some(suffix_ids))

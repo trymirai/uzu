@@ -14,11 +14,15 @@ use token_stream_parser::{
 
 use crate::chat::hanashi::{
     Error,
-    layout::{token_class_change::TokenClassChanges, token_class_rules::TokenClassRules},
+    config::HanashiResolvedConfig,
+    layout::{
+        token_class_change::TokenClassChanges,
+        token_class_rules::{DefaultTokenClassRules, TokenClassRules},
+    },
     renderer::RendererConfig,
 };
 
-pub(crate) struct TokenLayoutTracker {
+pub struct TokenLayoutTracker {
     parser: ReductionParser,
     marker_tokens: HashSet<String>,
     rules: Box<dyn TokenClassRules>,
@@ -47,6 +51,14 @@ impl TokenLayoutTracker {
             closed_changes_count: 0,
             last_parsed_token_id: None,
         })
+    }
+
+    pub(crate) fn from_config(config: &HanashiResolvedConfig) -> Result<Self, Error> {
+        Self::new(
+            config.parsing.reduction.clone(),
+            config.parsing.framing_config().tokens.into_iter().collect(),
+            Box::new(DefaultTokenClassRules),
+        )
     }
 
     pub(crate) fn reset(&mut self) {

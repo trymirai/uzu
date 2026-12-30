@@ -10,9 +10,12 @@ mod token;
 use std::{collections::HashSet, sync::Arc};
 
 pub use error::Error;
-use shoji::types::{
-    basic::{Token, TokenId},
-    session::chat::{ChatContentBlock, ChatMessage, ChatModelCapabilities, ChatRole},
+use shoji::{
+    traits::backend::token_layout::TokenLayout,
+    types::{
+        basic::{Token, TokenId},
+        session::chat::{ChatContentBlock, ChatMessage, ChatModelCapabilities, ChatRole},
+    },
 };
 use token_stream_parser::{Parser as _, ParserState as _, token_stream::TokenStreamParser};
 use tokenizers::{Tokenizer, step_decode_stream};
@@ -26,7 +29,10 @@ use crate::{
     Encoding as EncodingTrait,
     chat::{
         State, SynchronizationError, SynchronizationResult,
-        hanashi::{config::HanashiConfig, messages::rendered::FieldConfig, renderer::Renderer, token::ToParserToken},
+        hanashi::{
+            config::HanashiConfig, layout::TokenLayoutTracker, messages::rendered::FieldConfig, renderer::Renderer,
+            token::ToParserToken,
+        },
     },
 };
 
@@ -39,6 +45,7 @@ pub struct HanashiEncodingImpl {
     pending_framing_tokens: Vec<Token>,
     renderer: Renderer,
     validator: Validator,
+    token_layout_tracker: TokenLayoutTracker,
 
     state: State,
     tokenizer_decode_ids: Vec<u32>,
@@ -47,6 +54,33 @@ pub struct HanashiEncodingImpl {
 }
 
 impl HanashiEncodingImpl {
+    pub fn new(
+        config: HanashiConfig,
+        tokenizer: Arc<Tokenizer>,
+    ) -> Result<Self, Error> {
+        let resolved_config = config.resolve()?;
+        let parser = TokenStreamParser::new(resolved_config.parsing.clone())?;
+        let framing_tokens = resolved_config.parsing.framing_config().tokens.into_iter().collect();
+        let renderer = Renderer::new(resolved_config.rendering.clone());
+        let validator = Validator::new(resolved_config.ordering.clone());
+        let token_layout_tracker = TokenLayoutTracker::from_config(&resolved_config)?;
+        Ok(Self {
+            capabilities: config.capabilities()?,
+            config: resolved_config,
+            tokenizer,
+            parser,
+            framing_tokens,
+            pending_framing_tokens: Vec::new(),
+            renderer,
+            validator,
+            token_layout_tracker,
+            state: State::default(),
+            tokenizer_decode_ids: vec![],
+            tokenizer_decode_prefix: "".to_string(),
+            tokenizer_decode_prefix_index: 0,
+        })
+    }
+
     pub fn grammar_trigger(&self) -> Option<&str> {
         self.config.rendering.grammar_trigger(&self.state.messages)
     }
@@ -62,29 +96,9 @@ impl HanashiEncodingImpl {
         self.renderer.ordered_messages(messages)
     }
 
-    pub fn new(
-        config: HanashiConfig,
-        tokenizer: Arc<Tokenizer>,
-    ) -> Result<Self, Error> {
-        let resolved_config = config.resolve()?;
-        let parser = TokenStreamParser::new(resolved_config.parsing.clone())?;
-        let framing_tokens = resolved_config.parsing.framing_config().tokens.into_iter().collect();
-        let renderer = Renderer::new(resolved_config.rendering.clone());
-        let validator = Validator::new(resolved_config.ordering.clone());
-        Ok(Self {
-            capabilities: config.capabilities()?,
-            config: resolved_config,
-            tokenizer,
-            parser,
-            framing_tokens,
-            pending_framing_tokens: Vec::new(),
-            renderer,
-            validator,
-            state: State::default(),
-            tokenizer_decode_ids: vec![],
-            tokenizer_decode_prefix: "".to_string(),
-            tokenizer_decode_prefix_index: 0,
-        })
+    pub fn token_layout(&mut self) -> Result<TokenLayout, Error> {
+        self.token_layout_tracker.update(&self.state.tokens, &self.config.rendering)?;
+        Ok(self.token_layout_tracker.layout())
     }
 }
 
@@ -103,6 +117,7 @@ impl EncodingTrait for HanashiEncodingImpl {
         self.parser.reset();
         self.pending_framing_tokens.clear();
         self.validator.reset();
+        self.token_layout_tracker.reset();
         self.state = State::default();
         self.tokenizer_decode_ids = vec![];
         self.tokenizer_decode_prefix = "".to_string();
@@ -450,3 +465,7 @@ impl HanashiEncodingImpl {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "../../../unit/chat/hanashi/mod.rs"]
+mod tests;
