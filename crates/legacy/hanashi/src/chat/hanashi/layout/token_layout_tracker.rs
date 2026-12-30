@@ -8,7 +8,7 @@ use token_stream_parser::{
     Parser,
     framing::{FramingParserOutput, FramingParserSection},
     reduction::{ReductionParser, ReductionParserConfig},
-    token_stream::{TokenLayoutConfig, TokenStreamParserError},
+    token_stream::{TokenLayoutRules, TokenStreamParserError},
     types::Token as ParserToken,
 };
 use tokenizers::Tokenizer;
@@ -19,6 +19,7 @@ use crate::chat::hanashi::{
     layout::{
         token_class_change::TokenClassChanges,
         token_class_rules::{DefaultTokenClassRules, TokenClassRules},
+        token_class_rules_inkling::InklingTokenClassRules,
         token_class_rules_muse::MuseTokenClassRules,
     },
     renderer::RendererConfig,
@@ -73,18 +74,23 @@ impl TokenLayoutTracker {
         config: &HanashiResolvedConfig,
         tokenizer: &Tokenizer,
     ) -> Result<Self, Error> {
-        let marker_tokens: HashSet<String> = config.parsing.framing_config().tokens.into_iter().collect();
+        let (reduction, marker_tokens) = match &config.parsing.token_layout.reduction {
+            Some(reduction) => (reduction.clone(), reduction.collect_framing_tokens()),
+            None => (config.parsing.reduction.clone(), config.parsing.framing_config().tokens),
+        };
+        let marker_tokens: HashSet<String> = marker_tokens.into_iter().collect();
         let added_vocabulary = tokenizer.get_added_vocabulary();
         let split_marker_tokens = marker_tokens
             .iter()
             .filter(|marker| !added_vocabulary.is_special_token(marker) && tokenizer.token_to_id(marker).is_some())
             .cloned()
             .collect();
-        let rules: Box<dyn TokenClassRules> = match config.parsing.token_layout_config {
-            TokenLayoutConfig::Default => Box::new(DefaultTokenClassRules),
-            TokenLayoutConfig::Muse => Box::new(MuseTokenClassRules),
+        let rules: Box<dyn TokenClassRules> = match config.parsing.token_layout.rules {
+            TokenLayoutRules::Default => Box::new(DefaultTokenClassRules),
+            TokenLayoutRules::Inkling => Box::new(InklingTokenClassRules),
+            TokenLayoutRules::Muse => Box::new(MuseTokenClassRules),
         };
-        Self::new(config.parsing.reduction.clone(), marker_tokens, split_marker_tokens, rules)
+        Self::new(reduction, marker_tokens, split_marker_tokens, rules)
     }
 
     pub(crate) fn reset(&mut self) {

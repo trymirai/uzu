@@ -1,4 +1,73 @@
 {
+    "token_layout": {
+        "rules": "inkling",
+        "reduction": {
+            "groups": [
+                {
+                    "type": "open",
+                    "name": "system",
+                    "open_token": "<|message_system|>"
+                },
+                {
+                    "type": "open",
+                    "name": "user",
+                    "open_token": "<|message_user|>"
+                },
+                {
+                    "type": "open",
+                    "name": "assistant",
+                    "open_token": "<|message_model|>",
+                    "groups": [
+                        {
+                            "type": "bounded",
+                            "name": "reasoning",
+                            "open_token": "<|content_thinking|>",
+                            "close_tokens": [
+                                "<|end_message|>"
+                            ]
+                        },
+                        {
+                            "type": "bounded",
+                            "name": "text",
+                            "open_token": "<|content_text|>",
+                            "close_tokens": [
+                                "<|end_message|>"
+                            ]
+                        },
+                        {
+                            "type": "bounded",
+                            "name": "tool_error",
+                            "open_token": "<|content_tool_error|>",
+                            "close_tokens": [
+                                "<|end_message|>"
+                            ]
+                        },
+                        {
+                            "type": "bounded",
+                            "name": "invoke_tool_text",
+                            "open_token": "<|content_invoke_tool_text|>",
+                            "close_tokens": [
+                                "<|end_message|>"
+                            ]
+                        },
+                        {
+                            "type": "bounded",
+                            "name": "tool_call",
+                            "open_token": "<|content_invoke_tool_json|>",
+                            "close_tokens": [
+                                "<|end_message|>"
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "type": "open",
+                    "name": "tool",
+                    "open_token": "<|message_tool|>"
+                }
+            ]
+        }
+    },
     "reduction": {
         "groups": [
             {

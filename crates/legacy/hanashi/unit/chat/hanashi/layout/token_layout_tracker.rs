@@ -376,25 +376,25 @@ fn rules_are_picked_by_the_name_in_the_parsing_config() {
 #[test]
 fn bundled_configs_name_their_rules() {
     for config in [HanashiConfig::Lfm25Thinking, HanashiConfig::Qwen35, HanashiConfig::Qwen36, HanashiConfig::Qwen4] {
-        assert_eq!(config.resolve().unwrap().parsing.token_layout_config, TokenLayoutConfig::Default);
+        assert_eq!(config.resolve().unwrap().parsing.token_layout.rules, TokenLayoutRules::Default);
     }
     for config in [HanashiConfig::MuseGlimmer, HanashiConfig::MuseGlimmer15] {
-        assert_eq!(config.resolve().unwrap().parsing.token_layout_config, TokenLayoutConfig::Muse);
+        assert_eq!(config.resolve().unwrap().parsing.token_layout.rules, TokenLayoutRules::Muse);
     }
 }
 
 #[test]
 fn unknown_rules_name_is_an_invalid_config() {
     let mut json = serde_json::to_value(config().parsing).unwrap();
-    assert_eq!(json["token_layout_config"], "default");
-    json["token_layout_config"] = "other".into();
+    assert_eq!(json["token_layout"]["rules"], "default");
+    json["token_layout"]["rules"] = "other".into();
     assert!(serde_json::from_value::<TokenStreamParserConfig>(json.clone()).is_err());
-    json["token_layout_config"] = "muse".into();
+    json["token_layout"]["rules"] = "muse".into();
     let parsing: TokenStreamParserConfig = serde_json::from_value(json.clone()).unwrap();
-    assert_eq!(parsing.token_layout_config, TokenLayoutConfig::Muse);
-    json.as_object_mut().unwrap().remove("token_layout_config");
+    assert_eq!(parsing.token_layout.rules, TokenLayoutRules::Muse);
+    json.as_object_mut().unwrap().remove("token_layout");
     let parsing: TokenStreamParserConfig = serde_json::from_value(json).unwrap();
-    assert_eq!(parsing.token_layout_config, TokenLayoutConfig::Default);
+    assert_eq!(parsing.token_layout.rules, TokenLayoutRules::Default);
 }
 
 #[test]
@@ -405,5 +405,31 @@ fn rules_name_survives_a_custom_config() {
     })
     .unwrap();
     let custom: HanashiConfig = serde_json::from_str(&json).unwrap();
-    assert_eq!(custom.resolve().unwrap().parsing.token_layout_config, TokenLayoutConfig::Muse);
+    assert_eq!(custom.resolve().unwrap().parsing.token_layout.rules, TokenLayoutRules::Muse);
+}
+
+#[test]
+fn inkling_parses_the_dialogue_with_its_own_reduction() {
+    let config = HanashiConfig::Inkling2Mini.resolve().unwrap();
+    assert_eq!(config.parsing.token_layout.rules, TokenLayoutRules::Inkling);
+    let mut tracker = rules_of(HanashiConfig::Inkling2Mini).unwrap();
+    let tokens: Vec<Token> = ["<|message_user|>", "<|content_text|>", "Hi", "<|end_message|>", "<|message_model|>"]
+        .iter()
+        .map(|fragment| Token {
+            id: 7,
+            value: fragment.to_string(),
+            is_special: fragment.starts_with("<|"),
+        })
+        .collect();
+    tracker.update(&tokens, &config.rendering).unwrap();
+    assert_eq!(spans(&tracker), [(0..4, User), (4..5, Answer)]);
+}
+
+#[test]
+fn only_inkling_has_a_reduction_of_its_own() {
+    for config in
+        [HanashiConfig::Lfm25Thinking, HanashiConfig::MuseGlimmer, HanashiConfig::Qwen35, HanashiConfig::Qwen4]
+    {
+        assert_eq!(config.resolve().unwrap().parsing.token_layout.reduction, None);
+    }
 }

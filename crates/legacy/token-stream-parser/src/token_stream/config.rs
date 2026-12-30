@@ -1,15 +1,7 @@
 use json_transform::TransformSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{framing::FramingParserConfig, reduction::ReductionParserConfig};
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TokenLayoutConfig {
-    #[default]
-    Default,
-    Muse,
-}
+use crate::{framing::FramingParserConfig, reduction::ReductionParserConfig, token_stream::TokenLayoutConfig};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokenStreamParserConfig {
@@ -18,7 +10,7 @@ pub struct TokenStreamParserConfig {
     pub reduction: ReductionParserConfig,
     pub transformation: TransformSchema,
     #[serde(default)]
-    pub token_layout_config: TokenLayoutConfig,
+    pub token_layout: TokenLayoutConfig,
 }
 
 impl TokenStreamParserConfig {

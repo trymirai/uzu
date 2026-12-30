@@ -27,9 +27,13 @@ impl TokenClassChanges {
         };
 
         let class = rules.message_class(message, config);
-        self.push_token(open.as_ref(), class);
+        let mut header_class = sections.iter().find_map(group_name).map_or(class, |name| class_in_group(name, class));
+        self.push_token(open.as_ref(), header_class);
         for section in sections {
-            self.push_section(section, class);
+            if group_name(section).is_some() {
+                header_class = class;
+            }
+            self.push_section(section, header_class);
         }
         self.push_token(close.as_ref(), class);
     }
@@ -83,6 +87,16 @@ fn class_in_group(
         GROUP_TOOL_CALL if outer_class == Some(TokenClass::Answer) => Some(TokenClass::ToolCall),
         GROUP_TOOL_RESULT if outer_class.is_some() => Some(TokenClass::ToolResult),
         _ => outer_class,
+    }
+}
+
+fn group_name(section: &ReductionParserSection) -> Option<&str> {
+    match section {
+        ReductionParserSection::Group {
+            name,
+            ..
+        } => Some(name),
+        ReductionParserSection::Frame(_) => None,
     }
 }
 

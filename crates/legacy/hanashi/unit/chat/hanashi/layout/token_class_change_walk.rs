@@ -1,10 +1,15 @@
 use std::ops::Range;
 
 use shoji::traits::backend::token_layout::TokenClass::{Answer, Reasoning, System, ToolCall, ToolResult, User};
-use token_stream_parser::{Parser, token_stream::TokenStreamParser};
+use token_stream_parser::{
+    Parser, framing::FramingParserOutput, reduction::ReductionParser, token_stream::TokenStreamParser,
+};
 
 use super::*;
-use crate::chat::hanashi::{config::HanashiConfig, layout::token_class_rules::DefaultTokenClassRules};
+use crate::chat::hanashi::{
+    config::HanashiConfig,
+    layout::{token_class_rules::DefaultTokenClassRules, token_class_rules_inkling::InklingTokenClassRules},
+};
 
 fn spans(
     config: HanashiConfig,
@@ -167,5 +172,100 @@ fn lfm_tool_calls_have_their_class() {
             &["<|im_start|>", "assistant", "\n", "<|tool_call_start|>", "[]", "<|tool_call_end|>", "Ok", "<|im_end|>"]
         ),
         [(0..3, Answer), (3..6, ToolCall), (6..8, Answer)]
+    );
+}
+
+fn inkling_spans(fragments: &[&str]) -> Vec<(Range<u32>, TokenClass)> {
+    let config = HanashiConfig::Inkling2Mini.resolve().unwrap();
+    let reduction = config.parsing.token_layout.reduction.unwrap();
+    let markers = reduction.collect_framing_tokens();
+    let mut parser = ReductionParser::new(reduction).unwrap();
+    for (position, fragment) in fragments.iter().enumerate() {
+        let token = Token {
+            id: position as u32,
+            value: fragment.to_string(),
+            is_special: false,
+        };
+        let frame = if markers.contains(&token.value) {
+            FramingParserOutput::Added(FramingParserSection::Marker(token))
+        } else {
+            FramingParserOutput::Extended(token)
+        };
+        parser.push(&frame).unwrap();
+    }
+
+    let mut changes = TokenClassChanges::default();
+    for message in &parser.state().sections {
+        changes.push_message(message, &InklingTokenClassRules, &config.rendering);
+    }
+    changes.spans(fragments.len() as u32).into_iter().map(|span| (span.range, span.class)).collect()
+}
+
+#[test]
+fn header_goes_with_the_group_that_follows_it() {
+    assert_eq!(
+        inkling_spans(&["<|message_model|>", "<|content_thinking|>", "Hm", "<|end_message|>"]),
+        [(0..4, Reasoning)]
+    );
+    assert_eq!(
+        inkling_spans(&["<|message_model|>", "inspect", "<|content_invoke_tool_json|>", "{}", "<|end_message|>"]),
+        [(0..5, ToolCall)]
+    );
+    assert_eq!(inkling_spans(&["<|message_model|>", "<|content_text|>", "A", "<|end_message|>"]), [(0..4, Answer)]);
+}
+
+#[test]
+fn header_without_a_group_has_the_class_of_the_message() {
+    assert_eq!(inkling_spans(&["<|message_model|>"]), [(0..1, Answer)]);
+    assert_eq!(inkling_spans(&["<|message_model|>", "inspect"]), [(0..2, Answer)]);
+    assert_eq!(
+        inkling_spans(&["<|message_tool|>", "inspect", "<|content_text|>", "ok", "<|end_message|>"]),
+        [(0..5, ToolResult)]
+    );
+}
+
+#[test]
+fn groups_under_one_header_are_classed_one_by_one() {
+    assert_eq!(
+        inkling_spans(&[
+            "<|message_model|>",
+            "<|content_thinking|>",
+            "Hm",
+            "<|end_message|>",
+            "<|content_text|>",
+            "A",
+            "<|end_message|>",
+            "\n",
+            "<|content_invoke_tool_json|>",
+            "{}",
+            "<|end_message|>",
+        ]),
+        [(0..4, Reasoning), (4..8, Answer), (8..11, ToolCall)]
+    );
+}
+
+#[test]
+fn messages_of_a_dialogue_are_told_by_their_headers() {
+    assert_eq!(
+        inkling_spans(&[
+            "<|message_system|>",
+            "tool_declare",
+            "<|content_xml|>",
+            "[]",
+            "<|end_message|>",
+            "<|message_user|>",
+            "<|content_text|>",
+            "Hi",
+            "<|end_message|>",
+            "<|message_model|>",
+            "<|content_thinking|>",
+            "Hm",
+            "<|end_message|>",
+            "<|message_model|>",
+            "<|content_text|>",
+            "A",
+            "<|end_message|>",
+        ]),
+        [(0..5, System), (5..9, User), (9..13, Reasoning), (13..17, Answer)]
     );
 }

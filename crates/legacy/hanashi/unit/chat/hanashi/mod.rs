@@ -35,8 +35,15 @@ fn encoding_of(config: HanashiConfig) -> HanashiEncodingImpl {
     tokenizer.with_decoder(Some(ByteLevel::new(false, false, false)));
     tokenizer.add_tokens(&["system", "user", "assistant", "tool"].map(|value| AddedToken::from(value, false)));
     // Like the real tokenizer: `<|im_start|>` is a special token, `<think>` or `<tool_call>` an ordinary added one.
+    let mut markers = config.parsing.framing_config().tokens;
+    if let Some(reduction) = &config.parsing.token_layout.reduction {
+        markers.extend(reduction.collect_framing_tokens());
+        markers.push("<|content_model_end_sampling|>".to_string());
+    }
+    markers.sort_unstable();
+    markers.dedup();
     let (mut special_markers, markers): (Vec<_>, Vec<_>) =
-        config.parsing.framing_config().tokens.into_iter().partition(|marker| marker.starts_with("<|"));
+        markers.into_iter().partition(|marker| marker.starts_with("<|"));
     special_markers.extend(["<bos>".to_string(), "<eos>".to_string()]);
     tokenizer.add_tokens(&markers.into_iter().map(|value| AddedToken::from(value, false)).collect::<Vec<_>>());
     tokenizer.add_special_tokens(
@@ -342,4 +349,32 @@ fn muse_messages_are_classed_by_recipient() {
             ]
         );
     }
+}
+
+#[test]
+fn inkling_sections_are_classed_with_their_headers() {
+    let mut encoding = encoding_of(HanashiConfig::Inkling2Mini);
+    encoding.encode(history()).unwrap();
+    let prompt = [
+        part(
+            System,
+            "<|message_system|><|content_text|>Be brief.<|end_message|>\
+             <|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>",
+        ),
+        part(User, "<|message_user|><|content_text|>Hi<|end_message|>"),
+    ];
+    assert_eq!(parts(&mut encoding), prompt);
+
+    let reasoning = "<|message_model|><|content_thinking|> why?\n<|end_message|>";
+    let answer = "<|message_model|><|content_text|> A<|end_message|><|content_tool_error|>B<|end_message|>";
+    let call = r#"<|message_model|>inspect<|content_invoke_tool_json|>{"name":"inspect","args":{}}<|end_message|>"#;
+    let end = "<|content_model_end_sampling|>";
+    for id in encoding.tokenize(&format!("{reasoning}{answer}{call}{end}")).unwrap() {
+        encoding.decode(vec![id]).unwrap();
+        parts(&mut encoding);
+    }
+
+    let mut expected = prompt.to_vec();
+    expected.extend([part(Reasoning, reasoning), part(Answer, answer), part(ToolCall, &format!("{call}{end}"))]);
+    assert_eq!(parts(&mut encoding), expected);
 }

@@ -1,5 +1,7 @@
 {
-    "token_layout_config": "muse",
+    "token_layout": {
+        "rules": "muse"
+    },
     "reduction": {
         "groups": [
             {
