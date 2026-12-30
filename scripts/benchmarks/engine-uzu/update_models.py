@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common-py/src"))
 from reasoning import map_reasoning_efforts
 
-from update_models import common_sampling, fetch, write_catalog
+from update_models import common_sampling, fetch, hub_files, write_catalog
 
 HANASHI = Path(__file__).resolve().parents[3] / "crates/legacy/hanashi/configs"
 
@@ -61,10 +61,10 @@ def update():
     for model in models:
         if not any(specialization["type"] == "chat" for specialization in model["specializations"]):
             continue
-        reference = model["accessibility"]["reference"]
-        name = reference["repository"]["identifier"]
-        config_url = next(file["url"] for file in reference["files"] if file["name"] == "config.json")
-        with fetch(config_url) as response:
+        repository = model["accessibility"]["reference"]["repository"]
+        name, revision = repository["identifier"], repository["commit_hash"]
+        files = hub_files(name, revision)
+        with fetch(f"https://huggingface.co/{name}/resolve/{revision}/config.json") as response:
             generation = json.load(response)["generation_config"]
         unsupported = {
             key: generation[key]
@@ -84,10 +84,10 @@ def update():
                 ("suffix_repetition_length", "suffix_repetition_length"),
             )
         }
-        specdec = any(file["name"].startswith("speculator/") for file in reference["files"])
+        specdec = any(file.startswith("speculator/") for file in files)
         result[name] = {
             "model": name,
-            "model_size": sum(file["size"] for file in reference["files"]),
+            "model_size": sum(files.values()),
             "specdec": specdec,
             "sampling": common_sampling(name, sampling),
             "reasoning_efforts": reasoning_efforts(model["encodings"]),

@@ -1,4 +1,6 @@
 {
+  "trymirai/Inkling-2-Mini-M": "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M",
+  "trymirai/Muse-Glimmer-1.5-30B-M": "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K",
   "trymirai/Muse-Glimmer-1.5-30B-S": "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K",
   "trymirai/Muse-Glimmer-1.5-30B-XS": "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K",
   "trymirai/Qwen3.8-27B-L": "unsloth/Qwen3.8-27B-GGUF:UD-Q8_K_XL",

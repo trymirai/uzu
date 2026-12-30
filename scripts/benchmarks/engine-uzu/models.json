@@ -1,4 +1,25 @@
 {
+  "trymirai/Inkling-2-Mini-M": {
+    "model": "trymirai/Inkling-2-Mini-M",
+    "model_size": 15411561250,
+    "specdec": true,
+    "sampling": {
+      "temp": 1.0,
+      "top_k": null,
+      "top_p": null,
+      "min_p": null,
+      "repetition_penalty": null,
+      "suffix_repetition_length": null
+    },
+    "reasoning_efforts": {
+      "disabled": "disabled",
+      "default": "high",
+      "low": "low",
+      "medium": "medium",
+      "high": "high",
+      "xhigh": "xhigh"
+    }
+  },
   "trymirai/LFM2.5-1.2B-Instruct-L": {
     "model": "trymirai/LFM2.5-1.2B-Instruct-L",
     "model_size": 1214790259,
@@ -209,10 +230,31 @@
       "xhigh": "default"
     }
   },
+  "trymirai/Muse-Glimmer-1.5-30B-M": {
+    "model": "trymirai/Muse-Glimmer-1.5-30B-M",
+    "model_size": 18903902211,
+    "specdec": true,
+    "sampling": {
+      "temp": 1.0,
+      "top_k": 64,
+      "top_p": 0.95,
+      "min_p": null,
+      "repetition_penalty": null,
+      "suffix_repetition_length": null
+    },
+    "reasoning_efforts": {
+      "disabled": "low",
+      "default": "xhigh",
+      "low": "low",
+      "medium": "medium",
+      "high": "high",
+      "xhigh": "xhigh"
+    }
+  },
   "trymirai/Muse-Glimmer-1.5-30B-S": {
     "model": "trymirai/Muse-Glimmer-1.5-30B-S",
-    "model_size": 8736544166,
-    "specdec": false,
+    "model_size": 12415415947,
+    "specdec": true,
     "sampling": {
       "temp": 1.0,
       "top_k": 64,
@@ -232,8 +274,8 @@
   },
   "trymirai/Muse-Glimmer-1.5-30B-XS": {
     "model": "trymirai/Muse-Glimmer-1.5-30B-XS",
-    "model_size": 6539616241,
-    "specdec": false,
+    "model_size": 10218487885,
+    "specdec": true,
     "sampling": {
       "temp": 1.0,
       "top_k": 64,
@@ -421,7 +463,7 @@
   },
   "trymirai/Qwen3.5-9B-Dash": {
     "model": "trymirai/Qwen3.5-9B-Dash",
-    "model_size": 3286130019,
+    "model_size": 3286130740,
     "specdec": true,
     "sampling": {
       "temp": 0.6,
@@ -442,7 +484,7 @@
   },
   "trymirai/Qwen3.5-9B-L": {
     "model": "trymirai/Qwen3.5-9B-L",
-    "model_size": 10147160635,
+    "model_size": 10147161356,
     "specdec": true,
     "sampling": {
       "temp": 0.6,
@@ -463,7 +505,7 @@
   },
   "trymirai/Qwen3.5-9B-M": {
     "model": "trymirai/Qwen3.5-9B-M",
-    "model_size": 6132180143,
+    "model_size": 6132180864,
     "specdec": true,
     "sampling": {
       "temp": 0.6,
@@ -484,7 +526,7 @@
   },
   "trymirai/Qwen3.5-9B-S": {
     "model": "trymirai/Qwen3.5-9B-S",
-    "model_size": 3697234384,
+    "model_size": 3697235105,
     "specdec": true,
     "sampling": {
       "temp": 0.6,
@@ -547,7 +589,7 @@
   },
   "trymirai/Qwen3.8-27B-L": {
     "model": "trymirai/Qwen3.8-27B-L",
-    "model_size": 29387291499,
+    "model_size": 29387292220,
     "specdec": true,
     "sampling": {
       "temp": 1.0,
@@ -568,7 +610,7 @@
   },
   "trymirai/Qwen3.8-27B-M": {
     "model": "trymirai/Qwen3.8-27B-M",
-    "model_size": 16150766782,
+    "model_size": 16150767503,
     "specdec": true,
     "sampling": {
       "temp": 1.0,
@@ -589,7 +631,7 @@
   },
   "trymirai/Qwen3.8-27B-S": {
     "model": "trymirai/Qwen3.8-27B-S",
-    "model_size": 10347824146,
+    "model_size": 10347824867,
     "specdec": true,
     "sampling": {
       "temp": 1.0,
@@ -610,7 +652,7 @@
   },
   "trymirai/Qwen3.8-27B-XS": {
     "model": "trymirai/Qwen3.8-27B-XS",
-    "model_size": 7653774138,
+    "model_size": 7653774859,
     "specdec": true,
     "sampling": {
       "temp": 1.0,
@@ -631,7 +673,7 @@
   },
   "trymirai/Qwen4-35B-A3B-M": {
     "model": "trymirai/Qwen4-35B-A3B-M",
-    "model_size": 31536071045,
+    "model_size": 31536135716,
     "specdec": true,
     "sampling": {
       "temp": 1.0,
@@ -652,7 +694,7 @@
   },
   "trymirai/Qwen4-35B-A3B-S": {
     "model": "trymirai/Qwen4-35B-A3B-S",
-    "model_size": 23710258676,
+    "model_size": 22853857276,
     "specdec": true,
     "sampling": {
       "temp": 1.0,
