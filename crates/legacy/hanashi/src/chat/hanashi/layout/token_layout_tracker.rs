@@ -93,6 +93,10 @@ impl TokenLayoutTracker {
         Self::new(reduction, marker_tokens, split_marker_tokens, rules)
     }
 
+    pub(crate) fn marker_tokens(&self) -> &HashSet<String> {
+        &self.marker_tokens
+    }
+
     pub(crate) fn reset(&mut self) {
         self.parser.reset();
         self.changes = TokenClassChanges::default();
@@ -113,6 +117,7 @@ impl TokenLayoutTracker {
     pub(crate) fn update(
         &mut self,
         tokens: &[Token],
+        quoted_marker_positions: &HashSet<usize>,
         config: &RendererConfig,
     ) -> Result<(), Error> {
         let last_parsed_token_id =
@@ -127,6 +132,12 @@ impl TokenLayoutTracker {
 
         while let Some(token) = tokens.get(self.parsed_tokens_count) {
             let position = self.parsed_tokens_count;
+            if quoted_marker_positions.contains(&position) {
+                self.push_to_parser(position, token.value.clone(), false, false)?;
+                self.parsed_tokens_count += 1;
+                continue;
+            }
+
             match self.split_marker_at(&tokens[position..]) {
                 SplitMarker::Absent => {
                     self.parse_token(position, token)?;

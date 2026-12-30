@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashSet};
 
 use shoji::types::{
     basic::TokenId,
@@ -46,10 +46,13 @@ impl HanashiEncodingImpl {
         let close = last.value.clone();
         let previous = self.fill_default_content(&self.state.messages)?;
         let messages = self.fill_default_content(messages)?;
-        let (next_text, sentinel) = self.render_messages(&messages, true, None)?;
-        let (mut previous_text, _) = self.render_messages(&previous, false, sentinel.as_deref())?;
+        let (next_text, sentinel, quoted_marker_offsets) = self.render_messages(&messages, true, None, true)?;
+        let (mut previous_text, _, previous_quoted_marker_offsets) =
+            self.render_messages(&previous, false, sentinel.as_deref(), true)?;
         if let Some(boundary) = boundary {
-            let Some(prefix_end) = self.rendered_boundary(&previous_text, &boundary, sentinel.as_deref())? else {
+            let prefix_end =
+                self.rendered_boundary(&previous_text, &boundary, sentinel.as_deref(), previous_quoted_marker_offsets)?;
+            let Some(prefix_end) = prefix_end else {
                 return Ok(None);
             };
             previous_text.truncate(prefix_end);
@@ -61,7 +64,7 @@ impl HanashiEncodingImpl {
             return Ok(None);
         };
 
-        let suffix_ids = self.tokenize_rendered(suffix, sentinel.as_deref())?;
+        let (suffix_ids, suffix_offsets) = self.tokenize_rendered(suffix, sentinel.as_deref())?;
         if suffix_ids.is_empty() {
             return Ok(None);
         }
@@ -79,24 +82,27 @@ impl HanashiEncodingImpl {
             candidate.parser.set_variable("tools", serde_json::Value::Bool(true));
         }
         candidate.state.messages = messages;
+        candidate.state.tokens = self.state.tokens.clone();
+        candidate.quoted_marker_positions = self.quoted_marker_positions.clone();
+        candidate.has_unknown_quotes = self.has_unknown_quotes;
+        candidate.remember_quoted_markers(&suffix_offsets, previous_text.len(), quoted_marker_offsets);
         if has_preamble {
-            for token in &self.state.tokens {
-                candidate.push_token_to_parser(token, true)?;
+            for position in 0..candidate.state.tokens.len() {
+                candidate.push_prompt_token_to_parser(position)?;
             }
         } else {
             candidate.validator.validate_next(&ChatRole::Assistant {})?;
             candidate.state.messages.push(ChatMessage::assistant());
         }
-        candidate.state.tokens = self.state.tokens.clone();
         candidate.tokenizer_decode_ids = self.tokenizer_decode_ids.clone();
         candidate.tokenizer_decode_prefix = self.tokenizer_decode_prefix.clone();
         candidate.tokenizer_decode_prefix_index = self.tokenizer_decode_prefix_index;
         for id in &suffix_ids {
             let token = candidate.resolve_token(*id, true)?;
-            if has_preamble {
-                candidate.push_token_to_parser(&token, true)?;
-            }
             candidate.state.tokens.push(token);
+            if has_preamble {
+                candidate.push_prompt_token_to_parser(candidate.state.tokens.len() - 1)?;
+            }
         }
         candidate.parser.flush_extraction();
         candidate.update_messages_from_parser_state()?;
@@ -122,14 +128,18 @@ impl HanashiEncodingImpl {
         text: &str,
         boundary: &(String, String),
         sentinel: Option<&str>,
+        quoted_marker_offsets: Option<HashSet<usize>>,
     ) -> Result<Option<usize>, Error> {
         let mut rendered = self.empty_copy()?;
         let mut decoded = String::new();
         let mut end = None;
-        for id in self.tokenize_rendered(text, sentinel)? {
+        let (ids, offsets) = self.tokenize_rendered(text, sentinel)?;
+        rendered.remember_quoted_markers(&offsets, 0, quoted_marker_offsets);
+        for (position, id) in ids.into_iter().enumerate() {
             let token = rendered.resolve_token(id, true)?;
             decoded.push_str(&token.value);
-            rendered.push_token_to_parser(&token, true)?;
+            rendered.state.tokens.push(token.clone());
+            rendered.push_prompt_token_to_parser(position)?;
             if let Some((group, close)) = Self::completed_boundary(&rendered.parser)
                 && group == boundary.0
                 && close.value == boundary.1

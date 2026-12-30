@@ -87,6 +87,16 @@ impl TokenStreamParser {
         self.push_inner(input, false)
     }
 
+    /// Like `push_bulk`, but the token is text even if it is a marker.
+    pub fn push_bulk_text(
+        &mut self,
+        input: &Token,
+    ) -> Result<(), TokenStreamParserError> {
+        let event = self.framing.push_text(input);
+        self.reduction.push(&event)?;
+        Ok(())
+    }
+
     pub fn flush_extraction(&mut self) {
         match self.extraction.push(self.reduction.state()) {
             Ok(()) => {},

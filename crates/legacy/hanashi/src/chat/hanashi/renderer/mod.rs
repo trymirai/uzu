@@ -2,7 +2,7 @@ mod config;
 mod error;
 mod functions;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub use config::{JinjaFunction, RendererConfig};
 pub use error::Error;
@@ -21,6 +21,8 @@ pub static TEMPLATE_NAME: &str = "chat_template";
 pub static STRFTIME_NOW_FUNCTION_NAME: &str = "strftime_now";
 pub static RAISE_EXCEPTION_FUNCTION_NAME: &str = "raise_exception";
 pub static TOJSON_FILTER_NAME: &str = "tojson";
+
+const QUOTE_MARKS: std::ops::RangeInclusive<char> = '\u{e000}'..='\u{f8ff}';
 
 pub struct Renderer {
     config: RendererConfig,
@@ -52,14 +54,24 @@ impl Renderer {
         eos_token: Option<Token>,
         additional_context: Option<&IndexMap<String, serde_json::Value>>,
     ) -> Result<String, Error> {
-        let (rendered, _) =
-            self.render_escaping(messages, should_add_preamble, bos_token, eos_token, additional_context, None, None)?;
+        let (rendered, ..) = self.render_escaping(
+            messages,
+            should_add_preamble,
+            bos_token,
+            eos_token,
+            additional_context,
+            None,
+            None,
+            &[],
+        )?;
         Ok(rendered)
     }
 
     /// Renders `messages` while escaping literal occurrences of `escape_token` inside non-image
     /// message content to a unique sentinel returned alongside the prompt. When `forced_sentinel`
     /// is provided, that exact sentinel is reused (for prefix matching in continuations).
+    ///
+    /// Also returns the offsets in the prompt of the `markers` that come from messages, `None` if they are unknown.
     pub fn render_escaping(
         &self,
         messages: &[ChatMessage],
@@ -69,23 +81,8 @@ impl Renderer {
         additional_context: Option<&IndexMap<String, serde_json::Value>>,
         escape_token: Option<&str>,
         forced_sentinel: Option<&str>,
-    ) -> Result<(String, Option<String>), Error> {
-        let mut environment = Environment::new();
-        environment.set_unknown_method_callback(unknown_method_callback);
-        for function in &self.config.jinja.required_functions {
-            environment.add_function(
-                function.to_string(),
-                match function {
-                    JinjaFunction::StrftimeNow => strftime_now,
-                },
-            );
-        }
-        environment.add_function(RAISE_EXCEPTION_FUNCTION_NAME, raise_exception);
-        environment.add_filter(TOJSON_FILTER_NAME, to_json);
-        environment
-            .add_template(TEMPLATE_NAME, self.config.jinja.template.as_str())
-            .map_err(|_| Error::InvalidTemplate)?;
-
+        markers: &[String],
+    ) -> Result<(String, Option<String>, Option<HashSet<usize>>), Error> {
         let mut rendered_messages = self
             .ordered_messages(messages)
             .into_iter()
@@ -115,9 +112,70 @@ impl Renderer {
             _ => None,
         };
 
+        let text = self.render_prepared(
+            &rendered_messages,
+            should_add_preamble,
+            bos_token.as_ref(),
+            eos_token.as_ref(),
+            additional_context,
+        )?;
+
+        let mut quoted_markers: Vec<&String> =
+            markers.iter().filter(|marker| messages_contain(&rendered_messages, marker)).collect();
+        if quoted_markers.is_empty() {
+            return Ok((text, sentinel, Some(HashSet::new())));
+        }
+        let Some(mark) = pick_quote_mark(&self.config.jinja.template, &rendered_messages) else {
+            return Ok((text, sentinel, None));
+        };
+        quoted_markers.sort_by_key(|marker| std::cmp::Reverse(marker.len()));
+        for marker in quoted_markers {
+            let marked_marker = marked_marker(marker, mark);
+            for rendered in &mut rendered_messages {
+                replace_in_json_map(&mut rendered.context, marker, &marked_marker);
+                replace_in_json_map(&mut rendered.message, marker, &marked_marker);
+            }
+        }
+        let quoted_marker_offsets = self
+            .render_prepared(
+                &rendered_messages,
+                should_add_preamble,
+                bos_token.as_ref(),
+                eos_token.as_ref(),
+                additional_context,
+            )
+            .ok()
+            .and_then(|marked_text| quoted_marker_offsets(&marked_text, &text, mark));
+        Ok((text, sentinel, quoted_marker_offsets))
+    }
+
+    fn render_prepared(
+        &self,
+        rendered_messages: &[RenderedMessage],
+        should_add_preamble: bool,
+        bos_token: Option<&Token>,
+        eos_token: Option<&Token>,
+        additional_context: Option<&IndexMap<String, serde_json::Value>>,
+    ) -> Result<String, Error> {
+        let mut environment = Environment::new();
+        environment.set_unknown_method_callback(unknown_method_callback);
+        for function in &self.config.jinja.required_functions {
+            environment.add_function(
+                function.to_string(),
+                match function {
+                    JinjaFunction::StrftimeNow => strftime_now,
+                },
+            );
+        }
+        environment.add_function(RAISE_EXCEPTION_FUNCTION_NAME, raise_exception);
+        environment.add_filter(TOJSON_FILTER_NAME, to_json);
+        environment
+            .add_template(TEMPLATE_NAME, self.config.jinja.template.as_str())
+            .map_err(|_| Error::InvalidTemplate)?;
+
         let mut jinja_context = IndexMap::<String, minijinja::Value>::new();
         let mut jinja_messages = Vec::new();
-        for rendered in &rendered_messages {
+        for rendered in rendered_messages {
             for (key, value) in &rendered.context {
                 insert_into_context(&mut jinja_context, key.clone(), minijinja::Value::from(Serde(value)))?;
             }
@@ -187,7 +245,7 @@ impl Renderer {
             })?
             .trim_start()
             .to_string();
-        Ok((result, sentinel))
+        Ok(result)
     }
 }
 
@@ -243,6 +301,56 @@ fn pick_sentinel(
         }
     }
     unreachable!()
+}
+
+/// A private-use character that neither the template nor the messages have.
+fn pick_quote_mark(
+    template: &str,
+    rendered_messages: &[RenderedMessage],
+) -> Option<char> {
+    QUOTE_MARKS.into_iter().find(|mark| {
+        let mark = mark.to_string();
+        !template.contains(&mark) && !messages_contain(rendered_messages, &mark)
+    })
+}
+
+/// The marker with the mark after its first character: a template no longer takes it for a marker.
+fn marked_marker(
+    marker: &str,
+    mark: char,
+) -> String {
+    let mut characters = marker.chars();
+    let first: String = characters.next().into_iter().collect();
+    format!("{first}{mark}{}", characters.as_str())
+}
+
+/// Offsets in `text` of the markers that have the mark in `marked_text`, `None` if the mark changed the prompt.
+fn quoted_marker_offsets(
+    marked_text: &str,
+    text: &str,
+    mark: char,
+) -> Option<HashSet<usize>> {
+    if marked_text.replace(mark, "") != text {
+        return None;
+    }
+    let offsets = marked_text
+        .match_indices(mark)
+        .enumerate()
+        .filter_map(|(marks_before, (index, _))| {
+            let first = marked_text[..index].trim_end_matches(mark).chars().next_back()?;
+            Some(index - marks_before * mark.len_utf8() - first.len_utf8())
+        })
+        .collect();
+    Some(offsets)
+}
+
+fn messages_contain(
+    rendered_messages: &[RenderedMessage],
+    needle: &str,
+) -> bool {
+    rendered_messages
+        .iter()
+        .any(|rendered| json_map_contains(&rendered.context, needle) || json_map_contains(&rendered.message, needle))
 }
 
 fn json_map_contains(
@@ -626,3 +734,7 @@ mod tests {
         assert!(!capabilities.reasoning_efforts.contains(&ReasoningEffort::High));
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../unit/chat/hanashi/renderer/mod.rs"]
+mod quoted_markers_tests;

@@ -46,6 +46,9 @@ pub struct HanashiEncodingImpl {
     renderer: Renderer,
     validator: Validator,
     token_layout_tracker: TokenLayoutTracker,
+    quotable_markers: Vec<String>,
+    quoted_marker_positions: HashSet<usize>,
+    has_unknown_quotes: bool,
 
     state: State,
     tokenizer_decode_ids: Vec<u32>,
@@ -60,10 +63,11 @@ impl HanashiEncodingImpl {
     ) -> Result<Self, Error> {
         let resolved_config = config.resolve()?;
         let parser = TokenStreamParser::new(resolved_config.parsing.clone())?;
-        let framing_tokens = resolved_config.parsing.framing_config().tokens.into_iter().collect();
+        let framing_tokens: HashSet<String> = resolved_config.parsing.framing_config().tokens.into_iter().collect();
         let renderer = Renderer::new(resolved_config.rendering.clone());
         let validator = Validator::new(resolved_config.ordering.clone());
         let token_layout_tracker = TokenLayoutTracker::from_config(&resolved_config, &tokenizer)?;
+        let quotable_markers = token_layout_tracker.marker_tokens().union(&framing_tokens).cloned().collect();
         Ok(Self {
             capabilities: config.capabilities()?,
             config: resolved_config,
@@ -74,6 +78,9 @@ impl HanashiEncodingImpl {
             renderer,
             validator,
             token_layout_tracker,
+            quotable_markers,
+            quoted_marker_positions: HashSet::new(),
+            has_unknown_quotes: false,
             state: State::default(),
             tokenizer_decode_ids: vec![],
             tokenizer_decode_prefix: "".to_string(),
@@ -97,7 +104,13 @@ impl HanashiEncodingImpl {
     }
 
     pub fn token_layout(&mut self) -> Result<TokenLayout, Error> {
-        self.token_layout_tracker.update(&self.state.tokens, &self.config.rendering)?;
+        if self.has_unknown_quotes {
+            return Ok(TokenLayout {
+                length: self.state.tokens.len(),
+                spans: Vec::new(),
+            });
+        }
+        self.token_layout_tracker.update(&self.state.tokens, &self.quoted_marker_positions, &self.config.rendering)?;
         Ok(self.token_layout_tracker.layout())
     }
 }
@@ -118,6 +131,8 @@ impl EncodingTrait for HanashiEncodingImpl {
         self.pending_framing_tokens.clear();
         self.validator.reset();
         self.token_layout_tracker.reset();
+        self.quoted_marker_positions.clear();
+        self.has_unknown_quotes = false;
         self.state = State::default();
         self.tokenizer_decode_ids = vec![];
         self.tokenizer_decode_prefix = "".to_string();
@@ -135,16 +150,20 @@ impl EncodingTrait for HanashiEncodingImpl {
         }
         self.state.messages.extend(messages.clone());
 
-        let (text, sentinel) = self.render_messages(&messages, true, None)?;
-        let token_ids = self.tokenize_rendered(&text, sentinel.as_deref())?;
+        let (text, sentinel, quoted_marker_offsets) = self.render_messages(&messages, true, None, true)?;
+        let (token_ids, token_offsets) = self.tokenize_rendered(&text, sentinel.as_deref())?;
+        self.remember_quoted_markers(&token_offsets, 0, quoted_marker_offsets);
         tracing::debug!("Encoded tokens: {:?}", token_ids);
         let has_preamble = self.config.rendering.jinja.preamble_control_key.is_some();
+        let first_position = self.state.tokens.len();
         for token_id in &token_ids {
             let token = self.resolve_token(*token_id, true)?;
-            if has_preamble {
-                self.push_token_to_parser(&token, true)?;
-            }
             self.state.tokens.push(token);
+        }
+        if has_preamble {
+            for position in first_position..self.state.tokens.len() {
+                self.push_prompt_token_to_parser(position)?;
+            }
         }
 
         if !has_preamble {
@@ -168,9 +187,20 @@ impl EncodingTrait for HanashiEncodingImpl {
                 .into_iter()
                 .cloned()
                 .collect();
+            // The tokens of the frame are the last ones parsed. Those parsed before this call quote nothing.
+            let quotes: Vec<bool> = (first_position..self.state.tokens.len())
+                .filter(|&position| self.is_parsed(&self.state.tokens[position]))
+                .map(|position| self.is_quoted_marker(position))
+                .collect();
+            let mut prompt_quotes = vec![false; prompt_tokens.len().saturating_sub(quotes.len())];
+            prompt_quotes.extend(&quotes[quotes.len().saturating_sub(prompt_tokens.len())..]);
             self.parser.reset();
-            for token in &prompt_tokens {
-                self.parser.push_bulk(token)?;
+            for (token, is_quoted_marker) in prompt_tokens.iter().zip(prompt_quotes) {
+                if is_quoted_marker {
+                    self.parser.push_bulk_text(token)?;
+                } else {
+                    self.parser.push_bulk(token)?;
+                }
             }
 
             // Reserve a separate reply so synchronization preserves the final history message.
@@ -224,9 +254,15 @@ impl HanashiEncodingImpl {
         messages: &[ChatMessage],
         add_preamble: bool,
         forced_sentinel: Option<&str>,
-    ) -> Result<(String, Option<String>), Error> {
+        find_quoted_markers: bool,
+    ) -> Result<(String, Option<String>, Option<HashSet<usize>>), Error> {
         let bos_token = self.config.tokens.bos_token_id.and_then(|token_id| self.resolve_token(token_id, false).ok());
         let eos_token = self.config.tokens.eos_token_id.and_then(|token_id| self.resolve_token(token_id, false).ok());
+        let quotable_markers: &[String] = if find_quoted_markers {
+            &self.quotable_markers
+        } else {
+            &[]
+        };
         Ok(self.renderer.render_escaping(
             messages,
             add_preamble,
@@ -235,7 +271,28 @@ impl HanashiEncodingImpl {
             None,
             self.config.tokens.image_pad_token.as_deref(),
             forced_sentinel,
+            quotable_markers,
         )?)
+    }
+
+    /// Remembers the positions of the tokens to add that begin at `quoted_marker_offsets` of the rendered text.
+    /// `text_offset` is where the text of these tokens begins in it.
+    fn remember_quoted_markers(
+        &mut self,
+        token_offsets: &[usize],
+        text_offset: usize,
+        quoted_marker_offsets: Option<HashSet<usize>>,
+    ) {
+        let Some(quoted_marker_offsets) = quoted_marker_offsets else {
+            self.has_unknown_quotes = true;
+            return;
+        };
+        let first_position = self.state.tokens.len();
+        for (index, token_offset) in token_offsets.iter().enumerate() {
+            if quoted_marker_offsets.contains(&(text_offset + token_offset)) {
+                self.quoted_marker_positions.insert(first_position + index);
+            }
+        }
     }
 
     pub fn tokenize(
@@ -246,28 +303,32 @@ impl HanashiEncodingImpl {
         Ok(encoding.get_ids().to_vec())
     }
 
+    /// Returns the tokens of `text` and the offset in `text` where each of them begins.
     fn tokenize_rendered(
         &self,
         text: &str,
         sentinel: Option<&str>,
-    ) -> Result<Vec<TokenId>, Error> {
-        let (Some(sentinel), Some(pad)) = (sentinel, self.config.tokens.image_pad_token.as_deref()) else {
-            return self.tokenize(text);
+    ) -> Result<(Vec<TokenId>, Vec<usize>), Error> {
+        let sentinel = sentinel.filter(|sentinel| text.contains(sentinel));
+        let (pieces, literal_ids) = match (sentinel, self.config.tokens.image_pad_token.as_deref()) {
+            (Some(sentinel), Some(pad)) => (text.split(sentinel).collect(), self.tokenize_literal(pad)?),
+            _ => (vec![text], Vec::new()),
         };
-        if !text.contains(sentinel) {
-            return self.tokenize(text);
-        }
-        let literal_ids = self.tokenize_literal(pad)?;
         let mut ids = Vec::new();
-        for (index, piece) in text.split(sentinel).enumerate() {
+        let mut offsets = Vec::new();
+        let mut piece_offset = 0;
+        for (index, piece) in pieces.into_iter().enumerate() {
             if index > 0 {
                 ids.extend_from_slice(&literal_ids);
+                offsets.resize(ids.len(), piece_offset);
+                piece_offset += sentinel.map_or(0, str::len);
             }
-            if !piece.is_empty() {
-                ids.extend(self.tokenize(piece)?);
-            }
+            let encoding = self.tokenizer.encode(piece, false).map_err(|_| Error::UnableToEncodeText)?;
+            ids.extend_from_slice(encoding.get_ids());
+            offsets.extend(encoding.get_offsets().iter().map(|(start, _)| piece_offset + start));
+            piece_offset += piece.len();
         }
-        Ok(ids)
+        Ok((ids, offsets))
     }
 
     /// Tokenizes a special-token string as ordinary text by splitting it across a UTF-8 char
@@ -290,12 +351,40 @@ impl HanashiEncodingImpl {
         Ok(ids)
     }
 
+    fn is_parsed(
+        &self,
+        token: &Token,
+    ) -> bool {
+        !token.is_special || self.framing_tokens.contains(&token.value)
+    }
+
+    fn is_quoted_marker(
+        &self,
+        position: usize,
+    ) -> bool {
+        self.quoted_marker_positions.contains(&position)
+            && self.framing_tokens.contains(&self.state.tokens[position].value)
+    }
+
+    /// Parses the token of the prompt at `position`: a marker that a message quotes is text.
+    fn push_prompt_token_to_parser(
+        &mut self,
+        position: usize,
+    ) -> Result<(), Error> {
+        let token = self.state.tokens[position].clone();
+        if self.is_quoted_marker(position) {
+            self.parser.push_bulk_text(&token.to_parser_token())?;
+            return Ok(());
+        }
+        self.push_token_to_parser(&token, true)
+    }
+
     fn push_token_to_parser(
         &mut self,
         token: &Token,
         defer_extraction: bool,
     ) -> Result<(), Error> {
-        if token.is_special && !self.framing_tokens.contains(&token.value) {
+        if !self.is_parsed(token) {
             return Ok(());
         }
         let parser_token = token.clone().to_parser_token();
