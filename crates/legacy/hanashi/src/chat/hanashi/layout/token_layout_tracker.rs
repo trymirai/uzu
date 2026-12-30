@@ -8,7 +8,7 @@ use token_stream_parser::{
     Parser,
     framing::{FramingParserOutput, FramingParserSection},
     reduction::{ReductionParser, ReductionParserConfig},
-    token_stream::TokenStreamParserError,
+    token_stream::{TokenLayoutConfig, TokenStreamParserError},
     types::Token as ParserToken,
 };
 use tokenizers::Tokenizer;
@@ -19,6 +19,7 @@ use crate::chat::hanashi::{
     layout::{
         token_class_change::TokenClassChanges,
         token_class_rules::{DefaultTokenClassRules, TokenClassRules},
+        token_class_rules_muse::MuseTokenClassRules,
     },
     renderer::RendererConfig,
 };
@@ -79,12 +80,11 @@ impl TokenLayoutTracker {
             .filter(|marker| !added_vocabulary.is_special_token(marker) && tokenizer.token_to_id(marker).is_some())
             .cloned()
             .collect();
-        Self::new(
-            config.parsing.reduction.clone(),
-            marker_tokens,
-            split_marker_tokens,
-            Box::new(DefaultTokenClassRules),
-        )
+        let rules: Box<dyn TokenClassRules> = match config.parsing.token_layout_config {
+            TokenLayoutConfig::Default => Box::new(DefaultTokenClassRules),
+            TokenLayoutConfig::Muse => Box::new(MuseTokenClassRules),
+        };
+        Self::new(config.parsing.reduction.clone(), marker_tokens, split_marker_tokens, rules)
     }
 
     pub(crate) fn reset(&mut self) {

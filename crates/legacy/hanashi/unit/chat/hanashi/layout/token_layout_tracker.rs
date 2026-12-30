@@ -1,6 +1,7 @@
 use std::ops::Range;
 
 use shoji::traits::backend::token_layout::TokenClass::{self, Answer, Reasoning, System, ToolCall, ToolResult, User};
+use token_stream_parser::token_stream::TokenStreamParserConfig;
 
 use super::*;
 use crate::chat::hanashi::{
@@ -342,4 +343,67 @@ fn token_list_cut_before_unfinished_pieces_gets_shorter() {
     tracker.update(&tokens[..4], &config.rendering).unwrap();
     assert_eq!(tracker.layout().length, 4);
     assert_eq!(spans(&tracker), [(0..4, Answer)]);
+}
+
+fn rules_of(config: HanashiConfig) -> Result<TokenLayoutTracker, Error> {
+    let config = config.resolve().unwrap();
+    TokenLayoutTracker::from_config(&config, &Tokenizer::new(tokenizers::models::bpe::BPE::default()))
+}
+
+#[test]
+fn rules_are_picked_by_the_name_in_the_parsing_config() {
+    let muse_reply = ["<|start|>", "assistant", " to=self", "<|message|>", "Hm"];
+    for (config, class) in [
+        (HanashiConfig::MuseGlimmer, Reasoning),
+        (HanashiConfig::MuseGlimmer15, Reasoning),
+        (HanashiConfig::GptOss, Answer),
+    ] {
+        let rendering = config.resolve().unwrap().rendering;
+        let mut tracker = rules_of(config).unwrap();
+        let tokens: Vec<Token> = muse_reply
+            .iter()
+            .map(|fragment| Token {
+                id: 7,
+                value: fragment.to_string(),
+                is_special: fragment.starts_with("<|"),
+            })
+            .collect();
+        tracker.update(&tokens, &rendering).unwrap();
+        assert_eq!(spans(&tracker), [(0..5, class)]);
+    }
+}
+
+#[test]
+fn bundled_configs_name_their_rules() {
+    for config in [HanashiConfig::Lfm25Thinking, HanashiConfig::Qwen35, HanashiConfig::Qwen36, HanashiConfig::Qwen4] {
+        assert_eq!(config.resolve().unwrap().parsing.token_layout_config, TokenLayoutConfig::Default);
+    }
+    for config in [HanashiConfig::MuseGlimmer, HanashiConfig::MuseGlimmer15] {
+        assert_eq!(config.resolve().unwrap().parsing.token_layout_config, TokenLayoutConfig::Muse);
+    }
+}
+
+#[test]
+fn unknown_rules_name_is_an_invalid_config() {
+    let mut json = serde_json::to_value(config().parsing).unwrap();
+    assert_eq!(json["token_layout_config"], "default");
+    json["token_layout_config"] = "other".into();
+    assert!(serde_json::from_value::<TokenStreamParserConfig>(json.clone()).is_err());
+    json["token_layout_config"] = "muse".into();
+    let parsing: TokenStreamParserConfig = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(parsing.token_layout_config, TokenLayoutConfig::Muse);
+    json.as_object_mut().unwrap().remove("token_layout_config");
+    let parsing: TokenStreamParserConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(parsing.token_layout_config, TokenLayoutConfig::Default);
+}
+
+#[test]
+fn rules_name_survives_a_custom_config() {
+    let resolved = HanashiConfig::MuseGlimmer.resolve().unwrap();
+    let json = serde_json::to_string(&HanashiConfig::Custom {
+        config: resolved,
+    })
+    .unwrap();
+    let custom: HanashiConfig = serde_json::from_str(&json).unwrap();
+    assert_eq!(custom.resolve().unwrap().parsing.token_layout_config, TokenLayoutConfig::Muse);
 }

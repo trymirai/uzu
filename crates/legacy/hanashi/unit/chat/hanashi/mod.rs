@@ -15,7 +15,11 @@ use crate::{Encoding, chat::hanashi::config::HanashiConfig};
 type Spans = Vec<(Range<u32>, TokenClass)>;
 
 fn encoding() -> HanashiEncodingImpl {
-    let mut config = HanashiConfig::Qwen35.resolve().unwrap();
+    encoding_of(HanashiConfig::Qwen35)
+}
+
+fn encoding_of(config: HanashiConfig) -> HanashiEncodingImpl {
+    let mut config = config.resolve().unwrap();
     let mut alphabet: Vec<_> = ByteLevel::alphabet().into_iter().collect();
     alphabet.sort_unstable();
     let vocabulary: [(String, u32); 256] = alphabet
@@ -310,4 +314,32 @@ fn unfinished_marker_pieces_keep_the_class_before_them() {
     assert_eq!(parts(&mut encoding)[4..], [part(Answer, "\n\nHello\n<tool")]);
     decode(&mut encoding, "box>");
     assert_eq!(parts(&mut encoding)[4..], [part(Answer, "\n\nHello\n<toolbox>")]);
+}
+
+#[test]
+fn muse_messages_are_classed_by_recipient() {
+    for config in [HanashiConfig::MuseGlimmer, HanashiConfig::MuseGlimmer15] {
+        let mut encoding = encoding_of(config);
+        encoding.encode(vec![ChatMessage::user().with_text("Hi".to_string())]).unwrap();
+        let reasoning = " to=self<|message|>Check first.<|eom|>";
+        let commentary = "<|start|>assistant to=commentary<|message|>Checking.<|eom|>";
+        let call = "<|start|>assistant to=inspect<|message|><atem:function_calls>\n</atem:function_calls><|eom|>";
+        let answer = "<|start|>assistant to=user<|message|>Done.<|eot|>";
+        for id in encoding.tokenize(&format!("{reasoning}{commentary}{call}{answer}")).unwrap() {
+            encoding.decode(vec![id]).unwrap();
+            parts(&mut encoding);
+        }
+
+        let parts = parts(&mut encoding);
+        assert_eq!(parts[parts.len() - 5].0, User);
+        assert_eq!(
+            parts[parts.len() - 4..],
+            [
+                part(Reasoning, &format!("<|start|>assistant{reasoning}")),
+                part(Answer, commentary),
+                part(ToolCall, call),
+                part(Answer, answer),
+            ]
+        );
+    }
 }
