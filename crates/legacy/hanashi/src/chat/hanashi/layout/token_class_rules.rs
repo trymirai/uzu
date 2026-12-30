@@ -22,8 +22,7 @@ impl TokenClassRules for DefaultTokenClassRules {
         message: &ReductionParserSection,
         config: &RendererConfig,
     ) -> Option<TokenClass> {
-        let role_group = find_group(message, GROUP_ROLE)?;
-        let header = role_group.tokens().iter().map(|token| token.value.as_str()).collect::<String>();
+        let header = message_header(message)?;
         let role_name = header.split_whitespace().next()?;
 
         match config.get_role_by_name(role_name) {
@@ -44,7 +43,7 @@ impl TokenClassRules for DefaultTokenClassRules {
     }
 }
 
-fn find_group<'a>(
+pub(super) fn find_group<'a>(
     parent: &'a ReductionParserSection,
     group_name: &str,
 ) -> Option<&'a ReductionParserSection> {
@@ -56,6 +55,12 @@ fn find_group<'a>(
         return None;
     };
     sections.iter().find(|section| matches!(section, ReductionParserSection::Group { name, .. } if name == group_name))
+}
+
+pub(super) fn message_header(message: &ReductionParserSection) -> Option<String> {
+    let role_group = find_group(message, GROUP_ROLE)?;
+    let header = role_group.tokens().iter().map(|token| token.value.as_str()).collect();
+    Some(header)
 }
 
 fn holds_only_tool_results(content: &ReductionParserSection) -> bool {
