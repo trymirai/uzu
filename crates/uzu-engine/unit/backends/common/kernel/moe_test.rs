@@ -25,7 +25,7 @@ use crate::{
     tests::{
         helpers::{
             buffer_to_vec, create_buffer, create_buffer_with_data, create_context, create_sign_buffer,
-            for_each_non_cpu_backend, submit_command_buffer,
+            for_each_backend, for_each_non_cpu_backend, submit_command_buffer,
         },
         moe::ProjectionParameters,
         proptest::{ComparableTestResults, TestContextes, for_each_context},
@@ -374,9 +374,33 @@ fn check_case(
     for_each_context!(contextes, |context: &B::Context| run_moe_backend::<B>(context, case, &data)).compare_results()
 }
 
+#[uzu_test]
+fn test_moe_rejects_invalid_top_k() {
+    for_each_backend!(|B| {
+        let context = create_context::<B>();
+        for k in [0, 3] {
+            let kernel = <<B as Backend>::Kernels as Kernels<B>>::MoeKernel::new(
+                &context,
+                512,
+                128,
+                &[],
+                &[MoeExpertConfig::MIRAI_M; 2],
+                k,
+                false,
+                false,
+                MoeRoutingMode::Softmax,
+                1.0,
+                MoeExpertActivation::SWIGLU,
+                None,
+            );
+            assert!(kernel.is_err(), "accepted {k} winners from two experts");
+        }
+    });
+}
+
 #[rstest]
 #[test_attr(uzu_test)]
-#[case::qwen4_35b_a3b_m(2048, 512, 1, 256, 8, true, false, MoeRoutingMode::Softmax, 1.0, &[1, 2, 3, 4, 5, 16])]
+#[case::qwen4_35b_a3b_m(2048, 512, 1, 256, 8, true, false, MoeRoutingMode::Softmax, 1.0, &[1, 2, 3, 4, 5, 8, 16])]
 #[case::inkling_2_mini_mirai_m(2304, 1152, 0, 128, 8, false, false, MoeRoutingMode::SigmoidBiasGating, 8.0, &[1, 2, 5, 16])]
 #[case::qwen3_8_flash_next(2560, 640, 1, 512, 10, true, false, MoeRoutingMode::Softmax, 1.0, &[1, 3, 8])]
 #[case::lfm2_moe(2048, 512, 0, 32, 4, false, false, MoeRoutingMode::SigmoidBiasGating, 1.0, &[1, 5])]
@@ -385,6 +409,7 @@ fn check_case(
 #[case::sigmoid_bias_weights(288, 64, 1, 20, 4, true, false, MoeRoutingMode::SigmoidBiasWeights, 1.0, &[1, 5])]
 #[case::sigmoid_bias_both(288, 64, 1, 20, 4, false, false, MoeRoutingMode::SigmoidBiasBoth, 2.5, &[1, 5])]
 #[case::single_hidden_hadamard_block(288, 32, 2, 20, 4, true, true, MoeRoutingMode::Softmax, 1.0, &[1, 2, 3, 4, 5, 21])]
+#[case::repeated_experts(320, 128, 1, 2, 2, true, false, MoeRoutingMode::Softmax, 1.0, &[2, 3, 8, 9, 32, 33])]
 #[case::min_routed_count(288, 32, 1, 1, 1, true, false, MoeRoutingMode::Softmax, 1.0, &[1, 3, 5])]
 #[case::many_shared_experts(288, 32, 36, 16, 4, false, false, MoeRoutingMode::Sigmoid, 1.0, &[1, 8])]
 #[case::many_active_small_routed(288, 32, 2, 48, 40, true, false, MoeRoutingMode::SigmoidBiasGating, 1.5, &[1, 5])]
@@ -925,14 +950,14 @@ fn test_moe_mirai_s_cpu_reference() {
 
 /// The outputs here are far below the absolute tolerance of `MoeTestResults`, which passes with any expert set.
 #[cfg(not(backend = "vulkan"))]
-struct MoeSmoothingTestResults(Vec<bf16>);
+struct MoeRoutingTestResults(Vec<bf16>);
 
 #[cfg(not(backend = "vulkan"))]
-impl ComparableTestResults for MoeSmoothingTestResults {
+impl ComparableTestResults for MoeRoutingTestResults {
     fn compare(
         backend: &str,
-        actual: &MoeSmoothingTestResults,
-        reference: &MoeSmoothingTestResults,
+        actual: &Self,
+        reference: &Self,
     ) -> Result<(), TestCaseError> {
         prop_assert_eq!(actual.0.len(), reference.0.len(), "{} output length mismatch", backend);
         let error = actual.0.iter().zip(&reference.0).map(|(a, r)| (a.to_f32() - r.to_f32()).powi(2)).sum::<f32>();
@@ -941,6 +966,45 @@ impl ComparableTestResults for MoeSmoothingTestResults {
         prop_assert!(relative <= 2e-2, "{} differs from cpu by {} of the output norm", backend, relative);
         Ok(())
     }
+}
+
+#[cfg(not(backend = "vulkan"))]
+fn smoothing_case(
+    batch_dim: u32,
+    expert_format: MoeExpertFormat,
+    seed: u64,
+) -> MoeCase {
+    MoeCase {
+        model_dim: 512,
+        hidden_dim: 256,
+        num_shared_experts: 1,
+        num_routed_total_experts: 256,
+        num_routed_active_experts: 8,
+        has_shared_gate: true,
+        has_router_bias: false,
+        routing_mode: MoeRoutingMode::Softmax,
+        weight_scale: 1.0,
+        activation: MoeExpertActivation::SWIGLU,
+        expert_format,
+        batch_dim,
+        seed,
+    }
+}
+
+#[cfg(not(backend = "vulkan"))]
+fn trie_chain(
+    batch_dim: u32,
+    probability: impl Fn(u32) -> f32,
+) -> Vec<TrieNode> {
+    (0..batch_dim)
+        .map(|i| TrieNode {
+            trie_start: i,
+            trie_end: batch_dim - 1,
+            height: i,
+            parent: i as i32 - 1,
+            acceptance_probability: probability(i),
+        })
+        .collect()
 }
 
 /// The router scores of `generate_data` are almost equal, so any eight experts reach the floor. Scaled, the best and the
@@ -955,18 +1019,131 @@ fn generate_smoothing_data(case: &MoeCase) -> MoeTestData {
 }
 
 #[cfg(not(backend = "vulkan"))]
-fn check_smoothing_case(
+fn check_routing_case(
     contextes: &TestContextes,
     case: &MoeCase,
     data: &MoeTestData,
     nodes: Option<&[TrieNode]>,
-    mass_floor: f32,
+    mass_floor: Option<f32>,
 ) -> Result<(), TestCaseError> {
     for_each_context!(contextes, |context: &B::Context| {
-        run_moe_backend_with_smoothing::<B>(context, case, data, nodes, Some(mass_floor))
-            .map(|results| MoeSmoothingTestResults(results.0))
+        run_moe_backend_with_smoothing::<B>(context, case, data, nodes, mass_floor)
+            .map(|results| MoeRoutingTestResults(results.0))
     })
     .compare_results()
+}
+
+#[cfg(backend = "metal")]
+#[uzu_test]
+fn test_moe_repeatable() {
+    use MoeExpertFormat::{MiraiM, MiraiS, Nvfp4};
+
+    use crate::backends::metal::Metal;
+
+    let context = create_context::<Metal>();
+    // Compare repeats on one device. The two-token and 31-token Mirai S
+    // cases caught rounding differences when an expert's rows changed order.
+    for (expert_format, model_dim, batch_dim, routed, smooth) in [
+        (MiraiM, 1024, 1, 32, false),
+        (MiraiM, 1024, 8, 32, true),
+        (MiraiM, 1024, 32, 24, false),
+        // All eight experts have the same one-row tail in a multi-chunk batch.
+        (MiraiM, 1024, 33, 8, false),
+        (MiraiM, 1024, 95, 24, false),
+        (MiraiS, 1024, 1, 32, true),
+        (MiraiS, 512, 2, 8, false),
+        (MiraiS, 1024, 3, 8, false),
+        (MiraiS, 1024, 16, 32, false),
+        (MiraiS, 1024, 17, 8, false),
+        (MiraiS, 512, 31, 64, false),
+        (MiraiS, 1024, 65, 8, false),
+        (Nvfp4, 1024, 65, 8, false),
+    ] {
+        let case = MoeCase {
+            model_dim,
+            hidden_dim: 128,
+            num_routed_total_experts: routed,
+            ..smoothing_case(batch_dim, expert_format, 10_103 + u64::from(batch_dim))
+        };
+        let data = generate_smoothing_data(&case);
+        let nodes = smooth.then(|| trie_chain(batch_dim, |i| 0.75f32.powi(i as i32)));
+        let run = || {
+            run_moe_backend_with_smoothing::<Metal>(&context, &case, &data, nodes.as_deref(), smooth.then_some(0.4))
+                .unwrap()
+                .0
+        };
+        let expected = run();
+        for _ in 0..3 {
+            assert!(run() == expected, "MoE output changed for {case:?}");
+        }
+    }
+}
+
+#[cfg(not(backend = "vulkan"))]
+#[uzu_test]
+fn test_moe_masked_experts_keep_distinct_slots() {
+    use MoeRoutingMode::{SigmoidBiasGating, Softmax};
+
+    let contextes = TestContextes::new();
+    // Only expert 0 has a finite key. The second winner must be expert 1.
+    // With gating-only bias both winners still contribute to the output.
+    for routed in [8, 513] {
+        for routing_mode in [Softmax, SigmoidBiasGating] {
+            let case = MoeCase {
+                model_dim: 320,
+                hidden_dim: 64,
+                num_shared_experts: 0,
+                num_routed_total_experts: routed,
+                num_routed_active_experts: 2,
+                has_shared_gate: false,
+                has_router_bias: routing_mode == Softmax,
+                routing_mode,
+                ..smoothing_case(8, MoeExpertFormat::MiraiM, 713)
+            };
+            let mut data = generate_data(&case);
+            data.router_weights.fill(bf16::ZERO);
+            if let Some(bias) = &mut data.router_bias {
+                bias.fill(bf16::NEG_INFINITY);
+                bias[0] = bf16::ZERO;
+            }
+            if let Some(bias) = &mut data.expert_bias {
+                bias.fill(f32::NEG_INFINITY);
+                bias[0] = 0.0;
+            }
+            check_routing_case(&contextes, &case, &data, None, None)
+                .unwrap_or_else(|e| panic!("masked routing mismatch for {case:?}: {e}"));
+        }
+    }
+}
+
+#[cfg(not(backend = "vulkan"))]
+#[rstest]
+#[test_attr(uzu_test)]
+#[case(1024, &[1, 4, 8, 17, 33])]
+#[case(288, &[33])]
+#[case(320, &[33])]
+fn test_moe_tree_partial_slots(
+    #[case] model_dim: u32,
+    #[case] batches: &[u32],
+) {
+    let contextes = TestContextes::new();
+    // Equal logits and a quarter of the top-eight mass select experts 0 and 1.
+    // No shared expert can mask an unwritten slot or a wrong tie break.
+    for &batch_dim in batches {
+        let case = MoeCase {
+            model_dim,
+            hidden_dim: 128,
+            num_shared_experts: 0,
+            num_routed_total_experts: 8,
+            has_shared_gate: false,
+            ..smoothing_case(batch_dim, MoeExpertFormat::MiraiM, 712)
+        };
+        let mut data = generate_data(&case);
+        data.router_weights.fill(bf16::ZERO);
+        let nodes = trie_chain(batch_dim, |_| 1.0);
+        check_routing_case(&contextes, &case, &data, Some(&nodes), Some(0.25))
+            .unwrap_or_else(|e| panic!("partial tree routing mismatch for {case:?}: {e}"));
+    }
 }
 
 #[cfg(not(backend = "vulkan"))]
@@ -975,106 +1152,51 @@ fn test_moe_tree_smoothing_matches_cpu_reference() {
     let contextes = TestContextes::new();
     let probs = [1.0f32, 0.78, 0.55, 0.34, 0.21, 0.12, 0.05, 0.0, 0.65, 0.42, 0.18, 0.09, 0.04, 0.02, 0.01, 0.0];
 
-    for (expert_format, model_dim, hidden_dim, batch_dim, rhos) in [
-        (MoeExpertFormat::MiraiM, 512u32, 256u32, 1u32, &[0.95f32, 0.70][..]),
-        (MoeExpertFormat::MiraiM, 512, 256, 2, &[0.95, 0.70][..]),
-        (MoeExpertFormat::MiraiM, 512, 256, 4, &[0.95, 0.70][..]),
-        (MoeExpertFormat::MiraiM, 512, 256, 5, &[0.95, 0.70][..]),
-        (MoeExpertFormat::MiraiM, 512, 256, 8, &[1.0, 0.99, 0.95, 0.90, 0.70, 0.40][..]),
-        (MoeExpertFormat::MiraiM, 512, 256, 12, &[0.95, 0.80][..]),
-        (MoeExpertFormat::MiraiM, 512, 256, 16, &[0.95, 0.80][..]),
-        (MoeExpertFormat::MiraiM, 512, 256, 20, &[0.95, 0.80][..]),
-        (MoeExpertFormat::MiraiM, 512, 256, 32, &[0.95, 0.70, 0.40][..]),
-        (MoeExpertFormat::MiraiM, 512, 256, 64, &[0.95][..]),
-        (MoeExpertFormat::MiraiS, 512, 256, 1, &[0.95, 0.70][..]),
-        (MoeExpertFormat::MiraiS, 512, 256, 4, &[0.95, 0.80][..]),
-        (MoeExpertFormat::MiraiS, 512, 256, 8, &[0.95, 0.80][..]),
-        (MoeExpertFormat::MiraiS, 512, 256, 24, &[0.95, 0.80][..]),
+    for (expert_format, batch_dim, rhos) in [
+        (MoeExpertFormat::MiraiM, 1u32, &[0.95f32, 0.70][..]),
+        (MoeExpertFormat::MiraiM, 2, &[0.95, 0.70][..]),
+        (MoeExpertFormat::MiraiM, 4, &[0.95, 0.70][..]),
+        (MoeExpertFormat::MiraiM, 5, &[0.95, 0.70][..]),
+        (MoeExpertFormat::MiraiM, 8, &[1.0, 0.99, 0.95, 0.90, 0.70, 0.40][..]),
+        (MoeExpertFormat::MiraiM, 12, &[0.95, 0.80][..]),
+        (MoeExpertFormat::MiraiM, 16, &[0.95, 0.80][..]),
+        (MoeExpertFormat::MiraiM, 20, &[0.95, 0.80][..]),
+        (MoeExpertFormat::MiraiM, 32, &[0.95, 0.70, 0.40][..]),
+        (MoeExpertFormat::MiraiM, 64, &[0.95][..]),
+        (MoeExpertFormat::MiraiS, 1, &[0.95, 0.70][..]),
+        (MoeExpertFormat::MiraiS, 4, &[0.95, 0.80][..]),
+        (MoeExpertFormat::MiraiS, 8, &[0.95, 0.80][..]),
+        (MoeExpertFormat::MiraiS, 24, &[0.95, 0.80][..]),
     ] {
-        let case = MoeCase {
-            model_dim,
-            hidden_dim,
-            num_shared_experts: 1,
-            num_routed_total_experts: 256,
-            num_routed_active_experts: 8,
-            has_shared_gate: true,
-            has_router_bias: false,
-            routing_mode: MoeRoutingMode::Softmax,
-            weight_scale: 1.0,
-            activation: MoeExpertActivation::SWIGLU,
-            expert_format,
-            batch_dim,
-            seed: 42 + u64::from(batch_dim) * 17 + u64::from(expert_format == MoeExpertFormat::MiraiS),
-        };
+        let seed = 42 + u64::from(batch_dim) * 17 + u64::from(expert_format == MoeExpertFormat::MiraiS);
+        let case = smoothing_case(batch_dim, expert_format, seed);
         let data = generate_smoothing_data(&case);
-        let nodes: Vec<TrieNode> = (0..batch_dim)
-            .map(|i| TrieNode {
-                trie_start: i,
-                trie_end: batch_dim - 1,
-                height: i,
-                parent: i as i32 - 1,
-                acceptance_probability: probs[i as usize % probs.len()],
-            })
-            .collect();
+        let nodes = trie_chain(batch_dim, |i| probs[i as usize % probs.len()]);
 
         for &rho in rhos {
-            check_smoothing_case(&contextes, &case, &data, Some(&nodes), rho).unwrap_or_else(|e| {
+            check_routing_case(&contextes, &case, &data, Some(&nodes), Some(rho)).unwrap_or_else(|e| {
                 panic!("smoothing mismatch format={expert_format:?} batch={batch_dim} rho={rho}: {e}")
             });
         }
     }
 
-    // Zero acceptance probability on root node (exercises TGM reuse before Step 0 in route_small_batch).
-    let zero_root_case = MoeCase {
-        model_dim: 512,
-        hidden_dim: 256,
-        num_shared_experts: 1,
-        num_routed_total_experts: 256,
-        num_routed_active_experts: 8,
-        has_shared_gate: true,
-        has_router_bias: false,
-        routing_mode: MoeRoutingMode::Softmax,
-        weight_scale: 1.0,
-        activation: MoeExpertActivation::SWIGLU,
-        expert_format: MoeExpertFormat::MiraiM,
-        batch_dim: 4,
-        seed: 555,
-    };
+    // A zero-weight root still needs a well-defined route.
+    let zero_root_case = smoothing_case(4, MoeExpertFormat::MiraiM, 555);
     let zero_root_data = generate_smoothing_data(&zero_root_case);
-    let zero_root_nodes: Vec<TrieNode> = (0..4u32)
-        .map(|i| TrieNode {
-            trie_start: i,
-            trie_end: 3,
-            height: i,
-            parent: i as i32 - 1,
-            acceptance_probability: if i == 0 {
-                0.0
-            } else {
-                0.5
-            },
-        })
-        .collect();
-    check_smoothing_case(&contextes, &zero_root_case, &zero_root_data, Some(&zero_root_nodes), 0.90)
+    let zero_root_nodes = trie_chain(4, |i| {
+        if i == 0 {
+            0.0
+        } else {
+            0.5
+        }
+    });
+    check_routing_case(&contextes, &zero_root_case, &zero_root_data, Some(&zero_root_nodes), Some(0.90))
         .expect("zero-weight root smoothing mismatch");
 
     // Flat (non-Trie) batches with mass_floor configured bypass tree smoothing and match CPU.
-    let flat_case = MoeCase {
-        model_dim: 512,
-        hidden_dim: 256,
-        num_shared_experts: 1,
-        num_routed_total_experts: 256,
-        num_routed_active_experts: 8,
-        has_shared_gate: true,
-        has_router_bias: false,
-        routing_mode: MoeRoutingMode::Softmax,
-        weight_scale: 1.0,
-        activation: MoeExpertActivation::SWIGLU,
-        expert_format: MoeExpertFormat::MiraiM,
-        batch_dim: 20,
-        seed: 777,
-    };
+    let flat_case = smoothing_case(20, MoeExpertFormat::MiraiM, 777);
     let flat_data = generate_smoothing_data(&flat_case);
-    check_smoothing_case(&contextes, &flat_case, &flat_data, None, 0.95).expect("flat batch mismatch");
+    check_routing_case(&contextes, &flat_case, &flat_data, None, Some(0.95)).expect("flat batch mismatch");
 }
 
 #[uzu_test]

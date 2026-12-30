@@ -98,33 +98,3 @@ METAL_FUNC void grid_barrier(device atomic_uint* arrivals, uint count, uint sg, 
   }
   threadgroup_barrier(mem_flags::mem_device);
 }
-
-METAL_FUNC uint
-steal_threadgroup_work(device atomic_uint* ctr, threadgroup uint* scratch, uint step, uint sg, uint lane) {
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg == 0 && lane == 0)
-    *scratch = atomic_fetch_add_explicit(ctr, step, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint next = *scratch;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  return next;
-}
-
-METAL_FUNC uint steal_simd_work(device atomic_uint* queue, uint step, uint lane) {
-  uint next = lane == 0 ? atomic_fetch_add_explicit(queue, step, memory_order_relaxed) : 0;
-  return simd_broadcast_first(next);
-}
-
-// Each worker owns an initial range. Later ranges come from the shared counter, initially zero.
-template <typename Claim, typename Visit>
-METAL_FUNC void for_each_work(uint begin, uint end, uint workers, uint worker, uint step, Claim claim, Visit visit) {
-  uint initial = workers * step;
-  for (uint base = begin + worker * step; base < end;) {
-    uint stop = min(base + step, end);
-    for (uint i = base; i < stop; ++i)
-      visit(i, i == base);
-    if (end - begin <= initial)
-      break;
-    base = begin + initial + claim();
-  }
-}

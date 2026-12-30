@@ -54,13 +54,16 @@ typedef struct {
 } MoeWeights;
 
 typedef struct {
-  device atomic_float* _Nullable logits;
-  device atomic_float* _Nonnull down_accum;
-  coherent(device) device uint32_t* _Nullable routed_work;
-  coherent(device) device uint32_t* _Nullable grouped_pairs;
+  // One row of logits per router split and token.
+  coherent(device) device float* _Nonnull logits;
+  // One projection per (token, slot). The weighted sum is computed in FP32.
+  coherent(device) device bfloat* _Nonnull contributions;
+  // One batch-sized row of (token, slot) pairs per routed expert, then the active expert IDs.
+  coherent(device) device uint32_t* _Nonnull routes;
   coherent(device) device uint32_t* _Nonnull expert_ids;
   coherent(device) device float* _Nonnull expert_scores;
-  coherent(device) device bfloat* _Nonnull hidden_output;
+  // [batch, active experts, hidden dim] INT8 for MiraiS on MXU, BF16 otherwise.
+  coherent(device) device void* _Nonnull hidden_output;
   coherent(device) device uint8_t* _Nullable rotated_input;
   coherent(device) device float* _Nullable input_scales;
   coherent(device) device float* _Nullable hidden_scales;

@@ -49,7 +49,6 @@ impl GemmSpecialization {
             // A single M tile reads each packet once. Preserve L2 for data shared across dispatches.
             stream_weights: shape.m <= 16
                 && gemm_b_layout == GemmBLayout::MxuTiled
-                && weights.bits == 8
                 && plan.tiling == GemmTiling::Tile16x32x256_Simdgroups1x1x4,
             output_transform,
             alignment,

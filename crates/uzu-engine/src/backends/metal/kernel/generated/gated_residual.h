@@ -54,7 +54,5 @@ typedef struct {
   coherent(device) device float* _Nullable hidden_scales;
   // [low_rank_dim / 32, batch_dim, down_k_splits, 32] W_down deterministic K-split partials (f32)
   coherent(device) device float* _Nullable down_partials;
-  // [write_k_splits, batch_dim, stream_count] W_write deterministic K-split partials (f32)
-  coherent(device) device float* _Nullable write_partials;
 } GatedResidualReadScratch;
 } // namespace uzu::gated_residual

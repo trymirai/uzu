@@ -589,12 +589,12 @@ fn signed_weights_full_precision_activations_parity_bf16(
 ) {
     let context = block_on(MetalContext::new()).expect("Metal context");
     let n = 128;
-    let input = QuantInput::<bf16>::new(m, k, n, group_size, bits, method, 0).with_signed_weight_codes();
-    let reference_input = QuantInput::<bf16>::new(m, k, n, group_size, bits, method, 0);
-    let reference = run_quant_cpu::<bf16>(&reference_input);
+    let unsigned = QuantInput::<bf16>::new(m, k, n, group_size, bits, method, 0);
+    let signed = unsigned.clone().with_signed_weight_codes();
+    let reference = run_quant_cpu::<bf16>(&unsigned);
 
     for (label, dispatch) in [("auto", None), ("simdgroup", Some(GemmEngine::Simdgroup))] {
-        let actual = run_quant_metal::<bf16>(&context, &input, GemmBLayout::RowMajor, dispatch);
+        let actual = run_quant_metal::<bf16>(&context, &signed, GemmBLayout::RowMajor, dispatch);
         assert_parity::<bf16>(
             &format!("signed weights FP-A {label} bits={bits} method={method:?}"),
             &reference,
@@ -602,6 +602,28 @@ fn signed_weights_full_precision_activations_parity_bf16(
             0.05,
             0.5,
         );
+    }
+}
+
+#[uzu_test]
+fn direct_w8_matches_cpu() {
+    let context = block_on(MetalContext::new()).expect("Metal context");
+    let gemm = GemmKernel::new(DataType::BF16, DataType::BF16, DataType::BF16);
+    for (m, k, group_size) in [(5, 1024, 64), (8, 2048, 32)] {
+        let input = QuantInput::<bf16>::new(m, k, 128, group_size, 8, QuantizationMethod::ScaleSymmetric, 0);
+        let reference = run_quant_cpu(&input);
+        for weights in [&input, &input.clone().with_signed_weight_codes()] {
+            let mut buffers = QuantBuffers::<Metal, bf16>::allocate(&context, weights);
+            let args = quant_arguments(&mut buffers, weights);
+            // Automatic dispatch can select MXU on newer devices. Exercise the direct schedule on all of them.
+            let problem = gemm.problem(MatmulShape::from_arguments(&args), &context);
+            let plan = problem.small_batch_plan(GemmBLayout::RowMajor).unwrap();
+            let mut commands = context.create_command_buffer(None, None).unwrap();
+            gemm.encode_plan(args, plan, &mut commands).unwrap();
+            block_on(commands.end_encoding().submit().wait_until_completed()).unwrap();
+            let actual = buffer_to_vec::<Metal, bf16>(&context, &buffers.y);
+            assert_parity("direct W8", &reference, &actual, 0.05, 0.5);
+        }
     }
 }
 

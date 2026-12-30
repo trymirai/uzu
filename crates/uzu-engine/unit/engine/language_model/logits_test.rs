@@ -41,6 +41,8 @@ enum LogitsError<B: Backend> {
     Load(#[from] EngineLoadLanguageModelError<B>),
     #[error("Decoder error: {0}")]
     Decoder(#[from] DecoderError<B>),
+    #[error("N-gram embedding read error: {0}")]
+    NGramEmbeddingRead(#[from] std::io::Error),
     #[error("Backend error: {0}")]
     Backend(#[source] B::Error),
 }
@@ -66,6 +68,9 @@ fn logits<B: Backend>(
     for chunk in std::iter::once(prefill).chain(decode.chunks(1)) {
         let rows = chunk.len() as u32;
         state.prepare(state.context_length(), rows).map_err(LogitsError::Backend)?;
+        if model.decoder.has_ngram_embeddings() {
+            model.decoder.prepare_ngram_rows(&mut state, chunk, None)?;
+        }
         let mut command_buffer =
             context.create_command_buffer(None, Some(allocation_pool.clone())).map_err(LogitsError::Backend)?;
         let token_ids = command_buffer.allocate_constant_from_slice(chunk).map_err(LogitsError::Backend)?;

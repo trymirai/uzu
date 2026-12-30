@@ -1,4 +1,5 @@
 #include "../common/dsl.h"
+#include "../common/packed_simd8.h"
 
 REQUIRE(model_dim % 8 == 0)
 KERNEL(MoePrepareRouter)(
@@ -21,6 +22,7 @@ KERNEL(MoePrepareExperts)(
     const device uint* source,
     device uint* packed,
     const bool pack_int8 SPECIALIZE,
+    const bool packed_simd8 SPECIALIZE,
     const constant uint& input_dim,
     const constant uint& output_dim,
     const constant uint& experts,
@@ -32,9 +34,13 @@ KERNEL(MoePrepareExperts)(
   uint stride = input_dim / 8;
   uint k = group * 8;
   uint slices = min(2u, (stride - k) / 4);
-  uint row = (lane & 16) / 4 + (lane / 2) % 4;
-  uint column = (lane & 8) / 4 + lane % 2;
+  const auto cell = uzu::matmul::lane_cell(lane);
   size_t expert_base = size_t(expert) * output_dim * stride;
+  if (packed_simd8) {
+    for (uint i = 0; i < 2; ++i)
+      uzu::packed_simd8::pack<4>(source + expert_base, packed + expert_base, input_dim, tile * 2 + i, group, lane);
+    return;
+  }
   size_t source_tile = expert_base + size_t(tile) * 16 * stride;
   size_t packed_tile = expert_base + size_t(k) * output_dim + tile * 16 * (slices * 4);
   // FP16 path (Nvfp4): put even and odd nibbles in separate halfwords so one mask extracts an FP16 pair.
@@ -59,7 +65,7 @@ KERNEL(MoePrepareExperts)(
     return out;
   };
   for (uint slice = 0; slice < slices; ++slice) {
-    uint index = (row * stride) + k + slice * 4 + column;
+    uint index = cell.x * stride + k + slice * 4 + cell.y;
     size_t dst = packed_tile + (lane * slices + slice) * 2;
     packed[dst] = pack_nibbles(source[source_tile + index]);
     packed[dst + 1] = pack_nibbles(source[source_tile + index + 8 * stride]);

@@ -153,11 +153,12 @@ struct IntegerSchedule {
         const auto scale_ptr = reinterpret_cast<const device ScaleVector*>(
             right.scales + right_group_index * metadata_context.right_scale_group_stride + right_scale_column_start
         );
-        scales[tile_n] = right.stream_weights ? load_cache_control<CachePolicy::BypassL1L2>(scale_ptr) : *scale_ptr;
+        scales[tile_n] = quantized::load_weight(scale_ptr, right.stream_weights);
         if constexpr (HAS_BIAS) {
-          const auto biases = *reinterpret_cast<const device ScaleVector*>(
+          const auto bias_ptr = reinterpret_cast<const device ScaleVector*>(
               right.bias() + right_group_index * metadata_context.right_scale_group_stride + right_scale_column_start
           );
+          const auto biases = quantized::load_weight(bias_ptr, right.stream_weights);
           if constexpr (RIGHT_CODE_OFFSET != 0) {
             // The W8 code offset can round away the stored bias in BF16.
             bias_offsets[tile_n] =
