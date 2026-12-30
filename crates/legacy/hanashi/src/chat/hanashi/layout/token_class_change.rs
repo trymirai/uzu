@@ -52,6 +52,17 @@ impl TokenClassChanges {
 
         spans
     }
+
+    pub fn len(&self) -> usize {
+        self.changes.len()
+    }
+
+    pub fn truncate(
+        &mut self,
+        length: usize,
+    ) {
+        self.changes.truncate(length);
+    }
 }
 
 #[cfg(test)]

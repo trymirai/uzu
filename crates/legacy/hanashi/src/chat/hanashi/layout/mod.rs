@@ -1,6 +1,7 @@
 mod token_class_change;
 mod token_class_change_walk;
 mod token_class_rules;
+mod token_layout_tracker;
 
 const GROUP_CONTENT: &str = "content";
 const GROUP_REASONING: &str = "reasoning";
