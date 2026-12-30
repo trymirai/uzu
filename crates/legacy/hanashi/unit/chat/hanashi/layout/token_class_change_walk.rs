@@ -269,3 +269,51 @@ fn messages_of_a_dialogue_are_told_by_their_headers() {
         [(0..5, System), (5..9, User), (9..13, Reasoning), (13..17, Answer)]
     );
 }
+
+#[test]
+fn message_with_a_channel_has_no_class() {
+    assert_eq!(
+        spans(
+            HanashiConfig::GptOss,
+            &[
+                "<|start|>",
+                "user",
+                "<|message|>",
+                "Hi",
+                "<|end|>",
+                "<|start|>",
+                "assistant",
+                "<|channel|>",
+                "analysis",
+                "<|message|>",
+                "Hm",
+                "<|end|>",
+                "<|start|>",
+                "assistant",
+                "<|channel|>",
+                "final",
+                "<|message|>",
+                "Hello",
+                "<|return|>",
+            ]
+        ),
+        [(0..5, User)]
+    );
+}
+
+#[test]
+fn message_is_classed_until_its_channel_comes() {
+    assert_eq!(spans(HanashiConfig::GptOss, &["<|start|>", "assistant"]), [(0..2, Answer)]);
+    assert_eq!(spans(HanashiConfig::GptOss, &["<|start|>", "assistant", "<|channel|>"]), []);
+}
+
+#[test]
+fn channel_inside_an_answer_is_a_gap() {
+    assert_eq!(
+        spans(
+            HanashiConfig::Gemma4,
+            &["<|turn>", "model", "\n", "<|channel>", "thought", "\n", "Hm", "<channel|>", "Hello", "<turn|>",]
+        ),
+        [(0..3, Answer), (8..10, Answer)]
+    );
+}

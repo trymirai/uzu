@@ -3,7 +3,7 @@ use token_stream_parser::{framing::FramingParserSection, reduction::ReductionPar
 
 use crate::chat::hanashi::{
     layout::{
-        GROUP_REASONING, GROUP_TOOL_CALL, GROUP_TOOL_RESULT, token_class_change::TokenClassChanges,
+        GROUP_CHANNEL, GROUP_REASONING, GROUP_TOOL_CALL, GROUP_TOOL_RESULT, token_class_change::TokenClassChanges,
         token_class_rules::TokenClassRules,
     },
     renderer::RendererConfig,
@@ -83,6 +83,7 @@ fn class_in_group(
     outer_class: Option<TokenClass>,
 ) -> Option<TokenClass> {
     match group_name {
+        GROUP_CHANNEL => None,
         GROUP_REASONING if outer_class == Some(TokenClass::Answer) => Some(TokenClass::Reasoning),
         GROUP_TOOL_CALL if outer_class == Some(TokenClass::Answer) => Some(TokenClass::ToolCall),
         GROUP_TOOL_RESULT if outer_class.is_some() => Some(TokenClass::ToolResult),

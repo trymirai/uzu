@@ -2,11 +2,11 @@ use shoji::{traits::backend::token_layout::TokenClass, types::session::chat::Cha
 use token_stream_parser::{ParserState, reduction::ReductionParserSection};
 
 use crate::chat::hanashi::{
-    layout::{GROUP_CONTENT, GROUP_ROLE, GROUP_TOOL_RESULT},
+    layout::{GROUP_CHANNEL, GROUP_CONTENT, GROUP_ROLE, GROUP_TOOL_RESULT},
     renderer::RendererConfig,
 };
 
-pub(crate) trait TokenClassRules {
+pub(crate) trait TokenClassRules: Send + Sync {
     fn message_class(
         &self,
         message: &ReductionParserSection,
@@ -22,6 +22,10 @@ impl TokenClassRules for DefaultTokenClassRules {
         message: &ReductionParserSection,
         config: &RendererConfig,
     ) -> Option<TokenClass> {
+        if find_group(message, GROUP_CHANNEL).is_some() {
+            return None;
+        }
+
         let header = message_header(message)?;
         let role_name = header.split_whitespace().next()?;
 
