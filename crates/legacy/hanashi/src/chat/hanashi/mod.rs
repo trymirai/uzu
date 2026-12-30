@@ -63,7 +63,7 @@ impl HanashiEncodingImpl {
         let framing_tokens = resolved_config.parsing.framing_config().tokens.into_iter().collect();
         let renderer = Renderer::new(resolved_config.rendering.clone());
         let validator = Validator::new(resolved_config.ordering.clone());
-        let token_layout_tracker = TokenLayoutTracker::from_config(&resolved_config)?;
+        let token_layout_tracker = TokenLayoutTracker::from_config(&resolved_config, &tokenizer)?;
         Ok(Self {
             capabilities: config.capabilities()?,
             config: resolved_config,

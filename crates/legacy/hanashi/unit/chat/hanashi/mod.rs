@@ -1,7 +1,7 @@
 use std::{ops::Range, sync::Arc};
 
 use shoji::{
-    traits::backend::token_layout::TokenClass::{self, Answer, Reasoning, System, ToolResult, User},
+    traits::backend::token_layout::TokenClass::{self, Answer, Reasoning, System, ToolCall, ToolResult, User},
     types::{
         basic::Value,
         session::chat::{ChatContentBlock, ChatMessage},
@@ -30,9 +30,14 @@ fn encoding() -> HanashiEncodingImpl {
     tokenizer.with_pre_tokenizer(Some(ByteLevel::new(false, false, false)));
     tokenizer.with_decoder(Some(ByteLevel::new(false, false, false)));
     tokenizer.add_tokens(&["system", "user", "assistant", "tool"].map(|value| AddedToken::from(value, false)));
-    let mut markers = config.parsing.framing_config().tokens;
-    markers.extend(["<bos>".to_string(), "<eos>".to_string()]);
-    tokenizer.add_special_tokens(&markers.into_iter().map(|value| AddedToken::from(value, true)).collect::<Vec<_>>());
+    // Like the real tokenizer: `<|im_start|>` is a special token, `<think>` or `<tool_call>` an ordinary added one.
+    let (mut special_markers, markers): (Vec<_>, Vec<_>) =
+        config.parsing.framing_config().tokens.into_iter().partition(|marker| marker.starts_with("<|"));
+    special_markers.extend(["<bos>".to_string(), "<eos>".to_string()]);
+    tokenizer.add_tokens(&markers.into_iter().map(|value| AddedToken::from(value, false)).collect::<Vec<_>>());
+    tokenizer.add_special_tokens(
+        &special_markers.into_iter().map(|value| AddedToken::from(value, true)).collect::<Vec<_>>(),
+    );
     config.tokens.bos_token_id = tokenizer.token_to_id("<bos>");
     config.tokens.eos_token_id = tokenizer.token_to_id("<eos>");
     HanashiEncodingImpl::new(
@@ -64,7 +69,7 @@ fn spans(encoding: &mut HanashiEncodingImpl) -> Spans {
 
 /// The layout of the same tokens by a tracker that has seen nothing before.
 fn replayed_spans(encoding: &HanashiEncodingImpl) -> Spans {
-    let mut tracker = TokenLayoutTracker::from_config(&encoding.config).unwrap();
+    let mut tracker = TokenLayoutTracker::from_config(&encoding.config, &encoding.tokenizer).unwrap();
     tracker.update(&encoding.state.tokens, &encoding.config.rendering).unwrap();
     tracker.layout().spans.into_iter().map(|span| (span.range, span.class)).collect()
 }
@@ -266,4 +271,43 @@ fn tool_results_in_a_user_turn_are_tool_results() {
             part(Reasoning, "<think>\n"),
         ]
     );
+}
+
+#[test]
+fn markers_sampled_in_pieces_are_markers() {
+    let mut encoding = encoding();
+    encoding.encode(history()).unwrap();
+    for piece in ["Hm\n<", "/think>\n\nHello\n<tool", "_call>\n<function=inspect>\n</function>\n</tool", "_call", ">"] {
+        for id in encoding.tokenize(piece).unwrap() {
+            encoding.decode(vec![id]).unwrap();
+            parts(&mut encoding);
+        }
+    }
+    decode(&mut encoding, "<|im_end|>");
+    assert_eq!(
+        parts(&mut encoding)[2..],
+        [
+            part(Answer, "<|im_start|>assistant\n"),
+            part(Reasoning, "<think>\nHm\n</think>"),
+            part(Answer, "\n\nHello\n"),
+            part(ToolCall, "<tool_call>\n<function=inspect>\n</function>\n</tool_call>"),
+            part(Answer, "<|im_end|>"),
+        ]
+    );
+    assert!(
+        encoding.state.messages.last().unwrap().content.iter().any(|block| matches!(
+            block,
+            ChatContentBlock::ToolCall { .. } | ChatContentBlock::ToolCallCandidate { .. }
+        ))
+    );
+}
+
+#[test]
+fn unfinished_marker_pieces_keep_the_class_before_them() {
+    let mut encoding = encoding();
+    encoding.encode(history()).unwrap();
+    decode(&mut encoding, "Hm\n</think>\n\nHello\n<tool");
+    assert_eq!(parts(&mut encoding)[4..], [part(Answer, "\n\nHello\n<tool")]);
+    decode(&mut encoding, "box>");
+    assert_eq!(parts(&mut encoding)[4..], [part(Answer, "\n\nHello\n<toolbox>")]);
 }

@@ -11,6 +11,7 @@ use token_stream_parser::{
     token_stream::TokenStreamParserError,
     types::Token as ParserToken,
 };
+use tokenizers::Tokenizer;
 
 use crate::chat::hanashi::{
     Error,
@@ -22,6 +23,15 @@ use crate::chat::hanashi::{
     renderer::RendererConfig,
 };
 
+enum SplitMarker {
+    Absent,
+    Found {
+        text: String,
+        tokens_count: usize,
+    },
+    Unfinished,
+}
+
 pub struct TokenLayoutTracker {
     parser: ReductionParser,
     marker_tokens: HashSet<String>,
@@ -31,12 +41,15 @@ pub struct TokenLayoutTracker {
     closed_sections_count: usize,
     closed_changes_count: usize,
     last_parsed_token_id: Option<TokenId>,
+    split_marker_tokens: Vec<String>,
+    tokens_count: usize,
 }
 
 impl TokenLayoutTracker {
     pub(crate) fn new(
         parser_config: ReductionParserConfig,
         marker_tokens: HashSet<String>,
+        split_marker_tokens: Vec<String>,
         rules: Box<dyn TokenClassRules>,
     ) -> Result<Self, Error> {
         let parser = ReductionParser::new(parser_config).map_err(TokenStreamParserError::from)?;
@@ -50,13 +63,26 @@ impl TokenLayoutTracker {
             closed_sections_count: 0,
             closed_changes_count: 0,
             last_parsed_token_id: None,
+            split_marker_tokens,
+            tokens_count: 0,
         })
     }
 
-    pub(crate) fn from_config(config: &HanashiResolvedConfig) -> Result<Self, Error> {
+    pub(crate) fn from_config(
+        config: &HanashiResolvedConfig,
+        tokenizer: &Tokenizer,
+    ) -> Result<Self, Error> {
+        let marker_tokens: HashSet<String> = config.parsing.framing_config().tokens.into_iter().collect();
+        let added_vocabulary = tokenizer.get_added_vocabulary();
+        let split_marker_tokens = marker_tokens
+            .iter()
+            .filter(|marker| !added_vocabulary.is_special_token(marker) && tokenizer.token_to_id(marker).is_some())
+            .cloned()
+            .collect();
         Self::new(
             config.parsing.reduction.clone(),
-            config.parsing.framing_config().tokens.into_iter().collect(),
+            marker_tokens,
+            split_marker_tokens,
             Box::new(DefaultTokenClassRules),
         )
     }
@@ -68,12 +94,13 @@ impl TokenLayoutTracker {
         self.closed_sections_count = 0;
         self.closed_changes_count = 0;
         self.last_parsed_token_id = None;
+        self.tokens_count = 0;
     }
 
     pub(crate) fn layout(&self) -> TokenLayout {
         TokenLayout {
-            length: self.parsed_tokens_count,
-            spans: self.changes.spans(self.parsed_tokens_count as u32),
+            length: self.tokens_count,
+            spans: self.changes.spans(self.tokens_count as u32),
         }
     }
 
@@ -87,16 +114,30 @@ impl TokenLayoutTracker {
         if last_parsed_token_id != self.last_parsed_token_id {
             self.reset();
         }
-        if tokens.len() == self.parsed_tokens_count {
+        if tokens.len() == self.tokens_count {
             return Ok(());
         }
+        self.tokens_count = tokens.len();
 
-        let new_tokens_iter = tokens.iter().enumerate().skip(self.parsed_tokens_count);
-        for (position, token) in new_tokens_iter {
-            self.parse_token(position, token)?;
-            self.parsed_tokens_count = position + 1;
+        while let Some(token) = tokens.get(self.parsed_tokens_count) {
+            let position = self.parsed_tokens_count;
+            match self.split_marker_at(&tokens[position..]) {
+                SplitMarker::Absent => {
+                    self.parse_token(position, token)?;
+                    self.parsed_tokens_count += 1;
+                },
+                SplitMarker::Found {
+                    text,
+                    tokens_count,
+                } => {
+                    self.push_to_parser(position, text, false, true)?;
+                    self.parsed_tokens_count += tokens_count;
+                },
+                SplitMarker::Unfinished => break,
+            }
         }
-        self.last_parsed_token_id = tokens.last().map(|token| token.id);
+        self.last_parsed_token_id =
+            self.parsed_tokens_count.checked_sub(1).and_then(|index| tokens.get(index)).map(|token| token.id);
 
         let sections = &self.parser.state().sections;
         let open_section_index = sections.len().saturating_sub(1);
@@ -124,11 +165,20 @@ impl TokenLayoutTracker {
         if token.is_special && !is_marker {
             return Ok(());
         }
+        self.push_to_parser(position, token.value.clone(), token.is_special, is_marker)
+    }
 
+    fn push_to_parser(
+        &mut self,
+        position: usize,
+        value: String,
+        is_special: bool,
+        is_marker: bool,
+    ) -> Result<(), Error> {
         let parser_token = ParserToken {
             id: position as u32,
-            value: token.value.clone(),
-            is_special: token.is_special,
+            value,
+            is_special,
         };
         let frame = if is_marker {
             FramingParserOutput::Added(FramingParserSection::Marker(parser_token))
@@ -136,8 +186,31 @@ impl TokenLayoutTracker {
             FramingParserOutput::Extended(parser_token)
         };
         self.parser.push(&frame).map_err(TokenStreamParserError::from)?;
-
         Ok(())
+    }
+
+    fn split_marker_at(
+        &self,
+        tokens: &[Token],
+    ) -> SplitMarker {
+        let mut text = String::new();
+        for (index, token) in tokens.iter().enumerate() {
+            if token.is_special || token.value.is_empty() || self.marker_tokens.contains(&token.value) {
+                return SplitMarker::Absent;
+            }
+            text.push_str(&token.value);
+            if self.split_marker_tokens.contains(&text) {
+                return SplitMarker::Found {
+                    text,
+                    tokens_count: index + 1,
+                };
+            }
+            if !self.split_marker_tokens.iter().any(|marker| marker.starts_with(&text)) {
+                return SplitMarker::Absent;
+            }
+        }
+
+        SplitMarker::Unfinished
     }
 }
 
