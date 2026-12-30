@@ -1,7 +1,15 @@
+import hashlib
 import os
 import stat
 import subprocess
+from functools import cache
 from pathlib import Path
+
+
+@cache
+def root() -> Path:
+    git = subprocess.run(["git", "rev-parse", "--show-toplevel"], check=True, capture_output=True, text=True)
+    return Path(git.stdout.strip())
 
 
 def source_files(root: Path) -> set[Path]:
@@ -38,3 +46,8 @@ def nar(root: Path, files: set[Path]) -> bytes:
     strings(b"nix-archive-1")
     node(root)
     return bytes(archive)
+
+
+def pack(root: Path) -> tuple[str, bytes]:
+    archive = nar(root, source_files(root))
+    return hashlib.sha256(archive).hexdigest(), archive

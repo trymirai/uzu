@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -13,6 +14,15 @@ use crate::backends::common::{
     Backend, CommandBufferCompleted, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
     capture_matcher::CAPTURE_MATCHER,
 };
+
+/// Criterion calls a selected benchmark repeatedly. Build its fixture once,
+/// on the first call, before the bencher starts timing iterations.
+pub fn with_setup<M: Measurement, F: FnMut(&mut Bencher<'_, M>)>(
+    setup: impl FnOnce() -> F
+) -> impl FnMut(&mut Bencher<'_, M>) {
+    let mut run = std::cell::LazyCell::new(setup);
+    move |bencher| std::cell::LazyCell::force_mut(&mut run)(bencher)
+}
 
 /// Time only GPU work. Bound consecutive iterations in a command buffer independently of
 /// Criterion's sample size so a longer sample doesn't turn into a longer run of one pipeline.
@@ -45,9 +55,13 @@ pub fn iter_encode_batches<B: Backend>(
 }
 
 /// Duration measurement for benchmarks that report useful FLOPs and bytes per iteration.
-pub struct FlopsAndBytes;
+#[derive(Default)]
+pub struct FlopsAndBytes {
+    /// Some kernels can count bytes only after inspecting the selected inputs.
+    pub measured_bytes: Cell<Option<u64>>,
+}
 
-impl Measurement for FlopsAndBytes {
+impl Measurement for &FlopsAndBytes {
     type Intermediate = Instant;
     type Value = Duration;
 
@@ -82,11 +96,26 @@ impl Measurement for FlopsAndBytes {
     }
 
     fn formatter(&self) -> &dyn ValueFormatter {
-        self
+        *self
     }
 }
 
 impl ValueFormatter for FlopsAndBytes {
+    fn format_throughput(
+        &self,
+        throughput: &Throughput,
+        ns: f64,
+    ) -> String {
+        let mut value = [ns];
+        let unit = self.scale_throughputs(ns, throughput, &mut value);
+        let rate = format!("{:.4} {unit}", value[0]);
+        if let Some(bytes) = self.measured_bytes.get() {
+            format!("{rate} / {:.2} GB/s", bytes as f64 / ns)
+        } else {
+            rate
+        }
+    }
+
     fn scale_values(
         &self,
         typical: f64,
@@ -123,4 +152,21 @@ impl ValueFormatter for FlopsAndBytes {
         }
         unit
     }
+}
+
+#[uzu_engine_macros::uzu_test]
+fn filtered_bench_skips_setup() {
+    let mut criterion = criterion::Criterion::default().with_filter("^Metal/Kernel/Moe/");
+    criterion
+        .benchmark_group("Metal/Kernel/GDNTreeVerify")
+        .bench_function("T8", with_setup(|| -> fn(&mut Bencher) { panic!("a filtered benchmark built its fixture") }));
+}
+
+#[uzu_engine_macros::uzu_test]
+fn measured_traffic_uses_the_same_sample_as_flops() {
+    let measurement = FlopsAndBytes::default();
+    let flops = Throughput::Elements(500_000_000);
+    assert_eq!(measurement.format_throughput(&flops, 100_000.0), "5.0000 TOPS");
+    measurement.measured_bytes.set(Some(54_000_000));
+    assert_eq!(measurement.format_throughput(&flops, 100_000.0), "5.0000 TOPS / 540.00 GB/s");
 }

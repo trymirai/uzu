@@ -5,15 +5,12 @@ from collections.abc import Iterable
 from pathlib import PurePosixPath
 from typing import Any
 
-import zstandard
 from benchman.task import TaskRecord, TaskRequest
 from benchman.version import VERSION
 from google.api_core.exceptions import NotFound, PreconditionFailed
-from google.auth.transport.requests import Request
-from google.cloud.storage import Blob, Client
 from prefect_gcp.cloud_storage import GcsBucket
+from prun.storage import Storage as PoolStorage
 from pydantic import TypeAdapter
-from requests.adapters import HTTPAdapter
 
 TASKS = TypeAdapter(dict[str, TaskRequest])
 THREADS = 32
@@ -23,7 +20,7 @@ def digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-class Storage:
+class Storage(PoolStorage):
     """What benchman keeps in a work pool's storage.
 
     `store/` has what flow runs are given: source archives and tasks. `tasks/RUN/` has the task records of a
@@ -31,41 +28,19 @@ class Storage:
     """
 
     def __init__(self, block: GcsBucket) -> None:
-        credentials = block.gcp_credentials.get_credentials_from_service_account()
-        # Before threads use them: each would get an access token of its own.
-        credentials.refresh(Request())
-        client = Client(credentials=credentials, project=block.gcp_credentials.project)
-        # A connection for each thread; measured, they use one more.
-        client._http.mount("https://", HTTPAdapter(pool_maxsize=THREADS + 1))
-        self.block = block
-        self.bucket = client.bucket(block.bucket)
-        self.root = f"{PurePosixPath(block.bucket_folder) / 'benchman'}/v{VERSION}"
+        super().__init__(block, f"benchman/v{VERSION}", THREADS)
         self.tasks_written: set[str] = set()
-
-    def blob(self, path: str) -> Blob:
-        return self.bucket.blob(f"{self.root}/{path}")
 
     def generations(self, folder: str) -> dict[str, int]:
         """The files in the folder, with the generations of their objects."""
         blobs = self.bucket.list_blobs(prefix=f"{self.root}/{folder}/", delimiter="/")
         return {PurePosixPath(blob.name).name: blob.generation for blob in blobs}
 
-    def write_bundle(self, bucket: str, key: str, bundle: Any) -> None:
-        """Stores a flow run's bundle as a Google Cloud Storage upload step of its work pool would."""
-        self.bucket.client.bucket(bucket).blob(key).upload_from_string(json.dumps(bundle))
-
     def sources(self, start: str) -> list[str]:
         """The hashes of the stored source archives that start so."""
         blobs = self.bucket.list_blobs(prefix=f"{self.root}/store/{start}")
         names = [PurePosixPath(blob.name).name for blob in blobs]
         return [name.removesuffix(".nar.zst") for name in names if name.endswith(".nar.zst")]
-
-    def write_archive(self, nar_hash: str, archive: bytes) -> None:
-        compressed = zstandard.ZstdCompressor(level=10).compress(archive)
-        self.blob(f"store/{nar_hash}.nar.zst").upload_from_string(compressed)
-
-    def read_archive(self, nar_hash: str) -> bytes:
-        return zstandard.ZstdDecompressor().decompress(self.blob(f"store/{nar_hash}.nar.zst").download_as_bytes())
 
     def write_tasks(self, tasks: dict[str, TaskRequest]) -> str:
         """Stores the tasks, which are too large for flow run parameters, and returns their key."""

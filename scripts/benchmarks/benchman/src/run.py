@@ -4,11 +4,10 @@ import os
 import re
 import signal
 import string
-import subprocess
 import sys
 import termios
 import tty
-from collections.abc import Callable, Coroutine, Iterable, Iterator, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from fnmatch import fnmatchcase
 from functools import cache, partial
@@ -17,14 +16,22 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, NamedTuple
 
 import typer
-from benchman.complete import Files, OrderedZshComplete, SingleCallFishComplete, completes
 from benchman.datasets import LOADERS, load_dataset
 from benchman.device import Hardware, read_hardware
 from benchman.local import run_local
 from benchman.report import RUNS, Progress, Run, console, progress, report
-from benchman.source import pack
 from benchman.task import TaskRequest
 from benchman.version import VERSION
+from prun.complete import (
+    Files,
+    OrderedZshComplete,
+    SingleCallFishComplete,
+    complete_pools,
+    complete_queues,
+    completes,
+)
+from prun.patterns import select, split
+from prun.source import pack, root
 from typer._click.core import ParameterSource
 from typer._click.exceptions import BadOptionUsage, UsageError
 from typer._click.shell_completion import CompletionItem, add_completion_class
@@ -93,32 +100,6 @@ class RepeatableOptionsCommand(TyperCommand):
             singulars = {name for long in names for name in long[:-1]}
             return [option for option in options if option.value not in singulars]
         return next(parameter for parameter in self.params if flag in parameter.opts).shell_complete(ctx, incomplete)
-
-
-def expand(value: str) -> list[str]:
-    """Shell-style braces: `a{b,c}` is `ab` and `ac`. Not nested."""
-    braces = re.search(r"\{([^{}]*,[^{}]*)\}", value)
-    if braces is None:
-        return [value]
-    return [
-        item
-        for alternative in braces[1].split(",")
-        for item in expand(value[: braces.start()] + alternative + value[braces.end() :])
-    ]
-
-
-def split(values: list[str]) -> list[str]:
-    """Splits values at commas outside braces and expands the braces."""
-    items = [item for value in values for item in re.split(r",(?![^{]*\})", value)]
-    return [expanded for item in items for expanded in expand(item)]
-
-
-def select(values: list[str], match: Callable[[str], list[str]]) -> tuple[list[str], list[str]]:
-    """What the values match without what the values after `!` match, and the `!` values that took nothing out."""
-    matched = list(dict.fromkeys(item for value in values if not value.startswith("!") for item in match(value)))
-    excluded = {value: set(match(value[1:])) & set(matched) for value in values if value.startswith("!")}
-    kept = [item for item in matched if not any(item in items for items in excluded.values())]
-    return kept, [value for value, items in excluded.items() if not items]
 
 
 def named(values: list[str], match: Callable[[str], list[str]]) -> list[str]:
@@ -215,12 +196,6 @@ def fits(host: str, engine: str, config: dict[str, Any]) -> bool:
         # As its metal_admit::room: 70% of the memory, at most the working set.
         return size + TENSORFOLD_STATE <= min(0.7 * memory, working_set(memory))
     return size * (1 + STATE_SHARE) <= memory - SYSTEM_MEMORY
-
-
-@cache
-def root() -> Path:
-    git = subprocess.run(["git", "rev-parse", "--show-toplevel"], check=True, capture_output=True, text=True)
-    return Path(git.stdout.strip())
 
 
 @cache
@@ -403,19 +378,9 @@ def plan(source: str, host: str, engine: str, model: str, datasets: Sequence[str
     )
 
 
-def complete_pools(text: str, names: Callable[[str], Iterable[str]]) -> Iterator[str]:
-    from benchman import fleet
-
-    work_pool, slash, _ = text.partition("/")
-    work_pools = [work_pool] if slash else [name for name in fleet.work_pools() if name.startswith(text)]
-    yield from (f"{name}/" for name in work_pools)
-    if len(work_pools) == 1:
-        yield from (f"{work_pools[0]}/{name}" for name in names(work_pools[0]))
-
-
-def complete_hosts(_: typer.Context, text: str) -> Iterator[str]:
+def complete_hosts(ctx: typer.Context, text: str) -> Iterator[str]:
     yield from LOCAL
-    yield from complete_pools(text, lambda work_pool: sorted(queues(work_pool)))
+    yield from complete_queues(ctx, text)
 
 
 def complete_models(ctx: typer.Context, text: str) -> Iterator[str]:
@@ -434,7 +399,7 @@ def complete_tags(_: typer.Context, text: str) -> Iterator[str]:
     if not text.startswith("tag:"):
         yield Files(text)
         if "tag:".startswith(text):
-            from benchman import fleet
+            from prun import fleet
 
             if fleet.configured():
                 yield "tag:"

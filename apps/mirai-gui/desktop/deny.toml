@@ -4,6 +4,7 @@ targets = ["aarch64-apple-darwin"]
 [advisories]
 ignore = [
     "RUSTSEC-2024-0436", # paste via hanashi/tokenizers
+    "RUSTSEC-2026-0733", # eventsource-stream via async-openai, UTF-8 BOM panic
 ]
 
 [licenses]

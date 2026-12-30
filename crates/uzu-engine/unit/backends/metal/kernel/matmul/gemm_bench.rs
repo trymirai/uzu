@@ -1,3 +1,5 @@
+use std::cell::LazyCell;
+
 use criterion::{BenchmarkId, Criterion, Throughput};
 use half::bf16;
 use uzu_engine_macros::uzu_bench;
@@ -22,15 +24,17 @@ use crate::{
 };
 
 #[uzu_bench]
-fn bench_gemm(c: &mut Criterion) {
+fn bench_gemm(mut c: Criterion) {
     let context = crate::tests::util::shared_metal_context();
-    let kernel = <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
-        &context,
-        bf16::data_type(),
-        bf16::data_type(),
-        bf16::data_type(),
-    )
-    .expect("MatmulKernel");
+    let kernel = LazyCell::new(|| {
+        <<Metal as Backend>::Kernels as Kernels<Metal>>::MatmulKernel::new(
+            &context,
+            bf16::data_type(),
+            bf16::data_type(),
+            bf16::data_type(),
+        )
+        .expect("MatmulKernel")
+    });
 
     let engines: &[(&str, GemmEngine)] = if context.supports_mxu {
         &[("GEMM", GemmEngine::Simdgroup), ("GEMM_MXU", GemmEngine::Mxu)]
@@ -43,23 +47,28 @@ fn bench_gemm(c: &mut Criterion) {
 
         for shape in bench_fp_gemm_shapes() {
             let (m, k, n) = (shape.m, shape.k, shape.n);
-            let a = create_buffer::<Metal, bf16>(&context, m as usize * k as usize);
-            let b_weights = create_buffer::<Metal, bf16>(&context, n as usize * k as usize);
-            let mut d = create_buffer::<Metal, bf16>(&context, m as usize * n as usize);
+            let mut buffers = LazyCell::new(|| {
+                let a = create_buffer::<Metal, bf16>(&context, m as usize * k as usize);
+                let b_weights = create_buffer::<Metal, bf16>(&context, n as usize * k as usize);
+                let d = create_buffer::<Metal, bf16>(&context, m as usize * n as usize);
+
+                (a, b_weights, d)
+            });
             group.throughput(Throughput::Elements(2 * u64::from(m) * u64::from(k) * u64::from(n)));
             group.bench_function(BenchmarkId::new("BF16", shape.to_string()), |b| {
+                let (a, b_weights, d) = LazyCell::force_mut(&mut buffers);
                 iter_encode_loop::<Metal, _>(&context, b, |command_buffer| {
                     kernel
                         .encode_with_gemm_engine(
                             MatmulArguments {
                                 a: MatmulA::FullPrecision {
-                                    values: &a,
+                                    values: &*a,
                                     offset: 0,
                                 },
-                                b: MatmulB::full_precision(&b_weights),
+                                b: MatmulB::full_precision(&*b_weights),
                                 b_leading_dimension: None,
                                 b_transpose: true,
-                                output: MatmulOutput::new(&mut d, MatmulDOps::none()),
+                                output: MatmulOutput::new(&mut *d, MatmulDOps::none()),
                                 gather: None::<MatmulGather<&<Metal as Backend>::GlobalGpuBuffer>>,
                                 m,
                                 n,

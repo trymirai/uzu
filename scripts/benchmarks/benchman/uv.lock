@@ -139,6 +139,7 @@ dependencies = [
     { name = "benchmarks-common" },
     { name = "cryptography" },
     { name = "huggingface-hub" },
+    { name = "prun" },
     { name = "pyarrow" },
     { name = "pydantic" },
     { name = "rich" },
@@ -163,6 +164,7 @@ requires-dist = [
     { name = "benchmarks-common", editable = "../common-py" },
     { name = "cryptography", specifier = ">=50.0.2" },
     { name = "huggingface-hub", specifier = ">=2.4.0" },
+    { name = "prun", editable = "../../prun" },
     { name = "pyarrow", specifier = ">=26.0.1" },
     { name = "pydantic", specifier = ">=2.14.2" },
     { name = "rich", specifier = ">=15.0.0" },
@@ -1370,6 +1372,28 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/fc/1b/dcc64f358fcb51811b58ae40b3d28f820725f116d86487cc20bd4b130701/protobuf-7.36.2-cp310-abi3-win32.whl", hash = "sha256:912c1221170e16c08d1f086762f563dd61ff83c18b5fa6652952dfaded66f728", size = 442998, upload-time = "2026-09-17T20:07:55.826Z" },
     { url = "https://files.pythonhosted.org/packages/8a/55/b77bda4e5e5f5971fb51b07663694690e9afdb9402136c16a522bd621cad/protobuf-7.36.2-cp310-abi3-win_amd64.whl", hash = "sha256:a300819d441e078a5608c0d3c709796bb548136058fda017ae51d425b44fd353", size = 456514, upload-time = "2026-09-17T20:07:57.188Z" },
     { url = "https://files.pythonhosted.org/packages/e4/04/d52c7016b04b6c5108f26691f9d33ec82a9b65d041f1a9c771137693d618/protobuf-7.36.2-py3-none-any.whl", hash = "sha256:bdb3a345d48db958e6ce1f18e508beb0cc981d64f24088427549c866cd039f1e", size = 179806, upload-time = "2026-09-17T20:07:58.211Z" },
+]
+
+[[package]]
+name = "prun"
+version = "0.1.0"
+source = { editable = "../../prun" }
+dependencies = [
+    { name = "typer" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "typer", specifier = ">=0.29.0" }]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "hypothesis", specifier = ">=6.170.15" },
+    { name = "pytest", specifier = ">=9.2.0" },
+]
+prefect = [
+    { name = "prefect", extras = ["gcp"], specifier = "==3.8.5" },
+    { name = "rich", specifier = ">=15.0.0" },
+    { name = "zstandard", specifier = ">=0.25.0" },
 ]
 
 [[package]]

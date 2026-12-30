@@ -37,6 +37,7 @@ Benchmarks live inside the `uzu-engine` library test target (registered with `#[
 | `Metal/Kernel/Attention/...`            | `Metal/Kernel/Attention/`           |
 | `Metal/Kernel/AttentionPrepare/...`     | `Metal/Kernel/AttentionPrepare`     |
 | `Metal/Kernel/GDNChunkedPrefill/...`    | `Metal/Kernel/GDNChunkedPrefill`    |
+| `Metal/Kernel/GDNTreeVerify/...`        | `Metal/Kernel/GDNTreeVerify`        |
 | `Metal/Kernel/RadixTopKSmall/...`       | `Metal/Kernel/RadixTopKSmall`       |
 | `Metal/Kernel/Moe/<model>/<batch>`      | `Metal/Kernel/Moe/`                 |
 | `Metal/Kernel/RMSNorm`                  | `Metal/Kernel/RMSNorm`              |
@@ -49,12 +50,16 @@ require the test model path configured by the test helpers.
 
 `Metal/Kernel/Moe/<model>/<batch>` times the whole Metal MoE layer, including routing, the shared and selected
 expert projections, SwiGLU and the output transform. It rotates multiple inputs and enough copies of the weights that
-a router or shared expert is read again only after 128 MiB of other weights, for Qwen3.5-35B-A3B, Inkling-2-Mini-NVFP4 and
-Qwen3.8-Flash-Next. Batches cover 1 through 8 and powers of two from 16 through 1024. Effective GB/s counts router
-weights and the packed weights and scale metadata of each distinct expert selected by the reference router.
-Inkling uses E2M1 weights, E4M3 scales per 16 weights and F32 scales per expert projection. Its BF16 router and experts
-read the same unrotated input. The Qwen benchmarks use asymmetric U4 with BF16 scales and packed zero points. Weight preparation
-and reference routing run outside the timed region.
+a router or shared expert is read again only after 128 MiB of other weights. The cases cover Qwen4-35B-A3B-M,
+Qwen4-35B-A3B-S, Inkling-2-Mini-NVFP4 and Qwen3.8-Flash-Next at batches 1 through 8 and powers of two from 16 through 4096.
+Criterion records FLOPs per iteration. The terminal also shows effective GB/s. An untimed GPU pass over the selected
+inputs counts the router weights and the packed weights and scale metadata of each distinct expert used per dispatch.
+
+## Benchmark setup
+
+Criterion calls each `#[uzu_bench]` function to register cases, even with a filter or `--list`. Keep registration cheap.
+Use `tests::measurement::with_setup` to build a case once on its first invocation, before timing starts.
+Use `LazyCell` for resources shared across cases, such as the prepared weights for one MoE model.
 
 ## Output layout
 

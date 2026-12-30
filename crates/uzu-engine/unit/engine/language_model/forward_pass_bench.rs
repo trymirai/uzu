@@ -180,8 +180,8 @@ fn run_forward_pass_bench<B: Backend>(c: &mut Criterion) {
 }
 
 #[uzu_bench]
-fn bench_forward_pass(c: &mut Criterion) {
+fn bench_forward_pass(mut c: Criterion) {
     for_each_non_cpu_backend!(|B| {
-        run_forward_pass_bench::<B>(c);
+        run_forward_pass_bench::<B>(&mut c);
     });
 }

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage() { echo 'usage: urun --on <host> -- <cmd> [args...]' >&2; exit 2; }
-die()   { echo "urun: $*" >&2; exit 1; }
+usage() { echo 'usage: srun --on <host> -- <cmd> [args...]' >&2; exit 2; }
+die()   { echo "srun: $*" >&2; exit 1; }
 quote() { printf '%q ' "$@"; }
 
 [[ $# -ge 4 && $1 == --on && -n $2 && $3 == -- ]] || usage

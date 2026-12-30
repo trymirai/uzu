@@ -1,0 +1,39 @@
+[project]
+name = "prun"
+version = "0.1.0"
+description = "Run a checkout on a Prefect worker"
+requires-python = ">=3.12,<3.13"
+dependencies = ["typer>=0.29.0"]
+
+[project.scripts]
+prun = "prun.run:app"
+
+[build-system]
+requires = ["setuptools>=84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["prun"]
+package-dir = { prun = "src" }
+package-data = { prun = ["completion.*"] }
+
+[tool.uv]
+default-groups = ["dev", "prefect"]
+
+[dependency-groups]
+# Benchman also uses completion and source packing without the Prefect client.
+prefect = [
+    "prefect[gcp]==3.8.5",
+    "rich>=15.0.0",
+    "zstandard>=0.25.0",
+]
+dev = [
+    "hypothesis>=6.170.15",
+    "pytest>=9.2.0",
+]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+extend-select = ["I", "E501"]

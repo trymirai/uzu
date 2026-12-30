@@ -5,7 +5,6 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from benchman.nar import nar, source_files
 from benchman.subprocess import subprocess_check, subprocess_output
 
 
@@ -16,11 +15,6 @@ def nix32(data: bytes) -> str:
         number, digit = divmod(number, 32)
         digits.append("0123456789abcdfghijklmnpqrsvwxyz"[digit])
     return "".join(reversed(digits))
-
-
-def pack(root: Path) -> tuple[str, bytes]:
-    archive = nar(root, source_files(root))
-    return hashlib.sha256(archive).hexdigest(), archive
 
 
 def store_path(nar_hash: str) -> Path:
