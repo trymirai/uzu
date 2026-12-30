@@ -7,7 +7,7 @@ struct TokenClassChange {
 }
 
 #[derive(Default)]
-struct TokenClassChanges {
+pub(crate) struct TokenClassChanges {
     changes: Vec<TokenClassChange>,
 }
 

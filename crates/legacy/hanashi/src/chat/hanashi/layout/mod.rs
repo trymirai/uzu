@@ -1,1 +1,9 @@
 mod token_class_change;
+mod token_class_change_walk;
+mod token_class_rules;
+
+const GROUP_CONTENT: &str = "content";
+const GROUP_REASONING: &str = "reasoning";
+const GROUP_ROLE: &str = "role";
+const GROUP_TOOL_CALL: &str = "tool_call";
+const GROUP_TOOL_RESULT: &str = "tool_call_result";
