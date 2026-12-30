@@ -23,6 +23,7 @@ pub use crate::{config::model::generation::GenerationConfig, utils::strict_serde
 pub mod grammar;
 pub mod state;
 pub mod stream;
+mod token_layout;
 
 pub struct LanguageModel<B: Backend> {
     engine: Arc<Engine<B>>,

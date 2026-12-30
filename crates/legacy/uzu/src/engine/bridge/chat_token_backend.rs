@@ -166,6 +166,7 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
         let mut options = self.model.default_stream_options();
         options.sampling_method = sampling_method;
         options.grammar = grammar;
+        options.token_layout = input.layout.clone();
 
         let mut model_input = Vec::<LanguageModelInput>::new();
         let images = match decode_images(&self.model, &input.images) {

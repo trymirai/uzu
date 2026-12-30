@@ -77,6 +77,10 @@ pub fn stream_error_to_backend_error<B: Backend>(error: LanguageModelStreamError
         },
         LanguageModelStreamError::NoSeedToken => BackendError::NoSeedToken {},
         LanguageModelStreamError::ContextOverflow => BackendError::ContextOverflow {},
+        error @ (LanguageModelStreamError::InvalidTokenLayout
+        | LanguageModelStreamError::TokenLayoutMismatch {
+            ..
+        }) => BackendError::other(error),
         LanguageModelStreamError::Vision(error) => BackendError::other(error),
     }
 }

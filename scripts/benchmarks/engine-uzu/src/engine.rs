@@ -235,6 +235,7 @@ impl InferenceEngine for UzuEngine {
         let input = StreamInput {
             tokens,
             images: Vec::new(),
+            layout: None,
         };
         self.run_single(&input, config).await
     }

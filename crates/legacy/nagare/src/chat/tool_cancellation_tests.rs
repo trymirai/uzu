@@ -9,6 +9,7 @@ use shoji::{
     traits::backend::{
         Error, Instance as BackendInstance, InstanceStream, NoMetricsStream, State,
         chat_token::{Instance as TokenInstance, StreamConfig, StreamInput, StreamOutput, TokenStreamMetrics},
+        token_layout::{TokenClass, TokenLayout},
     },
     types::{
         basic::SamplingParameters,
@@ -29,6 +30,8 @@ struct FunctionGemma {
     fail_next_prefill: StdMutex<bool>,
     cached_tokens: StdMutex<Vec<u32>>,
     prompts: StdMutex<Vec<String>>,
+    /// The layout of each prompt with the number of tokens in it.
+    layouts: StdMutex<Vec<(usize, Option<Arc<TokenLayout>>)>>,
 }
 
 impl BackendInstance for FunctionGemma {
@@ -57,6 +60,7 @@ impl BackendInstance for FunctionGemma {
         }
         let mut cached = self.cached_tokens.lock().unwrap();
         cached.extend(input.tokens.iter().map(|id| *id as u32));
+        self.layouts.lock().unwrap().push((cached.len(), input.layout.clone()));
         let prompt = self.tokenizer.decode(&cached, false).unwrap();
         let output = if prompt.contains("Follow up") {
             "Answer<end_of_turn>"
@@ -88,6 +92,7 @@ impl TokenInstance for FunctionGemma {
             fail_next_prefill: StdMutex::default(),
             cached_tokens: StdMutex::new(Vec::new()),
             prompts: StdMutex::new(Vec::new()),
+            layouts: StdMutex::default(),
         })
     }
 
@@ -137,6 +142,7 @@ async fn session() -> (ChatSession, Arc<FunctionGemma>) {
         fail_next_prefill: StdMutex::default(),
         cached_tokens: StdMutex::new(Vec::new()),
         prompts: StdMutex::new(Vec::new()),
+        layouts: StdMutex::default(),
     });
     let mut encoding = serde_json::to_value(EncodingConfig::Hanashi {
         config: HanashiConfig::Custom {
@@ -278,4 +284,19 @@ async fn retry_after_prefill_failure_resends_the_prompt() {
         while stream.next().await.is_some() {}
     }
     assert!(backend.prompts.lock().unwrap()[0].contains("Follow up"));
+}
+
+#[tokio::test]
+async fn token_layout_describes_the_whole_dialogue() {
+    let (session, backend) = session().await;
+    session.reply(vec![ChatMessage::user().with_text("Time?".into())], ChatReplyConfig::default()).await.unwrap();
+
+    // The second prompt continues the cached one with a tool result.
+    let layouts = backend.layouts.lock().unwrap();
+    assert_eq!(layouts.len(), 2);
+    for (length, layout) in layouts.iter() {
+        assert_eq!(layout.as_ref().unwrap().length, *length);
+    }
+    let classes: Vec<_> = layouts[1].1.as_ref().unwrap().spans.iter().map(|span| span.class).collect();
+    assert!(classes.ends_with(&[TokenClass::ToolCall, TokenClass::ToolResult]), "{classes:?}");
 }

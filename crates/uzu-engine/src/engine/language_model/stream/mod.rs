@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use derive_more::Debug;
-use shoji::types::session::vision::VisionImage;
+use shoji::{traits::backend::token_layout::TokenLayout, types::session::vision::VisionImage};
 use thiserror::Error;
 
 use crate::{
@@ -32,6 +34,7 @@ pub struct LanguageModelStreamOptions {
     pub sampling_method: SamplingMethod,
     pub timestamps: Option<TimestampSender>,
     pub grammar: Option<Grammar>,
+    pub token_layout: Option<Arc<TokenLayout>>,
 }
 
 #[derive(Debug, Error)]
@@ -54,6 +57,13 @@ pub enum LanguageModelStreamError<B: Backend> {
     NoSeedToken,
     #[error("Context overflow")]
     ContextOverflow,
+    #[error("Spans of the token layout are out of order, overlap or go past its end")]
+    InvalidTokenLayout,
+    #[error("Token layout describes {described} rows of the KV cache, but there are {actual}")]
+    TokenLayoutMismatch {
+        described: usize,
+        actual: u32,
+    },
     #[error("Vision error: {0}")]
     Vision(#[from] VisionEncodeError<B>),
 }
@@ -65,6 +75,7 @@ impl<B: Backend> LanguageModel<B> {
             sampling_method: self.default_sampling_method(),
             timestamps: trace::sender_from_env(),
             grammar: None,
+            token_layout: None,
         }
     }
 

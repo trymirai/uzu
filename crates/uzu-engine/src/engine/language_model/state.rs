@@ -1,4 +1,7 @@
+use std::ops::Range;
+
 use derive_more::Debug;
+use shoji::traits::backend::token_layout::TokenLayout;
 use thiserror::Error;
 
 use crate::{
@@ -13,11 +16,17 @@ pub struct LanguageModelState<B: Backend> {
     pub(super) transformer_state: TransformerState<B>,
     pub(super) speculator_state: Option<DraftState<B>>,
     pub(super) max_context_length: Option<u32>,
+    pub(super) image_kv_cache_rows: Vec<Range<u32>>,
+    pub(super) token_layout: Option<TokenLayout>,
 }
 
 impl<B: Backend> LanguageModelState<B> {
     pub fn tokens(&self) -> &[u64] {
         &self.tokens
+    }
+
+    pub fn token_layout(&self) -> Option<&TokenLayout> {
+        self.token_layout.as_ref()
     }
 
     pub fn set_sampling_seed(
@@ -83,6 +92,8 @@ impl<B: Backend> LanguageModel<B> {
             transformer_state,
             speculator_state,
             max_context_length,
+            image_kv_cache_rows: Vec::new(),
+            token_layout: None,
         })
     }
 }

@@ -158,6 +158,10 @@ impl Session {
             Ok(cached_tokens) => cached_tokens,
             Err(error) => return error_stream(error),
         };
+        self.input.layout = match self.encoding.token_layout() {
+            Ok(layout) => layout.map(Arc::new),
+            Err(error) => return error_stream(ChatSessionError::backend(error)),
+        };
 
         let instance = self.instance.as_ref();
         #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -340,6 +344,7 @@ impl Session {
         Ok(StreamInput {
             tokens,
             images,
+            layout: None,
         })
     }
 

@@ -29,6 +29,7 @@ use crate::{
         grammar::Grammar,
         state::LanguageModelState,
         stream::{LanguageModelInput, LanguageModelStreamError, LanguageModelStreamOptions},
+        token_layout::token_layout_in_rows,
     },
     trie,
     utils::{
@@ -346,6 +347,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let batch_size = ATTENTION_SUFFIX_CAPACITY as usize;
         let use_ngram_ramp = self.model.decoder.has_ngram_embeddings();
 
+        let context_length = self.model_state.transformer_state.context_length();
+        let mut image_kv_cache_rows = self.model_state.image_kv_cache_rows.clone();
         let mut total_input_length = 0;
         let mut max_batch_length = 0;
         let mut number_of_batches = 0;
@@ -364,7 +367,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 } => {
                     let vision = self.model.vision_model.as_ref().ok_or(VisionEncodeError::<B>::NoVisionEncoder)?;
                     let part_length = vision.image_token_count(image).map_err(VisionEncodeError::<B>::from)?;
+                    let start = context_length + total_input_length as u32;
                     total_input_length += part_length;
+                    image_kv_cache_rows.push(start..context_length + total_input_length as u32);
                     max_batch_length = max_batch_length.max(part_length.min(batch_size));
                     number_of_batches += part_length.div_ceil(batch_size);
                 },
@@ -375,9 +380,11 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             return Err(LanguageModelStreamError::NoSeedToken);
         }
 
-        if self.model_state.max_context_length.is_some_and(|limit| {
-            self.model_state.transformer_state.context_length() as usize + total_input_length > limit as usize
-        }) {
+        if self
+            .model_state
+            .max_context_length
+            .is_some_and(|limit| context_length as usize + total_input_length > limit as usize)
+        {
             return Err(LanguageModelStreamError::ContextOverflow);
         }
 
@@ -389,7 +396,23 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         // Only the last nonempty text chunk supplies logits for sampling.
         let mut last_chunks = prefill_token_chunks(last_tokens, batch_size, use_ngram_ramp);
         let mut final_chunk = last_chunks.pop().expect("last_tokens is non-empty");
-        let prefill_end = self.model_state.transformer_state.context_length() + total_input_length as u32;
+        let prefill_end = context_length + total_input_length as u32;
+        let token_layout = match self.options.token_layout.take() {
+            Some(layout) => Some(
+                token_layout_in_rows(&layout, &image_kv_cache_rows)
+                    .ok_or(LanguageModelStreamError::InvalidTokenLayout)?,
+            ),
+            None => None,
+        };
+        if let Some(layout) = &token_layout
+            && layout.length != prefill_end as usize
+        {
+            return Err(LanguageModelStreamError::TokenLayoutMismatch {
+                described: layout.length,
+                actual: prefill_end,
+            });
+        }
+
         let new_context_length = prefill_end - final_chunk.len() as u32;
         self.model_state
             .transformer_state
@@ -480,6 +503,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             &mut command_buffer,
             &mut pendings,
         )?;
+        self.model_state.token_layout = token_layout;
         let batch_dim = BatchTopology::flat(final_chunk.len() as u32);
         let logits = decoder_output.logits.unwrap();
 
@@ -1081,6 +1105,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let image = vision_model.encode(image, command_buffer)?;
         drop(encode_span);
 
+        let context_length = model_state.transformer_state.context_length();
         let row_count = image.grid.cell_count();
         let row_size = image.embeddings.size() / row_count as usize;
         for start in (0..row_count).step_by(ATTENTION_SUFFIX_CAPACITY as usize) {
@@ -1119,6 +1144,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
 
             Self::accept_prefill(model, model_state, &batch_dim, &output.hidden_features, prefill_end, command_buffer)?;
         }
+        model_state.image_kv_cache_rows.push(context_length..context_length + row_count);
         Ok(())
     }
 

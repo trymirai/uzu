@@ -3,7 +3,7 @@ use std::{pin::Pin, sync::Arc};
 use tokenizers::Tokenizer;
 
 use crate::{
-    traits::backend::{Error, Instance as InstanceTrait},
+    traits::backend::{Error, Instance as InstanceTrait, token_layout::TokenLayout},
     types::{
         basic::SamplingParameters,
         session::chat::{ChatConfig, ChatReplyConfig},
@@ -39,6 +39,7 @@ pub struct StreamImage {
 pub struct StreamInput {
     pub tokens: Vec<u64>,
     pub images: Vec<StreamImage>,
+    pub layout: Option<Arc<TokenLayout>>,
 }
 pub type StreamOutput = TokenStreamOutput;
 pub type StreamMetrics = Option<TokenStreamMetrics>;
