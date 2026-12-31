@@ -44,27 +44,31 @@ impl HanashiEncodingImpl {
             return Ok(None);
         };
         let close = last.value.clone();
+
         let previous = self.fill_default_content(&self.state.messages)?;
         let messages = self.fill_default_content(messages)?;
-        let (next_text, sentinel, quoted_marker_offsets) = self.render_messages(&messages, true, None, true)?;
-        let (mut previous_text, _, previous_quoted_marker_offsets) =
-            self.render_messages(&previous, false, sentinel.as_deref(), true)?;
+        let rendered_next = self.render_messages(&messages, true, None, true)?;
+        let mut rendered_prev = self.render_messages(&previous, false, rendered_next.sentinel.as_deref(), true)?;
+
         if let Some(boundary) = boundary {
-            let prefix_end =
-                self.rendered_boundary(&previous_text, &boundary, sentinel.as_deref(), previous_quoted_marker_offsets)?;
+            let prefix_end = self.rendered_boundary(
+                &rendered_prev.text,
+                &boundary,
+                rendered_next.sentinel.as_deref(),
+                rendered_prev.quoted_marker_offsets,
+            )?;
             let Some(prefix_end) = prefix_end else {
                 return Ok(None);
             };
-            previous_text.truncate(prefix_end);
-        } else if !previous_text.ends_with(&close) {
+            rendered_prev.text.truncate(prefix_end);
+        } else if !rendered_prev.text.ends_with(&close) {
             return Ok(None);
         }
-
-        let Some(suffix) = next_text.strip_prefix(&previous_text) else {
+        let Some(suffix) = rendered_next.text.strip_prefix(&rendered_prev.text) else {
             return Ok(None);
         };
 
-        let (suffix_ids, suffix_offsets) = self.tokenize_rendered(suffix, sentinel.as_deref())?;
+        let (suffix_ids, suffix_offsets) = self.tokenize_rendered(suffix, rendered_next.sentinel.as_deref())?;
         if suffix_ids.is_empty() {
             return Ok(None);
         }
@@ -85,7 +89,11 @@ impl HanashiEncodingImpl {
         candidate.state.tokens = self.state.tokens.clone();
         candidate.quoted_marker_positions = self.quoted_marker_positions.clone();
         candidate.has_unknown_quotes = self.has_unknown_quotes;
-        candidate.remember_quoted_markers(&suffix_offsets, previous_text.len(), quoted_marker_offsets);
+        candidate.remember_quoted_markers(
+            &suffix_offsets,
+            rendered_prev.text.len(),
+            rendered_next.quoted_marker_offsets,
+        );
         if has_preamble {
             for position in 0..candidate.state.tokens.len() {
                 candidate.push_prompt_token_to_parser(position)?;

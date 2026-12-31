@@ -30,7 +30,10 @@ use crate::{
     chat::{
         State, SynchronizationError, SynchronizationResult,
         hanashi::{
-            config::HanashiConfig, layout::TokenLayoutTracker, messages::rendered::FieldConfig, renderer::Renderer,
+            config::HanashiConfig,
+            layout::TokenLayoutTracker,
+            messages::rendered::FieldConfig,
+            renderer::{RenderedPrompt, Renderer},
             token::ToParserToken,
         },
     },
@@ -150,9 +153,9 @@ impl EncodingTrait for HanashiEncodingImpl {
         }
         self.state.messages.extend(messages.clone());
 
-        let (text, sentinel, quoted_marker_offsets) = self.render_messages(&messages, true, None, true)?;
-        let (token_ids, token_offsets) = self.tokenize_rendered(&text, sentinel.as_deref())?;
-        self.remember_quoted_markers(&token_offsets, 0, quoted_marker_offsets);
+        let prompt = self.render_messages(&messages, true, None, true)?;
+        let (token_ids, token_offsets) = self.tokenize_rendered(&prompt.text, prompt.sentinel.as_deref())?;
+        self.remember_quoted_markers(&token_offsets, 0, prompt.quoted_marker_offsets);
         tracing::debug!("Encoded tokens: {:?}", token_ids);
         let has_preamble = self.config.rendering.jinja.preamble_control_key.is_some();
         let first_position = self.state.tokens.len();
@@ -255,7 +258,7 @@ impl HanashiEncodingImpl {
         add_preamble: bool,
         forced_sentinel: Option<&str>,
         find_quoted_markers: bool,
-    ) -> Result<(String, Option<String>, Option<HashSet<usize>>), Error> {
+    ) -> Result<RenderedPrompt, Error> {
         let bos_token = self.config.tokens.bos_token_id.and_then(|token_id| self.resolve_token(token_id, false).ok());
         let eos_token = self.config.tokens.eos_token_id.and_then(|token_id| self.resolve_token(token_id, false).ok());
         let quotable_markers: &[String] = if find_quoted_markers {

@@ -24,6 +24,14 @@ pub static TOJSON_FILTER_NAME: &str = "tojson";
 
 const QUOTE_MARKS: std::ops::RangeInclusive<char> = '\u{e000}'..='\u{f8ff}';
 
+pub struct RenderedPrompt {
+    pub text: String,
+    /// What stands in `text` for the escaped token of the messages.
+    pub sentinel: Option<String>,
+    /// Offsets in `text` of the markers that come from messages, `None` if they are unknown.
+    pub quoted_marker_offsets: Option<HashSet<usize>>,
+}
+
 pub struct Renderer {
     config: RendererConfig,
 }
@@ -54,7 +62,7 @@ impl Renderer {
         eos_token: Option<Token>,
         additional_context: Option<&IndexMap<String, serde_json::Value>>,
     ) -> Result<String, Error> {
-        let (rendered, ..) = self.render_escaping(
+        let prompt = self.render_escaping(
             messages,
             should_add_preamble,
             bos_token,
@@ -64,14 +72,14 @@ impl Renderer {
             None,
             &[],
         )?;
-        Ok(rendered)
+        Ok(prompt.text)
     }
 
     /// Renders `messages` while escaping literal occurrences of `escape_token` inside non-image
     /// message content to a unique sentinel returned alongside the prompt. When `forced_sentinel`
     /// is provided, that exact sentinel is reused (for prefix matching in continuations).
     ///
-    /// Also returns the offsets in the prompt of the `markers` that come from messages, `None` if they are unknown.
+    /// Also finds the `markers` of the prompt that come from messages.
     pub fn render_escaping(
         &self,
         messages: &[ChatMessage],
@@ -82,7 +90,7 @@ impl Renderer {
         escape_token: Option<&str>,
         forced_sentinel: Option<&str>,
         markers: &[String],
-    ) -> Result<(String, Option<String>, Option<HashSet<usize>>), Error> {
+    ) -> Result<RenderedPrompt, Error> {
         let mut rendered_messages = self
             .ordered_messages(messages)
             .into_iter()
@@ -123,10 +131,18 @@ impl Renderer {
         let mut quoted_markers: Vec<&String> =
             markers.iter().filter(|marker| messages_contain(&rendered_messages, marker)).collect();
         if quoted_markers.is_empty() {
-            return Ok((text, sentinel, Some(HashSet::new())));
+            return Ok(RenderedPrompt {
+                text,
+                sentinel,
+                quoted_marker_offsets: Some(HashSet::new()),
+            });
         }
         let Some(mark) = pick_quote_mark(&self.config.jinja.template, &rendered_messages) else {
-            return Ok((text, sentinel, None));
+            return Ok(RenderedPrompt {
+                text,
+                sentinel,
+                quoted_marker_offsets: None,
+            });
         };
         quoted_markers.sort_by_key(|marker| std::cmp::Reverse(marker.len()));
         for marker in quoted_markers {
@@ -146,7 +162,11 @@ impl Renderer {
             )
             .ok()
             .and_then(|marked_text| quoted_marker_offsets(&marked_text, &text, mark));
-        Ok((text, sentinel, quoted_marker_offsets))
+        Ok(RenderedPrompt {
+            text,
+            sentinel,
+            quoted_marker_offsets,
+        })
     }
 
     fn render_prepared(

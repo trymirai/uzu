@@ -180,10 +180,15 @@ impl TokenLayoutTracker {
         position: usize,
         token: &Token,
     ) -> Result<(), Error> {
-        let is_marker = self.marker_tokens.contains(&token.value);
-        if token.is_special && !is_marker {
+        if token.is_special {
             return Ok(());
         }
+
+        let is_marker = self.marker_tokens.contains(&token.value);
+        if !is_marker {
+            return Ok(());
+        }
+
         self.push_to_parser(position, token.value.clone(), token.is_special, is_marker)
     }
 

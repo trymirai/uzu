@@ -18,13 +18,13 @@ fn render_with_markers(
     markers: &[String],
 ) -> (String, Option<Vec<usize>>) {
     let renderer = Renderer::new(HanashiConfig::Qwen35.resolve().unwrap().rendering);
-    let (text, _, offsets) = renderer.render_escaping(messages, true, None, None, None, None, None, markers).unwrap();
-    let offsets = offsets.map(|offsets| {
+    let prompt = renderer.render_escaping(messages, true, None, None, None, None, None, markers).unwrap();
+    let offsets = prompt.quoted_marker_offsets.map(|offsets| {
         let mut offsets: Vec<usize> = offsets.into_iter().collect();
         offsets.sort();
         offsets
     });
-    (text, offsets)
+    (prompt.text, offsets)
 }
 
 fn quoted_markers(messages: &[ChatMessage]) -> Option<Vec<String>> {

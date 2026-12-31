@@ -20,8 +20,12 @@ pub fn token_layout_in_rows(
                 return None;
             }
             last_position = *position;
-            while let Some(image) = images.next_if(|image| image.start - shift < *position) {
+            while let Some(image) = images.peek() {
+                if image.start - shift >= *position {
+                    break;
+                }
                 shift += image.len() as u32 - 1;
+                images.next();
             }
             *position = position.checked_add(shift)?;
         }
