@@ -26,7 +26,7 @@ use crate::{
             InputAccess, InputPreparationMode, InputRhtParameters, LinearBlockError, LinearEncodeError, OutputBasis,
             OutputRows, OutputStack,
         },
-        mixer::{Mixer, MixerEncodeError, MixerNewError, MixerState},
+        mixer::{DynMixer, MixerEncodeError, MixerNewError, MixerState},
         mlp::{Mlp, MlpBlockNewError, MlpEncodeError},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         residual::{ResidualConnection, ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput},
@@ -124,7 +124,7 @@ pub struct LayerState<B: Backend> {
 
 pub struct TransformerLayer<B: Backend> {
     prologue: Box<[Box<dyn StreamOp<B>>]>,
-    pub mixer: Box<dyn Mixer<B>>,
+    pub mixer: Box<dyn DynMixer<B>>,
     mixer_sublayer: Sublayer<B>,
     pub mlp: Box<dyn Mlp<B>>,
     mlp_sublayer: Sublayer<B>,
@@ -492,7 +492,7 @@ impl<B: Backend> TransformerLayer<B> {
         let prologue = new_stream_ops("prologue", &layer_config.prologue_configs).await?;
         let epilogue = new_stream_ops("epilogue", &layer_config.epilogue_configs).await?;
 
-        let (mixer, mixer_hadamard_factors) = <dyn Mixer<B>>::new(
+        let (mixer, mixer_hadamard_factors) = <dyn DynMixer<B>>::new(
             model_dim,
             data_type,
             layer_config.rope_config.as_ref(),

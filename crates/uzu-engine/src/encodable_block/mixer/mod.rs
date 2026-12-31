@@ -25,7 +25,6 @@ pub mod attention;
 pub mod delta_net;
 pub mod short_conv;
 
-// TODO(arch): This should be associated types on `Mixer`.
 pub trait MixerState<B: Backend>: Any + Send {
     fn prepare(
         &mut self,
@@ -41,15 +40,6 @@ pub trait MixerState<B: Backend>: Any + Send {
     ) -> Result<(), B::Error>;
 }
 
-impl<'a, B: Backend> MaybeMut<'a, dyn MixerState<B>> {
-    pub fn downcast<T: MixerState<B>>(self) -> Option<MaybeMut<'a, T>> {
-        match self {
-            MaybeMut::Const(value) => (value as &dyn Any).downcast_ref::<T>().map(MaybeMut::Const),
-            MaybeMut::Mut(value) => (value as &mut dyn Any).downcast_mut::<T>().map(MaybeMut::Mut),
-        }
-    }
-}
-
 #[derive(Debug, Error)]
 pub enum MixerEncodeError<B: Backend> {
     #[error("Backend error: {0}")]
@@ -61,6 +51,29 @@ pub enum MixerEncodeError<B: Backend> {
 }
 
 pub trait Mixer<B: Backend>: Any + Send + Sync {
+    type State: MixerState<B>;
+
+    fn max_context_length(&self) -> Option<u32>;
+
+    fn create_empty_state(
+        &self,
+        max_context_length: Option<u32>,
+        context: &B::Context,
+    ) -> Result<Self::State, B::Error>;
+
+    fn encode(
+        &self,
+        // TODO(arch): We should have another trait (i.e., `SeparableMixer`) that takes
+        // the separated inputs for the mixer that supports it. And then model everything
+        // properly with traits, generics, and enum dispatch.
+        hidden: SublayerInput<B>,
+        batch_dim: &BatchTopology<B>,
+        state: Option<MaybeMut<Self::State>>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<B::ScratchBuffer, MixerEncodeError<B>>;
+}
+
+pub trait DynMixer<B: Backend>: Any + Send + Sync {
     fn max_context_length(&self) -> Option<u32>;
 
     fn create_empty_state(
@@ -71,14 +84,45 @@ pub trait Mixer<B: Backend>: Any + Send + Sync {
 
     fn encode(
         &self,
-        // TODO(arch): We should have another trait (i.e., `SeparableMixer`) that takes
-        // the separated inputs for the mixer that supports it. And then model everything
-        // properly with traits, generics, and enum dispatch.
         hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
         state: Option<MaybeMut<dyn MixerState<B>>>,
         command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, MixerEncodeError<B>>;
+}
+
+impl<'a, B: Backend> MaybeMut<'a, dyn MixerState<B>> {
+    fn downcast<T: MixerState<B>>(self) -> Option<MaybeMut<'a, T>> {
+        match self {
+            MaybeMut::Const(value) => (value as &dyn Any).downcast_ref::<T>().map(MaybeMut::Const),
+            MaybeMut::Mut(value) => (value as &mut dyn Any).downcast_mut::<T>().map(MaybeMut::Mut),
+        }
+    }
+}
+
+impl<B: Backend, M: Mixer<B>> DynMixer<B> for M {
+    fn max_context_length(&self) -> Option<u32> {
+        M::max_context_length(self)
+    }
+
+    fn create_empty_state(
+        &self,
+        max_context_length: Option<u32>,
+        context: &B::Context,
+    ) -> Result<Box<dyn MixerState<B>>, B::Error> {
+        Ok(Box::new(M::create_empty_state(self, max_context_length, context)?))
+    }
+
+    fn encode(
+        &self,
+        hidden: SublayerInput<B>,
+        batch_dim: &BatchTopology<B>,
+        state: Option<MaybeMut<dyn MixerState<B>>>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
+        let state = state.map(|state| state.downcast::<M::State>().expect("mixer state type mismatch"));
+        M::encode(self, hidden, batch_dim, state, command_buffer)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -91,7 +135,7 @@ pub enum MixerNewError<B: Backend> {
     ShortConv(#[from] ShortConvNewError<B>),
 }
 
-impl<B: Backend> dyn Mixer<B> {
+impl<B: Backend> dyn DynMixer<B> {
     pub async fn new(
         hidden_dim: u32,
         data_type: DataType,
@@ -99,7 +143,7 @@ impl<B: Backend> dyn Mixer<B> {
         config: &AnyTokenMixerConfig,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
-    ) -> Result<(Box<dyn Mixer<B>>, Option<InputRhtParameters<B>>), MixerNewError<B>> {
+    ) -> Result<(Box<dyn DynMixer<B>>, Option<InputRhtParameters<B>>), MixerNewError<B>> {
         match config {
             AnyTokenMixerConfig::AttentionConfig(config) => {
                 let (attention, in_projection_input_hadamard_factors) =

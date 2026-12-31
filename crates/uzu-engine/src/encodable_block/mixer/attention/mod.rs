@@ -716,6 +716,8 @@ impl<B: Backend> Attention<B> {
 }
 
 impl<B: Backend> Mixer<B> for Attention<B> {
+    type State = AttentionState<B>;
+
     fn max_context_length(&self) -> Option<u32> {
         self.rope.as_ref().map(|rope| rope.max_sequence_length)
     }
@@ -724,23 +726,19 @@ impl<B: Backend> Mixer<B> for Attention<B> {
         &self,
         max_context_length: Option<u32>,
         context: &B::Context,
-    ) -> Result<Box<dyn MixerState<B>>, B::Error> {
-        Ok(Box::new(AttentionState::create_empty(self, max_context_length, context)?))
+    ) -> Result<AttentionState<B>, B::Error> {
+        AttentionState::create_empty(self, max_context_length, context)
     }
 
     fn encode(
         &self,
         hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
-        state: Option<MaybeMut<dyn MixerState<B>>>,
+        state: Option<MaybeMut<AttentionState<B>>>,
         command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("attention");
 
-        let state =
-            state.map(|state| state.downcast::<AttentionState<B>>().expect("incorrect type of attention state"));
-        let output = self.attend(hidden, batch_dim, state, command_buffer)?;
-
-        Ok(output)
+        Ok(self.attend(hidden, batch_dim, state, command_buffer)?)
     }
 }

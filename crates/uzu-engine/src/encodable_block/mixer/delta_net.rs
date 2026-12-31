@@ -613,6 +613,8 @@ impl<B: Backend> DeltaNet<B> {
 }
 
 impl<B: Backend> Mixer<B> for DeltaNet<B> {
+    type State = DeltaNetState<B>;
+
     fn max_context_length(&self) -> Option<u32> {
         None
     }
@@ -621,7 +623,7 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
         &self,
         _max_context_length: Option<u32>,
         context: &B::Context,
-    ) -> Result<Box<dyn MixerState<B>>, B::Error> {
+    ) -> Result<DeltaNetState<B>, B::Error> {
         let conv_state =
             context.create_buffer_gpu(size_for_shape(&[self.conv_dim, CONV_STATE_TAPS], INNER_DATA_TYPE))?;
         let ssm_state = context.create_buffer_gpu(size_for_shape(
@@ -637,7 +639,7 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
             self.num_groups,
         )?;
 
-        Ok(Box::new(DeltaNetState {
+        Ok(DeltaNetState {
             conv_state,
             ssm_state,
             suffix_status: None,
@@ -645,14 +647,14 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
             conv_dim: self.conv_dim,
             total_proj_dim: self.total_proj_dim,
             is_empty: true,
-        }))
+        })
     }
 
     fn encode(
         &self,
         hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
-        state: Option<MaybeMut<dyn MixerState<B>>>,
+        state: Option<MaybeMut<DeltaNetState<B>>>,
         command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
         let SublayerInput::Single(hidden) = hidden else {
@@ -665,7 +667,6 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
             return self.encode_stateless(hidden, batch_dim, command_buffer);
         };
 
-        let state = state.downcast::<DeltaNetState<B>>().expect("incorrect type of delta net state");
         let MaybeMut::Mut(state) = state else {
             panic!("delta net doesn't support immutable state");
         };

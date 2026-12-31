@@ -276,6 +276,8 @@ impl<B: Backend> ShortConv<B> {
 }
 
 impl<B: Backend> Mixer<B> for ShortConv<B> {
+    type State = ShortConvState<B>;
+
     fn max_context_length(&self) -> Option<u32> {
         None
     }
@@ -284,22 +286,22 @@ impl<B: Backend> Mixer<B> for ShortConv<B> {
         &self,
         _max_context_length: Option<u32>,
         context: &B::Context,
-    ) -> Result<Box<dyn MixerState<B>>, B::Error> {
+    ) -> Result<ShortConvState<B>, B::Error> {
         let conv_state =
             context.create_buffer_gpu(size_for_shape(&[self.kernel_size - 1, self.hidden_dim], self.data_type))?;
 
-        Ok(Box::new(ShortConvState {
+        Ok(ShortConvState {
             conv_state,
             suffix_state: None,
             is_empty: true,
-        }))
+        })
     }
 
     fn encode(
         &self,
         hidden: SublayerInput<B>,
         batch_dim: &BatchTopology<B>,
-        state: Option<MaybeMut<dyn MixerState<B>>>,
+        state: Option<MaybeMut<ShortConvState<B>>>,
         command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
         let SublayerInput::Single(hidden) = hidden else {
@@ -309,7 +311,6 @@ impl<B: Backend> Mixer<B> for ShortConv<B> {
         let command_buffer = &mut *command_buffer.debug_group("short conv");
 
         let state = state.expect("short conv requires state");
-        let state = state.downcast::<ShortConvState<B>>().expect("incorrect type of short conv state");
         let MaybeMut::Mut(state) = state else {
             panic!("incorrect state access for short conv state");
         };
