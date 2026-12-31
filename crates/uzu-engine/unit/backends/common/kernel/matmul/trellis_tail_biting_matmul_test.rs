@@ -17,24 +17,21 @@ use crate::{
     },
 };
 
-// Lalamo #437 (1953ede6), one xorshift tile per rate. Each row is
-// (decode_tiles(tile, rate) - center) @ [1, 3, ..., 31] before scaling.
+// One xorshift run of two tiles per rate. Each row is (levels - center) @ [1, 3, ..., 63] from the encoder's unpacker.
 #[rustfmt::skip]
-const PROJECTIONS: [(f32, [i16; 16]); 9] = [
-    (1.0, [1887, 2554, 3146, 998, 4478, 7089, -2195, -6969, 1964, -4649, -7757, 3528, 377, -1298, -5849, -1834]),
-    (1.5, [-3558, 1659, -3788, 7919, 322, -455, 1101, -8300, -1815, -1650, 5517, 6955, -64, 3211, 4738, 5107]),
-    (2.0, [-573, -1463, -3415, -10355, 1441, 913, -365, 2088, 7667, -200, -3179, 422, 2990, 2359, 281, 7264]),
-    (2.5, [1166, -5543, 4045, -6411, -249, 437, -1148, 1435, 2317, 2795, -6754, -911, -676, -1327, -1246, 1681]),
-    (3.0, [-3515, 4829, 2145, 479, 2498, 8168, 6688, 2898, -8, -866, 3465, -4226, 216, -1385, 3492, -3311]),
-    (3.5, [822, 41, -149, 361, -716, 2071, 166, -715, 448, 32, 261, -306, -446, -724, -190, -35]),
-    (4.0, [229, 165, 789, 158, 134, -379, 178, 197, 497, 209, 831, -420, -259, 66, -170, 1121]),
-    (5.0, [1184, 256, 4102, 1823, -840, -2629, 1628, 619, 777, -457, 2197, -721, -1122, -344, -978, 4101]),
-    (6.0, [3360, -851, 3714, 1030, 475, -4020, 2386, 974, 726, -1285, 3764, -2026, 139, -2193, -981, 4144]),
+const PROJECTIONS: [(f32, [i32; 16]); 7] = [
+    (1.5, [-9738, -15183, -10428, 5792, 4153, -20697, 17128, 17406, -1511, 10686, -953, 13814, -11105, -7634, 5551, -16504]),
+    (2.0, [-19406, 5575, -19156, 637, -240, -11379, 3133, 15107, 1830, 4509, -91, -17961, -9545, 3240, -1260, -9646]),
+    (2.5, [-6510, 11535, -7689, -16371, -7119, -3238, -7054, 12344, -5832, -5748, -9982, -1550, 8377, 2193, 378, -2305]),
+    (3.0, [6809, -19827, -9798, -22722, 9992, 15881, 13025, 6130, -10336, 7456, 8475, -7391, 7485, -4179, -9929, 2434]),
+    (3.5, [1064, 6918, -7134, -1819, 7908, 576, 4225, -4693, -6564, 541, 3804, 5842, -5537, -562, -3157, -7509]),
+    (4.0, [-3880, -2703, 1210, -2593, 6449, 6221, -6046, -4852, -473, 4953, 4760, -5710, -4524, 3240, 2721, -5440]),
+    (5.0, [5701, 5516, 8960, -5558, -7575, 3967, 5007, -9271, -3636, 494, -4295, -4734, 1091, -312, -3921, -276]),
 ];
 
-fn projection_tile(encoding: TailBitingEncoding) -> Vec<u32> {
+fn projection_run(encoding: TailBitingEncoding) -> Vec<u32> {
     let mut state = 0x12345678u32;
-    (0..encoding.layout.code_words(16, 16))
+    (0..encoding.layout.code_words(16, 32))
         .map(|_| {
             state ^= state << 13;
             state ^= state >> 17;
@@ -50,25 +47,21 @@ fn check_projection<B: Backend, const M: usize, const K: usize>() {
         <B::Kernels as Kernels<B>>::MatmulKernel::new(&context, DataType::BF16, DataType::BF16, DataType::BF16)
             .unwrap();
     const N: usize = 48;
-    let tiles = K / 16;
-    let selected_tile = |token: usize| (token * 5) % tiles;
     let row_scales: [f16; N] = from_fn(|r| f16::from_f32(1.0 / (1 << (r % 4)) as f32));
     let scales = create_buffer_with_data::<B, _>(&context, &row_scales);
     let mut x = vec![bf16::ZERO; M * K];
     for (i, row) in x.as_chunks_mut::<K>().0.iter_mut().enumerate() {
-        for j in 0..16 {
-            row[selected_tile(i) * 16 + j] = bf16::from_f32((2 * j + 1) as f32);
+        for (j, value) in row[..32].iter_mut().enumerate() {
+            *value = bf16::from_f32(((2 * j + 1) << (i % 3)) as f32);
         }
     }
     let input = create_buffer_with_data::<B, _>(&context, &x);
     for (bits, expected) in PROJECTIONS {
-        let encoding = TailBitingEncoding::new(bits, 1.0 / 32.0).unwrap();
-        let tile = projection_tile(encoding);
-        let mut words = vec![0; tile.len() * tiles * (N / 16)];
-        for (i, block) in words.chunks_exact_mut(tile.len()).enumerate() {
-            if i % 3 != 0 {
-                block.copy_from_slice(&tile);
-            }
+        let encoding = TailBitingEncoding::joined(bits, 1.0 / 32.0).unwrap();
+        let run = projection_run(encoding);
+        let mut words = vec![0; encoding.layout.code_words(N as u32, K as u32) as usize];
+        for block in words.chunks_exact_mut(run.len() * K / 32) {
+            block[..run.len()].copy_from_slice(&run);
         }
         let codes = create_buffer_with_data::<B, _>(&context, &words);
         let mut output = create_buffer::<B, bf16>(&context, M * N);
@@ -93,12 +86,7 @@ fn check_projection<B: Backend, const M: usize, const K: usize>() {
         let actual = buffer_to_vec::<B, bf16>(&context, &output);
         for (token, row) in actual.as_chunks::<N>().0.iter().enumerate() {
             for (r, &value) in row.iter().enumerate() {
-                let tile_index = (r / 16) * tiles + selected_tile(token);
-                let dot = if tile_index % 3 == 0 {
-                    -256.0 * encoding.params.center
-                } else {
-                    f32::from(expected[r % 16])
-                };
+                let dot = (expected[r % 16] << (token % 3)) as f32;
                 let reference = bf16::from_f32(dot * encoding.params.code_scale * row_scales[r].to_f32());
                 assert_eq!(value, reference, "{bits} bpw, M={M}, token {token}, row {r}");
             }
@@ -107,12 +95,12 @@ fn check_projection<B: Backend, const M: usize, const K: usize>() {
 }
 
 #[uzu_test]
-fn tail_biting_matches_lalamo() {
-    for_each_backend!(|B| check_projection::<B, 1, 16>());
+fn tail_biting_matches_the_encoder() {
+    for_each_backend!(|B| check_projection::<B, 1, 32>());
 }
 
 #[uzu_test]
-fn tail_biting_batched_matches_lalamo_across_k_partitions() {
+fn tail_biting_batched_matches_the_encoder_across_k_partitions() {
     for_each_backend!(|B| {
         check_projection::<B, 8, 128>();
         check_projection::<B, 8, 192>();
@@ -127,9 +115,9 @@ fn tail_biting_batched_matches_lalamo_across_k_partitions() {
 
 fn check_strided_projection<B: Backend>(tiles: usize) {
     let context = create_context::<B>();
-    let encoding = TailBitingEncoding::new(5.0, 1.0 / 16.0).unwrap();
+    let encoding = TailBitingEncoding::joined(5.0, 1.0 / 16.0).unwrap();
     // With a zero coarse path, all-zero and all-one
-    // fine codes give -114.5 and -65.5 respectively before scaling.
+    // fine codes give -73.0 and -45.0 respectively before scaling.
     let words = encoding.layout.code_words(16, 16) as usize;
     let mut codes = vec![0u32; 2 * tiles * words];
     for tile in [1, 2, tiles] {
@@ -185,9 +173,9 @@ fn check_strided_projection<B: Backend>(tiles: usize) {
             assert!(row[16 + n as usize..].iter().all(|&v| v == bf16::ONE));
             for (r, &scale) in scales[..n as usize].iter().enumerate() {
                 let dot = if r < 16 {
-                    -114.5 - 6.0 * 65.5
+                    -73.0 - 6.0 * 45.0
                 } else {
-                    -65.5 - 6.0 * 114.5
+                    -45.0 - 6.0 * 73.0
                 };
                 let expected = bf16::from_f32(dot * (token + 1) as f32 * scale.to_f32());
                 assert_eq!(row[16 + r], expected, "token {token}, output {r}");

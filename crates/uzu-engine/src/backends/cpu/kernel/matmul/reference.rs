@@ -13,7 +13,7 @@ use crate::{
         cpu::{
             Cpu,
             command_buffer::CpuCommandBufferEncoding,
-            kernel::{matmul::MatmulCpuError, trellis_tail_biting},
+            kernel::{matmul::MatmulCpuError, trellis_joined},
         },
     },
     data_type::DataType,
@@ -187,7 +187,7 @@ impl WeightData {
                 // SAFETY: the slices cover the codes and row_scales buffers, which stay alive until the matmul runs.
                 let (codes, scales) =
                     unsafe { (from_raw_parts(codes.as_ptr(), words), from_raw_parts(row_scales.as_ptr(), rows)) };
-                trellis_tail_biting::decode(codes, scales, k, encoding)
+                trellis_joined::decode(codes, scales, k, encoding)
             },
             Self::FullPrecision {
                 ..

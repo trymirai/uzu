@@ -226,18 +226,6 @@ struct Fine2C6Pair {
   }
 };
 
-// Fast non-overlapping register window for coarse_bits == 8, fine_bits == 2 (4.0 bpw, 32 uints = 128B/tile).
-struct Fine2C8Pair {
-  Coarse8Pair coarse;
-  uint2 fine;
-
-  METAL_FUNC uint2 decode_phase(uint phase) const {
-    const uint2 st = coarse.states(phase);
-    const uint2 fn = (fine >> (2u * phase)) & 0x03030303u;
-    return uint2(refine(st.x, phase, 8u, 2u, fn.x), refine(st.y, phase, 8u, 2u, fn.y));
-  }
-};
-
 // Fast non-overlapping register window for coarse_bits == 8, fine_bits == 3 (5.0 bpw, 40 uints = 160B/tile).
 // Each of the 8 pair lanes loads 2 coarse uints + 3 fine uints and shuffles prev from (pair-1)&7.
 struct Fine3Pair {
@@ -276,62 +264,6 @@ struct Fine3Pair {
       fn = uint2((group.y >> 3u) & 0x07070707u, fine_seven(group.y, group.z));
     }
     return uint2(refine(st.x, phase, 8u, 3u, fn.x), refine(st.y, phase, 8u, 3u, fn.y));
-  }
-};
-
-// SIMD lanes of a 16-row slab, in cooperative-matrix order: eight row pairs by four K tiles.
-struct PairLane {
-  uint pair, tile, previous;
-
-  static METAL_FUNC PairLane from(uint lane) {
-    const uint pair = ((lane >> 2) & 4) | ((lane >> 1) & 3);
-    const uint previous = (pair + 7) & 7;
-    return {pair, ((lane >> 2) & 2) | (lane & 1), ((previous & 4) << 2) | (lane & 9) | ((previous & 3) << 1)};
-  }
-};
-
-// Two rows of one tile, held in registers for every rate with a dedicated window.
-struct Pair {
-  const device uint* tile;
-  uint4 words;
-  uint3 group;
-
-  template <bool SHUFFLE_PREVIOUS>
-  static METAL_FUNC Pair load(const device uint* tile, PairLane lane, uint coarse_bits, uint fine_bits) {
-    if ((fine_bits == 0 && coarse_bits == 4) || (fine_bits != 0 && coarse_bits != 8))
-      return {tile, 0, 0};
-    const uint word_count = 2 * coarse_bits;
-    const uint first = lane.pair * coarse_bits / 4;
-    uint4 words(0, tile[first], tile[first + 1], coarse_bits > 8 ? tile[first + 2] : 0);
-    if constexpr (SHUFFLE_PREVIOUS)
-      words.x = simd_shuffle(words[(lane.pair + 1) * coarse_bits / 4 - first], lane.previous);
-    else
-      words.x = tile[(first + word_count - 1) % word_count];
-    if (coarse_bits % 4 == 2 && lane.pair % 2 == 1)
-      words = (words << 16) | uint4(words.yzw >> 16, 0);
-    const device uint* fine = tile + word_count + fine_bits * lane.pair;
-    if (fine_bits == 0)
-      return {tile, words, 0};
-    return {tile, words, uint3(fine[0], fine[1], fine_bits == 3 ? fine[2] : 0)};
-  }
-
-  METAL_FUNC uint2 decode_phase(uint pair, uint phase, uint coarse_bits, uint fine_bits) const {
-    if (fine_bits == 0 && coarse_bits == 6)
-      return Coarse6Pair{words.xyz}.decode_phase(phase);
-    if (fine_bits == 0 && coarse_bits == 8)
-      return Coarse8Pair{words.x, words.yz}.decode_phase(phase);
-    if (fine_bits == 0 && coarse_bits == 10)
-      return Coarse10Pair{words}.decode_phase(phase);
-    if (fine_bits == 0 && coarse_bits == 12)
-      return Coarse12Pair{words}.decode_phase(phase);
-    if (fine_bits == 2 && coarse_bits == 8)
-      return Fine2C8Pair{{words.x, words.yz}, group.xy}.decode_phase(phase);
-    if (fine_bits == 3)
-      return Fine3Pair{words.x, words.yz, group}.decode_phase(phase);
-    return uint2(
-        levels(tile, 8 * pair + phase, coarse_bits, fine_bits),
-        levels(tile, 8 * pair + 4 + phase, coarse_bits, fine_bits)
-    );
   }
 };
 } // namespace uzu::trellis_tail_biting

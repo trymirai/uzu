@@ -90,7 +90,7 @@ impl<B: Backend> WeightMatrix<B> {
                         "dense tail-biting weights require one code and one scale".into(),
                     ));
                 };
-                let encoding = TailBitingEncoding::new(*bits, *scale)
+                let encoding = TailBitingEncoding::joined(*bits, *scale)
                     .ok_or_else(|| WeightMatrixError::UnsupportedConfiguration(format!("tail-biting rate {bits}")))?;
                 if !output_dim.is_multiple_of(16) || !input_dim.is_multiple_of(16) {
                     return Err(WeightMatrixError::UnsupportedConfiguration(format!(

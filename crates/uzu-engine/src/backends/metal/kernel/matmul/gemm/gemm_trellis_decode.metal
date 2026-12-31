@@ -8,8 +8,8 @@ using namespace metal;
 using namespace uzu::gemm;
 using uzu::activation_transform::PAIRED_ROWS_SUM_COLUMNS;
 using uzu::trellis_open::OpenTrellisCodebook;
-using uzu::trellis_tail_biting::Pair;
-using uzu::trellis_tail_biting::PairLane;
+using uzu::trellis_joined::Pair;
+using uzu::trellis_joined::PairLane;
 using uzu::trellis_tail_biting::TailBitingParams;
 
 KERNEL(GemmTrellisDecode)(
@@ -143,10 +143,12 @@ KERNEL(GemmTailBitingDecode)(
     float2 sums = 0.0f;
     float input_sum = 0.0f;
     for (uint tile = simdgroup * 4 + cell.tile; tile < tiles; tile += 4 * SIMDGROUPS) {
-      const Pair window = Pair::load<false>(row_codes + tile * tile_words, cell, coarse_bits, fine_bits);
+      const device uint* words = row_codes + tile * tile_words;
+      const uint before = Pair::bits_before(words, cell.pair, tile == 0, coarse_bits, fine_bits);
+      const Pair window = Pair::load(words, cell.pair, before, coarse_bits, fine_bits);
       METAL_PRAGMA_UNROLL
       for (uint phase = 0; phase < 4; ++phase) {
-        const uint2 levels = window.decode_phase(cell.pair, phase, coarse_bits, fine_bits);
+        const uint2 levels = window.decode_phase(phase, coarse_bits, fine_bits);
         const float4 x = float4(input[(first_token * k + tile * 16) / 4 + phase]);
         sums += float2(dot(x, float4(biased_bytes(levels.x))), dot(x, float4(biased_bytes(levels.y))));
         input_sum += dot(x, float4(1.0f));
@@ -169,11 +171,13 @@ KERNEL(GemmTailBitingDecode)(
     for (uint base = simdgroup * 4; base < tiles; base += 4 * SIMDGROUPS) {
       half4 weights[2][4] = {};
       if (full_tile || base + cell.tile < tiles) {
-        const Pair window =
-            Pair::load<false>(row_codes + (base + cell.tile) * tile_words, cell, coarse_bits, fine_bits);
+        const uint tile = base + cell.tile;
+        const device uint* words = row_codes + tile * tile_words;
+        const uint before = Pair::bits_before(words, cell.pair, tile == 0, coarse_bits, fine_bits);
+        const Pair window = Pair::load(words, cell.pair, before, coarse_bits, fine_bits);
         METAL_PRAGMA_UNROLL
         for (uint phase = 0; phase < 4; ++phase) {
-          const uint2 levels = window.decode_phase(cell.pair, phase, coarse_bits, fine_bits);
+          const uint2 levels = window.decode_phase(phase, coarse_bits, fine_bits);
           METAL_PRAGMA_UNROLL
           for (uint r = 0; r < 2; ++r)
             weights[r][phase] = biased_bytes(levels[r]) - half(floor(center));

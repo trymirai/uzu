@@ -233,6 +233,11 @@ pub struct TailBitingLayout {
 }
 
 impl TailBitingLayout {
+    /// At 2.5 bits a joined run has one history of 32 bits, at every other rate two of 16.
+    pub fn has_one_history(self) -> bool {
+        self.coarse_bits == 10 && self.fine_bits == 0
+    }
+
     pub fn words_per_tile(self) -> u32 {
         2 * self.coarse_bits + 8 * self.fine_bits
     }
@@ -254,6 +259,34 @@ pub struct TailBitingEncoding {
 }
 
 impl TailBitingEncoding {
+    /// Runs that continue from tile to tile along the inputs instead of wrapping onto themselves. Dense matrices use
+    /// these, experts use [`Self::new`].
+    pub fn joined(
+        bits: f32,
+        code_scale: f32,
+    ) -> Option<Self> {
+        let (coarse_bits, fine_bits, center) = match bits {
+            1.5 => (6, 0, 127.5),
+            2.0 => (8, 0, 127.5),
+            2.5 => (10, 0, 127.5),
+            3.0 => (12, 0, 127.5),
+            3.5 => (10, 1, 67.0),
+            4.0 => (8, 2, 71.0),
+            5.0 => (8, 3, 73.0),
+            _ => return None,
+        };
+        Some(Self {
+            layout: TailBitingLayout {
+                coarse_bits,
+                fine_bits,
+            },
+            params: TailBitingParams {
+                center,
+                code_scale,
+            },
+        })
+    }
+
     pub fn new(
         bits: f32,
         code_scale: f32,

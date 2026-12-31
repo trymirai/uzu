@@ -25,6 +25,7 @@ pub mod quantization_method;
 pub mod ring;
 pub mod rope;
 pub mod shortcut_mode;
+pub mod trellis_joined;
 pub mod trellis_open;
 pub mod trellis_tail_biting;
 pub mod trie;

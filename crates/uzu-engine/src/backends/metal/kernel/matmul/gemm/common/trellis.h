@@ -1,7 +1,8 @@
 #pragma once
 
 #include "../../../generated/trellis_open.h"
-#include "../../../common/trellis_tail_biting.h"
+#include "../../../common/trellis_joined.h"
+#include "../../../generated/trellis_tail_biting.h"
 #include "quantized/trellis_open.h"
 
 namespace uzu::gemm::trellis {

@@ -145,8 +145,8 @@ fn check_prefill(
     let input = create_buffer_with_data::<Metal, _>(&context, &input);
     let signs = create_sign_buffer::<Metal>(&context, &signs);
     let scales = create_buffer_with_data::<Metal, _>(&context, &[f16::ONE; N as usize]);
-    for (bits, refined) in [(3.5, 12.0), (4.0, 12.0), (5.0, 49.0), (6.0, 45.0)] {
-        let encoding = TailBitingEncoding::new(bits, 1.0 / 32.0).unwrap();
+    for (bits, refined) in [(3.5, 16.0), (4.0, 24.0), (5.0, 28.0)] {
+        let encoding = TailBitingEncoding::joined(bits, 1.0 / 32.0).unwrap();
         let trellis = TrellisEncoding::TailBiting(encoding);
         let shape = MatmulShape {
             m,
@@ -232,11 +232,11 @@ fn tail_biting_int8_matches_full_precision() {
         return;
     }
     let kernel = MatmulMetalKernel::new(&context, DataType::BF16, DataType::BF16, DataType::BF16).unwrap();
-    for (bits, m, n) in [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0]
+    for (bits, m, n) in [1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0]
         .into_iter()
         .flat_map(|bits| [(2, 45), (16, 4096), (17, 45), (64, 4096), (67, 48), (323, 2048)].map(|(m, n)| (bits, m, n)))
     {
-        let encoding = TailBitingEncoding::new(bits, 1.0 / 32.0).unwrap();
+        let encoding = TailBitingEncoding::joined(bits, 1.0 / 32.0).unwrap();
         let codes: Vec<u32> =
             (0..encoding.layout.code_words(n, K)).map(|i| i.wrapping_mul(0x9E37_79B9).rotate_left(i % 31)).collect();
         let codes = create_buffer_with_data::<Metal, _>(&context, &codes);
@@ -294,7 +294,7 @@ fn tail_biting_int8_forced_plans_match_reference() {
     const K: u32 = 512;
     const STRIDE: u32 = 48;
     let gemm = GemmKernel::new(DataType::BF16, DataType::BF16, DataType::BF16);
-    let encoding = TailBitingEncoding::new(5.0, 1.0 / 64.0).unwrap();
+    let encoding = TailBitingEncoding::joined(5.0, 1.0 / 64.0).unwrap();
     let trellis = TrellisEncoding::TailBiting(encoding);
     let mut weights = vec![0u32; encoding.layout.code_words(48, K) as usize];
     let panel = weights.len() / 3;
@@ -418,7 +418,7 @@ fn tail_biting_int8_forced_plans_match_reference() {
                 let sum = (127.0 - 95.0 - 30.0) * amplitude(token) * 128.0_f32.sqrt();
                 for (column, &value) in row[..n as usize].iter().enumerate() {
                     let level = if (16..32).contains(&column) {
-                        49.0
+                        28.0
                     } else {
                         0.0
                     };
@@ -453,7 +453,7 @@ fn tail_biting_shares_paired_rows_between_adjacent_outputs() {
     let signs: Vec<i32> = (0..K).map(|i| 1 - 2 * i32::from(i % 3 == 0)).collect();
     let signs = create_sign_buffer::<Metal>(&context, &signs);
     let scales = create_buffer_with_data::<Metal, _>(&context, &[f16::ONE; COLUMNS as usize]);
-    let encoding = TailBitingEncoding::new(2.5, 1.0 / 32.0).unwrap();
+    let encoding = TailBitingEncoding::joined(2.5, 1.0 / 32.0).unwrap();
     let codes = [0x9E37_79B9u32, 0x85EB_CA77].map(|seed| {
         let words: Vec<u32> = (1..=encoding.layout.code_words(COLUMNS, K)).map(|i| i.wrapping_mul(seed)).collect();
         create_buffer_with_data::<Metal, _>(&context, &words)

@@ -39,7 +39,7 @@ fn bench_qwen4_s2(mut c: Criterion) {
     let context = LazyCell::new(shared_metal_context);
     const GROUP: &str = "Metal/Kernel/TailBiting/Qwen4S2";
     let mut group = c.benchmark_group(GROUP);
-    let encoding = TailBitingEncoding::new(5.0, 0.033_017_49).unwrap();
+    let encoding = TailBitingEncoding::joined(5.0, 0.033_017_49).unwrap();
     let kernel =
         LazyCell::new(|| MatmulMetalKernel::new(&context, DataType::BF16, DataType::BF16, DataType::BF16).unwrap());
 

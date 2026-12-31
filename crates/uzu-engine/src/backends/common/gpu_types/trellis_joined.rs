@@ -1,0 +1,5 @@
+/// Odd multipliers of the eight quartets in a pair of rows.
+pub const FIRST: [u32; 8] =
+    [0xCE2048CF, 0x64D1E6BD, 0x2D1DDC77, 0x8ABCE849, 0x56FE82E5, 0xB59087BF, 0x2AA8CA71, 0xBC944ED1];
+pub const SECOND: [u32; 8] =
+    [0x531E477A, 0xDA8ECE5E, 0x3F465EE2, 0x0E9C2346, 0x966E607A, 0x4046D592, 0x24694D82, 0xA76E486A];

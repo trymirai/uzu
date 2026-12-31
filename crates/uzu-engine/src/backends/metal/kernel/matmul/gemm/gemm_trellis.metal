@@ -193,21 +193,37 @@ KERNEL(GemmTrellis)(
       using Right = uzu::matmul::Fragment<Weight, TILES_N, 4, Ops, uzu::matmul::ReadDirect, true>;
       const auto input = reinterpret_cast<const device Input*>(activations);
       const uint slice = thread_context.simdgroup_index / OUTPUT_GROUPS;
-      const uint first_k = k_offset + slice * trellis::K_STEP + 4 * position.x;
-      constexpr uint STRIDE = trellis::K_STEP * K_SLICES;
+      const uint steps = params->aligned_inner_iterations;
+      const uint first_k = k_offset + slice * steps * trellis::K_STEP + 4 * position.x;
+      using Pair = uzu::trellis_joined::Pair;
       struct Panel {
-        uzu::trellis_tail_biting::Pair rows[TILES_N];
+        Pair rows[TILES_N];
       };
-      const auto pair_lane = uzu::trellis_tail_biting::PairLane::from(thread_context.simd_lane_id);
+      const auto pair_lane = uzu::trellis_joined::PairLane::from(thread_context.simd_lane_id);
+      const ushort previous_lane = pair_lane.previous();
+      const bool first_lane = thread_context.simd_lane_id == 0;
+      const auto tile_words = [&](ushort frag, uint k) {
+        const uint row = row_base + 16 * frag;
+        const uint live = alignment.contains(GemmAlignment::N) ? row : min(row, params->N - 1);
+        const uint tile = live / 16 * (params->K / 16) + k / 16;
+        return reinterpret_cast<const device uint*>(codes) + tile * (2 * coarse_bits + 8 * fine_bits);
+      };
+      // Each step's last pair precedes the next step's first, so only the first step reads bits before it from memory.
+      uint carried[TILES_N];
+      METAL_PRAGMA_UNROLL
+      for (ushort frag = 0; frag < TILES_N; ++frag)
+        carried[frag] =
+            first_lane ? Pair::bits_before(tile_words(frag, first_k), 0, first_k == 0, coarse_bits, fine_bits) : 0;
       const auto load = [&](uint k) {
         Panel panel;
         METAL_PRAGMA_UNROLL
         for (ushort frag = 0; frag < TILES_N; ++frag) {
-          const uint row = row_base + 16 * frag;
-          const uint live = alignment.contains(GemmAlignment::N) ? row : min(row, params->N - 1);
-          const uint tile = live / 16 * (params->K / 16) + k / 16;
-          const auto path = reinterpret_cast<const device uint*>(codes) + tile * (2 * coarse_bits + 8 * fine_bits);
-          panel.rows[frag] = uzu::trellis_tail_biting::Pair::load<true>(path, pair_lane, coarse_bits, fine_bits);
+          const auto words = tile_words(frag, k);
+          const uint last = Pair::last_bits(words, pair_lane.pair, coarse_bits, fine_bits);
+          const uint previous = simd_shuffle(last, previous_lane);
+          const uint before = first_lane ? carried[frag] : previous;
+          carried[frag] = previous;
+          panel.rows[frag] = Pair::load(words, pair_lane.pair, before, coarse_bits, fine_bits);
         }
         return panel;
       };
@@ -245,7 +261,7 @@ KERNEL(GemmTrellis)(
           for (ushort col = 0; col < 4; ++col) {
             METAL_PRAGMA_UNROLL
             for (ushort frag = 0; frag < TILES_N; ++frag) {
-              const uint2 r = panel.rows[frag].decode_phase(position.y, col, coarse_bits, fine_bits);
+              const uint2 r = panel.rows[frag].decode_phase(col, coarse_bits, fine_bits);
               METAL_PRAGMA_UNROLL
               for (ushort m = 0; m < TILES_M; ++m) {
                 if (half_m && TILES_M > 1 && m >= TILES_M / 2)
@@ -261,7 +277,7 @@ KERNEL(GemmTrellis)(
           for (ushort frag = 0; frag < TILES_N; ++frag) {
             METAL_PRAGMA_UNROLL
             for (ushort col = 0; col < 4; ++col) {
-              const uint2 levels = panel.rows[frag].decode_phase(position.y, col, coarse_bits, fine_bits);
+              const uint2 levels = panel.rows[frag].decode_phase(col, coarse_bits, fine_bits);
               // Center in FP32 before narrowing: 1024 + a half-integer is inexact in FP16.
               METAL_PRAGMA_UNROLL
               for (ushort slot = 0; slot < 2; ++slot)
@@ -272,20 +288,19 @@ KERNEL(GemmTrellis)(
           Ops::nax_mma(products, left, right);
         }
       };
-      const uint steps = params->aligned_inner_iterations;
       if ((BLOCK_M == 16 || (BLOCK_M == 64 && TILES_N == 1)) && fine_bits == 3 && steps != 0) {
         Panel current = load(first_k);
         METAL_PRAGMA_NO_UNROLL
         for (uint i = 1; i < steps; ++i) {
-          const Panel next = load(first_k + i * STRIDE);
-          accumulate(first_k + (i - 1) * STRIDE, current);
+          const Panel next = load(first_k + i * trellis::K_STEP);
+          accumulate(first_k + (i - 1) * trellis::K_STEP, current);
           current = next;
         }
-        accumulate(first_k + (steps - 1) * STRIDE, current);
+        accumulate(first_k + (steps - 1) * trellis::K_STEP, current);
       } else {
         METAL_PRAGMA_NO_UNROLL
         for (uint i = 0; i < steps; ++i) {
-          const uint k = first_k + i * STRIDE;
+          const uint k = first_k + i * trellis::K_STEP;
           accumulate(k, load(k));
         }
       }

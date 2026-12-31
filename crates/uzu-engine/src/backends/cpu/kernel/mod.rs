@@ -24,6 +24,7 @@ mod short_conv;
 mod tap_mix;
 mod tensor_add_bias;
 mod tensor_add_scale;
+mod trellis_joined;
 mod trellis_tail_biting;
 mod vision;
 mod weaver;
