@@ -172,7 +172,15 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
             Ok(images) => images,
             Err(err) => return Box::pin(NoMetricsStream::new(error_to_stream_output(err))),
         };
-        if images.is_empty() {
+        if let Some(index) = input.snapshot_index.filter(|_| model_state.snapshot_supported()) {
+            assert!(images.is_empty(), "snapshot of a prompt with images");
+            let (before, after) = input.tokens.split_at(index);
+            model_input.extend([
+                LanguageModelInput::Tokens(before),
+                LanguageModelInput::Snapshot,
+                LanguageModelInput::Tokens(after),
+            ]);
+        } else if images.is_empty() {
             model_input.push(LanguageModelInput::Tokens(&input.tokens));
         } else {
             let Some(pad_token_id) = self.image_pad_token_id else {
@@ -286,6 +294,20 @@ impl<B: Backend> ChatTokenBackendInstance for UzuChatTokenBackendInstance<B> {
 
     fn sampling_defaults(&self) -> SamplingParameters {
         self.sampling_defaults
+    }
+
+    fn rewind<'a>(
+        &'a self,
+        state: &'a mut dyn State,
+        tokens: &'a [u64],
+    ) -> Pin<Box<dyn Future<Output = Result<Option<usize>, ShojiBackendError>> + Send + 'a>> {
+        let state = (state as &mut dyn Any).downcast_mut::<UzuChatTokenBackendInstanceState<B>>().unwrap();
+        Box::pin(async move {
+            self.model
+                .rewind(state.value.get_mut(), tokens)
+                .await
+                .map_err(|err| ShojiBackendError::from(err.to_string()))
+        })
     }
 }
 

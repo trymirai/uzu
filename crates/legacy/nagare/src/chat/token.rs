@@ -267,11 +267,11 @@ impl Session {
         let pad = self.encoding.image_pad_token_id().map(u64::from);
 
         let all_images: Vec<&[u8]> = ordered.iter().flat_map(|message| get_msg_images(message)).collect();
-        let suffix_images = all_images.iter().copied().skip(self.cached_image_ids.len());
         let cached = self.encoding.state().tokens.clone();
         if cached_images_match
             && let Some(suffix) = self.encoding.try_append(messages).map_err(ChatSessionError::backend)?
         {
+            let suffix_images = all_images.into_iter().skip(self.cached_image_ids.len());
             self.input = Self::attach_images(pad, suffix_images, suffix.into_iter().map(u64::from).collect())?;
             self.cached_image_ids = image_hashes;
             return Ok(cached.len());
@@ -279,27 +279,45 @@ impl Session {
 
         let rendered_ids = self.build_tokens_input(messages)?;
         let cached_ids: Vec<_> = cached.iter().map(|token| u64::from(token.id)).collect();
-        if cached_images_match && rendered_ids.starts_with(&cached_ids) {
-            self.input = Self::attach_images(pad, suffix_images, rendered_ids[cached_ids.len()..].to_vec())?;
-            self.cached_image_ids = image_hashes;
-            return Ok(cached_ids.len());
-        }
-
-        self.state_reset().await?;
-        if cached_images_match {
-            let cached_text: String = cached.iter().map(|token| token.value.as_str()).collect();
-            let rendered_text = self.encoding.state().text();
-            tracing::warn!(
-                "Reprefill: {}",
-                describe_reprefill(&cached, &self.encoding.state().tokens, &cached_text, &rendered_text)
-            );
+        let reused = if cached_images_match && rendered_ids.starts_with(&cached_ids) {
+            cached_ids.len()
         } else {
-            tracing::warn!("Reprefill: an image in the cached prompt changed");
-        }
+            // No image comes before a snapshot.
+            self.cached_image_ids.clear();
+            match self.instance.rewind(self.state.as_mut(), &rendered_ids).await.map_err(ChatSessionError::from)? {
+                Some(reused) => {
+                    self.image_extra_tokens = 0;
+                    reused
+                },
+                None => {
+                    self.state_reset().await?;
+                    if cached_images_match {
+                        let cached_text: String = cached.iter().map(|token| token.value.as_str()).collect();
+                        let rendered_text = self.encoding.state().text();
+                        tracing::warn!(
+                            "Reprefill: {}",
+                            describe_reprefill(&cached, &self.encoding.state().tokens, &cached_text, &rendered_text)
+                        );
+                    } else {
+                        tracing::warn!("Reprefill: an image in the cached prompt changed");
+                    }
+                    0
+                },
+            }
+        };
 
-        self.input = Self::attach_images(pad, all_images.into_iter(), rendered_ids)?;
+        let snapshot_index = self
+            .encoding
+            .generation_prompt_start()
+            .filter(|_| all_images.is_empty())
+            .and_then(|start| start.checked_sub(reused));
+        let suffix_images = all_images.into_iter().skip(self.cached_image_ids.len());
+        self.input = StreamInput {
+            snapshot_index,
+            ..Self::attach_images(pad, suffix_images, rendered_ids[reused..].to_vec())?
+        };
         self.cached_image_ids = image_hashes;
-        Ok(0)
+        Ok(reused)
     }
 
     fn build_tokens_input(
@@ -340,6 +358,7 @@ impl Session {
         Ok(StreamInput {
             tokens,
             images,
+            snapshot_index: None,
         })
     }
 

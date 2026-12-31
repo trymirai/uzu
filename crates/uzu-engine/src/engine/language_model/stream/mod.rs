@@ -26,6 +26,8 @@ pub enum LanguageModelInput<'a> {
         pad_token_id: u64,
     },
     Tokens(&'a [u64]),
+    /// Takes the snapshot that [`LanguageModel::rewind`] returns to. The state must support it.
+    Snapshot,
 }
 
 pub struct LanguageModelStreamOptions {

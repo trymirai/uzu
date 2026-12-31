@@ -691,3 +691,23 @@ fn literal_image_pad_token_in_text_never_emits_image_pad_token_id() {
     encoding.encode(messages).unwrap();
     assert_eq!(encoding.state().tokens.iter().filter(|token| token.id == pad_id).count(), 1);
 }
+
+#[test]
+fn generation_prompt_start_opens_the_reply_to_a_user_message() {
+    for config in [HanashiConfig::Qwen35, HanashiConfig::Qwen36, HanashiConfig::Qwen38] {
+        let mut encoding = encoding(config);
+        let mut history = history();
+        encoding.encode(history.clone()).unwrap();
+        let start = encoding.generation_prompt_start().unwrap();
+        let prompt: String = encoding.state().tokens[start..].iter().map(|token| token.value.as_str()).collect();
+        assert!(prompt.starts_with("<|im_start|>assistant\n"), "{prompt:?}");
+
+        // A tool result continues the reply that has already started.
+        let options = r#"{"a":1}"#;
+        decode(&mut encoding, &(tool_call(options) + "<|im_end|>"));
+        add_tool_result(&encoding, &mut history, options);
+        encoding.reset().unwrap();
+        encoding.encode(history).unwrap();
+        assert_eq!(encoding.generation_prompt_start(), None);
+    }
+}

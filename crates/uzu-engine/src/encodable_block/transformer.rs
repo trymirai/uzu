@@ -298,6 +298,7 @@ pub struct TransformerState<B: Backend> {
     /// referenced by [`LayerId`]s.
     stream_ops: Box<[StreamOpStates<B>]>,
     context_length: u32,
+    snapshot_length: u32,
 }
 
 pub struct TransformerEncodeOutput<B: Backend> {
@@ -359,6 +360,30 @@ impl<B: Backend> TransformerState<B> {
         command_buffer.debug_point(&format!("accepted {} tokens", accepted_indices.len()));
 
         Ok(())
+    }
+
+    pub fn snapshot_supported(&self) -> bool {
+        self.states.iter().all(LayerState::snapshot_supported) && self.stream_ops.iter().all(StreamOpStates::is_empty)
+    }
+
+    pub fn encode_snapshot(
+        &mut self,
+        command_buffer: &mut B::Encoder,
+    ) {
+        for state in &mut self.states {
+            state.mixer.encode_snapshot(command_buffer);
+        }
+        self.snapshot_length = self.context_length;
+    }
+
+    pub fn encode_restore(
+        &mut self,
+        command_buffer: &mut B::Encoder,
+    ) {
+        for state in &mut self.states {
+            state.mixer.encode_restore(command_buffer);
+        }
+        self.context_length = self.snapshot_length;
     }
 }
 
@@ -553,6 +578,7 @@ impl<B: Backend> Transformer<B> {
             states: states.into_boxed_slice(),
             stream_ops,
             context_length: 0,
+            snapshot_length: 0,
         })
     }
 

@@ -2,7 +2,7 @@ use derive_more::Debug;
 use thiserror::Error;
 
 use crate::{
-    backends::common::Backend,
+    backends::common::{Backend, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context},
     encodable_block::{draft::common::DraftState, sampling::PRng, transformer::TransformerState},
     engine::language_model::LanguageModel,
 };
@@ -13,9 +13,28 @@ pub struct LanguageModelState<B: Backend> {
     pub(super) transformer_state: TransformerState<B>,
     pub(super) speculator_state: Option<DraftState<B>>,
     pub(super) max_context_length: Option<u32>,
+    /// Number of `tokens` before the last snapshot.
+    pub(super) snapshot_position: Option<usize>,
 }
 
 impl<B: Backend> LanguageModelState<B> {
+    /// Only plain attention and delta net layers support snapshots.
+    pub fn snapshot_supported(&self) -> bool {
+        self.transformer_state.snapshot_supported()
+            && self.speculator_state.as_ref().is_none_or(DraftState::snapshot_supported)
+    }
+
+    pub(super) fn encode_snapshot(
+        &mut self,
+        command_buffer: &mut B::Encoder,
+    ) {
+        self.transformer_state.encode_snapshot(command_buffer);
+        if let Some(speculator_state) = &mut self.speculator_state {
+            speculator_state.encode_snapshot(command_buffer);
+        }
+        self.snapshot_position = Some(self.tokens.len());
+    }
+
     pub fn tokens(&self) -> &[u64] {
         &self.tokens
     }
@@ -83,6 +102,33 @@ impl<B: Backend> LanguageModel<B> {
             transformer_state,
             speculator_state,
             max_context_length,
+            snapshot_position: None,
         })
     }
+
+    /// Returns `state` to its last snapshot if `tokens` start with the tokens before it. Returns how many those are.
+    pub async fn rewind(
+        &self,
+        state: &mut LanguageModelState<B>,
+        tokens: &[u64],
+    ) -> Result<Option<usize>, B::Error> {
+        let Some(position) = state.snapshot_position.filter(|&position| tokens.starts_with(&state.tokens[..position]))
+        else {
+            return Ok(None);
+        };
+
+        let mut command_buffer = self.engine.context.create_command_buffer(Some("rewind"), None)?;
+        state.transformer_state.encode_restore(&mut command_buffer);
+        if let Some(speculator_state) = &mut state.speculator_state {
+            speculator_state.encode_restore(&mut command_buffer);
+        }
+        command_buffer.end_encoding().submit().wait_until_completed().await?;
+
+        state.tokens.truncate(position);
+        Ok(Some(position))
+    }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../../../unit/engine/language_model/rewind_test.rs"]
+mod tests;

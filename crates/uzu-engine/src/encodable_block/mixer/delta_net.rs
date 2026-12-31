@@ -51,11 +51,26 @@ enum DeltaNetSuffixStatus<B: Backend> {
 pub struct DeltaNetState<B: Backend> {
     conv_state: B::GlobalGpuBuffer,
     ssm_state: B::GlobalGpuBuffer,
+    conv_snapshot: B::GlobalGpuBuffer,
+    ssm_snapshot: B::GlobalGpuBuffer,
     suffix_status: Option<DeltaNetSuffixStatus<B>>,
     state_advance: <B::Kernels as Kernels<B>>::StateAdvanceKernel,
     conv_dim: u32,
     total_proj_dim: u32,
     is_empty: bool,
+}
+
+impl<B: Backend> DeltaNetState<B> {
+    fn encode_clear_if_empty(
+        &mut self,
+        command_buffer: &mut B::Encoder,
+    ) {
+        if self.is_empty {
+            command_buffer.encode_fill(&mut self.conv_state, 0);
+            command_buffer.encode_fill(&mut self.ssm_state, 0);
+            self.is_empty = false;
+        }
+    }
 }
 
 impl<B: Backend> MixerState<B> for DeltaNetState<B> {
@@ -107,6 +122,27 @@ impl<B: Backend> MixerState<B> for DeltaNetState<B> {
             },
         }
         Ok(())
+    }
+
+    fn snapshot_supported(&self) -> bool {
+        true
+    }
+
+    fn encode_snapshot(
+        &mut self,
+        command_buffer: &mut B::Encoder,
+    ) {
+        self.encode_clear_if_empty(command_buffer);
+        command_buffer.encode_copy(&self.conv_state, &mut self.conv_snapshot);
+        command_buffer.encode_copy(&self.ssm_state, &mut self.ssm_snapshot);
+    }
+
+    fn encode_restore(
+        &mut self,
+        command_buffer: &mut B::Encoder,
+    ) {
+        command_buffer.encode_copy(&self.conv_snapshot, &mut self.conv_state);
+        command_buffer.encode_copy(&self.ssm_snapshot, &mut self.ssm_state);
     }
 }
 
@@ -622,12 +658,8 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
         _max_context_length: Option<u32>,
         context: &B::Context,
     ) -> Result<Box<dyn MixerState<B>>, B::Error> {
-        let conv_state =
-            context.create_buffer_gpu(size_for_shape(&[self.conv_dim, CONV_STATE_TAPS], INNER_DATA_TYPE))?;
-        let ssm_state = context.create_buffer_gpu(size_for_shape(
-            &[self.num_heads, self.value_head_dim, self.head_dim],
-            INNER_DATA_TYPE,
-        ))?;
+        let conv_size = size_for_shape(&[self.conv_dim, CONV_STATE_TAPS], INNER_DATA_TYPE);
+        let ssm_size = size_for_shape(&[self.num_heads, self.value_head_dim, self.head_dim], INNER_DATA_TYPE);
 
         let state_advance = <B::Kernels as Kernels<B>>::StateAdvanceKernel::new(
             context,
@@ -638,8 +670,10 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
         )?;
 
         Ok(Box::new(DeltaNetState {
-            conv_state,
-            ssm_state,
+            conv_state: context.create_buffer_gpu(conv_size)?,
+            ssm_state: context.create_buffer_gpu(ssm_size)?,
+            conv_snapshot: context.create_buffer_gpu(conv_size)?,
+            ssm_snapshot: context.create_buffer_gpu(ssm_size)?,
             suffix_status: None,
             state_advance,
             conv_dim: self.conv_dim,
@@ -672,11 +706,7 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
 
         assert!(state.suffix_status.is_none(), "delta net called with state with an unaccepted suffix");
 
-        if state.is_empty {
-            command_buffer.encode_fill(&mut state.conv_state, 0);
-            command_buffer.encode_fill(&mut state.ssm_state, 0);
-            state.is_empty = false;
-        }
+        state.encode_clear_if_empty(command_buffer);
 
         let in_projected = self.in_projection.encode(hidden, batch_dim.size(), command_buffer)?;
 

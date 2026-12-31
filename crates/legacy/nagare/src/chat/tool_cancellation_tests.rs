@@ -28,6 +28,7 @@ struct FunctionGemma {
     tokenizer: Arc<Tokenizer>,
     fail_next_prefill: StdMutex<bool>,
     cached_tokens: StdMutex<Vec<u32>>,
+    snapshot_position: StdMutex<Option<usize>>,
     prompts: StdMutex<Vec<String>>,
 }
 
@@ -40,6 +41,7 @@ impl BackendInstance for FunctionGemma {
     fn state(&self) -> Pin<Box<dyn Future<Output = Result<Box<dyn State>, Error>> + Send + '_>> {
         Box::pin(async {
             self.cached_tokens.lock().unwrap().clear();
+            *self.snapshot_position.lock().unwrap() = None;
             Ok(Box::new(EmptyState) as Box<dyn State>)
         })
     }
@@ -56,6 +58,9 @@ impl BackendInstance for FunctionGemma {
             return Box::pin(NoMetricsStream::new(futures::stream::iter([Err("prefill failed".to_string().into())])));
         }
         let mut cached = self.cached_tokens.lock().unwrap();
+        if let Some(index) = input.snapshot_index {
+            *self.snapshot_position.lock().unwrap() = Some(cached.len() + index);
+        }
         cached.extend(input.tokens.iter().map(|id| *id as u32));
         let prompt = self.tokenizer.decode(&cached, false).unwrap();
         let output = if prompt.contains("Follow up") {
@@ -87,6 +92,7 @@ impl TokenInstance for FunctionGemma {
             tokenizer: self.tokenizer.clone(),
             fail_next_prefill: StdMutex::default(),
             cached_tokens: StdMutex::new(Vec::new()),
+            snapshot_position: StdMutex::default(),
             prompts: StdMutex::new(Vec::new()),
         })
     }
@@ -109,6 +115,23 @@ impl TokenInstance for FunctionGemma {
 
     fn sampling_defaults(&self) -> SamplingParameters {
         SamplingParameters::default()
+    }
+
+    fn rewind<'a>(
+        &'a self,
+        _state: &'a mut dyn State,
+        tokens: &'a [u64],
+    ) -> Pin<Box<dyn Future<Output = Result<Option<usize>, Error>> + Send + 'a>> {
+        let mut cached = self.cached_tokens.lock().unwrap();
+        let position = self
+            .snapshot_position
+            .lock()
+            .unwrap()
+            .filter(|&position| cached[..position].iter().zip(tokens).all(|(a, b)| u64::from(*a) == *b));
+        if let Some(position) = position {
+            cached.truncate(position);
+        }
+        Box::pin(async move { Ok(position) })
     }
 }
 
@@ -136,6 +159,7 @@ async fn session() -> (ChatSession, Arc<FunctionGemma>) {
         tokenizer: Arc::new(tokenizer),
         fail_next_prefill: StdMutex::default(),
         cached_tokens: StdMutex::new(Vec::new()),
+        snapshot_position: StdMutex::default(),
         prompts: StdMutex::new(Vec::new()),
     });
     let mut encoding = serde_json::to_value(EncodingConfig::Hanashi {
@@ -278,4 +302,39 @@ async fn retry_after_prefill_failure_resends_the_prompt() {
         while stream.next().await.is_some() {}
     }
     assert!(backend.prompts.lock().unwrap()[0].contains("Follow up"));
+}
+
+#[tokio::test]
+async fn rewritten_reply_rewinds_to_its_start_and_rewritten_question_starts_over() {
+    let (session, backend) = session().await;
+    let mut instance = session.instance.lock().await;
+    let Instance::Token(token) = &mut *instance else {
+        unreachable!()
+    };
+    let tools = ChatMessage::developer()
+        .with_tool_namespaces(session.tool_registry.as_ref().unwrap().lock().await.get_namespaces());
+    let user = |text: &str| ChatMessage::user().with_text(text.into());
+    let rewritten = || ChatMessage::assistant().with_text("Rewritten".into());
+    for (messages, rewinds) in [
+        (vec![user("Follow up")], false),
+        (vec![user("Follow up"), rewritten(), user("Follow up")], true),
+        (vec![user("Follow up now"), rewritten(), user("Follow up")], false),
+    ] {
+        let messages = [vec![tools.clone()], messages].concat();
+        let mut stream = token.stream(&messages, ChatReplyConfig::default(), CancellationToken::new()).await;
+        let output = stream.next().await.unwrap().unwrap();
+        while stream.next().await.is_some() {}
+
+        let prompts = backend.prompts.lock().unwrap();
+        let prompt = prompts.last().unwrap();
+        assert_eq!(prompt.contains("Rewritten"), messages.len() > 2, "{prompt}");
+        assert!(!prompt.contains("Answer"), "{prompt}");
+        let before_reply = &prompt[..prompt.find("<start_of_turn>model\n").unwrap()];
+        let reused = if rewinds {
+            backend.tokenizer.encode(before_reply, false).unwrap().len()
+        } else {
+            0
+        };
+        assert_eq!(output.stats.tokens_count_input_cached, Some(reused as u32), "{prompt}");
+    }
 }

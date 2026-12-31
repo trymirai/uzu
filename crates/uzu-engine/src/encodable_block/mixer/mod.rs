@@ -39,6 +39,26 @@ pub trait MixerState<B: Backend>: Any + Send {
         accepted_indices: &[u32],
         command_buffer: &mut B::Encoder,
     ) -> Result<(), B::Error>;
+
+    fn snapshot_supported(&self) -> bool {
+        false
+    }
+
+    /// Saves the state in place of the previous snapshot.
+    fn encode_snapshot(
+        &mut self,
+        _command_buffer: &mut B::Encoder,
+    ) {
+        unreachable!("snapshot of a mixer that doesn't support it")
+    }
+
+    /// Returns to the last snapshot.
+    fn encode_restore(
+        &mut self,
+        _command_buffer: &mut B::Encoder,
+    ) {
+        unreachable!("restore of a mixer that doesn't support it")
+    }
 }
 
 impl<'a, B: Backend> MaybeMut<'a, dyn MixerState<B>> {

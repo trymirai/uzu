@@ -105,6 +105,10 @@ pub struct StreamOpStates<B: Backend> {
 }
 
 impl<B: Backend> StreamOpStates<B> {
+    pub fn is_empty(&self) -> bool {
+        self.prologue.iter().chain(&self.epilogue).all(Option::is_none)
+    }
+
     pub fn encode_accept(
         &mut self,
         accepted_indices: &[u32],
@@ -654,6 +658,10 @@ impl<B: Backend> TransformerLayer<B> {
 }
 
 impl<B: Backend> LayerState<B> {
+    pub fn snapshot_supported(&self) -> bool {
+        self.mixer.snapshot_supported() && self.output_conv_states.iter().all(Option::is_none)
+    }
+
     pub fn encode_accept(
         &mut self,
         batch_dim: &BatchTopology<B>,

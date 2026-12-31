@@ -53,6 +53,14 @@ impl Encoding {
         }
     }
 
+    pub fn generation_prompt_start(&self) -> Option<usize> {
+        match self {
+            Self::Hanashi(inner) => inner.generation_prompt_start(),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Harmony(_) => None,
+        }
+    }
+
     pub fn ordered_messages<'a>(
         &self,
         messages: &'a [ChatMessage],

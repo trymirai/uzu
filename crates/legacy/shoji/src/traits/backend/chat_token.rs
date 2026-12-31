@@ -3,7 +3,10 @@ use std::{pin::Pin, sync::Arc};
 use tokenizers::Tokenizer;
 
 use crate::{
-    traits::backend::{Error, Instance as InstanceTrait},
+    traits::{
+        State,
+        backend::{Error, Instance as InstanceTrait},
+    },
     types::{
         basic::SamplingParameters,
         session::chat::{ChatConfig, ChatReplyConfig},
@@ -39,6 +42,8 @@ pub struct StreamImage {
 pub struct StreamInput {
     pub tokens: Vec<u64>,
     pub images: Vec<StreamImage>,
+    /// Index in `tokens` before which to take the snapshot for [`Instance::rewind`].
+    pub snapshot_index: Option<usize>,
 }
 pub type StreamOutput = TokenStreamOutput;
 pub type StreamMetrics = Option<TokenStreamMetrics>;
@@ -78,4 +83,13 @@ pub trait Instance:
     fn stop_token_ids(&self) -> Option<Box<[u64]>>;
 
     fn sampling_defaults(&self) -> SamplingParameters;
+
+    /// Returns `state` to its last snapshot if `tokens` start with the tokens before it. Returns how many those are.
+    fn rewind<'a>(
+        &'a self,
+        _state: &'a mut dyn State,
+        _tokens: &'a [u64],
+    ) -> Pin<Box<dyn Future<Output = Result<Option<usize>, Error>> + Send + 'a>> {
+        Box::pin(async { Ok(None) })
+    }
 }

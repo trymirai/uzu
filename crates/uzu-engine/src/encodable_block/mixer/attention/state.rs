@@ -144,6 +144,7 @@ pub(super) fn map_sparse<B: Backend>(
 pub struct AttentionState<B: Backend> {
     pub indexer: Option<IndexerCache<B>>,
     cache: KVCacheState,
+    cache_snapshot: KVCacheState,
     pub kv: KVCache<B>,
     pub conv: Option<[CausalConvState<B>; 2]>,
     kv_cache_update: <B::Kernels as Kernels<B>>::KVCacheUpdateKernel,
@@ -226,6 +227,7 @@ impl<B: Backend> AttentionState<B> {
                 None
             },
             cache,
+            cache_snapshot: cache,
             kv,
             conv,
             kv_cache_update,
@@ -298,6 +300,26 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
         }
 
         Ok(())
+    }
+
+    fn snapshot_supported(&self) -> bool {
+        // A ring overwrites its oldest rows.
+        self.cache.ring_capacity.is_none() && self.indexer.is_none() && self.conv.is_none()
+    }
+
+    fn encode_snapshot(
+        &mut self,
+        _command_buffer: &mut B::Encoder,
+    ) {
+        // Rows are only appended, so the length is enough to return to them.
+        self.cache_snapshot = self.cache;
+    }
+
+    fn encode_restore(
+        &mut self,
+        _command_buffer: &mut B::Encoder,
+    ) {
+        self.cache = self.cache_snapshot;
     }
 }
 

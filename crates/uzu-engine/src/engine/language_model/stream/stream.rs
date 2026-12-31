@@ -362,6 +362,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                     max_batch_length = max_batch_length.max(part_length.min(batch_size));
                     number_of_batches += part_length.div_ceil(batch_size);
                 },
+                LanguageModelInput::Snapshot => {},
             }
         }
 
@@ -405,7 +406,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                     .into_iter()
                     .map(LanguageModelInput::Tokens)
                     .collect::<Vec<_>>(),
-                image => vec![image],
+                image_or_snapshot => vec![image_or_snapshot],
             })
             .chain(last_chunks.into_iter().map(LanguageModelInput::Tokens));
 
@@ -439,6 +440,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                     prefill_end,
                     &mut command_buffer,
                 )?,
+                LanguageModelInput::Snapshot => self.model_state.encode_snapshot(&mut command_buffer),
             }
         }
 

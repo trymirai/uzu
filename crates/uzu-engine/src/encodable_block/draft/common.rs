@@ -34,12 +34,37 @@ pub const DATA_TYPE: DataType = DataType::BF16;
 pub struct DraftState<B: Backend> {
     layer_states: Box<[LayerState<B>]>,
     context_length: u32,
+    snapshot_length: u32,
     context_capacity: u32,
 }
 
 impl<B: Backend> DraftState<B> {
     pub fn context_length(&self) -> u32 {
         self.context_length
+    }
+
+    pub fn snapshot_supported(&self) -> bool {
+        self.layer_states.iter().all(LayerState::snapshot_supported)
+    }
+
+    pub fn encode_snapshot(
+        &mut self,
+        command_buffer: &mut B::Encoder,
+    ) {
+        for state in &mut self.layer_states {
+            state.mixer.encode_snapshot(command_buffer);
+        }
+        self.snapshot_length = self.context_length;
+    }
+
+    pub fn encode_restore(
+        &mut self,
+        command_buffer: &mut B::Encoder,
+    ) {
+        for state in &mut self.layer_states {
+            state.mixer.encode_restore(command_buffer);
+        }
+        self.context_length = self.snapshot_length;
     }
 }
 
@@ -241,6 +266,7 @@ impl<B: Backend> DraftModel<B> {
         Ok(DraftState {
             layer_states,
             context_length: 0,
+            snapshot_length: 0,
             context_capacity,
         })
     }
