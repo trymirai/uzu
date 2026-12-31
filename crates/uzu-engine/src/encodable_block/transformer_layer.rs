@@ -198,7 +198,7 @@ impl<B: Backend> TransformerLayerConv<B> {
 
     fn encode_pre_convolution(
         &self,
-        input: impl BufferRef<B>,
+        input: impl BufferRef<B, Buffer: Sized>,
         sequence_length: u32,
         command_buffer: &mut B::Encoder,
     ) -> Result<(B::ScratchBuffer, B::ScratchBuffer), TransformerLayerError<B>> {

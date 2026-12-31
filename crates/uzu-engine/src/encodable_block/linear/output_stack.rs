@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use crate::{
     backends::common::{
@@ -19,18 +19,25 @@ use crate::{
         linear::{
             InputAccess, InputPreparationMode, InputRhtParameters, Linear, LinearBlockError, LinearEncodeError,
             LinearInput, LinearInputPreparation, LinearMatmul, OutputBasis,
-            input_preparation::{InputPreparation, OpenTrellisPreparation, ScalarPreparation},
+            input_preparation::{InputPreparation, OpenTrellisPreparation, ScalarPreparation, input_slice},
         },
         signs::load_legacy_signs,
     },
     safetensors::{ParameterLoaderError, ParameterTree},
 };
 
+/// Indices refer to the rotations deduplicated within one output stack.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputRotation {
+    Hadamard(usize),
+    Kronecker(usize),
+}
+
 struct Part<B: Backend> {
     matrix: LinearMatmul<B>,
     rows: Range<u32>,
-    preparation: InputPreparation<B>,
-    rotation: Option<usize>,
+    preparation: Arc<dyn InputPreparation<B>>,
+    rotation: Option<InputRotation>,
 }
 
 pub enum OutputRows<I> {
@@ -286,7 +293,7 @@ impl<B: Backend> OutputStack<B> {
                 },
                 spec => (spec, None, None),
             };
-            let kronecker = part_kronecker.or_else(|| kronecker.clone());
+            let kronecker = part_kronecker.or(kronecker);
             if matches!(spec, AnyWeightMatrixSpec::QtipGaussianSpec(_)) && kronecker.is_none() {
                 return Err(LinearBlockError::UnsupportedConfiguration(
                     "Open trellis weights require Kronecker input preparation".into(),
@@ -341,10 +348,10 @@ impl<B: Backend> OutputStack<B> {
             } else {
                 (rht, format)
             };
-            let preparation = if let Some(trellis) = kronecker {
-                InputPreparation::OpenTrellis(trellis)
+            let (preparation, rotation): (Arc<dyn InputPreparation<B>>, _) = if let Some(index) = kronecker {
+                (loaded_kronecker[index].0.clone(), Some(InputRotation::Kronecker(index)))
             } else {
-                ScalarPreparation::new(
+                let preparation = ScalarPreparation::new(
                     input_dim,
                     input_data_type,
                     rht,
@@ -352,8 +359,8 @@ impl<B: Backend> OutputStack<B> {
                     !stacked && matches!(input_access, InputAccess::MayOverwrite),
                     context,
                 )
-                .map(InputPreparation::Scalar)
-                .map_err(LinearBlockError::Backend)?
+                .map_err(LinearBlockError::Backend)?;
+                (Arc::new(preparation), rotation.map(InputRotation::Hadamard))
             };
             parts.push(Part {
                 matrix,
@@ -378,7 +385,7 @@ impl<B: Backend> OutputStack<B> {
 impl<B: Backend> OutputStack<B> {
     pub fn encode_input(
         &self,
-        input: MatmulA<impl BufferRef<B>>,
+        input: MatmulA<impl BufferRef<B, Buffer: Sized>>,
         batch_dim: u32,
         rows: OutputRows<impl BufferRef<B>>,
         command_buffer: &mut B::Encoder,
@@ -427,7 +434,7 @@ impl<B: Backend> OutputStack<B> {
 
     fn project(
         &self,
-        input: MatmulA<impl BufferRef<B>>,
+        input: MatmulA<impl BufferRef<B, Buffer: Sized>>,
         batch_dim: u32,
         rows: OutputRows<impl BufferRef<B>>,
         command_buffer: &mut B::Encoder,
@@ -442,7 +449,7 @@ impl<B: Backend> OutputStack<B> {
         let mut output = command_buffer
             .allocate_scratch_for_shape(&[batch_dim, output_dim], self.data_type)
             .map_err(LinearEncodeError::Backend)?;
-        let mut prepared: Vec<(&InputPreparation<B>, Option<usize>, ActivationFormat, LinearInput<B>)> = Vec::new();
+        let mut prepared: Vec<(Option<InputRotation>, ActivationFormat, LinearInput<B>)> = Vec::new();
         for part in &self.parts {
             let (column, column_count, gather) = match rows {
                 OutputRows::Gather {
@@ -462,7 +469,7 @@ impl<B: Backend> OutputStack<B> {
                 },
                 OutputRows::Prefix(_) => break,
             };
-            let format = part.preparation.select_format(ActivationFormat::OpenTrellis, || {
+            let format = part.preparation.fixed_format().unwrap_or_else(|| {
                 if gather.is_none() && !part.preparation.is_identity() && matches!(input, MatmulA::FullPrecision { .. })
                 {
                     part.matrix.select_activation_format(batch_dim, Some(column_count), command_buffer.context())
@@ -475,16 +482,16 @@ impl<B: Backend> OutputStack<B> {
                 offset,
             } = input
             {
-                if let Some(index) = prepared.iter().position(|(preparation, rotation, f, _)| {
-                    preparation.shares_input(&part.preparation) && *rotation == part.rotation && *f == format
-                }) {
+                if let Some(index) =
+                    prepared.iter().position(|(rotation, f, _)| *rotation == part.rotation && *f == format)
+                {
                     Some(index)
                 } else if let Some(values) = part
                     .preparation
-                    .prepare(values.subrange(offset..), batch_dim, format, command_buffer)
+                    .prepare(input_slice::<B>(values, offset), batch_dim, format, command_buffer)
                     .map_err(LinearEncodeError::Backend)?
                 {
-                    prepared.push((&part.preparation, part.rotation, format, values));
+                    prepared.push((part.rotation, format, values));
                     Some(prepared.len() - 1)
                 } else {
                     None
@@ -498,7 +505,7 @@ impl<B: Backend> OutputStack<B> {
             };
             if let Some(index) = index {
                 part.matrix.encode_columns(
-                    prepared[index].3.as_ref(),
+                    prepared[index].2.as_ref(),
                     batch_dim,
                     &mut output,
                     column,
@@ -564,7 +571,7 @@ impl<B: Backend> Linear<B> for OutputStack<B> {
                     values,
                     offset,
                 } if !part.preparation.is_identity() => {
-                    let format = part.preparation.select_format(ActivationFormat::OpenTrellis, || {
+                    let format = part.preparation.fixed_format().unwrap_or_else(|| {
                         part.matrix.select_activation_format(batch_dim, None, command_buffer.context())
                     });
                     part.preparation
@@ -594,9 +601,9 @@ impl<B: Backend> Linear<B> for OutputStack<B> {
         context: &B::Context,
     ) -> ActivationFormat {
         match &*self.parts {
-            [part] => part.preparation.select_format(ActivationFormat::Bf16, || {
+            [part] if part.preparation.fixed_format().is_none() => {
                 part.matrix.select_activation_format(batch_dim, output_dim, context)
-            }),
+            },
             _ => ActivationFormat::Bf16,
         }
     }

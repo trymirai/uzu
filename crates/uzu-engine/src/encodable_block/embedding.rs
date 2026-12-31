@@ -212,7 +212,7 @@ impl<B: Backend> Embedding<B> {
 
     pub fn encode_readout(
         &self,
-        input_buffer: impl BufferRef<B>,
+        input_buffer: impl BufferRef<B, Buffer: Sized>,
         batch_dim: u32,
         output_dim: u32,
         gather_indices: Option<impl BufferRef<B>>,
@@ -271,7 +271,7 @@ impl<B: Backend> Embedding<B> {
 
     fn project_rows(
         &self,
-        input_buffer: impl BufferRef<B>,
+        input_buffer: impl BufferRef<B, Buffer: Sized>,
         batch_dim: u32,
         output_dim: u32,
         gather_indices: Option<impl BufferRef<B>>,

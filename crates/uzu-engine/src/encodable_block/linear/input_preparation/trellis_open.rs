@@ -2,14 +2,17 @@ use std::sync::Arc;
 
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
+        Backend, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, GpuBuffer, Kernels, Subbuffer,
         gpu_types::trellis_open::{COLUMN_GROUP_COUNT, MAX_DIMENSION, MAX_HADAMARD_SIZE, MIN_HADAMARD_SIZE},
-        kernel::{OpenTrellisTransformKernel, matmul::MatmulA, mixing_dimension},
+        kernel::{ActivationFormat, OpenTrellisTransformKernel, matmul::MatmulA, mixing_dimension},
     },
     config::weight_matrix::AnyWeightMatrixSpec,
     data_type::DataType,
     encodable_block::{
-        linear::{LinearBlockError, LinearInput},
+        linear::{
+            LinearBlockError, LinearInput,
+            input_preparation::{InputPreparation, input_slice},
+        },
         signs::{read_legacy_signs, sign_buffer},
     },
     safetensors::ParameterTree,
@@ -33,7 +36,7 @@ impl<B: Backend> OpenTrellisPreparation<B> {
         weights_tree: &ParameterTree<'_, B>,
         loaded: &mut Vec<(Arc<Self>, Box<[u32]>, Box<[f32]>)>,
         context: &B::Context,
-    ) -> Result<Arc<Self>, LinearBlockError<B>> {
+    ) -> Result<usize, LinearBlockError<B>> {
         if has_biases {
             return Err(LinearBlockError::UnsupportedConfiguration("Kronecker linear biases".into()));
         }
@@ -63,11 +66,11 @@ impl<B: Backend> OpenTrellisPreparation<B> {
         let orthogonal_factor = weights_tree
             .read_slice::<f32>("incoherence_signs.orthogonal_factor", &[mixing_dimension, mixing_dimension])
             .await?;
-        if let Some((preparation, ..)) = loaded
+        if let Some(index) = loaded
             .iter()
-            .find(|(_, other_signs, other_factor)| *other_signs == signs && *other_factor == orthogonal_factor)
+            .position(|(_, other_signs, other_factor)| *other_signs == signs && *other_factor == orthogonal_factor)
         {
-            return Ok(Arc::clone(preparation));
+            return Ok(index);
         }
         let mut factor = context
             .create_buffer_cpu_gpu(size_of_val(orthogonal_factor.as_ref()))
@@ -80,13 +83,14 @@ impl<B: Backend> OpenTrellisPreparation<B> {
             orthogonal_factor: factor.handoff().map_err(LinearBlockError::Backend)?,
             input_dimension,
         });
-        loaded.push((Arc::clone(&preparation), signs, orthogonal_factor));
-        Ok(preparation)
+        let index = loaded.len();
+        loaded.push((preparation, signs, orthogonal_factor));
+        Ok(index)
     }
 
-    pub fn prepare(
+    fn transform(
         &self,
-        input: impl BufferRef<B>,
+        input: Subbuffer<'_, dyn GpuBuffer<B>, false>,
         batch_dim: u32,
         command_buffer: &mut B::Encoder,
     ) -> Result<LinearInput<B>, B::Error> {
@@ -109,5 +113,44 @@ impl<B: Backend> OpenTrellisPreparation<B> {
             column_group_sums,
             scales,
         })
+    }
+}
+
+impl<B: Backend> InputPreparation<B> for OpenTrellisPreparation<B> {
+    fn requires_full_precision(&self) -> bool {
+        false
+    }
+
+    fn supports_owned_input(&self) -> bool {
+        true
+    }
+
+    fn is_identity(&self) -> bool {
+        false
+    }
+
+    fn fixed_format(&self) -> Option<ActivationFormat> {
+        Some(ActivationFormat::OpenTrellis)
+    }
+
+    fn prepare(
+        &self,
+        input: Subbuffer<'_, dyn GpuBuffer<B>, false>,
+        batch_dim: u32,
+        _format: ActivationFormat,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<Option<LinearInput<B>>, B::Error> {
+        self.transform(input, batch_dim, command_buffer).map(Some)
+    }
+
+    fn prepare_owned(
+        &self,
+        input: B::ScratchBuffer,
+        offset: usize,
+        batch_dim: u32,
+        _format: ActivationFormat,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<LinearInput<B>, B::Error> {
+        self.transform(input_slice::<B>(&input, offset), batch_dim, command_buffer)
     }
 }

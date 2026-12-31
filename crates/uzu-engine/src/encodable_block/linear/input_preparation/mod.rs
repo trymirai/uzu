@@ -1,7 +1,5 @@
-use std::sync::Arc;
-
 use crate::{
-    backends::common::{Backend, BufferRef, kernel::ActivationFormat},
+    backends::common::{Backend, BufferRef, GpuBuffer, Subbuffer, kernel::ActivationFormat},
     encodable_block::linear::LinearInput,
 };
 mod scalar;
@@ -9,76 +7,36 @@ mod trellis_open;
 pub use scalar::{InputRhtParameters, ScalarPreparation};
 pub use trellis_open::OpenTrellisPreparation;
 
-pub enum InputPreparation<B: Backend> {
-    Scalar(ScalarPreparation<B>),
-    OpenTrellis(Arc<OpenTrellisPreparation<B>>),
-}
+pub trait InputPreparation<B: Backend>: Send + Sync {
+    fn requires_full_precision(&self) -> bool;
+    fn supports_owned_input(&self) -> bool;
+    fn is_identity(&self) -> bool;
 
-impl<B: Backend> InputPreparation<B> {
-    pub fn requires_full_precision(&self) -> bool {
-        matches!(self, Self::Scalar(preparation) if preparation.requires_full_precision())
-    }
+    /// A fixed format is prepared inside the projection. Callers supply full precision in that case.
+    fn fixed_format(&self) -> Option<ActivationFormat>;
 
-    pub fn supports_owned_input(&self) -> bool {
-        match self {
-            Self::Scalar(preparation) => preparation.supports_owned_input(),
-            Self::OpenTrellis(_) => true,
-        }
-    }
-
-    /// Whether parts with these preparations, the same rotation and format can share one prepared input.
-    pub fn shares_input(
+    fn prepare(
         &self,
-        other: &Self,
-    ) -> bool {
-        match (self, other) {
-            (Self::OpenTrellis(preparation), Self::OpenTrellis(other)) => Arc::ptr_eq(preparation, other),
-            (Self::Scalar(_), Self::Scalar(_)) => true,
-            _ => false,
-        }
-    }
-
-    pub fn is_identity(&self) -> bool {
-        matches!(self, Self::Scalar(preparation) if preparation.is_identity())
-    }
-
-    pub fn select_format(
-        &self,
-        open_trellis_format: ActivationFormat,
-        scalar_format: impl FnOnce() -> ActivationFormat,
-    ) -> ActivationFormat {
-        match self {
-            Self::Scalar(_) => scalar_format(),
-            Self::OpenTrellis(_) => open_trellis_format,
-        }
-    }
-
-    pub fn prepare(
-        &self,
-        input: impl BufferRef<B>,
+        input: Subbuffer<'_, dyn GpuBuffer<B>, false>,
         batch_dim: u32,
         format: ActivationFormat,
         command_buffer: &mut B::Encoder,
-    ) -> Result<Option<LinearInput<B>>, B::Error> {
-        match self {
-            Self::Scalar(preparation) => preparation.prepare(input, batch_dim, format, command_buffer),
-            Self::OpenTrellis(preparation) => preparation.prepare(input, batch_dim, command_buffer).map(Some),
-        }
-    }
+    ) -> Result<Option<LinearInput<B>>, B::Error>;
 
-    pub fn prepare_owned(
+    fn prepare_owned(
         &self,
         input: B::ScratchBuffer,
         offset: usize,
         batch_dim: u32,
         format: ActivationFormat,
         command_buffer: &mut B::Encoder,
-    ) -> Result<LinearInput<B>, B::Error> {
-        match self {
-            Self::Scalar(preparation) => preparation.prepare_owned(input, offset, batch_dim, format, command_buffer),
-            Self::OpenTrellis(preparation) => {
-                preparation.prepare((&input).subrange(offset..), batch_dim, command_buffer)
-            },
-        }
-    }
+    ) -> Result<LinearInput<B>, B::Error>;
+}
+
+pub fn input_slice<'a, B: Backend>(
+    input: impl BufferRef<B, Buffer: Sized> + 'a,
+    offset: usize,
+) -> Subbuffer<'a, dyn GpuBuffer<B>, false> {
+    let (buffer, range) = input.subrange(offset..).parts();
+    (buffer as &dyn GpuBuffer<B>).subrange(range)
 }

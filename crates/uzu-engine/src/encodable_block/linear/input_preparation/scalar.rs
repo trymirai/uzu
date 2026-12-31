@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBufferEncoding,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, GpuBuffer, Subbuffer,
         gpu_types::hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
         kernel::{
             ActivationTransform,
@@ -12,7 +12,10 @@ use crate::{
     },
     data_type::DataType,
     encodable_block::{
-        linear::{LinearBlockError, LinearInput},
+        linear::{
+            LinearBlockError, LinearInput,
+            input_preparation::{InputPreparation, input_slice},
+        },
         signs::{read_legacy_signs, sign_buffer},
     },
     safetensors::ParameterTree,
@@ -70,16 +73,6 @@ pub struct ScalarPreparation<B: Backend> {
 }
 
 impl<B: Backend> ScalarPreparation<B> {
-    pub fn requires_full_precision(&self) -> bool {
-        self.rotation.is_some()
-    }
-    pub fn supports_owned_input(&self) -> bool {
-        self.rotation.as_ref().is_none_or(|(_, rht)| rht.is_in_place())
-    }
-    pub fn is_identity(&self) -> bool {
-        self.rotation.is_none() && self.quantizer.is_none()
-    }
-
     pub fn new(
         input_dim: u32,
         data_type: DataType,
@@ -107,10 +100,28 @@ impl<B: Backend> ScalarPreparation<B> {
             input_dim,
         })
     }
+}
 
-    pub fn prepare(
+impl<B: Backend> InputPreparation<B> for ScalarPreparation<B> {
+    fn requires_full_precision(&self) -> bool {
+        self.rotation.is_some()
+    }
+
+    fn supports_owned_input(&self) -> bool {
+        self.rotation.as_ref().is_none_or(|(_, rht)| rht.is_in_place())
+    }
+
+    fn is_identity(&self) -> bool {
+        self.rotation.is_none() && self.quantizer.is_none()
+    }
+
+    fn fixed_format(&self) -> Option<ActivationFormat> {
+        None
+    }
+
+    fn prepare(
         &self,
-        input: impl BufferRef<B>,
+        input: Subbuffer<'_, dyn GpuBuffer<B>, false>,
         batch_dim: u32,
         format: ActivationFormat,
         command_buffer: &mut B::Encoder,
@@ -134,7 +145,7 @@ impl<B: Backend> ScalarPreparation<B> {
         Ok(Some(MatmulA::full_precision(transformed)))
     }
 
-    pub fn prepare_owned(
+    fn prepare_owned(
         &self,
         mut input: B::ScratchBuffer,
         offset: usize,
@@ -143,7 +154,7 @@ impl<B: Backend> ScalarPreparation<B> {
         command_buffer: &mut B::Encoder,
     ) -> Result<LinearInput<B>, B::Error> {
         if self.quantizer.as_ref().is_some_and(|kernel| kernel.format() == format)
-            && let Some(prepared) = self.prepare((&input).subrange(offset..), batch_dim, format, command_buffer)?
+            && let Some(prepared) = self.prepare(input_slice::<B>(&input, offset), batch_dim, format, command_buffer)?
         {
             return Ok(prepared);
         }
