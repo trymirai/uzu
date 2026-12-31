@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferMut, BufferRef, CommandBufferEncoding, Kernels,
+        Backend, Buffer, BufferMut, BufferRef, CommandBufferEncoding, Kernels, Subbuffer,
         gpu_types::embedding::EmbeddingTableKind, kernel::InputEmbeddingLookupKernel,
     },
     config::{
@@ -16,7 +16,6 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
-        draft::{dflare::DFlare, dflash::DFlash},
         embedding::{Embedding, EmbeddingError},
         linear::{InputRhtParameters, LinearBlockError, LinearEncodeError},
         mixer::attention::{ATTENTION_SUFFIX_CAPACITY, Attention, AttentionNewError, AttentionState},
@@ -97,13 +96,27 @@ pub enum DraftEncodeError<B: Backend> {
     Embedding(#[from] EmbeddingError<B>),
 }
 
-pub enum DraftVariant<B: Backend> {
-    DFlash(DFlash<B>),
-    DFlare(DFlare<B>),
+pub trait DraftVariant<B: Backend>: Send + Sync {
+    fn append_key_values(
+        &self,
+        packed_features: B::ScratchBuffer,
+        num_tokens: u32,
+        layers: &[TransformerLayer<B>],
+        states: &mut [LayerState<B>],
+        command_buffer: &mut B::Encoder,
+    ) -> Result<(), DraftEncodeError<B>>;
+
+    fn encode_block_embeddings(
+        &self,
+        target_embedding: &Embedding<B>,
+        target_output_token: Subbuffer<'_, B::GlobalGpuBuffer, false>,
+        batch_size: u32,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<B::ScratchBuffer, DraftEncodeError<B>>;
 }
 
 pub struct DraftModel<B: Backend> {
-    variant: DraftVariant<B>,
+    variant: Box<dyn DraftVariant<B>>,
     accepted_feature_lookup: <B::Kernels as Kernels<B>>::InputEmbeddingLookupKernel,
     layers: Box<[TransformerLayer<B>]>,
     attention_window: Option<u32>,
@@ -118,7 +131,7 @@ pub struct DraftModel<B: Backend> {
 
 impl<B: Backend> DraftModel<B> {
     pub async fn new(
-        variant: DraftVariant<B>,
+        variant: Box<dyn DraftVariant<B>>,
         config: &impl DraftConfig,
         data_type: DataType,
         readout_input_hadamard_factors: Option<Arc<B::GlobalGpuBuffer>>,
@@ -295,58 +308,16 @@ impl<B: Backend> DraftModel<B> {
         for layer_state in state.layer_states.iter_mut() {
             layer_state.mixer.prepare(state.context_length, num_tokens).map_err(DraftEncodeError::Backend)?;
         }
-        let layers = attention_layers(&self.layers, &mut state.layer_states).enumerate();
-        match &self.variant {
-            DraftVariant::DFlash(dflash) => {
-                let projected_kv = dflash.encode_key_values(packed_features, num_tokens, command_buffer)?;
-                let layer_kv_dim = dflash.layer_kv_dim;
-                let layer_kv_bytes = size_for_shape(&[layer_kv_dim], self.data_type);
-                let kv_row_stride = self.layers.len() as u32 * layer_kv_dim;
-                for (layer_index, (layer, layer_state)) in layers {
-                    Self::append_key_values(
-                        layer,
-                        layer_state,
-                        (&projected_kv).subrange(layer_index * layer_kv_bytes..),
-                        kv_row_stride,
-                        num_tokens,
-                        None,
-                        command_buffer,
-                    )?;
-                }
-            },
-            DraftVariant::DFlare(dflare) => {
-                for (layer_index, (layer, layer_state)) in layers {
-                    let (key_value, key_value_dim, key_norm_scales) =
-                        dflare.encode_key_values(layer_index, &packed_features, num_tokens, command_buffer)?;
-                    Self::append_key_values(
-                        layer,
-                        layer_state,
-                        &key_value,
-                        key_value_dim,
-                        num_tokens,
-                        key_norm_scales,
-                        command_buffer,
-                    )?;
-                }
-            },
-        }
+        self.variant.append_key_values(
+            packed_features,
+            num_tokens,
+            &self.layers,
+            &mut state.layer_states,
+            command_buffer,
+        )?;
 
         state.context_length = context_length;
         Ok(())
-    }
-
-    fn append_key_values(
-        attention: &Attention<B>,
-        state: &mut AttentionState<B>,
-        key_value: impl BufferRef<B>,
-        row_stride: u32,
-        num_tokens: u32,
-        key_norm_scales: Option<&B::GlobalGpuBuffer>,
-        command_buffer: &mut B::Encoder,
-    ) -> Result<(), DraftEncodeError<B>> {
-        attention
-            .append_projected_kv(key_value, row_stride, num_tokens, key_norm_scales, state, command_buffer)
-            .map_err(DraftEncodeError::Backend)
     }
 
     fn gather_accepted_features(
@@ -405,7 +376,7 @@ impl<B: Backend> DraftModel<B> {
     pub fn encode_draft(
         &self,
         target_embedding: &Embedding<B>,
-        target_output_token: impl BufferRef<B>,
+        target_output_token: Subbuffer<'_, B::GlobalGpuBuffer, false>,
         batch_size: u32,
         state: &mut DraftState<B>,
         command_buffer: &mut B::Encoder,
@@ -423,14 +394,8 @@ impl<B: Backend> DraftModel<B> {
             "target output token must be a single u32"
         );
 
-        let block_embeddings = match &self.variant {
-            DraftVariant::DFlash(dflash) => {
-                dflash.encode_block_embeddings(target_embedding, target_output_token, batch_size, command_buffer)?
-            },
-            DraftVariant::DFlare(dflare) => {
-                dflare.encode_block_embeddings(target_embedding, target_output_token, batch_size, command_buffer)?
-            },
-        };
+        let block_embeddings =
+            self.variant.encode_block_embeddings(target_embedding, target_output_token, batch_size, command_buffer)?;
 
         let batch_topology = BatchTopology::flat(batch_size);
 

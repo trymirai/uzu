@@ -13,7 +13,7 @@ use thiserror::Error;
 pub use crate::encodable_block::draft::common::DraftState;
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBufferEncoding, Context, Kernels,
+        Backend, BufferRef, CommandBufferEncoding, Context, Kernels, Subbuffer,
         gpu_types::{trie::TrieNode as GpuTrieNode, weaver::CANDIDATES_MAX},
         kernel::{LinearizeChainKernel, LinearizeTreeKernel, radix_top_k_small::RadixTopKSmall},
     },
@@ -25,7 +25,7 @@ use crate::{
         confidence_head::{ConfidenceHead, ConfidenceHeadError},
         draft::{
             candidates::DraftCandidates,
-            common::{DraftEncodeError, DraftModel, DraftNewError, DraftOutput, DraftVariant},
+            common::{DraftEncodeError, DraftModel, DraftNewError, DraftOutput},
             dflare::DFlare,
             dflash::DFlash,
         },
@@ -275,8 +275,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
 
         let draft = match &config {
             AnySpeculatorConfig::DFlashSpeculatorConfig(config) => {
-                let variant =
-                    DraftVariant::DFlash(DFlash::new(data_type, &config.draft_config, &draft_tree, &*context).await?);
+                let variant = Box::new(DFlash::new(data_type, &config.draft_config, &draft_tree, &*context).await?);
                 DraftModel::new(
                     variant,
                     &config.draft_config,
@@ -288,8 +287,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 .await?
             },
             AnySpeculatorConfig::DFlareSpeculatorConfig(config) => {
-                let variant =
-                    DraftVariant::DFlare(DFlare::new(data_type, &config.draft_config, &draft_tree, &*context).await?);
+                let variant = Box::new(DFlare::new(data_type, &config.draft_config, &draft_tree, &*context).await?);
                 DraftModel::new(
                     variant,
                     &config.draft_config,
@@ -533,7 +531,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
     pub fn encode_draft(
         &self,
         state: &mut DraftState<B>,
-        target_output_token: impl BufferRef<B>,
+        target_output_token: Subbuffer<'_, B::GlobalGpuBuffer, false>,
         target_embedding: &Embedding<B>,
         shape: &DFlashTfmTreeShape,
         command_buffer: &mut B::Encoder,
