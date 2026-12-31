@@ -28,15 +28,15 @@ use crate::{
     utils::size_for_shape::size_for_shape,
 };
 
-const PROMPT: &str = "The quick brown fox jumps over the lazy dog. In 1969 Apollo 11 landed on the Moon, and Neil \
-                      Armstrong took the first steps on its surface. Write a short Python function that returns the \
-                      sum of two integers:";
+pub(super) const PROMPT: &str = "The quick brown fox jumps over the lazy dog. In 1969 Apollo 11 landed on the Moon, \
+                                 and Neil Armstrong took the first steps on its surface. Write a short Python function \
+                                 that returns the sum of two integers:";
 const DECODE_STEPS: usize = 8;
 const MEAN_KL_LIMIT: f64 = 5e-3;
 const MAX_KL_LIMIT: f64 = 2.5e-2;
 
 #[derive(Debug, Error)]
-enum LogitsError<B: Backend> {
+pub(super) enum LogitsError<B: Backend> {
     #[error("Load error: {0}")]
     Load(#[from] EngineLoadLanguageModelError<B>),
     #[error("Decoder error: {0}")]
@@ -45,12 +45,13 @@ enum LogitsError<B: Backend> {
     Backend(#[source] B::Error),
 }
 
-/// Logits of every position of `tokens` (a prefill, then `DECODE_STEPS` single-token steps), and the longest GPU
+/// Logits of every position of `tokens` (a prefill, then `decode_steps` single-token steps), and the longest GPU
 /// time of one command buffer.
-fn logits<B: Backend>(
+pub(super) fn logits<B: Backend>(
     engine: &Arc<Engine<B>>,
     model_path: &Path,
     tokens: &[u32],
+    decode_steps: usize,
 ) -> Result<(Vec<bf16>, Option<Duration>), LogitsError<B>> {
     // Loading blocks on GPU work itself (Metal prepares weight layouts), which a `futures` executor cannot nest.
     let runtime = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
@@ -60,7 +61,7 @@ fn logits<B: Backend>(
         model.decoder.create_empty_state(model.recommended_context_length(), context).map_err(LogitsError::Backend)?;
     let allocation_pool = context.create_allocation_pool();
 
-    let (prefill, decode) = tokens.split_at(tokens.len() - DECODE_STEPS);
+    let (prefill, decode) = tokens.split_at(tokens.len() - decode_steps);
     let mut logits = Vec::new();
     let mut longest = None;
     for chunk in std::iter::once(prefill).chain(decode.chunks(1)) {
@@ -145,7 +146,7 @@ fn next_token_distributions_match_cpu_golden() {
     } else {
         println!("{model_name}: computing golden logits on the CPU into {}", golden_path.display());
         let engine = block_on(Engine::<Cpu>::new()).unwrap();
-        let (golden, _) = logits(&engine, &model_path, &tokens).unwrap();
+        let (golden, _) = logits(&engine, &model_path, &tokens, DECODE_STEPS).unwrap();
         let bytes = golden.iter().flat_map(|logit| logit.to_bits().to_le_bytes()).collect::<Vec<u8>>();
         fs::write(&golden_path, bytes).unwrap();
         println!("{model_name}: wrote {}", golden_path.display());
@@ -163,7 +164,7 @@ fn next_token_distributions_match_cpu_golden() {
     for_each_non_cpu_backend!(|B| {
         let engine = block_on(Engine::<B>::new()).unwrap();
         let device = engine.context.device_name().unwrap_or(<B as Backend>::NAME).to_owned();
-        match logits(&engine, &model_path, &tokens) {
+        match logits(&engine, &model_path, &tokens, DECODE_STEPS) {
             Ok((logits, longest)) => {
                 assert_eq!(logits.len(), golden.len(), "{model_name} on {device}: logits size");
                 let divergences = golden
