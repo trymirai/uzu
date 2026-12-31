@@ -118,7 +118,7 @@ impl<'a> Projection<'a> {
         buffer_to_vec::<B, bf16>(context, &output)
     }
 
-    fn check<B: Backend>(
+    fn check(
         &self,
         actual: &[bf16],
         expected: impl Fn(usize, usize) -> f32,
@@ -196,7 +196,7 @@ fn check(
         let label = |path: &str| format!("{path}, {bits} bits, M={m}, N={n}, K={k}");
         let actual =
             projection.run::<Cpu>(&cpu, |arguments, encoder| cpu_kernel.encode(arguments, encoder).unwrap(), false);
-        projection.check::<Cpu>(&actual, expected, &label("CPU"));
+        projection.check(&actual, expected, &label("CPU"));
         for &path in &paths {
             // Main keeps single rows off the MXU below three free bits.
             if m == 1 && encoding.layout.fine_bits < 3 && matches!(path, Path::Engine(GemmEngine::Mxu)) {
@@ -211,7 +211,7 @@ fn check(
                 },
                 matches!(path, Path::Int8(_)),
             );
-            projection.check::<Metal>(&actual, expected, &label(&format!("{path:?}")));
+            projection.check(&actual, expected, &label(&format!("{path:?}")));
         }
     }
 }

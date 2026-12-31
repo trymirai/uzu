@@ -2,7 +2,7 @@ use half::f16;
 
 use crate::backends::common::{
     gpu_types::trellis_joined::{FIRST, SECOND},
-    kernel::matmul::{TailBitingEncoding, TailBitingLayout},
+    kernel::matmul::TailBitingEncoding,
 };
 
 /// The newest bits of the path along one block of 16 rows. A run starts from zero.
@@ -55,7 +55,7 @@ fn advance(
     state: State,
     tile: &[u32],
     step: usize,
-    layout: TailBitingLayout,
+    encoding: TailBitingEncoding,
 ) -> (State, u32) {
     let (pair, quartet) = (step / 8, step % 8);
     match state {
@@ -67,9 +67,9 @@ fn advance(
             (State::One(state), state)
         },
         State::Two(histories) => {
-            let bits = layout.coarse_bits / 2;
+            let bits = encoding.layout.coarse_bits / 2;
             let [a, b] = [0, 1].map(|history| {
-                let new = pair_bits(tile, pair, history, layout.coarse_bits) >> (bits * (7 - quartet as u32));
+                let new = pair_bits(tile, pair, history, encoding.layout.coarse_bits) >> (bits * (7 - quartet as u32));
                 (u32::from(histories[history]) << bits) as u16 | (new & ((1 << bits) - 1)) as u16
             });
             let state = if quartet % 2 == 0 {
@@ -86,15 +86,15 @@ fn levels(
     state: u32,
     tile: &[u32],
     step: usize,
-    layout: TailBitingLayout,
+    encoding: TailBitingEncoding,
 ) -> [u8; 4] {
     let (pair, quartet) = (step / 8, step % 8);
     let x = state.wrapping_mul(FIRST[quartet]);
-    if layout.fine_bits == 0 {
+    if encoding.layout.fine_bits == 0 {
         return x.wrapping_mul(9).wrapping_add((x & 0x99999999).wrapping_mul(25)).wrapping_add(12).to_le_bytes();
     }
     let y = state.wrapping_mul(SECOND[quartet]);
-    let free = free_levels(&tile[2 * layout.coarse_bits as usize..], pair, quartet, layout.fine_bits);
+    let free = free_levels(&tile[2 * encoding.layout.coarse_bits as usize..], pair, quartet, encoding.layout.fine_bits);
     ((x & 0x1F1F1F1F) + (y & 0x1F1F1F1F) + (x >> 3 & 0x1C1C1C1C) + (y >> 3 & 0x1C1C1C1C) + free).to_le_bytes()
 }
 
@@ -118,14 +118,14 @@ pub fn decode(
         for (tile_index, tile) in run.chunks_exact(words).enumerate() {
             for step in 0..64 {
                 let value;
-                (state, value) = advance(state, tile, step, layout);
+                (state, value) = advance(state, tile, step, encoding);
                 let row = step / 4;
                 if row >= scales.len() {
                     continue;
                 }
                 let start = row * columns + 16 * tile_index + 4 * (step % 4);
                 let scale = encoding.params.code_scale * scales[row].to_f32();
-                for (weight, level) in rows[start..start + 4].iter_mut().zip(levels(value, tile, step, layout)) {
+                for (weight, level) in rows[start..start + 4].iter_mut().zip(levels(value, tile, step, encoding)) {
                     *weight = (f32::from(level) - encoding.params.center) * scale;
                 }
             }

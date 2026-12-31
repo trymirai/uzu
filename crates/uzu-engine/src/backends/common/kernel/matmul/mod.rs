@@ -12,7 +12,7 @@ pub use kernel::MatmulKernel;
 pub use matmul_a::{Int8CodeLayout, MatmulA, packed_half_bytes, paired_rows_bytes};
 pub use matmul_b::{
     AffineOffset, AffineQuantization, MatmulB, OpenTrellisEncoding, OpenTrellisLayout, TailBitingEncoding,
-    TailBitingLayout, TrellisEncoding, TrellisLayout,
+    TrellisEncoding, TrellisLayout,
 };
 pub use output::MatmulOutput;
 #[cfg(any(backend = "metal", backend = "vulkan", backend = "cpu"))] // TODO: webgpu
