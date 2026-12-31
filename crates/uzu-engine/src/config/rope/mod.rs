@@ -20,3 +20,14 @@ pub struct RoPEConfig {
     pub max_sequence_length: u32,
     pub head_dim: u32,
 }
+
+impl AnyRoPEConfig {
+    /// Pairs rotated by the position, row and column of an image cell, `None` if every pair rotates by the position
+    pub fn frequency_pairs_per_axis(&self) -> Option<[u32; 3]> {
+        match self {
+            Self::MultimodalRoPEConfig(config) => Some(config.frequency_pairs_per_axis),
+            Self::YARNRoPEConfig(config) => config.frequency_pairs_per_axis,
+            _ => None,
+        }
+    }
+}

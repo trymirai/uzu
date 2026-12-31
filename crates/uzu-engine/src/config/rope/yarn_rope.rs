@@ -7,4 +7,6 @@ pub struct YARNRoPEConfig {
     pub beta_fast: f32,
     pub beta_slow: f32,
     pub truncate: bool,
+    #[serde(default)]
+    pub frequency_pairs_per_axis: Option<[u32; 3]>,
 }

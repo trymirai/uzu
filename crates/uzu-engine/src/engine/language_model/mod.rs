@@ -6,7 +6,7 @@ use tokenizers::Tokenizer;
 
 use crate::{
     backends::common::{Backend, Context, DeviceCapabilities, Kernels, kernel::ContextRingUpdateKernel},
-    config::{model::language_model::LanguageModelConfig, rope::AnyRoPEConfig, vision::VisionConfig},
+    config::{model::language_model::LanguageModelConfig, vision::VisionConfig},
     data_type::DataType,
     encodable_block::{
         decoder::{Decoder, DecoderError},
@@ -73,11 +73,8 @@ impl<B: Backend> Engine<B> {
         let layer_configs = &config.decoder_config.transformer_config.layer_configs;
         let mut ropes = layer_configs.iter().filter_map(|layer| layer.rope_config.as_ref());
         let has_mixed_rope = ropes.next().is_some_and(|first| {
-            let is_first_multimodal = matches!(first, AnyRoPEConfig::MultimodalRoPEConfig(_));
-            ropes.any(|rope| {
-                let is_rope_multimodal = matches!(rope, AnyRoPEConfig::MultimodalRoPEConfig(_));
-                is_rope_multimodal != is_first_multimodal
-            })
+            let is_first_multimodal = first.frequency_pairs_per_axis().is_some();
+            ropes.any(|rope| rope.frequency_pairs_per_axis().is_some() != is_first_multimodal)
         });
         if config.vision_config.is_some() && has_mixed_rope {
             return Err(EngineLoadLanguageModelError::UnsupportedVisionRoPEMixing);

@@ -117,15 +117,12 @@ impl<B: Backend> RoPE<B> {
         }
 
         Ok(Self {
-            axes: match rope_config {
-                AnyRoPEConfig::MultimodalRoPEConfig(config) => {
-                    let [_, height_pairs, width_pairs] = config.frequency_pairs_per_axis;
-                    RoPEAxes::InterleavedGrid {
-                        height_pairs,
-                        width_pairs,
-                    }
+            axes: match rope_config.frequency_pairs_per_axis() {
+                Some([_, height_pairs, width_pairs]) => RoPEAxes::InterleavedGrid {
+                    height_pairs,
+                    width_pairs,
                 },
-                _ => RoPEAxes::Sequential,
+                None => RoPEAxes::Sequential,
             },
             ..Self::from_inverse_frequencies(
                 &inverse_frequencies,

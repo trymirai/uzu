@@ -1,5 +1,6 @@
 use futures::executor::block_on;
 use half::bf16;
+use serde_json::json;
 use uzu_engine_macros::uzu_test;
 
 use crate::{
@@ -12,11 +13,15 @@ use crate::{
         },
         kernel::AttentionPrepareKernel,
     },
+    config::rope::AnyRoPEConfig,
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
         cell_grid::CellGrid,
-        mixer::attention::rope::{RoPE, RoPEAxes},
+        mixer::attention::{
+            KVCacheState,
+            rope::{RoPE, RoPEAxes},
+        },
     },
     tests::{
         attention::kv_layout,
@@ -517,5 +522,97 @@ fn test_attention_prepare_mrope() {
         let mut rows = vec![[0; 3]];
         rows.extend(patches.iter().map(|[_, row, column]| [1, row + 1, column + 1]));
         check_mrope::<B>(64, &[[1; 16], [2; 16]].concat(), class_grid, 1, &rows);
+    });
+}
+
+/// Checks YaRN over three axes against the HF code of SenseNova-Loop-9B: 4 text tokens, a 3×2 image, 3 text tokens
+#[uzu_test]
+fn test_attention_prepare_yarn_mrope() {
+    let mut config = json!({
+        "type": "YARNRoPEConfig",
+        "base": 10000000.0,
+        "max_sequence_length": 524288,
+        "head_dim": 64,
+        "scaling_factor": 2.0,
+        "original_context_length": 262144,
+        "beta_fast": 32.0,
+        "beta_slow": 1.0,
+        "truncate": true,
+    });
+    let text_config: AnyRoPEConfig = serde_json::from_value(config.clone()).unwrap();
+    assert_eq!(text_config.frequency_pairs_per_axis(), None);
+    config["frequency_pairs_per_axis"] = json!([11, 11, 10]);
+    let config: AnyRoPEConfig = serde_json::from_value(config).unwrap();
+
+    let frequencies = [
+        1.0,
+        0.6042964,
+        0.36517414,
+        0.2206734,
+        0.13335215,
+        0.08058421,
+        0.048696753,
+        0.029427273,
+        0.017782794,
+        0.010746079,
+        0.0064938166,
+        0.0039241896,
+        0.0023713738,
+        0.0014330127,
+        0.00086596434,
+        0.0004905929,
+        0.0002766993,
+        0.00015526493,
+        8.660865e-5,
+        4.7975853e-5,
+        2.6356034e-5,
+        1.4334169e-5,
+        7.699632e-6,
+        4.6528603e-6,
+        2.8117067e-6,
+        1.6991041e-6,
+        1.0267624e-6,
+        6.204689e-7,
+        3.7494712e-7,
+        2.2657919e-7,
+        1.3692099e-7,
+        8.2740854e-8,
+    ];
+    let axes = [0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1];
+    let positions = [
+        [0, 0, 0],
+        [1, 1, 1],
+        [2, 2, 2],
+        [3, 3, 3],
+        [4, 4, 4],
+        [4, 4, 5],
+        [4, 4, 6],
+        [4, 5, 4],
+        [4, 5, 5],
+        [4, 5, 6],
+        [7, 7, 7],
+        [8, 8, 8],
+        [9, 9, 9],
+    ];
+    for_each_backend!(|B| {
+        let context = block_on(<B as Backend>::Context::new()).unwrap();
+        let rope = RoPE::<B>::new(&config, &context).unwrap();
+        assert!((rope.scale - 1.0693147).abs() < 1e-6);
+        for (frequency, expected) in
+            buffer_to_vec::<B, f32>(&context, &rope.inverse_frequencies).iter().zip(frequencies)
+        {
+            assert!((frequency / expected - 1.0).abs() < 1e-5, "frequency {frequency}, expected {expected}");
+        }
+        let (mut row, mut position) = (0, 0);
+        for batch in
+            [BatchTopology::flat(4), BatchTopology::image(CellGrid::new(3, 2, 1), 0..6), BatchTopology::flat(3)]
+        {
+            let arguments = rope.arguments(batch.kind(), KVCacheState::new(position, None));
+            let grid = (rope.kind(), rope.class_rows(), arguments.grid.unwrap());
+            let size = batch.size() as usize;
+            check_mrope::<B>(128, &axes, grid, arguments.position_offset, &positions[row..row + size]);
+            row += size;
+            position += batch.position_advance(batch.size());
+        }
     });
 }
