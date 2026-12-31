@@ -94,6 +94,8 @@ pub enum ScheduleError {
     LoopEntryMidBlock(u32),
     #[error("Hidden layer capture {0} is followed by a loop restart")]
     HiddenCaptureBeforeLoopRestart(u32),
+    #[error("Hidden layer capture {0} has open hyper-connection streams")]
+    HiddenCaptureOfStreams(u32),
 }
 
 impl LayerSchedule {
@@ -227,6 +229,9 @@ impl LayerSchedule {
                     if steps.get(next).is_some_and(|step| step.loop_action == Some(LoopAction::Restart)) {
                         return Err(ScheduleError::HiddenCaptureBeforeLoopRestart(target));
                     }
+                    if layers[steps[index].layer.0 as usize].leaves_streams_open() {
+                        return Err(ScheduleError::HiddenCaptureOfStreams(target));
+                    }
                     if next == steps.len()
                         && matches!(transformer_config.residual_config, AnyResidualConfig::BlockAttnResConfig(_))
                     {
@@ -239,7 +244,10 @@ impl LayerSchedule {
             }
         }
 
-        let is_additive = matches!(transformer_config.residual_config, AnyResidualConfig::AdditiveResidualConfig(_));
+        let is_additive = matches!(
+            transformer_config.residual_config,
+            AnyResidualConfig::AdditiveResidualConfig(_) | AnyResidualConfig::HyperConnectionResidualConfig(_)
+        );
         let mut entry_blocks_len = vec![0; layers.len()];
         let mut blocks_len = 0;
         let mut max_blocks_len = 0;
@@ -645,7 +653,7 @@ impl<B: Backend> Transformer<B> {
                         .restart_loop(stream.as_mut(), command_buffer)
                         .map_err(TransformerEncodeError::Backend)?;
                     if let Some(loop_norm) = &self.loop_norm {
-                        let hidden = &mut stream.downcast_mut::<AdditiveResidualStream<B>>().0;
+                        let hidden = &mut stream.downcast_mut::<AdditiveResidualStream<B>>().hidden;
                         *hidden = loop_norm
                             .encode(&*hidden, 0, batch_dim.size(), None, None, command_buffer)
                             .map_err(TransformerEncodeError::Backend)?;

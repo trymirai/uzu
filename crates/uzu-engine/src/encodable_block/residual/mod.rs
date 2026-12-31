@@ -1,6 +1,7 @@
 mod additive;
 mod block_attention;
 mod gated;
+mod hyper_connection;
 
 use std::any::Any;
 
@@ -13,6 +14,7 @@ use self::{
     additive::{AdditiveResidualConnection, AdditiveResidualHead},
     block_attention::{BlockAttnResConnection, BlockAttnResHead},
     gated::{GatedResidualConnection, GatedResidualHead},
+    hyper_connection::HyperConnection,
 };
 use crate::{
     backends::common::{Backend, Buffer, CommandBufferEncoding, gpu_types::attention_residual::ATTN_RES_MAX_SOURCES},
@@ -108,7 +110,11 @@ impl<B: Backend> dyn ResidualConnection<B> {
         context: &B::Context,
     ) -> Result<Box<dyn ResidualConnection<B>>, ResidualNewError<B>> {
         match (config, connection_config, input_rht) {
-            (AnyResidualConfig::AdditiveResidualConfig(_), None, None) => Ok(Box::new(
+            (
+                AnyResidualConfig::AdditiveResidualConfig(_) | AnyResidualConfig::HyperConnectionResidualConfig(_),
+                None,
+                None,
+            ) => Ok(Box::new(
                 AdditiveResidualConnection::new(model_dim, context, data_type).map_err(ResidualNewError::Backend)?,
             )),
             (AnyResidualConfig::GatedResidualConfig(config), None, input_rht) => {
@@ -119,6 +125,14 @@ impl<B: Backend> dyn ResidualConnection<B> {
                 BlockAttnResConnection::new(model_dim, data_type, config, connection_config, parameter_tree, context)
                     .await?,
             )),
+            (
+                AnyResidualConfig::HyperConnectionResidualConfig(config),
+                Some(AnyConnectionConfig::HyperConnectionConfig(connection_config)),
+                None,
+            ) => {
+                assert_eq!(data_type, DataType::BF16);
+                Ok(Box::new(HyperConnection::new(model_dim, config, connection_config, parameter_tree, context).await?))
+            },
             _ => Err(ResidualNewError::MismatchedConnectionConfig),
         }
     }
@@ -209,7 +223,9 @@ impl<B: Backend> dyn ResidualHead<B> {
         context: &B::Context,
     ) -> Result<Box<dyn ResidualHead<B>>, ResidualNewError<B>> {
         match config {
-            AnyResidualConfig::AdditiveResidualConfig(_) => Ok(Box::new(AdditiveResidualHead)),
+            AnyResidualConfig::AdditiveResidualConfig(_) | AnyResidualConfig::HyperConnectionResidualConfig(_) => {
+                Ok(Box::new(AdditiveResidualHead))
+            },
             AnyResidualConfig::GatedResidualConfig(config) => {
                 assert_eq!(data_type, DataType::BF16);
                 Ok(Box::new(GatedResidualHead::new(model_dim, config, parameter_tree, context).await?))

@@ -72,4 +72,11 @@ impl TransformerLayerConfig {
             Some(AnyConnectionConfig::AttnResQKVReadConfig(config)) if config.starts_block
         )
     }
+
+    pub fn leaves_streams_open(&self) -> bool {
+        matches!(
+            &self.mlp.common.connection_config,
+            Some(AnyConnectionConfig::HyperConnectionConfig(config)) if !config.closes_streams
+        )
+    }
 }

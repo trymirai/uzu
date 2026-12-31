@@ -285,6 +285,7 @@ impl<B: Backend> BlockAttnResConnection<B> {
                     !matches!(read_config.read_mode, QKVReadMode::Separate),
                 )
             },
+            AnyConnectionConfig::HyperConnectionConfig(_) => return Err(ResidualNewError::MismatchedConnectionConfig),
         };
 
         let (read_data_type, query_count) = match &reads {

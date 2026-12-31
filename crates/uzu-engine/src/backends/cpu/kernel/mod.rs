@@ -11,6 +11,7 @@ mod embedding;
 mod gated_act_mul;
 mod gated_residual;
 mod gdn;
+mod hyper_connection;
 mod linearize_tree;
 mod logit_transform;
 mod matmul;

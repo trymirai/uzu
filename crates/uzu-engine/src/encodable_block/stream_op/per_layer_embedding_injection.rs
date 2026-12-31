@@ -97,7 +97,7 @@ impl<B: Backend> StreamOp<B> for PerLayerEmbeddingInjection<B> {
         _state: Option<&mut dyn StreamOpState<B>>,
         command_buffer: &mut B::Encoder,
     ) -> Result<(), StreamOpEncodeError<B>> {
-        let stream = &mut stream.downcast_mut::<AdditiveResidualStream<B>>().0;
+        let stream = &mut stream.downcast_mut::<AdditiveResidualStream<B>>().hidden;
         let per_layer_inputs = per_layer_inputs.ok_or(StreamOpEncodeError::MissingPerLayerInputs)?;
         let row_count = batch_dim.size();
         let command_buffer = &mut *command_buffer.debug_group("per layer embedding injection");

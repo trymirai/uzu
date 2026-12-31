@@ -425,7 +425,7 @@ impl<B: Backend> DraftModel<B> {
 
         let batch_topology = BatchTopology::flat(batch_size);
 
-        let mut stream: Box<dyn ResidualStream<B>> = Box::new(AdditiveResidualStream(block_embeddings));
+        let mut stream: Box<dyn ResidualStream<B>> = Box::new(AdditiveResidualStream::new(block_embeddings));
         for (layer_index, (layer, layer_state)) in self.layers.iter().zip(state.layer_states.iter_mut()).enumerate() {
             let command_buffer = &mut *command_buffer.debug_group(&format!("layer {layer_index}"));
             layer_state.mixer.prepare(state.context_length, batch_size).map_err(DraftEncodeError::Backend)?;
@@ -439,7 +439,7 @@ impl<B: Backend> DraftModel<B> {
             )?;
         }
 
-        let stream = stream.downcast::<AdditiveResidualStream<B>>().0;
+        let stream = stream.downcast::<AdditiveResidualStream<B>>().hidden;
 
         let draft_hidden = self
             .output_norm

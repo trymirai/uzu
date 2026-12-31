@@ -15,6 +15,7 @@ pub mod gated_residual;
 pub mod gdn_conv;
 pub mod gemm;
 pub mod hadamard_order;
+pub mod hyper_connection;
 pub mod kv_cache_update;
 pub mod kv_layout;
 pub mod matmul;

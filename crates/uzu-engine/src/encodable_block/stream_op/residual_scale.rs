@@ -50,7 +50,7 @@ impl<B: Backend> StreamOp<B> for ResidualScale<B> {
         _state: Option<&mut dyn StreamOpState<B>>,
         command_buffer: &mut B::Encoder,
     ) -> Result<(), StreamOpEncodeError<B>> {
-        let stream = &mut stream.downcast_mut::<AdditiveResidualStream<B>>().0;
+        let stream = &mut stream.downcast_mut::<AdditiveResidualStream<B>>().hidden;
         let elements = batch_dim.size() * self.model_dim;
         self.scale_kernel.encode(
             None::<&B::ScratchBuffer>,

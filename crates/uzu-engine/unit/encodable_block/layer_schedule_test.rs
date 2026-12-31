@@ -325,6 +325,20 @@ fn mixer_input_capture_rejects_past_last_step() {
 }
 
 #[uzu_test]
+fn layer_output_capture_rejects_open_streams() {
+    let mut layers = layers(&[None; 2]);
+    layers[0].mlp.common.connection_config = Some(tagged(json!({
+        "type": "HyperConnectionConfig",
+        "opens_streams": false,
+        "closes_streams": false,
+    })));
+    assert_eq!(
+        schedule(layers, None, Some(HiddenCapture::LayerOutput(&[0]))).unwrap_err(),
+        ScheduleError::HiddenCaptureOfStreams(0)
+    );
+}
+
+#[uzu_test]
 fn rejects_invalid_configs() {
     use ScheduleError::*;
 
