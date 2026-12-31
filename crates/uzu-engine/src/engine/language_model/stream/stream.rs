@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use futures::executor::block_on;
+use futures_lite::future::block_on;
 use shoji::{traits::backend::chat_token::TokenStreamMetrics, types::session::vision::VisionImage};
 
 use crate::{
@@ -1053,6 +1053,14 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         command_buffer: &mut B::Encoder,
         pendings: &mut Vec<B::Pending>,
     ) -> Result<(DecoderEncodeOutput<B>, B::ConstantBuffer), LanguageModelStreamError<B>> {
+        // A queued pass keeps its input rows in memory, so at most one waits behind the running one.
+        if model.engine.context.device_capabilities().contains(DeviceCapabilities::GLOBAL_BUFFERS_CPU_ACCESSIBLE) {
+            while pendings.len() >= 2 {
+                block_on(wait(pendings.remove(0), options.timestamps.as_ref()))
+                    .map_err(LanguageModelStreamError::Backend)?;
+            }
+        }
+
         let row_count = tokens.len() as u32;
         let tokens_u32 = tokens.iter().map(|&id| id as u32).collect::<Box<[_]>>();
 

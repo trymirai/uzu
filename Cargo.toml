@@ -71,6 +71,7 @@ num-traits = "0.2.19"
 rangemap = "1.8.0"
 
 futures = "0.3.34"
+futures-lite = "2.6.1"
 blocking = "1.7.0"
 parking_lot = "0.12.5"
 
