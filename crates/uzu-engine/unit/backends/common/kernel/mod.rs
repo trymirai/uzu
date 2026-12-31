@@ -1,6 +1,7 @@
 mod activation_test;
 mod activation_transform_test;
 mod attention;
+mod candidate_selector_residuals_test;
 mod candidate_selector_test;
 mod confidence_head_test;
 mod embedding;

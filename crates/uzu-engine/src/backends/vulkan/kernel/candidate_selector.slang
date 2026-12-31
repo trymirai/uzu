@@ -104,3 +104,38 @@ func SelectCandidateTree(
     }
   }
 }
+
+// The selector's corrections of every node's candidates: the node's token, the draft row of its depth and the
+// candidate, multiplied and summed over the rank.
+[[Kernel]] [[Public]]
+func CandidateSelectorResiduals(
+  Ptr<bf16, Access.Read> hidden,
+  Ptr<bf16, Access.Read> predecessor_codebook,
+  Ptr<bf16, Access.Read> successor_codebook,
+  Ptr<uint, Access.Read> node_token_ids,
+  Ptr<uint, Access.Read> node_metadata,
+  Ptr<uint, Access.Read> candidate_ids,
+  Ptr<bf16, Access.ReadWrite> residual_logits,
+  uint rows,
+  uint candidates,
+  uint rank,
+  [[Groups("rows")]] uint row,
+  [[Threads("256")]] uint tid,
+) {
+  let invocation = subgroup_invocation();
+  let token = node_token_ids[row];
+  let depth = node_metadata[uint(MetadataIdx.Depth) * rows + row];
+  for (uint candidate = 0; candidate < candidates; candidate++) {
+    let index = row * candidates + candidate;
+    let child = candidate_ids[index];
+    var residual = 0.0;
+    for (uint component = invocation; component < rank; component += SELECTOR_THREADS) {
+      residual += predecessor_codebook[token * rank + component].toFloat() *
+        hidden[depth * rank + component].toFloat() * successor_codebook[child * rank + component].toFloat();
+    }
+    residual = workgroup_reduce<Sum<float>, SELECTOR_THREADS>(residual);
+    if (invocation == 0) {
+      residual_logits[index] = bf16.fromFloat(residual);
+    }
+  }
+}
