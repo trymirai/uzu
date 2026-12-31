@@ -111,10 +111,7 @@ pub fn candidate_selector_residuals(
     let (rows, candidates, rank) = (rows as usize, candidates as usize, rank as usize);
     for row in 0..rows {
         let (token, depth) = unsafe {
-            (
-                *node_token_ids.add(row) as usize,
-                *node_metadata.add(MetadataIdx::Depth as usize * rows + row) as usize,
-            )
+            (*node_token_ids.add(row) as usize, *node_metadata.add(MetadataIdx::Depth as usize * rows + row) as usize)
         };
         for index in row * candidates..(row + 1) * candidates {
             let residual = (0..rank)

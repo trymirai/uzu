@@ -118,9 +118,7 @@ impl Input {
         let plain = log_sum(0.0);
         let prune = self.shape.prune_noise_scale.map(|scale| (scale, log_sum(scale)));
         let mut order = scores.clone();
-        order.sort_by(|a, b| {
-            (b.1 + self.shape.noise_scale * b.2).total_cmp(&(a.1 + self.shape.noise_scale * a.2))
-        });
+        order.sort_by(|a, b| (b.1 + self.shape.noise_scale * b.2).total_cmp(&(a.1 + self.shape.noise_scale * a.2)));
         order[..self.shape.expand_width as usize]
             .iter()
             .map(|&(token, logit, noise)| Entry {

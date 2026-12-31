@@ -151,8 +151,7 @@ impl<B: Backend> TreeRounds<B> {
     ) -> Result<EncodedTree<B>, Error> {
         self.validate(shape, depth_seeds)?;
         let mut state = self.encode_root(root_token, shape, command_buffer).map_err(TreeRoundsError::Backend)?;
-        let depth_seeds =
-            command_buffer.allocate_constant_from_slice(depth_seeds).map_err(TreeRoundsError::Backend)?;
+        let depth_seeds = command_buffer.allocate_constant_from_slice(depth_seeds).map_err(TreeRoundsError::Backend)?;
         let mut head = confidence_head
             .map(|head| {
                 let step = head.encode_step(
@@ -203,15 +202,8 @@ impl<B: Backend> TreeRounds<B> {
             ..
         } = state;
         if let Some((head, step)) = head {
-            head.encode_prune(
-                step,
-                &mut packed_tree,
-                &mut frontier,
-                &slot_ancestors,
-                self.max_depth,
-                command_buffer,
-            )
-            .map_err(TreeRoundsError::ConfidenceHead)?;
+            head.encode_prune(step, &mut packed_tree, &mut frontier, &slot_ancestors, self.max_depth, command_buffer)
+                .map_err(TreeRoundsError::ConfidenceHead)?;
         }
 
         let mut readback = |source: &B::ScratchBuffer| -> Result<B::GlobalGpuBuffer, TreeRoundsError<B>> {

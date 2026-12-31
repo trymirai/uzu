@@ -51,9 +51,7 @@ impl Input {
 
     // The definition, in double precision: sum over the rank of A[token] * h[depth] * B[candidate].
     fn expected(&self) -> Vec<f64> {
-        let value = |table: &[bf16], row: u32, component: usize| {
-            table[row as usize * self.rank + component].to_f64()
-        };
+        let value = |table: &[bf16], row: u32, component: usize| table[row as usize * self.rank + component].to_f64();
         self.candidate_ids
             .iter()
             .enumerate()

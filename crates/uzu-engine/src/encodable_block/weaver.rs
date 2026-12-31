@@ -7,9 +7,7 @@ use crate::{
     backends::common::{
         Backend, Buffer, BufferMut, BufferRef, CommandBufferEncoding, Kernels,
         gpu_types::weaver::MetadataIdx,
-        kernel::{
-            AncestorAttentionKernel, AttentionArguments, AttentionInput, AttentionKernel, attention::KeyBlocks,
-        },
+        kernel::{AncestorAttentionKernel, AttentionArguments, AttentionInput, AttentionKernel, attention::KeyBlocks},
     },
     config::weaver::WeaverConfig,
     data_type::DataType,
@@ -259,7 +257,13 @@ impl<B: Backend> Weaver<B> {
                 query_codes,
                 query_scales,
                 kv_cache,
-            } = layer.encode_prefix_attention(&residual_input, &mut residual_state, &self.rope, depth, command_buffer)?;
+            } = layer.encode_prefix_attention(
+                &residual_input,
+                &mut residual_state,
+                &self.rope,
+                depth,
+                command_buffer,
+            )?;
             let cache = KVCacheState::new(0, None);
             let attention_output = layer
                 .prefix_attention
