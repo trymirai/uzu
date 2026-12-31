@@ -1,4 +1,7 @@
 {
+    "token_layout": {
+        "rules": "llama"
+    },
     "reduction": {
         "groups": [
             {

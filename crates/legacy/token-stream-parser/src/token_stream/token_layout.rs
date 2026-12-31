@@ -8,6 +8,7 @@ pub enum TokenLayoutRules {
     #[default]
     Default,
     Inkling,
+    Llama,
     Muse,
 }
 

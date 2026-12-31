@@ -20,6 +20,7 @@ use crate::chat::hanashi::{
         token_class_change::TokenClassChanges,
         token_class_rules::{DefaultTokenClassRules, TokenClassRules},
         token_class_rules_inkling::InklingTokenClassRules,
+        token_class_rules_llama::LlamaTokenClassRules,
         token_class_rules_muse::MuseTokenClassRules,
     },
     renderer::RendererConfig,
@@ -88,6 +89,7 @@ impl TokenLayoutTracker {
         let rules: Box<dyn TokenClassRules> = match config.parsing.token_layout.rules {
             TokenLayoutRules::Default => Box::new(DefaultTokenClassRules),
             TokenLayoutRules::Inkling => Box::new(InklingTokenClassRules),
+            TokenLayoutRules::Llama => Box::new(LlamaTokenClassRules),
             TokenLayoutRules::Muse => Box::new(MuseTokenClassRules),
         };
         Self::new(reduction, marker_tokens, split_marker_tokens, rules)
