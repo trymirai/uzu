@@ -1,4 +1,4 @@
-use std::{any::Any, mem};
+use std::mem;
 
 use crate::{
     backends::common::{
@@ -29,7 +29,7 @@ use crate::{
         batch_topology::BatchTopology,
         embedding_table_disk::{EmbeddingTableDisk, PendingLookup},
         linear::Linear,
-        residual::{GatedResidualStream, ResidualStream},
+        residual::GatedResidualStream,
         signs::load_legacy_signs,
         stream_op::{StreamOp, StreamOpEncodeError, StreamOpNewError, StreamOpState},
     },
@@ -445,12 +445,22 @@ impl<B: Backend> NGramInjection<B> {
 }
 
 impl<B: Backend> StreamOp<B> for NGramInjection<B> {
+    type Stream = GatedResidualStream<B>;
+    type State = NGramInjectionState<B>;
+
+    fn ngram_injection<'a>(
+        &self,
+        state: &'a mut NGramInjectionState<B>,
+    ) -> Option<(&NGramInjection<B>, &'a mut NGramInjectionState<B>)> {
+        Some((self, state))
+    }
+
     fn create_empty_state(
         &self,
         context: &B::Context,
-    ) -> Result<Option<Box<dyn StreamOpState<B>>>, B::Error> {
+    ) -> Result<Option<NGramInjectionState<B>>, B::Error> {
         let conv_state_size = size_for_shape(&[self.conv_kernel_size - 1, self.channels()], self.data_type);
-        Ok(Some(Box::new(NGramInjectionState {
+        Ok(Some(NGramInjectionState {
             history: Vec::new(),
             history_length: self.hash_config.ngram_size as usize - 1,
             pending_tokens: Vec::new(),
@@ -460,25 +470,23 @@ impl<B: Backend> StreamOp<B> for NGramInjection<B> {
             pending_conv_state: context.create_buffer_gpu(conv_state_size)?,
             suffix_status: None,
             is_empty: true,
-        })))
+        }))
     }
 
     // TODO(arch): use typestate with `Self::fill_rows`?
     fn encode(
         &self,
-        stream: &mut dyn ResidualStream<B>,
+        stream: &mut GatedResidualStream<B>,
         batch_dim: &BatchTopology<B>,
         _per_layer_inputs: Option<&B::ScratchBuffer>,
-        state: Option<&mut dyn StreamOpState<B>>,
+        state: Option<&mut NGramInjectionState<B>>,
         command_buffer: &mut B::Encoder,
     ) -> Result<(), StreamOpEncodeError<B>> {
-        let Some(state) = state.and_then(|state| (state as &mut dyn Any).downcast_mut::<NGramInjectionState<B>>())
-        else {
+        let Some(state) = state else {
             // technically, lalamo supports stateless ngram embeddings
             // by essentially throwing out its work each time
             return Err(StreamOpEncodeError::MissingState);
         };
-        let stream = stream.downcast_mut::<GatedResidualStream<B>>();
         stream.flush(&self.flush_write, batch_dim.size(), command_buffer);
         let stream = &mut stream.stream;
 

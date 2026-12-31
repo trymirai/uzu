@@ -3,7 +3,7 @@ use std::any::Any;
 use thiserror::Error;
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::encodable_block::stream_op::ngram_injection::NGramInjection;
+use crate::encodable_block::stream_op::ngram_injection::{NGramInjection, NGramInjectionState};
 use crate::{
     backends::common::Backend,
     config::{residual::AnyResidualConfig, stream_op::AnyStreamOpConfig},
@@ -62,13 +62,56 @@ pub trait StreamOpState<B: Backend>: Any + Send {
     ) -> Result<(), B::Error>;
 }
 
-pub trait StreamOp<B: Backend>: Any + Send + Sync {
+impl<B: Backend> StreamOpState<B> for () {
+    fn encode_accept(
+        &mut self,
+        _accepted_indices: &[u32],
+        _command_buffer: &mut B::Encoder,
+    ) -> Result<(), B::Error> {
+        Ok(())
+    }
+}
+
+pub trait StreamOp<B: Backend>: Send + Sync {
+    type Stream: ResidualStream<B>;
+    type State: StreamOpState<B>;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ngram_injection<'a>(
+        &self,
+        _state: &'a mut Self::State,
+    ) -> Option<(&NGramInjection<B>, &'a mut NGramInjectionState<B>)> {
+        None
+    }
+
     fn create_empty_state(
         &self,
         _context: &B::Context,
-    ) -> Result<Option<Box<dyn StreamOpState<B>>>, B::Error> {
+    ) -> Result<Option<Self::State>, B::Error> {
         Ok(None)
     }
+
+    fn encode(
+        &self,
+        stream: &mut Self::Stream,
+        batch_dim: &BatchTopology<B>,
+        per_layer_inputs: Option<&B::ScratchBuffer>,
+        state: Option<&mut Self::State>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<(), StreamOpEncodeError<B>>;
+}
+
+pub trait DynStreamOp<B: Backend>: Send + Sync {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ngram_injection<'a>(
+        &self,
+        state: &'a mut dyn StreamOpState<B>,
+    ) -> Option<(&NGramInjection<B>, &'a mut NGramInjectionState<B>)>;
+
+    fn create_empty_state(
+        &self,
+        context: &B::Context,
+    ) -> Result<Option<Box<dyn StreamOpState<B>>>, B::Error>;
 
     fn encode(
         &self,
@@ -80,7 +123,48 @@ pub trait StreamOp<B: Backend>: Any + Send + Sync {
     ) -> Result<(), StreamOpEncodeError<B>>;
 }
 
-impl<B: Backend> dyn StreamOp<B> {
+impl<B: Backend> dyn StreamOpState<B> {
+    fn downcast_mut<T: StreamOpState<B>>(&mut self) -> &mut T {
+        (self as &mut dyn Any).downcast_mut().expect("stream op state type mismatch")
+    }
+}
+
+impl<B: Backend, O: StreamOp<B>> DynStreamOp<B> for O {
+    fn create_empty_state(
+        &self,
+        context: &B::Context,
+    ) -> Result<Option<Box<dyn StreamOpState<B>>>, B::Error> {
+        Ok(O::create_empty_state(self, context)?.map(|state| Box::new(state) as Box<dyn StreamOpState<B>>))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ngram_injection<'a>(
+        &self,
+        state: &'a mut dyn StreamOpState<B>,
+    ) -> Option<(&NGramInjection<B>, &'a mut NGramInjectionState<B>)> {
+        O::ngram_injection(self, state.downcast_mut())
+    }
+
+    fn encode(
+        &self,
+        stream: &mut dyn ResidualStream<B>,
+        batch_dim: &BatchTopology<B>,
+        per_layer_inputs: Option<&B::ScratchBuffer>,
+        state: Option<&mut dyn StreamOpState<B>>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<(), StreamOpEncodeError<B>> {
+        O::encode(
+            self,
+            stream.downcast_mut(),
+            batch_dim,
+            per_layer_inputs,
+            state.map(|s| s.downcast_mut()),
+            command_buffer,
+        )
+    }
+}
+
+impl<B: Backend> dyn DynStreamOp<B> {
     pub async fn new(
         model_dim: u32,
         layer_index: u32,
@@ -90,7 +174,7 @@ impl<B: Backend> dyn StreamOp<B> {
         residual_config: &AnyResidualConfig,
         parameter_tree: ParameterTree<'_, B>,
         context: &B::Context,
-    ) -> Result<Box<dyn StreamOp<B>>, StreamOpNewError<B>> {
+    ) -> Result<Box<dyn DynStreamOp<B>>, StreamOpNewError<B>> {
         match config {
             #[cfg(not(target_arch = "wasm32"))]
             AnyStreamOpConfig::NGramInjectionConfig(config) => {

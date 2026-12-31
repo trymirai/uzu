@@ -9,8 +9,8 @@ use crate::{
         batch_topology::BatchTopology,
         linear::Linear,
         normalization::{Normalization, ShortcutMode},
-        residual::{AdditiveResidualStream, ResidualStream},
-        stream_op::{StreamOp, StreamOpEncodeError, StreamOpNewError, StreamOpState},
+        residual::AdditiveResidualStream,
+        stream_op::{StreamOp, StreamOpEncodeError, StreamOpNewError},
     },
     safetensors::ParameterTree,
 };
@@ -89,15 +89,18 @@ impl<B: Backend> PerLayerEmbeddingInjection<B> {
 }
 
 impl<B: Backend> StreamOp<B> for PerLayerEmbeddingInjection<B> {
+    type Stream = AdditiveResidualStream<B>;
+    type State = ();
+
     fn encode(
         &self,
-        stream: &mut dyn ResidualStream<B>,
+        stream: &mut AdditiveResidualStream<B>,
         batch_dim: &BatchTopology<B>,
         per_layer_inputs: Option<&B::ScratchBuffer>,
-        _state: Option<&mut dyn StreamOpState<B>>,
+        _state: Option<&mut ()>,
         command_buffer: &mut B::Encoder,
     ) -> Result<(), StreamOpEncodeError<B>> {
-        let stream = &mut stream.downcast_mut::<AdditiveResidualStream<B>>().0;
+        let stream = &mut stream.0;
         let per_layer_inputs = per_layer_inputs.ok_or(StreamOpEncodeError::MissingPerLayerInputs)?;
         let row_count = batch_dim.size();
         let command_buffer = &mut *command_buffer.debug_group("per layer embedding injection");

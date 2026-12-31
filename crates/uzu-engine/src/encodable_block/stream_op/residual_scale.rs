@@ -8,8 +8,8 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
-        residual::{AdditiveResidualStream, ResidualStream},
-        stream_op::{StreamOp, StreamOpEncodeError, StreamOpNewError, StreamOpState},
+        residual::AdditiveResidualStream,
+        stream_op::{StreamOp, StreamOpEncodeError, StreamOpNewError},
     },
     safetensors::ParameterTree,
     utils::dispatch_dtype::dispatch_dtype,
@@ -42,15 +42,18 @@ impl<B: Backend> ResidualScale<B> {
 }
 
 impl<B: Backend> StreamOp<B> for ResidualScale<B> {
+    type Stream = AdditiveResidualStream<B>;
+    type State = ();
+
     fn encode(
         &self,
-        stream: &mut dyn ResidualStream<B>,
+        stream: &mut AdditiveResidualStream<B>,
         batch_dim: &BatchTopology<B>,
         _per_layer_inputs: Option<&B::ScratchBuffer>,
-        _state: Option<&mut dyn StreamOpState<B>>,
+        _state: Option<&mut ()>,
         command_buffer: &mut B::Encoder,
     ) -> Result<(), StreamOpEncodeError<B>> {
-        let stream = &mut stream.downcast_mut::<AdditiveResidualStream<B>>().0;
+        let stream = &mut stream.0;
         let elements = batch_dim.size() * self.model_dim;
         self.scale_kernel.encode(
             None::<&B::ScratchBuffer>,

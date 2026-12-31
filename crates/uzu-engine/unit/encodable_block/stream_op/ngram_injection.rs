@@ -1,4 +1,4 @@
-use std::{any::Any, sync::Arc};
+use std::sync::Arc;
 
 use uzu_engine_macros::uzu_test;
 
@@ -10,8 +10,11 @@ use crate::{
     config::{
         linear::LinearConfig,
         normalization::{NormalizationConfig, UpcastMode},
-        residual::gated::GatedResidualConfig,
-        stream_op::ngram_injection::{NGramHashConfig, NGramInjectionConfig},
+        residual::{AnyResidualConfig, gated::GatedResidualConfig},
+        stream_op::{
+            AnyStreamOpConfig,
+            ngram_injection::{NGramHashConfig, NGramInjectionConfig},
+        },
         token_mixer::convolutions::SeparableCausalConvConfig,
     },
     data_type::DataType,
@@ -19,8 +22,8 @@ use crate::{
         batch_topology::BatchTopology,
         residual::GatedResidualStream,
         stream_op::{
-            StreamOp, StreamOpState,
-            ngram_injection::{NGramInjection, NGramInjectionState, hash, num_heads},
+            DynStreamOp, StreamOpState,
+            ngram_injection::{hash, num_heads},
         },
     },
     safetensors::ParameterLoader,
@@ -112,10 +115,10 @@ fn sines(
     (0..count).map(|i| (i as f32 * 0.37 + seed).sin()).collect()
 }
 
-/// An [`NGramInjection`] over random f32 weights on the CPU backend.
+/// A decoder stream op over synthetic f32 n-gram weights on the CPU backend.
 struct Block {
     context: Arc<<Cpu as Backend>::Context>,
-    block: NGramInjection<Cpu>,
+    block: Box<dyn DynStreamOp<Cpu>>,
 }
 
 impl Block {
@@ -187,10 +190,18 @@ impl Block {
         let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
         let block = runtime.block_on(async {
             let loader = ParameterLoader::<Cpu>::new(&path, &context).await.expect("parameter loader");
-            let block =
-                NGramInjection::new(MODEL_DIM, DataType::F32, &config, &residual_config, &loader.tree(), &context)
-                    .await
-                    .unwrap_or_else(|_| panic!("failed to load n-gram injection"));
+            let block = <dyn DynStreamOp<Cpu>>::new(
+                MODEL_DIM,
+                0,
+                1,
+                DataType::F32,
+                &AnyStreamOpConfig::NGramInjectionConfig(config),
+                &AnyResidualConfig::GatedResidualConfig(residual_config),
+                loader.tree(),
+                &context,
+            )
+            .await
+            .unwrap_or_else(|_| panic!("failed to load n-gram injection"));
             loader.assert_all_tensors_read().expect("every tensor is used");
             block
         });
@@ -205,14 +216,15 @@ impl Block {
     /// `[tokens, STREAM_WIDTH]`, then accepts `accepted`.
     fn step(
         &self,
-        state: &mut NGramInjectionState<Cpu>,
+        state: &mut dyn StreamOpState<Cpu>,
         tokens: &[u32],
         parents: Option<&[i32]>,
         accepted: &[u32],
     ) -> Vec<f32> {
         let num_tokens = tokens.len() as u32;
-        let rows = self.block.start_read(state, tokens, parents, None).finish().expect("lookup");
-        self.block.fill_rows(state, tokens, rows);
+        let (ngram, ngram_state) = self.block.ngram_injection(state).expect("n-gram injection");
+        let rows = ngram.start_read(ngram_state, tokens, parents, None).finish().expect("lookup");
+        ngram.fill_rows(ngram_state, tokens, rows);
 
         let batch_dim = match parents {
             None => BatchTopology::flat(num_tokens),
@@ -244,14 +256,15 @@ impl Block {
         command_buffer.encode_copy(&input, &mut stream);
         drop(input);
         let mut stream = GatedResidualStream::new(stream);
-        StreamOp::encode(&self.block, &mut stream, &batch_dim, None, Some(state), &mut command_buffer)
+        self.block
+            .encode(&mut stream, &batch_dim, None, Some(state), &mut command_buffer)
             .unwrap_or_else(|_| panic!("failed to encode n-gram injection"));
         command_buffer.encode_copy(&stream.stream, &mut output);
         drop(stream);
         submit_command_buffer(command_buffer);
 
         let mut command_buffer = self.context.create_command_buffer(None, None).expect("command buffer");
-        StreamOpState::encode_accept(state, accepted, &mut command_buffer).expect("accept");
+        state.encode_accept(accepted, &mut command_buffer).expect("accept");
         submit_command_buffer(command_buffer);
 
         buffer_to_vec::<Cpu, f32>(&self.context, &output)
@@ -274,21 +287,17 @@ fn test_ngram_injection_trie_accept_matches_flat_path() {
     let accepted = [0, 2, 3];
     let path = accepted.map(|node| trie_tokens[node as usize]);
 
-    let create_state = || {
-        *(StreamOp::create_empty_state(&block.block, &block.context).expect("state").expect("stateful") as Box<dyn Any>)
-            .downcast::<NGramInjectionState<Cpu>>()
-            .expect("ngram state")
-    };
+    let create_state = || block.block.create_empty_state(&block.context).expect("state").expect("stateful");
 
     let mut trie_state = create_state();
-    block.step(&mut trie_state, &[10, 20], None, &[0, 1]);
-    let trie_stream = block.step(&mut trie_state, &trie_tokens, Some(&parents), &accepted);
-    let trie_next = block.step(&mut trie_state, &[60], None, &[0]);
+    block.step(&mut *trie_state, &[10, 20], None, &[0, 1]);
+    let trie_stream = block.step(&mut *trie_state, &trie_tokens, Some(&parents), &accepted);
+    let trie_next = block.step(&mut *trie_state, &[60], None, &[0]);
 
     let mut flat_state = create_state();
-    block.step(&mut flat_state, &[10, 20], None, &[0, 1]);
-    let flat_stream = block.step(&mut flat_state, &path, None, &[0, 1, 2]);
-    let flat_next = block.step(&mut flat_state, &[60], None, &[0]);
+    block.step(&mut *flat_state, &[10, 20], None, &[0, 1]);
+    let flat_stream = block.step(&mut *flat_state, &path, None, &[0, 1, 2]);
+    let flat_next = block.step(&mut *flat_state, &[60], None, &[0]);
 
     for (position, &node) in accepted.iter().enumerate() {
         assert_eq_float::<f32>(
@@ -298,6 +307,8 @@ fn test_ngram_injection_trie_accept_matches_flat_path() {
             &format!("trie node {node} differs from position {position} of the flat path"),
         );
     }
-    assert_eq!(trie_state.history, flat_state.history, "history after accepting the path");
+    let (_, trie) = block.block.ngram_injection(&mut *trie_state).unwrap();
+    let (_, flat) = block.block.ngram_injection(&mut *flat_state).unwrap();
+    assert_eq!(trie.history, flat.history, "history after accepting the path");
     assert_eq_float::<f32>(&flat_next, &trie_next, 1e-5, "token after the accepted path");
 }

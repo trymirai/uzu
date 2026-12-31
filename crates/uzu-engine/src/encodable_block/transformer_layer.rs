@@ -1,5 +1,3 @@
-#[cfg(not(target_arch = "wasm32"))]
-use std::any::Any;
 use std::sync::Arc;
 
 use derive_more::Debug;
@@ -30,7 +28,7 @@ use crate::{
         mlp::{Mlp, MlpBlockNewError, MlpEncodeError},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         residual::{DynResidualConnection, ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput},
-        stream_op::{StreamOp, StreamOpEncodeError, StreamOpNewError, StreamOpState},
+        stream_op::{DynStreamOp, StreamOpEncodeError, StreamOpNewError, StreamOpState},
     },
     safetensors::{ParameterLoaderError, ParameterTree},
     utils::maybe_mut::MaybeMut,
@@ -123,12 +121,12 @@ pub struct LayerState<B: Backend> {
 }
 
 pub struct TransformerLayer<B: Backend> {
-    prologue: Box<[Box<dyn StreamOp<B>>]>,
+    prologue: Box<[Box<dyn DynStreamOp<B>>]>,
     pub mixer: Box<dyn DynMixer<B>>,
     mixer_sublayer: Sublayer<B>,
     pub mlp: Box<dyn Mlp<B>>,
     mlp_sublayer: Sublayer<B>,
-    epilogue: Box<[Box<dyn StreamOp<B>>]>,
+    epilogue: Box<[Box<dyn DynStreamOp<B>>]>,
 }
 
 impl<B: Backend> TransformerLayerConv<B> {
@@ -474,7 +472,7 @@ impl<B: Backend> TransformerLayer<B> {
             let mut ops = Vec::with_capacity(configs.len());
             for (index, config) in configs.iter().enumerate() {
                 ops.push(
-                    <dyn StreamOp<B>>::new(
+                    <dyn DynStreamOp<B>>::new(
                         model_dim,
                         layer_index,
                         num_layers,
@@ -565,11 +563,7 @@ impl<B: Backend> TransformerLayer<B> {
             .iter()
             .zip(states.prologue.iter_mut())
             .chain(self.epilogue.iter().zip(states.epilogue.iter_mut()))
-            .filter_map(|(op, state)| {
-                let op = (op.as_ref() as &dyn Any).downcast_ref::<NGramInjection<B>>()?;
-                let state = (state.as_deref_mut()? as &mut dyn Any).downcast_mut::<NGramInjectionState<B>>()?;
-                Some((op, state))
-            })
+            .filter_map(|(op, state)| op.ngram_injection(state.as_deref_mut()?))
     }
 
     pub fn encode(
