@@ -384,10 +384,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let mut last_chunks = prefill_token_chunks(last_tokens, batch_size, use_ngram_ramp);
         let mut final_chunk = last_chunks.pop().expect("last_tokens is non-empty");
         let prefill_end = self.model_state.transformer_state.context_length() + total_input_length as u32;
-        let new_context_length = prefill_end - final_chunk.len() as u32;
         self.model_state
             .transformer_state
-            .prepare(new_context_length, max_batch_length as u32)
+            .prepare(prefill_end - max_batch_length as u32, max_batch_length as u32)
             .map_err(LanguageModelStreamError::Backend)?;
 
         let mut command_buffer = self.start_recording("prefill")?;
