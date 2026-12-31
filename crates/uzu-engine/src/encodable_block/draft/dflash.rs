@@ -1,5 +1,5 @@
 use crate::{
-    backends::common::{Backend, BufferMut, BufferRef, CommandBufferEncoding},
+    backends::common::Backend,
     config::{dflash::DFlashDraftConfig, token_mixer::AnyTokenMixerConfig},
     data_type::DataType,
     encodable_block::{
@@ -94,14 +94,12 @@ impl<B: Backend> DFlash<B> {
     pub fn encode_block_embeddings(
         &self,
         target_embedding: &Embedding<B>,
-        target_output_token: impl BufferRef<B>,
+        root_token: u32,
         batch_size: u32,
         command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, DraftEncodeError<B>> {
-        let mut token_ids = command_buffer
-            .allocate_constant_from_slice(&vec![self.mask_token_id; batch_size as usize])
-            .map_err(DraftEncodeError::Backend)?;
-        command_buffer.encode_copy(target_output_token, token_ids.subrange_mut(..DataType::U32.size_in_bytes()));
-        Ok(target_embedding.encode_lookup(&token_ids, batch_size, command_buffer)?)
+        let mut token_ids = vec![self.mask_token_id; batch_size as usize];
+        token_ids[0] = root_token;
+        Ok(target_embedding.encode_known_lookup(&token_ids, command_buffer)?)
     }
 }

@@ -2,7 +2,7 @@ use half::bf16;
 
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
+        Backend, BufferMut, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
         kernel::TapMixKernel,
     },
     config::{
@@ -150,12 +150,12 @@ impl<B: Backend> DFlare<B> {
     pub fn encode_block_embeddings(
         &self,
         target_embedding: &Embedding<B>,
-        target_output_token: impl BufferRef<B>,
+        root_token: u32,
         batch_size: u32,
         command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, DraftEncodeError<B>> {
         let row_bytes = size_for_shape(&[self.model_dim], self.data_type);
-        let root_embedding = target_embedding.encode_lookup(target_output_token, 1, command_buffer)?;
+        let root_embedding = target_embedding.encode_known_lookup(&[root_token], command_buffer)?;
         let mut block = command_buffer
             .allocate_scratch_for_shape(&[batch_size, self.model_dim], self.data_type)
             .map_err(DraftEncodeError::Backend)?;

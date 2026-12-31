@@ -70,6 +70,7 @@ impl<B: Backend> Decoder<B> {
         config: &DecoderConfig,
         tree_budget: Option<u32>,
         hidden_capture: Option<HiddenCapture<'_>>,
+        speculator_looks_up_gpu_tokens: bool,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, DecoderError<B>> {
@@ -92,8 +93,8 @@ impl<B: Backend> Decoder<B> {
             .into());
         }
 
-        // Drafts look tokens up on the GPU, and layers before an n-gram are submitted before the tokens are known.
-        let input_on_disk = tree_budget.is_none()
+        // Layers before an n-gram are submitted before the tokens are known.
+        let input_on_disk = !speculator_looks_up_gpu_tokens
             && !config.transformer_config.layer_configs.iter().any(TransformerLayerConfig::has_ngram_embeddings);
         let (embedding, readout_input_hadamard_factors) = Embedding::new(
             config.vocab_size,

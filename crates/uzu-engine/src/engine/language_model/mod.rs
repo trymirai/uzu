@@ -102,6 +102,7 @@ impl<B: Backend> Engine<B> {
             &config.decoder_config,
             resolved_speculator.as_ref().map(|spec| spec.tree_budget()),
             resolved_speculator.as_ref().map(|spec| spec.hidden_capture()),
+            resolved_speculator.as_ref().is_some_and(|spec| spec.looks_up_gpu_tokens()),
             &weight_loader.tree().subtree("decoder"),
             self.context.as_ref(),
         )

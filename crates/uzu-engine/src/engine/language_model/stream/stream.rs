@@ -101,17 +101,6 @@ impl<B: Backend> GenerationJob<B> {
         }
     }
 
-    fn output_norm_buffer(&self) -> Option<&B::ScratchBuffer> {
-        match self {
-            Self::Pending {
-                output_norm,
-                ..
-            } => output_norm.as_ref(),
-            Self::Resolved(resolved) => resolved.output_norm_buffer.as_ref(),
-            Self::Invalid => unreachable!(),
-        }
-    }
-
     async fn resolve(
         &mut self,
         context: &B::Context,
@@ -587,31 +576,20 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             && let Some(shape) = speculator.make_shape(
                 self.model_state.max_context_length.map(|max_context_length| max_context_length - context_length),
             ) {
-            let last_batch_dim = last_job.batch_dim();
+            // TODO(perf): CPU-bubble: for the root token and its row (after a tree this is always resolved by having
+            // to wait for what tokens where emitted, so the actual bubble is in `generate`)
+            let resolved = last_job
+                .resolve(&self.model.engine.context, self.options.grammar.as_mut(), self.options.timestamps.as_ref())
+                .await?;
+            let batch_dim = &resolved.batch_dim;
+            let norm_buffer = resolved.output_norm_buffer.as_ref().unwrap();
+            let token_buffer = &resolved.output_tokens_buffer;
+            let (row, root_token) = resolved.last_output_token();
+            cpu_token = Some(root_token);
 
-            let (target_output_norm, target_output_token) = if last_batch_dim.full_accept() {
-                let norm_buffer = last_job.output_norm_buffer().unwrap();
-                let token_buffer = last_job.output_tokens_buffer();
+            let (target_output_norm, target_output_token) = if batch_dim.full_accept() {
                 (norm_buffer.subrange(..), token_buffer.subrange(..))
             } else {
-                // TODO(perf): CPU-bubble: for `accepted_indices`, to find where the root of the
-                // speculator should be (technically this is always resolved by having to wait for
-                // what tokens where emitted, so the actual bubble is in `generate`)
-                let resolved = last_job
-                    .resolve(
-                        &self.model.engine.context,
-                        self.options.grammar.as_mut(),
-                        self.options.timestamps.as_ref(),
-                    )
-                    .await?;
-                let batch_dim = &resolved.batch_dim;
-                let norm_buffer = resolved.output_norm_buffer.as_ref().unwrap();
-                let token_buffer = &resolved.output_tokens_buffer;
-
-                let (accepted_indices, _) = resolved.accepted_indices_and_input_tokens.as_ref().unwrap();
-                cpu_token = Some(resolved.last_output_token().1);
-
-                let row = (*accepted_indices.last().unwrap()) as usize;
                 let norm_row_bytes = norm_buffer.size() / batch_dim.size() as usize;
                 let token_word_bytes = DataType::U32.size_in_bytes();
                 (
@@ -622,7 +600,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
 
             let draft = speculator.encode_draft(
                 self.model_state.speculator_state.as_mut().unwrap(),
-                target_output_token,
+                root_token,
                 self.model.decoder.embedding(),
                 &shape,
                 &mut command_buffer,
@@ -726,13 +704,14 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         drop(encode_span);
 
         let mut ngram_ahead = None;
-        if self.model.decoder.has_ngram_embeddings()
+        if (self.model.decoder.has_ngram_embeddings() || decoder_output.input_rows.is_some())
             && let Some([draft_pending, trie_pending]) = speculator_pendings.take()
         {
             let wait_span = CpuSpan::start(self.options.timestamps.as_ref(), "wait for speculator");
             wait(draft_pending, self.options.timestamps.as_ref()).await.map_err(LanguageModelStreamError::Backend)?;
             // Read the guessed nodes' rows while the tree is built.
-            if let (Some(root), Some(draft)) = (cpu_token, &tree_draft)
+            if self.model.decoder.has_ngram_embeddings()
+                && let (Some(root), Some(draft)) = (cpu_token, &tree_draft)
                 && let Some((tokens, parents)) = draft
                     .guess(&self.model.engine.context, root, batch_dim.size() as usize)
                     .await
@@ -799,25 +778,25 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         }
 
         if let Some(rows) = decoder_output.input_rows.take() {
-            let token = match cpu_token {
-                Some(token) => token,
-                None => {
-                    last_job
+            let tokens = match (&trie_cpu, cpu_token) {
+                (Some((_, tokens)), _) => tokens.clone(),
+                (None, Some(token)) => vec![token],
+                (None, None) => {
+                    let resolved = last_job
                         .resolve(
                             &self.model.engine.context,
                             self.options.grammar.as_mut(),
                             self.options.timestamps.as_ref(),
                         )
-                        .await?
-                        .last_output_token()
-                        .1
+                        .await?;
+                    vec![resolved.last_output_token().1]
                 },
             };
             let _read_span = CpuSpan::start(self.options.timestamps.as_ref(), "read input embedding");
             self.model
                 .decoder
                 .embedding()
-                .read_input_rows(rows, &[token])
+                .read_input_rows(rows, &tokens)
                 .map_err(LanguageModelStreamError::EmbeddingRead)?;
         }
 

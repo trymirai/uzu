@@ -46,6 +46,8 @@ pub enum EmbeddingError<B: Backend> {
     LinearBlock(#[from] LinearBlockError<B>),
     #[error("Linear encoding error: {0}")]
     LinearEncode(#[from] LinearEncodeError<B>),
+    #[error("Input row read error: {0}")]
+    InputRowRead(#[from] io::Error),
 }
 
 enum InputTable<B: Backend> {
@@ -281,6 +283,21 @@ impl<B: Backend> Embedding<B> {
             } => table.read_rows(rows, token_ids),
             _ => unreachable!("only tables on disk have pending rows"),
         }
+    }
+
+    /// Reads the rows of an input table on disk right away.
+    pub fn encode_known_lookup(
+        &self,
+        token_ids: &[u32],
+        command_buffer: &mut B::Encoder,
+    ) -> Result<B::ScratchBuffer, EmbeddingError<B>> {
+        let batch_dim = token_ids.len() as u32;
+        if let Some((output, rows)) = self.encode_disk_lookup(batch_dim, command_buffer)? {
+            self.read_input_rows(rows, token_ids)?;
+            return Ok(output);
+        }
+        let token_ids = command_buffer.allocate_constant_from_slice(token_ids).map_err(EmbeddingError::BackendError)?;
+        self.encode_lookup(&token_ids, batch_dim, command_buffer)
     }
 
     pub fn encode_readout(

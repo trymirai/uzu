@@ -217,6 +217,11 @@ impl ResolvedDFlashTfmSpeculator {
     pub fn tree_budget(&self) -> u32 {
         self.shape.tree_budget
     }
+
+    /// A Weaver grows its tree by the tokens it picks on the GPU.
+    pub fn looks_up_gpu_tokens(&self) -> bool {
+        matches!(self.config.adapter_config(), Some(AnyDraftAdapterConfig::WeaverConfig(_)))
+    }
 }
 
 impl<B: Backend> DFlashTfmSpeculator<B> {
@@ -533,7 +538,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
     pub fn encode_draft(
         &self,
         state: &mut DraftState<B>,
-        target_output_token: impl BufferRef<B>,
+        root_token: u32,
         target_embedding: &Embedding<B>,
         shape: &DFlashTfmTreeShape,
         command_buffer: &mut B::Encoder,
@@ -541,7 +546,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         let dflash_depth = self.dflash_depth(shape)?;
         let root_position = state.context_length();
         let dflash_output =
-            self.draft.encode_draft(target_embedding, target_output_token, dflash_depth, state, command_buffer)?;
+            self.draft.encode_draft(target_embedding, root_token, dflash_depth, state, command_buffer)?;
         let candidates = self
             .adapter
             .as_ref()

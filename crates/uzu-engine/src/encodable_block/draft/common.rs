@@ -401,7 +401,7 @@ impl<B: Backend> DraftModel<B> {
     pub fn encode_draft(
         &self,
         target_embedding: &Embedding<B>,
-        target_output_token: impl BufferRef<B>,
+        root_token: u32,
         batch_size: u32,
         state: &mut DraftState<B>,
         command_buffer: &mut B::Encoder,
@@ -413,18 +413,13 @@ impl<B: Backend> DraftModel<B> {
             state.context_length + batch_size <= self.max_context_length,
             "draft block positions exceed configured RoPE capacity"
         );
-        assert_eq!(
-            target_output_token.size(),
-            DataType::U32.size_in_bytes(),
-            "target output token must be a single u32"
-        );
 
         let block_embeddings = match &self.variant {
             DraftVariant::DFlash(dflash) => {
-                dflash.encode_block_embeddings(target_embedding, target_output_token, batch_size, command_buffer)?
+                dflash.encode_block_embeddings(target_embedding, root_token, batch_size, command_buffer)?
             },
             DraftVariant::DFlare(dflare) => {
-                dflare.encode_block_embeddings(target_embedding, target_output_token, batch_size, command_buffer)?
+                dflare.encode_block_embeddings(target_embedding, root_token, batch_size, command_buffer)?
             },
         };
 
