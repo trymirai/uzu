@@ -13,7 +13,7 @@ use crate::{
         batch_topology::BatchTopology,
         linear::InputRhtParameters,
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
-        residual::{ResidualEncodeError, ResidualHead, ResidualNewError, ResidualStream},
+        residual::{AdditiveResidualStream, ResidualEncodeError, ResidualHead, ResidualNewError, ResidualStream},
         transformer_layer::{LayerState, StreamOpStates, TransformerLayer, TransformerLayerError},
     },
     safetensors::ParameterTree,
@@ -239,6 +239,7 @@ impl LayerSchedule {
             }
         }
 
+        let is_additive = matches!(transformer_config.residual_config, AnyResidualConfig::AdditiveResidualConfig(_));
         let mut entry_blocks_len = vec![0; layers.len()];
         let mut blocks_len = 0;
         let mut max_blocks_len = 0;
@@ -246,7 +247,7 @@ impl LayerSchedule {
             let layer = step.layer.0 as usize;
             let starts_block = layers[layer].starts_attention_block();
             match step.loop_action {
-                Some(LoopAction::Start) if !starts_block => {
+                Some(LoopAction::Start) if !is_additive && !starts_block => {
                     return Err(ScheduleError::LoopEntryMidBlock(step.layer.0));
                 },
                 Some(LoopAction::Start) => entry_blocks_len[layer] = blocks_len,
@@ -389,6 +390,8 @@ pub struct Transformer<B: Backend> {
     layers: Box<[TransformerLayer<B>]>,
     schedule: LayerSchedule,
     output_norm: Option<Normalization<B>>,
+    /// Additive residuals normalize the stream with the output norm before each further pass of a loop.
+    loop_norm: Option<Normalization<B>>,
     model_dim: u32,
     residual_head: Box<dyn ResidualHead<B>>,
 }
@@ -459,6 +462,24 @@ impl<B: Backend> Transformer<B> {
             (None, None) => None,
         };
 
+        let has_loop = schedule.steps.iter().any(|step| step.loop_action.is_some());
+        let loop_norm = match (residual_config, &transformer_config.output_norm_config) {
+            (AnyResidualConfig::AdditiveResidualConfig(_), Some(output_norm_config)) if has_loop => Some(
+                Normalization::new(
+                    transformer_config.model_dim,
+                    input_data_type,
+                    input_data_type,
+                    None,
+                    ShortcutMode::None,
+                    output_norm_config,
+                    &parameter_tree.subtree("output_norm"),
+                    context,
+                )
+                .await?,
+            ),
+            _ => None,
+        };
+
         let residual_head = <dyn ResidualHead<B>>::new(
             residual_config,
             schedule.block_source_capacity,
@@ -473,6 +494,7 @@ impl<B: Backend> Transformer<B> {
             layers: layers.into_boxed_slice(),
             schedule,
             output_norm,
+            loop_norm,
             model_dim: transformer_config.model_dim,
             residual_head,
         })
@@ -618,10 +640,17 @@ impl<B: Backend> Transformer<B> {
             match step.loop_action {
                 None => (),
                 Some(LoopAction::Start) => self.residual_head.start_loop(stream.as_mut()),
-                Some(LoopAction::Restart) => self
-                    .residual_head
-                    .restart_loop(stream.as_mut(), command_buffer)
-                    .map_err(TransformerEncodeError::Backend)?,
+                Some(LoopAction::Restart) => {
+                    self.residual_head
+                        .restart_loop(stream.as_mut(), command_buffer)
+                        .map_err(TransformerEncodeError::Backend)?;
+                    if let Some(loop_norm) = &self.loop_norm {
+                        let hidden = &mut stream.downcast_mut::<AdditiveResidualStream<B>>().0;
+                        *hidden = loop_norm
+                            .encode(&*hidden, 0, batch_dim.size(), None, None, command_buffer)
+                            .map_err(TransformerEncodeError::Backend)?;
+                    }
+                },
             }
 
             let layer_state = state.as_deref_mut().map(|state| {

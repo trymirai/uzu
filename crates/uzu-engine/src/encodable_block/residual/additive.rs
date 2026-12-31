@@ -85,6 +85,20 @@ impl<B: Backend> ResidualHead<B> for AdditiveResidualHead {
         Ok(Box::new(AdditiveResidualStream(embeddings)))
     }
 
+    fn start_loop(
+        &self,
+        _stream: &mut dyn ResidualStream<B>,
+    ) {
+    }
+
+    fn restart_loop(
+        &self,
+        _stream: &mut dyn ResidualStream<B>,
+        _command_buffer: &mut B::Encoder,
+    ) -> Result<(), B::Error> {
+        Ok(())
+    }
+
     fn capture_hidden_feature(
         &self,
         stream: &mut dyn ResidualStream<B>,

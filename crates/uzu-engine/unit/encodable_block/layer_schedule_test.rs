@@ -225,6 +225,27 @@ fn loop_starts_at_first_visit_and_restarts_at_jump_back() {
 }
 
 #[uzu_test]
+fn additive_loops_need_no_block_starts() {
+    let mut layers = layers(&[None; 2]);
+    for layer in &mut layers {
+        layer.mixer.common.connection_config = None;
+    }
+    let mut config = TransformerConfig {
+        residual_config: tagged(json!({ "type": "AdditiveResidualConfig" })),
+        layer_configs: layers.into(),
+        output_norm_config: None,
+        model_dim: 1,
+        hidden_dim: 1,
+        layer_order: Some([0, 1, 0, 1].into()),
+    };
+    let schedule = LayerSchedule::new(&config, None).unwrap();
+    assert_eq!(*schedule.steps, [owned(0, 0).start(), owned(1, 1), owned(0, 2).restart(), owned(1, 3)]);
+
+    config.residual_config = tagged(json!({ "type": "BlockAttnResConfig", "epsilon": 1e-6 }));
+    assert_eq!(LayerSchedule::new(&config, None).unwrap_err(), ScheduleError::LoopEntryMidBlock(0));
+}
+
+#[uzu_test]
 fn single_layer_loop_restarts_into_itself() {
     let schedule = build(&[None; 2], Some(&[0, 0, 1]), None);
 
