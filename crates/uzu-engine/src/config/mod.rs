@@ -12,6 +12,7 @@ pub mod embedding;
 pub mod linear;
 pub mod mlp;
 pub mod model;
+pub mod mtp;
 pub mod normalization;
 pub mod per_layer_embedding;
 pub mod residual;

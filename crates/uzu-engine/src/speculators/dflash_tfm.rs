@@ -13,7 +13,7 @@ use thiserror::Error;
 pub use crate::encodable_block::draft::common::DraftState;
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBufferEncoding, Context, Kernels,
+        Backend, BufferMut, BufferRef, CommandBufferEncoding, Context, Kernels,
         gpu_types::{trie::TrieNode as GpuTrieNode, weaver::CANDIDATES_MAX},
         kernel::{LinearizeChainKernel, LinearizeTreeKernel, radix_top_k_small::RadixTopKSmall},
     },
@@ -28,6 +28,7 @@ use crate::{
             common::{DraftEncodeError, DraftModel, DraftNewError, DraftOutput, DraftVariant},
             dflare::DFlare,
             dflash::DFlash,
+            mtp::Mtp,
         },
         embedding::Embedding,
         sampling::{PRng, Sampling, SamplingMethod},
@@ -132,7 +133,26 @@ pub struct TreeProposal<B: Backend> {
 }
 
 /// A draft whose tree is still to be proposed.
-pub struct TreeDraft<B: Backend> {
+pub enum TreeDraft<B: Backend> {
+    Block(BlockDraft<B>),
+    Chain(ChainDraft<B>),
+}
+
+/// Tokens drafted one by one.
+pub struct ChainDraft<B: Backend> {
+    /// The hidden state that the next token is drafted from.
+    hidden: B::ScratchBuffer,
+    tokens: Vec<B::GlobalGpuBuffer>,
+    root_position: u32,
+}
+
+impl<B: Backend> ChainDraft<B> {
+    pub fn tokens(&self) -> &[B::GlobalGpuBuffer] {
+        &self.tokens
+    }
+}
+
+pub struct BlockDraft<B: Backend> {
     dflash_output: DraftOutput<B>,
     dflash_depth: u32,
     root_position: u32,
@@ -146,7 +166,11 @@ impl<B: Backend> TreeDraft<B> {
         root: u32,
         budget: usize,
     ) -> Result<Option<(Vec<u32>, Vec<i32>)>, B::Error> {
-        let Some(candidates) = &self.candidates else {
+        let Self::Block(BlockDraft {
+            candidates: Some(candidates),
+            ..
+        }) = self
+        else {
             return Ok(None);
         };
         candidates.guess(context, root, budget).await.map(Some)
@@ -209,6 +233,9 @@ impl ResolvedDFlashTfmSpeculator {
                 }
             },
             AnySpeculatorConfig::DFlareSpeculatorConfig(config) => {
+                HiddenCapture::LayerOutput(&config.draft_config.target_layer_ids)
+            },
+            AnySpeculatorConfig::MtpSpeculatorConfig(config) => {
                 HiddenCapture::LayerOutput(&config.draft_config.target_layer_ids)
             },
         }
@@ -305,6 +332,14 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 )
                 .await?
             },
+            AnySpeculatorConfig::MtpSpeculatorConfig(config) => {
+                if readout_input_hadamard_factors.is_some() {
+                    return Err(DraftNewError::InvalidConfig("MTP drafts feed on unrotated hidden states").into());
+                }
+                let variant =
+                    DraftVariant::Mtp(Mtp::new(data_type, &config.draft_config, &draft_tree, &*context).await?);
+                DraftModel::new(variant, &config.draft_config, data_type, None, &draft_tree, &*context).await?
+            },
         };
         let draft_vocab_size = draft.vocab_size();
         if draft.model_dim() != target_embedding.model_dim() || draft_vocab_size > target_embedding.vocab_size() {
@@ -351,7 +386,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             <B::Kernels as Kernels<B>>::RadixTopKSmall::new(&*context).map_err(DFlashSpeculatorLoadError::Backend)?;
         let confidence_head_config = match &config {
             AnySpeculatorConfig::DFlashSpeculatorConfig(config) => config.confidence_head_config.as_ref(),
-            AnySpeculatorConfig::DFlareSpeculatorConfig(_) => None,
+            AnySpeculatorConfig::DFlareSpeculatorConfig(_) | AnySpeculatorConfig::MtpSpeculatorConfig(_) => None,
         };
         let confidence_head = match (confidence_head_config, &adapter) {
             (Some(head_config), Some(TreeAdapter::Weaver(weaver))) => Some(
@@ -427,13 +462,23 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
     pub fn encode_accept(
         &self,
         state: &mut DraftState<B>,
+        target_embedding: &Embedding<B>,
         target_features: &[B::ScratchBuffer],
         accepted_indices: &[u32],
+        tokens: &[u32],
         prefill_end: Option<u32>,
         command_buffer: &mut B::Encoder,
     ) -> Result<(), DFlashTreeError<B>> {
         self.draft
-            .encode_accept(target_features, accepted_indices, prefill_end, state, command_buffer)
+            .encode_accept(
+                target_embedding,
+                target_features,
+                accepted_indices,
+                tokens,
+                prefill_end,
+                state,
+                command_buffer,
+            )
             .map_err(DFlashTreeError::DFlash)
     }
 
@@ -534,17 +579,37 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         Ok(dflash_depth)
     }
 
-    /// Encodes the draft that [`Self::propose_tree`] builds a tree of `shape` from.
+    /// Encodes the draft that [`Self::propose_tree`] builds a tree of `shape` from. A chain gets its first token,
+    /// [`Self::encode_chain_token`] drafts the others.
     pub fn encode_draft(
         &self,
         state: &mut DraftState<B>,
         root_token: u32,
         target_embedding: &Embedding<B>,
         shape: &DFlashTfmTreeShape,
+        sampling_method: &SamplingMethod,
+        prng: &PRng,
         command_buffer: &mut B::Encoder,
     ) -> Result<TreeDraft<B>, DFlashTreeError<B>> {
         let dflash_depth = self.dflash_depth(shape)?;
         let root_position = state.context_length();
+        if let Some(hidden) = self.draft.encode_chain_start(state, command_buffer).map_err(DFlashTreeError::Backend)? {
+            let mut chain = ChainDraft {
+                hidden,
+                tokens: Vec::new(),
+                root_position,
+            };
+            self.encode_chain_token(
+                state,
+                &mut chain,
+                root_token,
+                target_embedding,
+                sampling_method,
+                prng,
+                command_buffer,
+            )?;
+            return Ok(TreeDraft::Chain(chain));
+        }
         let dflash_output =
             self.draft.encode_draft(target_embedding, root_token, dflash_depth, state, command_buffer)?;
         let candidates = self
@@ -564,17 +629,68 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             .transpose()
             .map_err(DFlashTreeError::Backend)?;
 
-        Ok(TreeDraft {
+        Ok(TreeDraft::Block(BlockDraft {
             dflash_output,
             dflash_depth,
             root_position,
             candidates,
-        })
+        }))
+    }
+
+    /// Drafts the token after `last_token`, the last one of `chain`.
+    pub fn encode_chain_token(
+        &self,
+        state: &mut DraftState<B>,
+        chain: &mut ChainDraft<B>,
+        last_token: u32,
+        target_embedding: &Embedding<B>,
+        sampling_method: &SamplingMethod,
+        prng: &PRng,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<(), DFlashTreeError<B>> {
+        let position = chain.root_position + chain.tokens.len() as u32;
+        let output =
+            self.draft.encode_next(target_embedding, last_token, &chain.hidden, position, state, command_buffer)?;
+
+        // The draft samples with the target's noise, so that they agree as often as their distributions do.
+        // Repetition penalties would need the tokens of the chain.
+        let sampling_method = if sampling_method.suffix_repetition_length().is_some() {
+            &SamplingMethod::Greedy
+        } else {
+            sampling_method
+        };
+        let seed = match sampling_method {
+            SamplingMethod::Greedy => None,
+            SamplingMethod::Stochastic {
+                ..
+            } => Some(
+                command_buffer
+                    .allocate_constant_from_slice(&[prng.derive(position as u64)])
+                    .map_err(DFlashTreeError::Backend)?,
+            ),
+        };
+        let token = self
+            .sampling
+            .encode(
+                &output.logits,
+                seed.as_ref(),
+                None::<&B::ConstantBuffer>,
+                None::<&B::GlobalGpuBuffer>,
+                None::<&B::ConstantBuffer>,
+                &BatchTopology::flat(1),
+                (0..1).into(),
+                sampling_method,
+                command_buffer,
+            )
+            .map_err(DFlashTreeError::Backend)?;
+        chain.tokens.push(token);
+        chain.hidden = output.draft_hidden;
+        Ok(())
     }
 
     fn encode_proposal(
         &self,
-        draft: &TreeDraft<B>,
+        draft: &BlockDraft<B>,
         target_output_norm: impl BufferRef<B>,
         target_output_token: impl BufferRef<B, Buffer = B::GlobalGpuBuffer>,
         target_embedding: &Embedding<B>,
@@ -583,7 +699,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         prng: &PRng,
         command_buffer: &mut B::Encoder,
     ) -> Result<ProposalSource<B>, DFlashTreeError<B>> {
-        let TreeDraft {
+        let BlockDraft {
             dflash_output,
             dflash_depth,
             root_position,
@@ -723,21 +839,38 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         prng: &PRng,
         command_buffer: &mut B::Encoder,
     ) -> Result<TreeProposal<B>, DFlashTreeError<B>> {
-        let source = self.encode_proposal(
-            draft,
-            target_output_norm,
-            target_output_token,
-            target_embedding,
-            &shape,
-            sampling_method,
-            prng,
-            command_buffer,
-        )?;
-        let root_position = draft.root_position;
-
         let budget = shape.tree_budget;
         let context = &*self.context;
         let word_bytes = size_of::<u32>();
+        let (source, root_position) = match draft {
+            TreeDraft::Block(block) => {
+                let source = self.encode_proposal(
+                    block,
+                    target_output_norm,
+                    target_output_token,
+                    target_embedding,
+                    &shape,
+                    sampling_method,
+                    prng,
+                    command_buffer,
+                )?;
+                (source, block.root_position)
+            },
+            TreeDraft::Chain(chain) => {
+                assert_eq!(chain.tokens.len(), budget as usize - 1, "the chain doesn't fill the tree");
+                let mut sampled =
+                    context.create_buffer_gpu(chain.tokens.len() * word_bytes).map_err(DFlashTreeError::Backend)?;
+                for (index, token) in chain.tokens.iter().enumerate() {
+                    command_buffer
+                        .encode_copy(token, (&mut sampled).subrange_mut(index * word_bytes..(index + 1) * word_bytes));
+                }
+                let source = ProposalSource::Argmax {
+                    sampled,
+                    chain_length: budget - 1,
+                };
+                (source, chain.root_position)
+            },
+        };
         let mut nodes =
             context.create_buffer_gpu(budget as usize * size_of::<GpuTrieNode>()).map_err(DFlashTreeError::Backend)?;
         let mut token_ids =

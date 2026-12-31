@@ -64,3 +64,25 @@ fn reply_after_rewind_matches_fresh_prefill() {
         assert_eq!(block_on(model.rewind(&mut state, &[&other[..], &prompt].concat())).unwrap(), None, "other prefix");
     });
 }
+
+/// `TEST_MODEL` is a model directory with a speculator.
+#[uzu_test]
+#[ignore]
+fn drafts_keep_the_reply() {
+    use LanguageModelInput::Tokens;
+
+    let model_path = get_test_model_path();
+    for_each_non_cpu_backend!(|B| {
+        let engine = block_on(Engine::<B>::new()).unwrap();
+        let mut model =
+            tokio::runtime::Runtime::new().unwrap().block_on(engine.load_language_model(&model_path)).unwrap();
+        let text = "The quick brown fox jumps over the lazy dog. ".repeat(20);
+        let prompt: Vec<u64> =
+            model.tokenizer().encode(text, false).unwrap().get_ids().iter().map(|&id| u64::from(id)).collect();
+
+        let drafted = reply(&model, &mut model.create_empty_state(Some(4096), 0).unwrap(), &[Tokens(&prompt)]);
+        assert!(model.speculator.take().is_some(), "no speculator");
+        let plain = reply(&model, &mut model.create_empty_state(Some(4096), 0).unwrap(), &[Tokens(&prompt)]);
+        assert_eq!(drafted, plain);
+    });
+}

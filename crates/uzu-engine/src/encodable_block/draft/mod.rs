@@ -3,3 +3,4 @@ pub mod common;
 pub mod dflare;
 pub mod dflash;
 pub mod hidden_unrotation;
+pub mod mtp;

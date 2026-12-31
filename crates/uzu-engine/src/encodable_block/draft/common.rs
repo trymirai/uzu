@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferMut, BufferRef, CommandBufferEncoding, Kernels,
+        Backend, Buffer, BufferMut, BufferRef, CommandBufferEncoding, Context, Kernels,
         gpu_types::embedding::EmbeddingTableKind, kernel::InputEmbeddingLookupKernel,
     },
     config::{
@@ -16,7 +16,7 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
-        draft::{dflare::DFlare, dflash::DFlash},
+        draft::{dflare::DFlare, dflash::DFlash, mtp::Mtp},
         embedding::{Embedding, EmbeddingError},
         linear::{InputRhtParameters, LinearBlockError, LinearEncodeError},
         mixer::attention::{ATTENTION_SUFFIX_CAPACITY, Attention, AttentionNewError, AttentionState},
@@ -33,6 +33,8 @@ pub const DATA_TYPE: DataType = DataType::BF16;
 
 pub struct DraftState<B: Backend> {
     layer_states: Box<[LayerState<B>]>,
+    /// The target's last hidden state and its snapshot, for MTP drafts.
+    last_hidden: Option<[B::GlobalGpuBuffer; 2]>,
     context_length: u32,
     snapshot_length: u32,
     context_capacity: u32,
@@ -54,6 +56,9 @@ impl<B: Backend> DraftState<B> {
         for state in &mut self.layer_states {
             state.mixer.encode_snapshot(command_buffer);
         }
+        if let Some([last_hidden, snapshot]) = &mut self.last_hidden {
+            command_buffer.encode_copy(&*last_hidden, snapshot);
+        }
         self.snapshot_length = self.context_length;
     }
 
@@ -63,6 +68,9 @@ impl<B: Backend> DraftState<B> {
     ) {
         for state in &mut self.layer_states {
             state.mixer.encode_restore(command_buffer);
+        }
+        if let Some([last_hidden, snapshot]) = &mut self.last_hidden {
+            command_buffer.encode_copy(&*snapshot, last_hidden);
         }
         self.context_length = self.snapshot_length;
     }
@@ -112,6 +120,7 @@ pub enum DraftEncodeError<B: Backend> {
 pub enum DraftVariant<B: Backend> {
     DFlash(DFlash<B>),
     DFlare(DFlare<B>),
+    Mtp(Mtp<B>),
 }
 
 pub struct DraftModel<B: Backend> {
@@ -263,19 +272,30 @@ impl<B: Backend> DraftModel<B> {
             .iter()
             .map(|layer| layer.create_empty_state(Some(context_capacity), context))
             .collect::<Result<Box<[_]>, B::Error>>()?;
+        let last_hidden = match &self.variant {
+            DraftVariant::Mtp(_) => {
+                let size = size_for_shape(&[self.model_dim], self.data_type);
+                Some([context.create_buffer_gpu(size)?, context.create_buffer_gpu(size)?])
+            },
+            DraftVariant::DFlash(_) | DraftVariant::DFlare(_) => None,
+        };
         Ok(DraftState {
             layer_states,
+            last_hidden,
             context_length: 0,
             snapshot_length: 0,
             context_capacity,
         })
     }
 
-    /// `prefill_end` is the context length at the end of the prefill that these rows belong to, if any.
+    /// `tokens` are the accepted ones. `prefill_end` is the context length at the end of the prefill that these rows
+    /// belong to, if any.
     pub fn encode_accept(
         &self,
+        target_embedding: &Embedding<B>,
         target_features: &[B::ScratchBuffer],
         accepted_indices: &[u32],
+        tokens: &[u32],
         prefill_end: Option<u32>,
         state: &mut DraftState<B>,
         command_buffer: &mut B::Encoder,
@@ -303,8 +323,9 @@ impl<B: Backend> DraftModel<B> {
             return Ok(());
         }
 
+        assert_eq!(target_features.len(), self.tap_count as usize, "incorrect number of captured layers");
         let packed_features = self
-            .gather_accepted_features(target_features, accepted_indices, command_buffer)
+            .gather_features(target_features, accepted_indices, command_buffer)
             .map_err(DraftEncodeError::Backend)?;
 
         // Map every cache before advancing any layer's accepted prefix.
@@ -345,6 +366,33 @@ impl<B: Backend> DraftModel<B> {
                     )?;
                 }
             },
+            DraftVariant::Mtp(mtp) => {
+                let [last_hidden, _] = state.last_hidden.as_mut().expect("MTP states keep a hidden state");
+                if state.context_length == 0 {
+                    command_buffer.encode_fill(&mut *last_hidden, 0);
+                }
+                let target_hidden = mtp
+                    .target_output_norm
+                    .encode(&packed_features, 0, num_tokens, None, None, command_buffer)
+                    .map_err(DraftEncodeError::Backend)?;
+                // A token goes with the hidden state before it, the last one waits for the next token.
+                let row_bytes = size_for_shape(&[self.model_dim], self.data_type);
+                let mut hidden = command_buffer
+                    .allocate_scratch((num_tokens as usize + 1) * row_bytes)
+                    .map_err(DraftEncodeError::Backend)?;
+                command_buffer.encode_copy(&*last_hidden, hidden.subrange_mut(..row_bytes));
+                command_buffer.encode_copy(&target_hidden, hidden.subrange_mut(row_bytes..));
+                command_buffer.encode_copy(hidden.subrange(num_tokens as usize * row_bytes..), last_hidden);
+                self.encode_mtp_rows(
+                    mtp,
+                    target_embedding,
+                    tokens,
+                    &hidden,
+                    state.context_length,
+                    state,
+                    command_buffer,
+                )?;
+            },
         }
 
         state.context_length = context_length;
@@ -371,14 +419,104 @@ impl<B: Backend> DraftModel<B> {
             .map_err(DraftEncodeError::Backend)
     }
 
-    fn gather_accepted_features(
+    /// Extends the draft layer's cache from `position` with `tokens` and the hidden state before each one.
+    fn encode_mtp_rows(
+        &self,
+        mtp: &Mtp<B>,
+        target_embedding: &Embedding<B>,
+        tokens: &[u32],
+        hidden: &B::ScratchBuffer,
+        position: u32,
+        state: &mut DraftState<B>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<B::ScratchBuffer, DraftEncodeError<B>> {
+        let row_count = tokens.len() as u32;
+        let rows = (0..row_count).collect::<Box<[u32]>>();
+        let embeddings = target_embedding.encode_known_lookup(tokens, command_buffer)?;
+        let embeddings = mtp
+            .token_norm
+            .encode(&embeddings, 0, row_count, None, None, command_buffer)
+            .map_err(DraftEncodeError::Backend)?;
+        let hidden = mtp
+            .hidden_norm
+            .encode(hidden, 0, row_count, None, None, command_buffer)
+            .map_err(DraftEncodeError::Backend)?;
+        let joined =
+            self.gather_features(&[embeddings, hidden], &rows, command_buffer).map_err(DraftEncodeError::Backend)?;
+        let input = mtp.projection.encode(joined, row_count, command_buffer)?;
+
+        let batch_topology = BatchTopology::flat(row_count);
+        let layer_state = &mut state.layer_states[0];
+        (layer_state.mixer.as_mut() as &mut dyn Any)
+            .downcast_mut::<AttentionState<B>>()
+            .expect("draft layer states must be attention states")
+            .truncate(position);
+        layer_state.mixer.prepare(position, row_count).map_err(DraftEncodeError::Backend)?;
+        let stream = self.layers[0].encode(
+            Box::new(AdditiveResidualStream::new(input)),
+            None,
+            &batch_topology,
+            Some((MaybeMut::Mut(layer_state), None)),
+            None,
+            command_buffer,
+        )?;
+        layer_state.encode_accept(&batch_topology, &rows, command_buffer).map_err(DraftEncodeError::Backend)?;
+        Ok(stream.downcast::<AdditiveResidualStream<B>>().hidden)
+    }
+
+    /// The hidden state that [`Self::encode_next`] drafts the first token from. `None` if the draft is a block.
+    pub fn encode_chain_start(
+        &self,
+        state: &DraftState<B>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<Option<B::ScratchBuffer>, B::Error> {
+        let Some([last_hidden, _]) = &state.last_hidden else {
+            return Ok(None);
+        };
+        let mut hidden = command_buffer.allocate_scratch(last_hidden.size())?;
+        command_buffer.encode_copy(last_hidden, &mut hidden);
+        Ok(Some(hidden))
+    }
+
+    /// Drafts the token after `token`, which is the root or the last drafted one, at `position`. `hidden` is the hidden
+    /// state before `token`.
+    pub fn encode_next(
+        &self,
+        target_embedding: &Embedding<B>,
+        token: u32,
+        hidden: &B::ScratchBuffer,
+        position: u32,
+        state: &mut DraftState<B>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<DraftOutput<B>, DraftEncodeError<B>> {
+        let DraftVariant::Mtp(mtp) = &self.variant else {
+            unreachable!("only MTP drafts token by token");
+        };
+        let command_buffer = &mut *command_buffer.debug_group("draft");
+        let output = self.encode_mtp_rows(mtp, target_embedding, &[token], hidden, position, state, command_buffer)?;
+        let draft_hidden =
+            self.output_norm.encode(&output, 0, 1, None, None, command_buffer).map_err(DraftEncodeError::Backend)?;
+        let logits = target_embedding.encode_readout(
+            &draft_hidden,
+            1,
+            self.vocab_size,
+            None::<&B::ScratchBuffer>,
+            false,
+            command_buffer,
+        )?;
+        Ok(DraftOutput {
+            draft_hidden,
+            logits,
+        })
+    }
+
+    fn gather_features(
         &self,
         target_features: &[B::ScratchBuffer],
         accepted_indices: &[u32],
         command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, B::Error> {
-        let layer_count = self.tap_count;
-        assert_eq!(target_features.len(), layer_count as usize, "incorrect number of captured layers");
+        let layer_count = target_features.len() as u32;
         let layer_bytes = target_features[0].size();
         let row_bytes = size_for_shape(&[self.model_dim], self.data_type);
         assert_eq!(layer_bytes % row_bytes, 0, "captured layer has a partial feature row");
@@ -447,6 +585,7 @@ impl<B: Backend> DraftModel<B> {
             DraftVariant::DFlare(dflare) => {
                 dflare.encode_block_embeddings(target_embedding, root_token, batch_size, command_buffer)?
             },
+            DraftVariant::Mtp(_) => unreachable!("MTP drafts token by token"),
         };
 
         let batch_topology = BatchTopology::flat(batch_size);

@@ -1,8 +1,8 @@
 use uzu_engine_macros::uzu_config;
 
 use crate::config::{
-    dflare::DFlareDraftConfig, linear::LinearConfig, normalization::NormalizationConfig, rope::AnyRoPEConfig,
-    transformer_layer::TransformerLayerConfig,
+    dflare::DFlareDraftConfig, linear::LinearConfig, mtp::MtpDraftConfig, normalization::NormalizationConfig,
+    rope::AnyRoPEConfig, transformer_layer::TransformerLayerConfig,
 };
 
 #[uzu_config]
@@ -79,4 +79,4 @@ macro_rules! impl_draft_config {
     )*};
 }
 
-impl_draft_config!(DFlashDraftConfig, DFlareDraftConfig);
+impl_draft_config!(DFlashDraftConfig, DFlareDraftConfig, MtpDraftConfig);

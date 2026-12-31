@@ -36,6 +36,19 @@ fn ring_accepts_append_then_wrap() {
 }
 
 #[uzu_test]
+fn truncate_drops_drafted_rows() {
+    let mut state = KVCacheState::new(0, None);
+    accept_all(&mut state, BatchTopology::image(CellGrid::new(5, 3, 1), 0..15));
+    let rope_position = state.rope_position();
+    accept_all(&mut state, BatchTopology::flat(3));
+
+    state.truncate(16);
+    assert_eq!((state.context_length(), state.rope_position()), (16, rope_position + 1));
+    state.truncate(16);
+    assert_eq!((state.context_length(), state.rope_position()), (16, rope_position + 1));
+}
+
+#[uzu_test]
 fn ring_accept_over_capacity_keeps_last() {
     let mut state = KVCacheState::new(0, Some(2));
 

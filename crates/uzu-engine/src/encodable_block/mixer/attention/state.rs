@@ -94,6 +94,16 @@ impl KVCacheState {
         self.rope_position += rope_advance;
         copies
     }
+
+    /// Drops the rows after the first `length`. They must be from flat batches.
+    fn truncate(
+        &mut self,
+        length: u32,
+    ) {
+        assert!(self.ring_capacity.is_none(), "a ring has overwritten its oldest rows");
+        self.rope_position -= self.context_length - length;
+        self.context_length = length;
+    }
 }
 
 pub struct KVCache<B: Backend> {
@@ -162,6 +172,13 @@ impl<B: Backend> AttentionState<B> {
     ) {
         self.cache.context_length += length;
         self.cache.rope_position += length;
+    }
+
+    pub fn truncate(
+        &mut self,
+        length: u32,
+    ) {
+        self.cache.truncate(length);
     }
 
     pub fn create_empty(

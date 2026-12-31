@@ -30,6 +30,7 @@ use crate::{
         state::LanguageModelState,
         stream::{LanguageModelInput, LanguageModelStreamError, LanguageModelStreamOptions},
     },
+    speculators::dflash_tfm::TreeDraft,
     trie,
     utils::{
         size_for_shape::size_for_shape,
@@ -604,15 +605,43 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 )
             };
 
-            let draft = speculator.encode_draft(
+            let mut draft = speculator.encode_draft(
                 self.model_state.speculator_state.as_mut().unwrap(),
                 root_token,
                 self.model.decoder.embedding(),
                 &shape,
+                &self.options.sampling_method,
+                &self.model_state.prng,
                 &mut command_buffer,
             )?;
 
-            let draft_pending = command_buffer.end_encoding().submit();
+            let mut draft_pending = command_buffer.end_encoding().submit();
+            // CPU-bubble: the embedding of a drafted token is looked up before the next one is drafted.
+            while let TreeDraft::Chain(chain) = &mut draft
+                && chain.tokens().len() + 1 < shape.tree_budget as usize
+            {
+                wait(draft_pending, self.options.timestamps.as_ref())
+                    .await
+                    .map_err(LanguageModelStreamError::Backend)?;
+                let last_token = self
+                    .model
+                    .engine
+                    .context
+                    .copyout::<u32>(chain.tokens().last().unwrap())
+                    .await
+                    .map_err(LanguageModelStreamError::Backend)?[0];
+                command_buffer = self.start_recording(&format!("decode {round} (draft)"))?;
+                speculator.encode_chain_token(
+                    self.model_state.speculator_state.as_mut().unwrap(),
+                    chain,
+                    last_token,
+                    self.model.decoder.embedding(),
+                    &self.options.sampling_method,
+                    &self.model_state.prng,
+                    &mut command_buffer,
+                )?;
+                draft_pending = command_buffer.end_encoding().submit();
+            }
             command_buffer = self.start_recording(&format!("decode {round} (tree)"))?;
 
             let proposal = speculator.propose_tree(
@@ -639,10 +668,11 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 .create_buffer_gpu(batch_dim.size() as usize * token_word_bytes)
                 .map_err(LanguageModelStreamError::Backend)?;
 
-            let token_range = if last_job.batch_dim().full_accept() {
+            // A speculator accepts tokens by value, which stalls the few passes without a tree.
+            let token_range = if last_job.batch_dim().full_accept() && self.model.speculator.is_none() {
                 0..token_word_bytes
             } else {
-                // Technically a CPU-bubble, but only hit at the end of context window.
+                // CPU-bubble, but only hit at the end of context window.
                 let resolved = last_job
                     .resolve(
                         &self.model.engine.context,
@@ -903,8 +933,10 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 let speculator_state = self.model_state.speculator_state.as_mut().unwrap();
                 speculator.encode_accept(
                     speculator_state,
+                    self.model.decoder.embedding(),
                     &decoder_output.hidden_features,
                     &(0..batch_dim.size()).collect::<Box<[u32]>>(),
+                    &[cpu_token.expect("passes with a speculator read the last token")],
                     None,
                     &mut command_buffer,
                 )?;
@@ -965,7 +997,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let (accepted_token_indices, accepted_input_token_ids) =
             resolved.accepted_indices_and_input_tokens.as_ref().unwrap();
         let accepted_token_indices = &accepted_token_indices[..accept_len];
-        let accepted_input_token_ids = &accepted_input_token_ids[..accept_len];
+        let accepted_input_token_ids =
+            accepted_input_token_ids[..accept_len].iter().map(|&token_id| token_id as u32).collect::<Box<[u32]>>();
 
         if target {
             self.model_state
@@ -977,8 +1010,10 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         if let Some(speculator) = self.model.speculator.as_ref() {
             speculator.encode_accept(
                 self.model_state.speculator_state.as_mut().unwrap(),
+                self.model.decoder.embedding(),
                 &resolved.hidden_features,
                 accepted_token_indices,
+                &accepted_input_token_ids,
                 None,
                 &mut command_buffer,
             )?;
@@ -987,9 +1022,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         if let Some(suffix_repetition_length) = self.options.sampling_method.suffix_repetition_length() {
             // TODO: This can be provided by a `verify_trie` kernel.
             let accepted_input_token_ids_const = command_buffer
-                .allocate_constant_from_slice(
-                    &accepted_input_token_ids.iter().map(|token_id| *token_id as u32).collect::<Box<[u32]>>(),
-                )
+                .allocate_constant_from_slice(&accepted_input_token_ids)
                 .map_err(LanguageModelStreamError::Backend)?;
 
             self.model.context_ring_update.encode(
@@ -1073,7 +1106,15 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 .map_err(LanguageModelStreamError::EmbeddingRead)?;
         }
 
-        Self::accept_prefill(model, model_state, &batch_dim, &output.hidden_features, prefill_end, command_buffer)?;
+        Self::accept_prefill(
+            model,
+            model_state,
+            &batch_dim,
+            &output.hidden_features,
+            &tokens_u32,
+            prefill_end,
+            command_buffer,
+        )?;
         model_state.tokens.extend_from_slice(tokens);
 
         if !sample && let Some(length) = options.sampling_method.suffix_repetition_length() {
@@ -1103,8 +1144,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         for start in (0..row_count).step_by(PREFILL_BATCH_SIZE as usize) {
             let length = (row_count - start).min(PREFILL_BATCH_SIZE);
 
+            let pads = vec![pad_token_id as u32; length as usize];
             if model.decoder.has_ngram_embeddings() {
-                let pads = vec![pad_token_id as u32; length as usize];
                 model
                     .decoder
                     .prepare_ngram_rows(&mut model_state.transformer_state, &pads, None)
@@ -1134,7 +1175,15 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 .map_err(DecoderError::from)?;
             drop(encode_span);
 
-            Self::accept_prefill(model, model_state, &batch_dim, &output.hidden_features, prefill_end, command_buffer)?;
+            Self::accept_prefill(
+                model,
+                model_state,
+                &batch_dim,
+                &output.hidden_features,
+                &pads,
+                prefill_end,
+                command_buffer,
+            )?;
         }
         Ok(())
     }
@@ -1144,6 +1193,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         model_state: &mut LanguageModelState<B>,
         batch_dim: &BatchTopology<B>,
         hidden_features: &[B::ScratchBuffer],
+        tokens: &[u32],
         prefill_end: u32,
         command_buffer: &mut B::Encoder,
     ) -> Result<(), LanguageModelStreamError<B>> {
@@ -1155,8 +1205,10 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         if let Some(speculator) = model.speculator.as_ref() {
             speculator.encode_accept(
                 model_state.speculator_state.as_mut().unwrap(),
+                model.decoder.embedding(),
                 hidden_features,
                 &rows,
+                tokens,
                 Some(prefill_end),
                 command_buffer,
             )?;
