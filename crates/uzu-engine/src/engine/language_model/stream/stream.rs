@@ -579,14 +579,14 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         // Speculator pass
         let context_length =
             self.model_state.transformer_state.context_length() + target_accept_len.unwrap_or(0) as u32;
+        let remaining_context = self.model_state.max_context_length.map(|max| max - context_length);
         let mut cpu_token = None;
         let mut trie_cpu = None;
         let mut tree_draft = None;
         let (batch_dim, token_ids, trie_seeds, mut speculator_pendings) = if self.propose_trie
             && let Some(speculator) = &self.model.speculator
-            && let Some(shape) = speculator.make_shape(
-                self.model_state.max_context_length.map(|max_context_length| max_context_length - context_length),
-            ) {
+            && speculator.can_draft(remaining_context)
+        {
             let last_batch_dim = last_job.batch_dim();
 
             let (target_output_norm, target_output_token) = if last_batch_dim.full_accept() {
@@ -624,7 +624,6 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 self.model_state.speculator_state.as_mut().unwrap(),
                 target_output_token,
                 self.model.decoder.embedding(),
-                &shape,
                 &mut command_buffer,
             )?;
 
@@ -636,7 +635,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 target_output_norm,
                 target_output_token,
                 self.model.decoder.embedding(),
-                shape,
+                remaining_context,
                 &self.options.sampling_method,
                 &self.model_state.prng,
                 &mut command_buffer,

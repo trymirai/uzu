@@ -1,3 +1,5 @@
+mod tree_builder;
+
 use std::{
     collections::HashMap,
     io,
@@ -13,16 +15,16 @@ use thiserror::Error;
 pub use crate::encodable_block::draft::common::DraftState;
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBufferEncoding, Context, Kernels, Subbuffer,
+        Backend, CommandBufferEncoding, Context, Kernels, Subbuffer,
         gpu_types::{trie::TrieNode as GpuTrieNode, weaver::CANDIDATES_MAX},
         kernel::{LinearizeChainKernel, LinearizeTreeKernel, radix_top_k_small::RadixTopKSmall},
     },
-    config::{AnyDraftAdapterConfig, dflash::DFlashTargetFeatureSource, speculator::AnySpeculatorConfig},
+    config::{dflash::DFlashTargetFeatureSource, speculator::AnySpeculatorConfig},
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
-        candidate_selector::{CandidateSelector, CandidateSelectorEncodeError, CandidateSelectorNewError},
-        confidence_head::{ConfidenceHead, ConfidenceHeadError},
+        candidate_selector::{CandidateSelectorEncodeError, CandidateSelectorNewError},
+        confidence_head::ConfidenceHeadError,
         draft::{
             candidates::DraftCandidates,
             common::{DraftEncodeError, DraftModel, DraftNewError, DraftOutput},
@@ -30,11 +32,12 @@ use crate::{
             dflash::DFlash,
         },
         embedding::Embedding,
-        sampling::{PRng, Sampling, SamplingMethod},
+        sampling::{PRng, SamplingMethod},
         transformer::HiddenCapture,
-        weaver::{EncodedWeaverTree, Weaver, WeaverEncodeError, WeaverNewError, WeaverTreeShape},
+        weaver::{WeaverEncodeError, WeaverNewError},
     },
     safetensors::{ParameterLoader, ParameterLoaderError},
+    speculators::dflash_tfm::tree_builder::{ProposalInputs, ProposalSource, TreeBuilder},
     utils::file,
 };
 
@@ -134,7 +137,6 @@ pub struct TreeProposal<B: Backend> {
 /// A draft whose tree is still to be proposed.
 pub struct TreeDraft<B: Backend> {
     dflash_output: DraftOutput<B>,
-    dflash_depth: u32,
     root_position: u32,
     candidates: Option<DraftCandidates<B>>,
 }
@@ -153,43 +155,15 @@ impl<B: Backend> TreeDraft<B> {
     }
 }
 
-enum ProposalSource<B: Backend> {
-    Argmax {
-        sampled: B::GlobalGpuBuffer,
-        chain_length: u32,
-    },
-    Tree {
-        packed_tree: B::GlobalGpuBuffer,
-        frontier: Option<B::GlobalGpuBuffer>,
-        tree_slot_count: u32,
-        frontier_capacity: u32,
-    },
-}
-
-enum TreeAdapter<B: Backend> {
-    Weaver(Weaver<B>),
-    Selector(CandidateSelector<B>),
-}
-
-impl<B: Backend> TreeAdapter<B> {
-    fn candidate_pool_size(&self) -> u32 {
-        match self {
-            Self::Weaver(weaver) => weaver.candidate_pool_size(),
-            Self::Selector(selector) => selector.candidate_pool_size(),
-        }
-    }
-}
-
 pub struct DFlashTfmSpeculator<B: Backend> {
     context: Arc<B::Context>,
     draft: DraftModel<B>,
-    adapter: Option<TreeAdapter<B>>,
+    builder: Box<dyn TreeBuilder<B>>,
     top_k: <B::Kernels as Kernels<B>>::RadixTopKSmall,
-    confidence_head: Option<ConfidenceHead<B>>,
-    sampling: Sampling<B>,
+    dflash_depth: u32,
+    tree_budget: u32,
     linearize_chain: [<B::Kernels as Kernels<B>>::LinearizeChainKernel; 2],
     linearize_tree: [<B::Kernels as Kernels<B>>::LinearizeTreeKernel; 2],
-    shape: DFlashTfmTreeShape,
 }
 
 pub struct ResolvedDFlashTfmSpeculator {
@@ -308,82 +282,29 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 target_vocab_size: target_embedding.vocab_size(),
             });
         }
-        let adapter = match config.adapter_config() {
-            Some(AnyDraftAdapterConfig::WeaverConfig(weaver_config)) => {
-                let weaver = Weaver::new(
-                    draft_vocab_size,
-                    weaver_config,
-                    target_embedding.readout_input_hadamard_factors(),
-                    &speculator_tree.subtree("adapter"),
-                    &*context,
-                )
-                .await?;
-                Some(TreeAdapter::Weaver(weaver))
-            },
-            Some(AnyDraftAdapterConfig::CandidateSelectorConfig(selector_config)) => {
-                let selector = CandidateSelector::new(
-                    target_embedding.model_dim(),
-                    target_embedding.vocab_size(),
-                    selector_config,
-                    target_embedding.readout_input_hadamard_factors(),
-                    &speculator_tree.subtree("adapter"),
-                    &*context,
-                )
-                .await?;
-                Some(TreeAdapter::Selector(selector))
-            },
-            Some(AnyDraftAdapterConfig::DSparkConfig(_)) => todo!("DSpark adapter"),
-            None => None,
-        };
-        if let Some(pool_size) = adapter.as_ref().map(TreeAdapter::candidate_pool_size)
-            && !(1..=CANDIDATES_MAX.min(draft_vocab_size)).contains(&pool_size)
-        {
-            return Err(DFlashSpeculatorLoadError::InvalidCandidatePoolSize(pool_size));
-        }
-        let top_k =
-            <B::Kernels as Kernels<B>>::RadixTopKSmall::new(&*context).map_err(DFlashSpeculatorLoadError::Backend)?;
-        let confidence_head_config = match &config {
-            AnySpeculatorConfig::DFlashSpeculatorConfig(config) => config.confidence_head_config.as_ref(),
-            AnySpeculatorConfig::DFlareSpeculatorConfig(_) => None,
-        };
-        let confidence_head = match (confidence_head_config, &adapter) {
-            (Some(head_config), Some(TreeAdapter::Weaver(weaver))) => Some(
-                ConfidenceHead::new(
-                    head_config,
-                    &speculator_tree.subtree("confidence_head"),
-                    target_embedding,
-                    weaver.max_depth(),
-                    &*context,
-                )
-                .await?,
-            ),
-            (Some(_), _) => return Err(DFlashSpeculatorLoadError::ConfidenceHeadWithoutWeaver),
-            (None, _) => None,
-        };
-
+        let tree_budget = shape.tree_budget;
+        let dflash_depth = shape.draft_depth(draft.block_size())?;
+        let builder = <dyn TreeBuilder<B>>::load(
+            &config,
+            shape,
+            &draft,
+            dflash_depth,
+            target_embedding,
+            &speculator_tree,
+            &context,
+        )
+        .await?;
         weight_loader.assert_all_tensors_read()?;
 
-        let sampling = Sampling::new(draft_vocab_size, data_type);
-
+        let top_k =
+            <B::Kernels as Kernels<B>>::RadixTopKSmall::new(&*context).map_err(DFlashSpeculatorLoadError::Backend)?;
         let linearize_chain = [
             <B::Kernels as Kernels<B>>::LinearizeChainKernel::new(&*context, false)
                 .map_err(DFlashSpeculatorLoadError::Backend)?,
             <B::Kernels as Kernels<B>>::LinearizeChainKernel::new(&*context, true)
                 .map_err(DFlashSpeculatorLoadError::Backend)?,
         ];
-        let tree_and_frontier_slots = match &shape.construction_method {
-            DFlashTfmTreeConstructionMethod::Weaver {
-                rounds,
-                expand_per_round,
-                expand_width,
-                ..
-            } => (1 + rounds.saturating_sub(1) * expand_per_round) * (1 + expand_width),
-            DFlashTfmTreeConstructionMethod::Selector {
-                ..
-            } => shape.tree_budget,
-            DFlashTfmTreeConstructionMethod::Argmax => 0,
-        };
-        let slots_per_thread = tree_and_frontier_slots.div_ceil(256).max(1);
+        let slots_per_thread = builder.tree_and_frontier_slots().div_ceil(256).max(1);
         let linearize_tree = [
             <B::Kernels as Kernels<B>>::LinearizeTreeKernel::new(&*context, false, slots_per_thread)
                 .map_err(DFlashSpeculatorLoadError::Backend)?,
@@ -391,19 +312,16 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 .map_err(DFlashSpeculatorLoadError::Backend)?,
         ];
 
-        let speculator = Self {
+        Ok(Self {
             context,
             draft,
-            adapter,
+            builder,
             top_k,
-            confidence_head,
-            sampling,
+            dflash_depth,
+            tree_budget,
             linearize_chain,
             linearize_tree,
-            shape,
-        };
-        speculator.dflash_depth(&speculator.shape)?;
-        Ok(speculator)
+        })
     }
 
     pub fn max_context_length(&self) -> u32 {
@@ -430,127 +348,35 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             .map_err(DFlashTreeError::DFlash)
     }
 
-    pub fn make_shape(
+    // Ranked trees never exceed the draft depth. Only Weaver rounds can still need clipping.
+    pub fn can_draft(
         &self,
         remaining_context: Option<u32>,
-    ) -> Option<DFlashTfmTreeShape> {
-        let draft_depth = self.shape.dflash_depth_override.unwrap_or(self.draft.block_size());
-        if remaining_context.is_some_and(|remaining| remaining < draft_depth.max(2)) {
-            return None;
-        }
-
-        let mut shape = self.shape.clone();
-        if let Some(remaining) = remaining_context {
-            shape.max_tree_depth = shape.max_tree_depth.min(remaining);
-            if let DFlashTfmTreeConstructionMethod::Weaver {
-                rounds,
-                ..
-            } = &mut shape.construction_method
-            {
-                *rounds = (*rounds).min(remaining);
-            }
-        }
-        Some(shape)
+    ) -> bool {
+        remaining_context.is_none_or(|remaining| remaining >= self.dflash_depth)
     }
 
-    /// The number of draft rows a tree of `shape` is built from, or why it can't be built.
-    fn dflash_depth(
-        &self,
-        shape: &DFlashTfmTreeShape,
-    ) -> Result<u32, DFlashTreeError<B>> {
-        assert!(shape.tree_budget >= 2, "tree budget needs at least a root and one draft token");
-
-        let block_size = self.draft.block_size();
-        let dflash_depth = shape.dflash_depth_override.unwrap_or(block_size);
-        if !(2..=block_size).contains(&dflash_depth) {
-            return Err(DFlashTreeError::InvalidTreeShape(format!(
-                "dflash depth {dflash_depth} is outside 2..={block_size}"
-            )));
-        }
-
-        let depth_limit = match (&shape.construction_method, &self.adapter) {
-            (DFlashTfmTreeConstructionMethod::Argmax, _) => {
-                if shape.tree_budget > dflash_depth {
-                    return Err(DFlashTreeError::InvalidTreeShape(format!(
-                        "argmax chain of {} nodes needs {} draft rows, dflash depth is {}",
-                        shape.tree_budget,
-                        shape.tree_budget - 1,
-                        dflash_depth
-                    )));
-                }
-                return Ok(dflash_depth);
-            },
-            (
-                DFlashTfmTreeConstructionMethod::Selector {
-                    noise_sigma,
-                },
-                Some(TreeAdapter::Selector(selector)),
-            ) => {
-                if shape.tree_budget > selector.max_tree_slots() {
-                    return Err(DFlashTreeError::InvalidTreeShape(format!(
-                        "tree budget {} exceeds the selector's {} slots",
-                        shape.tree_budget,
-                        selector.max_tree_slots()
-                    )));
-                }
-                if !(*noise_sigma > 0.0 && noise_sigma.is_finite()) {
-                    return Err(DFlashTreeError::InvalidTreeShape(format!(
-                        "selector noise_sigma {noise_sigma} must be positive and finite"
-                    )));
-                }
-                block_size
-            },
-            // `max_depth` counts the root; the weaver's `max_depth` counts edges.
-            (
-                DFlashTfmTreeConstructionMethod::Weaver {
-                    ..
-                },
-                Some(TreeAdapter::Weaver(weaver)),
-            ) => weaver.max_depth() + 1,
-            (method, _) => return Err(DFlashTreeError::MissingAdapter(method.clone())),
-        };
-        if !(2..=depth_limit).contains(&shape.max_tree_depth) {
-            return Err(DFlashTreeError::InvalidTreeShape(format!(
-                "tree max_depth {} is outside 2..={depth_limit}",
-                shape.max_tree_depth,
-            )));
-        }
-        if shape.max_tree_depth > dflash_depth {
-            return Err(DFlashTreeError::InvalidTreeShape(format!(
-                "tree of max_depth {} needs {} draft rows, dflash depth is {}",
-                shape.max_tree_depth,
-                shape.max_tree_depth - 1,
-                dflash_depth
-            )));
-        }
-
-        Ok(dflash_depth)
-    }
-
-    /// Encodes the draft that [`Self::propose_tree`] builds a tree of `shape` from.
     pub fn encode_draft(
         &self,
         state: &mut DraftState<B>,
         target_output_token: Subbuffer<'_, B::GlobalGpuBuffer, false>,
         target_embedding: &Embedding<B>,
-        shape: &DFlashTfmTreeShape,
         command_buffer: &mut B::Encoder,
     ) -> Result<TreeDraft<B>, DFlashTreeError<B>> {
-        let dflash_depth = self.dflash_depth(shape)?;
+        let dflash_depth = self.dflash_depth;
         let root_position = state.context_length();
         let dflash_output =
             self.draft.encode_draft(target_embedding, target_output_token, dflash_depth, state, command_buffer)?;
         let candidates = self
-            .adapter
-            .as_ref()
-            .filter(|_| shape.construction_method != DFlashTfmTreeConstructionMethod::Argmax)
-            .map(|adapter| {
+            .builder
+            .candidate_pool_size()
+            .map(|pool_size| {
                 DraftCandidates::encode(
                     &self.top_k,
                     &dflash_output.logits,
                     dflash_depth - 1,
                     self.draft.vocab_size(),
-                    adapter.candidate_pool_size(),
+                    pool_size,
                     command_buffer,
                 )
             })
@@ -559,176 +385,37 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
 
         Ok(TreeDraft {
             dflash_output,
-            dflash_depth,
             root_position,
             candidates,
         })
     }
 
-    fn encode_proposal(
-        &self,
-        draft: &TreeDraft<B>,
-        target_output_norm: impl BufferRef<B>,
-        target_output_token: impl BufferRef<B, Buffer = B::GlobalGpuBuffer>,
-        target_embedding: &Embedding<B>,
-        shape: &DFlashTfmTreeShape,
-        sampling_method: &SamplingMethod,
-        prng: &PRng,
-        command_buffer: &mut B::Encoder,
-    ) -> Result<ProposalSource<B>, DFlashTreeError<B>> {
-        let TreeDraft {
-            dflash_output,
-            dflash_depth,
-            root_position,
-            candidates,
-            ..
-        } = draft;
-
-        // The target samples argmax(l / T + G) = argmax(l + T G): the draft sees the noise scaled by T.
-        let temperature = match sampling_method {
-            SamplingMethod::Stochastic {
-                temperature: Some(temperature),
-                ..
-            } => *temperature,
-            _ => 1.0,
-        };
-        let depth_seeds = |count: u32| {
-            (0..count).map(|depth| prng.derive(*root_position as u64 + depth as u64)).collect::<Box<[u64]>>()
-        };
-
-        let source = match (&shape.construction_method, &self.adapter) {
-            (DFlashTfmTreeConstructionMethod::Argmax, _) => {
-                let chain_length = shape.tree_budget - 1;
-                let batch_topology = BatchTopology::flat(chain_length);
-                let sampled = self
-                    .sampling
-                    .encode(
-                        &dflash_output.logits,
-                        None::<&B::ConstantBuffer>,
-                        None::<&B::ConstantBuffer>,
-                        None::<&B::GlobalGpuBuffer>,
-                        None::<&B::ConstantBuffer>,
-                        &batch_topology,
-                        (0..chain_length).into(),
-                        &SamplingMethod::Greedy,
-                        command_buffer,
-                    )
-                    .map_err(DFlashTreeError::Backend)?;
-                ProposalSource::Argmax {
-                    sampled,
-                    chain_length,
-                }
-            },
-            (
-                DFlashTfmTreeConstructionMethod::Selector {
-                    noise_sigma,
-                },
-                Some(TreeAdapter::Selector(selector)),
-            ) => {
-                let noise_scale = match sampling_method {
-                    SamplingMethod::Greedy => 0.0,
-                    SamplingMethod::Stochastic {
-                        ..
-                    } => temperature / noise_sigma,
-                };
-                let packed_tree = selector.encode_tree(
-                    &dflash_output.draft_hidden,
-                    candidates.as_ref().expect("selector drafts are ranked"),
-                    target_output_token,
-                    &depth_seeds(shape.max_tree_depth - 1),
-                    shape.tree_budget,
-                    noise_scale,
-                    command_buffer,
-                )?;
-                ProposalSource::Tree {
-                    packed_tree,
-                    frontier: None,
-                    tree_slot_count: shape.tree_budget,
-                    frontier_capacity: 0,
-                }
-            },
-            (
-                DFlashTfmTreeConstructionMethod::Weaver {
-                    rounds,
-                    expand_per_round,
-                    expand_width,
-                    prune_sigma,
-                },
-                Some(TreeAdapter::Weaver(weaver)),
-            ) => {
-                let (head, prune_sigma) = match sampling_method {
-                    SamplingMethod::Greedy => (None, None),
-                    SamplingMethod::Stochastic {
-                        ..
-                    } => match &self.confidence_head {
-                        Some(head) => (Some(head), None),
-                        None => (None, *prune_sigma),
-                    },
-                };
-                let weaver_shape = WeaverTreeShape {
-                    tree_budget: shape.tree_budget,
-                    max_depth: shape.max_tree_depth,
-                    dflash_depth: *dflash_depth,
-                    rounds: *rounds,
-                    expand_per_round: *expand_per_round,
-                    expand_width: *expand_width,
-                    noise_scale: temperature,
-                    prune_noise_scale: prune_sigma.map(|sigma| temperature / sigma),
-                };
-                let tree_slot_count = weaver_shape.slot_count();
-                let frontier_capacity = tree_slot_count * weaver_shape.expand_width;
-                let EncodedWeaverTree {
-                    packed_tree,
-                    frontier,
-                } = weaver.encode_tree(
-                    target_output_norm,
-                    &dflash_output.draft_hidden,
-                    target_embedding,
-                    candidates.as_ref().expect("weaver drafts are ranked"),
-                    &depth_seeds(weaver.max_depth()),
-                    target_output_token,
-                    weaver_shape,
-                    head,
-                    command_buffer,
-                )?;
-                ProposalSource::Tree {
-                    packed_tree,
-                    frontier: Some(frontier),
-                    tree_slot_count,
-                    frontier_capacity,
-                }
-            },
-            (method, _) => return Err(DFlashTreeError::MissingAdapter(method.clone())),
-        };
-
-        Ok(source)
-    }
-
-    /// Encodes the tree of `shape` over `draft`, which [`Self::encode_draft`] encoded for the same shape.
     pub fn propose_tree(
         &self,
         draft: &TreeDraft<B>,
-        target_output_norm: impl BufferRef<B>,
-        target_output_token: impl BufferRef<B, Buffer = B::GlobalGpuBuffer>,
+        target_output_norm: Subbuffer<'_, B::ScratchBuffer, false>,
+        target_output_token: Subbuffer<'_, B::GlobalGpuBuffer, false>,
         target_embedding: &Embedding<B>,
-        shape: DFlashTfmTreeShape,
+        remaining_context: Option<u32>,
         sampling_method: &SamplingMethod,
         prng: &PRng,
         command_buffer: &mut B::Encoder,
     ) -> Result<TreeProposal<B>, DFlashTreeError<B>> {
-        let source = self.encode_proposal(
-            draft,
-            target_output_norm,
-            target_output_token,
-            target_embedding,
-            &shape,
-            sampling_method,
-            prng,
+        let source = self.builder.encode_proposal(
+            ProposalInputs {
+                draft,
+                target_output_norm,
+                target_output_token,
+                target_embedding,
+                remaining_context,
+                sampling_method,
+                prng,
+            },
             command_buffer,
         )?;
         let root_position = draft.root_position;
 
-        let budget = shape.tree_budget;
+        let budget = self.tree_budget;
         let context = &*self.context;
         let word_bytes = size_of::<u32>();
         let mut nodes =
@@ -766,12 +453,13 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 frontier,
                 tree_slot_count,
                 frontier_capacity,
+                max_depth,
             } => {
                 // The linearize kernel's scratch: one selection-state word per
                 // tree slot, then the DFS emission stack.
                 let total_slots = (*tree_slot_count + *frontier_capacity) as usize;
                 let mut stack = command_buffer
-                    .allocate_scratch((total_slots + 3 * (shape.max_tree_depth as usize + 2)) * word_bytes)
+                    .allocate_scratch((total_slots + 3 * (*max_depth as usize + 2)) * word_bytes)
                     .map_err(DFlashTreeError::Backend)?;
                 self.linearize_tree[usize::from(with_seeds)].encode(
                     packed_tree,
