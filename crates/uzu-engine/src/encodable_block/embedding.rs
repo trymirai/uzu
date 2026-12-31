@@ -1,8 +1,10 @@
-use std::sync::Arc;
+use std::{io, sync::Arc};
 
 use derive_more::Debug;
 use thiserror::Error;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::encodable_block::input_table_disk::InputTableDisk;
 use crate::{
     backends::common::{
         Backend, BufferRef, CommandBufferEncoding, Kernels,
@@ -46,6 +48,16 @@ pub enum EmbeddingError<B: Backend> {
     LinearEncode(#[from] LinearEncodeError<B>),
 }
 
+enum InputTable<B: Backend> {
+    Gpu(EmbeddingTable<B>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Disk(InputTableDisk<B>),
+}
+
+/// Constants that an encoded lookup reads and [`Embedding::read_input_rows`] fills. A command buffer can't be submitted
+/// before that.
+pub struct PendingInputRows<B: Backend>(pub(super) [B::ConstantBuffer; 3]);
+
 enum EmbeddingTying<B: Backend> {
     Tied {
         table: EmbeddingTable<B>,
@@ -53,7 +65,7 @@ enum EmbeddingTying<B: Backend> {
         readout: <B::Kernels as Kernels<B>>::MatmulKernel,
     },
     Untied {
-        input_table: EmbeddingTable<B>,
+        input_table: InputTable<B>,
         output: OutputStack<B>,
     },
 }
@@ -94,11 +106,13 @@ impl<B: Backend> Embedding<B> {
         }
     }
 
+    /// `input_on_disk`: the caller reads an untied integer input table with [`Self::encode_disk_lookup`].
     pub async fn new(
         vocab_size: u32,
         model_dim: u32,
         data_type: DataType,
         embedding_config: &AnyEmbeddingConfig,
+        input_on_disk: bool,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<(Self, Option<Arc<B::GlobalGpuBuffer>>), EmbeddingError<B>> {
@@ -116,8 +130,24 @@ impl<B: Backend> Embedding<B> {
             },
             AnyEmbeddingConfig::UntiedEmbeddingConfig(_) => {
                 let input_embedding_tree = parameter_tree.subtree("input_embedding");
-                let input_table =
-                    EmbeddingTable::load(vocab_size, model_dim, data_type, &input_embedding_tree, context).await?;
+                #[cfg(not(target_arch = "wasm32"))]
+                let disk_table = if input_on_disk {
+                    InputTableDisk::load(vocab_size, model_dim, data_type, &input_embedding_tree, context)?
+                        .map(InputTable::Disk)
+                } else {
+                    None
+                };
+                #[cfg(target_arch = "wasm32")]
+                let disk_table = {
+                    let _ = input_on_disk;
+                    None
+                };
+                let input_table = match disk_table {
+                    Some(table) => table,
+                    None => InputTable::Gpu(
+                        EmbeddingTable::load(vocab_size, model_dim, data_type, &input_embedding_tree, context).await?,
+                    ),
+                };
                 let output_embedding_tree = parameter_tree.subtree("output_embedding");
                 let output_embedding_spec = output_embedding_tree.metadata("spec")?;
                 if let AnyWeightMatrixSpec::HybridSpec(hybrid) = &output_embedding_spec {
@@ -199,15 +229,58 @@ impl<B: Backend> Embedding<B> {
                 ..
             } => table,
             EmbeddingTying::Untied {
-                input_table,
+                input_table: InputTable::Gpu(table),
                 ..
-            } => input_table,
+            } => table,
+            #[cfg(not(target_arch = "wasm32"))]
+            EmbeddingTying::Untied {
+                input_table: InputTable::Disk(_),
+                ..
+            } => unreachable!("tables on disk are read with `encode_disk_lookup`"),
         };
         table
             .encode_lookup(token_ids, &mut output, batch_dim, self.input_scale, command_buffer)
             .map_err(EmbeddingError::BackendError)?;
 
         Ok(output)
+    }
+
+    /// `None` if the input table is in memory.
+    pub fn encode_disk_lookup(
+        &self,
+        batch_dim: u32,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<Option<(B::ScratchBuffer, PendingInputRows<B>)>, EmbeddingError<B>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let EmbeddingTying::Untied {
+            input_table: InputTable::Disk(table),
+            ..
+        } = &self.tying
+        {
+            let mut output = command_buffer
+                .allocate_scratch_for_shape(&[batch_dim, self.model_dim], self.data_type)
+                .map_err(EmbeddingError::BackendError)?;
+            let rows = table
+                .encode_lookup(&mut output, batch_dim, self.input_scale, command_buffer)
+                .map_err(EmbeddingError::BackendError)?;
+            return Ok(Some((output, rows)));
+        }
+        Ok(None)
+    }
+
+    pub fn read_input_rows(
+        &self,
+        rows: PendingInputRows<B>,
+        token_ids: &[u32],
+    ) -> io::Result<()> {
+        match &self.tying {
+            #[cfg(not(target_arch = "wasm32"))]
+            EmbeddingTying::Untied {
+                input_table: InputTable::Disk(table),
+                ..
+            } => table.read_rows(rows, token_ids),
+            _ => unreachable!("only tables on disk have pending rows"),
+        }
     }
 
     pub fn encode_readout(

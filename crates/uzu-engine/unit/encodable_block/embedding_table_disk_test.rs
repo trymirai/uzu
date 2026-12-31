@@ -11,6 +11,7 @@ use uzu_engine_macros::uzu_test;
 
 use crate::{
     backends::cpu::Cpu,
+    data_type::DataType,
     encodable_block::embedding_table_disk::EmbeddingTableDisk,
     safetensors::{ParameterLoader, ParameterLoaderError},
     tests::helpers::create_context,
@@ -45,8 +46,13 @@ fn load_table(name: &str) -> (EmbeddingTableDisk, PathBuf) {
     let runtime = Runtime::new().expect("tokio runtime");
     let table = runtime.block_on(async {
         let loader = ParameterLoader::<Cpu>::new(&path, &context).await.expect("parameter loader");
-        let table = EmbeddingTableDisk::load(NUM_ROWS, ROW_SIZE, &loader.tree().subtree("ngram_embedding"))
-            .expect("load table");
+        let table = EmbeddingTableDisk::load(
+            "records",
+            [NUM_ROWS, ROW_SIZE as u32],
+            DataType::U8,
+            &loader.tree().subtree("ngram_embedding"),
+        )
+        .expect("load table");
         loader.assert_all_tensors_read().expect("claim marks the tensor as read");
         table
     });
@@ -109,7 +115,7 @@ fn load_rejects_wrong_shape_without_claiming() {
     runtime.block_on(async {
         let loader = ParameterLoader::<Cpu>::new(&path, &context).await.expect("parameter loader");
         let tree = loader.tree().subtree("ngram_embedding");
-        let result = EmbeddingTableDisk::load(NUM_ROWS, ROW_SIZE + 1, &tree);
+        let result = EmbeddingTableDisk::load("records", [NUM_ROWS, ROW_SIZE as u32 + 1], DataType::U8, &tree);
         assert!(matches!(result, Err(ParameterLoaderError::InvalidTensor { .. })));
         assert!(
             matches!(loader.assert_all_tensors_read(), Err(ParameterLoaderError::UnreadTensors(_))),

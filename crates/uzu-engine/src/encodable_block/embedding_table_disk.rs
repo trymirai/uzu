@@ -4,10 +4,10 @@ use crate::{
     backends::Backend,
     data_type::DataType,
     safetensors::{DiskArray, ParameterLoaderError, ParameterTree},
-    utils::file::PendingRead,
+    utils::{file::PendingRead, size_for_shape::size_for_shape},
 };
 
-/// Like [`EmbeddingTable`](super::embedding_table::EmbeddingTable), but stored on disk (used for ngram embeddings).
+/// Like [`EmbeddingTable`](super::embedding_table::EmbeddingTable), but stored on disk, one tensor at a time.
 pub struct EmbeddingTableDisk {
     records: DiskArray,
     num_rows: u32,
@@ -16,23 +16,27 @@ pub struct EmbeddingTableDisk {
 
 impl EmbeddingTableDisk {
     pub fn load<B: Backend>(
-        num_rows: u32,
-        row_size: usize,
+        name: &str,
+        [num_rows, columns]: [u32; 2],
+        data_type: DataType,
         tree: &ParameterTree<'_, B>,
     ) -> Result<Self, ParameterLoaderError<B>> {
-        let records = tree.claim("records", &[num_rows, row_size as u32], DataType::U8)?;
         Ok(Self {
-            records,
+            records: tree.claim(name, &[num_rows, columns], data_type)?,
             num_rows,
-            row_size,
+            row_size: size_for_shape(&[columns], data_type),
         })
+    }
+
+    pub fn row_size(&self) -> usize {
+        self.row_size
     }
 
     fn row_range(
         &self,
         id: u32,
     ) -> Range<u64> {
-        assert!(id < self.num_rows, "n-gram id {id} out of range for a table with {} rows", self.num_rows);
+        assert!(id < self.num_rows, "row {id} out of range for a table with {} rows", self.num_rows);
         let start = id as u64 * self.row_size as u64;
         start..start + self.row_size as u64
     }

@@ -86,7 +86,10 @@ fn run_single_pass<B: Backend>(
     let pass = decoder
         .begin(&token_ids, &topology, Some(output_range.into()), &mut cb)
         .unwrap_or_else(|e| panic!("decoder.begin: {e}"));
-    let _ = decoder.finish(pass, &topology, state, &mut cb).unwrap_or_else(|e| panic!("decoder.finish: {e}"));
+    let output = decoder.finish(pass, &topology, state, &mut cb).unwrap_or_else(|e| panic!("decoder.finish: {e}"));
+    if let Some(rows) = output.input_rows {
+        decoder.embedding().read_input_rows(rows, tokens).unwrap();
+    }
     if let Some(read) = ngram_read {
         decoder.finish_ngram_read(state, read).unwrap();
     }

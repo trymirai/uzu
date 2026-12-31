@@ -5,11 +5,11 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{Backend, BufferRef, kernel::delta_net_tree_verify::GDN_MAX_TREE_SIZE},
-    config::{decoder::DecoderConfig, token_mixer::AnyTokenMixerConfig},
+    config::{decoder::DecoderConfig, token_mixer::AnyTokenMixerConfig, transformer_layer::TransformerLayerConfig},
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
-        embedding::{Embedding, EmbeddingError},
+        embedding::{Embedding, EmbeddingError, PendingInputRows},
         mixer::{MixerNewError, delta_net::DeltaNetNewError},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         per_layer_embedding::{PerLayerEmbedding, PerLayerEmbeddingError},
@@ -49,12 +49,15 @@ pub struct DecoderEncodeOutput<B: Backend> {
     pub logits: Option<B::ScratchBuffer>,
     pub hidden_features: Box<[B::ScratchBuffer]>,
     pub final_hidden: Option<B::ScratchBuffer>,
+    /// Fill with [`Embedding::read_input_rows`] before submitting the pass.
+    pub input_rows: Option<PendingInputRows<B>>,
 }
 
 /// See [`Decoder::begin`].
 pub struct DecoderPass<B: Backend> {
     transformer: TransformerPass<B>,
     per_layer_inputs: Option<B::ScratchBuffer>,
+    input_rows: Option<PendingInputRows<B>>,
 }
 
 impl<B: Backend> Decoder<B> {
@@ -89,11 +92,15 @@ impl<B: Backend> Decoder<B> {
             .into());
         }
 
+        // Drafts look tokens up on the GPU, and layers before an n-gram are submitted before the tokens are known.
+        let input_on_disk = tree_budget.is_none()
+            && !config.transformer_config.layer_configs.iter().any(TransformerLayerConfig::has_ngram_embeddings);
         let (embedding, readout_input_hadamard_factors) = Embedding::new(
             config.vocab_size,
             config.transformer_config.model_dim,
             data_type,
             &config.embedding_config,
+            input_on_disk,
             &parameter_tree.subtree("embedding"),
             context,
         )
@@ -183,7 +190,10 @@ impl<B: Backend> Decoder<B> {
         output_range: Option<Range<u32>>,
         command_buffer: &mut B::Encoder,
     ) -> Result<DecoderPass<B>, DecoderError<B>> {
-        let embedded = self.embedding.encode_lookup(token_ids, batch_dim.size(), command_buffer)?;
+        let (embedded, input_rows) = match self.embedding.encode_disk_lookup(batch_dim.size(), command_buffer)? {
+            Some((embedded, rows)) => (embedded, Some(rows)),
+            None => (self.embedding.encode_lookup(token_ids, batch_dim.size(), command_buffer)?, None),
+        };
         let embedded = if let Some(embedding_norm) = &self.embedding_norm {
             embedding_norm
                 .encode(&embedded, 0, batch_dim.size(), None, None, command_buffer)
@@ -203,6 +213,7 @@ impl<B: Backend> Decoder<B> {
         Ok(DecoderPass {
             transformer,
             per_layer_inputs,
+            input_rows,
         })
     }
 
@@ -217,6 +228,7 @@ impl<B: Backend> Decoder<B> {
         let DecoderPass {
             transformer,
             per_layer_inputs,
+            input_rows,
         } = pass;
         let transformer = self.transformer.encode_pre_ngram(
             transformer,
@@ -229,6 +241,7 @@ impl<B: Backend> Decoder<B> {
         Ok(DecoderPass {
             transformer,
             per_layer_inputs,
+            input_rows,
         })
     }
 
@@ -242,6 +255,7 @@ impl<B: Backend> Decoder<B> {
         let DecoderPass {
             transformer,
             per_layer_inputs,
+            input_rows,
         } = pass;
         let output_range = transformer.output_range();
         let transformer_output =
@@ -265,6 +279,7 @@ impl<B: Backend> Decoder<B> {
             logits,
             hidden_features: transformer_output.hidden_features,
             final_hidden: transformer_output.output,
+            input_rows,
         })
     }
 

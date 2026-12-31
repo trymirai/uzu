@@ -55,6 +55,7 @@ impl<B: Backend> Classifier<B> {
             config.transformer_config.model_dim,
             data_type,
             &config.embedding_config,
+            false,
             &parameter_tree.subtree("embedding"),
             context,
         )

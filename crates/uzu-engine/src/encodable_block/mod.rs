@@ -11,6 +11,8 @@ pub mod embedding;
 pub mod embedding_table;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod embedding_table_disk;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod input_table_disk;
 pub mod linear;
 pub mod mixer;
 pub mod mlp;

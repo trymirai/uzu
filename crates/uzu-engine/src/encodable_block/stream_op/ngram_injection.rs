@@ -313,7 +313,8 @@ impl<B: Backend> NGramInjection<B> {
             None => size_for_shape(&[1, row_dim], data_type),
             Some(records) => records.code_bytes + records.scale_bytes + records.correction_bytes,
         };
-        let ngram_embedding = EmbeddingTableDisk::load(num_rows, record_bytes, records_tree)?;
+        let ngram_embedding =
+            EmbeddingTableDisk::load("records", [num_rows, record_bytes as u32], DataType::U8, records_tree)?;
         let key_projection = <dyn Linear<B>>::new(
             config.embedding_dim,
             stream_count * model_dim,

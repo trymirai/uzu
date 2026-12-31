@@ -73,6 +73,9 @@ fn logits<B: Backend>(
 
         let pass = model.decoder.begin(&token_ids, &topology, Some((0..rows).into()), &mut command_buffer)?;
         let output = model.decoder.finish(pass, &topology, &mut state, &mut command_buffer)?;
+        if let Some(rows) = output.input_rows {
+            model.decoder.embedding().read_input_rows(rows, chunk).unwrap();
+        }
 
         state
             .encode_accept(&topology, &(0..rows).collect::<Box<[u32]>>(), &mut command_buffer)

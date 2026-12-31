@@ -105,7 +105,7 @@ fn load<B: Backend>(
     std::fs::write(&path, [&(header.len() as u64).to_le_bytes()[..], &header, &data].concat()).unwrap();
     let loader = block_on(ParameterLoader::<B>::new(&path, context)).unwrap();
     std::fs::remove_file(path).unwrap();
-    let (embedding, _) = block_on(Embedding::new(VOCAB, DIM, DataType::F32, &config, &loader.tree(), context))?;
+    let (embedding, _) = block_on(Embedding::new(VOCAB, DIM, DataType::F32, &config, false, &loader.tree(), context))?;
     loader.assert_all_tensors_read()?;
     Ok(embedding)
 }
