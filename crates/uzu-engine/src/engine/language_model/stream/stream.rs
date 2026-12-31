@@ -37,6 +37,14 @@ use crate::{
     },
 };
 
+/// Prompt rows per pass. Scratch memory grows with it, and more than 1024 is not faster on an M5 Pro.
+const PREFILL_BATCH_SIZE: u32 = 1024;
+
+// NOTE: this is required for attention correctness (hardcoded suffix
+// capacity). This is really bad design, attention should be rewritten to
+// allow on-demand suffix length
+const _: () = assert!(PREFILL_BATCH_SIZE <= ATTENTION_SUFFIX_CAPACITY);
+
 pub struct LanguageModelStream<'a, B: Backend> {
     submitter: StreamEnqueuer<'a, B>,
     job: Option<GenerationJob<B>>,
@@ -329,10 +337,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let _capture_span = CAPTURE_MATCHER.capture::<B>(&self.model.engine.context, "prefill")?;
         let _span = CpuSpan::start(self.options.timestamps.as_ref(), "prefill");
 
-        // NOTE: this is required for attention correctness (hardcoded suffix
-        // capacity). This is really bad design, attention should be rewritten to
-        // allow on-demand suffix length
-        let batch_size = ATTENTION_SUFFIX_CAPACITY as usize;
+        let batch_size = PREFILL_BATCH_SIZE as usize;
         let use_ngram_ramp = self.model.decoder.has_ngram_embeddings();
 
         let mut total_input_length = 0;
@@ -1094,8 +1099,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
 
         let row_count = image.grid.cell_count();
         let row_size = image.embeddings.size() / row_count as usize;
-        for start in (0..row_count).step_by(ATTENTION_SUFFIX_CAPACITY as usize) {
-            let length = (row_count - start).min(ATTENTION_SUFFIX_CAPACITY);
+        for start in (0..row_count).step_by(PREFILL_BATCH_SIZE as usize) {
+            let length = (row_count - start).min(PREFILL_BATCH_SIZE);
 
             if model.decoder.has_ngram_embeddings() {
                 let pads = vec![pad_token_id as u32; length as usize];
