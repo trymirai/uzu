@@ -29,7 +29,7 @@ use crate::{
         mixer::{DynMixer, MixerEncodeError, MixerNewError, MixerState},
         mlp::{Mlp, MlpBlockNewError, MlpEncodeError},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
-        residual::{ResidualConnection, ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput},
+        residual::{DynResidualConnection, ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput},
         stream_op::{StreamOp, StreamOpEncodeError, StreamOpNewError, StreamOpState},
     },
     safetensors::{ParameterLoaderError, ParameterTree},
@@ -95,7 +95,7 @@ struct Sublayer<B: Backend> {
     conv: Option<TransformerLayerConv<B>>,
     post_norm: Option<Normalization<B>>,
     output_conv: Option<StatefulCausalConv<B>>,
-    connection: Box<dyn ResidualConnection<B>>,
+    connection: Box<dyn DynResidualConnection<B>>,
     capture_unrotation: Option<(ActivationTransform<B>, Arc<B::GlobalGpuBuffer>)>,
 }
 
@@ -348,7 +348,7 @@ impl<B: Backend> Sublayer<B> {
             None
         };
 
-        let connection = <dyn ResidualConnection<B>>::new(
+        let connection = <dyn DynResidualConnection<B>>::new(
             residual_config,
             config.connection_config.as_ref(),
             model_dim,

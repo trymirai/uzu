@@ -6,14 +6,9 @@ use std::any::Any;
 
 use thiserror::Error;
 
-pub use self::additive::AdditiveResidualStream;
+pub use crate::encodable_block::residual::additive::AdditiveResidualStream;
 #[cfg(not(target_arch = "wasm32"))]
-pub use self::gated::GatedResidualStream;
-use self::{
-    additive::{AdditiveResidualConnection, AdditiveResidualHead},
-    block_attention::{BlockAttnResConnection, BlockAttnResHead},
-    gated::{GatedResidualConnection, GatedResidualHead},
-};
+pub use crate::encodable_block::residual::gated::GatedResidualStream;
 use crate::{
     backends::common::{Backend, Buffer, CommandBufferEncoding, gpu_types::attention_residual::ATTN_RES_MAX_SOURCES},
     config::residual::{AnyConnectionConfig, AnyResidualConfig},
@@ -21,6 +16,11 @@ use crate::{
     encodable_block::{
         linear::{InputRhtParameters, LinearBlockError, LinearEncodeError},
         normalization::{Normalization, NormalizationNewError},
+        residual::{
+            additive::{AdditiveResidualConnection, AdditiveResidualHead},
+            block_attention::{BlockAttnResConnection, BlockAttnResHead},
+            gated::{GatedResidualConnection, GatedResidualHead},
+        },
     },
     safetensors::{ParameterLoaderError, ParameterTree},
     utils::maybe_owned::MaybeOwned,
@@ -31,10 +31,6 @@ pub trait ResidualStream<B: Backend>: Any + Send {}
 impl<B: Backend> dyn ResidualStream<B> {
     pub fn downcast<T: ResidualStream<B>>(self: Box<Self>) -> Box<T> {
         (self as Box<dyn Any>).downcast::<T>().expect("residual stream type mismatch")
-    }
-
-    pub fn downcast_ref<T: ResidualStream<B>>(&self) -> &T {
-        (self as &dyn Any).downcast_ref::<T>().expect("residual stream type mismatch")
     }
 
     pub fn downcast_mut<T: ResidualStream<B>>(&mut self) -> &mut T {
@@ -79,6 +75,27 @@ pub enum SublayerInput<B: Backend> {
 }
 
 pub trait ResidualConnection<B: Backend>: Send + Sync {
+    type Stream: ResidualStream<B>;
+
+    fn read(
+        &self,
+        stream: &mut Self::Stream,
+        row_count: u32,
+        pre_norm: Option<&Normalization<B>>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<SublayerInput<B>, ResidualEncodeError<B>>;
+
+    fn write(
+        &self,
+        stream: Box<Self::Stream>,
+        update: B::ScratchBuffer,
+        row_count: u32,
+        post_norm: Option<&Normalization<B>>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<Box<Self::Stream>, ResidualEncodeError<B>>;
+}
+
+pub trait DynResidualConnection<B: Backend>: Send + Sync {
     fn read(
         &self,
         stream: &mut dyn ResidualStream<B>,
@@ -97,7 +114,30 @@ pub trait ResidualConnection<B: Backend>: Send + Sync {
     ) -> Result<Box<dyn ResidualStream<B>>, ResidualEncodeError<B>>;
 }
 
-impl<B: Backend> dyn ResidualConnection<B> {
+impl<B: Backend, T: ResidualConnection<B>> DynResidualConnection<B> for T {
+    fn read(
+        &self,
+        stream: &mut dyn ResidualStream<B>,
+        row_count: u32,
+        pre_norm: Option<&Normalization<B>>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<SublayerInput<B>, ResidualEncodeError<B>> {
+        T::read(self, stream.downcast_mut(), row_count, pre_norm, command_buffer)
+    }
+
+    fn write(
+        &self,
+        stream: Box<dyn ResidualStream<B>>,
+        update: B::ScratchBuffer,
+        row_count: u32,
+        post_norm: Option<&Normalization<B>>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<Box<dyn ResidualStream<B>>, ResidualEncodeError<B>> {
+        Ok(T::write(self, stream.downcast(), update, row_count, post_norm, command_buffer)?)
+    }
+}
+
+impl<B: Backend> dyn DynResidualConnection<B> {
     pub async fn new(
         config: &AnyResidualConfig,
         connection_config: Option<&AnyConnectionConfig>,
@@ -106,21 +146,21 @@ impl<B: Backend> dyn ResidualConnection<B> {
         input_rht: Option<InputRhtParameters<B>>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
-    ) -> Result<Box<dyn ResidualConnection<B>>, ResidualNewError<B>> {
-        match (config, connection_config, input_rht) {
-            (AnyResidualConfig::AdditiveResidualConfig(_), None, None) => Ok(Box::new(
+    ) -> Result<Box<dyn DynResidualConnection<B>>, ResidualNewError<B>> {
+        Ok(match (config, connection_config, input_rht) {
+            (AnyResidualConfig::AdditiveResidualConfig(_), None, None) => Box::new(
                 AdditiveResidualConnection::new(model_dim, context, data_type).map_err(ResidualNewError::Backend)?,
-            )),
+            ),
             (AnyResidualConfig::GatedResidualConfig(config), None, input_rht) => {
                 assert_eq!(data_type, DataType::BF16);
-                Ok(Box::new(GatedResidualConnection::new(model_dim, config, input_rht, parameter_tree, context).await?))
+                Box::new(GatedResidualConnection::new(model_dim, config, input_rht, parameter_tree, context).await?)
             },
-            (AnyResidualConfig::BlockAttnResConfig(config), Some(connection_config), None) => Ok(Box::new(
+            (AnyResidualConfig::BlockAttnResConfig(config), Some(connection_config), None) => Box::new(
                 BlockAttnResConnection::new(model_dim, data_type, config, connection_config, parameter_tree, context)
                     .await?,
-            )),
-            _ => Err(ResidualNewError::MismatchedConnectionConfig),
-        }
+            ),
+            _ => return Err(ResidualNewError::MismatchedConnectionConfig),
+        })
     }
 }
 
@@ -158,6 +198,50 @@ fn encode_post_norm<B: Backend>(
 }
 
 pub trait ResidualHead<B: Backend>: Send + Sync {
+    type Stream: ResidualStream<B>;
+
+    fn expand(
+        &self,
+        embeddings: B::ScratchBuffer,
+        row_count: u32,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<Box<Self::Stream>, B::Error>;
+
+    fn start_loop(
+        &self,
+        _stream: &mut Self::Stream,
+    ) {
+        // Rejected in `LayerSchedule::new`.
+        unreachable!();
+    }
+
+    fn restart_loop(
+        &self,
+        _stream: &mut Self::Stream,
+        _command_buffer: &mut B::Encoder,
+    ) -> Result<(), B::Error> {
+        // Rejected in `LayerSchedule::new`.
+        unreachable!();
+    }
+
+    /// Snapshots one feature row per token. Gated residuals average their streams.
+    fn capture_hidden_feature(
+        &self,
+        stream: &mut Self::Stream,
+        row_count: u32,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<B::ScratchBuffer, B::Error>;
+
+    fn readout(
+        &self,
+        stream: Box<Self::Stream>,
+        row_offset: u32,
+        row_count: u32,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<(B::ScratchBuffer, u32), ResidualEncodeError<B>>;
+}
+
+pub trait DynResidualHead<B: Backend>: Send + Sync {
     fn expand(
         &self,
         embeddings: B::ScratchBuffer,
@@ -167,22 +251,15 @@ pub trait ResidualHead<B: Backend>: Send + Sync {
 
     fn start_loop(
         &self,
-        _stream: &mut dyn ResidualStream<B>,
-    ) {
-        // Rejected in `LayerSchedule::new`.
-        unreachable!();
-    }
+        stream: &mut dyn ResidualStream<B>,
+    );
 
     fn restart_loop(
         &self,
-        _stream: &mut dyn ResidualStream<B>,
-        _command_buffer: &mut B::Encoder,
-    ) -> Result<(), B::Error> {
-        // Rejected in `LayerSchedule::new`.
-        unreachable!();
-    }
+        stream: &mut dyn ResidualStream<B>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<(), B::Error>;
 
-    /// Snapshots one feature row per token. Gated residuals average their streams.
     fn capture_hidden_feature(
         &self,
         stream: &mut dyn ResidualStream<B>,
@@ -199,7 +276,52 @@ pub trait ResidualHead<B: Backend>: Send + Sync {
     ) -> Result<(B::ScratchBuffer, u32), ResidualEncodeError<B>>;
 }
 
-impl<B: Backend> dyn ResidualHead<B> {
+impl<B: Backend, T: ResidualHead<B>> DynResidualHead<B> for T {
+    fn expand(
+        &self,
+        embeddings: B::ScratchBuffer,
+        row_count: u32,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<Box<dyn ResidualStream<B>>, B::Error> {
+        Ok(T::expand(self, embeddings, row_count, command_buffer)?)
+    }
+
+    fn start_loop(
+        &self,
+        stream: &mut dyn ResidualStream<B>,
+    ) {
+        T::start_loop(self, stream.downcast_mut())
+    }
+
+    fn restart_loop(
+        &self,
+        stream: &mut dyn ResidualStream<B>,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<(), B::Error> {
+        T::restart_loop(self, stream.downcast_mut(), command_buffer)
+    }
+
+    fn capture_hidden_feature(
+        &self,
+        stream: &mut dyn ResidualStream<B>,
+        row_count: u32,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<B::ScratchBuffer, B::Error> {
+        T::capture_hidden_feature(self, stream.downcast_mut(), row_count, command_buffer)
+    }
+
+    fn readout(
+        &self,
+        stream: Box<dyn ResidualStream<B>>,
+        row_offset: u32,
+        row_count: u32,
+        command_buffer: &mut B::Encoder,
+    ) -> Result<(B::ScratchBuffer, u32), ResidualEncodeError<B>> {
+        T::readout(self, stream.downcast(), row_offset, row_count, command_buffer)
+    }
+}
+
+impl<B: Backend> dyn DynResidualHead<B> {
     pub async fn new(
         config: &AnyResidualConfig,
         block_source_capacity: u32,
@@ -207,7 +329,7 @@ impl<B: Backend> dyn ResidualHead<B> {
         data_type: DataType,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
-    ) -> Result<Box<dyn ResidualHead<B>>, ResidualNewError<B>> {
+    ) -> Result<Box<dyn DynResidualHead<B>>, ResidualNewError<B>> {
         match config {
             AnyResidualConfig::AdditiveResidualConfig(_) => Ok(Box::new(AdditiveResidualHead)),
             AnyResidualConfig::GatedResidualConfig(config) => {

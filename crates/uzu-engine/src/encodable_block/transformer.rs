@@ -13,7 +13,7 @@ use crate::{
         batch_topology::BatchTopology,
         linear::InputRhtParameters,
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
-        residual::{ResidualEncodeError, ResidualHead, ResidualNewError, ResidualStream},
+        residual::{DynResidualHead, ResidualEncodeError, ResidualNewError, ResidualStream},
         transformer_layer::{LayerState, StreamOpStates, TransformerLayer, TransformerLayerError},
     },
     safetensors::ParameterTree,
@@ -390,7 +390,7 @@ pub struct Transformer<B: Backend> {
     schedule: LayerSchedule,
     output_norm: Option<Normalization<B>>,
     model_dim: u32,
-    residual_head: Box<dyn ResidualHead<B>>,
+    residual_head: Box<dyn DynResidualHead<B>>,
 }
 
 impl<B: Backend> Transformer<B> {
@@ -459,7 +459,7 @@ impl<B: Backend> Transformer<B> {
             (None, None) => None,
         };
 
-        let residual_head = <dyn ResidualHead<B>>::new(
+        let residual_head = <dyn DynResidualHead<B>>::new(
             residual_config,
             schedule.block_source_capacity,
             transformer_config.model_dim,

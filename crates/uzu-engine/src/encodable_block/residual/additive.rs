@@ -1,8 +1,12 @@
-use super::{ResidualConnection, ResidualEncodeError, ResidualHead, ResidualStream, SublayerInput, encode_pre_norm};
 use crate::{
     backends::common::{Backend, Buffer, CommandBufferEncoding, Kernels, kernel::TensorAddScaleKernel},
     data_type::DataType,
-    encodable_block::normalization::Normalization,
+    encodable_block::{
+        normalization::Normalization,
+        residual::{
+            ResidualConnection, ResidualEncodeError, ResidualHead, ResidualStream, SublayerInput, encode_pre_norm,
+        },
+    },
     utils::maybe_owned::MaybeOwned,
 };
 
@@ -29,27 +33,29 @@ impl<B: Backend> AdditiveResidualConnection<B> {
 }
 
 impl<B: Backend> ResidualConnection<B> for AdditiveResidualConnection<B> {
+    type Stream = AdditiveResidualStream<B>;
+
     fn read(
         &self,
-        stream: &mut dyn ResidualStream<B>,
+        stream: &mut AdditiveResidualStream<B>,
         row_count: u32,
         pre_norm: Option<&Normalization<B>>,
         command_buffer: &mut B::Encoder,
     ) -> Result<SublayerInput<B>, ResidualEncodeError<B>> {
-        let stream = &stream.downcast_ref::<AdditiveResidualStream<B>>().0;
+        let stream = &stream.0;
         let input = encode_pre_norm(pre_norm, MaybeOwned::Borrowed(stream), row_count, command_buffer)?;
         Ok(SublayerInput::Single(input))
     }
 
     fn write(
         &self,
-        stream: Box<dyn ResidualStream<B>>,
+        stream: Box<AdditiveResidualStream<B>>,
         update: B::ScratchBuffer,
         row_count: u32,
         post_norm: Option<&Normalization<B>>,
         command_buffer: &mut B::Encoder,
-    ) -> Result<Box<dyn ResidualStream<B>>, ResidualEncodeError<B>> {
-        let stream = stream.downcast::<AdditiveResidualStream<B>>().0;
+    ) -> Result<Box<AdditiveResidualStream<B>>, ResidualEncodeError<B>> {
+        let stream = stream.0;
         let output = if let Some(post_norm) = post_norm {
             post_norm
                 .encode(&update, 0, row_count, None, Some(stream), command_buffer)
@@ -76,22 +82,24 @@ impl<B: Backend> ResidualConnection<B> for AdditiveResidualConnection<B> {
 pub struct AdditiveResidualHead;
 
 impl<B: Backend> ResidualHead<B> for AdditiveResidualHead {
+    type Stream = AdditiveResidualStream<B>;
+
     fn expand(
         &self,
         embeddings: B::ScratchBuffer,
         _row_count: u32,
         _command_buffer: &mut B::Encoder,
-    ) -> Result<Box<dyn ResidualStream<B>>, B::Error> {
+    ) -> Result<Box<AdditiveResidualStream<B>>, B::Error> {
         Ok(Box::new(AdditiveResidualStream(embeddings)))
     }
 
     fn capture_hidden_feature(
         &self,
-        stream: &mut dyn ResidualStream<B>,
+        stream: &mut AdditiveResidualStream<B>,
         _row_count: u32,
         command_buffer: &mut B::Encoder,
     ) -> Result<B::ScratchBuffer, B::Error> {
-        let stream = &stream.downcast_ref::<AdditiveResidualStream<B>>().0;
+        let stream = &stream.0;
         let mut copy = command_buffer.allocate_scratch(stream.size())?;
         command_buffer.encode_copy(stream, &mut copy);
         Ok(copy)
@@ -99,11 +107,11 @@ impl<B: Backend> ResidualHead<B> for AdditiveResidualHead {
 
     fn readout(
         &self,
-        stream: Box<dyn ResidualStream<B>>,
+        stream: Box<AdditiveResidualStream<B>>,
         row_offset: u32,
         _row_count: u32,
         _command_buffer: &mut B::Encoder,
     ) -> Result<(B::ScratchBuffer, u32), ResidualEncodeError<B>> {
-        Ok((stream.downcast::<AdditiveResidualStream<B>>().0, row_offset))
+        Ok((stream.0, row_offset))
     }
 }
