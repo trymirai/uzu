@@ -18,10 +18,10 @@ struct KeyWindow {
   bool is_sliding_window;
 
   METAL_FUNC static KeyWindow make(bool is_causal, bool is_sliding_window, const constant uint& sliding_window_size) {
-    const uint window = is_sliding_window ? sliding_window_size : INVALID_POSITION;
+    const uint window = is_sliding_window ? sliding_window_size : INVALID_POSITION / 2u;
     // Window 0 wraps: sees nothing.
-    const uint behind = is_causal ? window - 1u : window / 2u;
-    const uint ahead = is_causal ? 0u : window / 2u;
+    const uint behind = window - 1u;
+    const uint ahead = is_causal ? 0u : window - 1u;
     return {behind, behind + ahead + 1u, is_sliding_window};
   }
 

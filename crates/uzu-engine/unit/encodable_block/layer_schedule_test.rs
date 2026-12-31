@@ -5,7 +5,9 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use uzu_engine_macros::uzu_test;
 
-use super::{CacheStep, LayerId, LayerSchedule, LoopAction, ReadoutStep, ScheduleError, StateId, StepState};
+use super::{
+    CapturePoint, HiddenCapture, LayerId, LayerSchedule, LayerStep, LoopAction, ScheduleError, StateId, StepState,
+};
 use crate::config::{
     stream_op::AnyStreamOpConfig,
     transformer::TransformerConfig,
@@ -104,7 +106,7 @@ fn layers(kv_sources: &[Option<u32>]) -> Vec<TransformerLayerConfig> {
 fn schedule(
     layers: Vec<TransformerLayerConfig>,
     layer_order: Option<&[u32]>,
-    hidden_targets: Option<&[u32]>,
+    hidden_capture: Option<HiddenCapture<'_>>,
 ) -> Result<LayerSchedule, ScheduleError> {
     let config = TransformerConfig {
         residual_config: tagged(json!({ "type": "BlockAttnResConfig", "epsilon": 1e-6 })),
@@ -114,43 +116,32 @@ fn schedule(
         hidden_dim: 1,
         layer_order: layer_order.map(Box::from),
     };
-    LayerSchedule::new(&config, hidden_targets)
+    LayerSchedule::new(&config, hidden_capture)
 }
 
 fn owned(
     layer: u32,
     state: u32,
-) -> CacheStep {
-    CacheStep {
+) -> LayerStep {
+    LayerStep {
         layer: LayerId(layer),
         state: StepState::Owned(StateId(state)),
         loop_action: None,
-        captures_hidden: false,
+        capture: None,
     }
 }
 
 fn shared(
     layer: u32,
     state: u32,
-) -> CacheStep {
-    CacheStep {
+) -> LayerStep {
+    LayerStep {
         state: StepState::Shared(StateId(state)),
         ..owned(layer, state)
     }
 }
 
-fn readout(
-    layer: u32,
-    state: u32,
-) -> ReadoutStep {
-    ReadoutStep {
-        layer: LayerId(layer),
-        state: StateId(state),
-        captures_hidden: false,
-    }
-}
-
-impl CacheStep {
+impl LayerStep {
     fn start(self) -> Self {
         Self {
             loop_action: Some(LoopAction::Start),
@@ -165,9 +156,12 @@ impl CacheStep {
         }
     }
 
-    fn hidden(self) -> Self {
+    fn capture(
+        self,
+        point: CapturePoint,
+    ) -> Self {
         Self {
-            captures_hidden: true,
+            capture: Some(point),
             ..self
         }
     }
@@ -178,15 +172,15 @@ fn build(
     layer_order: Option<&[u32]>,
     hidden_targets: Option<&[u32]>,
 ) -> LayerSchedule {
-    schedule(layers(kv_sources), layer_order, hidden_targets).unwrap()
+    schedule(layers(kv_sources), layer_order, hidden_targets.map(HiddenCapture::LayerOutput)).unwrap()
 }
 
 #[uzu_test]
 fn trailing_shared_layers_become_readout_steps() {
     let schedule = build(&[None, None, Some(0), Some(1)], None, None);
 
-    assert_eq!(*schedule.cache_steps, [owned(0, 0), owned(1, 1)]);
-    assert_eq!(*schedule.readout_steps, [readout(2, 0), readout(3, 1)]);
+    assert_eq!(*schedule.steps, [owned(0, 0), owned(1, 1), shared(2, 0), shared(3, 1)]);
+    assert_eq!(schedule.cache_step_count, 2);
 }
 
 #[uzu_test]
@@ -194,8 +188,8 @@ fn shared_layer_feeding_an_owning_layer_stays_a_cache_step() {
     // Layer 1 writes no state, but layer 2 does and depends on layer 1's output.
     let schedule = build(&[None, Some(0), None], None, None);
 
-    assert_eq!(*schedule.cache_steps, [owned(0, 0), shared(1, 0), owned(2, 1)]);
-    assert!(schedule.readout_steps.is_empty());
+    assert_eq!(*schedule.steps, [owned(0, 0), shared(1, 0), owned(2, 1)]);
+    assert_eq!(schedule.cache_step_count, schedule.steps.len());
 }
 
 #[uzu_test]
@@ -204,8 +198,8 @@ fn trailing_shared_ngram_layer_stays_a_cache_step() {
     layers[1].prologue_configs = [ngram_injection()].into();
     let schedule = schedule(layers, None, None).unwrap();
 
-    assert_eq!(*schedule.cache_steps, [owned(0, 0), shared(1, 0)]);
-    assert_eq!(*schedule.readout_steps, [readout(2, 0)]);
+    assert_eq!(*schedule.steps, [owned(0, 0), shared(1, 0), shared(2, 0)]);
+    assert_eq!(schedule.cache_step_count, 2);
     assert_eq!(schedule.first_ngram_step, Some(1));
 }
 
@@ -224,17 +218,17 @@ fn loop_starts_at_first_visit_and_restarts_at_jump_back() {
     let schedule = build(&[None; 4], Some(&[0, 1, 2, 1, 2, 3]), None);
 
     assert_eq!(
-        *schedule.cache_steps,
+        *schedule.steps,
         [owned(0, 0), owned(1, 1).start(), owned(2, 2), owned(1, 3).restart(), owned(2, 4), owned(3, 5)]
     );
-    assert!(schedule.readout_steps.is_empty());
+    assert_eq!(schedule.cache_step_count, schedule.steps.len());
 }
 
 #[uzu_test]
 fn single_layer_loop_restarts_into_itself() {
     let schedule = build(&[None; 2], Some(&[0, 0, 1]), None);
 
-    assert_eq!(*schedule.cache_steps, [owned(0, 0).start(), owned(0, 1).restart(), owned(1, 2)]);
+    assert_eq!(*schedule.steps, [owned(0, 0).start(), owned(0, 1).restart(), owned(1, 2)]);
 }
 
 #[uzu_test]
@@ -242,7 +236,7 @@ fn repeated_passes_share_one_start() {
     let schedule = build(&[None; 3], Some(&[0, 1, 1, 1, 2]), None);
 
     assert_eq!(
-        *schedule.cache_steps,
+        *schedule.steps,
         [owned(0, 0), owned(1, 1).start(), owned(1, 2).restart(), owned(1, 3).restart(), owned(2, 4)]
     );
 }
@@ -252,7 +246,7 @@ fn separate_loops_each_get_a_start() {
     let schedule = build(&[None; 4], Some(&[0, 1, 0, 1, 2, 3, 2, 3]), None);
 
     assert_eq!(
-        *schedule.cache_steps,
+        *schedule.steps,
         [
             owned(0, 0).start(),
             owned(1, 1),
@@ -271,24 +265,42 @@ fn hidden_targets_are_step_indices() {
     // Step 2 is the second visit to layer 0; matching on layer index would capture step 0 instead.
     let schedule = build(&[None; 2], Some(&[0, 1, 0, 1]), Some(&[2]));
 
-    assert_eq!(*schedule.cache_steps, [owned(0, 0).start(), owned(1, 1), owned(0, 2).restart().hidden(), owned(1, 3)]);
+    assert_eq!(
+        *schedule.steps,
+        [owned(0, 0).start(), owned(1, 1), owned(0, 2).restart().capture(CapturePoint::LayerOutput), owned(1, 3)]
+    );
     assert_eq!(schedule.hidden_capture_count, 1);
 }
 
 #[uzu_test]
-fn hidden_target_on_readout_step() {
-    let schedule = build(&[None, None, Some(0)], None, Some(&[0, 2]));
+fn captures_on_cache_and_readout_steps() {
+    use CapturePoint::{LayerOutput, MixerInput};
 
-    assert_eq!(*schedule.cache_steps, [owned(0, 0).hidden(), owned(1, 1)]);
+    for (capture, expected) in [
+        (
+            HiddenCapture::LayerOutput(&[0, 2]),
+            [owned(0, 0).capture(LayerOutput), owned(1, 1), shared(2, 0).capture(LayerOutput), shared(3, 1)],
+        ),
+        (
+            HiddenCapture::MixerInput(&[0, 2]),
+            [owned(0, 0).capture(MixerInput), owned(1, 1), shared(2, 0).capture(MixerInput), shared(3, 1)],
+        ),
+    ] {
+        let schedule = schedule(layers(&[None, None, Some(0), Some(1)]), None, Some(capture)).unwrap();
+        assert_eq!(*schedule.steps, expected);
+        assert_eq!(schedule.cache_step_count, 2);
+        assert_eq!(schedule.hidden_capture_count, 2);
+        assert!(!schedule.captures_output);
+        assert!(schedule.has_readout_hiddens);
+    }
+}
+
+#[uzu_test]
+fn mixer_input_capture_rejects_past_last_step() {
     assert_eq!(
-        *schedule.readout_steps,
-        [ReadoutStep {
-            captures_hidden: true,
-            ..readout(2, 0)
-        }]
+        schedule(layers(&[None; 2]), None, Some(HiddenCapture::MixerInput(&[2]))).unwrap_err(),
+        ScheduleError::HiddenIndicesOutOfOrder(2)
     );
-    assert_eq!(schedule.hidden_capture_count, 2);
-    assert!(schedule.has_readout_hiddens);
 }
 
 #[uzu_test]
@@ -337,7 +349,8 @@ fn rejects_invalid_configs() {
     ];
 
     for (name, kv_sources, layer_order, hidden_targets, expected) in cases {
-        assert_eq!(schedule(layers(kv_sources), *layer_order, *hidden_targets).unwrap_err(), *expected, "{name}");
+        let hidden_capture = hidden_targets.map(HiddenCapture::LayerOutput);
+        assert_eq!(schedule(layers(kv_sources), *layer_order, hidden_capture).unwrap_err(), *expected, "{name}");
     }
 }
 
@@ -368,10 +381,11 @@ fn looped_schedule_follows_order() {
         let restarts_after = |step: usize| order.get(step + 1).is_some_and(|&next| next <= order[step]);
         let captures = |step: usize| hidden_mask[step] && !restarts_after(step);
         let hidden_targets = (0..order.len()).filter(|&step| captures(step)).map(|step| step as u32).collect::<Vec<_>>();
-        let schedule = schedule(layers(&vec![None; layer_count]), Some(&order), Some(&hidden_targets)).unwrap();
+        let hidden_capture = HiddenCapture::LayerOutput(&hidden_targets);
+        let schedule = schedule(layers(&vec![None; layer_count]), Some(&order), Some(hidden_capture)).unwrap();
 
         let restart_targets = order.windows(2).filter(|pair| pair[1] <= pair[0]).map(|pair| pair[1]).collect::<BTreeSet<_>>();
-        let expected = order.iter().enumerate().map(|(step, &layer)| CacheStep {
+        let expected = order.iter().enumerate().map(|(step, &layer)| LayerStep {
             layer: LayerId(layer),
             state: StepState::Owned(StateId(step as u32)),
             loop_action: if step > 0 && layer <= order[step - 1] {
@@ -381,11 +395,12 @@ fn looped_schedule_follows_order() {
             } else {
                 None
             },
-            captures_hidden: captures(step),
+            capture: (captures(step) && step + 1 < order.len()).then_some(CapturePoint::LayerOutput),
         }).collect::<Vec<_>>();
 
-        prop_assert_eq!(&*schedule.cache_steps, &*expected);
-        prop_assert!(schedule.readout_steps.is_empty());
-        prop_assert_eq!(schedule.hidden_capture_count as usize, hidden_targets.len());
+        prop_assert_eq!(&*schedule.steps, &*expected);
+        prop_assert_eq!(schedule.cache_step_count, schedule.steps.len());
+        prop_assert_eq!(schedule.hidden_capture_count, hidden_targets.len());
+        prop_assert_eq!(schedule.captures_output, captures(order.len() - 1));
     });
 }

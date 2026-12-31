@@ -20,17 +20,29 @@ use crate::{
     utils::maybe_mut::MaybeMut,
 };
 
+#[derive(Clone, Copy)]
+pub enum HiddenCapture<'a> {
+    LayerOutput(&'a [u32]),
+    MixerInput(&'a [u32]),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapturePoint {
+    MixerInput,
+    LayerOutput,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct LayerId(u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StateId(u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CacheStep {
+struct LayerStep {
     layer: LayerId,
     state: StepState,
     loop_action: Option<LoopAction>,
-    captures_hidden: bool,
+    capture: Option<CapturePoint>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,14 +50,6 @@ enum LoopAction {
     /// A step will restart into this step.
     Start,
     Restart,
-}
-
-/// A step that does *not* write anything into cache
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ReadoutStep {
-    layer: LayerId,
-    state: StateId,
-    captures_hidden: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,11 +60,13 @@ enum StepState {
 
 #[derive(Debug, Clone)]
 struct LayerSchedule {
-    cache_steps: Box<[CacheStep]>,
-    readout_steps: Box<[ReadoutStep]>,
+    steps: Box<[LayerStep]>,
+    /// Steps after this prefix share their KV state and only run for readout or hidden features.
+    cache_step_count: usize,
     owned_cache_count: u32,
-    hidden_capture_count: u32,
-    /// whether any of the readout steps have hidden layers that need to be captured
+    hidden_capture_count: usize,
+    /// Block attention takes its final feature from the normalized transformer output.
+    captures_output: bool,
     has_readout_hiddens: bool,
     /// The most block attention sources (closed blocks plus the running sum) held at once during a pass.
     block_source_capacity: u32,
@@ -93,7 +99,7 @@ pub enum ScheduleError {
 impl LayerSchedule {
     fn new(
         transformer_config: &TransformerConfig,
-        hidden_feature_layer_indices: Option<&[u32]>,
+        hidden_capture: Option<HiddenCapture<'_>>,
     ) -> Result<Self, ScheduleError> {
         let layers = &transformer_config.layer_configs;
         let layer_order = transformer_config.layer_order.as_deref();
@@ -102,21 +108,7 @@ impl LayerSchedule {
             return Err(ScheduleError::NoSteps);
         }
 
-        let mut cache_steps = Vec::with_capacity(layer_order.map_or(layers.len(), <[u32]>::len));
-        let mut hidden_capture_count = 0;
-
-        let mut hidden_targets = hidden_feature_layer_indices.into_iter().flatten();
-        let mut hidden_target = hidden_targets.next();
-        let mut captures_hidden = |step_index: usize| {
-            if hidden_target != Some(&(step_index as u32)) {
-                return false;
-            }
-
-            hidden_capture_count += 1;
-            hidden_target = hidden_targets.next();
-
-            true
-        };
+        let mut steps = Vec::with_capacity(layer_order.map_or(layers.len(), <[u32]>::len));
 
         let owned_cache_count = if let Some(indices) = layer_order {
             for (i, &layer_index) in indices.iter().enumerate() {
@@ -129,14 +121,14 @@ impl LayerSchedule {
                     return Err(ScheduleError::LoopingAndSharedKVCache(layer_index));
                 }
 
-                let step = CacheStep {
+                let step = LayerStep {
                     layer: LayerId(layer_index),
                     state: StepState::Owned(StateId(i as u32)),
                     loop_action: None,
-                    captures_hidden: captures_hidden(i),
+                    capture: None,
                 };
 
-                cache_steps.push(step);
+                steps.push(step);
             }
 
             indices.len() as u32
@@ -144,7 +136,7 @@ impl LayerSchedule {
             let mut state_index = 0;
             let mut layer_to_state_id = vec![None; layers.len()];
             for (layer_index, layer) in layers.iter().enumerate() {
-                let step = CacheStep {
+                let step = LayerStep {
                     layer: LayerId(layer_index as u32),
                     state: match layer.kv_source_layer_index {
                         Some(source_layer_index) => StepState::Shared(StateId(
@@ -165,28 +157,24 @@ impl LayerSchedule {
                         },
                     },
                     loop_action: None,
-                    captures_hidden: captures_hidden(layer_index),
+                    capture: None,
                 };
 
-                cache_steps.push(step);
+                steps.push(step);
             }
 
             state_index
         };
 
-        if let Some(target) = hidden_target {
-            return Err(ScheduleError::HiddenIndicesOutOfOrder(*target));
-        }
-
         // No need to check for looping and other invariants unless we have custom order
         if layer_order.is_some() {
-            let mut max_so_far = cache_steps[0].layer;
+            let mut max_so_far = steps[0].layer;
             if max_so_far != LayerId(0) {
                 return Err(ScheduleError::SkippedLayerIndex(0));
             }
             let mut starts = Vec::new();
-            for step in 1..cache_steps.len() {
-                let ([.., prev], [next, ..]) = cache_steps.split_at_mut(step) else {
+            for step in 1..steps.len() {
+                let ([.., prev], [next, ..]) = steps.split_at_mut(step) else {
                     unreachable!()
                 };
 
@@ -209,10 +197,10 @@ impl LayerSchedule {
 
             starts.sort_unstable_by_key(|&x| Reverse(x));
             starts.dedup();
-            let mut steps = cache_steps.iter_mut();
+            let mut remaining = steps.iter_mut();
             while let Some(start_target) = starts.pop() {
                 loop {
-                    let step = steps.next().unwrap();
+                    let step = remaining.next().unwrap();
                     if step.layer == start_target {
                         step.loop_action = Some(LoopAction::Start);
                         break;
@@ -221,17 +209,40 @@ impl LayerSchedule {
             }
         }
 
-        if let Some(step) = cache_steps
-            .windows(2)
-            .position(|pair| pair[0].captures_hidden && pair[1].loop_action == Some(LoopAction::Restart))
-        {
-            return Err(ScheduleError::HiddenCaptureBeforeLoopRestart(step as u32));
+        let (targets, point) = match hidden_capture {
+            Some(HiddenCapture::LayerOutput(indices)) => (indices, CapturePoint::LayerOutput),
+            Some(HiddenCapture::MixerInput(indices)) => (indices, CapturePoint::MixerInput),
+            None => (&[][..], CapturePoint::LayerOutput),
+        };
+        let mut captures_output = false;
+        let mut next = 0;
+        for &target in targets {
+            let index = target as usize;
+            if index < next || index >= steps.len() {
+                return Err(ScheduleError::HiddenIndicesOutOfOrder(target));
+            }
+            next = index + 1;
+            match point {
+                CapturePoint::LayerOutput => {
+                    if steps.get(next).is_some_and(|step| step.loop_action == Some(LoopAction::Restart)) {
+                        return Err(ScheduleError::HiddenCaptureBeforeLoopRestart(target));
+                    }
+                    if next == steps.len()
+                        && matches!(transformer_config.residual_config, AnyResidualConfig::BlockAttnResConfig(_))
+                    {
+                        captures_output = true;
+                    } else {
+                        steps[index].capture = Some(point);
+                    }
+                },
+                CapturePoint::MixerInput => steps[index].capture = Some(point),
+            }
         }
 
         let mut entry_blocks_len = vec![0; layers.len()];
         let mut blocks_len = 0;
         let mut max_blocks_len = 0;
-        for step in &cache_steps {
+        for step in &steps {
             let layer = step.layer.0 as usize;
             let starts_block = layers[layer].starts_attention_block();
             match step.loop_action {
@@ -248,33 +259,23 @@ impl LayerSchedule {
             }
         }
 
-        let last_stateful = cache_steps
+        let last_stateful = steps
             .iter()
             .rposition(|step| {
                 matches!(step.state, StepState::Owned(_)) || layers[step.layer.0 as usize].has_ngram_embeddings()
             })
             .unwrap();
-        let readout_steps = cache_steps
-            .split_off(last_stateful + 1)
-            .into_iter()
-            .map(|step| ReadoutStep {
-                layer: step.layer,
-                state: match step.state {
-                    StepState::Shared(id) => id,
-                    StepState::Owned(_) => unreachable!(),
-                },
-                captures_hidden: step.captures_hidden,
-            })
-            .collect::<Box<[_]>>();
-
-        let has_readout_hiddens = readout_steps.iter().any(|step| step.captures_hidden);
-        let first_ngram_step = cache_steps.iter().position(|step| layers[step.layer.0 as usize].has_ngram_embeddings());
+        let cache_step_count = last_stateful + 1;
+        let has_readout_hiddens =
+            captures_output || steps[cache_step_count..].iter().any(|step| step.capture.is_some());
+        let first_ngram_step = steps.iter().position(|step| layers[step.layer.0 as usize].has_ngram_embeddings());
 
         Ok(LayerSchedule {
-            cache_steps: cache_steps.into_boxed_slice(),
-            readout_steps,
+            steps: steps.into_boxed_slice(),
+            cache_step_count,
             owned_cache_count,
-            hidden_capture_count,
+            hidden_capture_count: targets.len(),
+            captures_output,
             has_readout_hiddens,
             block_source_capacity: max_blocks_len + 1,
             first_ngram_step,
@@ -390,7 +391,6 @@ pub struct Transformer<B: Backend> {
     output_norm: Option<Normalization<B>>,
     model_dim: u32,
     residual_head: Box<dyn ResidualHead<B>>,
-    captures_output: bool,
 }
 
 impl<B: Backend> Transformer<B> {
@@ -399,25 +399,23 @@ impl<B: Backend> Transformer<B> {
         output_data_type: DataType,
         output_norm_hadamard_factors: Option<Arc<B::GlobalGpuBuffer>>,
         transformer_config: &TransformerConfig,
-        hidden_feature_layer_indices: Option<&[u32]>,
+        hidden_capture: Option<HiddenCapture<'_>>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, TransformerNewError<B>> {
-        let residual_config = transformer_config.residual_config.clone();
+        let residual_config = &transformer_config.residual_config;
+        let schedule = LayerSchedule::new(transformer_config, hidden_capture)?;
 
-        let step_count =
-            transformer_config.layer_order.as_deref().map_or(transformer_config.layer_configs.len(), <[u32]>::len)
-                as u32;
-        let (hidden_feature_layer_indices, captures_output) = match hidden_feature_layer_indices {
-            Some([layers @ .., last])
-                if *last == step_count - 1 && matches!(residual_config, AnyResidualConfig::BlockAttnResConfig(_)) =>
-            {
-                (Some(layers), true)
-            },
-            indices => (indices, false),
-        };
+        if schedule.steps.iter().filter(|step| step.loop_action == Some(LoopAction::Start)).count() > 1 {
+            return Err(TransformerNewError::MultipleLoops);
+        }
 
         let num_layers = transformer_config.layer_configs.len() as u32;
+        let mut layer_captures_mixer_input = vec![false; num_layers as usize];
+        for step in &schedule.steps {
+            layer_captures_mixer_input[step.layer.0 as usize] |= step.capture == Some(CapturePoint::MixerInput);
+        }
+
         let mut layers = Vec::with_capacity(num_layers as usize);
         for (layer_config, layer_index) in transformer_config.layer_configs.iter().zip(0u32..) {
             let layer_loader = parameter_tree.subtree(&format!("layers.{}", layer_index));
@@ -429,7 +427,8 @@ impl<B: Backend> Transformer<B> {
                 layer_index,
                 input_data_type,
                 layer_config,
-                &residual_config,
+                residual_config,
+                layer_captures_mixer_input[layer_index as usize],
                 &layer_loader,
                 context,
             )
@@ -460,14 +459,8 @@ impl<B: Backend> Transformer<B> {
             (None, None) => None,
         };
 
-        let schedule = LayerSchedule::new(transformer_config, hidden_feature_layer_indices)?;
-
-        if schedule.cache_steps.iter().filter(|step| step.loop_action == Some(LoopAction::Start)).count() > 1 {
-            return Err(TransformerNewError::MultipleLoops);
-        }
-
         let residual_head = <dyn ResidualHead<B>>::new(
-            &residual_config,
+            residual_config,
             schedule.block_source_capacity,
             transformer_config.model_dim,
             input_data_type,
@@ -482,7 +475,6 @@ impl<B: Backend> Transformer<B> {
             output_norm,
             model_dim: transformer_config.model_dim,
             residual_head,
-            captures_output,
         })
     }
 
@@ -505,7 +497,7 @@ impl<B: Backend> Transformer<B> {
     }
 
     pub fn prefill_cache_skips_trailing_layers(&self) -> bool {
-        !self.schedule.readout_steps.is_empty()
+        self.schedule.cache_step_count < self.schedule.steps.len()
     }
 
     pub fn create_empty_state(
@@ -514,7 +506,7 @@ impl<B: Backend> Transformer<B> {
         context: &B::Context,
     ) -> Result<TransformerState<B>, B::Error> {
         let mut states = Vec::with_capacity(self.schedule.owned_cache_count as usize);
-        for step in &self.schedule.cache_steps {
+        for step in &self.schedule.steps {
             let StepState::Owned(id) = step.state else {
                 continue;
             };
@@ -563,7 +555,7 @@ impl<B: Backend> Transformer<B> {
 
         Ok(TransformerPass {
             stream,
-            hidden_features: Vec::with_capacity(self.schedule.hidden_capture_count as usize),
+            hidden_features: Vec::with_capacity(self.schedule.hidden_capture_count),
             output_range,
             next_step: 0,
         })
@@ -605,20 +597,23 @@ impl<B: Backend> Transformer<B> {
             output_range,
             next_step,
         } = pass;
-        let readout_step_count = if self.schedule.has_readout_hiddens || self.captures_output || output_range.is_some()
-        {
-            self.schedule.readout_steps.len()
+        let schedule = &self.schedule;
+        let needs_readout = schedule.has_readout_hiddens || output_range.is_some();
+        let until = until.min(if needs_readout {
+            schedule.steps.len()
         } else {
-            0
-        };
-        let until = usize::min(until, self.schedule.cache_steps.len() + readout_step_count);
+            schedule.cache_step_count
+        });
         assert!(until >= next_step, "transformer steps {until}..{next_step} were already encoded");
 
-        let cache_step_count = self.schedule.cache_steps.len();
-        for step_index in next_step..usize::min(until, cache_step_count) {
-            let step = &self.schedule.cache_steps[step_index];
-            let command_buffer =
-                &mut *command_buffer.debug_group(&format!("step {step_index} (layer {})", step.layer.0));
+        for step_index in next_step..until {
+            let step = &schedule.steps[step_index];
+            let label = if step_index < schedule.cache_step_count {
+                format!("step {step_index} (layer {})", step.layer.0)
+            } else {
+                format!("readout step {} (layer {})", step_index - schedule.cache_step_count, step.layer.0)
+            };
+            let command_buffer = &mut *command_buffer.debug_group(&label);
 
             match step.loop_action {
                 None => (),
@@ -638,32 +633,10 @@ impl<B: Backend> Transformer<B> {
             });
 
             let layer = &self.layers[step.layer.0 as usize];
-            stream = layer.encode(stream, per_layer_inputs, batch_dim, layer_state, command_buffer)?;
+            let capture = (step.capture == Some(CapturePoint::MixerInput)).then_some(&mut hidden_features);
+            stream = layer.encode(stream, per_layer_inputs, batch_dim, layer_state, capture, command_buffer)?;
 
-            if step.captures_hidden {
-                let feature = self
-                    .residual_head
-                    .capture_hidden_feature(stream.as_mut(), batch_dim.size(), command_buffer)
-                    .map_err(TransformerEncodeError::Backend)?;
-                hidden_features.push(feature);
-            }
-        }
-
-        for readout_step_index in next_step.saturating_sub(cache_step_count)..until.saturating_sub(cache_step_count) {
-            let step = &self.schedule.readout_steps[readout_step_index];
-            let command_buffer = &mut *command_buffer
-                .debug_group(&format!("readout step {readout_step_index} (layer {})", step.layer.0));
-            let layer_state = state.as_deref_mut().map(|state| {
-                (
-                    MaybeMut::Const(&state.states[step.state.0 as usize]),
-                    Some(&mut state.stream_ops[step.layer.0 as usize]),
-                )
-            });
-
-            let layer = &self.layers[step.layer.0 as usize];
-            stream = layer.encode(stream, per_layer_inputs, batch_dim, layer_state, command_buffer)?;
-
-            if step.captures_hidden {
+            if step.capture == Some(CapturePoint::LayerOutput) {
                 let feature = self
                     .residual_head
                     .capture_hidden_feature(stream.as_mut(), batch_dim.size(), command_buffer)
@@ -696,8 +669,7 @@ impl<B: Backend> Transformer<B> {
             ..
         } = self.encode_steps(pass, usize::MAX, per_layer_inputs, batch_dim, state, command_buffer)?;
 
-        debug_assert_eq!(hidden_features.len(), self.schedule.hidden_capture_count as usize);
-        let output = match (self.captures_output, output_range) {
+        let output = match (self.schedule.captures_output, output_range) {
             (false, None) => None,
             (false, Some(output_range)) => Some(self.encode_output(stream, output_range, batch_dim, command_buffer)?),
             (true, output_range) => {
@@ -710,6 +682,7 @@ impl<B: Backend> Transformer<B> {
             },
         };
 
+        debug_assert_eq!(hidden_features.len(), self.schedule.hidden_capture_count);
         Ok(TransformerEncodeOutput {
             output,
             hidden_features: hidden_features.into_boxed_slice(),

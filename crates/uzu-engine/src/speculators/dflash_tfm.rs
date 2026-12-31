@@ -17,7 +17,7 @@ use crate::{
         gpu_types::{trie::TrieNode as GpuTrieNode, weaver::CANDIDATES_MAX},
         kernel::{LinearizeChainKernel, LinearizeTreeKernel, radix_top_k_small::RadixTopKSmall},
     },
-    config::{AnyDraftAdapterConfig, speculator::AnySpeculatorConfig},
+    config::{AnyDraftAdapterConfig, dflash::DFlashTargetFeatureSource, speculator::AnySpeculatorConfig},
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
@@ -31,6 +31,7 @@ use crate::{
         },
         embedding::Embedding,
         sampling::{PRng, Sampling, SamplingMethod},
+        transformer::HiddenCapture,
         weaver::{EncodedWeaverTree, Weaver, WeaverEncodeError, WeaverNewError, WeaverTreeShape},
     },
     safetensors::{ParameterLoader, ParameterLoaderError},
@@ -198,10 +199,18 @@ pub struct ResolvedDFlashTfmSpeculator {
 }
 
 impl ResolvedDFlashTfmSpeculator {
-    pub fn hidden_feature_indices(&self) -> &[u32] {
+    pub fn hidden_capture(&self) -> HiddenCapture<'_> {
         match &self.config {
-            AnySpeculatorConfig::DFlashSpeculatorConfig(config) => &config.draft_config.target_layer_ids,
-            AnySpeculatorConfig::DFlareSpeculatorConfig(config) => &config.draft_config.target_layer_ids,
+            AnySpeculatorConfig::DFlashSpeculatorConfig(config) => {
+                let draft = &config.draft_config;
+                match draft.target_feature_source {
+                    DFlashTargetFeatureSource::LayerOutput => HiddenCapture::LayerOutput(&draft.target_layer_ids),
+                    DFlashTargetFeatureSource::GrRead => HiddenCapture::MixerInput(&draft.target_layer_ids),
+                }
+            },
+            AnySpeculatorConfig::DFlareSpeculatorConfig(config) => {
+                HiddenCapture::LayerOutput(&config.draft_config.target_layer_ids)
+            },
         }
     }
 

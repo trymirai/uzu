@@ -6,11 +6,20 @@ use crate::config::{
 };
 
 #[uzu_config]
+#[derive(Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum DFlashTargetFeatureSource {
+    LayerOutput,
+    GrRead,
+}
+
+#[uzu_config]
 pub struct DFlashDraftConfig {
     pub model_dim: u32,
     pub hidden_dim: u32,
     pub block_size: u32,
     pub mask_token_id: u64,
+    pub target_feature_source: DFlashTargetFeatureSource,
     pub target_layer_ids: Box<[u32]>,
     pub num_target_layers: u32,
     pub vocab_size: u32,
