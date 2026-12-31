@@ -1,4 +1,4 @@
-use std::{any::Any, range::Range, sync::Arc};
+use std::{range::Range, sync::Arc};
 
 use derive_more::Debug;
 use thiserror::Error;
@@ -30,6 +30,19 @@ use crate::{
 };
 
 pub const DATA_TYPE: DataType = DataType::BF16;
+
+// DraftModel::new checks that each draft layer owns an attention cache.
+pub(super) fn attention_layers<'a, B: Backend>(
+    layers: &'a [TransformerLayer<B>],
+    states: &'a mut [LayerState<B>],
+) -> impl ExactSizeIterator<Item = (&'a Attention<B>, &'a mut AttentionState<B>)> {
+    layers.iter().zip(states).map(|(layer, state)| {
+        layer
+            .mixer
+            .downcast_with_state::<Attention<B>>(state.mixer.as_mut())
+            .expect("draft layers must use attention mixers and states")
+    })
+}
 
 pub struct DraftState<B: Backend> {
     layer_states: Box<[LayerState<B>]>,
@@ -267,11 +280,8 @@ impl<B: Backend> DraftModel<B> {
 
         // Prefill rows that end before the draft attention window of the prefill's end are never read.
         if prefill_end.zip(self.attention_window).is_some_and(|(end, window)| context_length + window <= end) {
-            for layer_state in state.layer_states.iter_mut() {
-                (layer_state.mixer.as_mut() as &mut dyn Any)
-                    .downcast_mut::<AttentionState<B>>()
-                    .expect("draft layer states must be attention states")
-                    .skip(num_tokens);
+            for (_, attention_state) in attention_layers(&self.layers, &mut state.layer_states) {
+                attention_state.skip(num_tokens);
             }
             state.context_length = context_length;
             return Ok(());
@@ -285,7 +295,7 @@ impl<B: Backend> DraftModel<B> {
         for layer_state in state.layer_states.iter_mut() {
             layer_state.mixer.prepare(state.context_length, num_tokens).map_err(DraftEncodeError::Backend)?;
         }
-        let layers = self.layers.iter().zip(state.layer_states.iter_mut()).enumerate();
+        let layers = attention_layers(&self.layers, &mut state.layer_states).enumerate();
         match &self.variant {
             DraftVariant::DFlash(dflash) => {
                 let projected_kv = dflash.encode_key_values(packed_features, num_tokens, command_buffer)?;
@@ -326,22 +336,16 @@ impl<B: Backend> DraftModel<B> {
     }
 
     fn append_key_values(
-        layer: &TransformerLayer<B>,
-        layer_state: &mut LayerState<B>,
+        attention: &Attention<B>,
+        state: &mut AttentionState<B>,
         key_value: impl BufferRef<B>,
         row_stride: u32,
         num_tokens: u32,
         key_norm_scales: Option<&B::GlobalGpuBuffer>,
         command_buffer: &mut B::Encoder,
     ) -> Result<(), DraftEncodeError<B>> {
-        let attention = (layer.mixer.as_ref() as &dyn Any)
-            .downcast_ref::<Attention<B>>()
-            .expect("draft layers must use attention mixers");
-        let attention_state = (layer_state.mixer.as_mut() as &mut dyn Any)
-            .downcast_mut::<AttentionState<B>>()
-            .expect("draft layer states must be attention states");
         attention
-            .append_projected_kv(key_value, row_stride, num_tokens, key_norm_scales, attention_state, command_buffer)
+            .append_projected_kv(key_value, row_stride, num_tokens, key_norm_scales, state, command_buffer)
             .map_err(DraftEncodeError::Backend)
     }
 

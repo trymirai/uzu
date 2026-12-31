@@ -136,6 +136,15 @@ pub enum MixerNewError<B: Backend> {
 }
 
 impl<B: Backend> dyn DynMixer<B> {
+    pub fn downcast_with_state<'s, M: Mixer<B>>(
+        &self,
+        state: &'s mut dyn MixerState<B>,
+    ) -> Option<(&M, &'s mut M::State)> {
+        let mixer = (self as &dyn Any).downcast_ref::<M>()?;
+        let state = (state as &mut dyn Any).downcast_mut::<M::State>()?;
+        Some((mixer, state))
+    }
+
     pub async fn new(
         hidden_dim: u32,
         data_type: DataType,
