@@ -185,7 +185,8 @@ impl Context<Metal> for MetalContext {
         let max_empty_bytes = 64 * 1024 * 1024;
         let block_allocator = BlockAllocator::new(min_backing_buffer_size, max_empty_bytes);
 
-        let heaps = MetalHeaps::new(device.clone(), peak_memory_usage.clone(), MTLSparsePageSize::SIZE_256, 256);
+        // Sparse buffers take memory in heaps of 16 MiB.
+        let heaps = MetalHeaps::new(device.clone(), peak_memory_usage.clone(), MTLSparsePageSize::SIZE_256, 64);
 
         Ok(Arc::new_cyclic(|weak_self: &Weak<Self>| Self {
             device,
