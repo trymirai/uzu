@@ -1,6 +1,6 @@
 {
   "name": "@trymirai/uzu-pi-extension",
-  "version": "0.7.19",
+  "version": "0.7.20",
   "description": "On-device Uzu models for the Pi coding agent",
   "type": "module",
   "repository": {
