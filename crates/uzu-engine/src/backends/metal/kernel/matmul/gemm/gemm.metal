@@ -57,6 +57,7 @@ VARIANTS(
     GemmTiling::Tile64x32x32_Simdgroups2x2,
     GemmTiling::Tile64x64x32_Simdgroups2x2,
     GemmTiling::Tile32x32x32_Simdgroups2x2,
+    GemmTiling::Tile16x32x32_Simdgroups2x1,
     GemmTiling::Tile16x32x256_Simdgroups1x1,
     GemmTiling::Tile16x32x256_Simdgroups1x1x4,
     GemmTiling::Tile16x128x256_Simdgroups1x4,

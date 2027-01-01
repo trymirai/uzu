@@ -55,3 +55,7 @@ pub fn prepare(
     block_on(command_buffer.end_encoding().submit().wait_until_completed())?;
     Ok(true)
 }
+
+#[cfg(test)]
+#[path = "../../../../../../unit/backends/metal/kernel/matmul/layout/interleaved_rows_variant_test.rs"]
+mod tests;

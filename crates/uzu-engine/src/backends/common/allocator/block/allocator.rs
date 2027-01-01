@@ -386,3 +386,7 @@ fn free_list_index(size: usize) -> usize {
 
     (first_level_index << SECOND_LEVEL_INDEX_BITS) | second_level_index
 }
+
+#[cfg(test)]
+#[path = "../../../../../unit/backends/common/allocator/free_list_index_test.rs"]
+mod tests;

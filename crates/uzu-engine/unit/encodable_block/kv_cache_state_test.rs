@@ -4,6 +4,7 @@ use super::KVCacheState;
 use crate::{
     backends::cpu::Cpu,
     encodable_block::{batch_topology::BatchTopology, cell_grid::CellGrid},
+    tests::formal::formal_vectors,
 };
 
 fn accept(
@@ -62,5 +63,16 @@ fn rope_position_after_image() {
         assert_eq!((state.context_length(), state.rope_position()), (22, 12));
         accept_all(&mut state, BatchTopology::flat(1));
         assert_eq!(state.rope_position(), 13);
+    }
+}
+
+#[uzu_test]
+fn accept_matches_formal_model() {
+    for vector in formal_vectors("accept") {
+        let (context_length, capacity) = (vector[0][0] as u32, vector[0][1] as u32);
+        let indices: Vec<u32> = vector[1].iter().map(|&index| index as u32).collect();
+        let expected: Vec<(u32, u32)> = vector[2].chunks(2).map(|copy| (copy[0] as u32, copy[1] as u32)).collect();
+        let mut state = KVCacheState::new(context_length, (capacity != 0).then_some(capacity));
+        assert_eq!(accept(&mut state, &indices), expected, "{vector:?}");
     }
 }

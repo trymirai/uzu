@@ -1316,3 +1316,7 @@ impl<'a, B: Backend> Drop for LanguageModelStream<'a, B> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../unit/engine/language_model/stream/prefill_plan_test.rs"]
+mod tests;

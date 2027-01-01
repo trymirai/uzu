@@ -6,6 +6,7 @@ mod quant_dispatch_test;
 mod quant_gemm_bench;
 mod qwen3_bench;
 mod qwen4_bench;
+mod roofline_bench;
 mod trellis_gemm_test;
 mod trellis_open_gather_bench;
 

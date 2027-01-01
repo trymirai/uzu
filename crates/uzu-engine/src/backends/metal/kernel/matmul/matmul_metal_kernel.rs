@@ -82,7 +82,7 @@ impl MatmulMetalKernel {
         )
     }
 
-    fn select_dispatch(
+    pub(super) fn select_dispatch(
         &self,
         shape: &MatmulShape,
         gemm_b_layout: GemmBLayout,

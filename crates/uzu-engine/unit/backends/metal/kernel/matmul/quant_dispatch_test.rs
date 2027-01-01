@@ -226,6 +226,44 @@ fn parity_gemv_bf16(
     run_parity::<bf16>(m, k, n, gs, bits, method, None, "gemv", 0.05, 0.4);
 }
 
+/// The 16-row tile reads the weights once for 9 to 16 rows; the default plan does not select it for affine weights.
+#[rstest]
+#[test_attr(uzu_test)]
+#[case::w4_bias(16, 512, 64, 64, 4, QuantizationMethod::ScaleBias)]
+#[case::w4_bias_tails(9, 512, 72, 32, 4, QuantizationMethod::ScaleBias)]
+#[case::w4_zp(12, 512, 96, 64, 4, QuantizationMethod::ScaleZeroPoint)]
+#[case::w8_sym(13, 512, 40, 64, 8, QuantizationMethod::ScaleSymmetric)]
+#[case::w4_bias_two_tiles(17, 512, 64, 32, 4, QuantizationMethod::ScaleBias)]
+fn parity_bf16_tile16(
+    #[case] m: u32,
+    #[case] k: u32,
+    #[case] n: u32,
+    #[case] gs: u32,
+    #[case] bits: u32,
+    #[case] method: QuantizationMethod,
+    #[values(1, 2, 4)] split_k: u32,
+    #[values(false, true)] relayout: bool,
+) {
+    let context = block_on(MetalContext::new()).expect("Metal context");
+    let input = QuantInput::<bf16>::new(m, k, n, gs, bits, method, 0).with_group_output();
+    let matmul = MatmulMetalKernel::new(&context, DataType::BF16, DataType::BF16, DataType::BF16).unwrap();
+    let mut buffers = QuantBuffers::<Metal, bf16>::allocate(&context, &input);
+    if relayout {
+        let shape = MatmulShape::from_arguments(&quant_arguments(&mut buffers, &input));
+        buffers.weights_layout = matmul.optimize_weights_layout(&shape, &mut buffers.w, &context).unwrap().0;
+    }
+    let plan = GemmPlan {
+        engine: GemmEngine::Simdgroup,
+        tiling: GemmTiling::Tile16x32x32_Simdgroups2x1,
+        split_k,
+    };
+    let mut command_buffer = context.create_command_buffer(None, None).unwrap();
+    matmul.gemm.encode_plan(quant_arguments(&mut buffers, &input), plan, &mut command_buffer).unwrap();
+    block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
+    let actual = buffer_to_vec::<Metal, bf16>(&context, &buffers.y);
+    assert_parity::<bf16>("tile16", &run_quant_cpu::<bf16>(&input), &actual, 0.05, 0.4);
+}
+
 #[uzu_test]
 fn parity_bf16_gs32_4bit_mlx_with_bias() {
     let context = block_on(MetalContext::new()).expect("Metal context");

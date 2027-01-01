@@ -17,7 +17,10 @@ use crate::{
         },
     },
     data_type::DataType,
-    tests::matmul::{a8_format, matmul_shape as shape, quantized_matmul_shape},
+    tests::{
+        formal::formal_vectors,
+        matmul::{a8_format, matmul_shape as shape, quantized_matmul_shape},
+    },
 };
 
 fn quant(mut shape: MatmulShape) -> MatmulShape {
@@ -82,5 +85,13 @@ fn int8_activations_require_mxu_tiled_weights() {
     ] {
         let shape = quantized_matmul_shape(16, n, k, bits, 64);
         assert_eq!(kernel.select_activation_quantization(&shape, &context).is_some(), expected, "n={n} k={k} W{bits}");
+    }
+}
+
+#[uzu_test]
+fn simdgroup_quant_tile_matches_formal_model() {
+    for vector in formal_vectors("tile") {
+        let batch = vector[0][0] as u32;
+        assert_eq!(u64::from(super::policy::simdgroup_quant_tile(batch).block_m()), vector[1][0], "M={batch}");
     }
 }
