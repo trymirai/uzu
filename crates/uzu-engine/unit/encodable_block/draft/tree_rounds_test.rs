@@ -261,7 +261,7 @@ fn assert_same(
 #[uzu_test]
 fn rounds_match_the_definition() {
     // Fused selection (up to 4 nodes a round), separate selection, the noise of the final pruning, a round that runs
-    // out of nodes with a draft row.
+    // out of nodes with a draft row, a greedy target that adds no noise.
     for (name, shape) in [
         ("fused", shape(8, 4, 4, DEPTHS as u32 + 1, None)),
         ("wide rounds", shape(5, 6, 3, DEPTHS as u32 + 1, None)),
@@ -269,6 +269,13 @@ fn rounds_match_the_definition() {
         ("shallow", shape(6, 4, 2, 3, None)),
         ("runs out", shape(5, 4, 1, DEPTHS as u32 + 1, None)),
         ("root only", shape(1, 4, 4, DEPTHS as u32 + 1, None)),
+        (
+            "greedy",
+            TreeRoundsShape {
+                noise_scale: 0.0,
+                ..shape(8, 4, 4, DEPTHS as u32 + 1, None)
+            },
+        ),
     ] {
         let input = Input::new(shape);
         let (nodes, mut frontier) = input.expected();

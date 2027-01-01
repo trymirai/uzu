@@ -129,7 +129,7 @@ impl<B: Backend> TreeRounds<B> {
             || shape.expand_width > self.candidate_pool_size
             || shape.slot_count() > FRONTIER_MAX_SLOTS / shape.expand_width
             || depth_seeds.len() as u32 != self.max_depth
-            || !(shape.noise_scale > 0.0 && shape.noise_scale.is_finite())
+            || !(shape.noise_scale >= 0.0 && shape.noise_scale.is_finite())
             || shape.prune_noise_scale.is_some_and(|scale| !(scale > 0.0 && scale.is_finite()))
         {
             return Err(TreeRoundsError::InvalidTreeInput);

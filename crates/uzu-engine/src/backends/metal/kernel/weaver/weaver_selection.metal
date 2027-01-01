@@ -99,9 +99,11 @@ PUBLIC KERNEL(WeaverSelect)(
     // The sampler draws argmax(l / T + G) = argmax(l + T G): children are ranked by the logits plus the noise scaled
     // by the sampling temperature `noise_scale`.
     const uint first_score =
-        first_valid ? top_k_score_key(first_logit + noise_scale * gumbel_noise(seed, first_token, vocab_size)) : 0u;
+        first_valid ? top_k_score_key(first_logit + noise_scale * target_gumbel_noise(seed, first_token, vocab_size))
+                    : 0u;
     const uint second_score =
-        second_valid ? top_k_score_key(second_logit + noise_scale * gumbel_noise(seed, second_token, vocab_size)) : 0u;
+        second_valid ? top_k_score_key(second_logit + noise_scale * target_gumbel_noise(seed, second_token, vocab_size))
+                     : 0u;
     bool first_active = first_valid;
     bool second_active = second_valid;
 

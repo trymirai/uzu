@@ -53,7 +53,7 @@ void weaver_children(
     logits[cache] = residual_logit;
     // The sampler draws argmax(l / T + G) = argmax(l + T G): children are ranked by the logits plus the noise
     // scaled by the sampling temperature `noise_scale`.
-    let noise = noise_scale * sampling_noise(float(word) * (1.0 / 4294967296.0));
+    let noise = noise_scale * sampling_noise(sampling_uniform(word));
     entries[cache] = uint4(float_order_key(asuint(residual_logit + noise)), token, index, index);
     if (has_prune_noise) {
       prune_logits[cache] = residual_logit + prune_noise_scale * sampling_noise(sampling_uniform(word));
