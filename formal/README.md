@@ -2,7 +2,7 @@
 
 Lean 4 proofs about the parts of `uzu-engine` where a mistake is silent: cache compaction, allocator size classes,
 weight relayout, PRNG counters, sampling filters, dispatch partitioning and the roofline bounds of the matmul kernels.
-It does not model whole kernels, floating point rounding or the Metal memory model.
+It does not model floating point rounding. Two kernels are proved as the Metal compiler emits them, see below.
 
 | Module | Engine code | What is proved |
 | --- | --- | --- |
@@ -16,12 +16,13 @@ It does not model whole kernels, floating point rounding or the Metal memory mod
 | `Partition` | `gemm/selection.rs`, `gemm/policy.rs` | any tuned split target gives a correct partition |
 | `Sampling` | `bridge/sampling_limits.rs`, `unified_sampling.metal` | valid filters always accept a token; the old narrowing could make them invalid, the present one cannot |
 | `Speculation` | `trie/accepted_rows.rs` | whatever the drafts were, the output is the one of plain decoding |
-| `Roofline` | `gemm/policy.rs` | lower bounds on weight traffic and time, and which tile height is fastest |
+| `Roofline` | `gemm/policy.rs` | lower bounds on weight traffic and time, which tile height is fastest, and when more splits stop paying off |
 
 ```bash
 lake build                            # checks every proof, a few seconds, no dependencies
 lake env lean Audit.lean              # fails on `sorry`, `native_decide` or a non-standard axiom
 lake exe vectors > vectors.txt        # golden vectors, computed by the definitions the theorems are about
+lake exe aircheck < vectors.txt       # runs the compiled kernels in Lean on those vectors, about two minutes
 ```
 
 The tests called `*_matches_formal_model` in `crates/uzu-engine/unit` run the engine's own functions on `vectors.txt`.
@@ -29,6 +30,23 @@ They tie the model to the code: when a function changes, its test fails until th
 
 `Roofline` is used with `cargo bench -p uzu-engine --lib -- Metal/Kernel/Roofline`, which prints the weight bytes and
 the chosen kernel of each case.
+
+## Theorems about compiled Metal
+
+[`UzuAir/`](UzuAir) defines a part of AIR, the LLVM code inside a `.metallib`, and a threadgroup whose threads take
+their steps in any order. The theorems are about the compiler's output, copied by `extract.py`.
+
+| Proof | What is proved about the compiled kernel, for every size and every order of steps |
+| --- | --- |
+| `ContextRing` | `context_ring_update` never leaves its buffers and leaves the ring that the CPU version leaves |
+| `InterleavedRows` | `prepare_interleaved_rows` moves every code of the only copy of the weights to its place, for 16, 48 and 96 row bytes |
+
+```bash
+python3 UzuAir/extract.py METAL_DIR --check   # the committed Lean is what the Metal compiler emits
+```
+
+`METAL_DIR` is `target/<profile>/build/uzu-engine/<hash>/out/metal`. The proofs trust the definition in `Ir.lean` and the
+memory model in the header of `Group.lean`. They do not say that a kernel finishes.
 
 ## Theorems about the compiled Rust
 

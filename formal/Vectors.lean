@@ -25,6 +25,14 @@ def ringLine (cap offset length : Nat) (input : List Nat) : String :=
   let r' := ContextRing.pushes cap r (fun i => input.getD i 0) input.length
   s!"ring {cap} {offset} {length} | {join input} | {join ([r'.offset, r'.length] ++ (List.range cap).map r'.tokens)}"
 
+/-- Where the relayout of consecutive strips of numbered words takes some words from: the ends and pseudo-random ones. -/
+def relayoutLine (rw strips : Nat) : String :=
+  let n := 32 * rw
+  let some := (List.range 40).foldl (init := ([], rw)) fun (l, s) _ => let s := next s; (s / 2 ^ 33 % (n * strips) :: l, s)
+  let indices := [0, 1, n - 1, n * strips - 1] ++ some.1
+  s!"relayout {rw} {strips} | {join indices} | {join (indices.map fun i =>
+    i / n * n + InterleavedRows.source rw (i % n))}"
+
 def main : IO Unit := do
   for B in [1, 2, 3, 5, 7, 16, 100, 255, 256, 257, 512, 1000, 1024, 2048, 4096] do
     for total in [1, 2, 3, 4, 7, 15, 64, 255, 256, 257, 511, 512, 513, 700, 1023, 1024, 1025, 1433, 1434, 1599, 1600,
@@ -42,6 +50,8 @@ def main : IO Unit := do
     if 0 < m then IO.println s!"tile {m} | {Roofline.simdgroupQuantBlockM m}"
   for w in [1, 32, 64, 128, 512, 513, 1024, 1536, 1537, 3072, 3073] do
     IO.println s!"variant {w} | {(InterleavedRows.variant w).getD 0}"
+  for (rw, strips) in [(1, 1), (5, 3), (32, 2), (40, 1), (513, 1), (1537, 1)] do
+    IO.println (relayoutLine rw strips)
   let mut s := 2027
   for _ in List.range 400 do
     s := next s; let ctx := s / 2 ^ 32 % 40
