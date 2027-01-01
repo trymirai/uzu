@@ -294,7 +294,7 @@ opt-level = 2
 overflow-checks = true
 
 [workspace.metadata.published]
-version = "0.7.19"
+version = "0.7.20"
 
 [workspace.metadata.dinghy]
 forward-cfgs = ["backend"]
