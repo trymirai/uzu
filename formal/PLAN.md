@@ -52,7 +52,7 @@ Vulkan, WebGPU and the CPU backend, the legacy crates, tokenizers, downloads and
 | 5,196 of 44,812 Rust lines are in files without GPU handles, shared state or `unsafe` (text search, est.) | Decision logic has to be separated from GPU calls before translation |
 | Aeneas does not support `unsafe`, interior mutability, concurrency, or breaks out of nested loops | Same consequence |
 
-Tools found, none of them run on Uzu yet:
+Tools found before stage 0:
 
 | Tool | Gives us | Limit |
 | --- | --- | --- |
@@ -95,6 +95,37 @@ overrun a stack array.
 **0c. Versions.** Find one Lean version on which Aeneas, FloatLib and our proofs all build. If there is none, keep
 separate packages that exchange only statements and vectors.
 
+#### Results, January 2027
+
+All three probes pass.
+
+**0a.** Charon and Aeneas translate the engine crate itself, so no function had to be copied out. Two small edits were
+needed: an iterator chain Aeneas cannot follow, and the split-K search moved into a function of its own. All four
+functions are proved, plus the weight-format check. The proofs are 4 to 10 lines per line of Rust.
+
+**0b.** AIRLean finds all five planted bugs, but not equally well:
+
+| Planted bug | Kernel | Verdict |
+| --- | --- | --- |
+| Barrier removed | `DeltaNetUpdate` | Confirmed: three identical GPU runs differ |
+| Row written twice | `VisionGatherRows` | Definite race, right line |
+| Stack array one element short | `LinearizeTree` | Definite, right line. The kernel's own tests still pass |
+| Index shifted | `TensorAddBias` | Confirmed when shifted by 2. A shift by 1 lands in the buffer's rounding and goes unseen |
+| Uninitialised threadgroup value | `Normalization` | Only *suspect*, a level that does not fail a build |
+
+On the unmodified kernels it reports nothing above *suspect* in 54 of 55 test groups; `quant_matmul_test` hit the time
+limit. At least 40 of the 86 recorded families are evaluated completely on some input. The rest are sampled.
+
+Three things to know before relying on it:
+
+- The engine places small buffers inside shared 1 MiB blocks. Neither AIRLean nor Apple's shader validation sees an
+  overrun from one into the next. The probe ran a build with one Metal buffer per allocation.
+- It does not know `__metal_supports_family`. The probe replaced those checks with constants for the M3 Ultra.
+- It treats a barrier without a memory flag as a full barrier, so it cannot settle the question about
+  `context_ring_update`. That kernel had no test. It now matches the Lean model on 209 cases.
+
+**0c.** Everything of ours builds on Lean 4.38.0-rc2, the version Aeneas pins. AIRLean needs 4.34.1 and stays separate.
+
 ### Stage 1. Host logic
 
 Move decisions out of the code that encodes GPU commands, into pure functions. Translate those.
@@ -107,6 +138,15 @@ Move decisions out of the code that encodes GPU commands, into pure functions. T
 4. **Live memory blocks never overlap** in the allocator.
 5. **Sampling parameters stay valid** after every conversion. This covers the sampler bug.
 6. **Speculation is exact in discrete terms:** greedy decoding with a draft tree returns the same tokens as without it.
+
+| Claim | State |
+| --- | --- |
+| 1 | Proved for affine weights on translated code. The loader calls the check, but that call is not itself translated |
+| 2 | Proved for the split-K search only |
+| 3 | Proved for any sequence of batches. `skip`, which leaves rows unwritten on purpose, is not covered |
+| 4 | Not proved. The size classes are, and a randomised test checks every block and region after each step |
+| 5 | Proved on the hand-written model only |
+| 6 | Not started |
 
 - *Done when:* all six are proved on translated code, and the engine's tests and benchmarks are unchanged.
 - *Stop:* if separating the logic costs measurable speed, or reviewers reject the structure.
@@ -167,6 +207,31 @@ Independent of stages 2 to 5, and the one that pays off in tokens per second.
 - *Done when:* the generated policy is never more than 5% slower than today's and faster somewhere, on two chips.
 - *Known weakness:* the model was 21% to 33% too optimistic at 8 splits. It can rank plans but not yet predict times.
 
+#### First result, January 2027
+
+The model says that a 16-row tile is never slower than the 8-row one for 9 to 16 rows
+(`sixteen_row_tile_dominates`), and the policy did not use it for quantized weights. Measurements agree only on part of
+the shapes, so the policy now takes it only there:
+
+| Condition | Value | Why |
+| --- | --- | --- |
+| Columns | 4096 and up | Below that it was up to 10% slower |
+| Weights | 8-bit; 4-bit below 16384 columns or with `K` of 1536 and up | On the other 4-bit shapes it was up to 10% slower |
+| Split of `K` | At least 4 parts | With fewer, it is slower on most shapes |
+| GPU | 80 cores and up, without MXU | Only an M3 Ultra was available |
+
+On these shapes the product takes 1.03 to 2.16 times less time than before (M3 Ultra, 9 and 16 rows). These are times of
+one matrix product, not tokens per second.
+
+What it costs:
+
+- Above 8192 columns `K` was not split before. Partial sums are stored in `bfloat16`, so the difference from the CPU
+  result grows there about threefold in root mean square, to the level narrower matrices already have.
+- The partial sums need up to 8 times the output as scratch memory: 32 MB for 16 rows and 131072 columns.
+
+The policy is still tuned by hand. It is not generated, and the second chip is missing, so the stage is not done. The
+model has no term for the reduce, which is what decided the 4-bit cases.
+
 ### Stage 7. Upkeep
 
 - Continuous integration rebuilds the Lean code from source and checks proofs, axioms and vectors.
@@ -188,15 +253,17 @@ For scale: a cryptography project needed 237,000 lines of Lean for 16,700 lines 
 
 ## 5. Recommendation
 
-1. Fix the two known bugs.
-2. Run stage 0.
+1. Fix the two known bugs. *Done, January 2027; a third was found and fixed on the way.*
+2. Run stage 0. *Done: it passed.*
 3. If it passes, do stage 1, the five pilots of stage 2, and stage 6.
 4. Decide on stages 3 to 5 with the measured cost of the pilots in hand.
 
 Stopping after step 3 already gives an engine that cannot load a model it has no kernel for, pilot kernels proved free of
 races, and a dispatch policy derived from a model instead of tuned by hand.
 
-## 6. Needed before stage 0
+## 6. Needed
+
+The first two were given and used for stage 0.
 
 - Permission to install Aeneas, Charon and OCaml, with the Rust nightly they pin, in an isolated folder.
 - Permission to install AIRLean. It loads its own library into the process it records, so read its source first and run
