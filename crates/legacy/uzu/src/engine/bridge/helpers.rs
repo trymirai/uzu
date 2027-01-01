@@ -181,6 +181,9 @@ pub fn get_sampling_method<B: Backend>(
     }
 }
 
+/// The context ring stores two header words before the tokens and counts all of them in `u32`.
+const MAX_SUFFIX_REPETITION_LENGTH: i64 = u32::MAX as i64 - 2;
+
 fn get_custom_sampling_method(method: &ShojiSamplingMethod) -> Result<UzuSamplingMethod, String> {
     match method {
         ShojiSamplingMethod::Greedy {
@@ -194,47 +197,58 @@ fn get_custom_sampling_method(method: &ShojiSamplingMethod) -> Result<UzuSamplin
             repetition_penalty,
             suffix_repetition_length,
         } => {
+            // The GPU reads the narrow types, so narrow first and validate what it will read. `top_k` saturates: a
+            // limit above `u32::MAX` means the same as `u32::MAX`, while `as` would wrap it to a small one or to zero.
+            let temperature = temperature.map(|value| value as f32);
+            let top_k = top_k.map(|value| value.clamp(0, u32::MAX.into()) as u32);
+            let top_p = top_p.map(|value| value as f32);
+            let min_p = min_p.map(|value| value as f32);
+            let repetition_penalty = repetition_penalty.map(|value| value as f32);
+
             if let Some(temperature) = temperature
-                && (temperature.is_nan() || *temperature <= 0.0)
+                && !(temperature.is_normal() && temperature > 0.0)
             {
                 return Err(format!(
-                    "stochastic sampling needs temperature > 0, got {temperature}, use greedy sampling instead"
+                    "stochastic sampling needs a finite temperature > 0, got {temperature}, use greedy sampling instead"
                 ));
             }
             if let Some(top_k) = top_k
-                && *top_k < 1
+                && top_k < 1
             {
                 return Err(format!("top_k must be >= 1, got {top_k}, leave it unset to disable it"));
             }
             if let Some(top_p) = top_p
-                && !(*top_p > 0.0 && *top_p <= 1.0)
+                && !(top_p > 0.0 && top_p <= 1.0)
             {
                 return Err(format!("top_p must be > 0 and <= 1, got {top_p}"));
             }
             if let Some(min_p) = min_p
-                && !(0.0..=1.0).contains(min_p)
+                && !(0.0..=1.0).contains(&min_p)
             {
                 return Err(format!("min_p must be >= 0 and <= 1, got {min_p}"));
             }
             if let Some(repetition_penalty) = repetition_penalty
-                && (repetition_penalty.is_nan() || *repetition_penalty <= 0.0)
+                && !(repetition_penalty.is_normal() && repetition_penalty > 0.0)
             {
-                return Err(format!("repetition_penalty must be > 0, got {repetition_penalty}"));
+                return Err(format!("repetition_penalty must be finite and > 0, got {repetition_penalty}"));
             }
             if let Some(suffix_repetition_length) = suffix_repetition_length
-                && *suffix_repetition_length < 1
+                && !(1..=MAX_SUFFIX_REPETITION_LENGTH).contains(suffix_repetition_length)
             {
-                return Err(format!("suffix_repetition_length must be >= 1, got {suffix_repetition_length}"));
+                return Err(format!(
+                    "suffix_repetition_length must be >= 1 and <= {MAX_SUFFIX_REPETITION_LENGTH}, \
+                     got {suffix_repetition_length}"
+                ));
             }
             if repetition_penalty.is_some() && suffix_repetition_length.is_none() {
                 return Err("repetition_penalty needs suffix_repetition_length".to_string());
             }
             Ok(UzuSamplingMethod::Stochastic {
-                temperature: temperature.map(|value| value as f32),
-                top_k: top_k.map(|value| value as u32),
-                top_p: top_p.map(|value| value as f32),
-                min_p: min_p.map(|value| value as f32),
-                repetition_penalty: repetition_penalty.map(|value| value as f32),
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                repetition_penalty,
                 suffix_repetition_length: suffix_repetition_length.map(|value| value as u32),
             })
         },
@@ -484,7 +498,8 @@ mod sampling_tests {
 
     #[test]
     fn stochastic_rejects_non_positive_temperature() {
-        for temperature in [0.0, -0.5, f64::NAN] {
+        // 1e-50 is zero as `f32`, 1e-40 has an infinite reciprocal, and 1e300 is infinite.
+        for temperature in [0.0, -0.5, f64::NAN, 1e-50, 1e-40, 1e300] {
             assert!(get_custom_sampling_method(&stochastic(Some(temperature))).is_err(), "temperature {temperature}");
         }
     }
@@ -518,7 +533,10 @@ mod sampling_tests {
         for (penalty, suffix) in [
             (Some(0.0), Some(64)),
             (Some(f64::NAN), Some(64)),
+            (Some(1e-50), Some(64)),
             (Some(1.1), Some(0)),
+            (Some(1.1), Some(u32::MAX.into())),
+            (Some(1.1), Some((1 << 32) + 64)),
             (None, Some(0)),
             (Some(1.1), None),
         ] {
@@ -557,6 +575,7 @@ mod sampling_tests {
             (Some(0), None, None),
             (Some(-1), None, None),
             (None, Some(0.0), None),
+            (None, Some(1e-50), None),
             (None, Some(1.1), None),
             (None, Some(f64::NAN), None),
             (None, None, Some(-0.1)),
@@ -567,6 +586,20 @@ mod sampling_tests {
                 get_custom_sampling_method(&with_filters(top_k, top_p, min_p)).is_err(),
                 "{top_k:?} {top_p:?} {min_p:?}"
             );
+        }
+    }
+
+    #[test]
+    fn stochastic_saturates_top_k_above_u32() {
+        for requested in [1_i64 << 32, (1 << 32) + 1, i64::MAX] {
+            let Ok(UzuSamplingMethod::Stochastic {
+                top_k,
+                ..
+            }) = get_custom_sampling_method(&with_filters(Some(requested), None, None))
+            else {
+                panic!("top_k {requested} is valid");
+            };
+            assert_eq!(top_k, Some(u32::MAX));
         }
     }
 

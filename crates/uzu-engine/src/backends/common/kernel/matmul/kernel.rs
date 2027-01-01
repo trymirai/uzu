@@ -25,6 +25,15 @@ pub trait MatmulKernel<B: Backend>: Sized + Send + Sync {
         output_data_type: DataType,
     ) -> Result<Self, Self::Error>;
 
+    /// Whether `encode` has a kernel for these weights at every batch size. Loaders reject the others.
+    fn supports_weights(
+        &self,
+        _weights: WeightFormat,
+        _input_dim: u32,
+    ) -> bool {
+        true
+    }
+
     fn encode(
         &self,
         arguments: MatmulArguments<'_, B, impl BufferRef<B>, impl BufferRef<B>, impl BufferMut<B>, impl BufferRef<B>>,

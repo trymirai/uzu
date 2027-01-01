@@ -13,7 +13,7 @@ It does not model whole kernels, floating point rounding or the Metal memory mod
 | `Tlsf` | `allocator/block/allocator.rs::free_list_index` | a block from a higher class always fits |
 | `KvAccept` | `attention/state.rs::KVCacheState::accept` | compaction keeps every accepted row, also in a full ring |
 | `Partition` | `gemm/selection.rs`, `gemm/policy.rs` | any tuned split target gives a correct partition |
-| `Sampling` | `bridge/helpers.rs`, `unified_sampling.metal` | valid filters always accept a token; narrowing can make them invalid |
+| `Sampling` | `bridge/helpers.rs`, `unified_sampling.metal` | valid filters always accept a token; the old narrowing could make them invalid, the present one cannot |
 | `Roofline` | `gemm/policy.rs` | lower bounds on weight traffic and time, and which tile height is fastest |
 
 ```bash

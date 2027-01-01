@@ -22,14 +22,14 @@ pub enum ActivationFormat {
     OpenTrellis,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub enum WeightFormat {
     FullPrecision,
     Affine(AffineFormat),
     Trellis(TrellisLayout),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct AffineFormat {
     pub bits: u32,
     pub group_size: u32,

@@ -102,6 +102,13 @@ impl<B: Backend> LinearMatmul<B> {
         )
         .map_err(LinearMatmulError::Matmul)?;
 
+        let weights = matrix.operand.format();
+        if !kernel.supports_weights(weights, input_dim) {
+            return Err(LinearMatmulError::UnsupportedConfiguration(format!(
+                "no kernel for {weights:?} weights with input dim {input_dim}"
+            )));
+        }
+
         Ok(Self {
             kernel,
             matrix,

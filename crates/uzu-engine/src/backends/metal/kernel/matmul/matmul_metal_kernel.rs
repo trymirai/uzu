@@ -21,7 +21,7 @@ use crate::{
                 GemmKernel, MatmulMetalError,
                 gemm::{GemmEngine, GemmPlan, small_batch_format, small_m_weights},
                 gemv::{GemvKernel, GemvSpecialization, GemvTile},
-                layout,
+                has_affine_kernels, layout,
                 matmul_dispatch::MatmulDispatch,
                 weight_block_k,
             },
@@ -151,6 +151,17 @@ impl MatmulKernel<Metal> for MatmulMetalKernel {
             input_data_type,
             output_data_type,
         })
+    }
+
+    fn supports_weights(
+        &self,
+        weights: WeightFormat,
+        input_dim: u32,
+    ) -> bool {
+        match weights {
+            WeightFormat::Affine(q) => has_affine_kernels(q, input_dim),
+            WeightFormat::FullPrecision | WeightFormat::Trellis(_) => true,
+        }
     }
 
     fn select_activation_quantization(

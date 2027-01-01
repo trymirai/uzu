@@ -226,6 +226,64 @@ fn parity_gemv_bf16(
     run_parity::<bf16>(m, k, n, gs, bits, method, None, "gemv", 0.05, 0.4);
 }
 
+/// `supports_weights` decides at load time what `encode` can run, so the two must agree, and what runs must be right.
+#[uzu_test]
+fn supports_weights_matches_compiled_kernels() {
+    use QuantizationMethod::ScaleSymmetric;
+    let context = block_on(MetalContext::new()).expect("Metal context");
+    let matmul = MatmulMetalKernel::new(&context, DataType::BF16, DataType::BF16, DataType::BF16).unwrap();
+    let mut mismatches = Vec::new();
+    for (bits, group_size, method, group_output, one_group_per_row) in itertools::iproduct!(
+        [2, 4, 8],
+        [32, 64, 128],
+        [ScaleBias, ScaleZeroPoint, ScaleSymmetric],
+        [false, true],
+        [false, true]
+    ) {
+        if bits == 2 && method == ScaleZeroPoint || one_group_per_row && bits != 2 {
+            continue;
+        }
+        for m in [1, 2, 3, 4, 6, 8, 12, 33] {
+            let mut input = QuantInput::<bf16>::new(m, 512, 64, group_size, bits, method, 0);
+            if one_group_per_row {
+                input = input.with_one_group_per_row();
+            }
+            if group_output {
+                input = input.with_group_output();
+            }
+            let mut buffers = QuantBuffers::<Metal, bf16>::allocate(&context, &input);
+            let arguments = quant_arguments(&mut buffers, &input);
+            let supported = matmul.supports_weights(arguments.b.format(), arguments.k);
+            let mut command_buffer = context.create_command_buffer(None, None).unwrap();
+            let encoded = matmul.encode(arguments, &mut command_buffer);
+            let label = format!(
+                "bits={bits} group={group_size} {method:?} group_output={group_output} per_row={one_group_per_row} m={m}"
+            );
+            let status = match encoded {
+                Err(_) => "no kernel",
+                Ok(()) => {
+                    block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
+                    let expected = run_quant_cpu::<bf16>(&input);
+                    let actual = buffer_to_vec::<Metal, bf16>(&context, &buffers.y);
+                    let close = expected
+                        .iter()
+                        .zip(&actual)
+                        .all(|(a, b)| (a.to_f32() - b.to_f32()).abs() <= 1.0 + 0.05 * a.to_f32().abs());
+                    if close {
+                        "right"
+                    } else {
+                        "wrong result"
+                    }
+                },
+            };
+            if supported != (status == "right") {
+                mismatches.push(format!("{label}: supported={supported}, {status}"));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{} mismatches:\n{}", mismatches.len(), mismatches.join("\n"));
+}
+
 /// The 16-row tile reads the weights once for 9 to 16 rows; the default plan does not select it for affine weights.
 #[rstest]
 #[test_attr(uzu_test)]

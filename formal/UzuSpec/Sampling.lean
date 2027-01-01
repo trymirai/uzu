@@ -1,9 +1,10 @@
 /-!
 # Sampling parameters
 
-`get_custom_sampling_method` (`crates/legacy/uzu/src/engine/bridge/helpers.rs`) validates wide types
-and then narrows them with `as`. The GPU sampler (`sampling/unified_sampling.metal`) relies on the
-narrowed values. This module states what the sampler needs and shows the validation does not give it.
+`get_custom_sampling_method` (`crates/legacy/uzu/src/engine/bridge/helpers.rs`) takes `i64` and the GPU
+sampler (`sampling/unified_sampling.metal`) reads `u32`. Until this model was written the function validated
+the wide value and then narrowed it with `as`. This module states what the sampler needs, shows that the
+old order did not give it, and that the present one does.
 -/
 namespace UzuSpec.Sampling
 
@@ -32,7 +33,7 @@ theorem topP_safe {p massAbove : Nat} (h : 0 < p) (hf : topPFails p massAbove) :
 
 theorem topP_zero_unsafe : topPFails 0 0 := Nat.le_refl 0
 
-/-! ## What the validation gives -/
+/-! ## What the old validation gave -/
 
 /-- `*top_k < 1` is rejected. -/
 def accepted (x : Int) : Prop := 1 ≤ x ∧ x < 2 ^ 63
@@ -52,8 +53,8 @@ theorem hole_iff {x : Int} : asU32 x = 0 ↔ x % 4294967296 = 0 := by
 theorem wraps_to_greedy : accepted 4294967297 ∧ asU32 4294967297 = 1 := by
   unfold accepted; decide
 
-/-- **The fix**: saturate instead of wrapping. The result is in range, and it is the requested value
-whenever that fits. -/
+/-- **The fix**, as `top_k` is narrowed now: saturate instead of wrapping. The result is in range, and it is the
+requested value whenever that fits. -/
 def saturate (x : Int) : Nat := min x.toNat 4294967295
 
 theorem saturate_ok {x : Int} (h : accepted x) :

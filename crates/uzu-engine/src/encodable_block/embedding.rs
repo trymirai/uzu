@@ -107,11 +107,19 @@ impl<B: Backend> Embedding<B> {
                 let embedding_tree = parameter_tree.subtree("embedding");
                 let (table, matrix) =
                     EmbeddingTable::load_tied(vocab_size, model_dim, data_type, &embedding_tree, context).await?;
+                let readout = <B::Kernels as Kernels<B>>::MatmulKernel::new(context, data_type, data_type, data_type)
+                    .map_err(EmbeddingError::Matmul)?;
+                let weights = matrix.operand.format();
+                if !readout.supports_weights(weights, model_dim) {
+                    return Err(LinearBlockError::UnsupportedConfiguration(format!(
+                        "no readout kernel for {weights:?} weights with model dim {model_dim}"
+                    ))
+                    .into());
+                }
                 EmbeddingTying::Tied {
                     table,
                     matrix,
-                    readout: <B::Kernels as Kernels<B>>::MatmulKernel::new(context, data_type, data_type, data_type)
-                        .map_err(EmbeddingError::Matmul)?,
+                    readout,
                 }
             },
             AnyEmbeddingConfig::UntiedEmbeddingConfig(_) => {
