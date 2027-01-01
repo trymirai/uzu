@@ -38,6 +38,385 @@ impl_def core.option.Option.Insts.CoreCmpPartialEqOption {T : Type _}
     (core.option.Option.Insts.CoreCmpPartialEqOption cmpPartialEqInst)
 }
 
+/-- [uzu_engine::backends::common::gpu_types::gemm::_::{uzu_engine::backends::common::gpu_types::gemm::_::InternalBitFlags}::from_bits_retain]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/bitflags-2.13.2/src/lib.rs', lines 720:12-721:38; this code is generated from a macro invocation at: 'crates/uzu-engine/src/backends/common/gpu_types/gemm.rs', lines 13:0-22:1
+    Visibility: public -/
+def backends.common.gpu_types.gemm._.InternalBitFlags.from_bits_retain
+  (bits : Std.U32) :
+  Result backends.common.gpu_types.gemm._.InternalBitFlags
+  := do
+  ok bits
+
+/-- [uzu_engine::backends::common::gpu_types::gemm::_::{uzu_engine::backends::common::gpu_types::gemm::GemmDTransform}::from_bits_retain]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/bitflags-2.13.2/src/lib.rs', lines 720:12-721:38; this code is generated from a macro invocation at: 'crates/uzu-engine/src/backends/common/gpu_types/gemm.rs', lines 13:0-22:1
+    Visibility: public -/
+def backends.common.gpu_types.gemm._.GemmDTransform.from_bits_retain
+  (bits : Std.U32) : Result backends.common.gpu_types.gemm.GemmDTransform := do
+  let ibf ←
+    backends.common.gpu_types.gemm._.InternalBitFlags.from_bits_retain bits
+  ok ibf
+
+/-- [uzu_engine::backends::common::gpu_types::gemm::_::{uzu_engine::backends::common::gpu_types::gemm::_::InternalBitFlags}::contains]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/bitflags-2.13.2/src/lib.rs', lines 748:12-749:30; this code is generated from a macro invocation at: 'crates/uzu-engine/src/backends/common/gpu_types/gemm.rs', lines 13:0-22:1
+    Visibility: public -/
+def backends.common.gpu_types.gemm._.InternalBitFlags.contains
+  (self : backends.common.gpu_types.gemm._.InternalBitFlags)
+  (other : backends.common.gpu_types.gemm._.InternalBitFlags) :
+  Result Bool
+  := do
+  let i ← lift (self &&& other)
+  ok (i = other)
+
+/-- [uzu_engine::backends::common::gpu_types::gemm::_::{uzu_engine::backends::common::gpu_types::gemm::GemmDTransform}::contains]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/bitflags-2.13.2/src/lib.rs', lines 748:12-749:30; this code is generated from a macro invocation at: 'crates/uzu-engine/src/backends/common/gpu_types/gemm.rs', lines 13:0-22:1
+    Visibility: public -/
+def backends.common.gpu_types.gemm._.GemmDTransform.contains
+  (self : backends.common.gpu_types.gemm.GemmDTransform)
+  (other : backends.common.gpu_types.gemm.GemmDTransform) :
+  Result Bool
+  := do
+  backends.common.gpu_types.gemm._.InternalBitFlags.contains self other
+
+/-- [uzu_engine::backends::common::gpu_types::gemm::_::{uzu_engine::backends::common::gpu_types::gemm::_::InternalBitFlags}::difference]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/bitflags-2.13.2/src/lib.rs', lines 792:12-793:32; this code is generated from a macro invocation at: 'crates/uzu-engine/src/backends/common/gpu_types/gemm.rs', lines 13:0-22:1
+    Visibility: public -/
+def backends.common.gpu_types.gemm._.InternalBitFlags.difference
+  (self : backends.common.gpu_types.gemm._.InternalBitFlags)
+  (other : backends.common.gpu_types.gemm._.InternalBitFlags) :
+  Result backends.common.gpu_types.gemm._.InternalBitFlags
+  := do
+  let i ← lift (~~~ other)
+  let i1 ← lift (self &&& i)
+  ok i1
+
+/-- [uzu_engine::backends::common::gpu_types::gemm::_::{uzu_engine::backends::common::gpu_types::gemm::_::InternalBitFlags}::remove]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/bitflags-2.13.2/src/lib.rs', lines 761:12-762:28; this code is generated from a macro invocation at: 'crates/uzu-engine/src/backends/common/gpu_types/gemm.rs', lines 13:0-22:1
+    Visibility: public -/
+def backends.common.gpu_types.gemm._.InternalBitFlags.remove
+  (self : backends.common.gpu_types.gemm._.InternalBitFlags)
+  (other : backends.common.gpu_types.gemm._.InternalBitFlags) :
+  Result backends.common.gpu_types.gemm._.InternalBitFlags
+  := do
+  backends.common.gpu_types.gemm._.InternalBitFlags.difference self other
+
+/-- [uzu_engine::backends::common::gpu_types::gemm::_::{uzu_engine::backends::common::gpu_types::gemm::GemmDTransform}::remove]:
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/bitflags-2.13.2/src/lib.rs', lines 761:12-762:28; this code is generated from a macro invocation at: 'crates/uzu-engine/src/backends/common/gpu_types/gemm.rs', lines 13:0-22:1
+    Visibility: public -/
+def backends.common.gpu_types.gemm._.GemmDTransform.remove
+  (self : backends.common.gpu_types.gemm.GemmDTransform)
+  (other : backends.common.gpu_types.gemm.GemmDTransform) :
+  Result backends.common.gpu_types.gemm.GemmDTransform
+  := do
+  let ibf ←
+    backends.common.gpu_types.gemm._.InternalBitFlags.remove self other
+  ok ibf
+
+/-- [uzu_engine::backends::common::gpu_types::gemm::{uzu_engine::backends::common::gpu_types::gemm::GemmDTransform}::BIAS]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/bitflags-2.13.2/src/public.rs', lines 540:32-540:87; this code is generated from a macro invocation at: 'crates/uzu-engine/src/backends/common/gpu_types/gemm.rs', lines 13:0-22:1
+    Visibility: public -/
+@[global_simps, irreducible]
+def backends.common.gpu_types.gemm.GemmDTransform.BIAS
+  : Result backends.common.gpu_types.gemm.GemmDTransform := do
+  let i ← 1#u32 <<< 1#i32
+  backends.common.gpu_types.gemm._.GemmDTransform.from_bits_retain i
+
+/-- [uzu_engine::backends::common::gpu_types::gemm::{uzu_engine::backends::common::gpu_types::gemm::GemmDTransform}::RHT]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/bitflags-2.13.2/src/public.rs', lines 540:32-540:87; this code is generated from a macro invocation at: 'crates/uzu-engine/src/backends/common/gpu_types/gemm.rs', lines 13:0-22:1
+    Visibility: public -/
+@[global_simps, irreducible]
+def backends.common.gpu_types.gemm.GemmDTransform.RHT
+  : Result backends.common.gpu_types.gemm.GemmDTransform := do
+  let i ← 1#u32 <<< 2#i32
+  backends.common.gpu_types.gemm._.GemmDTransform.from_bits_retain i
+
+/-- [uzu_engine::backends::common::gpu_types::quantization_method::{impl core::cmp::PartialEq<uzu_engine::backends::common::gpu_types::quantization_method::QuantizationMethod> for uzu_engine::backends::common::gpu_types::quantization_method::QuantizationMethod}::eq]:
+    Source: 'crates/uzu-engine/src/backends/common/gpu_types/quantization_method.rs', lines 4:29-4:38
+    Visibility: public -/
+def
+  backends.common.gpu_types.quantization_method.QuantizationMethod.Insts.CoreCmpPartialEqQuantizationMethod.eq
+  (self : backends.common.gpu_types.quantization_method.QuantizationMethod)
+  (other : backends.common.gpu_types.quantization_method.QuantizationMethod) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- [uzu_engine::backends::common::kernel::activation_transform::ACTIVATION_SCALE_GROUP_SIZE]
+    Source: 'crates/uzu-engine/src/backends/common/kernel/activation_transform.rs', lines 15:0-15:49
+    Visibility: public -/
+@[global_simps, irreducible]
+def backends.common.kernel.activation_transform.ACTIVATION_SCALE_GROUP_SIZE
+  : Std.U32 :=
+  128#u32
+
+/-- [uzu_engine::backends::common::kernel::matmul::routing::{uzu_engine::backends::common::kernel::matmul::routing::MatmulShape}::is_open_trellis]:
+    Source: 'crates/uzu-engine/src/backends/common/kernel/matmul/routing.rs', lines 103:4-105:5
+    Visibility: public -/
+def backends.common.kernel.matmul.routing.MatmulShape.is_open_trellis
+  (self : backends.common.kernel.matmul.routing.MatmulShape) :
+  Result Bool
+  := do
+  match self.b with
+  | backends.common.kernel.matmul.routing.WeightFormat.FullPrecision =>
+    ok false
+  | backends.common.kernel.matmul.routing.WeightFormat.Affine _ => ok false
+  | backends.common.kernel.matmul.routing.WeightFormat.Trellis tl =>
+    match tl with
+    | backends.common.kernel.matmul.matmul_b.TrellisLayout.Open _ => ok true
+    | backends.common.kernel.matmul.matmul_b.TrellisLayout.TailBiting _ =>
+      ok false
+
+/-- [uzu_engine::backends::common::kernel::matmul::routing::{uzu_engine::backends::common::kernel::matmul::routing::MatmulShape}::is_affine]:
+    Source: 'crates/uzu-engine/src/backends/common/kernel/matmul/routing.rs', lines 107:4-109:5
+    Visibility: public -/
+def backends.common.kernel.matmul.routing.MatmulShape.is_affine
+  (self : backends.common.kernel.matmul.routing.MatmulShape) :
+  Result Bool
+  := do
+  match self.b with
+  | backends.common.kernel.matmul.routing.WeightFormat.FullPrecision =>
+    ok false
+  | backends.common.kernel.matmul.routing.WeightFormat.Affine _ => ok true
+  | backends.common.kernel.matmul.routing.WeightFormat.Trellis _ => ok false
+
+/-- [uzu_engine::backends::common::kernel::matmul::routing::{uzu_engine::backends::common::kernel::matmul::routing::MatmulShape}::a_is_quantized]:
+    Source: 'crates/uzu-engine/src/backends/common/kernel/matmul/routing.rs', lines 111:4-113:5
+    Visibility: public -/
+def backends.common.kernel.matmul.routing.MatmulShape.a_is_quantized
+  (self : backends.common.kernel.matmul.routing.MatmulShape) :
+  Result Bool
+  := do
+  match self.a with
+  | backends.common.kernel.matmul.routing.ActivationFormat.Bf16 => ok false
+  | backends.common.kernel.matmul.routing.ActivationFormat.Int8 _ => ok true
+  | backends.common.kernel.matmul.routing.ActivationFormat.PackedHalf _ _ =>
+    ok false
+  | backends.common.kernel.matmul.routing.ActivationFormat.PairedRows =>
+    ok false
+  | backends.common.kernel.matmul.routing.ActivationFormat.OpenTrellis =>
+    ok true
+
+/-- [uzu_engine::backends::metal::gpu_types::gemm::{impl core::cmp::PartialEq<uzu_engine::backends::metal::gpu_types::gemm::GemmTiling> for uzu_engine::backends::metal::gpu_types::gemm::GemmTiling}::eq]:
+    Source: 'crates/uzu-engine/src/backends/metal/gpu_types/gemm.rs', lines 22:38-22:47
+    Visibility: public -/
+def
+  backends.metal.gpu_types.gemm.GemmTiling.Insts.CoreCmpPartialEqGemmTiling.eq
+  (self : backends.metal.gpu_types.gemm.GemmTiling)
+  (other : backends.metal.gpu_types.gemm.GemmTiling) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- [uzu_engine::backends::metal::gpu_types::gemm::{uzu_engine::backends::metal::gpu_types::gemm::GemmTiling}::block_m]:
+    Source: 'crates/uzu-engine/src/backends/metal/gpu_types/gemm.rs', lines 51:4-74:5
+    Visibility: public -/
+def backends.metal.gpu_types.gemm.GemmTiling.block_m
+  (self : backends.metal.gpu_types.gemm.GemmTiling) : Result Std.U32 := do
+  match self with
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile8x32x32_Simdgroups1x1 =>
+    ok 8#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x32x32_Simdgroups2x2 =>
+    ok 64#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x64x32_Simdgroups2x2 =>
+    ok 64#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile32x32x32_Simdgroups2x2 =>
+    ok 32#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x32x256_Simdgroups1x1 =>
+    ok 16#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x32x256_Simdgroups1x1x4 =>
+    ok 16#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x128x256_Simdgroups1x4 =>
+    ok 16#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile32x64x256_Simdgroups2x2 =>
+    ok 32#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x32x256_Simdgroups4x1 =>
+    ok 64#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x64x256_Simdgroups2x2 =>
+    ok 64#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile128x128x256_Simdgroups4x4 =>
+    ok 128#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile8x32x64_Simdgroups1x2x4 =>
+    ok 8#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile8x32x128_Simdgroups1x2x4 =>
+    ok 8#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x32x32_Simdgroups2x1 =>
+    ok 16#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile8x32x64_Simdgroups1x1x4 =>
+    ok 8#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x32x128_Simdgroups1x2x2 =>
+    ok 16#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x16x256_Simdgroups1x1x4 =>
+    ok 16#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x32x256_Simdgroups1x2 =>
+    ok 64#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x16x256_Simdgroups1x1x4 =>
+    ok 64#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x32x128_Simdgroups1x2x2 =>
+    ok 64#u32
+
+/-- [uzu_engine::backends::metal::gpu_types::gemm::{uzu_engine::backends::metal::gpu_types::gemm::GemmTiling}::block_n]:
+    Source: 'crates/uzu-engine/src/backends/metal/gpu_types/gemm.rs', lines 76:4-98:5
+    Visibility: public -/
+def backends.metal.gpu_types.gemm.GemmTiling.block_n
+  (self : backends.metal.gpu_types.gemm.GemmTiling) : Result Std.U32 := do
+  match self with
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile8x32x32_Simdgroups1x1 =>
+    ok 32#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x32x32_Simdgroups2x2 =>
+    ok 32#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x64x32_Simdgroups2x2 =>
+    ok 64#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile32x32x32_Simdgroups2x2 =>
+    ok 32#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x32x256_Simdgroups1x1 =>
+    ok 32#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x32x256_Simdgroups1x1x4 =>
+    ok 32#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x128x256_Simdgroups1x4 =>
+    ok 128#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile32x64x256_Simdgroups2x2 =>
+    ok 64#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x32x256_Simdgroups4x1 =>
+    ok 32#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x64x256_Simdgroups2x2 =>
+    ok 64#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile128x128x256_Simdgroups4x4 =>
+    ok 128#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile8x32x64_Simdgroups1x2x4 =>
+    ok 32#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile8x32x128_Simdgroups1x2x4 =>
+    ok 32#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x32x32_Simdgroups2x1 =>
+    ok 32#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile8x32x64_Simdgroups1x1x4 =>
+    ok 32#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x32x128_Simdgroups1x2x2 =>
+    ok 32#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x16x256_Simdgroups1x1x4 =>
+    ok 16#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x32x256_Simdgroups1x2 =>
+    ok 32#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x16x256_Simdgroups1x1x4 =>
+    ok 16#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x32x128_Simdgroups1x2x2 =>
+    ok 32#u32
+
+/-- [uzu_engine::backends::metal::gpu_types::gemm::{uzu_engine::backends::metal::gpu_types::gemm::GemmTiling}::block_k]:
+    Source: 'crates/uzu-engine/src/backends/metal/gpu_types/gemm.rs', lines 100:4-121:5
+    Visibility: public -/
+def backends.metal.gpu_types.gemm.GemmTiling.block_k
+  (self : backends.metal.gpu_types.gemm.GemmTiling) : Result Std.U32 := do
+  match self with
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile8x32x32_Simdgroups1x1 =>
+    ok 32#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x32x32_Simdgroups2x2 =>
+    ok 32#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x64x32_Simdgroups2x2 =>
+    ok 32#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile32x32x32_Simdgroups2x2 =>
+    ok 32#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x32x256_Simdgroups1x1 =>
+    ok 256#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x32x256_Simdgroups1x1x4 =>
+    ok 256#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x128x256_Simdgroups1x4 =>
+    ok 256#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile32x64x256_Simdgroups2x2 =>
+    ok 256#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x32x256_Simdgroups4x1 =>
+    ok 256#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x64x256_Simdgroups2x2 =>
+    ok 256#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile128x128x256_Simdgroups4x4 =>
+    ok 256#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile8x32x64_Simdgroups1x2x4 =>
+    ok 64#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile8x32x128_Simdgroups1x2x4 =>
+    ok 128#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x32x32_Simdgroups2x1 =>
+    ok 32#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile8x32x64_Simdgroups1x1x4 =>
+    ok 64#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x32x128_Simdgroups1x2x2 =>
+    ok 128#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x16x256_Simdgroups1x1x4 =>
+    ok 256#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x32x256_Simdgroups1x2 =>
+    ok 256#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x16x256_Simdgroups1x1x4 =>
+    ok 256#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x32x128_Simdgroups1x2x2 =>
+    ok 128#u32
+
+/-- [uzu_engine::backends::metal::gpu_types::gemm::{uzu_engine::backends::metal::gpu_types::gemm::GemmTiling}::simdgroups_k]:
+    Source: 'crates/uzu-engine/src/backends/metal/gpu_types/gemm.rs', lines 169:4-180:5
+    Visibility: public -/
+def backends.metal.gpu_types.gemm.GemmTiling.simdgroups_k
+  (self : backends.metal.gpu_types.gemm.GemmTiling) : Result Std.U32 := do
+  match self with
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile8x32x32_Simdgroups1x1 =>
+    ok 1#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x32x32_Simdgroups2x2 =>
+    ok 1#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x64x32_Simdgroups2x2 =>
+    ok 1#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile32x32x32_Simdgroups2x2 =>
+    ok 1#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x32x256_Simdgroups1x1 =>
+    ok 1#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x32x256_Simdgroups1x1x4 =>
+    ok 4#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x128x256_Simdgroups1x4 =>
+    ok 1#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile32x64x256_Simdgroups2x2 =>
+    ok 1#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x32x256_Simdgroups4x1 =>
+    ok 1#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x64x256_Simdgroups2x2 =>
+    ok 1#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile128x128x256_Simdgroups4x4 =>
+    ok 1#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile8x32x64_Simdgroups1x2x4 =>
+    ok 4#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile8x32x128_Simdgroups1x2x4 =>
+    ok 4#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x32x32_Simdgroups2x1 =>
+    ok 1#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile8x32x64_Simdgroups1x1x4 =>
+    ok 4#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x32x128_Simdgroups1x2x2 =>
+    ok 2#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile16x16x256_Simdgroups1x1x4 =>
+    ok 4#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x32x256_Simdgroups1x2 =>
+    ok 1#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x16x256_Simdgroups1x1x4 =>
+    ok 4#u32
+  | backends.metal.gpu_types.gemm.GemmTiling.Tile64x32x128_Simdgroups1x2x2 =>
+    ok 2#u32
+
+/-- [uzu_engine::backends::metal::kernel::matmul::gemm::{impl core::cmp::PartialEq<uzu_engine::backends::metal::kernel::matmul::gemm::GemmEngine> for uzu_engine::backends::metal::kernel::matmul::gemm::GemmEngine}::eq]:
+    Source: 'crates/uzu-engine/src/backends/metal/kernel/matmul/gemm/mod.rs', lines 15:29-15:38
+    Visibility: public -/
+def
+  backends.metal.kernel.matmul.gemm.GemmEngine.Insts.CoreCmpPartialEqGemmEngine.eq
+  (self : backends.metal.kernel.matmul.gemm.GemmEngine)
+  (other : backends.metal.kernel.matmul.gemm.GemmEngine) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- [uzu_engine::backends::metal::kernel::matmul::gemm::selection::TRELLIS_K_STEP]
+    Source: 'crates/uzu-engine/src/backends/metal/kernel/matmul/gemm/selection.rs', lines 26:0-26:31 -/
+@[global_simps, irreducible]
+def backends.metal.kernel.matmul.gemm.selection.TRELLIS_K_STEP : Std.U32 :=
+  64#u32
+
 /-- [uzu_engine::backends::metal::kernel::matmul::gemm::selection::largest_even_split]: loop body 0:
     Source: 'crates/uzu-engine/src/backends/metal/kernel/matmul/gemm/selection.rs', lines 280:4-282:5 -/
 @[rust_loop_body]
@@ -80,6 +459,739 @@ def backends.metal.kernel.matmul.gemm.selection.largest_even_split
     Source: 'crates/uzu-engine/src/backends/metal/kernel/matmul/mod.rs', lines 11:0-11:28 -/
 @[global_simps, irreducible]
 def backends.metal.kernel.matmul.U2_BLOCK_K : Std.U32 := 128#u32
+
+/-- [uzu_engine::backends::metal::kernel::matmul::weight_block_k]:
+    Source: 'crates/uzu-engine/src/backends/metal/kernel/matmul/mod.rs', lines 13:0-19:1 -/
+def backends.metal.kernel.matmul.weight_block_k
+  (q : backends.common.kernel.matmul.routing.AffineFormat) :
+  Result Std.U32
+  := do
+  if q.bits = 2#u32
+  then ok backends.metal.kernel.matmul.U2_BLOCK_K
+  else ok q.group_size
+
+/-- [uzu_engine::backends::metal::kernel::matmul::gemm::selection::outer_block_k]:
+    Source: 'crates/uzu-engine/src/backends/metal/kernel/matmul/gemm/selection.rs', lines 260:0-271:1
+    Visibility: public -/
+def backends.metal.kernel.matmul.gemm.selection.outer_block_k
+  (shape : backends.common.kernel.matmul.routing.MatmulShape)
+  (engine : backends.metal.kernel.matmul.gemm.GemmEngine)
+  (tiling : backends.metal.gpu_types.gemm.GemmTiling) :
+  Result (Option Std.U32)
+  := do
+  let step ←
+    match engine with
+    | backends.metal.kernel.matmul.gemm.GemmEngine.Simdgroup =>
+      backends.metal.gpu_types.gemm.GemmTiling.block_k tiling
+    | backends.metal.kernel.matmul.gemm.GemmEngine.Mxu =>
+      match shape.b with
+      | backends.common.kernel.matmul.routing.WeightFormat.FullPrecision =>
+        backends.metal.gpu_types.gemm.GemmTiling.block_k tiling
+      | backends.common.kernel.matmul.routing.WeightFormat.Affine q =>
+        backends.metal.kernel.matmul.weight_block_k q
+      | backends.common.kernel.matmul.routing.WeightFormat.Trellis _ =>
+        ok backends.metal.kernel.matmul.gemm.selection.TRELLIS_K_STEP
+  core.bool.Bool.then_some (step != 0#u32) step
+
+/-- [uzu_engine::data_type::{impl core::cmp::PartialEq<uzu_engine::data_type::DataType> for uzu_engine::data_type::DataType}::eq]:
+    Source: 'crates/uzu-engine/src/data_type.rs', lines 7:0-7:13
+    Visibility: public -/
+def data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
+  (self : data_type.DataType) (other : data_type.DataType) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- [uzu_engine::backends::metal::kernel::matmul::gemm::selection::{uzu_engine::backends::metal::kernel::matmul::gemm::selection::GemmProblem}::split_k_output_supported]:
+    Source: 'crates/uzu-engine/src/backends/metal/kernel/matmul/gemm/selection.rs', lines 247:4-257:5 -/
+def
+  backends.metal.kernel.matmul.gemm.selection.GemmProblem.split_k_output_supported
+  (self : backends.metal.kernel.matmul.gemm.selection.GemmProblem) :
+  Result Bool
+  := do
+  let b ←
+    backends.common.kernel.matmul.routing.MatmulShape.is_affine self.shape
+  let output_transform ←
+    if b
+    then
+      do
+      let gd ← backends.common.gpu_types.gemm.GemmDTransform.RHT
+      let b1 ←
+        backends.common.gpu_types.gemm._.GemmDTransform.contains
+          self.shape.d_transform gd
+      if b1
+      then
+        let gd1 ← backends.common.gpu_types.gemm.GemmDTransform.BIAS
+        let b2 ←
+          backends.common.gpu_types.gemm._.GemmDTransform.contains
+            self.shape.d_transform gd1
+        if b2
+        then
+          backends.common.gpu_types.gemm._.GemmDTransform.remove
+            self.shape.d_transform gd1
+        else ok self.shape.d_transform
+      else ok self.shape.d_transform
+    else ok self.shape.d_transform
+  let gd ← backends.common.gpu_types.gemm.GemmDTransform.BIAS
+  let b1 ←
+    backends.common.gpu_types.gemm._.GemmDTransform.contains output_transform
+      gd
+  if b1
+  then
+    let b2 ← core.num.U32.is_multiple_of self.shape.n 4#u32
+    if b2
+    then
+      data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
+        self.weights_data_type self.output_data_type
+    else ok false
+  else ok true
+
+/-- [uzu_engine::backends::metal::kernel::matmul::gemm::selection::{uzu_engine::backends::metal::kernel::matmul::gemm::selection::GemmProblem}::select_split_k]:
+    Source: 'crates/uzu-engine/src/backends/metal/kernel/matmul/gemm/selection.rs', lines 192:4-245:5 -/
+def backends.metal.kernel.matmul.gemm.selection.GemmProblem.select_split_k
+  (self : backends.metal.kernel.matmul.gemm.selection.GemmProblem)
+  (engine : backends.metal.kernel.matmul.gemm.GemmEngine)
+  (tiling : backends.metal.gpu_types.gemm.GemmTiling) (target_tiles : Std.U32)
+  :
+  Result Std.U32
+  := do
+  let b ←
+    backends.common.kernel.matmul.routing.MatmulShape.is_affine self.shape
+  let (shape, splittable) ←
+    if b
+    then ok (self.shape, true)
+    else
+      do
+      let b1 ←
+        if self.shape.b_transpose
+        then ok (core.option.Option.is_none self.shape.b_leading_dimension)
+        else ok false
+      ok (self.shape, b1)
+  if splittable
+  then
+    let b1 ←
+      backends.metal.kernel.matmul.gemm.selection.GemmProblem.split_k_output_supported
+        self
+    if b1
+    then
+      let (wf, b2) ←
+        match shape.b with
+        | backends.common.kernel.matmul.routing.WeightFormat.FullPrecision =>
+          ok (backends.common.kernel.matmul.routing.WeightFormat.FullPrecision,
+            false)
+        | backends.common.kernel.matmul.routing.WeightFormat.Affine q =>
+          do
+          let b3 ← if q.bits = 2#u32
+                     then ok true
+                     else ok false
+          ok (shape.b, b3)
+        | backends.common.kernel.matmul.routing.WeightFormat.Trellis _ =>
+          ok (shape.b, false)
+      if b2
+      then
+        let b3 ←
+          backends.metal.gpu_types.gemm.GemmTiling.Insts.CoreCmpPartialEqGemmTiling.eq
+            tiling
+            backends.metal.gpu_types.gemm.GemmTiling.Tile8x32x128_Simdgroups1x2x4
+        if b3
+        then ok 1#u32
+        else
+          let b4 ←
+            backends.metal.gpu_types.gemm.GemmTiling.Insts.CoreCmpPartialEqGemmTiling.eq
+              tiling
+              backends.metal.gpu_types.gemm.GemmTiling.Tile8x32x64_Simdgroups1x1x4
+          if b4
+          then ok 1#u32
+          else
+            let i ← backends.metal.gpu_types.gemm.GemmTiling.block_n tiling
+            let i1 ← core.num.U32.div_ceil shape.n i
+            let i2 ← backends.metal.gpu_types.gemm.GemmTiling.block_m tiling
+            let i3 ← core.num.U32.div_ceil shape.m i2
+            let base_tiles ← core.num.U32.saturating_mul i1 i3
+            let b5 ←
+              match wf with
+              |
+                backends.common.kernel.matmul.routing.WeightFormat.FullPrecision
+                =>
+                ok false
+              | backends.common.kernel.matmul.routing.WeightFormat.Affine _ =>
+                ok false
+              | backends.common.kernel.matmul.routing.WeightFormat.Trellis _ =>
+                ok true
+            let outputs ←
+              if b5
+              then ok (core.convert.num.FromU64U32.from shape.n)
+              else
+                do
+                let i4 ← lift (core.convert.num.FromU64U32.from shape.m)
+                let i5 ← lift (core.convert.num.FromU64U32.from shape.n)
+                i4 * i5
+            if base_tiles = 0#u32
+            then ok 1#u32
+            else
+              let b6 ← core.num.U64.is_multiple_of outputs 4#u64
+              if b6
+              then
+                let o ←
+                  backends.metal.kernel.matmul.gemm.selection.outer_block_k
+                    { shape with b := wf } engine tiling
+                match o with
+                | none => ok 1#u32
+                | some step =>
+                  let b7 ←
+                    backends.common.kernel.matmul.routing.MatmulShape.is_open_trellis
+                      { shape with b := wf }
+                  let align ←
+                    if b7
+                    then
+                      ok
+                        backends.metal.kernel.matmul.gemm.selection.TRELLIS_K_STEP
+                    else
+                      do
+                      let i4 ←
+                        lift (core.cmp.impls.OrdU32.max step
+                          backends.common.kernel.activation_transform.ACTIVATION_SCALE_GROUP_SIZE)
+                      let i5 ←
+                        backends.metal.gpu_types.gemm.GemmTiling.simdgroups_k
+                          tiling
+                      i4 * i5
+                  let b8 ←
+                    backends.metal.gpu_types.gemm.GemmTiling.Insts.CoreCmpPartialEqGemmTiling.eq
+                      tiling
+                      backends.metal.gpu_types.gemm.GemmTiling.Tile16x32x256_Simdgroups1x1x4
+                  if b8
+                  then
+                    if base_tiles >= self.gpu_core_count
+                    then ok 1#u32
+                    else
+                      let i4 ← target_tiles / base_tiles
+                      let i5 ← lift (core.cmp.impls.OrdU32.max i4 1#u32)
+                      let i6 ← shape.k / align
+                      let i7 ← lift (core.cmp.impls.OrdU32.max i6 1#u32)
+                      let max_split_k ←
+                        lift (core.cmp.impls.OrdU32.min i5 i7)
+                      let (af, b9) ←
+                        match shape.a with
+                        |
+                          backends.common.kernel.matmul.routing.ActivationFormat.Bf16
+                          =>
+                          ok
+                            (backends.common.kernel.matmul.routing.ActivationFormat.Bf16,
+                            false)
+                        |
+                          backends.common.kernel.matmul.routing.ActivationFormat.Int8
+                          _ =>
+                          ok (shape.a, true)
+                        |
+                          backends.common.kernel.matmul.routing.ActivationFormat.PackedHalf
+                          _ _ =>
+                          ok (shape.a, false)
+                        |
+                          backends.common.kernel.matmul.routing.ActivationFormat.PairedRows
+                          =>
+                          ok
+                            (backends.common.kernel.matmul.routing.ActivationFormat.PairedRows,
+                            false)
+                        |
+                          backends.common.kernel.matmul.routing.ActivationFormat.OpenTrellis
+                          =>
+                          ok
+                            (backends.common.kernel.matmul.routing.ActivationFormat.OpenTrellis,
+                            false)
+                      let max_split_k1 ←
+                        if b9
+                        then
+                          do
+                          let b10 ←
+                            backends.metal.kernel.matmul.gemm.GemmEngine.Insts.CoreCmpPartialEqGemmEngine.eq
+                              engine
+                              backends.metal.kernel.matmul.gemm.GemmEngine.Mxu
+                          if b10
+                          then
+                            let i8 ←
+                              backends.metal.gpu_types.gemm.GemmTiling.block_k
+                                tiling
+                            if i8 != 0#u32
+                            then
+                              let i9 ← shape.k / i8
+                              let i10 ←
+                                lift (core.cmp.impls.OrdU32.max i9 1#u32)
+                              ok (core.cmp.impls.OrdU32.min max_split_k i10)
+                            else ok max_split_k
+                          else ok max_split_k
+                        else ok max_split_k
+                      let split_k ←
+                        backends.metal.kernel.matmul.gemm.selection.largest_even_split
+                          shape.k align max_split_k1
+                      let b10 ←
+                        backends.metal.kernel.matmul.gemm.GemmEngine.Insts.CoreCmpPartialEqGemmEngine.eq
+                          engine
+                          backends.metal.kernel.matmul.gemm.GemmEngine.Mxu
+                      let direct_rht ←
+                        if b10
+                        then
+                          do
+                          let b11 ←
+                            backends.common.kernel.matmul.routing.MatmulShape.a_is_quantized
+                              { shape with a := af, b := wf }
+                          if b11
+                          then
+                            let gd ←
+                              backends.common.gpu_types.gemm.GemmDTransform.RHT
+                            let b12 ←
+                              backends.common.gpu_types.gemm._.GemmDTransform.contains
+                                shape.d_transform gd
+                            if b12
+                            then
+                              match wf with
+                              |
+                                backends.common.kernel.matmul.routing.WeightFormat.FullPrecision
+                                =>
+                                ok false
+                              |
+                                backends.common.kernel.matmul.routing.WeightFormat.Affine
+                                q =>
+                                if q.bits = 8#u32
+                                then ok true
+                                else
+                                  let b13 ←
+                                    backends.common.gpu_types.quantization_method.QuantizationMethod.Insts.CoreCmpPartialEqQuantizationMethod.eq
+                                      q.method
+                                      backends.common.gpu_types.quantization_method.QuantizationMethod.ScaleBias
+                                  if b13
+                                  then ok true
+                                  else ok false
+                              |
+                                backends.common.kernel.matmul.routing.WeightFormat.Trellis
+                                _ =>
+                                ok false
+                            else ok false
+                          else ok false
+                        else ok false
+                      if split_k = 2#u32
+                      then
+                        if direct_rht
+                        then
+                          let i8 ←
+                            core.num.U32.saturating_mul self.gpu_core_count
+                              3#u32
+                          if base_tiles >= i8
+                          then ok 1#u32
+                          else ok split_k
+                        else ok split_k
+                      else ok split_k
+                  else
+                    let i4 ← target_tiles / base_tiles
+                    let i5 ← lift (core.cmp.impls.OrdU32.max i4 1#u32)
+                    let i6 ← shape.k / align
+                    let i7 ← lift (core.cmp.impls.OrdU32.max i6 1#u32)
+                    let max_split_k ← lift (core.cmp.impls.OrdU32.min i5 i7)
+                    let (af, b9) ←
+                      match shape.a with
+                      |
+                        backends.common.kernel.matmul.routing.ActivationFormat.Bf16
+                        =>
+                        ok
+                          (backends.common.kernel.matmul.routing.ActivationFormat.Bf16,
+                          false)
+                      |
+                        backends.common.kernel.matmul.routing.ActivationFormat.Int8
+                        _ =>
+                        ok (shape.a, true)
+                      |
+                        backends.common.kernel.matmul.routing.ActivationFormat.PackedHalf
+                        _ _ =>
+                        ok (shape.a, false)
+                      |
+                        backends.common.kernel.matmul.routing.ActivationFormat.PairedRows
+                        =>
+                        ok
+                          (backends.common.kernel.matmul.routing.ActivationFormat.PairedRows,
+                          false)
+                      |
+                        backends.common.kernel.matmul.routing.ActivationFormat.OpenTrellis
+                        =>
+                        ok
+                          (backends.common.kernel.matmul.routing.ActivationFormat.OpenTrellis,
+                          false)
+                    let max_split_k1 ←
+                      if b9
+                      then
+                        do
+                        let b10 ←
+                          backends.metal.kernel.matmul.gemm.GemmEngine.Insts.CoreCmpPartialEqGemmEngine.eq
+                            engine
+                            backends.metal.kernel.matmul.gemm.GemmEngine.Mxu
+                        if b10
+                        then
+                          let i8 ←
+                            backends.metal.gpu_types.gemm.GemmTiling.block_k
+                              tiling
+                          if i8 != 0#u32
+                          then
+                            let i9 ← shape.k / i8
+                            let i10 ←
+                              lift (core.cmp.impls.OrdU32.max i9 1#u32)
+                            ok (core.cmp.impls.OrdU32.min max_split_k i10)
+                          else ok max_split_k
+                        else ok max_split_k
+                      else ok max_split_k
+                    let split_k ←
+                      backends.metal.kernel.matmul.gemm.selection.largest_even_split
+                        shape.k align max_split_k1
+                    let b10 ←
+                      backends.metal.kernel.matmul.gemm.GemmEngine.Insts.CoreCmpPartialEqGemmEngine.eq
+                        engine backends.metal.kernel.matmul.gemm.GemmEngine.Mxu
+                    let direct_rht ←
+                      if b10
+                      then
+                        do
+                        let b11 ←
+                          backends.common.kernel.matmul.routing.MatmulShape.a_is_quantized
+                            { shape with a := af, b := wf }
+                        if b11
+                        then
+                          let gd ←
+                            backends.common.gpu_types.gemm.GemmDTransform.RHT
+                          let b12 ←
+                            backends.common.gpu_types.gemm._.GemmDTransform.contains
+                              shape.d_transform gd
+                          if b12
+                          then
+                            match wf with
+                            |
+                              backends.common.kernel.matmul.routing.WeightFormat.FullPrecision
+                              =>
+                              ok false
+                            |
+                              backends.common.kernel.matmul.routing.WeightFormat.Affine
+                              q =>
+                              if q.bits = 8#u32
+                              then ok true
+                              else
+                                let b13 ←
+                                  backends.common.gpu_types.quantization_method.QuantizationMethod.Insts.CoreCmpPartialEqQuantizationMethod.eq
+                                    q.method
+                                    backends.common.gpu_types.quantization_method.QuantizationMethod.ScaleBias
+                                if b13
+                                then ok true
+                                else ok false
+                            |
+                              backends.common.kernel.matmul.routing.WeightFormat.Trellis
+                              _ =>
+                              ok false
+                          else ok false
+                        else ok false
+                      else ok false
+                    if split_k = 2#u32
+                    then
+                      if direct_rht
+                      then
+                        let i8 ←
+                          core.num.U32.saturating_mul self.gpu_core_count 3#u32
+                        if base_tiles >= i8
+                        then ok 1#u32
+                        else ok split_k
+                      else ok split_k
+                    else ok split_k
+              else ok 1#u32
+      else
+        let b3 ←
+          backends.metal.gpu_types.gemm.GemmTiling.Insts.CoreCmpPartialEqGemmTiling.eq
+            tiling
+            backends.metal.gpu_types.gemm.GemmTiling.Tile8x32x64_Simdgroups1x1x4
+        if b3
+        then ok 1#u32
+        else
+          let i ← backends.metal.gpu_types.gemm.GemmTiling.block_n tiling
+          let i1 ← core.num.U32.div_ceil shape.n i
+          let i2 ← backends.metal.gpu_types.gemm.GemmTiling.block_m tiling
+          let i3 ← core.num.U32.div_ceil shape.m i2
+          let base_tiles ← core.num.U32.saturating_mul i1 i3
+          let b4 ←
+            match wf with
+            | backends.common.kernel.matmul.routing.WeightFormat.FullPrecision
+              =>
+              ok false
+            | backends.common.kernel.matmul.routing.WeightFormat.Affine _ =>
+              ok false
+            | backends.common.kernel.matmul.routing.WeightFormat.Trellis _ =>
+              ok true
+          let outputs ←
+            if b4
+            then ok (core.convert.num.FromU64U32.from shape.n)
+            else
+              do
+              let i4 ← lift (core.convert.num.FromU64U32.from shape.m)
+              let i5 ← lift (core.convert.num.FromU64U32.from shape.n)
+              i4 * i5
+          if base_tiles = 0#u32
+          then ok 1#u32
+          else
+            let b5 ← core.num.U64.is_multiple_of outputs 4#u64
+            if b5
+            then
+              let o ←
+                backends.metal.kernel.matmul.gemm.selection.outer_block_k
+                  { shape with b := wf } engine tiling
+              match o with
+              | none => ok 1#u32
+              | some step =>
+                let b6 ←
+                  backends.common.kernel.matmul.routing.MatmulShape.is_open_trellis
+                    { shape with b := wf }
+                let align ←
+                  if b6
+                  then
+                    ok
+                      backends.metal.kernel.matmul.gemm.selection.TRELLIS_K_STEP
+                  else
+                    do
+                    let i4 ←
+                      lift (core.cmp.impls.OrdU32.max step
+                        backends.common.kernel.activation_transform.ACTIVATION_SCALE_GROUP_SIZE)
+                    let i5 ←
+                      backends.metal.gpu_types.gemm.GemmTiling.simdgroups_k
+                        tiling
+                    i4 * i5
+                let b7 ←
+                  backends.metal.gpu_types.gemm.GemmTiling.Insts.CoreCmpPartialEqGemmTiling.eq
+                    tiling
+                    backends.metal.gpu_types.gemm.GemmTiling.Tile16x32x256_Simdgroups1x1x4
+                if b7
+                then
+                  if base_tiles >= self.gpu_core_count
+                  then ok 1#u32
+                  else
+                    let i4 ← target_tiles / base_tiles
+                    let i5 ← lift (core.cmp.impls.OrdU32.max i4 1#u32)
+                    let i6 ← shape.k / align
+                    let i7 ← lift (core.cmp.impls.OrdU32.max i6 1#u32)
+                    let max_split_k ← lift (core.cmp.impls.OrdU32.min i5 i7)
+                    let (af, b8) ←
+                      match shape.a with
+                      |
+                        backends.common.kernel.matmul.routing.ActivationFormat.Bf16
+                        =>
+                        ok
+                          (backends.common.kernel.matmul.routing.ActivationFormat.Bf16,
+                          false)
+                      |
+                        backends.common.kernel.matmul.routing.ActivationFormat.Int8
+                        _ =>
+                        ok (shape.a, true)
+                      |
+                        backends.common.kernel.matmul.routing.ActivationFormat.PackedHalf
+                        _ _ =>
+                        ok (shape.a, false)
+                      |
+                        backends.common.kernel.matmul.routing.ActivationFormat.PairedRows
+                        =>
+                        ok
+                          (backends.common.kernel.matmul.routing.ActivationFormat.PairedRows,
+                          false)
+                      |
+                        backends.common.kernel.matmul.routing.ActivationFormat.OpenTrellis
+                        =>
+                        ok
+                          (backends.common.kernel.matmul.routing.ActivationFormat.OpenTrellis,
+                          false)
+                    let max_split_k1 ←
+                      if b8
+                      then
+                        do
+                        let b9 ←
+                          backends.metal.kernel.matmul.gemm.GemmEngine.Insts.CoreCmpPartialEqGemmEngine.eq
+                            engine
+                            backends.metal.kernel.matmul.gemm.GemmEngine.Mxu
+                        if b9
+                        then
+                          let i8 ←
+                            backends.metal.gpu_types.gemm.GemmTiling.block_k
+                              tiling
+                          if i8 != 0#u32
+                          then
+                            let i9 ← shape.k / i8
+                            let i10 ←
+                              lift (core.cmp.impls.OrdU32.max i9 1#u32)
+                            ok (core.cmp.impls.OrdU32.min max_split_k i10)
+                          else ok max_split_k
+                        else ok max_split_k
+                      else ok max_split_k
+                    let split_k ←
+                      backends.metal.kernel.matmul.gemm.selection.largest_even_split
+                        shape.k align max_split_k1
+                    let b9 ←
+                      backends.metal.kernel.matmul.gemm.GemmEngine.Insts.CoreCmpPartialEqGemmEngine.eq
+                        engine backends.metal.kernel.matmul.gemm.GemmEngine.Mxu
+                    let direct_rht ←
+                      if b9
+                      then
+                        do
+                        let b10 ←
+                          backends.common.kernel.matmul.routing.MatmulShape.a_is_quantized
+                            { shape with a := af, b := wf }
+                        if b10
+                        then
+                          let gd ←
+                            backends.common.gpu_types.gemm.GemmDTransform.RHT
+                          let b11 ←
+                            backends.common.gpu_types.gemm._.GemmDTransform.contains
+                              shape.d_transform gd
+                          if b11
+                          then
+                            match wf with
+                            |
+                              backends.common.kernel.matmul.routing.WeightFormat.FullPrecision
+                              =>
+                              ok false
+                            |
+                              backends.common.kernel.matmul.routing.WeightFormat.Affine
+                              q =>
+                              if q.bits = 8#u32
+                              then ok true
+                              else
+                                let b12 ←
+                                  backends.common.gpu_types.quantization_method.QuantizationMethod.Insts.CoreCmpPartialEqQuantizationMethod.eq
+                                    q.method
+                                    backends.common.gpu_types.quantization_method.QuantizationMethod.ScaleBias
+                                if b12
+                                then ok true
+                                else ok false
+                            |
+                              backends.common.kernel.matmul.routing.WeightFormat.Trellis
+                              _ =>
+                              ok false
+                          else ok false
+                        else ok false
+                      else ok false
+                    if split_k = 2#u32
+                    then
+                      if direct_rht
+                      then
+                        let i8 ←
+                          core.num.U32.saturating_mul self.gpu_core_count 3#u32
+                        if base_tiles >= i8
+                        then ok 1#u32
+                        else ok split_k
+                      else ok split_k
+                    else ok split_k
+                else
+                  let i4 ← target_tiles / base_tiles
+                  let i5 ← lift (core.cmp.impls.OrdU32.max i4 1#u32)
+                  let i6 ← shape.k / align
+                  let i7 ← lift (core.cmp.impls.OrdU32.max i6 1#u32)
+                  let max_split_k ← lift (core.cmp.impls.OrdU32.min i5 i7)
+                  let (af, b8) ←
+                    match shape.a with
+                    |
+                      backends.common.kernel.matmul.routing.ActivationFormat.Bf16
+                      =>
+                      ok
+                        (backends.common.kernel.matmul.routing.ActivationFormat.Bf16,
+                        false)
+                    |
+                      backends.common.kernel.matmul.routing.ActivationFormat.Int8
+                      _ =>
+                      ok (shape.a, true)
+                    |
+                      backends.common.kernel.matmul.routing.ActivationFormat.PackedHalf
+                      _ _ =>
+                      ok (shape.a, false)
+                    |
+                      backends.common.kernel.matmul.routing.ActivationFormat.PairedRows
+                      =>
+                      ok
+                        (backends.common.kernel.matmul.routing.ActivationFormat.PairedRows,
+                        false)
+                    |
+                      backends.common.kernel.matmul.routing.ActivationFormat.OpenTrellis
+                      =>
+                      ok
+                        (backends.common.kernel.matmul.routing.ActivationFormat.OpenTrellis,
+                        false)
+                  let max_split_k1 ←
+                    if b8
+                    then
+                      do
+                      let b9 ←
+                        backends.metal.kernel.matmul.gemm.GemmEngine.Insts.CoreCmpPartialEqGemmEngine.eq
+                          engine
+                          backends.metal.kernel.matmul.gemm.GemmEngine.Mxu
+                      if b9
+                      then
+                        let i8 ←
+                          backends.metal.gpu_types.gemm.GemmTiling.block_k
+                            tiling
+                        if i8 != 0#u32
+                        then
+                          let i9 ← shape.k / i8
+                          let i10 ← lift (core.cmp.impls.OrdU32.max i9 1#u32)
+                          ok (core.cmp.impls.OrdU32.min max_split_k i10)
+                        else ok max_split_k
+                      else ok max_split_k
+                    else ok max_split_k
+                  let split_k ←
+                    backends.metal.kernel.matmul.gemm.selection.largest_even_split
+                      shape.k align max_split_k1
+                  let b9 ←
+                    backends.metal.kernel.matmul.gemm.GemmEngine.Insts.CoreCmpPartialEqGemmEngine.eq
+                      engine backends.metal.kernel.matmul.gemm.GemmEngine.Mxu
+                  let direct_rht ←
+                    if b9
+                    then
+                      do
+                      let b10 ←
+                        backends.common.kernel.matmul.routing.MatmulShape.a_is_quantized
+                          { shape with a := af, b := wf }
+                      if b10
+                      then
+                        let gd ←
+                          backends.common.gpu_types.gemm.GemmDTransform.RHT
+                        let b11 ←
+                          backends.common.gpu_types.gemm._.GemmDTransform.contains
+                            shape.d_transform gd
+                        if b11
+                        then
+                          match wf with
+                          |
+                            backends.common.kernel.matmul.routing.WeightFormat.FullPrecision
+                            =>
+                            ok false
+                          |
+                            backends.common.kernel.matmul.routing.WeightFormat.Affine
+                            q =>
+                            if q.bits = 8#u32
+                            then ok true
+                            else
+                              let b12 ←
+                                backends.common.gpu_types.quantization_method.QuantizationMethod.Insts.CoreCmpPartialEqQuantizationMethod.eq
+                                  q.method
+                                  backends.common.gpu_types.quantization_method.QuantizationMethod.ScaleBias
+                              if b12
+                              then ok true
+                              else ok false
+                          |
+                            backends.common.kernel.matmul.routing.WeightFormat.Trellis
+                            _ =>
+                            ok false
+                        else ok false
+                      else ok false
+                    else ok false
+                  if split_k = 2#u32
+                  then
+                    if direct_rht
+                    then
+                      let i8 ←
+                        core.num.U32.saturating_mul self.gpu_core_count 3#u32
+                      if base_tiles >= i8
+                      then ok 1#u32
+                      else ok split_k
+                    else ok split_k
+                  else ok split_k
+            else ok 1#u32
+    else ok 1#u32
+  else ok 1#u32
 
 /-- [uzu_engine::backends::metal::kernel::matmul::has_affine_kernels]:
     Source: 'crates/uzu-engine/src/backends/metal/kernel/matmul/mod.rs', lines 23:0-34:1 -/
@@ -552,5 +1664,102 @@ def engine.language_model.stream.stream.plan_ngram_prefill_chunks
           max_batch)
       engine.language_model.stream.stream.plan_ngram_prefill_chunks_loop
         max_batch (alloc.vec.Vec.new Std.Usize) total target
+
+/-- [uzu_engine::trie::accepted_rows::matching_child]: loop body 0:
+    Source: 'crates/uzu-engine/src/trie/accepted_rows.rs', lines 29:4-36:1 -/
+@[rust_loop_body]
+def trie.accepted_rows.matching_child_loop.body
+  (nodes : Slice backends.common.gpu_types.trie.TrieNode)
+  (input_tokens : Slice Std.U32) (row : Std.Usize) (token : Std.U64)
+  («end» : Std.Usize) (child : Std.Usize) :
+  Result (ControlFlow Std.Usize (Option Std.Usize))
+  := do
+  if child <= «end»
+  then
+    let tn ← Slice.index_usize nodes child
+    let i ← lift (UScalar.hcast .I32 row)
+    if tn.parent = i
+    then
+      let i1 ← Slice.index_usize input_tokens child
+      let i2 ← lift (core.convert.num.FromU64U32.from i1)
+      if i2 = token
+      then ok (done (some child))
+      else let child1 ← child + 1#usize
+           ok (cont child1)
+    else let child1 ← child + 1#usize
+         ok (cont child1)
+  else ok (done none)
+
+/-- [uzu_engine::trie::accepted_rows::matching_child]: loop 0:
+    Source: 'crates/uzu-engine/src/trie/accepted_rows.rs', lines 29:4-36:1 -/
+@[rust_loop]
+def trie.accepted_rows.matching_child_loop
+  (nodes : Slice backends.common.gpu_types.trie.TrieNode)
+  (input_tokens : Slice Std.U32) (row : Std.Usize) (token : Std.U64)
+  («end» : Std.Usize) (child : Std.Usize) :
+  Result (Option Std.Usize)
+  := do
+  loop
+    (fun child1 => trie.accepted_rows.matching_child_loop.body nodes
+      input_tokens row token «end» child1)
+    child
+
+/-- [uzu_engine::trie::accepted_rows::matching_child]:
+    Source: 'crates/uzu-engine/src/trie/accepted_rows.rs', lines 21:0-36:1 -/
+def trie.accepted_rows.matching_child
+  (nodes : Slice backends.common.gpu_types.trie.TrieNode)
+  (input_tokens : Slice Std.U32) (row : Std.Usize) (token : Std.U64) :
+  Result (Option Std.Usize)
+  := do
+  let tn ← Slice.index_usize nodes row
+  let «end» ← lift (UScalar.cast .Usize tn.trie_end)
+  let child ← row + 1#usize
+  trie.accepted_rows.matching_child_loop nodes input_tokens row token «end»
+    child
+
+/-- [uzu_engine::trie::accepted_rows::accepted_rows]: loop body 0:
+    Source: 'crates/uzu-engine/src/trie/accepted_rows.rs', lines 12:4-18:5
+    Visibility: public -/
+@[rust_loop_body]
+def trie.accepted_rows.accepted_rows_loop.body
+  (nodes : Slice backends.common.gpu_types.trie.TrieNode)
+  (output_tokens : Slice Std.U64) (input_tokens : Slice Std.U32)
+  (rows : alloc.vec.Vec Std.Usize) (current : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.Usize) × Std.Usize) (alloc.vec.Vec
+    Std.Usize))
+  := do
+  let rows1 ← alloc.vec.Vec.push rows current
+  let i ← Slice.index_usize output_tokens current
+  let o ← trie.accepted_rows.matching_child nodes input_tokens current i
+  match o with
+  | none => ok (done rows1)
+  | some next => ok (cont (rows1, next))
+
+/-- [uzu_engine::trie::accepted_rows::accepted_rows]: loop 0:
+    Source: 'crates/uzu-engine/src/trie/accepted_rows.rs', lines 12:4-18:5
+    Visibility: public -/
+@[rust_loop]
+def trie.accepted_rows.accepted_rows_loop
+  (nodes : Slice backends.common.gpu_types.trie.TrieNode)
+  (output_tokens : Slice Std.U64) (input_tokens : Slice Std.U32)
+  (rows : alloc.vec.Vec Std.Usize) (current : Std.Usize) :
+  Result (alloc.vec.Vec Std.Usize)
+  := do
+  loop
+    (fun (rows1, current1) => trie.accepted_rows.accepted_rows_loop.body nodes
+      output_tokens input_tokens rows1 current1)
+    (rows, current)
+
+/-- [uzu_engine::trie::accepted_rows::accepted_rows]:
+    Source: 'crates/uzu-engine/src/trie/accepted_rows.rs', lines 5:0-19:1
+    Visibility: public -/
+@[reducible]
+def trie.accepted_rows.accepted_rows
+  (nodes : Slice backends.common.gpu_types.trie.TrieNode)
+  (output_tokens : Slice Std.U64) (input_tokens : Slice Std.U32) :
+  Result (alloc.vec.Vec Std.Usize)
+  := do
+  trie.accepted_rows.accepted_rows_loop nodes output_tokens input_tokens
+    (alloc.vec.Vec.new Std.Usize) 0#usize
 
 end UzuEngine

@@ -8,3 +8,4 @@ import UzuSpec.KvAccept
 import UzuSpec.Partition
 import UzuSpec.Sampling
 import UzuSpec.Roofline
+import UzuSpec.Speculation

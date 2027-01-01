@@ -142,11 +142,11 @@ Move decisions out of the code that encodes GPU commands, into pure functions. T
 | Claim | State |
 | --- | --- |
 | 1 | Proved for affine weights on translated code. The loader calls the check, but that call is not itself translated |
-| 2 | Proved for the split-K search only |
+| 2 | Proved for the split of `K`, for every shape, tile and target, for calls that return. The choice of the tile itself is not translated: Aeneas fails on it |
 | 3 | Proved for any sequence of batches. `skip`, which leaves rows unwritten on purpose, is not covered |
 | 4 | Proved on translated code for any sequence of calls that return. That a call never panics is not proved; a randomised test covers it. The lock and the `Drop` of a block are outside the translation |
-| 5 | Proved on the hand-written model only |
-| 6 | Not started |
+| 5 | Proved on translated code for the integer parameters. The float ones are checked by tests: Aeneas has no model for floats |
+| 6 | Proved on translated code for any draft tree, and for any deterministic sampler, not only a greedy one. Assumes that a row of a pass gives what the sampler gives after the same tokens, which is a claim about kernels |
 
 - *Done when:* all six are proved on translated code, and the engine's tests and benchmarks are unchanged.
 - *Stop:* if separating the logic costs measurable speed, or reviewers reject the structure.

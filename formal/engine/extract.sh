@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Translates the engine's Rust to Lean: writes Types.lean and Funs.lean in UzuEngine/ and UzuEngine/Allocator/.
+# Translates the engine's Rust to Lean: writes Types.lean and Funs.lean in UzuEngine/ and its subfolders.
 #   extract.sh           regenerate the files
 #   extract.sh --check   fail if the committed files differ from what the current Rust gives
 # Needs `charon` and `aeneas` in PATH, built from the revision in lakefile.toml. The crate is translated in a copy
@@ -21,8 +21,9 @@ matmul=uzu_engine::backends::metal::kernel::matmul
     --start-from "${state}::_::new" \
     --start-from "${state}::_::accept" \
     --start-from "${state}::_::ring_params" \
-    --start-from "${matmul}::gemm::selection::largest_even_split" \
+    --start-from "${matmul}::gemm::selection::_::select_split_k" \
     --start-from "${matmul}::has_affine_kernels" \
+    --start-from uzu_engine::trie::accepted_rows::accepted_rows \
     --start-from uzu_engine::engine::language_model::stream::stream::plan_ngram_prefill_chunks \
     --dest-file "$work/uzu_engine.llbc"
 )
@@ -39,21 +40,29 @@ pub mod backends { pub mod common { pub mod allocator { pub mod block {
     pub mod state;
 } } } }
 END
+cat > "$work/sampling.rs" <<END
+#![crate_type = "lib"]
+#[path = "$work/uzu/crates/legacy/uzu/src/engine/bridge/sampling_limits.rs"]
+pub mod sampling_limits;
+END
 (
   cd "$work"
   charon rustc --preset=aeneas --dest-file allocator.llbc -- --edition 2024 --crate-name uzu_engine allocator.rs
+  charon rustc --preset=aeneas --dest-file sampling.llbc -- --edition 2024 --crate-name uzu sampling.rs
   aeneas -backend lean -split-files -namespace UzuEngine -subdir UzuEngine uzu_engine.llbc -dest out
   aeneas -backend lean -split-files -namespace UzuEngine.Allocator -subdir UzuEngine/Allocator allocator.llbc -dest out
+  aeneas -backend lean -split-files -namespace UzuEngine.Sampling -subdir UzuEngine/Sampling sampling.llbc -dest out
 )
 
-sed -i '' "s#'[^']*/uzu/crates/#'crates/#" "$work"/out/UzuEngine/Allocator/*.lean
+sed -i '' "s#'[^']*/uzu/crates/#'crates/#" "$work"/out/UzuEngine/{Allocator,Sampling}/*.lean
 
 # The *External.lean files are written by hand; Aeneas only gives templates for them.
-for file in {,Allocator/}{Types,Funs}; do
+for file in {,Allocator/,Sampling/}{Types,Funs}; do
   if [[ ${1:-} == --check ]]; then
     # Line numbers in the comments move with unrelated edits.
     diff -u -I "^ *Source: '" "$here/UzuEngine/$file.lean" "$work/out/UzuEngine/$file.lean"
   else
+    mkdir -p "$here/UzuEngine/${file:h}"
     cp "$work/out/UzuEngine/$file.lean" "$here/UzuEngine/$file.lean"
   fi
 done

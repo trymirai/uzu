@@ -61,3 +61,16 @@ where
       if b then go (y :: rest) f else ok false
     | _, _ => ok true
 
+/-- [core::bool::{bool}::then_some]:
+    Source: '/rustc/library/core/src/bool.rs', lines 38:4-38:72
+    Name pattern: [core::bool::{bool}::then_some]
+    Visibility: public -/
+@[rust_fun "core::bool::{bool}::then_some"]
+def core.bool.Bool.then_some {T : Type _} (b : Bool) (x : T) : Result (Option T) := ok (if b then some x else none)
+
+/-- [core::num::{u32}::saturating_mul]:
+    Source: '/rustc/library/core/src/num/uint_macros.rs', lines 2679:8-2679:60
+    Name pattern: [core::num::{u32}::saturating_mul]
+    Visibility: public -/
+@[rust_fun "core::num::{u32}::saturating_mul"]
+def core.num.U32.saturating_mul (x y : Std.U32) : Result Std.U32 := UScalar.tryMk .U32 (min (x.val * y.val) U32.max)

@@ -14,7 +14,8 @@ It does not model whole kernels, floating point rounding or the Metal memory mod
 | `Allocator` | `allocator/block/state.rs::State` | every operation keeps the regions of a buffer apart and the free lists consistent |
 | `KvAccept` | `attention/state.rs::KVCacheState::accept` | compaction keeps every accepted row, also in a full ring |
 | `Partition` | `gemm/selection.rs`, `gemm/policy.rs` | any tuned split target gives a correct partition |
-| `Sampling` | `bridge/helpers.rs`, `unified_sampling.metal` | valid filters always accept a token; the old narrowing could make them invalid, the present one cannot |
+| `Sampling` | `bridge/sampling_limits.rs`, `unified_sampling.metal` | valid filters always accept a token; the old narrowing could make them invalid, the present one cannot |
+| `Speculation` | `trie/accepted_rows.rs` | whatever the drafts were, the output is the one of plain decoding |
 | `Roofline` | `gemm/policy.rs` | lower bounds on weight traffic and time, and which tile height is fastest |
 
 ```bash
@@ -40,7 +41,10 @@ possible there.
 | `PrefillPlan` | `plan_ngram_prefill_chunks` ends, never panics and equals the model |
 | `Tlsf` | `free_list_index` equals the model for every size from 8 bytes up |
 | `Allocator` | after any sequence of calls that return, live blocks never overlap and stay inside their buffer |
+| `DispatchPlan` | `select_split_k` always splits `K` into equal parts of whole blocks, for any tile and target the policy picks |
 | `SplitK` | `largest_even_split` gives every part the same number of whole steps |
+| `Sampling` | the `u32` the GPU reads from `top_k` and `suffix_repetition_length` always satisfies what the sampler needs |
+| `Speculation` | `accepted_rows` ends, never panics, and keeps exactly the tokens plain decoding would give |
 | `Weights` | `has_affine_kernels` accepts exactly the formats that have a compiled kernel |
 | `KvAccept` | `KVCacheState::{new, accept, ring_params}` never panic on valid input and equal the model |
 | `KvSequence` | after any sequence of batches the cache holds the accepted history, with and without a ring |

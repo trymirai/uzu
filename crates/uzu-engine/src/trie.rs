@@ -1,3 +1,6 @@
+mod accepted_rows;
+
+use accepted_rows::accepted_rows;
 use itertools::Itertools;
 use thiserror::Error;
 
@@ -79,35 +82,19 @@ pub fn accept(
     assert_eq!(nodes.len(), output_tokens.len());
     assert!(!nodes.is_empty(), "the trie needs at least a root");
 
-    let mut accepted_indices = Vec::new();
-    let mut accepted_input_token_ids = Vec::new();
-    let mut accepted_output_token_ids = Vec::new();
-    let mut current = 0usize;
-    loop {
-        let sampled = output_tokens[current];
-        accepted_indices.push(current as u32);
-        accepted_input_token_ids.push(input_tokens[current] as u64);
-        accepted_output_token_ids.push(sampled);
-
-        if let Some(grammar) = grammar.as_mut()
-            && !grammar.is_terminated()
-        {
-            grammar.accept_token(sampled)?;
+    let rows = accepted_rows(nodes, output_tokens, input_tokens);
+    if let Some(grammar) = grammar.as_mut() {
+        for &row in &rows {
+            if !grammar.is_terminated() {
+                grammar.accept_token(output_tokens[row])?;
+            }
         }
-
-        let end = nodes[current].trie_end as usize;
-        let next = (current + 1..=end)
-            .find(|&child| nodes[child].parent == current as i32 && input_tokens[child] as u64 == sampled);
-        let Some(next) = next else {
-            break;
-        };
-        current = next;
     }
 
     Ok((
-        accepted_indices.into_boxed_slice(),
-        accepted_input_token_ids.into_boxed_slice(),
-        accepted_output_token_ids.into_boxed_slice(),
+        rows.iter().map(|&row| row as u32).collect(),
+        rows.iter().map(|&row| u64::from(input_tokens[row])).collect(),
+        rows.iter().map(|&row| output_tokens[row]).collect(),
     ))
 }
 

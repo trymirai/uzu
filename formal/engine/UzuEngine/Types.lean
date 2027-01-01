@@ -21,6 +21,19 @@ set_option maxRecDepth 2048
 
 namespace UzuEngine
 
+/-- [uzu_engine::backends::common::gpu_types::gemm::_::InternalBitFlags]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/bitflags-2.13.2/src/internal.rs', lines 20:8-20:42; this code is generated from a macro invocation at: 'crates/uzu-engine/src/backends/common/gpu_types/gemm.rs', lines 13:0-22:1
+    Visibility: public -/
+@[reducible]
+def backends.common.gpu_types.gemm._.InternalBitFlags := Std.U32
+
+/-- [uzu_engine::backends::common::gpu_types::gemm::GemmDTransform]
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/bitflags-2.13.2/src/public.rs', lines 17:8-17:99; this code is generated from a macro invocation at: 'crates/uzu-engine/src/backends/common/gpu_types/gemm.rs', lines 13:0-22:1
+    Visibility: public -/
+@[reducible]
+def backends.common.gpu_types.gemm.GemmDTransform :=
+  backends.common.gpu_types.gemm._.InternalBitFlags
+
 /-- [uzu_engine::backends::common::gpu_types::kv_cache_update::Copy]
     Source: 'crates/uzu-engine/src/backends/common/gpu_types/kv_cache_update.rs', lines 5:0-8:1
     Visibility: public -/
@@ -47,6 +60,60 @@ structure backends.common.gpu_types.ring.RingParams where
   ring_offset : Std.U32
   ring_length : Std.U32
 
+/-- [uzu_engine::backends::common::gpu_types::trie::TrieNode]
+    Source: 'crates/uzu-engine/src/backends/common/gpu_types/trie.rs', lines 5:0-11:1
+    Visibility: public -/
+structure backends.common.gpu_types.trie.TrieNode where
+  trie_start : Std.U32
+  trie_end : Std.U32
+  height : Std.U32
+  parent : Std.I32
+  acceptance_probability : F32
+
+/-- [uzu_engine::backends::common::kernel::matmul::matmul_a::Int8CodeLayout]
+    Source: 'crates/uzu-engine/src/backends/common/kernel/matmul/matmul_a.rs', lines 9:0-12:1
+    Visibility: public -/
+@[discriminant isize]
+inductive backends.common.kernel.matmul.matmul_a.Int8CodeLayout where
+| Sequential : backends.common.kernel.matmul.matmul_a.Int8CodeLayout
+| GroupedByNibble : backends.common.kernel.matmul.matmul_a.Int8CodeLayout
+
+/-- [uzu_engine::backends::common::kernel::activation_transform::ActivationQuantization]
+    Source: 'crates/uzu-engine/src/backends/common/kernel/activation_transform.rs', lines 18:0-22:1
+    Visibility: public -/
+structure backends.common.kernel.activation_transform.ActivationQuantization
+  where
+  scale_group_size : Std.U32
+  sum_group_size : Option Std.U32
+  code_layout : backends.common.kernel.matmul.matmul_a.Int8CodeLayout
+
+/-- [uzu_engine::backends::common::kernel::matmul::matmul_b::TailBitingLayout]
+    Source: 'crates/uzu-engine/src/backends/common/kernel/matmul/matmul_b.rs', lines 230:0-233:1
+    Visibility: public -/
+structure backends.common.kernel.matmul.matmul_b.TailBitingLayout where
+  coarse_bits : Std.U32
+  fine_bits : Std.U32
+
+/-- [uzu_engine::backends::common::kernel::matmul::matmul_b::OpenTrellisLayout]
+    Source: 'crates/uzu-engine/src/backends/common/kernel/matmul/matmul_b.rs', lines 206:0-210:1
+    Visibility: public -/
+structure backends.common.kernel.matmul.matmul_b.OpenTrellisLayout where
+  vector_width : Std.U32
+  transition_bits : Std.U32
+  restart_columns : Option Std.U32
+
+/-- [uzu_engine::backends::common::kernel::matmul::matmul_b::TrellisLayout]
+    Source: 'crates/uzu-engine/src/backends/common/kernel/matmul/matmul_b.rs', lines 194:0-197:1
+    Visibility: public -/
+@[discriminant isize]
+inductive backends.common.kernel.matmul.matmul_b.TrellisLayout where
+| Open :
+  backends.common.kernel.matmul.matmul_b.OpenTrellisLayout →
+  backends.common.kernel.matmul.matmul_b.TrellisLayout
+| TailBiting :
+  backends.common.kernel.matmul.matmul_b.TailBitingLayout →
+  backends.common.kernel.matmul.matmul_b.TrellisLayout
+
 /-- [uzu_engine::backends::common::kernel::matmul::QuantParamsLayout]
     Source: 'crates/uzu-engine/src/backends/common/kernel/matmul/mod.rs', lines 30:0-35:1
     Visibility: public -/
@@ -54,6 +121,22 @@ structure backends.common.gpu_types.ring.RingParams where
 inductive backends.common.kernel.matmul.QuantParamsLayout where
 | OutputGroup : backends.common.kernel.matmul.QuantParamsLayout
 | GroupOutput : backends.common.kernel.matmul.QuantParamsLayout
+
+/-- [uzu_engine::backends::common::kernel::matmul::routing::ActivationFormat]
+    Source: 'crates/uzu-engine/src/backends/common/kernel/matmul/routing.rs', lines 14:0-23:1
+    Visibility: public -/
+@[discriminant isize]
+inductive backends.common.kernel.matmul.routing.ActivationFormat where
+| Bf16 : backends.common.kernel.matmul.routing.ActivationFormat
+| Int8 :
+  backends.common.kernel.activation_transform.ActivationQuantization →
+  backends.common.kernel.matmul.routing.ActivationFormat
+| PackedHalf :
+  Std.U32 →
+  Std.U32 →
+  backends.common.kernel.matmul.routing.ActivationFormat
+| PairedRows : backends.common.kernel.matmul.routing.ActivationFormat
+| OpenTrellis : backends.common.kernel.matmul.routing.ActivationFormat
 
 /-- [uzu_engine::backends::common::kernel::matmul::routing::AffineFormat]
     Source: 'crates/uzu-engine/src/backends/common/kernel/matmul/routing.rs', lines 33:0-39:1
@@ -64,6 +147,99 @@ structure backends.common.kernel.matmul.routing.AffineFormat where
   signed_codes : Bool
   method : backends.common.gpu_types.quantization_method.QuantizationMethod
   params_layout : backends.common.kernel.matmul.QuantParamsLayout
+
+/-- [uzu_engine::backends::common::kernel::matmul::routing::WeightFormat]
+    Source: 'crates/uzu-engine/src/backends/common/kernel/matmul/routing.rs', lines 26:0-30:1
+    Visibility: public -/
+@[discriminant isize]
+inductive backends.common.kernel.matmul.routing.WeightFormat where
+| FullPrecision : backends.common.kernel.matmul.routing.WeightFormat
+| Affine :
+  backends.common.kernel.matmul.routing.AffineFormat →
+  backends.common.kernel.matmul.routing.WeightFormat
+| Trellis :
+  backends.common.kernel.matmul.matmul_b.TrellisLayout →
+  backends.common.kernel.matmul.routing.WeightFormat
+
+/-- [uzu_engine::backends::common::kernel::matmul::routing::MatmulShape]
+    Source: 'crates/uzu-engine/src/backends/common/kernel/matmul/routing.rs', lines 52:0-62:1
+    Visibility: public -/
+structure backends.common.kernel.matmul.routing.MatmulShape where
+  m : Std.U32
+  n : Std.U32
+  k : Std.U32
+  a : backends.common.kernel.matmul.routing.ActivationFormat
+  b : backends.common.kernel.matmul.routing.WeightFormat
+  b_transpose : Bool
+  b_leading_dimension : Option Std.U32
+  gathered : Bool
+  d_transform : backends.common.gpu_types.gemm.GemmDTransform
+
+/-- [uzu_engine::backends::metal::gpu_types::gemm::GemmTiling]
+    Source: 'crates/uzu-engine/src/backends/metal/gpu_types/gemm.rs', lines 24:0-45:1
+    Visibility: public -/
+@[discriminant isize]
+inductive backends.metal.gpu_types.gemm.GemmTiling where
+| Tile8x32x32_Simdgroups1x1 : backends.metal.gpu_types.gemm.GemmTiling
+| Tile64x32x32_Simdgroups2x2 : backends.metal.gpu_types.gemm.GemmTiling
+| Tile64x64x32_Simdgroups2x2 : backends.metal.gpu_types.gemm.GemmTiling
+| Tile32x32x32_Simdgroups2x2 : backends.metal.gpu_types.gemm.GemmTiling
+| Tile16x32x256_Simdgroups1x1 : backends.metal.gpu_types.gemm.GemmTiling
+| Tile16x32x256_Simdgroups1x1x4 : backends.metal.gpu_types.gemm.GemmTiling
+| Tile16x128x256_Simdgroups1x4 : backends.metal.gpu_types.gemm.GemmTiling
+| Tile32x64x256_Simdgroups2x2 : backends.metal.gpu_types.gemm.GemmTiling
+| Tile64x32x256_Simdgroups4x1 : backends.metal.gpu_types.gemm.GemmTiling
+| Tile64x64x256_Simdgroups2x2 : backends.metal.gpu_types.gemm.GemmTiling
+| Tile128x128x256_Simdgroups4x4 : backends.metal.gpu_types.gemm.GemmTiling
+| Tile8x32x64_Simdgroups1x2x4 : backends.metal.gpu_types.gemm.GemmTiling
+| Tile8x32x128_Simdgroups1x2x4 : backends.metal.gpu_types.gemm.GemmTiling
+| Tile16x32x32_Simdgroups2x1 : backends.metal.gpu_types.gemm.GemmTiling
+| Tile8x32x64_Simdgroups1x1x4 : backends.metal.gpu_types.gemm.GemmTiling
+| Tile16x32x128_Simdgroups1x2x2 : backends.metal.gpu_types.gemm.GemmTiling
+| Tile16x16x256_Simdgroups1x1x4 : backends.metal.gpu_types.gemm.GemmTiling
+| Tile64x32x256_Simdgroups1x2 : backends.metal.gpu_types.gemm.GemmTiling
+| Tile64x16x256_Simdgroups1x1x4 : backends.metal.gpu_types.gemm.GemmTiling
+| Tile64x32x128_Simdgroups1x2x2 : backends.metal.gpu_types.gemm.GemmTiling
+
+/-- [uzu_engine::backends::metal::kernel::matmul::gemm::GemmEngine]
+    Source: 'crates/uzu-engine/src/backends/metal/kernel/matmul/gemm/mod.rs', lines 16:0-19:1
+    Visibility: public -/
+@[discriminant isize]
+inductive backends.metal.kernel.matmul.gemm.GemmEngine where
+| Simdgroup : backends.metal.kernel.matmul.gemm.GemmEngine
+| Mxu : backends.metal.kernel.matmul.gemm.GemmEngine
+
+/-- [uzu_engine::data_type::DataType]
+    Source: 'crates/uzu-engine/src/data_type.rs', lines 8:0-26:1
+    Visibility: public -/
+@[discriminant isize]
+inductive data_type.DataType where
+| F8E4M3 : data_type.DataType
+| BF16 : data_type.DataType
+| F16 : data_type.DataType
+| F32 : data_type.DataType
+| F64 : data_type.DataType
+| U2 : data_type.DataType
+| I4 : data_type.DataType
+| U4 : data_type.DataType
+| I8 : data_type.DataType
+| U8 : data_type.DataType
+| I16 : data_type.DataType
+| U16 : data_type.DataType
+| I32 : data_type.DataType
+| U32 : data_type.DataType
+| I64 : data_type.DataType
+| U64 : data_type.DataType
+
+/-- [uzu_engine::backends::metal::kernel::matmul::gemm::selection::GemmProblem]
+    Source: 'crates/uzu-engine/src/backends/metal/kernel/matmul/gemm/selection.rs', lines 29:0-35:1
+    Visibility: public -/
+structure backends.metal.kernel.matmul.gemm.selection.GemmProblem where
+  shape : backends.common.kernel.matmul.routing.MatmulShape
+  weights_data_type : data_type.DataType
+  output_data_type : data_type.DataType
+  supports_mxu : Bool
+  gpu_core_count : Std.U32
 
 /-- [uzu_engine::encodable_block::mixer::attention::state::KVCacheState]
     Source: 'crates/uzu-engine/src/encodable_block/mixer/attention/state.rs', lines 22:0-26:1

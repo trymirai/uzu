@@ -1,7 +1,7 @@
 /-!
 # Sampling parameters
 
-`get_custom_sampling_method` (`crates/legacy/uzu/src/engine/bridge/helpers.rs`) takes `i64` and the GPU
+`narrow_top_k` (`crates/legacy/uzu/src/engine/bridge/sampling_limits.rs`) takes `i64` and the GPU
 sampler (`sampling/unified_sampling.metal`) reads `u32`. Until this model was written the function validated
 the wide value and then narrowed it with `as`. This module states what the sampler needs, shows that the
 old order did not give it, and that the present one does.

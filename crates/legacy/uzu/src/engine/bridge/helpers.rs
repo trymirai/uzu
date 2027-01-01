@@ -24,6 +24,7 @@ use uzu_engine::{
     },
 };
 
+use super::sampling_limits::{MAX_SUFFIX_REPETITION_LENGTH, narrow_suffix_length, narrow_top_k};
 use crate::vision;
 
 pub fn error_to_stream_output<'a>(
@@ -181,9 +182,6 @@ pub fn get_sampling_method<B: Backend>(
     }
 }
 
-/// The context ring stores two header words before the tokens and counts all of them in `u32`.
-const MAX_SUFFIX_REPETITION_LENGTH: i64 = u32::MAX as i64 - 2;
-
 fn get_custom_sampling_method(method: &ShojiSamplingMethod) -> Result<UzuSamplingMethod, String> {
     match method {
         ShojiSamplingMethod::Greedy {
@@ -197,10 +195,8 @@ fn get_custom_sampling_method(method: &ShojiSamplingMethod) -> Result<UzuSamplin
             repetition_penalty,
             suffix_repetition_length,
         } => {
-            // The GPU reads the narrow types, so narrow first and validate what it will read. `top_k` saturates: a
-            // limit above `u32::MAX` means the same as `u32::MAX`, while `as` would wrap it to a small one or to zero.
+            // The GPU reads the narrow types, so narrow first and validate what it will read.
             let temperature = temperature.map(|value| value as f32);
-            let top_k = top_k.map(|value| value.clamp(0, u32::MAX.into()) as u32);
             let top_p = top_p.map(|value| value as f32);
             let min_p = min_p.map(|value| value as f32);
             let repetition_penalty = repetition_penalty.map(|value| value as f32);
@@ -212,11 +208,12 @@ fn get_custom_sampling_method(method: &ShojiSamplingMethod) -> Result<UzuSamplin
                     "stochastic sampling needs a finite temperature > 0, got {temperature}, use greedy sampling instead"
                 ));
             }
-            if let Some(top_k) = top_k
-                && top_k < 1
-            {
-                return Err(format!("top_k must be >= 1, got {top_k}, leave it unset to disable it"));
-            }
+            let top_k = top_k
+                .map(|value| {
+                    narrow_top_k(value)
+                        .ok_or_else(|| format!("top_k must be >= 1, got {value}, leave it unset to disable it"))
+                })
+                .transpose()?;
             if let Some(top_p) = top_p
                 && !(top_p > 0.0 && top_p <= 1.0)
             {
@@ -232,14 +229,15 @@ fn get_custom_sampling_method(method: &ShojiSamplingMethod) -> Result<UzuSamplin
             {
                 return Err(format!("repetition_penalty must be finite and > 0, got {repetition_penalty}"));
             }
-            if let Some(suffix_repetition_length) = suffix_repetition_length
-                && !(1..=MAX_SUFFIX_REPETITION_LENGTH).contains(suffix_repetition_length)
-            {
-                return Err(format!(
-                    "suffix_repetition_length must be >= 1 and <= {MAX_SUFFIX_REPETITION_LENGTH}, \
-                     got {suffix_repetition_length}"
-                ));
-            }
+            let suffix_repetition_length = suffix_repetition_length
+                .map(|value| {
+                    narrow_suffix_length(value).ok_or_else(|| {
+                        format!(
+                            "suffix_repetition_length must be >= 1 and <= {MAX_SUFFIX_REPETITION_LENGTH}, got {value}"
+                        )
+                    })
+                })
+                .transpose()?;
             if repetition_penalty.is_some() && suffix_repetition_length.is_none() {
                 return Err("repetition_penalty needs suffix_repetition_length".to_string());
             }
@@ -249,7 +247,7 @@ fn get_custom_sampling_method(method: &ShojiSamplingMethod) -> Result<UzuSamplin
                 top_p,
                 min_p,
                 repetition_penalty,
-                suffix_repetition_length: suffix_repetition_length.map(|value| value as u32),
+                suffix_repetition_length,
             })
         },
     }

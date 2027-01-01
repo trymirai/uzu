@@ -24,3 +24,7 @@ set_option maxRecDepth 2048
 @[rust_type "core::mem::maybe_uninit::MaybeUninit"]
 structure core.mem.maybe_uninit.MaybeUninit (T : Type _) : Type where
 
+/-- `f32`. No proof looks inside one; only its size is stated. -/
+@[rust_type "F32"]
+structure F32 where
+  bits : Std.U32
