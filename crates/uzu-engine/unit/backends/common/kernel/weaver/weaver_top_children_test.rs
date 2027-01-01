@@ -12,7 +12,9 @@ use crate::{
         cpu::Cpu,
     },
     encodable_block::sampling::{gumbel_float, revidx},
-    tests::helpers::{buffer_to_vec, create_buffer_with_data, create_context, for_each_non_cpu_backend},
+    tests::helpers::{
+        buffer_to_vec, create_buffer_with_data, create_context, for_each_backend, for_each_non_cpu_backend,
+    },
 };
 
 const CANDIDATES: usize = 512;
@@ -50,10 +52,11 @@ fn run_top_children<B: Backend>(
     node_valid: &[u32; ROWS],
     tree_values: &[u32; TreeIdx::COUNT * TREE_SLOT_COUNT],
 ) -> Vec<u32> {
-    run_top_children_scaled::<B>(1.0, prune_noise_scale, node_valid, tree_values)
+    run_top_children_scaled::<B>(&DEPTH_SEEDS, 1.0, prune_noise_scale, node_valid, tree_values)
 }
 
 fn run_top_children_scaled<B: Backend>(
+    depth_seeds: &[u64; 3],
     noise_scale: f32,
     prune_noise_scale: Option<f32>,
     node_valid: &[u32; ROWS],
@@ -66,7 +69,7 @@ fn run_top_children_scaled<B: Backend>(
     let mut candidate_logits = create_buffer_with_data::<B, f32>(&context, &candidate_logits);
     let pool_ids = create_buffer_with_data::<B, u32>(&context, &ids);
     let mut ids = create_buffer_with_data::<B, u32>(&context, &ids);
-    let depth_seeds = create_buffer_with_data::<B, u64>(&context, &DEPTH_SEEDS);
+    let depth_seeds = create_buffer_with_data::<B, u64>(&context, depth_seeds);
     let mut metadata_values = vec![0u32; ROWS * MetadataIdx::COUNT];
     for row in 0..ROWS {
         metadata_values[MetadataIdx::Depth as usize * ROWS + row] = DEPTHS[row];
@@ -242,7 +245,7 @@ fn weaver_top_children_rank_by_noise_scaled_by_temperature() {
     };
     let mut tokens_by_scale = Vec::new();
     for noise_scale in [0.25f32, 0.6, 1.0, 1.7] {
-        let frontier = run_top_children_scaled::<Cpu>(noise_scale, None, &[1; ROWS], &empty_tree);
+        let frontier = run_top_children_scaled::<Cpu>(&DEPTH_SEEDS, noise_scale, None, &[1; ROWS], &empty_tree);
         let tokens = children_at(&frontier);
         for row in 0..ROWS {
             let seed = DEPTH_SEEDS[DEPTHS[row] as usize];
@@ -279,11 +282,39 @@ fn weaver_top_children_rank_by_noise_scaled_by_temperature() {
             }
         }
         for_each_non_cpu_backend!(|B| {
-            let actual = run_top_children_scaled::<B>(noise_scale, None, &[1; ROWS], &empty_tree);
+            let actual = run_top_children_scaled::<B>(&DEPTH_SEEDS, noise_scale, None, &[1; ROWS], &empty_tree);
             assert_eq!(children_at(&actual), tokens, "scale {noise_scale}");
         });
         tokens_by_scale.push(tokens);
     }
     // The scale matters: a smaller temperature moves the children towards the top logits.
     assert!(tokens_by_scale.windows(2).all(|pair| pair[0] != pair[1]));
+}
+
+/// A greedy draft scales the noise by 0: its children are the best candidates by logits, ties to the smaller token. The
+/// random word of seed 24371 for token 70498 is 0xffffffe4. It rounds to 1 as a 32-bit uniform, whose noise is infinite,
+/// and 0 times infinity would lose the order.
+#[uzu_test]
+fn weaver_top_children_scaled_by_zero_follow_the_logits() {
+    let (residual, candidate_logits, ids) = inputs();
+    let expected = (0..ROWS)
+        .flat_map(|row| {
+            let mut order = (row * CANDIDATES..(row + 1) * CANDIDATES).collect::<Vec<_>>();
+            let logit = |flat: usize| candidate_logits[flat] + residual[flat].to_f32();
+            order
+                .sort_by(|&left, &right| logit(right).total_cmp(&logit(left)).then_with(|| ids[left].cmp(&ids[right])));
+            order[..CHILDREN].iter().map(|&flat| ids[flat]).collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    for_each_backend!(|B| {
+        let frontier =
+            run_top_children_scaled::<B>(&[24371; 3], 0.0, None, &[1; ROWS], &[0u32; TreeIdx::COUNT * TREE_SLOT_COUNT]);
+        let tokens = FrontierIdx::TokenId as usize * FRONTIER_CAPACITY;
+        assert_eq!(
+            &frontier[tokens + CHILDREN..tokens + FRONTIER_CAPACITY],
+            expected.as_slice(),
+            "{}",
+            std::any::type_name::<B>()
+        );
+    });
 }

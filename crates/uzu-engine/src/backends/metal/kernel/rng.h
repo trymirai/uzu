@@ -130,14 +130,6 @@ METAL_FUNC metal::uint2 gumbel_revidx(uint logit_idx, uint vocab_size) {
   return metal::uint2(thread_offset + block_idx / GUMBEL_WORDS_PER_OFFSET, block_idx % GUMBEL_WORDS_PER_OFFSET);
 }
 
-METAL_FUNC float gumbel_noise(uint64_t seed, uint logit_idx, uint vocab_size) {
-  const metal::uint2 offset_word = gumbel_revidx(logit_idx, vocab_size);
-  PhiloxState rng;
-  philox_init(&rng, seed, offset_word.x);
-  const float uniform = float(rng.output[offset_word.y]) * (1.0f / 4294967296.0f);
-  return -metal::log(-metal::log(uniform));
-}
-
 // The noise the target sampler adds for this token: the 24-bit uniform of `uniform_float` keeps it finite.
 METAL_FUNC float target_gumbel_noise(uint64_t seed, uint logit_idx, uint vocab_size) {
   const metal::uint2 offset_word = gumbel_revidx(logit_idx, vocab_size);

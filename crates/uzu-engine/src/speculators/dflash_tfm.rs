@@ -117,6 +117,18 @@ fn default_prune_sigma() -> Option<f32> {
     Some(1.5)
 }
 
+/// The target samples argmax(l / T + G) = argmax(l + T G): the draft sees the noise scaled by T. A greedy target adds
+/// no noise.
+fn draft_noise_scale(sampling_method: &SamplingMethod) -> f32 {
+    match sampling_method {
+        SamplingMethod::Greedy => 0.0,
+        SamplingMethod::Stochastic {
+            temperature,
+            ..
+        } => temperature.unwrap_or(1.0),
+    }
+}
+
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
 pub struct DFlashTfmTreeShape {
     pub tree_budget: u32,
@@ -595,14 +607,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             ..
         } = draft;
 
-        // The target samples argmax(l / T + G) = argmax(l + T G): the draft sees the noise scaled by T.
-        let temperature = match sampling_method {
-            SamplingMethod::Stochastic {
-                temperature: Some(temperature),
-                ..
-            } => *temperature,
-            _ => 1.0,
-        };
+        let noise_scale = draft_noise_scale(sampling_method);
         let depth_seeds = |count: u32| {
             (0..count).map(|depth| prng.derive(*root_position as u64 + depth as u64)).collect::<Box<[u64]>>()
         };
@@ -636,19 +641,13 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 },
                 Some(TreeAdapter::Selector(selector)),
             ) => {
-                let noise_scale = match sampling_method {
-                    SamplingMethod::Greedy => 0.0,
-                    SamplingMethod::Stochastic {
-                        ..
-                    } => temperature / noise_sigma,
-                };
                 let packed_tree = selector.encode_tree(
                     &dflash_output.draft_hidden,
                     candidates.as_ref().expect("selector drafts are ranked"),
                     target_output_token,
                     &depth_seeds(shape.max_tree_depth - 1),
                     shape.tree_budget,
-                    noise_scale,
+                    noise_scale / noise_sigma,
                     command_buffer,
                 )?;
                 ProposalSource::Tree {
@@ -683,8 +682,8 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                     rounds: *rounds,
                     expand_per_round: *expand_per_round,
                     expand_width: *expand_width,
-                    noise_scale: temperature,
-                    prune_noise_scale: prune_sigma.map(|sigma| temperature / sigma),
+                    noise_scale,
+                    prune_noise_scale: prune_sigma.map(|sigma| noise_scale / sigma),
                     vocab_size: target_embedding.vocab_size(),
                 };
                 let tree_slot_count = rounds_shape.slot_count();

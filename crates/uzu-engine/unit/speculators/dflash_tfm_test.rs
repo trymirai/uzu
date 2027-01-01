@@ -1,6 +1,6 @@
 use uzu_engine_macros::uzu_test;
 
-use super::{DFlashTfmTreeConstructionMethod, DFlashTfmTreeShape};
+use super::{DFlashTfmTreeConstructionMethod, DFlashTfmTreeShape, SamplingMethod, draft_noise_scale};
 
 fn weaver_shape(construction_method: &str) -> DFlashTfmTreeShape {
     serde_json::from_str(&format!(
@@ -51,4 +51,21 @@ fn weaver_shape_prune_sigma_round_trips() {
         let json = serde_json::to_string(&shape).unwrap();
         assert_eq!(serde_json::from_str::<DFlashTfmTreeShape>(&json).unwrap(), shape, "{json}");
     }
+}
+
+/// The draft sees the noise of the target's sampler: scaled by the temperature, 1 if there is none, and no noise for a
+/// greedy target.
+#[uzu_test]
+fn draft_noise_follows_the_target_sampler() {
+    let stochastic = |temperature| SamplingMethod::Stochastic {
+        temperature,
+        top_k: None,
+        top_p: None,
+        min_p: None,
+        repetition_penalty: None,
+        suffix_repetition_length: None,
+    };
+    assert_eq!(draft_noise_scale(&SamplingMethod::Greedy), 0.0);
+    assert_eq!(draft_noise_scale(&stochastic(Some(0.6))), 0.6);
+    assert_eq!(draft_noise_scale(&stochastic(None)), 1.0);
 }
