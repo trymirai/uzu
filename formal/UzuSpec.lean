@@ -3,6 +3,7 @@ import UzuSpec.Gumbel
 import UzuSpec.InterleavedRows
 import UzuSpec.ContextRing
 import UzuSpec.Tlsf
+import UzuSpec.Allocator
 import UzuSpec.KvAccept
 import UzuSpec.Partition
 import UzuSpec.Sampling

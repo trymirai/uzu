@@ -20,14 +20,6 @@ set_option maxHeartbeats 1000000
 set_option maxRecDepth 2048
 open UzuEngine
 
-/-- [core::num::{usize}::ilog2]:
-    Source: '/rustc/library/core/src/num/uint_macros.rs', lines 1903:8-1903:39; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs', lines 1461:4-1485:5
-    Name pattern: [core::num::{usize}::ilog2]
-    Visibility: public -/
-@[rust_fun "core::num::{usize}::ilog2"]
-def core.num.Usize.ilog2 (x : Std.Usize) : Result Std.U32 :=
-  if x.val = 0 then fail panic else UScalar.tryMk .U32 x.val.log2
-
 /-- [core::option::{core::option::Option<T>}::map_or]:
     Source: '/rustc/library/core/src/option.rs', lines 1224:4-1227:28
     Name pattern: [core::option::{core::option::Option<@T>}::map_or]

@@ -3,11 +3,12 @@ use std::{convert::Infallible, sync::Arc};
 use rand::{RngExt, SeedableRng, rngs::SmallRng};
 use uzu_engine_macros::uzu_test;
 
-use super::{
-    BlockAllocator, DUMMY_REGION, FREE_LIST_COUNT, REGION_ALIGNMENT, SECOND_LEVEL_COUNT, SECOND_LEVEL_INDEX_BITS,
-    free_list_index,
+use super::{BlockAllocator, REGION_ALIGNMENT};
+use crate::backends::common::allocator::block::{
+    BlockAllocation,
+    region::DUMMY_REGION,
+    state::{FREE_LIST_COUNT, SECOND_LEVEL_COUNT, SECOND_LEVEL_INDEX_BITS, free_list_index},
 };
-use crate::backends::common::allocator::block::BlockAllocation;
 
 struct Backing {
     id: usize,

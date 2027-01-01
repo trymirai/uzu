@@ -1,6 +1,6 @@
 #!/bin/zsh
-# Translates the engine's Rust to Lean: writes UzuEngine/Types.lean and UzuEngine/Funs.lean.
-#   extract.sh           regenerate both files
+# Translates the engine's Rust to Lean: writes Types.lean and Funs.lean in UzuEngine/ and UzuEngine/Allocator/.
+#   extract.sh           regenerate the files
 #   extract.sh --check   fail if the committed files differ from what the current Rust gives
 # Needs `charon` and `aeneas` in PATH, built from the revision in lakefile.toml. The crate is translated in a copy
 # without rust-toolchain.toml, because Charon brings its own nightly.
@@ -23,14 +23,33 @@ matmul=uzu_engine::backends::metal::kernel::matmul
     --start-from "${state}::_::ring_params" \
     --start-from "${matmul}::gemm::selection::largest_even_split" \
     --start-from "${matmul}::has_affine_kernels" \
-    --start-from uzu_engine::backends::common::allocator::block::allocator::free_list_index \
     --start-from uzu_engine::engine::language_model::stream::stream::plan_ngram_prefill_chunks \
     --dest-file "$work/uzu_engine.llbc"
 )
-(cd "$work" && aeneas -backend lean -split-files -namespace UzuEngine -subdir UzuEngine uzu_engine.llbc -dest out)
+# Inside the whole crate Charon leaves array indexing in a form Aeneas rejects, so the allocator's bookkeeping, which
+# needs only the standard library, is compiled alone from the same files.
+block=$work/uzu/crates/uzu-engine/src/backends/common/allocator/block
+cat > "$work/allocator.rs" <<END
+#![crate_type = "lib"]
+#![allow(dead_code)]
+pub mod backends { pub mod common { pub mod allocator { pub mod block {
+    #[path = "$block/region.rs"]
+    pub mod region;
+    #[path = "$block/state.rs"]
+    pub mod state;
+} } } }
+END
+(
+  cd "$work"
+  charon rustc --preset=aeneas --dest-file allocator.llbc -- --edition 2024 --crate-name uzu_engine allocator.rs
+  aeneas -backend lean -split-files -namespace UzuEngine -subdir UzuEngine uzu_engine.llbc -dest out
+  aeneas -backend lean -split-files -namespace UzuEngine.Allocator -subdir UzuEngine/Allocator allocator.llbc -dest out
+)
+
+sed -i '' "s#'[^']*/uzu/crates/#'crates/#" "$work"/out/UzuEngine/Allocator/*.lean
 
 # The *External.lean files are written by hand; Aeneas only gives templates for them.
-for file in Types Funs; do
+for file in {,Allocator/}{Types,Funs}; do
   if [[ ${1:-} == --check ]]; then
     # Line numbers in the comments move with unrelated edits.
     diff -u -I "^ *Source: '" "$here/UzuEngine/$file.lean" "$work/out/UzuEngine/$file.lean"

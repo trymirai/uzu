@@ -38,38 +38,6 @@ impl_def core.option.Option.Insts.CoreCmpPartialEqOption {T : Type _}
     (core.option.Option.Insts.CoreCmpPartialEqOption cmpPartialEqInst)
 }
 
-/-- [uzu_engine::backends::common::allocator::block::allocator::SECOND_LEVEL_INDEX_BITS]
-    Source: 'crates/uzu-engine/src/backends/common/allocator/block/allocator.rs', lines 12:0-12:41 -/
-@[global_simps, irreducible]
-def backends.common.allocator.block.allocator.SECOND_LEVEL_INDEX_BITS
-  : Std.Usize :=
-  3#usize
-
-/-- [uzu_engine::backends::common::allocator::block::allocator::SECOND_LEVEL_COUNT]
-    Source: 'crates/uzu-engine/src/backends/common/allocator/block/allocator.rs', lines 13:0-13:63 -/
-@[global_simps, irreducible]
-def backends.common.allocator.block.allocator.SECOND_LEVEL_COUNT
-  : Result Std.Usize :=
-  1#usize <<< backends.common.allocator.block.allocator.SECOND_LEVEL_INDEX_BITS
-
-/-- [uzu_engine::backends::common::allocator::block::allocator::free_list_index]:
-    Source: 'crates/uzu-engine/src/backends/common/allocator/block/allocator.rs', lines 382:0-388:1 -/
-def backends.common.allocator.block.allocator.free_list_index
-  (size : Std.Usize) : Result Std.Usize := do
-  let i ← core.num.Usize.ilog2 size
-  let i1 ← lift (UScalar.cast .Usize i)
-  let step_shift ←
-    i1 - backends.common.allocator.block.allocator.SECOND_LEVEL_INDEX_BITS
-  let first_level_index ← step_shift + 1#usize
-  let i2 ← size >>> step_shift
-  let i3 ← backends.common.allocator.block.allocator.SECOND_LEVEL_COUNT
-  let i4 ← i3 - 1#usize
-  let second_level_index ← lift (i2 &&& i4)
-  let i5 ←
-    first_level_index <<<
-      backends.common.allocator.block.allocator.SECOND_LEVEL_INDEX_BITS
-  ok (i5 ||| second_level_index)
-
 /-- [uzu_engine::backends::metal::kernel::matmul::gemm::selection::largest_even_split]: loop body 0:
     Source: 'crates/uzu-engine/src/backends/metal/kernel/matmul/gemm/selection.rs', lines 280:4-282:5 -/
 @[rust_loop_body]

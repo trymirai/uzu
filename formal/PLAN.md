@@ -144,7 +144,7 @@ Move decisions out of the code that encodes GPU commands, into pure functions. T
 | 1 | Proved for affine weights on translated code. The loader calls the check, but that call is not itself translated |
 | 2 | Proved for the split-K search only |
 | 3 | Proved for any sequence of batches. `skip`, which leaves rows unwritten on purpose, is not covered |
-| 4 | Not proved. The size classes are, and a randomised test checks every block and region after each step |
+| 4 | Proved on translated code for any sequence of calls that return. That a call never panics is not proved; a randomised test covers it. The lock and the `Drop` of a block are outside the translation |
 | 5 | Proved on the hand-written model only |
 | 6 | Not started |
 

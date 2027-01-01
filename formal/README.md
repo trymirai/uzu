@@ -10,7 +10,8 @@ It does not model whole kernels, floating point rounding or the Metal memory mod
 | `Gumbel` | `sampling/gumbel.rs::revidx`, `unified_sampling.metal` | no two logits share a PRNG word |
 | `InterleavedRows` | `layout/interleaved_rows.rs` and its kernel | the in-place relayout is a bijection |
 | `ContextRing` | `context_ring_update.metal` and its CPU version | the batched update equals the one-by-one CPU update, without write races |
-| `Tlsf` | `allocator/block/allocator.rs::free_list_index` | a block from a higher class always fits |
+| `Tlsf` | `allocator/block/state.rs::free_list_index` | a block from a higher class always fits |
+| `Allocator` | `allocator/block/state.rs::State` | every operation keeps the regions of a buffer apart and the free lists consistent |
 | `KvAccept` | `attention/state.rs::KVCacheState::accept` | compaction keeps every accepted row, also in a full ring |
 | `Partition` | `gemm/selection.rs`, `gemm/policy.rs` | any tuned split target gives a correct partition |
 | `Sampling` | `bridge/helpers.rs`, `unified_sampling.metal` | valid filters always accept a token; the old narrowing could make them invalid, the present one cannot |
@@ -38,6 +39,7 @@ possible there.
 | --- | --- |
 | `PrefillPlan` | `plan_ngram_prefill_chunks` ends, never panics and equals the model |
 | `Tlsf` | `free_list_index` equals the model for every size from 8 bytes up |
+| `Allocator` | after any sequence of calls that return, live blocks never overlap and stay inside their buffer |
 | `SplitK` | `largest_even_split` gives every part the same number of whole steps |
 | `Weights` | `has_affine_kernels` accepts exactly the formats that have a compiled kernel |
 | `KvAccept` | `KVCacheState::{new, accept, ring_params}` never panic on valid input and equal the model |
@@ -50,7 +52,7 @@ lake env lean Audit.lean
 ./extract.sh --check                  # the committed Lean is what the current Rust translates to
 ```
 
-`FunsExternal.lean` and `TypesExternal.lean` are written by hand: they say what four standard-library functions do, and
+`FunsExternal.lean` and `TypesExternal.lean` are written by hand: they say what a few standard-library types and functions do, and
 are trusted together with Charon and Aeneas.
 
 [PLAN.md](PLAN.md) describes the way from here to theorems about the generated code.

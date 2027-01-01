@@ -1,8 +1,8 @@
-import UzuEngine.Funs
+import UzuEngine.Allocator.Funs
 import UzuSpec.Tlsf
 open Aeneas Aeneas.Std Result ControlFlow
-namespace UzuEngine
-open backends.common.allocator.block.allocator
+namespace UzuEngine.Allocator
+open backends.common.allocator.block.state
 
 /-- **`free_list_index` as written in Rust** never panics from size 8 up, and equals the model. -/
 theorem free_list_index_spec (size : Usize) (h : 8 ≤ size.val) :
@@ -50,4 +50,4 @@ theorem free_list_index_spec (size : Usize) (h : 8 ≤ size.val) :
     have := Nat.shiftLeft_add_eq_or_of_lt (i := 3) hb a
     rw [Nat.shiftLeft_eq] at this; exact this.symm
   rw [hor _ _ (Nat.mod_lt _ (by decide)), hfl, hsh']; rfl
-end UzuEngine
+end UzuEngine.Allocator

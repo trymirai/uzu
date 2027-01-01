@@ -1,7 +1,7 @@
 /-!
 # Block allocator size classes
 
-Model of `free_list_index` in `backends/common/allocator/block/allocator.rs`, a two-level segregated
+Model of `free_list_index` in `backends/common/allocator/block/state.rs`, a two-level segregated
 fit with 8 classes per power of two. `find_free_region` returns the head of any non-empty class above
 the requested one *without checking its size*, so soundness rests on one fact: every region in a
 higher class is large enough. That is `higher_class_fits`.

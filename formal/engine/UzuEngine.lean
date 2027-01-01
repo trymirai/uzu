@@ -1,3 +1,4 @@
+import UzuEngine.Proofs.Allocator
 import UzuEngine.Proofs.KvAccept
 import UzuEngine.Proofs.KvSequence
 import UzuEngine.Proofs.PrefillPlan
