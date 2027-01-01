@@ -138,11 +138,19 @@ theorem memory_bound_iff (M : Machine) {n bits m : Nat} (hn : 0 < n) :
 def simdgroupQuantBlockM (m : Nat) : Nat :=
   if m ≤ 16 then 8 else if 1 ≤ m % 64 ∧ m % 64 ≤ 32 then 32 else 64
 
-/-- Rows 9 to 16 stream the weights twice, although a 16-row or taller tile would stream them once. -/
+/-- With this rule rows 9 to 16 stream the weights twice, although a 16-row or taller tile would stream them once. -/
 theorem nine_to_sixteen_two_passes {m : Nat} (h1 : 9 ≤ m) (h2 : m ≤ 16) :
     passes m (simdgroupQuantBlockM m) = 2 := by
   unfold passes simdgroupQuantBlockM
   rw [ite_eq_left h2]; omega
+
+/-- Block height on a chip and a shape where `simdgroup_quant_tile16` applies. -/
+def wideQuantBlockM (m : Nat) : Nat := if 9 ≤ m ∧ m ≤ 16 then 16 else simdgroupQuantBlockM m
+
+/-- With the 16-row tile those rows stream the weights once. -/
+theorem nine_to_sixteen_one_pass {m : Nat} (h1 : 9 ≤ m) (h2 : m ≤ 16) : passes m (wideQuantBlockM m) = 1 := by
+  unfold passes wideQuantBlockM
+  rw [ite_eq_left ⟨h1, h2⟩]; omega
 
 /-! ## 5. Which tile height is fastest
 

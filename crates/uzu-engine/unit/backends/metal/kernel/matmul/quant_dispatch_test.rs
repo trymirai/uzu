@@ -284,7 +284,7 @@ fn supports_weights_matches_compiled_kernels() {
     assert!(mismatches.is_empty(), "{} mismatches:\n{}", mismatches.len(), mismatches.join("\n"));
 }
 
-/// The 16-row tile reads the weights once for 9 to 16 rows; the default plan does not select it for affine weights.
+/// The 16-row tile reads the weights once for 9 to 16 rows; the default plan selects it only for wide matrices on large GPUs.
 #[rstest]
 #[test_attr(uzu_test)]
 #[case::w4_bias(16, 512, 64, 64, 4, QuantizationMethod::ScaleBias)]
@@ -299,7 +299,7 @@ fn parity_bf16_tile16(
     #[case] gs: u32,
     #[case] bits: u32,
     #[case] method: QuantizationMethod,
-    #[values(1, 2, 4)] split_k: u32,
+    #[values(1, 2, 4, 8)] split_k: u32,
     #[values(false, true)] relayout: bool,
 ) {
     let context = block_on(MetalContext::new()).expect("Metal context");
@@ -320,6 +320,24 @@ fn parity_bf16_tile16(
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
     let actual = buffer_to_vec::<Metal, bf16>(&context, &buffers.y);
     assert_parity::<bf16>("tile16", &run_quant_cpu::<bf16>(&input), &actual, 0.05, 0.4);
+}
+
+/// Wide enough for the default plan to take the 16-row tile with six parts of K on an 80-core GPU.
+/// The parts are summed in BF16, whose step is 1 at the partial sums of the W8 case.
+#[rstest]
+#[test_attr(uzu_test)]
+#[case::w4(9, 4, QuantizationMethod::ScaleBias, 0.4)]
+#[case::w8(16, 8, QuantizationMethod::ScaleSymmetric, 1.5)]
+fn parity_bf16_wide_default_plan(
+    #[case] m: u32,
+    #[case] bits: u32,
+    #[case] method: QuantizationMethod,
+    #[case] absolute_tolerance: f64,
+) {
+    let context = block_on(MetalContext::new()).expect("Metal context");
+    let input = QuantInput::<bf16>::new(m, 768, 4096, 64, bits, method, 0).with_group_output();
+    let actual = run_quant_metal::<bf16>(&context, &input, GemmBLayout::RowMajor, None);
+    assert_parity::<bf16>("wide", &run_quant_cpu::<bf16>(&input), &actual, 0.05, absolute_tolerance);
 }
 
 #[uzu_test]

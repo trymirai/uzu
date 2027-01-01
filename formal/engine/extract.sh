@@ -32,7 +32,8 @@ matmul=uzu_engine::backends::metal::kernel::matmul
 # The *External.lean files are written by hand; Aeneas only gives templates for them.
 for file in Types Funs; do
   if [[ ${1:-} == --check ]]; then
-    diff -u "$here/UzuEngine/$file.lean" "$work/out/UzuEngine/$file.lean"
+    # Line numbers in the comments move with unrelated edits.
+    diff -u -I "^ *Source: '" "$here/UzuEngine/$file.lean" "$work/out/UzuEngine/$file.lean"
   else
     cp "$work/out/UzuEngine/$file.lean" "$here/UzuEngine/$file.lean"
   fi

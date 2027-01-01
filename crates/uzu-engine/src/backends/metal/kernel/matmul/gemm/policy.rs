@@ -34,6 +34,17 @@ const MXU_N_BUCKET_MAXES: [u32; 2] = [63, 127];
 const SIMDGROUP_QUANT_NARROW_TILE_M_MAX: u32 = 16;
 const SIMDGROUP_QUANT_WIDE_BLOCK_M: u32 = 64;
 
+// For 9 to 16 rows a 16-row tile reads the weights once, the 8-row tile twice. It has half the threadgroups, so on most
+// shapes it wins only with K split at least 4 ways. Below 4096 columns the gain is gone. With 4-bit weights, a short K
+// and many columns, the partial sums to reduce cost as much as the saved pass.
+// Measured on 80 cores only: smaller chips keep the 8-row tile.
+const SIMDGROUP_QUANT_TILE16_N_MIN: u32 = 4096;
+const SIMDGROUP_QUANT_TILE16_W4_N_END: u32 = 16384;
+const SIMDGROUP_QUANT_TILE16_W4_LONG_K_MIN: u32 = 1536;
+const SIMDGROUP_QUANT_TILE16_CORES_MIN: u32 = 80;
+const SIMDGROUP_QUANT_TILE16_SPLIT_K: u32 = 8;
+pub const SIMDGROUP_QUANT_TILE16_SPLIT_K_MIN: u32 = 4;
+
 const W2_TILE16_MAX_M: u32 = 64;
 
 const SPLIT_K_TARGET_TILES_FP: u32 = 512;
@@ -127,6 +138,28 @@ pub fn simdgroup_quant_tile(m: u32) -> GemmTiling {
     } else {
         GemmTiling::Tile64x64x32_Simdgroups2x2
     }
+}
+
+/// The 16-row tile and its split-K target, where it beats `simdgroup_quant_tile`. Use it only if the split is at least
+/// `SIMDGROUP_QUANT_TILE16_SPLIT_K_MIN`.
+pub fn simdgroup_quant_tile16(
+    shape: MatmulShape,
+    gpu_core_count: u32,
+) -> Option<(GemmTiling, u32)> {
+    let wide = (9..=16).contains(&shape.m) && shape.n >= SIMDGROUP_QUANT_TILE16_N_MIN;
+    let reduce_pays_off = match shape.b {
+        WeightFormat::Affine(q) if q.bits == 8 => true,
+        WeightFormat::Affine(q) if q.bits == 4 => {
+            shape.n < SIMDGROUP_QUANT_TILE16_W4_N_END || shape.k >= SIMDGROUP_QUANT_TILE16_W4_LONG_K_MIN
+        },
+        _ => false,
+    };
+    let measured = !shape.a_is_quantized()
+        && !shape.d_transform.contains(GemmDTransform::RHT)
+        && gpu_core_count >= SIMDGROUP_QUANT_TILE16_CORES_MIN;
+    let tiling = GemmTiling::Tile16x32x32_Simdgroups2x1;
+    (wide && reduce_pays_off && measured)
+        .then(|| (tiling, SIMDGROUP_QUANT_TILE16_SPLIT_K.saturating_mul(shape.n.div_ceil(tiling.block_n()))))
 }
 
 pub fn trellis_tile(

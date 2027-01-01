@@ -118,6 +118,14 @@ impl GemmProblem {
         engine: GemmEngine,
     ) -> GemmPlan {
         let shape = self.shape;
+        if engine == GemmEngine::Simdgroup
+            && let Some((tiling, target)) = policy::simdgroup_quant_tile16(shape, self.gpu_core_count)
+        {
+            let plan = self.finish_plan(engine, tiling, target);
+            if plan.split_k >= policy::SIMDGROUP_QUANT_TILE16_SPLIT_K_MIN {
+                return plan;
+            }
+        }
         let (tiling, target) = if let WeightFormat::Trellis(layout) = shape.b {
             policy::trellis_tile(shape, layout, engine, self.gpu_core_count)
         } else {
