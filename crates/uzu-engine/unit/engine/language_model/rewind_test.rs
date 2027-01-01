@@ -1,4 +1,5 @@
 use futures::executor::block_on;
+use shoji::types::session::vision::{VisionImage, VisionPixelLayout};
 use uzu_engine_macros::uzu_test;
 
 use crate::{
@@ -6,7 +7,7 @@ use crate::{
     engine::{
         Engine,
         language_model::{
-            LanguageModel,
+            LanguageModel, Vision,
             state::LanguageModelState,
             stream::{LanguageModelInput, SamplingMethod},
             tests::{PROMPT, logits},
@@ -91,5 +92,50 @@ fn drafts_keep_the_reply() {
             let gap = logits.iter().max_by(|a, b| a.total_cmp(b)).unwrap().to_f32() - logits[token as usize].to_f32();
             assert!(gap <= GAP_LIMIT, "token {index} ({token}) is {gap} below the top one");
         }
+    });
+}
+
+/// `TEST_MODEL` is a model directory with a vision encoder.
+#[uzu_test]
+#[ignore]
+fn images_read_from_disk_keep_the_reply() {
+    use LanguageModelInput::{Image, Snapshot, Tokens};
+
+    let image = |width: u32, height: u32| VisionImage {
+        pixels: (0..width * height * 3).map(|index| (index % 251) as u8).collect(),
+        layout: VisionPixelLayout::RGB,
+        width,
+        height,
+    };
+    let [first, second, third] = [image(320, 256), image(500, 300), image(2000, 1500)];
+
+    let model_path = get_test_model_path();
+    for_each_non_cpu_backend!(|B| {
+        let engine = block_on(Engine::<B>::new()).unwrap();
+        let mut model =
+            tokio::runtime::Runtime::new().unwrap().block_on(engine.load_language_model(&model_path)).unwrap();
+        let tokens: Vec<u64> =
+            model.tokenizer().encode(PROMPT, true).unwrap().get_ids().iter().map(|&id| u64::from(id)).collect();
+        let tokens = Tokens(&tokens);
+        let [first, second, third] = [&first, &second, &third].map(|image| Image {
+            image,
+            pad_token_id: 0,
+        });
+
+        let chat = |model: &LanguageModel<B>| {
+            let mut state = model.create_empty_state(Some(8192), 0).unwrap();
+            let two_images = reply(model, &mut state, &[tokens, first, second, tokens]);
+            let next_turn = reply(model, &mut state, &[tokens, Snapshot, third, tokens]);
+            let history = state.tokens().to_vec();
+            assert!(block_on(model.rewind(&mut state, &history)).unwrap().is_some());
+            assert_eq!(reply(model, &mut state, &[third, tokens]), next_turn, "after a rewind");
+            [two_images, next_turn]
+        };
+        let expected = chat(&model);
+        model.vision = Some(Vision::OnDisk {
+            config: model.vision_config().unwrap().clone(),
+            model_path: model_path.clone(),
+        });
+        assert_eq!(chat(&model), expected);
     });
 }

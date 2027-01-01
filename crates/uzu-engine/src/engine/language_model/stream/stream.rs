@@ -6,7 +6,7 @@ use std::{
 };
 
 use futures_lite::future::block_on;
-use shoji::{traits::backend::chat_token::TokenStreamMetrics, types::session::vision::VisionImage};
+use shoji::traits::backend::chat_token::TokenStreamMetrics;
 
 use crate::{
     backends::common::{
@@ -22,14 +22,15 @@ use crate::{
         decoder::{DecoderEncodeOutput, DecoderError},
         mixer::attention::ATTENTION_SUFFIX_CAPACITY,
         sampling::SamplingMethod,
-        vision::model::VisionEncodeError,
+        vision::model::{VisionEncodeError, VisionEncodedImage, VisionModel},
     },
     engine::language_model::{
-        LanguageModel,
+        LanguageModel, Vision,
         grammar::Grammar,
         state::LanguageModelState,
         stream::{LanguageModelInput, LanguageModelStreamError, LanguageModelStreamOptions},
     },
+    safetensors::ParameterLoader,
     speculators::dflash_tfm::TreeDraft,
     trie,
     utils::{
@@ -362,8 +363,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                     image,
                     ..
                 } => {
-                    let vision = self.model.vision_model.as_ref().ok_or(VisionEncodeError::<B>::NoVisionEncoder)?;
-                    let part_length = vision.image_token_count(image).map_err(VisionEncodeError::<B>::from)?;
+                    let config = self.model.vision_config().ok_or(VisionEncodeError::<B>::NoVisionEncoder)?;
+                    let part_length = config.image_token_count(image).map_err(VisionEncodeError::<B>::from)?;
                     total_input_length += part_length;
                     max_batch_length = max_batch_length.max(part_length.min(batch_size));
                     number_of_batches += part_length.div_ceil(batch_size);
@@ -391,13 +392,15 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let mut last_chunks = prefill_token_chunks(last_tokens, batch_size, use_ngram_ramp);
         let mut final_chunk = last_chunks.pop().expect("last_tokens is non-empty");
         let prefill_end = self.model_state.transformer_state.context_length() + total_input_length as u32;
+        let mut pendings = Vec::with_capacity(number_of_batches);
+        let mut images = self.encode_images(input, &mut pendings)?.into_iter();
+
         self.model_state
             .transformer_state
             .prepare(prefill_end - max_batch_length as u32, max_batch_length as u32)
             .map_err(LanguageModelStreamError::Backend)?;
 
         let mut command_buffer = self.start_recording("prefill")?;
-        let mut pendings = Vec::with_capacity(number_of_batches);
 
         command_buffer.debug_point(&format!(
             "prefill at context {}, suffix {} ({} batches)",
@@ -435,13 +438,13 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                     command_buffer = self.start_recording("prefill")?;
                 },
                 LanguageModelInput::Image {
-                    image,
                     pad_token_id,
+                    ..
                 } => Self::prefill_image(
                     self.model,
                     self.model_state,
                     &self.options,
-                    image,
+                    &images.next().unwrap(),
                     pad_token_id,
                     prefill_end,
                     &mut command_buffer,
@@ -1137,21 +1140,78 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         Ok((output, token_ids))
     }
 
+    /// Encodes all images of a prompt first, so that weights read from disk for them are gone before its other passes.
+    fn encode_images(
+        &self,
+        input: &[LanguageModelInput<'_>],
+        pendings: &mut Vec<B::Pending>,
+    ) -> Result<Vec<VisionEncodedImage<B>>, VisionEncodeError<B>> {
+        let images = input
+            .iter()
+            .filter_map(|part| match part {
+                LanguageModelInput::Image {
+                    image,
+                    ..
+                } => Some(*image),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let _span = CpuSpan::start(self.options.timestamps.as_ref(), "vision encode");
+        let context = self.model.engine.context.as_ref();
+        let vision = self.model.vision.as_ref().ok_or(VisionEncodeError::NoVisionEncoder)?;
+        let read_model;
+        let vision_model = match vision {
+            Vision::Loaded(vision_model) => vision_model,
+            Vision::OnDisk {
+                config,
+                model_path,
+            } => {
+                read_model = block_on(async {
+                    let weight_loader = ParameterLoader::new(model_path.join("model.safetensors"), context).await?;
+                    VisionModel::new(
+                        DataType::BF16,
+                        config.clone(),
+                        &weight_loader.tree().subtree("vision_encoder"),
+                        self.model.decoder.embedding().model_dim(),
+                        context,
+                    )
+                    .await
+                })?;
+                &read_model
+            },
+        };
+
+        let command_buffer = context.create_command_buffer(Some("vision"), None).map_err(VisionEncodeError::Backend)?;
+        let mut command_buffer = record(command_buffer, self.options.timestamps.as_ref());
+        let images = images
+            .into_iter()
+            .map(|image| vision_model.encode(image, &mut command_buffer))
+            .collect::<Result<Vec<_>, _>>()?;
+        let pending = command_buffer.end_encoding().submit();
+        match vision {
+            Vision::Loaded(_) => pendings.push(pending),
+            Vision::OnDisk {
+                ..
+            } => {
+                block_on(wait(pending, self.options.timestamps.as_ref())).map_err(VisionEncodeError::Backend)?;
+            },
+        }
+        Ok(images)
+    }
+
     fn prefill_image(
         model: &LanguageModel<B>,
         model_state: &mut LanguageModelState<B>,
         options: &LanguageModelStreamOptions,
-        image: &VisionImage,
+        image: &VisionEncodedImage<B>,
         pad_token_id: u64,
         prefill_end: u32,
         command_buffer: &mut B::Encoder,
     ) -> Result<(), LanguageModelStreamError<B>> {
-        let vision_model = model.vision_model.as_ref().ok_or(VisionEncodeError::<B>::NoVisionEncoder)?;
-
-        let encode_span = CpuSpan::start(options.timestamps.as_ref(), "vision encode");
-        let image = vision_model.encode(image, command_buffer)?;
-        drop(encode_span);
-
         let row_count = image.grid.cell_count();
         let row_size = image.embeddings.size() / row_count as usize;
         for start in (0..row_count).step_by(PREFILL_BATCH_SIZE as usize) {

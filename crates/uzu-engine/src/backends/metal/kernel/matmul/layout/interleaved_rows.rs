@@ -1,4 +1,4 @@
-use futures::executor::block_on;
+use futures_lite::future::block_on;
 
 use crate::backends::{
     common::{

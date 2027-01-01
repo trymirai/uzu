@@ -1,4 +1,8 @@
-use std::{io, path::Path, sync::Arc};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use derive_more::Debug;
 use thiserror::Error;
@@ -24,6 +28,15 @@ pub mod grammar;
 pub mod state;
 pub mod stream;
 
+enum Vision<B: Backend> {
+    Loaded(VisionModel<B>),
+    /// Phones read the vision model for each prompt with images, and drop it once they are encoded.
+    OnDisk {
+        config: VisionConfig,
+        model_path: PathBuf,
+    },
+}
+
 pub struct LanguageModel<B: Backend> {
     engine: Arc<Engine<B>>,
     decoder: Decoder<B>,
@@ -32,7 +45,7 @@ pub struct LanguageModel<B: Backend> {
     context_ring_update: <B::Kernels as Kernels<B>>::ContextRingUpdateKernel,
     generation_config: GenerationConfig,
     tokenizer: Arc<Tokenizer>,
-    vision_model: Option<VisionModel<B>>,
+    vision: Option<Vision<B>>,
     vocab_size: usize,
 }
 
@@ -117,17 +130,23 @@ impl<B: Backend> Engine<B> {
         let context_ring_update = <B::Kernels as Kernels<B>>::ContextRingUpdateKernel::new(&self.context)
             .map_err(EngineLoadLanguageModelError::Backend)?;
 
-        let vision_model = if let Some(vision_config) = config.vision_config {
-            Some(
-                VisionModel::new(
-                    data_type,
-                    vision_config,
-                    &weight_loader.tree().subtree("vision_encoder"),
-                    decoder.embedding().model_dim(),
-                    self.context.as_ref(),
-                )
-                .await?,
+        let vision = if let Some(vision_config) = config.vision_config {
+            let vision_model = VisionModel::new(
+                data_type,
+                vision_config,
+                &weight_loader.tree().subtree("vision_encoder"),
+                decoder.embedding().model_dim(),
+                self.context.as_ref(),
             )
+            .await?;
+            Some(if cfg!(target_os = "ios") {
+                Vision::OnDisk {
+                    config: vision_model.config,
+                    model_path: model_path.to_path_buf(),
+                }
+            } else {
+                Vision::Loaded(vision_model)
+            })
         } else {
             None
         };
@@ -145,7 +164,7 @@ impl<B: Backend> Engine<B> {
             context_ring_update,
             generation_config,
             tokenizer,
-            vision_model,
+            vision,
             vocab_size,
         })
     }
@@ -201,7 +220,13 @@ impl<B: Backend> LanguageModel<B> {
     }
 
     pub fn vision_config(&self) -> Option<&VisionConfig> {
-        self.vision_model.as_ref().map(|vision_model| &vision_model.config)
+        self.vision.as_ref().map(|vision| match vision {
+            Vision::Loaded(vision_model) => &vision_model.config,
+            Vision::OnDisk {
+                config,
+                ..
+            } => config,
+        })
     }
 }
 

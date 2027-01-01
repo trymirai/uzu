@@ -5,7 +5,8 @@ use crate::{
     backends::{
         Backend,
         common::{
-            BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, GpuBuffer, Kernels,
+            Buffer, BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, GpuBuffer,
+            Kernels,
             gpu_types::vision::{AlphaBackground, ENCODER_IMAGE_CHANNELS, PixelLayout},
             kernel::{
                 VisionGatherRowsKernel, VisionImagePreprocessKernel, VisionPatchifyKernel,
@@ -92,6 +93,8 @@ pub enum VisionEncodeError<B: Backend> {
     Layer(#[from] VisionLayerEncodeError<B>),
     #[error("Linear error: {0}")]
     Linear(#[from] LinearEncodeError<B>),
+    #[error("Load error: {0}")]
+    Load(#[from] VisionLoadError<B>),
     #[error("MLP error: {0}")]
     Mlp(#[from] MlpEncodeError<B>),
     #[error("Model has no vision encoder")]
@@ -101,7 +104,7 @@ pub enum VisionEncodeError<B: Backend> {
 }
 
 pub struct VisionEncodedImage<B: Backend> {
-    pub embeddings: B::ScratchBuffer,
+    pub embeddings: B::GlobalGpuBuffer,
     pub grid: CellGrid,
 }
 
@@ -366,7 +369,7 @@ impl<B: Backend> VisionModel<B> {
         let command_buffer = &mut *command_buffer.debug_group("vision encode");
 
         // preprocess
-        let grid = self.patch_grid(image)?;
+        let grid = self.config.patch_grid(image)?;
         let patch_size = self.config.encoder_config.patch_size;
         let (width, height) = if self.pad_pixels {
             (image.width, image.height)
@@ -481,17 +484,15 @@ impl<B: Backend> VisionModel<B> {
             embeddings = projection.encode(embeddings, token_grid.cell_count(), command_buffer)?;
         }
 
+        // Outlives the scratch memory of the encoder
+        let mut output =
+            command_buffer.context().create_buffer_gpu(embeddings.size()).map_err(VisionEncodeError::Backend)?;
+        command_buffer.encode_copy(&embeddings, &mut output);
+
         Ok(VisionEncodedImage {
-            embeddings,
+            embeddings: output,
             grid: token_grid,
         })
-    }
-
-    pub fn image_token_count(
-        &self,
-        image: &VisionImage,
-    ) -> Result<usize, VisionImageError> {
-        Ok(self.patch_grid(image)?.merged().cell_count() as usize)
     }
 
     fn preprocess(
@@ -597,19 +598,28 @@ impl<B: Backend> VisionModel<B> {
         command_buffer.encode_copy(stream.subrange(row_size..row_size + patches_size), &mut patches);
         Ok(patches)
     }
+}
+
+impl VisionConfig {
+    pub fn image_token_count(
+        &self,
+        image: &VisionImage,
+    ) -> Result<usize, VisionImageError> {
+        Ok(self.patch_grid(image)?.merged().cell_count() as usize)
+    }
 
     fn patch_grid(
         &self,
         image: &VisionImage,
     ) -> Result<CellGrid, VisionImageError> {
-        let config = &self.config.encoder_config;
+        let config = &self.encoder_config;
         patch_grid(
             image,
             config.patch_size,
             config.spatial_merge_size,
             config.temporal_patch_size,
             config.model_dim,
-            &self.config.preprocessing_config.image_size_config,
+            &self.preprocessing_config.image_size_config,
         )
     }
 }
