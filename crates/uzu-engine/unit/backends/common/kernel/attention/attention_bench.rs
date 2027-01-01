@@ -25,8 +25,9 @@ const NUM_Q_HEADS: u32 = 16;
 const NUM_KV_HEADS: u32 = 4;
 const PROJECTION_DIM: u32 = (2 * NUM_Q_HEADS + 2 * NUM_KV_HEADS) * HEAD_DIM;
 const PREFIX_LENGTHS: [u32; 2] = [1024, 8192];
-// One token and a pair of tokens decode through different kernels than a larger suffix does.
-const SUFFIX_LENGTHS: [u32; 3] = [1, 2, 64];
+// One token and a pair of tokens decode through different kernels than a larger suffix does. Above 64 tokens another rule
+// chooses the splits.
+const SUFFIX_LENGTHS: [u32; 4] = [1, 2, 64, 72];
 
 fn prepare_case<'a, B: Backend>(
     context: &'a B::Context,

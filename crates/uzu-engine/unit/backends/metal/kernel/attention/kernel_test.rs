@@ -92,6 +92,8 @@ fn attention_matches_cpu() {
             (24, 63, 29, true, false, NAN),
             (24, 64, 0, true, false, NAN),
             (8, 80, 16384, false, false, NAN),
+            (8, 80, 600, false, false, NAN),
+            (16, 72, 1024, false, false, NAN),
         ] {
             let (head_dim, kv_heads) = match q_heads {
                 24 | 32 if sparse => (256, 2),

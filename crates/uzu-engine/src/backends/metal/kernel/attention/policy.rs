@@ -23,6 +23,14 @@ const SIMD_KEY_SPLIT_MAX_SIMDGROUPS: u32 = 4;
 const SIMD_KEY_SPLIT_MAX_FILLS: u32 = 8;
 const SIMD_KEYS_PER_SPLIT: u32 = 150;
 
+// Simd prefill, measured on an M3 Ultra. Without splits a short prompt has fewer threadgroups than such a GPU has cores.
+const SIMD_PREFILL_SPLIT_MIN_CORES: u32 = 80;
+// The shortest measured. Without a prefix it was sometimes slower.
+const SIMD_PREFILL_SPLIT_MIN_PREFIX: u32 = 512;
+const SIMD_PREFILL_THREADGROUPS_PER_CORE: u32 = 4;
+// Worth it even on a full GPU when only the last split needs the mask, which a sliding window rules out.
+const SIMD_PREFILL_MIN_SPLITS: u32 = 3;
+
 pub fn sparse_splits(
     gpu_cores: u32,
     rows: u32,
@@ -72,7 +80,18 @@ pub fn splits(
         params.k_len
     };
     let splits = if params.q_len > MXU_DECODE_MAX_SUFFIX {
-        prefill_splits(params, keys, head_dim, split_rows)
+        let simd_splits =
+            if use_mxu || gpu_cores < SIMD_PREFILL_SPLIT_MIN_CORES || params.q_off < SIMD_PREFILL_SPLIT_MIN_PREFIX {
+                1
+            } else {
+                let min_splits = if sliding_window_size.is_none() {
+                    SIMD_PREFILL_MIN_SPLITS
+                } else {
+                    1
+                };
+                (SIMD_PREFILL_THREADGROUPS_PER_CORE * gpu_cores).div_ceil(threadgroups).max(min_splits)
+            };
+        prefill_splits(params, keys, simd_splits, head_dim, split_rows)
     } else if use_mxu {
         mxu_decode_splits(params, head_dim, gpu_cores, threadgroups)
     } else {
@@ -86,16 +105,23 @@ pub fn splits(
 fn prefill_splits(
     params: &AttnParams,
     keys: u32,
+    short_cache_splits: u32,
     head_dim: u32,
     split_rows: u32,
 ) -> u32 {
-    if params.k_len < PREFILL_SPLIT_MIN_KV {
-        return 1;
-    }
     let row_bytes = head_dim as u64 * DataType::BF16.size_in_bytes() as u64 + 2 * DataType::F32.size_in_bytes() as u64;
     let scratch_splits = (PREFILL_SPLIT_SCRATCH_BYTES / (split_rows as u64 * row_bytes)) as u32;
-    let rounded_splits = (keys + PREFILL_SPLIT_KEYS / 2) / PREFILL_SPLIT_KEYS;
-    rounded_splits.min(scratch_splits)
+    let key_splits = if params.k_len < PREFILL_SPLIT_MIN_KV {
+        1
+    } else {
+        (keys + PREFILL_SPLIT_KEYS / 2) / PREFILL_SPLIT_KEYS
+    };
+    let splits = if key_splits > 1 {
+        key_splits
+    } else {
+        short_cache_splits
+    };
+    splits.min(scratch_splits)
 }
 
 fn mxu_decode_splits(

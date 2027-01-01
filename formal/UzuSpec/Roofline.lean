@@ -218,4 +218,64 @@ theorem split_enough_iff {work span s : Nat} (hs : 0 < s) : spanRoof work span s
   unfold spanRoof
   omega
 
+/-! ## 7. The price of a split
+
+The parts of a split have to be added up afterwards. On an M3 Ultra that takes a fixed `c` of about 3 µs plus a time `r`
+per part, which grows with the output (`PLAN.md`, stage 6). -/
+
+def splitTime (work span c r s : Nat) : Nat := spanRoof work span s + if s ≤ 1 then 0 else c + r * s
+
+theorem work_le_spanRoof (work span s : Nat) : work ≤ spanRoof work span s := Nat.le_max_left ..
+
+/-- **Where to stop**: once the chain is no longer the limit, no larger split is faster. -/
+theorem stop_splitting {work span s s' : Nat} (c r : Nat) (hs : 0 < s) (h : span ≤ s * work) (hs' : s ≤ s') :
+    splitTime work span c r s ≤ splitTime work span c r s' := by
+  have h1 := (split_enough_iff hs).mpr h
+  have h2 := work_le_spanRoof work span s'
+  have h3 := Nat.mul_le_mul_left r hs'
+  unfold splitTime
+  split <;> split <;> omega
+
+/-- Before that, twice the parts pay off exactly when they save more than the larger reduce costs. -/
+theorem doubling_pays_iff {work span c r s : Nat} (hs : 1 < s) :
+    splitTime work span c r (2 * s) < splitTime work span c r s ↔
+      spanRoof work span (2 * s) + r * s < spanRoof work span s := by
+  have : r * (2 * s) = r * s + r * s := by rw [Nat.mul_left_comm]; omega
+  unfold splitTime
+  rw [ite_eq_right (by omega), ite_eq_right (by omega)]
+  omega
+
+/-- A dispatch that is within the price of the reduce of its memory and compute roof should not be split at all. -/
+theorem do_not_split {work span c r s : Nat} (hs : 1 < s) (h : spanRoof work span 1 ≤ work + c + r * s) :
+    splitTime work span c r 1 ≤ splitTime work span c r s := by
+  have := work_le_spanRoof work span s
+  unfold splitTime
+  rw [ite_eq_left (by omega), ite_eq_right (by omega)]
+  omega
+
+/-! ## 8. The fourth roof: cores without work
+
+`n` equal threadgroups of time `unit` on `cores` cores run in rounds. Split into `s` parts each, they take
+`fillTime`. Attention for a short prompt had 36 threadgroups on 80 cores. -/
+
+def fillTime (unit n cores s : Nat) : Nat := passes (n * s) cores * passes unit s
+
+/-- While all parts fit on the cores at once, the time falls with the number of parts, and more cores do not help. -/
+theorem idle_cores {unit n cores s : Nat} (hn : 0 < n) (hs : 0 < s) (h : n * s ≤ cores) :
+    fillTime unit n cores s = passes unit s := by
+  have hp : 0 < n * s := Nat.mul_pos hn hs
+  unfold fillTime
+  rw [(one_pass_iff (by omega) hp).mpr h, Nat.one_mul]
+
+theorem le_mul_passes (m : Nat) {b : Nat} (hb : 0 < b) : m ≤ b * passes m b := (ceil_le hb).mp (Nat.le_refl _)
+
+/-- No split beats an even share of the work for every core. -/
+theorem fill_bound (unit n : Nat) {cores s : Nat} (hc : 0 < cores) (hs : 0 < s) :
+    n * unit ≤ cores * fillTime unit n cores s := by
+  have h1 := Nat.mul_le_mul_left n (le_mul_passes unit hs)
+  have h2 := Nat.mul_le_mul_right (passes unit s) (le_mul_passes (n * s) hc)
+  unfold fillTime
+  rw [← Nat.mul_assoc] at h1 ⊢
+  omega
+
 end UzuSpec.Roofline

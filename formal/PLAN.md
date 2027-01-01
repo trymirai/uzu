@@ -164,6 +164,26 @@ Five pilot families, from easy to hard: `context_ring_update`, `prepare_interlea
 - *Stop:* if three pilots need separate proofs for every variant, with nothing shared. Then keep the evaluator as a
   bug finder on recorded inputs, which is still worth having.
 
+#### State, January 2027
+
+Two of the five pilots are proved on the compiled code, for all sizes and every order of steps. Both proofs also give
+the result of the kernel, so they cover claim C for these two.
+
+| Pilot | State |
+| --- | --- |
+| `context_ring_update` | Proved: equals the CPU version, for 256 threads |
+| `prepare_interleaved_rows` | Proved for its three widths with one shared proof |
+| `gemm_split_k_reduce`, `normalization`, `attention/matrix` | Not started. They need floats, vectors, function constants and calls, which the definition of AIR lacks |
+
+- *Test of the definition:* the kernels run in Lean on the golden vectors in three orders of steps. All 645 runs agree
+  with the vectors, and the GPU tests compare the same vectors with the GPU.
+- *Planted mistakes:* the proofs reject all four. Running the kernels finds three. The fourth is two threads writing the
+  same value to one place, which no comparison of results can show.
+- *Open point:* `context_ring_update` uses `mem_flags::mem_none` for its barrier, yet needs every thread to have read
+  the header before thread 0 writes it. The proof assumes that the barrier gives this. The Metal specification promises
+  it only for a barrier with memory flags. No wrong result was seen.
+- *Not proved:* that the kernels finish.
+
 ### Stage 3. Kernel meaning
 
 State each kernel's formula over exact numbers and prove that the compiled code computes it. Start with the quantized
@@ -229,8 +249,49 @@ What it costs:
   result grows there about threefold in root mean square, to the level narrower matrices already have.
 - The partial sums need up to 8 times the output as scratch memory: 32 MB for 16 rows and 131072 columns.
 
-The policy is still tuned by hand. It is not generated, and the second chip is missing, so the stage is not done. The
-model has no term for the reduce, which is what decided the 4-bit cases.
+#### Second result: the price of a split
+
+The model now has a term for the reduce: a fixed time, and a time per part that grows with the output. `Roofline.lean`,
+section 7, proves what follows from it, such as where more parts stop helping. Fitted to 262 measurements of the 16-row
+tile on the M3 Ultra:
+
+| | Without the term | With it |
+| --- | --- | --- |
+| Median error of the time | 9.4% | 7.6% |
+| Largest error | 53.9% | 30.1% |
+| Time lost by taking the split the model prefers, mean over 59 shapes | 20.5% | 4.6% |
+| The same, worst shape | 155% | 37.1% |
+
+With constants from one set of shapes and a test on the other, the loss was 0.4% in one direction and 25% in the other:
+narrow shapes do not predict from wide ones and back equally well. So the model is not good enough to generate the
+policy.
+
+#### Third result: attention for short prompts
+
+Attention was measured against the same limits, with `int8` keys and values. A prompt of 65 to 128 tokens was furthest
+from them: 72 tokens after 12288 took 6 times the compute limit. With 36 threadgroups for 80 cores, over half of the GPU
+had no work (section 8 of `Roofline.lean`). The policy split the keys only from 16384 keys up. It now also splits them
+below that:
+
+| Condition | Value | Why |
+| --- | --- | --- |
+| Tokens in the batch | 65 and up | Smaller batches have their own rule, and other split counts took at most 17% less time there |
+| Cached tokens | 512 and up | Without a cache it was up to 15% slower on some shapes |
+| Parts | 4 threadgroups per core, at least 3 without a sliding window | With a window, 3 parts on a full GPU were up to 10% slower |
+| GPU | 80 cores and up, without MXU | Only an M3 Ultra was available |
+
+Time before divided by time now, where the rule applies:
+
+| Heads, head size | 65 tokens | 128 tokens | 500 tokens | 2048 tokens |
+| --- | --- | --- | --- | --- |
+| 16 and 4, 256 | 2.3 to 3.6 | 1.4 to 1.6 | 1.10 to 1.19 | 1.05 to 1.11 |
+| 16 and 8, 128 | 2.3 to 4.7 | 1.9 to 3.2 | 1.14 to 1.25 | 1.06 to 1.07 |
+| 8 and 4, 256, window of 1024 | 2.1 to 2.7 | 2.0 to 2.1 | 1.08 to 1.10 | unchanged |
+
+These are times of the attention core alone, not tokens per second, and two runs of one case differ by up to 4%. Each
+part needs its own scratch output, within the existing limit of 256 MB.
+
+The policy is still tuned by hand and the second chip is missing, so the stage is not done.
 
 ### Stage 7. Upkeep
 
