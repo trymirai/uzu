@@ -1,6 +1,5 @@
 use std::{
     ops::{Deref, DerefMut},
-    range::Range,
     sync::Arc,
     time::Duration,
 };
@@ -13,12 +12,13 @@ use metal::{
     MTL4VisibilityOptions, MTLDeviceExt, MTLStages,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
-use rangemap::RangeSet;
 
+pub(super) use crate::backends::metal::hazards::Access;
 use crate::backends::{
     common::{
         Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferCompleted, CommandBufferEncoding,
-        CommandBufferExecutable, CommandBufferPending, Context, GpuBuffer, RetainedBufferPool, TimestampSpan,
+        CommandBufferExecutable, CommandBufferPending, Context, GpuBuffer, RetainedBufferPool, RowWrites,
+        TimestampSpan,
         allocator::{block::BlockAllocation, bump::BumpAllocator},
     },
     metal::{
@@ -26,6 +26,7 @@ use crate::backends::{
         buffer::{MetalBufferExt, dense::MetalDenseBuffer},
         context::MetalContext,
         error::MetalError,
+        hazards::Hazards,
         kernel::{BlitCopyMetalKernel, BlitFillMetalKernel},
         timestamp_recorder::MetalTimestampRecorder,
     },
@@ -40,19 +41,12 @@ impl CommandBuffer<Metal> for MetalCommandBuffer {
     type Completed = MetalCommandBufferCompleted;
 }
 
-pub(super) struct Access {
-    pub(super) range: Range<u64>,
-    pub(super) write: bool,
-}
-
 pub struct MetalCommandBufferEncoding {
     command_allocator: Retained<ProtocolObject<dyn MTL4CommandAllocator>>,
     command_buffer: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
     pub(super) compute_encoder: Retained<ProtocolObject<dyn MTL4ComputeCommandEncoder>>,
     pub(super) argument_table: Retained<ProtocolObject<dyn MTL4ArgumentTable>>,
-    reads: RangeSet<u64>,
-    writes: RangeSet<u64>,
-    write_rows: Option<(u64, u64)>,
+    hazards: Hazards,
     constant_allocator: Option<BumpAllocator<BlockAllocation<MetalDenseBuffer>>>,
     allocation_pool: Arc<<Metal as Backend>::AllocationPool>,
     retained_buffers: Option<RetainedBufferPool<BlockAllocation<MetalDenseBuffer>>>,
@@ -109,9 +103,7 @@ impl MetalCommandBufferEncoding {
             command_buffer,
             compute_encoder,
             argument_table,
-            reads: RangeSet::new(),
-            writes: RangeSet::new(),
-            write_rows: None,
+            hazards: Hazards::default(),
             constant_allocator: Some(constant_allocator),
             allocation_pool,
             retained_buffers: Some(retained_buffers),
@@ -129,49 +121,24 @@ impl MetalCommandBufferEncoding {
     }
 
     pub(super) fn barrier(&mut self) {
+        self.encode_barrier();
+        self.hazards.clear();
+    }
+
+    fn encode_barrier(&self) {
         self.compute_encoder.barrier_after_encoder_stages_before_encoder_stages(
             MTLStages::Dispatch,
             MTLStages::Dispatch,
             MTL4VisibilityOptions::Device,
         );
-        self.reads.clear();
-        self.writes.clear();
-    }
-
-    pub fn with_write_rows(
-        &mut self,
-        rows: Option<(u64, u64)>,
-        encode: impl FnOnce(&mut Self),
-    ) {
-        self.write_rows = rows;
-        encode(self);
-        self.write_rows = None;
     }
 
     pub(super) fn access(
         &mut self,
         accesses: &[Access],
     ) {
-        let accesses: Vec<_> = accesses
-            .iter()
-            .flat_map(|access| {
-                let (first, end) = (access.range.start, access.range.end);
-                let size = (end - first).max(1);
-                let (row_bytes, stride) = self.write_rows.filter(|_| access.write).unwrap_or((size, size));
-                (first..end).step_by(stride as usize).map(move |row| (row..(row + row_bytes).min(end), access.write))
-            })
-            .collect();
-        // TODO: more fine grained barriers
-        if accesses.iter().any(|(range, write)| self.writes.overlaps(range) || (*write && self.reads.overlaps(range))) {
-            self.barrier();
-        }
-
-        for (range, write) in accesses {
-            if write {
-                self.writes.insert(range);
-            } else {
-                self.reads.insert(range);
-            }
+        if self.hazards.dispatch(accesses) {
+            self.encode_barrier();
         }
     }
 }
@@ -194,6 +161,27 @@ impl CommandBufferEncoding<Metal> for MetalCommandBufferEncoding {
         size: usize,
     ) -> Result<<Metal as Backend>::ScratchBuffer, MetalError> {
         self.allocation_pool.allocate(size, |size| self.context.allocate_block(size))
+    }
+
+    fn row_writes(
+        &self,
+        mut output: impl BufferMut<Metal>,
+        row_bytes: usize,
+        stride: usize,
+    ) -> Option<RowWrites> {
+        let (buffer, range) = output.reborrow().parts();
+        RowWrites::new(buffer.gpu_address_subrange(range), row_bytes as u64, stride as u64)
+    }
+
+    fn with_row_writes<R>(
+        &mut self,
+        rows: Option<RowWrites>,
+        encode: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let outer = std::mem::replace(&mut self.hazards.row_writes, rows);
+        let result = encode(self);
+        self.hazards.row_writes = outer;
+        result
     }
 
     fn encode_copy(

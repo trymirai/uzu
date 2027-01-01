@@ -17,6 +17,7 @@ It does not model floating point rounding. Twelve kernels are proved as the Meta
 | `Sampling` | `bridge/sampling_limits.rs`, `unified_sampling.metal` | valid filters always accept a token; the old narrowing could make them invalid, the present one cannot |
 | `Speculation` | `trie/accepted_rows.rs` | whatever the drafts were, the output is the one of plain decoding |
 | `Roofline` | `gemm/policy.rs` | lower bounds on weight traffic and time, which tile height is fastest, and when more splits stop paying off |
+| `Hazards` | `backends/metal/hazards.rs` | dispatches without a barrier between them never race, and the parts of a stacked projection get none |
 
 ## Check everything
 

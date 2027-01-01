@@ -297,6 +297,37 @@ Time before divided by time now, where the rule applies:
 These are times of the attention core alone, not tokens per second, and two runs of one case differ by up to 4%. Each
 part needs its own scratch output, within the existing limit of 256 MB.
 
+#### Fourth result: stacked projections on chips with a matrix unit
+
+Our rules above all exclude chips with a matrix unit (MXU: M5 and later). This change is for them, and was found by
+reading the code with the model of idle cores in hand.
+
+Glimmer stores queries, keys with values, and the gate as three matrices that write their own columns of one output;
+Qwen4 does the same in its attention and DeltaNet layers. The engine saw each write as one range of memory, so for two
+or more rows the parts seemed to overlap and ran one after another. Only the kernel for M3 and M4 was exempt. The keys
+and values of Glimmer are 32 threadgroups for 16 rows: alone on the 40 cores of an M5 Max, or the 80 of an M5 Ultra,
+they leave the rest idle.
+
+Now every matrix product and output rotation with up to 64 rows records the bytes of each row it writes, and all inputs
+of a stack are prepared before its products. `Hazards.lean` proves that dispatches without a barrier between them never
+race (`no_race`), that the recorded bytes are the written ones (`mem_expand_rows`), and that parts get no barrier
+(`parts_run_together`). That the kernels write only inside their columns was checked by reading them, not proved.
+
+There is no MXU here, so this is the same change on the M3 Ultra, as time of one projection with the new rule divided by
+the time with one range per write, for all kernels. Medians of 20 runs of 30 projections:
+
+| Projection | 2 rows | 4 rows | 8 rows | 16 rows | 32 rows | 64 rows |
+| --- | --- | --- | --- | --- | --- | --- |
+| Glimmer attention | 0.74 | 0.74 | 0.76 | 0.71 | 0.79 | 0.75 |
+| Qwen4 attention | 0.73 | 0.72 | 0.71 | 0.88 | 0.85 | 0.89 |
+| Qwen4 DeltaNet input | 0.89 | 0.87 | 0.87 | 1.00 | 1.00 | 1.00 |
+
+- On M3 and M4 the Glimmer row is not a gain, because that kernel was exempt already. Qwen4 gains there up to 8 rows:
+  0.82 to 0.84 and 0.86 to 0.89 of the time before.
+- With 1 row nothing changes. Above 64 rows nothing changes either: from 256 rows on, the gain would be at most 6% of
+  the projection, and tracking every row costs CPU time.
+- These are times of one projection. Tokens per second on the M5 and M6 are not measured yet.
+
 #### End to end
 
 Qwen3.5-4B-M on the M3 Ultra, commit `33d8132c` against `64971bac`, alternating, 18 measurements of each case and

@@ -29,7 +29,6 @@ use crate::{
     data_type::DataType,
 };
 
-const MAX_TRACKED_ROWS: u32 = 64;
 const TAIL_BITING_PANELS: [u32; 4] = [1, 8, 32, 64];
 const LANE_COLUMNS: u32 = 16;
 const MAX_CENTERED_WEIGHT: u32 = 57;
@@ -212,23 +211,18 @@ impl TrellisGemm {
                         fine_bits,
                     )
                 })?;
-                let element = DataType::BF16.size_in_bytes() as u64;
-                let rows =
-                    (m <= MAX_TRACKED_ROWS).then_some((u64::from(n) * element, u64::from(output_stride) * element));
-                command_buffer.with_write_rows(rows, |encoder| {
-                    kernel.encode(
-                        activations,
-                        codes,
-                        row_scales,
-                        params,
-                        arguments.output.values,
-                        m,
-                        k,
-                        n,
-                        output_stride,
-                        encoder,
-                    );
-                });
+                kernel.encode(
+                    activations,
+                    codes,
+                    row_scales,
+                    params,
+                    arguments.output.values,
+                    m,
+                    k,
+                    n,
+                    output_stride,
+                    command_buffer,
+                );
                 return Ok(());
             }
             let (Some(column_group_sums), Some(activation_scales), Some(codebook)) =

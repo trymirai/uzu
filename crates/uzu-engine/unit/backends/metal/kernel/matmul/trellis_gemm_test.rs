@@ -504,3 +504,128 @@ fn tail_biting_shares_paired_rows_between_adjacent_outputs() {
         assert_eq!(paired, run(false), "M={m}");
     }
 }
+
+struct StackPart {
+    first: u32,
+    rows: u32,
+    values: <Metal as Backend>::GlobalGpuBuffer,
+    encoding: Option<TailBitingEncoding>,
+}
+
+/// Parts of one projection: three trellis matrices and one BF16 matrix, each in its own columns of the output.
+struct Stack {
+    k: u32,
+    stride: u32,
+    scales: <Metal as Backend>::GlobalGpuBuffer,
+    parts: Vec<StackPart>,
+}
+
+impl Stack {
+    fn new(
+        context: &MetalContext,
+        k: u32,
+        trellis: &[(u32, f32)],
+        dense_rows: u32,
+    ) -> Self {
+        let mut first = 0;
+        let mut parts = Vec::new();
+        for &(rows, bits) in trellis {
+            let encoding = TailBitingEncoding::new(bits, 1.0 / 32.0).unwrap();
+            let words: Vec<u32> =
+                (1..=encoding.layout.code_words(rows, k)).map(|i| (i + first).wrapping_mul(0x9E37_79B9)).collect();
+            parts.push(StackPart {
+                first,
+                rows,
+                values: create_buffer_with_data::<Metal, _>(context, &words),
+                encoding: Some(encoding),
+            });
+            first += rows;
+        }
+        if dense_rows > 0 {
+            let weights: Vec<bf16> = (0..dense_rows * k).map(|i| bf16::from_f32((i as f32 * 0.71).sin())).collect();
+            parts.push(StackPart {
+                first,
+                rows: dense_rows,
+                values: create_buffer_with_data::<Metal, _>(context, &weights),
+                encoding: None,
+            });
+            first += dense_rows;
+        }
+        Self {
+            k,
+            stride: first,
+            scales: create_buffer_with_data::<Metal, _>(context, &vec![f16::ONE; first as usize]),
+            parts,
+        }
+    }
+
+    /// Without `together`, every part has its own command buffer.
+    fn run(
+        &self,
+        context: &MetalContext,
+        m: u32,
+        together: bool,
+    ) -> Vec<bf16> {
+        let kernel = MatmulMetalKernel::new(context, DataType::BF16, DataType::BF16, DataType::BF16).unwrap();
+        let input: Vec<bf16> = (0..m * self.k).map(|i| bf16::from_f32((i as f32 * 0.37).sin())).collect();
+        let input = create_buffer_with_data::<Metal, _>(context, &input);
+        let mut output = create_buffer_with_data::<Metal, _>(context, &vec![bf16::ZERO; (m * self.stride) as usize]);
+        let mut cb = context.create_command_buffer(None, None).unwrap();
+        for part in &self.parts {
+            let range = part.first as usize..((m - 1) * self.stride + part.first + part.rows) as usize;
+            let b = match part.encoding {
+                Some(encoding) => MatmulB::Trellis {
+                    codes: &part.values,
+                    row_scales: &self.scales,
+                    encoding: TrellisEncoding::TailBiting(encoding),
+                },
+                None => MatmulB::full_precision(&part.values),
+            };
+            let arguments = MatmulArguments {
+                a: MatmulA::full_precision(&input),
+                b,
+                b_leading_dimension: None,
+                b_transpose: true,
+                output: MatmulOutput {
+                    values: (&mut output).subrange_mut(range.start * size_of::<bf16>()..range.end * size_of::<bf16>()),
+                    row_stride: Some(self.stride),
+                    ops: MatmulDOps::none(),
+                },
+                gather: None::<MatmulGather<&<Metal as Backend>::GlobalGpuBuffer>>,
+                m,
+                n: part.rows,
+                k: self.k,
+            };
+            kernel.encode(arguments, &mut cb).unwrap();
+            if !together {
+                submit_command_buffer(cb);
+                cb = context.create_command_buffer(None, None).unwrap();
+            }
+        }
+        submit_command_buffer(cb);
+        buffer_to_vec::<Metal, bf16>(context, &output)
+    }
+}
+
+#[uzu_test]
+fn stacked_parts_run_together_like_apart() {
+    let context = shared_metal_context();
+    // The second stack has parts whose widths are not whole tiles.
+    for (k, trellis, dense_rows) in
+        [(1536, &[(256, 2.5), (512, 4.0), (256, 3.0)][..], 64), (1024, &[(45, 2.0), (37, 5.0)][..], 41)]
+    {
+        let stack = Stack::new(&context, k, trellis, dense_rows);
+        for m in [1, 2, 7, 16, 17, 64, 67] {
+            let apart = stack.run(&context, m, false);
+            assert!(apart.chunks_exact(stack.stride as usize).all(|row| {
+                stack
+                    .parts
+                    .iter()
+                    .all(|part| row[part.first as usize..][..part.rows as usize].iter().any(|&x| x != bf16::ZERO))
+            }));
+            for _ in 0..4 {
+                assert_eq!(stack.run(&context, m, true), apart, "M={m} K={k}");
+            }
+        }
+    }
+}

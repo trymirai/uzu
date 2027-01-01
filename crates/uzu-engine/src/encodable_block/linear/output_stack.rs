@@ -443,6 +443,8 @@ impl<B: Backend> OutputStack<B> {
             .allocate_scratch_for_shape(&[batch_dim, output_dim], self.data_type)
             .map_err(LinearEncodeError::Backend)?;
         let mut prepared: Vec<(&InputPreparation<B>, Option<usize>, ActivationFormat, LinearInput<B>)> = Vec::new();
+        // All inputs first: a part that waits for its own input would make the parts after it wait too.
+        let mut projections = Vec::with_capacity(self.parts.len());
         for part in &self.parts {
             let (column, column_count, gather) = match rows {
                 OutputRows::Gather {
@@ -496,6 +498,9 @@ impl<B: Backend> OutputStack<B> {
             } else {
                 None
             };
+            projections.push((part, column, column_count, gather, index));
+        }
+        for (part, column, column_count, gather, index) in projections {
             if let Some(index) = index {
                 part.matrix.encode_columns(
                     prepared[index].3.as_ref(),

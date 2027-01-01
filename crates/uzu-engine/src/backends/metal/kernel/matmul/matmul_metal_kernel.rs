@@ -295,7 +295,7 @@ impl MatmulKernel<Metal> for MatmulMetalKernel {
 
     fn encode(
         &self,
-        arguments: MatmulArguments<
+        mut arguments: MatmulArguments<
             '_,
             Metal,
             impl BufferRef<Metal>,
@@ -306,9 +306,17 @@ impl MatmulKernel<Metal> for MatmulMetalKernel {
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), Self::Error> {
         let shape = MatmulShape::from_arguments(&arguments);
-        match self.select_dispatch(&shape, arguments.b.weights_layout(), command_buffer.context()) {
+        let dispatch = self.select_dispatch(&shape, arguments.b.weights_layout(), command_buffer.context());
+        // Stacked projections write their columns into one output: without this they would wait for each other.
+        let element = self.output_data_type.size_in_bytes();
+        let rows = command_buffer.row_writes(
+            arguments.output.values.reborrow(),
+            shape.n as usize * element,
+            arguments.output.row_stride.unwrap_or(shape.n) as usize * element,
+        );
+        command_buffer.with_row_writes(rows, |command_buffer| match dispatch {
             MatmulDispatch::Gemv(gemv) => self.gemv.encode(arguments, gemv, command_buffer),
             MatmulDispatch::Gemm(plan) => self.gemm.encode_plan(arguments, plan, command_buffer),
-        }
+        })
     }
 }

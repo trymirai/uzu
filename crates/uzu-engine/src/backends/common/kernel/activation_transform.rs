@@ -64,6 +64,7 @@ impl ActivationQuantization {
 
 pub struct ActivationTransform<B: Backend> {
     kernel: <B::Kernels as Kernels<B>>::ActivationTransformKernel,
+    data_type: DataType,
     in_place: bool,
     has_bias: bool,
     format: ActivationFormat,
@@ -110,6 +111,7 @@ impl<B: Backend> ActivationTransform<B> {
         )?;
         Ok(Self {
             kernel,
+            data_type,
             in_place,
             has_bias,
             format,
@@ -290,7 +292,7 @@ impl<B: Backend> ActivationTransform<B> {
 
     pub fn encode_fp_strided(
         &self,
-        data: impl BufferMut<B>,
+        mut data: impl BufferMut<B>,
         rht_factors: Option<impl BufferRef<B>>,
         bias: Option<&B::GlobalGpuBuffer>,
         batch_size: u32,
@@ -300,20 +302,25 @@ impl<B: Backend> ActivationTransform<B> {
     ) {
         assert!(row_stride >= element_count);
         assert!(self.format == ActivationFormat::Bf16 && self.in_place);
-        self.kernel.encode(
-            None::<&B::ScratchBuffer>,
-            Some(data),
-            bias,
-            None::<&mut B::ScratchBuffer>,
-            None::<&mut B::ScratchBuffer>,
-            None::<&mut B::ScratchBuffer>,
-            rht_factors,
-            batch_size,
-            element_count,
-            row_stride,
-            None::<&mut B::ScratchBuffer>,
-            command_buffer,
-        );
+        let element = self.data_type.size_in_bytes();
+        let rows =
+            command_buffer.row_writes(data.reborrow(), element_count as usize * element, row_stride as usize * element);
+        command_buffer.with_row_writes(rows, |command_buffer| {
+            self.kernel.encode(
+                None::<&B::ScratchBuffer>,
+                Some(data),
+                bias,
+                None::<&mut B::ScratchBuffer>,
+                None::<&mut B::ScratchBuffer>,
+                None::<&mut B::ScratchBuffer>,
+                rht_factors,
+                batch_size,
+                element_count,
+                row_stride,
+                None::<&mut B::ScratchBuffer>,
+                command_buffer,
+            )
+        });
     }
 
     pub fn encode_quantize(

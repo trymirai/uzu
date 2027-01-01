@@ -33,7 +33,41 @@ def relayoutLine (rw strips : Nat) : String :=
   s!"relayout {rw} {strips} | {join indices} | {join (indices.map fun i =>
     i / n * n + InterleavedRows.source rw (i % n))}"
 
+/-- Encodes pseudo-random dispatches: reads and writes of small ranges, and writes of some columns of a matrix. -/
+def hazardLines (seed : Nat) : List String := Id.run do
+  let mut s := seed
+  let mut state : Hazards.State := ⟨[], []⟩
+  let mut lines := []
+  for first in [true, false, false, false, false, false] do
+    let mut accesses : List Hazards.Access := []
+    let mut rows : Option Hazards.RowWrites := none
+    s := next s; let kind := s / 2 ^ 32 % 4
+    if kind ≠ 0 then
+      let stride := 8
+      s := next s; let column := s / 2 ^ 32 % 7
+      s := next s; let width := 1 + s / 2 ^ 32 % (stride - column)
+      s := next s; let m := 1 + s / 2 ^ 32 % 5
+      let a : Hazards.Access := ⟨column, column + (m - 1) * stride + width, true⟩
+      accesses := [a]
+      -- Sometimes the rows are of another buffer: then they must not be used.
+      let shift := if kind = 3 then 64 else 0
+      if width < stride then rows := some ⟨a.start + shift, a.stop + shift, width, stride⟩
+    s := next s
+    for _ in List.range (s / 2 ^ 32 % 3) do
+      s := next s; let start := 40 + s / 2 ^ 32 % 30
+      s := next s; let size := s / 2 ^ 32 % 6
+      s := next s
+      accesses := accesses ++ [⟨start, start + size, s / 2 ^ 32 % 3 = 0⟩]
+    let (barrier, after) := Hazards.step state (Hazards.dispatchOf rows accesses)
+    state := after
+    let flat := accesses.flatMap fun a => [a.start, a.stop, a.write.toNat]
+    let r := rows.elim [] fun r => [r.start, r.stop, r.rowBytes, r.stride]
+    lines := lines ++ [s!"hazard {first.toNat} | {join flat} | {join r} | {barrier.toNat}"]
+  return lines
+
 def main : IO Unit := do
+  for seed in List.range 150 do
+    for line in hazardLines (next (seed + 1)) do IO.println line
   for B in [1, 2, 3, 5, 7, 16, 100, 255, 256, 257, 512, 1000, 1024, 2048, 4096] do
     for total in [1, 2, 3, 4, 7, 15, 64, 255, 256, 257, 511, 512, 513, 700, 1023, 1024, 1025, 1433, 1434, 1599, 1600,
         1601, 2047, 2048, 2049, 2867, 3000, 4097, 5000] do

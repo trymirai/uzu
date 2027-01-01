@@ -1,4 +1,4 @@
-use std::{mem::size_of_val, time::Duration};
+use std::{mem::size_of_val, range::Range, time::Duration};
 
 use bytemuck::{AnyBitPattern, NoUninit};
 
@@ -13,6 +13,32 @@ pub trait CommandBuffer<B: Backend> {
     type Executable: CommandBufferExecutable<B>;
     type Pending: CommandBufferPending<B>;
     type Completed: CommandBufferCompleted<B>;
+}
+
+/// A range of GPU addresses of which a dispatch writes only the first `row_bytes` of every `stride` bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowWrites {
+    pub range: Range<u64>,
+    pub row_bytes: u64,
+    pub stride: u64,
+}
+
+impl RowWrites {
+    /// Every row is tracked by itself, so many rows would cost more CPU time than running them alongside saves.
+    const MAX_ROWS: u64 = 64;
+
+    pub fn new(
+        range: Range<u64>,
+        row_bytes: u64,
+        stride: u64,
+    ) -> Option<Self> {
+        let separate = 0 < row_bytes && row_bytes < stride;
+        (separate && (range.end - range.start).div_ceil(stride) <= Self::MAX_ROWS).then_some(Self {
+            range,
+            row_bytes,
+            stride,
+        })
+    }
 }
 
 pub trait CommandBufferEncoding<B: Backend>: Send {
@@ -56,6 +82,28 @@ pub trait CommandBufferEncoding<B: Backend>: Send {
         dst: impl BufferMut<B>,
         value: u8,
     );
+
+    /// For `with_row_writes`: dispatches write only the first `row_bytes` of every `stride` bytes of `output`.
+    fn row_writes(
+        &self,
+        _output: impl BufferMut<B>,
+        _row_bytes: usize,
+        _stride: usize,
+    ) -> Option<RowWrites> {
+        None
+    }
+
+    /// Lets the dispatches of `encode` run alongside others that use the rest of these rows.
+    fn with_row_writes<R>(
+        &mut self,
+        _rows: Option<RowWrites>,
+        encode: impl FnOnce(&mut Self) -> R,
+    ) -> R
+    where
+        Self: Sized,
+    {
+        encode(self)
+    }
 
     #[must_use]
     fn debug_group(

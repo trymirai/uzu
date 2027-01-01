@@ -6,6 +6,7 @@ mod context;
 mod decompression;
 mod error;
 mod gpu_types;
+mod hazards;
 mod heaps;
 mod kernel;
 mod metal_extensions;

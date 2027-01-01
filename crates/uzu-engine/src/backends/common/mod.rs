@@ -20,6 +20,7 @@ pub use buffer::{
 };
 pub use command_buffer::{
     CommandBuffer, CommandBufferCompleted, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending,
+    RowWrites,
 };
 pub use context::Context;
 pub use device_capabilities::DeviceCapabilities;
