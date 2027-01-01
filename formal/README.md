@@ -2,7 +2,7 @@
 
 Lean 4 proofs about the parts of `uzu-engine` where a mistake is silent: cache compaction, allocator size classes,
 weight relayout, PRNG counters, sampling filters, dispatch partitioning and the roofline bounds of the matmul kernels.
-It does not model floating point rounding. Two kernels are proved as the Metal compiler emits them, see below.
+It does not model floating point rounding. Twelve kernels are proved as the Metal compiler emits them, see below.
 
 | Module | Engine code | What is proved |
 | --- | --- | --- |
@@ -18,14 +18,45 @@ It does not model floating point rounding. Two kernels are proved as the Metal c
 | `Speculation` | `trie/accepted_rows.rs` | whatever the drafts were, the output is the one of plain decoding |
 | `Roofline` | `gemm/policy.rs` | lower bounds on weight traffic and time, which tile height is fastest, and when more splits stop paying off |
 
+## Check everything
+
+Needs an Apple silicon Mac with Xcode, the engine's Rust toolchain, and [elan](https://github.com/leanprover/elan)
+(`brew install elan-init`), which picks the right Lean version by itself.
+
+```bash
+formal/check.sh
+```
+
+It checks the proofs, that the golden files are current, that the Lean kernels are what the Metal compiler emits here,
+and that the engine and the GPU agree with the model. It stops at the first failure. The slowest parts are the release
+build and `aircheck`. The same steps one by one:
+
 ```bash
 lake build                            # checks every proof, a few seconds, no dependencies
 lake env lean Audit.lean              # fails on `sorry`, `native_decide` or a non-standard axiom
 lake exe vectors > vectors.txt        # golden vectors, computed by the definitions the theorems are about
+lake exe airvectors > air_vectors.txt # what the compiled kernels do in Lean, for the GPU to repeat
 lake exe aircheck < vectors.txt       # runs the compiled kernels in Lean on those vectors, about two minutes
 ```
 
-The tests called `*_matches_formal_model` in `crates/uzu-engine/unit` run the engine's own functions on `vectors.txt`.
+The committed kernels come from Xcode 27.0 (Metal compiler 32023.921). Another version may emit other code for the same
+source. Then `extract.py --check` differs, which is not a mistake in the kernel: run `extract.py` without `--check` and
+see whether the proofs still pass.
+
+After a change in the engine, regenerate the file that no longer fits (`extract.py`, `vectors`, `airvectors` or
+`extract.sh`) and repair the proof. A proof that still passes needs nothing.
+
+To compare the speed of a branch with its fork point, on the Mac fleet:
+
+```bash
+scripts/benchmarks/merge_bench.sh origin/main
+```
+
+That needs `PREFECT_API_URL` and `PREFECT_API_AUTH_STRING`. With `-h local -m MODEL -d DATASET` after `origin/main` it
+measures on this Mac and needs neither.
+
+The tests called `*_matches_formal_model` in `crates/uzu-engine/unit` run the engine's own functions on `vectors.txt`,
+and those called `*_matches_air_model` run its kernels on the GPU with the inputs in `air_vectors.txt`.
 They tie the model to the code: when a function changes, its test fails until the model and the proof follow.
 
 `Roofline` is used with `cargo bench -p uzu-engine --lib -- Metal/Kernel/Roofline`, which prints the weight bytes and
@@ -38,8 +69,17 @@ their steps in any order. The theorems are about the compiler's output, copied b
 
 | Proof | What is proved about the compiled kernel, for every size and every order of steps |
 | --- | --- |
-| `ContextRing` | `context_ring_update` never leaves its buffers and leaves the ring that the CPU version leaves |
+| `ContextRing` | `context_ring_update` leaves the ring that the CPU version leaves |
 | `InterleavedRows` | `prepare_interleaved_rows` moves every code of the only copy of the weights to its place, for 16, 48 and 96 row bytes |
+| `SplitKReduce` | `gemm_split_k_reduce` adds up any number of partial products, with any choice of scale, bias and soft cap. Not for the Hadamard transform |
+| `DraftBlocks` | `prepare_draft_blocks` gives every draft token its ancestors, with and without a tree |
+| `Elementwise` | `tensor_add_bias`, `tensor_add_scale`, `gated_residual_expand` and `gather_vocabulary_logits` compute their formula |
+| `Tokens` | `map_token_ids`, `logit_transform`, `pooling_mean` and `short_conv_pack` compute their formula |
+
+Each proof also says that the kernel never leaves a buffer, has no data race and changes nothing but its output. Kernels
+that come in several number formats are proved for `float`. The result of a floating-point operation is a fixed but
+unknown function of its inputs: the theorems say which numbers are added and multiplied in which order of the compiled
+code, and nothing about rounding. The assumptions of each theorem are the sizes the engine has to pass.
 
 ```bash
 python3 UzuAir/extract.py METAL_DIR --check   # the committed Lean is what the Metal compiler emits
@@ -67,9 +107,15 @@ possible there.
 | `KvAccept` | `KVCacheState::{new, accept, ring_params}` never panic on valid input and equal the model |
 | `KvSequence` | after any sequence of batches the cache holds the accepted history, with and without a ring |
 
+`formal/check.sh --rust` checks these too. Besides elan it needs `charon` and `aeneas` in `PATH`: unpack
+`aeneas-macos-aarch64.tar.gz` of an [Aeneas release](https://github.com/AeneasVerif/aeneas/releases) whose name ends in
+`f06cd91`, the revision in `engine/lakefile.toml`. Charon uses the Rust toolchain `nightly-2026-11-25` with the
+components in the archive's `rust-toolchain`; rustup fetches it.
+
 ```bash
 cd engine
-lake build                            # fetches Aeneas and Mathlib on the first run
+lake exe cache get                    # once: compiled Mathlib, otherwise the next step takes hours
+lake build                            # fetches Aeneas on the first run
 lake env lean Audit.lean
 ./extract.sh --check                  # the committed Lean is what the current Rust translates to
 ```

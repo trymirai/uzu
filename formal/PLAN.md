@@ -44,7 +44,7 @@ Vulkan, WebGPU and the CPU backend, the legacy crates, tokenizers, downloads and
 
 | Fact | Consequence |
 | --- | --- |
-| The release build has 818 Metal kernels in 71 families | Proofs must be per family and generated per variant |
+| The release build has 818 Metal kernels in 71 families (source files; 95 by kernel name) | Proofs must be per family and generated per variant |
 | Two families, `matmul/gemm` and `matmul/gemv`, hold 495 of the 818 | They need shared lemmas; the other 69 families hold 323 |
 | The compiled code uses 45 LLVM instructions and 90 distinct built-ins | A Lean definition of this subset is a bounded task |
 | 220 kernels in 6 families call Apple's tensor operations | They need assumed contracts; 65 families (449 kernels) have none |
@@ -166,22 +166,28 @@ Five pilot families, from easy to hard: `context_ring_update`, `prepare_interlea
 
 #### State, January 2027
 
-Two of the five pilots are proved on the compiled code, for all sizes and every order of steps. Both proofs also give
-the result of the kernel, so they cover claim C for these two.
+Three of the five pilots are proved on the compiled code, for all sizes and every order of steps, and nine more
+families. All proofs also give the result of the kernel, so they cover claim C up to rounding.
 
 | Pilot | State |
 | --- | --- |
 | `context_ring_update` | Proved: equals the CPU version, for 256 threads |
 | `prepare_interleaved_rows` | Proved for its three widths with one shared proof |
-| `gemm_split_k_reduce`, `normalization`, `attention/matrix` | Not started. They need floats, vectors, function constants and calls, which the definition of AIR lacks |
+| `gemm_split_k_reduce` | Proved for `float`, without the Hadamard transform, which needs a SIMD-group operation |
+| `normalization`, `attention/matrix` | Not started. They need SIMD-group operations and threadgroup memory |
 
-- *Test of the definition:* the kernels run in Lean on the golden vectors in three orders of steps. All 645 runs agree
-  with the vectors, and the GPU tests compare the same vectors with the GPU.
-- *Planted mistakes:* the proofs reject all four. Running the kernels finds three. The fourth is two threads writing the
-  same value to one place, which no comparison of results can show.
-- *Open point:* `context_ring_update` uses `mem_flags::mem_none` for its barrier, yet needs every thread to have read
-  the header before thread 0 writes it. The proof assumes that the barrier gives this. The Metal specification promises
-  it only for a barrier with memory flags. No wrong result was seen.
+- *Coverage:* the definition of AIR now has floats, vectors, signed numbers and function constants. By it, 34 of the
+  95 families have at least one kernel without an unknown instruction. Twelve families are proved. The most frequent
+  gaps are SIMD-group functions, `switch`, and addresses computed inside an instruction.
+- *Cost of a proof:* a generic rule computes what has to be shown about a kernel as plain arithmetic. A kernel without
+  loops takes about 30 lines, one with a loop 80 to 250.
+- *Test of the definition:* ten kernels run on the GPU and in Lean with the same inputs and agree in every bit. Two
+  more do so on 645 runs of the golden vectors, in three orders of steps.
+- *Planted mistakes:* the proofs rejected all nine that were tried. Running the kernels finds most, but not two threads
+  that write the same value to one place, which no comparison of results can show.
+- *Closed:* `context_ring_update` needs every thread to have read the header before thread 0 writes it, but its barrier
+  had `mem_flags::mem_none`, which does not promise that. No wrong result was seen. The barrier now names device memory,
+  which costs no measurable time, and the model no longer accepts a barrier without that flag.
 - *Not proved:* that the kernels finish.
 
 ### Stage 3. Kernel meaning
@@ -290,6 +296,30 @@ Time before divided by time now, where the rule applies:
 
 These are times of the attention core alone, not tokens per second, and two runs of one case differ by up to 4%. Each
 part needs its own scratch output, within the existing limit of 256 MB.
+
+#### End to end
+
+Qwen3.5-4B-M on the M3 Ultra, commit `33d8132c` against `64971bac`, alternating, 18 measurements of each case and
+version. Another program used part of the GPU all the time, so small differences mean nothing. Time to the first token
+of a follow-up message:
+
+| Cached + new tokens | Before, ms | After, ms | Change (95% interval) |
+| --- | --- | --- | --- |
+| 512 + 100 | 63.5 | 63.6 | +0.3% (-3.1 to +2.5) |
+| 2048 + 64, no new rule applies | 37.7 | 38.5 | +2.2% (-1.1 to +6.0) |
+| 2048 + 100 | 66.9 | 65.7 | -1.8% (-3.3 to -0.1) |
+| 2048 + 300 | 151.7 | 152.8 | +0.7% (-0.7 to +3.9) |
+| 4096 + 100 | 71.1 | 68.1 | -4.3% (-5.7 to -1.4) |
+| 8192 + 100 | 77.1 | 72.1 | -6.5% (-8.3 to -4.1) |
+| 8192 + 300 | 166.1 | 167.4 | +0.8% (-0.6 to +2.5) |
+
+- Attention is only part of the work, and most layers of this model have none. So 2 to 4 times in the kernel became 4 to
+  6% here. A model with attention in every layer was not measured.
+- Whole prompts of 2048 and 8192 tokens and a long summary, with benchman: prefill and first token within 1%. Decoding
+  was 7% faster in one pair of runs and 7% slower in the other, which is noise.
+- Peak memory grew from 3.98 to 4.11 GiB in both pairs of runs, probably for the partial results of the split.
+- In three of the seven cases the greedy text changes. The old version changes its text in the same way when only the
+  boundary between cached and new tokens moves, so these are near ties decided by rounding.
 
 The policy is still tuned by hand and the second chip is missing, so the stage is not done.
 

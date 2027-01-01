@@ -1,5 +1,5 @@
 name = "UzuSpec"
-defaultTargets = ["UzuSpec", "UzuAir", "vectors", "aircheck"]
+defaultTargets = ["UzuSpec", "UzuAir", "vectors", "airvectors", "aircheck"]
 
 [[lean_lib]]
 name = "UzuSpec"
@@ -14,3 +14,7 @@ root = "Vectors"
 [[lean_exe]]
 name = "aircheck"
 root = "AirCheck"
+
+[[lean_exe]]
+name = "airvectors"
+root = "AirVectors"

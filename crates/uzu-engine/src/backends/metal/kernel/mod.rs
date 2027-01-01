@@ -46,6 +46,9 @@ impl Kernels<Metal> for MetalKernels {
 }
 
 #[cfg(test)]
+#[path = "../../../../unit/backends/metal/kernel/air_model_test.rs"]
+mod air_model_test;
+#[cfg(test)]
 #[path = "../../../../unit/backends/metal/kernel/gated_residual_bench.rs"]
 mod gated_residual_bench;
 #[cfg(test)]
