@@ -3,7 +3,10 @@ use thiserror::Error;
 
 use crate::{
     backends::common::Backend,
-    encodable_block::linear::{LinearBlockError, LinearEncodeError},
+    encodable_block::{
+        draft::tree_rounds::TreeRoundsError,
+        linear::{LinearBlockError, LinearEncodeError},
+    },
     safetensors::ParameterLoaderError,
 };
 
@@ -32,4 +35,6 @@ pub enum CandidateSelectorEncodeError<B: Backend> {
     Backend(#[source] B::Error),
     #[error("linear error: {0}")]
     Linear(#[from] LinearEncodeError<B>),
+    #[error("tree error: {0}")]
+    Tree(#[from] TreeRoundsError<B>),
 }

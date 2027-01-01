@@ -2,7 +2,7 @@ use half::bf16;
 use uzu_engine_macros::kernel;
 
 use crate::{
-    backends::common::gpu_types::weaver::{FRONTIER_NO_WINNER, TreeIdx},
+    backends::common::gpu_types::weaver::{FRONTIER_NO_WINNER, MetadataIdx, TreeIdx},
     encodable_block::sampling::{gumbel_float, revidx},
 };
 
@@ -89,6 +89,40 @@ pub fn select_candidate_tree(
             write(TreeIdx::Depth, node.depth as u32);
             write(TreeIdx::PathLogprobBits, node.path.to_bits());
             write(TreeIdx::EdgeLogprobBits, (node.path - parent_path).to_bits());
+        }
+    }
+}
+
+/// The selector's corrections of every node's candidates: the node's token, the draft row of its depth and the
+/// candidate, multiplied and summed over the rank.
+#[kernel(CandidateSelectorResiduals)]
+pub fn candidate_selector_residuals(
+    hidden: *const bf16,
+    predecessor_codebook: *const bf16,
+    successor_codebook: *const bf16,
+    node_token_ids: *const u32,
+    node_metadata: *const u32,
+    candidate_ids: *const u32,
+    residual_logits: *mut bf16,
+    rows: u32,
+    candidates: u32,
+    rank: u32,
+) {
+    let (rows, candidates, rank) = (rows as usize, candidates as usize, rank as usize);
+    for row in 0..rows {
+        let (token, depth) = unsafe {
+            (*node_token_ids.add(row) as usize, *node_metadata.add(MetadataIdx::Depth as usize * rows + row) as usize)
+        };
+        for index in row * candidates..(row + 1) * candidates {
+            let residual = (0..rank)
+                .map(|component| unsafe {
+                    let successor = *candidate_ids.add(index) as usize * rank + component;
+                    (*predecessor_codebook.add(token * rank + component)).to_f32()
+                        * (*hidden.add(depth * rank + component)).to_f32()
+                        * (*successor_codebook.add(successor)).to_f32()
+                })
+                .sum::<f32>();
+            unsafe { *residual_logits.add(index) = bf16::from_f32(residual) };
         }
     }
 }

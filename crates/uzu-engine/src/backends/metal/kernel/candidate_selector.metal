@@ -113,3 +113,36 @@ PUBLIC KERNEL(SelectCandidateTree)(
     }
   }
 }
+
+// The selector's corrections of every node's candidates: the node's token, the draft row of its depth and the
+// candidate, multiplied and summed over the rank. One thread per candidate.
+PUBLIC KERNEL(CandidateSelectorResiduals)(
+    const device bfloat* hidden,
+    const device bfloat* predecessor_codebook,
+    const device bfloat* successor_codebook,
+    const device uint* node_token_ids,
+    const device uint* node_metadata,
+    const device uint* candidate_ids,
+    device bfloat* residual_logits,
+    constant const uint& rows,
+    constant const uint& candidates,
+    constant const uint& rank,
+    const uint index AXIS(rows* candidates, 128)
+) {
+  const uint row = index / candidates;
+  const uint depth = node_metadata[uint(MetadataIdx::Depth) * rows + row];
+  const device bfloat* predecessor = predecessor_codebook + node_token_ids[row] * rank;
+  const device bfloat* depth_hidden = hidden + depth * rank;
+  const device bfloat* successor = successor_codebook + candidate_ids[index] * rank;
+  float residual = 0.0f;
+  uint component = 0;
+  for (; component + 4 <= rank; component += 4) {
+    const float4 query = float4(*reinterpret_cast<const device packed_bfloat4*>(predecessor + component)) *
+                         float4(*reinterpret_cast<const device packed_bfloat4*>(depth_hidden + component));
+    residual += dot(query, float4(*reinterpret_cast<const device packed_bfloat4*>(successor + component)));
+  }
+  for (; component < rank; ++component) {
+    residual += float(predecessor[component]) * float(depth_hidden[component]) * float(successor[component]);
+  }
+  residual_logits[index] = bfloat(residual);
+}

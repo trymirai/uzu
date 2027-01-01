@@ -20,3 +20,20 @@ import definitions;
 ) {
   // TODO
 }
+
+[[Public]] [[Kernel]] func CandidateSelectorResiduals(
+  StructuredBuffer<BFloat16> hidden,
+  StructuredBuffer<BFloat16> predecessor_codebook,
+  StructuredBuffer<BFloat16> successor_codebook,
+  StructuredBuffer<uint32_t> node_token_ids,
+  StructuredBuffer<uint32_t> node_metadata,
+  StructuredBuffer<uint32_t> candidate_ids,
+  RWStructuredBuffer<BFloat16> residual_logits,
+  uint32_t rows,
+  uint32_t candidates,
+  uint32_t rank,
+  [[Groups("rows")]] uint32_t row,
+  [[Threads("(16 * 32)")]] uint32_t tid,
+) {
+  // TODO
+}
