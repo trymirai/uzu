@@ -38,8 +38,13 @@ use crate::{
     },
 };
 
-/// Prompt rows per pass. Scratch memory grows with it, and more than 1024 is not faster on an M5 Pro.
-const PREFILL_BATCH_SIZE: u32 = 1024;
+/// Prompt rows per pass. Scratch memory grows with it, and more than 1024 is not faster on an M5 Pro. Fewer rows read a
+/// prompt slower, but phones need the memory more.
+const PREFILL_BATCH_SIZE: u32 = if cfg!(target_os = "ios") {
+    512
+} else {
+    1024
+};
 
 // NOTE: this is required for attention correctness (hardcoded suffix
 // capacity). This is really bad design, attention should be rewritten to
