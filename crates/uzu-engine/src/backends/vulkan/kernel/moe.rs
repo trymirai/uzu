@@ -74,8 +74,10 @@ impl MoeKernel<Vulkan> for VkMoeKernel {
         let num_routed_total_experts = routed_experts.len() as u32;
         assert!(model_dim.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE));
         assert!(hidden_dim.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE));
-        assert!((1..=1024).contains(&num_routed_total_experts));
-        assert!((1..=num_routed_total_experts).contains(&num_routed_active_experts));
+        if !(1..=num_routed_total_experts).contains(&num_routed_active_experts) {
+            return Err(Error::NotSupported);
+        }
+        assert!(num_routed_total_experts <= 1024);
         assert!(num_shared_experts + num_routed_active_experts <= 256);
         assert!(!has_shared_gate || num_shared_experts > 0);
         let gate_soft_cap = activation.gate_soft_cap.is_some();

@@ -516,6 +516,10 @@ impl MoeKernel<Cpu> for CpuMoeKernel {
             MoeExpertConfig::uniform_format(shared_experts, routed_experts).ok_or(CpuError::NotSupported)?;
         let num_shared_experts = shared_experts.len();
         let num_routed_total_experts = routed_experts.len();
+        let num_routed_active_experts = num_routed_active_experts as usize;
+        if !(1..=num_routed_total_experts).contains(&num_routed_active_experts) {
+            return Err(CpuError::NotSupported);
+        }
         if mass_floor.is_some()
             && (routing_mode != MoeRoutingMode::Softmax
                 || num_routed_total_experts > 256
@@ -544,7 +548,7 @@ impl MoeKernel<Cpu> for CpuMoeKernel {
             hidden_dim: hidden_dim as usize,
             num_shared_experts,
             num_routed_total_experts,
-            num_routed_active_experts: num_routed_active_experts as usize,
+            num_routed_active_experts,
             has_shared_gate,
             has_router_bias,
             routing_mode,

@@ -20,10 +20,9 @@ static constant constexpr uint32_t INTERLEAVED_ROWS_LANE_ROWS = 8;
 static constant constexpr uint32_t INTERLEAVED_ROWS_RELAYOUT_THREADS = 1024;
 
 enum class MetalMatmul : uint32_t {
-  Simd = 0,
-  SimdMat8x8x8 = 1,
-  Mxu16x16x16 = 2,
-  Mxu8x16x16 = 3,
+  SimdMat8x8x8 = 0,
+  Mxu16x16x16 = 1,
+  Mxu8x16x16 = 2,
 };
 
 typedef struct {

@@ -39,6 +39,11 @@ static METAL_FUNC short clamp_to_live_row(const short row_offset, const short ro
 }
 } // namespace
 
+template <typename T>
+static METAL_FUNC T load_weight(const device T* ptr, bool stream) {
+  return stream ? load_cache_control<CachePolicy::BypassL1L2>(ptr) : *ptr;
+}
+
 template <typename Fragment, bool ALIGNED, bool CODES_GROUPED_BY_NIBBLE>
 METAL_FUNC Fragment
 load_int8_tile(const device int8_t* src, const int row_stride, const short simdgroup_limit, const ushort simd_lane_id) {
@@ -170,6 +175,7 @@ struct PackedCursor {
   uint zero_point_group_stride_bytes;
   GemmBLayout gemm_b_layout;
   uint chunk_stride;
+  bool stream_weights;
 
   METAL_FUNC PackedChunk fetch(const uint chunk_index) const thread {
     if (gemm_b_layout == GemmBLayout::MxuTiled) {
@@ -179,14 +185,16 @@ struct PackedCursor {
         PackedChunk packed_chunk;
         METAL_PRAGMA_UNROLL
         for (ushort fragment_row = 0; fragment_row < Fragment::ROW_FRAGMENTS; ++fragment_row) {
-          const uint4 vector = *reinterpret_cast<const device uint4*>(lane_vector + fragment_row * block_stride);
+          const auto ptr = reinterpret_cast<const device uint4*>(lane_vector + fragment_row * block_stride);
+          const uint4 vector = load_weight(ptr, stream_weights);
           const uint2 words = chunk_index % 2 ? vector.zw : vector.xy;
           packed_chunk.words[PackedChunk::word_index(fragment_row, 0)] = words.x;
           packed_chunk.words[PackedChunk::word_index(fragment_row, 1)] = words.y;
         }
         return packed_chunk;
       }
-      const uint4 words = *reinterpret_cast<const device uint4*>(current + chunk_index * chunk_stride);
+      const auto ptr = reinterpret_cast<const device uint4*>(current + chunk_index * chunk_stride);
+      const uint4 words = load_weight(ptr, stream_weights);
       return {{words.x, words.y, words.z, words.w}};
     }
     // Padding decodes to zero after the optional sign flip and code-origin adjustment.
@@ -316,7 +324,8 @@ static METAL_FUNC auto make_right_cursor(
         zero_point_group_stride_bytes,
         source.gemm_b_layout,
         source.gemm_b_layout == GemmBLayout::MxuTiled ? Layout::BLOCK_CHUNK_BYTES / Layout::LANE_VECTOR_CHUNKS
-                                                      : Cursor::CHUNK_BYTES
+                                                      : Cursor::CHUNK_BYTES,
+        source.stream_weights
     };
   } else {
     static_assert(Operand::BITS == 8, "integer tile cursors support 2-bit, 4-bit and 8-bit codes");

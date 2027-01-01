@@ -24,9 +24,12 @@ static METAL_FUNC float apply_sign(float value, const device uint* words, uint i
   return as_type<float>(as_type<uint>(value) ^ mask);
 }
 
-static METAL_FUNC float4 apply_signs(float4 values, const device uint* words, uint first) {
-  const uint bits = words[first / 32] >> (first % 32);
+static METAL_FUNC float4 apply_signs(float4 values, uint bits) {
   return select(values, -values, (uint4(bits) & uint4(1, 2, 4, 8)) != 0);
+}
+
+static METAL_FUNC float4 apply_signs(float4 values, const device uint* words, uint first) {
+  return apply_signs(values, words[first / 32] >> (first % 32));
 }
 
 static METAL_FUNC bfloat4 apply_signs(bfloat4 values, const device uint* words, uint first) {

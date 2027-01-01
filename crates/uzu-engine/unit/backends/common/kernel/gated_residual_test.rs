@@ -408,6 +408,9 @@ fn test_gated_residual_read_batch_tiers_and_shapes() {
         (0x201u64, 192u32, 1u32, 64u32, 1u32, GatedResidualWeightsFormat::Int8H32, false, false, false),
         (0x202u64, 1088u32, 3u32, 192u32, 7u32, GatedResidualWeightsFormat::Int8H32, true, true, false),
         (0x203u64, 2048u32, 4u32, 256u32, 8u32, GatedResidualWeightsFormat::Int8H32, true, true, true),
+        // Partial eight-token tiles with and without a pending write.
+        (0x209u64, 1024u32, 4u32, 64u32, 9u32, GatedResidualWeightsFormat::Int8H32, false, true, false),
+        (0x20au64, 2048u32, 4u32, 256u32, 7u32, GatedResidualWeightsFormat::Int8H32, true, false, true),
         (0x204u64, 192u32, 5u32, 192u32, 9u32, GatedResidualWeightsFormat::Bf16, false, true, true),
         (0x205u64, 3072u32, 2u32, 192u32, 17u32, GatedResidualWeightsFormat::Int8H32, true, false, false),
         (0x206u64, 256u32, 8u32, 64u32, 31u32, GatedResidualWeightsFormat::Int8H32, false, true, true),

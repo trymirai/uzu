@@ -31,7 +31,4 @@ pub struct GatedResidualReadScratch<'a, S: GpuBuffer<Metal>> {
     /// [low_rank_dim / 32, batch_dim, down_k_splits, 32] W_down deterministic K-split partials (f32)
     #[buffer(coherent, type = f32)]
     pub down_partials: Option<&'a mut S>,
-    /// [write_k_splits, batch_dim, stream_count] W_write deterministic K-split partials (f32)
-    #[buffer(coherent, type = f32)]
-    pub write_partials: Option<&'a mut S>,
 }

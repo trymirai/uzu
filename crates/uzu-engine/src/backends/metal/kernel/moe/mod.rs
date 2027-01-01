@@ -4,7 +4,8 @@ mod staged;
 use crate::{
     backends::{
         common::{
-            Backend, BufferMut, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu,
+            Backend, BufferMut, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
+            CpuBuffer, GlobalBufferCpuGpu,
             gpu_types::{
                 hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
                 moe::{MoeExpertFormat, MoeRoutingMode, MoeTailBitingExpert, MoeWeights},
@@ -19,7 +20,10 @@ use crate::{
             command_buffer::MetalCommandBufferEncoding,
             context::MetalContext,
             error::MetalError,
-            kernel::moe::{mega::MoeMega, staged::MoeStaged},
+            kernel::{
+                MoeOutputMetalKernel, MoePrepareExpertsMetalKernel, MoePrepareRouterMetalKernel,
+                moe::{mega::MoeMega, staged::MoeStaged},
+            },
         },
     },
     data_type::DataType,
@@ -33,6 +37,7 @@ pub struct MetalMoeKernel {
     tail_biting: Option<(GlobalGpuBuffer, GlobalGpuBuffer)>,
     mega: Option<MoeMega>,
     staged: MoeStaged,
+    finish: MoeOutputMetalKernel,
 }
 
 type GlobalGpuBuffer = <Metal as Backend>::GlobalGpuBuffer;
@@ -67,40 +72,21 @@ fn build_tail_biting_table(
     buffer.handoff()
 }
 
-fn build_tail_biting_tables(
-    context: &MetalContext,
-    shape: &MoeShape,
-    shared_experts: &[MoeExpertConfig],
-    routed_experts: &[MoeExpertConfig],
-) -> Result<Option<(GlobalGpuBuffer, GlobalGpuBuffer)>, MetalError> {
-    (shape.expert_format == MoeExpertFormat::MiraiS)
-        .then(|| -> Result<_, MetalError> {
-            Ok((
-                build_tail_biting_table(
-                    context,
-                    shared_experts,
-                    routed_experts,
-                    |e| e.up,
-                    2 * shape.hidden_dim,
-                    shape.model_dim,
-                )?,
-                build_tail_biting_table(
-                    context,
-                    shared_experts,
-                    routed_experts,
-                    |e| e.down,
-                    shape.model_dim,
-                    shape.hidden_dim,
-                )?,
-            ))
-        })
-        .transpose()
+struct MoeDispatch<'a> {
+    shape: &'a MoeShape,
+    input: &'a ScratchBuffer,
+    weights: MoeWeights<'a, Metal>,
+    tail_biting: Option<&'a (GlobalGpuBuffer, GlobalGpuBuffer)>,
+    batch: u32,
+    trie: Option<&'a GlobalGpuBuffer>,
+    expert_scores: &'a mut ScratchBuffer,
+    contributions: &'a mut ScratchBuffer,
 }
 
-struct MoeIntermediates<ExpertIds> {
-    expert_ids: ExpertIds,
-    expert_scores: ScratchBuffer,
-    hidden_output: ScratchBuffer,
+struct ExpertActivations {
+    hidden: ScratchBuffer,
+    input_scales: Option<ScratchBuffer>,
+    hidden_scales: Option<ScratchBuffer>,
 }
 
 struct MoeShape {
@@ -119,56 +105,31 @@ struct MoeShape {
 }
 
 impl MoeShape {
-    fn new(
-        model_dim: u32,
-        hidden_dim: u32,
-        shared_experts: &[MoeExpertConfig],
-        routed_experts: &[MoeExpertConfig],
-        num_routed_active_experts: u32,
-        has_shared_gate: bool,
-        has_router_bias: bool,
-        routing_mode: MoeRoutingMode,
-        weight_scale: f32,
-        activation: MoeExpertActivation,
-        mass_floor: Option<f32>,
-    ) -> Result<Self, MetalError> {
-        let expert_format = MoeExpertConfig::uniform_format(shared_experts, routed_experts)
-            .ok_or_else(|| MetalError::CannotCreateFunction("Mixed expert formats are not supported".into()))?;
-        let num_shared_experts = shared_experts.len() as u32;
-        let num_routed_total_experts = routed_experts.len() as u32;
-        if mass_floor.is_some()
-            && (routing_mode != MoeRoutingMode::Softmax
-                || num_routed_total_experts > 256
-                || num_routed_active_experts > 8)
-        {
-            return Err(MetalError::CannotCreateFunction(format!(
-                "MoE mass_floor requires Softmax routing with <= 256 routed experts and <= 8 active experts \
-                 (got mode={routing_mode:?}, routed={num_routed_total_experts}, active={num_routed_active_experts})"
-            )));
-        }
-        let block_align = match expert_format {
-            MoeExpertFormat::MiraiS => MAX_HADAMARD_BLOCK_SIZE,
-            MoeExpertFormat::MiraiM | MoeExpertFormat::Nvfp4 => HADAMARD_TRANSFORM_BLOCK_SIZE,
+    fn activations(
+        &self,
+        batch: u32,
+        dtype: DataType,
+        cb: &mut MetalCommandBufferEncoding,
+    ) -> Result<ExpertActivations, MetalError> {
+        let active = self.num_active_experts();
+        let hidden = cb.allocate_scratch_for_shape(&[batch, active, self.hidden_dim], dtype)?;
+        // A quantized activation group carries a scale and the negated sum of its integers.
+        let (input_scales, hidden_scales) = if dtype == DataType::I8 {
+            let group = if self.expert_format == MoeExpertFormat::MiraiS {
+                128
+            } else {
+                64
+            };
+            let input = cb.allocate_scratch_for_shape(&[batch, self.model_dim / group, 2], DataType::F32)?;
+            let hidden = cb.allocate_scratch_for_shape(&[batch, active, self.hidden_dim / group, 2], DataType::F32)?;
+            (Some(input), Some(hidden))
+        } else {
+            (None, None)
         };
-        assert!(num_routed_total_experts > 0);
-        assert!(num_shared_experts + num_routed_total_experts > 1);
-        assert!(model_dim.is_multiple_of(block_align));
-        assert!(hidden_dim.is_multiple_of(block_align));
-        assert!(num_shared_experts + num_routed_active_experts <= 256);
-        assert!(!has_shared_gate || num_shared_experts > 0);
-        Ok(Self {
-            model_dim,
-            hidden_dim,
-            num_shared_experts,
-            num_routed_total_experts,
-            num_routed_active_experts,
-            has_shared_gate,
-            has_router_bias,
-            routing_mode,
-            weight_scale,
-            activation,
-            mass_floor,
-            expert_format,
+        Ok(ExpertActivations {
+            hidden,
+            input_scales,
+            hidden_scales,
         })
     }
 
@@ -200,11 +161,40 @@ impl MoeKernel<Metal> for MetalMoeKernel {
         activation: MoeExpertActivation,
         mass_floor: Option<f32>,
     ) -> Result<Self, MetalError> {
-        let shape = MoeShape::new(
+        let expert_format = MoeExpertConfig::uniform_format(shared_experts, routed_experts)
+            .ok_or_else(|| MetalError::CannotCreateFunction("Mixed expert formats are not supported".into()))?;
+        let num_shared_experts = shared_experts.len() as u32;
+        let num_routed_total_experts = routed_experts.len() as u32;
+        // Each routed expert has room for at most one pair per token.
+        if !(1..=num_routed_total_experts).contains(&num_routed_active_experts) {
+            return Err(MetalError::CannotCreateFunction(format!(
+                "Invalid MoE top_k={num_routed_active_experts} for {num_routed_total_experts} routed experts"
+            )));
+        }
+        if mass_floor.is_some()
+            && (routing_mode != MoeRoutingMode::Softmax
+                || num_routed_total_experts > 256
+                || num_routed_active_experts > 8)
+        {
+            return Err(MetalError::CannotCreateFunction(format!(
+                "MoE mass_floor requires Softmax routing with <= 256 routed experts and <= 8 active experts \
+                 (got mode={routing_mode:?}, routed={num_routed_total_experts}, active={num_routed_active_experts})"
+            )));
+        }
+        let block_align = match expert_format {
+            MoeExpertFormat::MiraiS => MAX_HADAMARD_BLOCK_SIZE,
+            MoeExpertFormat::MiraiM | MoeExpertFormat::Nvfp4 => HADAMARD_TRANSFORM_BLOCK_SIZE,
+        };
+        assert!(num_shared_experts + num_routed_total_experts > 1);
+        assert!(model_dim.is_multiple_of(block_align));
+        assert!(hidden_dim.is_multiple_of(block_align));
+        assert!(num_shared_experts + num_routed_active_experts <= 256);
+        assert!(!has_shared_gate || num_shared_experts > 0);
+        let shape = MoeShape {
             model_dim,
             hidden_dim,
-            shared_experts,
-            routed_experts,
+            num_shared_experts,
+            num_routed_total_experts,
             num_routed_active_experts,
             has_shared_gate,
             has_router_bias,
@@ -212,16 +202,30 @@ impl MoeKernel<Metal> for MetalMoeKernel {
             weight_scale,
             activation,
             mass_floor,
-        )?;
+            expert_format,
+        };
         let mega = context.supports_dynamic_caching.then(MoeMega::default);
         assert!(mega.is_none() || model_dim > 256);
-        let tail_biting = build_tail_biting_tables(context, &shape, shared_experts, routed_experts)?;
+        let tail_biting = if expert_format == MoeExpertFormat::MiraiS {
+            let table =
+                |pick, rows, cols| build_tail_biting_table(context, shared_experts, routed_experts, pick, rows, cols);
+            Some((table(|e| e.up, 2 * hidden_dim, model_dim)?, table(|e| e.down, model_dim, hidden_dim)?))
+        } else {
+            None
+        };
         let staged = MoeStaged::new(context, &shape, mega.is_none())?;
         Ok(Self {
             shape,
             tail_biting,
             mega,
             staged,
+            finish: MoeOutputMetalKernel::new(
+                context,
+                model_dim,
+                expert_format,
+                num_shared_experts + num_routed_active_experts,
+                mass_floor.is_some(),
+            )?,
         })
     }
 
@@ -234,7 +238,44 @@ impl MoeKernel<Metal> for MetalMoeKernel {
         shared_down: Option<&mut GlobalGpuBuffer>,
         context: &MetalContext,
     ) -> Result<(), MetalError> {
-        MoeMega::prepare_weights(&self.shape, router, routed_up, routed_down, shared_up, shared_down, context).await
+        let shape = &self.shape;
+        let mut cb = context.create_command_buffer(Some("prepare MoE weights"), None)?;
+        let mut packed_router = context.create_buffer_gpu(router.size())?;
+        MoePrepareRouterMetalKernel::new(context)?.encode(
+            &*router,
+            &mut packed_router,
+            shape.model_dim,
+            shape.num_routed_total_experts,
+            &mut cb,
+        );
+        let simd8 = self.staged.packed_simd8;
+        let mut packed = Vec::new();
+        if simd8 || (context.supports_mxu && shape.expert_format != MoeExpertFormat::MiraiS) {
+            let prepare =
+                MoePrepareExpertsMetalKernel::new(context, shape.expert_format == MoeExpertFormat::MiraiM, simd8)?;
+            let groups = [
+                (Some((routed_up, routed_down)), shape.num_routed_total_experts),
+                (shared_up.zip(shared_down), shape.num_shared_experts),
+            ];
+            for (buffers, count) in groups {
+                let Some((up, down)) = buffers else {
+                    continue;
+                };
+                for (src, input, output) in
+                    [(up, shape.model_dim, 2 * shape.hidden_dim), (down, shape.hidden_dim, shape.model_dim)]
+                {
+                    let mut dst = context.create_buffer_gpu(src.size())?;
+                    prepare.encode(&*src, &mut dst, input, output, count, &mut cb);
+                    packed.push((src, dst));
+                }
+            }
+        }
+        cb.end_encoding().submit().wait_until_completed().await?;
+        *router = packed_router;
+        for (src, dst) in packed {
+            *src = dst;
+        }
+        Ok(())
     }
 
     fn encode(
@@ -265,14 +306,22 @@ impl MetalMoeKernel {
     ) -> Result<(), MetalError> {
         let routing_shape @ [_, num_active_experts] = self.shape.routing_shape(batch_dim);
         assert!(expert_ids.size() >= batch_dim as usize * num_active_experts as usize * size_of::<u32>());
-        let intermediates = MoeIntermediates {
-            expert_ids,
-            expert_scores: command_buffer.allocate_scratch_for_shape(&routing_shape, DataType::F32)?,
-            hidden_output: command_buffer
-                .allocate_scratch_for_shape(&[batch_dim, num_active_experts, self.shape.hidden_dim], DataType::BF16)?,
+        let trie = trie.filter(|_| self.shape.mass_floor.is_some());
+        let mut expert_scores = command_buffer.allocate_scratch_for_shape(&routing_shape, DataType::F32)?;
+        let mut contributions = command_buffer
+            .allocate_scratch_for_shape(&[batch_dim, num_active_experts, self.shape.model_dim], DataType::BF16)?;
+        let dispatch = MoeDispatch {
+            shape: &self.shape,
+            input,
+            weights,
+            tail_biting: self.tail_biting.as_ref(),
+            batch: batch_dim,
+            trie,
+            expert_scores: &mut expert_scores,
+            contributions: &mut contributions,
         };
 
-        let mega_max_batch = if self.shape.mass_floor.is_some() && trie.is_some() {
+        let mega_max_batch = if trie.is_some() {
             MEGA_TREE_SET_MAX_BATCH
         } else {
             MEGA_MAX_BATCH
@@ -280,29 +329,12 @@ impl MetalMoeKernel {
         if let Some(mega) = &self.mega
             && batch_dim <= mega_max_batch
         {
-            mega.encode(
-                &self.shape,
-                input,
-                weights,
-                self.tail_biting.as_ref(),
-                output,
-                batch_dim,
-                trie,
-                intermediates,
-                command_buffer,
-            )
+            mega.encode(dispatch, expert_ids, command_buffer)
         } else {
-            self.staged.encode(
-                &self.shape,
-                input,
-                weights,
-                self.tail_biting.as_ref(),
-                output,
-                batch_dim,
-                trie,
-                intermediates,
-                command_buffer,
-            )
-        }
+            self.staged.encode(dispatch, expert_ids, command_buffer)
+        }?;
+        let signs = weights.down_output_signs.filter(|_| self.shape.expert_format == MoeExpertFormat::MiraiM);
+        self.finish.encode(&contributions, &expert_scores, signs, output, batch_dim, command_buffer);
+        Ok(())
     }
 }

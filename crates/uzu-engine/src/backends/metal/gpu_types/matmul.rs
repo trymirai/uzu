@@ -12,7 +12,6 @@ pub const INTERLEAVED_ROWS_RELAYOUT_THREADS: u32 = 1024;
 #[repr(C)]
 #[derive(Debug, Display, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MetalMatmul {
-    Simd,
     SimdMat8x8x8,
     Mxu16x16x16,
     Mxu8x16x16,
