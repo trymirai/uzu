@@ -23,7 +23,7 @@ PUBLIC KERNEL(ContextRingUpdate)(
     ring_tokens[slot] = input[input_index];
   }
 
-  threadgroup_barrier(mem_flags::mem_none);
+  threadgroup_barrier(mem_flags::mem_device);
 
   if (thread_index == 0) {
     const uint32_t total_length = ring.ring_length + input_length;

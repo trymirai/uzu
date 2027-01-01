@@ -26,7 +26,7 @@ def contextRingUpdate : Fn
   | 18 => {
     phis := []
     body := [
-      .barrier 0,
+      .barrier 1,
       .cmp 19 .eq (.reg 6) (.lit 0)]
     term := .cond (.reg 19) 31 41 }
   | 20 => {

@@ -328,7 +328,7 @@ theorem good (S : Setup size m0 cap n r input) :
   have G := fun t => (h1 t).2.1
   have hA := fun t => (h1 t).2.2
   refine .phase (fun _ => R1) (fun t => W1 cap n r t) (fun t => atBarrier (ρ t)) m1 (by decide) disjoint1 hrun
-    (fun _ => trivial) (fun mid hmid => ?_)
+    (fun _ => by rfl) (fun mid hmid => ?_)
   have h2 := fun t : Fin 256 => phase2 S (m := mid) (G t)
   obtain ⟨m2, h2⟩ := Classical.skolem.mp h2
   have hrun2 := fun t => (h2 t).1
@@ -370,11 +370,5 @@ theorem correct (S : Setup size m0 cap n r input) {c : Config 256} (h : Reach co
     ((∀ t, Stopped (c.threads t)) → (∀ t, AtBarrier (c.threads t)) ∨
       (∀ t, c.threads t = .done) ∧ Updated c.mem cap n r input) :=
   (good S).correct h
-
-/-- The barrier of this kernel orders the threads only. That is enough for what is written before it: no thread reads
-or overwrites that later. Still assumed: thread 0 writes the header after the others have read it. -/
-theorem quiet : Quiet (n := 256) (fun t => W1 cap n r t) (fun _ => R2) (fun t => W2 t) := by
-  rintro t u _ b o ⟨j, _, _, h, _⟩
-  exact ⟨id, fun h' => by have := h'.2.2.2; omega⟩
 
 end UzuAir.ContextRing

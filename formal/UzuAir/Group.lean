@@ -8,9 +8,9 @@ would do alone. So a proof about a kernel is about one thread at a time, plus di
 
 What is assumed about the GPU:
 * single steps are atomic, and a thread sees its own earlier writes;
-* no thread passes `air.wg.barrier` before all others reach it, and what was read or written before it in any thread
-  comes before what is read or written after it. For a barrier with memory flags 0 the specification promises the
-  second half only for the threads' own order; see `Quiet`.
+* no thread passes `air.wg.barrier` before all others reach it. If its flags name device memory, what any thread read or
+  wrote there before it comes before what is read or written after it. A barrier without that flag promises less, so
+  nobody passes it in the model, and a kernel that needs it has no proof.
 -/
 namespace UzuAir
 
@@ -61,7 +61,7 @@ def pass : State → State
   | s => s
 
 def AtBarrier : State → Prop
-  | .run { code := .barrier _ :: _, .. } => True
+  | .run { code := .barrier flags :: _, .. } => flags % 2 = 1
   | _ => False
 
 /-- What a group can do next: a step of any thread, or all pass a barrier together. -/
@@ -220,11 +220,5 @@ theorem Good.correct {n : Nat} {post : Mem → Prop} {c c' : Config n} (h : Good
     refine ⟨I.alive hd (fun t => (hb t).stopped), fun hs => .inl ?_⟩
     obtain ⟨e, _⟩ := I.stopped hd hs
     rw [e]; exact hb
-
-/-- Nothing read or written in the second phase was written by another thread in the first. Then a barrier between
-them that orders only the threads is enough: no value has to travel from one thread to another. What remains assumed is
-that a read before such a barrier is not affected by a write after it. -/
-def Quiet {n : Nat} (W1 R2 W2 : Fin n → Bytes) : Prop :=
-  ∀ t u, t ≠ u → ∀ b o, W1 t b o → ¬ R2 u b o ∧ ¬ W2 u b o
 
 end UzuAir

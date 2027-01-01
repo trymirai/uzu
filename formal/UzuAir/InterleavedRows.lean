@@ -130,6 +130,9 @@ theorem bounds (S : Setup size m0 V rw strip) {i : Nat} (hi : i < 32 * rw) :
 def at17 (V : Nat) (ρ : Nat → Val) : State := .run ⟨ρ, (kernel V 17).body, (kernel V 17).term, 17⟩
 def atBarrier (V : Nat) (ρ : Nat → Val) : State := .run ⟨ρ, (kernel V 16).body, (kernel V 16).term, 16⟩
 
+/-- The barrier orders the memory the codes are in. -/
+theorem ordered (V : Nat) (ρ : Nat → Val) : AtBarrier (atBarrier V ρ) := (rfl : 1 % 2 = 1)
+
 theorem load_loop (S : Setup size m0 V rw strip) (ht : t < 1024) : ∀ fuel k ρ m, V - k ≤ fuel → k < V →
     Regs rw strip t ρ → ρ 18 = .int k → (∀ o, m 0 o = m0 0 o) → Loaded m0 m rw strip t k →
     ∃ ρ' m', Run (kernel V) size (R1 rw strip t) (W1 t) (at17 V ρ) m (atBarrier V ρ') m' ∧ Regs rw strip t ρ' ∧
@@ -401,7 +404,7 @@ theorem good (S : Setup size m0 V rw strip) :
   obtain ⟨ρ, h1⟩ := Classical.skolem.mp h1
   obtain ⟨m1, h1⟩ := Classical.skolem.mp h1
   refine .phase (fun t => R1 rw strip t) (fun t => W1 t) (fun t => atBarrier V (ρ t)) m1 (by decide) disjoint1
-    (fun t => (h1 t).1) (fun _ => trivial) (fun mid hmid => ?_)
+    (fun t => (h1 t).1) (fun _ => ordered V _) (fun mid hmid => ?_)
   have h2 := fun t : Fin 1024 => phase2 S t.isLt (m := mid) (h1 t).2.1
   obtain ⟨m2, h2⟩ := Classical.skolem.mp h2
   refine .last (fun t => R2 t) (fun t => W2 rw strip t) m2 disjoint2 (fun t => (h2 t).1) (fun m hm => ⟨?_, ?_⟩)
