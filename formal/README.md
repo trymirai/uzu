@@ -9,7 +9,7 @@ It does not model whole kernels, floating point rounding or the Metal memory mod
 | `PrefillPlan` | `stream.rs::plan_ngram_prefill_chunks` | chunks sum to the prompt, each is in `1..=max_batch`, the loop ends |
 | `Gumbel` | `sampling/gumbel.rs::revidx`, `unified_sampling.metal` | no two logits share a PRNG word |
 | `InterleavedRows` | `layout/interleaved_rows.rs` and its kernel | the in-place relayout is a bijection |
-| `ContextRing` | `context_ring_update.metal` | the batched update equals the one-by-one CPU update, without write races |
+| `ContextRing` | `context_ring_update.metal` and its CPU version | the batched update equals the one-by-one CPU update, without write races |
 | `Tlsf` | `allocator/block/allocator.rs::free_list_index` | a block from a higher class always fits |
 | `KvAccept` | `attention/state.rs::KVCacheState::accept` | compaction keeps every accepted row, also in a full ring |
 | `Partition` | `gemm/selection.rs`, `gemm/policy.rs` | any tuned split target gives a correct partition |
@@ -27,5 +27,30 @@ They tie the model to the code: when a function changes, its test fails until th
 
 `Roofline` is used with `cargo bench -p uzu-engine --lib -- Metal/Kernel/Roofline`, which prints the weight bytes and
 the chosen kernel of each case.
+
+## Theorems about the compiled Rust
+
+[`engine/`](engine) goes one step further: [Charon and Aeneas](https://github.com/AeneasVerif/aeneas) translate the
+engine's own Rust to Lean, and the theorems are about that translation. A mistake in reading the source is no longer
+possible there.
+
+| Proof | What is proved about the translated function |
+| --- | --- |
+| `PrefillPlan` | `plan_ngram_prefill_chunks` ends, never panics and equals the model |
+| `Tlsf` | `free_list_index` equals the model for every size from 8 bytes up |
+| `SplitK` | `largest_even_split` gives every part the same number of whole steps |
+| `Weights` | `has_affine_kernels` accepts exactly the formats that have a compiled kernel |
+| `KvAccept` | `KVCacheState::{new, accept, ring_params}` never panic on valid input and equal the model |
+| `KvSequence` | after any sequence of batches the cache holds the accepted history, with and without a ring |
+
+```bash
+cd engine
+lake build                            # fetches Aeneas and Mathlib on the first run
+lake env lean Audit.lean
+./extract.sh --check                  # the committed Lean is what the current Rust translates to
+```
+
+`FunsExternal.lean` and `TypesExternal.lean` are written by hand: they say what four standard-library functions do, and
+are trusted together with Charon and Aeneas.
 
 [PLAN.md](PLAN.md) describes the way from here to theorems about the generated code.

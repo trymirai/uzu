@@ -76,7 +76,7 @@ impl KVCacheState {
         let count = accepted_indices.len() as u32;
 
         let mut copies = Vec::with_capacity(accepted_indices.len());
-        for (index, accepted_index) in accepted_indices.iter().copied().enumerate() {
+        for (index, &accepted_index) in accepted_indices.iter().enumerate() {
             let source = suffix_base + accepted_index;
             let destination = self.ring_capacity.map_or(self.context_length, |capacity| self.context_length % capacity);
             // A copy is dead when a later accept in the same batch overwrites its

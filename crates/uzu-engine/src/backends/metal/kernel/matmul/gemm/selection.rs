@@ -220,13 +220,11 @@ impl GemmProblem {
         if tiling == GemmTiling::Tile16x32x256_Simdgroups1x1x4 && base_tiles >= self.gpu_core_count {
             return 1;
         }
-        let mut split_k = (target_tiles / base_tiles).max(1).min((shape.k / align).max(1));
+        let mut max_split_k = (target_tiles / base_tiles).max(1).min((shape.k / align).max(1));
         if matches!(shape.a, ActivationFormat::Int8(_)) && engine == GemmEngine::Mxu && tiling.block_k() != 0 {
-            split_k = split_k.min((shape.k / tiling.block_k()).max(1));
+            max_split_k = max_split_k.min((shape.k / tiling.block_k()).max(1));
         }
-        while split_k > 1 && !shape.k.is_multiple_of(split_k * align) {
-            split_k -= 1;
-        }
+        let split_k = largest_even_split(shape.k, align, max_split_k);
         // With three output tiles per core, W8 and ScaleBias benefit from avoiding RHT partials.
         let direct_rht = engine == GemmEngine::Mxu
             && shape.a_is_quantized()
@@ -262,6 +260,19 @@ pub fn outer_block_k(
         _ => tiling.block_k(),
     };
     (step != 0).then_some(step)
+}
+
+/// The largest split up to `max_split_k` that gives every part the same number of whole `align` steps.
+fn largest_even_split(
+    k: u32,
+    align: u32,
+    max_split_k: u32,
+) -> u32 {
+    let mut split_k = max_split_k;
+    while split_k > 1 && !k.is_multiple_of(split_k * align) {
+        split_k -= 1;
+    }
+    split_k
 }
 
 fn mxu_is_eligible(shape: MatmulShape) -> bool {

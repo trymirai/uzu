@@ -19,6 +19,12 @@ def acceptLine (ctx : Nat) (ring : Option Nat) (a : List Nat) : String :=
   let cs := (KvAccept.copies ctx ring (fun i => a.getD i 0) a.length).filter (fun c => c.src != c.dst)
   s!"accept {ctx} {ring.getD 0} | {join a} | {join (cs.flatMap fun c => [c.src, c.dst])}"
 
+/-- Ring header and tokens before and after `n` pushes. Slots start as 900, 901, … so a stray write shows. -/
+def ringLine (cap offset length : Nat) (input : List Nat) : String :=
+  let r : ContextRing.Ring := ⟨offset, length, fun s => 900 + s⟩
+  let r' := ContextRing.pushes cap r (fun i => input.getD i 0) input.length
+  s!"ring {cap} {offset} {length} | {join input} | {join ([r'.offset, r'.length] ++ (List.range cap).map r'.tokens)}"
+
 def main : IO Unit := do
   for B in [1, 2, 3, 5, 7, 16, 100, 255, 256, 257, 512, 1000, 1024, 2048, 4096] do
     for total in [1, 2, 3, 4, 7, 15, 64, 255, 256, 257, 511, 512, 513, 700, 1023, 1024, 1025, 1433, 1434, 1599, 1600,
@@ -49,3 +55,11 @@ def main : IO Unit := do
       a := a ++ [p]
       p := p + 1
     IO.println (acceptLine ctx (if cap = 0 then none else some cap) a)
+  for cap in [1, 2, 3, 7, 12] do
+    for n in [0, 1, 2, 3, 8, 12, 13, 30] do
+      for (offset, length) in [(0, 0), (0, cap / 2), (0, cap), (cap - 1, cap), (cap / 2, cap)] do
+        IO.println (ringLine cap offset length (List.range n))
+  -- More rows than one threadgroup of the Metal kernel has threads.
+  for n in [257, 300, 601] do
+    for (offset, length) in [(0, 0), (0, 150), (299, 300)] do
+      IO.println (ringLine 300 offset length (List.range n))

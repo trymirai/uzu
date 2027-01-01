@@ -1,0 +1,15 @@
+name = "UzuEngine"
+defaultTargets = ["UzuEngine"]
+
+[[require]]
+name = "UzuSpec"
+path = ".."
+
+[[require]]
+name = "aeneas"
+git = "https://github.com/AeneasVerif/aeneas"
+rev = "f06cd91e15348b9f52dd41a932ba96f5c3cfbb95"
+subDir = "backends/lean"
+
+[[lean_lib]]
+name = "UzuEngine"

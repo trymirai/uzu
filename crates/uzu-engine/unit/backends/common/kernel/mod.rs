@@ -4,6 +4,7 @@ mod attention;
 mod candidate_selector_residuals_test;
 mod candidate_selector_test;
 mod confidence_head_test;
+mod context_ring_update_test;
 mod embedding;
 mod gated_act_mul_test;
 mod gated_residual_test;
