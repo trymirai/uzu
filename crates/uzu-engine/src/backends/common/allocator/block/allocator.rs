@@ -388,5 +388,8 @@ fn free_list_index(size: usize) -> usize {
 }
 
 #[cfg(test)]
+#[path = "../../../../../unit/backends/common/allocator/block_allocator_test.rs"]
+mod block_allocator_test;
+#[cfg(test)]
 #[path = "../../../../../unit/backends/common/allocator/free_list_index_test.rs"]
 mod tests;
