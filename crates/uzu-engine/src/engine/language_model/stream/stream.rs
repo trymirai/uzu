@@ -39,8 +39,7 @@ use crate::{
     },
 };
 
-/// Prompt rows per pass. Scratch memory grows with it, and more than 1024 is not faster on an M5 Pro. Fewer rows read a
-/// prompt slower, but phones need the memory more.
+/// Prompt rows per pass. Scratch memory grows with it, so phones take fewer. More than 1024 is not faster on an M5 Pro.
 const PREFILL_BATCH_SIZE: u32 = if cfg!(target_os = "ios") {
     512
 } else {
