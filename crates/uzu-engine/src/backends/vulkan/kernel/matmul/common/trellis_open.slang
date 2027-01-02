@@ -97,6 +97,8 @@ public struct OpenTrellisOperands {
     let block_columns = restart_columns != 0 ? restart_columns : k;
     let block_bits = 16 + (block_columns / V - 1) * transition_bits;
     let window_bits = 16 + (WINDOW - 1) * transition_bits;
+    // Eight states with 8..11 transition bits span 72..93 bits and may reach a fourth source word.
+    let wide = WINDOW == 8 && transition_bits >= 8;
     uint4 result;
     [ForceUnroll]
     for (uint window = 0; window < 16 / V / WINDOW; window++) {
@@ -109,10 +111,14 @@ public struct OpenTrellisOperands {
       // Repeat the last needed word instead of reading past it.
       let w0 = load_aligned<uint, 4>(codes, 4 * word);
       let w1 = load_aligned<uint, 4>(codes, 4 * (word + min(words, 2u) - 1));
-      let w2 = load_aligned<uint, 4>(codes, 4 * (word + words - 1));
+      let w2 = load_aligned<uint, 4>(codes, 4 * (word + (wide ? 2u : words - 1)));
       let lo = (w0 >> shift) | ((w1 << 1) << (31 - shift));
       let mid = (w1 >> shift) | ((w2 << 1) << (31 - shift));
-      let hi = w2 >> shift;
+      var hi = w2 >> shift;
+      if (wide) {
+        let w3 = load_aligned<uint, 4>(codes, 4 * (word + words - 1));
+        hi |= (w3 << 1) << (31 - shift);
+      }
       [ForceUnroll]
       for (uint index = 0; index < WINDOW / states_per_word; index++) {
         let state_bit = (WINDOW - 1 - index * states_per_word) * transition_bits;

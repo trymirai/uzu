@@ -15,7 +15,7 @@ use crate::{
 };
 
 // Cases are ordered as (m, n, k).
-const CASES: [(usize, usize, usize); 17] = [
+const CASES: [(usize, usize, usize); 18] = [
     (1, 1, 64),
     (1, 1, 512),
     (1, 1, 2048),
@@ -25,6 +25,7 @@ const CASES: [(usize, usize, usize); 17] = [
     (1, 17, 5120),
     (1, 80, 5120),
     (7, 80, 5120),
+    (8, 64, 2048),
     (17, 80, 5120),
     (512, 80, 5120),
     (16, 4096, 2048),
@@ -67,6 +68,7 @@ fn run_shapes<B: Backend>(format: OpenTrellisLayout) {
 #[test_attr(uzu_test)]
 #[case::v4_t8(V4_T8)]
 #[case::v2_t6(V2_T6)]
+#[case::v2_t9(OpenTrellisLayout { transition_bits: 9, ..V2_T4 })]
 #[case::v2_t4(V2_T4)]
 #[case::v4_t6(V4_T6)]
 #[case::v4_t7(V4_T7)]

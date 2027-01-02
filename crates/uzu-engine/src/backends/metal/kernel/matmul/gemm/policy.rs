@@ -149,19 +149,20 @@ pub fn trellis_tile(
             };
             (tiling, 1)
         },
-        (TrellisLayout::TailBiting(_), GemmEngine::Mxu) if m <= 16 && n.div_ceil(32) >= 8 * gpu_core_count => {
-            (GemmTiling::Tile16x32x256_Simdgroups1x1, 1)
-        },
-        (TrellisLayout::TailBiting(_), GemmEngine::Mxu)
-            if m <= 16 && k.is_multiple_of(256) && n.div_ceil(16) < 6 * gpu_core_count =>
-        {
-            (GemmTiling::Tile16x16x256_Simdgroups1x1x4, 1)
-        },
-        (TrellisLayout::TailBiting(_), GemmEngine::Mxu) if m <= 16 && k.is_multiple_of(128) => {
-            (GemmTiling::Tile16x32x128_Simdgroups1x2x2, 1)
-        },
-        (TrellisLayout::TailBiting(_), GemmEngine::Mxu) if m <= 16 => {
-            (GemmTiling::Tile16x32x256_Simdgroups1x1, SPLIT_K_TARGET_TILES_FP)
+        (TrellisLayout::TailBiting(layout), GemmEngine::Mxu) if m <= 16 => {
+            // One live tile per SIMD group keeps the int8 decoder small. At
+            // 1–1.5 bits/weight a wide expansion can avoid the K reduction.
+            let compact_expansion = layout.words_per_tile() < 16 && n > k;
+            let split = n.div_ceil(16) < 6 * gpu_core_count || (shape.a_is_quantized() && !compact_expansion);
+            if split && k.is_multiple_of(256) {
+                (GemmTiling::Tile16x16x256_Simdgroups1x1x4, 1)
+            } else if n.div_ceil(32) >= 8 * gpu_core_count {
+                (GemmTiling::Tile16x32x256_Simdgroups1x1, 1)
+            } else if k.is_multiple_of(128) {
+                (GemmTiling::Tile16x32x128_Simdgroups1x2x2, 1)
+            } else {
+                (GemmTiling::Tile16x32x256_Simdgroups1x1, SPLIT_K_TARGET_TILES_FP)
+            }
         },
         (TrellisLayout::TailBiting(_), GemmEngine::Mxu) => (MXU_DEFAULT_TILE, SPLIT_K_TARGET_TILES_FP),
         (TrellisLayout::Open(_), GemmEngine::Simdgroup) if m <= 16 => {

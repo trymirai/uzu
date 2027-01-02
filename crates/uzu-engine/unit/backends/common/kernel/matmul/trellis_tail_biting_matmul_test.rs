@@ -132,7 +132,7 @@ fn check_strided_projection<B: Backend>(tiles: usize) {
     // fine codes give -114.5 and -65.5 respectively before scaling.
     let words = encoding.layout.code_words(16, 16) as usize;
     let mut codes = vec![0u32; 2 * tiles * words];
-    for tile in [1, 2, tiles] {
+    for tile in [1, tiles - 1, tiles] {
         codes[tile * words + 16..(tile + 1) * words].fill(u32::MAX);
     }
     let scales: [f16; 32] = from_fn(|r| f16::from_f32((r + 1) as f32 / 32.0));
@@ -145,8 +145,8 @@ fn check_strided_projection<B: Backend>(tiles: usize) {
     let mut x = vec![[bf16::ZERO; 16]; 1 + 49 * tiles];
     x[0].fill(bf16::NAN);
     for (token, row) in x[1..].chunks_exact_mut(tiles).enumerate() {
-        for (block, values) in row[..3].iter_mut().enumerate() {
-            values.fill(bf16::from_f32(((token + 1) << block) as f32));
+        for (block, tile) in [0, 1, tiles - 1].into_iter().enumerate() {
+            row[tile].fill(bf16::from_f32(((token + 1) << block) as f32));
         }
     }
     let input = create_buffer_with_data::<B, _>(&context, x.as_flattened());
@@ -201,5 +201,7 @@ fn tail_biting_bf16_projects_into_a_strided_slice() {
     for_each_backend!(|B| {
         check_strided_projection::<B>(3);
         check_strided_projection::<B>(32);
+        // More than 16 activation sums, including a nonzero tail on partial output tiles.
+        check_strided_projection::<B>(18 * 32);
     });
 }

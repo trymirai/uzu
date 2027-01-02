@@ -261,10 +261,7 @@ mod quantize {
         factors_data: &[i32],
         rows: u32,
         columns: u32,
-        scale_group_size: u32,
-        emit_group_sums: bool,
-        sum_group_size: Option<u32>,
-        code_layout: Int8CodeLayout,
+        quantization: ActivationQuantization,
     ) -> (Vec<i8>, Vec<f32>, Option<Vec<i32>>) {
         let context = block_on(B::Context::new()).expect("context");
         let input = create_buffer_with_data::<B, f32>(context.as_ref(), input_data);
@@ -273,15 +270,7 @@ mod quantize {
             context.as_ref(),
             DataType::F32,
             hadamard_size,
-            ActivationFormat::Int8(
-                ActivationQuantization::new(
-                    scale_group_size,
-                    sum_group_size.unwrap_or(scale_group_size),
-                    emit_group_sums,
-                    code_layout,
-                )
-                .expect("supported activation quantization"),
-            ),
+            ActivationFormat::Int8(quantization),
         )
         .expect("quantize transform");
         let mut command_buffer = context.as_ref().create_command_buffer(None, None).expect("command buffer");
@@ -298,9 +287,9 @@ mod quantize {
             panic!("expected Int8 activations")
         };
         let mut values = create_buffer::<B, i8>(&context, (rows * columns) as usize);
-        let mut scales = create_buffer::<B, f32>(&context, (rows * columns / scale_group_size) as usize);
-        let mut group_sums = sum_group_size
-            .filter(|_| emit_group_sums)
+        let mut scales = create_buffer::<B, f32>(&context, (rows * columns / quantization.scale_group_size()) as usize);
+        let mut group_sums = quantization
+            .sum_group_size()
             .map(|size| create_buffer::<B, i32>(&context, (rows * columns / size) as usize));
         command_buffer.encode_copy(&prepared_values, &mut values);
         command_buffer.encode_copy(&prepared_scales, &mut scales);
@@ -322,20 +311,26 @@ mod quantize {
         sum_group_size: Option<u32>,
         code_layout: Int8CodeLayout,
     ) {
+        let quantization = ActivationQuantization::new(
+            scale_group_size,
+            sum_group_size.unwrap_or(scale_group_size),
+            emit_group_sums,
+            code_layout,
+        )
+        .unwrap();
         for hadamard_size in [0, BLOCK_SIZE, 128] {
-            check_block(hadamard_size, scale_group_size, emit_group_sums, sum_group_size, code_layout);
+            check_block(hadamard_size, 256, quantization);
         }
     }
 
     fn check_block(
         hadamard_size: u32,
-        scale_group_size: u32,
-        emit_group_sums: bool,
-        sum_group_size: Option<u32>,
-        code_layout: Int8CodeLayout,
+        columns: u32,
+        quantization: ActivationQuantization,
     ) {
         let rows = 3;
-        let columns = 256;
+        let scale_group_size = quantization.scale_group_size();
+        let sum_group_size = quantization.sum_group_size();
         let mut rng = SmallRng::seed_from_u64(0x5EED_0001);
         let mut input_data: Vec<f32> = (0..rows * columns).map(|_| rng.random_range(-1.0f32..1.0f32)).collect();
         input_data[columns as usize..2 * columns as usize].fill(0.0);
@@ -367,45 +362,26 @@ mod quantize {
                     (value / scales[index / scale_group_size as usize]).round().clamp(-127.0, 127.0) as i8
                 })
                 .collect();
-            let sums = emit_group_sums.then(|| {
+            let sums = sum_group_size.map(|size| {
                 codes
-                    .chunks_exact(sum_group_size.expect("sum group") as usize)
+                    .chunks_exact(size as usize)
                     .map(|group| group.iter().copied().map(i32::from).sum())
                     .collect::<Vec<i32>>()
             });
             let mut values = codes.clone();
-            if code_layout == Int8CodeLayout::GroupedByNibble {
+            if quantization.code_layout() == Int8CodeLayout::GroupedByNibble {
                 for (index, &code) in codes.iter().enumerate() {
                     values[index / 8 * 8 + [0, 4, 1, 5, 2, 6, 3, 7][index % 8]] = code;
                 }
             }
             (values, scales, sums)
         } else {
-            run::<Cpu>(
-                hadamard_size,
-                &input_data,
-                &factors_data,
-                rows,
-                columns,
-                scale_group_size,
-                emit_group_sums,
-                sum_group_size,
-                code_layout,
-            )
+            run::<Cpu>(hadamard_size, &input_data, &factors_data, rows, columns, quantization)
         };
 
         for_each_backend!(|B| {
-            let (actual_values, actual_scales, actual_group_sums) = run::<B>(
-                hadamard_size,
-                &input_data,
-                &factors_data,
-                rows,
-                columns,
-                scale_group_size,
-                emit_group_sums,
-                sum_group_size,
-                code_layout,
-            );
+            let (actual_values, actual_scales, actual_group_sums) =
+                run::<B>(hadamard_size, &input_data, &factors_data, rows, columns, quantization);
 
             for (index, (&actual, &expected)) in actual_scales.iter().zip(&expected_scales).enumerate() {
                 let relative_error = (actual - expected).abs() / expected.abs().max(1e-6);
@@ -431,9 +407,21 @@ mod quantize {
                         );
                     }
                 },
-                None => assert!(!emit_group_sums),
+                None => assert!(sum_group_size.is_none()),
             }
         });
+    }
+
+    // Only Metal selects a single activation scale for rows wider than 128 columns.
+    #[cfg(backend = "metal")]
+    #[uzu_test]
+    fn quantize_per_row_matches_cpu() {
+        for columns in [512, 2048, 4096, 6656, 19968, 32768] {
+            let quantization = ActivationQuantization::per_row(columns).unwrap();
+            for hadamard_size in [0, 128] {
+                check_block(hadamard_size, columns, quantization);
+            }
+        }
     }
 
     #[uzu_test]

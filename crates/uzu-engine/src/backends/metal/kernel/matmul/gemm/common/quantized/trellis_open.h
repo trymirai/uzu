@@ -119,7 +119,8 @@ static METAL_FUNC uint4 decode_biased_weight_quad(
   for (uint window = 0; window < states_per_lane(format) / window_states; ++window) {
     const uint column = code_column + window * window_states * format.vector_width;
     const uint block = format.restart_columns != 0 ? column / block_columns : 0;
-    const uint state_in_block = column % block_columns / format.vector_width;
+    // Connected rows have just one block. Avoid a runtime remainder by the row length.
+    const uint state_in_block = (column - block * block_columns) / format.vector_width;
     const uint first_bit =
         block * block_size + block_size - STATE_BITS - (state_in_block + window_states - 1) * transition_bits;
     const uint byte = row_start_byte + first_bit / BYTE_BITS;

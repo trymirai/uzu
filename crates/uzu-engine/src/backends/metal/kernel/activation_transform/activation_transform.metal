@@ -11,8 +11,8 @@
 using namespace metal;
 using namespace uzu::activation_transform;
 
-#define NUM_SIMDGROUPS 4
-#define NUM_THREADS NUM_SIMDGROUPS* METAL_SIMD_SIZE
+#define MAX_ROW_ELEMENTS 32768
+#define NUM_THREADS (NUM_SIMDGROUPS * METAL_SIMD_SIZE)
 #define TILE_ELEMENTS NUM_THREADS* HADAMARD_VECTOR_SIZE
 
 #define QUANTIZED (ops == ActivationTransformOp::Quantize || ops == ActivationTransformOp::QuantizeWithGroupSums)
@@ -20,13 +20,17 @@ using namespace uzu::activation_transform;
 #define PACKED_HALF (ops == ActivationTransformOp::PackHalf)
 #define PAIRED_ROWS (ops == ActivationTransformOp::PairRows)
 
-template <typename T, typename BiasT>
+template <typename T, typename BiasT, uint NUM_SIMDGROUPS>
 VARIANTS(T, float, bfloat)
 VARIANTS(BiasT, float, bfloat)
+AUTOVARIANTS(NUM_SIMDGROUPS, if activation_scale_group_size > 128 { 32 } else { 4 }, 4, 32)
 REQUIRE(element_count % HADAMARD_VECTOR_SIZE == 0)
 REQUIRE(hadamard_size == 0 || element_count % hadamard_size == 0)
 REQUIRE(!QUANTIZED || element_count % activation_scale_group_size == 0)
+REQUIRE(NUM_SIMDGROUPS == 4 || (EMITS_GROUP_SUMS && element_count == activation_scale_group_size &&
+                                element_count <= MAX_ROW_ELEMENTS && element_count % 512 == 0))
 REQUIRE(!PACKED_HALF || batch_size <= 8)
+REQUIRE(!PAIRED_ROWS || element_count % 16 == 0)
 REQUIRE(!(EMITS_GROUP_SUMS || PACKED_HALF) || element_count % sum_group_size == 0)
 PUBLIC KERNEL(ActivationTransform)(
     const device T* input OPTIONAL(!in_place),
@@ -74,62 +78,46 @@ PUBLIC KERNEL(ActivationTransform)(
   };
 
   const uint start = thread_index * hadamard::VECTOR_SIZE;
-  if (activation_scale_group_size > METAL_SIMD_SIZE * hadamard::VECTOR_SIZE) {
-    constexpr uint TILE = TILE_ELEMENTS;
-    const uint tiles = activation_scale_group_size / TILE;
-    float scale;
+  if constexpr (NUM_SIMDGROUPS == METAL_SIMD_SIZE) {
+    // One threadgroup owns a row. Keep the transformed values until the row
+    // scale is known, with at most eight vectors per thread at the widest K.
+    constexpr uint TILES = MAX_ROW_ELEMENTS / (TILE_ELEMENTS);
+    float4 row[TILES];
+    float4 peak = 0;
+    METAL_PRAGMA_UNROLL
+    for (uint i = 0; i < TILES; ++i) {
+      const uint first = start + i * TILE_ELEMENTS;
+      if (first >= activation_scale_group_size)
+        continue;
+      row[i] = transform(first);
+      peak = max(peak, abs(row[i]));
+    }
+    const float maximum = reduce_activation_quantization_row_maximum<NUM_SIMDGROUPS>(
+        max(max(peak.x, peak.y), max(peak.z, peak.w)),
+        maxima,
+        thread_context
+    );
+    const float scale = isfinite(maximum) && maximum > 0.0f ? maximum / ACTIVATION_QUANT_INT8_MAX : 1.0f;
     int sum = 0;
-    if (activation_scale_group_size <= 4096) {
-      float4 row[4096 / TILE];
-      float4 peak = 0;
-      for (uint i = 0; i < tiles; ++i) {
-        row[i] = transform(start + i * TILE_ELEMENTS);
-        peak = max(peak, abs(row[i]));
-      }
-      const float maximum = reduce_activation_quantization_row_maximum<NUM_SIMDGROUPS>(
-          max(max(peak.x, peak.y), max(peak.z, peak.w)),
-          maxima,
-          thread_context
-      );
-      scale = isfinite(maximum) && maximum > 0.0f ? maximum / ACTIVATION_QUANT_INT8_MAX : 1.0f;
-      for (uint i = 0; i < tiles; ++i) {
-        const char4 q = quantize_activation_int8(row[i], scale);
-        sum += int(q.x) + q.y + q.z + q.w;
-        *reinterpret_cast<device packed_char4*>(
-            q_out + size_t(batch_index) * element_count + start + i * TILE_ELEMENTS
-        ) = packed_char4(q);
-      }
-    } else {
-      float4 peak = 0;
-      for (uint i = 0; i < tiles; ++i) {
-        peak = max(peak, abs(transform(start + i * TILE_ELEMENTS)));
-      }
-      const float maximum = reduce_activation_quantization_row_maximum<NUM_SIMDGROUPS>(
-          max(max(peak.x, peak.y), max(peak.z, peak.w)),
-          maxima,
-          thread_context
-      );
-      scale = isfinite(maximum) && maximum > 0.0f ? maximum / ACTIVATION_QUANT_INT8_MAX : 1.0f;
-      for (uint i = 0; i < tiles; ++i) {
-        const char4 q = quantize_activation_int8(transform(start + i * TILE_ELEMENTS), scale);
-        sum += int(q.x) + q.y + q.z + q.w;
-        *reinterpret_cast<device packed_char4*>(
-            q_out + size_t(batch_index) * element_count + start + i * TILE_ELEMENTS
-        ) = packed_char4(q);
-      }
+    METAL_PRAGMA_UNROLL
+    for (uint i = 0; i < TILES; ++i) {
+      const uint first = start + i * TILE_ELEMENTS;
+      if (first >= activation_scale_group_size)
+        continue;
+      const char4 q = quantize_activation_int8(row[i], scale);
+      sum += int(q.x) + q.y + q.z + q.w;
+      *reinterpret_cast<device packed_char4*>(q_out + size_t(batch_index) * element_count + first) = packed_char4(q);
     }
     const int partial = simd_sum(sum);
-    if (lane_index == 0) {
+    if (lane_index == 0)
       sums[thread_context.simdgroup_index] = partial;
-    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (thread_index == 0) {
-      int total = 0;
-      for (uint i = 0; i < NUM_SIMDGROUPS; ++i) {
-        total += sums[i];
+    if (thread_context.simdgroup_index == 0) {
+      const int total = simd_sum(sums[lane_index]);
+      if (lane_index == 0) {
+        scales_out[batch_index] = scale;
+        group_sums_out[batch_index] = total;
       }
-      scales_out[batch_index] = scale;
-      group_sums_out[batch_index] = total;
     }
     return;
   }
@@ -139,12 +127,22 @@ PUBLIC KERNEL(ActivationTransform)(
   const uint element_index = batch_index * row_stride + first_index;
   float4 values = in_bounds ? transform(first_index) : float4(0);
   if (PAIRED_ROWS) {
-    static_assert(TILE_ELEMENTS == PAIRED_ROWS_SUM_COLUMNS, "one sum per threadgroup");
+    static_assert(
+        NUM_SIMDGROUPS == METAL_SIMD_SIZE || TILE_ELEMENTS == PAIRED_ROWS_SUM_COLUMNS,
+        "one sum per threadgroup"
+    );
     const vec<T, 4> rounded = vec<T, 4>(values);
     if (in_bounds) {
+      // GemmTailBitingDecode consumes byte pairs (0, 2) and (1, 3) straight
+      // from each decoded word. Put those columns eight places apart in a
+      // 16-column tile, so two lanes can load their halves contiguously.
+      const uint tile = first_index / 16 * 16;
+      const uint offset = (first_index % 16) / 2;
       METAL_PRAGMA_UNROLL
-      for (uint i = 0; i < hadamard::VECTOR_SIZE; ++i)
-        fp_out[(batch_index / 2 * element_count + first_index + i) * 2 + batch_index % 2] = rounded[i];
+      for (uint i = 0; i < hadamard::VECTOR_SIZE; ++i) {
+        const uint column = tile + offset + (i / 2) * 8 + i % 2;
+        fp_out[(batch_index / 2 * element_count + column) * 2 + batch_index % 2] = rounded[i];
+      }
     }
     const float partial = simd_sum(dot(float4(rounded), 1.0f));
     if (lane_index == 0)

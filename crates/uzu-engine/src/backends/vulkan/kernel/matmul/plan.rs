@@ -461,14 +461,14 @@ impl VkMatmulPlan {
         }
     }
 
-    /// The formats the kernels decode: 4-wide states with 1 to 16 transition bits, or 2-wide with 1 to 7. Restart
-    /// blocks must be whole 8-column (4-wide) or 16-column (2-wide) windows.
+    /// A window fits in three words after alignment. For eight 2-wide states that requires
+    /// 16 + 7 * transition_bits <= 96. Restarts must align to whole decode windows.
     pub fn decodes_open_trellis(format: OpenTrellisLayout) -> bool {
         let restarts_align = format.restart_columns.is_none_or(|columns| columns > 0 && columns % 8 == 0);
         restarts_align
             && match format.vector_width {
                 4 => (1..=16).contains(&format.transition_bits),
-                2 => (1..=7).contains(&format.transition_bits) && format.restart_columns.is_none_or(|c| c % 16 == 0),
+                2 => (1..=11).contains(&format.transition_bits) && format.restart_columns.is_none_or(|c| c % 16 == 0),
                 _ => false,
             }
     }

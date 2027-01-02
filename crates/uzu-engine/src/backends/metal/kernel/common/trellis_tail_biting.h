@@ -2,11 +2,32 @@
 
 #include <metal_stdlib>
 #include "defines.h"
+#include "matmul.h"
 #include "../generated/trellis_tail_biting.h"
 
 using namespace metal;
 
 namespace uzu::trellis_tail_biting {
+
+// Each lane owns an even and an odd output row for the same two tokens.
+struct PairAccumulator {
+  float2 sums[2] = {};
+
+  METAL_FUNC void accumulate(bfloat2 x, half2 even, half2 odd) thread {
+    using uzu::matmul::elements;
+    simdgroup_matrix<bfloat, 8, 8> input;
+    reinterpret_cast<thread bfloat2&>(input.thread_elements()) = x;
+    METAL_PRAGMA_UNROLL
+    for (uint r = 0; r < 2; ++r) {
+      simdgroup_half8x8 weights;
+      simdgroup_float8x8 acc;
+      elements(weights) = r == 0 ? even : odd;
+      elements(acc) = sums[r];
+      simdgroup_multiply_accumulate(acc, weights, input, acc);
+      sums[r] = elements(acc);
+    }
+  }
+};
 
 static METAL_FUNC uint fine_six(uint x, uint y) { return ((x >> 6) & 0x03030303u) | ((y >> 4) & 0x04040404u); }
 static METAL_FUNC uint fine_seven(uint y, uint z) { return ((y >> 7) & 0x01010101u) | ((z >> 5) & 0x06060606u); }
@@ -279,37 +300,23 @@ struct Fine3Pair {
   }
 };
 
-// SIMD lanes of a 16-row slab, in cooperative-matrix order: eight row pairs by four K tiles.
-struct PairLane {
-  uint pair, tile, previous;
-
-  static METAL_FUNC PairLane from(uint lane) {
-    const uint pair = ((lane >> 2) & 4) | ((lane >> 1) & 3);
-    const uint previous = (pair + 7) & 7;
-    return {pair, ((lane >> 2) & 2) | (lane & 1), ((previous & 4) << 2) | (lane & 9) | ((previous & 3) << 1)};
-  }
-};
-
 // Two rows of one tile, held in registers for every rate with a dedicated window.
 struct Pair {
   const device uint* tile;
   uint4 words;
   uint3 group;
 
-  template <bool SHUFFLE_PREVIOUS>
-  static METAL_FUNC Pair load(const device uint* tile, PairLane lane, uint coarse_bits, uint fine_bits) {
-    if ((fine_bits == 0 && coarse_bits == 4) || (fine_bits != 0 && coarse_bits != 8))
+  static METAL_FUNC Pair load(const device uint* tile, uint pair, uint coarse_bits, uint fine_bits) {
+    if (coarse_bits == 4 || fine_bits == 4)
       return {tile, 0, 0};
     const uint word_count = 2 * coarse_bits;
-    const uint first = lane.pair * coarse_bits / 4;
-    uint4 words(0, tile[first], tile[first + 1], coarse_bits > 8 ? tile[first + 2] : 0);
-    if constexpr (SHUFFLE_PREVIOUS)
-      words.x = simd_shuffle(words[(lane.pair + 1) * coarse_bits / 4 - first], lane.previous);
-    else
-      words.x = tile[(first + word_count - 1) % word_count];
-    if (coarse_bits % 4 == 2 && lane.pair % 2 == 1)
+    const uint first = pair * coarse_bits / 4;
+    // Loading the preceding word directly keeps the window independent of other lanes.
+    const uint previous = first == 0 ? word_count - 1 : first - 1;
+    uint4 words(tile[previous], tile[first], tile[first + 1], coarse_bits > 8 ? tile[first + 2] : 0);
+    if (coarse_bits % 4 == 2 && pair % 2 == 1)
       words = (words << 16) | uint4(words.yzw >> 16, 0);
-    const device uint* fine = tile + word_count + fine_bits * lane.pair;
+    const device uint* fine = tile + word_count + fine_bits * pair;
     if (fine_bits == 0)
       return {tile, words, 0};
     return {tile, words, uint3(fine[0], fine[1], fine_bits == 3 ? fine[2] : 0)};
@@ -324,6 +331,8 @@ struct Pair {
       return Coarse10Pair{words}.decode_phase(phase);
     if (fine_bits == 0 && coarse_bits == 12)
       return Coarse12Pair{words}.decode_phase(phase);
+    if (fine_bits == 2 && coarse_bits == 6)
+      return Fine2C6Pair{{words.xyz}, group.xy}.decode_phase(phase);
     if (fine_bits == 2 && coarse_bits == 8)
       return Fine2C8Pair{{words.x, words.yz}, group.xy}.decode_phase(phase);
     if (fine_bits == 3)

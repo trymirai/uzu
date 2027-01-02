@@ -1057,6 +1057,8 @@ fn test_moe_repeatable() {
         (MiraiS, 1024, 17, 8, false),
         (MiraiS, 512, 31, 64, false),
         (MiraiS, 1024, 65, 8, false),
+        // Qwen4 width with a mix of full and short expert panels.
+        (MiraiS, 2048, 137, 24, false),
         (Nvfp4, 1024, 65, 8, false),
     ] {
         let case = MoeCase {
