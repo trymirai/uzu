@@ -215,6 +215,64 @@ The Vulkan backend does not yet match the quality and stability of the Metal bac
 On Linux, `nix develop` provides everything but the GPU driver.
 
 </details>
+
+## Formal verification with Lean
+
+The branch `darkolorin-lean` uses [Lean 4](https://lean-lang.org), a language in which a computer checks every step of a
+proof. Everything is in [`formal/`](formal).
+
+**The idea.** A test runs the engine on some inputs. A proof covers all of them: every prompt length, every matrix size
+and every order in which GPU threads can run. We use proofs where a mistake is silent, which means wrong tokens or
+corrupted memory instead of a crash. We also use them for speed: a proof shows which work can safely run in parallel, and
+a model of the GPU's limits shows where a kernel is far from the fastest possible time.
+
+**What a proof is about.** There are three kinds, and each is tied to the real code in its own way:
+
+| Subject | Where the Lean code comes from | What ties it to the engine |
+| --- | --- | --- |
+| Algorithms: prefill plan, KV cache, allocator, sampling, GPU barriers, speed limits | Written by hand | For most of them, Lean computes test vectors and the engine's own functions have to give the same results |
+| Rust functions | Translated from the engine's source by [Charon and Aeneas](https://github.com/AeneasVerif/aeneas) | The translation is repeated and compared |
+| Metal kernels | Taken from the Metal compiler's output (AIR) | The extraction is repeated and compared, and the kernels run in Lean and on the GPU with the same inputs |
+
+**How a change is made:**
+
+1. Say in Lean what the code has to do, for every size it can get.
+2. Try to prove it. Where the proof fails, there is a bug, or an assumption that nobody wrote down.
+3. Fix the code, or make the engine check the assumption.
+4. For speed, compare measured times with the limits of the model, change the worst case, prove the new rule safe, and
+   measure again. A prediction does not count as a result.
+5. Run all checks. If the code changes later, they fail until the model and the proof fit again.
+
+**What it has given so far:**
+
+- *Bugs fixed:* the loader accepted weights that no kernel can compute correctly, large sampling values became invalid on
+  their way to the GPU, and a barrier in the KV cache update did not promise the memory order that the kernel needs.
+- *Compiled kernels:* twelve are proved correct up to rounding, with no data race and no access outside a buffer.
+- *Speed on an M3 Ultra:* some quantized matrix products take up to 2.2 times less time, attention for short prompts up to
+  4.7 times less, and stacked projections up to 29% less. These are times of single operations. In the one model measured
+  end to end, the first token of a follow-up message came up to 6.5% sooner, and decoding speed did not change measurably.
+
+**What is not proved:**
+
+- Most kernels, among them the large matrix products and attention, and everything that uses the matrix unit of M5 and
+  later. Speed on those chips is not measured yet either.
+- That each part of a stacked projection writes only its own columns. Running those parts at the same time relies on it.
+  We checked it by reading the kernels and by running their address arithmetic on random sizes. The proof is in progress.
+- Rounding errors, that kernels finish, and the whole model from prompt to token.
+- We trust Lean itself, the Rust compiler, the two translators, our definition of AIR, and everything Apple does after
+  AIR.
+
+**Run the checks.** You need an Apple silicon Mac with Xcode, the engine's Rust toolchain and
+[elan](https://github.com/leanprover/elan), which installs the right Lean version:
+
+```bash
+brew install elan-init
+formal/check.sh           # proofs, compiled kernels, and the engine and GPU against the model
+formal/check.sh --rust    # also the translated Rust; needs Charon and Aeneas
+```
+
+[`formal/README.md`](formal/README.md) lists every theorem and what it assumes. [`formal/PLAN.md`](formal/PLAN.md) has the
+plan, the measurements and what comes next.
 {% endif %}
 ## Troubleshooting
 
