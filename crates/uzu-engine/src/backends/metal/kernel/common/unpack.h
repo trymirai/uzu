@@ -4,11 +4,14 @@
 #include <metal_packed_numeric>
 #include "defines.h"
 
-static inline half4 unpack_word_u8_to_f16_soft(uint word) {
-  const half2 even = as_type<half2>((word & 0x00ff00ffu) | 0x64006400u);
-  const half2 odd = as_type<half2>(((word >> 8) & 0x00ff00ffu) | 0x64006400u);
-  return half4(even.x, odd.x, even.y, odd.y) - 1024.0h;
+// At 1024 each mantissa increment is one. Trellis projections can remove
+// this bias once per output using the sum of the input row.
+static inline half4 biased_bytes(uint word) {
+  const uint2 pairs = uint2(word, word >> 8) & 0x00ff00ffu;
+  return as_type<half4>(pairs | 0x64006400u).xzyw;
 }
+
+static inline half4 unpack_word_u8_to_f16_soft(uint word) { return biased_bytes(word) - 1024.0h; }
 
 static inline half4 unpack_word_u8_to_f16(uint word) {
   if (__metal_supports_family(MTL_GPU_FAMILY_APPLE11)) {

@@ -146,11 +146,5 @@ static METAL_FUNC constexpr float w2_pair_bias_value(uint t) {
   return float(1u << (HALF_MANTISSA_BITS - w2_mantissa_bit(t)));
 }
 
-// Set the half exponent so the low byte contributes an exact integer to 1024.
-METAL_FUNC half4 biased_bytes(uint word) {
-  const uint2 pairs = uint2(word, word >> 8) & 0x00ff00ffu;
-  return as_type<half4>(pairs | 0x64006400u).xzyw;
-}
-
 } // namespace gemm
 } // namespace uzu

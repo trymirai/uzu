@@ -46,7 +46,7 @@ struct TrellisWeightLoader {
       METAL_PRAGMA_UNROLL
       for (uint q = 0; q < Decoder::COLUMNS / 4; ++q) {
         auto dst = destination + r * Core::SHARED_STRIDE_B + c + 4 * q;
-        *reinterpret_cast<threadgroup half4*>(dst) = half4(Decoder::quad<false>(window, q));
+        *reinterpret_cast<threadgroup half4*>(dst) = Decoder::quad<false>(window, q);
       }
     }
   }
@@ -164,9 +164,10 @@ KERNEL(GemmTrellis)(
   products.clear();
   if constexpr (USE_MXU) {
     uint2 tile(group_x, group_y);
-    if constexpr (TAIL_BITING && INT8 && K_SLICES == 1) {
+    if constexpr (TAIL_BITING && INT8 && K_SLICES == 1 && BLOCK_M > 16) {
+      // Keep the same compressed weights in cache across nearby token blocks.
       constexpr uint WIDTH = 8;
-      constexpr uint BAND = 4;
+      constexpr uint BAND = 8;
       if (params->threadgroups_per_row % WIDTH == 0) {
         const uint index = group_y * params->threadgroups_per_row + group_x;
         const uint band = index / (params->threadgroups_per_row * BAND) * BAND;
@@ -198,7 +199,6 @@ KERNEL(GemmTrellis)(
       struct Panel {
         uzu::trellis_tail_biting::Pair rows[TILES_N];
       };
-      const auto pair_lane = uzu::trellis_tail_biting::PairLane::from(thread_context.simd_lane_id);
       const auto load = [&](uint k) {
         Panel panel;
         METAL_PRAGMA_UNROLL
@@ -207,7 +207,7 @@ KERNEL(GemmTrellis)(
           const uint live = alignment.contains(GemmAlignment::N) ? row : min(row, params->N - 1);
           const uint tile = live / 16 * (params->K / 16) + k / 16;
           const auto path = reinterpret_cast<const device uint*>(codes) + tile * (2 * coarse_bits + 8 * fine_bits);
-          panel.rows[frag] = uzu::trellis_tail_biting::Pair::load<true>(path, pair_lane, coarse_bits, fine_bits);
+          panel.rows[frag] = uzu::trellis_tail_biting::Pair::load(path, position.y, coarse_bits, fine_bits);
         }
         return panel;
       };
@@ -273,7 +273,10 @@ KERNEL(GemmTrellis)(
         }
       };
       const uint steps = params->aligned_inner_iterations;
-      if ((BLOCK_M == 16 || (BLOCK_M == 64 && TILES_N == 1)) && fine_bits == 3 && steps != 0) {
+      // Overlap the next load with decoding. Apple11 prefill benefits from
+      // keeping only the current weight panel live.
+      const bool prefetch = BLOCK_M == 16 || !__metal_supports_family(MTL_GPU_FAMILY_APPLE11);
+      if (prefetch && steps != 0) {
         Panel current = load(first_k);
         METAL_PRAGMA_NO_UNROLL
         for (uint i = 1; i < steps; ++i) {

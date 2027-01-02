@@ -2,6 +2,7 @@
 
 #include "../../../generated/trellis_open.h"
 #include "../../../common/trellis_tail_biting.h"
+#include "../../../common/unpack.h"
 #include "quantized/trellis_open.h"
 
 namespace uzu::gemm::trellis {
@@ -22,8 +23,8 @@ struct Decoder {
   }
 
   template <bool CENTER>
-  static METAL_FUNC float4 quad(uint4 window, uint index) {
-    return float4(as_type<uchar4>(window[index])) - (CENTER ? float(open::WEIGHT_BIAS) : 0.0f);
+  static METAL_FUNC half4 quad(uint4 window, uint index) {
+    return biased_bytes(window[index]) - (1024.0h + (CENTER ? half(open::WEIGHT_BIAS) : 0.0h));
   }
 };
 

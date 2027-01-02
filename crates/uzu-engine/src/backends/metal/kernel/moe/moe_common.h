@@ -9,6 +9,7 @@
 #include "../common/matmul.h"
 #include "../common/sigmoid.h"
 #include "../common/trellis_tail_biting.h"
+#include "../common/unpack.h"
 #include "../generated/moe.h"
 #include "../hadamard_transform/hadamard_transform.h"
 
@@ -981,11 +982,6 @@ METAL_FUNC void project_nax(
   }
 }
 
-METAL_FUNC half4 biased_bytes(uint word) {
-  const uint2 pairs = uint2(word, word >> 8u) & 0x00ff00ffu;
-  return as_type<half4>(pairs | 0x64006400u).xzyw;
-}
-
 METAL_FUNC float sym_int8_scale(float max_abs) { return isfinite(max_abs) && max_abs > 0.0f ? max_abs / 127.0f : 1.0f; }
 
 METAL_FUNC int8_t quantize_sym_int8(float v, float scale) {
@@ -1052,8 +1048,8 @@ METAL_FUNC void prepare_mirai_s_group(
   store_mirai_s_group(v, output, scales, group, lane, int8);
 }
 
-// Shared dual-issue K-loop for MiraiS tail-biting tiles: dual-issues t0 & t1 via Coarse8/10/12Pair or Fine3Pair,
-// streaming one K-phase at a time so right weights stay in 2 regs and overlap integer decode with NAX igemm.
+// Each 128-column group consists of two 64-column panels. Keep the next
+// pair of compressed panels in flight while consuming the current group.
 template <CachePolicy CACHE = CachePolicy::BypassL1L2, typename OnGroupStart, typename OnPair, typename OnGroupEnd>
 METAL_FUNC void for_each_tail_biting_k_group(
     TailBitingSlice mat,
@@ -1067,11 +1063,6 @@ METAL_FUNC void for_each_tail_biting_k_group(
   const uint prev_x = (cell.x + 7u) & 7u;
   const uint prev_lane = ((prev_x & 4u) << 2u) | (lane & 9u) | ((prev_x & 3u) << 1u);
   const uint groups = mat.in_dim / 128u;
-  const uint rate_mode =
-      mat.fine_bits == 0u
-          ? (mat.coarse_bits == 8u ? 0u : (mat.coarse_bits == 10u ? 1u : (mat.coarse_bits == 12u ? 2u : 5u)))
-          : (mat.fine_bits == 3u ? 3u : ((mat.fine_bits == 2u && mat.coarse_bits == 6u) ? 4u : 5u));
-
   // Coarse8Pair loads one contiguous uint2 per lane. Keep strided words in L1.
   auto load_u1 = [&](const device uint* p) -> uint { return *p; };
   auto load_u2 = [&](const device uint* p) -> uint2 {
@@ -1100,32 +1091,19 @@ METAL_FUNC void for_each_tail_biting_k_group(
     }
   };
 
-  auto run_dual = [&](auto tag) {
-    using Pair = decltype(tag);
-    UZU_UNROLL(1)
-    for (uint g = 0; g < groups; ++g) {
-      on_group_start();
-      const uint k0 = g * 8u;
-      const device uint* t0 = tile_row + size_t(k0 + cell.y) * Pair::WORDS;
-      const device uint* t1 = t0 + 4u * Pair::WORDS;
-      auto r0 = Pair::load_raw(t0, cell.x, load_u1, load_u2);
-      auto r1 = Pair::load_raw(t1, cell.x, load_u1, load_u2);
-      on_pair(Pair::from_raw(r0, cell.x, prev_lane), k0);
-      on_pair(Pair::from_raw(r1, cell.x, prev_lane), k0 + 4u);
-      on_group_end(g);
-    }
-  };
-
-  if (rate_mode == 0u) {
-    run_pipelined(uzu::trellis_tail_biting::Coarse8Pair{});
-  } else if (rate_mode == 1u) {
-    run_pipelined(uzu::trellis_tail_biting::Coarse10Pair{});
-  } else if (rate_mode == 2u) {
-    run_pipelined(uzu::trellis_tail_biting::Coarse12Pair{});
-  } else if (rate_mode == 3u) {
-    run_dual(uzu::trellis_tail_biting::Fine3Pair{});
-  } else if (rate_mode == 4u) {
-    run_dual(uzu::trellis_tail_biting::Fine2C6Pair{});
+  // Each supported rate has a distinct tile size, uniform across the SIMD group.
+  using namespace uzu::trellis_tail_biting;
+  const uint words = simd_broadcast_first(mat.tile_words);
+  if (words == Coarse8Pair::WORDS) {
+    run_pipelined(Coarse8Pair{});
+  } else if (words == Coarse10Pair::WORDS) {
+    run_pipelined(Coarse10Pair{});
+  } else if (words == Coarse12Pair::WORDS) {
+    run_pipelined(Coarse12Pair{});
+  } else if (words == Fine3Pair::WORDS) {
+    run_pipelined(Fine3Pair{});
+  } else if (words == Fine2C6Pair::WORDS) {
+    run_pipelined(Fine2C6Pair{});
   } else {
     UZU_UNROLL(1)
     for (uint g = 0; g < groups; ++g) {
@@ -1242,6 +1220,11 @@ METAL_FUNC void project_mirai_s_nax_int8(
   ushort2 cell = lane_cell(lane);
   constexpr uint HALVES = NARROW ? 1u : 2u;
   using Product = metal::conditional_t<NARROW, I32x4, I32x8>;
+  // All Trellis centers are multiples of 1/256. Center the 128-channel
+  // integer dot exactly so the token's panel cannot affect rounding.
+  // Even 128 * 127 * 255 * 256 fits in a signed 32-bit accumulator.
+  constexpr int UNIT = 256;
+  const int center = int(mat.center * UNIT);
   const bool even = cell.y < 2;
   const uint col = (cell.y & 1) * 8 + (even ? 0 : 4);
   MxuRows<PANELS> rows{cell};
@@ -1284,7 +1267,8 @@ METAL_FUNC void project_mirai_s_nax_int8(
           for (uint p = 0; p < PANELS; ++p) {
             auto add = [&](uint h, int4 v) {
               const float2 scale = q_scales[rows.base[p][h] / 8 + g];
-              sums[p][h] = fma(scale.x, fma(mat.center, scale.y, float4(v)), sums[p][h]);
+              const int4 centered = v * UNIT + center * int(scale.y);
+              sums[p][h] = fma(scale.x * (1.0f / UNIT), float4(centered), sums[p][h]);
             };
             if constexpr (NARROW) {
               add(0, prod[p]);
@@ -1336,7 +1320,6 @@ METAL_FUNC void project_mirai_s_simd(
 
   ushort2 cell = lane_cell(lane);
   const uint in_stride = mat.in_dim / 8u;
-  const bool odd_k = (cell.x & 1u) != 0u;
 
   uint in_base[PANELS][2];
   UZU_UNROLL(full)
@@ -1353,8 +1336,7 @@ METAL_FUNC void project_mirai_s_simd(
   for (uint r_tile = 0u; r_tile < R_TILES; ++r_tile) {
     const uint r_off = r_tile * 16u;
     const device uint* tile_row = mat.tile_row(row0 + r_off);
-    Tile<8> acc_even[PANELS] = {};
-    Tile<8> acc_odd[PANELS] = {};
+    uzu::trellis_tail_biting::PairAccumulator acc[PANELS];
 
     for_each_tail_biting_k_group(
         mat,
@@ -1362,58 +1344,33 @@ METAL_FUNC void project_mirai_s_simd(
         lane,
         [] {},
         [&](auto pair, uint k_u4) {
-          half4 h0_lo[PANELS], h0_hi[PANELS], h1_lo[PANELS], h1_hi[PANELS];
-          auto load_half_cols = [&](uint4 u, thread half4& lo, thread half4& hi) {
-            bfloat2 p0 = as_type<bfloat2>(u.x);
-            bfloat2 p1 = as_type<bfloat2>(u.y);
-            bfloat2 p2 = as_type<bfloat2>(u.z);
-            bfloat2 p3 = as_type<bfloat2>(u.w);
-            half4 ev(half(p0.x), half(p1.x), half(p2.x), half(p3.x));
-            half4 od(half(p0.y), half(p1.y), half(p2.y), half(p3.y));
-            half4 mine = odd_k ? od : ev;
-            half4 peer = simd_shuffle_xor(odd_k ? ev : od, 2u);
-            lo = odd_k ? peer : mine;
-            hi = odd_k ? mine : peer;
-          };
+          BF16x8 x[PANELS][2];
           UZU_UNROLL(full)
-          for (uint tp = 0u; tp < PANELS; ++tp) {
-            uint4 u0 = input[in_base[tp][0] + k_u4 * 2u];
-            uint4 u1 = input[in_base[tp][1] + k_u4 * 2u];
-            if (r_tile == 0u) {
-              sum_x[tp].x += sum_bf16x8(as_type<BF16x8>(u0));
-              sum_x[tp].y += sum_bf16x8(as_type<BF16x8>(u1));
+          for (uint tp = 0; tp < PANELS; ++tp) {
+            UZU_UNROLL(full)
+            for (uint t = 0; t < 2; ++t) {
+              x[tp][t] = as_type<BF16x8>(input[in_base[tp][t] + k_u4 * 2]);
+              if (r_tile == 0)
+                sum_x[tp][t] += sum_bf16x8(x[tp][t]);
             }
-            load_half_cols(u0, h0_lo[tp], h0_hi[tp]);
-            load_half_cols(u1, h1_lo[tp], h1_hi[tp]);
           }
 
+          // Adjacent K lanes already own the low and high eight columns.
+          // Pair their weights instead of shuffling every activation.
           UZU_UNROLL(full)
-          for (uint phase = 0u; phase < 4u; ++phase) {
-            uint2 bp = pair.decode_phase(phase);
-            half4 w0 = half4(as_type<uchar4>(bp.x));
-            half4 w1 = half4(as_type<uchar4>(bp.y));
-            simdgroup_half8x8 a_e0, a_e1, a_o0, a_o1;
-            elements(a_e0) = half2(w0.x, w0.y);
-            elements(a_e1) = half2(w0.z, w0.w);
-            elements(a_o0) = half2(w1.x, w1.y);
-            elements(a_o1) = half2(w1.z, w1.w);
+          for (uint phase = 0; phase < 2; ++phase) {
+            const uint2 lo = pair.decode_phase(phase);
+            const uint2 hi = pair.decode_phase(phase + 2);
+            const half4 even_lo = biased_bytes(lo.x), even_hi = biased_bytes(hi.x);
+            const half4 odd_lo = biased_bytes(lo.y), odd_hi = biased_bytes(hi.y);
             UZU_UNROLL(full)
-            for (uint tp = 0u; tp < PANELS; ++tp) {
-              half4 x0 = phase < 2u ? h0_lo[tp] : h0_hi[tp];
-              half4 x1 = phase < 2u ? h1_lo[tp] : h1_hi[tp];
-              uint idx = (phase & 1u) * 2u;
-              simdgroup_half8x8 b0, b1;
-              elements(b0) = half2(x0[idx], x1[idx]);
-              elements(b1) = half2(x0[idx + 1u], x1[idx + 1u]);
-              simdgroup_float8x8 out_e, out_o;
-              elements(out_e) = acc_even[tp];
-              elements(out_o) = acc_odd[tp];
-              simdgroup_multiply_accumulate(out_e, a_e0, b0, out_e);
-              simdgroup_multiply_accumulate(out_e, a_e1, b1, out_e);
-              simdgroup_multiply_accumulate(out_o, a_o0, b0, out_o);
-              simdgroup_multiply_accumulate(out_o, a_o1, b1, out_o);
-              acc_even[tp] = elements(out_e);
-              acc_odd[tp] = elements(out_o);
+            for (uint q = 0; q < 4; ++q) {
+              const uint col = 4 * phase + q;
+              const half2 even(even_lo[q], even_hi[q]);
+              const half2 odd(odd_lo[q], odd_hi[q]);
+              UZU_UNROLL(full)
+              for (uint tp = 0; tp < PANELS; ++tp)
+                acc[tp].accumulate(bfloat2(x[tp][0][col], x[tp][1][col]), even, odd);
             }
           }
         },
@@ -1435,8 +1392,9 @@ METAL_FUNC void project_mirai_s_simd(
     const float sc_odd = float(mat.row_scales[row0 + r_odd]) * mat.code_scale;
     UZU_UNROLL(full)
     for (uint tp = 0u; tp < PANELS; ++tp) {
-      float2 v_even = (acc_even[tp] - mat.center * sum_x[tp]) * sc_even;
-      float2 v_odd = (acc_odd[tp] - mat.center * sum_x[tp]) * sc_odd;
+      const float2 correction = (1024.0f + mat.center) * sum_x[tp];
+      const float2 v_even = (acc[tp].sums[0] - correction) * sc_even;
+      const float2 v_odd = (acc[tp].sums[1] - correction) * sc_odd;
       uint t0 = tp * 8u + 2u * cell.y;
       if (t0 < tok_count) {
         const auto pair = w.token_slot(tok0 + t0);
