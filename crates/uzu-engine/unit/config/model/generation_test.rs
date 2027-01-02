@@ -42,3 +42,30 @@ fn zero_temperature_or_top_p_is_greedy() {
         assert!(matches!(config.default_sampling_method(), SamplingMethod::Greedy));
     }
 }
+
+#[uzu_test]
+fn repetition_penalty_always_has_a_length() {
+    for (penalty, length, expected) in [
+        (Some(1.1), Some(20), (Some(1.1), Some(20))),
+        (Some(1.1), None, (Some(1.1), Some(64))),
+        (Some(1.1), Some(0), (Some(1.1), Some(64))),
+        (Some(1.0), None, (None, None)),
+        (None, Some(20), (None, None)),
+        (None, None, (None, None)),
+    ] {
+        let config = GenerationConfig {
+            repetition_penalty: penalty,
+            suffix_repetition_length: length,
+            ..config(Some(0.7), None, None)
+        };
+        let SamplingMethod::Stochastic {
+            repetition_penalty,
+            suffix_repetition_length,
+            ..
+        } = config.default_sampling_method()
+        else {
+            panic!("a repetition penalty does not turn sampling off");
+        };
+        assert_eq!((repetition_penalty, suffix_repetition_length), expected, "{penalty:?} {length:?}");
+    }
+}
