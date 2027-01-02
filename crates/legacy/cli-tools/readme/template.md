@@ -247,20 +247,21 @@ a model of the GPU's limits shows where a kernel is far from the fastest possibl
 
 - *Bugs fixed:* the loader accepted weights that no kernel can compute correctly, large sampling values became invalid on
   their way to the GPU, and a barrier in the KV cache update did not promise the memory order that the kernel needs.
-- *Compiled kernels:* twelve are proved correct up to rounding, with no data race and no access outside a buffer.
+- *Compiled kernels:* twelve are proved correct up to rounding, with no data race and no access outside a buffer. For the
+  other 525 that compute or rotate a matrix product, among them those for the matrix unit of M5 and later, it is proved
+  where they write: only inside their own columns of the output. Parts of a stacked projection can therefore run at the
+  same time.
 - *Speed on an M3 Ultra:* some quantized matrix products take up to 2.2 times less time, attention for short prompts up to
   4.7 times less, and stacked projections up to 29% less. These are times of single operations. In the one model measured
   end to end, the first token of a follow-up message came up to 6.5% sooner, and decoding speed did not change measurably.
 
 **What is not proved:**
 
-- Most kernels, among them the large matrix products and attention, and everything that uses the matrix unit of M5 and
-  later. Speed on those chips is not measured yet either.
-- That each part of a stacked projection writes only its own columns. Running those parts at the same time relies on it.
-  We checked it by reading the kernels and by running their address arithmetic on random sizes. The proof is in progress.
+- What most kernels compute, among them the large matrix products and attention, and everything that uses the matrix unit
+  of M5 and later. Speed on those chips is not measured yet either.
 - Rounding errors, that kernels finish, and the whole model from prompt to token.
-- We trust Lean itself, the Rust compiler, the two translators, our definition of AIR, and everything Apple does after
-  AIR.
+- We trust Lean itself, the Rust compiler, the two translators, our definition of AIR, the script that finds the writes of
+  a kernel, and everything Apple does after AIR.
 
 **Run the checks.** You need an Apple silicon Mac with Xcode, the engine's Rust toolchain and
 [elan](https://github.com/leanprover/elan), which installs the right Lean version:

@@ -2,7 +2,8 @@
 
 Lean 4 proofs about the parts of `uzu-engine` where a mistake is silent: cache compaction, allocator size classes,
 weight relayout, PRNG counters, sampling filters, dispatch partitioning and the roofline bounds of the matmul kernels.
-It does not model floating point rounding. Twelve kernels are proved as the Metal compiler emits them, see below.
+It does not model floating point rounding. Twelve kernels are proved as the Metal compiler emits them, and for 525 more
+it is proved where they write, see below.
 
 | Module | Engine code | What is proved |
 | --- | --- | --- |
@@ -88,6 +89,33 @@ python3 UzuAir/extract.py METAL_DIR --check   # the committed Lean is what the M
 
 `METAL_DIR` is `target/<profile>/build/uzu-engine/<hash>/out/metal`. The proofs trust the definition in `Ir.lean` and the
 memory model in the header of `Group.lean`. They do not say that a kernel finishes.
+
+### Where kernels write
+
+The parts of a stacked projection run at the same time, each writing its own columns of one output. That is only right if
+no kernel writes outside its columns. [`UzuAir/Footprint`](UzuAir/Footprint) proves it for every compiled kernel that
+computes or rotates a matrix product: `Gemm`, `GemmTrellis`, `GemmTrellisDecode`, `GemmTailBitingDecode`,
+`GemmTrellisReduce`, `Gemv`, `GemvMxuTiled` and `ActivationTransform`. `GemmSplitKReduce` is proved as a whole above.
+
+```bash
+python3 UzuAir/Footprint/footprint.py METAL_DIR   # finds a certificate for every write, about a minute on 32 cores
+lake build Certificates                           # Lean checks them
+```
+
+1. `reader.py` takes every write to the output from the compiled kernel: how its address is computed, and under which
+   conditions it happens. What it does not understand becomes an unknown value, which can only make the proof harder.
+2. `search.py` looks for a certificate: the steps that lead from the sizes to the bounds of the row and the column.
+3. `Check.lean` checks a certificate, and `Sound.lean` proves that a checked one is right. The search is not trusted.
+
+`Certificates.inside` is the result: for every size, every thread and every number of loop rounds, a write stays in one
+row, between the first and the last column. `recorded` adds that its bytes are among those that the barriers see. The
+certificates are about the kernels built here, so they are generated and not committed.
+
+`Family.Promise` in `Promises.lean` lists what the theorem assumes about a dispatch, such as the number of threadgroups,
+and that an output has at most 2<sup>20</sup> rows and columns and 2<sup>31</sup> elements. These were read from the Rust
+code, which is not proved to keep them. Trusted are also `reader.py` and the passes of Apple's `metal-opt` that it uses to
+inline functions and unroll loops. Nothing is proved here about the values written, about reads, or about the scratch
+buffers of a split product.
 
 ## Theorems about the compiled Rust
 

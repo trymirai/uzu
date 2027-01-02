@@ -25,6 +25,10 @@ for message in map(json.loads, sys.stdin):
         print(message["out_dir"] + "/metal")')
 python3 UzuAir/extract.py "$metal" --check
 
+step "Every projection kernel writes only inside its own columns"
+python3 UzuAir/Footprint/footprint.py "$metal"
+lake build Certificates
+
 step "Kernels run in Lean against the golden vectors"
 lake exe aircheck < vectors.txt
 

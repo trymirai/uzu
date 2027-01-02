@@ -7,6 +7,11 @@ name = "UzuSpec"
 [[lean_lib]]
 name = "UzuAir"
 
+# Where the compiled kernels write. Footprint/footprint.py writes the sources.
+[[lean_lib]]
+name = "Certificates"
+roots = ["UzuAir.Footprint.Certificates.All"]
+
 [[lean_exe]]
 name = "vectors"
 root = "Vectors"

@@ -311,7 +311,8 @@ they leave the rest idle.
 Now every matrix product and output rotation with up to 64 rows records the bytes of each row it writes, and all inputs
 of a stack are prepared before its products. `Hazards.lean` proves that dispatches without a barrier between them never
 race (`no_race`), that the recorded bytes are the written ones (`mem_expand_rows`), and that parts get no barrier
-(`parts_run_together`). That the kernels write only inside their columns was checked by reading them, not proved.
+(`parts_run_together`). That the kernels write only inside their columns is proved for every kernel that this concerns,
+see [where kernels write](README.md#where-kernels-write).
 
 There is no MXU here, so this is the same change on the M3 Ultra, as time of one projection with the new rule divided by
 the time with one range per write, for all kernels. Medians of 20 runs of 30 projections:
@@ -327,6 +328,35 @@ the time with one range per write, for all kernels. Medians of 20 runs of 30 pro
 - With 1 row nothing changes. Above 64 rows nothing changes either: from 256 rows on, the gain would be at most 6% of
   the projection, and tracking every row costs CPU time.
 - These are times of one projection. Tokens per second on the M5 and M6 are not measured yet.
+
+What the proof took:
+
+- 16714 stores in 525 compiled kernels need 2546 different certificates. Finding them takes about a minute on 32 cores,
+  and Lean checks them in 20 seconds.
+- No kernel writes outside its columns.
+- A proof about a store that never happens says nothing, so a random search looked for a thread that performs each store.
+  It found one, or the reason why there is none, for 11542 stores. For the other 5172 it found neither. Those that we
+  looked at are ordinary code behind several loops, which a random search rarely gets through.
+
+#### To be measured
+
+On the fleet, this branch and `main`, which is where the branch starts, in the same hours. Only hosts with a matrix unit:
+
+```bash
+for ref in darkolorin-lean main; do
+  gh workflow run release-bench.yml --ref $ref -f arguments="-h macs-fleet/bench-m5* macs-fleet/bench-m6* -e uzu \
+-m Muse-Glimmer-1.5-30B-S Muse-Glimmer-1.5-30B-XS Qwen4-35B-A3B-S \
+-d oneoff/london-summary^+3 oneoff/pp32768^+3 spec:mirai-mixture-fast^3 --filter-ram"
+done
+```
+
+The unit tests for the matrix unit return at once on a Mac without one, and count as passed. Continuous integration
+takes any free Mac, from M1 to M6. So a green run says something about these kernels only if its log of the job
+`macos (metal)` has an `m5` or `m6` in the line `Machine name`:
+
+```bash
+gh workflow run tests.yml --ref darkolorin-lean
+```
 
 #### End to end
 
